@@ -1,8 +1,15 @@
-﻿[package]
+[package]
 name = "gwe-lua-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "GWE Lua API v0: mod-facing facade over gwe-script/gwe-script-lua (VFS modules, events, commands, world snapshot)"
 
 [dependencies]
-
+gwe-assets = { path = "../gwe-assets" }
+gwe-profiler = { path = "../gwe-profiler" }
+gwe-script = { path = "../gwe-script" }
+gwe-script-lua = { path = "../gwe-script-lua" }
+env_logger = "0.11"
+log = "0.4"
+thiserror = "2"

@@ -1271,6 +1271,8 @@ name = "gwe-app"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "glam 0.34.4",
+ "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-platform",

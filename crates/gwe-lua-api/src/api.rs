@@ -1,0 +1,537 @@
+//! `LuaApi`: the Lua API v0 facade over `gwe-script` / `gwe-script-lua`.
+//!
+//! # What the layer does
+//!
+//! * Opens an [`AssetRoot`] (the `gamedata` tree) and one Lua VM ("island",
+//!   `SandboxLevel::Standard` by default, no limits by default so LuaJIT stays
+//!   JIT-compiled) on its own thread.
+//! * Registers the `gwe` table in Lua: `gwe.log`, `gwe.time`, `gwe.tick`,
+//!   `gwe.on` / `gwe.off` (subscriptions attributed to the calling module, so
+//!   hot-reload/unload drops them), `gwe.command`, `gwe.entity`,
+//!   `gwe.entity_pos`, `gwe.vector`.
+//! * Loads / hot-reloads / unloads Lua modules from VFS paths via
+//!   [`LuaApi::load_module_vfs`] / [`LuaApi::reload_module_vfs`] /
+//!   [`LuaApi::unload_module`].
+//! * Turns typed [`GweEvent`]s into an interned [`EventBatch`] and delivers
+//!   them to Lua handlers on the VM thread with a bounded
+//!   [`DrainBudget`] ([`LuaApi::emit_batch`], [`LuaApi::dispatch`],
+//!   [`LuaApi::tick`]).
+//! * Collects [`GweCommand`]s issued by Lua back through
+//!   [`LuaApi::take_commands`] (or the [`TickReport`] of [`LuaApi::tick`]).
+//! * Provides a read-only [`WorldView`] snapshot for `gwe.entity` /
+//!   `gwe.entity_pos` ([`LuaApi::world`], [`LuaApi::set_world_view`]).
+//!
+//! # Threading
+//!
+//! [`LuaApi`] is `Send + Sync` (all shared state is `Arc`-based) but is meant
+//! to be owned by one host thread: the Lua VM lives on its own thread and is
+//! only entered through commands / event batches. `emit_batch` never blocks;
+//! `dispatch` / `tick` block until the VM finished the bounded drain, which is
+//! how the host learns that handlers ran; `take_commands` only locks a small
+//! host-side queue. Lua never runs in the world's hot path.
+//!
+//! # Profiling zones
+//!
+//! `lua_api/emit_batch`, `lua_api/dispatch`, `lua_api/commands`,
+//! `lua_api/reload` (via [`gwe_profiler::zone`]).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use gwe_assets::{decode_text, AssetRoot};
+use gwe_script::{
+    DrainBudget, DrainStats, NativeFn, ReloadReport, SandboxLevel, ScriptEngine, ScriptHost,
+    ScriptResult, ScriptValue, VmConfig, VmLimits,
+};
+use gwe_script_lua::LuaEngine;
+
+use crate::command::{parse_command, GweCommand};
+use crate::error::LuaApiError;
+use crate::event::{build_batch, GweEvent};
+use crate::world::WorldView;
+
+/// Lua prelude that extends the `gwe` table registered by native functions.
+///
+/// `gwe.on`/`gwe.off` delegate to the adapter's `on`/`off` so subscriptions
+/// made from a module's `on_load` (or its chunk) are attributed to that module
+/// and dropped when the module is reloaded or unloaded. `gwe.entity` and
+/// `gwe.entity_pos` build real `Entity`/`Vector` userdata from the world
+/// snapshot so Lua keeps the full userdata API (fields, methods, operators).
+const PRELUDE: &str = r#"
+gwe = gwe or {}
+gwe.version = "v0"
+function gwe.on(event, fn) return on(event, fn) end
+function gwe.off(event, fn) return off(event, fn) end
+function gwe.vector(x, y, z) return Vector.new(x or 0, y or 0, z or 0) end
+function gwe.entity(id)
+    local info = gwe._entity_info(id)
+    if info then
+        return Entity.new(id, info.name, info.x, info.y, info.z)
+    end
+    return Entity.new(id, "", 0, 0, 0)
+end
+function gwe.entity_pos(id)
+    local info = gwe._entity_info(id)
+    if not info then return nil end
+    return Vector.new(info.x, info.y, info.z)
+end
+"#;
+
+/// Configuration of [`LuaApi::open`].
+#[derive(Clone, Debug)]
+pub struct LuaApiConfig {
+    /// VM name (used in the VM thread name `gwe-script-<name>-<id>`).
+    /// Default: `"mods"`.
+    pub vm_name: String,
+    /// Sandbox level exposed to mods. Default: [`SandboxLevel::Standard`]
+    /// (no `io` / `package` / `dofile` / `loadfile` / `os.execute`).
+    pub sandbox: SandboxLevel,
+    /// Per-call instruction/time budgets. Default: [`VmLimits::UNLIMITED`],
+    /// which keeps the LuaJIT JIT compiler enabled; setting any limit disables
+    /// the JIT for the whole VM (budgets use a debug hook).
+    pub limits: VmLimits,
+    /// Maximum number of queued commands between Lua and `take_commands`.
+    /// Overflowing `gwe.command` calls return `false`, are dropped and counted
+    /// in [`LuaApi::commands_dropped`]. Default: `65_536`.
+    pub max_pending_commands: usize,
+    /// When `true` (default), emitting [`GweEvent::EntityMoved`] /
+    /// [`GweEvent::GoalReached`] updates positions in the shared [`WorldView`]
+    /// before the batch is handed to the VM.
+    pub sync_world_view_from_events: bool,
+}
+
+impl Default for LuaApiConfig {
+    fn default() -> Self {
+        Self {
+            vm_name: "mods".to_owned(),
+            sandbox: SandboxLevel::Standard,
+            limits: VmLimits::UNLIMITED,
+            max_pending_commands: 65_536,
+            sync_world_view_from_events: true,
+        }
+    }
+}
+
+impl LuaApiConfig {
+    /// Default configuration (see [`LuaApiConfig::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the VM name.
+    pub fn with_vm_name(mut self, name: impl Into<String>) -> Self {
+        self.vm_name = name.into();
+        self
+    }
+
+    /// Sets the sandbox level.
+    pub fn with_sandbox(mut self, sandbox: SandboxLevel) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Sets per-call budgets (setting any limit turns the JIT off).
+    pub fn with_limits(mut self, limits: VmLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets the command queue capacity.
+    pub fn with_max_pending_commands(mut self, max: usize) -> Self {
+        self.max_pending_commands = max;
+        self
+    }
+
+    /// Enables or disables syncing the [`WorldView`] from emitted events.
+    pub fn with_sync_world_view_from_events(mut self, enabled: bool) -> Self {
+        self.sync_world_view_from_events = enabled;
+        self
+    }
+
+    fn vm_config(&self) -> VmConfig {
+        VmConfig::new(&self.vm_name)
+            .with_sandbox(self.sandbox)
+            .with_limits(self.limits)
+    }
+}
+
+/// Result of one [`LuaApi::tick`] call: drain statistics and collected commands.
+#[derive(Clone, Debug)]
+pub struct TickReport {
+    /// Tick number passed to [`LuaApi::tick`].
+    pub tick: u64,
+    /// Statistics of the event drain performed during the tick.
+    pub drain: DrainStats,
+    /// Commands issued by Lua handlers since the previous collection.
+    pub commands: Vec<GweCommand>,
+}
+
+/// Lua API v0: one Lua VM plus VFS module loading, world events, commands and
+/// a read-only world snapshot.
+pub struct LuaApi {
+    assets: AssetRoot,
+    host: Arc<dyn ScriptHost>,
+    tick: Arc<AtomicU64>,
+    world: Arc<RwLock<Arc<WorldView>>>,
+    commands: Arc<Mutex<Vec<GweCommand>>>,
+    dropped_commands: Arc<AtomicU64>,
+    sync_world_view_from_events: bool,
+    opened_at: Instant,
+}
+
+impl LuaApi {
+    /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
+    ///
+    /// `root` may be a directory that contains `gamedata/` or the `gamedata`
+    /// directory itself (see [`AssetRoot::open`]). The VM runs on its own
+    /// thread; this call waits for it to become ready.
+    pub fn open(root: impl AsRef<Path>, config: LuaApiConfig) -> Result<Self, LuaApiError> {
+        let assets = AssetRoot::open(root)?;
+        let engine = LuaEngine::new();
+        let host = engine.spawn_vm(config.vm_config())?;
+        let opened_at = Instant::now();
+        let tick = Arc::new(AtomicU64::new(0));
+        let world: Arc<RwLock<Arc<WorldView>>> =
+            Arc::new(RwLock::new(Arc::new(WorldView::new())));
+        let commands: Arc<Mutex<Vec<GweCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let dropped_commands = Arc::new(AtomicU64::new(0));
+        register_natives(
+            &host,
+            opened_at,
+            tick.clone(),
+            world.clone(),
+            commands.clone(),
+            dropped_commands.clone(),
+            config.max_pending_commands,
+        )?;
+        host.eval(PRELUDE)?;
+        Ok(Self {
+            assets,
+            host,
+            tick,
+            world,
+            commands,
+            dropped_commands,
+            sync_world_view_from_events: config.sync_world_view_from_events,
+            opened_at,
+        })
+    }
+
+    /// The underlying scripting host (for `eval`/`call`/introspection beyond
+    /// the `gwe` API).
+    pub fn host(&self) -> &Arc<dyn ScriptHost> {
+        &self.host
+    }
+
+    /// The asset root modules are loaded from.
+    pub fn assets(&self) -> &AssetRoot {
+        &self.assets
+    }
+
+    /// Evaluates a Lua chunk in the global environment.
+    pub fn eval(&self, source: &str) -> Result<ScriptValue, LuaApiError> {
+        Ok(self.host.eval(source)?)
+    }
+
+    /// Calls a Lua function by path (`"mod.stats"`, `"update"`, ...).
+    pub fn call(
+        &self,
+        function: &str,
+        args: &[ScriptValue],
+    ) -> Result<ScriptValue, LuaApiError> {
+        Ok(self.host.call(function, args)?)
+    }
+
+    // ---- modules from VFS ------------------------------------------------
+
+    /// Loads module `module_name` from the VFS file at `virtual_path`
+    /// (e.g. `"scripts/mod_x/gwe_main.lua"` relative to `gamedata/`).
+    ///
+    /// Source bytes are decoded with [`decode_text`] (UTF-8 or legacy
+    /// CP1251-style single-byte). Compile/runtime errors are returned as
+    /// [`LuaApiError::Script`] with the module name as chunk and the Lua
+    /// traceback for runtime failures; nothing panics.
+    pub fn load_module_vfs(
+        &self,
+        module_name: &str,
+        virtual_path: &str,
+    ) -> Result<(), LuaApiError> {
+        let source = self.read_vfs_source(virtual_path)?;
+        self.host.load_module(module_name, &source)?;
+        Ok(())
+    }
+
+    /// Re-reads `virtual_path` from the VFS and hot-reloads `module_name`.
+    ///
+    /// The old module stays active until the new one compiles, runs its chunk
+    /// and its `on_load` hook; on any failure the previous version,
+    /// its subscriptions and its global are kept (rollback in the adapter).
+    pub fn reload_module_vfs(
+        &self,
+        module_name: &str,
+        virtual_path: &str,
+    ) -> Result<ReloadReport, LuaApiError> {
+        let _zone = gwe_profiler::zone!("lua_api/reload");
+        let source = self.read_vfs_source(virtual_path)?;
+        Ok(self.host.reload_module(module_name, &source)?)
+    }
+
+    /// Unloads a module (runs `on_unload`, drops its subscriptions and global).
+    pub fn unload_module(&self, module_name: &str) -> Result<(), LuaApiError> {
+        self.host.unload_module(module_name)?;
+        Ok(())
+    }
+
+    /// Names of all loaded modules.
+    pub fn module_names(&self) -> Result<Vec<String>, LuaApiError> {
+        Ok(self.host.module_names()?)
+    }
+
+    fn read_vfs_source(&self, virtual_path: &str) -> Result<String, LuaApiError> {
+        let bytes = self.assets.read(virtual_path)?;
+        Ok(decode_text(&bytes))
+    }
+
+    // ---- events: world -> Lua --------------------------------------------
+
+    /// Enqueues one typed event (non-blocking). See [`Self::emit_batch`].
+    pub fn emit_event(&self, event: GweEvent) -> Result<(), LuaApiError> {
+        self.emit_batch(std::iter::once(event)).map(|_| ())
+    }
+
+    /// Converts typed events into one [`gwe_script::EventBatch`] and enqueues
+    /// it for the VM thread (non-blocking). Returns the number of events
+    /// sent (0 = nothing enqueued).
+    ///
+    /// When [`LuaApiConfig::sync_world_view_from_events`] is enabled, positions
+    /// from `EntityMoved`/`GoalReached` update the shared [`WorldView`] before
+    /// the batch is handed over.
+    pub fn emit_batch<I>(&self, events: I) -> Result<usize, LuaApiError>
+    where
+        I: IntoIterator<Item = GweEvent>,
+    {
+        let _zone = gwe_profiler::zone!("lua_api/emit_batch");
+        let view = if self.sync_world_view_from_events {
+            Some(self.world())
+        } else {
+            None
+        };
+        let (batch, count) = build_batch(events, view.as_deref());
+        if count == 0 {
+            return Ok(0);
+        }
+        self.host.emit(batch)?;
+        Ok(count)
+    }
+
+    // ---- driving the VM --------------------------------------------------
+
+    /// Delivers queued events on the VM thread within `budget` and returns the
+    /// drain statistics. Blocks until the VM finished this bounded drain;
+    /// failing handlers are reported in [`DrainStats::failed`] and never abort
+    /// the drain.
+    pub fn dispatch(&self, budget: DrainBudget) -> Result<DrainStats, LuaApiError> {
+        let _zone = gwe_profiler::zone!("lua_api/dispatch");
+        Ok(self.host.drain_events(budget)?)
+    }
+
+    /// Takes every command queued by Lua since the last collection.
+    pub fn take_commands(&self) -> Vec<GweCommand> {
+        let _zone = gwe_profiler::zone!("lua_api/commands");
+        let mut queue = self
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queue)
+    }
+
+    /// Convenience loop body for the host: sets the tick counter readable from
+    /// Lua (`gwe.tick()`), drains pending events within `budget` and collects
+    /// the commands Lua issued. Equivalent to [`Self::set_tick`] +
+    /// [`Self::dispatch`] + [`Self::take_commands`].
+    ///
+    /// `sim_tick` is not emitted implicitly: the host includes
+    /// [`GweEvent::SimTick`] in its own batch (or calls [`Self::emit_event`]).
+    pub fn tick(&self, tick: u64, budget: DrainBudget) -> Result<TickReport, LuaApiError> {
+        self.set_tick(tick);
+        let drain = self.dispatch(budget)?;
+        let commands = self.take_commands();
+        Ok(TickReport {
+            tick,
+            drain,
+            commands,
+        })
+    }
+
+    // ---- tick context / world view / stats -------------------------------
+
+    /// Sets the tick number returned by Lua `gwe.tick()` (lock-free).
+    pub fn set_tick(&self, tick: u64) {
+        self.tick.store(tick, Ordering::Relaxed);
+    }
+
+    /// Last tick number set by [`Self::set_tick`] / [`Self::tick`].
+    pub fn current_tick(&self) -> u64 {
+        self.tick.load(Ordering::Relaxed)
+    }
+
+    /// Seconds elapsed since [`LuaApi::open`] (host clock, matches `gwe.time()`).
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.opened_at.elapsed().as_secs_f64()
+    }
+
+    /// The current world snapshot shared with Lua (`gwe.entity` /
+    /// `gwe.entity_pos`). Mutate it to publish entity positions/names.
+    pub fn world(&self) -> Arc<WorldView> {
+        self.world
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the shared world snapshot (the VM reads the new one on the
+    /// next `gwe.entity` / `gwe.entity_pos` call).
+    pub fn set_world_view(&self, view: Arc<WorldView>) {
+        let mut slot = self
+            .world
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = view;
+    }
+
+    /// Number of `gwe.command` calls dropped because the command queue was full.
+    pub fn commands_dropped(&self) -> u64 {
+        self.dropped_commands.load(Ordering::Relaxed)
+    }
+
+    /// Stops the VM thread and joins it. Dropping [`LuaApi`] does the same.
+    pub fn shutdown(&self) -> Result<(), LuaApiError> {
+        self.host.shutdown()?;
+        Ok(())
+    }
+}
+
+/// Wraps a closure as a contract-level [`NativeFn`].
+fn native<F>(function: F) -> NativeFn
+where
+    F: Fn(&[ScriptValue]) -> ScriptResult<ScriptValue> + Send + Sync + 'static,
+{
+    Arc::new(function)
+}
+
+/// Human-readable form of a script argument for `gwe.log`.
+fn format_arg(value: &ScriptValue) -> String {
+    match value {
+        ScriptValue::Nil => "nil".to_owned(),
+        ScriptValue::Bool(flag) => flag.to_string(),
+        ScriptValue::Int(number) => number.to_string(),
+        ScriptValue::Number(number) => number.to_string(),
+        ScriptValue::Str(text) => text.clone(),
+        ScriptValue::Object(object) => object.to_display(),
+        ScriptValue::Table(_) => "<table>".to_owned(),
+    }
+}
+
+/// Reads a numeric entity id argument for `gwe._entity_info`.
+fn entity_id_value(value: Option<&ScriptValue>) -> Option<u64> {
+    match value {
+        Some(ScriptValue::Int(id)) if *id >= 0 => Some(*id as u64),
+        Some(ScriptValue::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+            Some(*n as u64)
+        }
+        _ => None,
+    }
+}
+
+fn register_natives(
+    host: &Arc<dyn ScriptHost>,
+    opened_at: Instant,
+    tick: Arc<AtomicU64>,
+    world: Arc<RwLock<Arc<WorldView>>>,
+    commands: Arc<Mutex<Vec<GweCommand>>>,
+    dropped_commands: Arc<AtomicU64>,
+    max_pending_commands: usize,
+) -> Result<(), LuaApiError> {
+    // gwe.log(...) -> log::info!
+    host.register_fn(
+        "gwe.log",
+        native(|args| {
+            let message = args
+                .iter()
+                .map(format_arg)
+                .collect::<Vec<_>>()
+                .join(" ");
+            log::info!(target: "gwe_lua", "{message}");
+            Ok(ScriptValue::Nil)
+        }),
+    )?;
+
+    // gwe.time() -> seconds since the API was opened.
+    host.register_fn(
+        "gwe.time",
+        native(move |_args| Ok(ScriptValue::Number(opened_at.elapsed().as_secs_f64()))),
+    )?;
+
+    // gwe.tick() -> tick number set from Rust via LuaApi::set_tick.
+    let tick_reader = tick.clone();
+    host.register_fn(
+        "gwe.tick",
+        native(move |_args| {
+            Ok(ScriptValue::Int(
+                tick_reader.load(Ordering::Relaxed) as i64
+            ))
+        }),
+    )?;
+
+    // gwe.command(name, ...args) -> queue a GweCommand.
+    host.register_fn(
+        "gwe.command",
+        native(move |args| {
+            let command = parse_command(args)?;
+            let mut queue = commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.len() >= max_pending_commands {
+                dropped_commands.fetch_add(1, Ordering::Relaxed);
+                return Ok(ScriptValue::Bool(false));
+            }
+            queue.push(command);
+            Ok(ScriptValue::Bool(true))
+        }),
+    )?;
+
+    // gwe._entity_info(id) -> { name, x, y, z } | nil (used by the prelude).
+    host.register_fn(
+        "gwe._entity_info",
+        native(move |args| {
+            let id = entity_id_value(args.first())
+                .ok_or_else(|| gwe_script::ScriptError::native("gwe.entity: expected a numeric entity id"))?;
+            let view = world
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            Ok(match view.info(id) {
+                Some(info) => ScriptValue::Table(vec![
+                    (ScriptValue::Str("name".into()), ScriptValue::Str(info.name)),
+                    (
+                        ScriptValue::Str("x".into()),
+                        ScriptValue::Number(f64::from(info.position.x)),
+                    ),
+                    (
+                        ScriptValue::Str("y".into()),
+                        ScriptValue::Number(f64::from(info.position.y)),
+                    ),
+                    (
+                        ScriptValue::Str("z".into()),
+                        ScriptValue::Number(f64::from(info.position.z)),
+                    ),
+                ]),
+                None => ScriptValue::Nil,
+            })
+        }),
+    )?;
+
+    Ok(())
+}

@@ -1,2 +1,100 @@
-﻿//! gwe-lua-api (placeholder, wave 5)
+//! GWE Lua API v0 — the mod-facing application layer over `gwe-script` /
+//! `gwe-script-lua`.
+//!
+//! # Model
+//!
+//! * One [`LuaApi`] owns one Lua VM (a "script island" on its own thread) and
+//!   one [`AssetRoot`] the mod modules are loaded from.
+//! * Mods are plain Lua modules in the VFS (`scripts/<mod>/...lua`), loaded
+//!   with [`LuaApi::load_module_vfs`], hot-reloaded with
+//!   [`LuaApi::reload_module_vfs`] (rollback on any error) and removed with
+//!   [`LuaApi::unload_module`].
+//! * World → Lua: the host pushes typed [`GweEvent`]s
+//!   ([`LuaApi::emit_batch`] / [`LuaApi::emit_event`]), then drives the VM with
+//!   [`LuaApi::dispatch`] / [`LuaApi::tick`] under a [`DrainBudget`].
+//! * Lua → world: mods only queue [`GweCommand`]s via `gwe.command(...)`; the
+//!   host applies them in its commit phase after [`LuaApi::take_commands`].
+//!   Lua never writes the simulation directly.
+//! * State reads: a read-only [`WorldView`] snapshot (`gwe.entity(id)`,
+//!   `gwe.entity_pos(id)`) that the host maintains (and that is updated from
+//!   `entity_moved`/`goal_reached` events by default).
+//!
+//! # Lua surface (`gwe`)
+//!
+//! | Lua | Meaning |
+//! |---|---|
+//! | `gwe.version` | `"v0"` |
+//! | `gwe.log(...)` | write a message to the host log (`log::info!`, target `gwe_lua`) |
+//! | `gwe.tick()` | tick number set by the host via [`LuaApi::set_tick`] / [`LuaApi::tick`] |
+//! | `gwe.time()` | seconds since [`LuaApi::open`] |
+//! | `gwe.on(event, fn)` / `gwe.off(event[, fn])` | subscribe to world events (module-scoped) |
+//! | `gwe.command(name, ...)` | queue a command (see [`GweCommand`]) → `true` if queued |
+//! | `gwe.entity(id)` | `Entity` userdata snapshot (`id`, `name`, `position`) from [`WorldView`] |
+//! | `gwe.entity_pos(id)` | `Vector` userdata position or `nil` when unknown |
+//! | `gwe.vector(x, y, z)` | `Vector` userdata (also `Vector.new`, `vector(...)`) |
+//!
+//! Event handlers receive one table `{ name, subject, int, number, text }`
+//! (see [`GweEvent`] for the slot mapping). `class(parent)`, `Vector`,
+//! `Entity`, `on`/`off` come from the adapter prelude.
+//!
+//! # Threading
+//!
+//! [`LuaApi`] is `Send + Sync` but expected to live on one host thread. The VM
+//! runs on its own thread and is never entered concurrently: `emit_batch` is
+//! non-blocking, `dispatch`/`tick` perform a bounded drain, `take_commands`
+//! swaps a host-side queue. Lua code is never executed in the engine's hot
+//! path.
+//!
+//! # Limitations (v0)
+//!
+//! * No direct world writes from Lua — only [`GweCommand`]s.
+//! * One VM / island; a second island means a second [`LuaApi`].
+//! * `Entity` ids crossing into userdata are `u32` (adapter `Entity`), larger
+//!   ids stay numeric in commands/events.
+//! * Per-call budgets (`VmLimits`) disable the LuaJIT JIT for the VM; they are
+//!   off by default.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use gwe_lua_api::{DrainBudget, GweEvent, LuaApi, LuaApiConfig};
+//! use gwe_lua_api::Vector;
+//!
+//! let api = LuaApi::open("D:/Games/GlobalWarRust", LuaApiConfig::new())?;
+//! api.load_module_vfs("my_mod", "scripts/my_mod/main.lua")?;
+//! api.emit_batch([
+//!     GweEvent::SimTick { tick: 1 },
+//!     GweEvent::GoalReached { entity: 7, goal: "patrol".into(), pos: Vector::new(1.0, 0.0, 2.0) },
+//! ])?;
+//! let report = api.tick(1, DrainBudget::UNLIMITED)?;
+//! for command in &report.commands {
+//!     println!("{command:?}");
+//! }
+//! # Ok::<(), gwe_lua_api::LuaApiError>(())
+//! ```
 
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod api;
+mod command;
+mod error;
+mod event;
+mod world;
+
+pub use api::{LuaApi, LuaApiConfig, TickReport};
+pub use command::GweCommand;
+pub use error::LuaApiError;
+pub use event::{
+    GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
+};
+pub use world::{EntityInfo, WorldView};
+
+/// Re-exported contract items used by the API surface (events, commands,
+/// drain budget, script errors).
+pub use gwe_script::{
+    DrainBudget, DrainStats, ReloadReport, ScriptError, ScriptValue,
+};
+/// Re-exported userdata types that appear in [`GweEvent`] / [`GweCommand`]
+/// payloads and in the Lua `Entity` / `Vector` API.
+pub use gwe_script_lua::{Entity, Vector};
