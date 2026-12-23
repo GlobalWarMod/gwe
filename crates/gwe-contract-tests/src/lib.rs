@@ -1,0 +1,2 @@
+﻿//! gwe-contract-tests (placeholder)
+

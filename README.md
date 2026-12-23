@@ -79,12 +79,9 @@
 | [plans/07-decisions.md](plans/07-decisions.md) | Принятые решения; оставшиеся вопросы с вариантами и рекомендациями |
 | [plans/08-scripting.md](plans/08-scripting.md) | Скрипты/моды: LuaJIT vs Luau vs WASM vs QuickJS vs Rhai, API без LuaBind, MT-модель, спайк S10 |
 
-## 5. Осталось решить (см. [plans/07-decisions.md](plans/07-decisions.md) §2)
+## 5. Открытые вопросы
 
-- **D10a** — выбрать вариант ALife: **A** (упрощённый squad/terrain-level, рекомендация), B (полный
-  паритет), C (без оффлайн-симуляции), D (общий simulation-LOD без ALife-понятий);
-- **D17** — подтвердить старт фазы 0 (каркас `gwe/` + спайки S1–S3, S6, S9, S10; агент делает —
-  разработчик ревьюит).
+Нет: D10 (ALife) — **вариант A**, D17 — старт фазы 0 подтверждён (2026-12-24). Ход работ — [plans/06-roadmap.md](plans/06-roadmap.md); решения — [plans/07-decisions.md](plans/07-decisions.md).
 
 ## 6. Связанные документы (в воркспейсе)
 

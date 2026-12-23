@@ -1,0 +1,8 @@
+﻿[package]
+name = "gwe-physics-jolt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+

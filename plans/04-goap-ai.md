@@ -164,9 +164,8 @@ fn plan_step(&mut self, q: &PlanQuery, budget: NodeBudget) -> PlanStep;
 
 ## 10. Открытые вопросы (в [07](07-decisions.md))
 
-- **D10a (открыт):** выбрать вариант ALife — §12 (рекомендация: A, упрощённый squad/terrain-level).
-- Закрыты: D5 (LuaJIT/mlua), D12 (Windows-ПК сейчас; Linux позже на Acer Swift 5), D13 (тик 60 Гц),
-  D9 (1000 NPC онлайн, ≥120 FPS).
+- Открытых вопросов по ИИ нет: D10a — **вариант A (упрощённый squad/terrain-level ALife)**, §12;
+  D7 — гибрид (Rust + LTX + Lua), §11. D5 (LuaJIT/mlua), D12, D13, D9 — закрыты.
 
 ## 11. D7: домены GOAP и моддинг — гибрид «Rust-ядро + данные + Lua-расширения»
 

@@ -1,0 +1,12 @@
+﻿[package]
+name = "gwe-goap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "goap_bench"
+path = "src/bin/goap_bench.rs"
+
+[dependencies]
+

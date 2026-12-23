@@ -1,0 +1,2 @@
+﻿//! gwe-core (placeholder)
+

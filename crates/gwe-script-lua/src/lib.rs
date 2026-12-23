@@ -1,0 +1,2 @@
+﻿//! gwe-script-lua (placeholder)
+

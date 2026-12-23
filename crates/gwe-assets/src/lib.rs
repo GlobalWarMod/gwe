@@ -1,0 +1,2 @@
+﻿//! gwe-assets (placeholder)
+

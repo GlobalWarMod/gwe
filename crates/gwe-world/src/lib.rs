@@ -1,0 +1,2 @@
+﻿//! gwe-world (placeholder)
+
