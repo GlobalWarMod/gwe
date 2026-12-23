@@ -1,8 +1,22 @@
-﻿[package]
+[package]
 name = "gwe-physics-rapier"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gwe-physics = { path = "../gwe-physics" }
+rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 
+[features]
+default = ["parallel"]
+# Enables Rapier's rayon-based multi-threaded solver/broad-phase.
+parallel = ["rapier3d/parallel"]
+# Cross-platform IEEE-754 determinism at the cost of some performance.
+enhanced-determinism = ["rapier3d/enhanced-determinism"]
+# 8-lane SIMD solver (f32 only; benefits from -C target-feature=+avx2,+fma).
+simd8 = ["rapier3d/simd8"]
+
+[[bin]]
+name = "phys_bench"
+path = "src/bin/phys_bench.rs"

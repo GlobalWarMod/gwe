@@ -1,2 +1,839 @@
-﻿//! gwe-physics (placeholder)
+//! Engine-agnostic physics contract for GWE.
+//!
+//! This crate defines the **contract** that physics backends (`gwe-physics-rapier`,
+//! `gwe-physics-jolt`, ...) implement. It intentionally contains no backend types: all
+//! math (`Vec3`, `Quat`, `Transform`), handles (`BodyId`, `CharacterId`), descriptors and
+//! results are plain owned/value types defined here or in [`math`].
+//!
+//! # Scope (spike S4)
+//!
+//! The contract covers what the GlobalWar gameplay layer needs from a physics engine:
+//!
+//! * rigid bodies ([`BodyKind::Static`], [`BodyKind::Kinematic`], [`BodyKind::Dynamic`])
+//!   with capsule / box / sphere / triangle-mesh colliders;
+//! * a kinematic **character controller** for NPCs and the player (capsule, slopes,
+//!   step-up, ground snapping, jump);
+//! * scene queries: [`PhysicsWorld::cast_ray`], [`PhysicsWorld::overlap_sphere`];
+//! * simulation stepping ([`PhysicsWorld::step`]) and world statistics.
+//!
+//! Backends advertise what they actually support through [`Capabilities`]. Fallible
+//! operations return [`PhysicsError`] by value (no panics, no panicking from backend FFI).
+//!
+//! # Character movement model
+//!
+//! A character is a kinematic capsule driven through [`PhysicsWorld::move_character`]:
+//!
+//! * The caller supplies the **desired velocity** (typically horizontal, e.g. from AI
+//!   steering or player input) and `dt`.
+//! * The world integrates gravity along the controller's `up` axis, tracks vertical
+//!   velocity and applies jumps requested via [`PhysicsWorld::jump_character`].
+//! * The backend resolves the resulting displacement with shape casts (sliding along
+//!   walls, climbing slopes up to `max_slope_climb_angle`, stepping over ledges up to
+//!   `max_step_height`, snapping to ground within `snap_to_ground`).
+//! * [`MoveResult`] reports the actually applied displacement, resulting velocity,
+//!   grounded state and the collisions met on the way.
+//!
+//! # Minimal implementation example
+//!
+//! ```
+//! use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3};
+//!
+//! # fn demo(world: &mut dyn PhysicsWorld) {
+//! let ground = world
+//!     .add_body(&BodyDesc::static_body(ColliderShape::box_shape(Vec3::new(50.0, 0.5, 50.0))))
+//!     .unwrap();
+//! let crate_body = world
+//!     .add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.5)).at(Vec3::new(0.0, 4.0, 0.0)))
+//!     .unwrap();
+//! world.step(1.0 / 60.0);
+//! assert!(world.body_transform(crate_body).is_some());
+//! assert_eq!(world.body_kind(ground), Some(gwe_physics::BodyKind::Static));
+//! # }
+//! ```
 
+pub mod math;
+
+pub use math::{Quat, Transform, Vec3};
+
+use core::fmt;
+
+/// Opaque identifier of a rigid body inside one [`PhysicsWorld`].
+///
+/// Ids are valid until the body is removed; they are never reused by a world instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BodyId(pub u32);
+
+/// Opaque identifier of a character controller inside one [`PhysicsWorld`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CharacterId(pub u32);
+
+/// Error returned by fallible [`PhysicsWorld`] operations.
+///
+/// Errors are returned by value; no operation panics on invalid input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicsError {
+    /// The [`BodyId`] does not belong to a live body.
+    InvalidBody(BodyId),
+    /// The [`CharacterId`] does not belong to a live character.
+    InvalidCharacter(CharacterId),
+    /// A descriptor or argument failed validation; the payload names the offending field.
+    InvalidArgument(&'static str),
+    /// A collider shape is malformed (empty, non-finite, bad index, ...).
+    InvalidShape(&'static str),
+    /// The backend does not support this feature (see [`Capabilities`]).
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for PhysicsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PhysicsError::InvalidBody(id) => write!(f, "invalid body id {}", id.0),
+            PhysicsError::InvalidCharacter(id) => write!(f, "invalid character id {}", id.0),
+            PhysicsError::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
+            PhysicsError::InvalidShape(what) => write!(f, "invalid shape: {what}"),
+            PhysicsError::Unsupported(what) => write!(f, "unsupported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for PhysicsError {}
+
+/// Simulation role of a rigid body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BodyKind {
+    /// Immovable level geometry (never integrated, zero velocity).
+    Static,
+    /// User-driven body: moved explicitly through
+    /// [`PhysicsWorld::set_body_transform`] / [`PhysicsWorld::set_body_next_kinematic_transform`]
+    /// and pushed through [`PhysicsWorld::set_body_velocity`] (velocity-based kinematics).
+    Kinematic,
+    /// Fully simulated body affected by gravity, contacts and impulses.
+    Dynamic,
+}
+
+/// Collider shapes supported by the contract.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColliderShape {
+    /// Y-axis aligned capsule: a cylinder of `half_height` plus two caps of `radius`.
+    /// Total height is `2 * (half_height + radius)`.
+    Capsule { half_height: f32, radius: f32 },
+    /// Axis-aligned box described by its half extents.
+    Box { half_extents: Vec3 },
+    /// Sphere of the given radius.
+    Sphere { radius: f32 },
+    /// Static triangle mesh (level collision, terrain). Indices are vertex triples.
+    Trimesh { vertices: Vec<Vec3>, indices: Vec<[u32; 3]> },
+}
+
+impl ColliderShape {
+    /// Convenience constructor for [`ColliderShape::Capsule`] (`half_height`, `radius`).
+    pub const fn capsule(half_height: f32, radius: f32) -> Self {
+        Self::Capsule { half_height, radius }
+    }
+
+    /// Convenience constructor for [`ColliderShape::Box`] from half extents.
+    pub const fn box_shape(half_extents: Vec3) -> Self {
+        Self::Box { half_extents }
+    }
+
+    /// Convenience constructor for a cube-like box from half extents `(hx, hy, hz)`.
+    pub const fn cuboid(hx: f32, hy: f32, hz: f32) -> Self {
+        Self::Box { half_extents: Vec3::new(hx, hy, hz) }
+    }
+
+    /// Convenience constructor for [`ColliderShape::Sphere`].
+    pub const fn sphere(radius: f32) -> Self {
+        Self::Sphere { radius }
+    }
+
+    /// Convenience constructor for [`ColliderShape::Trimesh`].
+    pub fn trimesh(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Self {
+        Self::Trimesh { vertices, indices }
+    }
+
+    /// True for [`ColliderShape::Trimesh`] (static-geometry only in most backends).
+    pub fn is_trimesh(&self) -> bool {
+        matches!(self, ColliderShape::Trimesh { .. })
+    }
+
+    /// Validates shape dimensions and mesh indices. Errors are [`PhysicsError::InvalidShape`].
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        match self {
+            ColliderShape::Capsule { half_height, radius } => {
+                if !half_height.is_finite() || *half_height < 0.0 {
+                    return Err(PhysicsError::InvalidShape("capsule half_height must be finite and >= 0"));
+                }
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return Err(PhysicsError::InvalidShape("capsule radius must be finite and > 0"));
+                }
+                Ok(())
+            }
+            ColliderShape::Box { half_extents } => {
+                if !half_extents.is_finite() {
+                    return Err(PhysicsError::InvalidShape("box half_extents must be finite"));
+                }
+                if half_extents.x <= 0.0 || half_extents.y <= 0.0 || half_extents.z <= 0.0 {
+                    return Err(PhysicsError::InvalidShape("box half_extents must be > 0"));
+                }
+                Ok(())
+            }
+            ColliderShape::Sphere { radius } => {
+                if !radius.is_finite() || *radius <= 0.0 {
+                    return Err(PhysicsError::InvalidShape("sphere radius must be finite and > 0"));
+                }
+                Ok(())
+            }
+            ColliderShape::Trimesh { vertices, indices } => {
+                if vertices.is_empty() || indices.is_empty() {
+                    return Err(PhysicsError::InvalidShape("trimesh needs at least one triangle"));
+                }
+                if vertices.len() > u32::MAX as usize {
+                    return Err(PhysicsError::InvalidShape("trimesh has too many vertices"));
+                }
+                for v in vertices {
+                    if !v.is_finite() {
+                        return Err(PhysicsError::InvalidShape("trimesh vertex is not finite"));
+                    }
+                }
+                for tri in indices {
+                    for &i in tri {
+                        if i as usize >= vertices.len() {
+                            return Err(PhysicsError::InvalidShape("trimesh index out of range"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Rigid body descriptor returned by the fluent builders on [`BodyDesc`].
+#[derive(Debug, Clone)]
+pub struct BodyDesc {
+    /// Simulation role of the body.
+    pub kind: BodyKind,
+    /// Collision shape.
+    pub shape: ColliderShape,
+    /// Initial world position of the body origin.
+    pub position: Vec3,
+    /// Initial world rotation.
+    pub rotation: Quat,
+    /// Explicit body mass in kg. `None` derives mass from the collider volume and density.
+    pub mass: Option<f32>,
+    /// Coulomb friction coefficient.
+    pub friction: f32,
+    /// Restitution (bounciness), `0.0` = inelastic.
+    pub restitution: f32,
+    /// Linear velocity damping.
+    pub linear_damping: f32,
+    /// Angular velocity damping.
+    pub angular_damping: f32,
+    /// Per-body gravity multiplier (`0.0` = weightless).
+    pub gravity_scale: f32,
+    /// Enables continuous collision detection (fast dynamic bodies).
+    pub ccd: bool,
+    /// Prevents the body from rotating (e.g. upright crates).
+    pub lock_rotations: bool,
+    /// Prevents the body from translating.
+    pub lock_translations: bool,
+    /// Body does not collide with anything and is only seen by queries (trigger volumes).
+    pub sensor: bool,
+}
+
+impl BodyDesc {
+    /// Base descriptor with sane defaults for the given kind.
+    fn base(kind: BodyKind, shape: ColliderShape) -> Self {
+        Self {
+            kind,
+            shape,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            mass: None,
+            friction: 0.5,
+            restitution: 0.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            gravity_scale: 1.0,
+            ccd: false,
+            lock_rotations: false,
+            lock_translations: false,
+            sensor: false,
+        }
+    }
+
+    /// Descriptor for a gravity-driven dynamic body.
+    pub fn dynamic(shape: ColliderShape) -> Self {
+        Self::base(BodyKind::Dynamic, shape)
+    }
+
+    /// Descriptor for a user-driven kinematic body.
+    pub fn kinematic(shape: ColliderShape) -> Self {
+        Self::base(BodyKind::Kinematic, shape)
+    }
+
+    /// Descriptor for immovable static level geometry.
+    pub fn static_body(shape: ColliderShape) -> Self {
+        Self::base(BodyKind::Static, shape)
+    }
+
+    /// Sets the initial position.
+    pub fn at(mut self, position: Vec3) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Sets the initial rotation.
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Sets an explicit mass (kg), overriding density-derived mass.
+    pub fn with_mass(mut self, mass: f32) -> Self {
+        self.mass = Some(mass);
+        self
+    }
+
+    /// Sets friction and restitution.
+    pub fn with_material(mut self, friction: f32, restitution: f32) -> Self {
+        self.friction = friction;
+        self.restitution = restitution;
+        self
+    }
+
+    /// Sets linear and angular damping.
+    pub fn with_damping(mut self, linear: f32, angular: f32) -> Self {
+        self.linear_damping = linear;
+        self.angular_damping = angular;
+        self
+    }
+
+    /// Sets the per-body gravity multiplier.
+    pub fn with_gravity_scale(mut self, scale: f32) -> Self {
+        self.gravity_scale = scale;
+        self
+    }
+
+    /// Enables continuous collision detection.
+    pub fn with_ccd(mut self) -> Self {
+        self.ccd = true;
+        self
+    }
+
+    /// Locks rotations (body stays upright).
+    pub fn with_locked_rotations(mut self) -> Self {
+        self.lock_rotations = true;
+        self
+    }
+
+    /// Locks translations (rotation-only body).
+    pub fn with_locked_translations(mut self) -> Self {
+        self.lock_translations = true;
+        self
+    }
+
+    /// Marks the body as a query-only sensor.
+    pub fn with_sensor(mut self) -> Self {
+        self.sensor = true;
+        self
+    }
+
+    /// Validates the descriptor before it reaches a backend.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        self.shape.validate()?;
+        if !self.position.is_finite() {
+            return Err(PhysicsError::InvalidArgument("position must be finite"));
+        }
+        if !self.rotation.is_finite() {
+            return Err(PhysicsError::InvalidArgument("rotation must be finite"));
+        }
+        if let Some(mass) = self.mass {
+            if !mass.is_finite() || mass <= 0.0 {
+                return Err(PhysicsError::InvalidArgument("mass must be finite and > 0"));
+            }
+        }
+        if !self.friction.is_finite() || self.friction < 0.0 {
+            return Err(PhysicsError::InvalidArgument("friction must be finite and >= 0"));
+        }
+        if !self.restitution.is_finite() || !(0.0..=1.0).contains(&self.restitution) {
+            return Err(PhysicsError::InvalidArgument("restitution must be in [0, 1]"));
+        }
+        if !self.linear_damping.is_finite() || self.linear_damping < 0.0 {
+            return Err(PhysicsError::InvalidArgument("linear_damping must be finite and >= 0"));
+        }
+        if !self.angular_damping.is_finite() || self.angular_damping < 0.0 {
+            return Err(PhysicsError::InvalidArgument("angular_damping must be finite and >= 0"));
+        }
+        if !self.gravity_scale.is_finite() {
+            return Err(PhysicsError::InvalidArgument("gravity_scale must be finite"));
+        }
+        if self.sensor && self.kind == BodyKind::Dynamic {
+            // Sensors are query-only; making them dynamic would be misleading.
+            // Backends still accept it, but the contract forbids it to catch bugs early.
+            return Err(PhysicsError::InvalidArgument("sensor bodies must be static or kinematic"));
+        }
+        Ok(())
+    }
+}
+
+/// Character controller configuration (a kinematic capsule driven by shape casts).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharacterControllerDesc {
+    /// Capsule half height (cylinder half length, without caps).
+    pub half_height: f32,
+    /// Capsule radius.
+    pub radius: f32,
+    /// Up axis of the controller (`Vec3::Y` by default).
+    pub up: Vec3,
+    /// Maximum slope angle (radians from horizontal) the character can climb.
+    pub max_slope_climb_angle: f32,
+    /// Minimum slope angle (radians) at which the character starts sliding down.
+    pub min_slope_slide_angle: f32,
+    /// Maximum ledge height the character automatically steps over (`0.0` disables autostep).
+    pub max_step_height: f32,
+    /// Minimum free width required on top of a step (only used when autostep is enabled).
+    /// Must be large enough that the step-up probe lands past the ledge edge; for Rapier's
+    /// character controller this should be roughly the capsule radius (e.g. `0.3` for a
+    /// 0.35 m radius capsule), otherwise the probe hits the ledge corner at a steep angle
+    /// and the step is rejected.
+    pub min_step_width: f32,
+    /// Ground-snap distance (`0.0` disables snapping).
+    pub snap_to_ground: f32,
+    /// Skin offset kept between the capsule and obstacles (must be > 0).
+    pub offset: f32,
+    /// Whether the character slides along walls instead of stopping dead.
+    pub slide: bool,
+    /// Whether autostep may step on dynamic bodies as well.
+    pub step_on_dynamic: bool,
+    /// Initial upward velocity applied by [`PhysicsWorld::jump_character`].
+    pub jump_speed: f32,
+    /// Scale of the world gravity applied to the character's vertical velocity.
+    pub gravity_scale: f32,
+    /// Initial capsule center position.
+    pub position: Vec3,
+}
+
+impl Default for CharacterControllerDesc {
+    fn default() -> Self {
+        Self {
+            half_height: 0.55,
+            radius: 0.35,
+            up: Vec3::Y,
+            max_slope_climb_angle: 45.0_f32.to_radians(),
+            min_slope_slide_angle: 45.0_f32.to_radians(),
+            max_step_height: 0.3,
+            min_step_width: 0.3,
+            snap_to_ground: 0.2,
+            offset: 0.02,
+            slide: true,
+            step_on_dynamic: false,
+            jump_speed: 4.5,
+            gravity_scale: 1.0,
+            position: Vec3::Y,
+        }
+    }
+}
+
+impl CharacterControllerDesc {
+    /// Creates a human-sized stand-up capsule controller (1.8 m tall, 0.35 m radius).
+    pub fn human(position: Vec3) -> Self {
+        Self { position, ..Self::default() }
+    }
+
+    /// Sets the capsule dimensions.
+    pub fn with_capsule(mut self, half_height: f32, radius: f32) -> Self {
+        self.half_height = half_height;
+        self.radius = radius;
+        self
+    }
+
+    /// Sets the max climbable slope angle in radians and the slide-down threshold.
+    pub fn with_slopes(mut self, max_climb: f32, min_slide: f32) -> Self {
+        self.max_slope_climb_angle = max_climb;
+        self.min_slope_slide_angle = min_slide;
+        self
+    }
+
+    /// Sets the step height and the minimum step width.
+    pub fn with_step(mut self, max_height: f32, min_width: f32) -> Self {
+        self.max_step_height = max_height;
+        self.min_step_width = min_width;
+        self
+    }
+
+    /// Sets the ground-snap distance.
+    pub fn with_snap_to_ground(mut self, distance: f32) -> Self {
+        self.snap_to_ground = distance;
+        self
+    }
+
+    /// Sets the skin offset.
+    pub fn with_offset(mut self, offset: f32) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Sets the jump speed.
+    pub fn with_jump_speed(mut self, jump_speed: f32) -> Self {
+        self.jump_speed = jump_speed;
+        self
+    }
+
+    /// Total capsule height (`2 * (half_height + radius)`).
+    pub fn total_height(&self) -> f32 {
+        2.0 * (self.half_height + self.radius)
+    }
+
+    /// Validates controller parameters.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.half_height.is_finite() || self.half_height < 0.0 {
+            return Err(PhysicsError::InvalidArgument("character half_height must be finite and >= 0"));
+        }
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("character radius must be finite and > 0"));
+        }
+        if !self.position.is_finite() {
+            return Err(PhysicsError::InvalidArgument("character position must be finite"));
+        }
+        if self.up.try_normalize().is_none() {
+            return Err(PhysicsError::InvalidArgument("character up must be a non-zero vector"));
+        }
+        if !self.max_slope_climb_angle.is_finite() || !(0.0..=core::f32::consts::FRAC_PI_2).contains(&self.max_slope_climb_angle) {
+            return Err(PhysicsError::InvalidArgument("max_slope_climb_angle must be in [0, pi/2]"));
+        }
+        if !self.min_slope_slide_angle.is_finite() || !(0.0..=core::f32::consts::FRAC_PI_2).contains(&self.min_slope_slide_angle) {
+            return Err(PhysicsError::InvalidArgument("min_slope_slide_angle must be in [0, pi/2]"));
+        }
+        if !self.max_step_height.is_finite() || self.max_step_height < 0.0 {
+            return Err(PhysicsError::InvalidArgument("max_step_height must be finite and >= 0"));
+        }
+        if !self.min_step_width.is_finite() || self.min_step_width < 0.0 {
+            return Err(PhysicsError::InvalidArgument("min_step_width must be finite and >= 0"));
+        }
+        if !self.snap_to_ground.is_finite() || self.snap_to_ground < 0.0 {
+            return Err(PhysicsError::InvalidArgument("snap_to_ground must be finite and >= 0"));
+        }
+        if !self.offset.is_finite() || self.offset <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("offset must be finite and > 0"));
+        }
+        if !self.jump_speed.is_finite() || self.jump_speed < 0.0 {
+            return Err(PhysicsError::InvalidArgument("jump_speed must be finite and >= 0"));
+        }
+        if !self.gravity_scale.is_finite() || self.gravity_scale < 0.0 {
+            return Err(PhysicsError::InvalidArgument("gravity_scale must be finite and >= 0"));
+        }
+        Ok(())
+    }
+}
+
+/// A single collision met while a character moved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveCollision {
+    /// Rigid body that was hit, if the hit collider belongs to a [`BodyId`].
+    pub body: Option<BodyId>,
+    /// Character that was hit, when the hit collider belongs to another character.
+    pub character: Option<CharacterId>,
+    /// Time of impact along the remaining translation (`0.0..=1.0`).
+    pub toi: f32,
+    /// World-space outward normal on the character at the impact point
+    /// (points from the obstacle towards the character's open side).
+    pub normal: Vec3,
+    /// How much of the requested movement was still left when the hit occurred.
+    pub translation_remaining: Vec3,
+}
+
+/// Result of one [`PhysicsWorld::move_character`] call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoveResult {
+    /// Displacement actually applied to the character this call (world space).
+    pub translation: Vec3,
+    /// Character velocity implied by the applied displacement (`translation / dt`).
+    pub velocity: Vec3,
+    /// Whether the character rests on walkable ground after the move.
+    pub grounded: bool,
+    /// Whether the character is sliding down a too-steep slope.
+    pub sliding_down_slope: bool,
+    /// Collisions met during this move (may be empty).
+    pub collisions: Vec<MoveCollision>,
+}
+
+/// Result of a ray cast against the world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RaycastResult {
+    /// `true` when the ray hit something within the requested distance.
+    pub hit: bool,
+    /// Rigid body that owns the hit collider, if any.
+    pub body: Option<BodyId>,
+    /// Character that owns the hit collider, if any.
+    pub character: Option<CharacterId>,
+    /// World-space hit point (`origin + dir * distance`).
+    pub point: Vec3,
+    /// World-space surface normal at the hit point, pointing outwards from the surface.
+    pub normal: Vec3,
+    /// Distance from the ray origin to the hit point (0.0 for a miss).
+    pub distance: f32,
+}
+
+impl RaycastResult {
+    /// Creates a "no hit" result.
+    pub const fn miss() -> Self {
+        Self {
+            hit: false,
+            body: None,
+            character: None,
+            point: Vec3::ZERO,
+            normal: Vec3::ZERO,
+            distance: 0.0,
+        }
+    }
+}
+
+/// Backend capabilities reported by [`PhysicsWorld::capabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Short backend name, e.g. `"rapier3d 0.36"`.
+    pub backend: &'static str,
+    /// Whether the backend can use multiple threads for simulation.
+    pub parallel: bool,
+    /// Whether identical inputs reproduce identical results bit-for-bit on one machine.
+    pub deterministic: bool,
+    /// Practical upper bound of simultaneous rigid bodies (`u32::MAX` = no hard limit).
+    pub max_bodies: u32,
+    /// Supports [`ColliderShape::Trimesh`] colliders.
+    pub trimesh: bool,
+    /// Supports the kinematic character controller.
+    pub character_controller: bool,
+    /// Supports joints/constraints (ragdolls).
+    pub joints: bool,
+}
+
+/// Counters describing the current state of a [`PhysicsWorld`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldStats {
+    /// Number of rigid bodies currently registered.
+    pub bodies: u32,
+    /// Number of colliders currently registered (bodies + character capsules).
+    pub colliders: u32,
+    /// Number of character controllers currently registered.
+    pub characters: u32,
+    /// Number of [`PhysicsWorld::step`] calls since world creation.
+    pub steps: u64,
+}
+
+/// Velocity/transform snapshot of a rigid body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Velocity {
+    /// Linear velocity in m/s.
+    pub linear: Vec3,
+    /// Angular velocity in rad/s (axis * angle).
+    pub angular: Vec3,
+}
+
+/// The physics world contract implemented by every backend.
+///
+/// The trait is object safe: store a backend as `Box<dyn PhysicsWorld>`.
+/// Methods that cannot fail return values directly; fallible ones return
+/// [`PhysicsError`] by value.
+pub trait PhysicsWorld {
+    /// Reports the backend's static capabilities.
+    fn capabilities(&self) -> Capabilities;
+
+    /// Adds a rigid body with a collider. Returns its id.
+    fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError>;
+
+    /// Removes a rigid body and its colliders. Returns [`PhysicsError::InvalidBody`] for
+    /// unknown ids.
+    fn remove_body(&mut self, id: BodyId) -> Result<(), PhysicsError>;
+
+    /// Returns the simulation role of a body, or `None` for unknown ids.
+    fn body_kind(&self, id: BodyId) -> Option<BodyKind>;
+
+    /// Returns the world transform of a body, or `None` for unknown ids.
+    fn body_transform(&self, id: BodyId) -> Option<Transform>;
+
+    /// Teleports a body (immediate set, clears velocities for dynamic bodies).
+    fn set_body_transform(&mut self, id: BodyId, transform: Transform) -> Result<(), PhysicsError>;
+
+    /// Sets the kinematic target applied on the next [`PhysicsWorld::step`]
+    /// (kinematic bodies). For dynamic bodies this teleports the body.
+    fn set_body_next_kinematic_transform(
+        &mut self,
+        id: BodyId,
+        transform: Transform,
+    ) -> Result<(), PhysicsError>;
+
+    /// Returns linear and angular velocity of a body, or `None` for unknown ids.
+    fn body_velocity(&self, id: BodyId) -> Option<Velocity>;
+
+    /// Sets linear and angular velocity.
+    ///
+    /// Dynamic bodies only. Kinematic bodies in this contract are position-based (drive
+    /// them with [`Self::set_body_next_kinematic_transform`]); backends may answer
+    /// [`PhysicsError::Unsupported`] for non-dynamic bodies.
+    fn set_body_velocity(&mut self, id: BodyId, velocity: Velocity) -> Result<(), PhysicsError>;
+
+    /// Applies an impulse (kg*m/s, world space) at the body center of mass.
+    fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) -> Result<(), PhysicsError>;
+
+    /// Returns the world gravity.
+    fn gravity(&self) -> Vec3;
+
+    /// Sets the world gravity (m/s^2).
+    fn set_gravity(&mut self, gravity: Vec3) -> Result<(), PhysicsError>;
+
+    /// Advances the simulation by `dt` seconds.
+    ///
+    /// Backends with a broad-phase acceleration structure (e.g. Rapier's BVH) only see
+    /// bodies added since the previous call in queries after one `step`; call `step` once
+    /// after spawning geometry before casting rays or moving characters.
+    fn step(&mut self, dt: f32);
+
+    /// Creates a kinematic character controller and its query capsule.
+    fn create_character(
+        &mut self,
+        desc: &CharacterControllerDesc,
+    ) -> Result<CharacterId, PhysicsError>;
+
+    /// Removes a character controller.
+    fn remove_character(&mut self, id: CharacterId) -> Result<(), PhysicsError>;
+
+    /// Returns the current capsule-center position of a character.
+    fn character_position(&self, id: CharacterId) -> Option<Vec3>;
+
+    /// Returns whether the character was grounded after its last move.
+    fn character_grounded(&self, id: CharacterId) -> Option<bool>;
+
+    /// Teleports a character to `position` (capsule center) and resets vertical velocity.
+    fn set_character_position(
+        &mut self,
+        id: CharacterId,
+        position: Vec3,
+    ) -> Result<(), PhysicsError>;
+
+    /// Moves a character with the desired velocity (m/s) for `dt` seconds.
+    ///
+    /// Gravity along the controller's `up` axis and jump velocity are integrated by the
+    /// world; the displacement is resolved with shape casts. `dt` must be finite and > 0.
+    fn move_character(
+        &mut self,
+        id: CharacterId,
+        desired_velocity: Vec3,
+        dt: f32,
+    ) -> Result<MoveResult, PhysicsError>;
+
+    /// Requests a jump: if the character is grounded, sets its vertical velocity to
+    /// `desc.jump_speed`. Returns whether the jump was applied.
+    fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError>;
+
+    /// Casts a ray from `origin` along `direction` up to `max_distance` meters.
+    ///
+    /// `direction` does not need to be normalized. Returns [`RaycastResult::miss`] when
+    /// nothing is hit.
+    fn cast_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult;
+
+    /// Casts a ray and ignores colliders belonging to `exclude` (typically the shooter's
+    /// own body or character) and their attached shapes.
+    fn cast_ray_excluding(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude_body: Option<BodyId>,
+        exclude_character: Option<CharacterId>,
+    ) -> RaycastResult;
+
+    /// Returns all rigid bodies whose collider overlaps the given sphere.
+    fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId>;
+
+    /// Returns the number of live rigid bodies.
+    fn body_count(&self) -> usize;
+
+    /// Returns current world counters.
+    fn stats(&self) -> WorldStats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_validation_rejects_bad_input() {
+        assert!(ColliderShape::capsule(0.5, 0.3).validate().is_ok());
+        assert!(ColliderShape::capsule(-1.0, 0.3).validate().is_err());
+        assert!(ColliderShape::capsule(0.5, 0.0).validate().is_err());
+        assert!(ColliderShape::sphere(f32::NAN).validate().is_err());
+        assert!(ColliderShape::cuboid(1.0, 0.0, 1.0).validate().is_err());
+        assert!(ColliderShape::trimesh(vec![], vec![]).validate().is_err());
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![[0, 1, 5]]
+        )
+        .validate()
+        .is_err());
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![[0, 1, 2]]
+        )
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn body_desc_builders_set_fields() {
+        let d = BodyDesc::dynamic(ColliderShape::capsule(0.5, 0.3))
+            .at(Vec3::new(1.0, 2.0, 3.0))
+            .with_rotation(Quat::from_rotation_z(0.5))
+            .with_mass(75.0)
+            .with_material(0.8, 0.1)
+            .with_damping(0.1, 0.2)
+            .with_gravity_scale(0.5)
+            .with_ccd();
+        assert_eq!(d.kind, BodyKind::Dynamic);
+        assert_eq!(d.position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(d.mass, Some(75.0));
+        assert_eq!(d.friction, 0.8);
+        assert_eq!(d.restitution, 0.1);
+        assert!(d.ccd);
+        assert!(d.validate().is_ok());
+    }
+
+    #[test]
+    fn body_desc_validation() {
+        let mut d = BodyDesc::dynamic(ColliderShape::sphere(1.0));
+        d.restitution = 1.5;
+        assert!(matches!(d.validate(), Err(PhysicsError::InvalidArgument(_))));
+        let mut d = BodyDesc::dynamic(ColliderShape::sphere(1.0));
+        d.mass = Some(0.0);
+        assert!(d.validate().is_err());
+        let mut d = BodyDesc::dynamic(ColliderShape::sphere(1.0));
+        d.position = Vec3::new(f32::INFINITY, 0.0, 0.0);
+        assert!(d.validate().is_err());
+        assert!(BodyDesc::dynamic(ColliderShape::sphere(1.0)).with_sensor().validate().is_err());
+        assert!(BodyDesc::static_body(ColliderShape::sphere(1.0)).with_sensor().validate().is_ok());
+    }
+
+    #[test]
+    fn character_desc_defaults_are_valid() {
+        let d = CharacterControllerDesc::human(Vec3::new(0.0, 1.0, 0.0));
+        assert!(d.validate().is_ok());
+        assert!((d.total_height() - 1.8).abs() < 1e-5);
+        let bad = d.clone().with_slopes(2.0, 0.5);
+        assert!(bad.validate().is_err());
+        let bad = d.clone().with_offset(0.0);
+        assert!(bad.validate().is_err());
+        let bad = CharacterControllerDesc { up: Vec3::ZERO, ..d.clone() };
+        assert!(bad.validate().is_err());
+        assert!(d.clone().with_step(0.4, 0.1).validate().is_ok());
+        assert!(d.clone().with_snap_to_ground(0.0).validate().is_ok());
+        assert!(d.with_jump_speed(0.0).validate().is_ok());
+    }
+
+    #[test]
+    fn error_display_is_somewhat_informative() {
+        assert!(format!("{}", PhysicsError::InvalidBody(BodyId(7))).contains('7'));
+        assert!(format!("{}", PhysicsError::InvalidCharacter(CharacterId(3))).contains('3'));
+        assert!(format!("{}", PhysicsError::InvalidShape("x")).contains("x"));
+        assert!(format!("{}", PhysicsError::Unsupported("y")).contains("y"));
+    }
+}

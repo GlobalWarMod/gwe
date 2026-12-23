@@ -1405,6 +1405,10 @@ dependencies = [
 [[package]]
 name = "gwe-tools"
 version = "0.1.0"
+dependencies = [
+ "gwe-assets",
+ "gwe-assets-xray",
+]
 
 [[package]]
 name = "gwe-ui"

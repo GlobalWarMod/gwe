@@ -1,0 +1,1140 @@
+//! Lua VM that lives on a dedicated thread and its host-side handle (`LuaHost`).
+//!
+//! All script execution happens inside the VM thread: host threads only send
+//! commands and event batches over channels, so Lua state is never touched
+//! from engine worker threads.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use gwe_script::{
+    DrainBudget, DrainStats, EventBatch, NativeFn, ReloadReport, ScriptCapabilities, ScriptError,
+    ScriptHost, ScriptResult, ScriptValue, Sym, SymbolTable, VmConfig, VmId, VmLimits,
+};
+use mlua::{Function, HookTriggers, Lua, Table, Value, Variadic, VmState};
+
+use crate::convert::{from_lua, map_lua_error, to_lua, to_lua_err, BUDGET_MARKER};
+use crate::init::create_lua;
+
+/// Hook period (in VM instructions) for per-call budgets.
+const HOOK_INTERVAL: u32 = 1000;
+const HOOK_STEP: i64 = HOOK_INTERVAL as i64;
+
+type Reply<T> = SyncSender<ScriptResult<T>>;
+
+/// Commands accepted by the VM thread; every command carries its own reply
+/// channel, so replies are matched to requests one-to-one.
+enum Command {
+    Eval {
+        source: String,
+        reply: Reply<ScriptValue>,
+    },
+    LoadModule {
+        name: String,
+        source: String,
+        reply: Reply<()>,
+    },
+    ReloadModule {
+        name: String,
+        source: String,
+        reply: Reply<ReloadReport>,
+    },
+    UnloadModule {
+        name: String,
+        reply: Reply<()>,
+    },
+    ModuleNames {
+        reply: Reply<Vec<String>>,
+    },
+    RegisterFn {
+        name: String,
+        function: NativeFn,
+        reply: Reply<()>,
+    },
+    Call {
+        function: String,
+        args: Vec<ScriptValue>,
+        reply: Reply<ScriptValue>,
+    },
+    Subscribe {
+        event: String,
+        function: String,
+        reply: Reply<()>,
+    },
+    SubscriberCount {
+        event: String,
+        reply: Reply<usize>,
+    },
+    DrainEvents {
+        budget: DrainBudget,
+        reply: Reply<DrainStats>,
+    },
+    LastError {
+        reply: Reply<Option<String>>,
+    },
+    Shutdown {
+        reply: Reply<()>,
+    },
+}
+
+/// Host-side handle of a Lua VM thread; implements [`ScriptHost`].
+pub struct LuaHost {
+    id: VmId,
+    capabilities: ScriptCapabilities,
+    commands: Sender<Command>,
+    events: Sender<EventBatch>,
+    join: Mutex<Option<JoinHandle<()>>>,
+    shutdown: AtomicBool,
+}
+
+impl LuaHost {
+    /// Starts a VM thread and waits until the Lua state is initialised.
+    pub(crate) fn spawn(
+        config: VmConfig,
+        id: VmId,
+        capabilities: ScriptCapabilities,
+    ) -> ScriptResult<Self> {
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let thread_name = format!("gwe-script-{}-{}", config.name, id.0);
+        let thread_capabilities = capabilities.clone();
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                vm_main(
+                    config,
+                    id,
+                    thread_capabilities,
+                    command_rx,
+                    event_rx,
+                    ready_tx,
+                )
+            })
+            .map_err(|error| ScriptError::native(format!("failed to spawn Lua thread: {error}")))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                id,
+                capabilities,
+                commands: command_tx,
+                events: event_tx,
+                join: Mutex::new(Some(handle)),
+                shutdown: AtomicBool::new(false),
+            }),
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(ScriptError::closed(
+                    "Lua thread exited before it became ready",
+                ))
+            }
+        }
+    }
+
+    fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> ScriptResult<T> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(ScriptError::closed("VM has been shut down"));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.commands
+            .send(build(reply_tx))
+            .map_err(|_| ScriptError::closed("VM thread is gone"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| ScriptError::closed("VM thread exited before replying"))?
+    }
+
+    /// Last error raised by an event handler (a failing handler never aborts
+    /// the drain).
+    pub fn last_error(&self) -> ScriptResult<Option<String>> {
+        self.request(|reply| Command::LastError { reply })
+    }
+
+    fn module_name_from_path(path: &Path) -> ScriptResult<String> {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ScriptError::native(format!(
+                    "cannot derive a module name from `{}`",
+                    path.display()
+                ))
+            })
+    }
+
+    fn read_source(path: &Path) -> ScriptResult<String> {
+        std::fs::read_to_string(path).map_err(|error| {
+            ScriptError::native(format!("failed to read `{}`: {error}", path.display()))
+        })
+    }
+}
+
+impl ScriptHost for LuaHost {
+    fn id(&self) -> VmId {
+        self.id
+    }
+
+    fn capabilities(&self) -> ScriptCapabilities {
+        self.capabilities.clone()
+    }
+
+    fn eval(&self, source: &str) -> ScriptResult<ScriptValue> {
+        let source = source.to_owned();
+        self.request(|reply| Command::Eval { source, reply })
+    }
+
+    fn load_module(&self, name: &str, source: &str) -> ScriptResult<()> {
+        let (name, source) = (name.to_owned(), source.to_owned());
+        self.request(|reply| Command::LoadModule {
+            name,
+            source,
+            reply,
+        })
+    }
+
+    fn load_module_file(&self, path: &Path) -> ScriptResult<String> {
+        let name = Self::module_name_from_path(path)?;
+        let source = Self::read_source(path)?;
+        self.load_module(&name, &source)?;
+        Ok(name)
+    }
+
+    fn reload_module(&self, name: &str, source: &str) -> ScriptResult<ReloadReport> {
+        let (name, source) = (name.to_owned(), source.to_owned());
+        self.request(|reply| Command::ReloadModule {
+            name,
+            source,
+            reply,
+        })
+    }
+
+    fn reload_module_file(&self, path: &Path) -> ScriptResult<ReloadReport> {
+        let name = Self::module_name_from_path(path)?;
+        let source = Self::read_source(path)?;
+        self.reload_module(&name, &source)
+    }
+
+    fn unload_module(&self, name: &str) -> ScriptResult<()> {
+        let name = name.to_owned();
+        self.request(|reply| Command::UnloadModule { name, reply })
+    }
+
+    fn module_names(&self) -> ScriptResult<Vec<String>> {
+        self.request(|reply| Command::ModuleNames { reply })
+    }
+
+    fn register_fn(&self, name: &str, function: NativeFn) -> ScriptResult<()> {
+        let name = name.to_owned();
+        self.request(|reply| Command::RegisterFn {
+            name,
+            function,
+            reply,
+        })
+    }
+
+    fn call(&self, function: &str, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+        let function = function.to_owned();
+        let args = args.to_vec();
+        self.request(|reply| Command::Call {
+            function,
+            args,
+            reply,
+        })
+    }
+
+    fn subscribe(&self, event: &str, function: &str) -> ScriptResult<()> {
+        let (event, function) = (event.to_owned(), function.to_owned());
+        self.request(|reply| Command::Subscribe {
+            event,
+            function,
+            reply,
+        })
+    }
+
+    fn subscriber_count(&self, event: &str) -> ScriptResult<usize> {
+        let event = event.to_owned();
+        self.request(|reply| Command::SubscriberCount { event, reply })
+    }
+
+    fn emit(&self, batch: EventBatch) -> ScriptResult<()> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(ScriptError::closed("VM has been shut down"));
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.events
+            .send(batch)
+            .map_err(|_| ScriptError::closed("VM thread is gone"))
+    }
+
+    fn drain_events(&self, budget: DrainBudget) -> ScriptResult<DrainStats> {
+        self.request(|reply| Command::DrainEvents { budget, reply })
+    }
+
+    fn shutdown(&self) -> ScriptResult<()> {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return Err(ScriptError::closed("VM was already shut down"));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let sent = self
+            .commands
+            .send(Command::Shutdown { reply: reply_tx })
+            .is_ok();
+        let reply = if sent { reply_rx.recv().ok() } else { None };
+        let handle = self
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        match reply {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for LuaHost {
+    fn drop(&mut self) {
+        let handle = self
+            .join
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            self.shutdown.store(true, Ordering::Release);
+            let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+            let _ = self.commands.send(Command::Shutdown { reply: reply_tx });
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Entry point of the VM thread: owns the `Lua` state for its whole lifetime.
+fn vm_main(
+    config: VmConfig,
+    id: VmId,
+    capabilities: ScriptCapabilities,
+    commands: Receiver<Command>,
+    events: Receiver<EventBatch>,
+    ready: SyncSender<ScriptResult<()>>,
+) {
+    let mut runtime = match VmRuntime::new(config, id, capabilities, events) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(()));
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Shutdown { reply } => {
+                let _ = reply.send(Ok(()));
+                break;
+            }
+            command => runtime.execute(command),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Subscription {
+    event: String,
+    module: Option<String>,
+    func: Function,
+}
+
+/// Subscription changes requested from Lua (`on`/`off`); staged because Lua
+/// callbacks cannot borrow the runtime while script code is executing.
+enum SubOp {
+    Add(Subscription),
+    Remove {
+        event: String,
+        module: Option<String>,
+        func: Option<Function>,
+    },
+}
+
+#[derive(Default)]
+struct Subscribers {
+    subs: Vec<Subscription>,
+    index: HashMap<String, Vec<Function>>,
+}
+
+impl Subscribers {
+    fn rebuild(&mut self) {
+        self.index.clear();
+        for sub in &self.subs {
+            self.index
+                .entry(sub.event.clone())
+                .or_default()
+                .push(sub.func.clone());
+        }
+    }
+
+    fn len_for(&self, event: &str) -> usize {
+        self.index.get(event).map(Vec::len).unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-call budget
+// ---------------------------------------------------------------------------
+
+struct Budget {
+    active: bool,
+    instructions: i64,
+    check_instructions: bool,
+    deadline: Option<Instant>,
+    exceeded: Option<&'static str>,
+}
+
+fn install_budget_hook(lua: &Lua, limits: &VmLimits) -> ScriptResult<Rc<RefCell<Budget>>> {
+    // LuaJIT never calls count hooks from compiled traces, so a VM with per-call
+    // budgets runs in interpreter mode (`jit.off()` turns the JIT engine off for
+    // the whole state). VMs without limits keep the JIT enabled.
+    lua.load("if rawget(_G, 'jit') then jit.off() end")
+        .set_name("budget-jit-off")
+        .exec()
+        .map_err(|error| ScriptError::native(format!("failed to disable JIT for limits: {error}")))?;
+    let budget = Rc::new(RefCell::new(Budget {
+        active: false,
+        instructions: i64::MAX,
+        check_instructions: limits.max_instructions_per_call.is_some(),
+        deadline: None,
+        exceeded: None,
+    }));
+    let hook_budget = budget.clone();
+    lua.set_global_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
+        move |_lua, _debug| {
+            let mut budget = hook_budget.borrow_mut();
+            if !budget.active {
+                return Ok(VmState::Continue);
+            }
+            if budget.check_instructions {
+                budget.instructions -= HOOK_STEP;
+                if budget.instructions <= 0 {
+                    budget.exceeded = Some("instruction limit per call");
+                    return Err(mlua::Error::runtime(BUDGET_MARKER));
+                }
+            }
+            if let Some(deadline) = budget.deadline {
+                if Instant::now() >= deadline {
+                    budget.exceeded = Some("time limit per call");
+                    return Err(mlua::Error::runtime(BUDGET_MARKER));
+                }
+            }
+            Ok(VmState::Continue)
+        },
+    )
+    .map_err(|error| ScriptError::native(format!("failed to install budget hook: {error}")))?;
+    Ok(budget)
+}
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ModuleEntry {
+    #[allow(dead_code)]
+    env: Table,
+    export: Table,
+}
+
+struct VmRuntime {
+    #[allow(dead_code)]
+    id: VmId,
+    #[allow(dead_code)]
+    capabilities: ScriptCapabilities,
+    limits: VmLimits,
+    lua: Lua,
+    budget: Option<Rc<RefCell<Budget>>>,
+    events: Receiver<EventBatch>,
+    pending: VecDeque<EventBatch>,
+    pending_front: usize,
+    subscribers: Subscribers,
+    pending_sub_ops: Rc<RefCell<Vec<SubOp>>>,
+    active_module: Rc<RefCell<Option<String>>>,
+    modules: HashMap<String, ModuleEntry>,
+    last_error: Option<String>,
+}
+
+impl VmRuntime {
+    fn new(
+        config: VmConfig,
+        id: VmId,
+        capabilities: ScriptCapabilities,
+        events: Receiver<EventBatch>,
+    ) -> ScriptResult<Self> {
+        let lua = create_lua(&config)?;
+        let budget = if config.limits.is_unlimited() {
+            None
+        } else {
+            Some(install_budget_hook(&lua, &config.limits)?)
+        };
+        let pending_sub_ops = Rc::new(RefCell::new(Vec::new()));
+        let active_module = Rc::new(RefCell::new(None));
+        register_script_events(&lua, &pending_sub_ops, &active_module)
+            .map_err(|error| map_lua_error("builtins", error))?;
+        Ok(Self {
+            id,
+            capabilities,
+            limits: config.limits,
+            lua,
+            budget,
+            events,
+            pending: VecDeque::new(),
+            pending_front: 0,
+            subscribers: Subscribers::default(),
+            pending_sub_ops,
+            active_module,
+            modules: HashMap::new(),
+            last_error: None,
+        })
+    }
+
+    fn execute(&mut self, command: Command) {
+        match command {
+            Command::Eval { source, reply } => {
+                let result = self.guarded(|rt| rt.op_eval(&source));
+                let _ = reply.send(result);
+            }
+            Command::LoadModule { name, source, reply } => {
+                let result = self.guarded(|rt| rt.op_load_module(&name, &source));
+                let _ = reply.send(result);
+            }
+            Command::ReloadModule { name, source, reply } => {
+                let result = self.guarded(|rt| rt.op_reload_module(&name, &source));
+                let _ = reply.send(result);
+            }
+            Command::UnloadModule { name, reply } => {
+                let result = self.guarded(|rt| rt.op_unload_module(&name));
+                let _ = reply.send(result);
+            }
+            Command::ModuleNames { reply } => {
+                let mut names: Vec<String> = self.modules.keys().cloned().collect();
+                names.sort();
+                let _ = reply.send(Ok(names));
+            }
+            Command::RegisterFn { name, function, reply } => {
+                let result = self.op_register_fn(&name, function);
+                let _ = reply.send(result);
+            }
+            Command::Call {
+                function,
+                args,
+                reply,
+            } => {
+                let result = self.guarded(|rt| rt.op_call(&function, &args));
+                let _ = reply.send(result);
+            }
+            Command::Subscribe { event, function, reply } => {
+                let result = self.op_subscribe(&event, &function);
+                let _ = reply.send(result);
+            }
+            Command::SubscriberCount { event, reply } => {
+                self.collect_sub_ops();
+                let _ = reply.send(Ok(self.subscribers.len_for(&event)));
+            }
+            Command::DrainEvents { budget, reply } => {
+                let result = self.guarded(|rt| rt.op_drain(&budget));
+                let _ = reply.send(result);
+            }
+            Command::LastError { reply } => {
+                let _ = reply.send(Ok(self.last_error.clone()));
+            }
+            Command::Shutdown { .. } => unreachable!("shutdown is handled by the VM loop"),
+        }
+    }
+
+    /// Runs `body` with the per-call budget armed (no-op without limits).
+    fn guarded<T>(&mut self, body: impl FnOnce(&mut Self) -> ScriptResult<T>) -> ScriptResult<T> {
+        let Some(budget) = self.budget.clone() else {
+            return body(self);
+        };
+        {
+            let mut budget = budget.borrow_mut();
+            budget.active = true;
+            budget.exceeded = None;
+            if budget.check_instructions {
+                let max = self
+                    .limits
+                    .max_instructions_per_call
+                    .unwrap_or(i64::MAX as u64)
+                    .min((i64::MAX - HOOK_STEP) as u64) as i64;
+                budget.instructions = max;
+            }
+            budget.deadline = self
+                .limits
+                .max_time_per_call
+                .map(|limit| Instant::now() + limit);
+        }
+        let result = body(self);
+        let exceeded = {
+            let mut budget = budget.borrow_mut();
+            budget.active = false;
+            budget.deadline = None;
+            budget.exceeded.take()
+        };
+        if let Some(kind) = exceeded {
+            return Err(ScriptError::BudgetExceeded(kind.to_owned()));
+        }
+        result
+    }
+
+    fn with_active_module<T>(
+        &mut self,
+        module: Option<&str>,
+        body: impl FnOnce(&mut Self) -> ScriptResult<T>,
+    ) -> ScriptResult<T> {
+        let previous = {
+            let mut slot = self.active_module.borrow_mut();
+            std::mem::replace(&mut *slot, module.map(str::to_owned))
+        };
+        let result = body(self);
+        *self.active_module.borrow_mut() = previous;
+        result
+    }
+
+    fn collect_sub_ops(&mut self) {
+        let ops: Vec<SubOp> = self.pending_sub_ops.borrow_mut().drain(..).collect();
+        if ops.is_empty() {
+            return;
+        }
+        for op in ops {
+            match op {
+                SubOp::Add(sub) => self.subscribers.subs.push(sub),
+                SubOp::Remove {
+                    event,
+                    module,
+                    func,
+                } => {
+                    self.subscribers.subs.retain(|sub| {
+                        if sub.event != event || sub.module != module {
+                            return true;
+                        }
+                        match &func {
+                            Some(func) => !same_function(func, &sub.func),
+                            None => false,
+                        }
+                    });
+                }
+            }
+        }
+        self.subscribers.rebuild();
+    }
+
+    fn discard_pending_sub_ops(&mut self) {
+        self.pending_sub_ops.borrow_mut().clear();
+    }
+
+    fn new_module_env(&self) -> ScriptResult<Table> {
+        let env = self
+            .lua
+            .create_table()
+            .map_err(|error| map_lua_error("module", error))?;
+        let mt = self
+            .lua
+            .create_table()
+            .map_err(|error| map_lua_error("module", error))?;
+        mt.set("__index", self.lua.globals())
+            .map_err(|error| map_lua_error("module", error))?;
+        env.set_metatable(Some(mt))
+            .map_err(|error| map_lua_error("module", error))?;
+        Ok(env)
+    }
+
+    fn run_module_chunk(&mut self, name: &str, source: &str, env: &Table) -> ScriptResult<Table> {
+        let chunk = self
+            .lua
+            .load(source)
+            .set_name(name.to_owned())
+            .set_environment(env.clone());
+        match chunk.eval::<Value>() {
+            Ok(Value::Nil) => Ok(env.clone()),
+            Ok(Value::Table(table)) => Ok(table),
+            Ok(other) => Err(ScriptError::native(format!(
+                "module `{name}` must return a table or nothing, got {}",
+                other.type_name()
+            ))),
+            Err(error) => Err(map_lua_error(name, error)),
+        }
+    }
+
+    fn call_module_hook(&mut self, name: &str, export: &Table, hook: &str) -> ScriptResult<bool> {
+        let value: Value = export.get(hook).map_err(|error| map_lua_error(name, error))?;
+        match value {
+            Value::Nil => Ok(false),
+            Value::Function(function) => {
+                function
+                    .call::<()>(())
+                    .map_err(|error| map_lua_error(name, error))?;
+                Ok(true)
+            }
+            other => Err(ScriptError::native(format!(
+                "module `{name}`: `{hook}` must be a function, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn op_eval(&mut self, source: &str) -> ScriptResult<ScriptValue> {
+        *self.active_module.borrow_mut() = None;
+        let result = self.lua.load(source).set_name("eval").eval::<Value>();
+        self.collect_sub_ops();
+        let value = result.map_err(|error| map_lua_error("eval", error))?;
+        from_lua(&value).map_err(|error| map_lua_error("eval", error))
+    }
+
+    fn op_load_module(&mut self, name: &str, source: &str) -> ScriptResult<()> {
+        validate_module_name(name)?;
+        if self.modules.contains_key(name) {
+            return Err(ScriptError::native(format!(
+                "module `{name}` is already loaded; use reload_module to replace it"
+            )));
+        }
+        let result = self.with_active_module(Some(name), |rt| {
+            let env = rt.new_module_env()?;
+            let export = rt.run_module_chunk(name, source, &env)?;
+            rt.lua
+                .globals()
+                .set(name, export.clone())
+                .map_err(|error| map_lua_error(name, error))?;
+            rt.modules.insert(
+                name.to_owned(),
+                ModuleEntry {
+                    env,
+                    export: export.clone(),
+                },
+            );
+            rt.call_module_hook(name, &export, "on_load")?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.collect_sub_ops();
+                Ok(())
+            }
+            Err(error) => {
+                self.discard_pending_sub_ops();
+                Err(error)
+            }
+        }
+    }
+
+    fn op_reload_module(&mut self, name: &str, source: &str) -> ScriptResult<ReloadReport> {
+        validate_module_name(name)?;
+        let Some(old) = self.modules.get(name).cloned() else {
+            return Err(ScriptError::NotFound(format!("module `{name}`")));
+        };
+
+        // Phase 1: compile, run and initialise the new version while the old
+        // version stays fully active. Any failure here (syntax error, error in
+        // the chunk or in `on_load`) leaves the old version untouched.
+        let prepared = self.with_active_module(Some(name), |rt| -> ScriptResult<(Table, Table, bool)> {
+            rt.lua
+                .load(source)
+                .set_name(name.to_owned())
+                .into_function()
+                .map_err(|error| map_lua_error(name, error))?;
+            let env = rt.new_module_env()?;
+            let export = rt.run_module_chunk(name, source, &env)?;
+            let loaded = rt.call_module_hook(name, &export, "on_load")?;
+            Ok((env, export, loaded))
+        });
+        let (new_env, new_export, loaded) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.discard_pending_sub_ops();
+                return Err(error);
+            }
+        };
+        // Subscriptions requested by the new version are staged for the swap.
+        let new_ops: Vec<SubOp> = self.pending_sub_ops.borrow_mut().drain(..).collect();
+
+        // Phase 2: retire the old version, then swap.
+        let unload_result = self.with_active_module(Some(name), |rt| {
+            rt.call_module_hook(name, &old.export, "on_unload")
+        });
+        self.discard_pending_sub_ops();
+        let unloaded = unload_result?;
+
+        self.lua
+            .globals()
+            .set(name, new_export.clone())
+            .map_err(|error| map_lua_error(name, error))?;
+        self.modules.insert(
+            name.to_owned(),
+            ModuleEntry {
+                env: new_env,
+                export: new_export,
+            },
+        );
+        self.subscribers
+            .subs
+            .retain(|sub| sub.module.as_deref() != Some(name));
+        self.pending_sub_ops.borrow_mut().extend(new_ops);
+        self.collect_sub_ops();
+        Ok(ReloadReport {
+            module: name.to_owned(),
+            reloaded: true,
+            unloaded,
+            loaded,
+        })
+    }
+
+    fn op_unload_module(&mut self, name: &str) -> ScriptResult<()> {
+        let Some(old) = self.modules.remove(name) else {
+            return Err(ScriptError::NotFound(format!("module `{name}`")));
+        };
+        let hook_result = self.with_active_module(Some(name), |rt| {
+            rt.call_module_hook(name, &old.export, "on_unload")
+        });
+        match hook_result {
+            Ok(_) => {
+                self.discard_pending_sub_ops();
+                self.subscribers
+                    .subs
+                    .retain(|sub| sub.module.as_deref() != Some(name));
+                self.subscribers.rebuild();
+                let _ = self.lua.globals().set(name, Value::Nil);
+                Ok(())
+            }
+            Err(error) => {
+                self.discard_pending_sub_ops();
+                self.modules.insert(name.to_owned(), old);
+                Err(error)
+            }
+        }
+    }
+
+    fn op_register_fn(&mut self, name: &str, function: NativeFn) -> ScriptResult<()> {
+        let callback = self
+            .lua
+            .create_function(move |lua, args: Variadic<Value>| -> mlua::Result<Value> {
+                let mut script_args = Vec::with_capacity(args.len());
+                for arg in args.iter() {
+                    script_args.push(from_lua(arg)?);
+                }
+                let result = function(&script_args).map_err(to_lua_err)?;
+                to_lua(lua, result)
+            })
+            .map_err(|error| map_lua_error(name, error))?;
+        self.set_global_path(name, Value::Function(callback))
+    }
+
+    fn set_global_path(&mut self, path: &str, value: Value) -> ScriptResult<()> {
+        let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+        let Some((last, parents)) = parts.split_last() else {
+            return Err(ScriptError::native("global name must not be empty"));
+        };
+        let mut table = self.lua.globals();
+        for part in parents {
+            let next: Value = table.get(*part).map_err(|error| map_lua_error(path, error))?;
+            table = match next {
+                Value::Table(next) => next,
+                Value::Nil => {
+                    let next = self
+                        .lua
+                        .create_table()
+                        .map_err(|error| map_lua_error(path, error))?;
+                    table
+                        .set(*part, next.clone())
+                        .map_err(|error| map_lua_error(path, error))?;
+                    next
+                }
+                other => {
+                    return Err(ScriptError::native(format!(
+                        "cannot register `{path}`: `{part}` is a {}, not a table",
+                        other.type_name()
+                    )))
+                }
+            };
+        }
+        table
+            .set(*last, value)
+            .map_err(|error| map_lua_error(path, error))
+    }
+
+    fn resolve_function(&self, path: &str) -> ScriptResult<(Function, Option<String>)> {
+        let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+        let Some((first, rest)) = parts.split_first() else {
+            return Err(ScriptError::NotFound(format!("function `{path}`")));
+        };
+        let module = if self.modules.contains_key(*first) {
+            Some((*first).to_owned())
+        } else {
+            None
+        };
+        let mut value: Value = self
+            .lua
+            .globals()
+            .get(*first)
+            .map_err(|error| map_lua_error(path, error))?;
+        for part in rest {
+            value = match value {
+                Value::Table(table) => table
+                    .get(*part)
+                    .map_err(|error| map_lua_error(path, error))?,
+                Value::Nil => {
+                    return Err(ScriptError::NotFound(format!(
+                        "function `{path}` (`{part}` is missing)"
+                    )))
+                }
+                other => {
+                    return Err(ScriptError::native(format!(
+                        "`{path}`: `{part}` is looked up on a {}, not a table",
+                        other.type_name()
+                    )))
+                }
+            };
+        }
+        match value {
+            Value::Function(function) => Ok((function, module)),
+            Value::Nil => Err(ScriptError::NotFound(format!("function `{path}`"))),
+            other => Err(ScriptError::native(format!(
+                "`{path}` is a {}, not a function",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn op_call(&mut self, function: &str, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+        let (func, module) = self.resolve_function(function)?;
+        let mut lua_args = Vec::with_capacity(args.len());
+        for arg in args {
+            lua_args.push(
+                to_lua(&self.lua, arg.clone()).map_err(|error| map_lua_error(function, error))?,
+            );
+        }
+        let previous = {
+            let mut slot = self.active_module.borrow_mut();
+            std::mem::replace(&mut *slot, module)
+        };
+        let result = func.call::<Value>(mlua::MultiValue::from_vec(lua_args));
+        *self.active_module.borrow_mut() = previous;
+        self.collect_sub_ops();
+        let value = result.map_err(|error| map_lua_error(function, error))?;
+        from_lua(&value).map_err(|error| map_lua_error(function, error))
+    }
+
+    fn op_subscribe(&mut self, event: &str, function: &str) -> ScriptResult<()> {
+        if event.is_empty() {
+            return Err(ScriptError::native("event name must not be empty"));
+        }
+        let (func, module) = self.resolve_function(function)?;
+        self.subscribers.subs.push(Subscription {
+            event: event.to_owned(),
+            module,
+            func,
+        });
+        self.subscribers.rebuild();
+        Ok(())
+    }
+
+    fn op_drain(&mut self, budget: &DrainBudget) -> ScriptResult<DrainStats> {
+        let started = Instant::now();
+        let mut stats = DrainStats::default();
+        let mut front_idx = self.pending_front;
+        'outer: loop {
+            if self.pending.is_empty() {
+                while let Ok(batch) = self.events.try_recv() {
+                    self.pending.push_back(batch);
+                }
+                if self.pending.is_empty() {
+                    break;
+                }
+                front_idx = 0;
+            }
+            let Some(batch) = self.pending.pop_front() else {
+                break;
+            };
+            let start = front_idx;
+            front_idx = 0;
+            if start == 0 {
+                stats.batches += 1;
+            }
+            let mut cache: Vec<Option<mlua::LuaString>> = Vec::new();
+            let mut index = start;
+            while index < batch.events.len() {
+                let event = batch.events[index];
+                index += 1;
+                self.deliver(&batch, &event, &mut cache, &mut stats)?;
+                let out_of_events = budget
+                    .max_events
+                    .is_some_and(|limit| stats.events >= limit as u64);
+                let out_of_time = budget
+                    .max_time
+                    .is_some_and(|limit| started.elapsed() >= limit);
+                if out_of_events || out_of_time {
+                    if index < batch.events.len() {
+                        self.pending_front = index;
+                        self.pending.push_front(batch);
+                        stats.budget_exhausted = true;
+                    }
+                    break 'outer;
+                }
+            }
+        }
+        self.collect_sub_ops();
+        stats.elapsed = started.elapsed();
+        Ok(stats)
+    }
+
+    fn deliver(
+        &mut self,
+        batch: &EventBatch,
+        event: &gwe_script::ScriptEvent,
+        cache: &mut Vec<Option<mlua::LuaString>>,
+        stats: &mut DrainStats,
+    ) -> ScriptResult<()> {
+        stats.events += 1;
+        let name = batch.symbols.get(event.name).unwrap_or("");
+        let Some(handlers) = self.subscribers.index.get(name).cloned() else {
+            stats.skipped += 1;
+            return Ok(());
+        };
+        let name_string = cached_lua_string(&self.lua, &batch.symbols, event.name, cache)
+            .map_err(|error| map_lua_error(name, error))?;
+        let text_string = cached_lua_string(&self.lua, &batch.symbols, event.text, cache)
+            .map_err(|error| map_lua_error(name, error))?;
+        let table = self
+            .lua
+            .create_table_with_capacity(0, 5)
+            .map_err(|error| map_lua_error(name, error))?;
+        table
+            .set("name", name_string)
+            .and_then(|()| table.set("subject", event.subject as i64))
+            .and_then(|()| table.set("int", event.int))
+            .and_then(|()| table.set("number", event.number))
+            .and_then(|()| table.set("text", text_string))
+            .map_err(|error| map_lua_error(name, error))?;
+        for handler in handlers {
+            match handler.call::<()>(table.clone()) {
+                Ok(()) => stats.deliveries += 1,
+                Err(error) => {
+                    stats.failed += 1;
+                    self.last_error = Some(format!(
+                        "event `{name}` handler failed: {}",
+                        map_lua_error(name, error)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_function(a: &Function, b: &Function) -> bool {
+    a.to_pointer() == b.to_pointer()
+}
+
+fn cached_lua_string(
+    lua: &Lua,
+    symbols: &SymbolTable,
+    symbol: Sym,
+    cache: &mut Vec<Option<mlua::LuaString>>,
+) -> mlua::Result<mlua::LuaString> {
+    let index = symbol.index() as usize;
+    if cache.len() <= index {
+        cache.resize(index + 1, None);
+    }
+    if let Some(existing) = &cache[index] {
+        return Ok(existing.clone());
+    }
+    let text = symbols.get(symbol).unwrap_or("");
+    let created = lua.create_string(text)?;
+    cache[index] = Some(created.clone());
+    Ok(created)
+}
+
+fn validate_module_name(name: &str) -> ScriptResult<()> {
+    let mut chars = name.chars();
+    let valid = match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(ScriptError::native(format!(
+            "invalid module name `{name}` (expected a Lua identifier)"
+        )))
+    }
+}
+
+/// Registers `on(event, fn)` / `off(event[, fn])` in Lua globals.
+fn register_script_events(
+    lua: &Lua,
+    ops: &Rc<RefCell<Vec<SubOp>>>,
+    active_module: &Rc<RefCell<Option<String>>>,
+) -> mlua::Result<()> {
+    let globals = lua.globals();
+
+    let on_ops = ops.clone();
+    let on_module = active_module.clone();
+    let on = lua.create_function(move |_, (event, func): (String, Function)| {
+        if event.is_empty() {
+            return Err(mlua::Error::runtime("on(): event name must not be empty"));
+        }
+        let module = on_module.borrow().clone();
+        on_ops.borrow_mut().push(SubOp::Add(Subscription {
+            event,
+            module,
+            func,
+        }));
+        Ok(())
+    })?;
+    globals.set("on", on)?;
+
+    let off_ops = ops.clone();
+    let off_module = active_module.clone();
+    let off = lua.create_function(move |_, args: Variadic<Value>| {
+        let event = match args.first() {
+            Some(Value::String(s)) => s.to_str()?.to_owned(),
+            _ => return Err(mlua::Error::runtime("off(name[, fn]): name must be a string")),
+        };
+        let func = match args.get(1) {
+            None | Some(Value::Nil) => None,
+            Some(Value::Function(f)) => Some(f.clone()),
+            Some(other) => {
+                return Err(mlua::Error::runtime(format!(
+                    "off(name[, fn]): fn must be a function, got {}",
+                    other.type_name()
+                )))
+            }
+        };
+        let module = off_module.borrow().clone();
+        off_ops.borrow_mut().push(SubOp::Remove {
+            event,
+            module,
+            func,
+        });
+        Ok(())
+    })?;
+    globals.set("off", off)?;
+
+    Ok(())
+}
