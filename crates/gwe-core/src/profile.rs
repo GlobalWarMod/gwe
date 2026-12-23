@@ -1,4 +1,9 @@
 //! Lightweight thread-safe profiler accumulating timings per named scope.
+//!
+//! **Legacy:** this mutex-per-sample profiler is superseded by the `gwe-profiler` crate
+//! (zero-cost zones, per-thread buffers, p50/p95, GPU pass timings, Tracy backend). Keep using
+//! `gwe_profiler::zone!`/`frame_mark!` for new instrumentation; this module stays for existing
+//! callers and unit tests.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use gwe_platform::{Flow, InputEvent, Key, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
+use gwe_profiler::ProfileMode;
 use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewId};
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -36,6 +37,12 @@ struct Config {
     vsync: bool,
     /// Skip asset loading and draw the procedural cube test scene.
     test_scene: bool,
+    /// Profiling mode (`--profile` / `GWE_PROFILE`, default `off`).
+    profile: ProfileMode,
+    /// Path of the JSON metrics dump written on exit (`--metrics-out`).
+    metrics_out: Option<String>,
+    /// Log filter (`--log-level`, env `RUST_LOG` overrides it when set).
+    log_level: Option<String>,
 }
 
 impl Default for Config {
@@ -50,6 +57,9 @@ impl Default for Config {
             headless: false,
             vsync: true,
             test_scene: false,
+            profile: ProfileMode::Off,
+            metrics_out: None,
+            log_level: None,
         }
     }
 }
@@ -66,11 +76,24 @@ fn print_help() {
     println!("  --screenshot <file>  save the last Primary frame as PNG");
     println!("  --headless           render offscreen without a window");
     println!("  --no-vsync           disable vertical sync (window mode)");
+    println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
+    println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
+    println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
+}
+
+/// Parses `--log-level` values.
+fn parse_log_level(text: &str) -> Option<String> {
+    let level = text.trim().to_ascii_lowercase();
+    match level.as_str() {
+        "error" | "warn" | "info" | "debug" | "trace" => Some(level),
+        _ => None,
+    }
 }
 
 fn parse_args() -> Result<Config, String> {
     let mut cfg = Config::default();
+    let mut profile_given = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut next = |name: &str| -> Result<String, String> {
@@ -98,11 +121,39 @@ fn parse_args() -> Result<Config, String> {
             "--screenshot" => cfg.screenshot = Some(next("--screenshot")?),
             "--headless" => cfg.headless = true,
             "--no-vsync" => cfg.vsync = false,
+            "--profile" => {
+                let value = next("--profile")?;
+                cfg.profile = ProfileMode::parse(&value).ok_or_else(|| {
+                    format!("bad --profile: {value} (expected off|metrics|tracy|all)")
+                })?;
+                profile_given = true;
+            }
+            "--metrics-out" => cfg.metrics_out = Some(next("--metrics-out")?),
+            "--log-level" => {
+                let value = next("--log-level")?;
+                cfg.log_level = Some(
+                    parse_log_level(&value)
+                        .ok_or_else(|| format!("bad --log-level: {value}"))?,
+                );
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    // `GWE_PROFILE` is the default source of the mode; `--profile` wins.
+    if !profile_given {
+        if let Ok(value) = std::env::var("GWE_PROFILE") {
+            match ProfileMode::parse(&value) {
+                Some(mode) => cfg.profile = mode,
+                None => {
+                    return Err(format!(
+                        "bad GWE_PROFILE: {value} (expected off|metrics|tracy|all)"
+                    ))
+                }
+            }
         }
     }
     if cfg.width == 0 || cfg.height == 0 {
@@ -111,13 +162,14 @@ fn parse_args() -> Result<Config, String> {
     Ok(cfg)
 }
 
-fn init_logging() {
-    if std::env::var_os("RUST_LOG").is_none() {
-        std::env::set_var("RUST_LOG", "info");
-    }
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+/// Initializes `env_logger`: `--log-level` is the default filter, an explicit
+/// `RUST_LOG` environment variable takes priority.
+fn init_logging(log_level: Option<&str>) {
+    let default_filter = log_level.unwrap_or("info");
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
         .format_timestamp_millis()
         .try_init();
+    log::debug!("logging initialized (filter {default_filter})");
 }
 
 fn rerr(e: RhiError) -> String {
@@ -126,7 +178,7 @@ fn rerr(e: RhiError) -> String {
 
 fn format_caps(caps: &Capabilities) -> String {
     format!(
-        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} timestamps={} max_color_attachments={}",
+        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} timestamps={} gpu_timestamps={} max_color_attachments={}",
         caps.parallel_encoding,
         caps.multi_view,
         caps.rt,
@@ -134,6 +186,7 @@ fn format_caps(caps: &Capabilities) -> String {
         caps.bindless,
         caps.compute_shaders,
         caps.timestamp_queries,
+        caps.gpu_timestamps,
         caps.max_color_attachments
     )
 }
@@ -282,6 +335,11 @@ fn print_summary(device: &dyn Device, renderer: &Renderer, frames_done: u64, wal
         wall_ms,
         if wall_ms > 0.0 { frames_done as f64 * 1000.0 / wall_ms } else { 0.0 }
     );
+    println!(
+        "profile: {} | GPU timestamps: {}",
+        gwe_profiler::mode().as_str(),
+        renderer.gpu_timers_enabled()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +352,7 @@ fn upload_level(
     renderer: &mut Renderer,
     assets: &level::LevelAssets,
 ) -> Result<gwe_render::ViewFocus, String> {
+    let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
     let stats = renderer
         .set_world(&assets.mesh, &assets.texture)
@@ -351,6 +410,7 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
         }
+        let _zframe = gwe_profiler::zone!("frame");
         let t = start.elapsed().as_secs_f32();
         match focus {
             Some(focus) => animate_views(renderer.views_mut(), focus, t),
@@ -358,6 +418,7 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
         }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
+        gwe_profiler::frame_mark!();
         if frames_done <= 2 || frames_done % 10 == 0 || cfg.frames == frames_done {
             log::debug!(
                 "frame {}: cpu {:.3} ms | views: {}",
@@ -516,6 +577,7 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                     Flow::Continue
                 }
                 PlatformEvent::RedrawRequested => {
+                    let _zframe = gwe_profiler::zone!("frame");
                     let Some(st) = state.as_mut() else {
                         return Flow::Continue;
                     };
@@ -524,31 +586,36 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                         Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
                         None => animate_default_views(st.renderer.views_mut(), t),
                     }
-                    let frame = match st.device.acquire_frame(&st.surface) {
-                        Ok(f) => f,
-                        Err(RhiError::SurfaceUnavailable) => {
-                            // Window occluded/minimized: skip frame and retry.
-                            wref.request_redraw();
-                            return Flow::Continue;
-                        }
-                        Err(RhiError::SurfaceOutdated) => {
-                            let (w, h) = wref.inner_size();
-                            if let Err(e) = st.device.configure_surface(&st.surface, w, h, cfg.vsync)
-                            {
-                                log::warn!("surface reconfigure failed: {e}");
+                    let frame = {
+                        let _zpresent = gwe_profiler::zone!("present");
+                        match st.device.acquire_frame(&st.surface) {
+                            Ok(f) => f,
+                            Err(RhiError::SurfaceUnavailable) => {
+                                // Window occluded/minimized: skip frame and retry.
+                                wref.request_redraw();
+                                return Flow::Continue;
                             }
-                            wref.request_redraw();
-                            return Flow::Continue;
-                        }
-                        Err(e) => {
-                            log::error!("acquire_frame failed: {e}");
-                            *error.borrow_mut() = Some(e.to_string());
-                            return finish(&mut state, wref);
+                            Err(RhiError::SurfaceOutdated) => {
+                                let (w, h) = wref.inner_size();
+                                if let Err(e) =
+                                    st.device.configure_surface(&st.surface, w, h, cfg.vsync)
+                                {
+                                    log::warn!("surface reconfigure failed: {e}");
+                                }
+                                wref.request_redraw();
+                                return Flow::Continue;
+                            }
+                            Err(e) => {
+                                log::error!("acquire_frame failed: {e}");
+                                *error.borrow_mut() = Some(e.to_string());
+                                return finish(&mut state, wref);
+                            }
                         }
                     };
                     match st.renderer.frame(Some(frame)) {
                         Ok(_report) => {
                             st.frames_done += 1;
+                            gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
                                 return finish(&mut state, wref);
                             }
@@ -583,7 +650,6 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
 }
 
 fn main() {
-    init_logging();
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -592,6 +658,20 @@ fn main() {
             std::process::exit(2);
         }
     };
+    init_logging(cfg.log_level.as_deref());
+    gwe_profiler::init(gwe_profiler::ProfileConfig {
+        mode: cfg.profile,
+        ..gwe_profiler::ProfileConfig::default()
+    });
+    if cfg.profile != ProfileMode::Off {
+        println!(
+            "profile: {} | metrics {} | tracy feature {} | tracy client running {}",
+            cfg.profile.as_str(),
+            cfg.profile.collects_metrics(),
+            gwe_profiler::tracy_feature(),
+            gwe_profiler::tracy_running()
+        );
+    }
     let root_exists = Path::new(&cfg.root).exists();
     println!(
         "root: {} ({})",
@@ -606,6 +686,7 @@ fn main() {
     if cfg.test_scene {
         println!("level: --test-scene — rendering the procedural test scene");
     } else {
+        let _z = gwe_profiler::zone!("assets/load_level");
         match level::load(&cfg.root, cfg.level.as_deref()) {
             Ok(loaded) => {
                 for line in &loaded.report {
@@ -624,8 +705,31 @@ fn main() {
     } else {
         run_windowed(&cfg, assets)
     };
+    // Profiling report: only when metrics are collected (`--profile
+    // metrics|all`); `off`/`tracy` print nothing and write no JSON.
+    if cfg.profile.collects_metrics() {
+        report_metrics(cfg.metrics_out.as_deref());
+    }
     if let Err(e) = result {
         eprintln!("fatal: {e}");
         std::process::exit(1);
     }
+}
+
+/// Writes the JSON metrics dump (when requested) and prints the CPU/GPU table.
+fn report_metrics(metrics_out: Option<&str>) {
+    if let Some(path) = metrics_out {
+        match gwe_profiler::write_json(path) {
+            Ok(()) => {
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                println!("metrics: wrote {path} ({size} bytes)");
+                log::info!("metrics written to {path} ({size} bytes)");
+            }
+            Err(e) => {
+                log::error!("metrics write failed ({path}): {e}");
+                eprintln!("metrics write failed ({path}): {e}");
+            }
+        }
+    }
+    gwe_profiler::print_table();
 }

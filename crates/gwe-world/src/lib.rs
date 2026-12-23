@@ -119,6 +119,7 @@ impl GameWorld {
 
     /// Runs exactly one fixed simulation tick and returns the new tick count (1-based).
     pub fn run_tick(&mut self) -> u64 {
+        let _z = gwe_profiler::zone!("sim/tick");
         let step = self.clock.step();
         self.world.resource_mut::<FixedDelta>().0 = step;
         self.schedule.run(&mut self.world);

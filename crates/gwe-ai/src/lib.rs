@@ -368,6 +368,7 @@ impl BrainSet {
     ///    (respecting [`Tier::executes_on`]), applying effects to the brain's
     ///    world state.
     pub fn tick_batch(&mut self, domain: &Domain, limits: &PlanLimits, tick: u64) -> TickReport {
+        let _z = gwe_profiler::zone!("ai/tick_batch");
         let started = Instant::now();
         let selector = GoalSelector::default();
 

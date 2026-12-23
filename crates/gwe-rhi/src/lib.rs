@@ -145,6 +145,35 @@ opaque_handle!(
     /// Presentation surface owned by the window.
     Surface
 );
+opaque_handle!(
+    /// GPU timestamp timer set (query set + double/triple buffered readback),
+    /// created by [`Device::create_gpu_timers`]. Marks are written into the
+    /// encoder with [`CommandEncoder::write_timestamp`] and read back
+    /// non-blockingly with [`Device::resolve_gpu_timers`] /
+    /// [`Device::poll_gpu_timers`].
+    GpuTimers
+);
+
+/// Snapshot of GPU timestamp marks of one completed frame.
+///
+/// `marks_ms[i]` is the GPU timestamp (milliseconds, arbitrary origin, same
+/// clock for the whole frame) written into slot `i`, or `None` when that slot
+/// was not written / its result is not available yet. Pass durations are the
+/// differences of two marks; the values are comparable within one frame only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuTimingFrame {
+    pub marks_ms: Vec<Option<f64>>,
+}
+
+impl GpuTimingFrame {
+    /// Duration between mark `from` and mark `to` in milliseconds, when both
+    /// are available.
+    pub fn span_ms(&self, from: u32, to: u32) -> Option<f64> {
+        let a = (*self.marks_ms.get(from as usize)?)?;
+        let b = (*self.marks_ms.get(to as usize)?)?;
+        Some((b - a).max(0.0))
+    }
+}
 
 /// Texture handle with its default view and POD metadata.
 #[derive(Clone, Debug)]
@@ -512,8 +541,13 @@ pub struct Capabilities {
     pub bindless: bool,
     /// Compute shaders are available.
     pub compute_shaders: bool,
-    /// Timestamp queries are available.
+    /// Timestamp queries are available at all (`wgpu::Features::TIMESTAMP_QUERY`).
     pub timestamp_queries: bool,
+    /// GPU timestamps can be written from a command encoder outside render
+    /// passes and resolved/read back by the device
+    /// (`TIMESTAMP_QUERY | TIMESTAMP_QUERY_INSIDE_ENCODERS`). Only then
+    /// [`Device::create_gpu_timers`] returns `Some` and GPU pass timings exist.
+    pub gpu_timestamps: bool,
     /// Max colour attachments per render pass.
     pub max_color_attachments: u32,
 }
@@ -802,6 +836,14 @@ pub trait CommandEncoder: Send {
 
     /// Closes the encoder and produces submit-ready commands.
     fn finish(self: Box<Self>) -> Result<FinishedCommands, RhiError>;
+
+    /// Writes a GPU timestamp into slot `index` of `timers` at this point of
+    /// the command stream. Only valid when the device reported
+    /// [`Capabilities::gpu_timestamps`]; the default implementation is a no-op
+    /// so encoders of adapters without timestamp support need no code.
+    fn write_timestamp(&mut self, timers: &GpuTimers, index: u32) {
+        let _ = (timers, index);
+    }
 }
 
 /// The GPU device / queue pair. `Send + Sync`: resources may be created from
@@ -853,6 +895,58 @@ pub trait Device: Send + Sync {
     fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError>;
     /// Presents an acquired frame (call after `submit`).
     fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError>;
+
+    // --- GPU timers ---------------------------------------------------------
+
+    /// Creates a GPU timestamp timer set with `max_marks` slots.
+    ///
+    /// Returns `Ok(None)` when GPU timestamps are unavailable (see
+    /// [`Capabilities::gpu_timestamps`]); callers must then skip all
+    /// timestamp work. The returned handle is reusable every frame.
+    fn create_gpu_timers(&self, max_marks: u32) -> Result<Option<GpuTimers>, RhiError> {
+        let _ = max_marks;
+        Ok(None)
+    }
+
+    /// Resolves the timestamps written during the frame that was just submitted
+    /// into `timers` and starts an asynchronous read-back. Non-blocking. Call
+    /// once per frame after `submit`, before the next frame writes timestamps
+    /// again.
+    ///
+    /// Implementations use a fixed-size ring of read-back buffers, so the
+    /// values harvested here belong to the frame resolved `LAG` frames earlier
+    /// (the adapter reports `LAG` through this contract); a mapping that has
+    /// not finished by the time its ring slot is reused is discarded rather
+    /// than waited for.
+    fn resolve_gpu_timers(&self, timers: &GpuTimers) -> Result<(), RhiError> {
+        let _ = timers;
+        Ok(())
+    }
+
+    /// Returns the GPU timestamps (milliseconds, see [`GpuTimingFrame`]) that
+    /// became available since the last call: the marks of the frame resolved
+    /// `LAG` frames before the most recent [`Device::resolve_gpu_timers`].
+    ///
+    /// Non-blocking. An empty `marks_ms` means no new frame completed yet;
+    /// `None` entries are slots that were never written.
+    fn poll_gpu_timers(&self, timers: &GpuTimers) -> Vec<Option<f64>> {
+        let _ = timers;
+        Vec::new()
+    }
+
+    /// Number of frames between [`Device::resolve_gpu_timers`] and the marks
+    /// returned by [`Device::poll_gpu_timers`] (`0` when GPU timers are not
+    /// supported).
+    fn gpu_timer_lag(&self) -> u32 {
+        3
+    }
+
+    /// Convenience wrapper around [`Device::poll_gpu_timers`].
+    fn poll_gpu_frame(&self, timers: &GpuTimers) -> GpuTimingFrame {
+        GpuTimingFrame {
+            marks_ms: self.poll_gpu_timers(timers),
+        }
+    }
 }
 
 /// Entry point of an RHI adapter.

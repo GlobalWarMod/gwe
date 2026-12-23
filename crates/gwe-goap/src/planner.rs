@@ -334,6 +334,7 @@ impl Planner {
         limits: &PlanLimits,
         budget_nodes: u32,
     ) -> PlanStep {
+        let _z = gwe_profiler::zone!("goap/plan_step");
         if domain.goal(goal).is_none() {
             self.finished = true;
             self.active_goal = None;
@@ -534,6 +535,7 @@ pub struct BatchOutput {
 pub fn plan_batch(domain: &Domain, items: &[BatchItem], limits: &PlanLimits) -> BatchOutput {
     use rayon::prelude::*;
 
+    let _z = gwe_profiler::zone!("goap/plan_batch");
     let started = Instant::now();
     let mut results: Vec<BatchResult> = items
         .par_iter()

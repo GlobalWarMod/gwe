@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 gwe-assets = { path = "../gwe-assets" }
+gwe-profiler = { path = "../gwe-profiler" }
 thiserror = "2"

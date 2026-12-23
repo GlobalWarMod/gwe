@@ -51,6 +51,7 @@ fn decode_source(
     hint: &Hint,
     label: &str,
 ) -> Result<DecodedAudio, AudioError> {
+    let _z = gwe_profiler::zone!("audio/decode");
     let decode_error = |message: String| AudioError::Decode {
         path: label.to_owned(),
         message,

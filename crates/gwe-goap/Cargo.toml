@@ -9,4 +9,5 @@ name = "goap_bench"
 path = "src/bin/goap_bench.rs"
 
 [dependencies]
+gwe-profiler = { path = "../gwe-profiler" }
 rayon = "1.10"

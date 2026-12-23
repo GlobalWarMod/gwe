@@ -70,6 +70,7 @@ impl Jobs {
         if range.is_empty() {
             return;
         }
+        let _z = gwe_profiler::zone!("jobs/parallel_for");
         self.pool.install(|| range.into_par_iter().for_each(f));
     }
 

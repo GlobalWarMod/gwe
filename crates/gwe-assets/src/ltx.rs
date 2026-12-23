@@ -84,6 +84,7 @@ impl LtxDocument {
     ///
     /// Include directives are still recorded in [`LtxDocument::includes`].
     pub fn parse(text: &str) -> Self {
+        let _z = gwe_profiler::zone!("assets/parse/ltx");
         let mut doc = Self::default();
         let mut active = Vec::new();
         parse_text(&mut doc, text, None, None, &mut active);
@@ -94,6 +95,7 @@ impl LtxDocument {
     /// directives recursively (relative to the including file, like the
     /// engine). Fails only when the root file itself cannot be read.
     pub fn load(root: &AssetRoot, virtual_path: &str) -> Result<Self, AssetError> {
+        let _z = gwe_profiler::zone!("assets/parse/ltx");
         let text = root.read_text(virtual_path)?;
         let mut doc = Self::default();
         let mut active = vec![include_key(virtual_path)];

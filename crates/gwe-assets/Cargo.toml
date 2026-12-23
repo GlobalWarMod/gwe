@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gwe-profiler = { path = "../gwe-profiler" }
 thiserror = "2"

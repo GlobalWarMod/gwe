@@ -108,6 +108,8 @@ struct Node {
     name: String,
     deps: Vec<String>,
     func: TaskFn,
+    /// Leaked profiling zone name (`jobs/task/<name>`).
+    zone: &'static str,
 }
 
 /// Validated execution plan: dependency levels with task indices, in deterministic order.
@@ -161,10 +163,16 @@ impl TaskGraph {
     where
         F: Fn() -> Result<(), TaskError> + Send + Sync + 'static,
     {
+        let name: String = name.into();
+        // Zone names are `'static`; leak one per registered task (registration
+        // happens once at graph construction, not on the hot path).
+        let zone: &'static str =
+            Box::leak(format!("jobs/task/{}", name).into_boxed_str());
         self.nodes.push(Node {
-            name: name.into(),
+            name,
             deps: deps.iter().map(|dep| (*dep).to_owned()).collect(),
             func: Box::new(func),
+            zone,
         });
         self
     }
@@ -252,11 +260,12 @@ impl TaskGraph {
     /// order; tasks that depend on a failure are skipped while independent branches still
     /// complete. The graph is immutable and may be run repeatedly.
     pub fn run(&self, jobs: &Jobs) -> Result<RunReport, DagError> {
+        let _z = gwe_profiler::zone!("jobs/dag/run");
         self.run_with(|runnable| {
             if runnable.len() <= 1 {
                 return runnable
                     .iter()
-                    .map(|&index| (index, execute_task(&self.nodes[index].func)))
+                    .map(|&index| (index, execute_task(&self.nodes[index].func, self.nodes[index].zone)))
                     .collect();
             }
             let results: Mutex<Vec<(usize, Result<(), TaskError>)>> =
@@ -264,9 +273,10 @@ impl TaskGraph {
             jobs.scope(|scope| {
                 for &index in runnable {
                     let func = &self.nodes[index].func;
+                    let zone = self.nodes[index].zone;
                     let results = &results;
                     scope.spawn(move |_| {
-                        let result = execute_task(func);
+                        let result = execute_task(func, zone);
                         results
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -282,10 +292,16 @@ impl TaskGraph {
 
     /// Runs the graph sequentially on the calling thread (baseline and tests).
     pub fn run_serial(&self) -> Result<RunReport, DagError> {
+        let _z = gwe_profiler::zone!("jobs/dag/run_serial");
         self.run_with(|runnable| {
             runnable
                 .iter()
-                .map(|&index| (index, execute_task(&self.nodes[index].func)))
+                .map(|&index| {
+                    (
+                        index,
+                        execute_task(&self.nodes[index].func, self.nodes[index].zone),
+                    )
+                })
                 .collect()
         })
     }
@@ -358,7 +374,8 @@ impl TaskGraph {
     }
 }
 
-fn execute_task(func: &TaskFn) -> Result<(), TaskError> {
+fn execute_task(func: &TaskFn, zone: &'static str) -> Result<(), TaskError> {
+    let _z = gwe_profiler::zone!(zone);
     match catch_unwind(AssertUnwindSafe(|| func())) {
         Ok(result) => result,
         Err(payload) => Err(TaskError::new(format!(

@@ -1100,6 +1100,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "generator"
+version = "0.8.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
+dependencies = [
+ "libc",
+ "log",
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1231,6 +1242,7 @@ name = "gwe-ai"
 version = "0.1.0"
 dependencies = [
  "gwe-goap",
+ "gwe-profiler",
 ]
 
 [[package]]
@@ -1246,6 +1258,7 @@ dependencies = [
  "gwe-assets-xray",
  "gwe-platform",
  "gwe-platform-winit",
+ "gwe-profiler",
  "gwe-render",
  "gwe-rhi",
  "gwe-rhi-wgpu",
@@ -1257,6 +1270,7 @@ dependencies = [
 name = "gwe-assets"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "thiserror 2.0.23",
 ]
 
@@ -1265,6 +1279,7 @@ name = "gwe-assets-xray"
 version = "0.1.0"
 dependencies = [
  "gwe-assets",
+ "gwe-profiler",
  "thiserror 2.0.23",
 ]
 
@@ -1284,6 +1299,7 @@ dependencies = [
  "cpal",
  "env_logger",
  "gwe-audio",
+ "gwe-profiler",
  "log",
  "symphonia",
  "thiserror 2.0.23",
@@ -1306,6 +1322,7 @@ dependencies = [
 name = "gwe-goap"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "rayon",
 ]
 
@@ -1314,6 +1331,7 @@ name = "gwe-headless"
 version = "0.1.0"
 dependencies = [
  "gwe-core",
+ "gwe-profiler",
  "gwe-world",
 ]
 
@@ -1321,6 +1339,7 @@ dependencies = [
 name = "gwe-jobs"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "num_cpus",
  "rayon",
 ]
@@ -1345,6 +1364,7 @@ dependencies = [
  "gwe-assets-xray",
  "gwe-physics",
  "rapier3d",
+ "rayon",
 ]
 
 [[package]]
@@ -1367,12 +1387,17 @@ dependencies = [
 [[package]]
 name = "gwe-profiler"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tracy-client",
+]
 
 [[package]]
 name = "gwe-render"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.4",
+ "gwe-profiler",
  "gwe-rhi",
  "log",
  "rayon",
@@ -1391,6 +1416,7 @@ name = "gwe-rhi-wgpu"
 version = "0.1.0"
 dependencies = [
  "gwe-platform",
+ "gwe-profiler",
  "gwe-rhi",
  "log",
  "pollster",
@@ -1406,6 +1432,7 @@ version = "0.1.0"
 name = "gwe-script-lua"
 version = "0.1.0"
 dependencies = [
+ "gwe-profiler",
  "gwe-script",
  "mlua",
 ]
@@ -1429,6 +1456,7 @@ dependencies = [
  "bevy_ecs",
  "bevy_tasks",
  "gwe-core",
+ "gwe-profiler",
 ]
 
 [[package]]
@@ -1518,6 +1546,12 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
@@ -1723,6 +1757,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lua-src"
 version = "551.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1762,6 +1809,15 @@ name = "macro_rules_attribute-proc_macro"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
 
 [[package]]
 name = "matrixmultiply"
@@ -1967,6 +2023,15 @@ name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "num-bigint"
@@ -2990,6 +3055,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2998,6 +3076,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]
@@ -3417,6 +3504,59 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+dependencies = [
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
+dependencies = [
+ "matchers",
+ "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "smallvec",
+ "thread_local",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+]
+
+[[package]]
+name = "tracy-client"
+version = "0.17.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73202d787346a5418f8222eddb5a00f29ea47caf3c7d38a8f2f69f8455fa7c7e"
+dependencies = [
+ "loom",
+ "once_cell",
+ "tracy-client-sys",
+]
+
+[[package]]
+name = "tracy-client-sys"
+version = "0.24.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69fff37da548239c3bf9e64a12193d261e8b22b660991c6fd2df057c168f435f"
+dependencies = [
+ "cc",
+ "windows-targets",
+]
 
 [[package]]
 name = "transpose"
@@ -3508,6 +3648,12 @@ checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
 dependencies = [
  "getrandom",
 ]
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "variadics_please"
@@ -4332,3 +4478,9 @@ name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

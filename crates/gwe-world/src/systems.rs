@@ -10,6 +10,7 @@ use crate::components::{Agent, AgentState, AiConfig, FixedDelta, Goal, HealthReg
 
 /// Integrates velocity into position: `pos += vel * dt`.
 pub fn integrate_movement(dt: Res<FixedDelta>, mut query: Query<(&mut Position, &Velocity)>) {
+    let _z = gwe_profiler::zone!("sim/system/integrate_movement");
     let step = dt.0;
     query
         .par_iter_mut()
@@ -24,6 +25,7 @@ pub fn integrate_movement(dt: Res<FixedDelta>, mut query: Query<(&mut Position, 
 /// * distance to goal `<= combat_range` -> [`AgentState::Combat`];
 /// * otherwise -> [`AgentState::Patrol`].
 pub fn ai_step(config: Res<AiConfig>, mut query: Query<(&Position, &Goal, &mut Agent)>) {
+    let _z = gwe_profiler::zone!("sim/system/ai_step");
     let combat_range = config.combat_range;
     let flee_fraction = config.flee_health_fraction;
     query
@@ -48,6 +50,7 @@ pub fn regenerate_health(
     regen: Res<HealthRegen>,
     mut query: Query<&mut Agent>,
 ) {
+    let _z = gwe_profiler::zone!("sim/system/regenerate_health");
     let amount = regen.hp_per_second * dt.0;
     query.par_iter_mut().for_each(move |mut agent| {
         if agent.hp > 0.0 && agent.hp < agent.max_hp {

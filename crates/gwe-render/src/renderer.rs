@@ -1,7 +1,7 @@
 //! Multi-view renderer: builds a `FrameGraph` per view, encodes views in
 //! parallel (rayon) into separate `CommandEncoder`s and submits them together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,11 +11,11 @@ use gwe_rhi::{
     BindGroup, BindGroupDesc, BindGroupEntry, BindGroupLayout, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendMode, Buffer, BufferDesc, BufferUsage,
     ColorAttachment, ColorTargetState, CommandEncoder, CompareFunction, CullMode, DepthAttachment,
-    DepthStencilDesc, Device, Format, FragmentState, IndexFormat, LoadOpColor, LoadOpDepth, PipelineDesc,
-    PrimitiveDesc, RenderPassDesc, RenderPassEncoder, RenderPipeline as Pipeline,
-    RhiError, Sampler, SamplerDesc, Shader, ShaderDesc, ShaderSource, ShaderStages, StoreOp,
-    SurfaceFrame, TextureDesc, TextureResource, TextureUsage, TextureView, VertexAttribute,
-    VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
+    DepthStencilDesc, Device, Format, FragmentState, GpuTimers, GpuTimingFrame, IndexFormat,
+    LoadOpColor, LoadOpDepth, PipelineDesc, PrimitiveDesc, RenderPassDesc, RenderPassEncoder,
+    RenderPipeline as Pipeline, RhiError, Sampler, SamplerDesc, Shader, ShaderDesc, ShaderSource,
+    ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureResource, TextureUsage, TextureView,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
 use crate::framegraph::{
@@ -30,6 +30,17 @@ use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
 
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
+
+/// GPU timestamp slots reserved per view: start mark, mark after pass 0, mark
+/// after pass 1, one spare.
+const GPU_SLOTS_PER_VIEW: u32 = 4;
+/// GPU timestamp slots reserved for the present blit pass.
+const GPU_PRESENT_SLOTS: u32 = 4;
+/// Mark spans at or below this (ms) are treated as "no GPU work" (an unwritten
+/// slot or a pass that was skipped) and are not counted as samples.
+const GPU_MIN_PASS_MS: f64 = 1e-6;
+/// Upper bound of retained GPU samples per pass (percentile estimation).
+const GPU_MAX_SAMPLES: usize = 1 << 16;
 
 /// Payload of a FrameGraph pass (interpreted by [`Renderer`]).
 #[derive(Clone, Debug)]
@@ -56,6 +67,9 @@ pub struct FrameReport {
     pub encode_cpu_ms: f64,
     pub submit_ms: f64,
     pub views: Vec<ViewFrameStat>,
+    /// Sum of the GPU pass durations of the last completed timestamped frame
+    /// (`0.0` when GPU timings are off).
+    pub gpu_frame_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +88,61 @@ pub struct RenderStats {
     pub avg_encode_cpu_ms: f64,
     pub avg_submit_ms: f64,
     pub views: Vec<ViewStats>,
+}
+
+/// GPU pass duration statistics (`avg`/`p95`/`max` in ms) accumulated since
+/// [`Renderer::new`]. Empty unless GPU timestamps are active.
+#[derive(Clone, Debug)]
+pub struct GpuPassStat {
+    /// View name (`"Primary"`, `"ScopeLens"`, ..., or `"Present"`).
+    pub view: String,
+    /// Pass name (`"Scene"`, `"Composite"`, `"PresentBlit"`).
+    pub pass: &'static str,
+    pub count: u64,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub min_ms: f64,
+}
+
+/// One GPU pass described by a pair of consecutive timestamp marks.
+struct GpuPassSlot {
+    view: String,
+    pass: &'static str,
+    /// Start mark; the end mark is `start_mark + 1`.
+    start_mark: u32,
+    /// Index in the per-frame active mask: the view index, or `views.len()`
+    /// for the present blit pass.
+    mask_slot: usize,
+}
+
+/// Accumulator of one [`GpuPassSlot`].
+struct GpuPassAcc {
+    count: u64,
+    total_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    samples: Vec<f64>,
+}
+
+impl GpuPassAcc {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            total_ms: 0.0,
+            min_ms: f64::MAX,
+            max_ms: 0.0,
+            samples: Vec::new(),
+        }
+    }
+}
+
+fn nearest_rank(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 struct ViewAcc {
@@ -189,6 +258,24 @@ pub struct Renderer {
     pool: TransientPool,
     frame_index: u64,
     acc: Acc,
+
+    // --- profiling (GPU timestamps + zone names) ---------------------------
+    /// GPU timestamp timers; `None` when the profiler is off, the mode has no
+    /// metrics, or the device lacks timestamp support.
+    gpu_timers: Option<GpuTimers>,
+    /// Static mark layout (parallel to `gpu_acc`).
+    gpu_slots: Vec<GpuPassSlot>,
+    gpu_acc: Vec<GpuPassAcc>,
+    /// Leaked `'static` zone names: `render/view/<Name>/build|encode`.
+    view_build_zones: Vec<&'static str>,
+    view_encode_zones: Vec<&'static str>,
+    /// Mark base of the present blit pass.
+    present_mark_base: u32,
+    /// Active-view masks of the frames awaiting their GPU marks (one per
+    /// in-flight timestamp frame; `gpu_lag` frames of delay).
+    gpu_masks: VecDeque<Vec<bool>>,
+    /// Frames between `resolve_gpu_timers` and the marks we get back.
+    gpu_lag: usize,
 }
 
 fn px_rect_ndc(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32) -> [f32; 4] {
@@ -549,6 +636,72 @@ impl Renderer {
                 .collect(),
         };
 
+        // --- profiling: zone names + GPU timestamp layout --------------------
+        // Zone names must be `'static`: leak them once per view.
+        let mut view_build_zones: Vec<&'static str> = Vec::with_capacity(views.len());
+        let mut view_encode_zones: Vec<&'static str> = Vec::with_capacity(views.len());
+        let mut gpu_slots: Vec<GpuPassSlot> = Vec::new();
+        for (i, view) in views.iter().enumerate() {
+            view_build_zones.push(Box::leak(
+                format!("render/view/{}/build", view.name).into_boxed_str(),
+            ));
+            view_encode_zones.push(Box::leak(
+                format!("render/view/{}/encode", view.name).into_boxed_str(),
+            ));
+            let base = i as u32 * GPU_SLOTS_PER_VIEW;
+            gpu_slots.push(GpuPassSlot {
+                view: view.name.clone(),
+                pass: "Scene",
+                start_mark: base,
+                mask_slot: i,
+            });
+            if i == 0 {
+                // The primary view composites the secondary view textures.
+                gpu_slots.push(GpuPassSlot {
+                    view: view.name.clone(),
+                    pass: "Composite",
+                    start_mark: base + 1,
+                    mask_slot: i,
+                });
+            }
+        }
+        let present_mark_base = views.len() as u32 * GPU_SLOTS_PER_VIEW;
+        gpu_slots.push(GpuPassSlot {
+            view: "Present".to_string(),
+            pass: "PresentBlit",
+            start_mark: present_mark_base,
+            mask_slot: views.len(),
+        });
+        let max_marks = present_mark_base + GPU_PRESENT_SLOTS;
+        // GPU timestamps exist only in metrics modes: in `Off` no timers are
+        // created at all and no mark is written.
+        let gpu_timers = if gwe_profiler::mode().collects_metrics() {
+            match device.create_gpu_timers(max_marks) {
+                Ok(Some(t)) => {
+                    log::info!("renderer: GPU timestamps enabled ({max_marks} marks)");
+                    Some(t)
+                }
+                Ok(None) => {
+                    log::info!(
+                        "renderer: GPU timestamps requested but not supported by the adapter"
+                    );
+                    None
+                }
+                Err(e) => {
+                    log::warn!("renderer: GPU timer creation failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let gpu_acc: Vec<GpuPassAcc> = gpu_slots.iter().map(|_| GpuPassAcc::new()).collect();
+        let gpu_lag = if gpu_timers.is_some() {
+            device.gpu_timer_lag().max(1) as usize
+        } else {
+            0
+        };
+
         log::info!(
             "renderer: {} views, primary {}x{}, surface format {:?}",
             views.len(),
@@ -593,6 +746,14 @@ impl Renderer {
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
+            gpu_timers,
+            gpu_slots,
+            gpu_acc,
+            view_build_zones,
+            view_encode_zones,
+            present_mark_base,
+            gpu_masks: VecDeque::new(),
+            gpu_lag,
         })
     }
 
@@ -818,6 +979,7 @@ impl Renderer {
     /// in parallel (rayon) into separate command encoders, submits everything
     /// from this thread and presents the swapchain frame if provided.
     pub fn frame(&mut self, surface_frame: Option<SurfaceFrame>) -> Result<FrameReport, RhiError> {
+        let _zframe = gwe_profiler::zone!("render/frame");
         let frame_start = Instant::now();
         let frame_index = self.frame_index;
         self.frame_index += 1;
@@ -878,6 +1040,9 @@ impl Renderer {
             }
         }
 
+        // Skipped views write no marks; the harvested frame is matched against
+        // the active-view mask recorded when it was rendered.
+
         // Present blit: primary offscreen target -> swapchain frame.
         if let Some(frame) = surface_frame.as_ref() {
             let mut present_fg: FrameGraph<ViewPass> = FrameGraph::new("present");
@@ -897,20 +1062,64 @@ impl Renderer {
             });
             let p_start = Instant::now();
             let mut encoder = self.device.begin_encoder("present")?;
-            self.execute_graph(&present_fg, &mut *encoder)?;
+            let present_base = if self.gpu_timers.is_some() {
+                Some(self.present_mark_base)
+            } else {
+                None
+            };
+            self.execute_graph(&present_fg, &mut *encoder, present_base)?;
             let cmd = encoder.finish()?;
             commands.push(cmd);
             log::debug!("present encode {:.3} ms", p_start.elapsed().as_secs_f64() * 1000.0);
         }
 
         let submit_start = Instant::now();
-        self.device.submit(commands)?;
+        {
+            let _zsubmit = gwe_profiler::zone!("render/submit");
+            self.device.submit(commands)?;
+        }
         let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
 
+        let had_surface = surface_frame.is_some();
         // Present the acquired swapchain frame after submission.
         if let Some(frame) = surface_frame {
+            let _zpresent = gwe_profiler::zone!("render/present");
             self.device.present(frame)?;
         }
+
+        // GPU timestamps: resolve the marks of the frame that was just
+        // submitted and read back the frame resolved `gpu_lag` frames earlier
+        // (non-blocking; a still-pending mapping is skipped, not waited for).
+        let gpu_frame_ms = if let Some(timers) = self.gpu_timers.clone() {
+            let _zgpu = gwe_profiler::zone!("render/gpu_timers");
+            if let Err(e) = self.device.resolve_gpu_timers(&timers) {
+                log::warn!("gpu timer resolve failed: {e}");
+            }
+            let marks = self.device.poll_gpu_frame(&timers);
+            // The marks belong to the frame whose active mask sits at the
+            // front of the lag queue.
+            let mask = if self.gpu_masks.len() >= self.gpu_lag.max(1) {
+                self.gpu_masks.pop_front()
+            } else {
+                None
+            };
+            // Record this frame's mask: which views were rendered and whether
+            // the present blit was encoded.
+            let mut this_mask = vec![false; self.views.len() + 1];
+            for vi in &active {
+                this_mask[*vi] = true;
+            }
+            this_mask[self.views.len()] = had_surface;
+            self.gpu_masks.push_back(this_mask);
+            match mask {
+                Some(mask) if !marks.marks_ms.is_empty() => {
+                    self.collect_gpu_timings(&marks, &mask)
+                }
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
 
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         self.acc.frames += 1;
@@ -924,6 +1133,7 @@ impl Renderer {
             encode_cpu_ms,
             submit_ms,
             views: view_stats,
+            gpu_frame_ms,
         };
         log::debug!(
             "frame {}: cpu {:.3} ms (max view chain {:.3} ms), submit {:.3} ms",
@@ -967,9 +1177,67 @@ impl Renderer {
     }
 
 
+    /// GPU pass timing statistics accumulated since [`Renderer::new`]
+    /// (empty unless GPU timestamps are active).
+    pub fn gpu_stats(&self) -> Vec<GpuPassStat> {
+        self.gpu_slots
+            .iter()
+            .zip(self.gpu_acc.iter())
+            .filter(|(_, acc)| acc.count > 0)
+            .map(|(slot, acc)| {
+                let mut sorted = acc.samples.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                GpuPassStat {
+                    view: slot.view.clone(),
+                    pass: slot.pass,
+                    count: acc.count,
+                    avg_ms: acc.total_ms / acc.count as f64,
+                    p95_ms: nearest_rank(&sorted, 0.95),
+                    max_ms: acc.max_ms,
+                    min_ms: if acc.min_ms == f64::MAX { 0.0 } else { acc.min_ms },
+                }
+            })
+            .collect()
+    }
+
+    /// `true` when GPU timestamp marks are active for this renderer.
+    pub fn gpu_timers_enabled(&self) -> bool {
+        self.gpu_timers.is_some()
+    }
+
+    /// Aggregates the harvested GPU marks: one sample per pass that was active
+    /// in the frame the marks belong to (`mask`) and whose two marks span a
+    /// non-zero duration. Returns the sum of the pass durations of that frame
+    /// (ms).
+    fn collect_gpu_timings(&mut self, frame: &GpuTimingFrame, mask: &[bool]) -> f64 {
+        let mut frame_ms = 0.0f64;
+        for (slot, acc) in self.gpu_slots.iter().zip(self.gpu_acc.iter_mut()) {
+            if !mask.get(slot.mask_slot).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(ms) = frame.span_ms(slot.start_mark, slot.start_mark + 1) else {
+                continue;
+            };
+            if ms <= GPU_MIN_PASS_MS || !ms.is_finite() {
+                continue;
+            }
+            acc.count += 1;
+            acc.total_ms += ms;
+            acc.min_ms = acc.min_ms.min(ms);
+            acc.max_ms = acc.max_ms.max(ms);
+            if acc.samples.len() < GPU_MAX_SAMPLES {
+                acc.samples.push(ms);
+            }
+            gwe_profiler::record_gpu_pass(&slot.view, slot.pass, ms);
+            frame_ms += ms;
+        }
+        frame_ms
+    }
+
     /// Builds the FrameGraph of one view, records its encoder and returns
     /// finished commands. Runs on a rayon worker thread.
     fn encode_view(&self, view_index: usize) -> Result<ViewEncoded, RhiError> {
+        let _zbuild = gwe_profiler::zone!(self.view_build_zones[view_index]);
         let t0 = Instant::now();
         let view = &self.views[view_index];
         let target = &self.view_targets[view_index];
@@ -1043,9 +1311,18 @@ impl Renderer {
         }
 
         // --- Record commands for this view ----------------------------------
+        // The build zone covers the FrameGraph construction and the uniform
+        // uploads; the encode zone covers command recording.
+        drop(_zbuild);
         let enc_start = Instant::now();
+        let _zencode = gwe_profiler::zone!(self.view_encode_zones[view_index]);
         let mut encoder = self.device.begin_encoder(&view.name)?;
-        self.execute_graph_with_schedule(&fg, &sched, &mut *encoder)?;
+        let gpu_base = if self.gpu_timers.is_some() {
+            Some(view_index as u32 * GPU_SLOTS_PER_VIEW)
+        } else {
+            None
+        };
+        self.execute_graph_with_schedule(&fg, &sched, &mut *encoder, gpu_base)?;
         let commands = encoder.finish()?;
         let encode_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1076,17 +1353,27 @@ impl Renderer {
         &self,
         fg: &FrameGraph<ViewPass>,
         encoder: &mut dyn CommandEncoder,
+        gpu_base: Option<u32>,
     ) -> Result<(), RhiError> {
         let sched = fg.schedule();
-        self.execute_graph_with_schedule(fg, &sched, encoder)
+        self.execute_graph_with_schedule(fg, &sched, encoder, gpu_base)
     }
 
+    /// Executes a scheduled graph. When `gpu_base` is `Some(base)` and GPU
+    /// timers exist, a timestamp mark is written at `base` before the first
+    /// pass and at `base + 1 + pass_index` after every pass, so each pass `i`
+    /// spans marks `base + i` .. `base + i + 1`.
     fn execute_graph_with_schedule(
         &self,
         fg: &FrameGraph<ViewPass>,
         sched: &crate::framegraph::Schedule,
         encoder: &mut dyn CommandEncoder,
+        gpu_base: Option<u32>,
     ) -> Result<(), RhiError> {
+        let gpu_base = gpu_base.filter(|_| self.gpu_timers.is_some());
+        if let (Some(base), Some(timers)) = (gpu_base, self.gpu_timers.as_ref()) {
+            encoder.write_timestamp(timers, base);
+        }
         let mut transients: HashMap<u32, TextureResource> = HashMap::new();
         for (order_idx, &pass_idx) in sched.order.iter().enumerate() {
             // Acquire transient resources whose lifetime starts here.
@@ -1179,6 +1466,11 @@ impl Renderer {
                         }
                     }
                 }
+            }
+
+            // End mark of this pass: `base + 1 + order_idx`.
+            if let (Some(base), Some(timers)) = (gpu_base, self.gpu_timers.as_ref()) {
+                encoder.write_timestamp(timers, base + 1 + order_idx as u32);
             }
         }
         Ok(())

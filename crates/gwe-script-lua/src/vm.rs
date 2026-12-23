@@ -211,6 +211,7 @@ impl ScriptHost for LuaHost {
     }
 
     fn reload_module(&self, name: &str, source: &str) -> ScriptResult<ReloadReport> {
+        let _z = gwe_profiler::zone!("script/reload");
         let (name, source) = (name.to_owned(), source.to_owned());
         self.request(|reply| Command::ReloadModule {
             name,
@@ -244,6 +245,7 @@ impl ScriptHost for LuaHost {
     }
 
     fn call(&self, function: &str, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+        let _z = gwe_profiler::zone!("script/call");
         let function = function.to_owned();
         let args = args.to_vec();
         self.request(|reply| Command::Call {
@@ -280,6 +282,7 @@ impl ScriptHost for LuaHost {
     }
 
     fn drain_events(&self, budget: DrainBudget) -> ScriptResult<DrainStats> {
+        let _z = gwe_profiler::zone!("script/drain_events");
         self.request(|reply| Command::DrainEvents { budget, reply })
     }
 

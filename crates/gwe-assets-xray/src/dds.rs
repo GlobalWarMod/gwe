@@ -175,6 +175,7 @@ impl DdsFile {
 
     /// Parse the file and decode the first mip level to RGBA8 when supported.
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let _z = gwe_profiler::zone!("assets/parse/dds");
         let (mut file, pixel_offset) = parse_header_inner(data)?;
         match decode_first_mip(data, pixel_offset, &file) {
             Ok(Some(rgba)) => file.rgba8 = Some(rgba),
@@ -454,6 +455,7 @@ fn classify(pf: &DdsPixelFormat, dx10: Option<&DdsDx10Header>) -> (DdsFormatClas
 /// Returns `Ok(None)` when decoding is not applicable (unsupported class);
 /// `Err(note)` when data is too short or dimensions are too large.
 fn decode_first_mip(data: &[u8], offset: usize, file: &DdsFile) -> Result<Option<Vec<u8>>, String> {
+    let _z = gwe_profiler::zone!("assets/decode/dds");
     let w = file.header.width as usize;
     let h = file.header.height as usize;
     if w * h > 64 * 1024 * 1024 {

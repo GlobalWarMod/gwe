@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-platform = { path = "../gwe-platform" }
+gwe-profiler = { path = "../gwe-profiler" }
 wgpu = "31.0.1"
 pollster = "1.0"
 log = "0.4"

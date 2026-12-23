@@ -148,6 +148,7 @@ pub struct LevelGeom {
 
 impl LevelGeom {
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let _z = gwe_profiler::zone!("assets/parse/level.geom");
         let (chunks, tail_err) = read_chunks_lenient(data);
         let mut out = LevelGeom {
             chunks: chunks.clone(),
@@ -368,6 +369,7 @@ pub struct LevelFile {
 impl LevelFile {
     /// Parse the `level` file. Visuals are parsed as OGF streams with depth 0.
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let _z = gwe_profiler::zone!("assets/parse/level");
         let (chunks, tail_err) = read_chunks_lenient(data);
         let mut out = LevelFile {
             chunks: chunks.clone(),
@@ -533,6 +535,7 @@ pub const HDR_CFORM_SIZE: usize = 36;
 
 impl CformMesh {
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let _z = gwe_profiler::zone!("assets/parse/cform");
         if data.len() < HDR_CFORM_SIZE {
             return Err(XrayError::truncated("hdrCFORM", HDR_CFORM_SIZE, data.len()));
         }

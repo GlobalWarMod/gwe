@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 gwe-script = { path = "../gwe-script" }
+gwe-profiler = { path = "../gwe-profiler" }
 mlua = { version = "0.12.3", features = ["luajit", "vendored"] }

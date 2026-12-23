@@ -11,7 +11,8 @@ pub mod world;
 
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use renderer::{
-    FrameReport, RenderStats, Renderer, RendererConfig, ViewFrameStat, ViewPass, ViewStats,
+    FrameReport, GpuPassStat, RenderStats, Renderer, RendererConfig, ViewFrameStat, ViewPass,
+    ViewStats,
 };
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gwe_core::logging;
+use gwe_profiler::ProfileMode;
 use gwe_world::demo;
 use gwe_world::init_task_pool;
 
@@ -23,6 +24,10 @@ struct Config {
     ticks: usize,
     hz: u32,
     threads: usize,
+    /// Profiling mode (`--profile`, default `off`).
+    profile: ProfileMode,
+    /// Optional JSON metrics dump path (`--metrics-out`).
+    metrics_out: Option<String>,
 }
 
 impl Default for Config {
@@ -32,6 +37,8 @@ impl Default for Config {
             ticks: DEFAULT_TICKS,
             hz: DEFAULT_HZ,
             threads: 0,
+            profile: ProfileMode::Off,
+            metrics_out: None,
         }
     }
 }
@@ -41,11 +48,13 @@ fn usage() -> String {
         "gwe-headless - headless GWE simulation benchmark\n\n\
          USAGE:\n  gwe-headless [OPTIONS]\n\n\
          OPTIONS:\n\
-         \x20 --agents <N>   Number of simulated agents (default {DEFAULT_AGENTS})\n\
-         \x20 --ticks <M>    Number of measured ticks (default {DEFAULT_TICKS})\n\
-         \x20 --hz <H>       Simulation tick rate in Hz (default {DEFAULT_HZ})\n\
-         \x20 --threads <T>  ECS worker threads, 0 = logical cores (default 0)\n\
-         \x20 -h, --help     Print this help\n"
+         \x20 --agents <N>        Number of simulated agents (default {DEFAULT_AGENTS})\n\
+         \x20 --ticks <M>         Number of measured ticks (default {DEFAULT_TICKS})\n\
+         \x20 --hz <H>            Simulation tick rate in Hz (default {DEFAULT_HZ})\n\
+         \x20 --threads <T>       ECS worker threads, 0 = logical cores (default 0)\n\
+         \x20 --profile <mode>    Profiling mode: off|metrics|tracy|all (default off)\n\
+         \x20 --metrics-out <path> Write CPU zone metrics as JSON at the end\n\
+         \x20 -h, --help          Print this help\n"
     )
 }
 
@@ -90,6 +99,15 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                     .parse()
                     .map_err(|_| "invalid value for --threads".to_owned())?;
             }
+            "--profile" => {
+                let value = next_value(args, &mut index, "--profile")?;
+                config.profile = ProfileMode::parse(&value).ok_or_else(|| {
+                    format!("invalid value for --profile: {value} (expected off|metrics|tracy|all)")
+                })?;
+            }
+            "--metrics-out" => {
+                config.metrics_out = Some(next_value(args, &mut index, "--metrics-out")?);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -127,17 +145,24 @@ impl TickStats {
 }
 
 fn run(config: &Config) -> ExitCode {
+    gwe_profiler::init(gwe_profiler::ProfileConfig {
+        mode: config.profile,
+        ..gwe_profiler::ProfileConfig::default()
+    });
     let pool_threads = init_task_pool(config.threads);
     let mut world = demo::demo_world(config.agents, config.hz);
 
     // One unmeasured warm-up tick initializes the schedule and executor caches.
     world.run_tick();
+    gwe_profiler::frame_mark!();
+    gwe_profiler::reset();
 
     let mut samples = Vec::with_capacity(config.ticks);
     let total_start = Instant::now();
     for _ in 0..config.ticks {
         let tick_start = Instant::now();
         world.run_tick();
+        gwe_profiler::frame_mark!();
         samples.push(tick_start.elapsed().as_secs_f64() * 1e3);
     }
     let total = total_start.elapsed();
@@ -188,6 +213,16 @@ fn run(config: &Config) -> ExitCode {
         .collect::<Vec<_>>()
         .join(", ");
     println!("agent states: {summary} (after warm-up + {} ticks)", config.ticks);
+    // Profiling report only in metrics modes; `off` prints no table.
+    if config.profile.collects_metrics() {
+        if let Some(path) = config.metrics_out.as_deref() {
+            match gwe_profiler::write_json(path) {
+                Ok(()) => println!("metrics: wrote {path}"),
+                Err(e) => eprintln!("metrics write failed ({path}): {e}"),
+            }
+        }
+        gwe_profiler::print_table();
+    }
     ExitCode::SUCCESS
 }
 
@@ -239,8 +274,30 @@ mod tests {
                 ticks: 120,
                 hz: 30,
                 threads: 8,
+                profile: ProfileMode::Off,
+                metrics_out: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_profiling_flags() {
+        let config = parse_args(&args(&[
+            "--profile",
+            "metrics",
+            "--metrics-out",
+            "out.json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.profile, ProfileMode::Metrics);
+        assert_eq!(config.metrics_out.as_deref(), Some("out.json"));
+        assert_eq!(
+            Config::default().profile,
+            ProfileMode::Off,
+            "profiling must be off by default"
+        );
+        assert!(parse_args(&args(&["--profile", "bogus"])).is_err());
     }
 
     #[test]

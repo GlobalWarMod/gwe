@@ -7,6 +7,7 @@ description = "GWE audio adapter: cpal output stream + symphonia OGG/Vorbis and 
 
 [dependencies]
 gwe-audio = { path = "../gwe-audio" }
+gwe-profiler = { path = "../gwe-profiler" }
 cpal = "0.18.2"
 symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "opt-simd"] }
 log = "0.4"

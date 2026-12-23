@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 gwe-core = { path = "../gwe-core" }
 gwe-world = { path = "../gwe-world" }
+gwe-profiler = { path = "../gwe-profiler" }

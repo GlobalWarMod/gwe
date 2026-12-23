@@ -562,7 +562,10 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         .map_err(|e| format!("read {geom_path}: {e}"))?;
     let read_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
-    let geom = LevelGeom::parse(&geom_bytes).map_err(|e| format!("parse {geom_path}: {e}"))?;
+    let geom = {
+        let _z = gwe_profiler::zone!("assets/load_level/parse/geom");
+        LevelGeom::parse(&geom_bytes).map_err(|e| format!("parse {geom_path}: {e}"))?
+    };
     let parse_ms = t1.elapsed().as_secs_f64() * 1000.0;
     drop(geom_bytes);
     report.push(format!(
@@ -587,7 +590,10 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     let t2 = Instant::now();
     let level_path = format!("levels/{level_name}/level");
     let level_file = match root.read(&level_path) {
-        Ok(bytes) => match LevelFile::parse(&bytes) {
+        Ok(bytes) => match {
+            let _z = gwe_profiler::zone!("assets/load_level/parse/level");
+            LevelFile::parse(&bytes)
+        } {
             Ok(l) => {
                 report.push(format!(
                     "level: {} shaders, {} visuals, {} sectors (parse {:.1} ms)",
@@ -613,16 +619,21 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     let t3 = Instant::now();
     let mut vertices: Vec<f32> =
         Vec::with_capacity(geom.total_vertices() as usize * WORLD_VERTEX_FLOATS);
-    let slots = decode_vertex_buffers(&geom, &mut vertices, &mut report);
+    let slots = {
+        let _z = gwe_profiler::zone!("assets/load_level/convert/vertices");
+        decode_vertex_buffers(&geom, &mut vertices, &mut report)
+    };
     let decode_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let t4 = Instant::now();
     let mut indices = Vec::new();
     if let Some(level) = &level_file {
+        let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
         let (idx, _stats) = build_indices_from_visuals(&geom, level, &slots, &mut report);
         indices = idx;
     }
     if indices.is_empty() {
+        let _z = gwe_profiler::zone!("assets/load_level/convert/indices_pairs");
         report.push("  no indices from visuals — pairing VB[i] with IB[i] directly".to_string());
         indices = build_indices_from_pairs(&geom, &slots);
     }
@@ -661,7 +672,10 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
             Ok(bytes) => {
                 let t_read = t.elapsed().as_secs_f64() * 1000.0;
                 let tp = Instant::now();
-                match CformMesh::parse(&bytes) {
+                match {
+                    let _z = gwe_profiler::zone!("assets/load_level/parse/cform");
+                    CformMesh::parse(&bytes)
+                } {
                     Ok(cf) => {
                         let a = cf.aabb;
                         let valid = a.iter().all(|v| v.is_finite())
@@ -701,7 +715,10 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     ));
 
     // --- texture -----------------------------------------------------------
-    let (texture, _tex_path) = find_texture(&root, &mut report)?;
+    let (texture, _tex_path) = {
+        let _z = gwe_profiler::zone!("assets/load_level/texture");
+        find_texture(&root, &mut report)?
+    };
 
     report.push(format!(
         "level load done: {:.1} ms total (CPU)",

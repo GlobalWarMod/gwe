@@ -168,6 +168,60 @@ struct WgpuBindGroup(wgpu::BindGroup);
 struct WgpuPipeline(wgpu::RenderPipeline);
 struct WgpuFinishedCommands(Mutex<Option<wgpu::CommandBuffer>>);
 
+// ---------------------------------------------------------------------------
+// GPU timestamp timers (wgpu query set + ring of read-back buffers)
+// ---------------------------------------------------------------------------
+
+/// Number of read-back slots: frame N writes marks, resolves them into slot
+/// `N % RING`, and reads the mapping of the slot that is about to be reused
+/// (`RING` frames earlier). The ring is deliberately deep: the GPU may be
+/// several frames behind the CPU when the frame loop is uncapped, and the
+/// harvest must never block the render thread. Report `RING` through
+/// `Device::gpu_timer_lag` so callers can pair the marks with the frame.
+const TIMER_RING: usize = 16;
+
+#[derive(Debug, Default)]
+struct MapState {
+    /// `map_async` callback has run.
+    done: bool,
+    /// `map_async` succeeded (`false` = mapping error).
+    ok: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    /// Buffer is unmapped and free for the next resolve.
+    Free,
+    /// `map_async` was requested, the callback has not run yet.
+    Mapped,
+}
+
+struct TimerSlot {
+    /// `QUERY_RESOLVE | COPY_SRC` destination of `resolve_query_set`.
+    resolve_buf: wgpu::Buffer,
+    /// `MAP_READ | COPY_DST` buffer copied from `resolve_buf` and mapped.
+    map_buf: wgpu::Buffer,
+    state: SlotState,
+    map_state: Arc<Mutex<MapState>>,
+}
+
+struct TimersState {
+    ring: Vec<TimerSlot>,
+    /// Ring slot used by the next `resolve_gpu_timers`.
+    next: usize,
+    /// Marks harvested by the most recent resolve, handed out once by
+    /// `poll_gpu_timers` (empty when that frame's mapping was not ready).
+    pending: Vec<Option<f64>>,
+}
+
+struct WgpuGpuTimers {
+    query_set: wgpu::QuerySet,
+    max_marks: u32,
+    /// Nanoseconds per timestamp tick (`Queue::get_timestamp_period`).
+    period_ns: f32,
+    state: Mutex<TimersState>,
+}
+
 #[derive(Clone)]
 struct SurfaceState {
     #[allow(dead_code)]
@@ -254,9 +308,18 @@ impl RhiInstance for WgpuInstance {
             max_buffer_size: limits.max_buffer_size,
             ..wgpu::Limits::default()
         };
+        // GPU pass timings need timestamps written from a command encoder
+        // (outside render passes). Request them only when the adapter has them.
+        let mut required_features = wgpu::Features::empty();
+        let gpu_timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY)
+            && features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        if gpu_timestamps {
+            required_features |=
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(desc.label.as_str()),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits,
             ..Default::default()
         }))
@@ -275,6 +338,7 @@ impl RhiInstance for WgpuInstance {
                 && features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY),
             compute_shaders: true,
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            gpu_timestamps,
             max_color_attachments: limits.max_color_attachments,
         };
         let adapter_info = AdapterInfo {
@@ -320,6 +384,7 @@ fn poll_device(device: &wgpu::Device, wait: bool) {
 
 impl WgpuDevice {
     fn make_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
+        let _z = gwe_profiler::zone!("rhi/create_texture");
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(desc.label.as_str()),
             size: wgpu::Extent3d {
@@ -358,6 +423,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, RhiError> {
+        let _z = gwe_profiler::zone!("rhi/create_buffer");
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(desc.label.as_str()),
             size: desc.size,
@@ -540,6 +606,7 @@ impl Device for WgpuDevice {
     }
 
     fn create_pipeline(&self, desc: &PipelineDesc) -> Result<RenderPipeline, RhiError> {
+        let _z = gwe_profiler::zone!("rhi/create_pipeline");
         let layouts: Vec<Option<&wgpu::BindGroupLayout>> = desc
             .layout
             .iter()
@@ -690,6 +757,7 @@ impl Device for WgpuDevice {
     }
 
     fn submit(&self, commands: Vec<FinishedCommands>) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("rhi/submit");
         let mut buffers = Vec::with_capacity(commands.len());
         for cmd in commands {
             let c = cmd
@@ -712,6 +780,7 @@ impl Device for WgpuDevice {
     }
 
     fn read_texture(&self, texture: &Texture) -> Result<TextureData, RhiError> {
+        let _z = gwe_profiler::zone!("rhi/readback");
         let wt = texture
             .backend::<WgpuTexture>()
             .ok_or_else(|| RhiError::Backend("texture from another adapter".into()))?;
@@ -833,6 +902,7 @@ impl Device for WgpuDevice {
     }
 
     fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError> {
+        let _z = gwe_profiler::zone!("rhi/acquire");
         let wsurf = surface
             .backend::<WgpuSurface>()
             .ok_or_else(|| RhiError::Backend("surface from another adapter".into()))?;
@@ -887,6 +957,184 @@ impl Device for WgpuDevice {
             .ok_or_else(|| RhiError::Backend("frame already presented".into()))?;
         self.queue.present(st);
         Ok(())
+    }
+
+    // --- GPU timers ---------------------------------------------------------
+
+    fn create_gpu_timers(&self, max_marks: u32) -> Result<Option<rhi::GpuTimers>, RhiError> {
+        if !self.caps.gpu_timestamps || max_marks == 0 {
+            return Ok(None);
+        }
+        let _z = gwe_profiler::zone!("rhi/create_gpu_timers");
+        // `QUERY_SET_MAX_QUERIES` is 8192 in WebGPU; stay far below it.
+        let max_marks = max_marks.min(4096);
+        let query_set = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("gwe-gpu-timers"),
+            ty: wgpu::QueryType::Timestamp,
+            count: max_marks,
+        });
+        let bytes = max_marks as u64 * std::mem::size_of::<u64>() as u64;
+        // `resolve_query_set` wants the destination range aligned to
+        // `QUERY_RESOLVE_BUFFER_ALIGNMENT` (256 bytes).
+        let resolve_size = bytes.div_ceil(256) * 256;
+        let mut ring = Vec::with_capacity(TIMER_RING);
+        for i in 0..TIMER_RING {
+            let resolve_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("gwe-gpu-timers-resolve-{i}")),
+                size: resolve_size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let map_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("gwe-gpu-timers-map-{i}")),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ring.push(TimerSlot {
+                resolve_buf,
+                map_buf,
+                state: SlotState::Free,
+                map_state: Arc::new(Mutex::new(MapState::default())),
+            });
+        }
+        let period_ns = self.queue.get_timestamp_period();
+        log::info!(
+            "gpu timers: {} marks, {} read-back slots, timestamp period {} ns",
+            max_marks,
+            TIMER_RING,
+            period_ns
+        );
+        Ok(Some(rhi::GpuTimers::new(WgpuGpuTimers {
+            query_set,
+            max_marks,
+            period_ns,
+            state: Mutex::new(TimersState {
+                ring,
+                next: 0,
+                pending: Vec::new(),
+            }),
+        })))
+    }
+
+    fn resolve_gpu_timers(&self, timers: &rhi::GpuTimers) -> Result<(), RhiError> {
+        let t = timers
+            .backend::<WgpuGpuTimers>()
+            .ok_or_else(|| RhiError::Backend("gpu timers from another adapter".into()))?;
+        let mut st = t.state.lock().unwrap_or_else(|p| p.into_inner());
+        let slot_idx = st.next;
+        // Harvest the slot that is about to be reused (non-blocking): it holds
+        // the marks of the frame resolved TIMER_RING frames ago.
+        let harvested =
+            self.harvest_timer_slot(&mut st.ring[slot_idx], t.max_marks, t.period_ns);
+        if st.ring[slot_idx].state != SlotState::Free {
+            // The mapping is still in flight: abort it and reuse the slot. The
+            // frame is skipped instead of blocking the render thread.
+            st.ring[slot_idx].map_buf.unmap();
+            let mut g = st.ring[slot_idx]
+                .map_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            g.done = false;
+            g.ok = false;
+            drop(g);
+            st.ring[slot_idx].state = SlotState::Free;
+            log::trace!("gpu timers: slot {slot_idx} mapping aborted (frame skipped)");
+        }
+        st.pending = harvested.unwrap_or_default();
+        let bytes = t.max_marks as u64 * std::mem::size_of::<u64>() as u64;
+        let slot = &mut st.ring[slot_idx];
+        *slot.map_state.lock().unwrap_or_else(|p| p.into_inner()) = MapState::default();
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gwe-gpu-timers-resolve"),
+        });
+        encoder.resolve_query_set(&t.query_set, 0..t.max_marks, &slot.resolve_buf, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve_buf, 0, &slot.map_buf, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let flag = slot.map_state.clone();
+        slot.map_buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut g) = flag.lock() {
+                g.done = true;
+                g.ok = res.is_ok();
+            }
+        });
+        slot.state = SlotState::Mapped;
+        st.next = (slot_idx + 1) % st.ring.len();
+        Ok(())
+    }
+
+    fn poll_gpu_timers(&self, timers: &rhi::GpuTimers) -> Vec<Option<f64>> {
+        let Some(t) = timers.backend::<WgpuGpuTimers>() else {
+            return Vec::new();
+        };
+        // Non-blocking device poll lets finished `map_async` callbacks run.
+        poll_device(&self.device, false);
+        let mut st = t.state.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut st.pending)
+    }
+
+    fn gpu_timer_lag(&self) -> u32 {
+        TIMER_RING as u32
+    }
+}
+
+impl WgpuDevice {
+    /// Non-blockingly reads a finished mapping of `slot`. Returns `None` when
+    /// the mapping is still in flight (or failed); the slot stays `Mapped`.
+    fn harvest_timer_slot(
+        &self,
+        slot: &mut TimerSlot,
+        max_marks: u32,
+        period_ns: f32,
+    ) -> Option<Vec<Option<f64>>> {
+        if slot.state != SlotState::Mapped {
+            return None;
+        }
+        let done = {
+            let g = slot.map_state.lock().unwrap_or_else(|p| p.into_inner());
+            if !g.done {
+                return None;
+            }
+            g.ok
+        };
+        if !done {
+            // Mapping failed: release the slot, no data this frame.
+            slot.map_state.lock().unwrap_or_else(|p| p.into_inner()).done = false;
+            slot.state = SlotState::Free;
+            return None;
+        }
+        let mut marks: Vec<Option<f64>> = Vec::with_capacity(max_marks as usize);
+        match slot.map_buf.slice(..).get_mapped_range() {
+            Ok(view) => {
+                let data: &[u8] = &view;
+                for i in 0..max_marks as usize {
+                    let off = i * 8;
+                    if off + 8 > data.len() {
+                        marks.push(None);
+                        continue;
+                    }
+                    let ticks = u64::from_le_bytes(
+                        data[off..off + 8].try_into().expect("8 bytes checked above"),
+                    );
+                    if ticks == 0 {
+                        // Slot was never written by `write_timestamp`.
+                        marks.push(None);
+                    } else {
+                        marks.push(Some(ticks as f64 * period_ns as f64 / 1e6));
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("gpu timers: mapped range unavailable: {e:?}");
+                for _ in 0..max_marks {
+                    marks.push(None);
+                }
+            }
+        }
+        slot.map_buf.unmap();
+        slot.map_state.lock().unwrap_or_else(|p| p.into_inner()).done = false;
+        slot.state = SlotState::Free;
+        Some(marks)
     }
 }
 // ---------------------------------------------------------------------------
@@ -972,6 +1220,18 @@ impl CommandEncoder for WgpuEncoder {
         let pass = encoder.begin_render_pass(&rpd);
         let mut rpe = WgpuRenderPass { pass };
         record(&mut rpe);
+    }
+
+    fn write_timestamp(&mut self, timers: &rhi::GpuTimers, index: u32) {
+        let Some(t) = timers.backend::<WgpuGpuTimers>() else {
+            return;
+        };
+        let Some(encoder) = self.encoder.as_mut() else {
+            return;
+        };
+        if index < t.max_marks {
+            encoder.write_timestamp(&t.query_set, index);
+        }
     }
 
     fn finish(self: Box<Self>) -> Result<FinishedCommands, RhiError> {
