@@ -32,10 +32,22 @@
 //! | `gwe.entity(id)` | `Entity` userdata snapshot (`id`, `name`, `position`) from [`WorldView`] |
 //! | `gwe.entity_pos(id)` | `Vector` userdata position or `nil` when unknown |
 //! | `gwe.vector(x, y, z)` | `Vector` userdata (also `Vector.new`, `vector(...)`) |
+//! | `gwe.ui.*` | UI-4 bindings: declarative retained screens, callbacks, themes, hot reload ([`LuaUi`]) |
 //!
 //! Event handlers receive one table `{ name, subject, int, number, text }`
 //! (see [`GweEvent`] for the slot mapping). `class(parent)`, `Vector`,
 //! `Entity`, `on`/`off` come from the adapter prelude.
+//!
+//! # UI bindings (`gwe.ui.*`, UI-4)
+//!
+//! [`LuaApi::ui`] exposes [`LuaUi`]: named screens built declaratively from
+//! Lua (`gwe.ui.screen("menu", function(v) ... end)`), stable node names
+//! (`id`/`name` props), Lua callbacks (`on_click`, `on_change`, `on_checked`,
+//! `on_tab`, `on_select`, `on_dismiss`), runtime setters/getters
+//! (`gwe.ui.set_text(screen, id, text)`, ...), theme tokens
+//! (`gwe.ui.theme{...}`) and hot reload with rollback
+//! ([`LuaUi::reload_screen`]). The host lays out and draws the retained tree
+//! through [`LuaUi::access`]; Lua is never executed in the frame path.
 //!
 //! # Threading
 //!
@@ -80,6 +92,7 @@ mod api;
 mod command;
 mod error;
 mod event;
+mod ui;
 mod world;
 
 pub use api::{LuaApi, LuaApiConfig, TickReport};
@@ -87,6 +100,9 @@ pub use command::GweCommand;
 pub use error::LuaApiError;
 pub use event::{
     GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
+};
+pub use ui::{
+    LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,
 };
 pub use world::{EntityInfo, WorldView};
 

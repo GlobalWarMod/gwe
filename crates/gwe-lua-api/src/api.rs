@@ -50,8 +50,8 @@ use gwe_script_lua::LuaEngine;
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
+use crate::ui::{natives, prelude::UI_PRELUDE, LuaUi, UiInner};
 use crate::world::WorldView;
-
 /// Lua prelude that extends the `gwe` table registered by native functions.
 ///
 /// `gwe.on`/`gwe.off` delegate to the adapter's `on`/`off` so subscriptions
@@ -179,8 +179,8 @@ pub struct LuaApi {
     dropped_commands: Arc<AtomicU64>,
     sync_world_view_from_events: bool,
     opened_at: Instant,
+    ui: LuaUi,
 }
-
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
     ///
@@ -197,6 +197,7 @@ impl LuaApi {
             Arc::new(RwLock::new(Arc::new(WorldView::new())));
         let commands: Arc<Mutex<Vec<GweCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let dropped_commands = Arc::new(AtomicU64::new(0));
+        let ui = LuaUi::new(host.clone(), assets.clone());
         register_natives(
             &host,
             opened_at,
@@ -205,8 +206,10 @@ impl LuaApi {
             commands.clone(),
             dropped_commands.clone(),
             config.max_pending_commands,
+            ui.shared(),
         )?;
         host.eval(PRELUDE)?;
+        host.eval(UI_PRELUDE)?;
         Ok(Self {
             assets,
             host,
@@ -216,7 +219,14 @@ impl LuaApi {
             dropped_commands,
             sync_world_view_from_events: config.sync_world_view_from_events,
             opened_at,
+            ui,
         })
+    }
+
+    /// UI binding layer (`gwe.ui.*`): declarative screens, runtime setters,
+    /// theme patches, hot reload and cached layout/draw access.
+    pub fn ui(&self) -> &LuaUi {
+        &self.ui
     }
 
     /// The underlying scripting host (for `eval`/`call`/introspection beyond
@@ -253,13 +263,20 @@ impl LuaApi {
     /// CP1251-style single-byte). Compile/runtime errors are returned as
     /// [`LuaApiError::Script`] with the module name as chunk and the Lua
     /// traceback for runtime failures; nothing panics.
+    ///
+    /// While the module chunk runs, every screen committed with
+    /// `gwe.ui.screen(...)` records `virtual_path` as its source script for
+    /// [`LuaUi::reload_screen`].
     pub fn load_module_vfs(
         &self,
         module_name: &str,
         virtual_path: &str,
     ) -> Result<(), LuaApiError> {
         let source = self.read_vfs_source(virtual_path)?;
-        self.host.load_module(module_name, &source)?;
+        self.ui.set_loading_script(Some(virtual_path.to_owned()));
+        let result = self.host.load_module(module_name, &source);
+        self.ui.set_loading_script(None);
+        result?;
         Ok(())
     }
 
@@ -268,6 +285,8 @@ impl LuaApi {
     /// The old module stays active until the new one compiles, runs its chunk
     /// and its `on_load` hook; on any failure the previous version,
     /// its subscriptions and its global are kept (rollback in the adapter).
+    /// UI screens rebuilt by the new chunk are rolled back as well (tree,
+    /// names and Lua callbacks) when the module reload fails.
     pub fn reload_module_vfs(
         &self,
         module_name: &str,
@@ -275,7 +294,17 @@ impl LuaApi {
     ) -> Result<ReloadReport, LuaApiError> {
         let _zone = gwe_profiler::zone!("lua_api/reload");
         let source = self.read_vfs_source(virtual_path)?;
-        Ok(self.host.reload_module(module_name, &source)?)
+        let snapshot = self.ui.snapshot();
+        self.ui.set_loading_script(Some(virtual_path.to_owned()));
+        let result = self.host.reload_module(module_name, &source);
+        self.ui.set_loading_script(None);
+        match result {
+            Ok(report) => Ok(report),
+            Err(error) => {
+                self.ui.restore(snapshot);
+                Err(error.into())
+            }
+        }
     }
 
     /// Unloads a module (runs `on_unload`, drops its subscriptions and global).
@@ -453,7 +482,9 @@ fn register_natives(
     commands: Arc<Mutex<Vec<GweCommand>>>,
     dropped_commands: Arc<AtomicU64>,
     max_pending_commands: usize,
+    ui: &Arc<UiInner>,
 ) -> Result<(), LuaApiError> {
+    natives::register(host, ui)?;
     // gwe.log(...) -> log::info!
     host.register_fn(
         "gwe.log",

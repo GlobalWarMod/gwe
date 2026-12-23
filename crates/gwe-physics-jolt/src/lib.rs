@@ -29,9 +29,9 @@
 use std::collections::HashMap;
 
 use gwe_physics::{
-    BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId, ColliderShape,
-    MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3, Velocity,
-    WorldStats,
+    BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId,
+    CharacterState, ColliderShape, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult,
+    Transform, Vec3, Velocity, WorldStats,
 };
 use oxijolt::{
     Activation, BodyId as JoltBodyId, BodySettings, MotionQuality, PhysicsWorld as JoltWorld,
@@ -408,6 +408,19 @@ impl PhysicsWorld for JoltPhysicsWorld {
 
     fn character_grounded(&self, _id: CharacterId) -> Option<bool> {
         None
+    }
+
+    fn character_state(&self, _id: CharacterId) -> Option<CharacterState> {
+        // CharacterVirtual is not wired in this adapter (see `create_character`).
+        None
+    }
+
+    fn set_character_state(
+        &mut self,
+        id: CharacterId,
+        _state: &CharacterState,
+    ) -> Result<(), PhysicsError> {
+        Err(PhysicsError::InvalidCharacter(id))
     }
 
     fn set_character_position(

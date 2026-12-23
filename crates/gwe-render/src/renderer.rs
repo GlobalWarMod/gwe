@@ -35,7 +35,9 @@ use crate::skinned::{
 };
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
-use crate::world::{MaterialBatch, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
+use crate::world::{
+    MaterialBatch, WorldDrawRange, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS,
+};
 
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
@@ -276,6 +278,10 @@ struct WorldGpu {
     texture_bind_groups: Vec<BindGroup>,
     /// Material batches in draw order (grouped by texture).
     batches: Vec<WorldBatchGpu>,
+    /// Per-view culled visible ranges (`set_world_view_ranges`): `None` = the
+    /// view draws all `batches` (unculled), `Some(list)` = only the ranges of
+    /// `list` (possibly empty).
+    view_ranges: Vec<Option<Vec<WorldBatchGpu>>>,
     /// Per-view `view_proj + identity model` uniform buffers (group 0).
     uniforms: Vec<Buffer>,
     /// Per-view group 0 bind groups.
@@ -1600,10 +1606,85 @@ impl Renderer {
             textures: tex_gpus,
             texture_bind_groups,
             batches: drawable,
+            view_ranges: (0..self.views.len()).map(|_| None).collect(),
             uniforms,
             view_bind_groups,
         });
         Ok(stats)
+    }
+
+    /// Sets the visible world draw ranges of one view (`R-1` frustum culling).
+    ///
+    /// `ranges` replaces the previous list of the view: the scene pass of
+    /// `view_index` then draws exactly these index ranges, in the given order,
+    /// switching the material bind group only when `texture` changes, instead
+    /// of the full material batches. An empty slice marks the view as seeing
+    /// no world geometry (0 world draw calls). Views without a list keep
+    /// drawing all batches ([`Renderer::clear_world_view_ranges`] resets one).
+    ///
+    /// Every range must lie inside the uploaded index buffer, be triangle
+    /// aligned and reference an existing texture. The stored buffer is reused
+    /// across calls (no allocation per frame once its capacity covers the
+    /// visible ranges). Errors when no world mesh is uploaded.
+    pub fn set_world_view_ranges(
+        &mut self,
+        view_index: usize,
+        ranges: &[WorldDrawRange],
+    ) -> Result<(), RhiError> {
+        let Some(world) = self.world.as_mut() else {
+            return Err(RhiError::Backend(
+                "set_world_view_ranges: no world mesh is uploaded".to_string(),
+            ));
+        };
+        let Some(slot) = world.view_ranges.get_mut(view_index) else {
+            return Err(RhiError::Backend(format!(
+                "set_world_view_ranges: view {view_index} is out of range ({} views)",
+                world.view_ranges.len()
+            )));
+        };
+        let index_count = world.index_count as usize;
+        let texture_count = world.textures.len();
+        // Validate before touching the stored list (a bad update keeps the
+        // previous ranges intact).
+        for (ri, r) in ranges.iter().enumerate() {
+            if !r.is_valid_for(index_count, texture_count) {
+                return Err(RhiError::Backend(format!(
+                    "world draw range {ri} is out of range: indices {} + {} of {index_count}, texture {} of {texture_count}",
+                    r.index_start, r.index_count, r.texture
+                )));
+            }
+            if r.index_count % 3 != 0 || r.index_start % 3 != 0 {
+                return Err(RhiError::Backend(format!(
+                    "world draw range {ri} {}..{} is not triangle aligned",
+                    r.index_start,
+                    r.index_start + r.index_count
+                )));
+            }
+        }
+        let list = slot.get_or_insert_with(|| Vec::with_capacity(ranges.len()));
+        list.clear();
+        list.reserve(ranges.len());
+        list.extend(ranges.iter().map(|r| WorldBatchGpu {
+            index_start: r.index_start,
+            index_count: r.index_count,
+            texture: r.texture,
+        }));
+        Ok(())
+    }
+
+    /// Drops the culled range list of one view: it draws the full material
+    /// batches again.
+    pub fn clear_world_view_ranges(&mut self, view_index: usize) {
+        if let Some(world) = self.world.as_mut() {
+            if let Some(slot) = world.view_ranges.get_mut(view_index) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Frame index the next [`Renderer::frame`] call will render.
+    pub fn frame_index(&self) -> u64 {
+        self.frame_index
     }
 
     /// Drops the uploaded world mesh (back to the procedural test scene only).
@@ -2747,7 +2828,12 @@ impl Renderer {
             .map_or(0, |v| v.len() as u32);
         if let Some(world) = &self.world {
             if world.view_bind_groups.get(view_index).is_some() {
-                n = n.saturating_add(world.batches.len() as u32);
+                // Culled views draw only their visible ranges (possibly none).
+                let draws = match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                    Some(ranges) => ranges.len() as u32,
+                    None => world.batches.len() as u32,
+                };
+                n = n.saturating_add(draws);
             }
         }
         if let Some(skin) = &self.skinned {
@@ -2927,24 +3013,47 @@ impl Renderer {
                 pe.set_vertex_buffer(0, &world.vb, 0);
                 pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                 pe.set_bind_group(0, bg0, &[]);
-                // One draw call per material batch; the batches are ordered
-                // by texture so the group 1 bind group is only swapped when
-                // the material changes.
+                // A view with a culled range list draws exactly those ranges
+                // (in the order the app sorted them, grouped by texture); a
+                // view without one draws every material batch. Either way the
+                // group 1 bind group is only swapped when the texture changes.
+                let ranges = world
+                    .view_ranges
+                    .get(view_index)
+                    .and_then(|r| r.as_ref());
                 let mut bound_texture = u32::MAX;
-                for batch in &world.batches {
-                    if batch.texture != bound_texture {
-                        let Some(bg1) = world.texture_bind_groups.get(batch.texture as usize)
-                        else {
-                            continue;
-                        };
-                        pe.set_bind_group(1, bg1, &[]);
-                        bound_texture = batch.texture;
+                if let Some(ranges) = ranges {
+                    for r in ranges {
+                        if r.texture != bound_texture {
+                            let Some(bg1) = world.texture_bind_groups.get(r.texture as usize)
+                            else {
+                                continue;
+                            };
+                            pe.set_bind_group(1, bg1, &[]);
+                            bound_texture = r.texture;
+                        }
+                        pe.draw_indexed(
+                            r.index_start..r.index_start + r.index_count,
+                            0,
+                            0..1,
+                        );
                     }
-                    pe.draw_indexed(
-                        batch.index_start..batch.index_start + batch.index_count,
-                        0,
-                        0..1,
-                    );
+                } else {
+                    for batch in &world.batches {
+                        if batch.texture != bound_texture {
+                            let Some(bg1) = world.texture_bind_groups.get(batch.texture as usize)
+                            else {
+                                continue;
+                            };
+                            pe.set_bind_group(1, bg1, &[]);
+                            bound_texture = batch.texture;
+                        }
+                        pe.draw_indexed(
+                            batch.index_start..batch.index_start + batch.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
                 }
             }
         }
@@ -3040,5 +3149,268 @@ impl Renderer {
         pe.set_pipeline(pipeline);
         pe.set_bind_group(0, &quad.bind_group, &[]);
         pe.draw(0..6, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_rhi::{DeviceDesc, RhiInstance};
+    use gwe_rhi_wgpu::WgpuInstance;
+
+    fn test_device() -> Option<Arc<dyn Device>> {
+        let inst = WgpuInstance::new().ok()?;
+        let dev = inst.open_device(None, &DeviceDesc::default()).ok()?;
+        Some(Arc::from(dev))
+    }
+
+    fn solid_texture(rgba: [u8; 4]) -> WorldTexture {
+        let mut data = Vec::with_capacity(2 * 2 * 4);
+        for _ in 0..4 {
+            data.extend_from_slice(&rgba);
+        }
+        WorldTexture::rgba8(2, 2, data)
+    }
+
+    /// Two quads in front of the default cameras, one material batch each:
+    /// quad A (`indices 0..6`, red, texture 0) and quad B (`indices 6..12`,
+    /// blue, texture 1).
+    fn test_world() -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
+        // pos(3) uv(2) normal(3) = 8 floats per vertex.
+        let mut vertices: Vec<f32> = Vec::new();
+        for (x0, x1) in [(-3.0f32, -1.0f32), (1.0, 3.0)] {
+            let quad: [[f32; 3]; 4] = [
+                [x0, 0.0, 0.0],
+                [x1, 0.0, 0.0],
+                [x1, 2.0, 0.0],
+                [x0, 2.0, 0.0],
+            ];
+            for p in quad {
+                vertices.extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        let indices = vec![
+            0, 1, 2, 0, 2, 3, // quad A
+            4, 5, 6, 4, 6, 7, // quad B
+        ];
+        let textures = vec![
+            solid_texture([255, 0, 0, 255]),
+            solid_texture([0, 0, 255, 255]),
+        ];
+        let batches = vec![
+            MaterialBatch {
+                index_start: 0,
+                index_count: 6,
+                texture: 0,
+            },
+            MaterialBatch {
+                index_start: 6,
+                index_count: 6,
+                texture: 1,
+            },
+        ];
+        (WorldMesh { vertices, indices }, textures, batches)
+    }
+
+    fn test_renderer() -> Option<(Arc<dyn Device>, Renderer)> {
+        let device = test_device()?;
+        let renderer = Renderer::new(
+            device.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+            },
+        )
+        .ok()?;
+        Some((device, renderer))
+    }
+
+    #[test]
+    fn world_view_ranges_draw_only_visible_ranges() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        // Frame 0 and 1: warm up (RearView is due on even frames).
+        r.frame(None).expect("frame 0");
+        r.frame(None).expect("frame 1");
+        // Frame 2 (all three views due) with the full batches.
+        let full_dc = r.frame(None).expect("frame 2").draw_calls;
+        let full_primary = {
+            device.poll(true);
+            device
+                .read_texture(r.primary_texture())
+                .expect("read primary")
+                .data
+        };
+        // Frame 3 (RearView skipped).
+        r.frame(None).expect("frame 3");
+        // Frame 4: Primary draws only batch 0 (quad A), ScopeLens only batch 1
+        // (quad B), RearView nothing.
+        r.set_world_view_ranges(
+            0,
+            &[WorldDrawRange {
+                index_start: 0,
+                index_count: 6,
+                texture: 0,
+            }],
+        )
+        .expect("primary ranges");
+        r.set_world_view_ranges(
+            1,
+            &[WorldDrawRange {
+                index_start: 6,
+                index_count: 6,
+                texture: 1,
+            }],
+        )
+        .expect("scope ranges");
+        r.set_world_view_ranges(2, &[]).expect("rear empty");
+        let culled_dc = r.frame(None).expect("frame 4").draw_calls;
+        // One draw less per view (the second batch) + two for the empty rear.
+        assert_eq!(
+            full_dc - culled_dc,
+            4,
+            "full {full_dc} vs culled {culled_dc} draw calls"
+        );
+
+        // Ranges that cover the full batches draw pixel-identical output to
+        // the unculled full-batch path.
+        r.set_world_view_ranges(
+            0,
+            &[
+                WorldDrawRange {
+                    index_start: 0,
+                    index_count: 6,
+                    texture: 0,
+                },
+                WorldDrawRange {
+                    index_start: 6,
+                    index_count: 6,
+                    texture: 1,
+                },
+            ],
+        )
+        .expect("primary full ranges");
+        r.clear_world_view_ranges(1);
+        r.clear_world_view_ranges(2);
+        r.frame(None).expect("frame 5");
+        r.frame(None).expect("frame 6");
+        // Read back the Primary target of frame 6 (ranges covering the full
+        // batches).
+        let ranged_primary = {
+            device.poll(true);
+            device
+                .read_texture(r.primary_texture())
+                .expect("read primary")
+                .data
+        };
+        assert_eq!(
+            full_primary.len(),
+            ranged_primary.len(),
+            "primary size unchanged"
+        );
+        assert_eq!(
+            full_primary, ranged_primary,
+            "range draws must match the full-batch image pixel for pixel"
+        );
+    }
+
+    #[test]
+    fn world_view_ranges_validate_inputs_and_keep_previous_list() {
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        // No world yet: rejected.
+        assert!(r
+            .set_world_view_ranges(
+                0,
+                &[WorldDrawRange {
+                    index_start: 0,
+                    index_count: 6,
+                    texture: 0,
+                }],
+            )
+            .is_err());
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        // Bad inputs are errors.
+        for bad in [
+            // Past the index buffer.
+            WorldDrawRange {
+                index_start: 6,
+                index_count: 12,
+                texture: 0,
+            },
+            // Not triangle aligned (start not a multiple of 3).
+            WorldDrawRange {
+                index_start: 1,
+                index_count: 6,
+                texture: 0,
+            },
+            // Not triangle aligned (count not a multiple of 3).
+            WorldDrawRange {
+                index_start: 0,
+                index_count: 4,
+                texture: 0,
+            },
+            // Unknown texture.
+            WorldDrawRange {
+                index_start: 0,
+                index_count: 6,
+                texture: 2,
+            },
+            // Empty range.
+            WorldDrawRange {
+                index_start: 0,
+                index_count: 0,
+                texture: 0,
+            },
+        ] {
+            assert!(
+                r.set_world_view_ranges(0, &[bad]).is_err(),
+                "bad range {bad:?} must be rejected"
+            );
+        }
+        // Unknown view index.
+        assert!(r.set_world_view_ranges(9, &[]).is_err());
+        // A valid list is stored, and a later invalid update keeps it.
+        let good = [WorldDrawRange {
+            index_start: 6,
+            index_count: 6,
+            texture: 1,
+        }];
+        r.set_world_view_ranges(0, &good).expect("valid ranges");
+        let stored = r.world.as_ref().unwrap().view_ranges[0]
+            .as_ref()
+            .expect("ranges stored");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].index_start, 6);
+        assert!(r
+            .set_world_view_ranges(
+                0,
+                &[WorldDrawRange {
+                    index_start: 0,
+                    index_count: 99,
+                    texture: 0,
+                }],
+            )
+            .is_err());
+        let stored = r.world.as_ref().unwrap().view_ranges[0]
+            .as_ref()
+            .expect("previous ranges kept");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].index_start, 6);
+        // Clearing restores the full-batch path for the view.
+        r.clear_world_view_ranges(0);
+        assert!(r.world.as_ref().unwrap().view_ranges[0].is_none());
+        // World draw call count of a view follows the stored list.
+        let full = r.count_view_draw_calls(1);
+        r.set_world_view_ranges(1, &[]).expect("empty ranges");
+        assert_eq!(r.count_view_draw_calls(1), full - 2);
     }
 }

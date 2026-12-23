@@ -5,6 +5,7 @@
 //! a real DDS texture) through `gwe-assets` / `gwe-assets-xray` and renders it;
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
+mod cull;
 mod level;
 mod npc;
 mod player;
@@ -66,6 +67,20 @@ struct Config {
     ui: Option<String>,
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
+    /// Disable per-view world frustum/far culling (`--no-cull`): every view
+    /// draws all material batches (A/B baseline).
+    no_cull: bool,
+    /// Detailed cull stats (`--cull-stats`): split frustum vs far rejections
+    /// (second companion cull pass per view) and log the per-view report.
+    cull_stats: bool,
+    /// Override the far plane of every view camera in meters (`--view-far`).
+    view_far: Option<f32>,
+    /// Freeze the orbit animation clock at this time in seconds
+    /// (`--fixed-time`) for reproducible screenshots / A/B comparisons.
+    fixed_time: Option<f32>,
+    /// Draw-range budget factor of the culler (`--cull-budget`, default 1;
+    /// `0` = every exact visible run, unlimited draw calls).
+    cull_budget: u32,
 }
 
 impl Default for Config {
@@ -91,6 +106,11 @@ impl Default for Config {
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             ui: None,
             ui_lang: "rus".to_string(),
+            no_cull: false,
+            cull_stats: false,
+            view_far: None,
+            fixed_time: None,
+            cull_budget: cull::DEFAULT_RANGE_BUDGET_FACTOR,
         }
     }
 }
@@ -117,6 +137,11 @@ fn print_help() {
     println!("  --sim-distance M     culling distance of simulated agents from the camera (default 100 m)");
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
+    println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
+    println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
+    println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
+    println!("  --fixed-time S       freeze the orbit camera clock at S seconds (reproducible screenshots)");
+    println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -201,6 +226,34 @@ fn parse_args() -> Result<Config, String> {
                     return Err(format!("bad --ui-lang: {value} (expected rus|eng)"));
                 }
                 cfg.ui_lang = lang;
+            }
+            "--no-cull" => cfg.no_cull = true,
+            "--cull-stats" => cfg.cull_stats = true,
+            "--view-far" => {
+                let value = next("--view-far")?;
+                let far: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --view-far: {e}"))?;
+                if !far.is_finite() || far <= 0.0 {
+                    return Err(format!("bad --view-far: {value} (expected positive meters)"));
+                }
+                cfg.view_far = Some(far);
+            }
+            "--cull-budget" => {
+                let value = next("--cull-budget")?;
+                cfg.cull_budget = value
+                    .parse()
+                    .map_err(|e| format!("bad --cull-budget: {e}"))?;
+            }
+            "--fixed-time" => {
+                let value = next("--fixed-time")?;
+                let t: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --fixed-time: {e}"))?;
+                if !t.is_finite() || t < 0.0 {
+                    return Err(format!("bad --fixed-time: {value} (expected seconds >= 0)"));
+                }
+                cfg.fixed_time = Some(t);
             }
             "--log-level" => {
                 let value = next("--log-level")?;
@@ -365,6 +418,23 @@ fn capture_screenshot(cfg: &Config, device: &dyn Device, renderer: &Renderer) ->
     );
     Ok(())
 }
+/// Prints the world culling mode of this run: enabled (with visual/batch
+/// counts), `--no-cull`, or disabled for a level without a visual draw map.
+fn print_cull_mode(cull: &Option<cull::CullContext>, cfg: &Config) {
+    match cull {
+        Some(c) => println!(
+            "world culling: frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
+            c.total_visuals(),
+            c.total_batches(),
+            c.uncullable_visuals(),
+            cfg.cull_budget,
+            cfg.cull_stats
+        ),
+        None if cfg.no_cull => println!("world culling: disabled (--no-cull) — full batches"),
+        None => println!("world culling: disabled (no level visual draw map) — full batches"),
+    }
+}
+
 
 fn print_summary(
     device: &dyn Device,
@@ -374,6 +444,7 @@ fn print_summary(
     sim_view: Option<&sim_view::SimNpcView>,
     player: Option<&player::PlayerSystem>,
     ui: Option<&ui_app::UiScreen>,
+    cull: Option<&cull::CullContext>,
     frames_done: u64,
     wall_ms: f64,
 ) {
@@ -465,6 +536,12 @@ fn print_summary(
     if let Some(u) = ui {
         for line in u.report_lines() {
             println!("{line}");
+        }
+    }
+    if let Some(c) = cull {
+        for line in c.report_lines() {
+            println!("{line}");
+            log::info!("{line}");
         }
     }
     let gpu = renderer.gpu_stats();
@@ -647,6 +724,16 @@ fn run_headless(
             ui = None;
         }
     }
+    // Per-view world culling (frustum + far distance) uses a CPU copy of the
+    // visual bounds / draw map, so it outlives the dropped asset payload.
+    let mut cull = if cfg.no_cull {
+        None
+    } else {
+        assets
+            .as_deref()
+            .and_then(|a| cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget))
+    };
+    print_cull_mode(&cull, cfg);
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
@@ -672,7 +759,7 @@ fn run_headless(
             }
         }
         // 3) camera views.
-        let t = start.elapsed().as_secs_f32();
+        let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
         if let Some(pl) = player.as_ref() {
             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
         } else {
@@ -680,6 +767,15 @@ fn run_headless(
                 Some(focus) => animate_views(renderer.views_mut(), focus, t),
                 None => animate_default_views(renderer.views_mut(), t),
             }
+        }
+        if let Some(far) = cfg.view_far {
+            for v in renderer.views_mut() {
+                v.camera.far = far;
+            }
+        }
+        // 3b) per-view world culling (frustum + far distance).
+        if let Some(c) = cull.as_mut() {
+            c.update(&mut renderer);
         }
         // 4) NPCs: sim-driven agents, or the decorative ring.
         let now = Instant::now();
@@ -769,6 +865,7 @@ fn run_headless(
         sim_view.as_ref(),
         player.as_ref(),
         ui.as_ref(),
+        cull.as_ref(),
         frames_done,
         wall_ms,
     );
@@ -829,6 +926,9 @@ struct WindowedState {
     input: PlayInput,
     /// UI screen overlay (`--ui`).
     ui: Option<ui_app::UiScreen>,
+    /// Per-view world culling context (`None` = full batches: `--no-cull`,
+    /// no level or the VB/IB pairing fallback).
+    cull: Option<cull::CullContext>,
 }
 
 fn run_windowed(
@@ -886,6 +986,7 @@ fn run_windowed(
                         st.sim_view.as_ref(),
                         st.player.as_ref(),
                         st.ui.as_ref(),
+                        st.cull.as_ref(),
                         st.frames_done,
                         wall_ms,
                     );
@@ -944,6 +1045,14 @@ fn run_windowed(
                         }
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
+                        let cull = if cfg.no_cull {
+                            None
+                        } else {
+                            level_assets.as_deref().and_then(|a| {
+                                cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget)
+                            })
+                        };
+                        print_cull_mode(&cull, &cfg);
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
                             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
@@ -962,6 +1071,7 @@ fn run_windowed(
                             player,
                             input: PlayInput::default(),
                             ui,
+                            cull,
                         })
                     })();
                     match result {
@@ -1132,11 +1242,20 @@ fn run_windowed(
                     if let Some(pl) = st.player.as_ref() {
                         pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
                     } else {
-                        let t = st.start.elapsed().as_secs_f32();
+                        let t = cfg.fixed_time.unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                         match st.focus {
                             Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
                             None => animate_default_views(st.renderer.views_mut(), t),
                         }
+                    }
+                    if let Some(far) = cfg.view_far {
+                        for v in st.renderer.views_mut() {
+                            v.camera.far = far;
+                        }
+                    }
+                    // 2b) per-view world culling (frustum + far distance).
+                    if let Some(c) = st.cull.as_mut() {
+                        c.update(&mut st.renderer);
                     }
                     // 3) world simulation: fixed 60 Hz steps from the frame time.
                     if !paused {

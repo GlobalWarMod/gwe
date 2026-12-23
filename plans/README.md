@@ -25,6 +25,7 @@
 | [17-ui-1-core.md](17-ui-1-core.md) | UI-1: ядро `gwe-ui` (taffy 0.17 + parley 0.14/swash, темы, адаптивные единицы/брейкпоинты, 9-slice, атлас, `UiDrawList`, hit-test/фокус) и перенос legacy в `gwe-ui-xray` |
 | [18-wave8b.md](18-wave8b.md) | Волна 8b: UI-2 (GW-экраны через UI-пасс, реальные DDS), инстансный батч NPC + отсев, nav-фильтры в симуляции, границы визуалов/секторы/порталы, DDS-мипы и BC-данные |
 | [19-wave9.md](19-wave9.md) | Волна 9: нативные BC1–BC5 с мипами/анизотропией (167→31 МБ factory), UI-3 (виджеты, virtual list, clip/scissor, ввод, рантайм), снапшоты мира (детерминизм factory, 0.41 МБ) |
+| [20-wave10.md](20-wave10.md) | Волна 10: R-1 фрустум/far-куллинг уровня (play GPU −42 %, dc −15.5 %, баг `vertex.base` исправлен), точный снапшот v2 (физика+ALife, labx8 30/30), UI-4 (Lua `gwe.ui.*`) |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

@@ -42,6 +42,7 @@
 
 use gwe_profiler::zone;
 
+use crate::error::{AlifeError, AlifeResult};
 use crate::game_graph::{GameGraph, PathScratch};
 
 /// Vertex id of the routing (game) graph.
@@ -65,7 +66,7 @@ pub enum SquadState {
 }
 
 /// One squad of the offline ALife.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Squad {
     /// Squad id (`index` in [`AlifeWorld::squads`]).
     pub id: SquadId,
@@ -103,7 +104,7 @@ pub struct Squad {
 }
 
 /// One smart terrain in the offline ALife.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SmartTerrain {
     /// Terrain id (`index` in [`AlifeWorld::terrains`]).
     pub id: TerrainId,
@@ -161,7 +162,7 @@ pub struct SquadSpec {
 }
 
 /// Tunables of the offline simulation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AlifeConfig {
     /// Seconds a squad stays at a terrain before it leaves
     /// (`sim_squad` holds its position until a new task arrives).
@@ -224,6 +225,32 @@ pub struct AlifeStats {
     pub agents_online: u32,
     /// Agents currently offline.
     pub agents_offline: u32,
+}
+
+/// Complete restorable state of an [`AlifeWorld`] (everything except the
+/// immutable routing graph and the reusable Dijkstra scratch buffers).
+///
+/// Produced by [`AlifeWorld::export_state`] and applied by
+/// [`AlifeWorld::import_state`]. The routing graph comes from the level data
+/// and must be the same graph the state was exported from (the importer
+/// validates every vertex/terrain/squad reference against it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlifeWorldState {
+    /// Simulation tunables (dwell/retry times, default speed, online radius,
+    /// path capacity).
+    pub config: AlifeConfig,
+    /// Smart terrains with occupancy, reservations and occupying squads.
+    pub terrains: Vec<SmartTerrain>,
+    /// Squads with their state machine, route and position.
+    pub squads: Vec<Squad>,
+    /// Next member id assigned by [`AlifeWorld::add_squad`].
+    pub next_member: MemberId,
+    /// Total number of agents in all squads.
+    pub total_agents: u32,
+    /// Online bubble centre used by [`AlifeWorld::tick`].
+    pub online_center: Option<[f32; 3]>,
+    /// Cumulative counters and current gauges.
+    pub stats: AlifeStats,
 }
 
 /// The offline ALife world: game graph + smart terrains + squads.
@@ -384,6 +411,169 @@ impl AlifeWorld {
         self.stats.squads_offline += 1;
         self.stats.agents_offline += spec.member_count;
         id
+    }
+
+    /// Exports the full mutable state of the world (configuration, terrains,
+    /// squads, counters, RNG-less simulation memory) as a cloneable value.
+    pub fn export_state(&self) -> AlifeWorldState {
+        AlifeWorldState {
+            config: self.config.clone(),
+            terrains: self.terrains.clone(),
+            squads: self.squads.clone(),
+            next_member: self.next_member,
+            total_agents: self.total_agents,
+            online_center: self.online_center,
+            stats: self.stats.clone(),
+        }
+    }
+
+    /// Replaces the mutable state of the world with `state` (see
+    /// [`AlifeWorldState`]). The routing graph stays the one this world was
+    /// built with; every vertex/terrain/squad reference is validated against
+    /// it and against the state itself before anything is mutated.
+    pub fn import_state(&mut self, state: &AlifeWorldState) -> AlifeResult<()> {
+        let n = self.graph.vertex_count() as u32;
+        let bad = |reason: String| AlifeError::invalid("alife world state", reason);
+        let cfg = &state.config;
+        if !cfg.dwell_time.is_finite() || cfg.dwell_time < 0.0 {
+            return Err(bad(format!("invalid dwell_time {}", cfg.dwell_time)));
+        }
+        if !cfg.idle_retry_time.is_finite() || cfg.idle_retry_time < 0.0 {
+            return Err(bad(format!(
+                "invalid idle_retry_time {}",
+                cfg.idle_retry_time
+            )));
+        }
+        if !cfg.default_speed.is_finite() || cfg.default_speed < 0.0 {
+            return Err(bad(format!("invalid default_speed {}", cfg.default_speed)));
+        }
+        if !cfg.online_radius.is_finite() || cfg.online_radius < 0.0 {
+            return Err(bad(format!("invalid online_radius {}", cfg.online_radius)));
+        }
+        if let Some(c) = state.online_center {
+            if !c.iter().all(|v| v.is_finite()) {
+                return Err(bad("non-finite online centre".to_owned()));
+            }
+        }
+        let terrain_count = state.terrains.len() as u32;
+        for (i, t) in state.terrains.iter().enumerate() {
+            if t.id != i as u32 {
+                return Err(bad(format!("terrain {i} has id {}", t.id)));
+            }
+            if !t.position.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!("terrain {i} has a non-finite position")));
+            }
+            if t.vertex >= n {
+                return Err(bad(format!(
+                    "terrain {i} vertex {} is out of range ({n} vertices)",
+                    t.vertex
+                )));
+            }
+            for &sid in &t.squads {
+                if sid >= state.squads.len() as u32 {
+                    return Err(bad(format!(
+                        "terrain {i} references squad {sid} (state has {} squads)",
+                        state.squads.len()
+                    )));
+                }
+            }
+        }
+        let mut members_total = 0u64;
+        for (i, s) in state.squads.iter().enumerate() {
+            if s.id != i as u32 {
+                return Err(bad(format!("squad {i} has id {}", s.id)));
+            }
+            if s.member_count == 0 || s.members.len() != s.member_count as usize {
+                return Err(bad(format!(
+                    "squad {i} member list has {} ids for member_count {}",
+                    s.members.len(),
+                    s.member_count
+                )));
+            }
+            for &m in &s.members {
+                if m >= state.next_member {
+                    return Err(bad(format!(
+                        "squad {i} member {m} is not below next_member {}",
+                        state.next_member
+                    )));
+                }
+            }
+            if !s.speed.is_finite() || s.speed < 0.0 {
+                return Err(bad(format!("squad {i} has invalid speed {}", s.speed)));
+            }
+            if s.vertex >= n {
+                return Err(bad(format!(
+                    "squad {i} vertex {} is out of range ({n} vertices)",
+                    s.vertex
+                )));
+            }
+            for &v in &s.path {
+                if v >= n {
+                    return Err(bad(format!(
+                        "squad {i} path vertex {v} is out of range ({n} vertices)"
+                    )));
+                }
+            }
+            if s.path_index > s.path.len() {
+                return Err(bad(format!(
+                    "squad {i} path_index {} exceeds path length {}",
+                    s.path_index,
+                    s.path.len()
+                )));
+            }
+            if let Some(t) = s.terrain {
+                if t >= terrain_count {
+                    return Err(bad(format!(
+                        "squad {i} terrain {t} is out of range ({terrain_count} terrains)"
+                    )));
+                }
+            }
+            if let Some(t) = s.target {
+                if t >= terrain_count {
+                    return Err(bad(format!(
+                        "squad {i} target {t} is out of range ({terrain_count} terrains)"
+                    )));
+                }
+            }
+            if !s.edge_progress.is_finite() || s.edge_progress < 0.0 {
+                return Err(bad(format!(
+                    "squad {i} has invalid edge_progress {}",
+                    s.edge_progress
+                )));
+            }
+            if !s.dwell_remaining.is_finite() {
+                return Err(bad(format!(
+                    "squad {i} has non-finite dwell_remaining {}",
+                    s.dwell_remaining
+                )));
+            }
+            if !s.position.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!("squad {i} has a non-finite position")));
+            }
+            members_total += s.member_count as u64;
+        }
+        if members_total != state.total_agents as u64 {
+            return Err(bad(format!(
+                "total_agents {} does not match squad member sum {members_total}",
+                state.total_agents
+            )));
+        }
+        if state.next_member < state.total_agents {
+            return Err(bad(format!(
+                "next_member {} is below total_agents {}",
+                state.next_member, state.total_agents
+            )));
+        }
+
+        self.config = state.config.clone();
+        self.terrains = state.terrains.clone();
+        self.squads = state.squads.clone();
+        self.next_member = state.next_member;
+        self.total_agents = state.total_agents;
+        self.online_center = state.online_center;
+        self.stats = state.stats.clone();
+        self.path_scratch.clear();
+        Ok(())
     }
 
     /// Set the online bubble radius in metres (`<= 0` disables switching).

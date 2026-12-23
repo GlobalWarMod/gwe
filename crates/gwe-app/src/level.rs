@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{
-    is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer, LevelFile, LevelGeom,
-    LevelVisual, MaterialResolver, ResolvedMaterial, VertexElement,
+    is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer, LevelBounds, LevelFile,
+    LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial, VertexElement,
 };
 use gwe_render::{
     MaterialBatch, ViewFocus, WorldMesh, WorldTexture, WorldTextureFormat, WORLD_VERTEX_FLOATS,
@@ -33,9 +33,46 @@ pub struct LevelAssets {
     pub textures: Vec<WorldTexture>,
     /// Material draw ranges of [`LevelAssets::mesh`], one per base texture.
     pub batches: Vec<MaterialBatch>,
+    /// Per-visual index ranges of [`LevelAssets::mesh`] (`R-1` culling): one
+    /// record per `level` visual that emitted triangles, sorted by `visual`
+    /// id (== index into `bounds.visuals`). Empty when the level table was
+    /// unusable and the VB/IB pairing fallback supplied the geometry.
+    pub visuals: Vec<VisualDrawRef>,
+    /// World-space bounds + sectors of the `level` visual table (index ==
+    /// visual id); empty (`Default`) for the VB/IB pairing fallback.
+    pub bounds: LevelBounds,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
+}
+
+/// One contiguous index range of the merged world index buffer produced by
+/// one `level` visual: the triangles it draws inside `batches[batch]`.
+///
+/// Built during [`load`] from the emission spans of
+/// [`build_indices_by_material`]: all triangles a visual emits are appended
+/// back to back to its material bucket, and buckets are concatenated into
+/// texture-identity batches without splitting, so one visual always maps to
+/// a single `[index_start, index_start + index_count)` range. Visuals whose
+/// ranges were already emitted by an earlier visual (duplicate ranges) draw
+/// nothing new and have no record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisualDrawRef {
+    /// Visual id (index into `LevelFile::visuals` / `LevelBounds::visuals`).
+    pub visual: u32,
+    /// Index into [`LevelAssets::batches`].
+    pub batch: u16,
+    /// First index (element of [`WorldMesh::indices`]) of the visual.
+    pub index_start: u32,
+    /// Number of indices emitted for the visual (a multiple of 3).
+    pub index_count: u32,
+}
+
+impl VisualDrawRef {
+    /// One past the last index of this visual.
+    pub fn index_end(&self) -> u32 {
+        self.index_start + self.index_count
+    }
 }
 
 /// Per-vertex-buffer placement inside the merged vertex array.
@@ -325,6 +362,25 @@ struct VisualStats {
     dropped_triangles: u64,
 }
 
+/// Indices one `level` visual emitted into its material bucket: `[offset,
+/// offset + count)` of bucket `key` (before the buckets are merged by
+/// texture identity into the final index buffer).
+struct VisualSpan {
+    visual: u32,
+    key: String,
+    offset: u32,
+    count: u32,
+}
+
+/// Result of [`build_indices_by_material`]: merged buckets per material key,
+/// the per-visual emitted spans inside those buckets and the conversion
+/// statistics.
+struct MaterialBuild {
+    buckets: HashMap<String, Vec<u32>>,
+    spans: Vec<VisualSpan>,
+    stats: VisualStats,
+}
+
 /// Material key of one visual: the base texture name of its `level` shader
 /// table entry (`None` for missing/empty entries and for pure lightmap
 /// entries — those visuals are drawn with the shared neutral stub texture).
@@ -348,24 +404,36 @@ fn visual_material_key(level: &LevelFile, visual: &LevelVisual) -> Option<String
 /// material of the first visual that covers it. Visuals are visited in table
 /// order, so the emitted triangles (and their order inside one material) are
 /// exactly those of the former single-material path.
+///
+/// Every emitted piece of a visual is appended to its material bucket in
+/// visual order, so all indices one visual contributes form a single
+/// contiguous span `[offset, offset + count)` of that bucket. The span is
+/// recorded right there (no extra pass over the index data) and mapped onto
+/// the final batches by [`build_visual_draws`].
 fn build_indices_by_material(
     geom: &LevelGeom,
     level: &LevelFile,
     slots: &[Option<VbSlot>],
     report: &mut Vec<String>,
-) -> (HashMap<String, Vec<u32>>, VisualStats) {
+) -> MaterialBuild {
     let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut spans: Vec<VisualSpan> = Vec::new();
     let mut st = VisualStats::default();
     // (vb_id, ib_id) -> covered index intervals of that IB.
     let mut coverage: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
     // shader_id -> material key (`None` = no usable base texture).
     let mut material_of: HashMap<u16, Option<String>> = HashMap::new();
-    for visual in &level.visuals {
+    for (vi, visual) in level.visuals.iter().enumerate() {
         let Some(c) = visual.container else {
             st.no_container += 1;
             continue;
         };
         let vb_id = c.vertex.id as usize;
+        // `FVisual::Render` draws with `BaseVertexIndex = c.vertex.base`
+        // (`Render(TRIANGLELIST, vBase, ...)`): the index buffer stores
+        // indices relative to the visual's vertex slice, so the world vertex
+        // of raw index `i` is `c.vertex.base + i`.
+        let vbase = c.vertex.base as u32;
         let ib_id = c.index.id as usize;
         let (Some(Some(slot)), Some(ib)) = (slots.get(vb_id), geom.index_buffers.get(ib_id)) else {
             st.invalid += 1;
@@ -406,7 +474,8 @@ fn build_indices_by_material(
                 .or_insert_with(|| visual_material_key(level, visual))
                 .clone()
                 .unwrap_or_default();
-            let bucket = buckets.entry(key).or_default();
+            let bucket = buckets.entry(key.clone()).or_default();
+            let before = bucket.len() as u32;
             for (ps, pe) in pieces {
                 // Keep every emitted piece aligned on whole triangles of this range.
                 let ps = ps + (3 - (ps - start) % 3) % 3;
@@ -416,9 +485,9 @@ fn build_indices_by_material(
                 }
                 let raw = &ib.raw[ps * 2..pe * 2];
                 for tri in raw.chunks_exact(6) {
-                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
-                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
-                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32;
+                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32 + vbase;
+                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32 + vbase;
+                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32 + vbase;
                     if a < slot.count && b < slot.count && cc < slot.count {
                         bucket.push(slot.base + a);
                         bucket.push(slot.base + b);
@@ -428,6 +497,15 @@ fn build_indices_by_material(
                         st.dropped_triangles += 1;
                     }
                 }
+            }
+            let after = bucket.len() as u32;
+            if after > before {
+                spans.push(VisualSpan {
+                    visual: vi as u32,
+                    key,
+                    offset: before,
+                    count: after - before,
+                });
             }
         }
         st.used += 1;
@@ -443,7 +521,52 @@ fn build_indices_by_material(
         "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {})",
         st.requested_indices, st.emitted_indices, st.duplicate_ranges, st.dropped_triangles
     ));
-    (buckets, st)
+    MaterialBuild {
+        buckets,
+        spans,
+        stats: st,
+    }
+}
+
+/// Maps the visual -> material-bucket spans onto the merged index buffer.
+///
+/// `keys` are the material keys in the deterministic order their texture
+/// identity groups were assembled in; `key_offsets[ki]` is where key
+/// `keys[ki]`'s indices start inside its identity group, `key_identities[ki]`
+/// the identity of that key and `identity_final` the `(batch, base)` of every
+/// identity in the final index buffer. The result is sorted by visual id,
+/// with one [`VisualDrawRef`] per visual that emitted indices.
+fn build_visual_draws(
+    spans: &[VisualSpan],
+    keys: &[&String],
+    key_offsets: &[u32],
+    key_identities: &[String],
+    identity_final: &HashMap<String, (u16, u32)>,
+) -> Vec<VisualDrawRef> {
+    let mut key_pos: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for (ki, k) in keys.iter().enumerate() {
+        key_pos.insert(k.as_str(), ki);
+    }
+    let mut out: Vec<VisualDrawRef> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let Some(&ki) = key_pos.get(span.key.as_str()) else {
+            continue;
+        };
+        let Some(&(batch, base)) = identity_final.get(&key_identities[ki]) else {
+            continue;
+        };
+        let Some(&key_off) = key_offsets.get(ki) else {
+            continue;
+        };
+        out.push(VisualDrawRef {
+            visual: span.visual,
+            batch,
+            index_start: base + key_off + span.offset,
+            index_count: span.count,
+        });
+    }
+    out.sort_unstable_by_key(|v| v.visual);
+    out
 }
 
 /// Fallback: pair each vertex buffer with the index buffer of the same id and
@@ -654,12 +777,15 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     // --- indices, grouped by material (base texture) ------------------------
     let t4 = Instant::now();
     let mut material_indices: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut visual_spans: Vec<VisualSpan> = Vec::new();
+    let visual_draws: Vec<VisualDrawRef>;
     let mut visual_emitted: u64 = 0;
     if let Some(level) = &level_file {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
-        let (buckets, stats) = build_indices_by_material(&geom, level, &slots, &mut report);
-        material_indices = buckets;
-        visual_emitted = stats.emitted_indices;
+        let build = build_indices_by_material(&geom, level, &slots, &mut report);
+        material_indices = build.buckets;
+        visual_spans = build.spans;
+        visual_emitted = build.stats.emitted_indices;
     }
     if material_indices.values().all(|v| v.is_empty()) {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices_pairs");
@@ -770,6 +896,8 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         let parallel_ms = t_parallel.elapsed().as_secs_f64() * 1000.0;
 
         let mut unique_texture: Vec<Option<u32>> = vec![None; unique_paths.len()];
+        // Offset of each key's indices inside its texture identity group.
+        let mut key_offsets: Vec<u32> = Vec::with_capacity(keys.len());
         for (ki, key) in keys.iter().enumerate() {
             let identity = key_identity[ki].clone();
             let tex_index = if identity.is_empty() {
@@ -807,10 +935,9 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
                 }
             };
             identity_texture.entry(identity.clone()).or_insert(tex_index);
-            identity_indices
-                .entry(identity)
-                .or_default()
-                .extend_from_slice(&material_indices[key.as_str()]);
+            let group = identity_indices.entry(identity).or_default();
+            key_offsets.push(group.len() as u32);
+            group.extend_from_slice(&material_indices[key.as_str()]);
         }
         // Largest batches first (early Z), then by texture identity.
         let mut identities: Vec<(String, u32)> = identity_indices
@@ -818,16 +945,32 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
             .map(|(id, v)| (id.clone(), v.len() as u32))
             .collect();
         identities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        // Texture identity -> (batch index, base of its indices in `indices`).
+        let mut identity_final: HashMap<String, (u16, u32)> = HashMap::new();
         for (identity, count) in &identities {
             let tex_index = identity_texture.get(identity).copied().unwrap_or(0);
             let start = indices.len() as u32;
+            if batches.len() > u16::MAX as usize {
+                return Err(format!(
+                    "level '{level_name}': too many material batches for the visual draw map"
+                ));
+            }
+            let batch_index = batches.len() as u16;
             indices.extend_from_slice(&identity_indices[identity]);
             batches.push(MaterialBatch {
                 index_start: start,
                 index_count: *count,
                 texture: tex_index,
             });
+            identity_final.insert(identity.clone(), (batch_index, start));
         }
+        visual_draws = build_visual_draws(
+            &visual_spans,
+            &keys,
+            &key_offsets,
+            &key_identity,
+            &identity_final,
+        );
         let textures_ms = t5.elapsed().as_secs_f64() * 1000.0;
         // The batching must not lose any triangle of the single-material path.
         if visual_emitted > 0 && indices.len() as u64 != visual_emitted {
@@ -835,6 +978,16 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
                 "level '{level_name}': material batching lost geometry ({} indices vs {} emitted by the visual path)",
                 indices.len(),
                 visual_emitted
+            ));
+        }
+        // ...and the visual -> segment map must cover the merged index buffer
+        // exactly once (no lost or duplicated indices).
+        let mapped_indices: u64 = visual_draws.iter().map(|v| v.index_count as u64).sum();
+        if visual_emitted > 0 && mapped_indices != indices.len() as u64 {
+            return Err(format!(
+                "level '{level_name}': visual draw map covers {} of {} indices",
+                mapped_indices,
+                indices.len()
             ));
         }
         let (shader_entries, shader_valid) = level_file
@@ -937,6 +1090,37 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     }
     drop(geom);
     drop(material_indices);
+    // --- world bounds of the visual table (R-1 frustum culling) ----------
+    let bounds = match &level_file {
+        Some(level) => {
+            let t = Instant::now();
+            let lb = {
+                let _z = gwe_profiler::zone!("assets/load_level/bounds");
+                LevelBounds::compute(level)
+            };
+            report.push(format!(
+                "bounds: {} visuals, {} sectors | {} without usable bounds, {} sectorless, {} shared | {} triangles | {:.1} ms",
+                lb.visuals.len(),
+                lb.sectors.len(),
+                lb.no_bounds_visuals,
+                lb.sectorless_visuals,
+                lb.shared_visuals,
+                lb.total_triangles,
+                t.elapsed().as_secs_f64() * 1000.0
+            ));
+            lb
+        }
+        None => LevelBounds::default(),
+    };
+    let mapped_indices: u64 = visual_draws.iter().map(|v| v.index_count as u64).sum();
+    report.push(format!(
+        "visual draw map: {} visuals -> {} index ranges covering {} of {} indices in {} batches",
+        visual_draws.len(),
+        visual_draws.len(),
+        mapped_indices,
+        mesh.indices.len(),
+        batches.len()
+    ));
     drop(level_file);
 
     // --- level.cform (AABB for the camera) ---------------------------------
@@ -1000,6 +1184,8 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         texture,
         textures,
         batches,
+        visuals: visual_draws,
+        bounds,
         focus,
         report,
     })
@@ -1263,7 +1449,9 @@ mod tests {
             ..Default::default()
         };
         let mut report = Vec::new();
-        let (buckets, stats) = build_indices_by_material(&geom, &level, &slots, &mut report);
+        let build = build_indices_by_material(&geom, &level, &slots, &mut report);
+        let buckets = &build.buckets;
+        let stats = &build.stats;
         assert_eq!(stats.emitted_indices, 9, "three triangles emitted");
         assert_eq!(buckets[&"crete\\crete_a".to_string()], vec![100, 101, 102]);
         assert_eq!(buckets[&"mtl\\tile_b".to_string()], vec![101, 102, 100]);
@@ -1271,5 +1459,187 @@ mod tests {
         assert_eq!(buckets[&String::new()], vec![100, 102, 101]);
         let total: usize = buckets.values().map(|v| v.len()).sum();
         assert_eq!(total as u64, stats.emitted_indices);
+        // One span per visual that emitted triangles: the duplicate (visual 2
+        // re-references visual 0's range) emits nothing and has no span.
+        let spans: Vec<(u32, &str, u32, u32)> = build
+            .spans
+            .iter()
+            .map(|s| (s.visual, s.key.as_str(), s.offset, s.count))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (0, "crete\\crete_a", 0, 3),
+                (1, "mtl\\tile_b", 0, 3),
+                (3, "", 0, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn visual_spans_map_onto_merged_identity_batches() {
+        // Same material keys as `load` (sorted): "" < crete < tile_b. The ""
+        // and crete keys share texture identity "a" ("" occupies the first
+        // 3 indices of the group, crete starts at offset 3); tile_b is the
+        // own identity "b".
+        let key_names: Vec<String> = vec![
+            String::new(),
+            "crete\\crete_a".to_string(),
+            "mtl\\tile_b".to_string(),
+        ];
+        let keys: Vec<&String> = key_names.iter().collect();
+        let key_offsets = vec![0u32, 3, 0];
+        let key_identities = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        let mut identity_final: HashMap<String, (u16, u32)> = HashMap::new();
+        identity_final.insert("b".to_string(), (0u16, 0u32));
+        identity_final.insert("a".to_string(), (1u16, 100u32));
+        let spans = vec![
+            VisualSpan {
+                visual: 3,
+                key: String::new(),
+                offset: 0,
+                count: 6,
+            },
+            VisualSpan {
+                visual: 0,
+                key: "crete\\crete_a".to_string(),
+                offset: 3,
+                count: 9,
+            },
+            VisualSpan {
+                visual: 1,
+                key: "mtl\\tile_b".to_string(),
+                offset: 0,
+                count: 3,
+            },
+            // Unknown key: skipped, never panics.
+            VisualSpan {
+                visual: 4,
+                key: "missing".to_string(),
+                offset: 0,
+                count: 3,
+            },
+        ];
+        let draws = build_visual_draws(
+            &spans,
+            &keys,
+            &key_offsets,
+            &key_identities,
+            &identity_final,
+        );
+        // Sorted by visual id; absolute index ranges in the merged IB.
+        assert_eq!(
+            draws,
+            vec![
+                VisualDrawRef {
+                    visual: 0,
+                    batch: 1,
+                    index_start: 100 + 3 + 3,
+                    index_count: 9,
+                },
+                VisualDrawRef {
+                    visual: 1,
+                    batch: 0,
+                    index_start: 0,
+                    index_count: 3,
+                },
+                VisualDrawRef {
+                    visual: 3,
+                    batch: 1,
+                    index_start: 100,
+                    index_count: 6,
+                },
+            ]
+        );
+        assert_eq!(draws[0].index_end(), 115);
+        // Adjacent ranges in batch 1: visual 3 [100,106) and visual 0 [106,115).
+        assert_eq!(draws[2].index_end(), draws[0].index_start);
+    }
+
+    /// Real-level check of the visual -> segment map: the ranges cover every
+    /// index of the merged IB exactly once (no gaps/overlaps inside a batch)
+    /// and point inside their material batch. Skipped without game data.
+    fn check_real_level_draw_map(name: &str) {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT).exists() {
+            eprintln!("skip: {ROOT} is not present");
+            return;
+        }
+        if !std::path::Path::new(ROOT)
+            .join("levels")
+            .join(name)
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: level '{name}' is not present");
+            return;
+        }
+        let a = load(ROOT, Some(name)).unwrap_or_else(|e| panic!("load {name}: {e}"));
+        assert!(!a.batches.is_empty(), "{name}: no batches");
+        assert!(!a.visuals.is_empty(), "{name}: visual draw map is empty");
+        assert!(
+            a.bounds.visuals.len() >= a.visuals.len(),
+            "{name}: bounds {} < mapped visuals {}",
+            a.bounds.visuals.len(),
+            a.visuals.len()
+        );
+        assert_eq!(a.bounds.no_bounds_visuals, 0, "{name}: every visual has bounds");
+        assert!(
+            a.visuals.windows(2).all(|w| w[0].visual < w[1].visual),
+            "{name}: visuals sorted and unique"
+        );
+        let total: u64 = a.visuals.iter().map(|v| v.index_count as u64).sum();
+        assert_eq!(
+            total,
+            a.mesh.indices.len() as u64,
+            "{name}: visual ranges must cover the merged IB exactly once"
+        );
+        assert!(
+            a.visuals.iter().all(|v| (v.visual as usize) < a.bounds.visuals.len()),
+            "{name}: visual ids inside the bounds table"
+        );
+        let mut per_batch: Vec<Vec<(u32, u32)>> = vec![Vec::new(); a.batches.len()];
+        for v in &a.visuals {
+            let b = &a.batches[v.batch as usize];
+            assert!(v.index_count > 0 && v.index_count % 3 == 0, "{name}: visual {} count {}", v.visual, v.index_count);
+            assert!(v.index_start % 3 == 0, "{name}: visual {} start {}", v.visual, v.index_start);
+            assert!(
+                v.index_start >= b.index_start && v.index_end() <= b.index_start + b.index_count,
+                "{name}: visual {} range {}..{} outside batch {} ({}..{})",
+                v.visual,
+                v.index_start,
+                v.index_end(),
+                v.batch,
+                b.index_start,
+                b.index_start + b.index_count
+            );
+            per_batch[v.batch as usize].push((v.index_start, v.index_end()));
+        }
+        for (bi, ranges) in per_batch.iter_mut().enumerate() {
+            ranges.sort_unstable();
+            let b = &a.batches[bi];
+            let mut cur = b.index_start;
+            for &(s, e) in ranges.iter() {
+                assert_eq!(s, cur, "{name}: batch {bi} gap/overlap at {s} (expected {cur})");
+                cur = e;
+            }
+            assert_eq!(
+                cur,
+                b.index_start + b.index_count,
+                "{name}: batch {bi} tail not covered"
+            );
+        }
+        eprintln!(
+            "{name}: {} visuals mapped over {} batches, {} indices",
+            a.visuals.len(),
+            a.batches.len(),
+            total
+        );
+    }
+
+    #[test]
+    fn real_level_visual_draw_map_matches_index_buffer() {
+        check_real_level_draw_map("factory");
+        check_real_level_draw_map("labx8");
     }
 }

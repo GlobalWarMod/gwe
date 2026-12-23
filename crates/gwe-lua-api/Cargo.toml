@@ -10,6 +10,15 @@ gwe-assets = { path = "../gwe-assets" }
 gwe-profiler = { path = "../gwe-profiler" }
 gwe-script = { path = "../gwe-script" }
 gwe-script-lua = { path = "../gwe-script-lua" }
+gwe-ui = { path = "../gwe-ui" }
 env_logger = "0.11"
 log = "0.4"
 thiserror = "2"
+
+[[bin]]
+name = "lua_api_demo"
+path = "src/bin/lua_api_demo.rs"
+
+[[bin]]
+name = "ui_lua_bench"
+path = "src/bin/ui_lua_bench.rs"

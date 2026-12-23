@@ -56,7 +56,10 @@
 //! (individual NPC state, inventory, economy, offline tasks/quests, trade),
 //! scripted smart terrain schemes (`xr_logic`, `[exclusive]` job logic,
 //! `[respawn@...]` logic, `[spawn_monsters]` scripts), squad relations and
-//! combat, faction warfare, story ids, save/load of the world state.
+//! combat, faction warfare, story ids. Mutable world state is exportable and
+//! restorable via [`AlifeWorld::export_state`] / [`AlifeWorld::import_state`]
+//! (terrains, squads, config, counters); the on-disk container is owned by
+//! the snapshot layer.
 //! Positions of non-`CSE_Abstract` class data in spawn packets (inventory,
 //! shape, custom data) are ignored; only the common spawn packet head is
 //! parsed.
@@ -76,8 +79,8 @@ pub use game_graph::{
 };
 pub use loader::{GraphSource, LevelDataset, LoadTimings, ALL_SPAWN_PATH, LOCAL_GRAPH_NEIGHBORS};
 pub use sim::{
-    AlifeConfig, AlifeStats, AlifeWorld, MemberId, SmartTerrain, Squad, SquadId, SquadSpec,
-    SquadState, TerrainId, TerrainSpec, VertexId,
+    AlifeConfig, AlifeStats, AlifeWorld, AlifeWorldState, MemberId, SmartTerrain, Squad, SquadId,
+    SquadSpec, SquadState, TerrainId, TerrainSpec, VertexId,
 };
 pub use smart::{
     load_all_defs, load_level_terrains, LevelTerrainsStats, SmartTerrainDef, DEFAULT_MAX_POPULATION,

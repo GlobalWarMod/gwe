@@ -67,6 +67,40 @@ pub struct BodyId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CharacterId(pub u32);
 
+/// Complete kinematic state of a character controller needed to resume its
+/// movement bit-exactly after a restore.
+///
+/// The horizontal velocity is supplied again on every move, so the state kept
+/// between moves is the capsule-centre position, the accumulated vertical
+/// velocity along the controller's `up` axis and the grounded flag. Backends
+/// that only implement [`PhysicsWorld::set_character_position`] lose the
+/// vertical velocity and grounded state (the default trait fallback).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterState {
+    /// Capsule-centre world position.
+    pub position: Vec3,
+    /// Accumulated vertical velocity along the controller's `up` axis (m/s).
+    pub vertical_velocity: f32,
+    /// Whether the character rested on walkable ground after its last move.
+    pub grounded: bool,
+}
+
+impl CharacterState {
+    /// Convenience constructor (`position`, `vertical_velocity`, `grounded`).
+    pub const fn new(position: Vec3, vertical_velocity: f32, grounded: bool) -> Self {
+        Self {
+            position,
+            vertical_velocity,
+            grounded,
+        }
+    }
+
+    /// Whether every numeric field is finite.
+    pub fn is_finite(&self) -> bool {
+        self.position.is_finite() && self.vertical_velocity.is_finite()
+    }
+}
+
 /// Error returned by fallible [`PhysicsWorld`] operations.
 ///
 /// Errors are returned by value; no operation panics on invalid input.
@@ -834,6 +868,39 @@ pub trait PhysicsWorld {
 
     /// Returns whether the character was grounded after its last move.
     fn character_grounded(&self, id: CharacterId) -> Option<bool>;
+
+    /// Returns the full movement state of a character (position, vertical
+    /// velocity, grounded flag), or `None` for unknown ids.
+    ///
+    /// The default implementation reports a zero vertical velocity (backends
+    /// that do not track it); override it to support bit-exact restore.
+    fn character_state(&self, id: CharacterId) -> Option<CharacterState> {
+        let position = self.character_position(id)?;
+        Some(CharacterState {
+            position,
+            vertical_velocity: 0.0,
+            grounded: self.character_grounded(id).unwrap_or(false),
+        })
+    }
+
+    /// Restores a character state captured by [`Self::character_state`]
+    /// (position, accumulated vertical velocity and grounded flag).
+    ///
+    /// The default fallback only repositions the character through
+    /// [`Self::set_character_position`], which resets the vertical velocity
+    /// and grounded flag in backends that track them.
+    fn set_character_state(
+        &mut self,
+        id: CharacterId,
+        state: &CharacterState,
+    ) -> Result<(), PhysicsError> {
+        if !state.is_finite() {
+            return Err(PhysicsError::InvalidArgument(
+                "character state must be finite",
+            ));
+        }
+        self.set_character_position(id, state.position)
+    }
 
     /// Teleports a character to `position` (capsule center) and resets vertical velocity.
     fn set_character_position(

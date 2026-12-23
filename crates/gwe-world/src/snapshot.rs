@@ -36,7 +36,12 @@
 /// Container magic (`GWESNAP\0`).
 pub const MAGIC: [u8; 8] = *b"GWESNAP\0";
 /// Current format version written by [`encode_container`].
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// * `1` — initial container (wave 9).
+/// * `2` — the `Sim` section stores the full physics character state
+///   (position, vertical velocity, grounded) and the `Alife` section stores
+///   the full offline ALife world state; version 1 snapshots are rejected.
+pub const FORMAT_VERSION: u32 = 2;
 /// Header flag: the world sim ran with the offline ALife bridge.
 pub const FLAG_ALIFE: u32 = 1;
 /// Header flag: the world sim ran with the Lua mod bridge.
@@ -716,11 +721,12 @@ mod tests {
         bad[0] = b'X';
         assert_eq!(parse_container(&bad), Err(SnapshotError::BadMagic));
         // Version is validated before the checksum, so patching it is enough.
-        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let next = FORMAT_VERSION + 1;
+        bytes[8..12].copy_from_slice(&next.to_le_bytes());
         assert_eq!(
             parse_container(&bytes),
             Err(SnapshotError::UnsupportedVersion {
-                found: 2,
+                found: next,
                 supported: FORMAT_VERSION
             })
         );

@@ -29,9 +29,9 @@ use std::collections::HashMap;
 
 use gwe_physics::{
     BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId,
-    CharacterMoveOutcome, CharacterMoveRequest, ColliderShape, ControllerMode, MoveCollision,
-    MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3, Velocity,
-    WorldStats, BATCH_MAX_COLLISIONS,
+    CharacterMoveOutcome, CharacterMoveRequest, CharacterState, ColliderShape, ControllerMode,
+    MoveCollision, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3,
+    Velocity, WorldStats, BATCH_MAX_COLLISIONS,
 };
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::{QueryDispatcher, Ray};
@@ -1307,6 +1307,42 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
     fn character_grounded(&self, id: CharacterId) -> Option<bool> {
         self.characters.get(&id).map(|c| c.grounded)
+    }
+
+    fn character_state(&self, id: CharacterId) -> Option<CharacterState> {
+        self.characters.get(&id).map(|c| CharacterState {
+            position: from_vec(c.position),
+            vertical_velocity: c.vertical_velocity,
+            grounded: c.grounded,
+        })
+    }
+
+    fn set_character_state(
+        &mut self,
+        id: CharacterId,
+        state: &CharacterState,
+    ) -> Result<(), PhysicsError> {
+        if !state.is_finite() {
+            return Err(PhysicsError::InvalidArgument(
+                "character state must be finite",
+            ));
+        }
+        let ch = self
+            .characters
+            .get_mut(&id)
+            .ok_or(PhysicsError::InvalidCharacter(id))?;
+        ch.position = to_vec(state.position);
+        ch.velocity = Vector::ZERO;
+        ch.vertical_velocity = state.vertical_velocity;
+        ch.grounded = state.grounded;
+        ch.sliding = false;
+        let body_handle = ch.body;
+        if let Some(rb) = self.bodies.get_mut(body_handle) {
+            // `set_position` updates both the current and the next kinematic pose,
+            // so the following `step` keeps the query body exactly here.
+            rb.set_position(Pose::from_translation(ch.position), true);
+        }
+        Ok(())
     }
 
     fn set_character_position(

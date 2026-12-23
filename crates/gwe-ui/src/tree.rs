@@ -909,6 +909,20 @@ impl UiTree {
         true
     }
 
+    /// Show or hide a node at runtime (affects layout visibility and hit
+    /// testing; marks the node dirty so the cached layout recomputes).
+    /// Additive helper used by the Lua bindings (`gwe.ui.set_visible`).
+    pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
+        let node = &mut self.nodes[id.index()];
+        if node.visible == visible {
+            return false;
+        }
+        node.visible = visible;
+        self.touch(id);
+        true
+    }
+
+
     pub fn set_list_items(&mut self, id: NodeId, items: Vec<String>) -> bool {
         let Some(l) = (match &mut self.nodes[id.index()].kind {
             NodeKind::VirtualList(l) => Some(l),

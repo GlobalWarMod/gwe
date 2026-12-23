@@ -1422,6 +1422,7 @@ dependencies = [
  "gwe-profiler",
  "gwe-script",
  "gwe-script-lua",
+ "gwe-ui",
  "log",
  "thiserror 2.0.23",
 ]

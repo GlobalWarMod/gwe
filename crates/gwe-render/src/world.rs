@@ -279,6 +279,33 @@ impl MaterialBatch {
     }
 }
 
+/// One visible index range of the uploaded world mesh for a single view
+/// (`R-1` frustum culling): a drawable sub-range of a material batch drawn
+/// with `textures[texture]`.
+///
+/// Unlike [`MaterialBatch`] (one range per base texture, the full batch) a
+/// view may draw several disjoint ranges of one batch and skip invisible
+/// geometry entirely; the list is passed to [`crate::Renderer::set_world_view_ranges`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WorldDrawRange {
+    /// First index (element of [`WorldMesh::indices`]) of this range.
+    pub index_start: u32,
+    /// Number of indices of this range (a multiple of 3 for triangle lists).
+    pub index_count: u32,
+    /// Index into the texture list passed with the mesh.
+    pub texture: u32,
+}
+
+impl WorldDrawRange {
+    /// Checks that the range lies inside an index buffer of `index_len`
+    /// indices and points at an existing texture of `texture_count`.
+    pub fn is_valid_for(&self, index_len: usize, texture_count: usize) -> bool {
+        self.index_count > 0
+            && (self.index_start as usize) + (self.index_count as usize) <= index_len
+            && (self.texture as usize) < texture_count
+    }
+}
+
 /// Summary of what the renderer uploaded for the world mesh.
 #[derive(Clone, Debug, Default)]
 pub struct WorldStats {

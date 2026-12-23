@@ -498,3 +498,82 @@ fn add_squad_panics_on_zero_members() {
     let mut world = AlifeWorld::new(graph, AlifeConfig::default());
     world.add_squad(squad("stalker", 0, 0, 1.0));
 }
+
+#[test]
+fn export_import_state_roundtrip_and_continuation() {
+    let config = AlifeConfig {
+        dwell_time: 2.0,
+        idle_retry_time: 1.0,
+        default_speed: 10.0,
+        online_radius: 25.0,
+        path_capacity: 0,
+    };
+    let build = |cfg: AlifeConfig| {
+        let mut w = AlifeWorld::new(line_graph(), cfg);
+        w.add_terrain(terrain("t0", 2, 5, [20.0, 0.0, 0.0]));
+        w.add_terrain(terrain("t1", 3, 5, [30.0, 0.0, 0.0]));
+        w.add_squad(squad("stalker", 4, 0, 10.0));
+        w.add_squad(squad("bandit", 4, 0, 7.5));
+        w.set_online_center([10.0, 0.0, 0.0]);
+        w
+    };
+    let mut a = build(config.clone());
+    for _ in 0..17 {
+        a.tick(0.5);
+    }
+    let state = a.export_state();
+    assert_eq!(state, a.export_state(), "export is pure");
+    assert_eq!(state.stats.ticks, 17);
+    assert!(state.stats.movements_started > 0);
+
+    let mut b = build(config.clone());
+    b.tick(1.0);
+    b.import_state(&state).expect("valid state imports");
+    assert_eq!(b.export_state(), state, "roundtrip is exact");
+    assert_eq!(b.stats(), a.stats());
+
+    // Continuation: both worlds advance identically after the restore.
+    for _ in 0..80 {
+        a.tick(0.5);
+        b.tick(0.5);
+    }
+    assert_eq!(a.stats(), b.stats());
+    assert_eq!(a.squads().len(), b.squads().len());
+    for (sa, sb) in a.squads().iter().zip(b.squads().iter()) {
+        assert_eq!(sa.id, sb.id);
+        assert_eq!(sa.state, sb.state);
+        assert_eq!(sa.terrain, sb.terrain);
+        assert_eq!(sa.target, sb.target);
+        assert_eq!(sa.path, sb.path);
+        assert_eq!(sa.path_index, sb.path_index);
+        assert_eq!(sa.edge_progress.to_bits(), sb.edge_progress.to_bits());
+        assert_eq!(sa.position.map(f32::to_bits), sb.position.map(f32::to_bits));
+        assert_eq!(sa.vertex, sb.vertex);
+        assert_eq!(sa.online, sb.online);
+        assert_eq!(sa.dwell_remaining.to_bits(), sb.dwell_remaining.to_bits());
+    }
+    for (ta, tb) in a.terrains().iter().zip(b.terrains().iter()) {
+        assert_eq!(ta.occupants, tb.occupants);
+        assert_eq!(ta.reserved, tb.reserved);
+        assert_eq!(ta.squads, tb.squads);
+    }
+
+    // Invalid states are rejected and leave the world untouched.
+    let before = b.export_state();
+    let mut bad = before.clone();
+    bad.squads[0].vertex = 999;
+    assert!(b.import_state(&bad).is_err());
+    assert_eq!(b.export_state(), before);
+    let mut bad = before.clone();
+    bad.terrains[0].squads.push(77);
+    assert!(b.import_state(&bad).is_err());
+    assert_eq!(b.export_state(), before);
+    let mut bad = before.clone();
+    bad.total_agents += 1;
+    assert!(b.import_state(&bad).is_err());
+    assert_eq!(b.export_state(), before);
+    let mut bad = before.clone();
+    bad.online_center = Some([f32::NAN, 0.0, 0.0]);
+    assert!(b.import_state(&bad).is_err());
+    assert_eq!(b.export_state(), before);
+}

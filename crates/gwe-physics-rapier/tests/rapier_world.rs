@@ -1458,3 +1458,130 @@ fn batch_move_handles_a_crowd_and_reports_wall_collisions() {
         }
     }
 }
+
+#[test]
+fn character_state_roundtrip_and_validation() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let ch = world
+        .create_character(&CharacterControllerDesc::human(Vec3::new(0.0, 0.93, 0.0)))
+        .unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+    let standing = world.character_state(ch).expect("character state");
+    assert!(standing.grounded);
+    assert!(standing.vertical_velocity == 0.0, "vv = {}", standing.vertical_velocity);
+    assert!(matches!(
+        world.set_character_state(gwe_physics::CharacterId(999), &standing),
+        Err(PhysicsError::InvalidCharacter(_))
+    ));
+    assert!(world.character_state(gwe_physics::CharacterId(999)).is_none());
+    let bad = gwe_physics::CharacterState::new(Vec3::new(f32::NAN, 0.0, 0.0), 0.0, false);
+    assert!(matches!(
+        world.set_character_state(ch, &bad),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    // Jump and take an airborne state mid-flight.
+    assert!(world.jump_character(ch).unwrap());
+    for _ in 0..4 {
+        world.move_character(ch, Vec3::new(1.0, 0.0, 0.0), DT).unwrap();
+        world.step(DT);
+    }
+    let airborne = world.character_state(ch).expect("airborne state");
+    assert!(!airborne.grounded);
+    assert!(airborne.vertical_velocity.is_finite());
+    // Move further away, then restore the captured airborne state bit-exactly.
+    for _ in 0..20 {
+        world.move_character(ch, Vec3::new(-2.0, 0.0, 0.0), DT).unwrap();
+        world.step(DT);
+    }
+    world.set_character_state(ch, &airborne).unwrap();
+    let restored = world.character_state(ch).expect("restored state");
+    assert_eq!(restored.position.x.to_bits(), airborne.position.x.to_bits());
+    assert_eq!(restored.position.y.to_bits(), airborne.position.y.to_bits());
+    assert_eq!(restored.position.z.to_bits(), airborne.position.z.to_bits());
+    assert_eq!(
+        restored.vertical_velocity.to_bits(),
+        airborne.vertical_velocity.to_bits()
+    );
+    assert_eq!(restored.grounded, airborne.grounded);
+}
+
+#[test]
+fn character_state_restore_continues_bit_exact() {
+    for mode in [ControllerMode::Fast, ControllerMode::Full] {
+        let mut a = RapierPhysicsWorld::new();
+        add_flat_ground(&mut a);
+        a.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.5, 4.0))
+                .at(Vec3::new(4.0, 0.5, 0.0))
+                .with_material(0.9, 0.0),
+        )
+        .unwrap();
+        let mut desc = CharacterControllerDesc::human(Vec3::new(0.0, 0.93, 0.0));
+        desc.mode = mode;
+        let ca = a.create_character(&desc).unwrap();
+        a.step(DT);
+        for _ in 0..10 {
+            a.move_character(ca, Vec3::ZERO, DT).unwrap();
+            a.step(DT);
+        }
+        // Jump into the air and move horizontally before the branch point.
+        assert!(a.jump_character(ca).unwrap());
+        for _ in 0..5 {
+            a.move_character(ca, Vec3::new(2.5, 0.0, 0.3), DT).unwrap();
+            a.step(DT);
+        }
+        let snapshot = a.character_state(ca).unwrap();
+        assert!(!snapshot.grounded, "mode {mode:?}: expected airborne state");
+
+        // Independent world B with identical static geometry, restored at the
+        // same branch point (including the broad-phase `step` the snapshot
+        // loader performs).
+        let mut b = RapierPhysicsWorld::new();
+        add_flat_ground(&mut b);
+        b.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.5, 4.0))
+                .at(Vec3::new(4.0, 0.5, 0.0))
+                .with_material(0.9, 0.0),
+        )
+        .unwrap();
+        let cb = b.create_character(&desc).unwrap();
+        b.step(DT);
+        b.set_character_state(cb, &snapshot).unwrap();
+        b.step(DT);
+
+        // Continue both with the same inputs over ground contact, obstacle hit
+        // and a second jump: every state and move result must match bit-for-bit.
+        for tick in 0..150 {
+            let vel = Vec3::new(2.5, 0.0, if tick < 60 { 0.3 } else { -0.2 });
+            if tick == 80 {
+                assert_eq!(a.jump_character(ca).unwrap(), b.jump_character(cb).unwrap());
+            }
+            let ra = a.move_character(ca, vel, DT).unwrap();
+            let rb = b.move_character(cb, vel, DT).unwrap();
+            assert_eq!(ra.translation.x.to_bits(), rb.translation.x.to_bits(), "mode {mode:?} tick {tick} tx");
+            assert_eq!(ra.translation.y.to_bits(), rb.translation.y.to_bits(), "mode {mode:?} tick {tick} ty");
+            assert_eq!(ra.translation.z.to_bits(), rb.translation.z.to_bits(), "mode {mode:?} tick {tick} tz");
+            assert_eq!(ra.grounded, rb.grounded, "mode {mode:?} tick {tick} grounded");
+            assert_eq!(ra.sliding_down_slope, rb.sliding_down_slope, "mode {mode:?} tick {tick} sliding");
+            assert_eq!(ra.collisions.len(), rb.collisions.len(), "mode {mode:?} tick {tick} collisions");
+            a.step(DT);
+            b.step(DT);
+            let sa = a.character_state(ca).unwrap();
+            let sb = b.character_state(cb).unwrap();
+            assert_eq!(sa.position.x.to_bits(), sb.position.x.to_bits(), "mode {mode:?} tick {tick} x");
+            assert_eq!(sa.position.y.to_bits(), sb.position.y.to_bits(), "mode {mode:?} tick {tick} y");
+            assert_eq!(sa.position.z.to_bits(), sb.position.z.to_bits(), "mode {mode:?} tick {tick} z");
+            assert_eq!(
+                sa.vertical_velocity.to_bits(),
+                sb.vertical_velocity.to_bits(),
+                "mode {mode:?} tick {tick} vv"
+            );
+            assert_eq!(sa.grounded, sb.grounded, "mode {mode:?} tick {tick} state grounded");
+        }
+    }
+}

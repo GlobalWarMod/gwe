@@ -12,38 +12,40 @@
 //! | 1 | `Sim` | tick, agent count, hz, dt, GOAP plan budget, brain cursor, per-agent record |
 //! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks` |
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions` |
-//! | 4 | `Alife` | ALife presence, bridge counters, `alife_rate` (offline world state is not restorable) |
+//! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
-//! `Goal`, `Agent`), the physics character id/position/grounded flag, the full
-//! [`AgentSim`] state (destination point, walk/path state, RNG, squad label,
-//! speed) and the GOAP brain (goal, plan, step cursor, dirty flag, world state,
-//! LOD tier). All floats are written as raw bit patterns so a load restores
-//! the exact bit state.
+//! `Goal`, `Agent`), the physics character id and full
+//! [`CharacterState`](gwe_physics::CharacterState) (position, accumulated
+//! vertical velocity, grounded flag), the full [`AgentSim`] state (destination
+//! point, walk/path state, RNG, squad label, speed) and the GOAP brain (goal,
+//! plan, step cursor, dirty flag, world state, LOD tier). All floats are
+//! written as raw bit patterns so a load restores the exact bit state.
 //!
 //! # Known limitations (honest scope)
 //!
 //! * **Lua VM**: Lua state cannot be serialized. On load the module is opened
 //!   fresh (`scripts/<module>/main.lua`): module variables, armed timers and
 //!   bridge counters are reset. Events queued by the previous tick are gone.
-//! * **Offline ALife world**: `gwe_alife::AlifeWorld` keeps its squads,
-//!   terrains and stats private with no state setters, so the offline state at
-//!   save time cannot be restored. On load the bridge is rebuilt from the
-//!   assets + fixed seed (initial state), while the bridge's public counters
-//!   and the agents' squad labels / movement state are restored.
-//! * **Physics characters**: the physics contract only exposes
-//!   `set_character_position` (no setter for the character's vertical velocity
-//!   or grounded flag). Characters are re-positioned at their saved capsule
-//!   centres; `grounded`/`vertical_velocity` start from the controller's
-//!   default (standing characters converge to the identical next move; an
-//!   airborne character's fall speed is not restored). Dynamic rigid bodies /
-//!   ragdolls are not part of the world sim; only the static level trimesh and
-//!   the kinematic character capsules exist.
+//! * **Physics characters**: the full character state exposed by the physics
+//!   contract (`position`, `vertical_velocity`, `grounded`) is stored and
+//!   restored through `set_character_state`; on a backend without that method
+//!   the trait fallback degrades to `set_character_position` (loses vertical
+//!   velocity / grounded). Dynamic rigid bodies / ragdolls are not part of the
+//!   world sim; only the static level trimesh and the kinematic character
+//!   capsules exist.
 //! * **`SimConfig` root path** is stored in the header for diagnostics only;
 //!   the level name, agent count, tick rate and ALife/Lua flags are checked on
 //!   load and a mismatch is an error.
+//! * **Offline ALife world**: full state (config, terrains, squads, member
+//!   ids, online centre, stats) is stored in the `Alife` section and imported
+//!   into the freshly built `AlifeWorld` (same routing graph from the level
+//!   assets); the bridge build diagnostics are informational and keep the
+//!   values of the freshly built world.
 
+use gwe_alife::{AlifeConfig, AlifeStats, AlifeWorldState, SmartTerrain, Squad, SquadState};
+use gwe_physics::CharacterState;
 use gwe_world::snapshot::{
     self as container, ParsedSnapshot, Reader, SnapshotError, SnapshotHeader, Writer,
 };
@@ -63,6 +65,9 @@ pub const SECTION_NAV: u32 = 3;
 pub const SECTION_ALIFE: u32 = 4;
 /// Section id of the Lua bridge metadata.
 pub const SECTION_LUA: u32 = 5;
+/// Version of the `Alife` section payload (version 2 added the full offline
+/// world state; container format version 2).
+pub const ALIFE_SECTION_VERSION: u32 = 2;
 
 /// Fixed prefix of the `Sim` section (before the per-agent records).
 // Fixed prefix of the `Sim` section: tick u64, count u64, hz u32, dt f32,
@@ -78,8 +83,7 @@ struct AgentRecord {
     max_hp: f32,
     agent_state: AgentState,
     character: u32,
-    character_position: Vec3,
-    character_grounded: bool,
+    character_state: CharacterState,
     point: Vec3,
     moving: bool,
     stuck_ticks: u32,
@@ -141,6 +145,7 @@ struct AlifeSection {
     bound_agents: u32,
     orders_skipped: u64,
     alife_rate: u64,
+    world: Option<AlifeWorldState>,
 }
 
 /// Decoded `Lua` section.
@@ -171,8 +176,7 @@ impl AgentSim {
         &self,
         w: &mut Writer,
         ecs: (CVec3, CVec3, CVec3, u64, f32, f32, AgentState),
-        char_pos: Vec3,
-        char_grounded: bool,
+        char_state: CharacterState,
         brain: &AgentBrain,
         tier: Tier,
     ) {
@@ -196,8 +200,9 @@ impl AgentSim {
             AgentState::Flee => 3,
         });
         w.u32(self.character.0);
-        write_vec3(w, char_pos);
-        w.bool(char_grounded);
+        write_vec3(w, char_state.position);
+        w.f32(char_state.vertical_velocity);
+        w.bool(char_state.grounded);
         write_vec3(w, self.point);
         w.bool(self.moving);
         w.u32(self.stuck_ticks);
@@ -544,6 +549,303 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
     Ok((counters, times, measured_ticks))
 }
 
+fn write_opt_u32(w: &mut Writer, v: Option<u32>) {
+    match v {
+        Some(id) => {
+            w.bool(true);
+            w.u32(id);
+        }
+        None => {
+            w.bool(false);
+            w.u32(0);
+        }
+    }
+}
+
+fn read_opt_u32(r: &mut Reader<'_>, what: &'static str) -> Result<Option<u32>, SnapshotError> {
+    let has = r.bool()?;
+    let value = r.u32()?;
+    if has {
+        Ok(Some(value))
+    } else if value == 0 {
+        Ok(None)
+    } else {
+        Err(SnapshotError::InvalidData(format!(
+            "{what}: absent option carries value {value}"
+        )))
+    }
+}
+
+fn read_pos3(r: &mut Reader<'_>, what: &'static str) -> Result<[f32; 3], SnapshotError> {
+    let x = read_finite(r, what)?;
+    let y = read_finite(r, what)?;
+    let z = read_finite(r, what)?;
+    Ok([x, y, z])
+}
+
+/// Maximum number of list entries accepted from an `Alife` section payload.
+const MAX_ALIFE_LIST: usize = 1_000_000;
+
+fn write_alife_state(w: &mut Writer, state: &AlifeWorldState) {
+    // Config (immutable graph is rebuilt from the level assets).
+    w.f32(state.config.dwell_time);
+    w.f32(state.config.idle_retry_time);
+    w.f32(state.config.default_speed);
+    w.f32(state.config.online_radius);
+    w.u64(state.config.path_capacity as u64);
+    // Terrains.
+    w.u32(state.terrains.len() as u32);
+    for t in &state.terrains {
+        w.u32(t.id);
+        w.str(&t.name);
+        for v in t.position {
+            w.f32(v);
+        }
+        w.u32(t.vertex);
+        w.u32(t.capacity);
+        w.u32(t.occupants);
+        w.u32(t.reserved);
+        w.u32(t.squads.len() as u32);
+        for id in &t.squads {
+            w.u32(*id);
+        }
+        w.bool(t.synthetic);
+    }
+    // Squads.
+    w.u32(state.squads.len() as u32);
+    for q in &state.squads {
+        w.u32(q.id);
+        w.str(&q.faction);
+        w.u32(q.members.len() as u32);
+        for m in &q.members {
+            w.u32(*m);
+        }
+        w.u32(q.member_count);
+        w.f32(q.speed);
+        w.u8(match q.state {
+            SquadState::Idle => 0,
+            SquadState::Moving => 1,
+            SquadState::Occupying => 2,
+        });
+        write_opt_u32(w, q.terrain);
+        write_opt_u32(w, q.target);
+        w.u32(q.path.len() as u32);
+        for v in &q.path {
+            w.u32(*v);
+        }
+        w.u64(q.path_index as u64);
+        w.f32(q.edge_progress);
+        w.bool(q.online);
+        for v in q.position {
+            w.f32(v);
+        }
+        w.u32(q.vertex);
+        w.f32(q.dwell_remaining);
+    }
+    // Member id cursor, totals and online bubble.
+    w.u32(state.next_member);
+    w.u32(state.total_agents);
+    match state.online_center {
+        Some(c) => {
+            w.bool(true);
+            for v in c {
+                w.f32(v);
+            }
+        }
+        None => {
+            w.bool(false);
+            for _ in 0..3 {
+                w.f32(0.0);
+            }
+        }
+    }
+    // Cumulative counters then gauges.
+    for v in [
+        state.stats.ticks,
+        state.stats.movements_started,
+        state.stats.occupations,
+        state.stats.departures,
+        state.stats.target_searches,
+        state.stats.target_failures,
+        state.stats.unreachable_targets,
+        state.stats.online_updates,
+        state.stats.online_switches,
+    ] {
+        w.u64(v);
+    }
+    for v in [
+        state.stats.squads_idle,
+        state.stats.squads_moving,
+        state.stats.squads_occupying,
+        state.stats.squads_online,
+        state.stats.squads_offline,
+        state.stats.agents_online,
+        state.stats.agents_offline,
+    ] {
+        w.u32(v);
+    }
+}
+
+fn read_alife_state(r: &mut Reader<'_>) -> Result<AlifeWorldState, SnapshotError> {
+    let config = AlifeConfig {
+        dwell_time: read_finite(r, "alife dwell_time")?,
+        idle_retry_time: read_finite(r, "alife idle_retry_time")?,
+        default_speed: read_finite(r, "alife default_speed")?,
+        online_radius: read_finite(r, "alife online_radius")?,
+        path_capacity: usize::try_from(r.u64()?).map_err(|_| {
+            SnapshotError::InvalidData("alife path_capacity is out of range".to_owned())
+        })?,
+    };
+    let terrain_len = r.u32()? as usize;
+    if terrain_len > MAX_ALIFE_LIST {
+        return Err(SnapshotError::InvalidData(format!(
+            "Alife section declares {terrain_len} terrains"
+        )));
+    }
+    let mut terrains = Vec::with_capacity(terrain_len.min(4096));
+    for _ in 0..terrain_len {
+        let id = r.u32()?;
+        let name = r.str("alife terrain name")?.to_owned();
+        let position = read_pos3(r, "alife terrain position")?;
+        let vertex = r.u32()?;
+        let capacity = r.u32()?;
+        let occupants = r.u32()?;
+        let reserved = r.u32()?;
+        let squad_len = r.u32()? as usize;
+        if squad_len > MAX_ALIFE_LIST {
+            return Err(SnapshotError::InvalidData(format!(
+                "Alife terrain {id} declares {squad_len} squads"
+            )));
+        }
+        let mut squads = Vec::with_capacity(squad_len.min(1024));
+        for _ in 0..squad_len {
+            squads.push(r.u32()?);
+        }
+        let synthetic = r.bool()?;
+        terrains.push(SmartTerrain {
+            id,
+            name,
+            position,
+            vertex,
+            capacity,
+            occupants,
+            reserved,
+            squads,
+            synthetic,
+        });
+    }
+    let squad_len = r.u32()? as usize;
+    if squad_len > MAX_ALIFE_LIST {
+        return Err(SnapshotError::InvalidData(format!(
+            "Alife section declares {squad_len} squads"
+        )));
+    }
+    let mut squads = Vec::with_capacity(squad_len.min(4096));
+    for _ in 0..squad_len {
+        let id = r.u32()?;
+        let faction = r.str("alife squad faction")?.to_owned();
+        let member_len = r.u32()? as usize;
+        if member_len > MAX_ALIFE_LIST {
+            return Err(SnapshotError::InvalidData(format!(
+                "Alife squad {id} declares {member_len} members"
+            )));
+        }
+        let mut members = Vec::with_capacity(member_len.min(1024));
+        for _ in 0..member_len {
+            members.push(r.u32()?);
+        }
+        let member_count = r.u32()?;
+        let speed = read_finite(r, "alife squad speed")?;
+        let state = match r.u8()? {
+            0 => SquadState::Idle,
+            1 => SquadState::Moving,
+            2 => SquadState::Occupying,
+            other => {
+                return Err(SnapshotError::InvalidData(format!(
+                    "Alife squad {id} has invalid state {other}"
+                )))
+            }
+        };
+        let terrain = read_opt_u32(r, "alife squad terrain")?;
+        let target = read_opt_u32(r, "alife squad target")?;
+        let path_len = r.u32()? as usize;
+        if path_len > MAX_ALIFE_LIST {
+            return Err(SnapshotError::InvalidData(format!(
+                "Alife squad {id} declares {path_len} path vertices"
+            )));
+        }
+        let mut path = Vec::with_capacity(path_len.min(1024));
+        for _ in 0..path_len {
+            path.push(r.u32()?);
+        }
+        let path_index = usize::try_from(r.u64()?).map_err(|_| {
+            SnapshotError::InvalidData(format!("Alife squad {id} path_index is out of range"))
+        })?;
+        let edge_progress = read_finite(r, "alife squad edge_progress")?;
+        let online = r.bool()?;
+        let position = read_pos3(r, "alife squad position")?;
+        let vertex = r.u32()?;
+        let dwell_remaining = read_finite(r, "alife squad dwell_remaining")?;
+        squads.push(Squad {
+            id,
+            faction,
+            members,
+            member_count,
+            speed,
+            state,
+            terrain,
+            target,
+            path,
+            path_index,
+            edge_progress,
+            online,
+            position,
+            vertex,
+            dwell_remaining,
+        });
+    }
+    let next_member = r.u32()?;
+    let total_agents = r.u32()?;
+    let has_center = r.bool()?;
+    let center = read_pos3(r, "alife online centre")?;
+    let online_center = if has_center { Some(center) } else { None };
+    let mut words = [0u64; 9];
+    for w in words.iter_mut() {
+        *w = r.u64()?;
+    }
+    let mut gauges = [0u32; 7];
+    for g in gauges.iter_mut() {
+        *g = r.u32()?;
+    }
+    let stats = AlifeStats {
+        ticks: words[0],
+        movements_started: words[1],
+        occupations: words[2],
+        departures: words[3],
+        target_searches: words[4],
+        target_failures: words[5],
+        unreachable_targets: words[6],
+        online_updates: words[7],
+        online_switches: words[8],
+        squads_idle: gauges[0],
+        squads_moving: gauges[1],
+        squads_occupying: gauges[2],
+        squads_online: gauges[3],
+        squads_offline: gauges[4],
+        agents_online: gauges[5],
+        agents_offline: gauges[6],
+    };
+    Ok(AlifeWorldState {
+        config,
+        terrains,
+        squads,
+        next_member,
+        total_agents,
+        online_center,
+        stats,
+    })
+}
+
 impl WorldSim {
     /// Serialises the complete simulation state into a versioned `GWESNAP`
     /// container (see the module docs for the sections).
@@ -658,19 +960,15 @@ impl WorldSim {
                 .world
                 .get::<Agent>(agent.entity)
                 .ok_or_else(|| missing("Agent"))?;
-            let char_pos = self
+            let char_state = self
                 .physics
-                .character_position(agent.character)
+                .character_state(agent.character)
                 .ok_or_else(|| {
                     SnapshotError::InvalidData(format!(
                         "agent {i} has no physics character {}",
                         agent.character.0
                     ))
                 })?;
-            let char_grounded = self
-                .physics
-                .character_grounded(agent.character)
-                .unwrap_or(false);
             let brain = self
                 .brains
                 .brain(i)
@@ -687,8 +985,7 @@ impl WorldSim {
                     comp.max_hp,
                     comp.state,
                 ),
-                char_pos,
-                char_grounded,
+                char_state,
                 brain,
                 tier,
             );
@@ -716,7 +1013,8 @@ impl WorldSim {
     }
 
     fn encode_alife_section(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(96);
+        let mut w = Writer::with_capacity(256);
+        w.u32(ALIFE_SECTION_VERSION);
         let bridge = self.alife.as_ref();
         w.bool(bridge.is_some());
         w.u64(bridge.map_or(0, |a| a.steps));
@@ -728,6 +1026,9 @@ impl WorldSim {
         w.u32(bridge.map_or(0, |a| a.bound_agents));
         w.u64(bridge.map_or(0, |a| a.orders_skipped));
         w.u64(self.alife_rate);
+        if let Some(bridge) = bridge {
+            write_alife_state(&mut w, &bridge.world.export_state());
+        }
         w.finish()
     }
 
@@ -791,7 +1092,13 @@ impl WorldSim {
                 )));
             }
             let character_position = read_vec3(&mut r, "character position")?;
+            let character_vertical_velocity = read_finite(&mut r, "character vertical velocity")?;
             let character_grounded = r.bool()?;
+            let character_state = CharacterState::new(
+                character_position,
+                character_vertical_velocity,
+                character_grounded,
+            );
             let point = read_vec3(&mut r, "agent destination point")?;
             let moving = r.bool()?;
             let stuck_ticks = r.u32()?;
@@ -908,8 +1215,7 @@ impl WorldSim {
                 max_hp,
                 agent_state,
                 character,
-                character_position,
-                character_grounded,
+                character_state,
                 point,
                 moving,
                 stuck_ticks,
@@ -997,6 +1303,12 @@ impl WorldSim {
 
     fn decode_alife_section(&self, data: &[u8]) -> Result<AlifeSection, SnapshotError> {
         let mut r = Reader::new(data);
+        let version = r.u32()?;
+        if version != ALIFE_SECTION_VERSION {
+            return Err(SnapshotError::InvalidData(format!(
+                "unsupported Alife section version {version} (expected {ALIFE_SECTION_VERSION})"
+            )));
+        }
         let enabled = r.bool()?;
         let steps = r.u64()?;
         let step_ms_sum = r.f64()?;
@@ -1007,6 +1319,11 @@ impl WorldSim {
         let bound_agents = r.u32()?;
         let orders_skipped = r.u64()?;
         let alife_rate = r.u64()?;
+        let world = if enabled {
+            Some(read_alife_state(&mut r)?)
+        } else {
+            None
+        };
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(format!(
                 "Alife section has {} trailing bytes",
@@ -1036,6 +1353,7 @@ impl WorldSim {
             bound_agents,
             orders_skipped,
             alife_rate,
+            world,
         })
     }
 
@@ -1180,9 +1498,8 @@ impl WorldSim {
                 ));
             }
             self.physics
-                .set_character_position(agent.character, rec.character_position)
+                .set_character_state(agent.character, &rec.character_state)
                 .map_err(|e| format!("cannot restore physics character {i}: {e}"))?;
-            let _ = rec.character_grounded;
         }
         // Propagate the re-positioned kinematic capsules into the query
         // broad-phase so the very next tick's ray casts / character moves see
@@ -1223,7 +1540,7 @@ impl WorldSim {
         self.nav_limits = nav.limits;
         self.nav_options = nav.options;
 
-        // ---- apply: ALife counters (offline world state is rebuilt fresh) -----
+        // ---- apply: ALife counters and full offline world state --------------
         self.alife_rate = alife.alife_rate;
         if let Some(bridge) = self.alife.as_mut() {
             bridge.steps = alife.steps;
@@ -1234,6 +1551,13 @@ impl WorldSim {
             bridge.orders_issued = alife.orders_issued;
             bridge.bound_agents = alife.bound_agents;
             bridge.orders_skipped = alife.orders_skipped;
+            let state = alife.world.as_ref().ok_or_else(|| {
+                "cannot restore ALife world state: Alife section has no state".to_owned()
+            })?;
+            bridge
+                .world
+                .import_state(state)
+                .map_err(|e| format!("cannot restore ALife world state: {e}"))?;
         }
 
         // ---- apply: Lua bridge (re-opened fresh: VM state is not serialisable) -
@@ -1658,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn save_load_with_alife_and_lua_documents_limitations() {
+    fn save_load_with_alife_and_lua_restores_alife_and_resets_lua() {
         if !level_available() {
             return;
         }
@@ -1726,14 +2050,20 @@ return mod
         assert!(a.alife().unwrap().world.total_agents() > 0);
         let saved_alife_steps = a.alife().unwrap().steps;
         assert!(saved_alife_steps > 0);
+        let saved_alife_state = a.alife().unwrap().world.export_state();
 
         let bytes = a.save_snapshot().expect("save_snapshot");
         let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
 
         // Restored: agent ECS state, counters, agent squad labels, ALife bridge
-        // counters.
+        // counters and the full offline ALife world state.
         assert_eq!(b.tick, 90);
         assert_eq!(b.alife().unwrap().steps, saved_alife_steps);
+        assert_eq!(
+            b.alife().unwrap().world.export_state(),
+            saved_alife_state,
+            "offline ALife world state is restored bit-for-bit"
+        );
         assert_counters_eq(&a.counters, &b.counters, "alife+lua load");
         for i in 0..a.agent_count() {
             let pa = a.agent_position(i).unwrap();
@@ -1754,22 +2084,36 @@ return mod
             Some(0),
             "Lua module state is reset on load"
         );
-        // Documented limitation: the offline ALife world is rebuilt from the
-        // assets + seed (its stats restart at 0), so offline squads diverge.
+        // The offline ALife world is restored: its stats continue from the saved
+        // values instead of restarting at 0.
         assert_eq!(
-            b.alife().unwrap().world.stats().ticks,
-            0,
-            "offline ALife world state is not restorable through the public API"
+            b.alife().unwrap().world.stats(),
+            a.alife().unwrap().world.stats(),
+            "offline ALife stats match after load"
         );
 
-        // Both worlds continue without errors/panics; Lua re-arms its timer in
-        // the loaded world so it diverges from the uninterrupted run (honest
-        // limitation, not a determinism claim).
+        // Both worlds continue without errors/panics; the reopened Lua module
+        // re-arms its timer and keeps running. Its module/timers are not part
+        // of the sim state, so only the simulation result is compared here.
         for _ in 0..60 {
             a.tick();
             b.tick();
         }
         assert_eq!(b.tick, 150);
+        assert_counters_eq(&a.counters, &b.counters, "alife+lua continuation");
+        assert_eq!(
+            a.alife().unwrap().world.export_state(),
+            b.alife().unwrap().world.export_state(),
+            "offline ALife world continues bit-exactly"
+        );
+        for i in 0..a.agent_count() {
+            let pa = a.agent_position(i).unwrap();
+            let pb = b.agent_position(i).unwrap();
+            assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "agent {i} x after continuation");
+            assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "agent {i} y after continuation");
+            assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "agent {i} z after continuation");
+            assert_eq!(a.agent_squad(i), b.agent_squad(i), "agent {i} squad after continuation");
+        }
         assert_eq!(a.counters.move_errors, 0);
         assert_eq!(b.counters.move_errors, 0);
         for p in b.snapshot() {
@@ -1780,6 +2124,92 @@ return mod
             "reopened Lua module keeps running after load"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_load_with_alife_continues_bit_exact() {
+        if !level_available() {
+            return;
+        }
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 64,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 8,
+            nav_budget_us: 0,
+            alife: true,
+            alife_squads: 20,
+            alife_rate: 15,
+            ..SimConfig::default()
+        };
+        let mut a = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..90 {
+            a.tick();
+        }
+        let saved = a.alife().unwrap().world.export_state();
+        assert!(saved.stats.ticks > 0, "ALife must have ticked");
+        assert!(saved.stats.movements_started > 0, "ALife squads must have moved");
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert_eq!(b.tick, 90);
+        assert_eq!(
+            b.alife().unwrap().world.export_state(),
+            saved,
+            "ALife world state restored exactly"
+        );
+        assert_counters_eq(&a.counters, &b.counters, "alife load");
+        for i in 0..a.agent_count() {
+            let pa = a.agent_position(i).unwrap();
+            let pb = b.agent_position(i).unwrap();
+            assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "agent {i} x at load");
+            assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "agent {i} y at load");
+            assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "agent {i} z at load");
+            assert_eq!(a.agent_squad(i), b.agent_squad(i), "agent {i} squad at load");
+        }
+
+        // Continuous continuation of both worlds with ALife steps interleaved.
+        for _ in 0..90 {
+            a.tick();
+            b.tick();
+        }
+        assert_eq!(a.tick, 180);
+        assert_eq!(b.tick, 180);
+        assert_counters_eq(&a.counters, &b.counters, "alife continuation");
+        assert_eq!(
+            b.alife().unwrap().world.export_state(),
+            a.alife().unwrap().world.export_state(),
+            "ALife world state continues bit-exactly"
+        );
+        assert_eq!(b.alife().unwrap().steps, a.alife().unwrap().steps);
+        assert_eq!(
+            b.alife().unwrap().orders_issued,
+            a.alife().unwrap().orders_issued
+        );
+        assert_eq!(
+            b.alife().unwrap().bound_agents,
+            a.alife().unwrap().bound_agents
+        );
+        assert_eq!(
+            b.alife().unwrap().orders_skipped,
+            a.alife().unwrap().orders_skipped
+        );
+        for i in 0..a.agent_count() {
+            let pa = a.agent_position(i).unwrap();
+            let pb = b.agent_position(i).unwrap();
+            assert_eq!(pa.x.to_bits(), pb.x.to_bits(), "agent {i} x after continuation");
+            assert_eq!(pa.y.to_bits(), pb.y.to_bits(), "agent {i} y after continuation");
+            assert_eq!(pa.z.to_bits(), pb.z.to_bits(), "agent {i} z after continuation");
+            assert_eq!(
+                a.agent_squad(i),
+                b.agent_squad(i),
+                "agent {i} squad after continuation"
+            );
+        }
+        assert_eq!(a.counters.move_errors, 0);
+        assert_eq!(b.counters.move_errors, 0);
     }
 
     #[test]
@@ -1807,6 +2237,14 @@ return mod
         assert!(parsed.section(SECTION_ALIFE).is_some());
         assert!(parsed.section(SECTION_LUA).is_some());
         assert_eq!(parsed.section_count(), 5);
+        assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
+        assert_eq!(parsed.version, 2);
+        // The Alife section starts with its own version (2 = full world state).
+        let alife_data = parsed.section(SECTION_ALIFE).unwrap();
+        assert_eq!(
+            u32::from_le_bytes([alife_data[0], alife_data[1], alife_data[2], alife_data[3]]),
+            ALIFE_SECTION_VERSION
+        );
         // Header size: 40-byte fixed prefix + 2 length-prefixed strings + count.
         assert_eq!(
             parsed.header_bytes(),

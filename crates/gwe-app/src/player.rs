@@ -32,6 +32,11 @@ pub const CAPSULE_RADIUS: f32 = 0.35;
 /// Capsule-center height above the feet (`half_height + radius` = 0.90 m for the
 /// human capsule; the same offset `gwe-headless::sim` uses for its agents).
 pub const CAPSULE_CENTER: f32 = CAPSULE_HALF_HEIGHT + CAPSULE_RADIUS;
+/// Far plane of the first-person play cameras (m): 700 m keeps the whole
+/// visible part of a level while `R-1` culling cuts distant visuals; the
+/// orbit camera (`animate_views`) keeps its `r * 12` far plane unless
+/// `--view-far` overrides both.
+pub const PLAY_VIEW_FAR_M: f32 = 700.0;
 
 /// Tuning of the player controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -642,7 +647,7 @@ impl PlayerSystem {
     pub fn apply_views(&self, views: &mut [RenderView], focus: ViewFocus) {
         let r = focus.radius.max(1.0);
         let near = (r * 0.002).max(0.05);
-        let far = (r * 12.0).max(300.0);
+        let far = PLAY_VIEW_FAR_M;
         let p = &self.controller.player;
         apply_player_views(
             views,
