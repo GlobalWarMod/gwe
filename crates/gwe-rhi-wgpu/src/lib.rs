@@ -628,6 +628,11 @@ impl Device for WgpuDevice {
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
+                    rhi::BindingType::Texture2DDepth => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     rhi::BindingType::SamplerFiltering => {
                         wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
                     }

@@ -33,7 +33,7 @@ use gwe_ui_xray::{
 };
 
 /// Maximum image side accepted by the renderer's RGBA8 texture upload.
-const MAX_TEXTURE_DIM: u32 = 4096;
+pub(crate) const MAX_TEXTURE_DIM: u32 = 4096;
 
 /// One built-but-not-yet-uploaded UI frame.
 struct PendingFrame {
@@ -482,7 +482,7 @@ fn probe_dds_size(gamedata: &Path, name: &str) -> Option<[f32; 2]> {
 }
 
 /// Decodes one UI DDS texture (`<gamedata>/textures/<name>.dds`) into RGBA8.
-fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTexture, String), String> {
+pub(crate) fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTexture, String), String> {
     let rel = name.replace('\\', "/");
     let rel = rel.trim_start_matches('/');
     let path = gamedata.join("textures").join(format!("{rel}.dds"));
@@ -514,7 +514,7 @@ fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTexture, Strin
 }
 
 /// Shared 1x1 white fallback for unresolved/missing UI textures.
-fn white_texture() -> WorldTexture {
+pub(crate) fn white_texture() -> WorldTexture {
     WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255])
 }
 

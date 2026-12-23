@@ -43,12 +43,13 @@ gwe.ui.screen("ui_demo", function(v)
         direction = "column",
         gap = 10,
         padding = 16,
-        background = "#0e1016",
+        -- Semi-transparent so the 3D scene stays visible behind the menu.
+        background = "#0e1016b3",
         width = "100%",
         height = "100%",
     }, function(root)
         root:view({ direction = "row", gap = 8, align = "center", height = 44 }, function(row)
-            row:text("GWE UI demo", { font_size = 24, color = "#e6eaf0", grow = 1 })
+            row:text(gwe.loc("ui_demo_title", "GWE UI demo"), { font_size = 24, color = "#e6eaf0", grow = 1 })
             row:button("Start", {
                 id = "start_button",
                 width = 120,
@@ -198,8 +199,43 @@ gwe.ui.screen("ui_demo", function(v)
     end)
 end)
 
+-- Lightweight HUD screen for the `--sim` link: its text is updated from the
+-- `sim_tick` event handler below (`gwe.ui.set_text`) without touching the
+-- interactive `ui_demo` screen.
+gwe.ui.screen("hud", function(v)
+    v:view({
+        direction = "column",
+        gap = 4,
+        padding = 16,
+        width = "100%",
+        height = "100%",
+    }, function(root)
+        root:text({
+            id = "hud_title",
+            text = gwe.loc("ui_hud_title", "GWE HUD"),
+            font_size = 18,
+            color = "#e6eaf0",
+        })
+        root:text({
+            id = "hud_tick",
+            text = "sim tick 0",
+            font_size = 14,
+            color = "#9ca3af",
+        })
+    end)
+end)
+
 function mod.on_load()
     gwe.command("log", "ui_demo: module loaded")
+    -- Simulation -> Lua link: the host pushes `sim_tick` events (`--sim`);
+    -- the HUD text is refreshed every few ticks so the draw list is not
+    -- rebuilt on every single tick.
+    gwe.on("sim_tick", function(ev)
+        mod.ticks = (mod.ticks or 0) + 1
+        if mod.ticks <= 1 or mod.ticks % 5 == 0 then
+            gwe.ui.set_text("hud", "hud_tick", "sim tick " .. tostring(ev.int) .. " | events " .. tostring(mod.ticks))
+        end
+    end)
 end
 
 function mod.on_unload()

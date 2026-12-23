@@ -1310,6 +1310,7 @@ dependencies = [
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-headless",
+ "gwe-lua-api",
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-platform",
@@ -1318,6 +1319,7 @@ dependencies = [
  "gwe-render",
  "gwe-rhi",
  "gwe-rhi-wgpu",
+ "gwe-ui",
  "gwe-ui-xray",
  "log",
  "png",
@@ -1423,6 +1425,7 @@ dependencies = [
  "gwe-script",
  "gwe-script-lua",
  "gwe-ui",
+ "gwe-ui-xray",
  "log",
  "thiserror 2.0.23",
 ]

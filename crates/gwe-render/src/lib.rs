@@ -6,6 +6,7 @@ pub mod environment;
 pub mod framegraph;
 pub mod renderer;
 pub mod scene;
+pub mod shadow;
 pub mod shaders;
 pub mod skinned;
 pub mod ui;
@@ -13,10 +14,16 @@ pub mod view;
 pub mod world;
 
 pub use environment::Environment;
+pub use shadow::{
+    cascade_splits, compute_shadow_cascades, frustum_slice_corners, pack_environment_with_tonemap,
+    pack_shadow_uniform, ShadowCascade, ShadowCascades, ShadowSettings, TonemapMode,
+    TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
+    SHADOW_UNIFORM_BYTES,
+};
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use renderer::{
-    FrameReport, GpuPassStat, RenderStats, Renderer, RendererConfig, ViewFrameStat, ViewPass,
-    ViewStats,
+    FrameReport, GpuPassStat, RenderStats, Renderer, RendererConfig, ShadowFrameStat, ViewFrameStat,
+    ViewPass, ViewStats,
 };
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,

@@ -32,6 +32,9 @@
 //! | `gwe.entity(id)` | `Entity` userdata snapshot (`id`, `name`, `position`) from [`WorldView`] |
 //! | `gwe.entity_pos(id)` | `Vector` userdata position or `nil` when unknown |
 //! | `gwe.vector(x, y, z)` | `Vector` userdata (also `Vector.new`, `vector(...)`) |
+//! | `gwe.loc(id[, fallback])` | localized string from the X-Ray string table (`gamedata/configs/text/<lang>`); unknown id → `fallback` or the id itself (logged once) |
+//! | `gwe.loc_lang()` | localization language loaded for `gwe.loc` ([`LuaApiConfig::lang`]) |
+//! | `gwe.loc_has(id)` | whether the string table has an entry for `id` |
 //! | `gwe.ui.*` | UI-4 bindings: declarative retained screens, callbacks, themes, hot reload ([`LuaUi`]) |
 //!
 //! Event handlers receive one table `{ name, subject, int, number, text }`

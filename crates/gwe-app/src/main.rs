@@ -12,6 +12,7 @@ mod player;
 mod sim_app;
 mod sim_view;
 mod ui_app;
+mod ui_lua_app;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -19,15 +20,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gwe_platform::{Flow, InputEvent, Key, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
+use gwe_platform::{Flow, InputEvent, Key, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
 use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewFocus, ViewId};
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
 use gwe_rhi_wgpu::WgpuInstance;
+use gwe_ui::{PointerButton as UiPointerButton, UiAction, UiEvent, UiKey};
 
 const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
+/// Scroll step of one mouse-wheel notch for the Lua UI (`gwe-ui` scrolls in dp).
+const WHEEL_DP_PER_NOTCH: f32 = 48.0;
 
 #[derive(Clone, Debug)]
 struct Config {
@@ -67,6 +71,11 @@ struct Config {
     ui: Option<String>,
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
+    /// Lua UI module to load (`--ui-lua <module>`):
+    /// `<root>/gamedata/scripts/<module>/main.lua`.
+    ui_lua: Option<String>,
+    /// Lua UI screen to present (`--ui-screen <name>`; default: module name).
+    ui_screen: Option<String>,
     /// Disable per-view world frustum/far culling (`--no-cull`): every view
     /// draws all material batches (A/B baseline).
     no_cull: bool,
@@ -106,6 +115,8 @@ impl Default for Config {
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
             ui: None,
             ui_lang: "rus".to_string(),
+            ui_lua: None,
+            ui_screen: None,
             no_cull: false,
             cull_stats: false,
             view_far: None,
@@ -137,6 +148,8 @@ fn print_help() {
     println!("  --sim-distance M     culling distance of simulated agents from the camera (default 100 m)");
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
+    println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
     println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
@@ -227,6 +240,8 @@ fn parse_args() -> Result<Config, String> {
                 }
                 cfg.ui_lang = lang;
             }
+            "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
             "--no-cull" => cfg.no_cull = true,
             "--cull-stats" => cfg.cull_stats = true,
             "--view-far" => {
@@ -284,6 +299,12 @@ fn parse_args() -> Result<Config, String> {
     }
     if cfg.width == 0 || cfg.height == 0 {
         return Err("width/height must be > 0".to_string());
+    }
+    if cfg.ui_lua.is_some() && cfg.ui.is_some() {
+        return Err("--ui (legacy XML screen) and --ui-lua cannot be combined".to_string());
+    }
+    if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
+        return Err("--ui-screen requires --ui-lua".to_string());
     }
     Ok(cfg)
 }
@@ -444,6 +465,7 @@ fn print_summary(
     sim_view: Option<&sim_view::SimNpcView>,
     player: Option<&player::PlayerSystem>,
     ui: Option<&ui_app::UiScreen>,
+    ui_lua: Option<&ui_lua_app::LuaUiApp>,
     cull: Option<&cull::CullContext>,
     frames_done: u64,
     wall_ms: f64,
@@ -536,6 +558,12 @@ fn print_summary(
     if let Some(u) = ui {
         for line in u.report_lines() {
             println!("{line}");
+        }
+    }
+    if let Some(u) = ui_lua {
+        for line in u.report_lines() {
+            println!("{line}");
+            log::info!("{line}");
         }
     }
     if let Some(c) = cull {
@@ -693,6 +721,7 @@ fn run_headless(
     mut sim_view: Option<sim_view::SimNpcView>,
     mut player: Option<player::PlayerSystem>,
     mut ui: Option<ui_app::UiScreen>,
+    mut ui_lua: Option<ui_lua_app::LuaUiApp>,
 ) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
@@ -742,6 +771,7 @@ fn run_headless(
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
     let fixed_dt = 1.0f32 / 60.0;
+    let mut sim_ticks = 0u64;
     loop {
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
@@ -750,6 +780,7 @@ fn run_headless(
         // 1) world simulation: exactly one fixed tick per frame.
         if let Some(rt) = sim.as_mut() {
             rt.tick_once();
+            sim_ticks += 1;
         }
         // 2) player physics step (no input in headless mode: gravity settles the capsule).
         if let Some(pl) = player.as_mut() {
@@ -825,6 +856,14 @@ fn run_headless(
                 log::warn!("ui resize rebuild failed: {e}");
             }
         }
+        if let Some(lua_ui) = ui_lua.as_mut() {
+            if sim.is_some() {
+                lua_ui.push_sim_tick(sim_ticks);
+            }
+            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer) {
+                log::warn!("ui_lua frame failed: {e}");
+            }
+        }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
@@ -865,6 +904,7 @@ fn run_headless(
         sim_view.as_ref(),
         player.as_ref(),
         ui.as_ref(),
+        ui_lua.as_ref(),
         cull.as_ref(),
         frames_done,
         wall_ms,
@@ -926,6 +966,10 @@ struct WindowedState {
     input: PlayInput,
     /// UI screen overlay (`--ui`).
     ui: Option<ui_app::UiScreen>,
+    /// Lua UI overlay (`--ui-lua`).
+    ui_lua: Option<ui_lua_app::LuaUiApp>,
+    /// Shift modifier state (Shift+Tab -> BackTab for the Lua UI).
+    shift: bool,
     /// Per-view world culling context (`None` = full batches: `--no-cull`,
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
@@ -939,6 +983,7 @@ fn run_windowed(
     sim_view: Option<sim_view::SimNpcView>,
     player: Option<player::PlayerSystem>,
     ui: Option<ui_app::UiScreen>,
+    ui_lua: Option<ui_lua_app::LuaUiApp>,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -966,6 +1011,9 @@ fn run_windowed(
     let player_for_handler = player_slot.clone();
     let ui_slot: Rc<RefCell<Option<ui_app::UiScreen>>> = Rc::new(RefCell::new(ui));
     let ui_for_handler = ui_slot.clone();
+    let ui_lua_slot: Rc<RefCell<Option<ui_lua_app::LuaUiApp>>> =
+        Rc::new(RefCell::new(ui_lua));
+    let ui_lua_for_handler = ui_lua_slot.clone();
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -986,6 +1034,7 @@ fn run_windowed(
                         st.sim_view.as_ref(),
                         st.player.as_ref(),
                         st.ui.as_ref(),
+                        st.ui_lua.as_ref(),
                         st.cull.as_ref(),
                         st.frames_done,
                         wall_ms,
@@ -1043,6 +1092,10 @@ fn run_windowed(
                                 ui = None;
                             }
                         }
+                        let mut ui_lua = ui_lua_for_handler.borrow_mut().take();
+                        if let Some(lua_ui) = ui_lua.as_mut() {
+                            lua_ui.reattach();
+                        }
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
                         let cull = if cfg.no_cull {
@@ -1071,23 +1124,38 @@ fn run_windowed(
                             player,
                             input: PlayInput::default(),
                             ui,
+                            ui_lua,
+                            shift: false,
                             cull,
                         })
                     })();
                     match result {
                         Ok(mut st) => {
                             if cfg.play && st.player.is_some() {
-                                // Capture the cursor for first-person mouse look.
-                                window.set_cursor_capture(true);
-                                st.input.captured = window.is_cursor_captured();
-                                st.input.paused = !st.input.captured;
-                                log::info!(
-                                    "play: cursor capture requested -> captured {} (paused {})",
-                                    st.input.captured,
-                                    st.input.paused
-                                );
+                                if st.ui_lua.is_some() {
+                                    // Lua UI menu: keep the cursor free so the
+                                    // screen is clickable; Escape / a UI click
+                                    // switches between menu and gameplay.
+                                    window.set_cursor_capture(false);
+                                    st.input.captured = window.is_cursor_captured();
+                                    st.input.paused = true;
+                                    log::info!(
+                                        "play+ui_lua: cursor left free for the Lua UI menu (captured {}, paused {})",
+                                        st.input.captured,
+                                        st.input.paused
+                                    );
+                                } else {
+                                    // Capture the cursor for first-person mouse look.
+                                    window.set_cursor_capture(true);
+                                    st.input.captured = window.is_cursor_captured();
+                                    st.input.paused = !st.input.captured;
+                                    log::info!(
+                                        "play: cursor capture requested -> captured {} (paused {})",
+                                        st.input.captured,
+                                        st.input.paused
+                                    );
+                                }
                             }
-                            state = Some(st);
                             window.request_redraw();
                             Flow::Continue
                         }
@@ -1111,6 +1179,49 @@ fn run_windowed(
                         && state
                             .as_ref()
                             .map_or(false, |st| st.player.is_some());
+                    let has_lua_ui = state.as_ref().map_or(false, |st| st.ui_lua.is_some());
+                    if has_lua_ui {
+                        let captured = state.as_ref().map_or(false, |st| st.input.captured);
+                        if playing && captured {
+                            // Return from gameplay to the Lua UI menu.
+                            if let Some(st) = state.as_mut() {
+                                st.input.paused = true;
+                                st.input.clear();
+                            }
+                            wref.set_cursor_capture(false);
+                            log::info!("play+ui_lua: Escape -> menu (cursor released)");
+                            return Flow::Continue;
+                        }
+                        // Menu: Escape dismisses an open modal (Lua callback),
+                        // otherwise it exits.
+                        let dismissed = match state.as_mut() {
+                            Some(st) => {
+                                let (w, h) = st.renderer.primary_size();
+                                let viewport = [w.max(1) as f32, h.max(1) as f32];
+                                match st.ui_lua.as_mut() {
+                                    Some(ui) => ui
+                                        .send_event(
+                                            viewport,
+                                            UiEvent::Key {
+                                                key: UiKey::Escape,
+                                                pressed: true,
+                                            },
+                                        )
+                                        .map_or(false, |result| {
+                                            result.actions.iter().any(|event| {
+                                                matches!(event.action, UiAction::Dismiss(_))
+                                            })
+                                        }),
+                                    None => false,
+                                }
+                            }
+                            None => false,
+                        };
+                        if dismissed {
+                            return Flow::Continue;
+                        }
+                        return finish(&mut state, wref);
+                    }
                     if playing {
                         // First Escape releases the cursor capture (pause/menu);
                         // Escape again (or the window close) exits.
@@ -1135,9 +1246,51 @@ fn run_windowed(
                     pressed,
                     repeat,
                 }) => {
+                    if let Some(st) = state.as_mut() {
+                        if matches!(key, Key::ShiftLeft | Key::ShiftRight) {
+                            st.shift = pressed;
+                        }
+                    }
+                    let lua_menu = state
+                        .as_ref()
+                        .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
+                    if lua_menu {
+                        if let Some(st) = state.as_mut() {
+                            let shift = st.shift;
+                            let mapped = match key {
+                                Key::Tab => Some(if shift { UiKey::BackTab } else { UiKey::Tab }),
+                                Key::Enter | Key::NumpadEnter => Some(UiKey::Enter),
+                                Key::Space => Some(UiKey::Space),
+                                Key::Escape => Some(UiKey::Escape),
+                                Key::ArrowUp => Some(UiKey::Up),
+                                Key::ArrowDown => Some(UiKey::Down),
+                                Key::ArrowLeft => Some(UiKey::Left),
+                                Key::ArrowRight => Some(UiKey::Right),
+                                _ => None,
+                            };
+                            if let Some(ui_key) = mapped {
+                                if !(pressed && repeat) {
+                                    let (w, h) = st.renderer.primary_size();
+                                    let viewport = [w.max(1) as f32, h.max(1) as f32];
+                                    if let Some(ui) = st.ui_lua.as_mut() {
+                                        ui.send_event(
+                                            viewport,
+                                            UiEvent::Key {
+                                                key: ui_key,
+                                                pressed,
+                                            },
+                                        );
+                                    }
+                                }
+                                return Flow::Continue;
+                            }
+                        }
+                    }
                     if cfg.play {
                         if let Some(st) = state.as_mut() {
-                            if st.player.is_some() {
+                            if st.player.is_some()
+                                && (st.ui_lua.is_none() || st.input.captured)
+                            {
                                 if pressed {
                                     if !repeat && key == Key::Space {
                                         st.input.jump_queued = true;
@@ -1151,8 +1304,59 @@ fn run_windowed(
                     }
                     Flow::Continue
                 }
-                PlatformEvent::Input(InputEvent::MouseButton { pressed: true, .. }) => {
-                    if cfg.play {
+                PlatformEvent::Input(InputEvent::MouseButton { button, pressed }) => {
+                    let ui_button = match button {
+                        MouseButton::Left => Some(UiPointerButton::Left),
+                        MouseButton::Right => Some(UiPointerButton::Right),
+                        MouseButton::Middle => Some(UiPointerButton::Middle),
+                        _ => None,
+                    };
+                    let lua_menu = state
+                        .as_ref()
+                        .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
+                    if lua_menu {
+                        if let (Some(st), Some(ui_button)) = (state.as_mut(), ui_button) {
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            let result = match st.ui_lua.as_mut() {
+                                Some(ui) => {
+                                    let event = if pressed {
+                                        UiEvent::PointerDown { button: ui_button }
+                                    } else {
+                                        UiEvent::PointerUp { button: ui_button }
+                                    };
+                                    ui.send_event(viewport, event)
+                                }
+                                None => None,
+                            };
+                            // A click on a menu widget in play mode enters the
+                            // game (cursor capture) unless a modal stays open.
+                            if cfg.play && st.player.is_some() && !pressed {
+                                if let Some(result) = result.as_ref() {
+                                    let clicked = result
+                                        .actions
+                                        .iter()
+                                        .any(|event| matches!(event.action, UiAction::Click(_)));
+                                    let modal_open = st
+                                        .ui_lua
+                                        .as_ref()
+                                        .map_or(false, |ui| ui.has_open_modal());
+                                    if clicked && !modal_open {
+                                        wref.set_cursor_capture(true);
+                                        st.input.captured = wref.is_cursor_captured();
+                                        st.input.paused = !st.input.captured;
+                                        log::info!(
+                                            "play+ui_lua: UI click -> capture {} (paused {})",
+                                            st.input.captured,
+                                            st.input.paused
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return Flow::Continue;
+                    }
+                    if cfg.play && pressed {
                         if let Some(st) = state.as_mut() {
                             if st.player.is_some() && !st.input.captured {
                                 // Click restores the capture after Escape / Alt+Tab.
@@ -1202,6 +1406,12 @@ fn run_windowed(
                     if !focused {
                         if let Some(st) = state.as_mut() {
                             st.input.clear();
+                            st.shift = false;
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.send_event(viewport, UiEvent::FocusLost);
+                            }
                         }
                     }
                     Flow::Continue
@@ -1300,6 +1510,14 @@ fn run_windowed(
                             log::warn!("ui resize rebuild failed: {e}");
                         }
                     }
+                    if let Some(lua_ui) = st.ui_lua.as_mut() {
+                        if st.sim.is_some() {
+                            lua_ui.push_sim_tick(st.frames_done);
+                        }
+                        if let Err(e) = lua_ui.frame(dt, &mut st.renderer) {
+                            log::warn!("ui_lua frame failed: {e}");
+                        }
+                    }
                     let frame = {
                         let _zpresent = gwe_profiler::zone!("present");
                         match st.device.acquire_frame(&st.surface) {
@@ -1341,6 +1559,41 @@ fn run_windowed(
                         }
                     }
                     wref.request_redraw();
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::MouseMoved { x, y }) => {
+                    if let Some(st) = state.as_mut() {
+                        if st.ui_lua.is_some() && !st.input.captured {
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.send_event(
+                                    viewport,
+                                    UiEvent::PointerMove {
+                                        x: x as f32,
+                                        y: y as f32,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::MouseWheel { delta_y }) => {
+                    if let Some(st) = state.as_mut() {
+                        if st.ui_lua.is_some() && !st.input.captured {
+                            // Platform wheel deltas are in notches; gwe-ui
+                            // scrolls in dp (`Wheel.delta_y`).
+                            let dy = (delta_y as f32) * WHEEL_DP_PER_NOTCH;
+                            if dy.is_finite() && dy != 0.0 {
+                                let (w, h) = st.renderer.primary_size();
+                                let viewport = [w.max(1) as f32, h.max(1) as f32];
+                                if let Some(ui) = st.ui_lua.as_mut() {
+                                    ui.send_event(viewport, UiEvent::Wheel { delta_y: dy });
+                                }
+                            }
+                        }
+                    }
                     Flow::Continue
                 }
                 PlatformEvent::Input(_) => Flow::Continue,
@@ -1602,10 +1855,43 @@ fn main() {
             }
         }
     }
+    let mut ui_lua: Option<ui_lua_app::LuaUiApp> = None;
+    if let Some(module) = cfg.ui_lua.as_deref() {
+        let _z = gwe_profiler::zone!("assets/load_ui_lua");
+        let t = Instant::now();
+        if !root_exists {
+            println!("ui-lua: disabled (root '{}' does not exist)", cfg.root);
+        } else {
+            match ui_lua_app::LuaUiApp::load(
+                &cfg.root,
+                module,
+                cfg.ui_screen.as_deref(),
+                &cfg.ui_lang,
+            ) {
+                Ok(app) => {
+                    println!(
+                        "ui-lua: module '{}' screen '{}' loaded in {:.1} ms (CPU)",
+                        module,
+                        app.screen_name(),
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    for line in app.load_report_lines() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    ui_lua = Some(app);
+                }
+                Err(e) => {
+                    log::warn!("ui-lua requested ({module}), not loaded: {e}");
+                    println!("ui-lua: disabled ({e})");
+                }
+            }
+        }
+    }
     let result = if cfg.headless {
-        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui)
+        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     } else {
-        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui)
+        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.

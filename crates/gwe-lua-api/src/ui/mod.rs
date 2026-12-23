@@ -37,8 +37,10 @@
 //!   VFS, runs it in Lua and rolls the screen (tree, names, callbacks) back on
 //!   any compile or runtime error. [`crate::LuaApi::reload_module_vfs`] also
 //!   snapshots screens so a failed module reload keeps the previous UI.
-//! * Localization is not part of the binding yet: mods pass literal strings
-//!   (or resolve their own localization tables) to `text` props.
+//! * Localization for screen text goes through `gwe.loc(id)` (backed by the
+//!   X-Ray string table of `gamedata/configs/text/<lang>/*.xml`, language in
+//!   [`LuaApiConfig::lang`] / [`LuaApi::loc`]); mods may still pass literal
+//!   strings to `text` props.
 //!
 //! # Frame path (host side)
 //!
@@ -491,6 +493,21 @@ impl LuaUi {
         Ok(screen.tree.advance(dt))
     }
 
+    /// Whether `screen` has an open `Modal` node (see
+    /// [`UiScreenRef::has_open_modal`]).
+    pub fn has_open_modal(&self, name: &str) -> Result<bool, LuaUiError> {
+        let reg = self.inner.lock();
+        let screen = reg
+            .screens
+            .get(name)
+            .ok_or_else(|| LuaUiError::ScreenNotFound(name.to_owned()))?;
+        Ok(screen
+            .tree
+            .nodes()
+            .iter()
+            .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open)))
+    }
+
     // ---- input → actions → Lua callbacks --------------------------------
 
     /// Feeds one input event into `screen` using its cached layout (call
@@ -843,5 +860,21 @@ impl<'a> UiScreenRef<'a> {
     pub fn draw_counters(&self) -> (u64, u64) {
         let draw = &self.screen().draw;
         (draw.build_count, draw.build_cache_hits)
+    }
+
+    /// Build stamp of the screen (changes on every successful rebuild).
+    pub fn stamp(&self) -> u64 {
+        self.screen().stamp
+    }
+
+    /// True when any `Modal` node of the screen is currently open. Hosts use
+    /// it to decide whether a click leaves the menu (e.g. captures the cursor
+    /// for first-person play) or stays inside the modal.
+    pub fn has_open_modal(&self) -> bool {
+        self.screen()
+            .tree
+            .nodes()
+            .iter()
+            .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open))
     }
 }

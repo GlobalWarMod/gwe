@@ -365,9 +365,17 @@ fn text_shaping_cyrillic_wrap_ellipsis_atlas() {
     let mut engine = LayoutEngine::new();
     let mut list = UiDrawList::new();
     let layout = engine.layout(&tree, &mut shaper, [1920.0, 1080.0], 1.0);
+    let atlas_rev_before = shaper.atlas_revision();
     assert!(layout.is_visible(t1) && layout.is_visible(t2) && layout.is_visible(t3));
     list.build_into(&tree, &layout, &mut shaper);
     assert!(list.glyph_quads > 10, "glyph quads {}", list.glyph_quads);
+    assert_eq!(
+        atlas_rev_before, 0,
+        "layout must not rasterize glyphs into the atlas"
+    );
+    let atlas_rev_after = shaper.atlas_revision();
+    assert!(atlas_rev_after > 0, "draw list build rasterized glyphs");
+    assert_eq!(atlas_rev_after, shaper.rasterized_glyphs as u64);
     assert!(!list.text_batches.is_empty());
     for b in &list.text_batches {
         assert!(b.index_range.end > b.index_range.start);
@@ -398,6 +406,11 @@ fn text_shaping_cyrillic_wrap_ellipsis_atlas() {
     assert_eq!(list.vertex_count(), v_before);
     assert_eq!(list.index_count(), i_before);
     assert_eq!(shaper.rasterized_glyphs, raster_before);
+    assert_eq!(
+        shaper.atlas_revision(),
+        atlas_rev_after,
+        "cached rebuild must not touch the atlas"
+    );
     assert_eq!(shaper.shape_passes, passes_before);
 
     // Missing family falls back to a registered font.

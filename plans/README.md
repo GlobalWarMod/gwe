@@ -26,6 +26,7 @@
 | [18-wave8b.md](18-wave8b.md) | Волна 8b: UI-2 (GW-экраны через UI-пасс, реальные DDS), инстансный батч NPC + отсев, nav-фильтры в симуляции, границы визуалов/секторы/порталы, DDS-мипы и BC-данные |
 | [19-wave9.md](19-wave9.md) | Волна 9: нативные BC1–BC5 с мипами/анизотропией (167→31 МБ factory), UI-3 (виджеты, virtual list, clip/scissor, ввод, рантайм), снапшоты мира (детерминизм factory, 0.41 МБ) |
 | [20-wave10.md](20-wave10.md) | Волна 10: R-1 фрустум/far-куллинг уровня (play GPU −42 %, dc −15.5 %, баг `vertex.base` исправлен), точный снапшот v2 (физика+ALife, labx8 30/30), UI-4 (Lua `gwe.ui.*`) |
+| [21-wave11.md](21-wave11.md) | Волна 11: UI-интеграция Lua в `gwe-app` (`gwe.loc`, HUD из `sim_tick`), CSM-тени + тонмаппинг в рендере, портальный куллинг (−65.6 % треуг. labx8) и BC-мипы |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

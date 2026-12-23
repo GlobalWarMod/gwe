@@ -325,6 +325,10 @@ pub struct TextShaper {
     pub shape_passes: u64,
     pub shape_cache_hits: u64,
     pub glyph_cache_hits: u64,
+    /// Monotonic counter of atlas page mutations (new pages / rasterized
+    /// glyph pixels). Hosts that upload [`TextShaper::pages`] to a GPU texture
+    /// compare it to skip unchanged re-uploads.
+    atlas_revision: u64,
 }
 
 impl std::fmt::Debug for TextShaper {
@@ -383,6 +387,7 @@ impl TextShaper {
             shape_passes: 0,
             shape_cache_hits: 0,
             glyph_cache_hits: 0,
+            atlas_revision: 0,
         }
     }
     pub fn fonts(&self) -> &FontBook {
@@ -399,6 +404,13 @@ impl TextShaper {
 
     pub fn atlas_bytes(&self) -> usize {
         self.atlas.pages.iter().map(|p| p.pixels.len()).sum()
+    }
+
+    /// Monotonic revision of the glyph atlas: bumped whenever a glyph bitmap
+    /// is rasterized into a page (or a new page is allocated for it). An
+    /// unchanged revision means [`TextShaper::pages`] pixels are unchanged.
+    pub fn atlas_revision(&self) -> u64 {
+        self.atlas_revision
     }
 
     pub fn glyph_cache_len(&self) -> usize {
@@ -686,6 +698,7 @@ impl TextShaper {
                         bitmap_size: [w as f32, h as f32],
                     };
                     self.rasterized_glyphs += 1;
+                    self.atlas_revision += 1;
                 } else {
                     self.warnings.push(format!(
                         "glyph {glyph_id} ({w}x{h}) does not fit into an atlas page"

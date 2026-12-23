@@ -12,7 +12,10 @@
 //! | [`level`] | `level.geom`, `level` (shaders/visuals/sectors), `level.cform`, `level.ai`, `level.game`, `level.spawn`, `all.spawn` | `Common/LevelStructure.hpp`, `xrRender_R2/r2_loader.cpp`, `xrCDB/xr_area.cpp` |
 //! | [`materials`] | level texture scan (`lmap#*.dds`, LODs, details) + material resolution to `.dds`/`.thm` | `xrRender_R2/r2_loader.cpp`, `xrRender/ResourceManager.cpp`, `TextureDescrManager.cpp` |
 //! | [`chunk`] | X-Ray chunk container (`u32 id`, `u32 size`, payload) + cursor | `xrCore/FS.cpp` |
+//! | [`portal`] | sector / portal graph + conservative portal culling | `xrRender/r__sector.*`, `CPortalTraverser` |
+//! | [`bc_mips`] | BC1..BC5 mip chain generation for no-mip DDS files | `xrRender/TextureDescrManager.*` |
 
+pub mod bc_mips;
 pub mod bounds;
 pub mod chunk;
 pub mod dds;
@@ -22,6 +25,7 @@ pub mod materials;
 pub mod ogf;
 pub mod omf;
 pub mod skeleton;
+pub mod portal;
 pub mod thm;
 
 pub use chunk::{ChunkInfo, Cursor};
@@ -48,3 +52,9 @@ pub use ogf::{
 pub use omf::OmfFile;
 pub use skeleton::{MotionChannel, MotionChunk, MotionDef, MotionMark, MotionSet, SmBone, SmParams};
 pub use thm::ThmFile;
+
+pub use bc_mips::{decode_bc_level, encode_bc, generate_bc_mips, BcMipLevel};
+pub use portal::{
+    visible_visuals, PortalCamera, PortalCullStats, PortalCuller, PortalNode, SectorGraph,
+    SectorGraphStats, SectorNode, SectorPortal, VisibleVisualStats,
+};

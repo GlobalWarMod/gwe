@@ -820,7 +820,7 @@ fn decode_unpacked(
 // Block compression (BC1..BC5)
 // ---------------------------------------------------------------------------
 
-fn rgb565(c: u16) -> [u8; 3] {
+pub(crate) fn rgb565(c: u16) -> [u8; 3] {
     let r = ((c >> 11) & 0x1f) as u32;
     let g = ((c >> 5) & 0x3f) as u32;
     let b = (c & 0x1f) as u32;
@@ -831,7 +831,7 @@ fn rgb565(c: u16) -> [u8; 3] {
     ]
 }
 
-fn lerp(a: u8, b: u8, wa: u32, wb: u32, den: u32) -> u8 {
+pub(crate) fn lerp(a: u8, b: u8, wa: u32, wb: u32, den: u32) -> u8 {
     ((a as u32 * wa + b as u32 * wb + den / 2) / den) as u8
 }
 
@@ -904,7 +904,7 @@ fn decode_alpha_block(block: &[u8]) -> [u8; 16] {
     out
 }
 
-fn decode_bc(payload: &[u8], w: usize, h: usize, kind: u8) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_bc(payload: &[u8], w: usize, h: usize, kind: u8) -> Result<Vec<u8>, String> {
     let block_bytes: usize = match kind {
         1 => 8,
         2 | 3 => 16,

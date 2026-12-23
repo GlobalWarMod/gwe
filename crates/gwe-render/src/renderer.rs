@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use gwe_rhi as rhi;
 use gwe_rhi::{
     BindGroup, BindGroupDesc, BindGroupEntry, BindGroupLayout, BindGroupLayoutDesc,
@@ -27,8 +27,14 @@ use crate::scene::{
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
 use crate::environment::Environment;
+use crate::shadow::{
+    compute_shadow_cascades, pack_environment_with_tonemap, pack_shadow_uniform, ShadowSettings,
+    TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
+    SHADOW_UNIFORM_BYTES,
+};
 use crate::shaders::{
-    scene_wgsl, skinned_batch_wgsl, skinned_wgsl, world_wgsl, QUAD_WGSL, UI_WGSL,
+    scene_wgsl, shadow_skinned_batch_wgsl, shadow_skinned_wgsl, skinned_batch_wgsl, skinned_wgsl,
+    world_wgsl, QUAD_WGSL, SHADOW_WGSL, UI_WGSL,
 };
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
@@ -38,7 +44,6 @@ use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{
     MaterialBatch, WorldDrawRange, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS,
 };
-
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
 /// Stride of one per-instance record in the batched skinned instance storage
@@ -87,9 +92,12 @@ fn upload_world_texture(
     device.create_texture_with_mips(&desc, &mips)
 }
 
-/// GPU timestamp slots reserved per view: start mark, mark after pass 0, mark
-/// after pass 1, one spare.
-const GPU_SLOTS_PER_VIEW: u32 = 4;
+/// GPU timestamp marks reserved per view: start mark, up to
+/// `MAX_SHADOW_CASCADES` (4) shadow pass marks, Scene, Composite, Ui.
+/// With shadows on (`s` cascades) the marks are: `base` (start),
+/// `base+1..=base+s` (shadow cascade ends), `base+1+s` (Scene end),
+/// `base+2+s` (Composite end), `base+3+s` (Ui end) — at most 8 marks.
+const GPU_SLOTS_PER_VIEW: u32 = 8;
 /// GPU timestamp slots reserved for the present blit pass.
 const GPU_PRESENT_SLOTS: u32 = 4;
 /// Mark spans at or below this (ms) are treated as "no GPU work" (an unwritten
@@ -101,6 +109,8 @@ const GPU_MAX_SAMPLES: usize = 1 << 16;
 /// Payload of a FrameGraph pass (interpreted by [`Renderer`]).
 #[derive(Clone, Debug)]
 pub enum ViewPass {
+    /// Depth-only shadow pass of one cascade of one view (before Scene).
+    Shadow { view_index: usize, cascade: u32 },
     Scene { view_index: usize },
     Composite { format: Format },
     Present { format: Format },
@@ -169,15 +179,34 @@ pub struct GpuPassStat {
     pub min_ms: f64,
 }
 
-/// One GPU pass described by a pair of consecutive timestamp marks.
+/// One GPU pass described by a pair of timestamp marks (`start_mark` ..
+/// `end_mark`, inclusive start, exclusive end mark index).
 struct GpuPassSlot {
     view: String,
     pass: &'static str,
-    /// Start mark; the end mark is `start_mark + 1`.
     start_mark: u32,
+    end_mark: u32,
     /// Index in the per-frame active mask: the view index, or `views.len()`
     /// for the present blit pass.
     mask_slot: usize,
+}
+
+/// Per-frame shadow counters (exposed via [`Renderer::shadow_frame_stat`], the
+/// public [`FrameReport`] keeps its existing fields).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShadowFrameStat {
+    /// Shadows were enabled and allocated while encoding this frame.
+    pub enabled: bool,
+    /// Number of cascades per view (`0` when disabled).
+    pub cascades: u32,
+    /// Shadow map resolution per cascade.
+    pub resolution: u32,
+    /// Shadow depth passes encoded this frame (active views × cascades).
+    pub passes: u32,
+    /// Draw calls issued by the shadow depth passes.
+    pub draw_calls: u32,
+    /// Triangles rasterized into the shadow maps.
+    pub triangles: u64,
 }
 
 /// Accumulator of one [`GpuPassSlot`].
@@ -379,6 +408,38 @@ impl UiGpu {
     }
 }
 
+/// GPU side of the cascaded shadow maps (CSM): per-view sampling uniforms and
+/// bind groups, cached cascade depth textures (reallocated only when the
+/// resolution / cascade count changes) and the per-(view, cascade) depth-pass
+/// uniform buffers + bind groups.
+struct ShadowGpu {
+    /// 1x1 depth texture bound while no cascade maps are allocated yet.
+    #[allow(dead_code)]
+    dummy_depth: TextureResource,
+    /// Per-view sampling uniform (`ShadowUniform`, 320 bytes).
+    sample_uniforms: Vec<Buffer>,
+    /// Per-view shadow sampling bind group (uniform + 4 cascade depth maps).
+    sample_bind_groups: Vec<BindGroup>,
+    /// Per-view cascade depth maps `[view][cascade]`; empty while never enabled.
+    cascade_textures: Vec<Vec<TextureResource>>,
+    /// Allocation key `(resolution, cascades)` of `cascade_textures`.
+    alloc: Option<(u32, u32)>,
+    /// Per-(view, cascade) uniform + bind group for the static shadow pass
+    /// (`light view_proj`, identity model).
+    world_pass_uniforms: Vec<Vec<Buffer>>,
+    world_pass_bgs: Vec<Vec<BindGroup>>,
+    /// Per-(view, cascade, object) uniform + bind group for the test-scene
+    /// cubes in the shadow pass (`light view_proj`, object model).
+    object_pass_uniforms: Vec<Vec<Vec<Buffer>>>,
+    object_pass_bgs: Vec<Vec<Vec<BindGroup>>>,
+    /// Per-(view, cascade) group 0 of the per-instance skinned shadow pass.
+    skin_pass_uniforms: Vec<Vec<Buffer>>,
+    skin_pass_bgs: Vec<Vec<BindGroup>>,
+    /// Per-(view, cascade) group 0 of the batched skinned shadow pass.
+    batch_pass_uniforms: Vec<Vec<Buffer>>,
+    batch_pass_bgs: Vec<Vec<BindGroup>>,
+}
+
 struct ViewEncoded {
     #[allow(dead_code)]
     view_index: usize,
@@ -469,6 +530,22 @@ pub struct Renderer {
     insert_quads: Vec<QuadGpu>,
     present_quad: Option<QuadGpu>,
 
+    // --- shadows (CSM) + tone mapping --------------------------------------
+    shadow_settings: ShadowSettings,
+    tonemap: TonemapSettings,
+    /// Bind group layout of the per-view shadow sampling group.
+    shadow_sample_layout: BindGroupLayout,
+    /// Bind group layout of the shadow pass uniforms.
+    shadow_pass_layout: BindGroupLayout,
+    /// Depth-only pipeline for world batches and test-scene objects.
+    shadow_pipeline: Pipeline,
+    /// Depth-only pipeline for per-instance skinned meshes.
+    shadow_skin_pipeline: Pipeline,
+    /// Depth-only pipeline for batched skinned meshes.
+    shadow_skin_batch_pipeline: Pipeline,
+    shadow_gpu: ShadowGpu,
+    shadow_last: ShadowFrameStat,
+
     pool: TransientPool,
     frame_index: u64,
     acc: Acc,
@@ -515,6 +592,43 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// Writes `values` (little-endian f32) into `buffer` at offset 0 without
+/// allocating: caller-owned stack scratch (`scratch` must be `values.len()*4`).
+fn write_uniform_f32(device: &dyn Device, buffer: &Buffer, values: &[f32], scratch: &mut [u8]) {
+    for (i, v) in values.iter().enumerate() {
+        let off = i * 4;
+        if off + 4 <= scratch.len() {
+            scratch[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let len = values.len() * 4;
+    device.write_buffer(buffer, 0, &scratch[..len.min(scratch.len())]);
+}
+
+/// Writes a `{ view_proj, model }` 128-byte pass uniform from the stack.
+fn write_mat_pair(device: &dyn Device, buffer: &Buffer, view_proj: &Mat4, model: &Mat4) {
+    let mut data = [0u8; 128];
+    let vp = view_proj.to_cols_array();
+    let m = model.to_cols_array();
+    for i in 0..16 {
+        data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+        data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&m[i].to_le_bytes());
+    }
+    device.write_buffer(buffer, 0, &data);
+}
+
+/// Builds the `{ view_proj, bones }` 80-byte batched-skinned shadow pass
+/// uniform (`vec4<u32>` for the palette stride).
+fn batch_pass_uniform_bytes(view_proj: &Mat4, bones: u32) -> [u8; 80] {
+    let mut data = [0u8; 80];
+    let vp = view_proj.to_cols_array();
+    for i in 0..16 {
+        data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+    }
+    data[64..68].copy_from_slice(&bones.to_le_bytes());
+    data
 }
 
 /// Grows a persistent GPU buffer capacity: doubles the current capacity and
@@ -679,6 +793,50 @@ impl Renderer {
                     },
                 ],
             })?;
+        // Shadow sampling group (per view): the `ShadowUniform` (cascade
+        // matrices/splits/params) plus up to 4 cascade depth maps sampled as
+        // `texture_depth_2d` via `textureLoad` (no sampler needed).
+        let shadow_sample_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow-sample-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DDepth,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DDepth,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DDepth,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DDepth,
+                },
+            ],
+        })?;
+        // Shadow pass group 0: `{ view_proj (light matrix), model }` uniform
+        // (128 bytes); the batched-skinned shadow pass reuses the same layout
+        // with its 80-byte `{ view_proj, bones }` uniform.
+        let shadow_pass_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "shadow-pass-layout".to_string(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::UniformBuffer,
+            }],
+        })?;
 
         // Shared environment uniform (Lambert sun + ambient + fog), written
         // once with the default look and updated via `set_environment`.
@@ -687,7 +845,14 @@ impl Renderer {
             ENV_UNIFORM_BYTES,
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
-        device.write_buffer(&env_buffer, 0, &f32_bytes(&Environment::default().pack()));
+        device.write_buffer(
+            &env_buffer,
+            0,
+            &f32_bytes(&pack_environment_with_tonemap(
+                &Environment::default(),
+                &TonemapSettings::default(),
+            )),
+        );
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -725,11 +890,23 @@ impl Renderer {
             label: "ui.wgsl".to_string(),
             source: ShaderSource::Wgsl(UI_WGSL.to_string()),
         })?;
+        let shadow_shader = device.create_shader(&ShaderDesc {
+            label: "shadow.wgsl".to_string(),
+            source: ShaderSource::Wgsl(SHADOW_WGSL.to_string()),
+        })?;
+        let shadow_skin_shader = device.create_shader(&ShaderDesc {
+            label: "shadow-skinned.wgsl".to_string(),
+            source: ShaderSource::Wgsl(shadow_skinned_wgsl()),
+        })?;
+        let shadow_skin_batch_shader = device.create_shader(&ShaderDesc {
+            label: "shadow-skinned-batch.wgsl".to_string(),
+            source: ShaderSource::Wgsl(shadow_skinned_batch_wgsl()),
+        })?;
 
         // --- scene pipeline -------------------------------------------------
         let scene_pipeline = device.create_pipeline(&PipelineDesc {
             label: "scene-pipeline".to_string(),
-            layout: vec![scene_layout.clone()],
+            layout: vec![scene_layout.clone(), shadow_sample_layout.clone()],
             vertex: VertexState {
                 shader: scene_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -815,7 +992,11 @@ impl Renderer {
         // --- world pipeline (level geometry, double-sided, material batches) -
         let world_pipeline = device.create_pipeline(&PipelineDesc {
             label: "world-pipeline".to_string(),
-            layout: vec![world_layout.clone(), world_texture_layout.clone()],
+            layout: vec![
+                world_layout.clone(),
+                world_texture_layout.clone(),
+                shadow_sample_layout.clone(),
+            ],
             vertex: VertexState {
                 shader: world_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -864,7 +1045,11 @@ impl Renderer {
         // --- skinned pipeline (GPU vertex skinning, double-sided) ------------
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
             label: "skin-pipeline".to_string(),
-            layout: vec![scene_layout.clone(), skin_layout.clone()],
+            layout: vec![
+                scene_layout.clone(),
+                skin_layout.clone(),
+                shadow_sample_layout.clone(),
+            ],
             vertex: VertexState {
                 shader: skin_shader.clone(),
                 entry_point: "vs_main".to_string(),
@@ -926,6 +1111,7 @@ impl Renderer {
             layout: vec![
                 skin_batch_layout.clone(),
                 skin_batch_storage_layout.clone(),
+                shadow_sample_layout.clone(),
             ],
             vertex: VertexState {
                 shader: skin_batch_shader.clone(),
@@ -970,6 +1156,124 @@ impl Renderer {
                     blend: BlendMode::Replace,
                 }],
             }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
+        // --- depth-only shadow pass pipelines (no color target) -------------
+        // Static geometry (world mesh batches + test-scene cubes): pos only.
+        let shadow_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![VertexAttribute {
+                        location: 0,
+                        offset: 0,
+                        format: VertexFormat::Float32x3,
+                    }],
+                }],
+            },
+            fragment: None,
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        // Per-instance skinned shadow pass: group 1 is the existing skinned
+        // instance bind group (model/tint uniform + palette storage).
+        let shadow_skin_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-skin-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone(), skin_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_skin_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: None,
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        // Batched skinned shadow pass: group 1 is the existing batch storage
+        // bind group (instances + palettes).
+        let shadow_skin_batch_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-skin-batch-pipeline".to_string(),
+            layout: vec![
+                shadow_pass_layout.clone(),
+                skin_batch_storage_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: shadow_skin_batch_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: None,
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
                 cull: CullMode::None,
@@ -1152,6 +1456,171 @@ impl Renderer {
             }
             view_objects.push(objs);
         }
+        // --- shadow (CSM) GPU resources --------------------------------------
+        // Pass uniforms + bind groups are fixed to MAX_SHADOW_CASCADES per view
+        // and created once; the sampling bind groups start with a dummy 1x1
+        // depth map and are rebuilt by `set_shadows` when cascade maps are
+        // first allocated or their resolution/cascade count changes.
+        let dummy_depth = device.create_texture(&TextureDesc::new(
+            "shadow-dummy-depth",
+            1,
+            1,
+            DEPTH_FORMAT,
+            TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
+        ))?;
+        let make_pass_buf = |label: &str, size: u64| -> Result<Buffer, RhiError> {
+            device.create_buffer(&BufferDesc::new(
+                label,
+                size,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))
+        };
+        let make_pass_bg = |label: &str, buf: &Buffer, size: u64| -> Result<BindGroup, RhiError> {
+            device.create_bind_group(&BindGroupDesc {
+                label: label.to_string(),
+                layout: shadow_pass_layout.clone(),
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: buf.clone(),
+                        offset: 0,
+                        size,
+                    },
+                }],
+            })
+        };
+        let n_views = views.len();
+        let n_objects = object_models.len();
+        let n_casc = MAX_SHADOW_CASCADES as usize;
+        let mut sample_uniforms: Vec<Buffer> = Vec::with_capacity(n_views);
+        let mut sample_bind_groups: Vec<BindGroup> = Vec::with_capacity(n_views);
+        let mut world_pass_uniforms: Vec<Vec<Buffer>> = Vec::with_capacity(n_views);
+        let mut world_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
+        let mut object_pass_uniforms: Vec<Vec<Vec<Buffer>>> = Vec::with_capacity(n_views);
+        let mut object_pass_bgs: Vec<Vec<Vec<BindGroup>>> = Vec::with_capacity(n_views);
+        let mut skin_pass_uniforms: Vec<Vec<Buffer>> = Vec::with_capacity(n_views);
+        let mut skin_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
+        let mut batch_pass_uniforms: Vec<Vec<Buffer>> = Vec::with_capacity(n_views);
+        let mut batch_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
+        for vi in 0..n_views {
+            let su = make_pass_buf(
+                &format!("shadow-sample-uniform-{vi}"),
+                SHADOW_UNIFORM_BYTES,
+            )?;
+            device.write_buffer(&su, 0, &[0u8; SHADOW_UNIFORM_BYTES as usize]);
+            let sbg = device.create_bind_group(&BindGroupDesc {
+                label: format!("shadow-sample-bg-{vi}"),
+                layout: shadow_sample_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: su.clone(),
+                            offset: 0,
+                            size: SHADOW_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(dummy_depth.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(dummy_depth.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(dummy_depth.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(dummy_depth.clone()),
+                    },
+                ],
+            })?;
+            sample_uniforms.push(su);
+            sample_bind_groups.push(sbg);
+            let mut wu = Vec::with_capacity(n_casc);
+            let mut wb = Vec::with_capacity(n_casc);
+            let mut ou = Vec::with_capacity(n_casc);
+            let mut ob = Vec::with_capacity(n_casc);
+            let mut sku = Vec::with_capacity(n_casc);
+            let mut skb = Vec::with_capacity(n_casc);
+            let mut bu = Vec::with_capacity(n_casc);
+            let mut bb = Vec::with_capacity(n_casc);
+            for c in 0..n_casc {
+                let u = make_pass_buf(
+                    &format!("shadow-world-v{vi}-c{c}"),
+                    SHADOW_PASS_UNIFORM_BYTES,
+                )?;
+                wb.push(make_pass_bg(
+                    &format!("shadow-world-v{vi}-c{c}-bg"),
+                    &u,
+                    SHADOW_PASS_UNIFORM_BYTES,
+                )?);
+                wu.push(u);
+                let mut ouc = Vec::with_capacity(n_objects);
+                let mut obc = Vec::with_capacity(n_objects);
+                for oi in 0..n_objects {
+                    let u = make_pass_buf(
+                        &format!("shadow-obj-v{vi}-c{c}-o{oi}"),
+                        SHADOW_PASS_UNIFORM_BYTES,
+                    )?;
+                    obc.push(make_pass_bg(
+                        &format!("shadow-obj-v{vi}-c{c}-o{oi}-bg"),
+                        &u,
+                        SHADOW_PASS_UNIFORM_BYTES,
+                    )?);
+                    ouc.push(u);
+                }
+                ou.push(ouc);
+                ob.push(obc);
+                let u = make_pass_buf(
+                    &format!("shadow-skin-v{vi}-c{c}"),
+                    SHADOW_PASS_UNIFORM_BYTES,
+                )?;
+                skb.push(make_pass_bg(
+                    &format!("shadow-skin-v{vi}-c{c}-bg"),
+                    &u,
+                    SHADOW_PASS_UNIFORM_BYTES,
+                )?);
+                sku.push(u);
+                let u = make_pass_buf(
+                    &format!("shadow-batch-v{vi}-c{c}"),
+                    SHADOW_BATCH_UNIFORM_BYTES,
+                )?;
+                bb.push(make_pass_bg(
+                    &format!("shadow-batch-v{vi}-c{c}-bg"),
+                    &u,
+                    80,
+                )?);
+                bu.push(u);
+            }
+            world_pass_uniforms.push(wu);
+            world_pass_bgs.push(wb);
+            object_pass_uniforms.push(ou);
+            object_pass_bgs.push(ob);
+            skin_pass_uniforms.push(sku);
+            skin_pass_bgs.push(skb);
+            batch_pass_uniforms.push(bu);
+            batch_pass_bgs.push(bb);
+        }
+        let shadow_gpu = ShadowGpu {
+            dummy_depth,
+            sample_uniforms,
+            sample_bind_groups,
+            cascade_textures: Vec::new(),
+            alloc: None,
+            world_pass_uniforms,
+            world_pass_bgs,
+            object_pass_uniforms,
+            object_pass_bgs,
+            skin_pass_uniforms,
+            skin_pass_bgs,
+            batch_pass_uniforms,
+            batch_pass_bgs,
+        };
+
 
         // --- composite quads (secondary views drawn into Primary) -----------
         let (sw, sh) = (primary_size.0 as f32, primary_size.1 as f32);
@@ -1209,44 +1678,17 @@ impl Renderer {
         // Zone names must be `'static`: leak them once per view.
         let mut view_build_zones: Vec<&'static str> = Vec::with_capacity(views.len());
         let mut view_encode_zones: Vec<&'static str> = Vec::with_capacity(views.len());
-        let mut gpu_slots: Vec<GpuPassSlot> = Vec::new();
-        for (i, view) in views.iter().enumerate() {
+        for view in views.iter() {
             view_build_zones.push(Box::leak(
                 format!("render/view/{}/build", view.name).into_boxed_str(),
             ));
             view_encode_zones.push(Box::leak(
                 format!("render/view/{}/encode", view.name).into_boxed_str(),
             ));
-            let base = i as u32 * GPU_SLOTS_PER_VIEW;
-            gpu_slots.push(GpuPassSlot {
-                view: view.name.clone(),
-                pass: "Scene",
-                start_mark: base,
-                mask_slot: i,
-            });
-            if i == 0 {
-                // The primary view composites the secondary view textures.
-                gpu_slots.push(GpuPassSlot {
-                    view: view.name.clone(),
-                    pass: "Composite",
-                    start_mark: base + 1,
-                    mask_slot: i,
-                });
-                gpu_slots.push(GpuPassSlot {
-                    view: view.name.clone(),
-                    pass: "Ui",
-                    start_mark: base + 2,
-                    mask_slot: i,
-                });
-            }
         }
+        // GPU pass slots are (re)built from the shadow settings: the shadow
+        // passes shift the Scene/Composite/Ui marks by the cascade count.
         let present_mark_base = views.len() as u32 * GPU_SLOTS_PER_VIEW;
-        gpu_slots.push(GpuPassSlot {
-            view: "Present".to_string(),
-            pass: "PresentBlit",
-            start_mark: present_mark_base,
-            mask_slot: views.len(),
-        });
         let max_marks = present_mark_base + GPU_PRESENT_SLOTS;
         // GPU timestamps exist only in metrics modes: in `Off` no timers are
         // created at all and no mark is written.
@@ -1270,7 +1712,7 @@ impl Renderer {
         } else {
             None
         };
-        let gpu_acc: Vec<GpuPassAcc> = gpu_slots.iter().map(|_| GpuPassAcc::new()).collect();
+        let gpu_acc: Vec<GpuPassAcc> = Vec::new();
         let gpu_lag = if gpu_timers.is_some() {
             device.gpu_timer_lag().max(1) as usize
         } else {
@@ -1307,7 +1749,7 @@ impl Renderer {
         } else {
             None
         };
-        Ok(Self {
+        let mut me = Self {
             device,
             views,
             primary_size,
@@ -1342,6 +1784,15 @@ impl Renderer {
             object_models,
             insert_quads,
             present_quad,
+            shadow_settings: ShadowSettings::default(),
+            tonemap: TonemapSettings::default(),
+            shadow_sample_layout,
+            shadow_pass_layout,
+            shadow_pipeline,
+            shadow_skin_pipeline,
+            shadow_skin_batch_pipeline,
+            shadow_gpu,
+            shadow_last: ShadowFrameStat::default(),
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
@@ -1349,14 +1800,16 @@ impl Renderer {
             encode_pool,
             last_draw_hint: 0,
             gpu_timers,
-            gpu_slots,
+            gpu_slots: Vec::new(),
             gpu_acc,
             view_build_zones,
             view_encode_zones,
             present_mark_base,
             gpu_masks: VecDeque::new(),
             gpu_lag,
-        })
+        };
+        me.rebuild_gpu_slots();
+        Ok(me)
     }
 
     /// Uploads static world geometry (a real level) with a single base
@@ -2150,16 +2603,220 @@ impl Renderer {
 
     /// Sets the world lighting/atmosphere uniform used by all scene shaders
     /// (world mesh, test scene, skinned NPCs). Takes effect on the next
-    /// frame; [`Environment::default`] is applied at construction.
+    /// frame; [`Environment::default`] is applied at construction. The
+    /// exposure / tone mapping controls (see [`Renderer::set_tonemap`]) live
+    /// in the two reserved padding slots of the same uniform and are kept.
     pub fn set_environment(&mut self, env: Environment) {
         self.environment = env;
-        self.device
-            .write_buffer(&self.env_buffer, 0, &f32_bytes(&env.pack()));
+        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
+        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
     }
 
     /// Environment currently applied to the scene shaders.
     pub fn environment(&self) -> Environment {
         self.environment
+    }
+
+    /// Applies cascaded shadow map (CSM) settings; values are clamped by
+    /// [`ShadowSettings::sanitized`]. Disabled (`false`, the default) issues no
+    /// shadow passes and leaves the shading identical to a renderer without
+    /// shadows. Enabling allocates per-view cascade depth maps (and rebuilds
+    /// the sampling bind groups) only when the resolution / cascade count
+    /// changed; the depth-only pass pipelines and uniforms already exist.
+    pub fn set_shadows(&mut self, settings: ShadowSettings) {
+        let _z = gwe_profiler::zone!("render/set_shadows");
+        let s = settings.sanitized();
+        let old = self.shadow_settings;
+        if s.enabled {
+            if self.shadow_gpu.alloc != Some((s.resolution, s.cascades)) {
+                if let Err(e) = self.rebuild_shadow_textures(s.resolution, s.cascades) {
+                    log::warn!(
+                        "set_shadows: allocating {}x{} x{} shadow maps failed, keeping previous state: {e}",
+                        s.resolution,
+                        s.resolution,
+                        s.cascades
+                    );
+                    return;
+                }
+            }
+            self.shadow_settings = s;
+        } else {
+            self.shadow_settings = s;
+            // Shading switches off; the cached depth maps stay allocated for
+            // the next enable with the same resolution/cascade count.
+            let zero = [0u8; SHADOW_UNIFORM_BYTES as usize];
+            for buf in &self.shadow_gpu.sample_uniforms {
+                self.device.write_buffer(buf, 0, &zero);
+            }
+        }
+        let old_passes = if old.enabled {
+            old.cascades.clamp(1, MAX_SHADOW_CASCADES)
+        } else {
+            0
+        };
+        let new_passes = if self.shadow_settings.enabled {
+            self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
+        } else {
+            0
+        };
+        if old_passes != new_passes {
+            self.rebuild_gpu_slots();
+        }
+    }
+
+    /// Shadow settings currently applied (sanitized).
+    pub fn shadows(&self) -> ShadowSettings {
+        self.shadow_settings
+    }
+
+    /// Applies exposure / tone mapping to all scene shaders (world, test
+    /// scene, skinned). Values are clamped by [`TonemapSettings::sanitized`];
+    /// the default (`exposure: 1.0`, `mode: None`) is a pixel-exact no-op.
+    pub fn set_tonemap(&mut self, settings: TonemapSettings) {
+        let _z = gwe_profiler::zone!("render/set_tonemap");
+        self.tonemap = settings.sanitized();
+        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
+        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+    }
+
+    /// Exposure / tone mapping currently applied.
+    pub fn tonemap(&self) -> TonemapSettings {
+        self.tonemap
+    }
+
+    /// Shadow counters of the last encoded frame (see [`ShadowFrameStat`]).
+    pub fn shadow_frame_stat(&self) -> ShadowFrameStat {
+        self.shadow_last
+    }
+
+    /// Allocates (or reallocates) the per-view cascade depth maps and rebuilds
+    /// the per-view sampling bind groups. Called only from `set_shadows`.
+    fn rebuild_shadow_textures(&mut self, resolution: u32, cascades: u32) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/shadow_alloc");
+        let n = cascades.clamp(1, MAX_SHADOW_CASCADES) as usize;
+        let res = resolution.max(1);
+        let views = self.views.len();
+        let mut textures: Vec<Vec<TextureResource>> = Vec::with_capacity(views);
+        for vi in 0..views {
+            let mut list = Vec::with_capacity(n);
+            for c in 0..n {
+                let tex = self.device.create_texture(&TextureDesc::new(
+                    &format!("shadow-v{vi}-c{c}"),
+                    res,
+                    res,
+                    DEPTH_FORMAT,
+                    TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
+                ))?;
+                list.push(tex);
+            }
+            textures.push(list);
+        }
+        let mut bgs = Vec::with_capacity(views);
+        for vi in 0..views {
+            let list = &textures[vi];
+            let last = list.last().expect("at least one cascade map");
+            let pick = |c: usize| if c < list.len() { &list[c] } else { last };
+            let bg = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("shadow-sample-bg-{vi}"),
+                layout: self.shadow_sample_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.shadow_gpu.sample_uniforms[vi].clone(),
+                            offset: 0,
+                            size: SHADOW_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(pick(0).clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(pick(1).clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(pick(2).clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(pick(3).clone()),
+                    },
+                ],
+            })?;
+            bgs.push(bg);
+        }
+        log::info!(
+            "renderer: shadow maps allocated: {} views x {} cascades at {}x{} ({:.1} MB depth)",
+            views,
+            n,
+            res,
+            res,
+            (views * n * res as usize * res as usize * 4) as f64 / (1024.0 * 1024.0)
+        );
+        self.shadow_gpu.cascade_textures = textures;
+        self.shadow_gpu.sample_bind_groups = bgs;
+        self.shadow_gpu.alloc = Some((resolution, cascades.clamp(1, MAX_SHADOW_CASCADES)));
+        Ok(())
+    }
+
+    /// Rebuilds the GPU timestamp slot table for the current shadow settings
+    /// (shadow passes add `cascades` marks per view before the Scene pass) and
+    /// drops the in-flight mask queue encoded for the previous layout.
+    fn rebuild_gpu_slots(&mut self) {
+        let s = if self.shadow_settings.enabled {
+            self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
+        } else {
+            0
+        };
+        let mut slots: Vec<GpuPassSlot> = Vec::with_capacity(self.views.len() * 4 + 1);
+        for (i, view) in self.views.iter().enumerate() {
+            let base = i as u32 * GPU_SLOTS_PER_VIEW;
+            if s > 0 {
+                slots.push(GpuPassSlot {
+                    view: view.name.clone(),
+                    pass: "Shadow",
+                    start_mark: base,
+                    end_mark: base + s,
+                    mask_slot: i,
+                });
+            }
+            slots.push(GpuPassSlot {
+                view: view.name.clone(),
+                pass: "Scene",
+                start_mark: base + s,
+                end_mark: base + 1 + s,
+                mask_slot: i,
+            });
+            if i == 0 {
+                slots.push(GpuPassSlot {
+                    view: view.name.clone(),
+                    pass: "Composite",
+                    start_mark: base + 1 + s,
+                    end_mark: base + 2 + s,
+                    mask_slot: i,
+                });
+                slots.push(GpuPassSlot {
+                    view: view.name.clone(),
+                    pass: "Ui",
+                    start_mark: base + 2 + s,
+                    end_mark: base + 3 + s,
+                    mask_slot: i,
+                });
+            }
+        }
+        slots.push(GpuPassSlot {
+            view: "Present".to_string(),
+            pass: "PresentBlit",
+            start_mark: self.present_mark_base,
+            end_mark: self.present_mark_base + 1,
+            mask_slot: self.views.len(),
+        });
+        self.gpu_slots = slots;
+        self.gpu_acc = self.gpu_slots.iter().map(|_| GpuPassAcc::new()).collect();
+        self.gpu_masks.clear();
     }
 
     /// Enables/disables parallel encoding of active views (default: enabled
@@ -2456,6 +3113,35 @@ impl Renderer {
             commands.push(encoded.commands);
         }
         self.last_draw_hint = draw_calls;
+        // Shadow depth-pass counters of this frame (active views x cascades).
+        self.shadow_last = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
+            let casc = self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES);
+            let mut passes = 0u32;
+            let mut sdc = 0u32;
+            let mut tris = 0u64;
+            for &vi in &active {
+                passes += casc;
+                sdc = sdc.saturating_add(casc.saturating_mul(self.count_view_shadow_draw_calls(vi)));
+                tris += casc as u64 * self.view_shadow_triangles(vi);
+            }
+            ShadowFrameStat {
+                enabled: true,
+                cascades: casc,
+                resolution: self.shadow_settings.resolution,
+                passes,
+                draw_calls: sdc,
+                triangles: tris,
+            }
+        } else {
+            ShadowFrameStat {
+                enabled: false,
+                cascades: 0,
+                resolution: self.shadow_settings.resolution,
+                passes: 0,
+                draw_calls: 0,
+                triangles: 0,
+            }
+        };
         // Views that were skipped this frame (frame_interval).
         for v in &self.views {
             if !view_stats.iter().any(|s| s.id == v.id) {
@@ -2658,7 +3344,7 @@ impl Renderer {
             if !mask.get(slot.mask_slot).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(ms) = frame.span_ms(slot.start_mark, slot.start_mark + 1) else {
+            let Some(ms) = frame.span_ms(slot.start_mark, slot.end_mark) else {
                 continue;
             };
             if ms <= GPU_MIN_PASS_MS || !ms.is_finite() {
@@ -2688,10 +3374,85 @@ impl Renderer {
         let aspect = w as f32 / h.max(1) as f32;
         let view_proj = view.camera.view_proj(aspect);
 
+        // --- CSM: compute this view's cascades + upload shadow uniforms ------
+        let shadow_cascade_count = match (self.shadow_settings.enabled, self.shadow_gpu.alloc) {
+            (true, Some((_, casc))) => casc.clamp(1, MAX_SHADOW_CASCADES),
+            _ => 0,
+        };
+        if shadow_cascade_count > 0 {
+            let sun = Vec3::from_array(self.environment.sun_dir);
+            let shadow_cascades =
+                compute_shadow_cascades(&view.camera, aspect, sun, self.shadow_settings);
+            let packed = pack_shadow_uniform(&shadow_cascades, &self.shadow_settings);
+            let mut scratch = [0u8; SHADOW_UNIFORM_BYTES as usize];
+            write_uniform_f32(
+                &*self.device,
+                &self.shadow_gpu.sample_uniforms[view_index],
+                &packed,
+                &mut scratch,
+            );
+            let identity = Mat4::IDENTITY;
+            for c in 0..shadow_cascade_count as usize {
+                let light = shadow_cascades.cascades[c].view_proj;
+                write_mat_pair(
+                    &*self.device,
+                    &self.shadow_gpu.world_pass_uniforms[view_index][c],
+                    &light,
+                    &identity,
+                );
+                write_mat_pair(
+                    &*self.device,
+                    &self.shadow_gpu.skin_pass_uniforms[view_index][c],
+                    &light,
+                    &identity,
+                );
+                if let Some(objs) = self.shadow_gpu.object_pass_uniforms[view_index].get(c) {
+                    for (oi, model) in self.object_models.iter().enumerate() {
+                        if let Some(buf) = objs.get(oi) {
+                            write_mat_pair(&*self.device, buf, &light, model);
+                        }
+                    }
+                }
+                if let Some(skin) = &self.skinned {
+                    if let Some(buf) = self.shadow_gpu.batch_pass_uniforms[view_index].get(c) {
+                        let data = batch_pass_uniform_bytes(&light, skin.bones);
+                        self.device.write_buffer(buf, 0, &data);
+                    }
+                }
+            }
+        }
+
         // --- FrameGraph for this view ---------------------------------------
         let mut fg: FrameGraph<ViewPass> = FrameGraph::new(view.name.clone());
         let depth = fg.create_depth_target(w, h, DEPTH_FORMAT);
         let color = fg.import_texture(target.texture.view().clone());
+        // Depth-only shadow passes first; the Scene pass reads their maps.
+        let mut shadow_ids: Vec<crate::framegraph::ResourceId> =
+            Vec::with_capacity(shadow_cascade_count as usize);
+        if shadow_cascade_count > 0 {
+            if let Some(maps) = self.shadow_gpu.cascade_textures.get(view_index) {
+                let n = (shadow_cascade_count as usize).min(maps.len());
+                for c in 0..n {
+                    let id = fg.import_texture(maps[c].view().clone());
+                    shadow_ids.push(id);
+                    fg.add_pass(PassNode {
+                        name: format!("{}-shadow-{c}", view.name),
+                        color: None,
+                        depth: Some(PassAttachment {
+                            resource: id,
+                            load: AttachmentLoad::ClearDepth(1.0),
+                            store: PassStore::Store,
+                        }),
+                        reads: Vec::new(),
+                        writes: vec![id],
+                        payload: ViewPass::Shadow {
+                            view_index,
+                            cascade: c as u32,
+                        },
+                    });
+                }
+            }
+        }
         fg.add_pass(PassNode {
             name: format!("{}-scene", view.name),
             color: Some(PassAttachment {
@@ -2704,7 +3465,7 @@ impl Renderer {
                 load: AttachmentLoad::ClearDepth(1.0),
                 store: PassStore::Discard,
             }),
-            reads: Vec::new(),
+            reads: shadow_ids,
             writes: vec![color, depth],
             payload: ViewPass::Scene { view_index },
         });
@@ -2821,6 +3582,10 @@ impl Renderer {
     /// Number of draw calls one view records: test-scene objects, world
     /// material batches, skinned instances, and (Primary only) the composite
     /// quads of the secondary views.
+    /// Number of draw calls one view records: test-scene objects, world
+    /// material batches, skinned instances, shadow depth passes (when
+    /// enabled: the same geometry once per cascade) and (Primary only) the
+    /// composite quads of the secondary views.
     fn count_view_draw_calls(&self, view_index: usize) -> u32 {
         let mut n = self
             .view_objects
@@ -2852,7 +3617,68 @@ impl Renderer {
                 n = n.saturating_add(ui.cmds.len() as u32);
             }
         }
+        if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
+            let casc = self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES);
+            n = n.saturating_add(casc.saturating_mul(self.count_view_shadow_draw_calls(view_index)));
+        }
         n
+    }
+
+    /// Draw calls one shadow cascade repeats for `view_index`: test-scene
+    /// objects, the visible world ranges (same list the scene pass uses),
+    /// skinned instances and the batched skinned mesh.
+    fn count_view_shadow_draw_calls(&self, view_index: usize) -> u32 {
+        let mut n = self
+            .view_objects
+            .get(view_index)
+            .map_or(0, |v| v.len() as u32);
+        if let Some(world) = &self.world {
+            if world.view_bind_groups.get(view_index).is_some() {
+                let draws = match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                    Some(ranges) => ranges.len() as u32,
+                    None => world.batches.len() as u32,
+                };
+                n = n.saturating_add(draws);
+            }
+        }
+        if let Some(skin) = &self.skinned {
+            n = n.saturating_add(skin.instance_bind_groups.len() as u32);
+            if skin.batch_instances_count > 0 {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// Triangles (rasterized twice: cull is off) one shadow cascade processes
+    /// for `view_index`; multiplied by the cascade count in the frame stats.
+    fn view_shadow_triangles(&self, view_index: usize) -> u64 {
+        let mut tris = 0u64;
+        let objs = self.view_objects.get(view_index).map_or(0, |v| v.len()) as u64;
+        tris += objs * (self.index_count as u64 / 3);
+        if let Some(world) = &self.world {
+            if world.view_bind_groups.get(view_index).is_some() {
+                match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                    Some(ranges) => {
+                        for r in ranges {
+                            tris += r.index_count as u64 / 3;
+                        }
+                    }
+                    None => {
+                        for b in &world.batches {
+                            tris += b.index_count as u64 / 3;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(skin) = &self.skinned {
+            let mesh_tris = skin.index_count as u64 / 3;
+            let instances =
+                skin.instance_bind_groups.len() as u64 + skin.batch_instances_count as u64;
+            tris += mesh_tris * instances;
+        }
+        tris
     }
 
     fn resolve_view(
@@ -2962,6 +3788,15 @@ impl Renderer {
             }
 
             match &pass.payload {
+                ViewPass::Shadow {
+                    view_index: vi,
+                    cascade,
+                } => {
+                    let (vi, cascade) = (*vi, *cascade as usize);
+                    encoder.begin_render_pass(&desc, &mut |pe| {
+                        self.record_shadow(pe, vi, cascade)
+                    });
+                }
                 ViewPass::Scene { view_index: vi } => {
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_scene(pe, vi));
@@ -2999,12 +3834,16 @@ impl Renderer {
     }
 
     fn record_scene(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let shadow_bg = self.shadow_gpu.sample_bind_groups.get(view_index);
         pe.set_pipeline(&self.scene_pipeline);
         pe.set_vertex_buffer(0, &self.mesh_vb, 0);
         pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
         let objects = &self.view_objects[view_index];
         for obj in objects.iter() {
             pe.set_bind_group(0, &obj.bind_group, &[]);
+            if let Some(sbg) = shadow_bg {
+                pe.set_bind_group(1, sbg, &[]);
+            }
             pe.draw_indexed(0..self.index_count, 0, 0..1);
         }
         if let Some(world) = &self.world {
@@ -3013,6 +3852,9 @@ impl Renderer {
                 pe.set_vertex_buffer(0, &world.vb, 0);
                 pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                 pe.set_bind_group(0, bg0, &[]);
+                if let Some(sbg) = shadow_bg {
+                    pe.set_bind_group(2, sbg, &[]);
+                }
                 // A view with a culled range list draws exactly those ranges
                 // (in the order the app sorted them, grouped by texture); a
                 // view without one draws every material batch. Either way the
@@ -3066,6 +3908,9 @@ impl Renderer {
                     pe.set_vertex_buffer(0, &skin.vb, 0);
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
+                    if let Some(sbg) = shadow_bg {
+                        pe.set_bind_group(2, sbg, &[]);
+                    }
                     for bg1 in &skin.instance_bind_groups {
                         pe.set_bind_group(1, bg1, &[]);
                         pe.draw_indexed(0..skin.index_count, 0, 0..1);
@@ -3081,10 +3926,109 @@ impl Renderer {
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
                     pe.set_bind_group(1, bg1, &[]);
+                    if let Some(sbg) = shadow_bg {
+                        pe.set_bind_group(2, sbg, &[]);
+                    }
+                    pe.set_bind_group(1, bg1, &[]);
                     // One draw call for all instances of the mesh.
                     pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
                 }
             }
+            }
+        }
+    }
+
+    /// Records one depth-only shadow pass of `cascade` for `view_index`: the
+    /// test-scene cubes, the world mesh ranges visible in this view, skinned
+    /// instances and the batched skinned mesh. No fragment stage, no color.
+    fn record_shadow(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, cascade: usize) {
+        // Test-scene objects (cube mesh) with per-object light*model uniforms.
+        if let Some(obj_bgs) = self
+            .shadow_gpu
+            .object_pass_bgs
+            .get(view_index)
+            .and_then(|c| c.get(cascade))
+        {
+            if !obj_bgs.is_empty() {
+                pe.set_pipeline(&self.shadow_pipeline);
+                pe.set_vertex_buffer(0, &self.mesh_vb, 0);
+                pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
+                for bg in obj_bgs {
+                    pe.set_bind_group(0, bg, &[]);
+                    pe.draw_indexed(0..self.index_count, 0, 0..1);
+                }
+            }
+        }
+        // World mesh: same visible ranges as the scene pass of this view.
+        if let Some(world) = &self.world {
+            if world.view_bind_groups.get(view_index).is_some() {
+                if let Some(pass_bg) = self
+                    .shadow_gpu
+                    .world_pass_bgs
+                    .get(view_index)
+                    .and_then(|c| c.get(cascade))
+                {
+                    pe.set_pipeline(&self.shadow_pipeline);
+                    pe.set_vertex_buffer(0, &world.vb, 0);
+                    pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, pass_bg, &[]);
+                    match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                        Some(ranges) => {
+                            for r in ranges {
+                                pe.draw_indexed(
+                                    r.index_start..r.index_start + r.index_count,
+                                    0,
+                                    0..1,
+                                );
+                            }
+                        }
+                        None => {
+                            for batch in &world.batches {
+                                pe.draw_indexed(
+                                    batch.index_start..batch.index_start + batch.index_count,
+                                    0,
+                                    0..1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Skinned instances (group 1 = per-instance model + palette).
+        if let Some(skin) = &self.skinned {
+            if !skin.instance_bind_groups.is_empty() {
+                if let Some(bg0) = self
+                    .shadow_gpu
+                    .skin_pass_bgs
+                    .get(view_index)
+                    .and_then(|c| c.get(cascade))
+                {
+                    pe.set_pipeline(&self.shadow_skin_pipeline);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    for bg1 in &skin.instance_bind_groups {
+                        pe.set_bind_group(1, bg1, &[]);
+                        pe.draw_indexed(0..skin.index_count, 0, 0..1);
+                    }
+                }
+            }
+            if skin.batch_instances_count > 0 {
+                if let (Some(bg0), Some(bg1)) = (
+                    self.shadow_gpu
+                        .batch_pass_bgs
+                        .get(view_index)
+                        .and_then(|c| c.get(cascade)),
+                    skin.batch_bind_group.as_ref(),
+                ) {
+                    pe.set_pipeline(&self.shadow_skin_batch_pipeline);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    pe.set_bind_group(1, bg1, &[]);
+                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
+                }
             }
         }
     }
@@ -3412,5 +4356,286 @@ mod tests {
         let full = r.count_view_draw_calls(1);
         r.set_world_view_ranges(1, &[]).expect("empty ranges");
         assert_eq!(r.count_view_draw_calls(1), full - 2);
+    }
+
+    fn render_bytes(r: &mut Renderer, device: &Arc<dyn Device>, warm: u32) -> Vec<u8> {
+        for _ in 0..warm {
+            r.frame(None).expect("frame");
+            device.poll(false);
+        }
+        device.poll(true);
+        device
+            .read_texture(r.primary_texture())
+            .expect("read primary")
+            .data
+    }
+
+    fn mean_lum(data: &[u8]) -> f64 {
+        let mut sum = 0.0f64;
+        for p in data.chunks_exact(4) {
+            sum += 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+        }
+        sum / (data.len() / 4).max(1) as f64
+    }
+
+    #[test]
+    fn shadows_off_is_noop_and_on_darkens_never_brightens() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        // Explicit disabled settings (also with non-default fields) must be a
+        // byte-identical no-op.
+        r.set_shadows(ShadowSettings::default());
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "disabled shadows must not change the image"
+        );
+        r.set_shadows(ShadowSettings {
+            enabled: false,
+            resolution: 1024,
+            cascades: 4,
+            pcf_radius: 2,
+            ..ShadowSettings::default()
+        });
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "disabled shadows with non-default params must not change the image"
+        );
+        assert!(!r.shadows().enabled);
+        let stat_off = r.shadow_frame_stat();
+        assert!(!stat_off.enabled && stat_off.passes == 0 && stat_off.draw_calls == 0);
+
+        // Out-of-range settings are sanitized (never panic).
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 0,
+            cascades: 0,
+            pcf_radius: 99,
+            ..ShadowSettings::default()
+        });
+        assert_eq!(r.shadows().resolution, ShadowSettings::MIN_RESOLUTION);
+        assert_eq!(r.shadows().cascades, 1);
+        assert_eq!(r.shadows().pcf_radius, 2);
+
+        // Enable shadows on the small test target.
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let on = render_bytes(&mut r, &device, 3);
+        let mut darkened = 0u32;
+        let mut brightened = 0u32;
+        let mut ratio_sum = 0.0f64;
+        for i in 0..(base.len() / 4) {
+            let a = &base[i * 4..i * 4 + 4];
+            let b = &on[i * 4..i * 4 + 4];
+            let la = 0.2126 * a[0] as f32 + 0.7152 * a[1] as f32 + 0.0722 * a[2] as f32;
+            let lb = 0.2126 * b[0] as f32 + 0.7152 * b[1] as f32 + 0.0722 * b[2] as f32;
+            if la - lb > 4.0 {
+                darkened += 1;
+                ratio_sum += 1.0 - (lb as f64) / (la as f64).max(1.0);
+            } else if lb - la > 1.5 {
+                brightened += 1;
+            }
+        }
+        assert!(
+            darkened > 20,
+            "shadows must darken visible pixels (got {darkened})"
+        );
+        assert_eq!(
+            brightened, 0,
+            "shadows must never brighten pixels (got {brightened})"
+        );
+        let mean_darkening = ratio_sum / darkened.max(1) as f64;
+        assert!(
+            mean_darkening >= 0.25,
+            "shadowed pixels must be >= 25% darker on average (got {mean_darkening:.3})"
+        );
+        let stat_on = r.shadow_frame_stat();
+        assert!(
+            stat_on.enabled && stat_on.cascades == 2 && stat_on.passes >= 2 && stat_on.passes % 2 == 0,
+            "shadow stat: {stat_on:?}"
+        );
+        assert!(stat_on.draw_calls > 0 && stat_on.triangles > 0);
+
+        // Disabling restores the baseline image byte for byte. 4 frames: the
+        // Primary composite samples the secondary view targets rendered in
+        // the *previous* frames (RearView is updated every 2nd frame), so
+        // wait until a shadow-free RearView has been rendered and composited.
+        r.set_shadows(ShadowSettings::default());
+        let restored = render_bytes(&mut r, &device, 4);
+        let diff_count = base
+            .chunks_exact(4)
+            .zip(restored.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_count, 0,
+            "disabling shadows must restore the baseline image ({diff_count} px differ)"
+        );
+    }
+    #[test]
+    fn tonemap_none_is_noop_and_modes_change_the_image() {
+        use crate::shadow::TonemapMode;
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        r.set_tonemap(TonemapSettings::default());
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "default tonemap (None, exposure 1.0) must be byte-identical"
+        );
+        assert_eq!(r.tonemap(), TonemapSettings::default());
+
+        r.set_tonemap(TonemapSettings {
+            exposure: 1.0,
+            mode: TonemapMode::Reinhard,
+        });
+        let rein = render_bytes(&mut r, &device, 2);
+        assert_ne!(rein, base, "Reinhard must change the image");
+        assert!(
+            mean_lum(&rein) < mean_lum(&base),
+            "Reinhard must darken the image on average ({:.2} vs {:.2})",
+            mean_lum(&rein),
+            mean_lum(&base)
+        );
+
+        r.set_tonemap(TonemapSettings {
+            exposure: 1.0,
+            mode: TonemapMode::Aces,
+        });
+        let aces = render_bytes(&mut r, &device, 2);
+        assert_ne!(aces, base, "ACES must change the image");
+        assert!(
+            (mean_lum(&aces) - mean_lum(&base)).abs() > 0.5,
+            "ACES must shift the mean luminance"
+        );
+
+        r.set_tonemap(TonemapSettings {
+            exposure: 0.5,
+            mode: TonemapMode::None,
+        });
+        let half = render_bytes(&mut r, &device, 2);
+        assert!(
+            mean_lum(&half) < mean_lum(&base),
+            "exposure 0.5 must darken the image"
+        );
+
+        // Non-finite input falls back to the default exposure; restoring the
+        // default is a byte-exact no-op again.
+        r.set_tonemap(TonemapSettings {
+            exposure: f32::NAN,
+            mode: TonemapMode::None,
+        });
+        assert_eq!(r.tonemap().exposure, 1.0);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+    }
+
+    /// Skinned meshes (legacy per-instance and batched paths) must cast
+    /// shadows: the shadow pass repeats their draw calls and the lifted quad
+    /// darkens the ground below it.
+    #[test]
+    fn skinned_mesh_casts_shadow_when_enabled() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let without = render_bytes(&mut r, &device, 4);
+        let stat_without = r.shadow_frame_stat();
+        // Horizontal 6x6 quad at y = 0 (bind pose), one bone; the instances
+        let v = |x: f32, z: f32, u: f32, w: f32| crate::skinned::SkinnedVertex {
+            position: [x, 0.0, z],
+            uv: [u, w],
+            normal: [0.0, 1.0, 0.0],
+            bones: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let quad = SkinnedMesh {
+            vertices: vec![
+                v(-3.0, -3.0, 0.0, 0.0),
+                v(3.0, -3.0, 1.0, 0.0),
+                v(3.0, 3.0, 1.0, 1.0),
+                v(-3.0, 3.0, 0.0, 1.0),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bone_count: 1,
+        };
+        let white = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        r.set_skinned_mesh(&quad, &white).expect("skinned mesh");
+        let instances = [SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(0.0, 3.5, 0.0)),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            skin: &[Mat4::IDENTITY],
+        }];
+
+        // Legacy per-instance path.
+        r.set_skinned_instances(&instances).expect("instances");
+        let with_legacy = render_bytes(&mut r, &device, 4);
+        let stat_legacy = r.shadow_frame_stat();
+        // Same frame parity as `without` (4 frames each): one extra draw call
+        // and 2 triangles per cascade per active view.
+        assert_eq!(
+            stat_legacy.draw_calls,
+            stat_without.draw_calls + 2 * 2,
+            "legacy skinned instances must add one shadow draw call per cascade/view"
+        );
+        assert_eq!(
+            stat_legacy.triangles,
+            stat_without.triangles + 2 * 2 * 2,
+            "legacy skinned quad must add its 2 triangles per cascade/view"
+        );
+        let mut darkened = 0u32;
+        let mut brightened = 0u32;
+        for i in 0..(without.len() / 4) {
+            let a = &without[i * 4..i * 4 + 4];
+            let b = &with_legacy[i * 4..i * 4 + 4];
+            let la = 0.2126 * a[0] as f32 + 0.7152 * a[1] as f32 + 0.0722 * a[2] as f32;
+            let lb = 0.2126 * b[0] as f32 + 0.7152 * b[1] as f32 + 0.0722 * b[2] as f32;
+            if la - lb > 4.0 {
+                darkened += 1;
+            } else if lb - la > 4.0 {
+                brightened += 1;
+            }
+        }
+        assert!(
+            darkened > 30,
+            "the lifted skinned quad must cast a visible shadow (darkened {darkened})"
+        );
+        assert!(
+            brightened > 30,
+            "the lit skinned quad itself must be visible (brightened {brightened})"
+        );
+
+        // Batched path (one draw call for all instances).
+        r.set_skinned_instances(&[]).expect("clear instances");
+        r.set_skinned_batch(&instances).expect("batch");
+        let with_batch = render_bytes(&mut r, &device, 4);
+        let stat_batch = r.shadow_frame_stat();
+        assert_eq!(
+            stat_batch.draw_calls,
+            stat_without.draw_calls + 2 * 2,
+            "batched skinned mesh must add one shadow draw call per cascade/view"
+        );
+        assert_eq!(
+            stat_batch.triangles,
+            stat_without.triangles + 2 * 2 * 2,
+            "batched skinned quad must add its 2 triangles per cascade/view"
+        );
+        assert_eq!(
+            with_batch, with_legacy,
+            "batched and legacy skinned paths must produce the same image"
+        );
     }
 }

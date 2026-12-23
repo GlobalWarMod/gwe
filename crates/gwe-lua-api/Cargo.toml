@@ -11,6 +11,7 @@ gwe-profiler = { path = "../gwe-profiler" }
 gwe-script = { path = "../gwe-script" }
 gwe-script-lua = { path = "../gwe-script-lua" }
 gwe-ui = { path = "../gwe-ui" }
+gwe-ui-xray = { path = "../gwe-ui-xray" }
 env_logger = "0.11"
 log = "0.4"
 thiserror = "2"

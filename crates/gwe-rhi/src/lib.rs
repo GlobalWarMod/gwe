@@ -783,6 +783,9 @@ pub enum BindingType {
     UniformBuffer,
     StorageBufferReadOnly,
     Texture2D,
+    /// Depth texture sampled as `texture_depth_2d` (`textureLoad` in WGSL;
+    /// depth formats are not filterable, so no filtering sampler applies).
+    Texture2DDepth,
     SamplerFiltering,
     SamplerNonFiltering,
 }

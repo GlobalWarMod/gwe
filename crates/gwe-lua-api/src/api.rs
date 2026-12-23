@@ -35,6 +35,7 @@
 //! `lua_api/emit_batch`, `lua_api/dispatch`, `lua_api/commands`,
 //! `lua_api/reload` (via [`gwe_profiler::zone`]).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -46,6 +47,7 @@ use gwe_script::{
     ScriptResult, ScriptValue, VmConfig, VmLimits,
 };
 use gwe_script_lua::LuaEngine;
+use gwe_ui_xray::StringTable;
 
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
@@ -100,6 +102,9 @@ pub struct LuaApiConfig {
     /// [`GweEvent::GoalReached`] updates positions in the shared [`WorldView`]
     /// before the batch is handed to the VM.
     pub sync_world_view_from_events: bool,
+    /// Localization language of `gwe.loc` (`gamedata/configs/text/<lang>`).
+    /// Default: `"rus"`.
+    pub lang: String,
 }
 
 impl Default for LuaApiConfig {
@@ -110,6 +115,7 @@ impl Default for LuaApiConfig {
             limits: VmLimits::UNLIMITED,
             max_pending_commands: 65_536,
             sync_world_view_from_events: true,
+            lang: "rus".to_owned(),
         }
     }
 }
@@ -150,6 +156,12 @@ impl LuaApiConfig {
         self
     }
 
+    /// Sets the localization language loaded for `gwe.loc` (`"rus"`, `"eng"`).
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = lang.into();
+        self
+    }
+
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -180,6 +192,8 @@ pub struct LuaApi {
     sync_world_view_from_events: bool,
     opened_at: Instant,
     ui: LuaUi,
+    strings: Arc<StringTable>,
+    loc_missing: Arc<Mutex<HashSet<String>>>,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -188,6 +202,7 @@ impl LuaApi {
     /// directory itself (see [`AssetRoot::open`]). The VM runs on its own
     /// thread; this call waits for it to become ready.
     pub fn open(root: impl AsRef<Path>, config: LuaApiConfig) -> Result<Self, LuaApiError> {
+        let root = root.as_ref();
         let assets = AssetRoot::open(root)?;
         let engine = LuaEngine::new();
         let host = engine.spawn_vm(config.vm_config())?;
@@ -197,6 +212,16 @@ impl LuaApi {
             Arc::new(RwLock::new(Arc::new(WorldView::new())));
         let commands: Arc<Mutex<Vec<GweCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let dropped_commands = Arc::new(AtomicU64::new(0));
+        let strings = Arc::new(StringTable::load(root, &config.lang));
+        let loc_missing: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        log::debug!(
+            target: "gwe_lua",
+            "loc: lang '{}' loaded {} strings from {} text files ({} warnings)",
+            strings.language,
+            strings.len(),
+            strings.files_loaded,
+            strings.warnings.len()
+        );
         let ui = LuaUi::new(host.clone(), assets.clone());
         register_natives(
             &host,
@@ -207,6 +232,8 @@ impl LuaApi {
             dropped_commands.clone(),
             config.max_pending_commands,
             ui.shared(),
+            strings.clone(),
+            loc_missing.clone(),
         )?;
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
@@ -220,6 +247,8 @@ impl LuaApi {
             sync_world_view_from_events: config.sync_world_view_from_events,
             opened_at,
             ui,
+            strings,
+            loc_missing,
         })
     }
 
@@ -227,6 +256,44 @@ impl LuaApi {
     /// theme patches, hot reload and cached layout/draw access.
     pub fn ui(&self) -> &LuaUi {
         &self.ui
+    }
+
+    /// Localized string for `id` from the X-Ray string table loaded at
+    /// [`LuaApi::open`] (`gamedata/configs/text/<lang>/*.xml`, language from
+    /// [`LuaApiConfig::lang`]). Unknown ids are returned unchanged (X-Ray
+    /// `translate` rule) and logged once. Mirrors the Lua `gwe.loc(id)` helper.
+    pub fn loc(&self, id: &str) -> String {
+        match self.strings.resolve(id) {
+            Some(value) => value.to_owned(),
+            None => {
+                self.warn_missing_loc(id);
+                id.to_owned()
+            }
+        }
+    }
+
+    /// Localization language loaded for `gwe.loc` (e.g. `"rus"`).
+    pub fn loc_lang(&self) -> &str {
+        &self.strings.language
+    }
+
+    /// Number of string table entries loaded for `gwe.loc`.
+    pub fn loc_len(&self) -> usize {
+        self.strings.len()
+    }
+
+    fn warn_missing_loc(&self, id: &str) {
+        let mut missing = self
+            .loc_missing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if missing.len() < 4096 && missing.insert(id.to_owned()) {
+            log::warn!(
+                target: "gwe_lua",
+                "gwe.loc: unknown string id `{id}` (lang '{}')",
+                self.strings.language
+            );
+        }
     }
 
     /// The underlying scripting host (for `eval`/`call`/introspection beyond
@@ -483,6 +550,8 @@ fn register_natives(
     dropped_commands: Arc<AtomicU64>,
     max_pending_commands: usize,
     ui: &Arc<UiInner>,
+    strings: Arc<StringTable>,
+    loc_missing: Arc<Mutex<HashSet<String>>>,
 ) -> Result<(), LuaApiError> {
     natives::register(host, ui)?;
     // gwe.log(...) -> log::info!
@@ -564,5 +633,58 @@ fn register_natives(
         }),
     )?;
 
+    // gwe.loc(id[, fallback]) -> localized string from the X-Ray string table.
+    // Unknown ids return `fallback` when given, otherwise the id itself (the
+    // X-Ray `translate` rule); misses are logged once per id.
+    let loc_strings = strings.clone();
+    let loc_missing_ids = loc_missing.clone();
+    host.register_fn(
+        "gwe.loc",
+        native(move |args| {
+            let Some(ScriptValue::Str(id)) = args.first() else {
+                return Err(gwe_script::ScriptError::native(
+                    "gwe.loc: expected a string id",
+                ));
+            };
+            if let Some(value) = loc_strings.resolve(id) {
+                return Ok(ScriptValue::Str(value.to_owned()));
+            }
+            {
+                let mut missing = loc_missing_ids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if missing.len() < 4096 && missing.insert(id.clone()) {
+                    log::warn!(
+                        target: "gwe_lua",
+                        "gwe.loc: unknown string id `{id}` (lang '{}')",
+                        loc_strings.language
+                    );
+                }
+            }
+            if let Some(fallback) = args.get(1) {
+                return Ok(fallback.clone());
+            }
+            Ok(ScriptValue::Str(id.clone()))
+        }),
+    )?;
+
+    // gwe.loc_lang() -> language of the loaded string table.
+    let lang_strings = strings.clone();
+    host.register_fn(
+        "gwe.loc_lang",
+        native(move |_args| Ok(ScriptValue::Str(lang_strings.language.clone()))),
+    )?;
+
+    // gwe.loc_has(id) -> whether the string table has an entry for `id`.
+    let has_strings = strings.clone();
+    host.register_fn(
+        "gwe.loc_has",
+        native(move |args| {
+            let Some(ScriptValue::Str(id)) = args.first() else {
+                return Ok(ScriptValue::Bool(false));
+            };
+            Ok(ScriptValue::Bool(has_strings.resolve(id).is_some()))
+        }),
+    )?;
     Ok(())
 }

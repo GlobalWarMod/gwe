@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gwe_lua_api::{GweCommand, LuaApi, LuaApiConfig, LuaApiError, UiActionResult};
+use gwe_lua_api::{
+    DrainBudget, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError, UiActionResult,
+};
 use gwe_ui::{Color, FontBook, NodeKind, PointerButton, TextShaper, UiAction, UiEvent, UiKey, UiLayout, UiTree};
 
 const FONT_BYTES: &[u8] = include_bytes!("../../gwe-ui/tests/fixtures/DroidSans.ttf");
@@ -1329,7 +1331,11 @@ fn screen_script_getters_setters_and_advance_from_lua() {
 
 fn exercise_sample(api: &LuaApi, shaper: &mut TextShaper, viewport: [f32; 2]) {
     let ui = api.ui();
-    assert_eq!(ui.screen_names(), vec!["ui_demo".to_owned()]);
+    assert_eq!(
+        ui.screen_names(),
+        vec!["hud".to_owned(), "ui_demo".to_owned()],
+        "sample registers the ui_demo menu and the hud overlay"
+    );
     let info = ui.screen_info("ui_demo").expect("ui_demo info");
     assert!(info.nodes >= 30, "demo tree nodes: {}", info.nodes);
     assert!(info.named_nodes >= 12, "named nodes: {}", info.named_nodes);
@@ -1459,4 +1465,29 @@ fn sample_ui_demo_on_real_asset_root() {
     exercise_sample(&api, &mut shaper, [1920.0, 1080.0]);
     // The screen script path points into the real VFS and reloads from there.
     api.ui().reload_screen("ui_demo").expect("reload on real root");
+}
+
+#[test]
+fn sample_hud_screen_updates_from_sim_tick_events() {
+    let vfs = TempVfs::new("hud");
+    vfs.write_script("scripts/ui_demo/main.lua", SAMPLE_SOURCE);
+    let api = vfs.open();
+    api.load_module_vfs("ui_demo", "scripts/ui_demo/main.lua")
+        .expect("load ui_demo sample");
+    let ui = api.ui();
+    assert!(ui.has_screen("hud"), "sample registers the hud screen");
+    // Host pushes sim_tick events and drains the VM (`--sim --ui-lua`).
+    for _ in 0..5 {
+        api.emit_batch([GweEvent::SimTick { tick: 5 }])
+            .expect("emit sim_tick");
+    }
+    let report = api.tick(5, DrainBudget::UNLIMITED).expect("tick");
+    assert_eq!(report.drain.events, 5);
+    assert_eq!(report.drain.failed, 0);
+    let tree = ui.tree("hud").expect("hud tree");
+    let hud_tick = ui.node_id("hud", "hud_tick").expect("hud_tick node");
+    assert_eq!(
+        tree.node(hud_tick).text().unwrap_or_default(),
+        "sim tick 5 | events 5"
+    );
 }
