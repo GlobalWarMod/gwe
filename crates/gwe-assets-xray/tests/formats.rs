@@ -1,0 +1,712 @@
+//! Synthetic + real-data tests for the X-Ray / GlobalWar format readers.
+
+use std::path::PathBuf;
+
+use gwe_assets::AssetRoot;
+use gwe_assets_xray::dds::{DdsFile, DdsFormatClass};
+use gwe_assets_xray::level::{
+    level_chunk, CformMesh, GeomIndexBuffer, LevelAiHeader, LevelFile, LevelGeom, LevelGame, SpawnSummary,
+    VertexElement,
+};
+use gwe_assets_xray::ogf::{chunk_id, mt_type, FSlideWindow, OgfFile, OgfHeader, OGF_VERTEXFORMAT_FVF_1L};
+use gwe_assets_xray::omf::OmfFile;
+use gwe_assets_xray::thm::ThmFile;
+
+const DATA_INSTALL: &str = r"D:\Games\GlobalWarRust";
+
+fn root() -> Option<AssetRoot> {
+    let p = PathBuf::from(DATA_INSTALL);
+    if p.join("gamedata").is_dir() {
+        AssetRoot::open(p).ok()
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builders for synthetic X-Ray chunk streams
+// ---------------------------------------------------------------------------
+
+fn chunk(id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + payload.len());
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+fn cfg(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for p in parts {
+        v.extend_from_slice(p);
+    }
+    v
+}
+
+fn z(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+// ---------------------------------------------------------------------------
+// DDS
+// ---------------------------------------------------------------------------
+
+fn dds_header(width: u32, height: u32, pf_flags: u32, fourcc: &[u8; 4], bits: u32, masks: [u32; 4]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(b"DDS ");
+    v.extend_from_slice(&124u32.to_le_bytes());
+    v.extend_from_slice(&0x1u32.to_le_bytes()); // flags
+    v.extend_from_slice(&height.to_le_bytes());
+    v.extend_from_slice(&width.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // pitch/linear
+    v.extend_from_slice(&0u32.to_le_bytes()); // depth
+    v.extend_from_slice(&1u32.to_le_bytes()); // mip count
+    for _ in 0..11 {
+        v.extend_from_slice(&0u32.to_le_bytes());
+    }
+    v.extend_from_slice(&32u32.to_le_bytes()); // pf.size
+    v.extend_from_slice(&pf_flags.to_le_bytes());
+    v.extend_from_slice(fourcc);
+    v.extend_from_slice(&bits.to_le_bytes());
+    for m in masks {
+        v.extend_from_slice(&m.to_le_bytes());
+    }
+    v.extend_from_slice(&0x1000u32.to_le_bytes()); // caps
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
+#[test]
+fn dds_bc1_synthetic() {
+    // 4x4 BC1: c0 = 0xF800 (red), c1 = 0x001F (blue), all indices 0 -> red.
+    let mut data = dds_header(4, 4, 0x4, b"DXT1", 0, [0; 4]);
+    data.extend_from_slice(&0xF800u16.to_le_bytes());
+    data.extend_from_slice(&0x001Fu16.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    let dds = DdsFile::parse(&data).unwrap();
+    assert_eq!(dds.format, DdsFormatClass::Bc1);
+    assert_eq!((dds.width(), dds.height()), (4, 4));
+    let rgba = dds.rgba8.as_ref().expect("bc1 decoded");
+    assert_eq!(rgba.len(), 4 * 4 * 4);
+    assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+    // index 3 used with c0>c1: (c0 + 2*c1)/3 -> (85, 0, 170, 255)? index=0 so all red.
+}
+
+#[test]
+fn dds_bc1_punch_through_alpha() {
+    // c0 <= c1 => 3-color + transparent black for index 3.
+    let mut data = dds_header(4, 4, 0x4, b"DXT1", 0, [0; 4]);
+    data.extend_from_slice(&0x001Fu16.to_le_bytes()); // c0 blue (low)
+    data.extend_from_slice(&0xF800u16.to_le_bytes()); // c1 red (high) -> c0 <= c1
+    // all pixels index 3 -> transparent black
+    data.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let dds = DdsFile::parse(&data).unwrap();
+    let rgba = dds.rgba8.as_ref().unwrap();
+    assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn dds_bc3_and_bc2_synthetic() {
+    // BC3 4x4: alpha block a0=200, a1=100 -> palette; indices all 0 => alpha 200; colour all red.
+    let mut data = dds_header(4, 4, 0x4, b"DXT5", 0, [0; 4]);
+    let mut alpha = [0u8; 8];
+    alpha[0] = 200;
+    alpha[1] = 100;
+    data.extend_from_slice(&alpha);
+    data.extend_from_slice(&0xF800u16.to_le_bytes());
+    data.extend_from_slice(&0x001Fu16.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    let dds = DdsFile::parse(&data).unwrap();
+    assert_eq!(dds.format, DdsFormatClass::Bc3);
+    let rgba = dds.rgba8.as_ref().unwrap();
+    assert_eq!(&rgba[0..4], &[255, 0, 0, 200]);
+
+    // BC2 (DXT3): explicit 4-bit alpha = 0xF for all -> 255, colour blue index 0.
+    let mut data = dds_header(4, 4, 0x4, b"DXT3", 0, [0; 4]);
+    data.extend_from_slice(&[0xFFu8; 8]); // alpha all 0xF
+    data.extend_from_slice(&0xF800u16.to_le_bytes());
+    data.extend_from_slice(&0x001Fu16.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    let dds = DdsFile::parse(&data).unwrap();
+    assert_eq!(dds.format, DdsFormatClass::Bc2);
+    let rgba = dds.rgba8.as_ref().unwrap();
+    assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn dds_unpacked_masks_synthetic() {
+    // 2x2 A8R8G8B8 (BGRA in memory): r=0x00ff0000 g=0x0000ff00 b=0x000000ff a=0xff000000.
+    let mut data = dds_header(2, 2, 0x41, &[0; 4], 32, [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]);
+    // pixels: (B=10,G=20,R=30,A=255) etc.
+    for (r, g, b, a) in [(1u8, 2u8, 3u8, 255u8), (10, 20, 30, 40), (200, 100, 50, 128), (255, 255, 255, 0)] {
+        data.extend_from_slice(&[b, g, r, a]);
+    }
+    let dds = DdsFile::parse(&data).unwrap();
+    assert_eq!(dds.format, DdsFormatClass::Unpacked { bits: 32 });
+    let rgba = dds.rgba8.as_ref().unwrap();
+    assert_eq!(rgba.len(), 2 * 2 * 4);
+    assert_eq!(&rgba[0..4], &[1, 2, 3, 255]);
+    assert_eq!(&rgba[4..8], &[10, 20, 30, 40]);
+    assert_eq!(&rgba[8..12], &[200, 100, 50, 128]);
+    assert_eq!(&rgba[12..16], &[255, 255, 255, 0]);
+}
+
+#[test]
+fn dds_dx10_rgba8_synthetic() {
+    let mut data = dds_header(1, 1, 0x4, b"DX10", 0, [0; 4]);
+    // DDS_HEADER_DXT10
+    data.extend_from_slice(&28u32.to_le_bytes()); // R8G8B8A8_UNORM
+    data.extend_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&[1, 2, 3, 4]);
+    let dds = DdsFile::parse(&data).unwrap();
+    assert_eq!(dds.dxgi_format, Some(28));
+    assert_eq!(dds.format_desc, "DX10 R8G8B8A8_UNORM");
+    assert_eq!(dds.rgba8.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+}
+
+#[test]
+fn dds_rejects_garbage() {
+    assert!(DdsFile::parse(b"not a dds file").is_err());
+}
+
+#[test]
+fn dds_real_samples() {
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    let mut checked = 0;
+    for vp in [
+        "textures/crete/crete_beton_0.dds",
+        "textures/sky/sky.dds",
+        "levels/labx8/level_lods.dds",
+        "levels/labx8/lmap#1_1.dds",
+    ] {
+        if !root.exists(vp) {
+            continue;
+        }
+        let data = root.read(vp).unwrap();
+        let dds = DdsFile::parse(&data).unwrap_or_else(|e| panic!("{vp}: {e}"));
+        assert!(dds.width() > 0 && dds.height() > 0);
+        let rgba = dds.rgba8.as_ref().unwrap_or_else(|| panic!("{vp}: no decode"));
+        assert_eq!(rgba.len(), dds.width() as usize * dds.height() as usize * 4);
+        checked += 1;
+    }
+    assert!(checked > 0, "no real DDS sample found under textures/levels");
+}
+
+// ---------------------------------------------------------------------------
+// OGF
+// ---------------------------------------------------------------------------
+
+fn ogf_header_bytes(vtype: u8, shader_id: u16) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(4); // format version
+    v.push(vtype);
+    v.extend_from_slice(&shader_id.to_le_bytes());
+    for f in [-1.0f32, -2.0, -3.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 5.0] {
+        v.extend_from_slice(&f.to_le_bytes());
+    }
+    v
+}
+
+#[test]
+fn ogf_synthetic_skeleton_visual() {
+    let mut chunks = Vec::new();
+    chunks.push(chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_SKELETON_GEOMDEF_PM, 7)));
+    let mut tex = z("tex_a, tex_b");
+    tex.extend_from_slice(&z("models\\test_shader"));
+    chunks.push(chunk(chunk_id::OGF_TEXTURE, &tex));
+    // Vertices: 2 skinned 1L verts (60 bytes each) with format 1.
+    let mut verts = Vec::new();
+    verts.extend_from_slice(&OGF_VERTEXFORMAT_FVF_1L.to_le_bytes());
+    verts.extend_from_slice(&2u32.to_le_bytes());
+    verts.extend_from_slice(&vec![0xAAu8; 120]);
+    chunks.push(chunk(chunk_id::OGF_VERTICES, &verts));
+    // Indices: 3 u16.
+    let mut idx = Vec::new();
+    idx.extend_from_slice(&3u32.to_le_bytes());
+    idx.extend_from_slice(&[0, 1, 2, 0, 0, 0]);
+    chunks.push(chunk(chunk_id::OGF_INDICES, &idx));
+    // SWIDATA: 4 reserved + count 1 + 1 window.
+    let mut swi = Vec::new();
+    for _ in 0..4 {
+        swi.extend_from_slice(&0u32.to_le_bytes());
+    }
+    swi.extend_from_slice(&1u32.to_le_bytes());
+    swi.extend_from_slice(&0u32.to_le_bytes()); // offset
+    swi.extend_from_slice(&1u16.to_le_bytes()); // num_tris
+    swi.extend_from_slice(&3u16.to_le_bytes()); // num_verts
+    chunks.push(chunk(chunk_id::OGF_SWIDATA, &swi));
+    // Bones: 1 bone with parent "".
+    let mut bones = Vec::new();
+    bones.extend_from_slice(&1u32.to_le_bytes());
+    bones.extend_from_slice(&z("root"));
+    bones.extend_from_slice(&z(""));
+    for _ in 0..15 {
+        bones.extend_from_slice(&0.5f32.to_le_bytes());
+    }
+    chunks.push(chunk(chunk_id::OGF_S_BONE_NAMES, &bones));
+    // Motion refs 2: count 1 + name.
+    let mut refs = Vec::new();
+    refs.extend_from_slice(&1u32.to_le_bytes());
+    refs.extend_from_slice(&z("test_idle.omf"));
+    chunks.push(chunk(chunk_id::OGF_S_MOTION_REFS2, &refs));
+    chunks.push(chunk(99, b"unknown payload"));
+
+    let data = cfg(&chunks);
+    let ogf = OgfFile::parse(&data).unwrap();
+    assert_eq!(ogf.header.format_version, 4);
+    assert_eq!(ogf.header.vtype, mt_type::MT_SKELETON_GEOMDEF_PM);
+    assert_eq!(ogf.header.shader_id, 7);
+    assert_eq!(ogf.header.bbox_min, [-1.0, -2.0, -3.0]);
+    assert_eq!(ogf.header.bbox_max, [1.0, 2.0, 3.0]);
+    assert_eq!(ogf.header.bsphere, [0.0, 0.0, 0.0, 5.0]);
+    assert_eq!(ogf.shader_name(), Some("models\\test_shader"));
+    assert_eq!(ogf.texture_names(), &["tex_a".to_owned(), "tex_b".to_owned()]);
+    let v = ogf.vertices.as_ref().unwrap();
+    assert_eq!(v.count, 2);
+    assert_eq!(v.stride, 60);
+    assert_eq!(v.raw.len(), 120);
+    let i = ogf.indices.as_ref().unwrap();
+    assert_eq!(i.count, 3);
+    assert_eq!(i.raw.len(), 6);
+    assert_eq!(ogf.vertex_count(), 2);
+    assert_eq!(ogf.index_count(), 3);
+    assert_eq!(ogf.swi.as_ref().unwrap().sw.len(), 1);
+    assert_eq!(
+        ogf.swi.as_ref().unwrap().sw[0],
+        FSlideWindow {
+            offset: 0,
+            num_tris: 1,
+            num_verts: 3
+        }
+    );
+    assert_eq!(ogf.bones.len(), 1);
+    assert_eq!(ogf.bones[0].name, "root");
+    assert_eq!(ogf.bones[0].parent, "");
+    assert_eq!(ogf.bones[0].obb.halfsize, [0.5, 0.5, 0.5]);
+    assert_eq!(ogf.motion_refs, vec!["test_idle.omf".to_owned()]);
+    assert_eq!(ogf.unknown_chunks, vec![(99, 15)]);
+    assert!(ogf.warnings.is_empty(), "warnings: {:?}", ogf.warnings);
+}
+
+#[test]
+fn ogf_synthetic_children_and_gcontainer() {
+    // Child: FVF XYZ|TEX1 (0x112) => 12 + 8 = 20 bytes per vertex, 1 vert, 3 indices.
+    let mut child = Vec::new();
+    child.push(chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_NORMAL, 1)));
+    let mut cv = Vec::new();
+    cv.extend_from_slice(&0x112u32.to_le_bytes());
+    cv.extend_from_slice(&1u32.to_le_bytes());
+    cv.extend_from_slice(&vec![0u8; 20]);
+    child.push(chunk(chunk_id::OGF_VERTICES, &cv));
+    let mut ci = Vec::new();
+    ci.extend_from_slice(&3u32.to_le_bytes());
+    ci.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    child.push(chunk(chunk_id::OGF_INDICES, &ci));
+
+    let children_payload = chunk(0, &cfg(&child));
+    let mut parent = Vec::new();
+    parent.push(chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_HIERRARHY, 0)));
+    parent.push(chunk(chunk_id::OGF_CHILDREN, &children_payload));
+    // GCONTAINER: vb id/base/count + ib id/base/count.
+    let mut gc = Vec::new();
+    for v in [39u32, 2250, 1024, 15, 314313, 2112] {
+        gc.extend_from_slice(&v.to_le_bytes());
+    }
+    parent.push(chunk(chunk_id::OGF_GCONTAINER, &gc));
+
+    let ogf = OgfFile::parse(&cfg(&parent)).unwrap();
+    assert_eq!(ogf.children.len(), 1);
+    assert_eq!(ogf.children[0].vertex_count(), 1);
+    assert_eq!(ogf.children[0].indices.as_ref().unwrap().count, 3);
+    assert_eq!(ogf.vertex_count(), 1024);
+    assert_eq!(ogf.total_vertex_count(), 1025);
+    let c = ogf.container.unwrap();
+    assert_eq!(c.vertex.id, 39);
+    assert_eq!(c.vertex.base, 2250);
+    assert_eq!(c.vertex.count, 1024);
+    assert_eq!(c.index.id, 15);
+    assert_eq!(c.index.base, 314313);
+    assert_eq!(c.index.count, 2112);
+}
+
+#[test]
+fn ogf_real_samples() {
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    let samples = [
+        "meshes/weapons/pm/wpn_pm.ogf",
+        "meshes/physics/box/box_1a.ogf",
+        "meshes/actors/stalker_hero/stalker_hero_1.ogf",
+    ];
+    let mut ok = 0;
+    for vp in samples {
+        if !root.exists(vp) {
+            continue;
+        }
+        let data = root.read(vp).unwrap();
+        let ogf = OgfFile::parse(&data).unwrap_or_else(|e| panic!("{vp}: {e}"));
+        assert_eq!(ogf.header.format_version, 4);
+        assert!(ogf.warnings.is_empty(), "{vp} warnings: {:?}", ogf.warnings);
+        assert!(!ogf.bones.is_empty(), "{vp} has bones");
+        assert!(!ogf.children.is_empty(), "{vp} has children");
+        assert!(ogf.total_vertex_count() > 0, "{vp} has vertices");
+        assert!(ogf.index_count() > 0 || ogf.children.iter().any(|c| c.index_count() > 0));
+        ok += 1;
+    }
+    assert!(ok > 0, "no real OGF sample found");
+}
+
+// ---------------------------------------------------------------------------
+// OMF / S_SMPARAMS synthetic
+// ---------------------------------------------------------------------------
+
+fn smparams_synthetic() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&4u16.to_le_bytes()); // version
+    p.extend_from_slice(&1u16.to_le_bytes()); // part count
+    p.extend_from_slice(&z("part_0"));
+    p.extend_from_slice(&2u16.to_le_bytes()); // bone count
+    p.extend_from_slice(&z("b_one"));
+    p.extend_from_slice(&0u32.to_le_bytes()); // slot 0
+    p.extend_from_slice(&z("b_two"));
+    p.extend_from_slice(&1u32.to_le_bytes()); // slot 1
+    p.extend_from_slice(&1u16.to_le_bytes()); // motion def count
+    p.extend_from_slice(&z("idle"));
+    p.extend_from_slice(&0u32.to_le_bytes()); // flags
+    p.extend_from_slice(&0u16.to_le_bytes()); // bone_or_part
+    p.extend_from_slice(&0u16.to_le_bytes()); // motion
+    for v in [0.5f32, 0.25, 0.75, 0.5] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    p.extend_from_slice(&0u32.to_le_bytes()); // marks count
+    p
+}
+
+fn motions_synthetic() -> Vec<u8> {
+    // chunk 0: count = 1
+    let c0 = chunk(0, &1u32.to_le_bytes());
+    // chunk 1: name "idle", key_len 2, 2 slots.
+    let mut m = Vec::new();
+    m.extend_from_slice(&z("idle"));
+    m.extend_from_slice(&2u32.to_le_bytes());
+    // slot 0: flags 0 (2 rot keys: crc + 16 bytes), no translation -> init_t.
+    m.push(0);
+    m.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+    m.extend_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]); // first key: [1,2,3,4]
+    m.extend_from_slice(&[5, 0, 6, 0, 7, 0, 8, 0]); // second key
+    for f in [0.0f32, 1.0, 2.0] {
+        m.extend_from_slice(&f.to_le_bytes()); // init_t
+    }
+    // slot 1: flags = FL_RKEY_ABSENT|FL_TKEY_PRESENT|FL_TKEY_16_IS_BIT = 0x7
+    m.push(0x7);
+    m.extend_from_slice(&[9, 0, 10, 0, 11, 0, 12, 0]); // single rotation key
+    m.extend_from_slice(&0x12345678u32.to_le_bytes()); // translation crc
+    m.extend_from_slice(&vec![0u8; 2 * 6]); // 2 x CKeyQT16
+    for f in [0.1f32, 0.2, 0.3] {
+        m.extend_from_slice(&f.to_le_bytes()); // size_t
+    }
+    for f in [0.4f32, 0.5, 0.6] {
+        m.extend_from_slice(&f.to_le_bytes()); // init_t
+    }
+    cfg(&[c0, chunk(1, &m)])
+}
+
+#[test]
+fn omf_synthetic() {
+    let data = cfg(&[
+        chunk(chunk_id::OGF_S_SMPARAMS, &smparams_synthetic()),
+        chunk(chunk_id::OGF_S_MOTIONS, &motions_synthetic()),
+    ]);
+    let omf = OmfFile::parse(&data).unwrap();
+    let sp = omf.smparams.as_ref().unwrap();
+    assert_eq!(sp.version, 4);
+    assert_eq!(sp.parts.len(), 1);
+    assert_eq!(sp.parts[0].name, "part_0");
+    assert_eq!(sp.parts[0].bones.len(), 2);
+    assert_eq!(sp.parts[0].bones[0].name, "b_one");
+    assert_eq!(sp.parts[0].bones[0].slot, 0);
+    assert_eq!(sp.parts[0].bones[1].slot, 1);
+    assert_eq!(sp.slot_count, 2);
+    assert_eq!(sp.motion_defs.len(), 1);
+    assert_eq!(sp.motion_defs[0].name, "idle");
+    assert!(!sp.motion_defs[0].is_fx());
+
+    let ms = omf.motions.as_ref().unwrap();
+    assert_eq!(ms.count, 1);
+    assert_eq!(ms.motions.len(), 1);
+    let m = &ms.motions[0];
+    assert_eq!(m.name, "idle");
+    assert_eq!(m.key_len, 2);
+    assert!((m.duration_sec - 2.0 / 30.0).abs() < 1e-6);
+    assert!(m.walk_error.is_none(), "walk error: {:?}", m.walk_error);
+    assert_eq!(m.channels.len(), 2);
+    assert_eq!(m.channels[0].rotation_keys, 2);
+    assert_eq!(m.channels[0].first_rotation, Some([1, 2, 3, 4]));
+    assert_eq!(m.channels[0].translation_keys, 0);
+    assert_eq!(m.channels[0].init_t, [0.0, 1.0, 2.0]);
+    assert_eq!(m.channels[1].rotation_keys, 1);
+    assert_eq!(m.channels[1].first_rotation, Some([9, 10, 11, 12]));
+    assert_eq!(m.channels[1].translation_keys, 2);
+    assert!(m.channels[1].translation_is_16bit);
+    assert_eq!(m.channels[1].size_t, Some([0.1, 0.2, 0.3]));
+    assert_eq!(m.channels[1].init_t, [0.4, 0.5, 0.6]);
+}
+
+#[test]
+fn omf_metadata_without_slots() {
+    // Only S_MOTIONS: names and key lengths are still read.
+    let data = chunk(chunk_id::OGF_S_MOTIONS, &motions_synthetic());
+    let omf = OmfFile::parse(&data).unwrap();
+    let ms = omf.motions.as_ref().unwrap();
+    assert_eq!(ms.motions[0].name, "idle");
+    assert_eq!(ms.motions[0].key_len, 2);
+    assert!(ms.motions[0].channels.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// THM
+// ---------------------------------------------------------------------------
+
+#[test]
+fn thm_synthetic_and_real() {
+    let mut tp = Vec::new();
+    for v in [3u32, 0x0200_0001, 0x00ff_00ff, 0, 50, 14, 256, 128] {
+        tp.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut detail = z("detail\\detail_test");
+    detail.extend_from_slice(&2.5f32.to_le_bytes());
+    let mut bump = Vec::new();
+    bump.extend_from_slice(&0.05f32.to_le_bytes());
+    bump.extend_from_slice(&2u32.to_le_bytes());
+    bump.extend_from_slice(&z("bump_map"));
+    let data = cfg(&[
+        chunk(0x0810, &18u16.to_le_bytes()),
+        chunk(0x0813, &1u32.to_le_bytes()),
+        chunk(0x0812, &tp),
+        chunk(0x0814, &3u32.to_le_bytes()),
+        chunk(0x0815, &detail),
+        chunk(0x0817, &bump),
+        chunk(0x0819, &[4u8]),
+    ]);
+    let thm = ThmFile::parse(&data).unwrap();
+    assert_eq!(thm.version, Some(18));
+    assert_eq!(thm.chunk_type, Some(1));
+    assert_eq!(thm.fmt, 3);
+    assert_eq!(thm.flags, 0x0200_0001);
+    assert!(thm.has_alpha());
+    assert_eq!(thm.width, 256);
+    assert_eq!(thm.height, 128);
+    assert_eq!(thm.tex_type, Some(3));
+    assert_eq!(thm.detail_name.as_deref(), Some("detail\\detail_test"));
+    assert_eq!(thm.detail_scale, Some(2.5));
+    assert_eq!(thm.bump_name.as_deref(), Some("bump_map"));
+    assert_eq!(thm.fade_delay, Some(4));
+
+    if let Some(root) = root() {
+        let mut n = 0;
+        for vp in ["textures/$alphadxt1.thm", "textures/crete/crete_beton_0.thm"] {
+            if !root.exists(vp) {
+                continue;
+            }
+            let d = root.read(vp).unwrap();
+            let t = ThmFile::parse(&d).unwrap_or_else(|e| panic!("{vp}: {e}"));
+            assert_eq!(t.version, Some(18), "{vp}");
+            assert!(t.width > 0 && t.height > 0, "{vp}: {}x{}", t.width, t.height);
+            n += 1;
+        }
+        assert!(n > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// level.geom / level / cform / ai / game / spawn
+// ---------------------------------------------------------------------------
+
+fn vertex_decl_pos_uv() -> Vec<u8> {
+    let mut d = Vec::new();
+    // POSITION float3 @0 stream 0.
+    d.extend_from_slice(&0u16.to_le_bytes());
+    d.extend_from_slice(&0u16.to_le_bytes());
+    d.extend_from_slice(&[2, 0, 0, 0]);
+    // TEXCOORD float2 @12.
+    d.extend_from_slice(&0u16.to_le_bytes());
+    d.extend_from_slice(&12u16.to_le_bytes());
+    d.extend_from_slice(&[1, 0, 5, 0]);
+    // END.
+    d.extend_from_slice(&[0xFF, 0x00, 0x00, 0x00, 17, 0, 0, 0]);
+    d
+}
+
+#[test]
+fn level_geom_synthetic() {
+    let mut vb = Vec::new();
+    vb.extend_from_slice(&1u32.to_le_bytes());
+    vb.extend_from_slice(&vertex_decl_pos_uv());
+    vb.extend_from_slice(&2u32.to_le_bytes()); // vCount
+    vb.extend_from_slice(&vec![0u8; 2 * 20]);
+    let mut ib = Vec::new();
+    ib.extend_from_slice(&1u32.to_le_bytes());
+    ib.extend_from_slice(&3u32.to_le_bytes());
+    ib.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let mut swis = Vec::new();
+    swis.extend_from_slice(&1u32.to_le_bytes());
+    for _ in 0..4 {
+        swis.extend_from_slice(&0u32.to_le_bytes());
+    }
+    swis.extend_from_slice(&1u32.to_le_bytes());
+    swis.extend_from_slice(&0u32.to_le_bytes());
+    swis.extend_from_slice(&1u16.to_le_bytes());
+    swis.extend_from_slice(&2u16.to_le_bytes());
+    let data = cfg(&[
+        chunk(level_chunk::FS_L_HEADER, &[17, 0, 1, 0]),
+        chunk(level_chunk::FS_L_VB, &vb),
+        chunk(level_chunk::FS_L_IB, &ib),
+        chunk(level_chunk::FS_L_SWIS, &swis),
+    ]);
+    let geom = LevelGeom::parse(&data).unwrap();
+    assert_eq!(geom.header, Some((17, 1)));
+    assert_eq!(geom.vertex_buffers.len(), 1);
+    let b = &geom.vertex_buffers[0];
+    assert_eq!(b.vertex_count, 2);
+    assert_eq!(b.vertex_size, 20);
+    assert_eq!(b.raw.len(), 40);
+    assert_eq!(b.decl[0], VertexElement { stream: 0, offset: 0, type_: 2, method: 0, usage: 0, usage_index: 0 });
+    assert_eq!(b.decl[1].usage_name(), "TEXCOORD");
+    assert_eq!(b.decl[2].type_, 17);
+    assert!(b.decl[2].is_end());
+    assert_eq!(geom.index_buffers[0], GeomIndexBuffer { index_count: 3, raw: vec![0, 0, 1, 0, 2, 0] });
+    assert_eq!(geom.swis.len(), 1);
+    assert_eq!(geom.swis[0].sw[0], FSlideWindow { offset: 0, num_tris: 1, num_verts: 2 });
+    assert_eq!(geom.total_vertices(), 2);
+    assert_eq!(geom.total_indices(), 3);
+}
+
+#[test]
+fn cform_synthetic() {
+    let mut d = Vec::new();
+    d.extend_from_slice(&4u32.to_le_bytes());
+    d.extend_from_slice(&3u32.to_le_bytes());
+    d.extend_from_slice(&1u32.to_le_bytes());
+    for f in [-1.0f32, -2.0, -3.0, 4.0, 5.0, 6.0] {
+        d.extend_from_slice(&f.to_le_bytes());
+    }
+    for v in [[0.0f32, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0]] {
+        for f in v {
+            d.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    d.extend_from_slice(&0u32.to_le_bytes());
+    d.extend_from_slice(&1u32.to_le_bytes());
+    d.extend_from_slice(&2u32.to_le_bytes());
+    // dummy: material=7, suppress_shadows=1, suppress_wm=0, sector=3
+    let dummy = 7u32 | (1 << 14) | (3 << 16);
+    d.extend_from_slice(&dummy.to_le_bytes());
+    let m = CformMesh::parse(&d).unwrap();
+    assert_eq!(m.version, 4);
+    assert_eq!((m.declared_verts, m.declared_faces), (3, 1));
+    assert_eq!(m.aabb, [-1.0, -2.0, -3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(m.vertices.len(), 3);
+    assert_eq!(m.faces.len(), 1);
+    assert_eq!(m.faces[0].v, [0, 1, 2]);
+    assert_eq!(m.faces[0].material, 7);
+    assert!(m.faces[0].suppress_shadows);
+    assert!(!m.faces[0].suppress_wm);
+    assert_eq!(m.faces[0].sector, 3);
+    assert_eq!(m.trailing_bytes, 0);
+}
+
+#[test]
+fn level_game_and_spawn_synthetic() {
+    // level.game: chunk 0x1000 -> nested chunk 0 -> nested chunk 5 name.
+    let name_chunk = chunk(5, &z("path_alpha"));
+    let path0 = chunk(0, &name_chunk);
+    let ways = chunk(0x1000, &path0);
+    let game = cfg(&[ways, chunk(0x2000, &[])]);
+    let lg = LevelGame::parse(&game).unwrap();
+    assert_eq!(lg.patrol_paths, vec!["path_alpha".to_owned()]);
+    assert_eq!(lg.rpoints_len, Some(0));
+
+    // level.spawn: two entity chunks.
+    let mut e0 = z("climable_object");
+    e0.push(0);
+    let spawn = cfg(&[chunk(0, &e0), chunk(1, &e0)]);
+    let s = SpawnSummary::parse(&spawn).unwrap();
+    assert_eq!(s.entity_count, 2);
+    assert_eq!(s.first_entity_size, Some(e0.len()));
+    assert!(s.first_entity_preview.starts_with("climable_object"));
+
+    // level.ai header.
+    let mut ai = Vec::new();
+    for v in [10u32, 223370] {
+        ai.extend_from_slice(&v.to_le_bytes());
+    }
+    for f in [0.7f32, 31.0, -300.0, -10.0, -300.0, 300.0, 10.0, 300.0] {
+        ai.extend_from_slice(&f.to_le_bytes());
+    }
+    let h = LevelAiHeader::parse(&ai).unwrap();
+    assert_eq!(h.version, 10);
+    assert_eq!(h.vertex_count, 223370);
+    assert!((h.cell_size - 0.7).abs() < 1e-6);
+    assert_eq!(h.aabb[0], -300.0);
+}
+
+#[test]
+fn level_files_real() {
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    // labx8 is smaller than factory; both are validated further by the dump CLI.
+    let geom = LevelGeom::parse(&root.read("levels/labx8/level.geom").unwrap()).unwrap();
+    assert!(geom.vertex_buffers.len() > 1);
+    assert!(geom.total_vertices() > 1000);
+    assert!(geom.total_indices() > 1000);
+    assert!(geom.header.is_some());
+
+    let cform = CformMesh::parse(&root.read("levels/labx8/level.cform").unwrap()).unwrap();
+    assert_eq!(cform.version, 4);
+    assert_eq!(cform.vertices.len(), cform.declared_verts as usize);
+    assert_eq!(cform.faces.len(), cform.declared_faces as usize);
+    assert_eq!(cform.trailing_bytes, 0);
+    assert!(cform.declared_faces > 1000);
+    assert!(cform.faces.iter().all(|f| (f.v[0] as usize) < cform.vertices.len()));
+
+    let level = LevelFile::parse(&root.read("levels/labx8/level").unwrap()).unwrap();
+    assert!(level.shader_count > 0);
+    assert!(!level.visuals.is_empty());
+    assert!(level.visuals.iter().any(|v| v.container.is_some()));
+    assert!(level.sectors.len() > 1);
+    assert!(level.warnings.is_empty(), "level warnings: {:?}", level.warnings);
+
+    let game = LevelGame::parse(&root.read("levels/factory/level.game").unwrap()).unwrap();
+    assert!(!game.patrol_paths.is_empty());
+
+    let spawn = SpawnSummary::parse(&root.read("levels/factory/level.spawn").unwrap()).unwrap();
+    assert!(spawn.entity_count > 10);
+
+    let ai = LevelAiHeader::parse(&root.read("levels/factory/level.ai").unwrap()).unwrap();
+    assert_eq!(ai.version, 10);
+    assert!(ai.vertex_count > 1000);
+}
+
+#[test]
+fn ogf_header_matches_preview_model_layout() {
+    // Same 44-byte layout used by `level_preview_model.cpp::ReadModelBounds`.
+    let data = ogf_header_bytes(mt_type::MT_NORMAL, 0);
+    let h = OgfHeader::parse(&data).unwrap();
+    assert_eq!(h.format_version, 4);
+    assert_eq!(h.vtype, 0);
+}

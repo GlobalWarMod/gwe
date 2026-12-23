@@ -1,0 +1,769 @@
+//! DDS (DirectDraw Surface) header parser and first-mip decoder to RGBA8.
+//!
+//! Supports the formats found in GlobalWar / X-Ray content:
+//!
+//! * legacy fourCC block compression: `DXT1` (BC1, incl. 1-bit alpha mode),
+//!   `DXT3` (BC2), `DXT5` (BC3), plus `ATI1`/`BC4U` and `ATI2`/`BC5U`;
+//! * legacy uncompressed layouts described by channel bit masks:
+//!   `A8R8G8B8`/`X8R8G8B8` (32 bpp), `B8G8R8A8`, `R8G8B8` (24 bpp),
+//!   16 bpp (1555/565/4444), `L8`/`A8L8`/`A8` (8/16 bpp);
+//! * `DX10` extended headers with common DXGI formats (R8G8B8A8_UNORM/SRGB,
+//!   B8G8R8A8_UNORM/SRGB, B8G8R8X8_UNORM, R8G8_UNORM, R8_UNORM, BC1..BC5).
+//!
+//! Only the first mip level is decoded (`rgba8`). Unknown formats parse the
+//! header and leave `rgba8 = None` with a `decode_note`.
+
+use std::fmt;
+
+use crate::chunk::Cursor;
+use crate::error::{XrayError, XrayResult};
+
+/// "DDS " little-endian magic.
+pub const DDS_MAGIC: u32 = 0x2053_4444;
+pub const DDS_HEADER_SIZE: u32 = 124;
+pub const DDS_PIXELFORMAT_SIZE: u32 = 32;
+
+/// `dwFlags` bits of `DDS_HEADER`.
+pub mod flags {
+    pub const DDSD_CAPS: u32 = 0x1;
+    pub const DDSD_HEIGHT: u32 = 0x2;
+    pub const DDSD_WIDTH: u32 = 0x4;
+    pub const DDSD_PITCH: u32 = 0x8;
+    pub const DDSD_PIXELFORMAT: u32 = 0x1000;
+    pub const DDSD_MIPMAPCOUNT: u32 = 0x20000;
+    pub const DDSD_LINEARSIZE: u32 = 0x80000;
+    pub const DDSD_DEPTH: u32 = 0x800000;
+}
+
+/// `dwFlags` bits of `DDS_PIXELFORMAT`.
+pub mod pf_flags {
+    pub const DDPF_ALPHAPIXELS: u32 = 0x1;
+    pub const DDPF_ALPHA: u32 = 0x2;
+    pub const DDPF_FOURCC: u32 = 0x4;
+    pub const DDPF_RGB: u32 = 0x40;
+    pub const DDPF_YUV: u32 = 0x200;
+    pub const DDPF_LUMINANCE: u32 = 0x20000;
+}
+
+/// `DDS_PIXELFORMAT` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdsPixelFormat {
+    pub size: u32,
+    pub flags: u32,
+    pub fourcc: [u8; 4],
+    pub rgb_bit_count: u32,
+    pub r_bit_mask: u32,
+    pub g_bit_mask: u32,
+    pub b_bit_mask: u32,
+    pub a_bit_mask: u32,
+}
+
+impl DdsPixelFormat {
+    pub fn has_fourcc(&self) -> bool {
+        self.flags & pf_flags::DDPF_FOURCC != 0
+    }
+
+    /// FourCC as text ("DXT1", "DX10", ...) or empty string when not set.
+    pub fn fourcc_text(&self) -> String {
+        if !self.has_fourcc() {
+            return String::new();
+        }
+        format_fourcc(&self.fourcc)
+    }
+}
+
+fn format_fourcc(fcc: &[u8; 4]) -> String {
+    if fcc.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+        String::from_utf8_lossy(fcc).into_owned()
+    } else {
+        format!("0x{:08X}", u32::from_le_bytes(*fcc))
+    }
+}
+
+/// `DDS_HEADER` (124 bytes, without the 4-byte magic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdsHeader {
+    pub size: u32,
+    pub flags: u32,
+    pub height: u32,
+    pub width: u32,
+    pub pitch_or_linear_size: u32,
+    pub depth: u32,
+    pub mipmap_count: u32,
+    pub reserved1: [u32; 11],
+    pub pixel_format: DdsPixelFormat,
+    pub caps: u32,
+    pub caps2: u32,
+    pub caps3: u32,
+    pub caps4: u32,
+    pub reserved2: u32,
+}
+
+/// The `DDS_HEADER_DXT10` extension (only when fourCC == "DX10").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdsDx10Header {
+    pub dxgi_format: u32,
+    pub resource_dimension: u32,
+    pub misc_flag: u32,
+    pub array_size: u32,
+    pub misc_flags2: u32,
+}
+
+/// Decoding class derived from the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DdsFormatClass {
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4,
+    Bc5,
+    /// Uncompressed pixel with `bits` per pixel, extracted through masks.
+    Unpacked { bits: u32 },
+    Unsupported,
+}
+
+impl DdsFormatClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DdsFormatClass::Bc1 => "BC1",
+            DdsFormatClass::Bc2 => "BC2",
+            DdsFormatClass::Bc3 => "BC3",
+            DdsFormatClass::Bc4 => "BC4",
+            DdsFormatClass::Bc5 => "BC5",
+            DdsFormatClass::Unpacked { .. } => "unpacked",
+            DdsFormatClass::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Parsed DDS file with optional decoded first mip (RGBA8, row-major top-down).
+#[derive(Debug, Clone)]
+pub struct DdsFile {
+    pub header: DdsHeader,
+    pub dx10: Option<DdsDx10Header>,
+    /// DXGI format (`DX10` header); `None` for legacy files.
+    pub dxgi_format: Option<u32>,
+    /// File offset of the pixel data.
+    pub data_offset: usize,
+    /// Decoding class.
+    pub format: DdsFormatClass,
+    /// Human readable format description (fourCC / masks / DXGI format name).
+    pub format_desc: String,
+    /// Decoded first mip as RGBA8 (`width * height * 4` bytes).
+    pub rgba8: Option<Vec<u8>>,
+    /// Why decoding was skipped or failed.
+    pub decode_note: Option<String>,
+}
+
+impl DdsFile {
+    /// Width of the decoded image.
+    pub fn width(&self) -> u32 {
+        self.header.width
+    }
+
+    /// Height of the decoded image.
+    pub fn height(&self) -> u32 {
+        self.header.height
+    }
+
+    /// Parse a header only (no pixel decoding).
+    pub fn parse_header(data: &[u8]) -> XrayResult<Self> {
+        let (file, pixel_offset) = parse_header_inner(data)?;
+        let _ = pixel_offset;
+        Ok(file)
+    }
+
+    /// Parse the file and decode the first mip level to RGBA8 when supported.
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let (mut file, pixel_offset) = parse_header_inner(data)?;
+        match decode_first_mip(data, pixel_offset, &file) {
+            Ok(Some(rgba)) => file.rgba8 = Some(rgba),
+            Ok(None) => {}
+            Err(note) => file.decode_note = Some(note),
+        }
+        Ok(file)
+    }
+}
+
+/// Map a DXGI format to its description.
+pub fn dxgi_format_name(fmt: u32) -> &'static str {
+    match fmt {
+        1 => "R32G32B32A32_TYPELESS",
+        2 => "R32G32B32A32_FLOAT",
+        3 => "R32G32B32A32_UINT",
+        4 => "R32G32B32A32_SINT",
+        10 => "R16G16B16A16_FLOAT",
+        11 => "R16G16B16A16_UNORM",
+        12 => "R16G16B16A16_UINT",
+        13 => "R16G16B16A16_SNORM",
+        14 => "R16G16B16A16_SINT",
+        24 => "R10G10B10A2_UNORM",
+        28 => "R8G8B8A8_UNORM",
+        29 => "R8G8B8A8_UNORM_SRGB",
+        30 => "R8G8B8A8_UINT",
+        31 => "R8G8B8A8_SNORM",
+        32 => "R8G8B8A8_SINT",
+        34 => "R16G16_FLOAT",
+        35 => "R16G16_UNORM",
+        36 => "R16G16_UINT",
+        37 => "R16G16_SNORM",
+        38 => "R16G16_SINT",
+        41 => "R32_FLOAT",
+        42 => "R32_UINT",
+        43 => "R32_SINT",
+        49 => "R8G8_UNORM",
+        50 => "R8G8_UINT",
+        51 => "R8G8_SNORM",
+        52 => "R8G8_SINT",
+        54 => "R16_FLOAT",
+        56 => "R16_UNORM",
+        57 => "R16_UINT",
+        58 => "R16_SNORM",
+        59 => "R16_SINT",
+        61 => "R8_UNORM",
+        62 => "R8_UINT",
+        63 => "R8_SNORM",
+        64 => "R8_SINT",
+        71 => "BC1_TYPELESS",
+        72 => "BC1_UNORM",
+        73 => "BC1_UNORM_SRGB",
+        74 => "BC2_TYPELESS",
+        75 => "BC2_UNORM",
+        76 => "BC2_UNORM_SRGB",
+        77 => "BC3_TYPELESS",
+        78 => "BC3_UNORM",
+        79 => "BC3_UNORM_SRGB",
+        80 => "BC4_TYPELESS",
+        81 => "BC4_UNORM",
+        82 => "BC4_SNORM",
+        83 => "BC5_TYPELESS",
+        84 => "BC5_UNORM",
+        85 => "BC5_SNORM",
+        86 => "B5G6R5_UNORM",
+        87 => "B5G5R5A1_UNORM",
+        88 => "B8G8R8A8_UNORM",
+        89 => "B8G8R8X8_UNORM",
+        90 => "R10G10B10_XR_BIAS_A2_UNORM",
+        91 => "B8G8R8A8_TYPELESS",
+        92 => "B8G8R8A8_UNORM_SRGB",
+        93 => "B8G8R8X8_TYPELESS",
+        94 => "B8G8R8X8_UNORM_SRGB",
+        95 => "BC6H_TYPELESS",
+        96 => "BC6H_UF16",
+        97 => "BC6H_SF16",
+        98 => "BC7_TYPELESS",
+        99 => "BC7_UNORM",
+        100 => "BC7_UNORM_SRGB",
+        _ => "",
+    }
+}
+
+fn parse_pixel_format(cur: &mut Cursor<'_>) -> XrayResult<DdsPixelFormat> {
+    let size = cur.u32()?;
+    let flags = cur.u32()?;
+    let fourcc: [u8; 4] = cur.read_bytes(4)?.try_into().unwrap();
+    let rgb_bit_count = cur.u32()?;
+    let r_bit_mask = cur.u32()?;
+    let g_bit_mask = cur.u32()?;
+    let b_bit_mask = cur.u32()?;
+    let a_bit_mask = cur.u32()?;
+    if size != DDS_PIXELFORMAT_SIZE {
+        return Err(XrayError::invalid(
+            "dds pixel format",
+            format!("DDS_PIXELFORMAT size is {size}, expected 32"),
+        ));
+    }
+    Ok(DdsPixelFormat {
+        size,
+        flags,
+        fourcc,
+        rgb_bit_count,
+        r_bit_mask,
+        g_bit_mask,
+        b_bit_mask,
+        a_bit_mask,
+    })
+}
+
+fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
+    let mut cur = Cursor::new(data);
+    let magic = cur.u32()?;
+    if magic != DDS_MAGIC {
+        return Err(XrayError::invalid(
+            "dds header",
+            format!("bad magic 0x{magic:08X} (expected 'DDS ')"),
+        ));
+    }
+    let size = cur.u32()?;
+    if size != DDS_HEADER_SIZE {
+        return Err(XrayError::invalid(
+            "dds header",
+            format!("DDS_HEADER size is {size}, expected 124"),
+        ));
+    }
+    let header_flags = cur.u32()?;
+    let height = cur.u32()?;
+    let width = cur.u32()?;
+    let pitch_or_linear_size = cur.u32()?;
+    let depth = cur.u32()?;
+    let mipmap_count = cur.u32()?;
+    let mut reserved1 = [0u32; 11];
+    for r in &mut reserved1 {
+        *r = cur.u32()?;
+    }
+    let pixel_format = parse_pixel_format(&mut cur)?;
+    let caps = cur.u32()?;
+    let caps2 = cur.u32()?;
+    let caps3 = cur.u32()?;
+    let caps4 = cur.u32()?;
+    let reserved2 = cur.u32()?;
+
+    let header = DdsHeader {
+        size,
+        flags: header_flags,
+        height,
+        width,
+        pitch_or_linear_size,
+        depth,
+        mipmap_count,
+        reserved1,
+        pixel_format,
+        caps,
+        caps2,
+        caps3,
+        caps4,
+        reserved2,
+    };
+
+    // Validate dimensions.
+    if width == 0 || height == 0 {
+        return Err(XrayError::invalid("dds header", format!("zero dimension {width}x{height}")));
+    }
+    if width > 65536 || height > 65536 {
+        return Err(XrayError::invalid(
+            "dds header",
+            format!("unreasonable dimensions {width}x{height}"),
+        ));
+    }
+
+    // DX10 extension.
+    let mut dx10 = None;
+    if pixel_format.has_fourcc() && &pixel_format.fourcc == b"DX10" {
+        let dxgi_format = cur.u32()?;
+        let resource_dimension = cur.u32()?;
+        let misc_flag = cur.u32()?;
+        let array_size = cur.u32()?;
+        let misc_flags2 = cur.u32()?;
+        dx10 = Some(DdsDx10Header {
+            dxgi_format,
+            resource_dimension,
+            misc_flag,
+            array_size,
+            misc_flags2,
+        });
+    }
+    let pixel_offset = cur.position();
+
+    // Classify.
+    let (format, format_desc) = classify(&header.pixel_format, dx10.as_ref());
+    let dxgi_format = dx10.as_ref().map(|d| d.dxgi_format);
+
+    Ok((
+        DdsFile {
+            header,
+            dx10,
+            dxgi_format,
+            data_offset: pixel_offset,
+            format,
+            format_desc,
+            rgba8: None,
+            decode_note: None,
+        },
+        pixel_offset,
+    ))
+}
+
+fn classify(pf: &DdsPixelFormat, dx10: Option<&DdsDx10Header>) -> (DdsFormatClass, String) {
+    if let Some(d) = dx10 {
+        let name = dxgi_format_name(d.dxgi_format);
+        let shown = if name.is_empty() {
+            format!("DXGI_FORMAT_{}", d.dxgi_format)
+        } else {
+            name.to_owned()
+        };
+        let class = match d.dxgi_format {
+            71 | 72 | 73 => DdsFormatClass::Bc1,
+            74 | 75 | 76 => DdsFormatClass::Bc2,
+            77 | 78 | 79 => DdsFormatClass::Bc3,
+            80 | 81 | 82 => DdsFormatClass::Bc4,
+            83 | 84 | 85 => DdsFormatClass::Bc5,
+            28 | 29 | 30 | 31 | 32 => DdsFormatClass::Unpacked { bits: 32 },
+            87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 => DdsFormatClass::Unpacked { bits: 32 },
+            49 | 50 | 51 | 52 | 34 | 35 | 36 | 37 | 38 | 54 | 56 | 57 | 58 | 59 => {
+                DdsFormatClass::Unpacked { bits: 16 }
+            }
+            61 | 62 | 63 | 64 => DdsFormatClass::Unpacked { bits: 8 },
+            86 => DdsFormatClass::Unpacked { bits: 16 },
+            _ => DdsFormatClass::Unsupported,
+        };
+        return (class, format!("DX10 {shown}"));
+    }
+
+    if pf.has_fourcc() {
+        let fcc = &pf.fourcc;
+        let class = match fcc {
+            b"DXT1" => DdsFormatClass::Bc1,
+            b"DXT3" => DdsFormatClass::Bc2,
+            b"DXT5" => DdsFormatClass::Bc3,
+            b"ATI1" | b"BC4U" | b"BC4S" => DdsFormatClass::Bc4,
+            b"ATI2" | b"BC5U" | b"BC5S" => DdsFormatClass::Bc5,
+            _ => DdsFormatClass::Unsupported,
+        };
+        let name = match class {
+            DdsFormatClass::Bc1 => "DXT1 (BC1)".to_owned(),
+            DdsFormatClass::Bc2 => "DXT3 (BC2)".to_owned(),
+            DdsFormatClass::Bc3 => "DXT5 (BC3)".to_owned(),
+            DdsFormatClass::Bc4 => "ATI1/BC4".to_owned(),
+            DdsFormatClass::Bc5 => "ATI2/BC5".to_owned(),
+            _ => format!("fourCC {}", format_fourcc(fcc)),
+        };
+        return (class, name);
+    }
+
+    // Uncompressed, described by masks.
+    let bits = pf.rgb_bit_count;
+    let class = match bits {
+        32 | 24 | 16 | 8 => DdsFormatClass::Unpacked { bits },
+        _ => DdsFormatClass::Unsupported,
+    };
+    let desc = if class == DdsFormatClass::Unsupported {
+        format!("uncompressed {bits} bpp (unsupported)")
+    } else {
+        let mut s = format!("{bits} bpp");
+        if pf.flags & pf_flags::DDPF_RGB != 0 || pf.flags & pf_flags::DDPF_LUMINANCE != 0 {
+            s.push_str(&format!(
+                " R=0x{:08X} G=0x{:08X} B=0x{:08X} A=0x{:08X}",
+                pf.r_bit_mask, pf.g_bit_mask, pf.b_bit_mask, pf.a_bit_mask
+            ));
+        }
+        s
+    };
+    (class, desc)
+}
+
+/// Returns `Ok(None)` when decoding is not applicable (unsupported class);
+/// `Err(note)` when data is too short or dimensions are too large.
+fn decode_first_mip(data: &[u8], offset: usize, file: &DdsFile) -> Result<Option<Vec<u8>>, String> {
+    let w = file.header.width as usize;
+    let h = file.header.height as usize;
+    if w * h > 64 * 1024 * 1024 {
+        return Err(format!("dimensions {w}x{h} too large to decode"));
+    }
+    let payload = &data[offset.min(data.len())..];
+    match file.format {
+        DdsFormatClass::Bc1 => decode_bc(payload, w, h, 1).map(Some),
+        DdsFormatClass::Bc2 => decode_bc(payload, w, h, 2).map(Some),
+        DdsFormatClass::Bc3 => decode_bc(payload, w, h, 3).map(Some),
+        DdsFormatClass::Bc4 => decode_bc(payload, w, h, 4).map(Some),
+        DdsFormatClass::Bc5 => decode_bc(payload, w, h, 5).map(Some),
+        DdsFormatClass::Unpacked { bits } => decode_unpacked(payload, w, h, bits, &file.header, file.dx10.as_ref())
+            .map(Some),
+        DdsFormatClass::Unsupported => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uncompressed decoding
+// ---------------------------------------------------------------------------
+
+fn extract_channel(px: u32, mask: u32, fallback: u8) -> u8 {
+    if mask == 0 {
+        return fallback;
+    }
+    let shift = mask.trailing_zeros();
+    let max = mask >> shift;
+    if max == 0 {
+        return fallback;
+    }
+    let v = (px & mask) >> shift;
+    ((v * 255 + max / 2) / max) as u8
+}
+
+fn decode_unpacked(
+    payload: &[u8],
+    w: usize,
+    h: usize,
+    bits: u32,
+    header: &DdsHeader,
+    dx10: Option<&DdsDx10Header>,
+) -> Result<Vec<u8>, String> {
+    let bpp = (bits / 8) as usize;
+    if bpp == 0 {
+        return Err("zero bytes per pixel".to_owned());
+    }
+    let need = w * h * bpp;
+    if payload.len() < need {
+        return Err(format!(
+            "pixel data truncated: need {need} bytes for {w}x{h}x{bpp}, have {}",
+            payload.len()
+        ));
+    }
+
+    // Masks: from the pixel format, adjusted for the DX10 header (which has no
+    // masks of its own; in that case the pixel format masks may be zero).
+    let pf = &header.pixel_format;
+    let (mut rm, mut gm, mut bm, mut am) = (pf.r_bit_mask, pf.g_bit_mask, pf.b_bit_mask, pf.a_bit_mask);
+    if let Some(d) = dx10 {
+        match d.dxgi_format {
+            28 | 29 | 30 | 31 | 32 => {
+                rm = 0x0000_00ff;
+                gm = 0x0000_ff00;
+                bm = 0x00ff_0000;
+                am = 0xff00_0000;
+            }
+            87 | 88 | 91 | 92 => {
+                rm = 0x00ff_0000;
+                gm = 0x0000_ff00;
+                bm = 0x0000_00ff;
+                am = 0xff00_0000;
+            }
+            89 | 93 | 94 => {
+                rm = 0x00ff_0000;
+                gm = 0x0000_ff00;
+                bm = 0x0000_00ff;
+                am = 0;
+            }
+            49 | 50 | 51 | 52 | 34 => {
+                rm = 0x00ff;
+                gm = 0xff00;
+                bm = 0;
+                am = 0;
+            }
+            61 | 62 | 63 | 64 => {
+                rm = 0xff;
+                gm = 0;
+                bm = 0;
+                am = 0;
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * bpp;
+            let px = match bpp {
+                1 => payload[p] as u32,
+                2 => u16::from_le_bytes([payload[p], payload[p + 1]]) as u32,
+                3 => payload[p] as u32 | (payload[p + 1] as u32) << 8 | (payload[p + 2] as u32) << 16,
+                4 => u32::from_le_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]]),
+                _ => return Err(format!("unsupported pixel size {bpp} bytes")),
+            };
+            let (r, g, b, a);
+            if rm == 0 && gm == 0 && bm == 0 {
+                if am != 0 {
+                    // Pure alpha texture: show as white with alpha.
+                    let av = extract_channel(px, am, 255);
+                    r = av;
+                    g = av;
+                    b = av;
+                    a = av;
+                } else {
+                    r = 255;
+                    g = 255;
+                    b = 255;
+                    a = 255;
+                }
+            } else if gm == 0 && bm == 0 {
+                // Luminance (L8 / A8L8 / R8).
+                let l = extract_channel(px, rm, 255);
+                r = l;
+                g = l;
+                b = l;
+                a = extract_channel(px, am, 255);
+            } else {
+                r = extract_channel(px, rm, 0);
+                g = extract_channel(px, gm, 0);
+                b = extract_channel(px, bm, 0);
+                a = extract_channel(px, am, 255);
+            }
+            let o = (y * w + x) * 4;
+            out[o] = r;
+            out[o + 1] = g;
+            out[o + 2] = b;
+            out[o + 3] = a;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Block compression (BC1..BC5)
+// ---------------------------------------------------------------------------
+
+fn rgb565(c: u16) -> [u8; 3] {
+    let r = ((c >> 11) & 0x1f) as u32;
+    let g = ((c >> 5) & 0x3f) as u32;
+    let b = (c & 0x1f) as u32;
+    [
+        ((r << 3) | (r >> 2)) as u8,
+        ((g << 2) | (g >> 4)) as u8,
+        ((b << 3) | (b >> 2)) as u8,
+    ]
+}
+
+fn lerp(a: u8, b: u8, wa: u32, wb: u32, den: u32) -> u8 {
+    ((a as u32 * wa + b as u32 * wb + den / 2) / den) as u8
+}
+
+/// Decode the 8-byte BC1-style colour block into 16 RGBA pixels.
+/// `allow_punch_through` enables the 3-colour + transparent mode when c0 <= c1.
+fn decode_color_block(block: &[u8], allow_punch_through: bool, out: &mut [[u8; 4]; 16]) {
+    let c0 = u16::from_le_bytes([block[0], block[1]]);
+    let c1 = u16::from_le_bytes([block[2], block[3]]);
+    let idx = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let p0 = rgb565(c0);
+    let p1 = rgb565(c1);
+    let mut pal = [[0u8; 4]; 4];
+    pal[0] = [p0[0], p0[1], p0[2], 255];
+    pal[1] = [p1[0], p1[1], p1[2], 255];
+    if c0 > c1 || !allow_punch_through {
+        pal[2] = [
+            lerp(p0[0], p1[0], 2, 1, 3),
+            lerp(p0[1], p1[1], 2, 1, 3),
+            lerp(p0[2], p1[2], 2, 1, 3),
+            255,
+        ];
+        pal[3] = [
+            lerp(p0[0], p1[0], 1, 2, 3),
+            lerp(p0[1], p1[1], 1, 2, 3),
+            lerp(p0[2], p1[2], 1, 2, 3),
+            255,
+        ];
+    } else {
+        pal[2] = [
+            lerp(p0[0], p1[0], 1, 1, 2),
+            lerp(p0[1], p1[1], 1, 1, 2),
+            lerp(p0[2], p1[2], 1, 1, 2),
+            255,
+        ];
+        pal[3] = [0, 0, 0, 0];
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = pal[((idx >> (i * 2)) & 3) as usize];
+    }
+}
+
+/// Decode an alpha block (BC3 alpha / BC4 / BC5 channel) into 16 8-bit values.
+fn decode_alpha_block(block: &[u8]) -> [u8; 16] {
+    let a0 = block[0];
+    let a1 = block[1];
+    let mut pal = [0u8; 8];
+    pal[0] = a0;
+    pal[1] = a1;
+    if a0 > a1 {
+        for i in 1..7u32 {
+            let inv = 7 - i;
+            pal[(i + 1) as usize] = ((a0 as u32 * inv + a1 as u32 * i + 3) / 7) as u8;
+        }
+    } else {
+        for i in 1..5u32 {
+            let inv = 5 - i;
+            pal[(i + 1) as usize] = ((a0 as u32 * inv + a1 as u32 * i + 2) / 5) as u8;
+        }
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    let mut bits: u64 = 0;
+    for (i, b) in block[2..8].iter().enumerate() {
+        bits |= (*b as u64) << (i * 8);
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = pal[((bits >> (i * 3)) & 7) as usize];
+    }
+    out
+}
+
+fn decode_bc(payload: &[u8], w: usize, h: usize, kind: u8) -> Result<Vec<u8>, String> {
+    let block_bytes: usize = match kind {
+        1 => 8,
+        2 | 3 => 16,
+        4 => 8,
+        5 => 16,
+        _ => return Err(format!("unknown BC kind {kind}")),
+    };
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    let need = bw * bh * block_bytes;
+    if payload.len() < need {
+        return Err(format!(
+            "block data truncated: need {need} bytes for {w}x{h} (BC{kind}), have {}",
+            payload.len()
+        ));
+    }
+    let mut out = vec![0u8; w * h * 4];
+    let mut off = 0usize;
+    for by in 0..bh {
+        for bx in 0..bw {
+            let block = &payload[off..off + block_bytes];
+            off += block_bytes;
+            let mut px = [[0u8; 4]; 16];
+            match kind {
+                1 => decode_color_block(block, true, &mut px),
+                2 => {
+                    // 8 bytes explicit 4-bit alpha, then 8 bytes colour (always 4-colour).
+                    for i in 0..16 {
+                        let nib = (block[i / 2] >> ((i % 2) * 4)) & 0x0f;
+                        px[i][3] = nib * 17;
+                    }
+                    let mut color = [[0u8; 4]; 16];
+                    decode_color_block(&block[8..16], false, &mut color);
+                    for i in 0..16 {
+                        px[i][0] = color[i][0];
+                        px[i][1] = color[i][1];
+                        px[i][2] = color[i][2];
+                    }
+                }
+                3 => {
+                    let alpha = decode_alpha_block(&block[0..8]);
+                    decode_color_block(&block[8..16], false, &mut px);
+                    for i in 0..16 {
+                        px[i][3] = alpha[i];
+                    }
+                }
+                4 => {
+                    let alpha = decode_alpha_block(&block[0..8]);
+                    for i in 0..16 {
+                        px[i] = [alpha[i], alpha[i], alpha[i], 255];
+                    }
+                }
+                5 => {
+                    let r = decode_alpha_block(&block[0..8]);
+                    let g = decode_alpha_block(&block[8..16]);
+                    for i in 0..16 {
+                        px[i] = [r[i], g[i], 0, 255];
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // Write 4x4 block into the image.
+            for (i, p) in px.iter().enumerate() {
+                let x = bx * 4 + (i % 4);
+                let y = by * 4 + (i / 4);
+                if x < w && y < h {
+                    let o = (y * w + x) * 4;
+                    out[o..o + 4].copy_from_slice(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl fmt::Display for DdsFormatClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}

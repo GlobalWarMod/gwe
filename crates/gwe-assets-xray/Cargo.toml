@@ -1,8 +1,9 @@
-﻿[package]
+[package]
 name = "gwe-assets-xray"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
+gwe-assets = { path = "../gwe-assets" }
+thiserror = "2"

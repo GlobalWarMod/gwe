@@ -1,0 +1,805 @@
+//! OGF (X-Ray / GlobalWar visual geometry) reader.
+//!
+//! Follows `xrCore/FMesh.hpp`, `xrRender/FBasicVisual.cpp`, `FVisual.cpp`,
+//! `FHierrarhyVisual.cpp`, `FProgressive.cpp`, `SkeletonCustom.cpp`,
+//! `SkeletonAnimated.cpp` and `level_preview_model.cpp`.
+//!
+//! The file is a stream of chunks: `OGF_HEADER` (format version 4, visual
+//! type `MT_*`, shader id, bounding box, bounding sphere) followed by texture,
+//! vertices/indices (inline or through VB/IB containers), slide windows,
+//! children, skeleton bones, IK data, motion references and embedded motion
+//! chunks. Unknown chunks are collected and skipped, never fatal.
+
+use crate::chunk::{chunk_payload, read_chunks_lenient, ChunkInfo, Cursor};
+use crate::error::{XrayError, XrayResult};
+use crate::skeleton::{parse_motions, parse_smparams, MotionSet, SmParams};
+
+/// OGF chunk ids (`enum OGF_Chuncks`, `xrCore/FMesh.hpp`).
+pub mod chunk_id {
+    pub const OGF_HEADER: u32 = 1;
+    pub const OGF_TEXTURE: u32 = 2;
+    pub const OGF_VERTICES: u32 = 3;
+    pub const OGF_INDICES: u32 = 4;
+    pub const OGF_P_MAP: u32 = 5;
+    pub const OGF_SWIDATA: u32 = 6;
+    pub const OGF_VCONTAINER: u32 = 7;
+    pub const OGF_ICONTAINER: u32 = 8;
+    pub const OGF_CHILDREN: u32 = 9;
+    pub const OGF_CHILDREN_L: u32 = 10;
+    pub const OGF_LODDEF2: u32 = 11;
+    pub const OGF_TREEDEF2: u32 = 12;
+    pub const OGF_S_BONE_NAMES: u32 = 13;
+    pub const OGF_S_MOTIONS: u32 = 14;
+    pub const OGF_S_SMPARAMS: u32 = 15;
+    pub const OGF_S_IKDATA: u32 = 16;
+    pub const OGF_S_USERDATA: u32 = 17;
+    pub const OGF_S_DESC: u32 = 18;
+    pub const OGF_S_MOTION_REFS: u32 = 19;
+    pub const OGF_SWICONTAINER: u32 = 20;
+    pub const OGF_GCONTAINER: u32 = 21;
+    pub const OGF_FASTPATH: u32 = 22;
+    pub const OGF_S_LODS: u32 = 23;
+    pub const OGF_S_MOTION_REFS2: u32 = 24;
+    pub const OGF_COLLISION_VERTICES: u32 = 25;
+    pub const OGF_COLLISION_INDICES: u32 = 26;
+}
+
+/// Visual types (`enum MT`, `FMesh.hpp`).
+pub mod mt_type {
+    pub const MT_NORMAL: u8 = 0;
+    pub const MT_HIERRARHY: u8 = 1;
+    pub const MT_PROGRESSIVE: u8 = 2;
+    pub const MT_SKELETON_ANIM: u8 = 3;
+    pub const MT_SKELETON_GEOMDEF_PM: u8 = 4;
+    pub const MT_SKELETON_GEOMDEF_ST: u8 = 5;
+    pub const MT_LOD: u8 = 6;
+    pub const MT_TREE_ST: u8 = 7;
+    pub const MT_PARTICLE_EFFECT: u8 = 8;
+    pub const MT_PARTICLE_GROUP: u8 = 9;
+    pub const MT_SKELETON_RIGID: u8 = 10;
+    pub const MT_TREE_PM: u8 = 11;
+    pub const MT_3DFLUIDVOLUME: u8 = 12;
+}
+
+/// `MT_*` name.
+pub fn mt_type_name(t: u8) -> &'static str {
+    match t {
+        0 => "MT_NORMAL",
+        1 => "MT_HIERRARHY",
+        2 => "MT_PROGRESSIVE",
+        3 => "MT_SKELETON_ANIM",
+        4 => "MT_SKELETON_GEOMDEF_PM",
+        5 => "MT_SKELETON_GEOMDEF_ST",
+        6 => "MT_LOD",
+        7 => "MT_TREE_ST",
+        8 => "MT_PARTICLE_EFFECT",
+        9 => "MT_PARTICLE_GROUP",
+        10 => "MT_SKELETON_RIGID",
+        11 => "MT_TREE_PM",
+        12 => "MT_3DFLUIDVOLUME",
+        _ => "MT_UNKNOWN",
+    }
+}
+
+/// Expected `ogf_header.format_version`.
+pub const OGF_FORMAT_VERSION: u8 = 4;
+
+/// Skeleton vertex format marks (`enum OGF_SkeletonVertType`).
+pub const OGF_VERTEXFORMAT_FVF_1L: u32 = 1 * 0x1207_1980;
+pub const OGF_VERTEXFORMAT_FVF_2L: u32 = 2 * 0x1207_1980;
+pub const OGF_VERTEXFORMAT_FVF_NL: u32 = 3 * 0x1207_1980;
+pub const OGF_VERTEXFORMAT_FVF_3L: u32 = 4 * 0x1207_1980;
+pub const OGF_VERTEXFORMAT_FVF_4L: u32 = 5 * 0x1207_1980;
+
+/// `ogf_header` (44 bytes).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OgfHeader {
+    pub format_version: u8,
+    /// `MT_*` visual type.
+    pub vtype: u8,
+    pub shader_id: u16,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    /// Bounding sphere: `[cx, cy, cz, radius]`.
+    pub bsphere: [f32; 4],
+}
+
+impl OgfHeader {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        if data.len() < 44 {
+            return Err(XrayError::truncated("ogf_header", 44, data.len()));
+        }
+        let mut cur = Cursor::new(data);
+        let format_version = cur.u8()?;
+        let vtype = cur.u8()?;
+        let shader_id = cur.u16()?;
+        let bbox_min = cur.vec3()?;
+        let bbox_max = cur.vec3()?;
+        let bsphere = cur.vec4()?;
+        Ok(Self {
+            format_version,
+            vtype,
+            shader_id,
+            bbox_min,
+            bbox_max,
+            bsphere,
+        })
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        mt_type_name(self.vtype)
+    }
+}
+
+/// `ogf_desc` (`OGF_S_DESC`).
+#[derive(Debug, Clone, Default)]
+pub struct OgfDesc {
+    pub source_file: String,
+    pub build_name: String,
+    pub build_time: u64,
+    pub create_name: String,
+    pub create_time: u64,
+    pub modif_name: String,
+    pub modif_time: u64,
+}
+
+/// `OGF_TEXTURE` chunk.
+#[derive(Debug, Clone, Default)]
+pub struct OgfTexture {
+    /// Raw texture list string as stored (comma separated).
+    pub textures_raw: String,
+    /// Split texture names (comma separated list, trimmed, empty entries dropped).
+    pub textures: Vec<String>,
+    /// Shader name (e.g. `models\xxx`).
+    pub shader: String,
+}
+
+/// Inline vertex buffer (`OGF_VERTICES`).
+#[derive(Debug, Clone, Default)]
+pub struct OgfVertices {
+    /// FVF or skeleton vertex format mark (`dwVertType`).
+    pub format: u32,
+    /// Vertex count (`dwVertCount`).
+    pub count: u32,
+    /// Computed vertex stride in bytes (0 when unknown).
+    pub stride: u32,
+    /// Format name for reports (`FVF ...` / `1L`, `2L`, ...).
+    pub format_name: String,
+    /// Raw vertex bytes as stored after the 8-byte header.
+    pub raw: Vec<u8>,
+}
+
+/// Inline index buffer (`OGF_INDICES`).
+#[derive(Debug, Clone, Default)]
+pub struct OgfIndices {
+    /// Number of 16-bit indices.
+    pub count: u32,
+    /// Raw index bytes (u16 little-endian).
+    pub raw: Vec<u8>,
+}
+
+/// Reference to a shared VB/IB with base and count (`OGF_VCONTAINER`,
+/// `OGF_ICONTAINER`, `OGF_GCONTAINER`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OgfBufferRef {
+    pub id: u32,
+    pub base: u32,
+    pub count: u32,
+}
+
+/// `OGF_GCONTAINER`: vertex and index buffer references together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OgfGeomContainer {
+    pub vertex: OgfBufferRef,
+    pub index: OgfBufferRef,
+}
+
+/// `FSlideWindow` (8 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FSlideWindow {
+    pub offset: u32,
+    pub num_tris: u16,
+    pub num_verts: u16,
+}
+
+/// `FSlideWindowItem` (`OGF_SWIDATA`).
+#[derive(Debug, Clone, Default)]
+pub struct FSlideWindowItem {
+    pub reserved: [u32; 4],
+    pub sw: Vec<FSlideWindow>,
+}
+
+impl FSlideWindowItem {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let mut cur = Cursor::new(data);
+        let mut reserved = [0u32; 4];
+        for r in &mut reserved {
+            *r = cur.u32()?;
+        }
+        let count = cur.u32()?;
+        let need = count as usize * 8;
+        if cur.remaining() < need {
+            return Err(XrayError::truncated("swi", need, cur.remaining()));
+        }
+        let mut sw = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let offset = cur.u32()?;
+            let num_tris = cur.u16()?;
+            let num_verts = cur.u16()?;
+            sw.push(FSlideWindow {
+                offset,
+                num_tris,
+                num_verts,
+            });
+        }
+        Ok(Self { reserved, sw })
+    }
+}
+
+/// `OGF_FASTPATH` (alternate fast geometry: container + SWI).
+#[derive(Debug, Clone, Default)]
+pub struct OgfFastPath {
+    pub container: Option<OgfGeomContainer>,
+    pub swi: Option<FSlideWindowItem>,
+    pub chunks: Vec<ChunkInfo>,
+}
+
+/// `Fobb` as stored per bone (`OGF_S_BONE_NAMES`): 15 floats.
+#[derive(Debug, Clone, Copy)]
+pub struct Fobb {
+    /// 3x3 rotation matrix rows (i, j, k).
+    pub rotate: [[f32; 3]; 3],
+    pub translate: [f32; 3],
+    pub halfsize: [f32; 3],
+}
+
+impl Default for Fobb {
+    fn default() -> Self {
+        Self {
+            rotate: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            translate: [0.0; 3],
+            halfsize: [0.0; 3],
+        }
+    }
+}
+
+/// One bone of `OGF_S_BONE_NAMES`.
+#[derive(Debug, Clone, Default)]
+pub struct OgfBone {
+    pub name: String,
+    /// Parent bone name; empty for the root bone.
+    pub parent: String,
+    pub obb: Fobb,
+}
+
+/// Parsed OGF file.
+#[derive(Debug, Clone, Default)]
+pub struct OgfFile {
+    pub header: OgfHeader,
+    pub total_bytes: usize,
+    /// Top-level chunks of this OGF stream.
+    pub chunks: Vec<ChunkInfo>,
+    pub desc: Option<OgfDesc>,
+    pub texture: Option<OgfTexture>,
+    pub vertices: Option<OgfVertices>,
+    pub indices: Option<OgfIndices>,
+    pub vcontainer: Option<OgfBufferRef>,
+    pub icontainer: Option<OgfBufferRef>,
+    pub container: Option<OgfGeomContainer>,
+    pub swi: Option<FSlideWindowItem>,
+    pub fastpath: Option<OgfFastPath>,
+    /// Child visuals (`OGF_CHILDREN`, nested chunk streams), parsed recursively.
+    pub children: Vec<OgfFile>,
+    /// Child visual ids (`OGF_CHILDREN_L`).
+    pub children_links: Vec<u32>,
+    pub bones: Vec<OgfBone>,
+    pub smparams: Option<SmParams>,
+    /// Embedded `OGF_S_MOTIONS` (rare; usually in `.omf` files).
+    pub motions: Option<MotionSet>,
+    /// `OGF_S_MOTION_REFS` / `OGF_S_MOTION_REFS2` (names of `.omf` files).
+    pub motion_refs: Vec<String>,
+    /// `OGF_S_USERDATA` text (model ini).
+    pub userdata: Option<String>,
+    /// `OGF_S_LODS` LOD model name.
+    pub lod: Option<String>,
+    pub ikdata_len: Option<usize>,
+    pub swicontainer_len: Option<usize>,
+    pub loddef2_len: Option<usize>,
+    pub treedef2_len: Option<usize>,
+    pub collision_vertices: Option<Vec<u8>>,
+    pub collision_indices: Option<Vec<u8>>,
+    /// Chunks with ids not known to this reader (id, size).
+    pub unknown_chunks: Vec<(u32, usize)>,
+    /// Non-fatal parse diagnostics.
+    pub warnings: Vec<String>,
+}
+
+impl OgfFile {
+    /// Parse an OGF byte stream (recursively parses `OGF_CHILDREN` up to depth 4).
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        Self::parse_depth(data, 0, 4)
+    }
+
+    pub fn parse_depth(data: &[u8], depth: usize, max_depth: usize) -> XrayResult<Self> {
+        let (chunks, tail_err) = read_chunks_lenient(data);
+        let mut out = OgfFile {
+            total_bytes: data.len(),
+            chunks: chunks.clone(),
+            ..Default::default()
+        };
+        if let Some(e) = tail_err {
+            out.warnings.push(format!("chunk stream: {e}"));
+        }
+
+        // Header first (needed to interpret vertices).
+        let header_chunk = chunks.iter().find(|c| c.id == chunk_id::OGF_HEADER).copied();
+        let Some(hc) = header_chunk else {
+            return Err(XrayError::invalid(
+                "ogf",
+                "no OGF_HEADER chunk (not an OGF stream?)",
+            ));
+        };
+        if hc.compressed {
+            return Err(XrayError::CompressedChunk {
+                context: "ogf header",
+                id: hc.id,
+            });
+        }
+        let hdr_payload = &data[hc.offset..hc.end()];
+        let header = OgfHeader::parse(hdr_payload)?;
+        if header.format_version != OGF_FORMAT_VERSION {
+            out.warnings
+                .push(format!("unexpected OGF format version {}", header.format_version));
+        }
+        out.header = header;
+
+        let mut motions_raw: Option<Vec<u8>> = None;
+
+        for ch in &chunks {
+            if ch.compressed {
+                // Unknown-compressed payloads are skipped with a warning.
+                if ch.id != chunk_id::OGF_HEADER {
+                    out.warnings
+                        .push(format!("chunk 0x{:X} is compressed (unsupported, skipped)", ch.id));
+                }
+                continue;
+            }
+            let payload = chunk_payload(data, *ch, "ogf chunk").unwrap_or(&[]);
+            match ch.id {
+                chunk_id::OGF_HEADER => {}
+                chunk_id::OGF_TEXTURE => match parse_texture(payload) {
+                    Ok(t) => out.texture = Some(t),
+                    Err(e) => out.warnings.push(format!("OGF_TEXTURE: {e}")),
+                },
+                chunk_id::OGF_VERTICES => match parse_vertices(payload, out.header.vtype) {
+                    Ok(v) => out.vertices = Some(v),
+                    Err(e) => out.warnings.push(format!("OGF_VERTICES: {e}")),
+                },
+                chunk_id::OGF_INDICES => match parse_indices(payload) {
+                    Ok(i) => out.indices = Some(i),
+                    Err(e) => out.warnings.push(format!("OGF_INDICES: {e}")),
+                },
+                chunk_id::OGF_SWIDATA => match FSlideWindowItem::parse(payload) {
+                    Ok(s) => out.swi = Some(s),
+                    Err(e) => out.warnings.push(format!("OGF_SWIDATA: {e}")),
+                },
+                chunk_id::OGF_VCONTAINER => match parse_buffer_ref(payload) {
+                    Ok(r) => out.vcontainer = Some(r),
+                    Err(e) => out.warnings.push(format!("OGF_VCONTAINER: {e}")),
+                },
+                chunk_id::OGF_ICONTAINER => match parse_buffer_ref(payload) {
+                    Ok(r) => out.icontainer = Some(r),
+                    Err(e) => out.warnings.push(format!("OGF_ICONTAINER: {e}")),
+                },
+                chunk_id::OGF_GCONTAINER => match parse_geom_container(payload) {
+                    Ok(c) => out.container = Some(c),
+                    Err(e) => out.warnings.push(format!("OGF_GCONTAINER: {e}")),
+                },
+                chunk_id::OGF_CHILDREN => parse_children(payload, depth, max_depth, &mut out),
+                chunk_id::OGF_CHILDREN_L => match parse_children_links(payload) {
+                    Ok(ids) => out.children_links = ids,
+                    Err(e) => out.warnings.push(format!("OGF_CHILDREN_L: {e}")),
+                },
+                chunk_id::OGF_S_BONE_NAMES => match parse_bones(payload) {
+                    Ok(b) => out.bones = b,
+                    Err(e) => out.warnings.push(format!("OGF_S_BONE_NAMES: {e}")),
+                },
+                chunk_id::OGF_S_SMPARAMS => match parse_smparams(payload) {
+                    Ok(p) => out.smparams = Some(p),
+                    Err(e) => out.warnings.push(format!("OGF_S_SMPARAMS: {e}")),
+                },
+                chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload.to_vec()),
+                chunk_id::OGF_S_IKDATA => out.ikdata_len = Some(payload.len()),
+                chunk_id::OGF_S_USERDATA => {
+                    out.userdata = Some(crate::chunk::bytes_to_string(payload));
+                }
+                chunk_id::OGF_S_DESC => match parse_desc(payload) {
+                    Ok(d) => out.desc = Some(d),
+                    Err(e) => out.warnings.push(format!("OGF_S_DESC: {e}")),
+                },
+                chunk_id::OGF_S_MOTION_REFS => match parse_string_list(payload) {
+                    Ok(list) => out.motion_refs = list,
+                    Err(e) => out.warnings.push(format!("OGF_S_MOTION_REFS: {e}")),
+                },
+                chunk_id::OGF_S_MOTION_REFS2 => match parse_motion_refs2(payload) {
+                    Ok(list) => out.motion_refs = list,
+                    Err(e) => out.warnings.push(format!("OGF_S_MOTION_REFS2: {e}")),
+                },
+                chunk_id::OGF_S_LODS => match parse_single_string(payload) {
+                    Ok(s) => out.lod = Some(s),
+                    Err(e) => out.warnings.push(format!("OGF_S_LODS: {e}")),
+                },
+                chunk_id::OGF_FASTPATH => match parse_fastpath(payload) {
+                    Ok(fp) => out.fastpath = Some(fp),
+                    Err(e) => out.warnings.push(format!("OGF_FASTPATH: {e}")),
+                },
+                chunk_id::OGF_SWICONTAINER => out.swicontainer_len = Some(payload.len()),
+                chunk_id::OGF_LODDEF2 => out.loddef2_len = Some(payload.len()),
+                chunk_id::OGF_TREEDEF2 => out.treedef2_len = Some(payload.len()),
+                chunk_id::OGF_COLLISION_VERTICES => out.collision_vertices = Some(payload.to_vec()),
+                chunk_id::OGF_COLLISION_INDICES => out.collision_indices = Some(payload.to_vec()),
+                chunk_id::OGF_P_MAP => {
+                    // Rare/legacy, kept as unknown payload.
+                    out.unknown_chunks.push((ch.id, ch.size));
+                }
+                other => out.unknown_chunks.push((other, ch.size)),
+            }
+        }
+
+        if let Some(raw) = motions_raw {
+            let slots = out.smparams.as_ref().map(|p| p.slot_count).filter(|&s| s > 0);
+            match parse_motions(&raw, slots) {
+                Ok(m) => out.motions = Some(m),
+                Err(e) => out.warnings.push(format!("OGF_S_MOTIONS: {e}")),
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Number of vertices drawn by the main geometry (inline or container).
+    pub fn vertex_count(&self) -> u32 {
+        if let Some(v) = &self.vertices {
+            v.count
+        } else if let Some(c) = &self.container {
+            c.vertex.count
+        } else if let Some(v) = &self.vcontainer {
+            v.count
+        } else {
+            0
+        }
+    }
+
+    /// Number of indices drawn by the main geometry (inline or container).
+    pub fn index_count(&self) -> u32 {
+        if let Some(i) = &self.indices {
+            i.count
+        } else if let Some(c) = &self.container {
+            c.index.count
+        } else if let Some(i) = &self.icontainer {
+            i.count
+        } else {
+            0
+        }
+    }
+
+    /// Number of triangles of the main geometry.
+    pub fn triangle_count(&self) -> u32 {
+        self.index_count() / 3
+    }
+
+    /// Total vertices of this visual and all parsed children (recursively).
+    pub fn total_vertex_count(&self) -> u64 {
+        self.vertex_count() as u64 + self.children.iter().map(|c| c.total_vertex_count()).sum::<u64>()
+    }
+
+    /// Total indices of this visual and all parsed children (recursively).
+    pub fn total_index_count(&self) -> u64 {
+        self.index_count() as u64 + self.children.iter().map(|c| c.total_index_count()).sum::<u64>()
+    }
+
+    /// Whether the visual has a skeleton (`OGF_S_BONE_NAMES`).
+    pub fn bone_count(&self) -> usize {
+        self.bones.len()
+    }
+
+    /// Shader name if an `OGF_TEXTURE` chunk is present.
+    pub fn shader_name(&self) -> Option<&str> {
+        self.texture.as_ref().map(|t| t.shader.as_str())
+    }
+
+    /// Texture names if an `OGF_TEXTURE` chunk is present.
+    pub fn texture_names(&self) -> &[String] {
+        match &self.texture {
+            Some(t) => &t.textures,
+            None => &[],
+        }
+    }
+}
+
+/// D3D9 FVF vertex size in bytes (the subset X-Ray uses, 2D texture coords).
+pub fn fvf_vertex_size(fvf: u32) -> u32 {
+    let mut size = if fvf & 0x4002 == 0x4002 {
+        // D3DFVF_XYZW
+        16
+    } else {
+        match fvf & 0x00e {
+            0x002 => 12, // XYZ
+            0x004 => 16, // XYZRHW
+            0x006 => 16, // XYZB1
+            0x008 => 20, // XYZB2
+            0x00a => 24, // XYZB3
+            0x00c => 28, // XYZB4
+            0x00e => 32, // XYZB5
+            _ => 0,
+        }
+    };
+    if fvf & 0x010 != 0 {
+        size += 12; // NORMAL
+    }
+    if fvf & 0x020 != 0 {
+        size += 4; // PSIZE
+    }
+    if fvf & 0x040 != 0 {
+        size += 4; // DIFFUSE
+    }
+    if fvf & 0x080 != 0 {
+        size += 4; // SPECULAR
+    }
+    let tex_count = (fvf & 0x0000_0f00) >> 8;
+    size += tex_count * 8; // 2D texcoords (D3DFVF_TEXCOORDSIZE default)
+    size
+}
+
+fn parse_texture(payload: &[u8]) -> XrayResult<OgfTexture> {
+    let mut cur = Cursor::new(payload);
+    let textures_raw = cur.string_z()?;
+    let shader = match cur.string_z() {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    };
+    let textures = textures_raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned())
+        .collect();
+    Ok(OgfTexture {
+        textures_raw,
+        textures,
+        shader,
+    })
+}
+
+fn parse_vertices(payload: &[u8], vtype: u8) -> XrayResult<OgfVertices> {
+    let mut cur = Cursor::new(payload);
+    let format = cur.u32()?;
+    let count = cur.u32()?;
+    let raw = cur.rest().to_vec();
+
+    // Stride: skeleton formats first, then D3D FVF.
+    let (mut stride, format_name) = match format {
+        OGF_VERTEXFORMAT_FVF_1L | 1 => (60u32, "skel 1L (vertBoned1W, 60B)"),
+        OGF_VERTEXFORMAT_FVF_2L | 2 => (64, "skel 2L (vertBoned2W, 64B)"),
+        3 => (70, "skel 3L (vertBoned3W, 70B)"),
+        OGF_VERTEXFORMAT_FVF_3L => (70, "skel 3L (vertBoned3W, 70B)"),
+        OGF_VERTEXFORMAT_FVF_4L | 4 => (76, "skel 4L (vertBoned4W, 76B)"),
+        OGF_VERTEXFORMAT_FVF_NL => (56, "skel NL (neutral)"),
+        other => {
+            let sz = fvf_vertex_size(other);
+            (sz, "FVF")
+        }
+    };
+    if stride == 0 && count > 0 && raw.len() as u64 % count as u64 == 0 {
+        stride = (raw.len() / count as usize) as u32;
+    }
+    // Sanity: the file chunk must hold count * stride bytes for the declared
+    // format; otherwise derive the stride from the payload when exact.
+    if stride > 0 && count > 0 {
+        let expected = stride as u64 * count as u64;
+        if expected != raw.len() as u64 && raw.len() as u64 % count as u64 == 0 {
+            let derived = (raw.len() / count as usize) as u32;
+            if derived != stride && matches!(vtype, mt_type::MT_SKELETON_GEOMDEF_PM | mt_type::MT_SKELETON_GEOMDEF_ST) {
+                stride = derived;
+            }
+        }
+    }
+    let format_name = if format_name == "FVF" {
+        format!("FVF 0x{format:08X} ({stride}B)")
+    } else {
+        format_name.to_owned()
+    };
+    Ok(OgfVertices {
+        format,
+        count,
+        stride,
+        format_name,
+        raw,
+    })
+}
+
+fn parse_indices(payload: &[u8]) -> XrayResult<OgfIndices> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    let want = (count as usize).saturating_mul(2);
+    let avail = cur.remaining();
+    let take = want.min(avail);
+    let raw = cur.rest()[..take].to_vec();
+    Ok(OgfIndices { count, raw })
+}
+
+fn parse_buffer_ref(payload: &[u8]) -> XrayResult<OgfBufferRef> {
+    let mut cur = Cursor::new(payload);
+    Ok(OgfBufferRef {
+        id: cur.u32()?,
+        base: cur.u32()?,
+        count: cur.u32()?,
+    })
+}
+
+fn parse_geom_container(payload: &[u8]) -> XrayResult<OgfGeomContainer> {
+    let mut cur = Cursor::new(payload);
+    Ok(OgfGeomContainer {
+        vertex: OgfBufferRef {
+            id: cur.u32()?,
+            base: cur.u32()?,
+            count: cur.u32()?,
+        },
+        index: OgfBufferRef {
+            id: cur.u32()?,
+            base: cur.u32()?,
+            count: cur.u32()?,
+        },
+    })
+}
+
+fn parse_children(payload: &[u8], depth: usize, max_depth: usize, out: &mut OgfFile) {
+    let (child_chunks, tail_err) = read_chunks_lenient(payload);
+    if let Some(e) = tail_err {
+        out.warnings.push(format!("OGF_CHILDREN stream: {e}"));
+    }
+    if depth >= max_depth {
+        out.warnings
+            .push(format!("OGF_CHILDREN depth limit {max_depth} reached ({} children skipped)", child_chunks.len()));
+        return;
+    }
+    for cc in child_chunks {
+        if cc.compressed {
+            out.warnings.push(format!("child chunk 0x{:X} is compressed (skipped)", cc.id));
+            continue;
+        }
+        let child_payload = &payload[cc.offset..cc.end()];
+        match OgfFile::parse_depth(child_payload, depth + 1, max_depth) {
+            Ok(child) => out.children.push(child),
+            Err(e) => out.warnings.push(format!("child {cc}: {e}")),
+        }
+    }
+}
+
+fn parse_children_links(payload: &[u8]) -> XrayResult<Vec<u32>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    if count as usize > 1_000_000 {
+        return Err(XrayError::invalid("children_l", format!("count {count} is too large")));
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(cur.u32()?);
+    }
+    Ok(ids)
+}
+
+fn parse_bones(payload: &[u8]) -> XrayResult<Vec<OgfBone>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    if count > 4096 {
+        return Err(XrayError::invalid("bone_names", format!("bone count {count} is too large")));
+    }
+    let mut bones = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = cur.string_z()?.to_ascii_lowercase();
+        let parent = cur.string_z()?.to_ascii_lowercase();
+        let mut rotate = [[0f32; 3]; 3];
+        for row in &mut rotate {
+            *row = cur.vec3()?;
+        }
+        let translate = cur.vec3()?;
+        let halfsize = cur.vec3()?;
+        bones.push(OgfBone {
+            name,
+            parent,
+            obb: Fobb {
+                rotate,
+                translate,
+                halfsize,
+            },
+        });
+    }
+    Ok(bones)
+}
+
+fn parse_desc(payload: &[u8]) -> XrayResult<OgfDesc> {
+    let mut cur = Cursor::new(payload);
+    let source_file = cur.string_z()?;
+    let build_name = cur.string_z()?;
+    let build_time = cur.u64().unwrap_or(0);
+    let create_name = cur.string_z()?;
+    let create_time = cur.u64().unwrap_or(0);
+    let modif_name = cur.string_z()?;
+    let modif_time = cur.u64().unwrap_or(0);
+    Ok(OgfDesc {
+        source_file,
+        build_name,
+        build_time,
+        create_name,
+        create_time,
+        modif_name,
+        modif_time,
+    })
+}
+
+fn parse_single_string(payload: &[u8]) -> XrayResult<String> {
+    // `r_string`: reads up to NUL / CR / LF / end of buffer (OGF_S_LODS has
+    // no NUL terminator; it is written with a trailing "\r\n").
+    let end = payload
+        .iter()
+        .position(|&b| b == 0 || b == b'\r' || b == b'\n')
+        .unwrap_or(payload.len());
+    Ok(crate::chunk::bytes_to_string(&payload[..end]))
+}
+fn parse_string_list(payload: &[u8]) -> XrayResult<Vec<String>> {
+    // OGF_S_MOTION_REFS is stored as a Z-string with comma separated names
+    // (read with `r_stringZ` in `ModelPool.cpp` / `SkeletonAnimated.cpp`).
+    let s = parse_single_string(payload)?;
+    Ok(split_names(&s))
+}
+
+fn parse_motion_refs2(payload: &[u8]) -> XrayResult<Vec<String>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    if count as usize > 4096 {
+        return Err(XrayError::invalid("motion_refs2", format!("count {count} is too large")));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        out.push(cur.string_z()?);
+    }
+    Ok(out)
+}
+
+fn split_names(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_owned())
+        .collect()
+}
+
+fn parse_fastpath(payload: &[u8]) -> XrayResult<OgfFastPath> {
+    let (chunks, tail_err) = read_chunks_lenient(payload);
+    let mut fp = OgfFastPath {
+        chunks,
+        ..Default::default()
+    };
+    for ch in &fp.chunks {
+        if ch.compressed {
+            continue;
+        }
+        let p = &payload[ch.offset..ch.end()];
+        match ch.id {
+            chunk_id::OGF_GCONTAINER => {
+                if let Ok(c) = parse_geom_container(p) {
+                    fp.container = Some(c);
+                }
+            }
+            chunk_id::OGF_SWIDATA => {
+                if let Ok(s) = FSlideWindowItem::parse(p) {
+                    fp.swi = Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = tail_err;
+    Ok(fp)
+}

@@ -1,2 +1,37 @@
-﻿//! gwe-assets-xray (placeholder)
+//! X-Ray / GlobalWar format readers built on the `gwe-assets` contract.
+//!
+//! Formats (see `gwe/plans/01-assets-compat.md`):
+//!
+//! | Module | Format | Reference (`xray-16/src`) |
+//! |---|---|---|
+//! | [`dds`] | `.dds` header + first-mip RGBA8 decode (BC1..BC5, masked, DX10) | `xrRender/TextureDescrManager.*` |
+//! | [`ogf`] | `.ogf` visual geometry (chunks, bones, textures, SWI, children) | `xrCore/FMesh.hpp`, `xrRender/FBasicVisual.cpp`, `FVisual.cpp`, `FProgressive.cpp`, `SkeletonCustom.cpp` |
+//! | [`omf`] | `.omf` skeleton motion files (`S_SMPARAMS` + `S_MOTIONS`) | `xrCore/Animation/SkeletonMotions.cpp` |
+//! | [`skeleton`] | shared skeleton motion params / motion defs / key channels | `xrCore/Animation/SkeletonMotions.*` |
+//! | [`thm`] | `.thm` texture parameter files (`STextureParams`) | `xrRender/ETextureParams.*`, `TextureDescrManager.cpp` |
+//! | [`level`] | `level.geom`, `level` (shaders/visuals/sectors), `level.cform`, `level.ai`, `level.game`, `level.spawn`, `all.spawn` | `Common/LevelStructure.hpp`, `xrRender_R2/r2_loader.cpp`, `xrCDB/xr_area.cpp` |
+//! | [`chunk`] | X-Ray chunk container (`u32 id`, `u32 size`, payload) + cursor | `xrCore/FS.cpp` |
 
+pub mod chunk;
+pub mod dds;
+pub mod error;
+pub mod level;
+pub mod ogf;
+pub mod omf;
+pub mod skeleton;
+pub mod thm;
+
+pub use chunk::{ChunkInfo, Cursor};
+pub use dds::{DdsFile, DdsFormatClass, DdsHeader, DdsPixelFormat};
+pub use error::{XrayError, XrayResult};
+pub use level::{
+    AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer, LevelAiHeader, LevelFile,
+    LevelGeom, LevelGame, LevelSector, LevelVisual, SpawnSummary, VertexElement,
+};
+pub use ogf::{
+    FSlideWindow, FSlideWindowItem, OgfBone, OgfDesc, OgfFastPath, OgfFile, OgfGeomContainer, OgfHeader,
+    OgfIndices, OgfTexture, OgfVertices,
+};
+pub use omf::OmfFile;
+pub use skeleton::{MotionChunk, MotionDef, MotionSet, SmParams};
+pub use thm::ThmFile;

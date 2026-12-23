@@ -1,0 +1,815 @@
+//! Level container readers:
+//!
+//! * `level.geom` — `fsL_*` chunk container with vertex buffers (D3D9 vertex
+//!   declarations + raw vertices), index buffers and slide windows
+//!   (`Layers/xrRender_R2/r2_loader.cpp`: `LoadBuffers`, `LoadSWIs`);
+//! * `level` — `fsL_HEADER`/`fsL_SHADERS`/`fsL_VISUALS`/`fsL_PORTALS`/
+//!   `fsL_LIGHT_DYNAMIC`/`fsL_GLOWS`/`fsL_SECTORS` chunk container; visuals are
+//!   OGF chunk streams referencing the shared VB/IB by container id;
+//! * `level.cform` — `hdrCFORM` + `Fvector[]` vertices + `CDB::TRI[]` faces
+//!   (`xrCDB/xrArea.cpp`, `Common/LevelStructure.hpp`);
+//! * `level.ai` — `hdrNODES` header of the AI graph;
+//! * `level.game` — patrol path / rpoint chunk container (`Common/LevelGameDef.h`);
+//! * `level.spawn` — flat chunk list, one spawn entity per chunk
+//!   (`xrServer_perform_sls_default.cpp`).
+
+use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
+use crate::error::{XrayError, XrayResult};
+use crate::ogf::{mt_type_name, FSlideWindowItem, OgfFile, OgfGeomContainer};
+
+/// `fsL_*` chunk ids (`Common/LevelStructure.hpp`).
+pub mod level_chunk {
+    pub const FS_L_HEADER: u32 = 1;
+    pub const FS_L_SHADERS: u32 = 2;
+    pub const FS_L_VISUALS: u32 = 3;
+    pub const FS_L_PORTALS: u32 = 4;
+    pub const FS_L_LIGHT_DYNAMIC: u32 = 6;
+    pub const FS_L_GLOWS: u32 = 7;
+    pub const FS_L_SECTORS: u32 = 8;
+    pub const FS_L_VB: u32 = 9;
+    pub const FS_L_IB: u32 = 10;
+    pub const FS_L_SWIS: u32 = 11;
+}
+
+/// `fsP_*` sector sub-chunk ids.
+pub mod sector_chunk {
+    pub const FS_P_PORTALS: u32 = 1;
+    pub const FS_P_ROOT: u32 = 2;
+}
+
+/// `WAY_*` / `POINT_*` chunk ids (`Common/LevelGameDef.h`).
+pub mod game_def {
+    pub const WAY_BASE: u32 = 0x1000;
+    pub const WAY_PATROLPATH_CHUNK: u32 = 0x1000;
+    pub const WAYOBJECT_CHUNK_VERSION: u32 = 0x0001;
+    pub const WAYOBJECT_CHUNK_POINTS: u32 = 0x0002;
+    pub const WAYOBJECT_CHUNK_LINKS: u32 = 0x0003;
+    pub const WAYOBJECT_CHUNK_TYPE: u32 = 0x0004;
+    pub const WAYOBJECT_CHUNK_NAME: u32 = 0x0005;
+    pub const POINT_BASE: u32 = 0x2000;
+    pub const RPOINT_CHUNK: u32 = 0x2000;
+    pub const WAYOBJECT_VERSION: u16 = 0x0013;
+}
+
+// ---------------------------------------------------------------------------
+// level.geom
+// ---------------------------------------------------------------------------
+
+/// D3D9 vertex declaration element (`D3DVERTEXELEMENT9`, 8 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VertexElement {
+    pub stream: u16,
+    pub offset: u16,
+    pub type_: u8,
+    pub method: u8,
+    pub usage: u8,
+    pub usage_index: u8,
+}
+
+impl VertexElement {
+    pub fn is_end(&self) -> bool {
+        self.stream == 0xff
+    }
+
+    /// Size in bytes of the element type (`D3DDECLTYPE_*`).
+    pub fn type_size(&self) -> u32 {
+        match self.type_ {
+            0 => 4,  // FLOAT1
+            1 => 8,  // FLOAT2
+            2 => 12, // FLOAT3
+            3 => 16, // FLOAT4
+            4 => 4,  // D3DCOLOR
+            5 => 4,  // UBYTE4
+            6 => 4,  // SHORT2
+            7 => 8,  // SHORT4
+            8 => 4,  // UBYTE4N
+            9 => 4,  // SHORT2N
+            10 => 8, // SHORT4N
+            11 => 4, // USHORT2N
+            12 => 8, // USHORT4N
+            13 => 4, // UDEC3
+            14 => 4, // DEC3N
+            15 => 4, // FLOAT16_2
+            16 => 8, // FLOAT16_4
+            _ => 0,  // UNUSED
+        }
+    }
+
+    /// `D3DDECLUSAGE_*` name.
+    pub fn usage_name(&self) -> &'static str {
+        match self.usage {
+            0 => "POSITION",
+            1 => "BLENDWEIGHT",
+            2 => "BLENDINDICES",
+            3 => "NORMAL",
+            4 => "PSIZE",
+            5 => "TEXCOORD",
+            6 => "TANGENT",
+            7 => "BINORMAL",
+            8 => "TESSFACTOR",
+            9 => "POSITIONT",
+            10 => "COLOR",
+            11 => "FOG",
+            12 => "DEPTH",
+            13 => "SAMPLE",
+            _ => "?",
+        }
+    }
+}
+
+/// One vertex buffer of `level.geom` (`fsL_VB`).
+#[derive(Debug, Clone, Default)]
+pub struct GeomVertexBuffer {
+    pub decl: Vec<VertexElement>,
+    pub vertex_count: u32,
+    pub vertex_size: u32,
+    pub raw: Vec<u8>,
+}
+
+/// One index buffer of `level.geom` (`fsL_IB`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeomIndexBuffer {
+    pub index_count: u32,
+    pub raw: Vec<u8>,
+}
+
+/// Parsed `level.geom`.
+#[derive(Debug, Clone, Default)]
+pub struct LevelGeom {
+    /// `fsL_HEADER`: `(XRLC_version, XRLC_quality)`.
+    pub header: Option<(u16, u16)>,
+    pub chunks: Vec<ChunkInfo>,
+    pub vertex_buffers: Vec<GeomVertexBuffer>,
+    pub index_buffers: Vec<GeomIndexBuffer>,
+    /// `fsL_SWIS`: slide-window items (one per visual id / LOD set).
+    pub swis: Vec<FSlideWindowItem>,
+    pub warnings: Vec<String>,
+}
+
+impl LevelGeom {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let (chunks, tail_err) = read_chunks_lenient(data);
+        let mut out = LevelGeom {
+            chunks: chunks.clone(),
+            ..Default::default()
+        };
+        if let Some(e) = tail_err {
+            out.warnings.push(format!("chunk stream: {e}"));
+        }
+        for ch in &chunks {
+            if ch.compressed {
+                out.warnings.push(format!("chunk 0x{:X} is compressed (skipped)", ch.id));
+                continue;
+            }
+            let payload = &data[ch.offset..ch.end()];
+            match ch.id {
+                level_chunk::FS_L_HEADER => {
+                    if payload.len() >= 4 {
+                        out.header = Some((
+                            u16::from_le_bytes([payload[0], payload[1]]),
+                            u16::from_le_bytes([payload[2], payload[3]]),
+                        ));
+                    }
+                }
+                level_chunk::FS_L_VB => {
+                    out.vertex_buffers = parse_vb_chunk(payload)?;
+                }
+                level_chunk::FS_L_IB => {
+                    out.index_buffers = parse_ib_chunk(payload)?;
+                }
+                level_chunk::FS_L_SWIS => {
+                    let mut cur = Cursor::new(payload);
+                    let item_count = cur.u32()?;
+                    if item_count as usize > 1_000_000 {
+                        return Err(XrayError::invalid(
+                            "level.geom swis",
+                            format!("swi item count {item_count} is too large"),
+                        ));
+                    }
+                    for _ in 0..item_count {
+                        let mut reserved = [0u32; 4];
+                        for r in &mut reserved {
+                            *r = cur.u32()?;
+                        }
+                        let count = cur.u32()?;
+                        let need = count as usize * 8;
+                        if cur.remaining() < need {
+                            return Err(XrayError::truncated("level.geom swi", need, cur.remaining()));
+                        }
+                        let mut sw = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            let offset = cur.u32()?;
+                            let num_tris = cur.u16()?;
+                            let num_verts = cur.u16()?;
+                            sw.push(crate::ogf::FSlideWindow {
+                                offset,
+                                num_tris,
+                                num_verts,
+                            });
+                        }
+                        out.swis.push(FSlideWindowItem { reserved, sw });
+                    }
+                }
+                level_chunk::FS_L_SHADERS | level_chunk::FS_L_VISUALS | level_chunk::FS_L_PORTALS
+                | level_chunk::FS_L_LIGHT_DYNAMIC | level_chunk::FS_L_GLOWS | level_chunk::FS_L_SECTORS => {
+                    // These belong to the `level` file, not `level.geom`; keep silent.
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Total vertex count over all vertex buffers.
+    pub fn total_vertices(&self) -> u64 {
+        self.vertex_buffers.iter().map(|b| b.vertex_count as u64).sum()
+    }
+
+    /// Total index count over all index buffers.
+    pub fn total_indices(&self) -> u64 {
+        self.index_buffers.iter().map(|b| b.index_count as u64).sum()
+    }
+}
+
+fn parse_vertex_decl(cur: &mut Cursor<'_>) -> XrayResult<(Vec<VertexElement>, u32)> {
+    let mut decl = Vec::new();
+    let mut vertex_size = 0u32;
+    for _ in 0..66 {
+        if cur.remaining() < 8 {
+            return Err(XrayError::truncated("vertex decl", 8, cur.remaining()));
+        }
+        let e = VertexElement {
+            stream: cur.u16()?,
+            offset: cur.u16()?,
+            type_: cur.u8()?,
+            method: cur.u8()?,
+            usage: cur.u8()?,
+            usage_index: cur.u8()?,
+        };
+        if e.is_end() {
+            decl.push(e);
+            break;
+        }
+        let end = e.offset as u32 + e.type_size();
+        if e.stream == 0 && end > vertex_size {
+            vertex_size = end;
+        }
+        decl.push(e);
+        if decl.len() >= 65 && !e.is_end() {
+            return Err(XrayError::invalid("vertex decl", "no D3DDECL_END terminator"));
+        }
+    }
+    Ok((decl, vertex_size))
+}
+
+fn parse_vb_chunk(payload: &[u8]) -> XrayResult<Vec<GeomVertexBuffer>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    if count as usize > 100_000 {
+        return Err(XrayError::invalid(
+            "level.geom vb",
+            format!("vertex buffer count {count} is too large"),
+        ));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (decl, vertex_size) = parse_vertex_decl(&mut cur)?;
+        let vertex_count = cur.u32()?;
+        if vertex_size == 0 {
+            // Declaration without usable elements: cannot advance reliably.
+            return Err(XrayError::invalid("level.geom vb", "zero vertex size"));
+        }
+        let bytes = vertex_count as u64 * vertex_size as u64;
+        if bytes > usize::MAX as u64 || cur.remaining() < bytes as usize {
+            return Err(XrayError::truncated("level.geom vb data", bytes as usize, cur.remaining()));
+        }
+        let raw = cur.read_bytes(bytes as usize)?.to_vec();
+        out.push(GeomVertexBuffer {
+            decl,
+            vertex_count,
+            vertex_size,
+            raw,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_ib_chunk(payload: &[u8]) -> XrayResult<Vec<GeomIndexBuffer>> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u32()?;
+    if count as usize > 100_000 {
+        return Err(XrayError::invalid(
+            "level.geom ib",
+            format!("index buffer count {count} is too large"),
+        ));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let index_count = cur.u32()?;
+        let bytes = index_count as u64 * 2;
+        if bytes > usize::MAX as u64 || cur.remaining() < bytes as usize {
+            return Err(XrayError::truncated("level.geom ib data", bytes as usize, cur.remaining()));
+        }
+        let raw = cur.read_bytes(bytes as usize)?.to_vec();
+        out.push(GeomIndexBuffer { index_count, raw });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// `level` file (shaders, visuals, sectors, portals, lights, glows)
+// ---------------------------------------------------------------------------
+
+/// One sector of `fsL_SECTORS`.
+#[derive(Debug, Clone, Default)]
+pub struct LevelSector {
+    /// Root visual id (`fsP_Root`).
+    pub root_id: u32,
+    /// Portal ids (`fsP_Portals`, u16 array).
+    pub portal_ids: Vec<u16>,
+}
+
+/// One visual of `fsL_VISUALS` (an OGF chunk stream that references shared
+/// VB/IB through `OGF_GCONTAINER`).
+#[derive(Debug, Clone)]
+pub struct LevelVisual {
+    pub vtype: u8,
+    pub shader_id: u16,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub container: Option<OgfGeomContainer>,
+    pub swi_count: usize,
+    /// Parsed OGF (kept for textures / bbox / fastpath).
+    pub ogf: OgfFile,
+}
+
+impl LevelVisual {
+    pub fn type_name(&self) -> &'static str {
+        mt_type_name(self.vtype)
+    }
+}
+
+/// Parsed `level` file.
+#[derive(Debug, Clone, Default)]
+pub struct LevelFile {
+    pub header: Option<(u16, u16)>,
+    pub chunks: Vec<ChunkInfo>,
+    pub shader_count: u32,
+    /// Shader entries as written: `"name/params"`.
+    pub shaders: Vec<String>,
+    pub visuals: Vec<LevelVisual>,
+    pub sectors: Vec<LevelSector>,
+    pub portals_len: Option<usize>,
+    pub light_dynamic_len: Option<usize>,
+    pub glows_len: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+impl LevelFile {
+    /// Parse the `level` file. Visuals are parsed as OGF streams with depth 0.
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let (chunks, tail_err) = read_chunks_lenient(data);
+        let mut out = LevelFile {
+            chunks: chunks.clone(),
+            ..Default::default()
+        };
+        if let Some(e) = tail_err {
+            out.warnings.push(format!("chunk stream: {e}"));
+        }
+        for ch in &chunks {
+            if ch.compressed {
+                out.warnings.push(format!("chunk 0x{:X} is compressed (skipped)", ch.id));
+                continue;
+            }
+            let payload = &data[ch.offset..ch.end()];
+            match ch.id {
+                level_chunk::FS_L_HEADER => {
+                    if payload.len() >= 4 {
+                        out.header = Some((
+                            u16::from_le_bytes([payload[0], payload[1]]),
+                            u16::from_le_bytes([payload[2], payload[3]]),
+                        ));
+                    }
+                }
+                level_chunk::FS_L_SHADERS => {
+                    let mut cur = Cursor::new(payload);
+                    let count = cur.u32()?;
+                    out.shader_count = count;
+                    let mut i = 0u32;
+                    while i < count && !cur.is_empty() {
+                        match cur.string_z() {
+                            Ok(s) => out.shaders.push(s),
+                            Err(_) => {
+                                out.warnings.push(format!("shaders: string {i} truncated"));
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                level_chunk::FS_L_VISUALS => {
+                    let (vis_chunks, vis_tail) = read_chunks_lenient(payload);
+                    if let Some(e) = vis_tail {
+                        out.warnings.push(format!("visuals stream: {e}"));
+                    }
+                    for vc in &vis_chunks {
+                        if vc.compressed {
+                            out.warnings.push(format!("visual chunk 0x{:X} compressed (skipped)", vc.id));
+                            continue;
+                        }
+                        let vp = &payload[vc.offset..vc.end()];
+                        match OgfFile::parse_depth(vp, 0, 1) {
+                            Ok(ogf) => {
+                                let mut swi_count = ogf.swi.as_ref().map(|s| s.sw.len()).unwrap_or(0);
+                                if swi_count == 0 {
+                                    if let Some(fp) = &ogf.fastpath {
+                                        swi_count = fp.swi.as_ref().map(|s| s.sw.len()).unwrap_or(0);
+                                    }
+                                }
+                                out.visuals.push(LevelVisual {
+                                    vtype: ogf.header.vtype,
+                                    shader_id: ogf.header.shader_id,
+                                    vertex_count: ogf.vertex_count(),
+                                    index_count: ogf.index_count(),
+                                    container: ogf.container,
+                                    swi_count,
+                                    ogf,
+                                });
+                            }
+                            Err(e) => out.warnings.push(format!("visual {}: {e}", vc.id)),
+                        }
+                    }
+                }
+                level_chunk::FS_L_SECTORS => {
+                    let (sec_chunks, sec_tail) = read_chunks_lenient(payload);
+                    if let Some(e) = sec_tail {
+                        out.warnings.push(format!("sectors stream: {e}"));
+                    }
+                    for sc in &sec_chunks {
+                        if sc.compressed {
+                            continue;
+                        }
+                        let sp = &payload[sc.offset..sc.end()];
+                        let (sub, _) = read_chunks_lenient(sp);
+                        let mut sector = LevelSector::default();
+                        for s in &sub {
+                            if s.compressed {
+                                continue;
+                            }
+                            let d = &sp[s.offset..s.end()];
+                            match s.id {
+                                sector_chunk::FS_P_PORTALS => {
+                                    let n = d.len() / 2;
+                                    sector.portal_ids.reserve(n);
+                                    for k in 0..n {
+                                        sector
+                                            .portal_ids
+                                            .push(u16::from_le_bytes([d[k * 2], d[k * 2 + 1]]));
+                                    }
+                                }
+                                sector_chunk::FS_P_ROOT => {
+                                    if d.len() >= 4 {
+                                        sector.root_id = u32::from_le_bytes(d[..4].try_into().unwrap());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        out.sectors.push(sector);
+                    }
+                }
+                level_chunk::FS_L_PORTALS => out.portals_len = Some(payload.len()),
+                level_chunk::FS_L_LIGHT_DYNAMIC => out.light_dynamic_len = Some(payload.len()),
+                level_chunk::FS_L_GLOWS => out.glows_len = Some(payload.len()),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Total vertices of all visuals.
+    pub fn total_vertices(&self) -> u64 {
+        self.visuals.iter().map(|v| v.vertex_count as u64).sum()
+    }
+
+    /// Total indices of all visuals.
+    pub fn total_indices(&self) -> u64 {
+        self.visuals.iter().map(|v| v.index_count as u64).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// level.cform
+// ---------------------------------------------------------------------------
+
+/// One collision triangle (`CDB::TRI`): 3 vertex indices + packed flags
+/// (`material:14, suppress_shadows:1, suppress_wm:1, sector:16`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CformFace {
+    pub v: [u32; 3],
+    pub material: u16,
+    pub suppress_shadows: bool,
+    pub suppress_wm: bool,
+    pub sector: u16,
+}
+
+/// Parsed `level.cform`: `hdrCFORM` + vertices + faces.
+#[derive(Debug, Clone, Default)]
+pub struct CformMesh {
+    /// `hdrCFORM.version` (`CFORM_CURRENT_VERSION` = 4).
+    pub version: u32,
+    pub declared_verts: u32,
+    pub declared_faces: u32,
+    /// `aabb` = `[min.x, min.y, min.z, max.x, max.y, max.z]`.
+    pub aabb: [f32; 6],
+    pub vertices: Vec<[f32; 3]>,
+    pub faces: Vec<CformFace>,
+    /// Bytes after the geometry (CDB cache marker, if any).
+    pub trailing_bytes: usize,
+}
+
+/// Size of `hdrCFORM` as stored (no padding: 4+4+4+24 = 36).
+pub const HDR_CFORM_SIZE: usize = 36;
+
+impl CformMesh {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        if data.len() < HDR_CFORM_SIZE {
+            return Err(XrayError::truncated("hdrCFORM", HDR_CFORM_SIZE, data.len()));
+        }
+        let mut cur = Cursor::new(data);
+        let version = cur.u32()?;
+        let declared_verts = cur.u32()?;
+        let declared_faces = cur.u32()?;
+        let mut aabb = [0f32; 6];
+        for f in &mut aabb {
+            *f = cur.f32()?;
+        }
+        let vbytes = declared_verts as u64 * 12;
+        let fbytes = declared_faces as u64 * 16;
+        if vbytes > usize::MAX as u64 || cur.remaining() < vbytes as usize {
+            return Err(XrayError::truncated(
+                "cform vertices",
+                vbytes as usize,
+                cur.remaining(),
+            ));
+        }
+        let vraw = cur.read_bytes(vbytes as usize)?;
+        let mut vertices = Vec::with_capacity(declared_verts as usize);
+        for chunk in vraw.chunks_exact(12) {
+            vertices.push([
+                f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+            ]);
+        }
+        if fbytes > usize::MAX as u64 || cur.remaining() < fbytes as usize {
+            return Err(XrayError::truncated(
+                "cform faces",
+                fbytes as usize,
+                cur.remaining(),
+            ));
+        }
+        let fraw = cur.read_bytes(fbytes as usize)?;
+        let mut faces = Vec::with_capacity(declared_faces as usize);
+        for chunk in fraw.chunks_exact(16) {
+            let v0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let v1 = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let v2 = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            let dummy = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            faces.push(CformFace {
+                v: [v0, v1, v2],
+                material: (dummy & 0x3fff) as u16,
+                suppress_shadows: (dummy >> 14) & 1 != 0,
+                suppress_wm: (dummy >> 15) & 1 != 0,
+                sector: (dummy >> 16) as u16,
+            });
+        }
+        let trailing_bytes = cur.remaining();
+        Ok(Self {
+            version,
+            declared_verts,
+            declared_faces,
+            aabb,
+            vertices,
+            faces,
+            trailing_bytes,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// level.ai (bonus: header only)
+// ---------------------------------------------------------------------------
+
+/// `hdrNODES` header of `level.ai` (`Common/LevelStructure.hpp`).
+#[derive(Debug, Clone, Default)]
+pub struct LevelAiHeader {
+    pub version: u32,
+    pub vertex_count: u32,
+    pub cell_size: f32,
+    pub cell_size_y: f32,
+    pub aabb: [f32; 6],
+    pub file_len: usize,
+}
+
+impl LevelAiHeader {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        if data.len() < 40 {
+            return Err(XrayError::truncated("hdrNODES", 40, data.len()));
+        }
+        let mut cur = Cursor::new(data);
+        let version = cur.u32()?;
+        let vertex_count = cur.u32()?;
+        let cell_size = cur.f32()?;
+        let cell_size_y = cur.f32()?;
+        let mut aabb = [0f32; 6];
+        for f in &mut aabb {
+            *f = cur.f32()?;
+        }
+        Ok(Self {
+            version,
+            vertex_count,
+            cell_size,
+            cell_size_y,
+            aabb,
+            file_len: data.len(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// level.game (bonus: chunk list + patrol paths)
+// ---------------------------------------------------------------------------
+
+/// Parsed `level.game` (patrol paths / rpoints).
+#[derive(Debug, Clone, Default)]
+pub struct LevelGame {
+    pub chunks: Vec<ChunkInfo>,
+    /// Patrol path names from `WAY_PATROLPATH_CHUNK` (chunk `0x1000`).
+    pub patrol_paths: Vec<String>,
+    /// `RPOINT_CHUNK` (chunk `0x2000`) payload length.
+    pub rpoints_len: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+impl LevelGame {
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let (chunks, tail_err) = read_chunks_lenient(data);
+        let mut out = LevelGame {
+            chunks: chunks.clone(),
+            ..Default::default()
+        };
+        if let Some(e) = tail_err {
+            out.warnings.push(format!("chunk stream: {e}"));
+        }
+        for ch in &chunks {
+            if ch.compressed {
+                continue;
+            }
+            let payload = &data[ch.offset..ch.end()];
+            match ch.id {
+                game_def::WAY_PATROLPATH_CHUNK => {
+                    let (path_chunks, ptail) = read_chunks_lenient(payload);
+                    if let Some(e) = ptail {
+                        out.warnings.push(format!("patrol paths stream: {e}"));
+                    }
+                    for pc in &path_chunks {
+                        if pc.compressed {
+                            continue;
+                        }
+                        let pdata = &payload[pc.offset..pc.end()];
+                        let (obj_chunks, _) = read_chunks_lenient(pdata);
+                        for oc in &obj_chunks {
+                            if oc.id == game_def::WAYOBJECT_CHUNK_NAME && !oc.compressed {
+                                let name_bytes = &pdata[oc.offset..oc.end()];
+                                let end = name_bytes
+                                    .iter()
+                                    .position(|&b| b == 0)
+                                    .unwrap_or(name_bytes.len());
+                                out.patrol_paths
+                                    .push(crate::chunk::bytes_to_string(&name_bytes[..end]));
+                            }
+                        }
+                    }
+                }
+                game_def::RPOINT_CHUNK => out.rpoints_len = Some(payload.len()),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// level.spawn / all.spawn (bonus: chunk/entity summary)
+// ---------------------------------------------------------------------------
+
+/// Summary of a `.spawn` file (flat chunk list, one spawn entity per chunk).
+#[derive(Debug, Clone, Default)]
+pub struct SpawnSummary {
+    /// Number of entity chunks (ids `0..n`).
+    pub entity_count: usize,
+    /// Sum of entity payload sizes.
+    pub payload_bytes: u64,
+    /// Payload size of the first entity, if any.
+    pub first_entity_size: Option<usize>,
+    /// Text of the first entity payload prefix (may include section names).
+    pub first_entity_preview: String,
+    pub warnings: Vec<String>,
+}
+
+impl SpawnSummary {
+    /// Parse a whole `.spawn` buffer. For the 100+ MB `all.spawn` consider
+    /// [`SpawnSummary::parse_prefix`] instead.
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        let (chunks, tail_err) = read_chunks_lenient(data);
+        let mut out = SpawnSummary {
+            entity_count: chunks.len(),
+            payload_bytes: chunks.iter().map(|c| c.size as u64).sum(),
+            ..Default::default()
+        };
+        if let Some(e) = tail_err {
+            out.warnings.push(format!("chunk stream: {e}"));
+        }
+        if let Some(c) = chunks.iter().find(|c| c.id == 0) {
+            out.first_entity_size = Some(c.size);
+            let p = &data[c.offset..c.end()];
+            let n = p.len().min(64);
+            out.first_entity_preview = p[..n]
+                .iter()
+                .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                .collect();
+        }
+        Ok(out)
+    }
+
+    /// Parse a prefix of a large `.spawn` file (e.g. first 4 MB of `all.spawn`):
+    /// counts only chunks fully inside the prefix.
+    pub fn parse_prefix(prefix: &[u8]) -> Self {
+        let mut out = SpawnSummary::default();
+        let mut pos = 0usize;
+        while pos + 8 <= prefix.len() {
+            let id = u32::from_le_bytes(prefix[pos..pos + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(prefix[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let data_off = pos + 8;
+            if data_off + size > prefix.len() {
+                out.warnings.push(format!(
+                    "prefix ends inside chunk {id} (needs {size} bytes, prefix has {})",
+                    prefix.len() - data_off
+                ));
+                break;
+            }
+            if out.first_entity_size.is_none() && id == 0 {
+                out.first_entity_size = Some(size);
+                let p = &prefix[data_off..data_off + size];
+                let n = p.len().min(64);
+                out.first_entity_preview = p[..n]
+                    .iter()
+                    .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                    .collect();
+            }
+            out.entity_count += 1;
+            out.payload_bytes += size as u64;
+            pos = data_off + size;
+        }
+        out
+    }
+}
+
+/// `all.spawn` header: chunk 0 holds a `CALifeSpawnHeader`
+/// (`alife_spawn_registry_header.cpp`): `u32 version`, `guid[16]`,
+/// `graph_guid[16]`, `u32 object_count`, `u32 level_count`.
+#[derive(Debug, Clone, Default)]
+pub struct AllSpawnHeader {
+    pub version: Option<u32>,
+    pub object_count: Option<u32>,
+    pub level_count: Option<u32>,
+    pub guid: [u8; 16],
+    pub graph_guid: [u8; 16],
+    pub chunks_seen_in_prefix: usize,
+}
+
+impl AllSpawnHeader {
+    /// Parse the beginning of `all.spawn`: top-level chunks are `1` (data?)…
+    /// The header chunk (id 0) is parsed when present.
+    pub fn parse_prefix(prefix: &[u8]) -> Self {
+        let mut out = AllSpawnHeader::default();
+        let (chunks, _) = read_chunks_lenient(prefix);
+        out.chunks_seen_in_prefix = chunks.len();
+        if let Some(c0) = chunks.iter().find(|c| c.id == 0) {
+            let p = &prefix[c0.offset..c0.end()];
+            if p.len() >= 4 {
+                out.version = Some(u32::from_le_bytes(p[0..4].try_into().unwrap()));
+            }
+            if p.len() >= 40 {
+                out.guid.copy_from_slice(&p[4..20]);
+                out.graph_guid.copy_from_slice(&p[20..36]);
+                out.object_count = Some(u32::from_le_bytes(p[36..40].try_into().unwrap()));
+            }
+            if p.len() >= 44 {
+                out.level_count = Some(u32::from_le_bytes(p[40..44].try_into().unwrap()));
+            }
+        }
+        out
+    }
+}

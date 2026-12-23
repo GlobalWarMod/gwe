@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "gwe-tools"
 version.workspace = true
 edition.workspace = true
@@ -9,4 +9,5 @@ name = "gwe-asset-dump"
 path = "src/main.rs"
 
 [dependencies]
-
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
