@@ -17,6 +17,7 @@
 | [09-profiling.md](09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги: рубежи off (feature `tracy` + `ProfileMode`), `gwe-profiler`, GPU-таймеры в RHI, покрытие зон, CLI, критерии приёмки |
 | [10-phase0-results.md](10-phase0-results.md) | Итоги фазы 0: цифры всех спайков S1–S11, находка по физике персонажей и её решение, выводы и следующие шаги |
 | [11-phase1-wave4.md](11-phase1-wave4.md) | Фаза 1 (волна 4): навигация `level.ai`, анимации OGF/OMF, симуляция 1000 NPC (1.3 мс/тик), зоны физики |
+| [12-phase1-wave5.md](12-phase1-wave5.md) | Волна 5: навигация в симуляции 1000 NPC, GPU-скиннинг NPC, ALife (game graph/спавн/отряды), материалы/лайтмапы, Lua API v0 |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

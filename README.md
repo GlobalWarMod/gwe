@@ -81,6 +81,7 @@
 | [plans/09-profiling.md](plans/09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги (D18): `gwe-profiler`, CLI `--profile`, GPU-таймеры RHI, покрытие зон |
 | [plans/10-phase0-results.md](plans/10-phase0-results.md) | Итоги фазы 0: результаты всех спайков (цифры), физика персонажей, выводы |
 | [plans/11-phase1-wave4.md](plans/11-phase1-wave4.md) | Волна 4 фазы 1: навигация, анимации, симуляция 1000 NPC, зоны физики |
+| [plans/12-phase1-wave5.md](plans/12-phase1-wave5.md) | Волна 5: навигация в симуляции, GPU-скиннинг NPC, ALife, материалы/лайтмапы, Lua API v0 |
 
 ## 5. Открытые вопросы
 
