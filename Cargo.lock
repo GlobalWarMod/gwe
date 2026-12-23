@@ -1248,6 +1248,13 @@ dependencies = [
 [[package]]
 name = "gwe-anim"
 version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "gwe-assets",
+ "gwe-assets-xray",
+ "rayon",
+ "thiserror 2.0.23",
+]
 
 [[package]]
 name = "gwe-app"
