@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-physics = { path = "../gwe-physics" }
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 
@@ -20,3 +22,7 @@ simd8 = ["rapier3d/simd8"]
 [[bin]]
 name = "phys_bench"
 path = "src/bin/phys_bench.rs"
+
+[[bin]]
+name = "level_bench"
+path = "src/bin/level_bench.rs"
