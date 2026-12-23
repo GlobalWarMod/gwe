@@ -1,8 +1,16 @@
-﻿[package]
+[package]
 name = "gwe-alife"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "GWE ALife (variant A): game graph, spawn / smart terrain data and offline squad simulation for X-Ray / GlobalWar content"
+
+[[bin]]
+name = "alife_bench"
+path = "src/bin/alife_bench.rs"
 
 [dependencies]
-
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-profiler = { path = "../gwe-profiler" }
+thiserror = "2"

@@ -1,0 +1,716 @@
+//! Offline ALife world model (variant A: squad / smart terrain level).
+//!
+//! The world keeps two entity lists indexed by dense integer ids:
+//!
+//! * [`SmartTerrain`] — a point of interest with a position, the routing
+//!   graph vertex it sits on, a member capacity (`max_population`) and
+//!   occupancy counters (`occupants` = agents present, `reserved` = agents of
+//!   squads moving towards it);
+//! * [`Squad`] — a group of agents (`members`), its faction, state machine
+//!   (`Idle -> Moving -> Occupying -> Idle`), a route over the game graph
+//!   ([`crate::game_graph::GameGraph`]) and an online flag.
+//!
+//! [`AlifeWorld::tick`] advances the world by `dt` seconds:
+//!
+//! 1. every squad, strictly in id order:
+//!    * [`SquadState::Occupying`]: counts down `dwell_remaining`, then leaves
+//!      the terrain (occupancy is released) and becomes [`SquadState::Idle`];
+//!    * [`SquadState::Idle`]: picks the free terrain (enough capacity for the
+//!      squad, reachable by the graph) with the smallest graph distance and
+//!      reserves its capacity, builds the route and becomes
+//!      [`SquadState::Moving`]; without a candidate it retries after
+//!      `idle_retry_time`;
+//!    * [`SquadState::Moving`]: spends `speed * dt` metres along the route
+//!      edges, interpolating the position; on reaching the destination vertex
+//!      the squad occupies the terrain and stays there for `dwell_time`.
+//! 2. (optional) refreshes the online/offline flags when an online radius
+//!    and centre are set, against the positions after movement;
+//! 3. recomputes the state/online gauges of [`AlifeStats`].
+//!
+//! Determinism: single-threaded, squads are processed in id order, candidate
+//! terrains are compared by `(distance, terrain id)` and the Dijkstra heap
+//! breaks ties by the lower vertex id. There is no `rand`, no hash map
+//! iteration and no wall clock in the tick.
+//!
+//! Allocations: the tick reuses a [`PathScratch`], a path buffer and the
+//! per-squad `path` buffers, so once the paths fit their reserved capacity
+//! the tick performs no heap allocations (`tests/no_alloc.rs` asserts it for
+//! a steady-state run).
+//!
+//! Profiling zones (`gwe-profiler`): `alife/tick`, `alife/select`,
+//! `alife/online`.
+
+use gwe_profiler::zone;
+
+use crate::game_graph::{GameGraph, PathScratch};
+
+/// Vertex id of the routing (game) graph.
+pub type VertexId = u32;
+/// Smart terrain id (index in [`AlifeWorld::terrains`]).
+pub type TerrainId = u32;
+/// Squad id (index in [`AlifeWorld::squads`]).
+pub type SquadId = u32;
+/// Agent id (member id, assigned sequentially at spawn).
+pub type MemberId = u32;
+
+/// State of a squad in the offline simulation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SquadState {
+    /// No target; waits for the next target search.
+    Idle,
+    /// Following a route to the target smart terrain.
+    Moving,
+    /// Staying at a smart terrain until the dwell timer expires.
+    Occupying,
+}
+
+/// One squad of the offline ALife.
+#[derive(Debug, Clone)]
+pub struct Squad {
+    /// Squad id (`index` in [`AlifeWorld::squads`]).
+    pub id: SquadId,
+    /// Faction name (from squad templates / caller).
+    pub faction: String,
+    /// Agent ids of the members.
+    pub members: Vec<MemberId>,
+    /// Number of members (`members.len()`, also the capacity weight).
+    pub member_count: u32,
+    /// Offline movement speed in metres per second.
+    pub speed: f32,
+    /// Current state.
+    pub state: SquadState,
+    /// Smart terrain currently occupied.
+    pub terrain: Option<TerrainId>,
+    /// Smart terrain the squad is moving to.
+    pub target: Option<TerrainId>,
+    /// Planned route over the game graph (`path[path_index]` is the vertex
+    /// the squad is moving away from).
+    pub path: Vec<VertexId>,
+    /// Index of the current edge start inside [`Squad::path`].
+    pub path_index: usize,
+    /// Metres travelled along the current edge.
+    pub edge_progress: f32,
+    /// Whether the squad is inside the online bubble.
+    pub online: bool,
+    /// World position (interpolated along the current edge, or the terrain
+    /// position while occupying).
+    pub position: [f32; 3],
+    /// Last graph vertex the squad reached (route origin while idle).
+    pub vertex: VertexId,
+    /// Seconds left before leaving the terrain (while occupying) or before
+    /// the next target search (while idle).
+    pub dwell_remaining: f32,
+}
+
+/// One smart terrain in the offline ALife.
+#[derive(Debug, Clone)]
+pub struct SmartTerrain {
+    /// Terrain id (`index` in [`AlifeWorld::terrains`]).
+    pub id: TerrainId,
+    /// Name (config / spawn name, or a synthetic bench name).
+    pub name: String,
+    /// World position.
+    pub position: [f32; 3],
+    /// Routing graph vertex used to reach and occupy the terrain.
+    pub vertex: VertexId,
+    /// Capacity in agents (`max_population`).
+    pub capacity: u32,
+    /// Agents currently present.
+    pub occupants: u32,
+    /// Agents of squads currently moving here (reserved capacity).
+    pub reserved: u32,
+    /// Squads currently present.
+    pub squads: Vec<SquadId>,
+    /// Whether the terrain is a synthetic bench / test entry.
+    pub synthetic: bool,
+}
+
+impl SmartTerrain {
+    /// Capacity still available for new squads (agents).
+    pub fn free_capacity(&self) -> u32 {
+        self.capacity.saturating_sub(self.occupants.saturating_add(self.reserved))
+    }
+}
+
+/// Parameters for [`AlifeWorld::add_terrain`].
+#[derive(Debug, Clone)]
+pub struct TerrainSpec {
+    /// Terrain name.
+    pub name: String,
+    /// World position.
+    pub position: [f32; 3],
+    /// Routing graph vertex.
+    pub vertex: VertexId,
+    /// Capacity in agents.
+    pub capacity: u32,
+    /// Mark as synthetic (bench / generated).
+    pub synthetic: bool,
+}
+
+/// Parameters for [`AlifeWorld::add_squad`].
+#[derive(Debug, Clone)]
+pub struct SquadSpec {
+    /// Faction name.
+    pub faction: String,
+    /// Number of members (>= 1).
+    pub member_count: u32,
+    /// Starting graph vertex (valid id in the world graph).
+    pub start_vertex: VertexId,
+    /// Movement speed in metres per second.
+    pub speed: f32,
+}
+
+/// Tunables of the offline simulation.
+#[derive(Debug, Clone)]
+pub struct AlifeConfig {
+    /// Seconds a squad stays at a terrain before it leaves
+    /// (`sim_squad` holds its position until a new task arrives).
+    pub dwell_time: f32,
+    /// Seconds before an idle squad retries a failed target search.
+    pub idle_retry_time: f32,
+    /// Default squad speed in metres per second.
+    pub default_speed: f32,
+    /// Online bubble radius in metres (`<= 0` disables online switching).
+    pub online_radius: f32,
+    /// Reserved capacity of every [`Squad::path`] buffer; `0` means "the
+    /// vertex count of the world graph" (a shortest path is never longer).
+    pub path_capacity: usize,
+}
+
+impl Default for AlifeConfig {
+    fn default() -> Self {
+        Self {
+            dwell_time: 20.0,
+            idle_retry_time: 2.0,
+            default_speed: 4.0,
+            online_radius: 0.0,
+            path_capacity: 0,
+        }
+    }
+}
+
+/// Counters of the offline simulation (cumulative plus current gauges).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlifeStats {
+    /// Number of ticks executed.
+    pub ticks: u64,
+    /// Squads that started moving to a terrain.
+    pub movements_started: u64,
+    /// Squads that arrived and occupied a terrain.
+    pub occupations: u64,
+    /// Squads that left a terrain after the dwell time.
+    pub departures: u64,
+    /// Target searches performed by idle squads.
+    pub target_searches: u64,
+    /// Target searches that found no free reachable terrain.
+    pub target_failures: u64,
+    /// Moves cancelled because a route edge disappeared from the graph.
+    pub unreachable_targets: u64,
+    /// Online refreshes performed.
+    pub online_updates: u64,
+    /// Online/offline flag changes.
+    pub online_switches: u64,
+    /// Squads idle at the end of the last tick.
+    pub squads_idle: u32,
+    /// Squads moving at the end of the last tick.
+    pub squads_moving: u32,
+    /// Squads occupying a terrain at the end of the last tick.
+    pub squads_occupying: u32,
+    /// Squads currently online.
+    pub squads_online: u32,
+    /// Squads currently offline.
+    pub squads_offline: u32,
+    /// Agents currently online.
+    pub agents_online: u32,
+    /// Agents currently offline.
+    pub agents_offline: u32,
+}
+
+/// The offline ALife world: game graph + smart terrains + squads.
+#[derive(Debug)]
+pub struct AlifeWorld {
+    graph: GameGraph,
+    config: AlifeConfig,
+    terrains: Vec<SmartTerrain>,
+    squads: Vec<Squad>,
+    scratch: PathScratch,
+    path_scratch: Vec<VertexId>,
+    next_member: MemberId,
+    total_agents: u32,
+    online_center: Option<[f32; 3]>,
+    stats: AlifeStats,
+}
+
+impl AlifeWorld {
+    /// Create a world over `graph`. The Dijkstra scratch and the path buffer
+    /// are allocated once here and reused by every tick.
+    pub fn new(graph: GameGraph, config: AlifeConfig) -> Self {
+        let n = graph.vertex_count();
+        let scratch = PathScratch::new(n, graph.edge_count());
+        Self {
+            graph,
+            config,
+            terrains: Vec::new(),
+            squads: Vec::new(),
+            scratch,
+            path_scratch: Vec::with_capacity(n),
+            next_member: 0,
+            total_agents: 0,
+            online_center: None,
+            stats: AlifeStats::default(),
+        }
+    }
+
+    /// Routing graph.
+    pub fn graph(&self) -> &GameGraph {
+        &self.graph
+    }
+
+    /// Configuration.
+    pub fn config(&self) -> &AlifeConfig {
+        &self.config
+    }
+
+    /// Mutable configuration (applies to subsequent ticks).
+    pub fn config_mut(&mut self) -> &mut AlifeConfig {
+        &mut self.config
+    }
+
+    /// Statistics / gauges of the last tick.
+    pub fn stats(&self) -> &AlifeStats {
+        &self.stats
+    }
+
+    /// Reset the statistics counters and gauges (squad and terrain state is
+    /// kept).
+    pub fn reset_stats(&mut self) {
+        self.stats = AlifeStats::default();
+    }
+
+    /// All terrains in id order.
+    pub fn terrains(&self) -> &[SmartTerrain] {
+        &self.terrains
+    }
+
+    /// All squads in id order.
+    pub fn squads(&self) -> &[Squad] {
+        &self.squads
+    }
+
+    /// One squad by id.
+    pub fn squad(&self, id: SquadId) -> Option<&Squad> {
+        self.squads.get(id as usize)
+    }
+
+    /// One terrain by id.
+    pub fn terrain(&self, id: TerrainId) -> Option<&SmartTerrain> {
+        self.terrains.get(id as usize)
+    }
+
+    /// Total number of agents in all squads.
+    pub fn total_agents(&self) -> u32 {
+        self.total_agents
+    }
+
+    /// Add a smart terrain; returns its id.
+    pub fn add_terrain(&mut self, spec: TerrainSpec) -> TerrainId {
+        let id = self.terrains.len() as TerrainId;
+        self.terrains.push(SmartTerrain {
+            id,
+            name: spec.name,
+            position: spec.position,
+            vertex: spec.vertex,
+            capacity: spec.capacity,
+            occupants: 0,
+            reserved: 0,
+            squads: Vec::with_capacity(spec.capacity as usize),
+            synthetic: spec.synthetic,
+        });
+        id
+    }
+
+    /// Add an idle squad; returns its id.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the graph has no vertices, `start_vertex` is out of range,
+    /// `member_count` is zero or `speed` is not a finite non-negative number.
+    pub fn add_squad(&mut self, spec: SquadSpec) -> SquadId {
+        let n = self.graph.vertex_count();
+        assert!(n > 0, "AlifeWorld::add_squad requires a non-empty game graph");
+        assert!(
+            (spec.start_vertex as usize) < n,
+            "squad start vertex {} is out of range ({n} vertices)",
+            spec.start_vertex
+        );
+        assert!(spec.member_count > 0, "squad member_count must be positive");
+        assert!(
+            spec.speed.is_finite() && spec.speed >= 0.0,
+            "squad speed must be finite and non-negative"
+        );
+        let id = self.squads.len() as SquadId;
+        let first_member = self.next_member;
+        self.next_member += spec.member_count;
+        let members: Vec<MemberId> = (first_member..self.next_member).collect();
+        let path_capacity = if self.config.path_capacity == 0 {
+            n
+        } else {
+            self.config.path_capacity
+        };
+        let position = self
+            .graph
+            .vertex(spec.start_vertex)
+            .map(|v| v.level_point)
+            .unwrap_or([0.0; 3]);
+        self.squads.push(Squad {
+            id,
+            faction: spec.faction,
+            members,
+            member_count: spec.member_count,
+            speed: spec.speed,
+            state: SquadState::Idle,
+            terrain: None,
+            target: None,
+            path: Vec::with_capacity(path_capacity),
+            path_index: 0,
+            edge_progress: 0.0,
+            online: false,
+            position,
+            vertex: spec.start_vertex,
+            dwell_remaining: 0.0,
+        });
+        self.total_agents += spec.member_count;
+        self.stats.squads_idle += 1;
+        self.stats.squads_offline += 1;
+        self.stats.agents_offline += spec.member_count;
+        id
+    }
+
+    /// Set the online bubble radius in metres (`<= 0` disables switching).
+    pub fn set_online_radius(&mut self, radius: f32) {
+        self.config.online_radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
+    }
+
+    /// Set the online bubble centre used by [`AlifeWorld::tick`].
+    pub fn set_online_center(&mut self, center: [f32; 3]) {
+        self.online_center = Some(center);
+    }
+
+    /// Update the `online` flags of all squads against `center` and the
+    /// configured radius; returns the number of online squads.
+    pub fn update_online(&mut self, center: [f32; 3]) -> u32 {
+        let _z = zone!("alife/online");
+        apply_online(
+            &mut self.squads,
+            center,
+            self.config.online_radius,
+            self.total_agents,
+            &mut self.stats,
+        )
+    }
+
+    /// Ids of the squads currently inside the online radius around `center`
+    /// (side-effect free: uses the configured radius, not the `online` flag).
+    pub fn online_entities(&self, center: [f32; 3]) -> Vec<SquadId> {
+        let radius = self.config.online_radius;
+        if radius <= 0.0 {
+            return Vec::new();
+        }
+        let r2 = radius * radius;
+        self.squads
+            .iter()
+            .filter(|s| {
+                let dx = s.position[0] - center[0];
+                let dy = s.position[1] - center[1];
+                let dz = s.position[2] - center[2];
+                dx * dx + dy * dy + dz * dz <= r2
+            })
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// Advance the offline simulation by `dt` seconds.
+    pub fn tick(&mut self, dt: f32) {
+        let _z = zone!("alife/tick");
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+
+        let Self {
+            graph,
+            config,
+            terrains,
+            squads,
+            scratch,
+            path_scratch,
+            total_agents,
+            online_center,
+            stats,
+            ..
+        } = self;
+        stats.ticks += 1;
+        let dwell_time = config.dwell_time;
+        let idle_retry = config.idle_retry_time;
+
+        for squad in squads.iter_mut() {
+            match squad.state {
+                SquadState::Occupying => {
+                    squad.dwell_remaining -= dt;
+                    if squad.dwell_remaining <= 0.0 {
+                        depart(squad, terrains, stats);
+                    }
+                }
+                SquadState::Idle => {
+                    squad.dwell_remaining -= dt;
+                    if squad.dwell_remaining <= 0.0 {
+                        stats.target_searches += 1;
+                        let selected = {
+                            let _zs = zone!("alife/select");
+                            select_target(
+                                graph,
+                                terrains,
+                                squad.vertex,
+                                squad.member_count,
+                                scratch,
+                                path_scratch,
+                            )
+                        };
+                        match selected {
+                            Some(tid) => {
+                                terrains[tid as usize].reserved += squad.member_count;
+                                squad.target = Some(tid);
+                                squad.path.clear();
+                                squad.path.extend_from_slice(path_scratch);
+                                squad.path_index = 0;
+                                squad.edge_progress = 0.0;
+                                squad.state = SquadState::Moving;
+                                squad.dwell_remaining = 0.0;
+                                stats.movements_started += 1;
+                            }
+                            None => {
+                                squad.dwell_remaining = idle_retry;
+                                stats.target_failures += 1;
+                            }
+                        }
+                    }
+                }
+                SquadState::Moving => {
+                    advance(graph, terrains, squad, dt, dwell_time, stats);
+                }
+            }
+        }
+
+        // Refresh the online flags at the end of the tick so they match the
+        // positions of the squads after movement.
+        if config.online_radius > 0.0 {
+            if let Some(center) = *online_center {
+                let _z = zone!("alife/online");
+                apply_online(squads, center, config.online_radius, *total_agents, stats);
+            }
+        }
+
+        // Gauges of the tick outcome.
+        let mut idle = 0u32;
+        let mut moving = 0u32;
+        let mut occupying = 0u32;
+        let mut online = 0u32;
+        let mut agents_online = 0u32;
+        for s in squads.iter() {
+            match s.state {
+                SquadState::Idle => idle += 1,
+                SquadState::Moving => moving += 1,
+                SquadState::Occupying => occupying += 1,
+            }
+            if s.online {
+                online += 1;
+                agents_online += s.member_count;
+            }
+        }
+        stats.squads_idle = idle;
+        stats.squads_moving = moving;
+        stats.squads_occupying = occupying;
+        stats.squads_online = online;
+        stats.squads_offline = squads.len() as u32 - online;
+        stats.agents_online = agents_online;
+        stats.agents_offline = *total_agents - agents_online;
+    }
+}
+
+/// Update the online flags of `squads` against `center` and `radius`,
+/// accumulating counters into `stats`. Returns the number of online squads.
+fn apply_online(
+    squads: &mut [Squad],
+    center: [f32; 3],
+    radius: f32,
+    total_agents: u32,
+    stats: &mut AlifeStats,
+) -> u32 {
+    let r2 = radius.max(0.0) * radius.max(0.0);
+    let mut online = 0u32;
+    let mut agents_online = 0u32;
+    let mut switches = 0u64;
+    for squad in squads.iter_mut() {
+        let dx = squad.position[0] - center[0];
+        let dy = squad.position[1] - center[1];
+        let dz = squad.position[2] - center[2];
+        let within = radius > 0.0 && dx * dx + dy * dy + dz * dz <= r2;
+        if within != squad.online {
+            squad.online = within;
+            switches += 1;
+        }
+        if within {
+            online += 1;
+            agents_online += squad.member_count;
+        }
+    }
+    stats.online_updates += 1;
+    stats.online_switches += switches;
+    stats.squads_online = online;
+    stats.squads_offline = squads.len() as u32 - online;
+    stats.agents_online = agents_online;
+    stats.agents_offline = total_agents - agents_online;
+    online
+}
+
+/// Pick the best free terrain for a squad at `from` and fill `path_out`
+/// with the shortest route (first vertex = `from`, last = terrain vertex).
+fn select_target(
+    graph: &GameGraph,
+    terrains: &[SmartTerrain],
+    from: VertexId,
+    members: u32,
+    scratch: &mut PathScratch,
+    path_out: &mut Vec<VertexId>,
+) -> Option<TerrainId> {
+    let n = graph.vertex_count();
+    if n == 0 || from as usize >= n {
+        return None;
+    }
+    graph.dijkstra(from, scratch);
+    let mut best: Option<(f32, TerrainId)> = None;
+    for t in terrains {
+        if t.vertex as usize >= n || t.free_capacity() < members {
+            continue;
+        }
+        let d = scratch.dist(t.vertex);
+        if !d.is_finite() {
+            continue;
+        }
+        match best {
+            None => best = Some((d, t.id)),
+            Some((bd, bid)) => {
+                if d < bd || (d == bd && t.id < bid) {
+                    best = Some((d, t.id));
+                }
+            }
+        }
+    }
+    let (_, tid) = best?;
+    let target_vertex = terrains[tid as usize].vertex;
+    graph.path_from_scratch(from, target_vertex, scratch, path_out)?;
+    Some(tid)
+}
+
+/// Advance a moving squad by `speed * dt` metres along its route.
+fn advance(
+    graph: &GameGraph,
+    terrains: &mut [SmartTerrain],
+    squad: &mut Squad,
+    dt: f32,
+    dwell_time: f32,
+    stats: &mut AlifeStats,
+) {
+    let mut budget = squad.speed * dt;
+    loop {
+        let len = squad.path.len();
+        if len == 0 || squad.path_index + 1 >= len {
+            arrive(terrains, squad, dwell_time, stats);
+            return;
+        }
+        let u = squad.path[squad.path_index];
+        let v = squad.path[squad.path_index + 1];
+        let Some(edge_len) = graph.edge_distance(u, v) else {
+            cancel_move(terrains, squad, stats);
+            return;
+        };
+        let remaining = (edge_len - squad.edge_progress).max(0.0);
+        if budget < remaining {
+            squad.edge_progress += budget;
+            let frac = if edge_len > 0.0 {
+                (squad.edge_progress / edge_len).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if let (Some(pu), Some(pv)) = (graph.vertex(u), graph.vertex(v)) {
+                squad.position = [
+                    pu.level_point[0] + (pv.level_point[0] - pu.level_point[0]) * frac,
+                    pu.level_point[1] + (pv.level_point[1] - pu.level_point[1]) * frac,
+                    pu.level_point[2] + (pv.level_point[2] - pu.level_point[2]) * frac,
+                ];
+            }
+            return;
+        }
+        budget -= remaining;
+        squad.path_index += 1;
+        squad.edge_progress = 0.0;
+        squad.vertex = v;
+        if let Some(pv) = graph.vertex(v) {
+            squad.position = pv.level_point;
+        }
+        if squad.path_index + 1 >= len {
+            arrive(terrains, squad, dwell_time, stats);
+            return;
+        }
+    }
+}
+
+/// Enter the target terrain (or fall back to idle when there is none).
+fn arrive(terrains: &mut [SmartTerrain], squad: &mut Squad, dwell_time: f32, stats: &mut AlifeStats) {
+    let Some(tid) = squad.target.take() else {
+        squad.state = SquadState::Idle;
+        squad.dwell_remaining = 0.0;
+        squad.path.clear();
+        squad.path_index = 0;
+        squad.edge_progress = 0.0;
+        return;
+    };
+    let terrain = &mut terrains[tid as usize];
+    terrain.reserved = terrain.reserved.saturating_sub(squad.member_count);
+    terrain.occupants += squad.member_count;
+    terrain.squads.push(squad.id);
+    squad.terrain = Some(tid);
+    squad.state = SquadState::Occupying;
+    squad.dwell_remaining = dwell_time;
+    squad.position = terrain.position;
+    squad.vertex = terrain.vertex;
+    squad.path.clear();
+    squad.path_index = 0;
+    squad.edge_progress = 0.0;
+    stats.occupations += 1;
+}
+
+/// Leave the occupied terrain after the dwell timer expired.
+fn depart(squad: &mut Squad, terrains: &mut [SmartTerrain], stats: &mut AlifeStats) {
+    if let Some(tid) = squad.terrain.take() {
+        let terrain = &mut terrains[tid as usize];
+        terrain.occupants = terrain.occupants.saturating_sub(squad.member_count);
+        if let Some(pos) = terrain.squads.iter().position(|&id| id == squad.id) {
+            terrain.squads.remove(pos);
+        }
+    }
+    squad.state = SquadState::Idle;
+    squad.dwell_remaining = 0.0;
+    stats.departures += 1;
+}
+
+/// Drop the reservation of a move that cannot continue (edge missing).
+fn cancel_move(terrains: &mut [SmartTerrain], squad: &mut Squad, stats: &mut AlifeStats) {
+    if let Some(tid) = squad.target.take() {
+        let terrain = &mut terrains[tid as usize];
+        terrain.reserved = terrain.reserved.saturating_sub(squad.member_count);
+    }
+    squad.state = SquadState::Idle;
+    squad.dwell_remaining = 0.0;
+    squad.path.clear();
+    squad.path_index = 0;
+    squad.edge_progress = 0.0;
+    stats.unreachable_targets += 1;
+}
