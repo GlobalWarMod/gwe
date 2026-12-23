@@ -710,3 +710,133 @@ fn ogf_header_matches_preview_model_layout() {
     assert_eq!(h.format_version, 4);
     assert_eq!(h.vtype, 0);
 }
+
+// ---------------------------------------------------------------------------
+// IK data, motion marks, raw key arrays (phase 1 additions)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ogf_ikdata_records_are_parsed_per_bone() {
+    let mut bones = Vec::new();
+    bones.extend_from_slice(&2u32.to_le_bytes());
+    for (name, parent) in [("root", ""), ("child", "root")] {
+        bones.extend_from_slice(&z(name));
+        bones.extend_from_slice(&z(parent));
+        bones.extend_from_slice(&[0u8; 60]);
+    }
+    let mut ik = Vec::new();
+    for (rot, tr, mass) in [([0.0f32, -1.5707964, 0.0], [0.0f32, 0.5, 0.0], 10.0f32), ([0.0, 0.0, 0.0], [0.25, 0.0, 0.0], 3.0)] {
+        ik.extend_from_slice(&1u32.to_le_bytes()); // version
+        ik.extend_from_slice(&z("default_object"));
+        ik.extend_from_slice(&[0u8; 112]); // SBoneShape
+        ik.extend_from_slice(&2u32.to_le_bytes()); // joint type: jtJoint
+        ik.extend_from_slice(&[0u8; 48]); // 3 x SJointLimit
+        ik.extend_from_slice(&[0u8; 20]); // spring/damping/flags/break
+        ik.extend_from_slice(&0.5f32.to_le_bytes()); // friction (version 1)
+        for v in rot {
+            ik.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in tr {
+            ik.extend_from_slice(&v.to_le_bytes());
+        }
+        ik.extend_from_slice(&mass.to_le_bytes());
+        for _ in 0..3 {
+            ik.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+    let data = cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_SKELETON_ANIM, 0)),
+        chunk(chunk_id::OGF_S_BONE_NAMES, &bones),
+        chunk(chunk_id::OGF_S_IKDATA, &ik),
+    ]);
+    let ogf = OgfFile::parse(&data).unwrap();
+    assert_eq!(ogf.ikdata.len(), 2);
+    assert_eq!(ogf.ikdata[0].version, 1);
+    assert_eq!(ogf.ikdata[0].game_mtl, "default_object");
+    assert_eq!(ogf.ikdata[0].joint_type, 2);
+    assert!((ogf.ikdata[0].friction - 0.5).abs() < 1e-6);
+    assert_eq!(ogf.ikdata[0].rest_rotate, [0.0, -1.5707964, 0.0]);
+    assert_eq!(ogf.ikdata[0].rest_translate, [0.0, 0.5, 0.0]);
+    assert_eq!(ogf.ikdata[0].mass, 10.0);
+    assert_eq!(ogf.ikdata[1].mass, 3.0);
+    assert_eq!(ogf.ikdata[1].rest_translate, [0.25, 0.0, 0.0]);
+}
+
+#[test]
+fn motion_keys_and_marks_are_decoded() {
+    // S_SMPARAMS v4 with one motion def carrying a mark whose name is a text
+    // line (`motion_marks::Load` reads it with `r_string`).
+    let mut sp = Vec::new();
+    sp.extend_from_slice(&4u16.to_le_bytes()); // version
+    sp.extend_from_slice(&1u16.to_le_bytes()); // part count
+    sp.extend_from_slice(&z("part"));
+    sp.extend_from_slice(&2u16.to_le_bytes()); // bone count
+    sp.extend_from_slice(&z("b_one"));
+    sp.extend_from_slice(&0u32.to_le_bytes());
+    sp.extend_from_slice(&z("b_two"));
+    sp.extend_from_slice(&1u32.to_le_bytes());
+    sp.extend_from_slice(&1u16.to_le_bytes()); // motion def count
+    sp.extend_from_slice(&z("walk"));
+    sp.extend_from_slice(&0x18u32.to_le_bytes()); // flags
+    sp.extend_from_slice(&0u16.to_le_bytes()); // bone_or_part
+    sp.extend_from_slice(&1u16.to_le_bytes()); // motion
+    for v in [1.0f32, 0.5, 0.25, 0.75] {
+        sp.extend_from_slice(&v.to_le_bytes());
+    }
+    sp.extend_from_slice(&1u32.to_le_bytes()); // mark count
+    sp.extend_from_slice(b"Left foot\r\n"); // line-terminated mark name
+    sp.extend_from_slice(&1u32.to_le_bytes()); // interval count
+    sp.extend_from_slice(&0.25f32.to_le_bytes());
+    sp.extend_from_slice(&0.75f32.to_le_bytes());
+
+    let data = cfg(&[
+        chunk(chunk_id::OGF_S_SMPARAMS, &sp),
+        chunk(chunk_id::OGF_S_MOTIONS, &motions_synthetic()),
+    ]);
+    let omf = OmfFile::parse(&data).unwrap();
+    let defs = &omf.smparams.as_ref().unwrap().motion_defs;
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].marks.len(), 1);
+    assert_eq!(defs[0].marks[0].name, "Left foot");
+    assert_eq!(defs[0].marks[0].intervals, vec![(0.25, 0.75)]);
+
+    // Raw keys of `motions_synthetic`: slot 0 has two CKeyQR keys, slot 1 has
+    // one constant key plus two CKeyQT16 translations.
+    let m = &omf.motions.as_ref().unwrap().motions[0];
+    let c0 = &m.channels[0];
+    assert_eq!(c0.rotation_raw, vec![[1, 2, 3, 4], [5, 6, 7, 8]]);
+    assert!(c0.translation_raw.is_empty());
+    assert_eq!(c0.translation_key(0), [0.0, 1.0, 2.0]);
+    let q = c0.rotation_key(1).unwrap();
+    assert!((q[0] - 5.0 / 32767.0).abs() < 1e-7);
+    assert!((q[3] - 8.0 / 32767.0).abs() < 1e-7);
+    // Multiple keys wrap by frame index (`frame % len`).
+    assert_eq!(c0.rotation_key(17).unwrap(), c0.rotation_key(1).unwrap());
+
+    let c1 = &m.channels[1];
+    assert_eq!(c1.rotation_raw, vec![[9, 10, 11, 12]]);
+    assert_eq!(c1.translation_raw, vec![[0, 0, 0], [0, 0, 0]]);
+    // A single rotation key repeats for every frame.
+    assert_eq!(c1.rotation_key(17).unwrap(), c1.rotation_key(0).unwrap());
+    // `key * size_t + init_t`.
+    let t0 = c1.translation_key(0);
+    assert!((t0[0] - 0.4).abs() < 1e-6 && (t0[1] - 0.5).abs() < 1e-6 && (t0[2] - 0.6).abs() < 1e-6);
+}
+
+#[test]
+fn ogf_real_ikdata_matches_bone_count() {
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    let data = root.read("meshes/actors/stalker_hero/stalker_hero_1.ogf").unwrap();
+    let ogf = OgfFile::parse(&data).unwrap();
+    assert_eq!(ogf.bones.len(), 47);
+    assert_eq!(ogf.ikdata.len(), 47);
+    // Bone 0 (`root_stalker`) has `rest_rotate = (0, -pi, 0)` radians.
+    assert!((ogf.ikdata[0].rest_rotate[1] + std::f32::consts::PI).abs() < 1e-4);
+    assert_eq!(ogf.ikdata[0].rest_translate, [0.0, 0.0, 0.0]);
+    // `bip01` (bone 1) is offset 0.984 up.
+    assert_eq!(ogf.bones[1].name, "bip01");
+    assert!((ogf.ikdata[1].rest_translate[1] - 0.984).abs() < 0.01);
+}

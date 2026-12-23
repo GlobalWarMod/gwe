@@ -231,6 +231,38 @@ impl<'a> Cursor<'a> {
         self.pos = start + rel + 1;
         Ok(bytes_to_string(bytes))
     }
+
+    /// Read a text line the way `IReader::r_string` does: up to `'\n'` (a
+    /// trailing `'\r'` is dropped), up to a NUL terminator, or to the end of
+    /// the buffer. Motion mark names (`motion_marks::Load`) are stored this
+    /// way — `Left foot\r\n` — while the other names are Z-strings.
+    pub fn string_line(&mut self) -> XrayResult<String> {
+        let start = self.pos;
+        let next_lf = self.data[start..].iter().position(|&b| b == b'\n');
+        let next_nul = self.data[start..].iter().position(|&b| b == 0);
+        match (next_lf, next_nul) {
+            (Some(lf), Some(nul)) if nul < lf => {
+                self.pos = start + nul + 1;
+                Ok(bytes_to_string(&self.data[start..start + nul]))
+            }
+            (Some(lf), _) => {
+                let mut end = start + lf;
+                if end > start && self.data[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                self.pos = start + lf + 1;
+                Ok(bytes_to_string(&self.data[start..end]))
+            }
+            (None, Some(nul)) => {
+                self.pos = start + nul + 1;
+                Ok(bytes_to_string(&self.data[start..start + nul]))
+            }
+            (None, None) => {
+                self.pos = self.data.len();
+                Ok(bytes_to_string(&self.data[start..]))
+            }
+        }
+    }
 }
 
 /// Decode a name/value byte string (UTF-8 when valid, latin-1 fallback).

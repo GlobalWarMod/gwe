@@ -1,8 +1,12 @@
-﻿[package]
+[package]
 name = "gwe-anim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
+glam = "0.34"
+rayon = "1.12"
+thiserror = "2"

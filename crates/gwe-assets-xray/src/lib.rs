@@ -29,9 +29,9 @@ pub use level::{
     LevelGeom, LevelGame, LevelSector, LevelVisual, SpawnSummary, VertexElement,
 };
 pub use ogf::{
-    FSlideWindow, FSlideWindowItem, OgfBone, OgfDesc, OgfFastPath, OgfFile, OgfGeomContainer, OgfHeader,
-    OgfIndices, OgfTexture, OgfVertices,
+    FSlideWindow, FSlideWindowItem, OgfBone, OgfBoneIk, OgfDesc, OgfFastPath, OgfFile,
+    OgfGeomContainer, OgfHeader, OgfIndices, OgfTexture, OgfVertices,
 };
 pub use omf::OmfFile;
-pub use skeleton::{MotionChunk, MotionDef, MotionSet, SmParams};
+pub use skeleton::{MotionChannel, MotionChunk, MotionDef, MotionMark, MotionSet, SmBone, SmParams};
 pub use thm::ThmFile;

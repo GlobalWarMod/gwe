@@ -122,7 +122,9 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
                 return Err(XrayError::invalid("smparams", format!("mark count {cnt} is too large")));
             }
             for _ in 0..cnt {
-                let mname = cur.string_z()?;
+                // `motion_marks::Load` reads the name with `r_string`: a text
+                // line terminated by `\r\n` (older files: NUL).
+                let mname = cur.string_line()?;
                 let icnt = cur.u32()?;
                 if icnt > 1_000_000 {
                     return Err(XrayError::invalid("smparams", format!("mark interval count {icnt} is too large")));
@@ -156,8 +158,13 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
         slot_count: max_slot.map(|m| m as usize + 1).unwrap_or(0),
     })
 }
-
-/// One per-bone key channel of a motion (metadata + first rotation key).
+/// One per-bone key channel of a motion.
+///
+/// Mirrors `CMotion` (`SkeletonMotions.hpp`): rotation keys are `CKeyQR`
+/// (`s16 x, y, z, w`, quantised by `KEY_Quant` = 32767), translation keys are
+/// either `CKeyQT8` (`s8 x, y, z`) or `CKeyQT16` (`s16 x, y, z`) and are
+/// decoded as `key * _sizeT + _initT` (`QT8_2T` / `QT16_2T` in
+/// `AnimationKeyCalculate.h`).
 #[derive(Debug, Clone, Default)]
 pub struct MotionChannel {
     pub slot: usize,
@@ -172,9 +179,57 @@ pub struct MotionChannel {
     pub size_t: Option<[f32; 3]>,
     pub init_t: [f32; 3],
     pub translation_is_16bit: bool,
+    /// All stored rotation keys (`CKeyQR`: `[x, y, z, w]`): exactly one key
+    /// when `FL_RKEY_ABSENT` is set (constant rotation), `key_len` keys
+    /// otherwise.
+    pub rotation_raw: Vec<[i16; 4]>,
+    /// All stored translation keys, sign-extended to `[x, y, z]` (`CKeyQT8`
+    /// or `CKeyQT16`); empty when the channel has no translation keys.
+    pub translation_raw: Vec<[i16; 3]>,
 }
 
-/// One motion inside `OGF_S_MOTIONS` (chunk `index + 1`).
+impl MotionChannel {
+    /// Rotation key `frame` as an un-normalised quaternion `[x, y, z, w]` in
+    /// X-Ray space (`raw / KEY_Quant`), the way `QR2Quat` decodes it. A
+    /// constant (`FL_RKEY_ABSENT`) channel repeats its single key.
+    pub fn rotation_key(&self, frame: usize) -> Option<[f32; 4]> {
+        let key = key_at(&self.rotation_raw, frame)?;
+        const QUANT_I: f32 = 1.0 / 32767.0;
+        Some([
+            f32::from(key[0]) * QUANT_I,
+            f32::from(key[1]) * QUANT_I,
+            f32::from(key[2]) * QUANT_I,
+            f32::from(key[3]) * QUANT_I,
+        ])
+    }
+
+    /// Translation key `frame` in model units: `key * size_t + init_t`
+    /// (`QT8_2T` / `QT16_2T`); the constant `init_t` when the channel stores
+    /// no translation keys (or no `size_t`).
+    pub fn translation_key(&self, frame: usize) -> [f32; 3] {
+        let (Some(key), Some(size)) = (key_at(&self.translation_raw, frame), self.size_t) else {
+            return self.init_t;
+        };
+        [
+            f32::from(key[0]) * size[0] + self.init_t[0],
+            f32::from(key[1]) * size[1] + self.init_t[1],
+            f32::from(key[2]) * size[2] + self.init_t[2],
+        ]
+    }
+}
+
+/// Key `frame` of a channel key array: a single key is repeated, otherwise
+/// the array wraps around (the engine's `frame %= count`).
+fn key_at<T: Copy>(keys: &[T], frame: usize) -> Option<T> {
+    if keys.is_empty() {
+        None
+    } else if keys.len() == 1 {
+        Some(keys[0])
+    } else {
+        Some(keys[frame % keys.len()])
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MotionChunk {
     /// Motion name (lower-cased by the engine on load).
@@ -291,6 +346,16 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
     Ok(set)
 }
 
+/// Decode one `CKeyQR` (`s16 x, y, z, w`) from 8 bytes.
+fn read_key_qr(b: &[u8]) -> [i16; 4] {
+    [
+        i16::from_le_bytes([b[0], b[1]]),
+        i16::from_le_bytes([b[2], b[3]]),
+        i16::from_le_bytes([b[4], b[5]]),
+        i16::from_le_bytes([b[6], b[7]]),
+    ]
+}
+
 fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<MotionChannel> {
     let flags = cur.u8()?;
     let mut ch = MotionChannel {
@@ -299,12 +364,11 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         ..Default::default()
     };
     if flags & FL_RKEY_ABSENT != 0 {
+        // One constant rotation key, stored without a crc.
         let b = cur.read_bytes(8)?;
-        let k = i16::from_le_bytes([b[0], b[1]]);
-        let x = i16::from_le_bytes([b[2], b[3]]);
-        let y = i16::from_le_bytes([b[4], b[5]]);
-        let z = i16::from_le_bytes([b[6], b[7]]);
-        ch.first_rotation = Some([k, x, y, z]);
+        let key = read_key_qr(b);
+        ch.first_rotation = Some(key);
+        ch.rotation_raw.push(key);
         // Single key is always present (count 1).
         ch.rotation_keys = 1;
     } else {
@@ -312,20 +376,33 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         let n = key_len as usize * 8;
         let b = cur.read_bytes(n)?;
         ch.rotation_keys = key_len;
-        if b.len() >= 8 {
-            ch.first_rotation = Some([
-                i16::from_le_bytes([b[0], b[1]]),
-                i16::from_le_bytes([b[2], b[3]]),
-                i16::from_le_bytes([b[4], b[5]]),
-                i16::from_le_bytes([b[6], b[7]]),
-            ]);
-        }
+        ch.first_rotation = (b.len() >= 8).then(|| read_key_qr(&b[..8]));
+        ch.rotation_raw = b.chunks_exact(8).map(read_key_qr).collect();
     }
     if flags & FL_TKEY_PRESENT != 0 {
         let _crc = cur.u32()?;
         let is16 = flags & FL_TKEY_16_IS_BIT != 0;
-        let n = key_len as usize * if is16 { 6 } else { 3 };
-        cur.skip(n)?;
+        if is16 {
+            // `CKeyQT16`: 3 x s16 per key.
+            let b = cur.read_bytes(key_len as usize * 6)?;
+            ch.translation_raw = b
+                .chunks_exact(6)
+                .map(|c| {
+                    [
+                        i16::from_le_bytes([c[0], c[1]]),
+                        i16::from_le_bytes([c[2], c[3]]),
+                        i16::from_le_bytes([c[4], c[5]]),
+                    ]
+                })
+                .collect();
+        } else {
+            // `CKeyQT8`: 3 x s8 per key, sign extended.
+            let b = cur.read_bytes(key_len as usize * 3)?;
+            ch.translation_raw = b
+                .chunks_exact(3)
+                .map(|c| [i16::from(c[0] as i8), i16::from(c[1] as i8), i16::from(c[2] as i8)])
+                .collect();
+        }
         ch.translation_keys = key_len;
         ch.translation_is_16bit = is16;
         ch.size_t = Some(cur.vec3()?);

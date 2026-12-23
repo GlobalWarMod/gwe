@@ -272,6 +272,94 @@ pub struct OgfBone {
     pub obb: Fobb,
 }
 
+/// One bone of `OGF_S_IKDATA` (`CKinematics::Load`,
+/// `xrRender/SkeletonCustom.cpp`): game material, collision shape descriptor,
+/// joint limits and the bone's local bind transform (`CBoneData`).
+///
+/// The bind rotation is stored as `XYZ` angles in **radians** and converted
+/// by `Fmatrix::setXYZi` (`setHPB(-y, -x, -z)`); the translation is the bone
+/// rest offset in the parent's space. `CKinematics::LL_GetBindTransform`
+/// builds the global bind pose by multiplying these down the bone hierarchy.
+#[derive(Debug, Clone, Default)]
+pub struct OgfBoneIk {
+    /// `OGF_IKDATA_VERSION` as stored (`0` or `1`); `friction` exists from 1.
+    pub version: u32,
+    /// Game material name (`game_mtl_name`).
+    pub game_mtl: String,
+    /// `SBoneShape::type` (`stNone`, `stBox`, `stSphere`, `stCylinder`).
+    pub shape_type: u16,
+    /// `SBoneShape::flags`.
+    pub shape_flags: u16,
+    /// `EJointType` (`jtRigid`, `jtCloth`, `jtJoint`, `jtWheel`, `jtNone`, `jtSlider`).
+    pub joint_type: u32,
+    pub ik_flags: u32,
+    /// Joint limits per axis: `[lo, hi]`.
+    pub limits: [[f32; 2]; 3],
+    pub spring_factor: f32,
+    pub damping_factor: f32,
+    pub break_force: f32,
+    pub break_torque: f32,
+    pub friction: f32,
+    /// Rest rotation `XYZ` in radians (`setXYZi` input).
+    pub rest_rotate: [f32; 3],
+    /// Rest translation (bone local, model units).
+    pub rest_translate: [f32; 3],
+    pub mass: f32,
+    pub center_of_mass: [f32; 3],
+}
+
+/// Parse the `OGF_S_IKDATA` chunk payload: one record per bone, in the same
+/// order as `OGF_S_BONE_NAMES`.
+pub fn parse_ikdata(data: &[u8], bone_count: usize) -> XrayResult<Vec<OgfBoneIk>> {
+    let mut cur = Cursor::new(data);
+    let mut out = Vec::with_capacity(bone_count);
+    for _ in 0..bone_count {
+        let version = cur.u32()?;
+        let game_mtl = cur.string_z()?;
+        // SBoneShape (packed 1): type, flags, Fobb (15 floats), Fsphere (4),
+        // Fcylinder (8) = 112 bytes.
+        let shape_type = cur.u16()?;
+        let shape_flags = cur.u16()?;
+        cur.skip(112 - 4)?;
+        let joint_type = cur.u32()?;
+        // SJointLimit[3]: each `Fvector2 limit` + spring + damping = 16 bytes.
+        let mut limits = [[0.0f32; 2]; 3];
+        for l in &mut limits {
+            *l = [cur.f32()?, cur.f32()?];
+            cur.skip(8)?;
+        }
+        let spring_factor = cur.f32()?;
+        let damping_factor = cur.f32()?;
+        let ik_flags = cur.u32()?;
+        let break_force = cur.f32()?;
+        let break_torque = cur.f32()?;
+        let friction = if version > 0 { cur.f32()? } else { 0.0 };
+        let rest_rotate = cur.vec3()?;
+        let rest_translate = cur.vec3()?;
+        let mass = cur.f32()?;
+        let center_of_mass = cur.vec3()?;
+        out.push(OgfBoneIk {
+            version,
+            game_mtl,
+            shape_type,
+            shape_flags,
+            joint_type,
+            ik_flags,
+            limits,
+            spring_factor,
+            damping_factor,
+            break_force,
+            break_torque,
+            friction,
+            rest_rotate,
+            rest_translate,
+            mass,
+            center_of_mass,
+        });
+    }
+    Ok(out)
+}
+
 /// Parsed OGF file.
 #[derive(Debug, Clone, Default)]
 pub struct OgfFile {
@@ -303,6 +391,8 @@ pub struct OgfFile {
     /// `OGF_S_LODS` LOD model name.
     pub lod: Option<String>,
     pub ikdata_len: Option<usize>,
+    /// `OGF_S_IKDATA` records, one per bone (`OGF_S_BONE_NAMES` order).
+    pub ikdata: Vec<OgfBoneIk>,
     pub swicontainer_len: Option<usize>,
     pub loddef2_len: Option<usize>,
     pub treedef2_len: Option<usize>,
@@ -354,6 +444,7 @@ impl OgfFile {
         out.header = header;
 
         let mut motions_raw: Option<Vec<u8>> = None;
+        let mut ikdata_raw: Option<Vec<u8>> = None;
 
         for ch in &chunks {
             if ch.compressed {
@@ -409,7 +500,10 @@ impl OgfFile {
                     Err(e) => out.warnings.push(format!("OGF_S_SMPARAMS: {e}")),
                 },
                 chunk_id::OGF_S_MOTIONS => motions_raw = Some(payload.to_vec()),
-                chunk_id::OGF_S_IKDATA => out.ikdata_len = Some(payload.len()),
+                chunk_id::OGF_S_IKDATA => {
+                    out.ikdata_len = Some(payload.len());
+                    ikdata_raw = Some(payload.to_vec());
+                }
                 chunk_id::OGF_S_USERDATA => {
                     out.userdata = Some(crate::chunk::bytes_to_string(payload));
                 }
@@ -443,6 +537,15 @@ impl OgfFile {
                     out.unknown_chunks.push((ch.id, ch.size));
                 }
                 other => out.unknown_chunks.push((other, ch.size)),
+            }
+        }
+
+        if let Some(raw) = ikdata_raw {
+            if !out.bones.is_empty() {
+                match parse_ikdata(&raw, out.bones.len()) {
+                    Ok(ik) => out.ikdata = ik,
+                    Err(e) => out.warnings.push(format!("OGF_S_IKDATA: {e}")),
+                }
             }
         }
 
