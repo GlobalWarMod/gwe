@@ -1,4 +1,4 @@
-//! `gwe-ai` — minimal agent/brain layer on top of [`gwe_goap`].
+﻿//! `gwe-ai` â€” minimal agent/brain layer on top of [`gwe_goap`].
 //!
 //! This crate has no ECS or engine dependencies: it owns the per-agent state
 //! ([`AgentBrain`]), batches dirty agents into parallel GOAP planning via
@@ -252,6 +252,8 @@ pub struct TickReport {
     pub failed: usize,
     /// Dirty agents skipped because no goal was available.
     pub no_goal: usize,
+    /// Dirty online agents postponed to a later tick by the planning budget.
+    pub deferred: usize,
     /// Plan steps executed this tick (non-final steps).
     pub executed: usize,
     /// Agents that reached their goal this tick.
@@ -266,12 +268,85 @@ pub struct TickReport {
     pub elapsed_ns: u64,
 }
 
+
+/// Per-tick planning budget of a [`BrainSet`].
+///
+/// Zero values mean "unlimited", which is the default and reproduces the
+/// all-dirty-agents-at-once behaviour of [`BrainSet::tick_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanBudget {
+    /// Maximum number of agents submitted to planning per tick (`0` = unlimited).
+    pub max_plans_per_tick: usize,
+    /// Wall-clock planning budget of one tick in microseconds (`0` = unlimited).
+    pub time_budget_us: u64,
+    /// Number of agents per `plan_batch` chunk while a time budget is active.
+    pub chunk: usize,
+}
+
+impl Default for PlanBudget {
+    fn default() -> Self {
+        Self {
+            max_plans_per_tick: 0,
+            time_budget_us: 0,
+            chunk: 32,
+        }
+    }
+}
+
+impl PlanBudget {
+    /// Budget limited only by the number of agents planned per tick.
+    pub fn per_tick(max_plans_per_tick: usize) -> Self {
+        Self {
+            max_plans_per_tick,
+            ..Self::default()
+        }
+    }
+
+    /// Returns whether neither the count nor the time limit is set.
+    pub fn is_unlimited(&self) -> bool {
+        self.max_plans_per_tick == 0 && self.time_budget_us == 0
+    }
+}
+
 /// SoA collection of agents (brains + per-agent tier and context).
-#[derive(Clone, Debug, Default)]
+///
+/// Planning and execution can be driven together ([`BrainSet::tick_batch`]) or
+/// separately ([`BrainSet::plan_tick`] + [`BrainSet::execute_tick`]) so that a
+/// host with a native executor (physics movement, animation, ...) can decide
+/// when a plan step completes.
+#[derive(Clone, Debug)]
 pub struct BrainSet {
     brains: Vec<AgentBrain>,
     tiers: Vec<Tier>,
     ctxs: Vec<Context>,
+    /// Tick of the last planning attempt per agent (tier cooldown counters).
+    plan_last_tick: Vec<u64>,
+    /// Tick of the last plan step executed per agent (tier cooldown counters).
+    exec_last_tick: Vec<u64>,
+    /// Ticks between planning attempts for [`Tier::Reduced`].
+    reduced_plan_interval: u64,
+    /// Ticks between executed steps for [`Tier::Reduced`].
+    reduced_exec_interval: u64,
+    /// Per-tick planning budget.
+    budget: PlanBudget,
+    /// Round-robin start of the budgeted candidate window.
+    cursor: usize,
+}
+
+impl Default for BrainSet {
+    fn default() -> Self {
+        Self {
+            brains: Vec::new(),
+            tiers: Vec::new(),
+            ctxs: Vec::new(),
+            plan_last_tick: Vec::new(),
+            exec_last_tick: Vec::new(),
+            reduced_plan_interval: REDUCED_PLAN_INTERVAL,
+            reduced_exec_interval: REDUCED_EXEC_INTERVAL,
+            budget: PlanBudget::default(),
+            cursor: 0,
+        }
+    }
 }
 
 impl BrainSet {
@@ -286,6 +361,9 @@ impl BrainSet {
             brains: Vec::with_capacity(capacity),
             tiers: Vec::with_capacity(capacity),
             ctxs: Vec::with_capacity(capacity),
+            plan_last_tick: vec![0; capacity],
+            exec_last_tick: vec![0; capacity],
+            ..Self::default()
         }
     }
 
@@ -294,6 +372,11 @@ impl BrainSet {
         self.brains.push(brain);
         self.tiers.push(tier);
         self.ctxs.push(ctx);
+        // `with_capacity` preallocates the cooldown arrays.
+        if self.plan_last_tick.len() < self.brains.len() {
+            self.plan_last_tick.push(0);
+            self.exec_last_tick.push(0);
+        }
     }
 
     /// Number of agents.
@@ -306,6 +389,59 @@ impl BrainSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.brains.is_empty()
+    }
+
+    /// Sets the per-tick planning budget (see [`PlanBudget`]).
+    pub fn set_plan_budget(&mut self, budget: PlanBudget) {
+        self.budget = budget;
+    }
+
+    /// Returns the current per-tick planning budget.
+    #[inline]
+    pub fn plan_budget(&self) -> PlanBudget {
+        self.budget
+    }
+
+    /// Sets the tick intervals used for [`Tier::Reduced`] planning/execution.
+    ///
+    /// `Tier::Offline` agents are never planned or executed regardless of the
+    /// intervals (they are handled by the offline simulation).
+    pub fn set_reduced_intervals(&mut self, plan_interval: u64, exec_interval: u64) {
+        self.reduced_plan_interval = plan_interval.max(1);
+        self.reduced_exec_interval = exec_interval.max(1);
+    }
+
+    /// Returns `(plan_interval, exec_interval)` of [`Tier::Reduced`].
+    #[inline]
+    pub fn reduced_intervals(&self) -> (u64, u64) {
+        (self.reduced_plan_interval, self.reduced_exec_interval)
+    }
+
+    /// Tier cooldown check: whether the agent may (re)plan on `tick`.
+    ///
+    /// `Full` agents always may; `Offline` agents never do; `Reduced` agents
+    /// count ticks since their last planning attempt.
+    #[inline]
+    fn plan_due(&self, index: usize, tier: Tier, tick: u64) -> bool {
+        match tier {
+            Tier::Full => true,
+            Tier::Reduced => {
+                tick == 0 || tick.saturating_sub(self.plan_last_tick[index]) >= self.reduced_plan_interval
+            }
+            Tier::Offline => false,
+        }
+    }
+
+    /// Tier cooldown check: whether the agent may execute a step on `tick`.
+    #[inline]
+    fn exec_due(&self, index: usize, tier: Tier, tick: u64) -> bool {
+        match tier {
+            Tier::Full => true,
+            Tier::Reduced => {
+                tick == 0 || tick.saturating_sub(self.exec_last_tick[index]) >= self.reduced_exec_interval
+            }
+            Tier::Offline => false,
+        }
     }
 
     /// Returns all brains in index order (index == agent id).
@@ -355,34 +491,30 @@ impl BrainSet {
         self.ctxs.get(index)
     }
 
-    /// Runs one simulation tick:
+    /// Planning phase of a tick: gathers dirty online brains that are due
+    /// (respecting the tier cooldown counters), applies the [`PlanBudget`] and
+    /// expands the selected agents in deterministic parallel `plan_batch`
+    /// chunks. Solved plans are installed on their brains.
     ///
-    /// 1. gathers dirty online brains (respecting [`Tier::plans_on`]); brains
-    ///    with `goal == None` pick one through the deterministic
-    ///    [`GoalSelector`]; brains with no available goal are marked clean and
-    ///    counted in [`TickReport::no_goal`];
-    /// 2. plans all gathered agents in one deterministic parallel
-    ///    [`plan_batch`] call and installs solved plans (failures clear the
-    ///    plan and are counted in [`TickReport::failed`]);
-    /// 3. executes one step for every online, non-dirty brain with a plan
-    ///    (respecting [`Tier::executes_on`]), applying effects to the brain's
-    ///    world state.
-    pub fn tick_batch(&mut self, domain: &Domain, limits: &PlanLimits, tick: u64) -> TickReport {
+    /// Brains without an available goal are marked clean and counted in
+    /// [`TickReport::no_goal`]; dirty agents left over by the budget stay dirty
+    /// and are counted in [`TickReport::deferred`].
+    pub fn plan_tick(&mut self, domain: &Domain, limits: &PlanLimits, tick: u64) -> TickReport {
         let _z = gwe_profiler::zone!("ai/tick_batch");
         let started = Instant::now();
         let selector = GoalSelector::default();
 
-        let mut items: Vec<BatchItem> = Vec::new();
+        let mut candidates: Vec<(usize, GoalId)> = Vec::new();
         let mut no_goal: Vec<usize> = Vec::new();
-        for (i, brain) in self.brains.iter().enumerate() {
+        for i in 0..self.brains.len() {
             let tier = self.tiers[i];
-            if tier == Tier::Offline || !brain.dirty || !tier.plans_on(tick) {
+            if tier == Tier::Offline || !self.brains[i].dirty || !self.plan_due(i, tier, tick) {
                 continue;
             }
             let ctx = self.ctxs[i];
-            let goal = match brain.goal {
+            let goal = match self.brains[i].goal {
                 Some(g) => g,
-                None => match selector.select(domain, &brain.ws, &ctx) {
+                None => match selector.select(domain, &self.brains[i].ws, &ctx) {
                     Some(candidate) => candidate.goal,
                     None => {
                         no_goal.push(i);
@@ -390,12 +522,7 @@ impl BrainSet {
                     }
                 },
             };
-            items.push(BatchItem {
-                id: i as u64,
-                ws: brain.ws,
-                ctx,
-                goal,
-            });
+            candidates.push((i, goal));
         }
         // Agents without any available goal stay idle until an event marks
         // them dirty again; this avoids re-running goal selection every tick.
@@ -403,52 +530,134 @@ impl BrainSet {
             self.brains[i].dirty = false;
         }
 
-        let planning_started = Instant::now();
-        let output = plan_batch(domain, &items, limits);
-        let planning_ns = planning_started.elapsed().as_nanos() as u64;
+        // Count budget: take a rotating window so that every dirty agent is
+        // eventually planned even when new dirty agents keep arriving.
+        let total = candidates.len();
+        let selected: Vec<(usize, GoalId)> =
+            match self.budget.max_plans_per_tick {
+                max if max > 0 && total > max => {
+                    let start = self.cursor % total;
+                    let mut window: Vec<(usize, GoalId)> =
+                        (0..max).map(|k| candidates[(start + k) % total]).collect();
+                    window.sort_unstable_by_key(|(i, _)| *i);
+                    self.cursor = (start + max) % total;
+                    window
+                }
+                _ => candidates,
+            };
+        let mut deferred = total - selected.len();
 
+        // Time budget: plan in chunks and stop once the budget is spent.
+        let chunk = if self.budget.chunk == 0 { 32 } else { self.budget.chunk };
+        let time_budget_ns = self.budget.time_budget_us.saturating_mul(1_000);
         let mut report = TickReport {
-            planned: items.len(),
             no_goal: no_goal.len(),
-            planning_ns,
             ..TickReport::default()
         };
-        report.batch = output.stats;
-        for result in output.results {
-            let i = result.id as usize;
-            let brain = &mut self.brains[i];
-            match result.result {
-                PlanResult::Solved(plan) => {
-                    brain.apply_plan(result.goal, plan);
-                    report.solved += 1;
+        let mut items: Vec<BatchItem> = Vec::with_capacity(selected.len().min(chunk.max(1)));
+        let mut index = 0usize;
+        while index < selected.len() {
+            let end = if time_budget_ns == 0 {
+                selected.len()
+            } else {
+                (index + chunk).min(selected.len())
+            };
+            items.clear();
+            for &(i, goal) in &selected[index..end] {
+                items.push(BatchItem {
+                    id: i as u64,
+                    ws: self.brains[i].ws,
+                    ctx: self.ctxs[i],
+                    goal,
+                });
+                self.plan_last_tick[i] = tick;
+            }
+            let chunk_started = Instant::now();
+            let output = plan_batch(domain, &items, limits);
+            report.planning_ns += chunk_started.elapsed().as_nanos() as u64;
+            report.planned += items.len();
+            report.batch.items += output.stats.items;
+            report.batch.solved += output.stats.solved;
+            report.batch.failed += output.stats.failed;
+            report.batch.total_expansions += output.stats.total_expansions;
+            report.batch.elapsed_ns += output.stats.elapsed_ns;
+            for result in output.results {
+                let i = result.id as usize;
+                let brain = &mut self.brains[i];
+                match result.result {
+                    PlanResult::Solved(plan) => {
+                        brain.apply_plan(result.goal, plan);
+                        report.solved += 1;
+                    }
+                    PlanResult::Failed(_) => {
+                        brain.goal = Some(result.goal);
+                        brain.plan.clear();
+                        brain.step = 0;
+                        brain.dirty = false;
+                        report.failed += 1;
+                    }
                 }
-                PlanResult::Failed(_) => {
-                    brain.goal = Some(result.goal);
-                    brain.plan.clear();
-                    brain.step = 0;
-                    brain.dirty = false;
-                    report.failed += 1;
-                }
+            }
+            index = end;
+            if time_budget_ns > 0 && report.planning_ns >= time_budget_ns {
+                break;
             }
         }
+        deferred += selected.len() - index;
+        report.deferred = deferred;
+        report.elapsed_ns = started.elapsed().as_nanos() as u64;
+        report
+    }
 
+    /// Execution phase of a tick: executes one plan step for every online,
+    /// clean brain with a plan (respecting the tier cooldown counters).
+    pub fn execute_tick(&mut self, domain: &Domain, tick: u64) -> TickReport {
+        let _z = gwe_profiler::zone!("ai/execute_tick");
+        let mut report = TickReport::default();
+        self.execute_phase(domain, tick, &mut report);
+        report
+    }
+
+    /// Shared execution loop of [`BrainSet::execute_tick`] and
+    /// [`BrainSet::tick_batch`].
+    fn execute_phase(&mut self, domain: &Domain, tick: u64, report: &mut TickReport) {
         for i in 0..self.brains.len() {
             let tier = self.tiers[i];
-            if tier == Tier::Offline || !tier.executes_on(tick) {
+            if tier == Tier::Offline || self.brains[i].dirty || !self.exec_due(i, tier, tick) {
                 continue;
             }
-            let brain = &mut self.brains[i];
-            if brain.dirty {
-                continue;
-            }
-            match brain.step(domain) {
-                StepOutcome::Executed { .. } => report.executed += 1,
-                StepOutcome::GoalReached => report.reached += 1,
-                StepOutcome::Replan(_) => report.replans += 1,
+            let outcome = self.brains[i].step(domain);
+            match outcome {
+                StepOutcome::Executed { .. } => {
+                    report.executed += 1;
+                    self.exec_last_tick[i] = tick;
+                }
+                StepOutcome::GoalReached => {
+                    report.reached += 1;
+                    self.exec_last_tick[i] = tick;
+                }
+                StepOutcome::Replan(_) => {
+                    report.replans += 1;
+                    self.exec_last_tick[i] = tick;
+                }
                 StepOutcome::NeedsPlan => {}
             }
         }
+    }
 
+    /// Runs one simulation tick:
+    ///
+    /// 1. plans every dirty online brain that is due, within the configured
+    ///    [`PlanBudget`] (see [`BrainSet::plan_tick`]);
+    /// 2. executes one step for every online, non-dirty brain with a plan
+    ///    (see [`BrainSet::execute_tick`]).
+    ///
+    /// Hosts with a native executor call `plan_tick` and apply the steps
+    /// themselves instead.
+    pub fn tick_batch(&mut self, domain: &Domain, limits: &PlanLimits, tick: u64) -> TickReport {
+        let started = Instant::now();
+        let mut report = self.plan_tick(domain, limits, tick);
+        self.execute_phase(domain, tick, &mut report);
         report.elapsed_ns = started.elapsed().as_nanos() as u64;
         report
     }

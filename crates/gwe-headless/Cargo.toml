@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "gwe_headless"
+path = "src/lib.rs"
+
 [[bin]]
 name = "gwe-headless"
 path = "src/main.rs"
@@ -12,3 +16,11 @@ path = "src/main.rs"
 gwe-core = { path = "../gwe-core" }
 gwe-world = { path = "../gwe-world" }
 gwe-profiler = { path = "../gwe-profiler" }
+# World-sim mode: GOAP planning, physics character controllers and level assets.
+gwe-goap = { path = "../gwe-goap" }
+gwe-ai = { path = "../gwe-ai" }
+gwe-physics = { path = "../gwe-physics" }
+gwe-physics-rapier = { path = "../gwe-physics-rapier" }
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }

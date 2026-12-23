@@ -18,6 +18,8 @@
 //! * [`GoalSelector`] — deterministic utility-based goal selection.
 //! * [`simulate_plan`] / [`StubExecutor`] — reference executor applying effects.
 //! * [`demo`] — synthetic benchmark domain and the "stalker" demo domain.
+//! * [`sim`] — "npc" domain whose actions map to real simulation steps (walk to a point,
+//!   fight, heal); used by the headless world-sim benchmark.
 //!
 //! # Example
 //!
@@ -50,6 +52,7 @@ pub mod demo;
 pub mod domain;
 pub mod exec;
 pub mod planner;
+pub mod sim;
 pub mod state;
 
 pub use domain::{
