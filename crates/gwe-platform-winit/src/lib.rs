@@ -3,23 +3,35 @@
 //! Implements the `gwe-platform` contract: creates the window on the main
 //! thread, translates winit events into `gwe_platform::InputEvent`, and drives
 //! `PlatformEvent::RedrawRequested` for continuous rendering.
+//!
+//! # Input behavior
+//!
+//! - Keys are mapped from winit's physical `KeyCode` (layout independent), see
+//!   [`translate_key_code`] / [`winit_key_code`].
+//! - [`InputEvent::MouseDelta`] is produced from `DeviceEvent::MouseMotion`
+//!   (raw relative deltas) and only while the window has keyboard focus.
+//! - Cursor capture (`Window::set_cursor_capture`) hides the cursor and grabs
+//!   it with `CursorGrabMode::Locked`, falling back to `Confined`, and is
+//!   released automatically when the window loses focus.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gwe_platform::{
     EventHandler, Flow, InputEvent, Key, MouseButton, Platform, PlatformError, PlatformEvent,
-    Window, WindowDesc, WindowRef,
+    Window, WindowDesc, WindowRef, WHEEL_PIXELS_PER_LINE,
 };
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, WindowAttributes, WindowId};
 
 /// Winit-backed platform. Construct and run on the main thread.
 pub struct WinitPlatform;
@@ -31,6 +43,7 @@ impl Platform for WinitPlatform {
             desc,
             handler,
             window: None,
+            focused: false,
         };
         event_loop
             .run_app(&mut app)
@@ -38,9 +51,337 @@ impl Platform for WinitPlatform {
     }
 }
 
+/// Translates a winit physical key code into the platform [`Key`].
+///
+/// Layout independent: winit identifies physical keys (position on the
+/// keyboard), not the produced character. Keys outside the contract map to
+/// [`Key::Unknown`] (F13-F35, media/browser/launch keys, `Fn`/`FnLock`,
+/// `Help`, `Convert`/`KanaMode`, keypad extension keys, `Meta`/`Hyper`,
+/// editing keys and other legacy/IME keys).
+pub fn translate_key_code(code: KeyCode) -> Key {
+    use KeyCode as W;
+    match code {
+        W::Escape => Key::Escape,
+        W::Enter => Key::Enter,
+        W::Tab => Key::Tab,
+        W::Backspace => Key::Backspace,
+        W::Space => Key::Space,
+        W::ArrowLeft => Key::ArrowLeft,
+        W::ArrowRight => Key::ArrowRight,
+        W::ArrowUp => Key::ArrowUp,
+        W::ArrowDown => Key::ArrowDown,
+        W::Insert => Key::Insert,
+        W::Delete => Key::Delete,
+        W::Home => Key::Home,
+        W::End => Key::End,
+        W::PageUp => Key::PageUp,
+        W::PageDown => Key::PageDown,
+        W::CapsLock => Key::CapsLock,
+        W::NumLock => Key::NumLock,
+        W::ScrollLock => Key::ScrollLock,
+        W::PrintScreen => Key::PrintScreen,
+        W::Pause => Key::Pause,
+        W::ContextMenu => Key::ContextMenu,
+        W::ShiftLeft => Key::ShiftLeft,
+        W::ShiftRight => Key::ShiftRight,
+        W::ControlLeft => Key::ControlLeft,
+        W::ControlRight => Key::ControlRight,
+        W::AltLeft => Key::AltLeft,
+        W::AltRight => Key::AltRight,
+        W::SuperLeft => Key::SuperLeft,
+        W::SuperRight => Key::SuperRight,
+        W::F1 => Key::F1,
+        W::F2 => Key::F2,
+        W::F3 => Key::F3,
+        W::F4 => Key::F4,
+        W::F5 => Key::F5,
+        W::F6 => Key::F6,
+        W::F7 => Key::F7,
+        W::F8 => Key::F8,
+        W::F9 => Key::F9,
+        W::F10 => Key::F10,
+        W::F11 => Key::F11,
+        W::F12 => Key::F12,
+        W::KeyA => Key::KeyA,
+        W::KeyB => Key::KeyB,
+        W::KeyC => Key::KeyC,
+        W::KeyD => Key::KeyD,
+        W::KeyE => Key::KeyE,
+        W::KeyF => Key::KeyF,
+        W::KeyG => Key::KeyG,
+        W::KeyH => Key::KeyH,
+        W::KeyI => Key::KeyI,
+        W::KeyJ => Key::KeyJ,
+        W::KeyK => Key::KeyK,
+        W::KeyL => Key::KeyL,
+        W::KeyM => Key::KeyM,
+        W::KeyN => Key::KeyN,
+        W::KeyO => Key::KeyO,
+        W::KeyP => Key::KeyP,
+        W::KeyQ => Key::KeyQ,
+        W::KeyR => Key::KeyR,
+        W::KeyS => Key::KeyS,
+        W::KeyT => Key::KeyT,
+        W::KeyU => Key::KeyU,
+        W::KeyV => Key::KeyV,
+        W::KeyW => Key::KeyW,
+        W::KeyX => Key::KeyX,
+        W::KeyY => Key::KeyY,
+        W::KeyZ => Key::KeyZ,
+        W::Digit0 => Key::Digit(0),
+        W::Digit1 => Key::Digit(1),
+        W::Digit2 => Key::Digit(2),
+        W::Digit3 => Key::Digit(3),
+        W::Digit4 => Key::Digit(4),
+        W::Digit5 => Key::Digit(5),
+        W::Digit6 => Key::Digit(6),
+        W::Digit7 => Key::Digit(7),
+        W::Digit8 => Key::Digit(8),
+        W::Digit9 => Key::Digit(9),
+        W::Minus => Key::Minus,
+        W::Equal => Key::Equal,
+        W::BracketLeft => Key::BracketLeft,
+        W::BracketRight => Key::BracketRight,
+        W::Backslash => Key::Backslash,
+        W::Semicolon => Key::Semicolon,
+        W::Quote => Key::Apostrophe,
+        W::Comma => Key::Comma,
+        W::Period => Key::Period,
+        W::Slash => Key::Slash,
+        W::Backquote => Key::Backquote,
+        W::IntlBackslash => Key::IntlBackslash,
+        W::Numpad0 => Key::Numpad0,
+        W::Numpad1 => Key::Numpad1,
+        W::Numpad2 => Key::Numpad2,
+        W::Numpad3 => Key::Numpad3,
+        W::Numpad4 => Key::Numpad4,
+        W::Numpad5 => Key::Numpad5,
+        W::Numpad6 => Key::Numpad6,
+        W::Numpad7 => Key::Numpad7,
+        W::Numpad8 => Key::Numpad8,
+        W::Numpad9 => Key::Numpad9,
+        W::NumpadAdd => Key::NumpadAdd,
+        W::NumpadSubtract => Key::NumpadSubtract,
+        W::NumpadMultiply => Key::NumpadMultiply,
+        W::NumpadDivide => Key::NumpadDivide,
+        W::NumpadDecimal => Key::NumpadDecimal,
+        W::NumpadEnter => Key::NumpadEnter,
+        W::NumpadEqual => Key::NumpadEqual,
+        W::NumpadComma => Key::NumpadComma,
+        // Everything else (F13-F35, media/browser/launch keys, Fn/FnLock,
+        // Help, IME/legacy keys, Unidentified, ...) is outside the contract.
+        _ => Key::Unknown,
+    }
+}
+
+/// Translates a winit [`PhysicalKey`] into the platform [`Key`].
+pub fn translate_key(physical: PhysicalKey) -> Key {
+    match physical {
+        PhysicalKey::Code(code) => translate_key_code(code),
+        PhysicalKey::Unidentified(_) => Key::Unknown,
+    }
+}
+
+/// Reverse mapping: the winit physical key code that produces `key`.
+///
+/// Returns `None` for [`Key::Unknown`] (no single physical key) and for
+/// `Key::Digit(n)` with `n > 9`.
+pub fn winit_key_code(key: Key) -> Option<KeyCode> {
+    use KeyCode as W;
+    Some(match key {
+        Key::Unknown => return None,
+        Key::Escape => W::Escape,
+        Key::Enter => W::Enter,
+        Key::Tab => W::Tab,
+        Key::Backspace => W::Backspace,
+        Key::Space => W::Space,
+        Key::ArrowLeft => W::ArrowLeft,
+        Key::ArrowRight => W::ArrowRight,
+        Key::ArrowUp => W::ArrowUp,
+        Key::ArrowDown => W::ArrowDown,
+        Key::Insert => W::Insert,
+        Key::Delete => W::Delete,
+        Key::Home => W::Home,
+        Key::End => W::End,
+        Key::PageUp => W::PageUp,
+        Key::PageDown => W::PageDown,
+        Key::CapsLock => W::CapsLock,
+        Key::NumLock => W::NumLock,
+        Key::ScrollLock => W::ScrollLock,
+        Key::PrintScreen => W::PrintScreen,
+        Key::Pause => W::Pause,
+        Key::ContextMenu => W::ContextMenu,
+        Key::ShiftLeft => W::ShiftLeft,
+        Key::ShiftRight => W::ShiftRight,
+        Key::ControlLeft => W::ControlLeft,
+        Key::ControlRight => W::ControlRight,
+        Key::AltLeft => W::AltLeft,
+        Key::AltRight => W::AltRight,
+        Key::SuperLeft => W::SuperLeft,
+        Key::SuperRight => W::SuperRight,
+        Key::F1 => W::F1,
+        Key::F2 => W::F2,
+        Key::F3 => W::F3,
+        Key::F4 => W::F4,
+        Key::F5 => W::F5,
+        Key::F6 => W::F6,
+        Key::F7 => W::F7,
+        Key::F8 => W::F8,
+        Key::F9 => W::F9,
+        Key::F10 => W::F10,
+        Key::F11 => W::F11,
+        Key::F12 => W::F12,
+        Key::KeyA => W::KeyA,
+        Key::KeyB => W::KeyB,
+        Key::KeyC => W::KeyC,
+        Key::KeyD => W::KeyD,
+        Key::KeyE => W::KeyE,
+        Key::KeyF => W::KeyF,
+        Key::KeyG => W::KeyG,
+        Key::KeyH => W::KeyH,
+        Key::KeyI => W::KeyI,
+        Key::KeyJ => W::KeyJ,
+        Key::KeyK => W::KeyK,
+        Key::KeyL => W::KeyL,
+        Key::KeyM => W::KeyM,
+        Key::KeyN => W::KeyN,
+        Key::KeyO => W::KeyO,
+        Key::KeyP => W::KeyP,
+        Key::KeyQ => W::KeyQ,
+        Key::KeyR => W::KeyR,
+        Key::KeyS => W::KeyS,
+        Key::KeyT => W::KeyT,
+        Key::KeyU => W::KeyU,
+        Key::KeyV => W::KeyV,
+        Key::KeyW => W::KeyW,
+        Key::KeyX => W::KeyX,
+        Key::KeyY => W::KeyY,
+        Key::KeyZ => W::KeyZ,
+        Key::Digit(0) => W::Digit0,
+        Key::Digit(1) => W::Digit1,
+        Key::Digit(2) => W::Digit2,
+        Key::Digit(3) => W::Digit3,
+        Key::Digit(4) => W::Digit4,
+        Key::Digit(5) => W::Digit5,
+        Key::Digit(6) => W::Digit6,
+        Key::Digit(7) => W::Digit7,
+        Key::Digit(8) => W::Digit8,
+        Key::Digit(9) => W::Digit9,
+        Key::Digit(_) => return None,
+        Key::Minus => W::Minus,
+        Key::Equal => W::Equal,
+        Key::BracketLeft => W::BracketLeft,
+        Key::BracketRight => W::BracketRight,
+        Key::Backslash => W::Backslash,
+        Key::Semicolon => W::Semicolon,
+        Key::Apostrophe => W::Quote,
+        Key::Comma => W::Comma,
+        Key::Period => W::Period,
+        Key::Slash => W::Slash,
+        Key::Backquote => W::Backquote,
+        Key::IntlBackslash => W::IntlBackslash,
+        Key::Numpad0 => W::Numpad0,
+        Key::Numpad1 => W::Numpad1,
+        Key::Numpad2 => W::Numpad2,
+        Key::Numpad3 => W::Numpad3,
+        Key::Numpad4 => W::Numpad4,
+        Key::Numpad5 => W::Numpad5,
+        Key::Numpad6 => W::Numpad6,
+        Key::Numpad7 => W::Numpad7,
+        Key::Numpad8 => W::Numpad8,
+        Key::Numpad9 => W::Numpad9,
+        Key::NumpadAdd => W::NumpadAdd,
+        Key::NumpadSubtract => W::NumpadSubtract,
+        Key::NumpadMultiply => W::NumpadMultiply,
+        Key::NumpadDivide => W::NumpadDivide,
+        Key::NumpadDecimal => W::NumpadDecimal,
+        Key::NumpadEnter => W::NumpadEnter,
+        Key::NumpadEqual => W::NumpadEqual,
+        Key::NumpadComma => W::NumpadComma,
+    })
+}
+
+/// Translates a winit mouse button into the platform [`MouseButton`].
+pub fn translate_mouse_button(button: winit::event::MouseButton) -> MouseButton {
+    match button {
+        winit::event::MouseButton::Left => MouseButton::Left,
+        winit::event::MouseButton::Right => MouseButton::Right,
+        winit::event::MouseButton::Middle => MouseButton::Middle,
+        winit::event::MouseButton::Back => MouseButton::Back,
+        winit::event::MouseButton::Forward => MouseButton::Forward,
+        winit::event::MouseButton::Other(n) => MouseButton::Other(n),
+    }
+}
+
+/// Normalizes a winit scroll delta to wheel "lines" (`InputEvent::MouseWheel`
+/// units): line deltas pass through, pixel deltas are divided by
+/// [`WHEEL_PIXELS_PER_LINE`].
+pub fn translate_wheel_delta(delta: MouseScrollDelta) -> f64 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y as f64,
+        MouseScrollDelta::PixelDelta(pos) => pos.y / WHEEL_PIXELS_PER_LINE,
+    }
+}
+
 struct WinitWindow {
     window: Arc<winit::window::Window>,
     close_requested: AtomicBool,
+    cursor_captured: AtomicBool,
+    /// Events emitted from `&self` methods (`set_cursor_capture`) that must be
+    /// delivered to the app handler on the next event-loop iteration.
+    pending_events: Mutex<Vec<InputEvent>>,
+}
+
+impl WinitWindow {
+    fn queue_event(&self, event: InputEvent) {
+        self.pending_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+    }
+
+    fn take_pending_events(&self) -> Vec<InputEvent> {
+        std::mem::take(&mut *self.pending_events.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Applies OS-side cursor visibility/grab for the requested state and
+    /// returns whether the cursor ended up captured.
+    fn apply_capture(&self, captured: bool) -> bool {
+        if captured {
+            self.window.set_cursor_visible(false);
+            if let Err(locked_err) = self.window.set_cursor_grab(CursorGrabMode::Locked) {
+                match self.window.set_cursor_grab(CursorGrabMode::Confined) {
+                    Ok(()) => log::debug!(
+                        "winit: cursor Locked grab failed ({locked_err}); using Confined"
+                    ),
+                    Err(confined_err) => {
+                        log::warn!(
+                            "winit: cursor grab failed (Locked: {locked_err}, Confined: {confined_err}); capture disabled"
+                        );
+                        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+                        self.window.set_cursor_visible(true);
+                        return false;
+                    }
+                }
+            }
+            true
+        } else {
+            if let Err(e) = self.window.set_cursor_grab(CursorGrabMode::None) {
+                log::debug!("winit: releasing cursor grab failed: {e}");
+            }
+            self.window.set_cursor_visible(true);
+            false
+        }
+    }
+
+    /// Releases capture if active; returns whether it was active.
+    fn release_capture(&self) -> bool {
+        if !self.cursor_captured.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.apply_capture(false);
+        true
+    }
 }
 
 impl Window for WinitWindow {
@@ -64,6 +405,27 @@ impl Window for WinitWindow {
     fn set_title(&self, title: &str) {
         self.window.set_title(title);
     }
+
+    fn set_cursor_capture(&self, captured: bool) {
+        let was = self.cursor_captured.load(Ordering::SeqCst);
+        if was == captured {
+            return;
+        }
+        let actual = self.apply_capture(captured);
+        if actual != was {
+            self.cursor_captured.store(actual, Ordering::SeqCst);
+            log::debug!(
+                "winit: cursor capture {} -> {}",
+                was,
+                actual
+            );
+            self.queue_event(InputEvent::CursorCaptureChanged { captured: actual });
+        }
+    }
+
+    fn is_cursor_captured(&self) -> bool {
+        self.cursor_captured.load(Ordering::SeqCst)
+    }
 }
 
 impl HasWindowHandle for WinitWindow {
@@ -82,6 +444,8 @@ struct WinitApp {
     desc: WindowDesc,
     handler: EventHandler,
     window: Option<(Arc<WinitWindow>, WindowRef)>,
+    /// Last reported keyboard focus state; gates `MouseDelta` delivery.
+    focused: bool,
 }
 
 impl WinitApp {
@@ -105,41 +469,14 @@ impl WinitApp {
         }
     }
 
-    fn translate_key(physical: PhysicalKey) -> Key {
-        let PhysicalKey::Code(code) = physical else {
-            return Key::Unknown;
+    /// Delivers events queued by `&self` window methods.
+    fn drain_pending(&mut self, event_loop: &ActiveEventLoop) {
+        let events = match &self.window {
+            Some((win, _)) => win.take_pending_events(),
+            None => return,
         };
-        match code {
-            KeyCode::Escape => Key::Escape,
-            KeyCode::Enter => Key::Enter,
-            KeyCode::Tab => Key::Tab,
-            KeyCode::Backspace => Key::Backspace,
-            KeyCode::Space => Key::Space,
-            KeyCode::ArrowLeft => Key::ArrowLeft,
-            KeyCode::ArrowRight => Key::ArrowRight,
-            KeyCode::ArrowUp => Key::ArrowUp,
-            KeyCode::ArrowDown => Key::ArrowDown,
-            KeyCode::ShiftLeft => Key::ShiftLeft,
-            KeyCode::ShiftRight => Key::ShiftRight,
-            KeyCode::ControlLeft => Key::ControlLeft,
-            KeyCode::ControlRight => Key::ControlRight,
-            KeyCode::AltLeft => Key::AltLeft,
-            KeyCode::AltRight => Key::AltRight,
-            KeyCode::KeyW => Key::KeyW,
-            KeyCode::KeyA => Key::KeyA,
-            KeyCode::KeyS => Key::KeyS,
-            KeyCode::KeyD => Key::KeyD,
-            KeyCode::KeyQ => Key::KeyQ,
-            KeyCode::KeyE => Key::KeyE,
-            KeyCode::KeyR => Key::KeyR,
-            KeyCode::KeyF => Key::KeyF,
-            KeyCode::KeyM => Key::KeyM,
-            KeyCode::KeyP => Key::KeyP,
-            KeyCode::Digit1 => Key::Digit(1),
-            KeyCode::Digit2 => Key::Digit(2),
-            KeyCode::Digit3 => Key::Digit(3),
-            KeyCode::Digit4 => Key::Digit(4),
-            _ => Key::Unknown,
+        for event in events {
+            self.dispatch(event_loop, PlatformEvent::Input(event));
         }
     }
 }
@@ -157,6 +494,8 @@ impl ApplicationHandler for WinitApp {
                     let win = Arc::new(WinitWindow {
                         window: Arc::new(window),
                         close_requested: AtomicBool::new(false),
+                        cursor_captured: AtomicBool::new(false),
+                        pending_events: Mutex::new(Vec::new()),
                     });
                     let wref: WindowRef = win.clone();
                     self.window = Some((win, wref.clone()));
@@ -204,10 +543,33 @@ impl ApplicationHandler for WinitApp {
                 );
             }
             WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                let released = if !focused {
+                    match &self.window {
+                        Some((win, _)) => win.release_capture(),
+                        None => false,
+                    }
+                } else {
+                    // Re-apply OS-side grab flags: a capture requested before
+                    // the window gained focus may not have been applied yet.
+                    if let Some((win, _)) = &self.window {
+                        if win.is_cursor_captured() {
+                            win.apply_capture(true);
+                        }
+                    }
+                    false
+                };
                 self.dispatch(event_loop, PlatformEvent::Input(InputEvent::Focused(focused)));
+                if released {
+                    log::debug!("winit: cursor capture released on focus loss");
+                    self.dispatch(
+                        event_loop,
+                        PlatformEvent::Input(InputEvent::CursorCaptureChanged { captured: false }),
+                    );
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let key = Self::translate_key(event.physical_key);
+                let key = translate_key(event.physical_key);
                 let pressed = event.state == ElementState::Pressed;
                 self.dispatch(
                     event_loop,
@@ -219,14 +581,7 @@ impl ApplicationHandler for WinitApp {
                 );
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let button = match button {
-                    winit::event::MouseButton::Left => MouseButton::Left,
-                    winit::event::MouseButton::Right => MouseButton::Right,
-                    winit::event::MouseButton::Middle => MouseButton::Middle,
-                    winit::event::MouseButton::Back => MouseButton::Other(4),
-                    winit::event::MouseButton::Forward => MouseButton::Other(5),
-                    winit::event::MouseButton::Other(n) => MouseButton::Other(n),
-                };
+                let button = translate_mouse_button(button);
                 self.dispatch(
                     event_loop,
                     PlatformEvent::Input(InputEvent::MouseButton {
@@ -245,10 +600,7 @@ impl ApplicationHandler for WinitApp {
                 );
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let delta_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y,
-                };
+                let delta_y = translate_wheel_delta(delta);
                 self.dispatch(
                     event_loop,
                     PlatformEvent::Input(InputEvent::MouseWheel { delta_y }),
@@ -261,11 +613,173 @@ impl ApplicationHandler for WinitApp {
         }
     }
 
+    /// Raw relative mouse motion (`DeviceEvent::MouseMotion`) is forwarded as
+    /// `InputEvent::MouseDelta` only while the window has keyboard focus.
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if self.focused {
+                self.dispatch(
+                    event_loop,
+                    PlatformEvent::Input(InputEvent::MouseDelta { dx, dy }),
+                );
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drain_pending(event_loop);
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((_, wref)) = &self.window {
+        if let Some((win, wref)) = &self.window {
+            win.release_capture();
             let _ = (self.handler)(wref, PlatformEvent::Suspended);
         }
         self.window = None;
+        self.focused = false;
         let _ = event_loop;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn every_contract_key_has_winit_mapping_and_roundtrips() {
+        let all = Key::all();
+        assert!(all.len() > 100, "expected full key map, got {}", all.len());
+        for key in all {
+            assert_ne!(key, Key::Unknown);
+            let code = winit_key_code(key)
+                .unwrap_or_else(|| panic!("no winit KeyCode for {key:?}"));
+            assert_eq!(
+                translate_key_code(code),
+                key,
+                "winit code {code:?} does not map back to {key:?}"
+            );
+            assert_eq!(translate_key(PhysicalKey::Code(code)), key);
+        }
+    }
+
+    #[test]
+    fn all_keys_list_has_no_duplicates() {
+        let mut all = Key::all();
+        let before = all.len();
+        all.sort_by_key(|k| format!("{k:?}"));
+        all.dedup();
+        assert_eq!(all.len(), before, "Key::all() contains duplicates");
+    }
+
+    #[test]
+    fn digits_cover_0_to_9_and_out_of_range_is_rejected() {
+        let codes = [
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for (n, code) in codes.into_iter().enumerate() {
+            assert_eq!(translate_key_code(code), Key::Digit(n as u8));
+            assert_eq!(winit_key_code(Key::Digit(n as u8)), Some(code));
+        }
+        assert_eq!(winit_key_code(Key::Digit(10)), None);
+        assert_eq!(winit_key_code(Key::Digit(255)), None);
+        assert_eq!(winit_key_code(Key::Unknown), None);
+    }
+
+    #[test]
+    fn unmapped_winit_keys_become_unknown() {
+        let unmapped = [
+            KeyCode::F13,
+            KeyCode::F35,
+            KeyCode::MediaPlayPause,
+            KeyCode::AudioVolumeUp,
+            KeyCode::BrowserBack,
+            KeyCode::Fn,
+            KeyCode::Help,
+            KeyCode::NumpadMemoryAdd,
+            KeyCode::Meta,
+        ];
+        for code in unmapped {
+            assert_eq!(translate_key_code(code), Key::Unknown, "code {code:?}");
+            assert_eq!(
+                translate_key(PhysicalKey::Code(code)),
+                Key::Unknown,
+                "physical {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn letters_and_named_keys_map_to_distinct_variants() {
+        assert_eq!(translate_key_code(KeyCode::KeyW), Key::KeyW);
+        assert_eq!(translate_key_code(KeyCode::KeyZ), Key::KeyZ);
+        assert_eq!(translate_key_code(KeyCode::KeyB), Key::KeyB);
+        assert_eq!(translate_key_code(KeyCode::Quote), Key::Apostrophe);
+        assert_eq!(translate_key_code(KeyCode::SuperLeft), Key::SuperLeft);
+        assert_eq!(translate_key_code(KeyCode::SuperRight), Key::SuperRight);
+        assert_eq!(translate_key_code(KeyCode::Numpad0), Key::Numpad0);
+        assert_eq!(translate_key_code(KeyCode::Numpad9), Key::Numpad9);
+        assert_eq!(translate_key_code(KeyCode::NumpadAdd), Key::NumpadAdd);
+        assert_eq!(translate_key_code(KeyCode::NumpadEnter), Key::NumpadEnter);
+        assert_eq!(translate_key_code(KeyCode::F12), Key::F12);
+        assert_eq!(translate_key_code(KeyCode::PrintScreen), Key::PrintScreen);
+        assert_ne!(
+            translate_key_code(KeyCode::Digit5),
+            translate_key_code(KeyCode::Numpad5)
+        );
+    }
+
+    #[test]
+    fn mouse_buttons_convert() {
+        use winit::event::MouseButton as W;
+        assert_eq!(translate_mouse_button(W::Left), MouseButton::Left);
+        assert_eq!(translate_mouse_button(W::Right), MouseButton::Right);
+        assert_eq!(translate_mouse_button(W::Middle), MouseButton::Middle);
+        assert_eq!(translate_mouse_button(W::Back), MouseButton::Back);
+        assert_eq!(translate_mouse_button(W::Forward), MouseButton::Forward);
+        assert_eq!(translate_mouse_button(W::Other(7)), MouseButton::Other(7));
+        assert_eq!(translate_mouse_button(W::Other(255)), MouseButton::Other(255));
+    }
+
+    #[test]
+    fn wheel_delta_units_are_lines() {
+        assert_eq!(translate_wheel_delta(MouseScrollDelta::LineDelta(0.0, 1.0)), 1.0);
+        assert_eq!(translate_wheel_delta(MouseScrollDelta::LineDelta(3.0, -2.5)), -2.5);
+        assert_eq!(
+            translate_wheel_delta(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0))),
+            1.0
+        );
+        assert_eq!(
+            translate_wheel_delta(MouseScrollDelta::PixelDelta(PhysicalPosition::new(10.0, -20.0))),
+            -0.5
+        );
+        assert_eq!(
+            translate_wheel_delta(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0))),
+            0.0
+        );
+    }
+
+    #[test]
+    fn input_event_variants_keep_derives() {
+        let a = InputEvent::MouseDelta { dx: 1.5, dy: -2.25 };
+        let b = a.clone();
+        assert_eq!(a, b);
+        let c = InputEvent::CursorCaptureChanged { captured: false };
+        assert_ne!(c, InputEvent::CursorCaptureChanged { captured: true });
+        let _debug = format!("{a:?} {c:?}");
     }
 }

@@ -1,8 +1,14 @@
-﻿[package]
+[package]
 name = "gwe-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
+png = "0.18"
+quick-xml = "0.41"
 
+[[bin]]
+name = "ui_bench"
+path = "src/bin/ui_bench.rs"

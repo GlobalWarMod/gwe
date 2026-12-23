@@ -43,6 +43,52 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// World geometry shader: the same lighting as [`SCENE_WGSL`], but the
+/// per-view transform lives in group 0 while the material texture + sampler
+/// live in group 1, so one shared vertex/index buffer can be drawn as many
+/// material batches (one bind group per texture, no per-batch uniform copy).
+pub const WORLD_WGSL: &str = r#"
+struct WorldUniform {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> obj: WorldUniform;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var tex_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let world = obj.model * vec4<f32>(in.pos, 1.0);
+    out.clip = obj.view_proj * world;
+    out.uv = in.uv;
+    out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let albedo = textureSample(tex, tex_sampler, in.uv);
+    let n = normalize(in.normal);
+    let l1 = normalize(vec3<f32>(0.45, 0.85, 0.35));
+    let l2 = normalize(vec3<f32>(-0.6, 0.25, -0.7));
+    var shade = 0.22 + 0.70 * max(dot(n, l1), 0.0) + 0.28 * max(dot(n, l2), 0.0);
+    shade = clamp(shade, 0.0, 1.25);
+    return vec4<f32>(albedo.rgb * shade, 1.0);
+}
+"#;
+
 pub const QUAD_WGSL: &str = r#"
 struct QuadUniform {
     rect: vec4<f32>,

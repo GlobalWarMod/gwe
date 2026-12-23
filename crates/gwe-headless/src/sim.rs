@@ -40,6 +40,9 @@ use gwe_physics::{
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
+use crate::alife_bridge::{AlifeBridge, OnlineSquad};
+use crate::lua_bridge::{CommandKind, LuaBridge};
+use gwe_lua_api::{GweCommand, Vector as LuaVector};
 
 /// Capsule-center height above the ground for the 1.8 m human capsule.
 const CAPSULE_CENTER: f32 = 0.90;
@@ -121,6 +124,19 @@ const NAV_SPAWN_SNAP: f32 = 2.5;
 const NAV_TIME_CHUNK: usize = 32;
 /// Height jump between two adjacent path nodes above which a link is a drop (m).
 const NAV_STEEP_LINK: f32 = 0.8;
+/// Snap radius of a world point to the nearest graph node when a Lua `move_to`
+/// or an ALife squad order is resolved (m).
+const ORDER_SNAP_DISTANCE: f32 = 8.0;
+/// A repeated ALife order is skipped when the agent target barely moved (m^2).
+const ORDER_SAME_DIST_SQ: f32 = 4.0;
+/// Minimum/maximum speed accepted from `move_to` (`speed` argument, m/s).
+const ORDER_MIN_SPEED: f32 = 0.2;
+const ORDER_MAX_SPEED: f32 = 20.0;
+/// Maximum ALife movement orders issued per ALife step.
+const MAX_ALIFE_ORDERS_PER_STEP: usize = 64;
+/// Maximum squad members bound to simulation agents per online squad.
+const MAX_ALIFE_SQUAD_MEMBERS: usize = 8;
+
 /// Link from an ECS agent entity to its physics character controller.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysCharacter(pub u32);
@@ -146,6 +162,20 @@ pub struct SimConfig {
     pub nav_budget_us: u64,
     /// Disables `level.ai` navigation (`--no-nav`): straight-line destinations.
     pub no_nav: bool,
+    /// Enables the offline ALife world (`--alife`).
+    pub alife: bool,
+    /// Number of synthetic ALife squads (`--alife-squads`, default 200).
+    pub alife_squads: usize,
+    /// Simulation ticks between ALife steps (`--alife-rate`, default 60 = 1 Hz).
+    pub alife_rate: u64,
+    /// Lua mod module name (`--lua <module>`, `None` = no Lua).
+    pub lua_module: Option<String>,
+    /// Event budget per tick of the Lua layer (`--lua-events`, default 200).
+    pub lua_events: usize,
+    /// `sim_tick` event interval in ticks (`--lua-tick-interval`, 0 = never).
+    pub lua_tick_interval: u64,
+    /// Optional separate VFS root for the Lua module (`None` = `root`).
+    pub lua_root: Option<String>,
 }
 
 impl Default for SimConfig {
@@ -160,6 +190,13 @@ impl Default for SimConfig {
             nav_budget: 32,
             nav_budget_us: 500,
             no_nav: false,
+            alife: false,
+            alife_squads: 200,
+            alife_rate: 60,
+            lua_module: None,
+            lua_events: 200,
+            lua_tick_interval: 60,
+            lua_root: None,
         }
     }
 }
@@ -232,6 +269,10 @@ pub struct PhaseTimes {
     pub nav_paths_ms: f64,
     /// Navigation path cursor update (`sim/nav_follow`).
     pub nav_follow_ms: f64,
+    /// Offline ALife step (`alife/step`, only on ticks where it runs).
+    pub alife_ms: f64,
+    /// Lua mod layer: world view sync, events, dispatch and command apply.
+    pub lua_ms: f64,
 }
 
 impl PhaseTimes {
@@ -245,6 +286,8 @@ impl PhaseTimes {
         self.nav_request_ms += other.nav_request_ms;
         self.nav_paths_ms += other.nav_paths_ms;
         self.nav_follow_ms += other.nav_follow_ms;
+        self.alife_ms += other.alife_ms;
+        self.lua_ms += other.lua_ms;
     }
 
     fn scaled(&self, factor: f64) -> PhaseTimes {
@@ -258,6 +301,8 @@ impl PhaseTimes {
             nav_request_ms: self.nav_request_ms * factor,
             nav_paths_ms: self.nav_paths_ms * factor,
             nav_follow_ms: self.nav_follow_ms * factor,
+            alife_ms: self.alife_ms * factor,
+            lua_ms: self.lua_ms * factor,
         }
     }
 }
@@ -503,6 +548,21 @@ struct AgentSim {
     steer_target: Vec3,
     /// Smoothed XZ heading direction (zero when not walking).
     heading: Vec3,
+    /// ALife squad this agent is bound to (online bubble composition).
+    squad: Option<u32>,
+    /// Walk speed override (`move_to` speed argument, m/s).
+    speed: f32,
+}
+
+/// Outcome of an external movement order (Lua command or ALife squad order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderOutcome {
+    /// The order was applied to the agent.
+    Applied,
+    /// The agent already walks to the same target (ALife repeat order).
+    Unchanged,
+    /// Invalid entity index or non-finite position.
+    Invalid,
 }
 
 /// One simulated world: ECS agents, physics world and GOAP brains.
@@ -553,6 +613,17 @@ pub struct WorldSim {
     nav_queries: Vec<NavQuery>,
     /// Node-id query buffer handed to the A* batch (reused buffer).
     nav_node_queries: Vec<(NodeId, NodeId)>,
+    /// Offline ALife bridge (`--alife`).
+    alife: Option<AlifeBridge>,
+    /// Simulation ticks between ALife steps (`--alife-rate`).
+    alife_rate: u64,
+    /// Online squads exported by the last ALife step (reused buffer).
+    alife_online: Vec<OnlineSquad>,
+    /// Lua mod bridge (`--lua <module>`).
+    lua: Option<LuaBridge>,
+    /// `goal_reached` events collected by the commit phase of this tick
+    /// (`(agent index, goal label)`), forwarded to Lua after the tick.
+    goal_events: Vec<(u64, &'static str)>,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -631,6 +702,9 @@ impl WorldSim {
     pub fn new(config: &SimConfig) -> Result<Self, String> {
         if config.agents == 0 {
             return Err("--agents must be greater than zero".to_owned());
+        }
+        if config.alife && config.alife_rate == 0 {
+            return Err("--alife-rate must be greater than zero".to_owned());
         }
         let mut build = BuildReport::default();
         let dt = 1.0 / config.hz as f32;
@@ -925,11 +999,33 @@ impl WorldSim {
                 nav_retry_tick: 0,
                 steer_target: *pos,
                 heading: Vec3::ZERO,
+                squad: None,
+                speed: WALK_SPEED,
             });
         }
         build.spawned = agents.len();
         build.spawn_ms = ms(t);
 
+        let alife = if config.alife {
+            Some(
+                AlifeBridge::build(&root, &config.level, config.alife_squads)
+                    .map_err(|e| format!("alife: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let lua = if let Some(module) = config.lua_module.as_deref() {
+            let lua_root = config.lua_root.as_deref().unwrap_or(config.root.as_str());
+            Some(LuaBridge::open(
+                lua_root,
+                module,
+                config.lua_events,
+                config.lua_tick_interval,
+                config.hz,
+            )?)
+        } else {
+            None
+        };
         let wp_grid = WaypointGrid::build(&candidates);
         Ok(Self {
             world,
@@ -967,6 +1063,11 @@ impl WorldSim {
             nav_y_offset,
             nav_queries: Vec::new(),
             nav_node_queries: Vec::new(),
+            alife,
+            alife_rate: config.alife_rate.max(1),
+            alife_online: Vec::new(),
+            lua,
+            goal_events: Vec::new(),
         })
     }
 
@@ -1162,6 +1263,18 @@ impl WorldSim {
         }
         let commit_ns = t.elapsed().as_nanos() as u64;
 
+        // g) offline ALife step (every `alife_rate` ticks) ------------------------------
+        let t = Instant::now();
+        if self.alife.is_some() && self.alife_rate > 0 && tick % self.alife_rate == 0 {
+            self.step_alife();
+        }
+        let alife_ns = t.elapsed().as_nanos() as u64;
+
+        // h) Lua mod layer: events, dispatch, commands ----------------------------------
+        let t = Instant::now();
+        self.run_lua_step(tick);
+        let lua_ns = t.elapsed().as_nanos() as u64;
+
         let times = PhaseTimes {
             sensors_ms: sensors_ns as f64 / 1e6,
             planning_ms: planning_ns as f64 / 1e6,
@@ -1172,6 +1285,8 @@ impl WorldSim {
             nav_request_ms: nav_request_ns as f64 / 1e6,
             nav_paths_ms: nav_paths_ns as f64 / 1e6,
             nav_follow_ms: nav_follow_ns as f64 / 1e6,
+            alife_ms: alife_ns as f64 / 1e6,
+            lua_ms: lua_ns as f64 / 1e6,
         };
         self.times.add(&times);
         counters.moving_last = self.moving_count() as u64;
@@ -1259,6 +1374,7 @@ impl WorldSim {
         let max_turn = NAV_TURN_RATE * self.dt;
         for i in 0..self.agents.len() {
             let mut velocity = Vec3::ZERO;
+            let speed = self.agents[i].speed;
             if self.agents[i].moving {
                 if let Some(brain) = self.brains.brain(i) {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT) {
@@ -1283,9 +1399,9 @@ impl WorldSim {
                                         max_turn,
                                     );
                                     self.agents[i].heading = Vec3::new(hx, 0.0, hz);
-                                    velocity = Vec3::new(hx * WALK_SPEED, 0.0, hz * WALK_SPEED);
+                                    velocity = Vec3::new(hx * speed, 0.0, hz * speed);
                                 } else {
-                                    let scale = WALK_SPEED / dist;
+                                    let scale = speed / dist;
                                     velocity = Vec3::new(dx * scale, 0.0, dz * scale);
                                 }
                             } else if nav {
@@ -1473,13 +1589,320 @@ impl WorldSim {
         }
     }
 
+    /// Offline ALife bridge (diagnostics/reporting).
+    pub fn alife(&self) -> Option<&AlifeBridge> {
+        self.alife.as_ref()
+    }
+
+    /// Lua mod bridge (diagnostics/reporting).
+    pub fn lua(&self) -> Option<&LuaBridge> {
+        self.lua.as_ref()
+    }
+
+    /// ALife squad id bound to agent `index` (online bubble composition).
+    pub fn agent_squad(&self, index: usize) -> Option<u32> {
+        self.agents.get(index).and_then(|a| a.squad)
+    }
+
+    /// ECS goal point of agent `index` (`Goal` component).
+    pub fn agent_goal(&self, index: usize) -> Option<CVec3> {
+        let entity = self.agents.get(index)?.entity;
+        self.world.get::<Goal>(entity).map(|g| g.0)
+    }
+
+    /// Resolves an order target to a walk destination: when `level.ai` is loaded the
+    /// point snaps to the nearest graph node (mapped to capsule-center height),
+    /// otherwise the raw point is used (straight-line walk).
+    fn resolve_order_target(&self, target: Vec3) -> (Vec3, Option<NodeId>) {
+        if let Some(graph) = self.nav.as_ref() {
+            if graph.node_count() > 0 {
+                if let Some(node) =
+                    graph.nearest_node([target.x, target.y, target.z], ORDER_SNAP_DISTANCE)
+                {
+                    let p = graph.node_position(node);
+                    return (
+                        Vec3::new(p[0], p[1] + self.nav_y_offset, p[2]),
+                        Some(node),
+                    );
+                }
+            }
+        }
+        (target, None)
+    }
+
+    /// Orders agent `index` to walk to `target` (Lua `move_to` or an ALife squad order).
+    ///
+    /// The order installs a direct `go_to_point` plan for the patrol goal, snaps the
+    /// target to the navigation graph when available and rewrites the ECS goal. It
+    /// takes effect in the commit phase of the same tick.
+    fn order_agent_to(
+        &mut self,
+        index: usize,
+        target: Vec3,
+        speed: Option<f32>,
+        skip_if_same: bool,
+    ) -> OrderOutcome {
+        if index >= self.agents.len() {
+            return OrderOutcome::Invalid;
+        }
+        if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
+            return OrderOutcome::Invalid;
+        }
+        let (point, dest) = self.resolve_order_target(target);
+        if skip_if_same {
+            let agent = &self.agents[index];
+            if agent.dest_node == dest {
+                let dx = agent.point.x - point.x;
+                let dy = agent.point.y - point.y;
+                let dz = agent.point.z - point.z;
+                if dx * dx + dy * dy + dz * dz < ORDER_SAME_DIST_SQ {
+                    return OrderOutcome::Unchanged;
+                }
+            }
+        }
+        if self.brains.brain(index).is_none() {
+            return OrderOutcome::Invalid;
+        }
+        let entity = self.agents[index].entity;
+        {
+            let agent = &mut self.agents[index];
+            agent.point = point;
+            agent.dest_node = dest;
+            agent.moving = false;
+            agent.stuck_ticks = 0;
+            agent.idle_ticks = 0;
+            agent.path.clear();
+            agent.path_cursor = 0;
+            agent.nav_pending = false;
+            agent.nav_attempts = 0;
+            agent.nav_retry_tick = 0;
+            agent.heading = Vec3::ZERO;
+            agent.steer_target = point;
+            if let Some(s) = speed {
+                if s.is_finite() {
+                    agent.speed = s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED);
+                }
+            }
+        }
+        if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
+            goal.0 = cv(point);
+        }
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.ws.set_fact(npc::F_HAS_POINT);
+            brain.ws.clear_fact(npc::F_AT_POINT);
+            brain.apply_plan(npc::GOAL_PATROL, vec![npc::ACT_GO_TO_POINT]);
+        }
+        OrderOutcome::Applied
+    }
+
+    /// Runs one offline ALife step and maps the online squads onto the online agents:
+    ///
+    /// * WorldSim -> ALife: the online bubble is centred on the centroid of the
+    ///   current agent positions and the ALife world advances by
+    ///   `alife_rate * dt` seconds;
+    /// * ALife -> WorldSim: every squad inside the bubble is bound to a
+    ///   deterministic group of agents (squad label) and its representative agent
+    ///   receives a movement order to the squad position (snapped to the nav graph).
+    fn step_alife(&mut self) {
+        let _z = gwe_profiler::zone!("alife/step");
+        let mut sum = [0.0f64; 3];
+        let mut count = 0usize;
+        for agent in &self.agents {
+            if let Some(pos) = self.world.get::<Position>(agent.entity) {
+                sum[0] += f64::from(pos.0.x);
+                sum[1] += f64::from(pos.0.y);
+                sum[2] += f64::from(pos.0.z);
+                count += 1;
+            }
+        }
+        let center = if count > 0 {
+            [
+                (sum[0] / count as f64) as f32,
+                (sum[1] / count as f64) as f32,
+                (sum[2] / count as f64) as f32,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let dt = self.alife_rate as f32 * self.dt;
+        {
+            let Some(alife) = self.alife.as_mut() else {
+                return;
+            };
+            alife.step(center, dt);
+            alife.online_squads(&mut self.alife_online);
+        }
+        let n = self.agents.len();
+        if n == 0 {
+            return;
+        }
+        for agent in &mut self.agents {
+            agent.squad = None;
+        }
+        let mut orders = 0u64;
+        let mut bound = 0u32;
+        let mut skipped = 0u64;
+        let online = self.alife_online.len();
+        for k in 0..online {
+            let squad = self.alife_online[k];
+            let members = (squad.members as usize).clamp(1, MAX_ALIFE_SQUAD_MEMBERS);
+            let first = (squad.id as usize * 7) % n;
+            for m in 0..members {
+                let idx = (first + m) % n;
+                self.agents[idx].squad = Some(squad.id);
+                bound += 1;
+            }
+            if orders < MAX_ALIFE_ORDERS_PER_STEP as u64 {
+                let target = Vec3::new(squad.position[0], squad.position[1], squad.position[2]);
+                match self.order_agent_to(first, target, None, true) {
+                    OrderOutcome::Applied => orders += 1,
+                    OrderOutcome::Unchanged => {}
+                    OrderOutcome::Invalid => skipped += 1,
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+        if let Some(alife) = self.alife.as_mut() {
+            alife.orders_issued += orders;
+            alife.bound_agents = bound;
+            alife.orders_skipped += skipped;
+        }
+    }
+
+    /// Queues world -> Lua events of tick `tick`, drains the VM and applies the
+    /// commands Lua issued.
+    fn run_lua_step(&mut self, tick: u64) {
+        let commands = {
+            let Some(lua) = self.lua.as_mut() else {
+                self.goal_events.clear();
+                return;
+            };
+            {
+                let view = lua.api.world();
+                for (i, agent) in self.agents.iter().enumerate() {
+                    if let Some(pos) = self.world.get::<Position>(agent.entity) {
+                        view.set_position(i as u64, LuaVector::new(pos.0.x, pos.0.y, pos.0.z));
+                    }
+                }
+            }
+            lua.begin_tick(tick);
+            lua.queue_timers(tick);
+            let goals = std::mem::take(&mut self.goal_events);
+            for (entity, goal) in goals {
+                let pos = self
+                    .agents
+                    .get(entity as usize)
+                    .and_then(|a| self.world.get::<Position>(a.entity))
+                    .map(|p| [p.0.x, p.0.y, p.0.z])
+                    .unwrap_or([0.0; 3]);
+                lua.queue_goal_reached(entity, goal, pos);
+            }
+            lua.flush_and_dispatch()
+        };
+        self.apply_lua_commands(commands, tick);
+    }
+
+    /// Applies the commands collected from Lua within the per-tick command budget.
+    fn apply_lua_commands(&mut self, commands: Vec<GweCommand>, tick: u64) {
+        let Some(budget) = self.lua.as_ref().map(|l| l.command_budget) else {
+            return;
+        };
+        let mut over_budget = 0u64;
+        for (i, command) in commands.into_iter().enumerate() {
+            if i >= budget {
+                over_budget += 1;
+                continue;
+            }
+            let Some((kind, applied)) = self.apply_lua_command(command, tick) else {
+                continue;
+            };
+            if let Some(lua) = self.lua.as_mut() {
+                lua.record_command(kind, applied);
+            }
+        }
+        if over_budget > 0 {
+            if let Some(lua) = self.lua.as_mut() {
+                lua.record_over_budget(over_budget);
+            }
+        }
+    }
+
+    /// Applies one Lua command (`move_to`, `set_goal`, `log`, `set_timer`).
+    fn apply_lua_command(
+        &mut self,
+        command: GweCommand,
+        tick: u64,
+    ) -> Option<(CommandKind, bool)> {
+        match command {
+            GweCommand::MoveTo { entity, pos, speed } => {
+                let kind = CommandKind::MoveTo;
+                if entity >= self.agents.len() as u64 {
+                    return Some((kind, false));
+                }
+                let target = Vec3::new(pos.x, pos.y, pos.z);
+                let speed = speed.map(|s| s as f32);
+                let outcome = self.order_agent_to(entity as usize, target, speed, false);
+                Some((kind, outcome != OrderOutcome::Invalid))
+            }
+            GweCommand::SetGoal { entity, goal } => {
+                let kind = CommandKind::SetGoal;
+                if entity >= self.agents.len() as u64 {
+                    return Some((kind, false));
+                }
+                let goal_id = match goal.as_str() {
+                    "patrol" => npc::GOAL_PATROL,
+                    "combat" => npc::GOAL_COMBAT,
+                    "heal" => npc::GOAL_HEAL,
+                    _ => return Some((kind, false)),
+                };
+                let Some(brain) = self.brains.brain_mut(entity as usize) else {
+                    return Some((kind, false));
+                };
+                brain.set_goal(goal_id);
+                let agent = &mut self.agents[entity as usize];
+                agent.moving = false;
+                agent.path.clear();
+                agent.path_cursor = 0;
+                agent.nav_pending = false;
+                agent.dest_node = None;
+                agent.heading = Vec3::ZERO;
+                Some((kind, true))
+            }
+            GweCommand::Log { msg } => {
+                if let Some(lua) = self.lua.as_mut() {
+                    lua.print_log(&msg);
+                }
+                Some((CommandKind::Log, true))
+            }
+            GweCommand::SetTimer { name, delay, repeat } => {
+                let ok = match self.lua.as_mut() {
+                    Some(lua) => lua.arm_timer(&name, delay, repeat, tick),
+                    None => false,
+                };
+                Some((CommandKind::SetTimer, ok))
+            }
+        }
+    }
+
+    /// Lua event label of a GOAP goal id.
+    fn goal_label(goal: Option<u32>) -> &'static str {
+        match goal {
+            Some(npc::GOAL_COMBAT) => "combat",
+            Some(npc::GOAL_HEAL) => "heal",
+            Some(npc::GOAL_PATROL) => "patrol",
+            _ => "goal",
+        }
+    }
+
     /// Executes one plan step of agent `index` through [`AgentBrain::step`] and reacts to
     /// its outcome (the GOAP "native executor" of the simulation).
     fn step_brain(&mut self, index: usize, counters: &mut TickCounters) {
-        let (action, outcome) = match self.brains.brain_mut(index) {
+        let (action, goal_before, outcome) = match self.brains.brain_mut(index) {
             Some(brain) => {
                 let action = brain.current_action();
-                (action, brain.step(&self.domain))
+                let goal = brain.goal;
+                (action, goal, brain.step(&self.domain))
             }
             None => return,
         };
@@ -1498,6 +1921,7 @@ impl WorldSim {
                 }
                 if finished {
                     counters.reached += 1;
+                    self.goal_events.push((index as u64, Self::goal_label(goal_before)));
                     self.agents[index].goals_reached += 1;
                     self.agents[index].moving = false;
                     if let Some(brain) = self.brains.brain_mut(index) {
@@ -1960,6 +2384,67 @@ mod tests {
             nav_budget: 32,
             nav_budget_us: 0,
             no_nav: false,
+            ..SimConfig::default()
+        }
+    }
+
+    /// Temp VFS root (`gamedata/scripts/<module>/main.lua`) for Lua tests.
+    struct TempVfs {
+        root: std::path::PathBuf,
+    }
+
+    impl TempVfs {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "gwe-headless-test-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("gamedata").join("scripts")).unwrap();
+            Self { root: dir }
+        }
+
+        fn write_module(&self, module: &str, source: &str) {
+            let path = self
+                .root
+                .join("gamedata")
+                .join("scripts")
+                .join(module)
+                .join("main.lua");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+
+        fn root_string(&self) -> String {
+            self.root.to_string_lossy().replace('\\', "/")
+        }
+    }
+
+    impl Drop for TempVfs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Config with real level assets plus the unified world layers.
+    fn unified_config(agents: usize, lua_root: Option<String>) -> SimConfig {
+        SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            no_nav: false,
+            alife: true,
+            alife_squads: 20,
+            alife_rate: 30,
+            lua_module: lua_root.as_ref().map(|_| "test_mod".to_owned()),
+            lua_events: 64,
+            lua_tick_interval: 1,
+            lua_root,
         }
     }
 
@@ -2234,6 +2719,7 @@ mod tests {
             nav_budget: 32,
             nav_budget_us: 0,
             no_nav: false,
+            ..SimConfig::default()
         };
         let mut sim = WorldSim::new(&config).expect("fallback world sim must build");
         assert!(!sim.nav_available(), "a missing level.ai disables navigation");
@@ -2251,5 +2737,268 @@ mod tests {
             assert!(p.iter().all(|v| v.is_finite()));
         }
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn lua_move_to_and_set_goal_change_agents() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("commands");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { moves = 0, goals = 0 }
+function mod.on_load()
+    gwe.on("sim_tick", function(ev)
+        if mod.moves == 0 then
+            local p = gwe.entity_pos(7)
+            if p then
+                gwe.command("move_to", 0, p.x, p.y, p.z, 5.0)
+                mod.moves = 1
+            end
+        end
+        if mod.goals == 0 then
+            gwe.command("set_goal", 1, "patrol")
+            mod.goals = 1
+        end
+    end)
+end
+return mod
+"#,
+        );
+        let mut config = unified_config(8, Some(vfs.root_string()));
+        config.alife = false;
+        config.lua_tick_interval = 1;
+        let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+        let before_goal = sim.agent_goal(0).expect("agent 0 goal");
+        let target = sim.agent_position(7).expect("agent 7 position");
+        sim.tick(); // tick 0: sim_tick -> commands -> applied at the end of the tick
+        {
+            let lua = sim.lua().expect("lua bridge");
+            assert_eq!(lua.commands_move_to, 1, "move_to command count");
+            assert_eq!(lua.commands_set_goal, 1, "set_goal command count");
+            assert_eq!(lua.commands_applied, 2);
+            assert_eq!(lua.commands_rejected, 0);
+            assert_eq!(lua.events_failed, 0);
+            assert_eq!(lua.errors, 0);
+        }
+        let after_goal = sim.agent_goal(0).expect("agent 0 goal");
+        let changed = (after_goal.x - before_goal.x).abs() + (after_goal.z - before_goal.z).abs();
+        assert!(changed > 0.01, "goal must change: {before_goal:?} -> {after_goal:?}");
+        let dx = after_goal.x - target.x;
+        let dz = after_goal.z - target.z;
+        assert!(
+            (dx * dx + dz * dz).sqrt() < 6.0,
+            "goal {after_goal:?} must match the commanded target {target:?}"
+        );
+        assert_eq!(
+            sim.lua().unwrap().eval("return test_mod.moves").unwrap().as_i64(),
+            Some(1)
+        );
+        // The agent walks towards the commanded target in the following ticks.
+        let pos_before = sim.agent_position(0).unwrap();
+        for _ in 0..40 {
+            sim.tick();
+        }
+        let pos_after = sim.agent_position(0).unwrap();
+        let moved = ((pos_after.x - pos_before.x).powi(2)
+            + (pos_after.z - pos_before.z).powi(2))
+        .sqrt();
+        assert!(moved > 0.5, "agent did not walk to the ordered goal (moved {moved} m)");
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn set_timer_delivers_timer_events_to_lua() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("timers");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { armed = 0, fired = 0, ping = 0, repeat_fired = 0 }
+function mod.on_load()
+    gwe.on("sim_tick", function(ev)
+        if mod.armed == 0 then
+            gwe.command("set_timer", "ping", 0.05, false)
+            gwe.command("set_timer", "loop", 0.05, true)
+            mod.armed = 1
+        end
+    end)
+    gwe.on("timer", function(ev)
+        mod.fired = mod.fired + 1
+        if ev.text == "ping" then mod.ping = mod.ping + 1 end
+        if ev.text == "loop" then mod.repeat_fired = mod.repeat_fired + 1 end
+    end)
+end
+return mod
+"#,
+        );
+        let mut config = unified_config(4, Some(vfs.root_string()));
+        config.alife = false;
+        config.lua_tick_interval = 1;
+        let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+        for _ in 0..24 {
+            sim.tick();
+        }
+        let lua = sim.lua().expect("lua bridge");
+        assert_eq!(lua.timers_armed, 2, "two timers armed");
+        assert_eq!(lua.commands_set_timer, 2);
+        assert!(lua.timer_events >= 4, "timer events fired: {}", lua.timer_events);
+        assert_eq!(lua.events_failed, 0);
+        assert_eq!(
+            lua.eval("return test_mod.ping").unwrap().as_i64(),
+            Some(1),
+            "one-shot timer fires exactly once"
+        );
+        assert!(
+            lua.eval("return test_mod.repeat_fired").unwrap().as_i64().unwrap_or(0) >= 3,
+            "repeating timer fires every delay"
+        );
+    }
+
+    #[test]
+    fn sample_gwe_demo_mod_loads_and_answers_events() {
+        use gwe_lua_api::{DrainBudget, GweEvent, LuaApi, LuaApiConfig, Vector};
+
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("samples")
+            .join("mods")
+            .join("gwe_demo")
+            .join("main.lua");
+        let source = std::fs::read_to_string(&sample)
+            .unwrap_or_else(|e| panic!("cannot read sample {}: {e}", sample.display()));
+        let vfs = TempVfs::new("sample");
+        vfs.write_module("gwe_demo", &source);
+        let api = LuaApi::open(&vfs.root, LuaApiConfig::new()).expect("open lua api");
+        api.load_module_vfs("gwe_demo", "scripts/gwe_demo/main.lua")
+            .expect("sample module must load");
+        let world = api.world();
+        for id in 0..4u64 {
+            world.set(id, format!("npc_{id}"), Vector::new(id as f32 * 3.0, 0.5, 2.0));
+        }
+        let mut commands = 0usize;
+        let mut moves = 0usize;
+        let mut timers = 0usize;
+        for tick in 0..12u64 {
+            let mut events = vec![GweEvent::SimTick { tick }];
+            if tick % 2 == 0 {
+                events.push(GweEvent::GoalReached {
+                    entity: tick % 4,
+                    goal: "patrol".to_owned(),
+                    pos: Vector::new(1.0, 1.0, 1.0),
+                });
+            }
+            api.emit_batch(events).expect("emit");
+            let report = api.tick(tick, DrainBudget::UNLIMITED).expect("tick");
+            assert_eq!(report.drain.failed, 0, "sample handlers must not fail");
+            for command in &report.commands {
+                commands += 1;
+                match command {
+                    gwe_lua_api::GweCommand::MoveTo { .. } => moves += 1,
+                    gwe_lua_api::GweCommand::SetTimer { .. } => timers += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(commands > 0, "sample module must issue commands");
+        assert!(moves > 0, "sample module must send move_to commands");
+        assert!(timers > 0, "sample module must arm timers");
+        let stats = api
+            .eval("if gwe_demo and gwe_demo.stats then return gwe_demo.stats() else return nil end")
+            .expect("eval stats");
+        assert!(stats != gwe_lua_api::ScriptValue::Nil, "sample module exports stats()");
+    }
+
+    #[test]
+    fn alife_online_squads_bind_agents_and_issue_orders() {
+        if !level_available() {
+            return;
+        }
+        let config = unified_config(64, None);
+        let mut config = config;
+        config.lua_module = None;
+        let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+        for _ in 0..150 {
+            sim.tick();
+        }
+        let alife = sim.alife().expect("alife bridge");
+        assert_eq!(alife.build.squads, 20);
+        assert!(alife.steps >= 5, "alife steps: {}", alife.steps);
+        assert!(alife.online_squads_last > 0, "online bubble must contain squads");
+        assert!(alife.orders_issued > 0, "online squads must order agents");
+        assert!(alife.bound_agents > 0, "online squads must bind agents");
+        let stats = alife.world.stats();
+        assert_eq!(stats.ticks, alife.steps);
+        assert!(stats.online_updates >= alife.steps);
+        assert!(
+            (0..sim.agent_count()).any(|i| sim.agent_squad(i).is_some()),
+            "some agent must carry a squad label"
+        );
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn alife_world_sim_unified_run_is_deterministic() {
+        if !level_available() {
+            return;
+        }
+        let config = unified_config(32, None);
+        let run = || {
+            let mut config = config.clone();
+            config.lua_module = None;
+            let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+            for _ in 0..120 {
+                sim.tick();
+            }
+            let c = sim.counters;
+            let alife = sim.alife().expect("alife bridge");
+            let stats = alife.world.stats();
+            (
+                sim.snapshot(),
+                (c.planned, c.executed, c.reached, c.arrivals, c.stuck),
+                (
+                    alife.steps,
+                    alife.orders_issued,
+                    alife.bound_agents,
+                    alife.online_squads_last,
+                    stats.movements_started,
+                    stats.occupations,
+                    stats.online_switches,
+                ),
+                (0..sim.agent_count())
+                    .map(|i| (sim.agent_squad(i), sim.agent_goal(i)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (snap_a, counters_a, alife_a, labels_a) = run();
+        let (snap_b, counters_b, alife_b, labels_b) = run();
+        assert_eq!(counters_a, counters_b);
+        assert_eq!(alife_a, alife_b);
+        assert_eq!(labels_a.len(), labels_b.len());
+        for (i, (a, b)) in labels_a.iter().zip(labels_b.iter()).enumerate() {
+            assert_eq!(a.0, b.0, "squad label of agent {i}");
+            match (a.1, b.1) {
+                (Some(x), Some(y)) => assert!(
+                    (x.x - y.x).abs() < 1e-4
+                        && (x.y - y.y).abs() < 1e-4
+                        && (x.z - y.z).abs() < 1e-4,
+                    "goal of agent {i}: {x:?} vs {y:?}"
+                ),
+                (x, y) => assert_eq!(x.is_some(), y.is_some(), "goal presence of agent {i}"),
+            }
+        }
+        for (i, (a, b)) in snap_a.iter().zip(snap_b.iter()).enumerate() {
+            for k in 0..3 {
+                assert!(
+                    (a[k] - b[k]).abs() < 1e-4,
+                    "agent {i} axis {k}: {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }

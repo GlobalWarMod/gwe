@@ -25,12 +25,12 @@ use crate::scene::{
     checker_texture_rgba8, cube_mesh, ground_transform, scene_objects, DEPTH_FORMAT,
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
-use crate::shaders::{QUAD_WGSL, SCENE_WGSL, SKINNED_WGSL};
+use crate::shaders::{QUAD_WGSL, SCENE_WGSL, SKINNED_WGSL, WORLD_WGSL};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };
 use crate::view::{default_views, RenderView, ViewId};
-use crate::world::{WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
+use crate::world::{MaterialBatch, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
 
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
@@ -76,6 +76,9 @@ pub struct FrameReport {
     /// Sum of the GPU pass durations of the last completed timestamped frame
     /// (`0.0` when GPU timings are off).
     pub gpu_frame_ms: f64,
+    /// Draw calls issued by this frame (all active views, compositing and the
+    /// present blit included).
+    pub draw_calls: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +96,8 @@ pub struct RenderStats {
     pub avg_frame_cpu_ms: f64,
     pub avg_encode_cpu_ms: f64,
     pub avg_submit_ms: f64,
+    /// Average number of draw calls per frame (all views + compositing).
+    pub avg_draw_calls: f64,
     pub views: Vec<ViewStats>,
 }
 
@@ -164,6 +169,7 @@ struct Acc {
     cpu_ms_sum: f64,
     encode_ms_sum: f64,
     submit_ms_sum: f64,
+    draw_calls_sum: u64,
     views: Vec<ViewAcc>,
 }
 
@@ -185,21 +191,40 @@ struct ViewTargetGpu {
     texture: TextureResource,
 }
 
+/// One uploaded material texture of the world mesh.
+struct WorldTextureGpu {
+    #[allow(dead_code)]
+    texture: TextureResource,
+}
+/// One drawable material range of the world mesh.
+struct WorldBatchGpu {
+    index_start: u32,
+    index_count: u32,
+    /// Index into [`WorldGpu::textures`].
+    texture: u32,
+}
+
 /// GPU side of the world mesh (static level geometry) uploaded via
-/// [`Renderer::set_world`].
+/// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
     vb: Buffer,
     ib: Buffer,
     vertex_count: u32,
     index_count: u32,
+    /// Size of the largest uploaded material texture (the "primary" one).
     texture_width: u32,
     texture_height: u32,
-    #[allow(dead_code)]
-    texture: TextureResource,
-    /// Per-view `view_proj + identity model` uniform buffers.
+    /// Material textures, indexed by [`MaterialBatch::texture`].
+    textures: Vec<WorldTextureGpu>,
+    /// Per-texture group 1 bind groups (texture + repeat sampler), parallel to
+    /// [`WorldGpu::textures`].
+    texture_bind_groups: Vec<BindGroup>,
+    /// Material batches in draw order (grouped by texture).
+    batches: Vec<WorldBatchGpu>,
+    /// Per-view `view_proj + identity model` uniform buffers (group 0).
     uniforms: Vec<Buffer>,
-    /// Per-view bind groups (world uniform + world texture + repeat sampler).
-    bind_groups: Vec<BindGroup>,
+    /// Per-view group 0 bind groups.
+    view_bind_groups: Vec<BindGroup>,
 }
 
 /// GPU side of the skinned mesh and its instances (see
@@ -233,6 +258,8 @@ struct ViewEncoded {
     commands: gwe_rhi::FinishedCommands,
     build_ms: f64,
     encode_ms: f64,
+    /// Draw calls recorded for this view (scene + compositing passes).
+    draw_calls: u32,
 }
 
 /// Renderer configuration (primary output size + optional swapchain format).
@@ -270,8 +297,14 @@ pub struct Renderer {
     scene_layout: BindGroupLayout,
     quad_layout: BindGroupLayout,
     scene_pipeline: Pipeline,
-    /// Same vertex/fragment code as `scene_pipeline`, but double-sided: X-Ray
-    /// level geometry is D3D9-compiled and its winding is not re-validated.
+    /// Group 0 of the world pipeline: per-view `view_proj + model` uniform.
+    world_layout: BindGroupLayout,
+    /// Group 1 of the world pipeline: per-material texture + repeat sampler.
+    world_texture_layout: BindGroupLayout,
+    /// World geometry pipeline: same lighting as `scene_pipeline`, double
+    /// sided (X-Ray level geometry is D3D9-compiled and its winding is not
+    /// re-validated), per-material texture in group 1 so one shared VB/IB is
+    /// drawn as many material batches.
     world_pipeline: Pipeline,
     /// Layout of the per-instance skinned bind group (instance uniform +
     /// skinning palette storage buffer).
@@ -362,6 +395,34 @@ impl Renderer {
         };
         let scene_layout = make_layout("scene-layout")?;
         let quad_layout = make_layout("quad-layout")?;
+
+        // World geometry: group 0 = per-view `view_proj + model` uniform,
+        // group 1 = per-material texture + repeat sampler. Splitting the
+        // texture out of the per-view group lets one shared VB/IB be drawn as
+        // many material batches that only swap group 1.
+        let world_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "world-layout".to_string(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::UniformBuffer,
+            }],
+        })?;
+        let world_texture_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "world-texture-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+            ],
+        })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
         // binding 1 = read-only storage buffer holding the bone palette.
         let skin_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -394,6 +455,10 @@ impl Renderer {
         let skin_shader = device.create_shader(&ShaderDesc {
             label: "skinned.wgsl".to_string(),
             source: ShaderSource::Wgsl(SKINNED_WGSL.to_string()),
+        })?;
+        let world_shader = device.create_shader(&ShaderDesc {
+            label: "world.wgsl".to_string(),
+            source: ShaderSource::Wgsl(WORLD_WGSL.to_string()),
         })?;
 
         // --- scene pipeline -------------------------------------------------
@@ -482,12 +547,12 @@ impl Renderer {
             }
         }
 
-        // --- world pipeline (level geometry, double-sided) ------------------
+        // --- world pipeline (level geometry, double-sided, material batches) -
         let world_pipeline = device.create_pipeline(&PipelineDesc {
             label: "world-pipeline".to_string(),
-            layout: vec![scene_layout.clone()],
+            layout: vec![world_layout.clone(), world_texture_layout.clone()],
             vertex: VertexState {
-                shader: scene_shader.clone(),
+                shader: world_shader.clone(),
                 entry_point: "vs_main".to_string(),
                 buffers: vec![VertexBufferLayout {
                     stride: VERTEX_STRIDE,
@@ -512,7 +577,7 @@ impl Renderer {
                 }],
             },
             fragment: Some(FragmentState {
-                shader: scene_shader.clone(),
+                shader: world_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
                     format: OFFSCREEN_COLOR_FORMAT,
@@ -742,6 +807,7 @@ impl Renderer {
             cpu_ms_sum: 0.0,
             encode_ms_sum: 0.0,
             submit_ms_sum: 0.0,
+            draw_calls_sum: 0,
             views: views
                 .iter()
                 .map(|v| ViewAcc {
@@ -852,6 +918,8 @@ impl Renderer {
             scene_layout,
             quad_layout,
             scene_pipeline,
+            world_layout,
+            world_texture_layout,
             world_pipeline,
             skin_layout,
             skin_pipeline,
@@ -878,19 +946,49 @@ impl Renderer {
         })
     }
 
-    /// Uploads static world geometry (a real level) and its base texture; it
-    /// is then drawn in the scene pass of every view.
+    /// Uploads static world geometry (a real level) with a single base
+    /// texture; it is then drawn in the scene pass of every view.
     ///
     /// `mesh` carries interleaved `pos(3f) uv(2f) normal(3f)` vertices plus
     /// `u32` triangle indices; `texture` carries tightly packed RGBA8 pixels.
     /// An empty mesh clears the current world. Malformed input is reported as
     /// an error (never a panic).
+    ///
+    /// Thin wrapper around [`Renderer::set_world_batches`] (one batch covering
+    /// all indices); levels with per-material textures use that method.
     pub fn set_world(
         &mut self,
         mesh: &WorldMesh,
         texture: &WorldTexture,
     ) -> Result<WorldStats, RhiError> {
-        if mesh.is_empty() {
+        if mesh.is_empty() || mesh.indices.len() < 3 {
+            self.world = None;
+            return Ok(WorldStats::default());
+        }
+        let batches = [MaterialBatch {
+            index_start: 0,
+            index_count: mesh.indices.len() as u32,
+            texture: 0,
+        }];
+        self.set_world_batches(mesh, std::slice::from_ref(texture), &batches)
+    }
+
+    /// Uploads static world geometry (a real level) as a set of material
+    /// batches sharing one vertex and index buffer.
+    ///
+    /// Every [`MaterialBatch`] draws `index_count` indices starting at
+    /// `index_start` with `textures[batch.texture]`: one draw call per batch
+    /// and view. Batches are stably sorted by texture, so consecutive draws
+    /// reuse the same bind group. An empty mesh or an empty batch list clears
+    /// the current world; malformed input is an error (never a panic).
+    pub fn set_world_batches(
+        &mut self,
+        mesh: &WorldMesh,
+        textures: &[WorldTexture],
+        batches: &[MaterialBatch],
+    ) -> Result<WorldStats, RhiError> {
+        let _z = gwe_profiler::zone!("render/world_upload");
+        if mesh.is_empty() || batches.is_empty() {
             self.world = None;
             return Ok(WorldStats::default());
         }
@@ -899,13 +997,20 @@ impl Renderer {
                 "world mesh vertex data is not a multiple of {WORLD_VERTEX_FLOATS} floats"
             )));
         }
-        if !texture.is_valid() {
-            return Err(RhiError::Backend(format!(
-                "world texture is invalid: {}x{} with {} bytes",
-                texture.width,
-                texture.height,
-                texture.rgba8.len()
-            )));
+        if textures.is_empty() {
+            return Err(RhiError::Backend(
+                "world mesh batches given without any material texture".to_string(),
+            ));
+        }
+        for (ti, t) in textures.iter().enumerate() {
+            if !t.is_valid() {
+                return Err(RhiError::Backend(format!(
+                    "world texture {ti} is invalid: {}x{} with {} bytes",
+                    t.width,
+                    t.height,
+                    t.rgba8.len()
+                )));
+            }
         }
         let vertex_count = mesh.vertex_count();
         let index_count = mesh.indices.len();
@@ -913,6 +1018,33 @@ impl Renderer {
             self.world = None;
             return Ok(WorldStats::default());
         }
+        // Validate the batches, then order the draws by texture (stable) so
+        // consecutive draws reuse one bind group.
+        let mut drawable: Vec<WorldBatchGpu> = Vec::with_capacity(batches.len());
+        for (bi, b) in batches.iter().enumerate() {
+            if !b.is_valid_for(index_count, textures.len()) {
+                return Err(RhiError::Backend(format!(
+                    "world batch {bi} is out of range: indices {} + {} of {index_count}, texture {} of {}",
+                    b.index_start,
+                    b.index_count,
+                    b.texture,
+                    textures.len()
+                )));
+            }
+            if b.index_count % 3 != 0 || b.index_start % 3 != 0 {
+                return Err(RhiError::Backend(format!(
+                    "world batch {bi} range {}..{} is not triangle aligned",
+                    b.index_start,
+                    b.index_start + b.index_count
+                )));
+            }
+            drawable.push(WorldBatchGpu {
+                index_start: b.index_start,
+                index_count: b.index_count,
+                texture: b.texture,
+            });
+        }
+        drawable.sort_by_key(|b| b.texture);
 
         // --- vertex / index buffers -----------------------------------------
         // Large uploads are split into chunks so no backend needs a single
@@ -942,21 +1074,50 @@ impl Renderer {
                 .write_buffer(&ib, (i * UPLOAD_CHUNK) as u64, chunk);
         }
 
-        // --- texture ---------------------------------------------------------
-        let tex = self.device.create_texture_with_data(
-            &TextureDesc::new(
-                "world-texture",
-                texture.width,
-                texture.height,
-                Format::Rgba8Unorm,
-                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-            ),
-            &texture.rgba8,
-        )?;
+        // --- material textures + per-texture group 1 bind groups -------------
+        let mut tex_gpus: Vec<WorldTextureGpu> = Vec::with_capacity(textures.len());
+        let mut texture_bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
+        let mut tex_bytes = 0usize;
+        let mut primary = (0u32, 0u32);
+        let mut primary_area = 0u64;
+        for (ti, t) in textures.iter().enumerate() {
+            let tex = self.device.create_texture_with_data(
+                &TextureDesc::new(
+                    &format!("world-texture-{ti}"),
+                    t.width,
+                    t.height,
+                    Format::Rgba8Unorm,
+                    TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                ),
+                &t.rgba8,
+            )?;
+            let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("world-texture-bg-{ti}"),
+                layout: self.world_texture_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(self.world_sampler.clone()),
+                    },
+                ],
+            })?;
+            tex_bytes += t.rgba8.len();
+            let area = t.width as u64 * t.height as u64;
+            if area > primary_area {
+                primary_area = area;
+                primary = (t.width, t.height);
+            }
+            tex_gpus.push(WorldTextureGpu { texture: tex });
+            texture_bind_groups.push(bind_group);
+        }
 
-        // --- per-view uniform buffers + bind groups --------------------------
+        // --- per-view uniform buffers + group 0 bind groups ------------------
         let mut uniforms = Vec::with_capacity(self.views.len());
-        let mut bind_groups = Vec::with_capacity(self.views.len());
+        let mut view_bind_groups = Vec::with_capacity(self.views.len());
         for vi in 0..self.views.len() {
             let uniform = self.device.create_buffer(&BufferDesc::new(
                 &format!("view{vi}-world-uniform"),
@@ -965,47 +1126,41 @@ impl Renderer {
             ))?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("view{vi}-world-bg"),
-                layout: self.scene_layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::UniformBuffer {
-                            buffer: uniform.clone(),
-                            offset: 0,
-                            size: 128,
-                        },
+                layout: self.world_layout.clone(),
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: uniform.clone(),
+                        offset: 0,
+                        size: 128,
                     },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Texture(tex.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(self.world_sampler.clone()),
-                    },
-                ],
+                }],
             })?;
             uniforms.push(uniform);
-            bind_groups.push(bind_group);
+            view_bind_groups.push(bind_group);
         }
 
         let stats = WorldStats {
             vertices: vertex_count as u32,
             indices: index_count as u32,
             triangles: (index_count / 3) as u32,
-            texture_width: texture.width,
-            texture_height: texture.height,
+            texture_width: primary.0,
+            texture_height: primary.1,
+            textures: tex_gpus.len() as u32,
+            batches: drawable.len() as u32,
         };
         log::info!(
-            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), texture {}x{} ({} bytes)",
+            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({} bytes, largest {}x{}), {} batches",
             stats.vertices,
             vb_bytes.len(),
             stats.indices,
             stats.triangles,
             ib_bytes.len(),
+            stats.textures,
+            tex_bytes,
             stats.texture_width,
             stats.texture_height,
-            texture.rgba8.len()
+            stats.batches
         );
         self.world = Some(WorldGpu {
             vb,
@@ -1014,9 +1169,11 @@ impl Renderer {
             index_count: stats.indices,
             texture_width: stats.texture_width,
             texture_height: stats.texture_height,
-            texture: tex,
+            textures: tex_gpus,
+            texture_bind_groups,
+            batches: drawable,
             uniforms,
-            bind_groups,
+            view_bind_groups,
         });
         Ok(stats)
     }
@@ -1034,6 +1191,8 @@ impl Renderer {
             triangles: w.index_count / 3,
             texture_width: w.texture_width,
             texture_height: w.texture_height,
+            textures: w.textures.len() as u32,
+            batches: w.batches.len() as u32,
         })
     }
 
@@ -1382,9 +1541,11 @@ impl Renderer {
         let mut commands = Vec::with_capacity(results.len() + 1);
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
         let mut encode_cpu_ms = 0.0f64;
+        let mut draw_calls: u32 = 0;
         for result in results {
             let encoded = result?;
             encode_cpu_ms = encode_cpu_ms.max(encoded.encode_ms + encoded.build_ms);
+            draw_calls = draw_calls.saturating_add(encoded.draw_calls);
             view_stats.push(ViewFrameStat {
                 id: encoded.id,
                 name: encoded.name.clone(),
@@ -1495,10 +1656,15 @@ impl Renderer {
         };
 
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        if had_surface {
+            // The present blit is one full-screen quad.
+            draw_calls = draw_calls.saturating_add(1);
+        }
         self.acc.frames += 1;
         self.acc.cpu_ms_sum += cpu_ms;
         self.acc.encode_ms_sum += encode_cpu_ms;
         self.acc.submit_ms_sum += submit_ms;
+        self.acc.draw_calls_sum += draw_calls as u64;
 
         let report = FrameReport {
             frame_index,
@@ -1507,13 +1673,15 @@ impl Renderer {
             submit_ms,
             views: view_stats,
             gpu_frame_ms,
+            draw_calls,
         };
         log::debug!(
-            "frame {}: cpu {:.3} ms (max view chain {:.3} ms), submit {:.3} ms",
+            "frame {}: cpu {:.3} ms (max view chain {:.3} ms), submit {:.3} ms, {} draw calls",
             frame_index,
             report.cpu_ms,
             report.encode_cpu_ms,
-            report.submit_ms
+            report.submit_ms,
+            report.draw_calls
         );
         Ok(report)
     }
@@ -1526,6 +1694,7 @@ impl Renderer {
             avg_frame_cpu_ms: self.acc.cpu_ms_sum / frames as f64,
             avg_encode_cpu_ms: self.acc.encode_ms_sum / frames as f64,
             avg_submit_ms: self.acc.submit_ms_sum / frames as f64,
+            avg_draw_calls: self.acc.draw_calls_sum as f64 / frames as f64,
             views: self
                 .acc
                 .views
@@ -1719,7 +1888,32 @@ impl Renderer {
             commands,
             build_ms,
             encode_ms,
+            draw_calls: self.count_view_draw_calls(view_index),
         })
+    }
+
+    /// Number of draw calls one view records: test-scene objects, world
+    /// material batches, skinned instances, and (Primary only) the composite
+    /// quads of the secondary views.
+    fn count_view_draw_calls(&self, view_index: usize) -> u32 {
+        let mut n = self
+            .view_objects
+            .get(view_index)
+            .map_or(0, |v| v.len() as u32);
+        if let Some(world) = &self.world {
+            if world.view_bind_groups.get(view_index).is_some() {
+                n = n.saturating_add(world.batches.len() as u32);
+            }
+        }
+        if let Some(skin) = &self.skinned {
+            if skin.view_bind_groups.get(view_index).is_some() {
+                n = n.saturating_add(skin.instance_bind_groups.len() as u32);
+            }
+        }
+        if view_index == 0 {
+            n = n.saturating_add(self.insert_quads.len() as u32);
+        }
+        n
     }
 
     fn resolve_view(
@@ -1872,12 +2066,30 @@ impl Renderer {
             pe.draw_indexed(0..self.index_count, 0, 0..1);
         }
         if let Some(world) = &self.world {
-            if let Some(bg) = world.bind_groups.get(view_index) {
+            if let Some(bg0) = world.view_bind_groups.get(view_index) {
                 pe.set_pipeline(&self.world_pipeline);
                 pe.set_vertex_buffer(0, &world.vb, 0);
                 pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
-                pe.set_bind_group(0, bg, &[]);
-                pe.draw_indexed(0..world.index_count, 0, 0..1);
+                pe.set_bind_group(0, bg0, &[]);
+                // One draw call per material batch; the batches are ordered
+                // by texture so the group 1 bind group is only swapped when
+                // the material changes.
+                let mut bound_texture = u32::MAX;
+                for batch in &world.batches {
+                    if batch.texture != bound_texture {
+                        let Some(bg1) = world.texture_bind_groups.get(batch.texture as usize)
+                        else {
+                            continue;
+                        };
+                        pe.set_bind_group(1, bg1, &[]);
+                        bound_texture = batch.texture;
+                    }
+                    pe.draw_indexed(
+                        batch.index_start..batch.index_start + batch.index_count,
+                        0,
+                        0..1,
+                    );
+                }
             }
         }
         // Skinned instances: GPU vertex skinning, one bind group per instance

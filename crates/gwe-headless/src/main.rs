@@ -39,6 +39,14 @@ const DEFAULT_NAV_BUDGET: usize = 32;
 const DEFAULT_NAV_BUDGET_US: u64 = 500;
 /// Default number of unmeasured warm-up ticks.
 const DEFAULT_WARMUP: usize = 1;
+/// Default number of synthetic ALife squads (`--alife-squads`).
+const DEFAULT_ALIFE_SQUADS: usize = 200;
+/// Default ALife step interval in simulation ticks (`--alife-rate`, 60 = 1 Hz).
+const DEFAULT_ALIFE_RATE: u64 = 60;
+/// Default Lua event budget per tick (`--lua-events`).
+const DEFAULT_LUA_EVENTS: usize = 200;
+/// Default `sim_tick` interval in ticks (`--lua-tick-interval`).
+const DEFAULT_LUA_TICK_INTERVAL: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Config {
@@ -66,6 +74,18 @@ struct Config {
     nav_budget_us: u64,
     /// Disables `level.ai` navigation (`--no-nav`): straight-line destinations.
     no_nav: bool,
+    /// Enables the offline ALife world (`--alife`).
+    alife: bool,
+    /// Number of synthetic ALife squads (`--alife-squads`).
+    alife_squads: usize,
+    /// Ticks between ALife steps (`--alife-rate`).
+    alife_rate: u64,
+    /// Lua mod module name (`--lua`).
+    lua: Option<String>,
+    /// Lua event budget per tick (`--lua-events`).
+    lua_events: usize,
+    /// `sim_tick` interval in ticks (`--lua-tick-interval`).
+    lua_tick_interval: u64,
 }
 
 impl Default for Config {
@@ -85,6 +105,12 @@ impl Default for Config {
             nav_budget: DEFAULT_NAV_BUDGET,
             nav_budget_us: DEFAULT_NAV_BUDGET_US,
             no_nav: false,
+            alife: false,
+            alife_squads: DEFAULT_ALIFE_SQUADS,
+            alife_rate: DEFAULT_ALIFE_RATE,
+            lua: None,
+            lua_events: DEFAULT_LUA_EVENTS,
+            lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
         }
     }
 }
@@ -111,6 +137,12 @@ fn usage() -> String {
          \x20 --nav-budget <N>    World sim: max navigation paths solved per tick, 0 = unlimited (default {DEFAULT_NAV_BUDGET})\n\
          \x20 --nav-budget-us <U> World sim: navigation A* time budget per tick in us, 0 = unlimited (default {DEFAULT_NAV_BUDGET_US})\n\
          \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
+         \x20 --alife            World sim: enable the offline ALife world (off by default)\n\
+         \x20 --alife-squads <N> World sim: synthetic squads in the ALife world, implies --alife (default {DEFAULT_ALIFE_SQUADS})\n\
+         \x20 --alife-rate <T>   World sim: ticks per ALife step, 60 = 1 Hz (default {DEFAULT_ALIFE_RATE})\n\
+         \x20 --lua <module>     World sim: load Lua mod scripts/<module>/main.lua\n\
+         \x20 --lua-events <N>   World sim: Lua event budget per tick (default {DEFAULT_LUA_EVENTS})\n\
+         \x20 --lua-tick-interval <T> World sim: sim_tick interval in ticks, 0 = never (default {DEFAULT_LUA_TICK_INTERVAL})\n\
          \x20 -h, --help          Print this help\n"
     )
 }
@@ -198,6 +230,41 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             }
             "--no-nav" => {
                 config.no_nav = true;
+            }
+            "--alife" => {
+                config.alife = true;
+            }
+            "--alife-squads" => {
+                config.alife_squads = next_value(args, &mut index, "--alife-squads")?
+                    .parse()
+                    .map_err(|_| "invalid value for --alife-squads".to_owned())?;
+                config.alife = true;
+            }
+            "--alife-rate" => {
+                let value: u64 = next_value(args, &mut index, "--alife-rate")?
+                    .parse()
+                    .map_err(|_| "invalid value for --alife-rate".to_owned())?;
+                if value == 0 {
+                    return Err("--alife-rate must be greater than zero".to_owned());
+                }
+                config.alife_rate = value;
+            }
+            "--lua" => {
+                let module = next_value(args, &mut index, "--lua")?;
+                if module.is_empty() {
+                    return Err("--lua expects a module name".to_owned());
+                }
+                config.lua = Some(module);
+            }
+            "--lua-events" => {
+                config.lua_events = next_value(args, &mut index, "--lua-events")?
+                    .parse()
+                    .map_err(|_| "invalid value for --lua-events".to_owned())?;
+            }
+            "--lua-tick-interval" => {
+                config.lua_tick_interval = next_value(args, &mut index, "--lua-tick-interval")?
+                    .parse()
+                    .map_err(|_| "invalid value for --lua-tick-interval".to_owned())?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -350,6 +417,13 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         nav_budget: config.nav_budget,
         nav_budget_us: config.nav_budget_us,
         no_nav: config.no_nav,
+        alife: config.alife,
+        alife_squads: config.alife_squads,
+        alife_rate: config.alife_rate,
+        lua_module: config.lua.clone(),
+        lua_events: config.lua_events,
+        lua_tick_interval: config.lua_tick_interval,
+        lua_root: None,
     };
     let mut sim = match WorldSim::new(&sim_config) {
         Ok(sim) => sim,
@@ -414,6 +488,31 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             if config.no_nav { "--no-nav" } else { "fallback" }
         );
     }
+    if let Some(alife) = sim.alife() {
+        let b = &alife.build;
+        println!(
+            "alife    : level={} graph={} vertices={} edges={} | terrains={} (real {}, synthetic {}; capacity {} agents) | squads={} agents={} | build load={:.1} ms world={:.1} ms | step every {} ticks",
+            level,
+            if b.real_graph { "game-graph" } else { "local-knn" },
+            b.graph_vertices,
+            b.graph_edges,
+            b.terrains,
+            b.real_terrains,
+            b.synthetic_terrains,
+            b.capacity,
+            b.squads,
+            b.agents,
+            b.load_ms,
+            b.build_ms,
+            config.alife_rate
+        );
+    }
+    if let Some(lua) = sim.lua() {
+        println!(
+            "lua      : module={} vfs=scripts/{}/main.lua | events budget {}/tick | sim_tick every {} ticks | command budget {}/tick",
+            lua.module, lua.module, lua.event_budget, lua.tick_interval, lua.command_budget
+        );
+    }
 
     // Unmeasured warm-up ticks.
     for _ in 0..config.warmup {
@@ -454,7 +553,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     );
     let ph = sim.avg_phase_times();
     println!(
-        "phases (avg ms/tick): sensors {:.3} | planning {:.3} | nav_request {:.3} | nav_paths {:.3} | nav_follow {:.3} | moves {:.3} | move_batch {:.3} | world_step {:.3} | commit {:.3} | sum {:.3}",
+        "phases (avg ms/tick): sensors {:.3} | planning {:.3} | nav_request {:.3} | nav_paths {:.3} | nav_follow {:.3} | moves {:.3} | move_batch {:.3} | world_step {:.3} | commit {:.3} | alife {:.3} | lua {:.3} | sum {:.3}",
         ph.sensors_ms,
         ph.planning_ms,
         ph.nav_request_ms,
@@ -464,6 +563,8 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         ph.move_batch_ms,
         ph.world_step_ms,
         ph.commit_ms,
+        ph.alife_ms,
+        ph.lua_ms,
         ph.sensors_ms
             + ph.planning_ms
             + ph.nav_request_ms
@@ -473,6 +574,8 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             + ph.move_batch_ms
             + ph.world_step_ms
             + ph.commit_ms
+            + ph.alife_ms
+            + ph.lua_ms
     );
     println!(
         "budget: {:.3} ms/tick at {} Hz -> avg {:.1}% (headroom {:.1}x), p95 {:.1}%, max {:.1}%",
@@ -545,6 +648,52 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         c.collisions as f64 / c.samples.max(1) as f64,
         c.move_errors
     );
+    if let Some(alife) = sim.alife() {
+        let s = alife.world.stats();
+        println!(
+            "alife-run: steps {} | avg {:.3} ms/step max {:.3} ms/step | online squads {} agents {} | bound agents {} | orders issued {} skipped {} | movements {} occupations {} departures {} target failures {} online switches {}",
+            alife.steps,
+            alife.avg_step_ms(),
+            alife.step_ms_max,
+            s.squads_online,
+            s.agents_online,
+            alife.bound_agents,
+            alife.orders_issued,
+            alife.orders_skipped,
+            s.movements_started,
+            s.occupations,
+            s.departures,
+            s.target_failures,
+            s.online_switches
+        );
+    }
+    if let Some(lua) = sim.lua() {
+        println!(
+            "lua-run  : events queued {} (goal_reached {} sim_tick {} timer {}) throttled {} | delivered {} skipped {} failed {} dispatches {} errors {} | commands {} applied {} rejected {} over-budget {} | move_to {} set_goal {} log {} set_timer {} | logs printed {} | timers armed {} fired {} pending {}",
+            lua.events_emitted,
+            lua.goal_events,
+            lua.sim_tick_events,
+            lua.timer_events,
+            lua.events_throttled,
+            lua.events_delivered,
+            lua.events_skipped,
+            lua.events_failed,
+            lua.dispatches,
+            lua.errors,
+            lua.commands_total,
+            lua.commands_applied,
+            lua.commands_rejected,
+            lua.commands_over_budget,
+            lua.commands_move_to,
+            lua.commands_set_goal,
+            lua.commands_log,
+            lua.commands_set_timer,
+            lua.logs_printed,
+            lua.timers_armed,
+            lua.timer_events,
+            lua.pending_timers()
+        );
+    }
     report_metrics(config);
     ExitCode::SUCCESS
 }
@@ -612,6 +761,12 @@ mod tests {
                 nav_budget: DEFAULT_NAV_BUDGET,
                 nav_budget_us: DEFAULT_NAV_BUDGET_US,
                 no_nav: false,
+                alife: false,
+                alife_squads: DEFAULT_ALIFE_SQUADS,
+                alife_rate: DEFAULT_ALIFE_RATE,
+                lua: None,
+                lua_events: DEFAULT_LUA_EVENTS,
+                lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
             }
         );
     }
@@ -668,6 +823,53 @@ mod tests {
         let parsed = parse_args(&args(&["--level", "labx8"])).unwrap().unwrap();
         assert_eq!(parsed.nav_budget, DEFAULT_NAV_BUDGET);
         assert_eq!(parsed.nav_budget_us, DEFAULT_NAV_BUDGET_US);
+    }
+
+    #[test]
+    fn parses_unified_world_flags() {
+        let config = parse_args(&args(&[
+            "--level",
+            "factory",
+            "--alife",
+            "--alife-squads",
+            "150",
+            "--alife-rate",
+            "30",
+            "--lua",
+            "gwe_demo",
+            "--lua-events",
+            "120",
+            "--lua-tick-interval",
+            "20",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(config.alife);
+        assert_eq!(config.alife_squads, 150);
+        assert_eq!(config.alife_rate, 30);
+        assert_eq!(config.lua.as_deref(), Some("gwe_demo"));
+        assert_eq!(config.lua_events, 120);
+        assert_eq!(config.lua_tick_interval, 20);
+
+        // `--alife-squads` implies `--alife`; defaults keep ALife and Lua off.
+        let implied = parse_args(&args(&["--level", "factory", "--alife-squads", "10"]))
+            .unwrap()
+            .unwrap();
+        assert!(implied.alife);
+        assert_eq!(implied.alife_squads, 10);
+        let defaults = Config::default();
+        assert!(!defaults.alife);
+        assert_eq!(defaults.alife_squads, 200);
+        assert_eq!(defaults.alife_rate, 60);
+        assert!(defaults.lua.is_none());
+        assert_eq!(defaults.lua_events, 200);
+        assert_eq!(defaults.lua_tick_interval, 60);
+
+        assert!(parse_args(&args(&["--alife-rate", "0"])).is_err());
+        assert!(parse_args(&args(&["--alife-squads", "many"])).is_err());
+        assert!(parse_args(&args(&["--lua"])).is_err());
+        assert!(parse_args(&args(&["--lua-events", "x"])).is_err());
+        assert!(parse_args(&args(&["--lua-tick-interval", "x"])).is_err());
     }
 
     #[test]

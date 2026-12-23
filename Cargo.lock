@@ -1351,14 +1351,17 @@ version = "0.1.0"
 dependencies = [
  "bevy_ecs",
  "gwe-ai",
+ "gwe-alife",
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-core",
  "gwe-goap",
+ "gwe-lua-api",
  "gwe-nav",
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-profiler",
+ "gwe-script",
  "gwe-world",
 ]
 
@@ -1497,6 +1500,11 @@ dependencies = [
 [[package]]
 name = "gwe-ui"
 version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "png",
+ "quick-xml",
+]
 
 [[package]]
 name = "gwe-world"

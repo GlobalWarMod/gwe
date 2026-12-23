@@ -1,0 +1,287 @@
+//! Bridge between the offline ALife world (`gwe-alife`) and the online
+//! `WorldSim` (wave 6, task 2).
+//!
+//! Mirrors the build procedure of `gwe-alife`'s `alife_bench`:
+//!
+//! * [`LevelDataset::load`] reads `level.spawn`, `level.game`, the smart terrain
+//!   configs, the game graph from `all.spawn` (chunk 4) and the squad templates;
+//! * the real smart terrains of the level are mapped onto the routing graph by
+//!   nearest vertex;
+//! * synthetic squads (4..=8 members, factions from `squad_descr.ltx`) are
+//!   generated from a fixed xorshift seed and additional synthetic terrains are
+//!   added when the real terrains cannot hold the requested squads;
+//! * the online bubble is enabled (`online_radius` = [`ONLINE_RADIUS_M`]) so
+//!   that [`AlifeBridge::step`] tags squads as online/offline against the
+//!   centre supplied by the online simulation (the centroid of the WorldSim
+//!   agents).
+//!
+//! The bridge owns only the offline world and its bookkeeping; mapping online
+//! squads onto simulation agents (squad labels + movement orders) lives in
+//! `gwe_headless::sim::WorldSim` because it mutates the ECS/GOAP state.
+
+use std::time::Instant;
+
+use gwe_alife::{
+    AlifeConfig, AlifeWorld, GraphSource, LevelDataset, SquadId, SquadSpec, TerrainSpec,
+    DEFAULT_MAX_POPULATION,
+};
+use gwe_assets::AssetRoot;
+
+/// Fixed xorshift seed of the synthetic squads (same default as `alife_bench`).
+pub const ALIFE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Online bubble radius in metres (same default as `alife_bench`).
+pub const ONLINE_RADIUS_M: f32 = 120.0;
+/// Default squad speed in metres per second.
+const SQUAD_SPEED: f32 = 4.0;
+/// Synthetic terrain capacity used when the real terrains are too small.
+const SYNTH_CAPACITY: u32 = 12;
+
+/// One online squad exported from the offline world to the online simulation.
+#[derive(Clone, Copy, Debug)]
+pub struct OnlineSquad {
+    /// Squad id in the ALife world.
+    pub id: SquadId,
+    /// Number of members (4..=8).
+    pub members: u32,
+    /// Current world position of the squad.
+    pub position: [f32; 3],
+    /// Whether the squad currently occupies a smart terrain.
+    pub occupying: bool,
+}
+
+/// Build report of [`AlifeBridge::build`].
+#[derive(Clone, Debug, Default)]
+pub struct AlifeBuild {
+    /// Wall time of `LevelDataset::load` (ms).
+    pub load_ms: f64,
+    /// Wall time of the `AlifeWorld` construction (ms).
+    pub build_ms: f64,
+    /// Routing graph vertices.
+    pub graph_vertices: usize,
+    /// Routing graph edges.
+    pub graph_edges: usize,
+    /// Routing graph origin: `true` for the real sub-graph of the game graph,
+    /// `false` for the synthetic local kNN graph.
+    pub real_graph: bool,
+    /// Smart terrains configured in the ALife world.
+    pub terrains: usize,
+    /// Terrains taken from the level data.
+    pub real_terrains: usize,
+    /// Synthetic terrains added to fit the requested squads.
+    pub synthetic_terrains: usize,
+    /// Total terrain capacity (agents).
+    pub capacity: u32,
+    /// Requested synthetic squads.
+    pub squads: usize,
+    /// Total squad members.
+    pub agents: u32,
+}
+
+/// Offline ALife world plus the counters of the unified tick.
+pub struct AlifeBridge {
+    /// The offline simulation (`gwe-alife`).
+    pub world: AlifeWorld,
+    /// One-off build measurements.
+    pub build: AlifeBuild,
+    /// Number of ALife steps performed by the unified tick.
+    pub steps: u64,
+    /// Total wall time of the ALife steps (ms).
+    pub step_ms_sum: f64,
+    /// Longest single ALife step (ms).
+    pub step_ms_max: f64,
+    /// Online squads seen at the last step.
+    pub online_squads_last: u32,
+    /// Online agents at the last step.
+    pub online_agents_last: u32,
+    /// Orders issued to online agents by the last/accumulated steps.
+    pub orders_issued: u64,
+    /// Agents tagged with a squad id (last step).
+    pub bound_agents: u32,
+    /// Online squads that produced no order (no nav node in range / cap).
+    pub orders_skipped: u64,
+}
+
+/// Deterministic xorshift64 (independent of the standard hasher).
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+impl AlifeBridge {
+    /// Loads the level dataset and builds an [`AlifeWorld`] with `squads`
+    /// synthetic squads (same layout as `alife_bench`).
+    pub fn build(assets: &AssetRoot, level: &str, squads: usize) -> Result<Self, String> {
+        let t = Instant::now();
+        let dataset = LevelDataset::load(assets, level)
+            .map_err(|e| format!("alife dataset '{level}': {e}"))?;
+        let load_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+
+        let level_id = dataset.routing_level_id();
+        let real_graph = matches!(dataset.graph_source, GraphSource::GlobalLevel { .. });
+        let n_vertices = dataset.graph.vertex_count();
+        if n_vertices == 0 {
+            return Err(format!("alife routing graph of '{level}' has no vertices"));
+        }
+
+        // Real smart terrains mapped onto the routing graph by nearest vertex.
+        let mut terrain_specs: Vec<TerrainSpec> = Vec::new();
+        for def in &dataset.smart_terrains {
+            let Some(pos) = def.position else {
+                continue;
+            };
+            let Some(vertex) = dataset.graph.nearest_vertex(pos, level_id) else {
+                continue;
+            };
+            terrain_specs.push(TerrainSpec {
+                name: def.name.clone(),
+                position: pos,
+                vertex,
+                capacity: def.capacity(DEFAULT_MAX_POPULATION),
+                synthetic: false,
+            });
+        }
+        let real_terrains = terrain_specs.len();
+        let real_capacity: u32 = terrain_specs.iter().map(|t| t.capacity).sum();
+
+        // Synthetic squads: 4..=8 members, factions from the real templates.
+        let mut rng = Rng(ALIFE_SEED | 1);
+        let factions: Vec<String> = if dataset.squad_defs.factions.is_empty() {
+            vec!["stalker".to_string()]
+        } else {
+            dataset.squad_defs.factions.clone()
+        };
+        let mut squad_specs: Vec<SquadSpec> = Vec::with_capacity(squads);
+        let mut total_agents = 0u32;
+        for i in 0..squads {
+            let member_count = 4 + (i as u32 % 5);
+            let start_vertex = ((rng.next_u64() % n_vertices as u64) as u32).min(n_vertices as u32 - 1);
+            let faction = factions[(i * 13 + 3) % factions.len()].clone();
+            total_agents += member_count;
+            squad_specs.push(SquadSpec {
+                faction,
+                member_count,
+                start_vertex,
+                speed: SQUAD_SPEED,
+            });
+        }
+
+        // Synthetic terrains when the real terrains cannot hold the squads
+        // (target total capacity ~ 1.2x the agent count).
+        let needed_capacity = total_agents + total_agents / 5;
+        let mut synthetic_terrains = 0usize;
+        if needed_capacity > real_capacity {
+            let deficit = needed_capacity - real_capacity;
+            let count = (deficit + SYNTH_CAPACITY - 1) / SYNTH_CAPACITY;
+            for i in 0..count as usize {
+                let vertex = ((i * 37 + 11) % n_vertices) as u32;
+                let position = dataset
+                    .graph
+                    .vertex(vertex)
+                    .map(|v| v.level_point)
+                    .unwrap_or([0.0; 3]);
+                terrain_specs.push(TerrainSpec {
+                    name: format!("synth_{i:03}"),
+                    position,
+                    vertex,
+                    capacity: SYNTH_CAPACITY,
+                    synthetic: true,
+                });
+                synthetic_terrains += 1;
+            }
+        }
+
+        let terrains = terrain_specs.len();
+        let capacity: u32 = terrain_specs.iter().map(|t| t.capacity).sum();
+        let graph_vertices = n_vertices;
+        let graph_edges = dataset.graph.edge_count();
+
+        let mut config = AlifeConfig::default();
+        config.idle_retry_time = 2.0;
+        config.default_speed = SQUAD_SPEED;
+        config.online_radius = ONLINE_RADIUS_M;
+        config.path_capacity = n_vertices;
+        let mut world = AlifeWorld::new(dataset.graph, config);
+        for spec in terrain_specs {
+            world.add_terrain(spec);
+        }
+        for spec in squad_specs {
+            world.add_squad(spec);
+        }
+        let agents = world.total_agents();
+        let build_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        Ok(Self {
+            world,
+            build: AlifeBuild {
+                load_ms,
+                build_ms,
+                graph_vertices,
+                graph_edges,
+                real_graph,
+                terrains,
+                real_terrains,
+                synthetic_terrains,
+                capacity,
+                squads,
+                agents,
+            },
+            steps: 0,
+            step_ms_sum: 0.0,
+            step_ms_max: 0.0,
+            online_squads_last: 0,
+            online_agents_last: 0,
+            orders_issued: 0,
+            bound_agents: 0,
+            orders_skipped: 0,
+        })
+    }
+
+    /// Advances the offline world by `dt` seconds with the online bubble
+    /// centred at `center` (the last step also refreshes the online flags).
+    pub fn step(&mut self, center: [f32; 3], dt: f32) {
+        let _z = gwe_profiler::zone!("alife/step");
+        self.world.set_online_center(center);
+        let t = Instant::now();
+        self.world.tick(dt);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        self.steps += 1;
+        self.step_ms_sum += ms;
+        self.step_ms_max = self.step_ms_max.max(ms);
+        let stats = self.world.stats();
+        self.online_squads_last = stats.squads_online;
+        self.online_agents_last = stats.agents_online;
+    }
+
+    /// Collects the squads currently inside the online bubble.
+    pub fn online_squads(&self, out: &mut Vec<OnlineSquad>) {
+        out.clear();
+        for squad in self.world.squads() {
+            if squad.online {
+                out.push(OnlineSquad {
+                    id: squad.id,
+                    members: squad.member_count,
+                    position: squad.position,
+                    occupying: squad.state == gwe_alife::SquadState::Occupying,
+                });
+            }
+        }
+    }
+
+    /// Average wall time of one ALife step (ms).
+    pub fn avg_step_ms(&self) -> f64 {
+        if self.steps == 0 {
+            0.0
+        } else {
+            self.step_ms_sum / self.steps as f64
+        }
+    }
+}

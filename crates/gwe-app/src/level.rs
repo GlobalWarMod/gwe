@@ -1,25 +1,37 @@
 //! Real game-data loading for the `gwe` app.
 //!
 //! Opens a `gamedata` root through `gwe-assets`, reads a level
-//! (`levels/<level>/level.geom`, `level.cform` and the `level` visual table)
-//! plus a real DDS texture, and converts them into the plain CPU payloads
-//! `gwe-render` consumes ([`WorldMesh`], [`WorldTexture`]). `gwe-render` itself
-//! never sees the asset layer.
+//! (`levels/<level>/level.geom`, `level.cform` and the `level` visual table),
+//! groups the level geometry into per-material batches (one batch per base
+//! texture, resolved through [`MaterialResolver`]) and converts everything
+//! into the plain CPU payloads `gwe-render` consumes ([`WorldMesh`],
+//! [`WorldTexture`], [`MaterialBatch`]). `gwe-render` itself never sees the
+//! asset layer.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{
-    CformMesh, DdsFile, GeomVertexBuffer, LevelFile, LevelGeom, VertexElement,
+    is_lightmap_name, CformMesh, DdsFile, GeomVertexBuffer, LevelFile, LevelGeom, LevelVisual,
+    MaterialResolver, VertexElement,
 };
-use gwe_render::{ViewFocus, WorldMesh, WorldTexture, WORLD_VERTEX_FLOATS};
+use gwe_render::{
+    MaterialBatch, ViewFocus, WorldMesh, WorldTexture, WORLD_VERTEX_FLOATS,
+};
 
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
     pub level_name: String,
     pub mesh: WorldMesh,
+    /// Primary (largest decoded) material texture; the single-texture fallback
+    /// used by consumers that only need one texture (e.g. the NPC skin
+    /// fallback).
     pub texture: WorldTexture,
+    /// Material textures, indexed by [`MaterialBatch::texture`].
+    pub textures: Vec<WorldTexture>,
+    /// Material draw ranges of [`LevelAssets::mesh`], one per base texture.
+    pub batches: Vec<MaterialBatch>,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
@@ -312,22 +324,41 @@ struct VisualStats {
     dropped_triangles: u64,
 }
 
-/// Builds the merged world mesh: every `level` visual contributes its index
-/// range, re-based onto the VB slot it references.
+/// Material key of one visual: the base texture name of its `level` shader
+/// table entry (`None` for missing/empty entries and for pure lightmap
+/// entries — those visuals are drawn with the shared neutral stub texture).
+fn visual_material_key(level: &LevelFile, visual: &LevelVisual) -> Option<String> {
+    let shader = level.shader(visual.shader_id)?;
+    let tex = shader.texture.trim();
+    if tex.is_empty() || is_lightmap_name(tex) {
+        return None;
+    }
+    Some(tex.to_owned())
+}
+
+/// Builds the merged world index buffers grouped by material: every `level`
+/// visual contributes its index range, re-based onto the VB slot it
+/// references, into the bucket of its base texture (the empty key holds
+/// visuals without a usable shader, drawn with the shared stub texture).
 ///
 /// Visuals may reference overlapping index ranges of the same VB/IB pair
 /// (duplicated/instanced visuals); every (vb, ib) index range is emitted only
-/// once so no triangle is drawn repeatedly.
-fn build_indices_from_visuals(
+/// once so no triangle is drawn repeatedly — the emitted piece belongs to the
+/// material of the first visual that covers it. Visuals are visited in table
+/// order, so the emitted triangles (and their order inside one material) are
+/// exactly those of the former single-material path.
+fn build_indices_by_material(
     geom: &LevelGeom,
     level: &LevelFile,
     slots: &[Option<VbSlot>],
     report: &mut Vec<String>,
-) -> (Vec<u32>, VisualStats) {
-    let mut indices: Vec<u32> = Vec::with_capacity(geom.total_indices().min(u32::MAX as u64) as usize);
+) -> (HashMap<String, Vec<u32>>, VisualStats) {
+    let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
     let mut st = VisualStats::default();
     // (vb_id, ib_id) -> covered index intervals of that IB.
     let mut coverage: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+    // shader_id -> material key (`None` = no usable base texture).
+    let mut material_of: HashMap<u16, Option<String>> = HashMap::new();
     for visual in &level.visuals {
         let Some(c) = visual.container else {
             st.no_container += 1;
@@ -368,25 +399,33 @@ fn build_indices_from_visuals(
             st.duplicate_ranges += 1;
         }
         insert_interval(covered, start, end);
-        for (ps, pe) in pieces {
-            // Keep every emitted piece aligned on whole triangles of this range.
-            let ps = ps + (3 - (ps - start) % 3) % 3;
-            let pe = ps + ((pe.saturating_sub(ps)) / 3) * 3;
-            if pe <= ps {
-                continue;
-            }
-            let raw = &ib.raw[ps * 2..pe * 2];
-            for tri in raw.chunks_exact(6) {
-                let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
-                let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
-                let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32;
-                if a < slot.count && b < slot.count && cc < slot.count {
-                    indices.push(slot.base + a);
-                    indices.push(slot.base + b);
-                    indices.push(slot.base + cc);
-                    st.emitted_indices += 3;
-                } else {
-                    st.dropped_triangles += 1;
+        if !pieces.is_empty() {
+            let key = material_of
+                .entry(visual.shader_id)
+                .or_insert_with(|| visual_material_key(level, visual))
+                .clone()
+                .unwrap_or_default();
+            let bucket = buckets.entry(key).or_default();
+            for (ps, pe) in pieces {
+                // Keep every emitted piece aligned on whole triangles of this range.
+                let ps = ps + (3 - (ps - start) % 3) % 3;
+                let pe = ps + ((pe.saturating_sub(ps)) / 3) * 3;
+                if pe <= ps {
+                    continue;
+                }
+                let raw = &ib.raw[ps * 2..pe * 2];
+                for tri in raw.chunks_exact(6) {
+                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32;
+                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32;
+                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32;
+                    if a < slot.count && b < slot.count && cc < slot.count {
+                        bucket.push(slot.base + a);
+                        bucket.push(slot.base + b);
+                        bucket.push(slot.base + cc);
+                        st.emitted_indices += 3;
+                    } else {
+                        st.dropped_triangles += 1;
+                    }
                 }
             }
         }
@@ -403,7 +442,7 @@ fn build_indices_from_visuals(
         "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {})",
         st.requested_indices, st.emitted_indices, st.duplicate_ranges, st.dropped_triangles
     ));
-    (indices, st)
+    (buckets, st)
 }
 
 /// Fallback: pair each vertex buffer with the index buffer of the same id and
@@ -428,123 +467,76 @@ fn build_indices_from_pairs(geom: &LevelGeom, slots: &[Option<VbSlot>]) -> Vec<u
     indices
 }
 
-/// Finds and decodes the first usable real DDS texture of the root.
-fn find_texture(root: &AssetRoot, report: &mut Vec<String>) -> Result<(WorldTexture, String), String> {
-    const DIRS: [&str; 6] = [
-        "textures/crete",
-        "textures/mtl",
-        "textures/detail",
-        "textures/terrain",
-        "textures/item",
-        "textures",
-    ];
-    let mut candidates: Vec<String> = Vec::new();
-    for dir in DIRS {
-        let Ok(entries) = root.list_dir(dir) else {
-            continue;
-        };
-        for name in entries {
-            if name.ends_with('/') {
-                continue;
-            }
-            let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".dds") {
-                continue;
-            }
-            if lower.starts_with('$')
-                || lower.contains("_bump")
-                || lower.contains("lmap")
-                || lower.contains("lods")
-                || lower.contains("_nm")
-                || lower.contains("_det")
-                || lower.contains("water")
-                || lower.contains("sky")
-            {
-                continue;
-            }
-            let path = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
-            if !candidates.contains(&path) {
-                candidates.push(path);
-            }
-        }
+/// Shared neutral stub texture drawn for materials whose base texture is not
+/// installed (or that have no usable shader entry): a flat light grey.
+fn stub_texture() -> WorldTexture {
+    const N: u32 = 8;
+    const GREY: u8 = 190;
+    let mut rgba8 = Vec::with_capacity((N * N * 4) as usize);
+    for _ in 0..N * N {
+        rgba8.extend_from_slice(&[GREY, GREY, GREY, 255]);
     }
-    if candidates.is_empty() {
-        return Err("no .dds candidates found under textures/".to_string());
+    WorldTexture {
+        width: N,
+        height: N,
+        rgba8,
     }
-    let mut tried = 0u32;
-    let mut skipped_flat = 0u32;
-    let mut skipped_bad = 0u32;
-    for path in candidates.iter().take(96) {
-        tried += 1;
-        let Ok(bytes) = root.read(path) else {
-            skipped_bad += 1;
-            continue;
-        };
-        let t = Instant::now();
-        let Ok(dds) = DdsFile::parse(&bytes) else {
-            skipped_bad += 1;
-            continue;
-        };
-        let (w, h) = (dds.width(), dds.height());
-        let Some(rgba) = dds.rgba8.as_ref() else {
-            skipped_bad += 1;
-            continue;
-        };
-        if w == 0 || h == 0 || w > 4096 || h > 4096 || rgba.len() != (w as usize) * (h as usize) * 4 {
-            skipped_bad += 1;
-            continue;
-        }
-        // Reject flat (single colour) images: they would make the screenshot
-        // statistics meaningless.
-        let mut min_l = 255u8;
-        let mut max_l = 0u8;
-        for px in rgba.chunks_exact(4).step_by(7) {
-            let l = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
-            min_l = min_l.min(l);
-            max_l = max_l.max(l);
-        }
-        if max_l.saturating_sub(min_l) < 8 {
-            skipped_flat += 1;
-            continue;
-        }
-        let decode_ms = t.elapsed().as_secs_f64() * 1000.0;
-        report.push(format!(
-            "texture: {path} — {}x{} {} ({} bytes file, rgba8 {} bytes, decode {:.1} ms){}",
-            w,
-            h,
-            dds.format_desc,
-            bytes.len(),
-            rgba.len(),
-            decode_ms,
-            dds.decode_note
-                .as_ref()
-                .map(|n| format!(" note: {n}"))
+}
+
+/// Index of the shared stub texture, created on first use.
+fn stub_texture_index(textures: &mut Vec<WorldTexture>, stub: &mut Option<u32>) -> u32 {
+    if let Some(i) = *stub {
+        return i;
+    }
+    let i = textures.len() as u32;
+    textures.push(stub_texture());
+    *stub = Some(i);
+    i
+}
+
+/// Decodes one DDS file of the asset root into a [`WorldTexture`] (first mip,
+/// RGBA8) and returns it with the format description of the file.
+///
+/// Refuses images that cannot be uploaded as an RGBA8 texture (no decoded
+/// pixels, empty, or larger than 4096 per side).
+fn decode_texture(root: &AssetRoot, path: &str) -> Result<(WorldTexture, String), String> {
+    const MAX_DIM: u32 = 4096;
+    let bytes = root.read(path).map_err(|e| format!("read: {e}"))?;
+    let mut dds = DdsFile::parse(&bytes).map_err(|e| format!("parse: {e}"))?;
+    let (w, h) = (dds.width(), dds.height());
+    let format_desc = dds.format_desc.clone();
+    let decode_note = dds.decode_note.clone();
+    let Some(rgba8) = dds.rgba8.take() else {
+        return Err(format!(
+            "no decoded pixels ({format_desc}){}",
+            decode_note
+                .map(|n| format!(": {n}"))
                 .unwrap_or_default()
         ));
-        report.push(format!(
-            "  texture candidates tried: {tried} of {} (bad {skipped_bad}, flat {skipped_flat})",
-            candidates.len()
-        ));
-        return Ok((
-            WorldTexture {
-                width: w,
-                height: h,
-                rgba8: rgba.clone(),
-            },
-            path.clone(),
+    };
+    if w == 0
+        || h == 0
+        || w > MAX_DIM
+        || h > MAX_DIM
+        || rgba8.len() != (w as usize) * (h as usize) * 4
+    {
+        return Err(format!(
+            "unusable image {w}x{h} ({} bytes, {format_desc})",
+            rgba8.len()
         ));
     }
-    Err(format!(
-        "no decodable non-flat DDS among {} candidates (bad {skipped_bad}, flat {skipped_flat})",
-        candidates.len()
+    Ok((
+        WorldTexture {
+            width: w,
+            height: h,
+            rgba8,
+        },
+        format_desc,
     ))
 }
 
-/// Loads a whole level (geometry + texture + camera focus) from an asset root.
+/// Loads a whole level (geometry, material textures + batches, camera focus)
+/// from an asset root.
 pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, String> {
     let t_all = Instant::now();
     let root = AssetRoot::open(root_path).map_err(|e| e.to_string())?;
@@ -625,19 +617,205 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     };
     let decode_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
+    // --- indices, grouped by material (base texture) ------------------------
     let t4 = Instant::now();
-    let mut indices = Vec::new();
+    let mut material_indices: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut visual_emitted: u64 = 0;
     if let Some(level) = &level_file {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
-        let (idx, _stats) = build_indices_from_visuals(&geom, level, &slots, &mut report);
-        indices = idx;
+        let (buckets, stats) = build_indices_by_material(&geom, level, &slots, &mut report);
+        material_indices = buckets;
+        visual_emitted = stats.emitted_indices;
     }
-    if indices.is_empty() {
+    if material_indices.values().all(|v| v.is_empty()) {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices_pairs");
         report.push("  no indices from visuals — pairing VB[i] with IB[i] directly".to_string());
-        indices = build_indices_from_pairs(&geom, &slots);
+        let idx = build_indices_from_pairs(&geom, &slots);
+        if !idx.is_empty() {
+            material_indices.clear();
+            material_indices.insert(String::new(), idx);
+        }
     }
     let index_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+    // --- material batches: one batch per texture -----------------------------
+    // Materials sharing one texture (including every material whose texture is
+    // not installed, all of which use the shared stub) are merged into a
+    // single batch, so the level is drawn with one draw call per texture.
+    let t5 = Instant::now();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut textures: Vec<WorldTexture> = Vec::new();
+    let mut batches: Vec<MaterialBatch> = Vec::new();
+    {
+        let _z = gwe_profiler::zone!("assets/load_level/textures");
+        let resolver = MaterialResolver::new(&root);
+        let mut stub: Option<u32> = None;
+        // Deterministic material order (the hash map iteration is not).
+        let mut keys: Vec<&String> = material_indices
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort();
+        // Texture identity -> indices of all material keys using it. `""` is
+        // the shared stub; everything else is the lowercase virtual path of
+        // the decoded DDS file (two names may resolve to one file).
+        let mut identity_texture: HashMap<String, u32> = HashMap::new();
+        let mut identity_indices: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut decoded_files = 0u32;
+        let mut decoded_bytes: u64 = 0;
+        let mut found = 0u32;
+        let mut missing = 0u32;
+        let mut decode_failed = 0u32;
+        let mut no_material = 0u32;
+        let mut formats: HashMap<String, u32> = HashMap::new();
+        for key in keys.iter().copied() {
+            let identity: String;
+            let tex_index: u32;
+            if key.is_empty() {
+                no_material += 1;
+                identity = String::new();
+                tex_index = stub_texture_index(&mut textures, &mut stub);
+            } else {
+                let resolved = resolver.resolve(key, &level_name);
+                match resolved.texture_path {
+                    Some(path) if resolved.exists => {
+                        let lower = path.to_ascii_lowercase();
+                        if let Some(&ti) = identity_texture.get(&lower) {
+                            found += 1;
+                            identity = lower;
+                            tex_index = ti;
+                        } else {
+                            match decode_texture(&root, &path) {
+                                Ok((tex, format_desc)) => {
+                                    let ti = textures.len() as u32;
+                                    decoded_files += 1;
+                                    decoded_bytes += tex.rgba8.len() as u64;
+                                    *formats.entry(format_desc).or_default() += 1;
+                                    found += 1;
+                                    textures.push(tex);
+                                    identity = lower.clone();
+                                    tex_index = ti;
+                                }
+                                Err(e) => {
+                                    decode_failed += 1;
+                                    if decode_failed <= 3 {
+                                        report.push(format!(
+                                            "  texture decode failed: '{key}' -> {path}: {e}"
+                                        ));
+                                    }
+                                    identity = String::new();
+                                    tex_index = stub_texture_index(&mut textures, &mut stub);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        missing += 1;
+                        identity = String::new();
+                        tex_index = stub_texture_index(&mut textures, &mut stub);
+                    }
+                }
+            }
+            identity_texture.entry(identity.clone()).or_insert(tex_index);
+            identity_indices
+                .entry(identity)
+                .or_default()
+                .extend_from_slice(&material_indices[key.as_str()]);
+        }
+        // Largest batches first (early Z), then by texture identity.
+        let mut identities: Vec<(String, u32)> = identity_indices
+            .iter()
+            .map(|(id, v)| (id.clone(), v.len() as u32))
+            .collect();
+        identities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (identity, count) in &identities {
+            let tex_index = identity_texture.get(identity).copied().unwrap_or(0);
+            let start = indices.len() as u32;
+            indices.extend_from_slice(&identity_indices[identity]);
+            batches.push(MaterialBatch {
+                index_start: start,
+                index_count: *count,
+                texture: tex_index,
+            });
+        }
+        let textures_ms = t5.elapsed().as_secs_f64() * 1000.0;
+        // The batching must not lose any triangle of the single-material path.
+        if visual_emitted > 0 && indices.len() as u64 != visual_emitted {
+            return Err(format!(
+                "level '{level_name}': material batching lost geometry ({} indices vs {} emitted by the visual path)",
+                indices.len(),
+                visual_emitted
+            ));
+        }
+        let (shader_entries, shader_valid) = level_file
+            .as_ref()
+            .map(|l| (l.shader_entries.len(), l.valid_shader_count()))
+            .unwrap_or((0, 0));
+        let mut fmt_list: Vec<String> = formats
+            .iter()
+            .map(|(f, n)| format!("{f} x{n}"))
+            .collect();
+        fmt_list.sort();
+        report.push(format!(
+            "materials: {} shader entries ({} non-empty), {} material keys -> {} batches (one per texture), {} indices (single-material visual path emitted {})",
+            shader_entries,
+            shader_valid,
+            keys.len(),
+            batches.len(),
+            indices.len(),
+            visual_emitted
+        ));
+        report.push(format!(
+            "textures: {} uploaded ({} DDS files decoded, {:.1} MB rgba8) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub | formats [{}] | resolve+decode+upload {:.1} ms",
+            textures.len(),
+            decoded_files,
+            decoded_bytes as f64 / (1024.0 * 1024.0),
+            keys.len(),
+            found,
+            missing,
+            decode_failed,
+            no_material,
+            fmt_list.join(", "),
+            textures_ms
+        ));
+        log::info!(
+            "level '{level_name}': {} shader entries, {} material keys -> {} batches, {} indices, {} textures uploaded ({} DDS, {:.1} MB), {:.1} ms",
+            shader_entries,
+            keys.len(),
+            batches.len(),
+            indices.len(),
+            textures.len(),
+            decoded_files,
+            decoded_bytes as f64 / (1024.0 * 1024.0),
+            textures_ms
+        );
+        let unresolved = missing + decode_failed + no_material;
+        if unresolved > 0 {
+            log::warn!(
+                "level '{level_name}': {} of {} material textures unresolved ({} found/decoded, {} missing, {} decode failed, {} without shader) — the shared neutral stub is drawn for them",
+                unresolved,
+                keys.len(),
+                found,
+                missing,
+                decode_failed,
+                no_material
+            );
+        }
+    }
+    let textures_total_ms = t5.elapsed().as_secs_f64() * 1000.0;
+    debug_assert!(!textures.is_empty() || batches.is_empty());
+    // Primary texture: the largest decoded one (single-texture fallback).
+    let mut primary = 0usize;
+    let mut primary_area = 0u64;
+    for (i, t) in textures.iter().enumerate() {
+        let area = t.width as u64 * t.height as u64;
+        if area > primary_area {
+            primary_area = area;
+            primary = i;
+        }
+    }
+    let texture = textures.get(primary).cloned().unwrap_or_else(stub_texture);
 
     let mesh = WorldMesh { vertices, indices };
     if mesh.is_empty() {
@@ -648,7 +826,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         ));
     }
     report.push(format!(
-        "world mesh: {} vertices, {} indices ({} triangles) | decode {decode_ms:.1} ms, indices {index_ms:.1} ms",
+        "world mesh: {} vertices, {} indices ({} triangles) | decode {decode_ms:.1} ms, indices {index_ms:.1} ms, materials {textures_total_ms:.1} ms",
         mesh.vertex_count(),
         mesh.indices.len(),
         mesh.triangle_count()
@@ -661,6 +839,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         ));
     }
     drop(geom);
+    drop(material_indices);
     drop(level_file);
 
     // --- level.cform (AABB for the camera) ---------------------------------
@@ -714,12 +893,6 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         focus.center.x, focus.center.y, focus.center.z, focus.radius
     ));
 
-    // --- texture -----------------------------------------------------------
-    let (texture, _tex_path) = {
-        let _z = gwe_profiler::zone!("assets/load_level/texture");
-        find_texture(&root, &mut report)?
-    };
-
     report.push(format!(
         "level load done: {:.1} ms total (CPU)",
         t_all.elapsed().as_secs_f64() * 1000.0
@@ -728,6 +901,8 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         level_name,
         mesh,
         texture,
+        textures,
+        batches,
         focus,
         report,
     })
@@ -804,5 +979,131 @@ mod tests {
         insert_interval(&mut c, 0, 3);
         insert_interval(&mut c, 2, 7);
         assert_eq!(c, vec![(0, 9)]);
+    }
+
+    #[test]
+    fn stub_texture_is_a_valid_neutral_image() {
+        let t = stub_texture();
+        assert!(t.is_valid());
+        assert_eq!(t.rgba8.len(), (t.width * t.height * 4) as usize);
+        // Every pixel is the same neutral grey with full alpha.
+        for px in t.rgba8.chunks_exact(4) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    fn test_shader_entries() -> Vec<gwe_assets_xray::LevelShader> {
+        vec![
+            gwe_assets_xray::LevelShader::parse(0, ""),
+            gwe_assets_xray::LevelShader::parse(1, "default/crete\\crete_a,lmap#1_1"),
+            gwe_assets_xray::LevelShader::parse(2, "def_vertex/mtl\\tile_b"),
+            gwe_assets_xray::LevelShader::parse(3, "default/lmap#2_1"),
+        ]
+    }
+
+    fn test_visual(
+        shader_id: u16,
+        index_base: u32,
+        index_count: u32,
+    ) -> gwe_assets_xray::LevelVisual {
+        use gwe_assets_xray::ogf::OgfBufferRef;
+        use gwe_assets_xray::{OgfFile, OgfGeomContainer};
+        gwe_assets_xray::LevelVisual {
+            vtype: 1,
+            shader_id,
+            vertex_count: 3,
+            index_count,
+            container: Some(OgfGeomContainer {
+                vertex: OgfBufferRef {
+                    id: 0,
+                    base: 0,
+                    count: 6,
+                },
+                index: OgfBufferRef {
+                    id: 0,
+                    base: index_base,
+                    count: index_count,
+                },
+            }),
+            swi_count: 0,
+            ogf: OgfFile::default(),
+        }
+    }
+
+    #[test]
+    fn material_keys_come_from_the_shader_base_texture() {
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            ..Default::default()
+        };
+        let key = |id: u16| {
+            let v = test_visual(id, 0, 3);
+            visual_material_key(&level, &v)
+        };
+        assert_eq!(key(1).as_deref(), Some("crete\\crete_a"));
+        assert_eq!(key(2).as_deref(), Some("mtl\\tile_b"));
+        // Reserved entry 0, missing entries and lightmap-only entries have no
+        // usable base texture and fall back to the shared stub.
+        assert_eq!(key(0), None);
+        assert_eq!(key(3), None);
+        assert_eq!(key(99), None);
+    }
+
+    #[test]
+    fn indices_are_grouped_by_material_without_losing_triangles() {
+        // One VB slot (6 vertices) and two index buffers: ib0 has two
+        // triangles, visuals reference the same range twice (duplicate).
+        let geom = LevelGeom {
+            vertex_buffers: Vec::new(),
+            index_buffers: vec![
+                gwe_assets_xray::GeomIndexBuffer {
+                    index_count: 6,
+                    raw: [0u16, 1, 2, 1, 2, 0]
+                        .iter()
+                        .flat_map(|i| i.to_le_bytes())
+                        .collect(),
+                },
+                gwe_assets_xray::GeomIndexBuffer {
+                    index_count: 6,
+                    raw: [0u16, 2, 1, 0, 1, 2]
+                        .iter()
+                        .flat_map(|i| i.to_le_bytes())
+                        .collect(),
+                },
+            ],
+            ..Default::default()
+        };
+        let slots = vec![Some(VbSlot {
+            base: 100,
+            count: 6,
+        })];
+        let mut visuals = vec![
+            // shader 1 (crete_a): ib0 triangle 0
+            test_visual(1, 0, 3),
+            // shader 2 (tile_b): ib0 triangle 1
+            test_visual(2, 3, 3),
+            // shader 2 again: same range as the very first visual -> skipped
+            test_visual(2, 0, 3),
+            // shader 0 (no shader): ib1 triangle 0 -> stub bucket
+            test_visual(0, 0, 3),
+        ];
+        // Point the last visual at ib1 through a different container index.
+        visuals[3].container.as_mut().unwrap().index.id = 1;
+        let level = LevelFile {
+            shader_entries: test_shader_entries(),
+            visuals,
+            ..Default::default()
+        };
+        let mut report = Vec::new();
+        let (buckets, stats) = build_indices_by_material(&geom, &level, &slots, &mut report);
+        assert_eq!(stats.emitted_indices, 9, "three triangles emitted");
+        assert_eq!(buckets[&"crete\\crete_a".to_string()], vec![100, 101, 102]);
+        assert_eq!(buckets[&"mtl\\tile_b".to_string()], vec![101, 102, 100]);
+        // ib1 triangle [0,2,1] belongs to the visuals without a shader ("").
+        assert_eq!(buckets[&String::new()], vec![100, 102, 101]);
+        let total: usize = buckets.values().map(|v| v.len()).sum();
+        assert_eq!(total as u64, stats.emitted_indices);
     }
 }

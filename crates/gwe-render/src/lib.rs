@@ -20,7 +20,8 @@ pub use view::{
     ViewPriority, ViewTarget,
 };
 pub use world::{
-    ViewFocus, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
+    MaterialBatch, ViewFocus, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS,
+    WORLD_VERTEX_STRIDE,
 };
 pub use skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,

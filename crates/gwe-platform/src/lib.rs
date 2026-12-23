@@ -13,7 +13,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
-pub use input::{InputEvent, Key, MouseButton};
+pub use input::{InputEvent, Key, MouseButton, WHEEL_PIXELS_PER_LINE};
 
 /// Parameters for creating the application window. Sizes are in physical
 /// pixels so screenshots are reproducible regardless of DPI scaling.
@@ -66,6 +66,28 @@ pub trait Window: HasWindowHandle + HasDisplayHandle + Send + Sync {
     fn request_close(&self);
     fn is_close_requested(&self) -> bool;
     fn set_title(&self, title: &str);
+
+    /// Requests cursor capture for first-person / free-look input.
+    ///
+    /// `captured = true` hides the cursor and grabs/locks it to the window
+    /// (adapters fall back to a confined grab when locking is unsupported and
+    /// log a warning when no grab works); `captured = false` releases the grab
+    /// and shows the cursor again.
+    ///
+    /// Adapters that support capture auto-release it when the window loses
+    /// keyboard focus (Alt+Tab, etc.) and report the state change through
+    /// [`InputEvent::CursorCaptureChanged`]; the capture is not restored
+    /// automatically when focus returns.
+    ///
+    /// Default implementation is a no-op for adapters without capture support.
+    fn set_cursor_capture(&self, _captured: bool) {}
+
+    /// Returns whether the cursor is currently captured (hidden and grabbed).
+    ///
+    /// Defaults to `false` for adapters without capture support.
+    fn is_cursor_captured(&self) -> bool {
+        false
+    }
 }
 
 /// Reference-counted window owned by the adapter and lent to the application.
@@ -95,6 +117,14 @@ impl SharedWindow {
 
     pub fn request_close(&self) {
         self.0.request_close();
+    }
+
+    pub fn set_cursor_capture(&self, captured: bool) {
+        self.0.set_cursor_capture(captured);
+    }
+
+    pub fn is_cursor_captured(&self) -> bool {
+        self.0.is_cursor_captured()
     }
 }
 

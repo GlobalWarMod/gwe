@@ -81,14 +81,45 @@ impl WorldTexture {
     }
 }
 
+/// One material batch of a [`WorldMesh`]: an index range drawn with a single
+/// texture out of the texture list passed together with the mesh.
+///
+/// Batches of one level may cover the shared index buffer in any order; the
+/// renderer keeps the given order (callers normally sort them by `texture`
+/// and lay their index ranges out contiguously per material).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MaterialBatch {
+    /// First index (element of [`WorldMesh::indices`]) of this batch.
+    pub index_start: u32,
+    /// Number of indices of this batch (a multiple of 3 for triangle lists).
+    pub index_count: u32,
+    /// Index into the texture list passed with the mesh.
+    pub texture: u32,
+}
+
+impl MaterialBatch {
+    /// Checks that the range lies inside an index buffer of `index_len`
+    /// indices and points at an existing texture of `texture_count`.
+    pub fn is_valid_for(&self, index_len: usize, texture_count: usize) -> bool {
+        self.index_count > 0
+            && (self.index_start as usize) + (self.index_count as usize) <= index_len
+            && (self.texture as usize) < texture_count
+    }
+}
+
 /// Summary of what the renderer uploaded for the world mesh.
 #[derive(Clone, Debug, Default)]
 pub struct WorldStats {
     pub vertices: u32,
     pub indices: u32,
     pub triangles: u32,
+    /// Size of the largest uploaded material texture (the "primary" one).
     pub texture_width: u32,
     pub texture_height: u32,
+    /// Number of distinct material textures uploaded for this mesh.
+    pub textures: u32,
+    /// Number of material batches (one draw call per batch and view).
+    pub batches: u32,
 }
 
 /// Camera focus of a scene: a world-space centre and its characteristic radius
@@ -168,5 +199,23 @@ mod tests {
             rgba8: vec![0u8; 15],
         };
         assert!(!bad.is_valid());
+    }
+
+    #[test]
+    fn material_batch_ranges() {
+        let b = MaterialBatch {
+            index_start: 6,
+            index_count: 12,
+            texture: 1,
+        };
+        assert!(b.is_valid_for(18, 2));
+        assert!(!b.is_valid_for(17, 2), "range past the index buffer");
+        assert!(!b.is_valid_for(18, 1), "texture index out of range");
+        let empty = MaterialBatch {
+            index_start: 0,
+            index_count: 0,
+            texture: 0,
+        };
+        assert!(!empty.is_valid_for(18, 2), "empty batch is invalid");
     }
 }

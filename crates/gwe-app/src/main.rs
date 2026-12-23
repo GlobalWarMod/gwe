@@ -337,8 +337,14 @@ fn print_summary(
     }
     if let Some(w) = renderer.world_stats() {
         println!(
-            "world: {} vertices | {} indices | {} triangles | texture {}x{}",
-            w.vertices, w.indices, w.triangles, w.texture_width, w.texture_height
+            "world: {} vertices | {} indices | {} triangles | {} material batches | {} textures (largest {}x{})",
+            w.vertices,
+            w.indices,
+            w.triangles,
+            w.batches,
+            w.textures,
+            w.texture_width,
+            w.texture_height
         );
     }
     if let Some(s) = renderer.skinned_stats() {
@@ -360,11 +366,12 @@ fn print_summary(
         );
     }
     println!(
-        "frames: {} | avg frame CPU {:.3} ms | avg encode CPU (max view chain) {:.3} ms | avg submit {:.3} ms | wall {:.1} ms ({:.1} FPS)",
+        "frames: {} | avg frame CPU {:.3} ms | avg encode CPU (max view chain) {:.3} ms | avg submit {:.3} ms | avg draw calls {:.1} | wall {:.1} ms ({:.1} FPS)",
         frames_done,
         stats.avg_frame_cpu_ms,
         stats.avg_encode_cpu_ms,
         stats.avg_submit_ms,
+        stats.avg_draw_calls,
         wall_ms,
         if wall_ms > 0.0 { frames_done as f64 * 1000.0 / wall_ms } else { 0.0 }
     );
@@ -379,8 +386,9 @@ fn print_summary(
 // Headless mode
 // ---------------------------------------------------------------------------
 
-/// Uploads the decoded level mesh/texture into the renderer and reports the
-/// upload time. Returns the camera focus of the uploaded level.
+/// Uploads the decoded level mesh, its material batches and textures into the
+/// renderer and reports the upload time. Returns the camera focus of the
+/// uploaded level.
 fn upload_level(
     renderer: &mut Renderer,
     assets: &level::LevelAssets,
@@ -388,24 +396,28 @@ fn upload_level(
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
     let stats = renderer
-        .set_world(&assets.mesh, &assets.texture)
+        .set_world_batches(&assets.mesh, &assets.textures, &assets.batches)
         .map_err(rerr)?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "world upload: {} vertices, {} indices ({} triangles), texture {}x{} | GPU upload {:.1} ms",
+        "world upload: {} vertices, {} indices ({} triangles), {} batches, {} material textures (largest {}x{}) | GPU upload {:.1} ms",
         stats.vertices,
         stats.indices,
         stats.triangles,
+        stats.batches,
+        stats.textures,
         stats.texture_width,
         stats.texture_height,
         ms
     );
     log::info!(
-        "world '{}' uploaded to GPU in {:.1} ms: {} vertices, {} indices, texture {}x{}",
+        "world '{}' uploaded to GPU in {:.1} ms: {} vertices, {} indices, {} batches, {} textures (largest {}x{})",
         assets.level_name,
         ms,
         stats.vertices,
         stats.indices,
+        stats.batches,
+        stats.textures,
         stats.texture_width,
         stats.texture_height
     );
@@ -826,6 +838,7 @@ fn main() {
             Ok(loaded) => {
                 for line in &loaded.report {
                     println!("  {line}");
+                    log::info!("{line}");
                 }
                 assets = Some(Arc::new(loaded));
             }
