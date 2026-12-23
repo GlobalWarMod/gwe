@@ -14,6 +14,7 @@
 | [06-roadmap.md](06-roadmap.md) | Фазы 0–5, спайки S1–S10, критерии выхода, риски, ближайшие шаги |
 | [07-decisions.md](07-decisions.md) | §1 принятые решения (R1–R10, D1–D9); §2 оставшиеся вопросы (D5, D8a, D7, D10–D16); §3 факты |
 | [08-scripting.md](08-scripting.md) | Скрипты и моды: сравнение LuaJIT/Luau/WASM/QuickJS/Rhai, рекомендация LuaJIT через `mlua` без LuaBind, MT-модель (потоки/события), спайк S10 |
+| [09-profiling.md](09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги: рубежи off (feature `tracy` + `ProfileMode`), `gwe-profiler`, GPU-таймеры в RHI, покрытие зон, CLI, критерии приёмки |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

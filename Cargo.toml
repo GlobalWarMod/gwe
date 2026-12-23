@@ -25,6 +25,7 @@ members = [
     "crates/gwe-anim",
     "crates/gwe-ui",
     "crates/gwe-app",
+    "crates/gwe-profiler",
     "crates/gwe-contract-tests"
 ]
 

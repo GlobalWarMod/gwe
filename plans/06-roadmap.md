@@ -22,6 +22,7 @@ NPC; «слишком старое» железо не поддерживаем;
 | S8. GL-бэкенд | wgpu `gles`/`angle`: тот же тест, что S1 (проверка редакции B1) | оценка редакции B |
 | S9. Мультикамера (R9) | основной вид + off-screen вид (3D-прицел) + вид назад: параллельная запись `CommandEncoder` (проверить `parallel_encoding` на DX12/VK/Metal/GL), замер CPU-вклада вторичных видов в ms основного кадра | дизайн `RenderView` подтверждён/скорректирован |
 | S10. Скрипты | `mlua`: LuaJIT vs Luau: 100k вызовов C→Lua→C, 10k колбэков/тик, 4–8 VM параллельно, userdata-классы, лимиты | **решение D5** |
+| S11. Профилирование (D18) | `gwe-profiler`: `zone!`/TLS-метрики, CLI `--profile <off|metrics|tracy|all>`/`--metrics-out`/`--log-level`, Tracy за feature `tracy`; GPU-тайминги через контракт `gwe-rhi` + метки пассов/видов в FrameGraph; замер overhead «off» и таблицы CPU/GPU на реальном уровне (см. [09-profiling.md](09-profiling.md)) | отчёт CPU/GPU-метрик, zero-cost off подтверждён |
 
 **Выход фазы:** решения D4/D5 (остальные приняты); бенч-цифры S1–S10; каркас cargo-workspace с
 контрактными крейтами и адаптерами ([03](03-architecture.md) §2–3).

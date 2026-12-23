@@ -223,3 +223,22 @@ API, язык по [08](08-scripting.md) (D5), ассеты — только ф�
 - Не пишем в `gamedata` (кэши — `appdata`).
 - Не смешиваем рендер-поток и владельца мира: только через снапшот `RenderScene`.
 - Не тащим конкретную технологию в ядро: всё заменяемое — за контрактом с тест-китом.
+
+## 12. Наблюдаемость, метрики, профилирование (требование D18, см. [09](09-profiling.md))
+
+- **Всё отладочное выключено по умолчанию и включается ключом/cvar**; в проде цена — ноль/шум:
+  compile-time Cargo feature `tracy` (прод-сборка без неё = без символов Tracy) + runtime
+  `ProfileMode::{Off, Metrics, Tracy, All}` (в `Off` зона — один предсказуемый
+  `if !enabled { return }`, без часов/аллокаций/локов; GPU-таймеры не создаются).
+- **Крейт `gwe-profiler`:** `zone!`/RAII-зоны, TLS-сбор (без локов на зону), раз в кадр — слияние и
+  агрегаты (calls/avg/p50/p95/max), `frame_mark!`, JSON/CSV-выгрузка `--metrics-out`, Tracy-бэкенд за
+  feature, опциональные GPU-зоны Tracy/plots.
+- **GPU-тайминги — в контракте `gwe-rhi`**: `Capabilities.gpu_timestamps` + `GpuTimers`
+  (`write_timestamp` в энкодере, `resolve` + неблокирующий readback кадра N-1/N-2). FrameGraph ставит
+  метки на границах пассов и видов (метки ограничены бюджетом на кадр), отчёт «GPU pass × view: ms».
+- **Покрытие зонами:** кадр/симуляция/системы, задачи пула, рендер (build/encode/submit/present по
+  видам + GPU-пассы), RHI-адаптер, ассеты (open/parse/decode/upload), физика (step/characters/raycast/
+  build), GOAP/ИИ, скрипты, звук (callback).
+- **Логи:** уровень через `--log-level`/`RUST_LOG`; в горячих циклах — никаких debug/trace логов.
+- **CLI:** `--profile <off|metrics|tracy|all>` (default `off`), `--metrics-out <path>`, `--log-level`;
+  в будущем — cvar-реестр (`gwe_profile`, `gwe_metrics_out`, `gwe_gpu_timings`) на лету из консоли.
