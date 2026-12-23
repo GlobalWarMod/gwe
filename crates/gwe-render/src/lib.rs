@@ -6,6 +6,7 @@ pub mod framegraph;
 pub mod renderer;
 pub mod scene;
 pub mod shaders;
+pub mod skinned;
 pub mod view;
 pub mod world;
 
@@ -20,4 +21,7 @@ pub use view::{
 };
 pub use world::{
     ViewFocus, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
+};
+pub use skinned::{
+    SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };

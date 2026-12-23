@@ -85,6 +85,9 @@ fn to_wgpu_buffer_usage(u: BufferUsage) -> wgpu::BufferUsages {
     if u.contains(BufferUsage::COPY_DST) {
         out |= wgpu::BufferUsages::COPY_DST;
     }
+    if u.contains(BufferUsage::STORAGE) {
+        out |= wgpu::BufferUsages::STORAGE;
+    }
     out
 }
 
@@ -565,6 +568,20 @@ impl Device for WgpuDevice {
         for e in &desc.entries {
             let resource = match &e.resource {
                 rhi::BindingResource::UniformBuffer {
+                    buffer,
+                    offset,
+                    size,
+                } => {
+                    let b = buffer
+                        .backend::<WgpuBuffer>()
+                        .ok_or_else(|| RhiError::Backend("buffer from another adapter".into()))?;
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &b.0,
+                        offset: *offset,
+                        size: NonZeroU64::new(*size),
+                    })
+                }
+                rhi::BindingResource::StorageBuffer {
                     buffer,
                     offset,
                     size,

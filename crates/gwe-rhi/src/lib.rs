@@ -457,6 +457,10 @@ impl BufferUsage {
     pub const UNIFORM: BufferUsage = BufferUsage(1 << 2);
     pub const COPY_SRC: BufferUsage = BufferUsage(1 << 3);
     pub const COPY_DST: BufferUsage = BufferUsage(1 << 4);
+    /// Read-only storage buffer (shader `var<storage, read>`): bind via
+    /// [`BindingResource::StorageBuffer`] to a
+    /// [`BindingType::StorageBufferReadOnly`] slot.
+    pub const STORAGE: BufferUsage = BufferUsage(1 << 5);
 
     pub fn contains(self, other: BufferUsage) -> bool {
         (self.0 & other.0) == other.0
@@ -693,6 +697,12 @@ pub struct BindGroupLayoutDesc {
 #[derive(Clone, Debug)]
 pub enum BindingResource {
     UniformBuffer {
+        buffer: Buffer,
+        offset: u64,
+        size: u64,
+    },
+    /// Read-only storage buffer (`BindingType::StorageBufferReadOnly`).
+    StorageBuffer {
         buffer: Buffer,
         offset: u64,
         size: u64,

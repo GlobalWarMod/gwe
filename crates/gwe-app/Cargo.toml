@@ -21,7 +21,9 @@ gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
 gwe-render = { path = "../gwe-render" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-anim = { path = "../gwe-anim" }
 gwe-profiler = { path = "../gwe-profiler" }
+glam = "0.34"
 log = "0.4"
 env_logger = "0.11"
 png = "0.18"

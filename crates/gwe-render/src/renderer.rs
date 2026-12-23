@@ -25,10 +25,16 @@ use crate::scene::{
     checker_texture_rgba8, cube_mesh, ground_transform, scene_objects, DEPTH_FORMAT,
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
-use crate::shaders::{QUAD_WGSL, SCENE_WGSL};
+use crate::shaders::{QUAD_WGSL, SCENE_WGSL, SKINNED_WGSL};
+use crate::skinned::{
+    SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
+};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
 
+/// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
+const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
+/// Clear colour of every view (near-black blue).
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 
 /// GPU timestamp slots reserved per view: start mark, mark after pass 0, mark
@@ -196,6 +202,29 @@ struct WorldGpu {
     bind_groups: Vec<BindGroup>,
 }
 
+/// GPU side of the skinned mesh and its instances (see
+/// [`Renderer::set_skinned_mesh`] / [`Renderer::set_skinned_instances`]).
+struct SkinnedGpu {
+    vb: Buffer,
+    ib: Buffer,
+    vertex_count: u32,
+    index_count: u32,
+    bones: u32,
+    texture_width: u32,
+    texture_height: u32,
+    /// Per-view `view_proj + identity model` uniform buffers (group 0).
+    view_uniforms: Vec<Buffer>,
+    /// Per-view group 0 bind groups (view uniform + albedo texture + sampler).
+    view_bind_groups: Vec<BindGroup>,
+    /// Per-instance `model + tint` uniform buffers (group 1, 80 bytes).
+    instance_uniforms: Vec<Buffer>,
+    /// Per-instance skinning palette storage buffers (group 1,
+    /// `bones * SKIN_MATRIX_BYTES` bytes).
+    palettes: Vec<Buffer>,
+    /// Per-instance group 1 bind groups (uniform + palette).
+    instance_bind_groups: Vec<BindGroup>,
+}
+
 struct ViewEncoded {
     #[allow(dead_code)]
     view_index: usize,
@@ -244,11 +273,18 @@ pub struct Renderer {
     /// Same vertex/fragment code as `scene_pipeline`, but double-sided: X-Ray
     /// level geometry is D3D9-compiled and its winding is not re-validated.
     world_pipeline: Pipeline,
+    /// Layout of the per-instance skinned bind group (instance uniform +
+    /// skinning palette storage buffer).
+    skin_layout: BindGroupLayout,
+    /// Pipeline of skinned meshes (GPU vertex skinning, 4 influences).
+    skin_pipeline: Pipeline,
     world_sampler: Sampler,
     quad_pipelines: HashMap<Format, Pipeline>,
 
     /// Optional static world geometry (real level) drawn in every view.
     world: Option<WorldGpu>,
+    /// Optional skinned mesh + instances drawn in the scene pass of every view.
+    skinned: Option<SkinnedGpu>,
     view_targets: Vec<ViewTargetGpu>,
     view_objects: Vec<Vec<ObjectGpu>>,
     object_models: Vec<Mat4>,
@@ -326,6 +362,25 @@ impl Renderer {
         };
         let scene_layout = make_layout("scene-layout")?;
         let quad_layout = make_layout("quad-layout")?;
+        // Skinned instances: binding 0 = instance uniform (model + tint),
+        // binding 1 = read-only storage buffer holding the bone palette.
+        let skin_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "skin-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    // Used in the vertex shader (model matrix) and the fragment
+                    // shader (tint).
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::StorageBufferReadOnly,
+                },
+            ],
+        })?;
 
         // --- shaders --------------------------------------------------------
         let scene_shader: Shader = device.create_shader(&ShaderDesc {
@@ -335,6 +390,10 @@ impl Renderer {
         let quad_shader = device.create_shader(&ShaderDesc {
             label: "quad.wgsl".to_string(),
             source: ShaderSource::Wgsl(QUAD_WGSL.to_string()),
+        })?;
+        let skin_shader = device.create_shader(&ShaderDesc {
+            label: "skinned.wgsl".to_string(),
+            source: ShaderSource::Wgsl(SKINNED_WGSL.to_string()),
         })?;
 
         // --- scene pipeline -------------------------------------------------
@@ -454,6 +513,65 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: scene_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: OFFSCREEN_COLOR_FORMAT,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
+        // --- skinned pipeline (GPU vertex skinning, double-sided) ------------
+        let skin_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "skin-pipeline".to_string(),
+            layout: vec![scene_layout.clone(), skin_layout.clone()],
+            vertex: VertexState {
+                shader: skin_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: skin_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
                     format: OFFSCREEN_COLOR_FORMAT,
@@ -735,9 +853,12 @@ impl Renderer {
             quad_layout,
             scene_pipeline,
             world_pipeline,
+            skin_layout,
+            skin_pipeline,
             world_sampler,
             quad_pipelines,
             world: None,
+            skinned: None,
             view_targets,
             view_objects,
             object_models,
@@ -913,6 +1034,258 @@ impl Renderer {
             triangles: w.index_count / 3,
             texture_width: w.texture_width,
             texture_height: w.texture_height,
+        })
+    }
+
+    /// Uploads a skinned (skeleton-bound) mesh and its albedo texture.
+    ///
+    /// The GPU blends up to 4 bone influences per vertex from a per-instance
+    /// skinning palette (`global * inverse(bind)` matrices); nothing is drawn
+    /// until [`Renderer::set_skinned_instances`] supplies at least one
+    /// instance. Instances are drawn in the scene pass of every view right
+    /// after the world mesh, so their cost is part of that view's `Scene` GPU
+    /// pass. An empty/invalid mesh is reported as an error (never a panic).
+    pub fn set_skinned_mesh(
+        &mut self,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+    ) -> Result<SkinnedStats, RhiError> {
+        let _z = gwe_profiler::zone!("render/skinned_upload");
+        mesh.validate().map_err(RhiError::Backend)?;
+        if !texture.is_valid() {
+            return Err(RhiError::Backend(format!(
+                "skinned texture is invalid: {}x{} with {} bytes",
+                texture.width,
+                texture.height,
+                texture.rgba8.len()
+            )));
+        }
+        let vertex_count = mesh.vertices.len() as u32;
+        let index_count = mesh.indices.len() as u32;
+
+        // --- vertex / index buffers -----------------------------------------
+        let vb_bytes = mesh.pack_vertices();
+        let vb = self.device.create_buffer(&BufferDesc::new(
+            "skinned-vb",
+            vb_bytes.len() as u64,
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        self.device.write_buffer(&vb, 0, &vb_bytes);
+        let mut ib_bytes: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 4);
+        for idx in &mesh.indices {
+            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let ib = self.device.create_buffer(&BufferDesc::new(
+            "skinned-ib",
+            ib_bytes.len() as u64,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))?;
+        self.device.write_buffer(&ib, 0, &ib_bytes);
+
+        // --- texture ---------------------------------------------------------
+        let tex = self.device.create_texture_with_data(
+            &TextureDesc::new(
+                "skinned-texture",
+                texture.width,
+                texture.height,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &texture.rgba8,
+        )?;
+
+        // --- per-view group 0 (view_proj + texture + sampler) ----------------
+        let mut view_uniforms = Vec::with_capacity(self.views.len());
+        let mut view_bind_groups = Vec::with_capacity(self.views.len());
+        for vi in 0..self.views.len() {
+            let uniform = self.device.create_buffer(&BufferDesc::new(
+                &format!("view{vi}-skin-uniform"),
+                128,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("view{vi}-skin-bg0"),
+                layout: self.scene_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: 128,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.world_sampler.clone()),
+                    },
+                ],
+            })?;
+            view_uniforms.push(uniform);
+            view_bind_groups.push(bind_group);
+        }
+
+        let stats = SkinnedStats {
+            vertices: vertex_count,
+            indices: index_count,
+            triangles: index_count / 3,
+            bones: mesh.bone_count,
+            instances: 0,
+            texture_width: texture.width,
+            texture_height: texture.height,
+        };
+        log::info!(
+            "renderer: skinned mesh uploaded: {} vertices (stride {}B), {} indices ({} triangles), {} bones, texture {}x{}",
+            stats.vertices,
+            SKIN_VERTEX_STRIDE,
+            stats.indices,
+            stats.triangles,
+            stats.bones,
+            stats.texture_width,
+            stats.texture_height
+        );
+        self.skinned = Some(SkinnedGpu {
+            vb,
+            ib,
+            vertex_count,
+            index_count,
+            bones: mesh.bone_count,
+            texture_width: texture.width,
+            texture_height: texture.height,
+            view_uniforms,
+            view_bind_groups,
+            instance_uniforms: Vec::new(),
+            palettes: Vec::new(),
+            instance_bind_groups: Vec::new(),
+        });
+        Ok(stats)
+    }
+
+    /// Uploads the per-instance data of the skinned mesh set by
+    /// [`Renderer::set_skinned_mesh`]: the instance transform, albedo tint and
+    /// the bone palette (one skin matrix per bone, padded with identity /
+    /// truncated to the mesh's `bone_count`).
+    ///
+    /// Call once per frame before [`Renderer::frame`]; an empty slice disables
+    /// all instances (the mesh stays uploaded).
+    pub fn set_skinned_instances(
+        &mut self,
+        instances: &[SkinnedInstance<'_>],
+    ) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/skinned_update");
+        let Some(skinned) = self.skinned.as_mut() else {
+            return Err(RhiError::Backend(
+                "set_skinned_instances: no skinned mesh uploaded".to_string(),
+            ));
+        };
+        for (i, inst) in instances.iter().enumerate() {
+            if inst.skin.len() > SKIN_MAX_BONES {
+                return Err(RhiError::Backend(format!(
+                    "skinned instance {i} has {} palette matrices, the limit is {SKIN_MAX_BONES}",
+                    inst.skin.len()
+                )));
+            }
+        }
+        let bones = skinned.bones as usize;
+        let palette_bytes = (bones * SKIN_MATRIX_BYTES) as u64;
+
+        // (Re)create the per-instance buffers and bind groups on a count change.
+        if skinned.palettes.len() != instances.len() {
+            let mut instance_uniforms = Vec::with_capacity(instances.len());
+            let mut palettes = Vec::with_capacity(instances.len());
+            let mut instance_bind_groups = Vec::with_capacity(instances.len());
+            for i in 0..instances.len() {
+                let uniform = self.device.create_buffer(&BufferDesc::new(
+                    &format!("skin-inst{i}-uniform"),
+                    SKIN_INSTANCE_UNIFORM_BYTES,
+                    BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                ))?;
+                let palette = self.device.create_buffer(&BufferDesc::new(
+                    &format!("skin-inst{i}-palette"),
+                    palette_bytes,
+                    BufferUsage::STORAGE | BufferUsage::COPY_DST,
+                ))?;
+                let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                    label: format!("skin-inst{i}-bg1"),
+                    layout: self.skin_layout.clone(),
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: uniform.clone(),
+                                offset: 0,
+                                size: SKIN_INSTANCE_UNIFORM_BYTES,
+                            },
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::StorageBuffer {
+                                buffer: palette.clone(),
+                                offset: 0,
+                                size: palette_bytes,
+                            },
+                        },
+                    ],
+                })?;
+                instance_uniforms.push(uniform);
+                palettes.push(palette);
+                instance_bind_groups.push(bind_group);
+            }
+            skinned.instance_uniforms = instance_uniforms;
+            skinned.palettes = palettes;
+            skinned.instance_bind_groups = instance_bind_groups;
+        }
+
+        // Upload the per-instance transforms and skinning palettes.
+        let mut palette_scratch: Vec<u8> = Vec::with_capacity(palette_bytes as usize);
+        for (i, inst) in instances.iter().enumerate() {
+            let mut uniform = [0u8; SKIN_INSTANCE_UNIFORM_BYTES as usize];
+            let model = inst.model.to_cols_array();
+            for c in 0..16 {
+                uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
+            }
+            for c in 0..4 {
+                uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&inst.tint[c].to_le_bytes());
+            }
+            self.device
+                .write_buffer(&skinned.instance_uniforms[i], 0, &uniform);
+            palette_scratch.clear();
+            for b in 0..bones {
+                let cols = inst
+                    .skin
+                    .get(b)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY)
+                    .to_cols_array();
+                for c in cols {
+                    palette_scratch.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            self.device
+                .write_buffer(&skinned.palettes[i], 0, &palette_scratch);
+        }
+        Ok(())
+    }
+
+    /// Drops the skinned mesh and all its instances.
+    pub fn clear_skinned(&mut self) {
+        self.skinned = None;
+    }
+
+    /// Summary of the currently uploaded skinned mesh and instance count.
+    pub fn skinned_stats(&self) -> Option<SkinnedStats> {
+        self.skinned.as_ref().map(|s| SkinnedStats {
+            vertices: s.vertex_count,
+            indices: s.index_count,
+            triangles: s.index_count / 3,
+            bones: s.bones,
+            instances: s.palettes.len() as u32,
+            texture_width: s.texture_width,
+            texture_height: s.texture_height,
         })
     }
 
@@ -1309,6 +1682,19 @@ impl Renderer {
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
+        // Skinned mesh: per-view view_proj (the instance model matrix lives in
+        // the per-instance group 1 uniform).
+        if let Some(skin) = &self.skinned {
+            if let Some(uniform) = skin.view_uniforms.get(view_index) {
+                let mut data = [0u8; 128];
+                let id = Mat4::IDENTITY.to_cols_array();
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+                    data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
+                }
+                self.device.write_buffer(uniform, 0, &data);
+            }
+        }
 
         // --- Record commands for this view ----------------------------------
         // The build zone covers the FrameGraph construction and the uniform
@@ -1492,6 +1878,22 @@ impl Renderer {
                 pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                 pe.set_bind_group(0, bg, &[]);
                 pe.draw_indexed(0..world.index_count, 0, 0..1);
+            }
+        }
+        // Skinned instances: GPU vertex skinning, one bind group per instance
+        // (group 0 = this view, group 1 = instance transform + bone palette).
+        if let Some(skin) = &self.skinned {
+            if let Some(bg0) = skin.view_bind_groups.get(view_index) {
+                if !skin.instance_bind_groups.is_empty() {
+                    pe.set_pipeline(&self.skin_pipeline);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    for bg1 in &skin.instance_bind_groups {
+                        pe.set_bind_group(1, bg1, &[]);
+                        pe.draw_indexed(0..skin.index_count, 0, 0..1);
+                    }
+                }
             }
         }
     }

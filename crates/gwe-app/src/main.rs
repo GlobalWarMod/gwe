@@ -6,7 +6,7 @@
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
 mod level;
-
+mod npc;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -43,6 +43,8 @@ struct Config {
     metrics_out: Option<String>,
     /// Log filter (`--log-level`, env `RUST_LOG` overrides it when set).
     log_level: Option<String>,
+    /// Number of animated skinned NPC instances to render (`--npcs`, 0 = off).
+    npcs: u32,
 }
 
 impl Default for Config {
@@ -60,6 +62,7 @@ impl Default for Config {
             profile: ProfileMode::Off,
             metrics_out: None,
             log_level: None,
+            npcs: 6,
         }
     }
 }
@@ -78,6 +81,7 @@ fn print_help() {
     println!("  --no-vsync           disable vertical sync (window mode)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
+    println!("  --npcs N             animated skinned NPC instances, 0 = none (default 6)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -129,6 +133,11 @@ fn parse_args() -> Result<Config, String> {
                 profile_given = true;
             }
             "--metrics-out" => cfg.metrics_out = Some(next("--metrics-out")?),
+            "--npcs" => {
+                cfg.npcs = next("--npcs")?
+                    .parse()
+                    .map_err(|e| format!("bad --npcs: {e}"))?
+            }
             "--log-level" => {
                 let value = next("--log-level")?;
                 cfg.log_level = Some(
@@ -292,7 +301,13 @@ fn capture_screenshot(cfg: &Config, device: &dyn Device, renderer: &Renderer) ->
     Ok(())
 }
 
-fn print_summary(device: &dyn Device, renderer: &Renderer, frames_done: u64, wall_ms: f64) {
+fn print_summary(
+    device: &dyn Device,
+    renderer: &Renderer,
+    npcs: Option<&npc::NpcSystem>,
+    frames_done: u64,
+    wall_ms: f64,
+) {
     let info = device.adapter_info();
     let caps = device.capabilities();
     let stats = renderer.stats();
@@ -324,6 +339,24 @@ fn print_summary(device: &dyn Device, renderer: &Renderer, frames_done: u64, wal
         println!(
             "world: {} vertices | {} indices | {} triangles | texture {}x{}",
             w.vertices, w.indices, w.triangles, w.texture_width, w.texture_height
+        );
+    }
+    if let Some(s) = renderer.skinned_stats() {
+        println!(
+            "skinned: {} instances | {} bones | {} vertices | {} indices ({} triangles) | texture {}x{}",
+            s.instances, s.bones, s.vertices, s.indices, s.triangles, s.texture_width, s.texture_height
+        );
+    }
+    if let Some(n) = npcs {
+        println!(
+            "npcs: {} actors | idle '{}' + run '{}' (cross-faded) | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette upload {:.3} ms over {} frames)",
+            n.count(),
+            n.idle_clip_name(),
+            n.run_clip_name(),
+            n.avg_prep_ms(),
+            n.avg_sample_ms(),
+            n.avg_upload_ms(),
+            n.updates()
         );
     }
     println!(
@@ -379,7 +412,46 @@ fn upload_level(
     Ok(assets.focus)
 }
 
-fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result<(), String> {
+/// Uploads the NPC model/texture to the renderer and places the actors around
+/// the camera focus; prints the load/placement report. Disables the NPCs (and
+/// keeps the rest of the render intact) when the setup fails.
+fn attach_npcs(
+    renderer: &mut Renderer,
+    npcs: &mut Option<npc::NpcSystem>,
+    focus: Option<gwe_render::ViewFocus>,
+    assets: Option<&level::LevelAssets>,
+) {
+    let Some(sys) = npcs.as_mut() else {
+        return;
+    };
+    let mut report = Vec::new();
+    let view_focus = focus.unwrap_or_default();
+    let res = match assets {
+        Some(a) => sys.attach(
+            renderer,
+            Some(&a.texture),
+            view_focus,
+            Some(&a.mesh),
+            &mut report,
+        ),
+        None => sys.attach(renderer, None, view_focus, None, &mut report),
+    };
+    for line in &report {
+        println!("  {line}");
+        log::info!("{line}");
+    }
+    if let Err(e) = res {
+        log::warn!("npc setup failed: {e}");
+        println!("npcs: disabled ({e})");
+        *npcs = None;
+    }
+}
+
+fn run_headless(
+    cfg: &Config,
+    assets: Option<Arc<level::LevelAssets>>,
+    mut npcs: Option<npc::NpcSystem>,
+) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
@@ -401,11 +473,13 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
         Some(a) => Some(upload_level(&mut renderer, a)?),
         None => None,
     };
+    attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
     let start = Instant::now();
     let mut frames_done = 0u64;
+    let mut last_frame = Instant::now();
     loop {
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
@@ -416,6 +490,21 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
             Some(focus) => animate_views(renderer.views_mut(), focus, t),
             None => animate_default_views(renderer.views_mut(), t),
         }
+        // Clip clocks advance by the real frame delta, clamped to a sane
+        // range so fast headless loops still animate and hitches do not jump.
+        let now = Instant::now();
+        let dt = (now - last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
+        last_frame = now;
+        let npc_frame = match npcs.as_mut() {
+            Some(sys) => match sys.update(dt, &mut renderer) {
+                Ok(st) => Some(st),
+                Err(e) => {
+                    log::warn!("npc update failed: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
@@ -440,6 +529,15 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                     .collect::<Vec<_>>()
                     .join(" ")
             );
+            if let Some(st) = npc_frame {
+                log::debug!(
+                    "npcs: {} actors | sample {:.4} ms | palette upload {:.4} ms | prep {:.4} ms",
+                    st.count,
+                    st.sample_ms,
+                    st.upload_ms,
+                    st.prep_ms()
+                );
+            }
         }
         if frames_done % 10 == 0 || frames_done == cfg.frames {
             device.poll(false);
@@ -448,7 +546,7 @@ fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     capture_screenshot(cfg, &*device, &renderer)?;
-    print_summary(&*device, &renderer, frames_done, wall_ms);
+    print_summary(&*device, &renderer, npcs.as_ref(), frames_done, wall_ms);
     Ok(())
 }
 
@@ -464,9 +562,17 @@ struct WindowedState {
     frames_done: u64,
     /// Camera focus of the uploaded level (`None` = procedural test scene).
     focus: Option<gwe_render::ViewFocus>,
+    /// Animated skinned NPCs (attached in `Resumed`), updated every redraw.
+    npcs: Option<npc::NpcSystem>,
+    /// Timestamp of the previous redraw (real frame delta for clip clocks).
+    last_frame: Instant,
 }
 
-fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result<(), String> {
+fn run_windowed(
+    cfg: &Config,
+    assets: Option<Arc<level::LevelAssets>>,
+    npcs: Option<npc::NpcSystem>,
+) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
         width: cfg.width,
@@ -482,6 +588,8 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
     // released.
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
     let level_for_handler = level_slot.clone();
+    let npc_slot: Rc<RefCell<Option<npc::NpcSystem>>> = Rc::new(RefCell::new(npcs));
+    let npc_for_handler = npc_slot.clone();
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -494,7 +602,13 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                         *error.borrow_mut() = Some(e);
                     }
                     let wall_ms = st.start.elapsed().as_secs_f64() * 1000.0;
-                    print_summary(&*st.device, &st.renderer, st.frames_done, wall_ms);
+                    print_summary(
+                        &*st.device,
+                        &st.renderer,
+                        st.npcs.as_ref(),
+                        st.frames_done,
+                        wall_ms,
+                    );
                 }
                 wref.request_close();
                 Flow::Exit
@@ -531,10 +645,14 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                             },
                         )
                         .map_err(rerr)?;
-                        let focus = match level_for_handler.borrow_mut().take() {
-                            Some(assets) => Some(upload_level(&mut renderer, &assets)?),
+                        let level_assets = level_for_handler.borrow_mut().take();
+                        let focus = match &level_assets {
+                            Some(assets) => Some(upload_level(&mut renderer, assets)?),
                             None => None,
                         };
+                        let mut npcs = npc_for_handler.borrow_mut().take();
+                        attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
+                        drop(level_assets);
                         Ok(WindowedState {
                             surface,
                             device,
@@ -542,6 +660,8 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                             start: Instant::now(),
                             frames_done: 0,
                             focus,
+                            npcs,
+                            last_frame: Instant::now(),
                         })
                     })();
                     match result {
@@ -585,6 +705,21 @@ fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result
                     match st.focus {
                         Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
                         None => animate_default_views(st.renderer.views_mut(), t),
+                    }
+                    // Real frame delta, clamped so hitches do not jump the clips.
+                    let now = Instant::now();
+                    let dt = (now - st.last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
+                    st.last_frame = now;
+                    if let Some(sys) = st.npcs.as_mut() {
+                        match sys.update(dt, &mut st.renderer) {
+                            Ok(s) => log::debug!(
+                                "npcs: {} actors | sample {:.4} ms | palette upload {:.4} ms",
+                                s.count,
+                                s.sample_ms,
+                                s.upload_ms
+                            ),
+                            Err(e) => log::warn!("npc update failed: {e}"),
+                        }
                     }
                     let frame = {
                         let _zpresent = gwe_profiler::zone!("present");
@@ -700,10 +835,39 @@ fn main() {
             }
         }
     }
-    let result = if cfg.headless {
-        run_headless(&cfg, assets)
+    // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
+    // CPU here and uploaded to the renderer on attach.
+    let mut npcs: Option<npc::NpcSystem> = None;
+    if cfg.npcs == 0 {
+        println!("npcs: disabled (--npcs 0)");
+    } else if !root_exists {
+        println!("npcs: disabled (root '{}' does not exist)", cfg.root);
     } else {
-        run_windowed(&cfg, assets)
+        let _z = gwe_profiler::zone!("assets/load_npcs");
+        let t = Instant::now();
+        match npc::NpcSystem::load(&cfg.root, cfg.npcs as usize) {
+            Ok(sys) => {
+                for line in sys.report() {
+                    println!("  {line}");
+                    log::info!("{line}");
+                }
+                println!(
+                    "npcs: {} actors configured | model load {:.1} ms (CPU)",
+                    cfg.npcs,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+                npcs = Some(sys);
+            }
+            Err(e) => {
+                log::warn!("npcs requested ({}), model not loaded: {e}", cfg.npcs);
+                println!("npcs: disabled ({e})");
+            }
+        }
+    }
+    let result = if cfg.headless {
+        run_headless(&cfg, assets, npcs)
+    } else {
+        run_windowed(&cfg, assets, npcs)
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.
