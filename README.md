@@ -99,3 +99,14 @@
 - [`plans/opengl/OPENGL_THREADING_XRAY16.md`](../plans/opengl/OPENGL_THREADING_XRAY16.md) — один GL-контекст и воркеры.
 - [`plans/world_simulation/28-research/s6b-owner-stalkers.md`](../plans/world_simulation/28-research/s6b-owner-stalkers.md) — стоимость ИИ/владельцев в X-Ray.
 - [`AGENTS.md`](../AGENTS.md) / [`GlobalWar/CLAUDE.md`](../GlobalWar/CLAUDE.md) / [`xray-16/CLAUDE.md`](../xray-16/CLAUDE.md) — правила проекта (в GWE сохраняем «текст через локализацию» и т.п.).
+
+## 7. Сборки и место на диске
+
+- Диск `C:` ограничен — **все сборки вести на диск `D:`**: `CARGO_TARGET_DIR=D:\Games\gwe-targets\<имя>`
+  (общий каталог для ручных сборок — `D:\Games\gwe-targets\main`; агенты — `...\agent-<имя>`).
+- Не дублировать target-каталоги: один каталог на задачу; после завершения задачи агент удаляет свой
+  `D:\Games\gwe-targets\agent-<имя>` (и не оставляет копий в `gwe\target`).
+- `gwe/target` на `C:` не использовать; старые `C:\Games\stalker\GW\gwe\target\agent-*` при обнаружении
+  удалять (на 2026-12-24 так освобождено ~65 ГБ на C:).
+- Тестовые ресурсы — `D:\Games\GlobalWarRust` (включая `gamedata\textures\ui`, 1.37 ГБ); исходники в
+  `C:\Games\stalker\GW\GlobalWar` не изменять.

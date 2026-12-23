@@ -1318,8 +1318,10 @@ dependencies = [
  "gwe-render",
  "gwe-rhi",
  "gwe-rhi-wgpu",
+ "gwe-ui-xray",
  "log",
  "png",
+ "rayon",
 ]
 
 [[package]]

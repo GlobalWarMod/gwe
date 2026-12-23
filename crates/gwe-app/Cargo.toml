@@ -21,7 +21,9 @@ gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
 gwe-render = { path = "../gwe-render" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-ui-xray = { path = "../gwe-ui-xray" }
 gwe-anim = { path = "../gwe-anim" }
+rayon = "1.12"
 gwe-physics = { path = "../gwe-physics" }
 gwe-physics-rapier = { path = "../gwe-physics-rapier" }
 gwe-headless = { path = "../gwe-headless" }

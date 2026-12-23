@@ -10,6 +10,7 @@ mod npc;
 mod player;
 mod sim_app;
 mod sim_view;
+mod ui_app;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -56,8 +57,15 @@ struct Config {
     sim: bool,
     /// Number of simulated agents (`--sim-agents`, default 200).
     sim_agents: usize,
-    /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 32).
+    /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 64).
     sim_render: usize,
+    /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
+    sim_distance: f32,
+    /// GlobalWar UI screen shown over the scene (`--ui <screen>`), e.g.
+    /// `gw_main_tiles`, `maingame_16`, `ui_mm_opt`; `None` = no UI overlay.
+    ui: Option<String>,
+    /// Localization language of the UI screen (`--ui-lang`, default `rus`).
+    ui_lang: String,
 }
 
 impl Default for Config {
@@ -79,7 +87,10 @@ impl Default for Config {
             play: false,
             sim: false,
             sim_agents: 200,
-            sim_render: 32,
+            sim_render: 64,
+            sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
+            ui: None,
+            ui_lang: "rus".to_string(),
         }
     }
 }
@@ -102,7 +113,10 @@ fn print_help() {
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
     println!("  --sim-agents N       number of simulated agents (default 200)");
-    println!("  --sim-render N       max simulated agents rendered as skinned NPCs (default 32)");
+    println!("  --sim-render N       max simulated agents rendered as skinned NPCs (default 64)");
+    println!("  --sim-distance M     culling distance of simulated agents from the camera (default 100 m)");
+    println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
+    println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -170,6 +184,23 @@ fn parse_args() -> Result<Config, String> {
                 cfg.sim_render = next("--sim-render")?
                     .parse()
                     .map_err(|e| format!("bad --sim-render: {e}"))?
+            }
+            "--sim-distance" => {
+                cfg.sim_distance = next("--sim-distance")?
+                    .parse()
+                    .map_err(|e| format!("bad --sim-distance: {e}"))?;
+                if !(cfg.sim_distance.is_finite() && cfg.sim_distance >= 0.0) {
+                    return Err(format!("bad --sim-distance: {}", cfg.sim_distance));
+                }
+            }
+            "--ui" => cfg.ui = Some(next("--ui")?),
+            "--ui-lang" => {
+                let value = next("--ui-lang")?;
+                let lang = value.trim().to_ascii_lowercase();
+                if lang != "rus" && lang != "eng" {
+                    return Err(format!("bad --ui-lang: {value} (expected rus|eng)"));
+                }
+                cfg.ui_lang = lang;
             }
             "--log-level" => {
                 let value = next("--log-level")?;
@@ -341,6 +372,7 @@ fn print_summary(
     sim: Option<&sim_app::SimRuntime>,
     sim_view: Option<&sim_view::SimNpcView>,
     player: Option<&player::PlayerSystem>,
+    ui: Option<&ui_app::UiScreen>,
     frames_done: u64,
     wall_ms: f64,
 ) {
@@ -425,6 +457,11 @@ fn print_summary(
     }
     if let Some(pl) = player {
         println!("player: {}", pl.controller.summary_line());
+    }
+    if let Some(u) = ui {
+        for line in u.report_lines() {
+            println!("{line}");
+        }
     }
     let gpu = renderer.gpu_stats();
     for g in &gpu {
@@ -553,6 +590,7 @@ fn attach_sim_view(
 
 /// First-person camera position for the sim-driven NPC selection: the player
 /// eye when play mode is active, otherwise the level focus centre.
+#[allow(dead_code)]
 fn camera_point(player: &Option<player::PlayerSystem>, focus: Option<ViewFocus>) -> glam::Vec3 {
     match player {
         Some(p) => p.controller.eye(),
@@ -567,6 +605,7 @@ fn run_headless(
     mut sim: Option<sim_app::SimRuntime>,
     mut sim_view: Option<sim_view::SimNpcView>,
     mut player: Option<player::PlayerSystem>,
+    mut ui: Option<ui_app::UiScreen>,
 ) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
@@ -591,6 +630,13 @@ fn run_headless(
     };
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
+    if let Some(screen) = ui.as_mut() {
+        if let Err(e) = screen.attach(&mut renderer) {
+            log::warn!("ui attach failed: {e}");
+            println!("ui: disabled ({e})");
+            ui = None;
+        }
+    }
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
@@ -632,13 +678,18 @@ fn run_headless(
         let frame_no = frames_done + 1;
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
         if let (Some(sv), Some(rt)) = (sim_view.as_mut(), sim.as_ref()) {
-            let cam = camera_point(&player, focus);
-            match sv.update(rt.dt, &rt.sim, cam, &mut renderer) {
+            let cull = sim_view::SimCull::from_primary(&renderer, cfg.sim_distance);
+            match sv.update(rt.dt, &rt.sim, cull, &mut renderer) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
-                            "sim npcs: {} rendered | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                            "sim npcs: {} rendered of {} agents ({} in cone, {} distance-culled, {} frustum-culled) | {} draw call | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
                             st.count,
+                            st.total_agents,
+                            st.in_cone,
+                            st.culled_distance,
+                            st.culled_frustum,
+                            st.draw_calls,
                             st.sample_ms,
                             st.upload_ms,
                             st.prep_ms()
@@ -661,6 +712,11 @@ fn run_headless(
                     }
                 }
                 Err(e) => log::warn!("npc update failed: {e}"),
+            }
+        }
+        if let Some(screen) = ui.as_mut() {
+            if let Err(e) = screen.ensure_size(&mut renderer) {
+                log::warn!("ui resize rebuild failed: {e}");
             }
         }
         let report = renderer.frame(None).map_err(rerr)?;
@@ -702,6 +758,7 @@ fn run_headless(
         sim.as_ref(),
         sim_view.as_ref(),
         player.as_ref(),
+        ui.as_ref(),
         frames_done,
         wall_ms,
     );
@@ -760,6 +817,8 @@ struct WindowedState {
     player: Option<player::PlayerSystem>,
     /// Play-mode input state (keys, capture, pause).
     input: PlayInput,
+    /// UI screen overlay (`--ui`).
+    ui: Option<ui_app::UiScreen>,
 }
 
 fn run_windowed(
@@ -769,6 +828,7 @@ fn run_windowed(
     sim: Option<sim_app::SimRuntime>,
     sim_view: Option<sim_view::SimNpcView>,
     player: Option<player::PlayerSystem>,
+    ui: Option<ui_app::UiScreen>,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -794,6 +854,8 @@ fn run_windowed(
     let sim_view_for_handler = sim_view_slot.clone();
     let player_slot: Rc<RefCell<Option<player::PlayerSystem>>> = Rc::new(RefCell::new(player));
     let player_for_handler = player_slot.clone();
+    let ui_slot: Rc<RefCell<Option<ui_app::UiScreen>>> = Rc::new(RefCell::new(ui));
+    let ui_for_handler = ui_slot.clone();
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -813,6 +875,7 @@ fn run_windowed(
                         st.sim.as_ref(),
                         st.sim_view.as_ref(),
                         st.player.as_ref(),
+                        st.ui.as_ref(),
                         st.frames_done,
                         wall_ms,
                     );
@@ -861,6 +924,14 @@ fn run_windowed(
                         attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
                         let mut sim_view = sim_view_for_handler.borrow_mut().take();
                         attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
+                        let mut ui = ui_for_handler.borrow_mut().take();
+                        if let Some(screen) = ui.as_mut() {
+                            if let Err(e) = screen.attach(&mut renderer) {
+                                log::warn!("ui attach failed: {e}");
+                                println!("ui: disabled ({e})");
+                                ui = None;
+                            }
+                        }
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
                         drop(level_assets);
@@ -880,6 +951,7 @@ fn run_windowed(
                             sim_view,
                             player,
                             input: PlayInput::default(),
+                            ui,
                         })
                     })();
                     match result {
@@ -1064,13 +1136,18 @@ fn run_windowed(
                     }
                     // 4) NPCs: sim-driven agents, or the decorative ring.
                     if st.sim_view.is_some() {
-                        let cam = camera_point(&st.player, st.focus);
                         let sdt = if paused { 0.0 } else { dt };
                         if let (Some(sv), Some(rt)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
-                            match sv.update(sdt, &rt.sim, cam, &mut st.renderer) {
+                            let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
+                            match sv.update(sdt, &rt.sim, cull, &mut st.renderer) {
                                 Ok(s) => log::debug!(
-                                    "sim npcs: {} rendered | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                                    "sim npcs: {} rendered of {} agents ({} in cone, {} distance-culled, {} frustum-culled) | {} draw call | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
                                     s.count,
+                                    s.total_agents,
+                                    s.in_cone,
+                                    s.culled_distance,
+                                    s.culled_frustum,
+                                    s.draw_calls,
                                     s.sample_ms,
                                     s.upload_ms,
                                     s.prep_ms()
@@ -1087,6 +1164,11 @@ fn run_windowed(
                                 s.upload_ms
                             ),
                             Err(e) => log::warn!("npc update failed: {e}"),
+                        }
+                    }
+                    if let Some(screen) = st.ui.as_mut() {
+                        if let Err(e) = screen.ensure_size(&mut st.renderer) {
+                            log::warn!("ui resize rebuild failed: {e}");
                         }
                     }
                     let frame = {
@@ -1358,10 +1440,43 @@ fn main() {
             }
         }
     }
+    // GlobalWar UI screen (`--ui`): resources, layout, draw list and DDS
+    // textures are built once on the CPU here; the renderer uploads them on
+    // attach (and rebuilds on a primary size change).
+    let mut ui: Option<ui_app::UiScreen> = None;
+    if let Some(screen) = cfg.ui.as_deref() {
+        let _z = gwe_profiler::zone!("assets/load_ui");
+        let t = Instant::now();
+        if !root_exists {
+            println!("ui: disabled (root '{}' does not exist)", cfg.root);
+        } else {
+            match ui_app::UiScreen::load(&cfg.root, screen, &cfg.ui_lang, cfg.width, cfg.height) {
+                Ok(u) => {
+                    println!(
+                        "ui: screen '{}' (lang {}) built at {}x{} in {:.1} ms (CPU)",
+                        u.screen_name(),
+                        cfg.ui_lang,
+                        cfg.width,
+                        cfg.height,
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    for line in u.report_lines() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    ui = Some(u);
+                }
+                Err(e) => {
+                    log::warn!("ui requested ({screen}), screen not loaded: {e}");
+                    println!("ui: disabled ({e})");
+                }
+            }
+        }
+    }
     let result = if cfg.headless {
-        run_headless(&cfg, assets, npcs, sim, sim_view, player_state)
+        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui)
     } else {
-        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state)
+        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui)
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.
