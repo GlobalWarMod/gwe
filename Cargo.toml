@@ -27,6 +27,7 @@ members = [
     "crates/gwe-script-lua",
     "crates/gwe-anim",
     "crates/gwe-ui",
+    "crates/gwe-ui-xray",
     "crates/gwe-app",
     "crates/gwe-profiler",
     "crates/gwe-contract-tests"

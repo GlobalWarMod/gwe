@@ -83,6 +83,7 @@
 | [plans/11-phase1-wave4.md](plans/11-phase1-wave4.md) | Волна 4 фазы 1: навигация, анимации, симуляция 1000 NPC, зоны физики |
 | [plans/12-phase1-wave5.md](plans/12-phase1-wave5.md) | Волна 5: навигация в симуляции, GPU-скиннинг NPC, ALife, материалы/лайтмапы, Lua API v0 |
 | [plans/13-phase1-wave6.md](plans/13-phase1-wave6.md) | Волна 6: материальные батчи в рендере, единый мир WorldSim+ALife+Lua, `gwe-ui` v0, ввод платформы |
+| [plans/14-ui-architecture.md](plans/14-ui-architecture.md) | Архитектура UI (D19): свой retained-движок (taffy + parley/swash + UI-пасс), адаптивность, темы, Lua-билдер, этапы UI-1…UI-5 |
 
 ## 5. Открытые вопросы
 

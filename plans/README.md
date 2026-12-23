@@ -19,6 +19,7 @@
 | [11-phase1-wave4.md](11-phase1-wave4.md) | Фаза 1 (волна 4): навигация `level.ai`, анимации OGF/OMF, симуляция 1000 NPC (1.3 мс/тик), зоны физики |
 | [12-phase1-wave5.md](12-phase1-wave5.md) | Волна 5: навигация в симуляции 1000 NPC, GPU-скиннинг NPC, ALife (game graph/спавн/отряды), материалы/лайтмапы, Lua API v0 |
 | [13-phase1-wave6.md](13-phase1-wave6.md) | Волна 6: материальные батчи в рендере, единый мир WorldSim+ALife+Lua, `gwe-ui` v0 (XML/лок/шрифты/draw list), ввод платформы (клавиши/захват/MouseDelta) |
+| [14-ui-architecture.md](14-ui-architecture.md) | Архитектура UI (D19): свой retained-движок (taffy + parley/swash + UI-пасс через `gwe-rhi`), адаптивные единицы/брейкпоинты, темы, Lua-билдер; этапы UI-1…UI-5 |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
