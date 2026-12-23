@@ -1492,6 +1492,28 @@ fn run_windowed(
                                 Key::ArrowRight => Some(UiKey::Right),
                                 _ => None,
                             };
+                            if pressed
+                                && !repeat
+                                && key == Key::Enter
+                                && cfg.play
+                                && st.player.is_some()
+                                && !st
+                                    .ui_lua
+                                    .as_ref()
+                                    .map_or(false, |ui| ui.has_open_modal())
+                            {
+                                // Enter with no modal open enters the game
+                                // (capture) as an alternative to clicking.
+                                wref.set_cursor_capture(true);
+                                st.input.captured = wref.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "play+ui_lua: Enter -> capture {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
+                                return Flow::Continue;
+                            }
                             if let Some(ui_key) = mapped {
                                 if !(pressed && repeat) {
                                     let (w, h) = st.renderer.primary_size();
@@ -1555,22 +1577,27 @@ fn run_windowed(
                             };
                             // A click on a menu widget in play mode enters the
                             // game (cursor capture) unless a modal stays open.
+                            // Clicking empty space (e.g. an unobstructed HUD
+                            // screen with no widgets) also enters the game.
                             if cfg.play && st.player.is_some() && !pressed {
                                 if let Some(result) = result.as_ref() {
                                     let clicked = result
                                         .actions
                                         .iter()
                                         .any(|event| matches!(event.action, UiAction::Click(_)));
+                                    let empty_click = result.actions.is_empty()
+                                        && matches!(button, MouseButton::Left);
                                     let modal_open = st
                                         .ui_lua
                                         .as_ref()
                                         .map_or(false, |ui| ui.has_open_modal());
-                                    if clicked && !modal_open {
+                                    if (clicked || empty_click) && !modal_open {
                                         wref.set_cursor_capture(true);
                                         st.input.captured = wref.is_cursor_captured();
                                         st.input.paused = !st.input.captured;
                                         log::info!(
-                                            "play+ui_lua: UI click -> capture {} (paused {})",
+                                            "play+ui_lua: {} -> capture {} (paused {})",
+                                            if clicked { "UI click" } else { "empty click" },
                                             st.input.captured,
                                             st.input.paused
                                         );
@@ -1735,8 +1762,8 @@ fn run_windowed(
                         }
                     }
                     if let Some(lua_ui) = st.ui_lua.as_mut() {
-                        if st.sim.is_some() {
-                            lua_ui.push_sim_tick(st.frames_done);
+                        if let Some(rt) = st.sim.as_ref() {
+                            lua_ui.push_sim_tick(rt.ticks());
                         }
                         if let Err(e) = lua_ui.frame(dt, &mut st.renderer) {
                             log::warn!("ui_lua frame failed: {e}");

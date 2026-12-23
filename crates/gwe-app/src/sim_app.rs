@@ -90,6 +90,12 @@ impl SimRuntime {
     }
 
     /// Average tick wall time (ms).
+    /// Number of simulation ticks executed so far (fixed 60 Hz steps; not the
+    /// render frame count). Drives the `sim_tick` value shown to Lua/UIs.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
     pub fn avg_ms(&self) -> f64 {
         if self.samples_ms.is_empty() {
             0.0
