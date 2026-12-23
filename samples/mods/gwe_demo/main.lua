@@ -2,10 +2,12 @@
 --
 -- Run: gwe-headless --level factory --lua gwe_demo
 --
--- The module subscribes to `goal_reached`, `sim_tick` and the host `timer`
--- event (`set_timer`):
+-- The module subscribes to `goal_reached`, `sim_tick`, `timer` (host
+-- `set_timer` event) and, when the world runs with `--combat`, `damage`:
 --
 --   * counts every goal reached in the simulation;
+--   * counts the real `damage` events (`ev.subject` = victim agent index,
+--     `ev.number` = damage) and their total amount;
 --   * sends a feedback `move_to` command for agent `TARGET_ID` to a point
 --     offset from its current position - strictly rate limited to one move
 --     per `MOVE_EVERY` simulation ticks (2 s at 60 Hz), so no command storm;
@@ -24,6 +26,8 @@ local mod = {
     moves = 0,
     timers = 0,
     heartbeats = 0,
+    damage = 0,
+    damage_amount = 0.0,
 }
 
 -- Agent id in the WorldSim (entity id == agent index).
@@ -60,6 +64,11 @@ function mod.on_load()
             mod.target_goals = mod.target_goals + 1
         end
         maybe_move()
+    end)
+
+    gwe.on("damage", function(ev)
+        mod.damage = mod.damage + 1
+        mod.damage_amount = mod.damage_amount + ev.number
     end)
 
     gwe.on("sim_tick", function(ev)
@@ -100,6 +109,8 @@ function mod.stats()
         moves = mod.moves,
         timers = mod.timers,
         heartbeats = mod.heartbeats,
+        damage = mod.damage,
+        damage_amount = mod.damage_amount,
     }
 end
 

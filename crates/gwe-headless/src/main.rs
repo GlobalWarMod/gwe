@@ -51,6 +51,8 @@ const DEFAULT_LUA_TICK_INTERVAL: u64 = 60;
 const DEFAULT_NAV_FLOOR: f32 = 3.0;
 /// Default slope limit of a steep nav link in degrees (`--nav-angle-steep`).
 const DEFAULT_NAV_ANGLE_STEEP: f32 = 45.0;
+/// Default heal trigger threshold (`--heal-threshold`): hp below this starts healing.
+const DEFAULT_HEAL_THRESHOLD: f32 = 40.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
@@ -104,6 +106,14 @@ struct Config {
     nav_angle_steep: f32,
     /// Uses the cheap navigation destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
+    /// Enables real combat (`--combat`, default off).
+    combat: bool,
+    /// Fixed weapon range override in metres (`--combat-range`, `0` = per-agent 30-40 m).
+    combat_range: f32,
+    /// Fixed weapon damage override (`--combat-damage`, `0` = per-agent 12-20).
+    combat_damage: f32,
+    /// `hp < heal_threshold` triggers the heal goal (`--heal-threshold`, default 40).
+    heal_threshold: f32,
 }
 
 impl Default for Config {
@@ -132,6 +142,10 @@ impl Default for Config {
             nav_forbid_steep: false,
             nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
             nav_pick_cheap: true,
+            combat: false,
+            combat_range: 0.0,
+            combat_damage: 0.0,
+            heal_threshold: DEFAULT_HEAL_THRESHOLD,
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
             save_snapshot: None,
             load_snapshot: None,
@@ -167,6 +181,10 @@ fn usage() -> String {
          \x20 --nav-pick-cheap      World sim: cheap destination picker (default: random annulus point + filtered snap)\n\
          \x20 --nav-pick-ring       World sim: ring-scan destination picker (choose_ring_node)\n\
          \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
+         \x20 --combat            World sim: enable real combat (hp/damage/perception/shooting/healing/death, off by default)\n\
+         \x20 --combat-range <M>  World sim: fixed weapon range override in metres, 0 = per-agent 30-40 (default 0)\n\
+         \x20 --combat-damage <D> World sim: fixed weapon damage override, 0 = per-agent 12-20 (default 0)\n\
+         \x20 --heal-threshold <H> World sim: hp below H triggers healing, H in (0, 40] (default 40)\n\
          \x20 --alife            World sim: enable the offline ALife world (off by default)\n\
          \x20 --alife-squads <N> World sim: synthetic squads in the ALife world, implies --alife (default {DEFAULT_ALIFE_SQUADS})\n\
          \x20 --alife-rate <T>   World sim: ticks per ALife step, 60 = 1 Hz (default {DEFAULT_ALIFE_RATE})\n\
@@ -290,6 +308,38 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             }
             "--no-nav" => {
                 config.no_nav = true;
+            }
+            "--combat" => {
+                config.combat = true;
+            }
+            "--combat-range" => {
+                let value: f32 = next_value(args, &mut index, "--combat-range")?
+                    .parse()
+                    .map_err(|_| "invalid value for --combat-range".to_owned())?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--combat-range must be a finite non-negative number".to_owned());
+                }
+                config.combat_range = value;
+            }
+            "--combat-damage" => {
+                let value: f32 = next_value(args, &mut index, "--combat-damage")?
+                    .parse()
+                    .map_err(|_| "invalid value for --combat-damage".to_owned())?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--combat-damage must be a finite non-negative number".to_owned());
+                }
+                config.combat_damage = value;
+            }
+            "--heal-threshold" => {
+                let value: f32 = next_value(args, &mut index, "--heal-threshold")?
+                    .parse()
+                    .map_err(|_| "invalid value for --heal-threshold".to_owned())?;
+                if !value.is_finite() || value <= 0.0 || value > DEFAULT_HEAL_THRESHOLD {
+                    return Err(format!(
+                        "--heal-threshold must be in (0, {DEFAULT_HEAL_THRESHOLD}]"
+                    ));
+                }
+                config.heal_threshold = value;
             }
             "--alife" => {
                 config.alife = true;
@@ -526,6 +576,10 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         nav_forbid_steep: config.nav_forbid_steep,
         nav_steep_max_angle_deg: config.nav_angle_steep,
         nav_pick_cheap: config.nav_pick_cheap,
+        combat: config.combat,
+        combat_range: config.combat_range,
+        combat_damage: config.combat_damage,
+        heal_threshold: config.heal_threshold,
     };
     let mut sim = match WorldSim::new(&sim_config) {
         Ok(sim) => sim,
@@ -742,6 +796,13 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             + ph.alife_ms
             + ph.lua_ms
     );
+    if sim.combat_enabled() {
+        let (c_sens_ms, c_fire_ms) = sim.combat_phase_avg_ms();
+        println!(
+            "combat-phases (avg ms/tick): combat_sensors {:.3} | combat_fire {:.3}",
+            c_sens_ms, c_fire_ms
+        );
+    }
     println!(
         "budget: {:.3} ms/tick at {} Hz -> avg {:.1}% (headroom {:.1}x), p95 {:.1}%, max {:.1}%",
         budget_ms,
@@ -813,6 +874,44 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         c.collisions as f64 / c.samples.max(1) as f64,
         c.move_errors
     );
+    if sim.combat_enabled() {
+        let s = sim.combat_summary();
+        let shots_pct = 100.0 * c.hits as f64 / c.shots.max(1) as f64;
+        let hit_avg = c.damage_total / c.hits.max(1) as f64;
+        let los_blocked_pct =
+            100.0 * c.combat_los_blocked as f64 / c.combat_los.max(1) as f64;
+        println!(
+            "combat   : alive {} (team0 {} / team1 {}) dead {} | targets {} | engaged {} | healing {} retreating {} | alerts {} | shots {} ({:.2}/tick) | hits {} ({:.1}% of shots) | damage {:.0} ({:.1}/hit) | kills {} deaths {} | wounds {} heals {} | los casts {} ({:.1}/tick) blocked {} ({:.1}%) | weapons: avg range {:.1} m dmg {:.1} interval {:.2} s acc {:.0}% | retreats {}",
+            s.alive,
+            s.alive_team0,
+            s.alive_team1,
+            s.dead,
+            s.targets,
+            s.engaged,
+            s.healing,
+            s.retreating,
+            c.alerts,
+            c.shots,
+            c.shots as f64 / ticks,
+            c.hits,
+            shots_pct,
+            c.damage_total,
+            hit_avg,
+            c.kills,
+            c.deaths,
+            c.wounds,
+            c.heals,
+            c.combat_los,
+            c.combat_los as f64 / ticks,
+            c.combat_los_blocked,
+            los_blocked_pct,
+            s.avg_range,
+            s.avg_damage,
+            s.avg_interval_s,
+            s.avg_accuracy * 100.0,
+            c.retreats
+        );
+    }
     if let Some(alife) = sim.alife() {
         let s = alife.world.stats();
         println!(
@@ -834,11 +933,12 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     }
     if let Some(lua) = sim.lua() {
         println!(
-            "lua-run  : events queued {} (goal_reached {} sim_tick {} timer {}) throttled {} | delivered {} skipped {} failed {} dispatches {} errors {} | commands {} applied {} rejected {} over-budget {} | move_to {} set_goal {} log {} set_timer {} | logs printed {} | timers armed {} fired {} pending {}",
+            "lua-run  : events queued {} (goal_reached {} sim_tick {} timer {} damage {}) throttled {} | delivered {} skipped {} failed {} dispatches {} errors {} | commands {} applied {} rejected {} over-budget {} | move_to {} set_goal {} log {} set_timer {} | logs printed {} | timers armed {} fired {} pending {}",
             lua.events_emitted,
             lua.goal_events,
             lua.sim_tick_events,
             lua.timer_events,
+            lua.damage_events,
             lua.events_throttled,
             lua.events_delivered,
             lua.events_skipped,
@@ -975,6 +1075,10 @@ mod tests {
                 nav_forbid_steep: false,
                 nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
                 nav_pick_cheap: true,
+                combat: false,
+                combat_range: 0.0,
+                combat_damage: 0.0,
+                heal_threshold: DEFAULT_HEAL_THRESHOLD,
                 save_snapshot: None,
                 load_snapshot: None,
                 snapshot_tick: None,
@@ -1194,6 +1298,48 @@ mod tests {
         assert!(parse_args(&args(&["--nav-budget", "x"])).is_err());
         assert!(parse_args(&args(&["--nav-budget-us", "x"])).is_err());
         assert!(parse_args(&args(&["--nav-budget"])).is_err());
+    }
+
+    #[test]
+    fn parses_combat_flags() {
+        let defaults = Config::default();
+        assert!(!defaults.combat, "combat must be off by default");
+        assert_eq!(defaults.combat_range, 0.0);
+        assert_eq!(defaults.combat_damage, 0.0);
+        assert_eq!(defaults.heal_threshold, DEFAULT_HEAL_THRESHOLD);
+        assert!(!parse_args(&args(&["--level", "factory"])).unwrap().unwrap().combat);
+        let config = parse_args(&args(&[
+            "--level",
+            "factory",
+            "--combat",
+            "--combat-range",
+            "25.5",
+            "--combat-damage",
+            "9",
+            "--heal-threshold",
+            "30",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(config.combat);
+        assert_eq!(config.combat_range, 25.5);
+        assert_eq!(config.combat_damage, 9.0);
+        assert_eq!(config.heal_threshold, 30.0);
+        // `0` keeps the per-agent derived constants.
+        let zero = parse_args(&args(&["--level", "factory", "--combat", "--combat-range", "0"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(zero.combat_range, 0.0);
+        assert!(parse_args(&args(&["--combat-range", "-1"])).is_err());
+        assert!(parse_args(&args(&["--combat-range", "x"])).is_err());
+        assert!(parse_args(&args(&["--combat-damage", "-2"])).is_err());
+        assert!(parse_args(&args(&["--combat-damage", "x"])).is_err());
+        assert!(parse_args(&args(&["--heal-threshold", "0"])).is_err());
+        assert!(parse_args(&args(&["--heal-threshold", "41"])).is_err());
+        assert!(parse_args(&args(&["--heal-threshold", "x"])).is_err());
+        assert!(parse_args(&args(&["--combat-range"])).is_err());
+        assert!(parse_args(&args(&["--combat-damage"])).is_err());
+        assert!(parse_args(&args(&["--heal-threshold"])).is_err());
     }
 
     #[test]

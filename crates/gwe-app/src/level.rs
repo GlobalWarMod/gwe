@@ -13,8 +13,9 @@ use std::time::Instant;
 
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{
-    is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer, LevelBounds, LevelFile,
-    LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial, VertexElement,
+    generate_bc_mips, is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer,
+    LevelBounds, LevelFile, LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial, SectorGraph,
+    VertexElement,
 };
 use gwe_render::{
     MaterialBatch, ViewFocus, WorldMesh, WorldTexture, WorldTextureFormat, WORLD_VERTEX_FLOATS,
@@ -41,6 +42,9 @@ pub struct LevelAssets {
     /// World-space bounds + sectors of the `level` visual table (index ==
     /// visual id); empty (`Default`) for the VB/IB pairing fallback.
     pub bounds: LevelBounds,
+    /// Sector / portal graph of the `level` sector table (portal culling,
+    /// `cull.rs`); empty (`Default`) for the VB/IB pairing fallback.
+    pub sectors: SectorGraph,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
@@ -614,19 +618,38 @@ fn stub_texture_index(textures: &mut Vec<WorldTexture>, stub: &mut Option<u32>) 
     i
 }
 
+/// Result of [`parse_dds_texture`]: the uploadable texture plus the stats
+/// needed by the load report (generated BC mip chain).
+struct ParsedTexture {
+    texture: WorldTexture,
+    format_desc: String,
+    /// `true` when the file was a BC1..BC5 DDS that stored only its base
+    /// level (`mip_count() == 1`) and mip generation was attempted.
+    no_mip_bc: bool,
+    /// Mip levels generated and appended to the base level (`0` = none).
+    generated_mips: u32,
+    /// Payload bytes of the generated levels (added VRAM).
+    generated_bytes: u64,
+    /// CPU time spent on the mip chain of this texture (ms).
+    gen_ms: f64,
+}
+
 /// Loads one DDS file of the asset root into a [`WorldTexture`].
 ///
 /// Block-compressed files (BC1..BC5) are kept in their GPU block format: the
 /// raw mip chain present in the file is copied as is (no CPU decode, 4..8x
-/// less VRAM than RGBA8). Unpacked files are decoded to RGBA8 as before.
-/// Refuses images larger than 4096 per side.
-fn load_texture(root: &AssetRoot, path: &str) -> Result<(WorldTexture, String), String> {
+/// less VRAM than RGBA8); a BC file that stores only its base level
+/// (`mip_count() == 1`) gets a full box-filtered mip chain generated on the
+/// CPU (`gwe_assets_xray::generate_bc_mips`), so minified geometry samples
+/// the lower levels instead of aliasing the base one. Unpacked files are
+/// decoded to RGBA8 as before. Refuses images larger than 4096 per side.
+fn load_texture(root: &AssetRoot, path: &str) -> Result<ParsedTexture, String> {
     let bytes = root.read(path).map_err(|e| format!("read: {e}"))?;
     parse_dds_texture(&bytes)
 }
 
 /// Parses one DDS buffer into a [`WorldTexture`] (see [`load_texture`]).
-fn parse_dds_texture(bytes: &[u8]) -> Result<(WorldTexture, String), String> {
+fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
     const MAX_DIM: u32 = 4096;
     let dds = DdsFile::parse_header(bytes).map_err(|e| format!("parse: {e}"))?;
     let (w, h) = (dds.width(), dds.height());
@@ -666,11 +689,70 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<(WorldTexture, String), String> {
             }
             data.extend_from_slice(slice);
         }
-        let tex = WorldTexture::compressed(w, h, fmt, chain.mips.len() as u32, data);
+        let mut mips = chain.mips.len() as u32;
+        // No-mip BC file: generate the missing levels (box filter + BC
+        // encode, `bc_mips.rs`). Only when the file declared a single level.
+        let full = WorldTexture::full_mip_count(w, h);
+        let no_mip_bc = dds.mip_count() == 1 && full > 1;
+        let mut generated_mips = 0u32;
+        let mut generated_bytes = 0u64;
+        let mut gen_ms = 0.0f64;
+        if no_mip_bc {
+            let t = Instant::now();
+            let generated = {
+                let _z = gwe_profiler::zone!("assets/load_level/bc_mips");
+                generate_bc_mips(&dds, bytes)
+            };
+            match generated {
+                Ok(levels) => {
+                    // The generated levels must fit the standard chain
+                    // (halved dimensions, tight BC payload) or the texture
+                    // stays base-only.
+                    let mut dims = (w, h);
+                    let valid = levels.len() == (full - 1) as usize
+                        && levels.iter().all(|l| {
+                            dims = ((dims.0 / 2).max(1), (dims.1 / 2).max(1));
+                            l.width == dims.0
+                                && l.height == dims.1
+                                && l.data.len() == fmt.level_size(dims.0, dims.1)
+                        });
+                    if valid {
+                        for l in &levels {
+                            generated_bytes += l.data.len() as u64;
+                            generated_mips += 1;
+                            data.extend_from_slice(&l.data);
+                        }
+                        mips += generated_mips;
+                    } else {
+                        log::warn!(
+                            "texture: generated BC mip chain of {w}x{h} ({format_desc}) does not match the expected levels; keeping the base level only"
+                        );
+                    }
+                }
+                Err(e) => log::warn!(
+                    "texture: BC mip generation failed for {w}x{h} ({format_desc}): {e}; keeping the base level only"
+                ),
+            }
+            gen_ms = t.elapsed().as_secs_f64() * 1000.0;
+            if gen_ms > 0.0 {
+                log::debug!(
+                    "bc mips: {w}x{h} {format_desc} -> {} levels in {gen_ms:.2} ms",
+                    chain.mips.len() as u32 + generated_mips
+                );
+            }
+        }
+        let tex = WorldTexture::compressed(w, h, fmt, mips, data);
         if !tex.is_valid() {
             return Err(format!("compressed mip chain is inconsistent ({format_desc})"));
         }
-        return Ok((tex, format_desc));
+        return Ok(ParsedTexture {
+            texture: tex,
+            format_desc,
+            no_mip_bc,
+            generated_mips,
+            generated_bytes,
+            gen_ms,
+        });
     }
     // Unpacked formats: CPU decode of the base level to RGBA8 (as before).
     let mut dds = DdsFile::parse(bytes).map_err(|e| format!("parse: {e}"))?;
@@ -689,7 +771,14 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<(WorldTexture, String), String> {
             rgba8.len()
         ));
     }
-    Ok((WorldTexture::rgba8(w, h, rgba8), format_desc))
+    Ok(ParsedTexture {
+        texture: WorldTexture::rgba8(w, h, rgba8),
+        format_desc,
+        no_mip_bc: false,
+        generated_mips: 0,
+        generated_bytes: 0,
+        gen_ms: 0.0,
+    })
 }
 
 /// Loads a whole level (geometry, material textures + batches, camera focus)
@@ -831,6 +920,12 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         let mut decode_failed = 0u32;
         let mut no_material = 0u32;
         let mut formats: HashMap<String, u32> = HashMap::new();
+        // BC1..BC5 files that stored only their base level: how many, how
+        // many mip levels were generated, their payload (VRAM) and CPU time.
+        let mut bc_no_mip = 0u32;
+        let mut bc_gen_mips = 0u32;
+        let mut bc_gen_bytes = 0u64;
+        let mut bc_gen_ms = 0.0f64;
 
         // --- resolve every material key in parallel -------------------------
         let t_resolve = Instant::now();
@@ -886,7 +981,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         // --- load the unique DDS files in parallel: BC files are copied as
         // GPU blocks (with their mip chain), unpacked ones decoded to RGBA8 --
         let t_parallel = Instant::now();
-        let mut loaded: Vec<Result<(WorldTexture, String), String>> = {
+        let mut loaded: Vec<Result<ParsedTexture, String>> = {
             let _zd = gwe_profiler::zone!("assets/load_level/decode");
             unique_paths
                 .par_iter()
@@ -908,16 +1003,22 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
                     ti
                 } else {
                     match &mut loaded[pos] {
-                        Ok((tex, format_desc)) => {
+                        Ok(parsed) => {
                             let ti = textures.len() as u32;
                             decoded_files += 1;
-                            decoded_bytes += tex.data.len() as u64;
-                            if tex.format.is_compressed() {
+                            decoded_bytes += parsed.texture.data.len() as u64;
+                            if parsed.texture.format.is_compressed() {
                                 compressed_files += 1;
                             }
-                            total_mips += tex.mips;
-                            *formats.entry(format_desc.clone()).or_default() += 1;
-                            textures.push(std::mem::take(tex));
+                            total_mips += parsed.texture.mips;
+                            if parsed.no_mip_bc {
+                                bc_no_mip += 1;
+                                bc_gen_mips += parsed.generated_mips;
+                                bc_gen_bytes += parsed.generated_bytes;
+                                bc_gen_ms += parsed.gen_ms;
+                            }
+                            *formats.entry(parsed.format_desc.clone()).or_default() += 1;
+                            textures.push(std::mem::take(&mut parsed.texture));
                             unique_texture[pos] = Some(ti);
                             ti
                         }
@@ -1025,6 +1126,14 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
             parallel_ms,
             textures_ms
         ));
+        report.push(format!(
+            "bc mips: {} no-mip BC1..BC5 DDS of {} textures -> {} generated levels (+{:.2} MB payload/VRAM), generation CPU sum {:.1} ms (parallel inside the texture load)",
+            bc_no_mip,
+            decoded_files,
+            bc_gen_mips,
+            bc_gen_bytes as f64 / (1024.0 * 1024.0),
+            bc_gen_ms
+        ));
         log::info!(
             "level '{level_name}': {} shader entries, {} material keys -> {} batches, {} indices, {} textures uploaded ({} DDS, {:.1} MB, {} compressed, {} mips), {:.1} ms (resolve {:.1}, load {:.1})",
             shader_entries,
@@ -1112,6 +1221,30 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         }
         None => LevelBounds::default(),
     };
+    // --- sector / portal graph of the level (portal culling) --------------
+    let sectors = match &level_file {
+        Some(level) => {
+            let t = Instant::now();
+            let g = {
+                let _z = gwe_profiler::zone!("assets/load_level/sectors");
+                SectorGraph::build(level, &bounds)
+            };
+            report.push(format!(
+                "sector graph: {} sectors, {} portals ({} valid, {} degenerate, {} bad sector refs), {} sectorless visuals, {} components, {} isolated | {:.3} ms",
+                g.stats.sectors,
+                g.stats.portals,
+                g.stats.valid_portals,
+                g.stats.degenerate_portals,
+                g.stats.bad_sector_portals,
+                g.stats.sectorless_visuals,
+                g.stats.components,
+                g.stats.isolated_sectors,
+                t.elapsed().as_secs_f64() * 1000.0
+            ));
+            g
+        }
+        None => SectorGraph::default(),
+    };
     let mapped_indices: u64 = visual_draws.iter().map(|v| v.index_count as u64).sum();
     report.push(format!(
         "visual draw map: {} visuals -> {} index ranges covering {} of {} indices in {} batches",
@@ -1186,6 +1319,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         batches,
         visuals: visual_draws,
         bounds,
+        sectors,
         focus,
         report,
     })
@@ -1317,7 +1451,8 @@ mod tests {
         }
         payload.extend_from_slice(&[0xAA; 8]);
         let bytes = synthetic_dxt1_dds(8, 8, 2, &payload);
-        let (tex, desc) = parse_dds_texture(&bytes).expect("parse BC1 dds");
+        let p = parse_dds_texture(&bytes).expect("parse BC1 dds");
+        let (tex, desc) = (&p.texture, &p.format_desc);
         assert!(desc.contains("DXT1"), "desc: {desc}");
         assert_eq!(tex.format, WorldTextureFormat::Bc1);
         assert_eq!((tex.width, tex.height), (8, 8));
@@ -1327,6 +1462,47 @@ mod tests {
         assert_eq!(&tex.data[32..], &[0xAA; 8]);
         assert!(tex.is_valid());
         assert_eq!(tex.mip(1), Some((4, 4, 32..40)));
+        assert!(!p.no_mip_bc, "declared 2 mips: nothing generated");
+        assert_eq!(p.generated_mips, 0);
+    }
+
+    #[test]
+    fn parse_dds_texture_generates_mip_chain_for_no_mip_bc() {
+        // 8x8 DXT1 that stores only its base level (`mip_count() == 1`):
+        // levels 1..3 (4x4, 2x2, 1x1; 8 bytes each) are generated (BC1).
+        let mut payload = vec![0u8; 32];
+        for (i, v) in payload.iter_mut().enumerate() {
+            *v = (i * 7) as u8;
+        }
+        let bytes = synthetic_dxt1_dds(8, 8, 1, &payload);
+        let p = parse_dds_texture(&bytes).expect("parse no-mip BC1 dds");
+        let tex = &p.texture;
+        assert!(p.no_mip_bc, "single-level BC file must be detected");
+        assert_eq!(p.generated_mips, 3, "4x4 + 2x2 + 1x1 generated");
+        assert_eq!(p.generated_bytes, 3 * 8);
+        assert_eq!(tex.format, WorldTextureFormat::Bc1);
+        assert_eq!(tex.mips, 4);
+        assert_eq!(tex.data.len(), 32 + 24);
+        assert!(tex.is_valid(), "generated chain must match the packed size");
+        assert_eq!(&tex.data[..32], &payload[..]);
+        assert_eq!(tex.mip(1).map(|m| (m.0, m.1)), Some((4, 4)));
+        assert_eq!(tex.mip(3).map(|m| (m.0, m.1)), Some((1, 1)));
+        assert_eq!(tex.mip(4), None);
+        // A 1x1 BC1 cannot have mips: nothing is generated, still valid.
+        let tiny = synthetic_dxt1_dds(1, 1, 1, &[0u8; 8]);
+        let tp = parse_dds_texture(&tiny).expect("1x1 BC1");
+        assert_eq!(tp.generated_mips, 0);
+        assert_eq!(tp.texture.mips, 1);
+        assert!(tp.texture.is_valid());
+        // A file that already stores its chain keeps it untouched.
+        let mut two = payload.clone();
+        two.extend_from_slice(&[0x55; 8]);
+        let bytes2 = synthetic_dxt1_dds(8, 8, 2, &two);
+        let p2 = parse_dds_texture(&bytes2).expect("2-mip BC1");
+        assert_eq!(p2.texture.mips, 2);
+        assert_eq!(p2.generated_mips, 0);
+        assert!(!p2.no_mip_bc);
+        assert_eq!(&p2.texture.data[..40], &two[..]);
     }
 
     #[test]
@@ -1336,9 +1512,10 @@ mod tests {
         let mut payload = vec![0u8; 32];
         payload.extend_from_slice(&[1u8; 8]);
         let bytes = synthetic_dxt1_dds(8, 8, 3, &payload);
-        let (tex, _) = parse_dds_texture(&bytes).expect("cut chain still loads");
-        assert_eq!(tex.mips, 2);
-        assert!(tex.is_valid());
+        let cut = parse_dds_texture(&bytes).expect("cut chain still loads");
+        assert_eq!(cut.texture.mips, 2);
+        assert!(cut.texture.is_valid());
+        assert!(!cut.no_mip_bc, "declared chain (3) is not a no-mip file");
         // No pixel payload at all -> error.
         let empty = synthetic_dxt1_dds(8, 8, 1, &[]);
         assert!(parse_dds_texture(&empty).is_err());

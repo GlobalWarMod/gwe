@@ -4,11 +4,14 @@
 //! * `parley` + HarfRust does shaping, font fallback, word wrapping and
 //!   alignment metrics; `swash` rasterizes outlines into 8-bit alpha masks.
 //! * Shaped results are cached by `(text, family, size, weight, width, flags)`
-//!   and glyph bitmaps by `(font, size, glyph id)`, so repeated layout / draw
+//!   (plus an interned run-style signature for [`TextRun`] rich text) and
+//!   glyph bitmaps by `(font, size, glyph id)`, so repeated layout / draw
 //!   list builds do not re-shape or re-rasterize anything.
 //! * Atlas pages are 1024x1024 RGBA8 (2048x2048 for oversized glyphs), one
 //!   group of pages per quantized font size to avoid cross-size fragmentation.
-//!   Pixels are white with coverage in alpha.
+//!   Pixels are white with coverage in alpha. Each page tracks its own
+//!   last-mutation revision ([`TextShaper::dirty_pages_since`] /
+//!   [`TextShaper::atlas_info`]) so hosts can upload only changed pages.
 
 use std::collections::HashMap;
 use std::fs;
@@ -84,8 +87,78 @@ pub struct ShapedGlyph {
     pub px_q: u32,
     /// Visual line index.
     pub line: u16,
+    /// Inline colour from a [`TextRun`] (`None` = use the node's style
+    /// `text_color`).
+    pub color: Option<Color>,
 }
 
+/// One styled span of a rich-text node (`runs` on a `Text` node).
+///
+/// Runs are laid out as a single shaped paragraph: `color`, `size_scale`
+/// (multiplier of the node's font size, e.g. `0.5..4`) and `weight` override
+/// the node style for the span; word wrap, alignment, ellipsis and line
+/// height are computed across the whole run sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub text: String,
+    pub color: Option<Color>,
+    /// Font size multiplier relative to the node font size (`None` = 1.0).
+    pub size_scale: Option<f32>,
+    /// Font weight override (`None` = node weight).
+    pub weight: Option<u32>,
+}
+
+impl TextRun {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            color: None,
+            size_scale: None,
+            weight: None,
+        }
+    }
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+    pub fn size_scale(mut self, scale: f32) -> Self {
+        self.size_scale = Some(scale);
+        self
+    }
+    pub fn weight(mut self, weight: u32) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+    /// Concatenated plain text of a run sequence.
+    pub fn concat_text(runs: &[TextRun]) -> String {
+        let mut out = String::new();
+        for run in runs {
+            out.push_str(&run.text);
+        }
+        out
+    }
+}
+
+/// Snapshot of the incremental glyph atlas state ([`TextShaper::atlas_info`]).
+///
+/// `dirty_pages` lists pages whose pixels changed after revision `since_rev`
+/// (a page is dirtied when a glyph bitmap is rasterized into it; cached
+/// shapes / glyphs never dirty a page). Hosts upload only these pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtlasInfo {
+    /// Current global atlas revision ([`TextShaper::atlas_revision`]).
+    pub revision: u64,
+    /// Revision the caller asked to diff against.
+    pub since_rev: u64,
+    /// Number of allocated pages.
+    pub page_count: u32,
+    /// Per-page last mutation revision (0 = never written).
+    pub page_revisions: Vec<u64>,
+    /// Pages with `page_revision > since_rev` (ascending page index).
+    pub dirty_pages: Vec<u32>,
+    /// Total RGBA8 bytes across all pages.
+    pub bytes: usize,
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShapedLine {
     /// Inline advance of the line (without alignment offset).
@@ -234,6 +307,8 @@ struct ShapeKey {
     weight: u16,
     max_width_q: i32,
     flags: u32,
+    /// Interned run-style signature id (0 = plain single-style text).
+    runs: u32,
 }
 
 const FLAG_WRAP: u32 = 1;
@@ -318,8 +393,12 @@ pub struct TextShaper {
     text_values: Vec<String>,
     family_intern: HashMap<String, u32>,
     family_values: Vec<String>,
+    run_intern: HashMap<String, u32>,
+    run_values: Vec<String>,
     shape_cache: HashMap<ShapeKey, u32>,
     shaped: Vec<ShapedText>,
+    /// Per-page last-mutation revision (parallel to `atlas.pages`).
+    page_revisions: Vec<u64>,
     pub warnings: Vec<String>,
     pub rasterized_glyphs: usize,
     pub shape_passes: u64,
@@ -380,8 +459,11 @@ impl TextShaper {
             text_values: Vec::new(),
             family_intern: HashMap::new(),
             family_values: Vec::new(),
+            run_intern: HashMap::new(),
+            run_values: Vec::new(),
             shape_cache: HashMap::new(),
             shaped: Vec::new(),
+            page_revisions: Vec::new(),
             warnings: Vec::new(),
             rasterized_glyphs: 0,
             shape_passes: 0,
@@ -411,6 +493,77 @@ impl TextShaper {
     /// unchanged revision means [`TextShaper::pages`] pixels are unchanged.
     pub fn atlas_revision(&self) -> u64 {
         self.atlas_revision
+    }
+
+    /// Number of allocated RGBA8 atlas pages.
+    pub fn atlas_page_count(&self) -> usize {
+        self.atlas.pages.len()
+    }
+
+    /// Last-mutation revision of one atlas page (0 for an untouched / missing
+    /// page). A page revision grows whenever a glyph bitmap is rasterized into
+    /// it, so hosts can detect which single page changed.
+    pub fn atlas_page_revision(&self, page: u32) -> u64 {
+        self.page_revisions
+            .get(page as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Per-page last-mutation revisions (parallel to [`TextShaper::pages`]).
+    pub fn atlas_page_revisions(&self) -> &[u64] {
+        &self.page_revisions
+    }
+
+    /// Pages dirtied after `rev` (their `page_revision > rev`), ascending.
+    ///
+    /// A newly allocated page is dirty as soon as the first glyph lands on it;
+    /// pages that were not touched keep their old revision and are omitted.
+    /// Cached shaping / glyph lookups never dirty a page.
+    pub fn dirty_pages_since(&self, rev: u64) -> Vec<u32> {
+        self.page_revisions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r > rev)
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    /// Snapshot of the atlas state compared against `since_rev` (see
+    /// [`AtlasInfo`]).
+    pub fn atlas_info(&self, since_rev: u64) -> AtlasInfo {
+        let page_revisions = self.page_revisions.clone();
+        let dirty_pages = self.dirty_pages_since(since_rev);
+        AtlasInfo {
+            revision: self.atlas_revision,
+            since_rev,
+            page_count: self.atlas.pages.len() as u32,
+            page_revisions,
+            dirty_pages,
+            bytes: self.atlas_bytes(),
+        }
+    }
+
+    /// RGBA8 pixels of one atlas page (white RGB + coverage alpha).
+    pub fn page_pixels(&self, page: u32) -> Option<&[u8]> {
+        self.atlas.pages.get(page as usize).map(|p| p.pixels.as_slice())
+    }
+
+    /// Pixel dimensions `(width, height)` of one atlas page.
+    pub fn page_size(&self, page: u32) -> Option<(u32, u32)> {
+        self.atlas
+            .pages
+            .get(page as usize)
+            .map(|p| (p.width, p.height))
+    }
+
+    /// Pixel dimensions of every allocated page (ascending page index).
+    pub fn atlas_dimensions(&self) -> Vec<(u32, u32)> {
+        self.atlas
+            .pages
+            .iter()
+            .map(|p| (p.width, p.height))
+            .collect()
     }
 
     pub fn glyph_cache_len(&self) -> usize {
@@ -452,6 +605,7 @@ impl TextShaper {
             weight: req.weight.min(u16::MAX as u32) as u16,
             max_width_q,
             flags: flags | (req.max_lines.min(0xFFFF) << 4),
+            runs: 0,
         };
         if let Some(&id) = self.shape_cache.get(&key) {
             self.shape_cache_hits += 1;
@@ -517,6 +671,264 @@ impl TextShaper {
         id
     }
 
+    /// Shape (or fetch from cache) text with inline styles ([`TextRun`]s).
+    ///
+    /// `req.text` must be the concatenation of the run texts (see
+    /// [`TextRun::concat_text`]); `req.px` / `req.weight` are the base style
+    /// of the node. Runs are shaped as one parley paragraph with ranged
+    /// styles, so they flow inline, wrap across lines, align and ellipsize
+    /// together; `ShapedGlyph::color` carries the per-run colour override.
+    /// The cache key includes the run boundaries, colours, size scales and
+    /// weights.
+    pub fn shape_runs(&mut self, req: &ShapeRequest<'_>, runs: &[TextRun]) -> u32 {
+        if runs.is_empty() {
+            return self.shape(req);
+        }
+        let text_id = self.intern_text(req.text);
+        let family_id = self.intern_family(req.family);
+        let px_q = quantize_px_q(req.px);
+        let max_width_q = match req.max_width {
+            Some(w) if w.is_finite() => ((w.max(0.0) * 4.0).round() as i32).min(i32::MAX - 1),
+            _ => i32::MIN,
+        };
+        let mut flags = 0u32;
+        if req.wrap {
+            flags |= FLAG_WRAP;
+        }
+        if req.ellipsis {
+            flags |= FLAG_ELLIPSIS;
+        }
+        if max_width_q != i32::MIN {
+            flags |= FLAG_HAS_WIDTH;
+        }
+        let runs_id = self.intern_runs(runs);
+        let key = ShapeKey {
+            text: text_id,
+            family: family_id,
+            px_q,
+            weight: req.weight.min(u16::MAX as u32) as u16,
+            max_width_q,
+            flags: flags | (req.max_lines.min(0xFFFF) << 4),
+            runs: runs_id,
+        };
+        if let Some(&id) = self.shape_cache.get(&key) {
+            self.shape_cache_hits += 1;
+            return id;
+        }
+
+        let px = px_q as f32 / 16.0;
+        let max_width = if max_width_q == i32::MIN {
+            None
+        } else {
+            Some(max_width_q as f32 / 4.0)
+        };
+        let family = self.family_values[family_id as usize].clone();
+        let text = self.text_values[text_id as usize].clone();
+
+        let mut truncated = false;
+        let mut effective = text.clone();
+        let mut layout = self.build_runs_layout(
+            &effective,
+            &family,
+            px,
+            req.weight,
+            req.wrap,
+            max_width,
+            runs,
+            effective.len(),
+        );
+        let needs_ellipsis = req.ellipsis
+            && match (req.wrap, max_width) {
+                (false, Some(maxw)) => layout.width() > maxw + 0.01,
+                (true, Some(_)) if req.max_lines > 0 => {
+                    layout.lines().count() > req.max_lines as usize
+                }
+                _ => false,
+            };
+        if needs_ellipsis {
+            truncated = true;
+            let chars: Vec<char> = text.chars().collect();
+            let byte_len_of = |n: usize| -> usize { chars[..n].iter().map(|c| c.len_utf8()).sum() };
+            let mut lo = 0usize;
+            let mut hi = chars.len();
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                let prefix: String = chars[..mid].iter().collect();
+                let prefix_bytes = byte_len_of(mid);
+                let candidate = format!("{prefix}…");
+                let probe = self.build_runs_layout(
+                    &candidate,
+                    &family,
+                    px,
+                    req.weight,
+                    req.wrap,
+                    max_width,
+                    runs,
+                    prefix_bytes,
+                );
+                let fits = if req.wrap {
+                    let lines_ok =
+                        req.max_lines == 0 || probe.lines().count() <= req.max_lines as usize;
+                    let width_ok = match max_width {
+                        Some(maxw) => probe.width() <= maxw + 0.5,
+                        None => true,
+                    };
+                    lines_ok && width_ok
+                } else {
+                    match max_width {
+                        Some(maxw) => probe.width() <= maxw + 0.01,
+                        None => true,
+                    }
+                };
+                if fits {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let prefix: String = chars[..lo].iter().collect();
+            let prefix_bytes = byte_len_of(lo);
+            effective = format!("{prefix}…");
+            layout = self.build_runs_layout(
+                &effective,
+                &family,
+                px,
+                req.weight,
+                req.wrap,
+                max_width,
+                runs,
+                prefix_bytes,
+            );
+        }
+
+        let shaped = self.extract(&layout, truncated);
+        let id = self.shaped.len() as u32;
+        self.shaped.push(shaped);
+        self.shape_cache.insert(key, id);
+        self.shape_passes += 1;
+        id
+    }
+
+    /// Interns the run-style signature (boundaries, colours, scales,
+    /// weights). Id 0 is reserved for plain single-style text.
+    fn intern_runs(&mut self, runs: &[TextRun]) -> u32 {
+        use std::fmt::Write as _;
+        let mut sig = String::new();
+        for run in runs {
+            let _ = write!(sig, "{}:", run.text.len());
+            if let Some(c) = run.color {
+                let _ = write!(
+                    sig,
+                    "{:08x}{:08x}{:08x}{:08x}",
+                    c.r.to_bits(),
+                    c.g.to_bits(),
+                    c.b.to_bits(),
+                    c.a.to_bits()
+                );
+            }
+            sig.push('|');
+            if let Some(s) = run.size_scale {
+                let s = if s.is_finite() { s.clamp(0.05, 16.0) } else { 1.0 };
+                let _ = write!(sig, "{:08x}", s.to_bits());
+            }
+            sig.push('|');
+            if let Some(w) = run.weight {
+                let _ = write!(sig, "{w}");
+            }
+            sig.push(';');
+        }
+        if let Some(&id) = self.run_intern.get(&sig) {
+            return id;
+        }
+        let id = self.run_values.len() as u32 + 1;
+        self.run_values.push(sig.clone());
+        self.run_intern.insert(sig, id);
+        id
+    }
+
+    /// Build a parley layout with ranged run styles. `style_limit` bounds the
+    /// byte prefix that keeps run styles (bytes past it, e.g. an appended
+    /// ellipsis, use the base style).
+    #[allow(clippy::too_many_arguments)]
+    fn build_runs_layout(
+        &mut self,
+        text: &str,
+        family: &str,
+        px: f32,
+        base_weight: u32,
+        wrap: bool,
+        max_width: Option<f32>,
+        runs: &[TextRun],
+        style_limit: usize,
+    ) -> Layout<Color> {
+        let mut families: Vec<FontFamilyName<'static>> =
+            Vec::with_capacity(1 + self.fallback_families.len());
+        families.push(FontFamilyName::Named(std::borrow::Cow::Owned(
+            family.to_string(),
+        )));
+        for fb in &self.fallback_families {
+            if !fb.eq_ignore_ascii_case(family) {
+                families.push(FontFamilyName::Named(std::borrow::Cow::Owned(fb.clone())));
+            }
+        }
+        let font_family = FontFamily::List(std::borrow::Cow::Owned(families));
+        let mut builder = self
+            .layout_ctx
+            .ranged_builder(&mut self.font_ctx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(font_family));
+        builder.push_default(StyleProperty::FontSize(px));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(base_weight as f32)));
+        // `Color::TRANSPARENT` is the "no override" sentinel for the brush.
+        builder.push_default(StyleProperty::Brush(Color::TRANSPARENT));
+        let limit = style_limit.min(text.len());
+        let mut offset = 0usize;
+        for run in runs {
+            let begin = offset;
+            let raw_end = offset + run.text.len();
+            offset = raw_end;
+            let mut b = begin.min(limit);
+            while b < limit && !text.is_char_boundary(b) {
+                b += 1;
+            }
+            let mut e = raw_end.min(limit);
+            while e > b && !text.is_char_boundary(e) {
+                e -= 1;
+            }
+            if e > b {
+                if let Some(scale) = run.size_scale {
+                    let scale = if scale.is_finite() {
+                        scale.clamp(0.05, 16.0)
+                    } else {
+                        1.0
+                    };
+                    if (scale - 1.0).abs() > 1e-6 {
+                        builder.push(StyleProperty::FontSize(px * scale), b..e);
+                    }
+                }
+                if let Some(weight) = run.weight {
+                    builder.push(
+                        StyleProperty::FontWeight(FontWeight::new(weight as f32)),
+                        b..e,
+                    );
+                }
+                if let Some(color) = run.color {
+                    builder.push(StyleProperty::Brush(color), b..e);
+                }
+            }
+            if begin >= limit {
+                break;
+            }
+        }
+        let mut layout: Layout<Color> = builder.build(text);
+        let max_advance = if wrap {
+            Some(max_width.unwrap_or(f32::MAX))
+        } else {
+            None
+        };
+        layout.break_all_lines(max_advance);
+        layout
+    }
+
     pub fn shaped(&self, id: u32) -> &ShapedText {
         &self.shaped[id as usize]
     }
@@ -580,7 +992,8 @@ impl TextShaper {
         builder.push_default(StyleProperty::FontFamily(font_family));
         builder.push_default(StyleProperty::FontSize(px));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(weight as f32)));
-        builder.push_default(StyleProperty::Brush(Color::WHITE));
+        // `Color::TRANSPARENT` is the "no override" brush sentinel.
+        builder.push_default(StyleProperty::Brush(Color::TRANSPARENT));
         let mut layout: Layout<Color> = builder.build(text);
         let max_advance = if wrap {
             Some(max_width.unwrap_or(f32::MAX))
@@ -614,6 +1027,12 @@ impl TextShaper {
                     let font = run.font();
                     let font_id = self.intern_font(font);
                     let px_q = quantize_px_q(run.font_size());
+                    let brush = glyph_run.style().brush;
+                    let color = if brush == Color::TRANSPARENT {
+                        None
+                    } else {
+                        Some(brush)
+                    };
                     for g in glyph_run.positioned_glyphs() {
                         out.glyphs.push(ShapedGlyph {
                             glyph_id: g.id,
@@ -622,6 +1041,7 @@ impl TextShaper {
                             font_id,
                             px_q,
                             line: line_index.min(u16::MAX as usize) as u16,
+                            color,
                         });
                     }
                 }
@@ -699,6 +1119,13 @@ impl TextShaper {
                     };
                     self.rasterized_glyphs += 1;
                     self.atlas_revision += 1;
+                    let rev = self.atlas_revision;
+                    if self.page_revisions.len() < self.atlas.pages.len() {
+                        self.page_revisions.resize(self.atlas.pages.len(), 0);
+                    }
+                    if let Some(slot) = self.page_revisions.get_mut(page as usize) {
+                        *slot = rev;
+                    }
                 } else {
                     self.warnings.push(format!(
                         "glyph {glyph_id} ({w}x{h}) does not fit into an atlas page"

@@ -1,0 +1,1499 @@
+//! Wave 12, task B: real combat domain inside the world simulation (`--combat`).
+//!
+//! Everything combat-related lives here so the long-standing tick code in
+//! `sim.rs` only needs a handful of one-line hooks (sensors skip / combat
+//! phases / velocity override / dead-agent skip / Lua damage forwarding /
+//! snapshot section).
+//!
+//! # Model (opt-in, `SimConfig::combat`, default off)
+//!
+//! * **Teams**: no factions yet — two synthetic teams by agent index parity
+//!   (`team = index & 1`). Agents never target or damage their own team.
+//! * **Health**: the ECS `Agent::hp` (max 100) is the single source of truth;
+//!   `hp <= 0` kills the agent (`alive = false`, brain tier forced to
+//!   `Tier::Offline`, movement/path cancelled, body stays where it fell).
+//! * **Weapon** (per agent, derived deterministically from the index hash,
+//!   not from the agent RNG stream):
+//!   range 30–40 m, damage 12–20, shot interval 0.6–1.0 s, hit chance
+//!   0.55–0.80. `SimConfig::combat_range` / `combat_damage` (non-zero) pin
+//!   the corresponding constant for every agent.
+//!   A shot rolls `next_f32(agent.rng) < hit_chance`; a hit applies `damage`
+//!   to the target and emits a `damage` event to Lua (`GweEvent::Damage`:
+//!   `subject = victim agent index`, `number = damage`).
+//! * **Ammo**: 30-round magazine; `ACT_RELOAD` is a timed action (2 s) before
+//!   `cfg` rounds are restored. Ammo is infinite across reloads.
+//! * **Perception** (staggered, `COMBAT_SENSE_STRIDE = 10` ticks = ~6 Hz per
+//!   agent): an agent without a target scans every alive enemy of the other
+//!   team (opposite parity) within a 45 m 3D radius, nearest wins (ties: lower
+//!   index), then needs a clear line of sight. LOS is a physics raycast from
+//!   `pos + 0.6 m` to the target's eye; only static level geometry blocks
+//!   (other capsules are transparent). All LOS raycasts (acquisition and
+//!   shots) share a per-tick budget of [`COMBAT_LOS_BUDGET`]; pending
+//!   candidates wait for the next tick. Taking damage also reveals the
+//!   attacker (the victim targets it and pre-plans combat).
+//! * **GOAP**: the `npc` domain gained `F_OUT_OF_RANGE` and the
+//!   `ACT_CLOSE_DISTANCE` action (`engage → close_distance → fire… → finish`
+//!   when the target is beyond weapon range, `engage → fire… → finish` in
+//!   range). `ACT_FIRE`, `ACT_CLOSE_DISTANCE`, `ACT_RELOAD` and `ACT_HEAL`
+//!   are *timed* actions: the commit phase does not step them, this module
+//!   does when the timer expires:
+//!   * `ACT_FIRE`: waits the weapon interval, needs a live target, range and
+//!     a clear LOS (raycast), rolls the hit, applies damage, then advances
+//!     the plan. After the step the attacker's WS enemy hp/ammo are re-synced
+//!     to reality (the nominal `FIRE_DAMAGE` effect of the domain is not the
+//!     real damage).
+//!   * `ACT_CLOSE_DISTANCE`: waits until the target is inside weapon range
+//!     (straight-line steering towards it, the capsule controller slides on
+//!     geometry); after 5 s without closing the target is dropped.
+//!   * `ACT_RELOAD`: 2 s, then 30 rounds.
+//!   * `ACT_HEAL`: entered when `hp < heal_threshold` (default 40, must be
+//!     `<= 40` because the domain heal precondition uses `N_HP < 40`). The
+//!     agent stops fighting, retreats (straight-line walking away from its
+//!     last attacker while that attacker is alive within 35 m, or up to 80 m
+//!     while still targeted by it) and regenerates
+//!     +8 hp/s after 0.5 s without taking damage; the heal step completes once
+//!     hp reaches 70 (`HEAL_GOAL_HP`). No hp teleport.
+//! * **Death**: `hp <= 0` → `alive = false`, `kills`/`deaths` increment;
+//!   dead agents are excluded from planning/execution, navigation, movement,
+//!   ALife binding, Lua orders (`move_to` rejected) and from
+//!   grounded/stuck/sample statistics (commit skips them). Dead bodies keep
+//!   their ECS position and physics capsule.
+//! * **Determinism**: only the existing per-agent SplitMix64 RNG is used
+//!   (shot rolls, victim awareness paths do not consume extra RNG). All
+//!   hysteresis is tick/state based; no `thread_rng`, no clock.
+//! * **Zero-alloc hot path**: weapons are precomputed in `CombatCtx::new`,
+//!   position/scan buffers and the damage-event buffer are reused; no
+//!   allocation in `combat_sensors` / `combat_fire` / `combat_velocity`.
+
+use gwe_goap::ActionId;
+use gwe_world::snapshot::{Reader, SnapshotError, Writer};
+
+use super::*;
+
+/// Section id of the optional combat snapshot section (wave 12).
+pub(crate) const SECTION_COMBAT: u32 = 6;
+/// Version of the `Combat` section payload.
+const COMBAT_SECTION_VERSION: u32 = 1;
+/// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
+pub(crate) const NO_ACTION: u32 = u32::MAX;
+
+/// Every `COMBAT_SENSE_STRIDE`-th agent senses on a given tick.
+pub(crate) const COMBAT_SENSE_STRIDE: usize = 10;
+/// Radius (3D, m) in which an agent looks for an enemy.
+pub(crate) const COMBAT_SENSE_RANGE: f32 = 45.0;
+/// Shared per-tick LOS raycast budget (acquisition + shots).
+pub(crate) const COMBAT_LOS_BUDGET: usize = 64;
+/// Magazine size (rounds).
+pub(crate) const COMBAT_MAGAZINE: u32 = 30;
+/// hp/s restored while healing and safe.
+pub(crate) const COMBAT_HEAL_RATE: f32 = 8.0;
+/// Seconds without taking damage before healing starts.
+pub(crate) const COMBAT_HEAL_SAFE_SECS: f32 = 0.5;
+/// Seconds an `ACT_RELOAD` takes.
+pub(crate) const COMBAT_RELOAD_SECS: f32 = 2.0;
+/// Seconds an approach (`ACT_CLOSE_DISTANCE`) may take before the target is dropped.
+pub(crate) const COMBAT_APPROACH_TIMEOUT_SECS: f32 = 5.0;
+/// Distance (m) to the last attacker up to which a healing agent retreats.
+pub(crate) const COMBAT_FLEE_TRIGGER: f32 = 35.0;
+/// Distance (m) from the last attacker at which the retreat stops (unless the
+/// attacker is still hunting this agent).
+pub(crate) const COMBAT_FLEE_SAFE: f32 = 80.0;
+/// Weapon range bounds (m).
+pub(crate) const WEAPON_RANGE_MIN: f32 = 30.0;
+pub(crate) const WEAPON_RANGE_MAX: f32 = 40.0;
+/// Weapon damage per hit bounds.
+pub(crate) const WEAPON_DAMAGE_MIN: f32 = 12.0;
+pub(crate) const WEAPON_DAMAGE_MAX: f32 = 20.0;
+/// Shot interval bounds (seconds).
+pub(crate) const WEAPON_INTERVAL_MIN_S: f32 = 0.6;
+pub(crate) const WEAPON_INTERVAL_MAX_S: f32 = 1.0;
+/// Hit chance bounds.
+pub(crate) const WEAPON_ACCURACY_MIN: f32 = 0.55;
+pub(crate) const WEAPON_ACCURACY_MAX: f32 = 0.80;
+
+/// Per-agent weapon parameters (derived from the agent index, not serialized).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Weapon {
+    /// Maximum range in metres (3D distance).
+    pub range: f32,
+    /// Damage applied on a hit.
+    pub damage: f32,
+    /// Minimum ticks between two shots.
+    pub interval_ticks: u64,
+    /// Shot interval in seconds (reporting).
+    pub interval_s: f32,
+    /// Hit chance in `0..=1`.
+    pub hit_chance: f32,
+}
+
+/// Combat state of one agent (unused — defaults — when combat is disabled).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AgentCombat {
+    /// `false` once the agent died (`hp <= 0`).
+    pub alive: bool,
+    /// Synthetic team (`index & 1`).
+    pub team: u8,
+    /// Current enemy agent index.
+    pub target: Option<u32>,
+    /// Nearest enemy candidate waiting for an LOS check.
+    pub los_candidate: Option<u32>,
+    /// Tick of the last shot (the first shot after acquisition waits one interval).
+    pub last_shot_tick: u64,
+    /// Rounds left in the magazine.
+    pub ammo: u32,
+    /// Tick the agent last took damage.
+    pub last_damaged_tick: u64,
+    /// Last agent that damaged this one.
+    pub last_attacker: Option<u32>,
+    /// Tick the current timed action was entered.
+    pub action_start_tick: u64,
+    /// Timed action currently tracked by the combat executor (`NO_ACTION` = none).
+    pub timed_action: ActionId,
+    /// Healing agent is walking away from its last attacker.
+    pub retreating: bool,
+}
+
+impl AgentCombat {
+    /// Fresh combat state of agent `index` (alive, full magazine, team parity).
+    pub(crate) fn new(index: usize) -> Self {
+        Self {
+            alive: true,
+            team: (index & 1) as u8,
+            target: None,
+            los_candidate: None,
+            last_shot_tick: 0,
+            ammo: COMBAT_MAGAZINE,
+            last_damaged_tick: 0,
+            last_attacker: None,
+            action_start_tick: 0,
+            timed_action: NO_ACTION,
+            retreating: false,
+        }
+    }
+}
+
+/// Timeline constants of the combat executor in ticks (derived from `hz`).
+struct CombatTiming {
+    reload_ticks: u64,
+    heal_safe_ticks: u64,
+    approach_timeout_ticks: u64,
+}
+
+/// World-level combat context: config, weapons, reused buffers and timing sums.
+pub(crate) struct CombatCtx {
+    /// `--combat`.
+    pub enabled: bool,
+    /// Fixed weapon range override (`0` = per-agent 30–40 m).
+    pub range_override: f32,
+    /// Fixed weapon damage override (`0` = per-agent 12–20).
+    pub damage_override: f32,
+    /// `hp < heal_threshold` triggers the heal goal.
+    pub heal_threshold: f32,
+    /// Per-agent weapons (index order).
+    pub weapons: Vec<Weapon>,
+    /// Remaining LOS raycasts of the current tick.
+    pub los_budget: usize,
+    /// Damage events of the current tick (`(victim agent index, damage)`), reused buffer.
+    pub events: Vec<(u64, f64)>,
+    /// ECS position copy of the current tick (scan buffer, reused).
+    pub pos: Vec<Vec3>,
+    /// `1` for alive agents of the current tick (scan buffer, reused).
+    pub scan_alive: Vec<u8>,
+    /// Alive agents per team.
+    pub alive_counts: [u32; 2],
+    /// Tick constants.
+    timing: CombatTiming,
+    /// Accumulated `sim/combat_sensors` nanoseconds since `reset_stats`.
+    pub sensors_ns_sum: u64,
+    /// Accumulated `sim/combat_fire` nanoseconds since `reset_stats`.
+    pub fire_ns_sum: u64,
+    /// Ticks accumulated in the combat phase timers.
+    pub measured_ticks: u64,
+}
+
+/// Public combat diagnostics snapshot (reporting/tests).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CombatSummary {
+    /// Whether combat is enabled.
+    pub enabled: bool,
+    /// Agents with a current target.
+    pub targets: usize,
+    /// Agents whose brain currently runs a combat plan (`GOAL_COMBAT`).
+    pub engaged: usize,
+    /// Agents whose current plan step is `heal`.
+    pub healing: usize,
+    /// Agents retreating while healing.
+    pub retreating: usize,
+    /// Alive agents.
+    pub alive: usize,
+    /// Dead agents.
+    pub dead: usize,
+    /// Alive agents of team 0 (even indices).
+    pub alive_team0: usize,
+    /// Alive agents of team 1 (odd indices).
+    pub alive_team1: usize,
+    /// Average weapon range (m).
+    pub avg_range: f32,
+    /// Average weapon damage.
+    pub avg_damage: f32,
+    /// Average shot interval (s).
+    pub avg_interval_s: f32,
+    /// Average hit chance.
+    pub avg_accuracy: f32,
+}
+
+/// SplitMix64 finalizer.
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Uniform float in `[0, 1)` from a 64-bit hash.
+#[inline]
+fn u01(h: u64) -> f32 {
+    ((h >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+/// Derives the weapon of agent `index` from a fixed hash of its index.
+fn weapon_for(index: usize, hz: u32, range_override: f32, damage_override: f32) -> Weapon {
+    let base = 0x9E37_79B9_7F4A_7C15u64
+        ^ ((index as u64).wrapping_add(1)).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    let h0 = mix64(base);
+    let h1 = mix64(base ^ 0xA5A5_A5A5_5A5A_5A5A);
+    let h2 = mix64(base ^ 0x3C3C_C3C3_9696_6969);
+    let h3 = mix64(base ^ 0x0F0F_F0F0_1234_5678);
+    let range = if range_override > 0.0 {
+        range_override
+    } else {
+        WEAPON_RANGE_MIN + u01(h0) * (WEAPON_RANGE_MAX - WEAPON_RANGE_MIN)
+    };
+    let damage = if damage_override > 0.0 {
+        damage_override
+    } else {
+        WEAPON_DAMAGE_MIN + u01(h1) * (WEAPON_DAMAGE_MAX - WEAPON_DAMAGE_MIN)
+    };
+    let interval_s = WEAPON_INTERVAL_MIN_S + u01(h2) * (WEAPON_INTERVAL_MAX_S - WEAPON_INTERVAL_MIN_S);
+    let interval_ticks = ((interval_s * hz.max(1) as f32).round() as u64).max(1);
+    let hit_chance = WEAPON_ACCURACY_MIN + u01(h3) * (WEAPON_ACCURACY_MAX - WEAPON_ACCURACY_MIN);
+    Weapon {
+        range,
+        damage,
+        interval_ticks,
+        interval_s,
+        hit_chance,
+    }
+}
+
+/// Whether `action` is a combat action timed by this module (commit does not step it).
+#[inline]
+pub(crate) fn is_timed_action(action: ActionId) -> bool {
+    matches!(
+        action,
+        npc::ACT_FIRE | npc::ACT_CLOSE_DISTANCE | npc::ACT_RELOAD | npc::ACT_HEAL
+    )
+}
+
+fn onoff(v: bool) -> &'static str {
+    if v {
+        "enabled"
+    } else {
+        "disabled"
+    }
+}
+
+impl CombatCtx {
+    /// Builds the context of a world with `n` agents at tick rate `hz`.
+    pub(crate) fn new(config: &SimConfig, n: usize, hz: u32) -> Result<Self, String> {
+        if !config.combat_range.is_finite() || config.combat_range < 0.0 {
+            return Err("--combat-range must be a finite non-negative number".to_owned());
+        }
+        if !config.combat_damage.is_finite() || config.combat_damage < 0.0 {
+            return Err("--combat-damage must be a finite non-negative number".to_owned());
+        }
+        if !config.heal_threshold.is_finite()
+            || config.heal_threshold <= 0.0
+            || config.heal_threshold > npc::HEAL_THRESHOLD
+        {
+            return Err(format!(
+                "--heal-threshold must be in (0, {}]",
+                npc::HEAL_THRESHOLD
+            ));
+        }
+        let weapons = (0..n)
+            .map(|i| weapon_for(i, hz, config.combat_range, config.combat_damage))
+            .collect();
+        let secs_to_ticks = |s: f32| ((s * hz.max(1) as f32).round() as u64).max(1);
+        let timing = CombatTiming {
+            reload_ticks: secs_to_ticks(COMBAT_RELOAD_SECS),
+            heal_safe_ticks: secs_to_ticks(COMBAT_HEAL_SAFE_SECS),
+            approach_timeout_ticks: secs_to_ticks(COMBAT_APPROACH_TIMEOUT_SECS),
+        };
+        Ok(Self {
+            enabled: config.combat,
+            range_override: config.combat_range,
+            damage_override: config.combat_damage,
+            heal_threshold: config.heal_threshold,
+            weapons,
+            los_budget: COMBAT_LOS_BUDGET,
+            events: Vec::with_capacity(64),
+            pos: vec![Vec3::ZERO; n],
+            scan_alive: vec![0u8; n],
+            alive_counts: [(n + 1) as u32 / 2, (n / 2) as u32],
+            timing,
+            sensors_ns_sum: 0,
+            fire_ns_sum: 0,
+            measured_ticks: 0,
+        })
+    }
+
+    /// Resets the combat phase timers (called from [`WorldSim::reset_stats`]).
+    pub(crate) fn reset_times(&mut self) {
+        self.sensors_ns_sum = 0;
+        self.fire_ns_sum = 0;
+        self.measured_ticks = 0;
+    }
+
+    /// Records one measured tick's combat phase times (nanoseconds).
+    pub(crate) fn record_times(&mut self, sensors_ns: u64, fire_ns: u64) {
+        self.sensors_ns_sum += sensors_ns;
+        self.fire_ns_sum += fire_ns;
+        self.measured_ticks += 1;
+    }
+}
+
+impl WorldSim {
+    // ---- public diagnostics -------------------------------------------------
+
+    /// Whether real combat (`--combat`) is enabled.
+    #[inline]
+    pub fn combat_enabled(&self) -> bool {
+        self.combat.enabled
+    }
+
+    /// Whether agent `index` is alive (always `true` for valid indices when combat is off).
+    #[inline]
+    pub fn agent_alive(&self, index: usize) -> bool {
+        self.agents.get(index).map_or(false, |a| a.combat.alive)
+    }
+
+    /// ECS health of agent `index`.
+    pub fn agent_hp(&self, index: usize) -> f32 {
+        self.agents
+            .get(index)
+            .and_then(|a| self.world.get::<Agent>(a.entity))
+            .map(|a| a.hp)
+            .unwrap_or(0.0)
+    }
+
+    /// Rounds left in agent `index`'s magazine.
+    #[inline]
+    pub fn agent_ammo(&self, index: usize) -> u32 {
+        self.agents.get(index).map_or(0, |a| a.combat.ammo)
+    }
+
+    /// Current combat target of agent `index` (agent index).
+    #[inline]
+    pub fn agent_combat_target(&self, index: usize) -> Option<usize> {
+        self.agents
+            .get(index)
+            .and_then(|a| a.combat.target)
+            .map(|t| t as usize)
+    }
+
+    /// Synthetic team of agent `index`.
+    #[inline]
+    pub fn agent_team(&self, index: usize) -> u8 {
+        self.agents.get(index).map_or(0, |a| a.combat.team)
+    }
+
+    /// Combat diagnostics snapshot.
+    pub fn combat_summary(&self) -> CombatSummary {
+        let mut s = CombatSummary {
+            enabled: self.combat.enabled,
+            ..CombatSummary::default()
+        };
+        let n = self.agents.len();
+        if n == 0 {
+            return s;
+        }
+        let mut alive = 0usize;
+        let mut team0 = 0usize;
+        let mut team1 = 0usize;
+        for i in 0..n {
+            let c = &self.agents[i].combat;
+            if c.alive {
+                alive += 1;
+                if c.team == 0 {
+                    team0 += 1;
+                } else {
+                    team1 += 1;
+                }
+            }
+            if c.target.is_some() {
+                s.targets += 1;
+            }
+            if c.retreating {
+                s.retreating += 1;
+            }
+            if let Some(brain) = self.brains.brain(i) {
+                if brain.goal == Some(npc::GOAL_COMBAT) {
+                    s.engaged += 1;
+                }
+                if !brain.dirty && brain.has_plan() && brain.current_action() == Some(npc::ACT_HEAL)
+                {
+                    s.healing += 1;
+                }
+            }
+        }
+        let mut r = 0.0f32;
+        let mut d = 0.0f32;
+        let mut t = 0.0f32;
+        let mut a = 0.0f32;
+        for w in &self.combat.weapons {
+            r += w.range;
+            d += w.damage;
+            t += w.interval_s;
+            a += w.hit_chance;
+        }
+        let cnt = self.combat.weapons.len().max(1) as f32;
+        s.avg_range = r / cnt;
+        s.avg_damage = d / cnt;
+        s.avg_interval_s = t / cnt;
+        s.avg_accuracy = a / cnt;
+        s.alive = alive;
+        s.dead = n - alive;
+        s.alive_team0 = team0;
+        s.alive_team1 = team1;
+        s
+    }
+
+    /// Average wall time (ms/tick) of `sim/combat_sensors` and `sim/combat_fire`.
+    pub fn combat_phase_avg_ms(&self) -> (f64, f64) {
+        let ticks = self.combat.measured_ticks;
+        if ticks == 0 {
+            return (0.0, 0.0);
+        }
+        let f = ticks as f64;
+        (
+            self.combat.sensors_ns_sum as f64 / f / 1e6,
+            self.combat.fire_ns_sum as f64 / f / 1e6,
+        )
+    }
+
+    // ---- small helpers ------------------------------------------------------
+
+    /// ECS position of agent `i`.
+    #[inline]
+    fn combat_ecs_pos(&self, i: usize) -> Vec3 {
+        self.world
+            .get::<Position>(self.agents[i].entity)
+            .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
+            .unwrap_or(Vec3::ZERO)
+    }
+
+    /// ECS health of agent `i`.
+    #[inline]
+    fn combat_hp(&self, i: usize) -> f32 {
+        self.world
+            .get::<Agent>(self.agents[i].entity)
+            .map(|a| a.hp)
+            .unwrap_or(0.0)
+    }
+
+    /// Writes ECS health of agent `i`.
+    #[inline]
+    fn combat_set_hp(&mut self, i: usize, hp: f32) {
+        let entity = self.agents[i].entity;
+        if let Some(mut a) = self.world.get_mut::<Agent>(entity) {
+            a.hp = hp;
+        }
+    }
+
+    /// Distance between agents `i` and `j` from the scan buffer.
+    #[inline]
+    fn combat_pos_dist(&self, i: usize, j: usize) -> f32 {
+        let a = self.combat.pos[i];
+        let b = self.combat.pos[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let dz = b.z - a.z;
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    /// Whether the brain of `i` is currently executing the timed `heal` step.
+    #[inline]
+    fn combat_is_healing(&self, i: usize) -> bool {
+        self.brains
+            .brain(i)
+            .map_or(false, |b| !b.dirty && b.has_plan() && b.current_action() == Some(npc::ACT_HEAL))
+    }
+
+    // ---- hooks called from the tick phases in `sim.rs` ----------------------
+
+    /// Combat replacement of the synthetic sensor slice: updates only `N_DIST`.
+    pub(crate) fn combat_sensors_distance(&mut self) {
+        for i in 0..self.agents.len() {
+            if !self.agents[i].combat.alive {
+                continue;
+            }
+            let entity = self.agents[i].entity;
+            let Some(position) = self.world.get::<Position>(entity) else {
+                continue;
+            };
+            let pos = position.0;
+            let point = self.agents[i].point;
+            let dx = point.x - pos.x;
+            let dz = point.z - pos.z;
+            let dist = (dx * dx + dz * dz).sqrt();
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_DIST, dist);
+            }
+        }
+    }
+
+    /// Combat velocity override for agent `i` (dead = stand still, healing =
+    /// retreat away from the attacker, `ACT_CLOSE_DISTANCE` = walk towards the
+    /// target). Returns `current` when no combat steering applies.
+    pub(crate) fn combat_velocity(&self, i: usize, current: Vec3) -> Vec3 {
+        if !self.combat.enabled {
+            return current;
+        }
+        let c = &self.agents[i].combat;
+        if !c.alive {
+            return Vec3::ZERO;
+        }
+        if c.retreating {
+            if let Some(att) = c.last_attacker {
+                let a = att as usize;
+                if a < self.agents.len() && self.agents[a].combat.alive {
+                    let own = self.combat_ecs_pos(i);
+                    let ap = self.combat_ecs_pos(a);
+                    let dx = own.x - ap.x;
+                    let dz = own.z - ap.z;
+                    let d = (dx * dx + dz * dz).sqrt();
+                    if d > 1e-3 {
+                        let s = WALK_SPEED / d;
+                        return Vec3::new(dx * s, 0.0, dz * s);
+                    }
+                    let side = if (i & 1) == 0 { WALK_SPEED } else { -WALK_SPEED };
+                    return Vec3::new(side, 0.0, 0.0);
+                }
+            }
+            return Vec3::ZERO;
+        }
+        if let Some(t32) = c.target {
+            let t = t32 as usize;
+            if t < self.agents.len() {
+                if let Some(brain) = self.brains.brain(i) {
+                    if !brain.dirty && brain.current_action() == Some(npc::ACT_CLOSE_DISTANCE) {
+                        let own = self.combat_ecs_pos(i);
+                        let tp = self.combat_ecs_pos(t);
+                        let dx = tp.x - own.x;
+                        let dz = tp.z - own.z;
+                        let d = (dx * dx + dz * dz).sqrt();
+                        if d > 0.25 {
+                            let s = WALK_SPEED / d;
+                            return Vec3::new(dx * s, 0.0, dz * s);
+                        }
+                        return Vec3::ZERO;
+                    }
+                }
+            }
+        }
+        current
+    }
+
+    /// Combat hook of the commit phase: clears combat state when a goal completes.
+    pub(crate) fn combat_on_goal_reached(&mut self, index: usize) {
+        self.agents[index].combat.target = None;
+        self.agents[index].combat.timed_action = NO_ACTION;
+        self.agents[index].combat.retreating = false;
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.ws.clear_fact(npc::F_ALERT);
+            brain.ws.clear_fact(npc::F_IN_COMBAT);
+            brain.ws.clear_fact(npc::F_OUT_OF_RANGE);
+            brain.ws.clear_fact(npc::F_ENEMY_DEAD);
+            brain.ws.set_num(npc::N_ENEMY_HP, 0.0);
+        }
+    }
+
+    // ---- perception (`sim/combat_sensors`) ----------------------------------
+
+    /// Fills the reused position/alive scan buffers for the current tick.
+    fn combat_prepare_scan(&mut self) {
+        let n = self.agents.len();
+        for i in 0..n {
+            let pos = self
+                .world
+                .get::<Position>(self.agents[i].entity)
+                .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
+                .unwrap_or(Vec3::ZERO);
+            self.combat.pos[i] = pos;
+            self.combat.scan_alive[i] = self.agents[i].combat.alive as u8;
+        }
+    }
+
+    /// Drops the current target, clears combat facts and optionally replans.
+    fn combat_drop_target(&mut self, i: usize, replan: bool) {
+        self.agents[i].combat.target = None;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.clear_fact(npc::F_ALERT);
+            brain.ws.clear_fact(npc::F_IN_COMBAT);
+            brain.ws.clear_fact(npc::F_OUT_OF_RANGE);
+            brain.ws.set_num(npc::N_ENEMY_HP, 0.0);
+            if replan {
+                brain.goal = None;
+                brain.mark_dirty();
+            }
+        }
+    }
+
+    /// LOS raycast from `i`'s eye to `j`'s eye; only static geometry blocks.
+    fn combat_los_cast(&mut self, i: usize, j: usize, counters: &mut TickCounters) -> bool {
+        let a = self.combat.pos[i];
+        let b = self.combat.pos[j];
+        let origin = Vec3::new(a.x, a.y + 0.6, a.z);
+        let target = Vec3::new(b.x, b.y + 0.6, b.z);
+        let dx = target.x - origin.x;
+        let dy = target.y - origin.y;
+        let dz = target.z - origin.z;
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        counters.raycasts += 1;
+        counters.combat_los += 1;
+        if dist <= 1e-3 {
+            return true;
+        }
+        let character = self.agents[i].character;
+        let hit = self.physics.cast_ray_excluding(
+            origin,
+            Vec3::new(dx, dy, dz),
+            dist,
+            None,
+            Some(character),
+        );
+        if hit.hit {
+            counters.ray_hits += 1;
+        }
+        let blocked = hit.hit && hit.character.is_none() && hit.distance < dist - 0.05;
+        if blocked {
+            counters.combat_los_blocked += 1;
+        }
+        !blocked
+    }
+
+    /// Sets `target` of `i` to `t`, syncs the GOAP facts and schedules a replan.
+    fn combat_acquire(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
+        self.agents[i].combat.target = Some(t as u32);
+        self.agents[i].combat.los_candidate = None;
+        self.agents[i].combat.last_shot_tick = tick;
+        let wpn = self.combat.weapons[i];
+        let dist = self.combat_pos_dist(i, t);
+        let out = dist > wpn.range;
+        let t_hp = self.combat_hp(t);
+        let ammo = self.agents[i].combat.ammo as f32;
+        let hp = self.combat_hp(i);
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.set_fact(npc::F_ALERT);
+            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+            brain.ws.set_num(npc::N_AMMO, ammo);
+            brain.ws.set_num(npc::N_HP, hp);
+            brain.ws.set_fact_to(npc::F_OUT_OF_RANGE, out);
+            // Drop the running goal so the selector can pick the highest-priority one.
+            brain.goal = None;
+            brain.mark_dirty();
+        }
+        counters.alerts += 1;
+    }
+
+    /// Perception phase: fact sync, staggered target validation/scan, budgeted LOS.
+    pub(crate) fn combat_sensors(&mut self, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        if n == 0 {
+            return;
+        }
+        self.combat.los_budget = COMBAT_LOS_BUDGET;
+        self.combat_prepare_scan();
+
+        // 1) cheap per-tick fact sync: hp, heal trigger (F_LOW_HP).
+        let threshold = self.combat.heal_threshold;
+        for i in 0..n {
+            if self.combat.scan_alive[i] == 0 {
+                continue;
+            }
+            let hp = self.combat_hp(i);
+            let healing = self.combat_is_healing(i);
+            if let Some(brain) = self.brains.brain_mut(i) {
+                if !healing {
+                    brain.ws.set_num(npc::N_HP, hp);
+                }
+                if hp < threshold {
+                    if !brain.ws.get_fact(npc::F_LOW_HP) {
+                        brain.ws.set_fact(npc::F_LOW_HP);
+                        brain.ws.set_num(npc::N_HP, hp);
+                        if !healing {
+                            brain.goal = None;
+                            brain.mark_dirty();
+                        }
+                    }
+                } else if !healing && brain.ws.get_fact(npc::F_LOW_HP) {
+                    brain.ws.clear_fact(npc::F_LOW_HP);
+                }
+            }
+        }
+
+        // 2) staggered sensing: validate the current target / look for a candidate.
+        let slot = (tick as usize) % COMBAT_SENSE_STRIDE;
+        let offset = ((tick as usize / COMBAT_SENSE_STRIDE).wrapping_mul(41)) % n;
+        let sense_sq = COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE;
+        let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
+        for k in 0..n {
+            let i = (k + offset) % n;
+            if i % COMBAT_SENSE_STRIDE != slot {
+                continue;
+            }
+            if self.combat.scan_alive[i] == 0 {
+                continue;
+            }
+            if let Some(t32) = self.agents[i].combat.target {
+                let t = t32 as usize;
+                let valid = t < n
+                    && self.combat.scan_alive[t] != 0
+                    && self.agents[t].combat.team != self.agents[i].combat.team;
+                let d2 = if valid {
+                    let a = self.combat.pos[i];
+                    let b = self.combat.pos[t];
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    let dz = b.z - a.z;
+                    dx * dx + dy * dy + dz * dz
+                } else {
+                    f32::INFINITY
+                };
+                if !valid || d2 > lose_sq {
+                    self.combat_drop_target(i, true);
+                } else {
+                    let dist = d2.sqrt();
+                    let wpn = self.combat.weapons[i];
+                    let out = dist > wpn.range;
+                    let t_hp = self.combat_hp(t);
+                    let ammo = self.agents[i].combat.ammo as f32;
+                    let hp = self.combat_hp(i);
+                    let healing = self.combat_is_healing(i);
+                    let mut replan = false;
+                    if let Some(brain) = self.brains.brain_mut(i) {
+                        let was_out = brain.ws.get_fact(npc::F_OUT_OF_RANGE);
+                        brain.ws.set_fact(npc::F_ALERT);
+                        brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+                        brain.ws.set_num(npc::N_AMMO, ammo);
+                        if !healing {
+                            brain.ws.set_num(npc::N_HP, hp);
+                        }
+                        brain.ws.set_fact_to(npc::F_OUT_OF_RANGE, out);
+                        if out != was_out && !brain.dirty && !healing {
+                            replan = true;
+                        }
+                    }
+                    if replan {
+                        if let Some(brain) = self.brains.brain_mut(i) {
+                            brain.mark_dirty();
+                        }
+                    }
+                }
+            } else if self.agents[i].combat.los_candidate.is_none()
+                && !self.combat_is_healing(i)
+                && self.combat.alive_counts[(1 - self.agents[i].combat.team) as usize] > 0
+            {
+                // Nearest alive enemy of the other team (opposite parity), 3D distance.
+                let own = self.combat.pos[i];
+                let enemy_team = (1 - self.agents[i].combat.team) as usize;
+                let mut best_d = f32::INFINITY;
+                let mut best: Option<u32> = None;
+                let mut j = enemy_team;
+                while j < n {
+                    if self.combat.scan_alive[j] != 0 {
+                        let p = self.combat.pos[j];
+                        let dx = p.x - own.x;
+                        let dy = p.y - own.y;
+                        let dz = p.z - own.z;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 <= sense_sq && d2 < best_d {
+                            best_d = d2;
+                            best = Some(j as u32);
+                        }
+                    }
+                    j += 2;
+                }
+                self.agents[i].combat.los_candidate = best;
+            }
+        }
+
+        // 3) budgeted LOS pass for pending candidates (rotated by tick).
+        let los_offset = (tick as usize).wrapping_mul(29) % n;
+        for k in 0..n {
+            if self.combat.los_budget == 0 {
+                break;
+            }
+            let i = (k + los_offset) % n;
+            let Some(c32) = self.agents[i].combat.los_candidate else {
+                continue;
+            };
+            if self.combat.scan_alive[i] == 0 || self.combat_is_healing(i) {
+                self.agents[i].combat.los_candidate = None;
+                continue;
+            }
+            let t = c32 as usize;
+            let valid = t < n
+                && self.combat.scan_alive[t] != 0
+                && self.agents[t].combat.team != self.agents[i].combat.team;
+            if !valid {
+                self.agents[i].combat.los_candidate = None;
+                continue;
+            }
+            let d2 = {
+                let a = self.combat.pos[i];
+                let b = self.combat.pos[t];
+                let dx = b.x - a.x;
+                let dy = b.y - a.y;
+                let dz = b.z - a.z;
+                dx * dx + dy * dy + dz * dz
+            };
+            if d2 > sense_sq * 1.1025 {
+                self.agents[i].combat.los_candidate = None;
+                continue;
+            }
+            self.combat.los_budget -= 1;
+            if self.combat_los_cast(i, t, counters) {
+                self.combat_acquire(i, t, tick, counters);
+            } else {
+                self.agents[i].combat.los_candidate = None;
+            }
+        }
+    }
+
+    // ---- combat executor (`sim/combat_fire`) --------------------------------
+
+    /// Handles damage dealt to `t` by `i` (`hp_before -> hp_after`).
+    fn combat_on_damaged(
+        &mut self,
+        i: usize,
+        t: usize,
+        hp_before: f32,
+        hp_after: f32,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) {
+        if hp_after <= 0.0 {
+            self.combat_kill(t, counters);
+            return;
+        }
+        let threshold = self.combat.heal_threshold;
+        if hp_before >= threshold && hp_after < threshold {
+            counters.wounds += 1;
+        }
+        self.agents[t].combat.last_damaged_tick = tick;
+        self.agents[t].combat.last_attacker = Some(i as u32);
+        let healing = self.combat_is_healing(t);
+        if self.agents[t].combat.target.is_none() && !healing {
+            // Taking damage reveals the attacker.
+            self.combat_acquire(t, i, tick, counters);
+        } else if let Some(brain) = self.brains.brain_mut(t) {
+            if !healing {
+                brain.ws.set_num(npc::N_HP, hp_after);
+                if hp_after < threshold && !brain.ws.get_fact(npc::F_LOW_HP) {
+                    brain.ws.set_fact(npc::F_LOW_HP);
+                    brain.ws.set_num(npc::N_HP, hp_after);
+                    brain.goal = None;
+                    brain.mark_dirty();
+                }
+            }
+        }
+    }
+
+    /// Kills agent `victim`: cleared for planning/navigation/movement/reports.
+    fn combat_kill(&mut self, victim: usize, counters: &mut TickCounters) {
+        if !self.agents[victim].combat.alive {
+            return;
+        }
+        let entity = self.agents[victim].entity;
+        {
+            let a = &mut self.agents[victim].combat;
+            a.alive = false;
+            let team = a.team as usize;
+            if team < 2 {
+                self.combat.alive_counts[team] = self.combat.alive_counts[team].saturating_sub(1);
+            }
+            a.target = None;
+            a.los_candidate = None;
+            a.retreating = false;
+            a.last_attacker = None;
+            a.timed_action = NO_ACTION;
+        }
+        {
+            let agent = &mut self.agents[victim];
+            agent.moving = false;
+            agent.stuck_ticks = 0;
+            agent.idle_ticks = 0;
+            agent.path.clear();
+            agent.path_cursor = 0;
+            agent.dest_node = None;
+            agent.nav_pending = false;
+            agent.heading = Vec3::ZERO;
+        }
+        if let Some(mut a) = self.world.get_mut::<Agent>(entity) {
+            a.hp = 0.0;
+        }
+        if let Some(mut v) = self.world.get_mut::<Velocity>(entity) {
+            v.0 = CVEC_ZERO;
+        }
+        let _ = self.brains.set_tier(victim, Tier::Offline);
+        if let Some(brain) = self.brains.brain_mut(victim) {
+            brain.goal = None;
+            brain.plan.clear();
+            brain.step = 0;
+            brain.dirty = false;
+        }
+        counters.kills += 1;
+        counters.deaths += 1;
+    }
+
+    /// `ACT_FIRE` step: cooldown, LOS, hit roll, damage, plan advance.
+    fn combat_step_fire(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        let t = match self.agents[i].combat.target {
+            Some(t32) => {
+                let t = t32 as usize;
+                if t < n
+                    && self.agents[t].combat.alive
+                    && self.agents[t].combat.team != self.agents[i].combat.team
+                {
+                    t
+                } else {
+                    self.combat_drop_target(i, true);
+                    return;
+                }
+            }
+            None => {
+                self.combat_drop_target(i, true);
+                return;
+            }
+        };
+        let wpn = self.combat.weapons[i];
+        let dist = self.combat_pos_dist(i, t);
+        if dist > wpn.range {
+            // The enemy slipped out of range: replan (close_distance).
+            let t_hp = self.combat_hp(t);
+            let ammo = self.agents[i].combat.ammo as f32;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_fact(npc::F_ALERT);
+                brain.ws.set_fact(npc::F_OUT_OF_RANGE);
+                brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+                brain.ws.set_num(npc::N_AMMO, ammo);
+                brain.mark_dirty();
+            }
+            return;
+        }
+        if self.agents[i].combat.ammo == 0 {
+            // Out of ammo: let the fire precondition fail and replan (reload).
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_AMMO, 0.0);
+            }
+            self.step_brain(i, counters);
+            return;
+        }
+        let last = self.agents[i].combat.last_shot_tick;
+        if tick < last.saturating_add(wpn.interval_ticks) {
+            return;
+        }
+        if self.combat.los_budget == 0 {
+            return;
+        }
+        self.combat.los_budget -= 1;
+        if !self.combat_los_cast(i, t, counters) {
+            // Lost line of sight: give up this target.
+            self.combat_drop_target(i, true);
+            return;
+        }
+        // Shoot.
+        self.agents[i].combat.last_shot_tick = tick;
+        let ammo = self.agents[i].combat.ammo.saturating_sub(1);
+        self.agents[i].combat.ammo = ammo;
+        counters.shots += 1;
+        let roll = {
+            let mut rng = self.agents[i].rng;
+            let r = next_f32(&mut rng);
+            self.agents[i].rng = rng;
+            r
+        };
+        if roll < wpn.hit_chance {
+            counters.hits += 1;
+            counters.damage_total += wpn.damage as f64;
+            let hp_before = self.combat_hp(t);
+            let hp_after = (hp_before - wpn.damage).max(0.0);
+            self.combat_set_hp(t, hp_after);
+            self.combat.events.push((t as u64, wpn.damage as f64));
+            self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
+        }
+        // Advance the GOAP plan, then restore the real enemy hp/ammo into the WS:
+        // the nominal `FIRE_DAMAGE` effect of the domain is not the real hit.
+        let target_hp = self.combat_hp(t);
+        let ammo_f = self.agents[i].combat.ammo as f32;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.set_fact(npc::F_IN_COMBAT);
+            brain.ws.set_num(npc::N_ENEMY_HP, target_hp);
+            brain.ws.set_num(npc::N_AMMO, ammo_f);
+        }
+        self.step_brain(i, counters);
+        if !self.agents[t].combat.alive {
+            self.combat_drop_target(i, true);
+        } else {
+            let t_hp = self.combat_hp(t);
+            let ammo_f = self.agents[i].combat.ammo as f32;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+                brain.ws.set_num(npc::N_AMMO, ammo_f);
+            }
+        }
+    }
+
+    /// `ACT_CLOSE_DISTANCE` step: completes in range, times out otherwise.
+    fn combat_step_close(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        let t = match self.agents[i].combat.target {
+            Some(t32) => {
+                let t = t32 as usize;
+                if t < n
+                    && self.agents[t].combat.alive
+                    && self.agents[t].combat.team != self.agents[i].combat.team
+                {
+                    t
+                } else {
+                    self.combat_drop_target(i, true);
+                    return;
+                }
+            }
+            None => {
+                self.combat_drop_target(i, true);
+                return;
+            }
+        };
+        let wpn = self.combat.weapons[i];
+        let dist = self.combat_pos_dist(i, t);
+        if dist <= wpn.range {
+            let t_hp = self.combat_hp(t);
+            let ammo = self.agents[i].combat.ammo as f32;
+            let hp = self.combat_hp(i);
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_fact(npc::F_ALERT);
+                brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+                brain.ws.set_num(npc::N_AMMO, ammo);
+                brain.ws.set_num(npc::N_HP, hp);
+            }
+            self.step_brain(i, counters);
+        } else if tick.saturating_sub(self.agents[i].combat.action_start_tick)
+            >= self.combat.timing.approach_timeout_ticks
+        {
+            // Cannot close the distance: give up this target.
+            self.combat_drop_target(i, true);
+        }
+    }
+
+    /// `ACT_RELOAD` step: waits 2 s, then refills the magazine.
+    fn combat_step_reload(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
+        if tick.saturating_sub(self.agents[i].combat.action_start_tick)
+            >= self.combat.timing.reload_ticks
+        {
+            self.agents[i].combat.ammo = COMBAT_MAGAZINE;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_AMMO, COMBAT_MAGAZINE as f32);
+            }
+            self.step_brain(i, counters);
+        }
+    }
+
+    /// Entering the timed `heal` step: drop the target, start retreating if hunted.
+    fn combat_enter_heal(&mut self, i: usize, counters: &mut TickCounters) {
+        self.agents[i].combat.target = None;
+        self.agents[i].combat.los_candidate = None;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.clear_fact(npc::F_ALERT);
+            brain.ws.clear_fact(npc::F_IN_COMBAT);
+            brain.ws.clear_fact(npc::F_OUT_OF_RANGE);
+            brain.ws.set_num(npc::N_ENEMY_HP, 0.0);
+            brain.ws.set_fact(npc::F_LOW_HP);
+        }
+        let n = self.agents.len();
+        let flee = match self.agents[i].combat.last_attacker {
+            Some(a) => {
+                let a = a as usize;
+                a < n
+                    && self.agents[a].combat.alive
+                    && self.agents[a].combat.team != self.agents[i].combat.team
+                    && self.combat_pos_dist(i, a) <= COMBAT_FLEE_TRIGGER
+            }
+            None => false,
+        };
+        self.agents[i].combat.retreating = flee;
+        if flee {
+            counters.retreats += 1;
+        }
+    }
+
+    /// `ACT_HEAL` step: retreat refresh + regeneration (after 1 s without damage).
+    fn combat_step_heal(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        if self.agents[i].combat.retreating {
+            let keep = match self.agents[i].combat.last_attacker {
+                Some(a) => {
+                    let a = a as usize;
+                    if a < n
+                        && self.agents[a].combat.alive
+                        && self.agents[a].combat.team != self.agents[i].combat.team
+                    {
+                        let d = self.combat_pos_dist(i, a);
+                        // Keep running while the attacker still hunts this agent;
+                        // stop once it lost the target and is out of the trigger radius.
+                        d <= COMBAT_FLEE_SAFE
+                            && (d <= COMBAT_FLEE_TRIGGER
+                                || self.agents[a].combat.target == Some(i as u32))
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            if !keep {
+                self.agents[i].combat.retreating = false;
+            }
+        }
+        if tick.saturating_sub(self.agents[i].combat.last_damaged_tick)
+            >= self.combat.timing.heal_safe_ticks
+        {
+            let hp = self.combat_hp(i);
+            let max_hp = self
+                .world
+                .get::<Agent>(self.agents[i].entity)
+                .map(|a| a.max_hp)
+                .unwrap_or(100.0);
+            let new_hp = (hp + COMBAT_HEAL_RATE * self.dt).min(max_hp);
+            self.combat_set_hp(i, new_hp);
+            if new_hp >= npc::HEAL_GOAL_HP {
+                // The WS `N_HP` stays below the heal precondition until the step
+                // effect runs; the step raises it to `HEAL_TO` and finishes the goal.
+                self.step_brain(i, counters);
+            }
+        }
+    }
+
+    /// Executor phase of the timed combat actions (`sim/combat_fire`).
+    pub(crate) fn combat_fire(&mut self, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        for i in 0..n {
+            if self.combat.scan_alive[i] == 0 {
+                continue;
+            }
+            let (dirty, action, has_plan) = match self.brains.brain(i) {
+                Some(b) => (b.dirty, b.current_action(), b.has_plan()),
+                None => continue,
+            };
+            if dirty || !has_plan {
+                self.agents[i].combat.timed_action = NO_ACTION;
+                continue;
+            }
+            let Some(action) = action else {
+                self.agents[i].combat.timed_action = NO_ACTION;
+                continue;
+            };
+            if !is_timed_action(action) {
+                self.agents[i].combat.timed_action = NO_ACTION;
+                continue;
+            }
+            if self.agents[i].combat.timed_action != action {
+                self.agents[i].combat.timed_action = action;
+                self.agents[i].combat.action_start_tick = tick;
+                // Timed combat actions run in place: stop any leftover walk so the
+                // commit-phase stuck detector does not interrupt an active plan.
+                {
+                    let agent = &mut self.agents[i];
+                    agent.moving = false;
+                    agent.stuck_ticks = 0;
+                    agent.path.clear();
+                    agent.path_cursor = 0;
+                    agent.dest_node = None;
+                    agent.nav_pending = false;
+                    agent.heading = Vec3::ZERO;
+                }
+                if action == npc::ACT_HEAL {
+                    self.combat_enter_heal(i, counters);
+                }
+            }
+            match action {
+                npc::ACT_FIRE => self.combat_step_fire(i, tick, counters),
+                npc::ACT_CLOSE_DISTANCE => self.combat_step_close(i, tick, counters),
+                npc::ACT_RELOAD => self.combat_step_reload(i, tick, counters),
+                npc::ACT_HEAL => self.combat_step_heal(i, tick, counters),
+                _ => {}
+            }
+        }
+    }
+
+    // ---- snapshot section (`Combat`, id 6) ----------------------------------
+
+    /// Encodes the whole combat state into the `Combat` snapshot section.
+    pub(crate) fn encode_combat_section(&self) -> Result<Vec<u8>, SnapshotError> {
+        let n = self.agents.len();
+        let mut w = Writer::with_capacity(64 + n * 48);
+        w.u32(COMBAT_SECTION_VERSION);
+        w.bool(self.combat.enabled);
+        w.f32(self.combat.range_override);
+        w.f32(self.combat.damage_override);
+        w.f32(self.combat.heal_threshold);
+        w.u32(n as u32);
+        for a in &self.agents {
+            let c = &a.combat;
+            w.bool(c.alive);
+            w.u8(c.team);
+            w.bool(c.target.is_some());
+            w.u32(c.target.unwrap_or(0));
+            w.bool(c.los_candidate.is_some());
+            w.u32(c.los_candidate.unwrap_or(0));
+            w.u64(c.last_shot_tick);
+            w.u32(c.ammo);
+            w.u64(c.last_damaged_tick);
+            w.bool(c.last_attacker.is_some());
+            w.u32(c.last_attacker.unwrap_or(0));
+            w.u64(c.action_start_tick);
+            w.u32(c.timed_action);
+            w.bool(c.retreating);
+        }
+        w.u64(self.counters.shots);
+        w.u64(self.counters.hits);
+        w.f64(self.counters.damage_total);
+        w.u64(self.counters.deaths);
+        w.u64(self.counters.combat_los);
+        w.u64(self.counters.combat_los_blocked);
+        w.u64(self.counters.retreats);
+        w.u64(self.combat.sensors_ns_sum);
+        w.u64(self.combat.fire_ns_sum);
+        w.u64(self.combat.measured_ticks);
+        Ok(w.finish())
+    }
+
+    /// Restores the `Combat` snapshot section. A snapshot without the section
+    /// (written by an older build) is accepted only by a world without combat;
+    /// a mismatch between the snapshot and the running config is an error.
+    pub(crate) fn restore_combat_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
+        let Some(data) = data else {
+            if self.combat.enabled {
+                return Err(
+                    "snapshot combat mismatch: snapshot has no Combat section, the world runs with --combat"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        };
+        let mut r = Reader::new(data);
+        let err = |e: SnapshotError| format!("cannot restore combat state: {e}");
+        let version = r.u32().map_err(err)?;
+        if version != COMBAT_SECTION_VERSION {
+            return Err(format!(
+                "cannot restore combat state: unsupported Combat section version {version} (expected {COMBAT_SECTION_VERSION})"
+            ));
+        }
+        let enabled = r.bool().map_err(err)?;
+        if enabled != self.combat.enabled {
+            return Err(format!(
+                "snapshot combat mismatch: snapshot was saved with combat {}, the world runs with combat {}",
+                onoff(enabled),
+                onoff(self.combat.enabled)
+            ));
+        }
+        let range = r.f32().map_err(err)?;
+        let damage = r.f32().map_err(err)?;
+        let threshold = r.f32().map_err(err)?;
+        if range.to_bits() != self.combat.range_override.to_bits()
+            || damage.to_bits() != self.combat.damage_override.to_bits()
+            || threshold.to_bits() != self.combat.heal_threshold.to_bits()
+        {
+            return Err(format!(
+                "snapshot combat config mismatch: range {}/{} damage {}/{} heal threshold {}/{}",
+                range,
+                self.combat.range_override,
+                damage,
+                self.combat.damage_override,
+                threshold,
+                self.combat.heal_threshold
+            ));
+        }
+        let n = r.u32().map_err(err)? as usize;
+        if n != self.agents.len() {
+            return Err(format!(
+                "snapshot combat mismatch: Combat section holds {n} agents, the world has {}",
+                self.agents.len()
+            ));
+        }
+        let mut states = Vec::with_capacity(n);
+        for i in 0..n {
+            let alive = r.bool().map_err(err)?;
+            let team = r.u8().map_err(err)?;
+            if team > 1 {
+                return Err(format!("Combat section agent {i} has invalid team {team}"));
+            }
+            let has_target = r.bool().map_err(err)?;
+            let target_raw = r.u32().map_err(err)?;
+            let target = if has_target {
+                if target_raw as usize >= n {
+                    return Err(format!(
+                        "Combat section agent {i} target {target_raw} is out of range ({n} agents)"
+                    ));
+                }
+                Some(target_raw)
+            } else {
+                None
+            };
+            let has_cand = r.bool().map_err(err)?;
+            let cand_raw = r.u32().map_err(err)?;
+            let los_candidate = if has_cand {
+                if cand_raw as usize >= n {
+                    return Err(format!(
+                        "Combat section agent {i} LOS candidate {cand_raw} is out of range ({n} agents)"
+                    ));
+                }
+                Some(cand_raw)
+            } else {
+                None
+            };
+            let last_shot_tick = r.u64().map_err(err)?;
+            let ammo = r.u32().map_err(err)?;
+            if ammo > COMBAT_MAGAZINE {
+                return Err(format!(
+                    "Combat section agent {i} has {ammo} rounds (magazine {COMBAT_MAGAZINE})"
+                ));
+            }
+            let last_damaged_tick = r.u64().map_err(err)?;
+            let has_att = r.bool().map_err(err)?;
+            let att_raw = r.u32().map_err(err)?;
+            let last_attacker = if has_att {
+                if att_raw as usize >= n {
+                    return Err(format!(
+                        "Combat section agent {i} attacker {att_raw} is out of range ({n} agents)"
+                    ));
+                }
+                Some(att_raw)
+            } else {
+                None
+            };
+            let action_start_tick = r.u64().map_err(err)?;
+            let timed_action = r.u32().map_err(err)?;
+            let retreating = r.bool().map_err(err)?;
+            states.push(AgentCombat {
+                alive,
+                team,
+                target,
+                los_candidate,
+                last_shot_tick,
+                ammo,
+                last_damaged_tick,
+                last_attacker,
+                action_start_tick,
+                timed_action,
+                retreating,
+            });
+        }
+        let shots = r.u64().map_err(err)?;
+        let hits = r.u64().map_err(err)?;
+        let damage_total = r.f64().map_err(err)?;
+        let deaths = r.u64().map_err(err)?;
+        let combat_los = r.u64().map_err(err)?;
+        let combat_los_blocked = r.u64().map_err(err)?;
+        let retreats = r.u64().map_err(err)?;
+        let sensors_ns = r.u64().map_err(err)?;
+        let fire_ns = r.u64().map_err(err)?;
+        let measured_ticks = r.u64().map_err(err)?;
+        if !r.is_empty() {
+            return Err(format!(
+                "cannot restore combat state: Combat section has {} trailing bytes",
+                r.remaining()
+            ));
+        }
+        for (i, s) in states.into_iter().enumerate() {
+            self.agents[i].combat = s;
+        }
+        let mut counts = [0u32; 2];
+        for a in &self.agents {
+            if a.combat.alive {
+                counts[(a.combat.team & 1) as usize] += 1;
+            }
+        }
+        self.combat.alive_counts = counts;
+        self.combat.los_budget = COMBAT_LOS_BUDGET;
+        self.combat.events.clear();
+        self.combat.sensors_ns_sum = sensors_ns;
+        self.combat.fire_ns_sum = fire_ns;
+        self.combat.measured_ticks = measured_ticks;
+        self.counters.shots = shots;
+        self.counters.hits = hits;
+        self.counters.damage_total = damage_total;
+        self.counters.deaths = deaths;
+        self.counters.combat_los = combat_los;
+        self.counters.combat_los_blocked = combat_los_blocked;
+        self.counters.retreats = retreats;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weapons_are_deterministic_and_in_range() {
+        for i in 0..256usize {
+            let a = weapon_for(i, 60, 0.0, 0.0);
+            let b = weapon_for(i, 60, 0.0, 0.0);
+            assert_eq!(a, b, "weapon of agent {i} must be deterministic");
+            assert!(
+                (WEAPON_RANGE_MIN..=WEAPON_RANGE_MAX).contains(&a.range),
+                "agent {i} range {}",
+                a.range
+            );
+            assert!((WEAPON_DAMAGE_MIN..=WEAPON_DAMAGE_MAX).contains(&a.damage));
+            assert!((WEAPON_ACCURACY_MIN..=WEAPON_ACCURACY_MAX).contains(&a.hit_chance));
+            let ticks = a.interval_ticks;
+            assert!(
+                ticks >= (WEAPON_INTERVAL_MIN_S * 60.0).round() as u64
+                    && ticks <= (WEAPON_INTERVAL_MAX_S * 60.0).round() as u64,
+                "agent {i} interval {ticks} ticks"
+            );
+        }
+        // Overrides pin the constants.
+        let pinned = weapon_for(7, 60, 25.0, 9.0);
+        assert_eq!(pinned.range, 25.0);
+        assert_eq!(pinned.damage, 9.0);
+    }
+
+    #[test]
+    fn team_parity_and_default_agent_state() {
+        let a = AgentCombat::new(4);
+        let b = AgentCombat::new(5);
+        assert_eq!(a.team, 0);
+        assert_eq!(b.team, 1);
+        assert!(a.alive);
+        assert_eq!(a.ammo, COMBAT_MAGAZINE);
+        assert_eq!(a.timed_action, NO_ACTION);
+        assert!(a.target.is_none());
+    }
+
+    #[test]
+    fn timed_action_set_matches_the_domain_actions() {
+        assert!(is_timed_action(npc::ACT_FIRE));
+        assert!(is_timed_action(npc::ACT_CLOSE_DISTANCE));
+        assert!(is_timed_action(npc::ACT_RELOAD));
+        assert!(is_timed_action(npc::ACT_HEAL));
+        assert!(!is_timed_action(npc::ACT_ENGAGE));
+        assert!(!is_timed_action(npc::ACT_FINISH_COMBAT));
+        assert!(!is_timed_action(npc::ACT_GO_TO_POINT));
+        assert!(!is_timed_action(npc::ACT_CHOOSE_POINT));
+    }
+}

@@ -70,6 +70,7 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Resu
     reg!("gwe.ui.advance", advance);
 
     reg!("gwe.ui.set_text", set_text);
+    reg!("gwe.ui.set_runs", set_runs);
     reg!("gwe.ui.set_value", set_value);
     reg!("gwe.ui.set_checked", set_checked);
     reg!("gwe.ui.set_enabled", set_enabled);
@@ -77,6 +78,7 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Resu
     reg!("gwe.ui.set_list_items", set_list_items);
     reg!("gwe.ui.set_list_len", set_list_len);
     reg!("gwe.ui.set_offset", set_offset);
+    reg!("gwe.ui.set_offset_x", set_offset_x);
     reg!("gwe.ui.set_tabs_active", set_tabs_active);
     reg!("gwe.ui.set_modal_open", set_modal_open);
     reg!("gwe.ui.set_tooltip_visible", set_tooltip_visible);
@@ -87,6 +89,7 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Resu
     reg!("gwe.ui.get_enabled", get_enabled);
     reg!("gwe.ui.get_visible", get_visible);
     reg!("gwe.ui.get_offset", get_offset);
+    reg!("gwe.ui.get_offset_x", get_offset_x);
     reg!("gwe.ui.get_tabs_active", get_tabs_active);
     reg!("gwe.ui.get_modal_open", get_modal_open);
     reg!("gwe.ui.get_tooltip_visible", get_tooltip_visible);
@@ -184,11 +187,19 @@ fn node_add(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptVa
     let node = match kind.as_str() {
         "view" => build.tree.view(parent, prepared.props),
         "text" => {
-            let text = props::get_str(&raw, "text")
-                .map_err(ScriptError::native)?
-                .unwrap_or("")
-                .to_owned();
-            build.tree.text(parent, text, prepared.props)
+            let runs = props::parse_text_runs(&raw).map_err(ScriptError::native)?;
+            let text = match &runs {
+                Some(runs) => gwe_ui::TextRun::concat_text(runs),
+                None => props::get_str(&raw, "text")
+                    .map_err(ScriptError::native)?
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            let node = build.tree.text(parent, text, prepared.props);
+            if let Some(runs) = runs {
+                build.tree.set_runs(node, runs);
+            }
+            node
         }
         "image" => {
             let texture = props::get_str(&raw, "texture")
@@ -347,6 +358,35 @@ fn set_text(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptVa
         screen.tree.set_text(node, text)
     })?;
     Ok(ScriptValue::Bool(changed.unwrap_or(false)))
+}
+
+fn set_runs(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let value = args
+        .get(2)
+        .ok_or_else(|| ScriptError::native("gwe.ui.set_runs: expected a runs array"))?;
+    let runs = props::parse_text_runs_value(value, "runs").map_err(ScriptError::native)?;
+    let changed = with_node(inner, args, |screen, node| {
+        screen.tree.set_runs(node, runs)
+    })?;
+    Ok(ScriptValue::Bool(changed.unwrap_or(false)))
+}
+
+fn set_offset_x(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let offset = number_arg(args, 2, "offset")? as f32;
+    let changed = with_node(inner, args, |screen, node| {
+        screen.tree.set_offset_x(node, offset)
+    })?;
+    Ok(ScriptValue::Bool(changed.unwrap_or(false)))
+}
+
+fn get_offset_x(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let value = read_node(inner, args, |screen, node| {
+        screen.tree.scroll_offset_x(node)
+    })?;
+    Ok(value
+        .flatten()
+        .map(|v| ScriptValue::Number(f64::from(v)))
+        .unwrap_or(ScriptValue::Nil))
 }
 
 fn set_value(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {

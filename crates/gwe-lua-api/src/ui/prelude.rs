@@ -382,6 +382,7 @@ end
 
 -- Screen handle runtime helpers.
 function Screen:set_text(id, text) return ui.set_text(self.name, id, text) end
+function Screen:set_runs(id, runs) return ui.set_runs(self.name, id, runs) end
 function Screen:set_value(id, value) return ui.set_value(self.name, id, value) end
 function Screen:set_checked(id, checked) return ui.set_checked(self.name, id, checked) end
 function Screen:set_enabled(id, enabled) return ui.set_enabled(self.name, id, enabled) end
@@ -389,6 +390,7 @@ function Screen:set_visible(id, visible) return ui.set_visible(self.name, id, vi
 function Screen:set_list_items(id, items) return ui.set_list_items(self.name, id, items) end
 function Screen:set_list_len(id, len) return ui.set_list_len(self.name, id, len) end
 function Screen:set_offset(id, offset) return ui.set_offset(self.name, id, offset) end
+function Screen:set_offset_x(id, offset) return ui.set_offset_x(self.name, id, offset) end
 function Screen:set_tabs_active(id, active) return ui.set_tabs_active(self.name, id, active) end
 function Screen:set_modal_open(id, open) return ui.set_modal_open(self.name, id, open) end
 function Screen:set_tooltip_visible(id, visible) return ui.set_tooltip_visible(self.name, id, visible) end
@@ -398,6 +400,7 @@ function Screen:get_checked(id) return ui.get_checked(self.name, id) end
 function Screen:get_enabled(id) return ui.get_enabled(self.name, id) end
 function Screen:get_visible(id) return ui.get_visible(self.name, id) end
 function Screen:get_offset(id) return ui.get_offset(self.name, id) end
+function Screen:get_offset_x(id) return ui.get_offset_x(self.name, id) end
 function Screen:get_tabs_active(id) return ui.get_tabs_active(self.name, id) end
 function Screen:get_modal_open(id) return ui.get_modal_open(self.name, id) end
 function Screen:get_tooltip_visible(id) return ui.get_tooltip_visible(self.name, id) end

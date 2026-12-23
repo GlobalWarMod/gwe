@@ -2,7 +2,7 @@
 //! events/actions, runtime updates, animations, draw cache and bench helpers.
 //! Uses the built-in `DroidSans.ttf` fixture only.
 
-use gwe_ui::draw::{ClipRange, UiDrawList, MODE_SOLID, MODE_TEXT};
+use gwe_ui::draw::{ClipRange, UiDrawList, MODE_SDF, MODE_SOLID, MODE_TEXT};
 use gwe_ui::*;
 
 const FONT_BYTES: &[u8] = include_bytes!("fixtures/DroidSans.ttf");
@@ -646,7 +646,7 @@ fn modal_captures_input_and_is_drawn_on_top() {
     let under_pos = list
         .vertices
         .iter()
-        .position(|v| v.mode == MODE_SOLID && v.pos[0] <= ur.x + 0.5 && v.pos[0] >= ur.x - 0.5 && v.pos[1] <= ur.y + 0.5)
+        .position(|v| (v.mode == MODE_SOLID || v.mode == MODE_SDF) && v.pos[0] <= ur.x + 0.5 && v.pos[0] >= ur.x - 0.5 && v.pos[1] <= ur.y + 0.5)
         .expect("underlying button bg vertex");
     let backdrop = tree.node(modal).modal().unwrap().backdrop;
     let backdrop_pos = list
@@ -894,7 +894,7 @@ fn hover_pressed_focus_disabled_colors_and_keyboard_focus() {
         let list = UiDrawList::build(tree, layout, shaper);
         list.vertices
             .iter()
-            .find(|v| v.mode == MODE_SOLID)
+            .find(|v| v.mode == MODE_SOLID || v.mode == MODE_SDF)
             .map(|v| v.color)
             .expect("solid quad")
     };
@@ -952,7 +952,7 @@ fn hover_pressed_focus_disabled_colors_and_keyboard_focus() {
     assert_ne!(tree.hit_test(&layout, r1.center()), Some(b1));
     let list = UiDrawList::build(&tree, &layout, &mut shaper);
     assert!(list.vertices.iter().any(|v| {
-        v.mode == MODE_SOLID && approx(v.color[0], tokens.disabled_bg.r, 1e-4)
+        (v.mode == MODE_SOLID || v.mode == MODE_SDF) && approx(v.color[0], tokens.disabled_bg.r, 1e-4)
     }));
     tree.set_enabled(b1, true);
     let layout = lay(&mut engine, &tree, &mut shaper);

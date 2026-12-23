@@ -30,6 +30,10 @@ pub struct UiLayout {
     pub scroll_content: Vec<f32>,
     /// Clamped scroll offset actually applied (pixels) per `Scroll` node.
     pub scroll_offsets: Vec<f32>,
+    /// Content width (pixels) of each horizontal `Scroll` node.
+    pub scroll_content_x: Vec<f32>,
+    /// Clamped horizontal scroll offset applied (pixels) per `Scroll` node.
+    pub scroll_offsets_x: Vec<f32>,
     /// Physical viewport size in pixels.
     pub viewport: [f32; 2],
     pub scale: UiScale,
@@ -42,6 +46,8 @@ impl Default for UiLayout {
             visible: Vec::new(),
             scroll_content: Vec::new(),
             scroll_offsets: Vec::new(),
+            scroll_content_x: Vec::new(),
+            scroll_offsets_x: Vec::new(),
             viewport: [0.0, 0.0],
             scale: UiScale::from_viewport([UiScale::BASE_WIDTH, UiScale::BASE_HEIGHT], 1.0),
         }
@@ -84,6 +90,30 @@ impl UiLayout {
     #[inline]
     pub fn scroll_max(&self, id: NodeId) -> f32 {
         (self.scroll_content(id) - self.rect(id).h).max(0.0)
+    }
+
+    /// Content width in pixels of a horizontal `Scroll` node.
+    #[inline]
+    pub fn scroll_content_x(&self, id: NodeId) -> f32 {
+        self.scroll_content_x
+            .get(id.index())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Applied horizontal scroll offset in pixels.
+    #[inline]
+    pub fn scroll_offset_x(&self, id: NodeId) -> f32 {
+        self.scroll_offsets_x
+            .get(id.index())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Maximum horizontal scroll offset (`content - viewport`) in pixels.
+    #[inline]
+    pub fn scroll_max_x(&self, id: NodeId) -> f32 {
+        (self.scroll_content_x(id) - self.rect(id).w).max(0.0)
     }
 
     pub fn viewport_rect(&self) -> Rect {
@@ -256,6 +286,10 @@ impl LayoutEngine {
         cache.scroll_content.resize(n, 0.0);
         cache.scroll_offsets.clear();
         cache.scroll_offsets.resize(n, 0.0);
+        cache.scroll_content_x.clear();
+        cache.scroll_content_x.resize(n, 0.0);
+        cache.scroll_offsets_x.clear();
+        cache.scroll_offsets_x.resize(n, 0.0);
         for (i, node) in nodes.iter().enumerate() {
             let layout = self.taffy.layout(self.mapping[i]).copied().unwrap_or_default();
             let (mut x, mut y) = (layout.location.x, layout.location.y);
@@ -310,34 +344,89 @@ impl LayoutEngine {
             }
         }
 
-        // Scroll post-pass: measure content height of every `Scroll` node,
-        // clamp its offset and shift its children up by the applied offset.
-        // Processed in reverse tree order so nested scrolls are shifted before
-        // their parents measure them.
+        // Scroll post-pass: measure content of every `Scroll` node (height
+        // for vertical, width for horizontal), clamp its offset and shift
+        // its children by the applied offset. Processed in reverse tree
+        // order so nested scrolls are shifted before their parents measure
+        // them.
         for i in (0..n).rev() {
             if !cache.visible[i] {
                 continue;
             }
             let node = &nodes[i];
-            let offset_dp = match &node.kind {
-                NodeKind::Scroll(s) => s.offset,
+            let (offset_dp, horizontal) = match &node.kind {
+                NodeKind::Scroll(s) => (s.active_offset(), s.horizontal),
                 _ => continue,
             };
             let rect = cache.rects[i];
-            let mut content_bottom = 0.0f32;
-            for &child in &node.children {
-                let cr = cache.rects[child.index()];
-                content_bottom = content_bottom.max(cr.bottom() - rect.y);
-            }
-            let content_h = content_bottom.max(rect.h).max(0.0);
-            let max_off = (content_h - rect.h).max(0.0);
-            let off = (offset_dp.max(0.0) * scale.scale).min(max_off);
-            cache.scroll_content[i] = content_h;
-            cache.scroll_offsets[i] = off;
-            if off != 0.0 {
+            if horizontal {
+                let mut content_right = 0.0f32;
                 for &child in &node.children {
-                    shift_subtree(&mut cache.rects, tree, child, 0.0, -off);
+                    let cr = cache.rects[child.index()];
+                    content_right = content_right.max(cr.right() - rect.x);
                 }
+                let content_w = content_right.max(rect.w).max(0.0);
+                let max_off = (content_w - rect.w).max(0.0);
+                let off = (offset_dp.max(0.0) * scale.scale).min(max_off);
+                cache.scroll_content_x[i] = content_w;
+                cache.scroll_offsets_x[i] = off;
+                cache.scroll_content[i] = rect.h;
+                if off != 0.0 {
+                    for &child in &node.children {
+                        shift_subtree(&mut cache.rects, tree, child, -off, 0.0);
+                    }
+                }
+            } else {
+                let mut content_bottom = 0.0f32;
+                for &child in &node.children {
+                    let cr = cache.rects[child.index()];
+                    content_bottom = content_bottom.max(cr.bottom() - rect.y);
+                }
+                let content_h = content_bottom.max(rect.h).max(0.0);
+                let max_off = (content_h - rect.h).max(0.0);
+                let off = (offset_dp.max(0.0) * scale.scale).min(max_off);
+                cache.scroll_content[i] = content_h;
+                cache.scroll_offsets[i] = off;
+                cache.scroll_content_x[i] = rect.w;
+                if off != 0.0 {
+                    for &child in &node.children {
+                        shift_subtree(&mut cache.rects, tree, child, 0.0, -off);
+                    }
+                }
+            }
+        }
+
+        // Tooltip post-pass: clamp visible tooltips into the viewport so they
+        // never stick out at the edges (multi-line tooltips included).
+        for i in 0..n {
+            if !cache.visible[i] {
+                continue;
+            }
+            if !matches!(nodes[i].kind, NodeKind::Tooltip(_)) {
+                continue;
+            }
+            let r = cache.rects[i];
+            if r.w <= 0.0 || r.h <= 0.0 {
+                continue;
+            }
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            if r.w >= viewport[0] {
+                dx = -r.x;
+            } else if r.x < 0.0 {
+                dx = -r.x;
+            } else if r.right() > viewport[0] {
+                dx = viewport[0] - r.right();
+            }
+            if r.h >= viewport[1] {
+                dy = -r.y;
+            } else if r.y < 0.0 {
+                dy = -r.y;
+            } else if r.bottom() > viewport[1] {
+                dy = viewport[1] - r.bottom();
+            }
+            if dx != 0.0 || dy != 0.0 {
+                shift_subtree(&mut cache.rects, tree, NodeId(i as u32), dx, dy);
             }
         }
     }
@@ -588,7 +677,7 @@ fn measure_leaf(
             } else {
                 None
             };
-            let id = shaper.shape(&ShapeRequest {
+            let req = ShapeRequest {
                 text,
                 family: style.family,
                 px,
@@ -597,7 +686,20 @@ fn measure_leaf(
                 max_width,
                 ellipsis: style.ellipsis,
                 max_lines: style.max_lines,
-            });
+            };
+            let runs: &[crate::text::TextRun] = if matches!(
+                node.kind,
+                NodeKind::Text(_) | NodeKind::Button(_)
+            ) {
+                &node.runs
+            } else {
+                &[]
+            };
+            let id = if runs.is_empty() {
+                shaper.shape(&req)
+            } else {
+                shaper.shape_runs(&req, runs)
+            };
             let shaped = shaper.shaped(id);
             let mut w = sanitize(shaped.width).max(0.0);
             let mut h = sanitize(shaped.height).max(0.0);

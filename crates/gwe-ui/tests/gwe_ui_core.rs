@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use gwe_ui::draw::{emit_nine_slice_quads, MODE_QUAD, MODE_SOLID, MODE_TEXT};
+use gwe_ui::draw::{emit_nine_slice_quads, MODE_QUAD, MODE_SDF, MODE_SOLID, MODE_TEXT};
 use gwe_ui::*;
 
 const FONT_BYTES: &[u8] = include_bytes!("fixtures/DroidSans.ttf");
@@ -441,7 +441,7 @@ fn theme_and_states_change_colors() {
     let bg_color = |list: &UiDrawList| -> Option<[f32; 4]> {
         list.vertices
             .iter()
-            .find(|v| v.mode == MODE_SOLID)
+            .find(|v| v.mode == MODE_SOLID || v.mode == MODE_SDF)
             .map(|v| v.color)
     };
     let text_color = |list: &UiDrawList| -> Option<[f32; 4]> {

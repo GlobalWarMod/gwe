@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gwe_lua_api::{
     DrainBudget, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError, UiActionResult,
 };
-use gwe_ui::{Color, FontBook, NodeKind, PointerButton, TextShaper, UiAction, UiEvent, UiKey, UiLayout, UiTree};
+use gwe_ui::{
+    Color, FontBook, NodeKind, PointerButton, TextShaper, UiAction, UiEvent, UiKey, UiLayout,
+    UiTree, MODE_TEXT,
+};
 
 const FONT_BYTES: &[u8] = include_bytes!("../../gwe-ui/tests/fixtures/DroidSans.ttf");
 const SAMPLE_SOURCE: &str = include_str!("../../../samples/mods/ui_demo/main.lua");
@@ -1490,4 +1493,337 @@ fn sample_hud_screen_updates_from_sim_tick_events() {
         tree.node(hud_tick).text().unwrap_or_default(),
         "sim tick 5 | events 5"
     );
+}
+
+// ---- wave 12: rich runs, horizontal scroll, stacked modals, tooltip, atlas ---
+
+const POLISH_SCRIPT: &str = r##"
+local mod = { dismiss_a = 0, dismiss_b = 0 }
+
+gwe.ui.screen("polish", function(v)
+    v:view({
+        direction = "column",
+        gap = 8,
+        padding = 12,
+        width = "100%",
+        height = "100%",
+    }, function(root)
+        root:text({
+            id = "rich",
+            font_size = 18,
+            color = "#ffffff",
+            runs = {
+                { text = "Red", color = "#ff0000" },
+                { text = " Gold", color = { 1, 0.8, 0.2 }, size_scale = 1.5, weight = 700 },
+                " plain",
+            },
+        })
+        root:scroll({
+            id = "hscroll",
+            horizontal = true,
+            direction = "row",
+            offset_x = 0,
+            width = 240,
+            height = 50,
+        }, function(sc)
+            for i = 1, 6 do
+                sc:view({ width = 80, height = 36, background = "#223344" }, function(c)
+                    c:text("C" .. i)
+                end)
+            end
+        end)
+        root:tooltip({
+            id = "tip",
+            lines = { "First line", "Second line" },
+            visible = true,
+            anchor = "bottom_right",
+            offset_x = -60,
+            offset_y = -40,
+            width = 180,
+        })
+        root:modal({
+            id = "modal_b",
+            open = false,
+            close_on_backdrop = true,
+            anchor = "top_left",
+            width = "100%",
+            height = "100%",
+            on_dismiss = function(screen, id)
+                gwe.ui.set_modal_open(screen, "modal_b", false)
+                mod.dismiss_b = mod.dismiss_b + 1
+            end,
+        }, function(m)
+            m:view({ anchor = "center", width = 200, height = 120, background = "#181c24" }, function(box)
+                box:button("B ok", { id = "modal_b_ok", width = 80, height = 32 })
+            end)
+        end)
+        root:modal({
+            id = "modal_a",
+            open = false,
+            close_on_backdrop = true,
+            anchor = "top_left",
+            width = "100%",
+            height = "100%",
+            on_dismiss = function(screen, id)
+                gwe.ui.set_modal_open(screen, "modal_a", false)
+                mod.dismiss_a = mod.dismiss_a + 1
+            end,
+        }, function(m)
+            m:view({ anchor = "center", width = 200, height = 120, background = "#181c24" }, function(box)
+                box:button("A ok", { id = "modal_a_ok", width = 80, height = 32 })
+            end)
+        end)
+    end)
+end)
+
+return mod
+"##;
+
+fn draw_has_clip(draw: &gwe_ui::UiDrawList, rect: gwe_ui::Rect) -> bool {
+    draw.clips.iter().any(|c| {
+        approx(c.rect.x, rect.x, 0.01)
+            && approx(c.rect.y, rect.y, 0.01)
+            && approx(c.rect.w, rect.w, 0.01)
+            && approx(c.rect.h, rect.h, 0.01)
+    })
+}
+
+#[test]
+fn rich_runs_horizontal_scroll_stacked_modals_tooltip_and_atlas() {
+    let vfs = TempVfs::new("polish");
+    vfs.write_script("scripts/polish/main.lua", POLISH_SCRIPT);
+    let api = vfs.open();
+    api.load_module_vfs("polish", "scripts/polish/main.lua")
+        .expect("load polish module");
+    let ui = api.ui();
+    let mut shaper = shaper();
+    let viewport = [1920.0, 1080.0];
+
+    // ---- rich-text runs from props --------------------------------------
+    let tree = ui.tree("polish").unwrap();
+    let rich = ui.node_id("polish", "rich").unwrap();
+    assert_eq!(tree.node(rich).text(), Some("Red Gold plain"));
+    assert_eq!(tree.runs(rich).len(), 3);
+    assert_eq!(tree.runs(rich)[0].color, Some(Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(tree.runs(rich)[1].color, Some(Color::rgb(1.0, 0.8, 0.2)));
+    assert_eq!(tree.runs(rich)[1].size_scale, Some(1.5));
+    assert_eq!(tree.runs(rich)[1].weight, Some(700));
+    assert!(tree.runs(rich)[2].color.is_none());
+
+    let _layout = layout_of(&api, "polish", viewport, &mut shaper);
+    let draw = ui
+        .draw_list("polish", viewport, 1.0, &mut shaper)
+        .expect("polish draw");
+    let has_glyph_color = |c: Color| {
+        draw.vertices.iter().any(|v| {
+            v.mode == MODE_TEXT
+                && approx(v.color[0], c.r, 1e-3)
+                && approx(v.color[1], c.g, 1e-3)
+                && approx(v.color[2], c.b, 1e-3)
+        })
+    };
+    assert!(has_glyph_color(Color::rgb(1.0, 0.0, 0.0)), "red run glyphs");
+    assert!(
+        has_glyph_color(Color::rgb(1.0, 0.8, 0.2)),
+        "gold run glyphs"
+    );
+    assert!(has_glyph_color(Color::WHITE), "base-colour run glyphs");
+
+    // Runtime set_runs / set_text from Lua.
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_runs('polish', 'rich', { { text = 'A', color = '#00ff00' }, { text = 'B', color = { 0, 0, 1 } } })"
+    ));
+    let tree = ui.tree("polish").unwrap();
+    assert_eq!(tree.node(rich).text(), Some("AB"));
+    assert_eq!(tree.runs(rich).len(), 2);
+    assert_eq!(tree.runs(rich)[0].color, Some(Color::rgb(0.0, 1.0, 0.0)));
+    assert_eq!(tree.runs(rich)[1].color, Some(Color::rgb(0.0, 0.0, 1.0)));
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_text('polish', 'rich', 'plain again')"
+    ));
+    let tree = ui.tree("polish").unwrap();
+    assert!(tree.runs(rich).is_empty());
+    assert_eq!(tree.node(rich).text(), Some("plain again"));
+
+    // ---- horizontal scroll ------------------------------------------------
+    let hscroll = ui.node_id("polish", "hscroll").unwrap();
+    let layout = layout_of(&api, "polish", viewport, &mut shaper);
+    let hr = layout.rect(hscroll);
+    // Border 1dp + 6 * 80 = 481 content width, viewport 240.
+    assert!(
+        approx(layout.scroll_content_x(hscroll), 481.0, 1.5),
+        "horizontal content {}",
+        layout.scroll_content_x(hscroll)
+    );
+    assert!(approx(layout.scroll_max_x(hscroll), 241.0, 1.5));
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_offset_x('polish', 'hscroll', 120)"
+    ));
+    assert_eq!(
+        eval_f64(&api, "return gwe.ui.get_offset_x('polish', 'hscroll')"),
+        120.0
+    );
+    let layout = layout_of(&api, "polish", viewport, &mut shaper);
+    assert!(approx(layout.scroll_offset_x(hscroll), 120.0, 0.01));
+    let draw2 = ui
+        .draw_list("polish", viewport, 1.0, &mut shaper)
+        .expect("polish draw scrolled");
+    assert!(
+        draw_has_clip(&draw2, hr),
+        "horizontal scroll emits its clip rect"
+    );
+    // Clamped at max; set_offset maps to the active (X) axis.
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_offset_x('polish', 'hscroll', 100000)"
+    ));
+    let layout = layout_of(&api, "polish", viewport, &mut shaper);
+    assert!(approx(layout.scroll_offset_x(hscroll), 241.0, 1.5));
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_offset('polish', 'hscroll', 40)"
+    ));
+    assert!(approx(
+        eval_f64(&api, "return gwe.ui.get_offset('polish', 'hscroll')") as f32,
+        40.0,
+        0.01
+    ));
+    let layout = layout_of(&api, "polish", viewport, &mut shaper);
+    assert!(approx(layout.scroll_offset_x(hscroll), 40.0, 0.01));
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_offset_x('polish', 'hscroll', 0)"
+    ));
+
+    // ---- multi-line tooltip clamped into the viewport ---------------------
+    let tip = ui.node_id("polish", "tip").unwrap();
+    let tree = ui.tree("polish").unwrap();
+    assert_eq!(tree.node(tip).text(), Some("First line\nSecond line"));
+    let _layout = layout_of(&api, "polish", viewport, &mut shaper);
+    let tip_rect = _layout.rect(tip);
+    assert!(
+        tip_rect.right() <= viewport[0] + 0.01,
+        "tooltip clamped right {:?}",
+        tip_rect
+    );
+    assert!(
+        tip_rect.bottom() <= viewport[1] + 0.01,
+        "tooltip clamped bottom {:?}",
+        tip_rect
+    );
+    assert!(tip_rect.x >= 0.0 && tip_rect.y >= 0.0 && tip_rect.h > 20.0);
+
+    // ---- modal stack ------------------------------------------------------
+    let modal_a = ui.node_id("polish", "modal_a").unwrap();
+    let modal_b = ui.node_id("polish", "modal_b").unwrap();
+    assert!(!ui.has_open_modal("polish").unwrap());
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_modal_open('polish', 'modal_a', true)"
+    ));
+    assert!(eval_bool(
+        &api,
+        "return gwe.ui.set_modal_open('polish', 'modal_b', true)"
+    ));
+    assert!(ui.has_open_modal("polish").unwrap());
+    assert_eq!(
+        ui.tree("polish").unwrap().modal_stack(),
+        &[modal_a, modal_b]
+    );
+    let layout = layout_of(&api, "polish", viewport, &mut shaper);
+    assert_eq!(
+        ui.tree("polish").unwrap().top_modal(&layout),
+        Some(modal_b)
+    );
+    // Escape dismisses only the top modal (modal_b opened last).
+    let esc = ui
+        .send_event(
+            "polish",
+            UiEvent::Key {
+                key: UiKey::Escape,
+                pressed: true,
+            },
+        )
+        .unwrap();
+    assert!(has_action(&esc, "modal_b", |a| matches!(a, UiAction::Dismiss(_))));
+    assert!(!has_action(&esc, "modal_a", |a| matches!(a, UiAction::Dismiss(_))));
+    assert_eq!(esc.callbacks, 1);
+    let tree = ui.tree("polish").unwrap();
+    assert_eq!(tree.modal_open(modal_b), Some(false));
+    assert_eq!(tree.modal_open(modal_a), Some(true));
+    assert_eq!(tree.modal_stack(), &[modal_a]);
+    // Second Escape closes modal_a.
+    let esc2 = ui
+        .send_event(
+            "polish",
+            UiEvent::Key {
+                key: UiKey::Escape,
+                pressed: true,
+            },
+        )
+        .unwrap();
+    assert!(has_action(&esc2, "modal_a", |a| matches!(a, UiAction::Dismiss(_))));
+    assert!(!has_action(&esc2, "modal_b", |a| matches!(a, UiAction::Dismiss(_))));
+    assert_eq!(esc2.callbacks, 1);
+    assert!(!ui.has_open_modal("polish").unwrap());
+    let tree = ui.tree("polish").unwrap();
+    assert_eq!(tree.modal_open(modal_a), Some(false));
+
+    // ---- incremental atlas info ------------------------------------------
+    // Fresh shaper + screen: layout + draw rasterize glyphs on the first page.
+    let mut fresh = {
+        let mut book = FontBook::new();
+        book.add("DroidSans", FONT_BYTES.to_vec());
+        TextShaper::new(book)
+    };
+    let vfs2 = TempVfs::new("polish_atlas");
+    vfs2.write_script("scripts/polish/main.lua", POLISH_SCRIPT);
+    let api2 = vfs2.open();
+    api2.load_module_vfs("polish", "scripts/polish/main.lua")
+        .expect("load polish for atlas");
+    let ui2 = api2.ui();
+    let _ = layout_of(&api2, "polish", viewport, &mut fresh);
+    let _ = ui2
+        .draw_list("polish", viewport, 1.0, &mut fresh)
+        .expect("first draw");
+    let rev0 = fresh.atlas_revision();
+    assert!(rev0 > 0);
+    let info = ui2.atlas_info(&fresh, 0);
+    assert_eq!(info.revision, rev0);
+    assert!(info.page_count >= 1);
+    let expected_dirty: Vec<u32> = (0..info.page_count).collect();
+    assert_eq!(info.dirty_pages, expected_dirty);
+    assert_eq!(ui2.atlas_dirty_pages(&fresh, 0), expected_dirty);
+    assert!(info.bytes >= 1024 * 1024 * 4);
+    // Cached redraw: nothing re-rasterized, no dirty pages.
+    let _ = layout_of(&api2, "polish", viewport, &mut fresh);
+    let _ = ui2
+        .draw_list("polish", viewport, 1.0, &mut fresh)
+        .expect("cached draw");
+    assert_eq!(fresh.atlas_revision(), rev0);
+    let ref_info = {
+        let screen = ui2.access("polish").unwrap();
+        screen.atlas_info(&fresh, rev0)
+    };
+    assert_eq!(ref_info.revision, rev0);
+    assert!(
+        ref_info.dirty_pages.is_empty(),
+        "cached redraw dirty: {:?}",
+        ref_info.dirty_pages
+    );
+    assert!(ui2.atlas_dirty_pages(&fresh, rev0).is_empty());
+    // New glyphs (different font size) dirty only the new page(s).
+    assert!(eval_bool(
+        &api2,
+        "return gwe.ui.set_runs('polish', 'rich', { { text = 'XYZ 0123', color = '#ff00ff' } })"
+    ));
+    let _ = layout_of(&api2, "polish", viewport, &mut fresh);
+    let _ = ui2
+        .draw_list("polish", viewport, 1.0, &mut fresh)
+        .expect("draw after set_runs");
+    let dirty = ui2.atlas_dirty_pages(&fresh, rev0);
+    assert!(!dirty.is_empty(), "new glyphs must dirty a page");
 }

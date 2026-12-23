@@ -70,9 +70,31 @@ gwe.ui.screen("ui_demo", function(v)
                     gwe.ui.set_text(screen, "status_text", "Modal closed")
                 end,
             })
+            row:button("Help", {
+                id = "help_button",
+                width = 90,
+                height = 36,
+                on_click = function(screen, id)
+                    gwe.ui.set_modal_open(screen, "help_modal", true)
+                    gwe.ui.set_text(screen, "status_text", "Help opened")
+                end,
+            })
         end)
 
         root:text({ id = "status_text", text = "Ready", font_size = 16, color = "#9ca3af" })
+
+        -- Rich text: styled runs flow inline in one shaped paragraph
+        -- (`text` is the concatenation of the run texts).
+        root:text({
+            id = "rich_line",
+            font_size = 16,
+            color = "#e6eaf0",
+            runs = {
+                { text = "Ready ", color = "#9ca3af" },
+                { text = "OK", color = "#7ec699", weight = 700 },
+                { text = " x2", color = { 1, 0.8, 0.2 }, size_scale = 1.5 },
+            },
+        })
 
         root:tabs({
             id = "main_tabs",
@@ -141,9 +163,43 @@ gwe.ui.screen("ui_demo", function(v)
             end
         end)
 
+        -- Horizontal scroll: a row wider than the viewport (10 x 90dp tags)
+        -- with a horizontal scrollbar; `set_offset_x` / wheel / drag scroll it.
+        root:view({ direction = "row", gap = 8, align = "center", height = 44 }, function(row)
+            row:scroll({
+                id = "tags_scroll",
+                horizontal = true,
+                direction = "row",
+                offset_x = 0,
+                width = 420,
+                height = 44,
+            }, function(sc)
+                for i = 1, 10 do
+                    sc:view({
+                        width = 90,
+                        height = 36,
+                        background = "#202634",
+                        radius = 6,
+                        padding = 6,
+                    }, function(box)
+                        box:text("Tag " .. i, { font_size = 13, color = "#e6eaf0" })
+                    end)
+                end
+            end)
+            row:button("Scroll tags", {
+                id = "scroll_tags_button",
+                width = 110,
+                height = 36,
+                on_click = function(screen, id)
+                    mod.tags_offset = (mod.tags_offset or 0) + 90
+                    gwe.ui.set_offset_x(screen, "tags_scroll", mod.tags_offset)
+                end,
+            })
+        end)
+
         root:tooltip({
             id = "hint_tooltip",
-            text = "Hint tooltip",
+            text = "Hint tooltip\nsecond line",
             visible = false,
             delay = 0.3,
             anchor = "bottom_right",
@@ -192,6 +248,49 @@ gwe.ui.screen("ui_demo", function(v)
                     on_click = function(screen, id)
                         gwe.ui.set_modal_open(screen, "demo_modal", false)
                         gwe.ui.set_text(screen, "status_text", "Modal closed")
+                    end,
+                })
+            end)
+        end)
+
+        -- Second modal: can be stacked over `demo_modal` (only the topmost
+        -- receives input; Escape / backdrop dismiss closes just the top one).
+        root:modal({
+            id = "help_modal",
+            open = false,
+            close_on_backdrop = true,
+            anchor = "top_left",
+            width = "100%",
+            height = "100%",
+            on_dismiss = function(screen, id)
+                gwe.ui.set_modal_open(screen, "help_modal", false)
+                gwe.ui.set_text(screen, "status_text", "Help dismissed")
+            end,
+        }, function(m)
+            m:view({
+                anchor = "center",
+                direction = "column",
+                gap = 10,
+                padding = 18,
+                width = 340,
+                background = "#181c24",
+                border = 1,
+                border_color = "#4c566a",
+                radius = 8,
+            }, function(box)
+                box:text({ id = "help_title", text = "Help", font_size = 20, color = "#e6eaf0" })
+                box:text({
+                    text = "Stacked modal demo:\nopen the demo modal on top of this one.",
+                    font_size = 14,
+                    color = "#9ca3af",
+                    text_wrap = "wrap",
+                })
+                box:button("Open Demo", {
+                    id = "help_open_demo",
+                    width = 140,
+                    height = 36,
+                    on_click = function(screen, id)
+                        gwe.ui.set_modal_open(screen, "demo_modal", true)
                     end,
                 })
             end)

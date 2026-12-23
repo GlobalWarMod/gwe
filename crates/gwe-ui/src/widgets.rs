@@ -75,21 +75,41 @@ pub enum UiAction {
 }
 
 /// Scroll container data. Children are clipped to the node rect, shifted by
-/// `offset` and a thin scrollbar is drawn when content overflows.
+/// `offset` (vertical) or `offset_x` (when `horizontal`) and a thin
+/// scrollbar is drawn when content overflows; the scrollbar thumb can be
+/// dragged with the pointer (see `dragging` / `drag_grab` /
+/// `drag_start_offset`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScrollData {
     /// Vertical offset in design units (`dp`), clamped to the content range
     /// by the layout pass.
     pub offset: f32,
-    /// Draw a thin scrollbar when content is taller than the viewport.
+    /// Horizontal offset in design units (`dp`), used when `horizontal` is
+    /// set (clamped to the content width by the layout pass).
+    pub offset_x: f32,
+    /// Draw a thin scrollbar when content is larger than the viewport.
     pub scrollbar: bool,
+    /// Scroll along X instead of Y: the layout measures content width and
+    /// the `Wheel` event scrolls `offset_x`.
+    pub horizontal: bool,
+    /// True while the pointer drags the scrollbar thumb / track.
+    pub dragging: bool,
+    /// Pointer offset from the thumb centre at drag start (physical pixels).
+    pub drag_grab: f32,
+    /// Scroll offset (`dp`) captured at drag start.
+    pub drag_start_offset: f32,
 }
 
 impl Default for ScrollData {
     fn default() -> Self {
         Self {
             offset: 0.0,
+            offset_x: 0.0,
             scrollbar: true,
+            horizontal: false,
+            dragging: false,
+            drag_grab: 0.0,
+            drag_start_offset: 0.0,
         }
     }
 }
@@ -102,9 +122,39 @@ impl ScrollData {
         self.offset = dp;
         self
     }
+    /// Horizontal scroll offset in `dp` (used with [`ScrollData::horizontal`]).
+    pub fn offset_x(mut self, dp: f32) -> Self {
+        self.offset_x = dp;
+        self
+    }
     pub fn scrollbar(mut self, on: bool) -> Self {
         self.scrollbar = on;
         self
+    }
+    /// Horizontal scrolling container (`offset_x` + content width).
+    pub fn horizontal(mut self, on: bool) -> Self {
+        self.horizontal = on;
+        self
+    }
+    /// Offset that applies on the active axis (`offset_x` for horizontal,
+    /// `offset` otherwise).
+    #[inline]
+    pub fn active_offset(&self) -> f32 {
+        if self.horizontal {
+            self.offset_x
+        } else {
+            self.offset
+        }
+    }
+    /// Mutable active-axis offset (`offset_x` for horizontal, `offset`
+    /// otherwise).
+    #[inline]
+    pub fn active_offset_mut(&mut self) -> &mut f32 {
+        if self.horizontal {
+            &mut self.offset_x
+        } else {
+            &mut self.offset
+        }
     }
 }
 

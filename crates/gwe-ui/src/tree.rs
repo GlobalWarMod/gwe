@@ -3,6 +3,7 @@
 
 use crate::layout::UiLayout;
 use crate::style::{Border, Color, EdgeInsets, State, StyleOverride, TextAlign, TextWrap, Theme};
+use crate::text::TextRun;
 use crate::units::{Dimension, Rect};
 use crate::widgets::*;
 
@@ -450,6 +451,10 @@ pub struct UiNode {
     pub anim_t: f32,
     pub children: Vec<NodeId>,
     pub parent: Option<NodeId>,
+    /// Rich-text spans of a `Text`/`Button` node. Empty = plain single-style
+    /// text; when non-empty the concatenation of the run texts equals the
+    /// node's plain text (`NodeKind::Text(String)`/`Button(String)`).
+    pub runs: Vec<TextRun>,
 }
 
 impl UiNode {
@@ -553,6 +558,8 @@ pub struct UiTree {
     // Dirty tracking (per-node diagnostics; revision gates the caches).
     dirty_flags: Vec<bool>,
     dirty_list: Vec<u32>,
+    /// Open `Modal` nodes in open order (last = topmost).
+    modal_stack: Vec<NodeId>,
 }
 
 impl UiTree {
@@ -579,6 +586,7 @@ impl UiTree {
             anim_t: 0.0,
             children: Vec::new(),
             parent: None,
+            runs: Vec::new(),
         };
         Self {
             nodes: vec![root],
@@ -594,6 +602,7 @@ impl UiTree {
             actions: Vec::new(),
             dirty_flags: vec![true],
             dirty_list: vec![0],
+            modal_stack: Vec::new(),
         }
     }
 
@@ -709,6 +718,7 @@ impl UiTree {
             anim_t: 0.0,
             children: Vec::new(),
             parent: Some(parent),
+            runs: Vec::new(),
         };
         self.nodes.push(node);
         self.dirty_flags.push(true);
@@ -827,7 +837,8 @@ impl UiTree {
 
     /// Set the text of a text/button/checkbox/tooltip node (marks the node
     /// dirty, so the next layout/measure pass re-runs and the revision
-    /// changes even though the tree structure is unchanged).
+    /// changes even though the tree structure is unchanged). Setting plain
+    /// text clears any rich-text `runs` of the node.
     pub fn set_text(&mut self, id: NodeId, text: impl Into<String>) -> bool {
         let node = &mut self.nodes[id.index()];
         let slot = match &mut node.kind {
@@ -838,12 +849,39 @@ impl UiTree {
         };
         let Some(slot) = slot else { return false };
         let text = text.into();
-        if *slot == text {
+        let runs_cleared = !node.runs.is_empty();
+        node.runs.clear();
+        if *slot == text && !runs_cleared {
             return false;
         }
         *slot = text;
         self.touch(id);
         true
+    }
+
+    /// Set rich-text spans on a `Text`/`Button` node. The node's plain text
+    /// becomes the concatenation of the run texts (`set_text` clears them).
+    /// Returns `true` when the runs/text changed (marks the node dirty).
+    pub fn set_runs(&mut self, id: NodeId, runs: Vec<TextRun>) -> bool {
+        let joined = TextRun::concat_text(&runs);
+        let node = &mut self.nodes[id.index()];
+        let slot = match &mut node.kind {
+            NodeKind::Text(t) | NodeKind::Button(t) => Some(t),
+            _ => None,
+        };
+        let Some(slot) = slot else { return false };
+        if node.runs == runs && *slot == joined {
+            return false;
+        }
+        node.runs = runs;
+        *slot = joined;
+        self.touch(id);
+        true
+    }
+
+    /// Rich-text spans of a node (empty = plain text).
+    pub fn runs(&self, id: NodeId) -> &[TextRun] {
+        &self.nodes[id.index()].runs
     }
 
     // ---- Runtime value setters (UI-3) ----
@@ -973,15 +1011,17 @@ impl UiTree {
     }
 
     /// Set the scroll offset (in `dp`) of a `Scroll` or `VirtualList` node.
+    /// For a horizontal `Scroll` the offset maps to `offset_x` (active axis).
     pub fn set_offset(&mut self, id: NodeId, offset: f32) -> bool {
         let offset = offset.max(0.0);
         let node = &mut self.nodes[id.index()];
         match &mut node.kind {
             NodeKind::Scroll(s) => {
-                if (s.offset - offset).abs() <= 1e-4 {
+                let slot = s.active_offset_mut();
+                if (*slot - offset).abs() <= 1e-4 {
                     return false;
                 }
-                s.offset = offset;
+                *slot = offset;
                 self.touch(id);
                 true
             }
@@ -997,10 +1037,36 @@ impl UiTree {
         }
     }
 
+    /// Set the horizontal scroll offset (in `dp`) of a horizontal `Scroll`
+    /// node (`offset_x`).
+    pub fn set_offset_x(&mut self, id: NodeId, offset: f32) -> bool {
+        let offset = offset.max(0.0);
+        let node = &mut self.nodes[id.index()];
+        match &mut node.kind {
+            NodeKind::Scroll(s) => {
+                if (s.offset_x - offset).abs() <= 1e-4 {
+                    return false;
+                }
+                s.offset_x = offset;
+                self.touch(id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Horizontal scroll offset (`offset_x`) of a `Scroll` node, `dp`.
+    pub fn scroll_offset_x(&self, id: NodeId) -> Option<f32> {
+        match &self.nodes[id.index()].kind {
+            NodeKind::Scroll(s) => Some(s.offset_x),
+            _ => None,
+        }
+    }
+
     /// Scroll a `Scroll`/`VirtualList` node by `delta` design units (`dp`).
     pub fn scroll_by(&mut self, id: NodeId, delta: f32) -> bool {
         let cur = match &self.nodes[id.index()].kind {
-            NodeKind::Scroll(s) => s.offset,
+            NodeKind::Scroll(s) => s.active_offset(),
             NodeKind::VirtualList(l) => l.offset,
             _ => return false,
         };
@@ -1009,7 +1075,7 @@ impl UiTree {
 
     pub fn scroll_offset(&self, id: NodeId) -> Option<f32> {
         match &self.nodes[id.index()].kind {
-            NodeKind::Scroll(s) => Some(s.offset),
+            NodeKind::Scroll(s) => Some(s.active_offset()),
             NodeKind::VirtualList(l) => Some(l.offset),
             _ => None,
         }
@@ -1052,9 +1118,27 @@ impl UiTree {
         if m.animated {
             self.nodes[id.index()].anim_t = if open { 0.0 } else { 1.0 };
         }
+        // Opening pushes the modal on top of the modal stack; closing removes
+        // it so the previously opened modal becomes the topmost again.
+        self.modal_stack.retain(|&m| m != id);
+        if open {
+            self.modal_stack.push(id);
+        }
         self.touch(id);
         self.bump_visual();
         true
+    }
+
+    /// Open modal stack in opening order (last = topmost).
+    pub fn modal_stack(&self) -> &[NodeId] {
+        &self.modal_stack
+    }
+
+    /// Whether any `Modal` node is currently open (does not need a layout).
+    pub fn has_open_modal(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(&n.kind, NodeKind::Modal(m) if m.open))
     }
 
     pub fn modal_open(&self, id: NodeId) -> Option<bool> {
@@ -1130,8 +1214,17 @@ impl UiTree {
         true
     }
 
-    /// Topmost open, visible modal (input/focus target while open).
+    /// Topmost open, visible modal (input/focus target while open). Follows
+    /// the opening order (`modal_stack`), so a second modal opened later
+    /// captures input and `Escape`/backdrop only close the top one.
     pub fn top_modal(&self, layout: &UiLayout) -> Option<NodeId> {
+        for &id in self.modal_stack.iter().rev() {
+            if let Some(node) = self.nodes.get(id.index()) {
+                if matches!(&node.kind, NodeKind::Modal(m) if m.open) && layout.is_visible(id) {
+                    return Some(id);
+                }
+            }
+        }
         self.nodes.iter().rev().find_map(|n| match &n.kind {
             NodeKind::Modal(m) if m.open && layout.is_visible(n.id) => Some(n.id),
             _ => None,
@@ -1255,6 +1348,135 @@ impl UiTree {
         }
     }
 
+    /// Geometry of a `Scroll` node's scrollbar in physical pixels:
+    /// `(track rect, thumb length, max offset px, applied offset px)`.
+    fn scrollbar_geometry(layout: &UiLayout, id: NodeId, data: &ScrollData) -> Option<(Rect, f32, f32, f32)> {
+        let rect = layout.rect(id);
+        let scale = layout.scale.scale;
+        if !data.scrollbar || scale <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return None;
+        }
+        let bar = layout.scale.dp(4.0);
+        let inset = layout.scale.dp(2.0);
+        if data.horizontal {
+            let content = layout.scroll_content_x(id);
+            if content <= rect.w + 0.5 {
+                return None;
+            }
+            let track_w = (rect.w - inset * 2.0).max(0.0);
+            if track_w <= 0.0 {
+                return None;
+            }
+            let frac = (rect.w / content).clamp(0.0, 1.0);
+            let thumb = (track_w * frac).max(layout.scale.dp(12.0)).min(track_w);
+            let track = Rect::new(rect.x + inset, rect.bottom() - bar - inset, track_w, bar);
+            Some((
+                track,
+                thumb,
+                layout.scroll_max_x(id),
+                layout.scroll_offset_x(id),
+            ))
+        } else {
+            let content = layout.scroll_content(id);
+            if content <= rect.h + 0.5 {
+                return None;
+            }
+            let track_h = (rect.h - inset * 2.0).max(0.0);
+            if track_h <= 0.0 {
+                return None;
+            }
+            let frac = (rect.h / content).clamp(0.0, 1.0);
+            let thumb = (track_h * frac).max(layout.scale.dp(12.0)).min(track_h);
+            let track = Rect::new(rect.right() - bar - inset, rect.y + inset, bar, track_h);
+            Some((track, thumb, layout.scroll_max(id), layout.scroll_offset(id)))
+        }
+    }
+
+    /// `Scroll` node whose scrollbar (track plus a small inner hit margin) is
+    /// under `point` (walks ancestors of the hit node, since the bar is drawn
+    /// over the scroll content).
+    fn scrollbar_at(&self, layout: &UiLayout, point: [f32; 2]) -> Option<NodeId> {
+        let mut cur = self.hit_test(layout, point);
+        while let Some(id) = cur {
+            let node = &self.nodes[id.index()];
+            if let NodeKind::Scroll(s) = &node.kind {
+                if let Some((track, _thumb, _max, _applied)) =
+                    Self::scrollbar_geometry(layout, id, s)
+                {
+                    let slack = layout.scale.dp(4.0);
+                    let hit = if s.horizontal {
+                        Rect::new(track.x, track.y - slack, track.w, track.h + slack)
+                    } else {
+                        Rect::new(track.x - slack, track.y, track.w + slack, track.h)
+                    };
+                    if hit.contains(point) {
+                        return Some(id);
+                    }
+                }
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// While a scrollbar is dragged, map the pointer position onto the scroll
+    /// offset (proportional to the thumb travel).
+    fn drag_scrollbar_at(&mut self, x: f32, y: f32, layout: &UiLayout) {
+        let Some(pid) = self.pressed else { return };
+        if !matches!(&self.nodes[pid.index()].kind, NodeKind::Scroll(s) if s.dragging) {
+            return;
+        }
+        let geo = match &self.nodes[pid.index()].kind {
+            NodeKind::Scroll(s) => Self::scrollbar_geometry(layout, pid, s),
+            _ => None,
+        };
+        let Some((track, thumb, max_off, _applied)) = geo else {
+            return;
+        };
+        let horizontal = matches!(&self.nodes[pid.index()].kind, NodeKind::Scroll(s) if s.horizontal);
+        let scale = layout.scale.scale;
+        if scale <= 0.0 {
+            return;
+        }
+        let pointer_pos = if horizontal { x } else { y };
+        let mut changed = false;
+        if let NodeKind::Scroll(s) = &mut self.nodes[pid.index()].kind {
+            let (track_len, track_start) = if horizontal {
+                (track.w, track.x)
+            } else {
+                (track.h, track.y)
+            };
+            let travel = (track_len - thumb).max(1e-3);
+            let thumb_center = pointer_pos - s.drag_grab;
+            let t = ((thumb_center - thumb * 0.5 - track_start) / travel).clamp(0.0, 1.0);
+            let off_dp = (t * max_off / scale).max(0.0);
+            let slot = s.active_offset_mut();
+            if (*slot - off_dp).abs() > 1e-4 {
+                *slot = off_dp;
+                changed = true;
+            }
+        }
+        if changed {
+            self.touch(pid);
+            self.actions.push(UiAction::Scrolled(pid));
+        }
+    }
+
+    /// Ends an in-progress scrollbar drag (new press elsewhere / focus loss).
+    fn stop_scroll_drag(&mut self) {
+        let Some(pid) = self.pressed else { return };
+        let mut ended = false;
+        if let NodeKind::Scroll(s) = &mut self.nodes[pid.index()].kind {
+            if s.dragging {
+                s.dragging = false;
+                ended = true;
+            }
+        }
+        if ended {
+            self.bump_visual();
+        }
+    }
+
     /// Feed one input event into the tree. Hover/pressed/focus state is
     /// updated and resulting [`UiAction`]s are queued (see [`UiTree::take_actions`]).
     pub fn handle_event(&mut self, event: UiEvent, layout: &UiLayout) {
@@ -1265,6 +1487,7 @@ impl UiTree {
                 }
                 self.pointer = [x, y];
                 self.drag_slider_at(x, layout);
+                self.drag_scrollbar_at(x, y, layout);
                 let hit = self.hit_test(layout, self.pointer);
                 self.set_hover(hit, layout);
             }
@@ -1285,7 +1508,43 @@ impl UiTree {
         if button != PointerButton::Left {
             return;
         }
+        // A new press ends any scrollbar drag in progress.
+        self.stop_scroll_drag();
         let pointer = self.pointer;
+        // Scrollbar thumb / track press: capture the drag on the `Scroll`
+        // node (the bar is drawn on top of the scroll content, so it wins
+        // over the child under the pointer).
+        if let Some(scroll_id) = self.scrollbar_at(layout, pointer) {
+            let geo = match &self.nodes[scroll_id.index()].kind {
+                NodeKind::Scroll(s) => Self::scrollbar_geometry(layout, scroll_id, s),
+                _ => None,
+            };
+            if let Some((track, thumb, max_off, applied)) = geo {
+                let horizontal = matches!(
+                    &self.nodes[scroll_id.index()].kind,
+                    NodeKind::Scroll(s) if s.horizontal
+                );
+                self.pressed = Some(scroll_id);
+                if let NodeKind::Scroll(s) = &mut self.nodes[scroll_id.index()].kind {
+                    let t_off = if max_off > 0.0 {
+                        (applied / max_off).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let thumb_pos = if horizontal {
+                        track.x + (track.w - thumb) * t_off
+                    } else {
+                        track.y + (track.h - thumb) * t_off
+                    };
+                    let pointer_pos = if horizontal { pointer[0] } else { pointer[1] };
+                    s.dragging = true;
+                    s.drag_grab = pointer_pos - (thumb_pos + thumb * 0.5);
+                    s.drag_start_offset = if horizontal { s.offset_x } else { s.offset };
+                }
+                self.bump_visual();
+                return;
+            }
+        }
         let Some(id) = self.hit_test(layout, pointer) else {
             return;
         };
@@ -1360,11 +1619,18 @@ impl UiTree {
         let inside = hit == Some(pid);
         let mut action = None;
         let mut dirty = false;
+        let mut visual_change = false;
         match &mut self.nodes[pid.index()].kind {
             NodeKind::Slider(d) => {
                 if d.dragging {
                     d.dragging = false;
                     dirty = true;
+                }
+            }
+            NodeKind::Scroll(s) => {
+                if s.dragging {
+                    s.dragging = false;
+                    visual_change = true;
                 }
             }
             NodeKind::Checkbox(c) => {
@@ -1384,6 +1650,9 @@ impl UiTree {
         if dirty {
             self.touch(pid);
         }
+        if visual_change {
+            self.bump_visual();
+        }
         if let Some(a) = action {
             self.actions.push(a);
         }
@@ -1402,16 +1671,19 @@ impl UiTree {
             let kind = &self.nodes[id.index()].kind;
             if matches!(kind, NodeKind::Scroll(_)) {
                 let scale = layout.scale.scale;
-                let max_dp = if scale > 0.0 {
-                    layout.scroll_max(id) / scale
+                let horizontal = matches!(kind, NodeKind::Scroll(s) if s.horizontal);
+                let max_px = if horizontal {
+                    layout.scroll_max_x(id)
                 } else {
-                    0.0
+                    layout.scroll_max(id)
                 };
+                let max_dp = if scale > 0.0 { max_px / scale } else { 0.0 };
                 let mut changed = false;
                 if let NodeKind::Scroll(s) = &mut self.nodes[id.index()].kind {
-                    let n = (s.offset + delta_y).clamp(0.0, max_dp.max(0.0));
-                    if (n - s.offset).abs() > 1e-4 {
-                        s.offset = n;
+                    let slot = s.active_offset_mut();
+                    let n = (*slot + delta_y).clamp(0.0, max_dp.max(0.0));
+                    if (n - *slot).abs() > 1e-4 {
+                        *slot = n;
                         changed = true;
                     }
                 }
@@ -1592,8 +1864,19 @@ impl UiTree {
         self.pressed_button = None;
         let pressed = self.pressed.take();
         if let Some(pid) = pressed {
-            if let NodeKind::Slider(d) = &mut self.nodes[pid.index()].kind {
-                d.dragging = false;
+            let mut ended_drag = false;
+            match &mut self.nodes[pid.index()].kind {
+                NodeKind::Slider(d) => d.dragging = false,
+                NodeKind::Scroll(s) => {
+                    if s.dragging {
+                        s.dragging = false;
+                        ended_drag = true;
+                    }
+                }
+                _ => {}
+            }
+            if ended_drag {
+                self.bump_visual();
             }
         }
         let old_hover = self.hovered.take();

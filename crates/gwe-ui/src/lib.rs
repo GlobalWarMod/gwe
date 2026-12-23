@@ -27,7 +27,7 @@ pub mod widgets;
 
 pub use draw::{
     emit_nine_slice_quads, ClipRange, TextBatch, TextureBatch, UiDrawList, UiVertex, MODE_QUAD,
-    MODE_SOLID, MODE_TEXT, SOLID_TEXTURE,
+    MODE_SDF, MODE_SOLID, MODE_TEXT, SOLID_TEXTURE,
 };
 pub use layout::{LayoutEngine, UiLayout};
 pub use tree::rect_inside;
@@ -36,8 +36,8 @@ pub use style::{
     TextWrap, Theme, Tokens,
 };
 pub use text::{
-    AtlasPage, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph, ShapedLine, ShapedText, TextShaper,
-    ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
+    AtlasInfo, AtlasPage, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph, ShapedLine, ShapedText,
+    TextRun, TextShaper, ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
 };
 pub use tree::{
     AlignItems, Anchor, AnchorH, AnchorV, Display, FlexDirection, FlexProps, ImageData,

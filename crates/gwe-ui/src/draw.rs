@@ -4,7 +4,10 @@
 //! * `vertices` / `indices` - one shared vertex/index buffer; `UiVertex`
 //!   carries `pos`, `uv`, `color`, `radius` and `mode`.
 //! * `texture_batches` - texture layer (`texture` + index range), emitted
-//!   first, grouped by texture in first-appearance order.
+//!   first, grouped by `(texture, vertex mode)` in first-appearance order so
+//!   a batch never mixes plain (`MODE_SOLID`/`MODE_QUAD`) and SDF (`MODE_SDF`)
+//!   quads; rounded solid quads (`radius > 0`) carry `MODE_SDF` with the
+//!   corner radius in physical pixels.
 //! * `text_batches` - text layer (`atlas_page` + index range), emitted after
 //!   the texture layer in the same buffers.
 //! * `clips` - scissor ranges (`rect` in pixels + index range) for nodes
@@ -29,7 +32,7 @@ use std::ops::Range;
 
 use crate::layout::{resolved_style, UiLayout};
 use crate::style::{Color, ResolvedStyle, TextAlign, TextWrap};
-use crate::text::{ShapeRequest, TextShaper};
+use crate::text::{ShapeRequest, TextRun, TextShaper};
 use crate::tree::{ImageData, NodeId, NodeKind, UiNode, UiTree};
 use crate::units::{Rect, UiScale};
 use crate::widgets::{SliderData, VirtualListData};
@@ -40,6 +43,12 @@ pub const MODE_QUAD: u32 = 0;
 pub const MODE_SOLID: u32 = 1;
 /// Glyph quad from the text atlas page.
 pub const MODE_TEXT: u32 = 2;
+/// Rounded quad rendered by the SDF pipeline: `UiVertex::radius` is the
+/// corner radius in physical pixels (`> 0`). Solid backgrounds/borders/
+/// highlights with a non-zero corner radius are emitted with this mode;
+/// plain square quads stay [`MODE_SOLID`]. Texture batches never mix modes,
+/// so a renderer can bind its SDF shader for `MODE_SDF` ranges.
+pub const MODE_SDF: u32 = 3;
 /// Texture key used by solid-colour quads.
 pub const SOLID_TEXTURE: &str = "__white";
 /// Sentinel for "no clip".
@@ -152,6 +161,9 @@ pub struct UiDrawList {
     // Reusable scratch/pool storage (not part of the public contract).
     free_textures: Vec<String>,
     tex_keys: Vec<TexKey>,
+    /// `(slot, mode)` groups of the current pass in first-appearance order:
+    /// one texture batch per group so no batch mixes render modes.
+    tex_groups: Vec<(u32, u32)>,
     tex_scratch: Vec<TexQuad>,
     glyph_scratch: Vec<GlyphQuad>,
     page_order: Vec<u32>,
@@ -290,6 +302,7 @@ impl UiDrawList {
     fn begin_pass(&mut self) {
         self.tex_scratch.clear();
         self.tex_keys.clear();
+        self.tex_groups.clear();
         self.glyph_scratch.clear();
         self.page_order.clear();
     }
@@ -356,6 +369,17 @@ impl UiDrawList {
         radius: f32,
         mode: u32,
     ) {
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            0.0
+        };
+        // Solid quads with a corner radius go through the SDF path.
+        let mode = if mode == MODE_SOLID && radius > 0.0 {
+            MODE_SDF
+        } else {
+            mode
+        };
         if !(size[0] > 0.0 && size[1] > 0.0) {
             return;
         }
@@ -485,13 +509,13 @@ impl UiDrawList {
                 if !skip_children {
                     self.emit_children(tree, layout, shaper, node, child_clip);
                 }
-                if !label.is_empty() {
+                if !label.is_empty() || !node.runs.is_empty() {
                     let content = content_rect(rect, &style, scale);
                     self.emit_text(layout, shaper, node, &style, content, true, clip_id);
                 }
             }
             NodeKind::Text(text) => {
-                if !text.is_empty() {
+                if !text.is_empty() || !node.runs.is_empty() {
                     let content = content_rect(rect, &style, scale);
                     self.emit_text(layout, shaper, node, &style, content, false, clip_id);
                 }
@@ -775,7 +799,19 @@ impl UiDrawList {
             ellipsis: style.ellipsis,
             max_lines: style.max_lines,
         };
-        self.emit_text_spec(layout, shaper, &spec, content, center_vertical, clip);
+        if node.runs.is_empty() {
+            self.emit_text_spec(layout, shaper, &spec, content, center_vertical, clip);
+        } else {
+            self.emit_text_runs(
+                layout,
+                shaper,
+                &spec,
+                &node.runs,
+                content,
+                center_vertical,
+                clip,
+            );
+        }
     }
 
     fn emit_text_spec(
@@ -808,6 +844,76 @@ impl UiDrawList {
             ellipsis: spec.ellipsis,
             max_lines: spec.max_lines,
         });
+        self.emit_shaped_glyphs(
+            shaper,
+            id,
+            content,
+            spec.align,
+            center_vertical,
+            spec.color,
+            clip,
+        );
+    }
+
+    /// Emit rich-text runs: shaped as one ranged paragraph, glyph colour from
+    /// `ShapedGlyph::color` (falling back to the node's `text_color`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_text_runs(
+        &mut self,
+        layout: &UiLayout,
+        shaper: &mut TextShaper,
+        spec: &TextSpec<'_>,
+        runs: &[TextRun],
+        content: Rect,
+        center_vertical: bool,
+        clip: u32,
+    ) {
+        if content.w <= 0.0 || spec.text.is_empty() {
+            return;
+        }
+        let scale = &layout.scale;
+        let px = scale.dp(spec.font_size);
+        let wrap = spec.wrap == TextWrap::Wrap;
+        let max_width = if wrap || spec.ellipsis {
+            Some(content.w).filter(|w| *w > 0.5)
+        } else {
+            None
+        };
+        let id = shaper.shape_runs(
+            &ShapeRequest {
+                text: spec.text,
+                family: spec.family,
+                px,
+                weight: spec.weight,
+                wrap,
+                max_width,
+                ellipsis: spec.ellipsis,
+                max_lines: spec.max_lines,
+            },
+            runs,
+        );
+        self.emit_shaped_glyphs(
+            shaper,
+            id,
+            content,
+            spec.align,
+            center_vertical,
+            spec.color,
+            clip,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shaped_glyphs(
+        &mut self,
+        shaper: &mut TextShaper,
+        id: u32,
+        content: Rect,
+        align: TextAlign,
+        center_vertical: bool,
+        base_color: Color,
+        clip: u32,
+    ) {
         let total_height = shaper.shaped(id).height;
         let glyph_count = shaper.shaped(id).glyphs.len();
         let y_start = content.y
@@ -825,7 +931,7 @@ impl UiDrawList {
                 .map(|l| l.width)
                 .unwrap_or(0.0);
             let line_x = content.x
-                + match spec.align {
+                + match align {
                     TextAlign::Left => 0.0,
                     TextAlign::Center => (content.w - line_width) * 0.5,
                     TextAlign::Right => content.w - line_width,
@@ -838,6 +944,7 @@ impl UiDrawList {
                 line_x + g.x + info.offset[0],
                 y_start + g.y + info.offset[1],
             ];
+            let color = g.color.unwrap_or(base_color);
             self.push_glyph_quad(
                 clip,
                 info.page,
@@ -845,7 +952,7 @@ impl UiDrawList {
                 info.bitmap_size,
                 info.uv_min,
                 info.uv_max,
-                spec.color,
+                color,
             );
         }
     }
@@ -1197,18 +1304,71 @@ impl UiDrawList {
             return;
         }
         let id = node.id;
+        let t = &tree.theme().tokens;
+        let scale = &layout.scale;
+        let bar = scale.dp(4.0);
+        let inset = scale.dp(2.0);
+        let thumb_color = if data.dragging {
+            t.text
+        } else {
+            t.text_muted
+        };
+        let slot = self.tex_slot(tree, TexKey::Solid);
+        if data.horizontal {
+            let content_w = layout.scroll_content_x(id);
+            if content_w <= rect.w + 0.5 || rect.w <= 0.0 {
+                return;
+            }
+            let track = Rect::new(
+                rect.x + inset,
+                rect.bottom() - bar - inset,
+                (rect.w - inset * 2.0).max(0.0),
+                bar,
+            );
+            if track.w <= 0.0 {
+                return;
+            }
+            let frac = (rect.w / content_w).clamp(0.0, 1.0);
+            let thumb_w = (track.w * frac).max(scale.dp(12.0)).min(track.w);
+            let max_off = (content_w - rect.w).max(0.0);
+            let t_off = if max_off > 0.0 {
+                (layout.scroll_offset_x(id) / max_off).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_x = track.x + (track.w - thumb_w) * t_off;
+            self.push_tex_quad(
+                clip,
+                slot,
+                [track.x, track.y],
+                [track.w, track.h],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                t.border.with_alpha(0.30),
+                bar * 0.5,
+                MODE_SOLID,
+            );
+            self.push_tex_quad(
+                clip,
+                slot,
+                [thumb_x, track.y],
+                [thumb_w, track.h],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                thumb_color,
+                bar * 0.5,
+                MODE_SOLID,
+            );
+            return;
+        }
         let content_h = layout.scroll_content(id);
         if content_h <= rect.h + 0.5 || rect.h <= 0.0 {
             return;
         }
-        let t = &tree.theme().tokens;
-        let scale = &layout.scale;
-        let bar_w = scale.dp(4.0);
-        let inset = scale.dp(2.0);
         let track = Rect::new(
-            rect.right() - bar_w - inset,
+            rect.right() - bar - inset,
             rect.y + inset,
-            bar_w,
+            bar,
             (rect.h - inset * 2.0).max(0.0),
         );
         if track.h <= 0.0 {
@@ -1223,7 +1383,6 @@ impl UiDrawList {
             0.0
         };
         let thumb_y = track.y + (track.h - thumb_h) * t_off;
-        let slot = self.tex_slot(tree, TexKey::Solid);
         self.push_tex_quad(
             clip,
             slot,
@@ -1232,7 +1391,7 @@ impl UiDrawList {
             [0.0, 0.0],
             [1.0, 1.0],
             t.border.with_alpha(0.30),
-            bar_w * 0.5,
+            bar * 0.5,
             MODE_SOLID,
         );
         self.push_tex_quad(
@@ -1242,22 +1401,32 @@ impl UiDrawList {
             [track.w, thumb_h],
             [0.0, 0.0],
             [1.0, 1.0],
-            t.text_muted,
-            bar_w * 0.5,
+            thumb_color,
+            bar * 0.5,
             MODE_SOLID,
         );
     }
 
     fn finish_texture_layer(&mut self, tree: &UiTree) {
-        // Need mapping key->name from tree: TexKey::Texture(node_idx).
-        let order_len = self.tex_keys.len();
-        for slot in 0..order_len {
-            let key = self.tex_keys[slot];
+        // Group quads by (texture slot, vertex mode) in first-appearance order
+        // so each emitted batch has a single texture and a single render mode
+        // (plain vs SDF), while batch order still follows emission order.
+        let count = self.tex_scratch.len();
+        for qi in 0..count {
+            let q = self.tex_scratch[qi];
+            let group = (q.slot, q.mode);
+            if !self.tex_groups.contains(&group) {
+                self.tex_groups.push(group);
+            }
+        }
+        let groups = self.tex_groups.len();
+        for gi in 0..groups {
+            let (slot, mode) = self.tex_groups[gi];
+            let key = self.tex_keys[slot as usize];
             let start = self.indices.len() as u32;
-            let count = self.tex_scratch.len();
             for qi in 0..count {
                 let q = self.tex_scratch[qi];
-                if q.slot == slot as u32 {
+                if q.slot == slot && q.mode == mode {
                     let qstart = self.indices.len() as u32;
                     push_quad(
                         &mut self.vertices,
@@ -1334,14 +1503,32 @@ impl UiDrawList {
     }
 }
 
-fn collect_overlays(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>) {
-    let node = &tree.nodes()[id.index()];
-    if node.kind.is_overlay() {
-        out.push(id);
+fn collect_overlays(tree: &UiTree, root: NodeId, out: &mut Vec<NodeId>) {
+    // Modals in opening order (`modal_stack`, bottom -> top) so a modal
+    // opened later draws above the earlier one.
+    for &id in tree.modal_stack() {
+        if let Some(node) = tree.nodes().get(id.index()) {
+            if matches!(node.kind, NodeKind::Modal(_)) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
     }
-    for &child in &node.children {
-        collect_overlays(tree, child, out);
+    // Modal nodes not on the stack (opened at build time) in tree order, and
+    // tooltips above all modals.
+    fn walk(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>, tooltips: &mut Vec<NodeId>) {
+        let node = &tree.nodes()[id.index()];
+        match &node.kind {
+            NodeKind::Modal(m) if m.open && !out.contains(&id) => out.push(id),
+            NodeKind::Tooltip(_) => tooltips.push(id),
+            _ => {}
+        }
+        for &child in &node.children {
+            walk(tree, child, out, tooltips);
+        }
     }
+    let mut tooltips = Vec::new();
+    walk(tree, root, out, &mut tooltips);
+    out.extend(tooltips);
 }
 
 fn content_rect(rect: Rect, style: &ResolvedStyle<'_>, scale: &UiScale) -> Rect {

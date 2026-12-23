@@ -532,6 +532,14 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         nav_stuck_plain: words[37],
         nav_reroutes: words[38],
         nav_path_steep: words[39],
+        // Real-combat counters live in the optional `Combat` section (wave 12).
+        shots: 0,
+        hits: 0,
+        damage_total: 0.0,
+        deaths: 0,
+        combat_los: 0,
+        combat_los_blocked: 0,
+        retreats: 0,
     };
     let times = PhaseTimes {
         sensors_ms: times[0],
@@ -879,12 +887,16 @@ impl WorldSim {
         let nav = self.encode_nav_section();
         let alife = self.encode_alife_section();
         let lua = self.encode_lua_section();
-        let sections: [(u32, &[u8]); 5] = [
+        let combat = self
+            .encode_combat_section()
+            .map_err(|e| format!("cannot encode Combat section: {e}"))?;
+        let sections: [(u32, &[u8]); 6] = [
             (SECTION_SIM, &sim),
             (SECTION_COUNTERS, &counters),
             (SECTION_NAV, &nav),
             (SECTION_ALIFE, &alife),
             (SECTION_LUA, &lua),
+            (combat::SECTION_COMBAT, &combat),
         ];
         container::encode_container(&header, &sections)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
@@ -1397,7 +1409,7 @@ impl WorldSim {
             self.lua.is_some(),
         )?;
         for (id, _) in parsed.sections() {
-            if !(SECTION_SIM..=SECTION_LUA).contains(id) {
+            if !(SECTION_SIM..=SECTION_LUA).contains(id) && *id != combat::SECTION_COMBAT {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
                     parsed.version
@@ -1532,6 +1544,9 @@ impl WorldSim {
         self.measured_ticks = measured_ticks;
         self.counters = counters;
         self.times = times;
+        // ---- apply: real-combat state (optional `Combat` section, wave 12) ----
+        // After the counters: the combat counters live in that section, not in `Counters`.
+        self.restore_combat_section(parsed.section(combat::SECTION_COMBAT))?;
         self.nav_budget = nav.nav_budget as usize;
         self.nav_budget_us = nav.nav_budget_us;
         self.nav_floor_tolerance = nav.nav_floor_tolerance;
@@ -2236,7 +2251,7 @@ return mod
         assert!(parsed.section(SECTION_NAV).is_some());
         assert!(parsed.section(SECTION_ALIFE).is_some());
         assert!(parsed.section(SECTION_LUA).is_some());
-        assert_eq!(parsed.section_count(), 5);
+        assert_eq!(parsed.section_count(), 6);
         assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
         assert_eq!(parsed.version, 2);
         // The Alife section starts with its own version (2 = full world state).
@@ -2252,7 +2267,7 @@ return mod
         );
         // Section ids are unique.
         let ids: Vec<u32> = parsed.sections().iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
         // 8 fixed fields in the Sim prefix; header is 40+4+4+4 bytes = 52 + strings.
     }
 }

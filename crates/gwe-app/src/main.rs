@@ -23,7 +23,10 @@ use std::time::Instant;
 use gwe_platform::{Flow, InputEvent, Key, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
-use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewFocus, ViewId};
+use gwe_render::{
+    animate_default_views, animate_views, Renderer, RendererConfig, ShadowSettings, TonemapMode,
+    TonemapSettings, ViewFocus, ViewId,
+};
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
 use gwe_rhi_wgpu::WgpuInstance;
@@ -90,6 +93,24 @@ struct Config {
     /// Draw-range budget factor of the culler (`--cull-budget`, default 1;
     /// `0` = every exact visible run, unlimited draw calls).
     cull_budget: u32,
+    /// Disable portal (sector graph) culling on top of the frustum pass
+    /// (`--no-portal-cull`; A/B baseline — portal culling is on by default).
+    no_portal_cull: bool,
+    /// Cascaded shadow maps (`--shadows`): off by default (pixel-identical to
+    /// no shadows); the other `--shadow-*` flags tune the settings.
+    shadows: bool,
+    /// Shadow map resolution per cascade (`--shadow-res`, default 2048).
+    shadow_res: u32,
+    /// Shadow cascades (`--shadow-cascades`, default 2).
+    shadow_cascades: u32,
+    /// Furthest shadow distance (`--shadow-distance`, default 120 m).
+    shadow_distance: f32,
+    /// PCF radius (`--shadow-pcf`, default 1 = 3x3).
+    shadow_pcf: u32,
+    /// Tone mapping curve (`--tonemap`, default `none`).
+    tonemap: TonemapMode,
+    /// Exposure multiplier (`--exposure`, default 1.0).
+    exposure: f32,
 }
 
 impl Default for Config {
@@ -122,6 +143,14 @@ impl Default for Config {
             view_far: None,
             fixed_time: None,
             cull_budget: cull::DEFAULT_RANGE_BUDGET_FACTOR,
+            no_portal_cull: false,
+            shadows: false,
+            shadow_res: ShadowSettings::default().resolution,
+            shadow_cascades: ShadowSettings::default().cascades,
+            shadow_distance: ShadowSettings::default().max_distance,
+            shadow_pcf: ShadowSettings::default().pcf_radius,
+            tonemap: TonemapMode::None,
+            exposure: 1.0,
         }
     }
 }
@@ -151,10 +180,18 @@ fn print_help() {
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
-    println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
+    println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the orbit camera clock at S seconds (reproducible screenshots)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
+    println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
+    println!("  --shadows            enable cascaded shadow maps (default: off)");
+    println!("  --shadow-res N       shadow map resolution per cascade, 256..4096 (default 2048)");
+    println!("  --shadow-cascades N  number of shadow cascades, 1..4 (default 2)");
+    println!("  --shadow-distance M  furthest shadow distance in meters, 1..5000 (default 120)");
+    println!("  --shadow-pcf N       PCF kernel radius: 0 = 1x1, 1 = 3x3, 2 = 5x5 (default 1)");
+    println!("  --tonemap MODE       tone mapping: none|reinhard|aces (default none)");
+    println!("  --exposure F         exposure multiplier before tone mapping (default 1.0)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -169,9 +206,18 @@ fn parse_log_level(text: &str) -> Option<String> {
 }
 
 fn parse_args() -> Result<Config, String> {
+    parse_args_from(std::env::args().skip(1), std::env::var("GWE_PROFILE").ok())
+}
+
+/// Parses the command line arguments (without the program name). `gwe_profile`
+/// is the `GWE_PROFILE` environment value (`--profile` wins over it).
+fn parse_args_from<I: Iterator<Item = String>>(
+    args: I,
+    gwe_profile: Option<String>,
+) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut profile_given = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = args;
     while let Some(arg) = args.next() {
         let mut next = |name: &str| -> Result<String, String> {
             args.next().ok_or_else(|| format!("missing value for {name}"))
@@ -260,6 +306,82 @@ fn parse_args() -> Result<Config, String> {
                     .parse()
                     .map_err(|e| format!("bad --cull-budget: {e}"))?;
             }
+            "--no-portal-cull" => cfg.no_portal_cull = true,
+            "--shadows" => cfg.shadows = true,
+            "--shadow-res" => {
+                let value = next("--shadow-res")?;
+                let res: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --shadow-res: {e}"))?;
+                if !(ShadowSettings::MIN_RESOLUTION..=ShadowSettings::MAX_RESOLUTION)
+                    .contains(&res)
+                {
+                    return Err(format!(
+                        "bad --shadow-res: {value} (expected {}..={})",
+                        ShadowSettings::MIN_RESOLUTION,
+                        ShadowSettings::MAX_RESOLUTION
+                    ));
+                }
+                cfg.shadow_res = res;
+            }
+            "--shadow-cascades" => {
+                let value = next("--shadow-cascades")?;
+                let n: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --shadow-cascades: {e}"))?;
+                if !(1..=gwe_render::MAX_SHADOW_CASCADES).contains(&n) {
+                    return Err(format!(
+                        "bad --shadow-cascades: {value} (expected 1..={})",
+                        gwe_render::MAX_SHADOW_CASCADES
+                    ));
+                }
+                cfg.shadow_cascades = n;
+            }
+            "--shadow-distance" => {
+                let value = next("--shadow-distance")?;
+                let d: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --shadow-distance: {e}"))?;
+                if !(d.is_finite() && (1.0..=5000.0).contains(&d)) {
+                    return Err(format!(
+                        "bad --shadow-distance: {value} (expected 1..=5000 meters)"
+                    ));
+                }
+                cfg.shadow_distance = d;
+            }
+            "--shadow-pcf" => {
+                let value = next("--shadow-pcf")?;
+                let n: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --shadow-pcf: {e}"))?;
+                if n > 2 {
+                    return Err(format!("bad --shadow-pcf: {value} (expected 0|1|2)"));
+                }
+                cfg.shadow_pcf = n;
+            }
+            "--tonemap" => {
+                let value = next("--tonemap")?;
+                cfg.tonemap = match value.trim().to_ascii_lowercase().as_str() {
+                    "none" => TonemapMode::None,
+                    "reinhard" => TonemapMode::Reinhard,
+                    "aces" => TonemapMode::Aces,
+                    _ => {
+                        return Err(format!(
+                            "bad --tonemap: {value} (expected none|reinhard|aces)"
+                        ))
+                    }
+                };
+            }
+            "--exposure" => {
+                let value = next("--exposure")?;
+                let e: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --exposure: {e}"))?;
+                if !(e.is_finite() && (0.0..=100.0).contains(&e)) {
+                    return Err(format!("bad --exposure: {value} (expected 0..=100)"));
+                }
+                cfg.exposure = e;
+            }
             "--fixed-time" => {
                 let value = next("--fixed-time")?;
                 let t: f32 = value
@@ -286,7 +408,7 @@ fn parse_args() -> Result<Config, String> {
     }
     // `GWE_PROFILE` is the default source of the mode; `--profile` wins.
     if !profile_given {
-        if let Ok(value) = std::env::var("GWE_PROFILE") {
+        if let Some(value) = gwe_profile {
             match ProfileMode::parse(&value) {
                 Some(mode) => cfg.profile = mode,
                 None => {
@@ -307,6 +429,60 @@ fn parse_args() -> Result<Config, String> {
         return Err("--ui-screen requires --ui-lua".to_string());
     }
     Ok(cfg)
+}
+
+/// Shadow settings requested by the flags (`--shadows` + `--shadow-*`); the
+/// renderer sanitizes them again in `Renderer::set_shadows`.
+fn shadow_settings(cfg: &Config) -> ShadowSettings {
+    ShadowSettings {
+        enabled: cfg.shadows,
+        resolution: cfg.shadow_res,
+        cascades: cfg.shadow_cascades,
+        max_distance: cfg.shadow_distance,
+        pcf_radius: cfg.shadow_pcf,
+        ..ShadowSettings::default()
+    }
+}
+
+/// Tone mapping settings requested by the flags (`--tonemap`, `--exposure`).
+fn tonemap_settings(cfg: &Config) -> TonemapSettings {
+    TonemapSettings {
+        exposure: cfg.exposure,
+        mode: cfg.tonemap,
+    }
+}
+
+/// Applies the shadow / tone mapping flags to a freshly created renderer
+/// (headless and windowed paths). Disabled shadows + default tonemap are the
+/// renderer's own defaults (pixel-identical to a run without the flags).
+fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
+    renderer.set_shadows(shadow_settings(cfg));
+    renderer.set_tonemap(tonemap_settings(cfg));
+}
+
+/// Prints the shadow / tone mapping configuration of this run.
+fn print_render_options(cfg: &Config) {
+    let s = shadow_settings(cfg).sanitized();
+    let t = tonemap_settings(cfg).sanitized();
+    println!(
+        "shadows: {} ({}x{} per cascade x {} cascades, distance {:.0} m, lambda {:.2}, pcf {}x{}, bias {:.4}/{:.3}) | tonemap: {} exposure {:.2}",
+        if s.enabled { "on" } else { "off" },
+        s.resolution,
+        s.resolution,
+        s.cascades,
+        s.max_distance,
+        s.split_lambda,
+        2 * s.pcf_radius + 1,
+        2 * s.pcf_radius + 1,
+        s.depth_bias,
+        s.normal_bias,
+        match t.mode {
+            TonemapMode::None => "none",
+            TonemapMode::Reinhard => "reinhard",
+            TonemapMode::Aces => "aces",
+        },
+        t.exposure
+    );
 }
 
 /// Initializes `env_logger`: `--log-level` is the default filter, an explicit
@@ -444,7 +620,18 @@ fn capture_screenshot(cfg: &Config, device: &dyn Device, renderer: &Renderer) ->
 fn print_cull_mode(cull: &Option<cull::CullContext>, cfg: &Config) {
     match cull {
         Some(c) => println!(
-            "world culling: frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
+            "world culling: {} + frustum + far on {} visuals / {} batches ({} local-space tree visuals always visible, range budget x{}, detailed stats {})",
+            if c.portal_culling() {
+                format!(
+                    "portal ({} sectors / {} portals)",
+                    c.sector_count(),
+                    c.portal_count()
+                )
+            } else if c.sector_count() > 0 {
+                "no portal (--no-portal-cull)".to_string()
+            } else {
+                "no portal (no sector graph)".to_string()
+            },
             c.total_visuals(),
             c.total_batches(),
             c.uncullable_visuals(),
@@ -572,6 +759,25 @@ fn print_summary(
             log::info!("{line}");
         }
     }
+    let shadow_cfg = renderer.shadows();
+    let tm = renderer.tonemap();
+    let sfs = renderer.shadow_frame_stat();
+    println!(
+        "shadows: {} | {}x{} x{} cascades, distance {:.0} m, pcf {}x{}, strength {:.2} | extra shadow passes {} / draw calls {} / triangles {} per frame | tonemap: {:?} exposure {:.2}",
+        if shadow_cfg.enabled { "on" } else { "off" },
+        shadow_cfg.resolution,
+        shadow_cfg.resolution,
+        shadow_cfg.cascades,
+        shadow_cfg.max_distance,
+        2 * shadow_cfg.pcf_radius + 1,
+        2 * shadow_cfg.pcf_radius + 1,
+        shadow_cfg.strength,
+        sfs.passes,
+        sfs.draw_calls,
+        sfs.triangles,
+        tm.mode,
+        tm.exposure
+    );
     let gpu = renderer.gpu_stats();
     for g in &gpu {
         println!(
@@ -739,6 +945,10 @@ fn run_headless(
         },
     )
     .map_err(rerr)?;
+    // Shadow maps / tone mapping flags (`--shadows`, `--tonemap`, ...):
+    // disabled + default tonemap leaves the frame unchanged.
+    apply_render_options(&mut renderer, cfg);
+    print_render_options(cfg);
 
     let focus = match &assets {
         Some(a) => Some(upload_level(&mut renderer, a)?),
@@ -755,12 +965,16 @@ fn run_headless(
     }
     // Per-view world culling (frustum + far distance) uses a CPU copy of the
     // visual bounds / draw map, so it outlives the dropped asset payload.
+    // Per-view world culling (portal/frustum/far) uses a CPU copy of the
+    // visual bounds / draw map / sector graph, so it outlives the dropped
+    // asset payload.
     let mut cull = if cfg.no_cull {
         None
     } else {
-        assets
-            .as_deref()
-            .and_then(|a| cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget))
+        assets.as_deref().and_then(|a| {
+            cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget)
+                .map(|c| c.with_portal_culling(!cfg.no_portal_cull))
+        })
     };
     print_cull_mode(&cull, cfg);
     // CPU copies are no longer needed once uploaded.
@@ -867,6 +1081,7 @@ fn run_headless(
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
+        gwe_profiler::plot("frame/cpu_ms", report.cpu_ms);
         if verbose {
             log::debug!(
                 "frame {}: cpu {:.3} ms | views: {}",
@@ -1075,6 +1290,8 @@ fn run_windowed(
                             },
                         )
                         .map_err(rerr)?;
+                        apply_render_options(&mut renderer, &cfg);
+                        print_render_options(&cfg);
                         let level_assets = level_for_handler.borrow_mut().take();
                         let focus = match &level_assets {
                             Some(assets) => Some(upload_level(&mut renderer, assets)?),
@@ -1102,7 +1319,13 @@ fn run_windowed(
                             None
                         } else {
                             level_assets.as_deref().and_then(|a| {
-                                cull::CullContext::new(a, renderer.views(), cfg.cull_stats, cfg.cull_budget)
+                                cull::CullContext::new(
+                                    a,
+                                    renderer.views(),
+                                    cfg.cull_stats,
+                                    cfg.cull_budget,
+                                )
+                                .map(|c| c.with_portal_culling(!cfg.no_portal_cull))
                             })
                         };
                         print_cull_mode(&cull, &cfg);
@@ -1920,4 +2143,128 @@ fn report_metrics(metrics_out: Option<&str>) {
         }
     }
     gwe_profiler::print_table();
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()), None)
+    }
+
+    fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn default_config_matches_renderer_defaults() {
+        let cfg = parse(&[]).expect("default args");
+        // Portal culling is on by default; shadows and tone mapping are not.
+        assert!(!cfg.no_portal_cull);
+        assert!(!cfg.no_cull);
+        assert!(!cfg.shadows);
+        assert_eq!(cfg.shadow_res, 2048);
+        assert_eq!(cfg.shadow_cascades, 2);
+        assert_eq!(cfg.shadow_distance, 120.0);
+        assert_eq!(cfg.shadow_pcf, 1);
+        assert_eq!(cfg.tonemap, TonemapMode::None);
+        assert_eq!(cfg.exposure, 1.0);
+        assert_eq!(cfg.cull_budget, cull::DEFAULT_RANGE_BUDGET_FACTOR);
+        let s = shadow_settings(&cfg);
+        assert_eq!(s, ShadowSettings::default());
+        assert_eq!(tonemap_settings(&cfg), TonemapSettings::default());
+    }
+
+    #[test]
+    fn portal_shadow_and_tonemap_flags_parse() {
+        let cfg = parse(&[
+            "--no-portal-cull",
+            "--shadows",
+            "--shadow-res",
+            "1024",
+            "--shadow-cascades",
+            "4",
+            "--shadow-distance",
+            "60.5",
+            "--shadow-pcf",
+            "2",
+            "--tonemap",
+            "ACES",
+            "--exposure",
+            "1.2",
+            "--cull-budget",
+            "0",
+        ])
+        .expect("valid flags");
+        assert!(cfg.no_portal_cull);
+        assert!(cfg.shadows);
+        assert_eq!(cfg.shadow_res, 1024);
+        assert_eq!(cfg.shadow_cascades, 4);
+        assert_eq!(cfg.shadow_distance, 60.5);
+        assert_eq!(cfg.shadow_pcf, 2);
+        assert_eq!(cfg.tonemap, TonemapMode::Aces);
+        assert_eq!(cfg.exposure, 1.2);
+        assert_eq!(cfg.cull_budget, 0);
+        let s = shadow_settings(&cfg).sanitized();
+        assert!(s.enabled);
+        assert_eq!((s.resolution, s.cascades, s.max_distance, s.pcf_radius), (1024, 4, 60.5, 2));
+        let t = tonemap_settings(&cfg).sanitized();
+        assert_eq!((t.mode, t.exposure), (TonemapMode::Aces, 1.2));
+        // All tonemap modes + lowercase parsing.
+        for (text, mode) in [
+            ("none", TonemapMode::None),
+            ("reinhard", TonemapMode::Reinhard),
+            ("aces", TonemapMode::Aces),
+        ] {
+            let c = parse(&["--tonemap", text]).expect("mode");
+            assert_eq!(c.tonemap, mode);
+        }
+        let c = parse(&["--tonemap", "  Reinhard "]).expect("trimmed mode");
+        assert_eq!(c.tonemap, TonemapMode::Reinhard);
+    }
+
+    #[test]
+    fn shadow_and_tonemap_flags_validate() {
+        for bad in [
+            vec!["--shadow-res", "255"],
+            vec!["--shadow-res", "4097"],
+            vec!["--shadow-res", "abc"],
+            vec!["--shadow-cascades", "0"],
+            vec!["--shadow-cascades", "5"],
+            vec!["--shadow-distance", "0"],
+            vec!["--shadow-distance", "5001"],
+            vec!["--shadow-distance", "nan"],
+            vec!["--shadow-pcf", "3"],
+            vec!["--shadow-pcf", "-1"],
+            vec!["--tonemap", "film"],
+            vec!["--tonemap"],
+            vec!["--exposure", "-0.1"],
+            vec!["--exposure", "100.1"],
+            vec!["--exposure", "nan"],
+            vec!["--shadow-res"],
+            vec!["--no-such-flag"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} must be rejected");
+        }
+        // Boundary values are accepted.
+        assert!(parse(&["--shadow-res", "256"]).is_ok());
+        assert!(parse(&["--shadow-res", "4096"]).is_ok());
+        assert!(parse(&["--shadow-cascades", "1"]).is_ok());
+        assert!(parse(&["--shadow-cascades", "4"]).is_ok());
+        assert!(parse(&["--shadow-distance", "1"]).is_ok());
+        assert!(parse(&["--shadow-distance", "5000"]).is_ok());
+        assert!(parse(&["--shadow-pcf", "0"]).is_ok());
+        assert!(parse(&["--exposure", "0"]).is_ok());
+        assert!(parse(&["--exposure", "100"]).is_ok());
+    }
+
+    #[test]
+    fn profile_flag_and_environment_fallback() {
+        let cfg = parse_env(&[], Some("metrics")).expect("env profile");
+        assert_eq!(cfg.profile, ProfileMode::Metrics);
+        // `--profile` wins over the environment.
+        let cfg = parse_env(&["--profile", "off"], Some("metrics")).expect("flag wins");
+        assert_eq!(cfg.profile, ProfileMode::Off);
+        assert!(parse_env(&[], Some("bogus")).is_err());
+    }
 }

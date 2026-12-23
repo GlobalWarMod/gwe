@@ -508,6 +508,21 @@ impl LuaUi {
             .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open)))
     }
 
+    /// Snapshot of the glyph atlas compared against `since_rev`
+    /// ([`gwe_ui::AtlasInfo`]): `dirty_pages` lists only the pages whose
+    /// pixels changed after `since_rev` (new / re-rasterized glyphs), so the
+    /// host can re-upload those pages instead of the whole atlas. The shaper
+    /// is host-owned; pass the one used for layout/draw.
+    pub fn atlas_info(&self, shaper: &TextShaper, since_rev: u64) -> gwe_ui::AtlasInfo {
+        shaper.atlas_info(since_rev)
+    }
+
+    /// Atlas pages dirtied after `since_rev` (ascending page index),
+    /// shorthand for [`gwe_ui::AtlasInfo::dirty_pages`].
+    pub fn atlas_dirty_pages(&self, shaper: &TextShaper, since_rev: u64) -> Vec<u32> {
+        shaper.dirty_pages_since(since_rev)
+    }
+
     // ---- input → actions → Lua callbacks --------------------------------
 
     /// Feeds one input event into `screen` using its cached layout (call
@@ -876,5 +891,16 @@ impl<'a> UiScreenRef<'a> {
             .nodes()
             .iter()
             .any(|node| matches!(&node.kind, gwe_ui::NodeKind::Modal(modal) if modal.open))
+    }
+
+    /// Snapshot of the glyph atlas compared against `since_rev` (see
+    /// [`LuaUi::atlas_info`]).
+    pub fn atlas_info(&self, shaper: &TextShaper, since_rev: u64) -> gwe_ui::AtlasInfo {
+        shaper.atlas_info(since_rev)
+    }
+
+    /// Atlas pages dirtied after `since_rev` (ascending page index).
+    pub fn atlas_dirty_pages(&self, shaper: &TextShaper, since_rev: u64) -> Vec<u32> {
+        shaper.dirty_pages_since(since_rev)
     }
 }

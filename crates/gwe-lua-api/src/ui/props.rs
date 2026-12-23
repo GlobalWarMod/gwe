@@ -16,8 +16,8 @@ use gwe_script::ScriptValue;
 use gwe_ui::{
     AlignItems, Anchor, AnchorH, AnchorV, Border, CheckboxData, Color, Dimension, EdgeInsets,
     FlexDirection, JustifyContent, ModalData, NodeProps, ScrollData, SliderData, State,
-    StyleOverride, TabsData, TextAlign, TextWrap, Theme, Tokens, TooltipData, VirtualListData,
-    When,
+    StyleOverride, TabsData, TextAlign, TextRun, TextWrap, Theme, Tokens, TooltipData,
+    VirtualListData, When,
 };
 
 /// String-key lookup in a table snapshot (`None` for non-tables / missing).
@@ -98,16 +98,45 @@ fn value_f32(value: &ScriptValue, what: &str) -> Result<f32, String> {
     Ok(n as f32)
 }
 
-/// Parses a colour: hex string or `{ r, g, b, a? }` table (`0..=1`).
+/// Parses a colour: hex string or `{ r, g, b, a? }` table (`0..=1`), or a
+/// positional array `{ r, g, b [, a] }` (Lua 1-based indices).
 pub(crate) fn parse_color(value: &ScriptValue) -> Result<Color, String> {
     match value {
         ScriptValue::Str(s) => parse_hex_color(s),
         ScriptValue::Table(_) => {
-            let r = get_f32(value, "r")?.ok_or_else(|| "color `{r,g,b}` requires `r`".to_owned())?;
-            let g = get_f32(value, "g")?.ok_or_else(|| "color `{r,g,b}` requires `g`".to_owned())?;
-            let b = get_f32(value, "b")?.ok_or_else(|| "color `{r,g,b}` requires `b`".to_owned())?;
-            let a = get_f32(value, "a")?.unwrap_or(1.0);
-            Ok(Color::rgba(r, g, b, a))
+            let r = get_f32(value, "r")?;
+            if let Some(r) = r {
+                let g = get_f32(value, "g")?
+                    .ok_or_else(|| "color `{r,g,b}` requires `g`".to_owned())?;
+                let b = get_f32(value, "b")?
+                    .ok_or_else(|| "color `{r,g,b}` requires `b`".to_owned())?;
+                let a = get_f32(value, "a")?.unwrap_or(1.0);
+                return Ok(Color::rgba(r, g, b, a));
+            }
+            // Positional array `{r, g, b [, a]}`.
+            let mut comps: Vec<(f64, f32)> = Vec::new();
+            if let Some(entries) = value.as_table() {
+                for (key, item) in entries {
+                    let idx = match key {
+                        ScriptValue::Int(i) => *i as f64,
+                        ScriptValue::Number(n) => *n,
+                        _ => continue,
+                    };
+                    let n = item
+                        .as_f64()
+                        .ok_or_else(|| "color components must be numbers".to_owned())?;
+                    if !n.is_finite() {
+                        return Err("color components must be finite".to_owned());
+                    }
+                    comps.push((idx, n as f32));
+                }
+            }
+            comps.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            if comps.len() >= 3 {
+                let a = comps.get(3).map(|c| c.1).unwrap_or(1.0);
+                return Ok(Color::rgba(comps[0].1, comps[1].1, comps[2].1, a));
+            }
+            Err("color `{r,g,b}` requires `r`".to_owned())
         }
         other => Err(format!(
             "expected a color (`#rrggbb` or {{r,g,b,a}}), got {}",
@@ -763,7 +792,81 @@ pub(crate) fn prepare_node_props(raw: &ScriptValue) -> Result<PreparedProps, Str
 pub(crate) fn parse_scroll(raw: &ScriptValue) -> Result<ScrollData, String> {
     Ok(ScrollData::new()
         .offset(get_f32(raw, "offset")?.unwrap_or(0.0))
-        .scrollbar(get_bool(raw, "scrollbar")?.unwrap_or(true)))
+        .offset_x(get_f32(raw, "offset_x")?.unwrap_or(0.0))
+        .scrollbar(get_bool(raw, "scrollbar")?.unwrap_or(true))
+        .horizontal(get_bool(raw, "horizontal")?.unwrap_or(false)))
+}
+
+/// Parses a `runs` array of rich-text spans:
+/// `{ { text = "A ", color = "#ffcc00" }, "plain", { text = "B", color = {1,0,0}, size_scale = 1.5, weight = 700 } }`.
+pub(crate) fn parse_text_runs_value(value: &ScriptValue, what: &str) -> Result<Vec<TextRun>, String> {
+    if matches!(value, ScriptValue::Nil) {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = value.as_table() else {
+        return Err(format!(
+            "`{what}` must be an array of run tables or strings"
+        ));
+    };
+    let mut keyed: Vec<(f64, TextRun)> = Vec::with_capacity(entries.len());
+    for (key, item) in entries {
+        let index = match key {
+            ScriptValue::Int(i) => *i as f64,
+            ScriptValue::Number(n) => *n,
+            _ => return Err(format!("`{what}` keys must be numeric indices")),
+        };
+        keyed.push((index, parse_text_run(item, what)?));
+    }
+    keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(keyed.into_iter().map(|(_, run)| run).collect())
+}
+
+fn parse_text_run(item: &ScriptValue, what: &str) -> Result<TextRun, String> {
+    match item {
+        ScriptValue::Str(s) => Ok(TextRun::new(s.clone())),
+        ScriptValue::Table(_) => {
+            let text = get_str(item, "text")?
+                .or(get_str(item, "label")?)
+                .unwrap_or("")
+                .to_owned();
+            let mut run = TextRun::new(text);
+            let color = table_get(item, "color").or_else(|| table_get(item, "text_color"));
+            if let Some(v) = color {
+                if !matches!(v, ScriptValue::Nil) {
+                    run = run.color(parse_color(v)?);
+                }
+            }
+            if let Some(scale) = get_f32(item, "size_scale")?.or(get_f32(item, "scale")?) {
+                if !(scale.is_finite() && scale > 0.0) {
+                    return Err(format!("`{what}`: `size_scale` must be > 0"));
+                }
+                run = run.size_scale(scale.clamp(0.05, 16.0));
+            }
+            if let Some(weight) = get_u32(item, "weight")?.or(get_u32(item, "font_weight")?) {
+                run = run.weight(weight);
+            }
+            Ok(run)
+        }
+        other => Err(format!(
+            "`{what}` entries must be strings or {{text, color?, size_scale?, weight?}}, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+/// Parses the optional `runs` prop of a text node (`None` when absent/empty).
+pub(crate) fn parse_text_runs(raw: &ScriptValue) -> Result<Option<Vec<TextRun>>, String> {
+    match table_get(raw, "runs") {
+        None | Some(ScriptValue::Nil) => Ok(None),
+        Some(value) => {
+            let runs = parse_text_runs_value(value, "runs")?;
+            if runs.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(runs))
+            }
+        }
+    }
 }
 
 pub(crate) fn parse_virtual_list(raw: &ScriptValue) -> Result<VirtualListData, String> {
@@ -844,7 +947,12 @@ pub(crate) fn parse_modal(raw: &ScriptValue) -> Result<ModalData, String> {
 }
 
 pub(crate) fn parse_tooltip(raw: &ScriptValue) -> Result<TooltipData, String> {
-    let text = get_str(raw, "text")?.unwrap_or("").to_owned();
+    // Multi-line tooltips: `text` may contain `\n`, or `lines = { "a", "b" }`
+    // supplies one entry per line.
+    let text = match table_get(raw, "lines") {
+        Some(v) if !matches!(v, ScriptValue::Nil) => parse_string_array(v, "lines")?.join("\n"),
+        _ => get_str(raw, "text")?.unwrap_or("").to_owned(),
+    };
     let mut data = TooltipData::new(text);
     if let Some(on) = get_bool(raw, "visible")? {
         data = data.visible(on);

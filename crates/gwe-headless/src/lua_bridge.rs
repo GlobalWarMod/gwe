@@ -86,6 +86,8 @@ pub struct LuaBridge {
     pub sim_tick_events: u64,
     /// `timer` events queued.
     pub timer_events: u64,
+    /// `damage` events seen from the simulation (`--combat`; includes throttled).
+    pub damage_events: u64,
     /// Events dropped because the per-tick budget ran out.
     pub events_throttled: u64,
     /// Handler invocations performed by the VM.
@@ -156,6 +158,7 @@ impl LuaBridge {
             goal_events: 0,
             sim_tick_events: 0,
             timer_events: 0,
+            damage_events: 0,
             events_throttled: 0,
             events_delivered: 0,
             events_skipped: 0,
@@ -238,6 +241,19 @@ impl LuaBridge {
             goal: goal.to_owned(),
             pos: Vector::new(pos[0], pos[1], pos[2]),
         });
+    }
+
+    /// Queues a `damage` event when the per-tick budget allows it (excess events
+    /// are dropped and counted in [`Self::events_throttled`]).
+    pub fn queue_damage(&mut self, entity: u64, amount: f64) {
+        self.damage_events += 1;
+        if self.budget_left == 0 {
+            self.events_throttled += 1;
+            return;
+        }
+        self.budget_left -= 1;
+        self.events_this_tick += 1;
+        self.pending_events.push(GweEvent::Damage { entity, amount });
     }
 
     /// Arms a host timer (`gwe.command("set_timer", name, delay, repeat)`).

@@ -92,6 +92,33 @@ fn upload_world_texture(
     device.create_texture_with_mips(&desc, &mips)
 }
 
+/// Validates a world draw-range list against the uploaded index buffer
+/// (`index_count` indices, `texture_count` textures): every range must lie
+/// inside the index buffer, be triangle aligned and reference an existing
+/// texture. Shared by `set_world_view_ranges` / `set_world_shadow_ranges`.
+fn validate_world_ranges(
+    ranges: &[WorldDrawRange],
+    index_count: usize,
+    texture_count: usize,
+) -> Result<(), String> {
+    for (ri, r) in ranges.iter().enumerate() {
+        if !r.is_valid_for(index_count, texture_count) {
+            return Err(format!(
+                "world draw range {ri} is out of range: indices {} + {} of {index_count}, texture {} of {texture_count}",
+                r.index_start, r.index_count, r.texture
+            ));
+        }
+        if r.index_count % 3 != 0 || r.index_start % 3 != 0 {
+            return Err(format!(
+                "world draw range {ri} {}..{} is not triangle aligned",
+                r.index_start,
+                r.index_start + r.index_count
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// GPU timestamp marks reserved per view: start mark, up to
 /// `MAX_SHADOW_CASCADES` (4) shadow pass marks, Scene, Composite, Ui.
 /// With shadows on (`s` cascades) the marks are: `base` (start),
@@ -311,6 +338,10 @@ struct WorldGpu {
     /// view draws all `batches` (unculled), `Some(list)` = only the ranges of
     /// `list` (possibly empty).
     view_ranges: Vec<Option<Vec<WorldBatchGpu>>>,
+    /// Per-view, per-cascade shadow-caster ranges (`set_world_shadow_ranges`):
+    /// `None` = the cascade's shadow pass draws the view's scene ranges
+    /// (`view_ranges` / all `batches`), `Some(list)` = only `list`.
+    shadow_ranges: Vec<Vec<Option<Vec<WorldBatchGpu>>>>,
     /// Per-view `view_proj + identity model` uniform buffers (group 0).
     uniforms: Vec<Buffer>,
     /// Per-view group 0 bind groups.
@@ -2060,6 +2091,9 @@ impl Renderer {
             texture_bind_groups,
             batches: drawable,
             view_ranges: (0..self.views.len()).map(|_| None).collect(),
+            shadow_ranges: (0..self.views.len())
+                .map(|_| (0..MAX_SHADOW_CASCADES as usize).map(|_| None).collect())
+                .collect(),
             uniforms,
             view_bind_groups,
         });
@@ -2099,21 +2133,7 @@ impl Renderer {
         let texture_count = world.textures.len();
         // Validate before touching the stored list (a bad update keeps the
         // previous ranges intact).
-        for (ri, r) in ranges.iter().enumerate() {
-            if !r.is_valid_for(index_count, texture_count) {
-                return Err(RhiError::Backend(format!(
-                    "world draw range {ri} is out of range: indices {} + {} of {index_count}, texture {} of {texture_count}",
-                    r.index_start, r.index_count, r.texture
-                )));
-            }
-            if r.index_count % 3 != 0 || r.index_start % 3 != 0 {
-                return Err(RhiError::Backend(format!(
-                    "world draw range {ri} {}..{} is not triangle aligned",
-                    r.index_start,
-                    r.index_start + r.index_count
-                )));
-            }
-        }
+        validate_world_ranges(ranges, index_count, texture_count).map_err(RhiError::Backend)?;
         let list = slot.get_or_insert_with(|| Vec::with_capacity(ranges.len()));
         list.clear();
         list.reserve(ranges.len());
@@ -2123,6 +2143,66 @@ impl Renderer {
             texture: r.texture,
         }));
         Ok(())
+    }
+
+    /// Sets the shadow-caster draw ranges of one cascade of a view (`R-1` /
+    /// CSM per-cascade culling): the depth-only shadow pass of `cascade`
+    /// then draws exactly these index ranges instead of the view's scene
+    /// ranges ([`Renderer::set_world_view_ranges`]), so casters outside the
+    /// cascade's light frustum are skipped on the CPU (the GPU would clip
+    /// them anyway). A cascade without a list keeps drawing the view's scene
+    /// ranges. Same validation and buffer reuse as
+    /// [`Renderer::set_world_view_ranges`]; `cascade` is clamped to the
+    /// supported range (`MAX_SHADOW_CASCADES`).
+    pub fn set_world_shadow_ranges(
+        &mut self,
+        view_index: usize,
+        cascade: usize,
+        ranges: &[WorldDrawRange],
+    ) -> Result<(), RhiError> {
+        let Some(world) = self.world.as_mut() else {
+            return Err(RhiError::Backend(
+                "set_world_shadow_ranges: no world mesh is uploaded".to_string(),
+            ));
+        };
+        let Some(per_view) = world.shadow_ranges.get_mut(view_index) else {
+            return Err(RhiError::Backend(format!(
+                "set_world_shadow_ranges: view {view_index} is out of range ({} views)",
+                world.shadow_ranges.len()
+            )));
+        };
+        let Some(slot) = per_view.get_mut(cascade) else {
+            return Err(RhiError::Backend(format!(
+                "set_world_shadow_ranges: cascade {cascade} is out of range ({MAX_SHADOW_CASCADES} cascades)"
+            )));
+        };
+        let index_count = world.index_count as usize;
+        let texture_count = world.textures.len();
+        validate_world_ranges(ranges, index_count, texture_count)
+            .map_err(|m| RhiError::Backend(format!("shadow {m}")))?;
+        let list = slot.get_or_insert_with(|| Vec::with_capacity(ranges.len()));
+        list.clear();
+        list.reserve(ranges.len());
+        list.extend(ranges.iter().map(|r| WorldBatchGpu {
+            index_start: r.index_start,
+            index_count: r.index_count,
+            texture: r.texture,
+        }));
+        Ok(())
+    }
+
+    /// Drops the shadow-caster range list of one cascade of a view: the
+    /// cascade's shadow pass draws the view's scene ranges again.
+    pub fn clear_world_shadow_ranges(&mut self, view_index: usize, cascade: usize) {
+        if let Some(world) = self.world.as_mut() {
+            if let Some(slot) = world
+                .shadow_ranges
+                .get_mut(view_index)
+                .and_then(|per_view| per_view.get_mut(cascade))
+            {
+                *slot = None;
+            }
+        }
     }
 
     /// Drops the culled range list of one view: it draws the full material
@@ -3121,8 +3201,8 @@ impl Renderer {
             let mut tris = 0u64;
             for &vi in &active {
                 passes += casc;
-                sdc = sdc.saturating_add(casc.saturating_mul(self.count_view_shadow_draw_calls(vi)));
-                tris += casc as u64 * self.view_shadow_triangles(vi);
+                sdc = sdc.saturating_add(self.count_view_shadow_draw_calls(vi));
+                tris += self.view_shadow_triangles(vi);
             }
             ShadowFrameStat {
                 enabled: true,
@@ -3357,8 +3437,11 @@ impl Renderer {
             if acc.samples.len() < GPU_MAX_SAMPLES {
                 acc.samples.push(ms);
             }
-            gwe_profiler::record_gpu_pass(&slot.view, slot.pass, ms);
+            gwe_profiler::gpu_plot(&slot.view, slot.pass, ms);
             frame_ms += ms;
+        }
+        if frame_ms > 0.0 {
+            gwe_profiler::plot("gpu/frame_total", frame_ms);
         }
         frame_ms
     }
@@ -3580,12 +3663,10 @@ impl Renderer {
     }
 
     /// Number of draw calls one view records: test-scene objects, world
-    /// material batches, skinned instances, and (Primary only) the composite
-    /// quads of the secondary views.
-    /// Number of draw calls one view records: test-scene objects, world
     /// material batches, skinned instances, shadow depth passes (when
-    /// enabled: the same geometry once per cascade) and (Primary only) the
-    /// composite quads of the secondary views.
+    /// enabled: per-cascade caster ranges, `count_view_shadow_draw_calls`
+    /// already sums every cascade) and (Primary only) the composite quads of
+    /// the secondary views.
     fn count_view_draw_calls(&self, view_index: usize) -> u32 {
         let mut n = self
             .view_objects
@@ -3618,65 +3699,103 @@ impl Renderer {
             }
         }
         if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
-            let casc = self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES);
-            n = n.saturating_add(casc.saturating_mul(self.count_view_shadow_draw_calls(view_index)));
+            n = n.saturating_add(self.count_view_shadow_draw_calls(view_index));
         }
         n
     }
 
-    /// Draw calls one shadow cascade repeats for `view_index`: test-scene
-    /// objects, the visible world ranges (same list the scene pass uses),
-    /// skinned instances and the batched skinned mesh.
+    /// Shadow draw calls of `view_index` over all cascades: test-scene
+    /// objects, the world ranges of each cascade (the per-cascade shadow
+    /// ranges of `set_world_shadow_ranges` when set, else the view's scene
+    /// ranges), skinned instances and the batched skinned mesh.
     fn count_view_shadow_draw_calls(&self, view_index: usize) -> u32 {
-        let mut n = self
+        let cascades = if self.shadow_settings.enabled {
+            self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
+        } else {
+            0
+        };
+        if cascades == 0 {
+            return 0;
+        }
+        let objects = self
             .view_objects
             .get(view_index)
             .map_or(0, |v| v.len() as u32);
-        if let Some(world) = &self.world {
-            if world.view_bind_groups.get(view_index).is_some() {
-                let draws = match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+        let skin_draws = self.skinned.as_ref().map_or(0, |skin| {
+            skin.instance_bind_groups.len() as u32
+                + if skin.batch_instances_count > 0 { 1 } else { 0 }
+        });
+        let mut total = 0u32;
+        for c in 0..cascades {
+            let world_draws = self
+                .world
+                .as_ref()
+                .filter(|w| w.view_bind_groups.get(view_index).is_some())
+                .map_or(0, |w| match self.world_shadow_ranges(view_index, c as usize) {
                     Some(ranges) => ranges.len() as u32,
-                    None => world.batches.len() as u32,
-                };
-                n = n.saturating_add(draws);
-            }
+                    None => match w.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                        Some(ranges) => ranges.len() as u32,
+                        None => w.batches.len() as u32,
+                    },
+                });
+            total = total.saturating_add(objects + world_draws + skin_draws);
         }
-        if let Some(skin) = &self.skinned {
-            n = n.saturating_add(skin.instance_bind_groups.len() as u32);
-            if skin.batch_instances_count > 0 {
-                n = n.saturating_add(1);
-            }
-        }
-        n
+        total
     }
 
-    /// Triangles (rasterized twice: cull is off) one shadow cascade processes
-    /// for `view_index`; multiplied by the cascade count in the frame stats.
+    /// World caster ranges of one cascade of `view_index`, when the app
+    /// supplied a per-cascade list (`set_world_shadow_ranges`).
+    fn world_shadow_ranges(
+        &self,
+        view_index: usize,
+        cascade: usize,
+    ) -> Option<&[WorldBatchGpu]> {
+        self.world
+            .as_ref()?
+            .shadow_ranges
+            .get(view_index)?
+            .get(cascade)?
+            .as_deref()
+    }
+
+    /// Triangles (rasterized twice: cull is off) the shadow passes of
+    /// `view_index` process over all cascades (per-cascade caster ranges
+    /// when set, else the view's scene ranges).
     fn view_shadow_triangles(&self, view_index: usize) -> u64 {
+        let cascades = if self.shadow_settings.enabled {
+            self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
+        } else {
+            0
+        };
         let mut tris = 0u64;
-        let objs = self.view_objects.get(view_index).map_or(0, |v| v.len()) as u64;
-        tris += objs * (self.index_count as u64 / 3);
-        if let Some(world) = &self.world {
-            if world.view_bind_groups.get(view_index).is_some() {
-                match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
-                    Some(ranges) => {
-                        for r in ranges {
-                            tris += r.index_count as u64 / 3;
+        for c in 0..cascades {
+            let objs = self.view_objects.get(view_index).map_or(0, |v| v.len()) as u64;
+            tris += objs * (self.index_count as u64 / 3);
+            if let Some(world) = &self.world {
+                if world.view_bind_groups.get(view_index).is_some() {
+                    match self
+                        .world_shadow_ranges(view_index, c as usize)
+                        .or_else(|| world.view_ranges.get(view_index).and_then(|r| r.as_deref()))
+                    {
+                        Some(ranges) => {
+                            for r in ranges {
+                                tris += r.index_count as u64 / 3;
+                            }
                         }
-                    }
-                    None => {
-                        for b in &world.batches {
-                            tris += b.index_count as u64 / 3;
+                        None => {
+                            for b in &world.batches {
+                                tris += b.index_count as u64 / 3;
+                            }
                         }
                     }
                 }
             }
-        }
-        if let Some(skin) = &self.skinned {
-            let mesh_tris = skin.index_count as u64 / 3;
-            let instances =
-                skin.instance_bind_groups.len() as u64 + skin.batch_instances_count as u64;
-            tris += mesh_tris * instances;
+            if let Some(skin) = &self.skinned {
+                let mesh_tris = skin.index_count as u64 / 3;
+                let instances =
+                    skin.instance_bind_groups.len() as u64 + skin.batch_instances_count as u64;
+                tris += mesh_tris * instances;
+            }
         }
         tris
     }
@@ -3972,7 +4091,15 @@ impl Renderer {
                     pe.set_vertex_buffer(0, &world.vb, 0);
                     pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, pass_bg, &[]);
-                    match world.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                    // Per-cascade culled caster ranges (`set_world_shadow_ranges`);
+                    // without them the cascade draws the view's scene ranges.
+                    let cascade_ranges = world
+                        .shadow_ranges
+                        .get(view_index)
+                        .and_then(|per_view| per_view.get(cascade))
+                        .and_then(|slot| slot.as_ref())
+                        .or_else(|| world.view_ranges.get(view_index).and_then(|r| r.as_ref()));
+                    match cascade_ranges {
                         Some(ranges) => {
                             for r in ranges {
                                 pe.draw_indexed(
@@ -4637,5 +4764,142 @@ mod tests {
             with_batch, with_legacy,
             "batched and legacy skinned paths must produce the same image"
         );
+    }
+
+    /// Per-cascade shadow caster ranges (`set_world_shadow_ranges`): the
+    /// shadow depth pass of a cascade draws exactly its list, a cascade
+    /// without a list keeps the view scene ranges, lists equal to the scene
+    /// ranges reproduce the identical image + counters, invalid lists are
+    /// rejected and `clear_world_shadow_ranges` restores the scene ranges.
+    #[test]
+    fn world_shadow_ranges_validate_and_drive_the_shadow_pass() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        // No world ranges set: every view draws the two batches.
+        let batch_ranges: Vec<WorldDrawRange> = batches
+            .iter()
+            .map(|b| WorldDrawRange {
+                index_start: b.index_start,
+                index_count: b.index_count,
+                texture: b.texture,
+            })
+            .collect();
+        // Validation (before shadows are even on).
+        assert!(r.set_world_shadow_ranges(0, 0, &batch_ranges).is_ok());
+        assert!(r
+            .set_world_shadow_ranges(
+                9,
+                0,
+                &[WorldDrawRange {
+                    index_start: 0,
+                    index_count: 6,
+                    texture: 0,
+                }]
+            )
+            .is_err());
+        assert!(r
+            .set_world_shadow_ranges(
+                0,
+                4,
+                &[WorldDrawRange {
+                    index_start: 0,
+                    index_count: 6,
+                    texture: 0,
+                }]
+            )
+            .is_err());
+        assert!(r
+            .set_world_shadow_ranges(
+                0,
+                0,
+                &[WorldDrawRange {
+                    index_start: 0,
+                    index_count: 12,
+                    texture: 9,
+                }]
+            )
+            .is_err());
+        assert!(r
+            .set_world_shadow_ranges(
+                0,
+                0,
+                &[WorldDrawRange {
+                    index_start: 1,
+                    index_count: 6,
+                    texture: 0,
+                }]
+            )
+            .is_err());
+        for vi in 0..3 {
+            r.clear_world_shadow_ranges(vi, 0);
+        }
+
+        // Shadows on, no per-cascade lists (baseline).
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let base = render_bytes(&mut r, &device, 4);
+        let base_stat = r.shadow_frame_stat();
+        assert!(base_stat.enabled && base_stat.passes > 0 && base_stat.draw_calls > 0);
+
+        // Lists covering the scene ranges reproduce image + counters exactly.
+        for vi in 0..3 {
+            for c in 0..2 {
+                r.set_world_shadow_ranges(vi, c, &batch_ranges)
+                    .expect("shadow ranges");
+            }
+        }
+        let same = render_bytes(&mut r, &device, 4);
+        assert_eq!(same, base, "full caster lists must be pixel-identical");
+        let full_stat = r.shadow_frame_stat();
+        assert_eq!(full_stat.draw_calls, base_stat.draw_calls);
+        assert_eq!(full_stat.triangles, base_stat.triangles);
+        assert_eq!(full_stat.passes, base_stat.passes);
+
+        // Cascade 0 empty, cascade 1 only quad A (2 triangles). The 4-frame
+        // window ends on an odd frame (Primary + ScopeLens active, RearView
+        // skipped): per view cascade 0 loses 2 batch draws (2 triangles each)
+        // and cascade 1 loses 1 draw (2 triangles) = 3 draws / 6 triangles
+        // per active view.
+        let quad_a = [WorldDrawRange {
+            index_start: 0,
+            index_count: 6,
+            texture: 0,
+        }];
+        for vi in 0..3 {
+            r.set_world_shadow_ranges(vi, 0, &[]).expect("cascade 0");
+            r.set_world_shadow_ranges(vi, 1, &quad_a)
+                .expect("cascade 1");
+        }
+        let _ = render_bytes(&mut r, &device, 4);
+        let culled_stat = r.shadow_frame_stat();
+        assert_eq!(
+            culled_stat.draw_calls,
+            base_stat.draw_calls - 6,
+            "culled per-cascade lists must drop 3 shadow draws per active view"
+        );
+        assert_eq!(
+            culled_stat.triangles,
+            base_stat.triangles - 12,
+            "culled per-cascade lists must drop 6 shadow triangles per active view"
+        );
+        assert_eq!(culled_stat.passes, base_stat.passes);
+
+        // Clearing restores the scene ranges (same counters as baseline).
+        for vi in 0..3 {
+            r.clear_world_shadow_ranges(vi, 0);
+            r.clear_world_shadow_ranges(vi, 1);
+        }
+        let _ = render_bytes(&mut r, &device, 4);
+        let restored = r.shadow_frame_stat();
+        assert_eq!(restored.draw_calls, base_stat.draw_calls);
+        assert_eq!(restored.triangles, base_stat.triangles);
     }
 }

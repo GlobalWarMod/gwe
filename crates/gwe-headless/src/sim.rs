@@ -192,6 +192,15 @@ pub struct SimConfig {
     /// Cheap destination picker (`--nav-pick-cheap`): random annulus points snapped
     /// with [`NavGraph::nearest_node_filtered`] instead of [`NavGraph::choose_ring_node`].
     pub nav_pick_cheap: bool,
+    /// Enables real combat (`--combat`, default off): health, damage, perception,
+    /// shooting, healing and death in the world tick.
+    pub combat: bool,
+    /// Fixed weapon range override in metres (`0` = per-agent 30-40 m).
+    pub combat_range: f32,
+    /// Fixed weapon damage override (`0` = per-agent 12-20).
+    pub combat_damage: f32,
+    /// `hp < heal_threshold` triggers the heal goal (default 40, domain limit 40).
+    pub heal_threshold: f32,
 }
 
 impl Default for SimConfig {
@@ -219,6 +228,10 @@ impl Default for SimConfig {
             // Cheap picker by default: choose_ring_node costs ~0.1 ms/tick in commit
             // and gives no better grounded/failed than the filtered snap.
             nav_pick_cheap: true,
+            combat: false,
+            combat_range: 0.0,
+            combat_damage: 0.0,
+            heal_threshold: npc::HEAL_THRESHOLD,
         }
     }
 }
@@ -414,6 +427,20 @@ pub struct TickCounters {
     pub nav_reroutes: u64,
     /// Solved paths with a vertical link step above 0.8 m (diagnostics).
     pub nav_path_steep: u64,
+    /// Shots fired by real combat (`--combat`).
+    pub shots: u64,
+    /// Shots that hit.
+    pub hits: u64,
+    /// Sum of real damage applied by hits.
+    pub damage_total: f64,
+    /// Agents killed by real combat.
+    pub deaths: u64,
+    /// LOS raycasts of the combat perception/fire phases.
+    pub combat_los: u64,
+    /// LOS raycasts blocked by level geometry.
+    pub combat_los_blocked: u64,
+    /// Retreats started by healing agents under fire.
+    pub retreats: u64,
 }
 
 impl TickCounters {
@@ -459,6 +486,13 @@ impl TickCounters {
         self.nav_stuck_plain += other.nav_stuck_plain;
         self.nav_reroutes += other.nav_reroutes;
         self.nav_path_steep += other.nav_path_steep;
+        self.shots += other.shots;
+        self.hits += other.hits;
+        self.damage_total += other.damage_total;
+        self.deaths += other.deaths;
+        self.combat_los += other.combat_los;
+        self.combat_los_blocked += other.combat_los_blocked;
+        self.retreats += other.retreats;
     }
 }
 
@@ -574,6 +608,8 @@ struct AgentSim {
     squad: Option<u32>,
     /// Walk speed override (`move_to` speed argument, m/s).
     speed: f32,
+    /// Real-combat state (wave 12; defaults when `--combat` is off).
+    combat: combat::AgentCombat,
 }
 
 /// Outcome of an external movement order (Lua command or ALife squad order).
@@ -661,6 +697,8 @@ pub struct WorldSim {
     config_level: String,
     /// Lua VFS root override (`SimConfig::lua_root`), used to re-open the module on load.
     config_lua_root: Option<String>,
+    /// Real-combat context (`--combat`, wave 12).
+    combat: combat::CombatCtx,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1038,6 +1076,7 @@ impl WorldSim {
                 heading: Vec3::ZERO,
                 squad: None,
                 speed: WALK_SPEED,
+                combat: combat::AgentCombat::new(i),
             });
         }
         build.spawned = agents.len();
@@ -1130,6 +1169,7 @@ impl WorldSim {
             config_root: config.root.clone(),
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
+            combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
         })
     }
 
@@ -1150,6 +1190,7 @@ impl WorldSim {
         self.counters = TickCounters::default();
         self.times = PhaseTimes::default();
         self.measured_ticks = 0;
+        self.combat.reset_times();
     }
 
     /// Average phase times of the ticks measured since [`WorldSim::reset_stats`].
@@ -1244,6 +1285,23 @@ impl WorldSim {
             self.sensors(tick, &mut counters);
         }
         let sensors_ns = t.elapsed().as_nanos() as u64;
+
+        // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
+        if self.combat.enabled {
+            let t = Instant::now();
+            {
+                let _z = gwe_profiler::zone!("sim/combat_sensors");
+                self.combat_sensors(tick, &mut counters);
+            }
+            let combat_sensors_ns = t.elapsed().as_nanos() as u64;
+            let t = Instant::now();
+            {
+                let _z = gwe_profiler::zone!("sim/combat_fire");
+                self.combat_fire(tick, &mut counters);
+            }
+            let combat_fire_ns = t.elapsed().as_nanos() as u64;
+            self.combat.record_times(combat_sensors_ns, combat_fire_ns);
+        }
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
         let t = Instant::now();
@@ -1360,6 +1418,11 @@ impl WorldSim {
     /// Sensors: distance to the destination for every agent plus a staggered slice of
     /// perception/damage events driven by per-agent RNG.
     fn sensors(&mut self, tick: u64, counters: &mut TickCounters) {
+        if self.combat.enabled {
+            // Real combat replaces the synthetic perception/wound slice.
+            self.combat_sensors_distance();
+            return;
+        }
         let slot = (tick as usize) % SENSOR_STRIDE;
         for i in 0..self.agents.len() {
             let entity = self.agents[i].entity;
@@ -1473,6 +1536,9 @@ impl WorldSim {
                     }
                 }
             }
+            if self.combat.enabled {
+                velocity = self.combat_velocity(i, velocity);
+            }
             self.requests
                 .push(CharacterMoveRequest::new(self.agents[i].character, velocity));
         }
@@ -1500,6 +1566,12 @@ impl WorldSim {
             }
             if let Some(mut velocity) = self.world.get_mut::<Velocity>(entity) {
                 velocity.0 = cv(out.velocity);
+            }
+            if self.combat.enabled && !self.agents[i].combat.alive {
+                // Dead bodies keep their ECS position in sync with the physics
+                // capsule, but are excluded from samples/grounded/stuck statistics
+                // and from plan execution.
+                continue;
             }
             counters.samples += 1;
             if out.grounded {
@@ -1617,6 +1689,9 @@ impl WorldSim {
                         goal.0 = cv(point);
                     }
                     self.step_brain(i, counters);
+                }
+                Some(a) if self.combat.enabled && combat::is_timed_action(a) => {
+                    // Timed combat actions advance in `sim/combat_fire` only.
                 }
                 Some(_) => {
                     self.step_brain(i, counters);
@@ -1739,6 +1814,9 @@ impl WorldSim {
         if index >= self.agents.len() {
             return OrderOutcome::Invalid;
         }
+        if self.combat.enabled && !self.agents[index].combat.alive {
+            return OrderOutcome::Invalid;
+        }
         if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
             return OrderOutcome::Invalid;
         }
@@ -1843,6 +1921,9 @@ impl WorldSim {
             let first = (squad.id as usize * 7) % n;
             for m in 0..members {
                 let idx = (first + m) % n;
+                if self.combat.enabled && !self.agents[idx].combat.alive {
+                    continue;
+                }
                 self.agents[idx].squad = Some(squad.id);
                 bound += 1;
             }
@@ -1870,6 +1951,7 @@ impl WorldSim {
         let commands = {
             let Some(lua) = self.lua.as_mut() else {
                 self.goal_events.clear();
+                self.combat.events.clear();
                 return;
             };
             {
@@ -1882,6 +1964,15 @@ impl WorldSim {
             }
             lua.begin_tick(tick);
             lua.queue_timers(tick);
+            if !self.combat.events.is_empty() {
+                // Real combat damage -> Lua `damage` events within the per-tick budget.
+                let mut events = std::mem::take(&mut self.combat.events);
+                for &(entity, amount) in &events {
+                    lua.queue_damage(entity, amount);
+                }
+                events.clear();
+                self.combat.events = events;
+            }
             let goals = std::mem::take(&mut self.goal_events);
             for (entity, goal) in goals {
                 let pos = self
@@ -1942,6 +2033,9 @@ impl WorldSim {
             GweCommand::SetGoal { entity, goal } => {
                 let kind = CommandKind::SetGoal;
                 if entity >= self.agents.len() as u64 {
+                    return Some((kind, false));
+                }
+                if self.combat.enabled && !self.agents[entity as usize].combat.alive {
                     return Some((kind, false));
                 }
                 let goal_id = match goal.as_str() {
@@ -2006,11 +2100,15 @@ impl WorldSim {
                 if action == Some(npc::ACT_HEAL) {
                     // The final step of a single-step plan reports `GoalReached`.
                     counters.heals += 1;
-                    let entity = self.agents[index].entity;
-                    if let Some(mut agent) = self.world.get_mut::<Agent>(entity) {
-                        agent.hp = npc::HEAL_TO;
+                    if !self.combat.enabled {
+                        // Synthetic mode teleports to HEAL_TO; real combat regenerated hp.
+                        let entity = self.agents[index].entity;
+                        if let Some(mut agent) = self.world.get_mut::<Agent>(entity) {
+                            agent.hp = npc::HEAL_TO;
+                        }
                     }
-                } else if action == Some(npc::ACT_FINISH_COMBAT) {
+                } else if action == Some(npc::ACT_FINISH_COMBAT) && !self.combat.enabled {
+                    // Real combat counts kills when the target's hp reaches 0.
                     counters.kills += 1;
                 }
                 if finished {
@@ -2024,6 +2122,9 @@ impl WorldSim {
                         brain.ws.clear_fact(npc::F_HAS_POINT);
                         brain.ws.clear_fact(npc::F_ENEMY_DEAD);
                         brain.mark_dirty();
+                    }
+                    if self.combat.enabled {
+                        self.combat_on_goal_reached(index);
                     }
                 } else {
                     counters.executed += 1;
@@ -2537,6 +2638,12 @@ impl WorldSim {
     }
 
 }
+/// Wave 12: real combat domain (`--combat`), kept in its own module.
+#[path = "combat.rs"]
+mod combat;
+/// Public combat diagnostics snapshot (see [`WorldSim::combat_summary`]).
+pub use combat::CombatSummary;
+
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
 
@@ -2633,6 +2740,10 @@ mod tests {
             nav_forbid_steep: false,
             nav_steep_max_angle_deg: NAV_STEEP_MAX_ANGLE_DEG,
             nav_pick_cheap: false,
+            combat: false,
+            combat_range: 0.0,
+            combat_damage: 0.0,
+            heal_threshold: npc::HEAL_THRESHOLD,
         }
     }
 
@@ -3234,4 +3345,318 @@ return mod
             assert!(p.iter().all(|v| v.is_finite()), "agent position {p:?}");
         }
     }
+
+    // ---- wave 12: real combat (`--combat`) -------------------------------------
+
+    fn combat_config(agents: usize, plan_budget: usize) -> SimConfig {
+        small_config(agents, plan_budget)
+    }
+
+    fn assert_combat_counters_eq(a: &TickCounters, b: &TickCounters, ctx: &str) {
+        let pairs: [(&str, u64, u64); 8] = [
+            ("shots", a.shots, b.shots),
+            ("hits", a.hits, b.hits),
+            ("deaths", a.deaths, b.deaths),
+            ("kills", a.kills, b.kills),
+            ("combat_los", a.combat_los, b.combat_los),
+            ("combat_los_blocked", a.combat_los_blocked, b.combat_los_blocked),
+            ("retreats", a.retreats, b.retreats),
+            ("wounds", a.wounds, b.wounds),
+        ];
+        for (name, x, y) in pairs {
+            assert_eq!(x, y, "{ctx}: combat counter {name}");
+        }
+        assert_eq!(
+            a.damage_total.to_bits(),
+            b.damage_total.to_bits(),
+            "{ctx}: combat counter damage_total"
+        );
+        assert_eq!(a.heals, b.heals, "{ctx}: combat counter heals");
+        assert_eq!(a.alerts, b.alerts, "{ctx}: combat counter alerts");
+    }
+
+    #[test]
+    fn combat_disabled_keeps_counters_zero_and_agent_state_default() {
+        if !level_available() {
+            return;
+        }
+        let config = combat_config(48, 16);
+        assert!(!config.combat);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        assert!(!sim.combat_enabled());
+        for _ in 0..80 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert_eq!(c.shots, 0, "no shots when --combat is off");
+        assert_eq!(c.hits, 0);
+        assert_eq!(c.damage_total, 0.0);
+        assert_eq!(c.deaths, 0);
+        assert_eq!(c.combat_los, 0);
+        assert_eq!(c.combat_los_blocked, 0);
+        assert_eq!(c.retreats, 0);
+        for i in 0..sim.agent_count() {
+            assert!(sim.agent_alive(i), "agent {i} must be alive without combat");
+            // The synthetic sensor slice may have wounded/healed agents (legacy behaviour).
+            let hp = sim.agent_hp(i);
+            assert!(hp >= 0.0 && hp <= 100.0, "agent {i} hp {hp}");
+            assert!(sim.agent_combat_target(i).is_none());
+            assert_eq!(sim.agent_ammo(i), 30);
+        }
+        let s = sim.combat_summary();
+        assert!(!s.enabled);
+        assert_eq!(s.alive, sim.agent_count());
+        assert_eq!(s.dead, 0);
+    }
+
+    #[test]
+    fn combat_fights_damages_kills_and_heals() {
+        if !level_available() {
+            return;
+        }
+        let mut config = combat_config(48, 16);
+        config.combat = true;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        assert!(sim.combat_enabled());
+        for tick in 0..1200u64 {
+            let c = sim.tick();
+            assert!(c.shots == 0 || c.hits <= c.shots);
+            if tick % 50 == 0 {
+                for i in 0..sim.agent_count() {
+                    let alive = sim.agent_alive(i);
+                    let hp = sim.agent_hp(i);
+                    if alive {
+                        assert!(hp > 0.0 && hp <= 100.0, "agent {i} alive hp {hp}");
+                    } else {
+                        assert_eq!(hp, 0.0, "dead agent {i} hp {hp}");
+                    }
+                    if let Some(t) = sim.agent_combat_target(i) {
+                        if alive {
+                            assert!(t < sim.agent_count(), "target in range");
+                            assert_ne!(
+                                sim.agent_team(i),
+                                sim.agent_team(t),
+                                "tick {tick}: agent {i} must never target its own team"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let c = sim.counters;
+        assert!(c.alerts > 0, "enemies must be spotted: {}", c.alerts);
+        assert!(c.shots > 0, "shots must be fired: {}", c.shots);
+        assert!(c.hits > 0, "shots must hit: {}", c.hits);
+        assert!(c.hits <= c.shots);
+        assert!(c.damage_total > 0.0, "damage: {}", c.damage_total);
+        assert!(
+            c.damage_total >= c.hits as f64 * 12.0 - 1e-3 && c.damage_total <= c.hits as f64 * 20.0 + 1e-3,
+            "damage {} outside 12-20 per hit over {} hits",
+            c.damage_total,
+            c.hits
+        );
+        assert!(c.deaths > 0, "agents must die: {}", c.deaths);
+        assert_eq!(c.kills, c.deaths, "kills == deaths in real combat");
+        assert!(c.heals > 0, "wounded agents must finish healing: {}", c.heals);
+        assert!(c.wounds > 0, "wounds below the heal threshold: {}", c.wounds);
+        assert!(c.combat_los > 0, "LOS raycasts: {}", c.combat_los);
+        let s = sim.combat_summary();
+        assert_eq!(s.enabled, true);
+        assert_eq!(s.alive + s.dead, sim.agent_count());
+        assert_eq!(s.dead as u64, c.deaths);
+        assert_eq!(s.alive_team0 + s.alive_team1, s.alive);
+        for i in 0..sim.agent_count() {
+            if !sim.agent_alive(i) {
+                assert!(sim.agent_combat_target(i).is_none());
+            }
+        }
+        assert_eq!(sim.counters.move_errors, 0);
+        assert!(sim.ecs_physics_max_error() < 1e-3);
+        let e = sim.agents.iter().filter(|a| a.combat.alive).count();
+        assert_eq!(e, s.alive);
+    }
+
+    #[test]
+    fn combat_is_deterministic_and_snapshot_continues() {
+        if !level_available() {
+            return;
+        }
+        let mut config = combat_config(64, 8);
+        config.combat = true;
+        config.nav_budget = 8;
+        // One uninterrupted run.
+        let mut full = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..300 {
+            full.tick();
+        }
+        // Run stopped at 150, saved, loaded into a fresh world and continued.
+        let mut a = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..150 {
+            a.tick();
+        }
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert_eq!(b.tick, 150);
+        for _ in 0..150 {
+            a.tick();
+            b.tick();
+        }
+        // Second fresh world run without a snapshot.
+        let mut d = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..300 {
+            d.tick();
+        }
+        for (name, other) in [("from_snapshot", &b), ("second run", &d)] {
+            assert_combat_counters_eq(&a.counters, &other.counters, name);
+            assert_eq!(a.counters.planned, other.counters.planned, "{name}: planned");
+            assert_eq!(a.counters.reached, other.counters.reached, "{name}: reached");
+            assert_eq!(a.counters.executed, other.counters.executed, "{name}: executed");
+            let sa = a.snapshot();
+            let sb = other.snapshot();
+            for i in 0..sa.len() {
+                for k in 0..3 {
+                    assert_eq!(
+                        sa[i][k].to_bits(),
+                        sb[i][k].to_bits(),
+                        "{name}: agent {i} axis {k}"
+                    );
+                }
+                assert_eq!(a.agent_alive(i), other.agent_alive(i), "{name}: agent {i} alive");
+                assert_eq!(
+                    a.agent_hp(i).to_bits(),
+                    other.agent_hp(i).to_bits(),
+                    "{name}: agent {i} hp"
+                );
+                assert_eq!(
+                    a.agent_ammo(i),
+                    other.agent_ammo(i),
+                    "{name}: agent {i} ammo"
+                );
+                assert_eq!(
+                    a.agent_combat_target(i),
+                    other.agent_combat_target(i),
+                    "{name}: agent {i} target"
+                );
+                let (ca, cb) = (&a.agents[i].combat, &other.agents[i].combat);
+                assert_eq!(ca.alive, cb.alive, "{name}: agent {i} combat alive");
+                assert_eq!(ca.team, cb.team, "{name}: agent {i} team");
+                assert_eq!(ca.target, cb.target, "{name}: agent {i} target raw");
+                assert_eq!(ca.los_candidate, cb.los_candidate, "{name}: agent {i} candidate");
+                assert_eq!(ca.last_shot_tick, cb.last_shot_tick, "{name}: agent {i} last_shot");
+                assert_eq!(ca.last_damaged_tick, cb.last_damaged_tick, "{name}: agent {i} last_damaged");
+                assert_eq!(ca.last_attacker, cb.last_attacker, "{name}: agent {i} attacker");
+                assert_eq!(ca.action_start_tick, cb.action_start_tick, "{name}: agent {i} action_start");
+                assert_eq!(ca.timed_action, cb.timed_action, "{name}: agent {i} timed_action");
+                assert_eq!(ca.retreating, cb.retreating, "{name}: agent {i} retreating");
+            }
+        }
+        // The uninterrupted run equals the continued snapshot run as well.
+        assert_combat_counters_eq(&full.counters, &b.counters, "full vs snapshot");
+        let sf = full.snapshot();
+        let sb = b.snapshot();
+        for i in 0..sf.len() {
+            for k in 0..3 {
+                assert_eq!(sf[i][k].to_bits(), sb[i][k].to_bits(), "full agent {i} axis {k}");
+            }
+        }
+        assert!(full.counters.shots > 0, "combat must have happened in the run");
+        assert!(full.counters.deaths > 0, "deaths must have happened in the run");
+    }
+
+    #[test]
+    fn combat_emits_damage_events_to_lua() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("combat_damage");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { damage = 0, amount = 0.0, subjects = {} }
+function mod.on_load()
+    gwe.on("damage", function(ev)
+        mod.damage = mod.damage + 1
+        mod.amount = mod.amount + ev.number
+        mod.subjects[ev.subject] = true
+    end)
+end
+return mod
+"#,
+        );
+        let mut config = unified_config(32, Some(vfs.root_string()));
+        config.alife = false;
+        config.combat = true;
+        config.lua_tick_interval = 1;
+        config.lua_events = 200;
+        config.plan_budget = 16;
+        let mut sim = WorldSim::new(&config).expect("unified world sim must build");
+        for _ in 0..400 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert!(c.hits > 0, "combat must land hits: {}", c.hits);
+        let lua = sim.lua().expect("lua bridge");
+        assert!(lua.damage_events > 0, "damage events queued: {}", lua.damage_events);
+        assert_eq!(
+            lua.damage_events, c.hits,
+            "one damage event per landed hit (unless throttled)"
+        );
+        assert_eq!(lua.events_failed, 0, "damage handlers must not fail");
+        assert_eq!(lua.errors, 0);
+        assert!(lua.events_delivered > 0);
+        let count = lua.eval("return test_mod.damage").unwrap().as_i64();
+        assert!(
+            count.unwrap_or(0) > 0,
+            "Lua must observe damage events, got {count:?}"
+        );
+        let delivered = lua.eval("return test_mod.damage").unwrap().as_i64().unwrap_or(0) as u64;
+        assert_eq!(
+            delivered + lua.events_throttled.min(lua.damage_events),
+            lua.damage_events.max(delivered),
+            "delivered + throttled must cover the queued damage events"
+        );
+        let amount = lua.eval("return test_mod.amount").unwrap();
+        assert!(
+            amount.as_f64().unwrap_or(0.0) > 0.0,
+            "Lua must observe the damage amount"
+        );
+    }
+
+    #[test]
+    fn lua_bridge_queue_damage_respects_budget() {
+        let vfs = TempVfs::new("damage_budget");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { damage = 0, amount = 0.0 }
+function mod.on_load()
+    gwe.on("damage", function(ev)
+        mod.damage = mod.damage + 1
+        mod.amount = mod.amount + ev.number
+    end)
+end
+return mod
+"#,
+        );
+        let mut lua = crate::lua_bridge::LuaBridge::open(&vfs.root_string(), "test_mod", 2, 0, 60)
+            .expect("open lua bridge");
+        lua.begin_tick(0);
+        lua.queue_damage(5, 12.5);
+        lua.queue_damage(5, 12.5);
+        lua.queue_damage(6, 12.5);
+        lua.queue_damage(7, 12.5);
+        assert_eq!(lua.damage_events, 4);
+        assert_eq!(lua.events_throttled, 2, "two damage events over the budget of 2");
+        let commands = lua.flush_and_dispatch();
+        assert!(commands.is_empty());
+        assert_eq!(lua.events_delivered, 2, "both budgeted events delivered");
+        assert_eq!(lua.events_failed, 0);
+        assert_eq!(
+            lua.eval("return test_mod.damage").unwrap().as_i64(),
+            Some(2)
+        );
+        let amount = lua.eval("return test_mod.amount").unwrap().as_f64().unwrap_or(0.0);
+        assert!((amount - 25.0).abs() < 1e-9, "amount {amount}");
+    }
+
 }
