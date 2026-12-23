@@ -135,6 +135,116 @@ impl DdsFormatClass {
         }
     }
 }
+impl DdsFormatClass {
+    /// `true` for the block-compressed classes (BC1..BC5): the file payload is
+    /// already in GPU block format and can be uploaded without a CPU decode.
+    pub fn is_compressed(&self) -> bool {
+        matches!(
+            self,
+            DdsFormatClass::Bc1
+                | DdsFormatClass::Bc2
+                | DdsFormatClass::Bc3
+                | DdsFormatClass::Bc4
+                | DdsFormatClass::Bc5
+        )
+    }
+
+    /// Bytes per 4x4 block for the compressed classes (`None` for unpacked).
+    pub fn block_bytes(&self) -> Option<u32> {
+        match self {
+            DdsFormatClass::Bc1 | DdsFormatClass::Bc4 => Some(8),
+            DdsFormatClass::Bc2 | DdsFormatClass::Bc3 | DdsFormatClass::Bc5 => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Bytes per pixel for the unpacked classes (`None` for compressed).
+    pub fn bytes_per_pixel(&self) -> Option<u32> {
+        match self {
+            DdsFormatClass::Unpacked { bits } if *bits > 0 => Some((bits + 7) / 8),
+            _ => None,
+        }
+    }
+
+    /// Stored size of one mip level of the given dimensions: blocks of 4x4 for
+    /// BC1..BC5 (`max(1, w/4) * max(1, h/4) * block_bytes`), tightly packed
+    /// pixels for unpacked formats. `0` for `Unsupported`.
+    pub fn level_size(&self, width: u32, height: u32) -> u64 {
+        match self {
+            DdsFormatClass::Bc1 | DdsFormatClass::Bc4 => bc_level_size(width, height, 8),
+            DdsFormatClass::Bc2 | DdsFormatClass::Bc3 | DdsFormatClass::Bc5 => {
+                bc_level_size(width, height, 16)
+            }
+            DdsFormatClass::Unpacked { bits } => {
+                let bpp = (*bits as u64).div_ceil(8);
+                width as u64 * height as u64 * bpp
+            }
+            DdsFormatClass::Unsupported => 0,
+        }
+    }
+}
+
+/// Byte size of one BC mip level: `max(1, ceil(w/4)) * max(1, ceil(h/4)) * block_bytes`.
+fn bc_level_size(width: u32, height: u32, block_bytes: u64) -> u64 {
+    let bw = (width.max(1) as u64).div_ceil(4).max(1);
+    let bh = (height.max(1) as u64).div_ceil(4).max(1);
+    bw * bh * block_bytes
+}
+
+/// One mip level of a DDS file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdsMip {
+    /// Mip level (`0` = base image).
+    pub level: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Byte offset from the start of the file.
+    pub offset: usize,
+    /// Byte size of the level as stored (BC blocks or raw pixels).
+    pub size: usize,
+}
+
+/// Mip chain of a DDS file computed from its header: every level that fits
+/// completely inside the file, plus the truncation flag for broken files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DdsMipChain {
+    /// Levels that lie completely inside the file, base level first.
+    pub mips: Vec<DdsMip>,
+    /// `dwMipMapCount` as stored (`0` means one level, per the DDS spec).
+    pub declared: u32,
+    /// Levels the base dimensions allow (`floor(log2(max(w, h))) + 1`).
+    pub full_chain: u32,
+    /// Levels the chain actually contains (`min(declared, full_chain)`).
+    pub levels: u32,
+    /// `true` when the declared chain does not fit in the file: `mips` is cut
+    /// after the last level that fits completely.
+    pub truncated: bool,
+    /// `false` for formats whose level size is unknown (`Unsupported`).
+    pub supported: bool,
+    /// Sum of `mips[i].size` (bytes of the levels present in the file).
+    pub total_bytes: usize,
+    /// Bytes of the base level (`0` when even it does not fit).
+    pub base_bytes: usize,
+    /// Bytes of the full declared chain (`levels` levels, even if truncated).
+    pub expected_bytes: usize,
+}
+
+impl DdsMipChain {
+    /// Share of the full chain taken by the base level (`base / total`).
+    pub fn base_share(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            self.base_bytes as f32 / self.total_bytes as f32
+        }
+    }
+
+    /// Level with the given index, if it fits in the file.
+    pub fn get(&self, level: u32) -> Option<&DdsMip> {
+        self.mips.get(level as usize)
+    }
+}
+
 
 /// Parsed DDS file with optional decoded first mip (RGBA8, row-major top-down).
 #[derive(Debug, Clone)]
@@ -149,6 +259,10 @@ pub struct DdsFile {
     pub format: DdsFormatClass,
     /// Human readable format description (fourCC / masks / DXGI format name).
     pub format_desc: String,
+    /// Length of the buffer the header was parsed from (`0` when unknown).
+    /// [`DdsFile::mip_chain`] validates the chain against it; for a header
+    /// parsed from a prefix use [`DdsFile::mip_chain_for_len`] instead.
+    pub file_len: usize,
     /// Decoded first mip as RGBA8 (`width * height * 4` bytes).
     pub rgba8: Option<Vec<u8>>,
     /// Why decoding was skipped or failed.
@@ -183,6 +297,107 @@ impl DdsFile {
             Err(note) => file.decode_note = Some(note),
         }
         Ok(file)
+    }
+
+    /// Number of levels the base dimensions allow (`floor(log2(max(w, h))) + 1`).
+    pub fn full_mip_count(&self) -> u32 {
+        let max_dim = self.header.width.max(self.header.height).max(1);
+        (32 - max_dim.leading_zeros()).max(1)
+    }
+
+    /// `dwMipMapCount` normalized: `0` means one level, never more than the
+    /// dimensions allow.
+    pub fn mip_count(&self) -> u32 {
+        self.header.mipmap_count.max(1).min(self.full_mip_count())
+    }
+
+    /// `true` when the payload is block compressed (BC1..BC5) and can be
+    /// uploaded to the GPU untouched.
+    pub fn is_block_compressed(&self) -> bool {
+        self.format.is_compressed()
+    }
+
+    /// Raw pixel payload (`data[data_offset..]`; empty when out of range).
+    pub fn pixel_data<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        let off = self.data_offset.min(data.len());
+        &data[off..]
+    }
+
+    /// Mip chain validated against the buffer length this file was parsed
+    /// from (`DdsFile::file_len`).
+    pub fn mip_chain(&self) -> DdsMipChain {
+        self.mip_chain_for_len(self.file_len)
+    }
+
+    /// Mip chain validated against an explicit file length — use it when the
+    /// header was parsed from a prefix of the file (`parse_header`) and the
+    /// real size is known from the file metadata.
+    ///
+    /// Levels are `min(dwMipMapCount.max(1), full chain)`; a level is listed
+    /// only when it lies completely inside `file_len` (so a truncated file
+    /// yields a shorter list plus `truncated = true`).
+    pub fn mip_chain_for_len(&self, file_len: usize) -> DdsMipChain {
+        let declared = self.header.mipmap_count;
+        let full_chain = self.full_mip_count();
+        let levels = declared.max(1).min(full_chain);
+        let mut chain = DdsMipChain {
+            declared,
+            full_chain,
+            levels,
+            supported: self.format != DdsFormatClass::Unsupported,
+            ..Default::default()
+        };
+        if !chain.supported {
+            return chain;
+        }
+        // Size of the declared chain regardless of what the file holds.
+        {
+            let (mut w, mut h) = (self.header.width, self.header.height);
+            for _ in 0..levels {
+                chain.expected_bytes += self.format.level_size(w, h) as usize;
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+        }
+        let mut offset = self.data_offset as u64;
+        let mut width = self.header.width;
+        let mut height = self.header.height;
+        let file_len = file_len as u64;
+        for level in 0..levels {
+            let size = self.format.level_size(width, height);
+            let end = offset + size;
+            if end > file_len {
+                chain.truncated = true;
+                break;
+            }
+            if level == 0 {
+                chain.base_bytes = size as usize;
+            }
+            chain.mips.push(DdsMip {
+                level,
+                width,
+                height,
+                offset: offset as usize,
+                size: size as usize,
+            });
+            chain.total_bytes += size as usize;
+            offset = end;
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+        }
+        // A declared chain shorter than what the dimensions allow still ends
+        // at a valid level; nothing more to add. A cut chain is `truncated`.
+        chain
+    }
+
+    /// Raw bytes of one mip level (`data` is the whole file buffer): the BC
+    /// block payload goes to the GPU as is, unpacked levels are tightly packed
+    /// pixels. `None` when the level is missing or does not fit in `data`.
+    pub fn mip_data<'a>(&self, data: &'a [u8], level: u32) -> Option<&'a [u8]> {
+        let chain = self.mip_chain_for_len(data.len());
+        let m = chain.get(level)?;
+        let end = m.offset.checked_add(m.size)?;
+        data.get(m.offset..end)
     }
 }
 
@@ -377,6 +592,7 @@ fn parse_header_inner(data: &[u8]) -> XrayResult<(DdsFile, usize)> {
             data_offset: pixel_offset,
             format,
             format_desc,
+            file_len: data.len(),
             rgba8: None,
             decode_note: None,
         },

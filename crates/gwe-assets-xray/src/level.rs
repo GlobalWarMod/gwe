@@ -332,6 +332,103 @@ pub struct LevelSector {
     pub portal_ids: Vec<u16>,
 }
 
+/// One portal of `fsL_PORTALS` (`CPortal::level_portal_data_t`,
+/// `xrRender/r__sector.h`): two sectors and the polygon (up to 6 vertices)
+/// separating them. Stored as a fixed 80-byte record: `u16 sector_front`,
+/// `u16 sector_back`, `Fvector vertices[6]`, `u32 count`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelPortal {
+    /// Sector in front of the polygon (`sector_front`).
+    pub sector_front: u16,
+    /// Sector behind the polygon (`sector_back`).
+    pub sector_back: u16,
+    /// Polygon vertices as stored; only `vertex_count` entries are valid.
+    pub vertices: [[f32; 3]; 6],
+    /// `svector<Fvector, 6>::count` (clamped to 6).
+    pub vertex_count: u8,
+    /// Polygon centre (mean of the valid vertices).
+    pub center: [f32; 3],
+    /// Bounding sphere radius around `center`.
+    pub radius: f32,
+}
+
+impl LevelPortal {
+    /// File layout size of one portal record (`sizeof(level_portal_data_t)`).
+    pub const RECORD_SIZE: usize = 80;
+
+    /// Valid polygon vertices.
+    pub fn polygon(&self) -> &[[f32; 3]] {
+        &self.vertices[..self.vertex_count as usize]
+    }
+
+    /// Parses `CPortal::level_portal_data_t` records; returns the portals that
+    /// fit completely plus diagnostics for malformed ones.
+    pub fn parse_chunk(payload: &[u8]) -> (Vec<LevelPortal>, Vec<String>) {
+        let mut out = Vec::with_capacity(payload.len() / Self::RECORD_SIZE);
+        let mut warnings = Vec::new();
+        let count = payload.len() / Self::RECORD_SIZE;
+        if payload.len() % Self::RECORD_SIZE != 0 {
+            warnings.push(format!(
+                "portals: {} trailing bytes after {count} records",
+                payload.len() % Self::RECORD_SIZE
+            ));
+        }
+        for i in 0..count {
+            let rec = &payload[i * Self::RECORD_SIZE..(i + 1) * Self::RECORD_SIZE];
+            let sector_front = u16::from_le_bytes([rec[0], rec[1]]);
+            let sector_back = u16::from_le_bytes([rec[2], rec[3]]);
+            let mut vertices = [[0.0f32; 3]; 6];
+            for (k, v) in vertices.iter_mut().enumerate() {
+                let o = 4 + k * 12;
+                *v = [
+                    f32::from_le_bytes(rec[o..o + 4].try_into().unwrap()),
+                    f32::from_le_bytes(rec[o + 4..o + 8].try_into().unwrap()),
+                    f32::from_le_bytes(rec[o + 8..o + 12].try_into().unwrap()),
+                ];
+            }
+            let stored = u32::from_le_bytes(rec[76..80].try_into().unwrap());
+            let vertex_count = if stored as usize > 6 {
+                warnings.push(format!("portal {i}: vertex count {stored} > 6 (clamped)"));
+                6
+            } else {
+                stored as u8
+            };
+            let n = vertex_count as usize;
+            let mut sum = [0.0f32; 3];
+            let mut finite = true;
+            for v in vertices.iter().take(n) {
+                for k in 0..3 {
+                    if !v[k].is_finite() {
+                        finite = false;
+                    }
+                    sum[k] += v[k];
+                }
+            }
+            let center = if n > 0 && finite {
+                [sum[0] / n as f32, sum[1] / n as f32, sum[2] / n as f32]
+            } else {
+                [0.0; 3]
+            };
+            let mut radius = 0.0f32;
+            if finite {
+                for v in vertices.iter().take(n) {
+                    let d = [v[0] - center[0], v[1] - center[1], v[2] - center[2]];
+                    radius = radius.max((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
+                }
+            }
+            out.push(LevelPortal {
+                sector_front,
+                sector_back,
+                vertices,
+                vertex_count,
+                center,
+                radius,
+            });
+        }
+        (out, warnings)
+    }
+}
+
 /// One visual of `fsL_VISUALS` (an OGF chunk stream that references shared
 /// VB/IB through `OGF_GCONTAINER`).
 #[derive(Debug, Clone)]
@@ -345,7 +442,6 @@ pub struct LevelVisual {
     /// Parsed OGF (kept for textures / bbox / fastpath).
     pub ogf: OgfFile,
 }
-
 impl LevelVisual {
     pub fn type_name(&self) -> &'static str {
         mt_type_name(self.vtype)
@@ -487,6 +583,8 @@ pub struct LevelFile {
     pub shader_entries: Vec<LevelShader>,
     pub visuals: Vec<LevelVisual>,
     pub sectors: Vec<LevelSector>,
+    /// Parsed `fsL_PORTALS` records (`CPortal::level_portal_data_t`).
+    pub portals: Vec<LevelPortal>,
     pub portals_len: Option<usize>,
     pub light_dynamic_len: Option<usize>,
     pub glows_len: Option<usize>,
@@ -614,7 +712,12 @@ impl LevelFile {
                         out.sectors.push(sector);
                     }
                 }
-                level_chunk::FS_L_PORTALS => out.portals_len = Some(payload.len()),
+                level_chunk::FS_L_PORTALS => {
+                    out.portals_len = Some(payload.len());
+                    let (portals, warn) = LevelPortal::parse_chunk(payload);
+                    out.portals = portals;
+                    out.warnings.extend(warn);
+                }
                 level_chunk::FS_L_LIGHT_DYNAMIC => out.light_dynamic_len = Some(payload.len()),
                 level_chunk::FS_L_GLOWS => out.glows_len = Some(payload.len()),
                 _ => {}
@@ -631,6 +734,19 @@ impl LevelFile {
     /// Total indices of all visuals.
     pub fn total_indices(&self) -> u64 {
         self.visuals.iter().map(|v| v.index_count as u64).sum()
+    }
+
+    /// Bounds of every visual (world AABB + sphere, sector, material batch),
+    /// computed from the OGF header boxes — index == `LevelFile::visuals`
+    /// index. See [`crate::bounds`] for the sector hierarchy and culling.
+    pub fn visual_bounds(&self) -> Vec<crate::bounds::VisualBounds> {
+        crate::bounds::compute_visual_bounds(self)
+    }
+
+    /// Full bounds bundle: per-visual records, per-sector boxes and the
+    /// aggregate numbers of the level (see [`crate::bounds::LevelBounds`]).
+    pub fn bounds(&self) -> crate::bounds::LevelBounds {
+        crate::bounds::LevelBounds::compute(self)
     }
 
     /// Shader table entry by `shader_id` (`ogf_header.shader_id`).

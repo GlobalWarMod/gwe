@@ -47,8 +47,12 @@ const DEFAULT_ALIFE_RATE: u64 = 60;
 const DEFAULT_LUA_EVENTS: usize = 200;
 /// Default `sim_tick` interval in ticks (`--lua-tick-interval`).
 const DEFAULT_LUA_TICK_INTERVAL: u64 = 60;
+/// Default allowed `|node.y - reference_y|` of the nav node filters, metres (`--nav-floor`).
+const DEFAULT_NAV_FLOOR: f32 = 3.0;
+/// Default slope limit of a steep nav link in degrees (`--nav-angle-steep`).
+const DEFAULT_NAV_ANGLE_STEEP: f32 = 45.0;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Config {
     agents: usize,
     ticks: usize,
@@ -86,6 +90,14 @@ struct Config {
     lua_events: usize,
     /// `sim_tick` interval in ticks (`--lua-tick-interval`).
     lua_tick_interval: u64,
+    /// Allowed height band of the navigation node filters, metres (`--nav-floor`).
+    nav_floor: f32,
+    /// Forbids steep links in the navigation A* (`--nav-forbid-steep`).
+    nav_forbid_steep: bool,
+    /// Slope limit of a steep navigation link in degrees (`--nav-angle-steep`).
+    nav_angle_steep: f32,
+    /// Uses the cheap navigation destination picker (`--nav-pick-cheap`).
+    nav_pick_cheap: bool,
 }
 
 impl Default for Config {
@@ -110,6 +122,10 @@ impl Default for Config {
             alife_rate: DEFAULT_ALIFE_RATE,
             lua: None,
             lua_events: DEFAULT_LUA_EVENTS,
+            nav_floor: DEFAULT_NAV_FLOOR,
+            nav_forbid_steep: false,
+            nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
+            nav_pick_cheap: true,
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
         }
     }
@@ -136,6 +152,11 @@ fn usage() -> String {
          \x20 --plan-budget-us <U> World sim: planning time budget per tick in us, 0 = unlimited (default {DEFAULT_PLAN_BUDGET_US})\n\
          \x20 --nav-budget <N>    World sim: max navigation paths solved per tick, 0 = unlimited (default {DEFAULT_NAV_BUDGET})\n\
          \x20 --nav-budget-us <U> World sim: navigation A* time budget per tick in us, 0 = unlimited (default {DEFAULT_NAV_BUDGET_US})\n\
+         \x20 --nav-floor <M>      World sim: nav node height band |node.y - ref| in m (default {DEFAULT_NAV_FLOOR})\n\
+         \x20 --nav-forbid-steep    World sim: forbid steep links in A* (steep route becomes unreachable)\n\
+         \x20 --nav-angle-steep <D> World sim: steep link slope limit in degrees, 0 = height step only (default {DEFAULT_NAV_ANGLE_STEEP})\n\
+         \x20 --nav-pick-cheap      World sim: cheap destination picker (default: random annulus point + filtered snap)\n\
+         \x20 --nav-pick-ring       World sim: ring-scan destination picker (choose_ring_node)\n\
          \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
          \x20 --alife            World sim: enable the offline ALife world (off by default)\n\
          \x20 --alife-squads <N> World sim: synthetic squads in the ALife world, implies --alife (default {DEFAULT_ALIFE_SQUADS})\n\
@@ -227,6 +248,33 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 config.nav_budget_us = next_value(args, &mut index, "--nav-budget-us")?
                     .parse()
                     .map_err(|_| "invalid value for --nav-budget-us".to_owned())?;
+            }
+            "--nav-floor" => {
+                let value: f32 = next_value(args, &mut index, "--nav-floor")?
+                    .parse()
+                    .map_err(|_| "invalid value for --nav-floor".to_owned())?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err("--nav-floor must be a finite non-negative number".to_owned());
+                }
+                config.nav_floor = value;
+            }
+            "--nav-forbid-steep" => {
+                config.nav_forbid_steep = true;
+            }
+            "--nav-angle-steep" => {
+                let value: f32 = next_value(args, &mut index, "--nav-angle-steep")?
+                    .parse()
+                    .map_err(|_| "invalid value for --nav-angle-steep".to_owned())?;
+                if !value.is_finite() || value < 0.0 || value > 90.0 {
+                    return Err("--nav-angle-steep must be in [0, 90] degrees".to_owned());
+                }
+                config.nav_angle_steep = value;
+            }
+            "--nav-pick-cheap" => {
+                config.nav_pick_cheap = true;
+            }
+            "--nav-pick-ring" => {
+                config.nav_pick_cheap = false;
             }
             "--no-nav" => {
                 config.no_nav = true;
@@ -424,6 +472,10 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         lua_events: config.lua_events,
         lua_tick_interval: config.lua_tick_interval,
         lua_root: None,
+        nav_floor_tolerance: config.nav_floor,
+        nav_forbid_steep: config.nav_forbid_steep,
+        nav_steep_max_angle_deg: config.nav_angle_steep,
+        nav_pick_cheap: config.nav_pick_cheap,
     };
     let mut sim = match WorldSim::new(&sim_config) {
         Ok(sim) => sim,
@@ -767,6 +819,10 @@ mod tests {
                 lua: None,
                 lua_events: DEFAULT_LUA_EVENTS,
                 lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
+                nav_floor: DEFAULT_NAV_FLOOR,
+                nav_forbid_steep: false,
+                nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
+                nav_pick_cheap: true,
             }
         );
     }
@@ -823,6 +879,40 @@ mod tests {
         let parsed = parse_args(&args(&["--level", "labx8"])).unwrap().unwrap();
         assert_eq!(parsed.nav_budget, DEFAULT_NAV_BUDGET);
         assert_eq!(parsed.nav_budget_us, DEFAULT_NAV_BUDGET_US);
+    }
+
+    #[test]
+    fn parses_nav_filter_flags() {
+        let config = parse_args(&args(&[
+            "--level",
+            "labx8",
+            "--nav-floor",
+            "2.5",
+            "--nav-forbid-steep",
+            "--nav-angle-steep",
+            "0",
+            "--nav-pick-cheap",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.nav_floor, 2.5);
+        assert!(config.nav_forbid_steep);
+        assert_eq!(config.nav_angle_steep, 0.0);
+        assert!(config.nav_pick_cheap);
+        let defaults = Config::default();
+        assert_eq!(defaults.nav_floor, DEFAULT_NAV_FLOOR);
+        assert!(!defaults.nav_forbid_steep);
+        assert_eq!(defaults.nav_angle_steep, DEFAULT_NAV_ANGLE_STEEP);
+        assert!(defaults.nav_pick_cheap);
+        assert!(!parse_args(&args(&["--nav-pick-ring"]))
+            .unwrap()
+            .unwrap()
+            .nav_pick_cheap);
+        assert!(parse_args(&args(&["--nav-floor", "-1"])).is_err());
+        assert!(parse_args(&args(&["--nav-floor", "x"])).is_err());
+        assert!(parse_args(&args(&["--nav-angle-steep", "91"])).is_err());
+        assert!(parse_args(&args(&["--nav-angle-steep", "x"])).is_err());
+        assert!(parse_args(&args(&["--nav-angle-steep"])).is_err());
     }
 
     #[test]

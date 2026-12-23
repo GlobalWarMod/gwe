@@ -13,6 +13,7 @@
 //! | [`materials`] | level texture scan (`lmap#*.dds`, LODs, details) + material resolution to `.dds`/`.thm` | `xrRender_R2/r2_loader.cpp`, `xrRender/ResourceManager.cpp`, `TextureDescrManager.cpp` |
 //! | [`chunk`] | X-Ray chunk container (`u32 id`, `u32 size`, payload) + cursor | `xrCore/FS.cpp` |
 
+pub mod bounds;
 pub mod chunk;
 pub mod dds;
 pub mod error;
@@ -24,12 +25,17 @@ pub mod skeleton;
 pub mod thm;
 
 pub use chunk::{ChunkInfo, Cursor};
-pub use dds::{DdsFile, DdsFormatClass, DdsHeader, DdsPixelFormat};
+pub use bounds::{
+    assign_sectors, compute_sector_bounds, compute_visual_bounds, cull_visuals,
+    cull_visuals_sphere, verify_visual_bounds, visible_batch_count, BoundsSource, CullStats,
+    Frustum, LevelBounds, SectorAssignment, SectorBounds, VertexBoundsStats, VisualBounds,
+};
+pub use dds::{DdsFile, DdsFormatClass, DdsHeader, DdsMip, DdsMipChain, DdsPixelFormat};
 pub use error::{XrayError, XrayResult};
 pub use level::{
     is_lightmap_name, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer,
-    LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelSector, LevelShader, LevelVisual,
-    MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
+    LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelPortal, LevelSector, LevelShader,
+    LevelVisual, MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
 };
 pub use materials::{
     parse_lmap_name, DdsInfo, LevelTextureFile, LevelTextures, LmapKey, MaterialResolver,

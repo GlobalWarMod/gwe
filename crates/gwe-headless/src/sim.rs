@@ -33,7 +33,7 @@ use gwe_assets_xray::CformMesh;
 use gwe_core::{EntityId, Vec3 as CVec3};
 use gwe_goap::sim::npc;
 use gwe_goap::{Context, PlanLimits};
-use gwe_nav::{NavGraph, NodeId, PathLimits, PathResult};
+use gwe_nav::{NavGraph, NodeFilter, NodeId, PathLimits, PathOptions, PathResult, SteepThreshold};
 use gwe_physics::{
     BodyDesc, CharacterControllerDesc, CharacterId, CharacterMoveOutcome, CharacterMoveRequest,
     ColliderShape, ControllerMode, PhysicsWorld, Vec3,
@@ -88,9 +88,13 @@ const NAV_DEST_MIN: f32 = 5.0;
 const NAV_DEST_MAX: f32 = 16.0;
 /// Maximum height difference between the agent and a navigation destination node (same floor).
 const NAV_FLOOR_TOLERANCE: f32 = 3.0;
-/// Random world target points sampled when picking a navigation destination.
+/// Default slope limit of a steep link (degrees); matches [`SteepThreshold::DEFAULT`].
+const NAV_STEEP_MAX_ANGLE_DEG: f32 = 45.0;
+/// Ring picks allowed when the chosen destination node is not reachable from the agent node.
+const NAV_PICK_REACH_TRIES: usize = 3;
+/// Random world points sampled by the cheap destination picker (m).
 const NAV_PICK_SAMPLES: usize = 16;
-/// Snap radius of a sampled destination point to the nearest graph node (m).
+/// Snap radius of a sampled destination point in the cheap picker (m).
 const NAV_PICK_SNAP: f32 = 4.0;
 /// Radius (XZ) at which the follower switches to the next path node (m).
 const NAV_NODE_RADIUS: f32 = 0.9;
@@ -176,6 +180,18 @@ pub struct SimConfig {
     pub lua_tick_interval: u64,
     /// Optional separate VFS root for the Lua module (`None` = `root`).
     pub lua_root: Option<String>,
+    /// Allowed `|node.y - reference_y|` of every navigation node filter, metres
+    /// (`--nav-floor`, default [`NAV_FLOOR_TOLERANCE`]).
+    pub nav_floor_tolerance: f32,
+    /// Forbid steep links in A* (`--nav-forbid-steep`): a destination that needs a
+    /// steep link becomes unreachable and is re-picked instead of being walked.
+    pub nav_forbid_steep: bool,
+    /// Slope limit of a steep link in degrees (`--nav-angle-steep`, default 45;
+    /// `0` = height-step test only, the pre-wave-7 `|dy| > 0.8 m` rule).
+    pub nav_steep_max_angle_deg: f32,
+    /// Cheap destination picker (`--nav-pick-cheap`): random annulus points snapped
+    /// with [`NavGraph::nearest_node_filtered`] instead of [`NavGraph::choose_ring_node`].
+    pub nav_pick_cheap: bool,
 }
 
 impl Default for SimConfig {
@@ -197,6 +213,12 @@ impl Default for SimConfig {
             lua_events: 200,
             lua_tick_interval: 60,
             lua_root: None,
+            nav_floor_tolerance: NAV_FLOOR_TOLERANCE,
+            nav_forbid_steep: false,
+            nav_steep_max_angle_deg: NAV_STEEP_MAX_ANGLE_DEG,
+            // Cheap picker by default: choose_ring_node costs ~0.1 ms/tick in commit
+            // and gives no better grounded/failed than the filtered snap.
+            nav_pick_cheap: true,
         }
     }
 }
@@ -613,6 +635,15 @@ pub struct WorldSim {
     nav_queries: Vec<NavQuery>,
     /// Node-id query buffer handed to the A* batch (reused buffer).
     nav_node_queries: Vec<(NodeId, NodeId)>,
+    /// A* link policy (steep links forbidden/penalised) with its steep threshold.
+    nav_options: PathOptions,
+    /// Allowed `|node.y - reference_y|` of the navigation node filters (m).
+    nav_floor_tolerance: f32,
+    /// Agent indices whose queued query was rejected by the component
+    /// reachability test before A* (reused buffer).
+    nav_fastfail: Vec<usize>,
+    /// Cheap destination picker (`--nav-pick-cheap`).
+    nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
     alife: Option<AlifeBridge>,
     /// Simulation ticks between ALife steps (`--alife-rate`).
@@ -1027,6 +1058,15 @@ impl WorldSim {
             None
         };
         let wp_grid = WaypointGrid::build(&candidates);
+        // Steep threshold of the A* link policy and node filters: 45 deg matches
+        // `SteepThreshold::DEFAULT` (precomputed bitmask); 0 = height step only.
+        let nav_steep = if config.nav_steep_max_angle_deg.is_finite()
+            && config.nav_steep_max_angle_deg > 0.0
+        {
+            SteepThreshold::new(NAV_STEEP_LINK, config.nav_steep_max_angle_deg)
+        } else {
+            SteepThreshold::dy_only(NAV_STEEP_LINK)
+        };
         Ok(Self {
             world,
             physics,
@@ -1063,6 +1103,19 @@ impl WorldSim {
             nav_y_offset,
             nav_queries: Vec::new(),
             nav_node_queries: Vec::new(),
+            nav_options: PathOptions::new()
+                .allow_steep(!config.nav_forbid_steep)
+                .steep_threshold(nav_steep),
+            nav_floor_tolerance: {
+                let tol = config.nav_floor_tolerance;
+                if tol.is_finite() && tol >= 0.0 {
+                    tol
+                } else {
+                    NAV_FLOOR_TOLERANCE
+                }
+            },
+            nav_fastfail: Vec::new(),
+            nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
             alife_online: Vec::new(),
@@ -1611,14 +1664,32 @@ impl WorldSim {
     }
 
     /// Resolves an order target to a walk destination: when `level.ai` is loaded the
-    /// point snaps to the nearest graph node (mapped to capsule-center height),
-    /// otherwise the raw point is used (straight-line walk).
-    fn resolve_order_target(&self, target: Vec3) -> (Vec3, Option<NodeId>) {
+    /// point snaps to the nearest graph node on the target's floor band (mapped to the
+    /// capsule-center height), otherwise the raw point is used (straight-line walk).
+    /// With `restrict_component` the node is also restricted to the weak component of
+    /// the agent's current node (an ALife order never leaves the reachable island).
+    fn resolve_order_target(
+        &self,
+        index: usize,
+        target: Vec3,
+        restrict_component: bool,
+    ) -> (Vec3, Option<NodeId>) {
         if let Some(graph) = self.nav.as_ref() {
             if graph.node_count() > 0 {
-                if let Some(node) =
-                    graph.nearest_node([target.x, target.y, target.z], ORDER_SNAP_DISTANCE)
-                {
+                let point = [target.x, target.y, target.z];
+                let base = NodeFilter::floor(target.y, self.nav_floor_tolerance)
+                    .steep_threshold(self.nav_options.steep);
+                let mut filter = base;
+                if restrict_component {
+                    if let Some(component) = self.agent_component(graph, index) {
+                        filter = base.component(component);
+                    }
+                }
+                let mut node = graph.nearest_node_filtered(point, ORDER_SNAP_DISTANCE, &filter);
+                if node.is_none() && restrict_component {
+                    node = graph.nearest_node_filtered(point, ORDER_SNAP_DISTANCE, &base);
+                }
+                if let Some(node) = node {
                     let p = graph.node_position(node);
                     return (
                         Vec3::new(p[0], p[1] + self.nav_y_offset, p[2]),
@@ -1628,6 +1699,19 @@ impl WorldSim {
             }
         }
         (target, None)
+    }
+
+    /// Weak connected component of the graph node nearest to agent `index`
+    /// (`None` when the agent is not on the graph or has no position).
+    fn agent_component(&self, graph: &NavGraph, index: usize) -> Option<u32> {
+        let entity = self.agents.get(index)?.entity;
+        let pos = self.world.get::<Position>(entity)?.0;
+        let gy = pos.y - self.nav_y_offset;
+        let filter = NodeFilter::floor(gy, self.nav_floor_tolerance)
+            .steep_threshold(self.nav_options.steep);
+        let node =
+            graph.nearest_node_filtered([pos.x, gy, pos.z], self.nav_limits.snap_distance, &filter)?;
+        graph.weak_component(node)
     }
 
     /// Orders agent `index` to walk to `target` (Lua `move_to` or an ALife squad order).
@@ -1641,6 +1725,7 @@ impl WorldSim {
         target: Vec3,
         speed: Option<f32>,
         skip_if_same: bool,
+        restrict_component: bool,
     ) -> OrderOutcome {
         if index >= self.agents.len() {
             return OrderOutcome::Invalid;
@@ -1648,7 +1733,7 @@ impl WorldSim {
         if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
             return OrderOutcome::Invalid;
         }
-        let (point, dest) = self.resolve_order_target(target);
+        let (point, dest) = self.resolve_order_target(index, target, restrict_component);
         if skip_if_same {
             let agent = &self.agents[index];
             if agent.dest_node == dest {
@@ -1754,7 +1839,7 @@ impl WorldSim {
             }
             if orders < MAX_ALIFE_ORDERS_PER_STEP as u64 {
                 let target = Vec3::new(squad.position[0], squad.position[1], squad.position[2]);
-                match self.order_agent_to(first, target, None, true) {
+                match self.order_agent_to(first, target, None, true, true) {
                     OrderOutcome::Applied => orders += 1,
                     OrderOutcome::Unchanged => {}
                     OrderOutcome::Invalid => skipped += 1,
@@ -1842,7 +1927,7 @@ impl WorldSim {
                 }
                 let target = Vec3::new(pos.x, pos.y, pos.z);
                 let speed = speed.map(|s| s as f32);
-                let outcome = self.order_agent_to(entity as usize, target, speed, false);
+                let outcome = self.order_agent_to(entity as usize, target, speed, false, false);
                 Some((kind, outcome != OrderOutcome::Invalid))
             }
             GweCommand::SetGoal { entity, goal } => {
@@ -1988,12 +2073,21 @@ impl WorldSim {
     }
 
     /// Collects the path requests of all agents that wait for a route (agent index order).
+    ///
+    /// The agent node is snapped on the agent's own floor band
+    /// ([`NodeFilter::floor`]) and a pair from different strong components is
+    /// rejected by [`NavGraph::can_reach`] before it enters the A* queue, so an
+    /// impossible route never costs an A* call.
     fn collect_nav_queries(&mut self, tick: u64, counters: &mut TickCounters) {
         self.nav_queries.clear();
+        self.nav_fastfail.clear();
         let Some(graph) = self.nav.as_ref() else {
             return;
         };
         let snap = self.nav_limits.snap_distance;
+        let y_offset = self.nav_y_offset;
+        let floor_tol = self.nav_floor_tolerance;
+        let steep = self.nav_options.steep;
         for i in 0..self.agents.len() {
             if !self.agents[i].nav_pending || tick < self.agents[i].nav_retry_tick {
                 continue;
@@ -2005,7 +2099,10 @@ impl WorldSim {
             let Some(pos) = self.world.get::<Position>(self.agents[i].entity).map(|p| p.0) else {
                 continue;
             };
-            let Some(from) = graph.nearest_node([pos.x, pos.y, pos.z], snap) else {
+            // Graph-space height of the agent: stacked storeys share the xz plane.
+            let gy = pos.y - y_offset;
+            let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
+            let Some(from) = graph.nearest_node_filtered([pos.x, gy, pos.z], snap, &filter) else {
                 // The agent is not on the graph: drop navigation, walk straight.
                 let agent = &mut self.agents[i];
                 agent.nav_pending = false;
@@ -2027,8 +2124,27 @@ impl WorldSim {
                 counters.nav_path_nodes += 1;
                 continue;
             }
+            // A directed path requires undirected connectivity, and the strong
+            // component index rejects the remaining impossible pairs; both checks
+            // are O(1), so an unreachable pair never enters the A* queue.
+            let unreachable = match (graph.weak_component(from), graph.weak_component(to)) {
+                (Some(a), Some(b)) if a != b => true,
+                _ => graph.can_reach(from, to) == Some(false),
+            };
+            if unreachable {
+                self.nav_fastfail.push(i);
+                continue;
+            }
             self.nav_queries.push(NavQuery { agent: i, from, to });
         }
+        // The graph borrow ends above; re-pick the component-unreachable goals now
+        // (the shared buffer keeps this loop allocation-free).
+        for k in 0..self.nav_fastfail.len() {
+            let agent = self.nav_fastfail[k];
+            counters.nav_failed += 1;
+            self.nav_request_failed(agent, tick, counters);
+        }
+        self.nav_fastfail.clear();
     }
 
     /// Solves the collected path requests in deterministic parallel batches inside the
@@ -2068,33 +2184,31 @@ impl WorldSim {
                 let Some(graph) = self.nav.as_ref() else {
                     break;
                 };
-                let results = graph.find_paths_nodes_batch(&self.nav_node_queries, self.nav_limits);
-                // Vertical step of every solved path, computed while the graph is borrowed
-                // (a single link with a big height jump marks a drop/stairs route).
-                let steep_flags: Vec<bool> = results
-                    .iter()
-                    .map(|result| match result {
-                        PathResult::Found(path) => path
-                            .nodes
-                            .windows(2)
-                            .any(|w| {
-                                let a = graph.node_position(w[0]);
-                                let b = graph.node_position(w[1]);
-                                (a[1] - b[1]).abs() > NAV_STEEP_LINK
-                            }),
-                        _ => false,
-                    })
-                    .collect();
+                let results = graph.find_paths_nodes_batch_with_options(
+                    &self.nav_node_queries,
+                    self.nav_limits,
+                    &self.nav_options,
+                );
+                let steep = self.nav_options.steep;
                 for (k, result) in results.into_iter().enumerate() {
                     let query = self.nav_queries[processed + k];
                     counters.nav_queries += 1;
+                    // Steep links of the solved path come from the precomputed link
+                    // bitmask (`Path::steep_link_count`): no geometry loop, no temp Vec.
+                    let steep_links = match &result {
+                        PathResult::Found(path) => self
+                            .nav
+                            .as_ref()
+                            .map_or(0, |g| path.steep_link_count(g, &steep)),
+                        _ => 0,
+                    };
                     match result {
                         PathResult::Found(path) => {
                             counters.nav_solved += 1;
                             counters.nav_path_nodes += path.nodes.len() as u64;
                             counters.nav_path_len_m += path.length as f64;
                             counters.nav_expansions += path.expansions as u64;
-                            if steep_flags[k] {
+                            if steep_links > 0 {
                                 counters.nav_path_steep += 1;
                             }
                             let agent = &mut self.agents[query.agent];
@@ -2180,45 +2294,103 @@ impl WorldSim {
 
     /// Picks a navigation destination node in the annulus around `pos`.
     ///
-    /// Random target points are sampled in the world annulus and snapped to the nearest
-    /// graph node, so the hit rate does not depend on the size of the level. Returns the
-    /// node id and its world position mapped to the capsule-center frame; `None` when no
-    /// node of the graph lies in range (the caller falls back to point picking).
+    /// The node is drawn uniformly from every graph node of the 3D annulus
+    /// `[NAV_DEST_MIN, NAV_DEST_MAX]` on the agent's floor band and in the same weak
+    /// connected component as the agent node (`NavGraph::choose_ring_node`:
+    /// deterministic reservoir over the grid, no allocation). A draw that is not
+    /// directed-reachable from the agent node (`can_reach == Some(false)`) is redrawn
+    /// a few times. Returns the node id and its world position mapped to the
+    /// capsule-center frame; `None` when no node of the graph lies in range (the
+    /// caller falls back to point picking).
     fn pick_nav_point(&mut self, index: usize, pos: CVec3) -> Option<(NodeId, Vec3)> {
+        let _z = gwe_profiler::zone!("sim/nav_pick");
         let graph = self.nav.as_ref()?;
-        let y_offset = self.nav_y_offset;
         if graph.node_count() == 0 {
             return None;
         }
-        let mut rng = self.agents[index].rng;
-        let min_sq = NAV_DEST_MIN * NAV_DEST_MIN;
-        let max_sq = NAV_DEST_MAX * NAV_DEST_MAX;
+        let y_offset = self.nav_y_offset;
         let target_y = pos.y - y_offset;
+        let point = [pos.x, target_y, pos.z];
+        let base = NodeFilter::floor(target_y, self.nav_floor_tolerance)
+            .steep_threshold(self.nav_options.steep);
+        // Stacked storeys share the xz plane: the agent node is snapped on its own
+        // floor band and defines the reachable island of the destination.
+        let from = graph.nearest_node_filtered(point, self.nav_limits.snap_distance, &base);
+        let restricted = match from.and_then(|id| graph.weak_component(id)) {
+            Some(component) => base.component(component),
+            None => base,
+        };
+        if self.nav_pick_cheap {
+            // Cheap picker: sample a random annulus point and snap it through the
+            // floor/component filter (one grid query per attempt instead of a ring scan).
+            let min_sq = NAV_DEST_MIN * NAV_DEST_MIN;
+            let max_sq = NAV_DEST_MAX * NAV_DEST_MAX;
+            let mut rng = self.agents[index].rng;
+            let mut chosen = None;
+            for _ in 0..NAV_PICK_SAMPLES {
+                let r = (min_sq + next_f32(&mut rng) * (max_sq - min_sq)).sqrt();
+                let angle = next_f32(&mut rng) * std::f32::consts::TAU;
+                let tx = pos.x + r * angle.cos();
+                let tz = pos.z + r * angle.sin();
+                let Some(id) =
+                    graph.nearest_node_filtered([tx, target_y, tz], NAV_PICK_SNAP, &restricted)
+                else {
+                    continue;
+                };
+                let p = graph.node_position(id);
+                if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                    continue;
+                }
+                let dx = p[0] - pos.x;
+                let dy = p[1] + y_offset - pos.y;
+                let dz = p[2] - pos.z;
+                if dy.abs() > self.nav_floor_tolerance {
+                    continue;
+                }
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < min_sq || d2 > max_sq {
+                    continue;
+                }
+                if let Some(from) = from {
+                    if graph.can_reach(from, id) == Some(false) {
+                        continue;
+                    }
+                }
+                chosen = Some((id, Vec3::new(p[0], p[1] + y_offset, p[2])));
+                break;
+            }
+            self.agents[index].rng = rng;
+            return chosen;
+        }
+        let mut rng = self.agents[index].rng;
         let mut chosen = None;
-        for _ in 0..NAV_PICK_SAMPLES {
-            let r = (min_sq + next_f32(&mut rng) * (max_sq - min_sq)).sqrt();
-            let angle = next_f32(&mut rng) * std::f32::consts::TAU;
-            let tx = pos.x + r * angle.cos();
-            let tz = pos.z + r * angle.sin();
-            let Some(id) = graph.nearest_node([tx, target_y, tz], NAV_PICK_SNAP) else {
-                continue;
-            };
-            let p = graph.node_position(id);
-            if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
-                continue;
+        // The agent island first; when the annulus holds no node of that component
+        // the floor band alone is tried so a destination still exists.
+        for filter in [restricted, base] {
+            for attempt in 0..NAV_PICK_REACH_TRIES {
+                let seed = next_u64(&mut rng);
+                let Some(id) =
+                    graph.choose_ring_node(point, NAV_DEST_MIN, NAV_DEST_MAX, &filter, seed)
+                else {
+                    break;
+                };
+                let p = graph.node_position(id);
+                if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+                    break;
+                }
+                if let Some(from) = from {
+                    if graph.can_reach(from, id) == Some(false)
+                        && attempt + 1 < NAV_PICK_REACH_TRIES
+                    {
+                        continue;
+                    }
+                }
+                chosen = Some((id, Vec3::new(p[0], p[1] + y_offset, p[2])));
+                break;
             }
-            let dx = p[0] - pos.x;
-            let dy = p[1] + y_offset - pos.y;
-            let dz = p[2] - pos.z;
-            if dy.abs() > NAV_FLOOR_TOLERANCE {
-                continue;
+            if chosen.is_some() || filter == base {
+                break;
             }
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < min_sq || d2 > max_sq {
-                continue;
-            }
-            chosen = Some((id, Vec3::new(p[0], p[1] + y_offset, p[2])));
-            break;
         }
         self.agents[index].rng = rng;
         chosen
@@ -2445,6 +2617,10 @@ mod tests {
             lua_events: 64,
             lua_tick_interval: 1,
             lua_root,
+            nav_floor_tolerance: NAV_FLOOR_TOLERANCE,
+            nav_forbid_steep: false,
+            nav_steep_max_angle_deg: NAV_STEEP_MAX_ANGLE_DEG,
+            nav_pick_cheap: false,
         }
     }
 
@@ -2999,6 +3175,51 @@ return mod
                     "agent {i} axis {k}: {a:?} vs {b:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn nav_forbid_steep_never_returns_steep_paths() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(48, 16);
+        config.nav_forbid_steep = true;
+        config.nav_budget_us = 0;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..240 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert!(c.nav_queries > 0, "path queries executed: {}", c.nav_queries);
+        assert!(c.nav_solved > 0, "paths solved: {}", c.nav_solved);
+        assert_eq!(
+            c.nav_path_steep, 0,
+            "a forbidden steep link must never appear in a solved path"
+        );
+        assert_eq!(c.move_errors, 0);
+        for p in sim.snapshot() {
+            assert!(p.iter().all(|v| v.is_finite()), "agent position {p:?}");
+        }
+    }
+
+    #[test]
+    fn nav_angle_steep_zero_is_height_step_only() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(48, 16);
+        config.nav_steep_max_angle_deg = 0.0;
+        config.nav_budget_us = 0;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..120 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert!(c.nav_solved > 0, "paths solved: {}", c.nav_solved);
+        assert_eq!(c.move_errors, 0);
+        for p in sim.snapshot() {
+            assert!(p.iter().all(|v| v.is_finite()), "agent position {p:?}");
         }
     }
 }
