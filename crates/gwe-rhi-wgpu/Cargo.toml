@@ -1,8 +1,13 @@
-﻿[package]
+[package]
 name = "gwe-rhi-wgpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
+gwe-rhi = { path = "../gwe-rhi" }
+gwe-platform = { path = "../gwe-platform" }
+wgpu = "31.0.1"
+pollster = "1.0"
+log = "0.4"
+raw-window-handle = "0.6"

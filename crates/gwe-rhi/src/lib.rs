@@ -1,2 +1,868 @@
-﻿//! gwe-rhi (placeholder)
+//! `gwe-rhi` — Render Hardware Interface **contract**.
+//!
+//! This crate defines the only render API the engine/game code may depend on:
+//! traits, POD descriptors and opaque resource handles. No backend technology
+//! types (wgpu, DX12, Vulkan, ...) are exposed here; adapters such as
+//! `gwe-rhi-wgpu` implement [`RhiInstance`] / [`Device`] and store their
+//! private state inside the opaque resource handles declared in this crate.
 
+use std::any::Any;
+use std::fmt;
+use std::ops::{BitOr, BitOrAssign, Range};
+use std::sync::Arc;
+
+use gwe_platform::SharedWindow;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Error returned by any RHI operation. Errors are values, never panics.
+#[derive(Clone, Debug)]
+pub enum RhiError {
+    /// Backend-specific failure (device creation, validation, submission).
+    Backend(String),
+    /// The requested feature/operation is not supported by this adapter.
+    Unsupported(String),
+    /// Swapchain / surface needs reconfiguration (resize, lost surface).
+    SurfaceOutdated,
+    /// Operation cannot be completed in the current state (e.g. occluded).
+    SurfaceUnavailable,
+}
+
+impl fmt::Display for RhiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RhiError::Backend(msg) => write!(f, "rhi backend error: {msg}"),
+            RhiError::Unsupported(msg) => write!(f, "rhi unsupported: {msg}"),
+            RhiError::SurfaceOutdated => write!(f, "rhi surface outdated"),
+            RhiError::SurfaceUnavailable => write!(f, "rhi surface unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for RhiError {}
+
+// ---------------------------------------------------------------------------
+// Opaque resource handles
+// ---------------------------------------------------------------------------
+
+/// Object-safe base of every opaque resource owned by an adapter.
+pub trait Resource: Send + Sync + 'static {
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: Send + Sync + 'static> Resource for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Type-erased shared reference to an adapter-private resource.
+#[derive(Clone)]
+pub struct Opaque(Arc<dyn Resource>);
+
+impl Opaque {
+    pub fn new<R: Resource>(resource: R) -> Self {
+        Self(Arc::new(resource))
+    }
+
+    /// Downcast to the concrete adapter type.
+    pub fn get<T: 'static>(&self) -> Option<&T> {
+        // Explicit deref: `Arc<dyn Resource>` itself implements `Resource`
+        // through the blanket impl, so method resolution must target the
+        // trait object, not the `Arc`.
+        let inner: &dyn Resource = &*self.0;
+        inner.as_any().downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Opaque")
+    }
+}
+
+macro_rules! opaque_handle {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            inner: Opaque,
+        }
+
+        impl $name {
+            /// Wraps an adapter-private resource payload.
+            pub fn new<R: Resource>(resource: R) -> Self {
+                Self { inner: Opaque::new(resource) }
+            }
+
+            pub fn opaque(&self) -> &Opaque {
+                &self.inner
+            }
+
+            /// Adapter-private accessor (used by adapters only).
+            pub fn backend<T: 'static>(&self) -> Option<&T> {
+                self.inner.get::<T>()
+            }
+        }
+    };
+}
+
+opaque_handle!(
+    /// GPU buffer (vertex/index/uniform/staging).
+    Buffer
+);
+opaque_handle!(
+    /// GPU texture.
+    Texture
+);
+opaque_handle!(
+    /// View of a texture's subresource (default view in v0).
+    TextureView
+);
+opaque_handle!(
+    /// Sampler state.
+    Sampler
+);
+opaque_handle!(
+    /// Compiled shader module.
+    Shader
+);
+opaque_handle!(
+    /// Bind group layout.
+    BindGroupLayout
+);
+opaque_handle!(
+    /// Bound set of resources.
+    BindGroup
+);
+opaque_handle!(
+    /// Graphics pipeline state object.
+    RenderPipeline
+);
+opaque_handle!(
+    /// Presentation surface owned by the window.
+    Surface
+);
+
+/// Texture handle with its default view and POD metadata.
+#[derive(Clone, Debug)]
+pub struct TextureHandle {
+    texture: Texture,
+    view: TextureView,
+    width: u32,
+    height: u32,
+    format: Format,
+}
+
+impl TextureHandle {
+    pub fn new(
+        texture: Texture,
+        view: TextureView,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Self {
+        Self {
+            texture,
+            view,
+            width,
+            height,
+            format,
+        }
+    }
+
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
+    pub fn view(&self) -> &TextureView {
+        &self.view
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+}
+
+// Re-export alias used by the public API: a texture always comes with a view.
+pub use TextureHandle as TextureResource;
+
+/// One acquired frame of a presentation surface.
+pub struct SurfaceFrame {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub view: TextureView,
+    inner: Opaque,
+}
+
+impl SurfaceFrame {
+    pub fn new(
+        width: u32,
+        height: u32,
+        format: Format,
+        view: TextureView,
+        inner: Opaque,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            view,
+            inner,
+        }
+    }
+
+    pub fn backend<T: 'static>(&self) -> Option<&T> {
+        self.inner.get::<T>()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POD types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Extent2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl Color {
+    pub const fn rgb(r: f64, g: f64, b: f64) -> Self {
+        Self { r, g, b, a: 1.0 }
+    }
+}
+
+/// Texture / render target formats used by the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    Rgba8Unorm,
+    Rgba8UnormSrgb,
+    Bgra8Unorm,
+    Bgra8UnormSrgb,
+    R8Unorm,
+    Rgba16Float,
+    Depth16Unorm,
+    Depth24Plus,
+    Depth32Float,
+}
+
+impl Format {
+    pub fn is_depth(self) -> bool {
+        matches!(
+            self,
+            Format::Depth16Unorm | Format::Depth24Plus | Format::Depth32Float
+        )
+    }
+
+    pub fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb => 4,
+            Format::R8Unorm => 1,
+            Format::Rgba16Float => 8,
+            Format::Depth16Unorm => 2,
+            Format::Depth24Plus => 4,
+            Format::Depth32Float => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Uint32,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+}
+
+impl VertexFormat {
+    pub fn byte_size(self) -> u32 {
+        match self {
+            VertexFormat::Float32 | VertexFormat::Uint32 => 4,
+            VertexFormat::Float32x2 | VertexFormat::Uint32x2 => 8,
+            VertexFormat::Float32x3 | VertexFormat::Uint32x3 => 12,
+            VertexFormat::Float32x4 | VertexFormat::Uint32x4 => 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexStepMode {
+    Vertex,
+    Instance,
+}
+
+#[derive(Clone, Debug)]
+pub struct VertexAttribute {
+    pub location: u32,
+    pub offset: u32,
+    pub format: VertexFormat,
+}
+
+#[derive(Clone, Debug)]
+pub struct VertexBufferLayout {
+    pub stride: u32,
+    pub step_mode: VertexStepMode,
+    pub attributes: Vec<VertexAttribute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexFormat {
+    Uint16,
+    Uint32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveTopology {
+    TriangleList,
+    TriangleStrip,
+    LineList,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CullMode {
+    None,
+    Front,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontFace {
+    Ccw,
+    Cw,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrimitiveDesc {
+    pub topology: PrimitiveTopology,
+    pub cull: CullMode,
+    pub front_face: FrontFace,
+}
+
+impl Default for PrimitiveDesc {
+    fn default() -> Self {
+        Self {
+            topology: PrimitiveTopology::TriangleList,
+            cull: CullMode::Back,
+            front_face: FrontFace::Ccw,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareFunction {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendMode {
+    Replace,
+    AlphaBlend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorTargetState {
+    pub format: Format,
+    pub blend: BlendMode,
+}
+
+#[derive(Clone, Debug)]
+pub struct DepthStencilDesc {
+    pub format: Format,
+    pub depth_write: bool,
+    pub depth_compare: CompareFunction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterMode {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressMode {
+    ClampToEdge,
+    Repeat,
+    MirrorRepeat,
+}
+
+// --- resource usage flags (own bitflags, no external crate needed) ---------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BufferUsage(pub u32);
+
+impl BufferUsage {
+    pub const NONE: BufferUsage = BufferUsage(0);
+    pub const VERTEX: BufferUsage = BufferUsage(1 << 0);
+    pub const INDEX: BufferUsage = BufferUsage(1 << 1);
+    pub const UNIFORM: BufferUsage = BufferUsage(1 << 2);
+    pub const COPY_SRC: BufferUsage = BufferUsage(1 << 3);
+    pub const COPY_DST: BufferUsage = BufferUsage(1 << 4);
+
+    pub fn contains(self, other: BufferUsage) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for BufferUsage {
+    type Output = BufferUsage;
+    fn bitor(self, rhs: BufferUsage) -> BufferUsage {
+        BufferUsage(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for BufferUsage {
+    fn bitor_assign(&mut self, rhs: BufferUsage) {
+        self.0 |= rhs.0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TextureUsage(pub u32);
+
+impl TextureUsage {
+    pub const NONE: TextureUsage = TextureUsage(0);
+    pub const RENDER_ATTACHMENT: TextureUsage = TextureUsage(1 << 0);
+    pub const TEXTURE_BINDING: TextureUsage = TextureUsage(1 << 1);
+    pub const COPY_SRC: TextureUsage = TextureUsage(1 << 2);
+    pub const COPY_DST: TextureUsage = TextureUsage(1 << 3);
+
+    pub fn contains(self, other: TextureUsage) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for TextureUsage {
+    type Output = TextureUsage;
+    fn bitor(self, rhs: TextureUsage) -> TextureUsage {
+        TextureUsage(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for TextureUsage {
+    fn bitor_assign(&mut self, rhs: TextureUsage) {
+        self.0 |= rhs.0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ShaderStages(pub u32);
+
+impl ShaderStages {
+    pub const VERTEX: ShaderStages = ShaderStages(1 << 0);
+    pub const FRAGMENT: ShaderStages = ShaderStages(1 << 1);
+    pub const VERTEX_FRAGMENT: ShaderStages = ShaderStages(1 << 0 | 1 << 1);
+}
+
+impl BitOr for ShaderStages {
+    type Output = ShaderStages;
+    fn bitor(self, rhs: ShaderStages) -> ShaderStages {
+        ShaderStages(self.0 | rhs.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities / adapter info
+// ---------------------------------------------------------------------------
+
+/// Feature set reported by the adapter. The engine degrades based on these
+/// flags instead of inspecting backend names.
+#[derive(Clone, Debug, Default)]
+pub struct Capabilities {
+    /// Different `CommandEncoder`s can be recorded on different threads in
+    /// parallel and submitted together (DX12/Vulkan/Metal: true; GL: false).
+    pub parallel_encoding: bool,
+    /// Several render views (cameras/targets) can be rendered in one frame.
+    pub multi_view: bool,
+    /// Hardware ray tracing pipelines are available.
+    pub rt: bool,
+    /// Mesh shader pipelines are available.
+    pub mesh_shaders: bool,
+    /// Bindless-style resource arrays are available.
+    pub bindless: bool,
+    /// Compute shaders are available.
+    pub compute_shaders: bool,
+    /// Timestamp queries are available.
+    pub timestamp_queries: bool,
+    /// Max colour attachments per render pass.
+    pub max_color_attachments: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub driver_info: String,
+}
+
+// ---------------------------------------------------------------------------
+// Descriptors
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerPreference {
+    None,
+    LowPower,
+    HighPerformance,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceDesc {
+    pub label: String,
+    pub power_preference: PowerPreference,
+}
+
+impl Default for DeviceDesc {
+    fn default() -> Self {
+        Self {
+            label: "gwe-device".to_string(),
+            power_preference: PowerPreference::HighPerformance,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BufferDesc {
+    pub label: String,
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub mapped_at_creation: bool,
+}
+
+impl BufferDesc {
+    pub fn new(label: &str, size: u64, usage: BufferUsage) -> Self {
+        Self {
+            label: label.to_string(),
+            size,
+            usage,
+            mapped_at_creation: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TextureDesc {
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub usage: TextureUsage,
+    pub sample_count: u32,
+    pub mip_levels: u32,
+}
+
+impl TextureDesc {
+    pub fn new(label: &str, width: u32, height: u32, format: Format, usage: TextureUsage) -> Self {
+        Self {
+            label: label.to_string(),
+            width,
+            height,
+            format,
+            usage,
+            sample_count: 1,
+            mip_levels: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SamplerDesc {
+    pub label: String,
+    pub mag_filter: FilterMode,
+    pub min_filter: FilterMode,
+    pub address_u: AddressMode,
+    pub address_v: AddressMode,
+    pub address_w: AddressMode,
+}
+
+impl Default for SamplerDesc {
+    fn default() -> Self {
+        Self {
+            label: "sampler".to_string(),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            address_u: AddressMode::ClampToEdge,
+            address_v: AddressMode::ClampToEdge,
+            address_w: AddressMode::ClampToEdge,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ShaderSource {
+    /// WGSL source text.
+    Wgsl(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderDesc {
+    pub label: String,
+    pub source: ShaderSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingType {
+    UniformBuffer,
+    StorageBufferReadOnly,
+    Texture2D,
+    SamplerFiltering,
+    SamplerNonFiltering,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindGroupLayoutEntry {
+    pub binding: u32,
+    pub visibility: ShaderStages,
+    pub ty: BindingType,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindGroupLayoutDesc {
+    pub label: String,
+    pub entries: Vec<BindGroupLayoutEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BindingResource {
+    UniformBuffer {
+        buffer: Buffer,
+        offset: u64,
+        size: u64,
+    },
+    Texture(TextureResource),
+    Sampler(Sampler),
+}
+
+#[derive(Clone, Debug)]
+pub struct BindGroupEntry {
+    pub binding: u32,
+    pub resource: BindingResource,
+}
+
+#[derive(Clone, Debug)]
+pub struct BindGroupDesc {
+    pub label: String,
+    pub layout: BindGroupLayout,
+    pub entries: Vec<BindGroupEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VertexState {
+    pub shader: Shader,
+    pub entry_point: String,
+    pub buffers: Vec<VertexBufferLayout>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FragmentState {
+    pub shader: Shader,
+    pub entry_point: String,
+    pub targets: Vec<ColorTargetState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineDesc {
+    pub label: String,
+    pub layout: Vec<BindGroupLayout>,
+    pub vertex: VertexState,
+    pub fragment: Option<FragmentState>,
+    pub primitive: PrimitiveDesc,
+    pub depth: Option<DepthStencilDesc>,
+}
+
+// --- render pass -----------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub enum LoadOpColor {
+    Load,
+    Clear(Color),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum LoadOpDepth {
+    Load,
+    Clear(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreOp {
+    Store,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColorAttachment<'a> {
+    pub view: &'a TextureView,
+    pub load: LoadOpColor,
+    pub store: StoreOp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DepthAttachment<'a> {
+    pub view: &'a TextureView,
+    pub load: LoadOpDepth,
+    pub store: StoreOp,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderPassDesc<'a> {
+    pub label: &'a str,
+    pub colors: Vec<ColorAttachment<'a>>,
+    pub depth: Option<DepthAttachment<'a>>,
+}
+
+// --- readback --------------------------------------------------------------
+
+/// Tightly packed texture pixels read back from the GPU (width * height * bpp).
+#[derive(Clone, Debug)]
+pub struct TextureData {
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
+    pub data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Command encoding & device
+// ---------------------------------------------------------------------------
+
+/// Commands finished on a worker thread, ready to be submitted by the owner of
+/// the device/queue.
+#[derive(Clone, Debug)]
+pub struct FinishedCommands {
+    inner: Opaque,
+}
+
+impl FinishedCommands {
+    pub fn new<R: Resource>(resource: R) -> Self {
+        Self {
+            inner: Opaque::new(resource),
+        }
+    }
+
+    pub fn backend<T: 'static>(&self) -> Option<&T> {
+        self.inner.get::<T>()
+    }
+}
+
+/// Commands recorded inside an active render pass.
+pub trait RenderPassEncoder {
+    fn set_pipeline(&mut self, pipeline: &RenderPipeline);
+    fn set_bind_group(&mut self, index: u32, group: &BindGroup, dynamic_offsets: &[u32]);
+    fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, offset: u64);
+    fn set_index_buffer(&mut self, buffer: &Buffer, format: IndexFormat, offset: u64);
+    fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32);
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
+    fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>);
+}
+
+/// Recorded command list. `Send` so it can be recorded on a worker thread and
+/// finished/submitted from the render thread.
+pub trait CommandEncoder: Send {
+    /// Opens a render pass and invokes `record` with the pass encoder.
+    fn begin_render_pass(
+        &mut self,
+        desc: &RenderPassDesc<'_>,
+        record: &mut dyn FnMut(&mut dyn RenderPassEncoder),
+    );
+
+    /// Closes the encoder and produces submit-ready commands.
+    fn finish(self: Box<Self>) -> Result<FinishedCommands, RhiError>;
+}
+
+/// The GPU device / queue pair. `Send + Sync`: resources may be created from
+/// any thread and buffer uploads (`write_buffer`) are thread-safe.
+pub trait Device: Send + Sync {
+    fn adapter_info(&self) -> AdapterInfo;
+    fn capabilities(&self) -> Capabilities;
+
+    fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, RhiError>;
+    fn write_buffer(&self, buffer: &Buffer, offset: u64, data: &[u8]);
+
+    fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError>;
+    /// Creates a texture and uploads tightly packed `data` (row-major, bpp of
+    /// the format). Requires `COPY_DST | TEXTURE_BINDING` in the descriptor.
+    fn create_texture_with_data(
+        &self,
+        desc: &TextureDesc,
+        data: &[u8],
+    ) -> Result<TextureResource, RhiError>;
+    fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError>;
+    fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError>;
+    fn create_bind_group_layout(
+        &self,
+        desc: &BindGroupLayoutDesc,
+    ) -> Result<BindGroupLayout, RhiError>;
+    fn create_bind_group(&self, desc: &BindGroupDesc) -> Result<BindGroup, RhiError>;
+    fn create_pipeline(&self, desc: &PipelineDesc) -> Result<RenderPipeline, RhiError>;
+
+    /// Starts recording a new command list (may be called from any thread).
+    fn begin_encoder(&self, label: &str) -> Result<Box<dyn CommandEncoder>, RhiError>;
+    /// Submits finished command lists in order (single submitter thread).
+    fn submit(&self, commands: Vec<FinishedCommands>) -> Result<(), RhiError>;
+    /// Advances GPU work; `wait = true` blocks until submitted work completes.
+    fn poll(&self, wait: bool);
+
+    /// Copies the whole texture to a staging buffer and returns tightly packed
+    /// pixels. Requires `COPY_SRC` usage on the texture. Blocks until done.
+    fn read_texture(&self, texture: &Texture) -> Result<TextureData, RhiError>;
+
+    /// (Re)configures a surface swapchain for the given size.
+    fn configure_surface(
+        &self,
+        surface: &Surface,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<Format, RhiError>;
+    /// Acquires the next swapchain frame.
+    fn acquire_frame(&self, surface: &Surface) -> Result<SurfaceFrame, RhiError>;
+    /// Presents an acquired frame (call after `submit`).
+    fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError>;
+}
+
+/// Entry point of an RHI adapter.
+pub trait RhiInstance: Send + Sync {
+    /// Creates a presentation surface backed by the platform window.
+    fn create_surface(&self, window: &SharedWindow) -> Result<Surface, RhiError>;
+    /// Opens a device; `surface` selects an adapter compatible with it.
+    fn open_device(
+        &self,
+        surface: Option<&Surface>,
+        desc: &DeviceDesc,
+    ) -> Result<Box<dyn Device>, RhiError>;
+}

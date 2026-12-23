@@ -1,2 +1,19 @@
-﻿//! gwe-core (placeholder)
+//! GWE core: math, simulation clock, identifiers, typed event channels, logging and a lightweight
+//! profiler.
+//!
+//! `gwe-core` is the shared foundation crate of the GlobalWar Engine. It has no game logic and no
+//! platform dependencies; every other contract or engine crate may depend on it.
 
+pub mod event;
+pub mod id;
+pub mod logging;
+pub mod math;
+pub mod profile;
+pub mod time;
+
+pub use event::{channel, Channel, Receiver, Sender, TryIter};
+pub use id::{EntityId, GenerationalIndex, Handle, SlotMap};
+pub use logging::{debug, error, info, trace, warn};
+pub use math::{Mat4, Quat, Transform, Vec3};
+pub use profile::{Profiler, ScopeTimer, Stat};
+pub use time::{SimClock, Ticks, DEFAULT_TICK_HZ};

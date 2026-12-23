@@ -1,8 +1,17 @@
-﻿[package]
+[package]
 name = "gwe-audio-cpal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "GWE audio adapter: cpal output stream + symphonia OGG/Vorbis and WAV decoding"
 
 [dependencies]
+gwe-audio = { path = "../gwe-audio" }
+cpal = "0.18.2"
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis", "wav", "pcm", "opt-simd"] }
+log = "0.4"
+env_logger = "0.11"
+thiserror = "2"
 
+[dev-dependencies]
+anyhow = "1"

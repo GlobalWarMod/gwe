@@ -1,0 +1,218 @@
+//! Render views: first-class cameras/targets of a frame (multi-camera, R9).
+
+use glam::{Mat4, Vec3};
+
+/// Stable view identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewId(pub u32);
+
+impl ViewId {
+    pub const PRIMARY: ViewId = ViewId(0);
+    pub const SCOPE_LENS: ViewId = ViewId(1);
+    pub const REAR_VIEW: ViewId = ViewId(2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewPriority {
+    Critical,
+    High,
+    Low,
+}
+
+/// Where a view's final image goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ViewTarget {
+    /// Primary view presented to the window swapchain (rendered offscreen
+    /// internally so it can be blitted and read back).
+    Swapchain,
+    /// Offscreen render target with explicit logical size.
+    Offscreen { width: u32, height: u32 },
+}
+
+impl ViewTarget {
+    pub fn logical_size(&self, primary: (u32, u32)) -> (u32, u32) {
+        match self {
+            ViewTarget::Swapchain => primary,
+            ViewTarget::Offscreen { width, height } => (*width, *height),
+        }
+    }
+}
+
+/// Perspective camera.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub position: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Camera {
+    pub fn look_at(position: Vec3, target: Vec3, fov_y_deg: f32) -> Self {
+        Self {
+            position,
+            target,
+            up: Vec3::Y,
+            fov_y_deg,
+            near: 0.1,
+            far: 300.0,
+        }
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let view = glam::camera::rh::view::look_at_mat4(self.position, self.target, self.up);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            self.fov_y_deg.to_radians(),
+            aspect.max(0.01),
+            self.near,
+            self.far,
+        );
+        proj * view
+    }
+}
+
+/// Per-view parameters (independent of the shared world snapshot).
+#[derive(Clone, Debug)]
+pub struct ViewParams {
+    /// Optical zoom multiplier applied to the camera FOV.
+    pub zoom: f32,
+    /// Exposure multiplier (reserved for post-processing).
+    pub exposure: f32,
+}
+
+impl Default for ViewParams {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            exposure: 1.0,
+        }
+    }
+}
+
+/// One camera/target pair rendered by the multi-view renderer.
+#[derive(Clone, Debug)]
+pub struct RenderView {
+    pub id: ViewId,
+    pub name: String,
+    pub camera: Camera,
+    pub target: ViewTarget,
+    /// Layer mask selecting which scene layers are visible.
+    pub layer_mask: u32,
+    /// Resolution scale applied to the offscreen target size.
+    pub resolution_scale: f32,
+    /// Render every Nth frame (1 = every frame).
+    pub frame_interval: u32,
+    pub priority: ViewPriority,
+    pub lod_bias: f32,
+    pub max_distance: f32,
+    pub params: ViewParams,
+}
+
+impl RenderView {
+    /// Offscreen target size after `resolution_scale`.
+    pub fn render_size(&self, primary: (u32, u32)) -> (u32, u32) {
+        let (lw, lh) = self.target.logical_size(primary);
+        let s = self.resolution_scale.clamp(0.05, 4.0);
+        (
+            ((lw as f32) * s).round().max(1.0) as u32,
+            ((lh as f32) * s).round().max(1.0) as u32,
+        )
+    }
+
+    /// Whether this view is due on the given (0-based) frame index.
+    pub fn is_due(&self, frame_index: u64) -> bool {
+        if self.priority == ViewPriority::Critical {
+            return true;
+        }
+        frame_index % (self.frame_interval.max(1) as u64) == 0
+    }
+}
+
+/// Default multi-camera set: Primary (swapchain), ScopeLens (3D scope, own
+/// FOV, square target), RearView (view from the back, updated every 2nd frame).
+pub fn default_views(_primary: (u32, u32)) -> Vec<RenderView> {
+    vec![
+        RenderView {
+            id: ViewId::PRIMARY,
+            name: "Primary".to_string(),
+            camera: Camera::look_at(Vec3::new(7.0, 2.2, 0.0), Vec3::new(0.0, 1.0, 0.0), 60.0),
+            target: ViewTarget::Swapchain,
+            layer_mask: 0xFFFF_FFFF,
+            resolution_scale: 1.0,
+            frame_interval: 1,
+            priority: ViewPriority::Critical,
+            lod_bias: 0.0,
+            max_distance: 200.0,
+            params: ViewParams::default(),
+        },
+        RenderView {
+            id: ViewId::SCOPE_LENS,
+            name: "ScopeLens".to_string(),
+            camera: Camera::look_at(Vec3::new(-3.2, 2.4, 2.6), Vec3::new(0.0, 1.0, 0.0), 28.0),
+            target: ViewTarget::Offscreen {
+                width: 320,
+                height: 320,
+            },
+            layer_mask: 0xFFFF_FFFF,
+            resolution_scale: 1.0,
+            frame_interval: 1,
+            priority: ViewPriority::High,
+            lod_bias: 0.0,
+            max_distance: 200.0,
+            params: ViewParams {
+                zoom: 2.0,
+                exposure: 1.0,
+            },
+        },
+        RenderView {
+            id: ViewId::REAR_VIEW,
+            name: "RearView".to_string(),
+            camera: Camera::look_at(Vec3::new(-7.0, 2.8, 0.0), Vec3::new(0.0, 1.0, 0.0), 70.0),
+            target: ViewTarget::Offscreen {
+                width: 320,
+                height: 180,
+            },
+            layer_mask: 0xFFFF_FFFF,
+            resolution_scale: 1.0,
+            frame_interval: 2,
+            priority: ViewPriority::Low,
+            lod_bias: 1.0,
+            max_distance: 120.0,
+            params: ViewParams {
+                zoom: 1.0,
+                exposure: 1.0,
+            },
+        },
+    ]
+}
+
+/// Animate the default views for the given time (seconds): primary orbits the
+/// scene, scope lens orbits closer with its own angle/FOV, rear view watches
+/// from the opposite side.
+pub fn animate_default_views(views: &mut [RenderView], time_s: f32) {
+    let center = Vec3::new(0.0, 1.2, 0.0);
+    if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::PRIMARY) {
+        let a = time_s * 0.32;
+        let r = 8.5;
+        v.camera.position = Vec3::new(a.cos() * r, 2.6 + (time_s * 0.5).sin() * 0.5, a.sin() * r);
+        v.camera.target = center;
+        v.camera.fov_y_deg = 58.0;
+    }
+    if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::SCOPE_LENS) {
+        let a = -time_s * 0.55 + 1.1;
+        let r = 4.6;
+        v.camera.position = Vec3::new(a.cos() * r, 2.2 + (time_s * 0.8).sin() * 0.3, a.sin() * r);
+        v.camera.target = center;
+        // Narrow FOV * zoom => clear magnified 3D scope image.
+        v.camera.fov_y_deg = 24.0;
+    }
+    if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::REAR_VIEW) {
+        let a = time_s * 0.32 + std::f32::consts::PI;
+        let r = 9.5;
+        v.camera.position = Vec3::new(a.cos() * r, 3.2, a.sin() * r);
+        v.camera.target = center;
+        v.camera.fov_y_deg = 68.0;
+    }
+}

@@ -1,8 +1,10 @@
-﻿[package]
+[package]
 name = "gwe-audio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "GWE audio contract: commands, events, pure-logic mixer, device-less fallback engine"
 
 [dependencies]
-
+log = "0.4"
+thiserror = "2"

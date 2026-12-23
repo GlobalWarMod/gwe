@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "gwe-headless"
 version.workspace = true
 edition.workspace = true
@@ -9,4 +9,5 @@ name = "gwe-headless"
 path = "src/main.rs"
 
 [dependencies]
-
+gwe-core = { path = "../gwe-core" }
+gwe-world = { path = "../gwe-world" }

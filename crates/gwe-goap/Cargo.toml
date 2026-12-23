@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "gwe-goap"
 version.workspace = true
 edition.workspace = true
@@ -9,4 +9,4 @@ name = "goap_bench"
 path = "src/bin/goap_bench.rs"
 
 [dependencies]
-
+rayon = "1.10"

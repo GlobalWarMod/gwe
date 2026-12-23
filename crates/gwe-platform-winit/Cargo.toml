@@ -1,8 +1,11 @@
-﻿[package]
+[package]
 name = "gwe-platform-winit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
+gwe-platform = { path = "../gwe-platform" }
+winit = "0.30.13"
+raw-window-handle = "0.6"
+log = "0.4"
