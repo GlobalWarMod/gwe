@@ -1,0 +1,19 @@
+# GWE — планы и ресерч (индекс)
+
+Документы движка **GWE (GlobalWar Engine)**, репозиторий `gwe`. Статус: ресерч/проектирование,
+2026-12-23. Сводка проекта — [../README.md](../README.md), принятые решения и открытые вопросы —
+[07-decisions.md](07-decisions.md).
+
+| Файл | Что внутри |
+|---|---|
+| [01-assets-compat.md](01-assets-compat.md) | Инвентаризация `GlobalWar/gamedata`, форматы X-Ray + эталонные загрузчики в `xray-16/src`, уровни совместимости L0–L2, политика ассет-пайплайна |
+| [02-tech-research.md](02-tech-research.md) | Ресерч стека (версии/лицензии/ссылки): NVRHI vs wgpu, физика (Jolt/Rapier/Avian), звук, анимации, ECS/задачи, скрипты, UI/текст, GOAP |
+| [03-architecture.md](03-architecture.md) | Контрактная архитектура (порты/адаптеры, спецификации, конформные тест-киты), workspace, модель кадра/MT, подсистемы, стриминг, моды, сейвы |
+| [04-goap-ai.md](04-goap-ai.md) | GOAP: модель данных/WS, A*-планировщик (time-slice, параллельно по агентам), восприятие, исполнение, отряды, LOD/Tier 2 на 1000 NPC, PoC-план |
+| [05-render-editions.md](05-render-editions.md) | Редакция A: контракт `gwe-rhi` + адаптер `wgpu`, FrameGraph, мультикамера `RenderView` (§2.5), NVRHI как опц. адаптер, AI-апскейл/FrameGen; редакция B (GL/ANGLE); спайки |
+| [06-roadmap.md](06-roadmap.md) | Фазы 0–5, спайки S1–S10, критерии выхода, риски, ближайшие шаги |
+| [07-decisions.md](07-decisions.md) | §1 принятые решения (R1–R10, D1–D9); §2 оставшиеся вопросы (D5, D8a, D7, D10–D16); §3 факты |
+| [08-scripting.md](08-scripting.md) | Скрипты и моды: сравнение LuaJIT/Luau/WASM/QuickJS/Rhai, рекомендация LuaJIT через `mlua` без LuaBind, MT-модель (потоки/события), спайк S10 |
+
+Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
+`plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
