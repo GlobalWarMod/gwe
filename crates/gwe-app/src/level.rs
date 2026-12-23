@@ -657,14 +657,34 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return Err(format!("unusable image {w}x{h} ({format_desc})"));
     }
-    let compressed = match dds.format {
-        DdsFormatClass::Bc1 => Some(WorldTextureFormat::Bc1),
-        DdsFormatClass::Bc2 => Some(WorldTextureFormat::Bc2),
-        DdsFormatClass::Bc3 => Some(WorldTextureFormat::Bc3),
-        DdsFormatClass::Bc4 => Some(WorldTextureFormat::Bc4),
-        DdsFormatClass::Bc5 => Some(WorldTextureFormat::Bc5),
-        _ => None,
+    // wgpu requires block-compressed textures to have base dimensions that are
+    // a multiple of the 4x4 block size; odd BC files (e.g. 1x1 placeholders in
+    // GW) are decoded to RGBA8 on the CPU instead.
+    let block_aligned = w % 4 == 0 && h % 4 == 0;
+    let compressed = if block_aligned {
+        match dds.format {
+            DdsFormatClass::Bc1 => Some(WorldTextureFormat::Bc1),
+            DdsFormatClass::Bc2 => Some(WorldTextureFormat::Bc2),
+            DdsFormatClass::Bc3 => Some(WorldTextureFormat::Bc3),
+            DdsFormatClass::Bc4 => Some(WorldTextureFormat::Bc4),
+            DdsFormatClass::Bc5 => Some(WorldTextureFormat::Bc5),
+            _ => None,
+        }
+    } else {
+        None
     };
+    if compressed.is_none()
+        && matches!(
+            dds.format,
+            DdsFormatClass::Bc1
+                | DdsFormatClass::Bc2
+                | DdsFormatClass::Bc3
+                | DdsFormatClass::Bc4
+                | DdsFormatClass::Bc5
+        )
+    {
+        log::debug!("texture: {w}x{h} {format_desc} is BC but not block aligned; decoding to RGBA8");
+    }
     if let Some(fmt) = compressed {
         let chain = dds.mip_chain();
         if chain.mips.is_empty() {

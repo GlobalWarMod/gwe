@@ -28,6 +28,7 @@
 | [20-wave10.md](20-wave10.md) | Волна 10: R-1 фрустум/far-куллинг уровня (play GPU −42 %, dc −15.5 %, баг `vertex.base` исправлен), точный снапшот v2 (физика+ALife, labx8 30/30), UI-4 (Lua `gwe.ui.*`) |
 | [21-wave11.md](21-wave11.md) | Волна 11: UI-интеграция Lua в `gwe-app` (`gwe.loc`, HUD из `sim_tick`), CSM-тени + тонмаппинг в рендере, портальный куллинг (−65.6 % треуг. labx8) и BC-мипы |
 | [22-wave12.md](22-wave12.md) | Волна 12: портальный куллинг + тени/тонмаппинг + BC-мипы в приложении, бой в симуляции (`--combat`, `damage`→Lua), полировка UI; Tracy-графики GPU |
+| [23-roadmap-waves13-16.md](23-roadmap-waves13-16.md) | План волн 13–16 (автономно): управление-действия (D20), движение/коллизии, lmap/detail/blend и z-fighting, объекты спавна, экран управления/SDF/HDR, звук/предметы, PBR/LOD/оптимизации |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

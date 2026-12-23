@@ -249,6 +249,11 @@ impl WorldTexture {
         if self.format.is_compressed() && self.format.block_bytes().is_none() {
             return false;
         }
+        // Block-compressed formats require a base size that is a multiple of
+        // the 4x4 block (wgpu validation).
+        if self.format.is_compressed() && (self.width % 4 != 0 || self.height % 4 != 0) {
+            return false;
+        }
         self.data.len() == self.expected_bytes()
     }
 }

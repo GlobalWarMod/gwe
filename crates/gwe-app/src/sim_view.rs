@@ -278,12 +278,19 @@ struct SimActor {
 }
 
 impl SimActor {
-    fn new(agent: usize) -> Self {
+    fn new(agent: usize, own_texture: bool) -> Self {
         let fi = agent as f32;
+        let tint = if own_texture {
+            const SHADES: [f32; 6] = [1.0, 0.94, 0.90, 0.97, 0.86, 0.93];
+            let s = SHADES[agent % SHADES.len()];
+            [s, s, s, 1.0]
+        } else {
+            TINTS[agent % TINTS.len()]
+        };
         Self {
             phase: 0.37 * fi,
             run_phase: 0.13 * fi,
-            tint: TINTS[agent % TINTS.len()],
+            tint,
             yaw: (fi * 2.399_963) % TAU,
             speed: 0.0,
             run: 0.0,
@@ -308,6 +315,8 @@ fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
 /// Sim-driven skinned NPC renderer (owns the loaded model + actor states).
 pub struct SimNpcView {
     model: NpcModel,
+    /// `true` when the model's own DDS textures were loaded (neutral tints).
+    own_texture: bool,
     max_instances: usize,
     /// Per-agent animation state (grows with the simulation agent count).
     states: Vec<SimActor>,
@@ -342,8 +351,10 @@ impl SimNpcView {
     /// Loads the hero model (mesh + skeleton + idle/run clips) once.
     pub fn load(root_path: &str, max_instances: usize) -> Result<Self, String> {
         let model = NpcModel::load(root_path)?;
+        let own_texture = model.has_own_texture();
         Ok(Self {
             model,
+            own_texture,
             max_instances,
             states: Vec::new(),
             positions: Vec::new(),
@@ -450,8 +461,9 @@ impl SimNpcView {
         // --- collect agent positions ---------------------------------------
         let n = sim.agent_count();
         if self.states.len() < n {
+            let own_texture = self.own_texture;
             for i in self.states.len()..n {
-                self.states.push(SimActor::new(i));
+                self.states.push(SimActor::new(i, own_texture));
             }
         }
         self.positions.clear();

@@ -510,6 +510,12 @@ impl NpcModel {
         &self.report
     }
 
+    /// `true` when the model's own DDS textures were found in the asset root.
+    /// Per-actor colour tints must stay neutral then so real textures show.
+    pub fn has_own_texture(&self) -> bool {
+        self.self_texture.is_some()
+    }
+
     /// Picks the albedo texture used with the skinned mesh: the model's own
     /// DDS when installed in the asset root, else the level texture, else a
     /// procedural checker. Returns `(report note, texture)`.
@@ -569,7 +575,7 @@ impl NpcSystem {
     pub fn load(root_path: &str, count: usize) -> Result<Self, String> {
         let model = NpcModel::load(root_path)?;
         let bone_count = model.skeleton.bone_count();
-        let actors = build_actors(count);
+        let actors = build_actors(count, model.has_own_texture());
         let palettes = vec![vec![Mat4::IDENTITY; bone_count]; actors.len()];
         Ok(Self {
             model,
@@ -773,7 +779,7 @@ impl NpcSystem {
 /// Builds `count` actors with varied animation phases and idle/run blends:
 /// every third actor is idle-only, the next one runs only, the rest smoothly
 /// cross-fade between the two clips.
-fn build_actors(count: usize) -> Vec<Actor> {
+fn build_actors(count: usize, own_texture: bool) -> Vec<Actor> {
     const TINTS: [[f32; 4]; 8] = [
         [1.35, 0.95, 0.75, 1.0],
         [0.70, 1.05, 1.35, 1.0],
@@ -795,7 +801,17 @@ fn build_actors(count: usize) -> Vec<Actor> {
         actors.push(Actor {
             pos: Vec3::ZERO,
             yaw: 0.0,
-            tint: TINTS[i % TINTS.len()],
+            tint: if own_texture {
+                // Real textures loaded: keep the albedo neutral with only a
+                // slight brightness variation so identical models differ.
+                const SHADES: [f32; 6] = [1.0, 0.94, 0.90, 0.97, 0.86, 0.93];
+                let s = SHADES[i % SHADES.len()];
+                [s, s, s, 1.0]
+            } else {
+                // No model textures in the root: colour-code actors instead of
+                // showing the shared fallback texture as a clone army.
+                TINTS[i % TINTS.len()]
+            },
             phase: 0.37 * fi,
             run_phase: 0.13 * fi,
             fade_base,
