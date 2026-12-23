@@ -80,6 +80,7 @@
 | [plans/08-scripting.md](plans/08-scripting.md) | Скрипты/моды: LuaJIT vs Luau vs WASM vs QuickJS vs Rhai, API без LuaBind, MT-модель, спайк S10 |
 | [plans/09-profiling.md](plans/09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги (D18): `gwe-profiler`, CLI `--profile`, GPU-таймеры RHI, покрытие зон |
 | [plans/10-phase0-results.md](plans/10-phase0-results.md) | Итоги фазы 0: результаты всех спайков (цифры), физика персонажей, выводы |
+| [plans/11-phase1-wave4.md](plans/11-phase1-wave4.md) | Волна 4 фазы 1: навигация, анимации, симуляция 1000 NPC, зоны физики |
 
 ## 5. Открытые вопросы
 
