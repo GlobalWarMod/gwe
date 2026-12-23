@@ -247,10 +247,17 @@ impl RhiInstance for WgpuInstance {
         let info = adapter.get_info();
         let features = adapter.features();
         let limits = adapter.limits();
+        // Keep the conservative defaults except for the buffer size limit:
+        // a single level vertex buffer can exceed the 256 MiB default, so ask
+        // for whatever the adapter reports.
+        let required_limits = wgpu::Limits {
+            max_buffer_size: limits.max_buffer_size,
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(desc.label.as_str()),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             ..Default::default()
         }))
         .map_err(|e| err("request_device", e))?;

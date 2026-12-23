@@ -27,6 +27,7 @@ use crate::scene::{
 };
 use crate::shaders::{QUAD_WGSL, SCENE_WGSL};
 use crate::view::{default_views, RenderView, ViewId};
+use crate::world::{WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
 
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 
@@ -109,6 +110,23 @@ struct ViewTargetGpu {
     texture: TextureResource,
 }
 
+/// GPU side of the world mesh (static level geometry) uploaded via
+/// [`Renderer::set_world`].
+struct WorldGpu {
+    vb: Buffer,
+    ib: Buffer,
+    vertex_count: u32,
+    index_count: u32,
+    texture_width: u32,
+    texture_height: u32,
+    #[allow(dead_code)]
+    texture: TextureResource,
+    /// Per-view `view_proj + identity model` uniform buffers.
+    uniforms: Vec<Buffer>,
+    /// Per-view bind groups (world uniform + world texture + repeat sampler).
+    bind_groups: Vec<BindGroup>,
+}
+
 struct ViewEncoded {
     #[allow(dead_code)]
     view_index: usize,
@@ -154,8 +172,14 @@ pub struct Renderer {
     scene_layout: BindGroupLayout,
     quad_layout: BindGroupLayout,
     scene_pipeline: Pipeline,
+    /// Same vertex/fragment code as `scene_pipeline`, but double-sided: X-Ray
+    /// level geometry is D3D9-compiled and its winding is not re-validated.
+    world_pipeline: Pipeline,
+    world_sampler: Sampler,
     quad_pipelines: HashMap<Format, Pipeline>,
 
+    /// Optional static world geometry (real level) drawn in every view.
+    world: Option<WorldGpu>,
     view_targets: Vec<ViewTargetGpu>,
     view_objects: Vec<Vec<ObjectGpu>>,
     object_models: Vec<Mat4>,
@@ -256,7 +280,7 @@ impl Renderer {
                 }],
             },
             fragment: Some(FragmentState {
-                shader: scene_shader,
+                shader: scene_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
                     format: OFFSCREEN_COLOR_FORMAT,
@@ -311,6 +335,66 @@ impl Renderer {
                 quad_pipelines.insert(fmt, make_quad_pipeline(fmt, "quad-pipeline-surface")?);
             }
         }
+
+        // --- world pipeline (level geometry, double-sided) ------------------
+        let world_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "world-pipeline".to_string(),
+            layout: vec![scene_layout.clone()],
+            vertex: VertexState {
+                shader: scene_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: scene_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: OFFSCREEN_COLOR_FORMAT,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
+        // World textures tile across level surfaces: repeat addressing, linear
+        // filtering; works for any texture size (not only powers of two).
+        let world_sampler = device.create_sampler(&SamplerDesc {
+            label: "world-repeat".to_string(),
+            mag_filter: rhi::FilterMode::Linear,
+            min_filter: rhi::FilterMode::Linear,
+            address_u: rhi::AddressMode::Repeat,
+            address_v: rhi::AddressMode::Repeat,
+            address_w: rhi::AddressMode::Repeat,
+        })?;
 
         // --- sampler + procedural checker texture ---------------------------
         let sampler = device.create_sampler(&SamplerDesc {
@@ -497,7 +581,10 @@ impl Renderer {
             scene_layout,
             quad_layout,
             scene_pipeline,
+            world_pipeline,
+            world_sampler,
             quad_pipelines,
+            world: None,
             view_targets,
             view_objects,
             object_models,
@@ -506,6 +593,165 @@ impl Renderer {
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
+        })
+    }
+
+    /// Uploads static world geometry (a real level) and its base texture; it
+    /// is then drawn in the scene pass of every view.
+    ///
+    /// `mesh` carries interleaved `pos(3f) uv(2f) normal(3f)` vertices plus
+    /// `u32` triangle indices; `texture` carries tightly packed RGBA8 pixels.
+    /// An empty mesh clears the current world. Malformed input is reported as
+    /// an error (never a panic).
+    pub fn set_world(
+        &mut self,
+        mesh: &WorldMesh,
+        texture: &WorldTexture,
+    ) -> Result<WorldStats, RhiError> {
+        if mesh.is_empty() {
+            self.world = None;
+            return Ok(WorldStats::default());
+        }
+        if mesh.vertices.len() % WORLD_VERTEX_FLOATS != 0 {
+            return Err(RhiError::Backend(format!(
+                "world mesh vertex data is not a multiple of {WORLD_VERTEX_FLOATS} floats"
+            )));
+        }
+        if !texture.is_valid() {
+            return Err(RhiError::Backend(format!(
+                "world texture is invalid: {}x{} with {} bytes",
+                texture.width,
+                texture.height,
+                texture.rgba8.len()
+            )));
+        }
+        let vertex_count = mesh.vertex_count();
+        let index_count = mesh.indices.len();
+        if vertex_count == 0 || index_count < 3 {
+            self.world = None;
+            return Ok(WorldStats::default());
+        }
+
+        // --- vertex / index buffers -----------------------------------------
+        // Large uploads are split into chunks so no backend needs a single
+        // multi-megabyte staging buffer.
+        const UPLOAD_CHUNK: usize = 16 * 1024 * 1024;
+        let vb_bytes = f32_bytes(&mesh.vertices);
+        let vb = self.device.create_buffer(&BufferDesc::new(
+            "world-vb",
+            vb_bytes.len() as u64,
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        for (i, chunk) in vb_bytes.chunks(UPLOAD_CHUNK).enumerate() {
+            self.device
+                .write_buffer(&vb, (i * UPLOAD_CHUNK) as u64, chunk);
+        }
+        let mut ib_bytes: Vec<u8> = Vec::with_capacity(index_count * 4);
+        for idx in &mesh.indices {
+            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let ib = self.device.create_buffer(&BufferDesc::new(
+            "world-ib",
+            ib_bytes.len() as u64,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))?;
+        for (i, chunk) in ib_bytes.chunks(UPLOAD_CHUNK).enumerate() {
+            self.device
+                .write_buffer(&ib, (i * UPLOAD_CHUNK) as u64, chunk);
+        }
+
+        // --- texture ---------------------------------------------------------
+        let tex = self.device.create_texture_with_data(
+            &TextureDesc::new(
+                "world-texture",
+                texture.width,
+                texture.height,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &texture.rgba8,
+        )?;
+
+        // --- per-view uniform buffers + bind groups --------------------------
+        let mut uniforms = Vec::with_capacity(self.views.len());
+        let mut bind_groups = Vec::with_capacity(self.views.len());
+        for vi in 0..self.views.len() {
+            let uniform = self.device.create_buffer(&BufferDesc::new(
+                &format!("view{vi}-world-uniform"),
+                128,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("view{vi}-world-bg"),
+                layout: self.scene_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: 128,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.world_sampler.clone()),
+                    },
+                ],
+            })?;
+            uniforms.push(uniform);
+            bind_groups.push(bind_group);
+        }
+
+        let stats = WorldStats {
+            vertices: vertex_count as u32,
+            indices: index_count as u32,
+            triangles: (index_count / 3) as u32,
+            texture_width: texture.width,
+            texture_height: texture.height,
+        };
+        log::info!(
+            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), texture {}x{} ({} bytes)",
+            stats.vertices,
+            vb_bytes.len(),
+            stats.indices,
+            stats.triangles,
+            ib_bytes.len(),
+            stats.texture_width,
+            stats.texture_height,
+            texture.rgba8.len()
+        );
+        self.world = Some(WorldGpu {
+            vb,
+            ib,
+            vertex_count: stats.vertices,
+            index_count: stats.indices,
+            texture_width: stats.texture_width,
+            texture_height: stats.texture_height,
+            texture: tex,
+            uniforms,
+            bind_groups,
+        });
+        Ok(stats)
+    }
+
+    /// Drops the uploaded world mesh (back to the procedural test scene only).
+    pub fn clear_world(&mut self) {
+        self.world = None;
+    }
+
+    /// Summary of the currently uploaded world mesh, if any.
+    pub fn world_stats(&self) -> Option<WorldStats> {
+        self.world.as_ref().map(|w| WorldStats {
+            vertices: w.vertex_count,
+            indices: w.index_count,
+            triangles: w.index_count / 3,
+            texture_width: w.texture_width,
+            texture_height: w.texture_height,
         })
     }
 
@@ -783,6 +1029,18 @@ impl Renderer {
             self.device
                 .write_buffer(&self.view_objects[view_index][oi].uniform, 0, &data);
         }
+        // World mesh: world-space vertices, so the model matrix is identity.
+        if let Some(world) = &self.world {
+            if let Some(uniform) = world.uniforms.get(view_index) {
+                let mut data = [0u8; 128];
+                let id = Mat4::IDENTITY.to_cols_array();
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+                    data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
+                }
+                self.device.write_buffer(uniform, 0, &data);
+            }
+        }
 
         // --- Record commands for this view ----------------------------------
         let enc_start = Instant::now();
@@ -934,6 +1192,15 @@ impl Renderer {
         for obj in objects.iter() {
             pe.set_bind_group(0, &obj.bind_group, &[]);
             pe.draw_indexed(0..self.index_count, 0, 0..1);
+        }
+        if let Some(world) = &self.world {
+            if let Some(bg) = world.bind_groups.get(view_index) {
+                pe.set_pipeline(&self.world_pipeline);
+                pe.set_vertex_buffer(0, &world.vb, 0);
+                pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+                pe.set_bind_group(0, bg, &[]);
+                pe.draw_indexed(0..world.index_count, 0, 0..1);
+            }
         }
     }
 

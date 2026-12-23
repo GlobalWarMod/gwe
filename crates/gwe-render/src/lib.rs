@@ -7,12 +7,16 @@ pub mod renderer;
 pub mod scene;
 pub mod shaders;
 pub mod view;
+pub mod world;
 
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use renderer::{
     FrameReport, RenderStats, Renderer, RendererConfig, ViewFrameStat, ViewPass, ViewStats,
 };
 pub use view::{
-    animate_default_views, default_views, Camera, RenderView, ViewId, ViewParams, ViewPriority,
-    ViewTarget,
+    animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,
+    ViewPriority, ViewTarget,
+};
+pub use world::{
+    ViewFocus, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };

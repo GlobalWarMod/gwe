@@ -1242,6 +1242,8 @@ name = "gwe-app"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "gwe-assets",
+ "gwe-assets-xray",
  "gwe-platform",
  "gwe-platform-winit",
  "gwe-render",
@@ -1339,6 +1341,8 @@ dependencies = [
 name = "gwe-physics-rapier"
 version = "0.1.0"
 dependencies = [
+ "gwe-assets",
+ "gwe-assets-xray",
  "gwe-physics",
  "rapier3d",
 ]
@@ -1359,6 +1363,10 @@ dependencies = [
  "raw-window-handle",
  "winit",
 ]
+
+[[package]]
+name = "gwe-profiler"
+version = "0.1.0"
 
 [[package]]
 name = "gwe-render"

@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "gwe-app"
 version.workspace = true
 edition.workspace = true
@@ -14,6 +14,8 @@ gwe-platform-winit = { path = "../gwe-platform-winit" }
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
 gwe-render = { path = "../gwe-render" }
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
 log = "0.4"
 env_logger = "0.11"
 png = "0.18"

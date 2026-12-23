@@ -1,5 +1,11 @@
 //! GWE spike application: CLI, headless offscreen renderer and winit window
 //! mode with multi-camera rendering, screenshot readback and timing report.
+//!
+//! With `--root` the app loads a real level (`level.geom` + `level.cform` +
+//! a real DDS texture) through `gwe-assets` / `gwe-assets-xray` and renders it;
+//! `--test-scene` (or a failed load) keeps the procedural cube test scene.
+
+mod level;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -10,7 +16,7 @@ use std::time::Instant;
 
 use gwe_platform::{Flow, InputEvent, Key, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
-use gwe_render::{animate_default_views, Renderer, RendererConfig, ViewId};
+use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewId};
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
 use gwe_rhi_wgpu::WgpuInstance;
@@ -20,24 +26,30 @@ const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
 #[derive(Clone, Debug)]
 struct Config {
     root: String,
+    /// Level name to load; `None` = default (`factory`, else first level).
+    level: Option<String>,
     frames: u64,
     width: u32,
     height: u32,
     screenshot: Option<String>,
     headless: bool,
     vsync: bool,
+    /// Skip asset loading and draw the procedural cube test scene.
+    test_scene: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             root: DEFAULT_ROOT.to_string(),
+            level: None,
             frames: 0,
             width: 1280,
             height: 720,
             screenshot: None,
             headless: false,
             vsync: true,
+            test_scene: false,
         }
     }
 }
@@ -46,6 +58,8 @@ fn print_help() {
     println!("gwe — GlobalWar Engine render spike (multi-camera, FrameGraph v0)\n");
     println!("Usage: gwe [OPTIONS]");
     println!("  --root <path>        game data root (default: {DEFAULT_ROOT})");
+    println!("  --level <name>       level to load (default: factory, else first level)");
+    println!("  --test-scene         render the procedural cube test scene (no assets)");
     println!("  --frames N           render N frames then exit (0 = unlimited, default 0)");
     println!("  --width W            primary width in pixels (default 1280)");
     println!("  --height H           primary height in pixels (default 720)");
@@ -64,6 +78,8 @@ fn parse_args() -> Result<Config, String> {
         };
         match arg.as_str() {
             "--root" => cfg.root = next("--root")?,
+            "--level" => cfg.level = Some(next("--level")?),
+            "--test-scene" => cfg.test_scene = true,
             "--frames" => {
                 cfg.frames = next("--frames")?
                     .parse()
@@ -251,6 +267,12 @@ fn print_summary(device: &dyn Device, renderer: &Renderer, frames_done: u64, wal
             s.name, s.frames_rendered, s.avg_build_ms, s.avg_encode_ms
         );
     }
+    if let Some(w) = renderer.world_stats() {
+        println!(
+            "world: {} vertices | {} indices | {} triangles | texture {}x{}",
+            w.vertices, w.indices, w.triangles, w.texture_width, w.texture_height
+        );
+    }
     println!(
         "frames: {} | avg frame CPU {:.3} ms | avg encode CPU (max view chain) {:.3} ms | avg submit {:.3} ms | wall {:.1} ms ({:.1} FPS)",
         frames_done,
@@ -266,7 +288,39 @@ fn print_summary(device: &dyn Device, renderer: &Renderer, frames_done: u64, wal
 // Headless mode
 // ---------------------------------------------------------------------------
 
-fn run_headless(cfg: &Config) -> Result<(), String> {
+/// Uploads the decoded level mesh/texture into the renderer and reports the
+/// upload time. Returns the camera focus of the uploaded level.
+fn upload_level(
+    renderer: &mut Renderer,
+    assets: &level::LevelAssets,
+) -> Result<gwe_render::ViewFocus, String> {
+    let t = Instant::now();
+    let stats = renderer
+        .set_world(&assets.mesh, &assets.texture)
+        .map_err(rerr)?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "world upload: {} vertices, {} indices ({} triangles), texture {}x{} | GPU upload {:.1} ms",
+        stats.vertices,
+        stats.indices,
+        stats.triangles,
+        stats.texture_width,
+        stats.texture_height,
+        ms
+    );
+    log::info!(
+        "world '{}' uploaded to GPU in {:.1} ms: {} vertices, {} indices, texture {}x{}",
+        assets.level_name,
+        ms,
+        stats.vertices,
+        stats.indices,
+        stats.texture_width,
+        stats.texture_height
+    );
+    Ok(assets.focus)
+}
+
+fn run_headless(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
@@ -284,6 +338,13 @@ fn run_headless(cfg: &Config) -> Result<(), String> {
     )
     .map_err(rerr)?;
 
+    let focus = match &assets {
+        Some(a) => Some(upload_level(&mut renderer, a)?),
+        None => None,
+    };
+    // CPU copies are no longer needed once uploaded.
+    drop(assets);
+
     let start = Instant::now();
     let mut frames_done = 0u64;
     loop {
@@ -291,7 +352,10 @@ fn run_headless(cfg: &Config) -> Result<(), String> {
             break;
         }
         let t = start.elapsed().as_secs_f32();
-        animate_default_views(renderer.views_mut(), t);
+        match focus {
+            Some(focus) => animate_views(renderer.views_mut(), focus, t),
+            None => animate_default_views(renderer.views_mut(), t),
+        }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         if frames_done <= 2 || frames_done % 10 == 0 || cfg.frames == frames_done {
@@ -337,9 +401,11 @@ struct WindowedState {
     renderer: Renderer,
     start: Instant,
     frames_done: u64,
+    /// Camera focus of the uploaded level (`None` = procedural test scene).
+    focus: Option<gwe_render::ViewFocus>,
 }
 
-fn run_windowed(cfg: &Config) -> Result<(), String> {
+fn run_windowed(cfg: &Config, assets: Option<Arc<level::LevelAssets>>) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
         width: cfg.width,
@@ -351,6 +417,10 @@ fn run_windowed(cfg: &Config) -> Result<(), String> {
     let cfg = cfg.clone();
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let error_out = error.clone();
+    // Level CPU data is handed over to the renderer on window resume, then
+    // released.
+    let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
+    let level_for_handler = level_slot.clone();
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -391,7 +461,7 @@ fn run_windowed(cfg: &Config) -> Result<(), String> {
                             cfg.height,
                             cfg.vsync
                         );
-                        let renderer = Renderer::new(
+                        let mut renderer = Renderer::new(
                             device.clone(),
                             RendererConfig {
                                 width: cfg.width,
@@ -400,12 +470,17 @@ fn run_windowed(cfg: &Config) -> Result<(), String> {
                             },
                         )
                         .map_err(rerr)?;
+                        let focus = match level_for_handler.borrow_mut().take() {
+                            Some(assets) => Some(upload_level(&mut renderer, &assets)?),
+                            None => None,
+                        };
                         Ok(WindowedState {
                             surface,
                             device,
                             renderer,
                             start: Instant::now(),
                             frames_done: 0,
+                            focus,
                         })
                     })();
                     match result {
@@ -445,7 +520,10 @@ fn run_windowed(cfg: &Config) -> Result<(), String> {
                         return Flow::Continue;
                     };
                     let t = st.start.elapsed().as_secs_f32();
-                    animate_default_views(st.renderer.views_mut(), t);
+                    match st.focus {
+                        Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
+                        None => animate_default_views(st.renderer.views_mut(), t),
+                    }
                     let frame = match st.device.acquire_frame(&st.surface) {
                         Ok(f) => f,
                         Err(RhiError::SurfaceUnavailable) => {
@@ -518,12 +596,33 @@ fn main() {
     println!(
         "root: {} ({})",
         cfg.root,
-        if root_exists { "exists" } else { "missing (assets not loaded in this spike)" }
+        if root_exists { "exists" } else { "missing" }
     );
-    let result = if cfg.headless {
-        run_headless(&cfg)
+
+    // Real game data: decoded once on CPU here, uploaded to the GPU when the
+    // renderer is created. `--test-scene` (or any load failure) keeps the
+    // procedural cube test scene.
+    let mut assets: Option<Arc<level::LevelAssets>> = None;
+    if cfg.test_scene {
+        println!("level: --test-scene — rendering the procedural test scene");
     } else {
-        run_windowed(&cfg)
+        match level::load(&cfg.root, cfg.level.as_deref()) {
+            Ok(loaded) => {
+                for line in &loaded.report {
+                    println!("  {line}");
+                }
+                assets = Some(Arc::new(loaded));
+            }
+            Err(e) => {
+                log::warn!("level not loaded ({e}); rendering the procedural test scene");
+                println!("level: not loaded ({e}) — rendering the procedural test scene");
+            }
+        }
+    }
+    let result = if cfg.headless {
+        run_headless(&cfg, assets)
+    } else {
+        run_windowed(&cfg, assets)
     };
     if let Err(e) = result {
         eprintln!("fatal: {e}");

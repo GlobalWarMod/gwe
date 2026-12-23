@@ -188,31 +188,70 @@ pub fn default_views(_primary: (u32, u32)) -> Vec<RenderView> {
     ]
 }
 
-/// Animate the default views for the given time (seconds): primary orbits the
-/// scene, scope lens orbits closer with its own angle/FOV, rear view watches
-/// from the opposite side.
+/// Animate the default views around the default focus (test scene: the cube
+/// cluster at the origin) for the given time in seconds.
 pub fn animate_default_views(views: &mut [RenderView], time_s: f32) {
-    let center = Vec3::new(0.0, 1.2, 0.0);
+    animate_views(views, crate::world::ViewFocus::default(), time_s);
+}
+
+/// Orbit radius / height of the default views, as fractions of the scene radius.
+const PRIMARY_ORBIT: f32 = 0.72;
+const PRIMARY_HEIGHT: f32 = 0.11;
+const SCOPE_ORBIT: f32 = 0.42;
+const SCOPE_HEIGHT: f32 = 0.09;
+const REAR_ORBIT: f32 = 0.85;
+const REAR_HEIGHT: f32 = 0.20;
+
+/// Places all default views around `focus` and animates them for the given
+/// time (seconds): primary orbits the scene, scope lens orbits closer with a
+/// narrow FOV, rear view watches from the opposite side.
+///
+/// The layout is the same for the test scene and for real levels — only the
+/// focus point/radius change, so near/far planes and orbit distances scale
+/// with the scene size.
+pub fn animate_views(views: &mut [RenderView], focus: crate::world::ViewFocus, time_s: f32) {
+    let center = focus.center;
+    let r = focus.radius.max(1.0);
+    let near = (r * 0.002).max(0.05);
+    let far = (r * 12.0).max(300.0);
     if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::PRIMARY) {
         let a = time_s * 0.32;
-        let r = 8.5;
-        v.camera.position = Vec3::new(a.cos() * r, 2.6 + (time_s * 0.5).sin() * 0.5, a.sin() * r);
+        let orbit = r * PRIMARY_ORBIT;
+        v.camera.position = Vec3::new(
+            center.x + a.cos() * orbit,
+            center.y + r * PRIMARY_HEIGHT + (time_s * 0.5).sin() * r * 0.04,
+            center.z + a.sin() * orbit,
+        );
         v.camera.target = center;
         v.camera.fov_y_deg = 58.0;
+        v.camera.near = near;
+        v.camera.far = far;
     }
     if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::SCOPE_LENS) {
         let a = -time_s * 0.55 + 1.1;
-        let r = 4.6;
-        v.camera.position = Vec3::new(a.cos() * r, 2.2 + (time_s * 0.8).sin() * 0.3, a.sin() * r);
+        let orbit = r * SCOPE_ORBIT;
+        v.camera.position = Vec3::new(
+            center.x + a.cos() * orbit,
+            center.y + r * SCOPE_HEIGHT + (time_s * 0.8).sin() * r * 0.03,
+            center.z + a.sin() * orbit,
+        );
         v.camera.target = center;
         // Narrow FOV * zoom => clear magnified 3D scope image.
         v.camera.fov_y_deg = 24.0;
+        v.camera.near = near;
+        v.camera.far = far;
     }
     if let Some(v) = views.iter_mut().find(|v| v.id == ViewId::REAR_VIEW) {
         let a = time_s * 0.32 + std::f32::consts::PI;
-        let r = 9.5;
-        v.camera.position = Vec3::new(a.cos() * r, 3.2, a.sin() * r);
+        let orbit = r * REAR_ORBIT;
+        v.camera.position = Vec3::new(
+            center.x + a.cos() * orbit,
+            center.y + r * REAR_HEIGHT,
+            center.z + a.sin() * orbit,
+        );
         v.camera.target = center;
         v.camera.fov_y_deg = 68.0;
+        v.camera.near = near;
+        v.camera.far = far;
     }
 }
