@@ -25,15 +25,27 @@ use crate::scene::{
     checker_texture_rgba8, cube_mesh, ground_transform, scene_objects, DEPTH_FORMAT,
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
-use crate::shaders::{QUAD_WGSL, SCENE_WGSL, SKINNED_WGSL, WORLD_WGSL};
+use crate::environment::Environment;
+use crate::shaders::{
+    scene_wgsl, skinned_batch_wgsl, skinned_wgsl, world_wgsl, QUAD_WGSL, UI_WGSL,
+};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };
+use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{MaterialBatch, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS};
 
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
+/// Stride of one per-instance record in the batched skinned instance storage
+/// buffer (`model: mat4` + `tint: vec4` = 80 bytes, matches WGSL
+/// `BatchInstance`).
+const SKIN_INSTANCE_STRIDE: usize = 80;
+/// Size of the shared environment uniform (`EnvironmentUniform`).
+const ENV_UNIFORM_BYTES: u64 = 64;
+/// Size of the per-view batch skinned uniform (`view_proj` + `bones` vec4).
+const SKIN_BATCH_UNIFORM_BYTES: u64 = 80;
 /// Clear colour of every view (near-black blue).
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 
@@ -54,6 +66,8 @@ pub enum ViewPass {
     Scene { view_index: usize },
     Composite { format: Format },
     Present { format: Format },
+    /// UI overlay pass of the Primary view (after Composite, no depth).
+    Ui { format: Format },
 }
 
 /// Per-frame execution report.
@@ -79,8 +93,9 @@ pub struct FrameReport {
     /// Draw calls issued by this frame (all active views, compositing and the
     /// present blit included).
     pub draw_calls: u32,
+    /// Draw calls issued by the UI pass of this frame (subset of `draw_calls`).
+    pub ui_draw_calls: u32,
 }
-
 #[derive(Clone, Debug)]
 pub struct ViewStats {
     pub id: ViewId,
@@ -247,7 +262,75 @@ struct SkinnedGpu {
     /// `bones * SKIN_MATRIX_BYTES` bytes).
     palettes: Vec<Buffer>,
     /// Per-instance group 1 bind groups (uniform + palette).
+    /// Per-instance group 1 bind groups (uniform + palette).
     instance_bind_groups: Vec<BindGroup>,
+
+    // --- batched (one draw call) skinned instances ----------------------
+    /// Per-view group 0 uniforms (`view_proj` + palette stride, 80 bytes).
+    batch_uniforms: Vec<Buffer>,
+    /// Per-view group 0 bind groups of the batch pipeline.
+    batch_view_bind_groups: Vec<BindGroup>,
+    /// Single storage buffer of per-instance `model + tint` (80 bytes each).
+    batch_instances: Option<Buffer>,
+    /// Single storage buffer of all bone palettes (contiguous per instance).
+    batch_palettes: Option<Buffer>,
+    /// Group 1 bind group of the batch pipeline (instances + palettes).
+    batch_bind_group: Option<BindGroup>,
+    /// Allocated capacities in bytes of the two batch storage buffers.
+    batch_instances_cap: u64,
+    batch_palettes_cap: u64,
+    /// Number of instances currently in the batch (0 = batch disabled).
+    batch_instances_count: u32,
+    /// Reused CPU staging buffers (no per-frame allocations after warm-up).
+    batch_instances_staging: Vec<u8>,
+    batch_palettes_staging: Vec<u8>,
+}
+
+/// One uploaded UI texture kept alive alongside its group 0 bind group.
+struct UiTextureGpu {
+    #[allow(dead_code)]
+    texture: TextureResource,
+}
+
+/// GPU side of the UI pass: uploaded textures, per-texture bind groups,
+/// persistent vertex/index buffers (grown only when needed) and the resolved
+/// draw list of the current frame.
+struct UiGpu {
+    textures: Vec<UiTextureGpu>,
+    texture_bind_groups: Vec<BindGroup>,
+    vb: Option<Buffer>,
+    vb_cap: u64,
+    ib: Option<Buffer>,
+    ib_cap: u64,
+    /// CPU staging reused across updates (never reallocated for equal sizes).
+    vb_staging: Vec<u8>,
+    ib_staging: Vec<u8>,
+    /// Resolved draw commands of the current frame.
+    frame: Option<UiGpuFrame>,
+}
+
+struct UiGpuFrame {
+    #[allow(dead_code)]
+    vertex_count: u32,
+    #[allow(dead_code)]
+    index_count: u32,
+    cmds: Vec<UiDrawCmd>,
+}
+
+impl UiGpu {
+    fn new() -> Self {
+        Self {
+            textures: Vec::new(),
+            texture_bind_groups: Vec::new(),
+            vb: None,
+            vb_cap: 0,
+            ib: None,
+            ib_cap: 0,
+            vb_staging: Vec::new(),
+            ib_staging: Vec::new(),
+            frame: None,
+        }
+    }
 }
 
 struct ViewEncoded {
@@ -311,8 +394,24 @@ pub struct Renderer {
     skin_layout: BindGroupLayout,
     /// Pipeline of skinned meshes (GPU vertex skinning, 4 influences).
     skin_pipeline: Pipeline,
+    /// Layout group 0 of the batched skinned pipeline (per-view uniform +
+    /// texture + sampler + environment).
+    skin_batch_layout: BindGroupLayout,
+    /// Layout group 1 of the batched skinned pipeline (two storage buffers).
+    skin_batch_storage_layout: BindGroupLayout,
+    /// Batched skinned pipeline (all instances of a mesh in one draw call).
+    skin_batch_pipeline: Pipeline,
     world_sampler: Sampler,
     quad_pipelines: HashMap<Format, Pipeline>,
+    /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
+    env_buffer: Buffer,
+    environment: Environment,
+    /// UI overlay pipeline (pixel-space quads, alpha blended, no depth).
+    ui_pipeline: Pipeline,
+    /// 16-byte UI viewport uniform holding the primary target size.
+    ui_uniform: Buffer,
+    /// GPU state of the UI pass.
+    ui: UiGpu,
 
     /// Optional static world geometry (real level) drawn in every view.
     world: Option<WorldGpu>,
@@ -327,6 +426,11 @@ pub struct Renderer {
     pool: TransientPool,
     frame_index: u64,
     acc: Acc,
+    /// Whether multiple active views are encoded in parallel (default true
+    /// when the device reports `parallel_encoding`).
+    parallel_encode: bool,
+    /// Rayon pool sized to the view count (never spawns one thread per core).
+    encode_pool: Option<rayon::ThreadPool>,
 
     // --- profiling (GPU timestamps + zone names) ---------------------------
     /// GPU timestamp timers; `None` when the profiler is off, the mode has no
@@ -345,6 +449,9 @@ pub struct Renderer {
     gpu_masks: VecDeque<Vec<bool>>,
     /// Frames between `resolve_gpu_timers` and the marks we get back.
     gpu_lag: usize,
+    /// Draw calls recorded in the previous frame; used by the adaptive
+    /// parallel-encoding heuristic (parallel pays off only for heavy scenes).
+    last_draw_hint: u32,
 }
 
 fn px_rect_ndc(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32) -> [f32; 4] {
@@ -362,6 +469,13 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+/// Grows a persistent GPU buffer capacity: doubles the current capacity and
+/// never returns less than `needed`, rounded up to a 16-byte multiple.
+fn grow_capacity(needed: u64, current: u64) -> u64 {
+    let next = current.saturating_mul(2).max(needed).max(16);
+    next.next_multiple_of(16)
 }
 
 impl Renderer {
@@ -393,7 +507,33 @@ impl Renderer {
                 ],
             })
         };
-        let scene_layout = make_layout("scene-layout")?;
+        // Scene group 0: per-object uniform, albedo texture + sampler, and the
+        // shared environment uniform (binding 3).
+        let scene_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "scene-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
+        })?;
         let quad_layout = make_layout("quad-layout")?;
 
         // World geometry: group 0 = per-view `view_proj + model` uniform,
@@ -402,11 +542,18 @@ impl Renderer {
         // many material batches that only swap group 1.
         let world_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "world-layout".to_string(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::UniformBuffer,
-            }],
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
         })?;
         let world_texture_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "world-texture-layout".to_string(),
@@ -442,11 +589,75 @@ impl Renderer {
                 },
             ],
         })?;
+        // Batched skinning: group 0 = per-view uniform (view_proj + bones) +
+        // albedo texture + sampler + environment; group 1 = two read-only
+        // storage buffers (instances + palettes).
+        let skin_batch_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "skin-batch-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
+        })?;
+        let skin_batch_storage_layout =
+            device.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "skin-batch-storage-layout".to_string(),
+                entries: vec![
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::VERTEX,
+                        ty: BindingType::StorageBufferReadOnly,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::VERTEX,
+                        ty: BindingType::StorageBufferReadOnly,
+                    },
+                ],
+            })?;
+
+        // Shared environment uniform (Lambert sun + ambient + fog), written
+        // once with the default look and updated via `set_environment`.
+        let env_buffer = device.create_buffer(&BufferDesc::new(
+            "environment",
+            ENV_UNIFORM_BYTES,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(&env_buffer, 0, &f32_bytes(&Environment::default().pack()));
+        // UI viewport uniform: physical pixel size of the Primary target.
+        let ui_uniform = device.create_buffer(&BufferDesc::new(
+            "ui-viewport",
+            16,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(
+            &ui_uniform,
+            0,
+            &f32_bytes(&[primary_size.0 as f32, primary_size.1 as f32, 0.0, 0.0]),
+        );
 
         // --- shaders --------------------------------------------------------
         let scene_shader: Shader = device.create_shader(&ShaderDesc {
             label: "scene.wgsl".to_string(),
-            source: ShaderSource::Wgsl(SCENE_WGSL.to_string()),
+            source: ShaderSource::Wgsl(scene_wgsl()),
         })?;
         let quad_shader = device.create_shader(&ShaderDesc {
             label: "quad.wgsl".to_string(),
@@ -454,11 +665,19 @@ impl Renderer {
         })?;
         let skin_shader = device.create_shader(&ShaderDesc {
             label: "skinned.wgsl".to_string(),
-            source: ShaderSource::Wgsl(SKINNED_WGSL.to_string()),
+            source: ShaderSource::Wgsl(skinned_wgsl()),
         })?;
         let world_shader = device.create_shader(&ShaderDesc {
             label: "world.wgsl".to_string(),
-            source: ShaderSource::Wgsl(WORLD_WGSL.to_string()),
+            source: ShaderSource::Wgsl(world_wgsl()),
+        })?;
+        let skin_batch_shader = device.create_shader(&ShaderDesc {
+            label: "skinned-batch.wgsl".to_string(),
+            source: ShaderSource::Wgsl(skinned_batch_wgsl()),
+        })?;
+        let ui_shader = device.create_shader(&ShaderDesc {
+            label: "ui.wgsl".to_string(),
+            source: ShaderSource::Wgsl(UI_WGSL.to_string()),
         })?;
 
         // --- scene pipeline -------------------------------------------------
@@ -655,6 +874,113 @@ impl Renderer {
             }),
         })?;
 
+        // --- batched skinned pipeline (one draw call for all instances) ------
+        let skin_batch_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "skin-batch-pipeline".to_string(),
+            layout: vec![
+                skin_batch_layout.clone(),
+                skin_batch_storage_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: skin_batch_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: skin_batch_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: OFFSCREEN_COLOR_FORMAT,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
+        // --- UI pipeline (pixel-space quads, straight alpha, no depth) --------
+        let ui_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "ui-pipeline".to_string(),
+            layout: vec![quad_layout.clone()],
+            vertex: VertexState {
+                shader: ui_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: UI_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 8,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 16,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: ui_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: OFFSCREEN_COLOR_FORMAT,
+                    blend: BlendMode::AlphaBlend,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        })?;
+
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering; works for any texture size (not only powers of two).
         let world_sampler = device.create_sampler(&SamplerDesc {
@@ -761,6 +1087,14 @@ impl Renderer {
                             binding: 2,
                             resource: BindingResource::Sampler(sampler.clone()),
                         },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: env_buffer.clone(),
+                                offset: 0,
+                                size: ENV_UNIFORM_BYTES,
+                            },
+                        },
                     ],
                 })?;
                 objs.push(ObjectGpu { uniform, bind_group });
@@ -847,6 +1181,12 @@ impl Renderer {
                     start_mark: base + 1,
                     mask_slot: i,
                 });
+                gpu_slots.push(GpuPassSlot {
+                    view: view.name.clone(),
+                    pass: "Ui",
+                    start_mark: base + 2,
+                    mask_slot: i,
+                });
             }
         }
         let present_mark_base = views.len() as u32 * GPU_SLOTS_PER_VIEW;
@@ -905,6 +1245,17 @@ impl Renderer {
             );
         }
 
+        // Parallel view encoding: one worker per view, never one per core.
+        let parallel_encode = device.capabilities().parallel_encoding;
+        let encode_pool = if parallel_encode && views.len() > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(views.len())
+                .thread_name(|i| format!("gwe-encode-{i}"))
+                .build()
+                .ok()
+        } else {
+            None
+        };
         Ok(Self {
             device,
             views,
@@ -923,8 +1274,16 @@ impl Renderer {
             world_pipeline,
             skin_layout,
             skin_pipeline,
+            skin_batch_layout,
+            skin_batch_storage_layout,
+            skin_batch_pipeline,
             world_sampler,
             quad_pipelines,
+            env_buffer,
+            environment: Environment::default(),
+            ui_pipeline,
+            ui_uniform,
+            ui: UiGpu::new(),
             world: None,
             skinned: None,
             view_targets,
@@ -935,6 +1294,9 @@ impl Renderer {
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
+            parallel_encode,
+            encode_pool,
+            last_draw_hint: 0,
             gpu_timers,
             gpu_slots,
             gpu_acc,
@@ -1127,14 +1489,24 @@ impl Renderer {
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("view{vi}-world-bg"),
                 layout: self.world_layout.clone(),
-                entries: vec![BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: uniform.clone(),
-                        offset: 0,
-                        size: 128,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: 128,
+                        },
                     },
-                }],
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
+                        },
+                    },
+                ],
             })?;
             uniforms.push(uniform);
             view_bind_groups.push(bind_group);
@@ -1282,10 +1654,61 @@ impl Renderer {
                         binding: 2,
                         resource: BindingResource::Sampler(self.world_sampler.clone()),
                     },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
+                        },
+                    },
                 ],
             })?;
             view_uniforms.push(uniform);
             view_bind_groups.push(bind_group);
+        }
+
+        // --- batched pipeline group 0 (view uniform + texture + env) --------
+        let mut batch_uniforms = Vec::with_capacity(self.views.len());
+        let mut batch_view_bind_groups = Vec::with_capacity(self.views.len());
+        for vi in 0..self.views.len() {
+            let uniform = self.device.create_buffer(&BufferDesc::new(
+                &format!("view{vi}-skin-batch-uniform"),
+                SKIN_BATCH_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("view{vi}-skin-batch-bg0"),
+                layout: self.skin_batch_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: SKIN_BATCH_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.world_sampler.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
+                        },
+                    },
+                ],
+            })?;
+            batch_uniforms.push(uniform);
+            batch_view_bind_groups.push(bind_group);
         }
 
         let stats = SkinnedStats {
@@ -1320,6 +1743,16 @@ impl Renderer {
             instance_uniforms: Vec::new(),
             palettes: Vec::new(),
             instance_bind_groups: Vec::new(),
+            batch_uniforms,
+            batch_view_bind_groups,
+            batch_instances: None,
+            batch_palettes: None,
+            batch_bind_group: None,
+            batch_instances_cap: 0,
+            batch_palettes_cap: 0,
+            batch_instances_count: 0,
+            batch_instances_staging: Vec::new(),
+            batch_palettes_staging: Vec::new(),
         });
         Ok(stats)
     }
@@ -1442,10 +1875,327 @@ impl Renderer {
             indices: s.index_count,
             triangles: s.index_count / 3,
             bones: s.bones,
-            instances: s.palettes.len() as u32,
+            instances: s.palettes.len() as u32 + s.batch_instances_count,
             texture_width: s.texture_width,
             texture_height: s.texture_height,
         })
+    }
+
+    /// Uploads the per-instance data for the batched skinned path: all
+    /// instances of the mesh set by [`Renderer::set_skinned_mesh`] are drawn
+    /// with a single draw call (see [`Renderer::set_skinned_batch`]).
+    ///
+    /// The palettes of all instances live in one read-only storage buffer
+    /// (`bones * 64` bytes per instance, contiguous) and the instance
+    /// transforms/tints in a second one (80 bytes per instance). Both buffers
+    /// and their bind group are reused across frames and only grow when the
+    /// instance count exceeds their capacity; the CPU staging buffers are
+    /// reused as well, so steady-state updates allocate nothing. An empty
+    /// slice disables the batch (the mesh stays uploaded).
+    pub fn set_skinned_batch(
+        &mut self,
+        instances: &[SkinnedInstance<'_>],
+    ) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/skinned_batch_update");
+        let Some(skinned) = self.skinned.as_mut() else {
+            return Err(RhiError::Backend(
+                "set_skinned_batch: no skinned mesh uploaded".to_string(),
+            ));
+        };
+        for (i, inst) in instances.iter().enumerate() {
+            if inst.skin.len() > SKIN_MAX_BONES {
+                return Err(RhiError::Backend(format!(
+                    "skinned batch instance {i} has {} palette matrices, the limit is {SKIN_MAX_BONES}",
+                    inst.skin.len()
+                )));
+            }
+        }
+        let n = instances.len();
+        if n == 0 {
+            skinned.batch_instances_count = 0;
+            return Ok(());
+        }
+        let bones = skinned.bones as usize;
+        let needed_instances = (n * SKIN_INSTANCE_STRIDE) as u64;
+        let needed_palettes = (n * bones * SKIN_MATRIX_BYTES) as u64;
+
+        let need_new_instances =
+            skinned.batch_instances.is_none() || skinned.batch_instances_cap < needed_instances;
+        let need_new_palettes =
+            skinned.batch_palettes.is_none() || skinned.batch_palettes_cap < needed_palettes;
+        if need_new_instances {
+            let cap = grow_capacity(needed_instances, skinned.batch_instances_cap);
+            skinned.batch_instances = Some(self.device.create_buffer(&BufferDesc::new(
+                "skin-batch-instances",
+                cap,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))?);
+            skinned.batch_instances_cap = cap;
+        }
+        if need_new_palettes {
+            let cap = grow_capacity(needed_palettes, skinned.batch_palettes_cap);
+            skinned.batch_palettes = Some(self.device.create_buffer(&BufferDesc::new(
+                "skin-batch-palettes",
+                cap,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))?);
+            skinned.batch_palettes_cap = cap;
+        }
+        if need_new_instances || need_new_palettes || skinned.batch_bind_group.is_none() {
+            let instances_buf = skinned.batch_instances.as_ref().unwrap().clone();
+            let palettes_buf = skinned.batch_palettes.as_ref().unwrap().clone();
+            let instances_size = skinned.batch_instances_cap;
+            let palettes_size = skinned.batch_palettes_cap;
+            skinned.batch_bind_group = Some(self.device.create_bind_group(&BindGroupDesc {
+                label: "skin-batch-bg1".to_string(),
+                layout: self.skin_batch_storage_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::StorageBuffer {
+                            buffer: instances_buf,
+                            offset: 0,
+                            size: instances_size,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::StorageBuffer {
+                            buffer: palettes_buf,
+                            offset: 0,
+                            size: palettes_size,
+                        },
+                    },
+                ],
+            })?);
+        }
+
+        // Fill the reusable staging buffers and upload each storage buffer
+        // with a single write.
+        skinned.batch_instances_staging.clear();
+        skinned.batch_palettes_staging.clear();
+        for inst in instances {
+            for c in inst.model.to_cols_array() {
+                skinned
+                    .batch_instances_staging
+                    .extend_from_slice(&c.to_le_bytes());
+            }
+            for c in inst.tint {
+                skinned
+                    .batch_instances_staging
+                    .extend_from_slice(&c.to_le_bytes());
+            }
+            for b in 0..bones {
+                let cols = inst
+                    .skin
+                    .get(b)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY)
+                    .to_cols_array();
+                for c in cols {
+                    skinned
+                        .batch_palettes_staging
+                        .extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        self.device.write_buffer(
+            skinned.batch_instances.as_ref().unwrap(),
+            0,
+            &skinned.batch_instances_staging,
+        );
+        self.device.write_buffer(
+            skinned.batch_palettes.as_ref().unwrap(),
+            0,
+            &skinned.batch_palettes_staging,
+        );
+        skinned.batch_instances_count = n as u32;
+        Ok(())
+    }
+
+    /// Sets the world lighting/atmosphere uniform used by all scene shaders
+    /// (world mesh, test scene, skinned NPCs). Takes effect on the next
+    /// frame; [`Environment::default`] is applied at construction.
+    pub fn set_environment(&mut self, env: Environment) {
+        self.environment = env;
+        self.device
+            .write_buffer(&self.env_buffer, 0, &f32_bytes(&env.pack()));
+    }
+
+    /// Environment currently applied to the scene shaders.
+    pub fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    /// Enables/disables parallel encoding of active views (default: enabled
+    /// when the device reports `parallel_encoding`). Exposed for benchmarks
+    /// and deterministic debugging.
+    pub fn set_parallel_encoding(&mut self, enabled: bool) {
+        self.parallel_encode = enabled;
+    }
+
+    /// Uploads the UI texture set (RGBA8, same layout as world textures).
+    /// [`UiBatch::texture`] indexes into this list. Replaces any previously
+    /// uploaded UI textures; the current UI frame is dropped if it referenced
+    /// textures that no longer exist. An empty list clears them.
+    pub fn set_ui_textures(&mut self, textures: Vec<WorldTexture>) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/ui_upload");
+        for (i, t) in textures.iter().enumerate() {
+            if !t.is_valid() {
+                return Err(RhiError::Backend(format!(
+                    "ui texture {i} is invalid: {}x{} with {} bytes",
+                    t.width,
+                    t.height,
+                    t.rgba8.len()
+                )));
+            }
+        }
+        let mut gpus: Vec<UiTextureGpu> = Vec::with_capacity(textures.len());
+        let mut bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
+        for (i, t) in textures.iter().enumerate() {
+            let tex = self.device.create_texture_with_data(
+                &TextureDesc::new(
+                    &format!("ui-texture-{i}"),
+                    t.width,
+                    t.height,
+                    Format::Rgba8Unorm,
+                    TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                ),
+                &t.rgba8,
+            )?;
+            let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("ui-texture-bg-{i}"),
+                layout: self.quad_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.ui_uniform.clone(),
+                            offset: 0,
+                            size: 16,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.sampler.clone()),
+                    },
+                ],
+            })?;
+            gpus.push(UiTextureGpu { texture: tex });
+            bind_groups.push(bind_group);
+        }
+        let tex_count = gpus.len();
+        self.ui.textures = gpus;
+        self.ui.texture_bind_groups = bind_groups;
+        if let Some(frame) = &self.ui.frame {
+            let max_tex = frame
+                .cmds
+                .iter()
+                .map(|c| c.texture as usize + 1)
+                .max()
+                .unwrap_or(0);
+            if max_tex > tex_count {
+                self.ui.frame = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets (or clears with `None`) the UI overlay drawn over the Primary
+    /// view in the current frame, after the scene/composite and before the
+    /// present blit. Vertices are physical pixels of the primary target
+    /// (origin top-left, +Y down); validation errors clear the frame and are
+    /// reported as `RhiError::Backend`.
+    ///
+    /// The vertex/index buffers are persistent and only reallocated when the
+    /// payload grows past their capacity; the resolved draw list is stored so
+    /// `frame()` replays it without per-frame allocations.
+    pub fn set_ui_frame(&mut self, frame: Option<UiFrame>) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/ui_frame");
+        self.ui.frame = None;
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+        if frame.is_empty() {
+            return Ok(());
+        }
+        frame
+            .validate(self.ui.textures.len())
+            .map_err(RhiError::Backend)?;
+        let cmds = frame.plan_draws(self.primary_size.0, self.primary_size.1);
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        let vertex_count = frame.vertices.len() as u32;
+        let index_count = frame.indices.len() as u32;
+
+        // Pack vertex / index data into the reusable staging buffers.
+        self.ui.vb_staging.clear();
+        self.ui
+            .vb_staging
+            .reserve(frame.vertices.len() * UI_VERTEX_STRIDE as usize);
+        for v in &frame.vertices {
+            for c in v.pos {
+                self.ui.vb_staging.extend_from_slice(&c.to_le_bytes());
+            }
+            for c in v.uv {
+                self.ui.vb_staging.extend_from_slice(&c.to_le_bytes());
+            }
+            for c in v.color {
+                self.ui.vb_staging.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        self.ui.ib_staging.clear();
+        self.ui.ib_staging.reserve(frame.indices.len() * 4);
+        for &idx in &frame.indices {
+            self.ui.ib_staging.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        let vb_need = self.ui.vb_staging.len() as u64;
+        if self.ui.vb.is_none() || self.ui.vb_cap < vb_need {
+            let cap = grow_capacity(vb_need, self.ui.vb_cap);
+            self.ui.vb = Some(self.device.create_buffer(&BufferDesc::new(
+                "ui-vb",
+                cap,
+                BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            ))?);
+            self.ui.vb_cap = cap;
+        }
+        let ib_need = self.ui.ib_staging.len() as u64;
+        if self.ui.ib.is_none() || self.ui.ib_cap < ib_need {
+            let cap = grow_capacity(ib_need, self.ui.ib_cap);
+            self.ui.ib = Some(self.device.create_buffer(&BufferDesc::new(
+                "ui-ib",
+                cap,
+                BufferUsage::INDEX | BufferUsage::COPY_DST,
+            ))?);
+            self.ui.ib_cap = cap;
+        }
+        self.device.write_buffer(
+            self.ui.vb.as_ref().unwrap(),
+            0,
+            &self.ui.vb_staging,
+        );
+        self.device.write_buffer(
+            self.ui.ib.as_ref().unwrap(),
+            0,
+            &self.ui.ib_staging,
+        );
+        self.ui.frame = Some(UiGpuFrame {
+            vertex_count,
+            index_count,
+            cmds,
+        });
+        Ok(())
+    }
+
+    /// Drops the UI frame and all uploaded UI textures.
+    pub fn clear_ui(&mut self) {
+        self.ui = UiGpu::new();
     }
 
     fn make_quad(
@@ -1525,18 +2275,34 @@ impl Renderer {
             .collect();
 
         // Parallel CPU encoding: one FrameGraph + CommandEncoder per view.
-        let results: Vec<Result<ViewEncoded, RhiError>> = if self.device.capabilities().parallel_encoding
-            && active.len() > 1
-        {
-            use rayon::prelude::*;
-            let me: &Renderer = self;
-            active
-                .par_iter()
-                .map(|&vi| me.encode_view(vi))
-                .collect()
-        } else {
-            active.iter().map(|&vi| self.encode_view(vi)).collect()
-        };
+        // The dedicated pool is sized to the view count, so at most N views
+        // are encoded concurrently (never one worker per core); each view
+        // keeps its own `render/view/<Name>/build|encode` profiler zones.
+        // Adaptive: parallel encoding wakes the pool (~30-50 us/view), so it
+        // only pays off once the recorded frame is heavy. Light scenes (a few
+        // hundred draw calls) stay sequential; from ~700 draw calls on the
+        // views are encoded concurrently on the dedicated pool.
+        const PARALLEL_ENCODE_MIN_DRAW_CALLS: u32 = 700;
+        let results: Vec<Result<ViewEncoded, RhiError>> =
+            if self.parallel_encode
+                && active.len() > 1
+                && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
+            {
+                use rayon::prelude::*;
+                let me: &Renderer = self;
+                let run = || -> Vec<Result<ViewEncoded, RhiError>> {
+                    active
+                        .par_iter()
+                        .map(|&vi| me.encode_view(vi))
+                        .collect()
+                };
+                match &self.encode_pool {
+                    Some(pool) => pool.install(run),
+                    None => run(),
+                }
+            } else {
+                active.iter().map(|&vi| self.encode_view(vi)).collect()
+            };
 
         let mut commands = Vec::with_capacity(results.len() + 1);
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
@@ -1561,6 +2327,7 @@ impl Renderer {
             }
             commands.push(encoded.commands);
         }
+        self.last_draw_hint = draw_calls;
         // Views that were skipped this frame (frame_interval).
         for v in &self.views {
             if !view_stats.iter().any(|s| s.id == v.id) {
@@ -1666,6 +2433,11 @@ impl Renderer {
         self.acc.submit_ms_sum += submit_ms;
         self.acc.draw_calls_sum += draw_calls as u64;
 
+        let ui_draw_calls = if active.contains(&0) {
+            self.ui.frame.as_ref().map_or(0, |f| f.cmds.len() as u32)
+        } else {
+            0
+        };
         let report = FrameReport {
             frame_index,
             cpu_ms,
@@ -1674,6 +2446,7 @@ impl Renderer {
             views: view_stats,
             gpu_frame_ms,
             draw_calls,
+            ui_draw_calls,
         };
         log::debug!(
             "frame {}: cpu {:.3} ms (max view chain {:.3} ms), submit {:.3} ms, {} draw calls",
@@ -1823,6 +2596,23 @@ impl Renderer {
                     format: OFFSCREEN_COLOR_FORMAT,
                 },
             });
+            // Primary: UI overlay drawn on top of the composited image.
+            if self.ui.frame.is_some() {
+                fg.add_pass(PassNode {
+                    name: "primary-ui".to_string(),
+                    color: Some(PassAttachment {
+                        resource: color,
+                        load: AttachmentLoad::Load,
+                        store: PassStore::Store,
+                    }),
+                    depth: None,
+                    reads: Vec::new(),
+                    writes: vec![color],
+                    payload: ViewPass::Ui {
+                        format: OFFSCREEN_COLOR_FORMAT,
+                    },
+                });
+            }
         }
         let sched = fg.schedule();
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1861,6 +2651,14 @@ impl Renderer {
                     data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
                     data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
                 }
+                self.device.write_buffer(uniform, 0, &data);
+            }
+            if let Some(uniform) = skin.batch_uniforms.get(view_index) {
+                let mut data = [0u8; SKIN_BATCH_UNIFORM_BYTES as usize];
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+                }
+                data[64..68].copy_from_slice(&skin.bones.to_le_bytes());
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
@@ -1909,9 +2707,17 @@ impl Renderer {
             if skin.view_bind_groups.get(view_index).is_some() {
                 n = n.saturating_add(skin.instance_bind_groups.len() as u32);
             }
+            if skin.batch_view_bind_groups.get(view_index).is_some()
+                && skin.batch_instances_count > 0
+            {
+                n = n.saturating_add(1);
+            }
         }
         if view_index == 0 {
             n = n.saturating_add(self.insert_quads.len() as u32);
+            if let Some(ui) = &self.ui.frame {
+                n = n.saturating_add(ui.cmds.len() as u32);
+            }
         }
         n
     }
@@ -2035,6 +2841,9 @@ impl Renderer {
                     let format = *format;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_present(pe, format));
                 }
+                ViewPass::Ui { format: _ } => {
+                    encoder.begin_render_pass(&desc, &mut |pe| self.record_ui(pe));
+                }
             }
 
             // Release transients whose lifetime ends here.
@@ -2106,7 +2915,58 @@ impl Renderer {
                         pe.draw_indexed(0..skin.index_count, 0, 0..1);
                     }
                 }
+            if skin.batch_instances_count > 0 {
+                if let (Some(bg0), Some(bg1)) = (
+                    skin.batch_view_bind_groups.get(view_index),
+                    skin.batch_bind_group.as_ref(),
+                ) {
+                    pe.set_pipeline(&self.skin_batch_pipeline);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    pe.set_bind_group(1, bg1, &[]);
+                    // One draw call for all instances of the mesh.
+                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
+                }
             }
+            }
+        }
+    }
+
+    /// Records the UI overlay pass: one draw per resolved batch/clip piece,
+    /// switching the group 0 bind group only when the texture changes and
+    /// applying the scissor rectangle for clipped pieces.
+    fn record_ui(&self, pe: &mut dyn RenderPassEncoder) {
+        let Some(frame) = self.ui.frame.as_ref() else {
+            return;
+        };
+        let (Some(vb), Some(ib)) = (self.ui.vb.as_ref(), self.ui.ib.as_ref()) else {
+            return;
+        };
+        pe.set_pipeline(&self.ui_pipeline);
+        pe.set_vertex_buffer(0, vb, 0);
+        pe.set_index_buffer(ib, IndexFormat::Uint32, 0);
+        let full = [0u32, 0u32, self.primary_size.0, self.primary_size.1];
+        let mut bound_texture = u32::MAX;
+        let mut bound_scissor = full;
+        for cmd in &frame.cmds {
+            let Some(bg) = self.ui.texture_bind_groups.get(cmd.texture as usize) else {
+                continue;
+            };
+            if cmd.texture != bound_texture {
+                pe.set_bind_group(0, bg, &[]);
+                bound_texture = cmd.texture;
+            }
+            let want = cmd.scissor.unwrap_or(full);
+            if want != bound_scissor {
+                pe.set_scissor_rect(want[0], want[1], want[2], want[3]);
+                bound_scissor = want;
+            }
+            pe.draw_indexed(
+                cmd.index_start..cmd.index_start + cmd.index_count,
+                0,
+                0..1,
+            );
         }
     }
 

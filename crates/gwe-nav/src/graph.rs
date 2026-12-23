@@ -14,7 +14,9 @@
 
 use std::sync::OnceLock;
 
+use crate::components::{strong_components, weak_components, ComponentIndex};
 use crate::error::NavError;
+use crate::filter::{LinkInfo, NodeFilter, PreparedSteep, SteepStats, SteepThreshold};
 
 /// Node id inside a [`NavGraph`] — the index of the vertex in `level.ai`, the
 /// same numbering X-Ray uses for `CLevelGraph` and `level.game`/patrol data.
@@ -146,14 +148,17 @@ pub struct NodeDef {
 
 /// One vertex of the AI graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Node {
-    pos: [f32; 3],
+pub(crate) struct Node {
+    pub(crate) pos: [f32; 3],
     /// Valid links packed to the front; `links[degree..]` are `INVALID_NODE`.
-    links: [NodeId; MAX_LINKS],
-    cover_high: u16,
-    cover_low: u16,
-    plane: u16,
-    degree: u8,
+    pub(crate) links: [NodeId; MAX_LINKS],
+    pub(crate) cover_high: u16,
+    pub(crate) cover_low: u16,
+    pub(crate) plane: u16,
+    pub(crate) degree: u8,
+    /// Bit `i` is set when the link in slot `i` is steep under
+    /// [`SteepThreshold::DEFAULT`]; computed once at graph construction.
+    pub(crate) steep_mask: u8,
 }
 
 /// Link packing of the node records we understand.
@@ -274,10 +279,14 @@ pub struct NavGraph {
     row_length: u32,
     /// `m_column_length` of X-Ray (cells along x).
     column_length: u32,
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     stats: NavGraphStats,
     grid_info: GridInfo,
     grid: OnceLock<GridIndex>,
+    /// Weak (undirected) connected component per node.
+    weak: OnceLock<ComponentIndex>,
+    /// Strong (directed) connected component per node.
+    strong: OnceLock<ComponentIndex>,
 }
 
 // --- little-endian readers -------------------------------------------------
@@ -330,6 +339,7 @@ impl NavGraph {
     pub fn parse_level_ai(bytes: &[u8]) -> Result<NavGraph, NavError> {
         let graph = NavGraph::parse_level_ai_lazy(bytes)?;
         graph.ensure_grid();
+        graph.ensure_components();
         Ok(graph)
     }
 
@@ -359,7 +369,9 @@ impl NavGraph {
 
         let cell = header.cell_size;
         if !cell.is_finite() || cell <= 0.0 {
-            return Err(NavError::InvalidHeader("cell size must be finite and positive"));
+            return Err(NavError::InvalidHeader(
+                "cell size must be finite and positive",
+            ));
         }
         if !header.cell_size_y.is_finite() || header.cell_size_y <= 0.0 {
             return Err(NavError::InvalidHeader(
@@ -373,7 +385,8 @@ impl NavGraph {
         }
         // X-Ray: m_row_length / m_column_length (level_graph.cpp, Initialize).
         let row_length = ((header.aabb_max[2] - header.aabb_min[2]) / cell + EPS_L + 1.5).floor();
-        let column_length = ((header.aabb_max[0] - header.aabb_min[0]) / cell + EPS_L + 1.5).floor();
+        let column_length =
+            ((header.aabb_max[0] - header.aabb_min[0]) / cell + EPS_L + 1.5).floor();
         if !(row_length >= 1.0) || !(column_length >= 1.0) {
             return Err(NavError::InvalidHeader("degenerate AABB for the cell size"));
         }
@@ -428,9 +441,11 @@ impl NavGraph {
                 cover_low,
                 plane,
                 degree,
+                steep_mask: 0,
             });
         }
 
+        fill_steep_masks(&mut nodes);
         let grid_info = plan_grid(&nodes, cell);
         Ok(NavGraph {
             header,
@@ -440,6 +455,8 @@ impl NavGraph {
             stats,
             grid_info,
             grid: OnceLock::new(),
+            weak: OnceLock::new(),
+            strong: OnceLock::new(),
         })
     }
 
@@ -462,7 +479,9 @@ impl NavGraph {
             return Err(NavError::TooManyNodes(defs.len() as u32));
         }
         if !cell_size.is_finite() || cell_size <= 0.0 {
-            return Err(NavError::InvalidHeader("cell size must be finite and positive"));
+            return Err(NavError::InvalidHeader(
+                "cell size must be finite and positive",
+            ));
         }
         if !cell_size_y.is_finite() || cell_size_y <= 0.0 {
             return Err(NavError::InvalidHeader(
@@ -504,6 +523,7 @@ impl NavGraph {
                 cover_low: 0,
                 plane: 0,
                 degree,
+                steep_mask: 0,
             });
         }
         let header = NavHeader {
@@ -520,6 +540,7 @@ impl NavGraph {
         if !(row_length >= 1.0) || !(column_length >= 1.0) {
             return Err(NavError::InvalidHeader("degenerate AABB for the cell size"));
         }
+        fill_steep_masks(&mut nodes);
         let grid_info = plan_grid(&nodes, cell_size);
         let graph = NavGraph {
             header,
@@ -529,8 +550,11 @@ impl NavGraph {
             stats,
             grid_info,
             grid: OnceLock::new(),
+            weak: OnceLock::new(),
+            strong: OnceLock::new(),
         };
         graph.ensure_grid();
+        graph.ensure_components();
         Ok(graph)
     }
 
@@ -637,6 +661,232 @@ impl NavGraph {
     #[inline]
     pub fn is_valid_node(&self, id: NodeId) -> bool {
         (id as usize) < self.nodes.len()
+    }
+
+    // --- connected components ---------------------------------------------
+
+    /// Builds the weak and strong component indices if they have not been
+    /// built yet (`u32` per node each, `O(V + E)`).
+    pub fn ensure_components(&self) {
+        let _ = self.weak.get_or_init(|| weak_components(&self.nodes));
+        let _ = self.strong.get_or_init(|| strong_components(&self.nodes));
+    }
+
+    /// Weak (undirected) connected component id of a node.
+    ///
+    /// Nodes of one physical island/floor plate that are connected ignoring
+    /// link direction share the id (`0..weak_component_count()`); `None` for
+    /// an invalid node id.
+    pub fn weak_component(&self, id: NodeId) -> Option<u32> {
+        let index = self.weak.get_or_init(|| weak_components(&self.nodes));
+        index.ids.get(id as usize).copied()
+    }
+
+    /// Strong (directed) connected component id of a node: two nodes share it
+    /// only when each is reachable from the other, so different ids prove
+    /// that no directed path exists at all.
+    pub fn strong_component(&self, id: NodeId) -> Option<u32> {
+        let index = self.strong.get_or_init(|| strong_components(&self.nodes));
+        index.ids.get(id as usize).copied()
+    }
+
+    /// Number of weak components of the graph (builds the index on demand).
+    pub fn weak_component_count(&self) -> u32 {
+        self.weak.get_or_init(|| weak_components(&self.nodes)).count
+    }
+
+    /// Number of strong components of the graph (builds the index on demand).
+    pub fn strong_component_count(&self) -> u32 {
+        self.strong
+            .get_or_init(|| strong_components(&self.nodes))
+            .count
+    }
+
+    /// Reachability between two nodes on the condensation DAG of the strong
+    /// components: `Some(true)` when a directed path exists, `Some(false)`
+    /// when no directed path can exist at all, `None` for an invalid id or
+    /// when the graph has too many components for the precomputed
+    /// reachability bitsets (the A* then searches normally).
+    pub fn can_reach(&self, from: NodeId, to: NodeId) -> Option<bool> {
+        let index = self.strong.get_or_init(|| strong_components(&self.nodes));
+        let a = *index.ids.get(from as usize)?;
+        let b = *index.ids.get(to as usize)?;
+        if a == b {
+            return Some(true);
+        }
+        let reach = index.reach.as_ref()?;
+        let words = index.words;
+        let base = a as usize * words;
+        Some((reach[base + (b as usize >> 6)] >> (b & 63)) & 1 != 0)
+    }
+
+    // --- steep links ------------------------------------------------------
+
+    /// Precomputed steep-link bitmask of a node under
+    /// [`SteepThreshold::DEFAULT`]: bit `i` is set when the outgoing link in
+    /// slot `i` of [`NavGraph::node_links`] is steep (`0` for a bad id).
+    pub fn node_steep_mask(&self, id: NodeId) -> u8 {
+        self.nodes.get(id as usize).map_or(0, |n| n.steep_mask)
+    }
+
+    /// Whether the directed link `from -> to` is steep under
+    /// [`SteepThreshold::DEFAULT`].
+    ///
+    /// `false` when either id is not a node or `to` is not an outgoing link
+    /// of `from`. The default threshold was evaluated once at parse time, so
+    /// this is an O(1) bit test.
+    pub fn is_link_steep(&self, from: NodeId, to: NodeId) -> bool {
+        let Some(node) = self.nodes.get(from as usize) else {
+            return false;
+        };
+        let links = &node.links[..node.degree as usize];
+        match links.iter().position(|&l| l == to) {
+            Some(slot) => (node.steep_mask >> slot) & 1 != 0,
+            None => false,
+        }
+    }
+
+    /// Whether the directed link `from -> to` is steep under a custom
+    /// threshold; `false` when the link does not exist.
+    pub fn is_link_steep_with(&self, from: NodeId, to: NodeId, threshold: &SteepThreshold) -> bool {
+        match self.link_info(from, to, threshold) {
+            Some(info) => info.steep,
+            None => false,
+        }
+    }
+
+    /// Geometry of the directed link `from -> to` (`None` when `to` is not an
+    /// outgoing link of `from`).
+    pub fn link_info(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        threshold: &SteepThreshold,
+    ) -> Option<LinkInfo> {
+        let a = self.nodes.get(from as usize)?;
+        if !a.links[..a.degree as usize].contains(&to) {
+            return None;
+        }
+        let b = self.nodes.get(to as usize)?;
+        let dx = b.pos[0] - a.pos[0];
+        let dy = (b.pos[1] - a.pos[1]).abs();
+        let dz = b.pos[2] - a.pos[2];
+        let horizontal = (dx * dx + dz * dz).sqrt();
+        let length = (horizontal * horizontal + dy * dy).sqrt();
+        let angle_deg = dy.atan2(horizontal).to_degrees();
+        let steep = threshold.is_steep_parts(dy, horizontal);
+        Some(LinkInfo {
+            from,
+            to,
+            length,
+            dy,
+            horizontal,
+            angle_deg,
+            steep,
+        })
+    }
+
+    /// Steep-link statistics of the whole graph under `threshold` (no
+    /// allocation, one pass over the links; diagnostics and benchmarks).
+    pub fn steep_link_stats(&self, threshold: &SteepThreshold) -> SteepStats {
+        let prepared = PreparedSteep::new(threshold);
+        let max_dy = if threshold.max_dy.is_finite() && threshold.max_dy > 0.0 {
+            threshold.max_dy
+        } else {
+            f32::INFINITY
+        };
+        let max_angle = if threshold.max_angle_deg.is_finite() && threshold.max_angle_deg > 0.0 {
+            threshold.max_angle_deg
+        } else {
+            f32::INFINITY
+        };
+        let mut stats = SteepStats::default();
+        for node in &self.nodes {
+            let a = node.pos;
+            for &to in &node.links[..node.degree as usize] {
+                let b = self.nodes[to as usize].pos;
+                let dy = (b[1] - a[1]).abs();
+                let horizontal = ((b[0] - a[0]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+                let angle = dy.atan2(horizontal).to_degrees();
+                stats.links += 1;
+                if dy > max_dy {
+                    stats.steep_by_dy += 1;
+                }
+                if angle > max_angle {
+                    stats.steep_by_angle += 1;
+                }
+                if prepared.is_steep(dy, horizontal) {
+                    stats.steep += 1;
+                }
+                stats.max_dy = stats.max_dy.max(dy);
+                stats.max_angle_deg = stats.max_angle_deg.max(angle);
+            }
+        }
+        stats
+    }
+
+    /// Whether a node has links and every one of them is steep: a dead end
+    /// for non-steep routing.
+    pub(crate) fn node_steep_dead_end(
+        &self,
+        node: &Node,
+        prepared: &PreparedSteep,
+        default_mask: bool,
+    ) -> bool {
+        let degree = node.degree as usize;
+        if degree == 0 {
+            return false;
+        }
+        if default_mask {
+            let full = (1u8 << degree) - 1;
+            node.steep_mask & full == full
+        } else {
+            for &to in &node.links[..degree] {
+                if !prepared.is_steep_pos(node.pos, self.nodes[to as usize].pos) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Whether node `id` passes every criterion of `filter`.
+    #[inline]
+    pub fn node_matches(&self, id: NodeId, filter: &NodeFilter) -> bool {
+        let Some(node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        let prepared = PreparedSteep::new(&filter.steep);
+        let default_mask = filter.steep == SteepThreshold::DEFAULT;
+        self.node_matches_prepared(id, node, filter, &prepared, default_mask)
+    }
+
+    #[inline]
+    fn node_matches_prepared(
+        &self,
+        id: NodeId,
+        node: &Node,
+        filter: &NodeFilter,
+        prepared: &PreparedSteep,
+        default_mask: bool,
+    ) -> bool {
+        if !filter.matches_height(node.pos[1]) {
+            return false;
+        }
+        if let Some(plane) = filter.plane {
+            if node.plane != plane {
+                return false;
+            }
+        }
+        if let Some(component) = filter.component {
+            if self.weak_component(id) != Some(component) {
+                return false;
+            }
+        }
+        if !filter.allow_steep && self.node_steep_dead_end(node, prepared, default_mask) {
+            return false;
+        }
+        true
     }
 
     // --- spatial grid ------------------------------------------------------
@@ -777,6 +1027,353 @@ impl NavGraph {
             Some(best_id)
         }
     }
+
+    /// [`NavGraph::nearest_node`] restricted to the nodes that pass `filter`
+    /// (floor/height band, plane, component, steep policy).
+    ///
+    /// With [`NodeFilter::default`] the result is identical to
+    /// [`NavGraph::nearest_node`]. The same growing-ring grid walk is used and
+    /// it stops as soon as the remaining cells cannot hold a closer *accepted*
+    /// node; a filter that rejects everything inside `max_dist` scans every
+    /// cell in that radius. No allocation. `max_dist <= 0` or non-finite means
+    /// "no distance limit".
+    pub fn nearest_node_filtered(
+        &self,
+        point: [f32; 3],
+        max_dist: f32,
+        filter: &NodeFilter,
+    ) -> Option<NodeId> {
+        if filter.is_unfiltered() {
+            return self.nearest_node(point, max_dist);
+        }
+        if self.nodes.is_empty() || point.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let grid = self.grid.get_or_init(|| self.build_grid_index());
+        let gi = &self.grid_info;
+        let prepared = PreparedSteep::new(&filter.steep);
+        let default_mask = filter.steep == SteepThreshold::DEFAULT;
+        let limit = if max_dist.is_finite() && max_dist > 0.0 {
+            max_dist
+        } else {
+            f32::INFINITY
+        };
+        let limit_sq = limit * limit;
+        let (cx, cz) = self.cell_index(point[0], point[2]);
+        let cx = cx as i64;
+        let cz = cz as i64;
+        let nx = gi.cells_x as i64;
+        let nz = gi.cells_z as i64;
+        let cell = gi.cell_size;
+        let max_ring = (cx.max(nx - 1 - cx)).max(cz.max(nz - 1 - cz));
+
+        let mut best_sq = f32::INFINITY;
+        let mut best_id = INVALID_NODE;
+
+        let scan_cell = |ix: i64, iz: i64, mut b_sq: f32, mut b_id: NodeId| -> (f32, NodeId) {
+            if ix < 0 || iz < 0 || ix >= nx || iz >= nz {
+                return (b_sq, b_id);
+            }
+            let h = iz as usize * gi.cells_x as usize + ix as usize;
+            let start = grid.cell_start[h] as usize;
+            let end = grid.cell_start[h + 1] as usize;
+            for &id in &grid.entries[start..end] {
+                let node = &self.nodes[id as usize];
+                let dx = node.pos[0] - point[0];
+                let dy = node.pos[1] - point[1];
+                let dz = node.pos[2] - point[2];
+                let d = dx * dx + dy * dy + dz * dz;
+                if d < b_sq
+                    && d <= limit_sq
+                    && self.node_matches_prepared(id, node, filter, &prepared, default_mask)
+                {
+                    b_sq = d;
+                    b_id = id;
+                }
+            }
+            (b_sq, b_id)
+        };
+
+        let mut r = 0i64;
+        while r <= max_ring {
+            if r > 0 {
+                // Same xz lower bound as nearest_node: the outer rings cannot
+                // hold a node closer than the best accepted one.
+                let inner_x0 = gi.origin[0] + (cx - (r - 1)) as f32 * cell;
+                let inner_x1 = gi.origin[0] + (cx + r) as f32 * cell;
+                let inner_z0 = gi.origin[1] + (cz - (r - 1)) as f32 * cell;
+                let inner_z1 = gi.origin[1] + (cz + r) as f32 * cell;
+                let dx = (point[0] - inner_x0).min(inner_x1 - point[0]);
+                let dz = (point[2] - inner_z0).min(inner_z1 - point[2]);
+                let lb = dx.min(dz).max(0.0);
+                if lb > limit || lb * lb >= best_sq {
+                    break;
+                }
+            }
+            if r == 0 {
+                (best_sq, best_id) = scan_cell(cx, cz, best_sq, best_id);
+            } else {
+                for ix in (cx - r)..=(cx + r) {
+                    (best_sq, best_id) = scan_cell(ix, cz - r, best_sq, best_id);
+                    (best_sq, best_id) = scan_cell(ix, cz + r, best_sq, best_id);
+                }
+                for iz in (cz - r + 1)..=(cz + r - 1) {
+                    (best_sq, best_id) = scan_cell(cx - r, iz, best_sq, best_id);
+                    (best_sq, best_id) = scan_cell(cx + r, iz, best_sq, best_id);
+                }
+            }
+            r += 1;
+        }
+        if best_id == INVALID_NODE {
+            None
+        } else {
+            Some(best_id)
+        }
+    }
+
+    /// Visits every node of the 3D annulus `min_r <= dist(point, node) <= max_r`
+    /// that passes `filter`, in a deterministic order (grid row-major, node id
+    /// ascending inside a cell). No allocation; the second argument of `visit`
+    /// is the squared 3D distance to `point`.
+    fn scan_ring<F: FnMut(NodeId, f32)>(
+        &self,
+        point: [f32; 3],
+        min_r: f32,
+        max_r: f32,
+        filter: &NodeFilter,
+        mut visit: F,
+    ) {
+        let grid = self.grid.get_or_init(|| self.build_grid_index());
+        let gi = &self.grid_info;
+        let inv = 1.0 / gi.cell_size;
+        let max_ix = (gi.cells_x - 1) as f32;
+        let max_iz = (gi.cells_z - 1) as f32;
+        let fx0 = ((point[0] - max_r - gi.origin[0]) * inv).floor();
+        let fx1 = ((point[0] + max_r - gi.origin[0]) * inv).floor();
+        let fz0 = ((point[2] - max_r - gi.origin[1]) * inv).floor();
+        let fz1 = ((point[2] + max_r - gi.origin[1]) * inv).floor();
+        if !(fx0.is_finite() && fx1.is_finite() && fz0.is_finite() && fz1.is_finite()) {
+            return;
+        }
+        if fx1 < 0.0 || fx0 > max_ix || fz1 < 0.0 || fz0 > max_iz {
+            return;
+        }
+        let ix0 = fx0.max(0.0) as i64;
+        let ix1 = fx1.min(max_ix) as i64;
+        let iz0 = fz0.max(0.0) as i64;
+        let iz1 = fz1.min(max_iz) as i64;
+        let min_sq = min_r * min_r;
+        let max_sq = max_r * max_r;
+        let prepared = PreparedSteep::new(&filter.steep);
+        let default_mask = filter.steep == SteepThreshold::DEFAULT;
+        let unfiltered = filter.is_unfiltered();
+        let cell = gi.cell_size;
+        let ox = gi.origin[0];
+        let oz = gi.origin[1];
+        let px = point[0];
+        let py = point[1];
+        let pz = point[2];
+        for iz in iz0..=iz1 {
+            let z0 = oz + iz as f32 * cell;
+            let z1 = z0 + cell;
+            let dz_cell = if pz < z0 {
+                z0 - pz
+            } else if pz > z1 {
+                pz - z1
+            } else {
+                0.0
+            };
+            for ix in ix0..=ix1 {
+                let x0 = ox + ix as f32 * cell;
+                let x1 = x0 + cell;
+                let dx_cell = if px < x0 {
+                    x0 - px
+                } else if px > x1 {
+                    px - x1
+                } else {
+                    0.0
+                };
+                // 3D distance is never smaller than the xz distance, so a cell
+                // farther than max_r in xz holds no node of the ring.
+                if dx_cell * dx_cell + dz_cell * dz_cell > max_sq {
+                    continue;
+                }
+                let h = iz as usize * gi.cells_x as usize + ix as usize;
+                let start = grid.cell_start[h] as usize;
+                let end = grid.cell_start[h + 1] as usize;
+                for &id in &grid.entries[start..end] {
+                    let node = &self.nodes[id as usize];
+                    let dx = node.pos[0] - px;
+                    let dy = node.pos[1] - py;
+                    let dz = node.pos[2] - pz;
+                    let d = dx * dx + dy * dy + dz * dz;
+                    if d < min_sq || d > max_sq {
+                        continue;
+                    }
+                    if !unfiltered
+                        && !self.node_matches_prepared(id, node, filter, &prepared, default_mask)
+                    {
+                        continue;
+                    }
+                    visit(id, d);
+                }
+            }
+        }
+    }
+
+    /// Nearest node to `point` at a 3D distance inside `[min_r, max_r]` that
+    /// passes `filter` (`None` when the ring is empty or the arguments are
+    /// invalid).
+    ///
+    /// Among the annulus nodes the one closest to `point` wins (ties by lowest
+    /// id), i.e. the node closest to the inner edge of the ring. The grid
+    /// limits the scan to the cells of the ring bounding box: no allocation
+    /// and no full-graph walk.
+    pub fn nearest_node_in_ring(
+        &self,
+        point: [f32; 3],
+        min_r: f32,
+        max_r: f32,
+        filter: &NodeFilter,
+    ) -> Option<NodeId> {
+        let (min_r, max_r) = ring_limits(min_r, max_r)?;
+        if self.nodes.is_empty() || point.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut best_sq = f32::INFINITY;
+        let mut best_id = INVALID_NODE;
+        self.scan_ring(point, min_r, max_r, filter, |id, d2| {
+            if d2 < best_sq || (d2 == best_sq && id < best_id) {
+                best_sq = d2;
+                best_id = id;
+            }
+        });
+        (best_id != INVALID_NODE).then_some(best_id)
+    }
+
+    /// Deterministic pseudo-random pick inside the ring `[min_r, max_r]`.
+    ///
+    /// Every node of the annulus that passes `filter` is equally likely; the
+    /// result depends only on `seed`, the graph and the arguments (uniform
+    /// reservoir sampling over the deterministic grid scan), so the same call
+    /// always returns the same node. No allocation.
+    pub fn choose_ring_node(
+        &self,
+        point: [f32; 3],
+        min_r: f32,
+        max_r: f32,
+        filter: &NodeFilter,
+        seed: u64,
+    ) -> Option<NodeId> {
+        let (min_r, max_r) = ring_limits(min_r, max_r)?;
+        if self.nodes.is_empty() || point.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut state = seed;
+        let mut count: u64 = 0;
+        let mut chosen = INVALID_NODE;
+        self.scan_ring(point, min_r, max_r, filter, |id, _| {
+            count += 1;
+            if splitmix64(&mut state) % count == 0 {
+                chosen = id;
+            }
+        });
+        (chosen != INVALID_NODE).then_some(chosen)
+    }
+
+    /// Collects the nodes of the ring `[min_r, max_r]` that pass `filter` into
+    /// `out` (cleared first), ascending by 3D distance then node id, truncated
+    /// to `limit` (`0` = all). Returns the number of nodes left in `out`.
+    ///
+    /// Reusing `out` between calls keeps its buffer allocated (no allocation
+    /// once its capacity is enough).
+    pub fn ring_nodes_into(
+        &self,
+        point: [f32; 3],
+        min_r: f32,
+        max_r: f32,
+        filter: &NodeFilter,
+        out: &mut Vec<NodeId>,
+        limit: usize,
+    ) -> usize {
+        out.clear();
+        if self.nodes.is_empty() || point.iter().any(|v| !v.is_finite()) {
+            return 0;
+        }
+        let Some((min_r, max_r)) = ring_limits(min_r, max_r) else {
+            return 0;
+        };
+        self.scan_ring(point, min_r, max_r, filter, |id, _| out.push(id));
+        let nodes = &self.nodes;
+        out.sort_unstable_by(|&a, &b| {
+            let da = dist_sq(nodes[a as usize].pos, point);
+            let db = dist_sq(nodes[b as usize].pos, point);
+            da.total_cmp(&db).then_with(|| a.cmp(&b))
+        });
+        if limit > 0 && out.len() > limit {
+            out.truncate(limit);
+        }
+        out.len()
+    }
+
+    /// Allocating convenience wrapper around [`NavGraph::ring_nodes_into`].
+    pub fn ring_nodes(
+        &self,
+        point: [f32; 3],
+        min_r: f32,
+        max_r: f32,
+        filter: &NodeFilter,
+        limit: usize,
+    ) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.ring_nodes_into(point, min_r, max_r, filter, &mut out, limit);
+        out
+    }
+}
+
+/// Validates ring radii: `max_r` must be finite and positive, `min_r` is
+/// clamped to `0`, `min_r > max_r` is an empty ring.
+fn ring_limits(min_r: f32, max_r: f32) -> Option<(f32, f32)> {
+    if !max_r.is_finite() || max_r <= 0.0 {
+        return None;
+    }
+    let min_r = if min_r.is_finite() && min_r > 0.0 {
+        min_r
+    } else {
+        0.0
+    };
+    if min_r > max_r {
+        return None;
+    }
+    Some((min_r, max_r))
+}
+
+/// SplitMix64 step: deterministic seed stream for [`NavGraph::choose_ring_node`].
+#[inline]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Evaluates the default steep threshold of every link once at graph
+/// construction and stores it as a bit per slot in [`Node::steep_mask`].
+fn fill_steep_masks(nodes: &mut [Node]) {
+    let prepared = PreparedSteep::new(&SteepThreshold::DEFAULT);
+    for id in 0..nodes.len() {
+        let pos = nodes[id].pos;
+        let degree = nodes[id].degree as usize;
+        let links = nodes[id].links;
+        let mut mask = 0u8;
+        for (slot, &to) in links[..degree].iter().enumerate() {
+            if prepared.is_steep_pos(pos, nodes[to as usize].pos) {
+                mask |= 1 << slot;
+            }
+        }
+        nodes[id].steep_mask = mask;
+    }
 }
 
 /// Chooses the spatial grid cell size: fine enough to keep a handful of nodes
@@ -797,7 +1394,9 @@ fn plan_grid(nodes: &[Node], graph_cell: f32) -> GridInfo {
     let xr = (hi[0] - lo[0]).max(graph_cell);
     let zr = (hi[1] - lo[1]).max(graph_cell);
     let n = nodes.len().max(1) as f32;
-    let mut cell = ((xr * zr) / (n / GRID_NODES_PER_CELL)).sqrt().max(graph_cell);
+    let mut cell = ((xr * zr) / (n / GRID_NODES_PER_CELL))
+        .sqrt()
+        .max(graph_cell);
     let mut cells_x = ((xr / cell).ceil() as usize).max(1);
     let mut cells_z = ((zr / cell).ceil() as usize).max(1);
     while cells_x.saturating_mul(cells_z) > MAX_GRID_CELLS {

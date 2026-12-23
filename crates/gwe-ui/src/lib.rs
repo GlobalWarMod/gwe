@@ -1,0 +1,45 @@
+//! `gwe-ui` — new GWE UI core (UI-1, decision D19).
+//!
+//! CPU-only retained UI: tree → taffy layout → parley/swash text shaping and
+//! glyph atlas → POD [`draw::UiDrawList`]. No GPU/wgpu types are used here
+//! (contract R10).
+//!
+//! Pipeline:
+//! 1. Build a [`tree::UiTree`] with [`tree::UiTree::view`], [`tree::UiTree::text`],
+//!    [`tree::UiTree::image`], [`tree::UiTree::button`], [`tree::UiTree::spacer`]
+//!    and [`tree::NodeProps`] builders (units in `dp`).
+//! 2. [`layout::LayoutEngine::layout`] computes cached [`layout::UiLayout`]
+//!    (physical-pixel rects) for a viewport and user scale.
+//! 3. [`draw::UiDrawList::build_into`] emits vertices/indices/batches using a
+//!    [`text::TextShaper`] (parley shaping cache + swash glyph atlas).
+//! 4. Hit-testing and focus traversal live on [`tree::UiTree`].
+//!
+//! Legacy GW XML import (`quick-xml`/`ab_glyph`/`fonts.ltx`) lives in the
+//! separate `gwe-ui-xray` crate.
+
+pub mod draw;
+pub mod layout;
+pub mod style;
+pub mod text;
+pub mod tree;
+pub mod units;
+
+pub use draw::{
+    emit_nine_slice_quads, TextBatch, TextureBatch, UiDrawList, UiVertex, MODE_QUAD, MODE_SOLID,
+    MODE_TEXT, SOLID_TEXTURE,
+};
+pub use layout::{LayoutEngine, UiLayout};
+pub use tree::rect_inside;
+pub use style::{
+    Border, Color, EdgeInsets, ResolvedStyle, State, Style, StyleOverride, TextAlign, TextStyle,
+    TextWrap, Theme, Tokens,
+};
+pub use text::{
+    AtlasPage, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph, ShapedLine, ShapedText, TextShaper,
+    ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
+};
+pub use tree::{
+    AlignItems, Anchor, AnchorH, AnchorV, Display, FlexDirection, FlexProps, ImageData,
+    JustifyContent, NodeId, NodeKind, NodeProps, UiNode, UiTree, When,
+};
+pub use units::{Dimension, Rect, UiScale};

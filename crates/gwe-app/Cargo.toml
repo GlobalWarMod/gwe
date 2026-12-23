@@ -22,6 +22,9 @@ gwe-render = { path = "../gwe-render" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-anim = { path = "../gwe-anim" }
+gwe-physics = { path = "../gwe-physics" }
+gwe-physics-rapier = { path = "../gwe-physics-rapier" }
+gwe-headless = { path = "../gwe-headless" }
 gwe-profiler = { path = "../gwe-profiler" }
 glam = "0.34"
 log = "0.4"

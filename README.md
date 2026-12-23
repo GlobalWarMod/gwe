@@ -85,6 +85,8 @@
 | [plans/13-phase1-wave6.md](plans/13-phase1-wave6.md) | Волна 6: материальные батчи в рендере, единый мир WorldSim+ALife+Lua, `gwe-ui` v0, ввод платформы |
 | [plans/14-ui-architecture.md](plans/14-ui-architecture.md) | Архитектура UI (D19): свой retained-движок (taffy + parley/swash + UI-пасс), адаптивность, темы, Lua-билдер, этапы UI-1…UI-5 |
 | [plans/15-render-optimization.md](plans/15-render-optimization.md) | Оптимизации рендера/сборки кадра: zero-alloc кадр, параллельная запись видов, батчи/инстансинг, куллинг/LOD/GPU-driven/BC, бюджеты и этапы R-0…R-6 |
+| [plans/16-phase1-wave7.md](plans/16-phase1-wave7.md) | Волна 7: играбельный каркас в `gwe-app`, UI-пасс/свет/инстансный скиннинг, адаптивная параллельная запись, nav-фильтры |
+| [plans/17-ui-1-core.md](plans/17-ui-1-core.md) | UI-1: ядро `gwe-ui` (taffy + parley/swash) и перенос legacy в `gwe-ui-xray` |
 
 ## 5. Открытые вопросы
 

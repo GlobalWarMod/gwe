@@ -8,6 +8,10 @@ license.workspace = true
 name = "nav_bench"
 path = "src/bin/nav_bench.rs"
 
+[[bin]]
+name = "nav_options_bench"
+path = "src/bin/nav_options_bench.rs"
+
 [dependencies]
 rayon = "1.10"
 thiserror = "2"

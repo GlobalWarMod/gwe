@@ -1300,6 +1300,15 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
         self.pass.set_viewport(x, y, width, height, 0.0, 1.0);
     }
 
+    fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        // An empty rectangle is treated as "nothing visible": callers skip
+        // degenerate clips before issuing draws, and keeping this a no-op
+        // avoids an invalid wgpu scissor call.
+        if width > 0 && height > 0 {
+            self.pass.set_scissor_rect(x, y, width, height);
+        }
+    }
+
     fn draw(&mut self, vertices: std::ops::Range<u32>, instances: std::ops::Range<u32>) {
         self.pass.draw(vertices, instances);
     }

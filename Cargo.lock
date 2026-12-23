@@ -1309,6 +1309,9 @@ dependencies = [
  "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-headless",
+ "gwe-physics",
+ "gwe-physics-rapier",
  "gwe-platform",
  "gwe-platform-winit",
  "gwe-profiler",
@@ -1485,7 +1488,9 @@ dependencies = [
  "glam 0.34.4",
  "gwe-profiler",
  "gwe-rhi",
+ "gwe-rhi-wgpu",
  "log",
+ "png",
  "rayon",
 ]
 

@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::filter::{NodeFilter, PreparedSteep, SteepThreshold};
 use crate::graph::{dist, NavGraph, NodeId, INVALID_NODE};
 
 /// Default expansion budget of one path query.
@@ -83,6 +84,84 @@ impl PathLimits {
     }
 }
 
+/// Link policy of an A* query ([`NavGraph::find_path_with_options`] and the
+/// `*_with_options` entry points).
+///
+/// [`PathOptions::default`] is neutral (`allow_steep = true`,
+/// `steep_penalty = 1.0`): the search behaves exactly like the context-less
+/// [`NavGraph::find_path`] and never evaluates steep geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathOptions {
+    /// When `false`, steep links are not traversed at all (the path uses only
+    /// non-steep links, or the destination becomes unreachable).
+    pub allow_steep: bool,
+    /// Cost multiplier of a steep link when `allow_steep` is `true`
+    /// (`1.0` = no change, `4.0` = a steep link costs four times its length).
+    /// Values below `1.0` or non-finite are clamped to `1.0`.
+    pub steep_penalty: f32,
+    /// Threshold that classifies a link as steep. [`SteepThreshold::DEFAULT`]
+    /// uses the bitmask precomputed at parse time; any other threshold is
+    /// evaluated from the link geometry on the fly.
+    pub steep: SteepThreshold,
+}
+
+impl Default for PathOptions {
+    fn default() -> Self {
+        PathOptions {
+            allow_steep: true,
+            steep_penalty: 1.0,
+            steep: SteepThreshold::DEFAULT,
+        }
+    }
+}
+
+impl PathOptions {
+    /// Neutral options ([`PathOptions::default`]).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`PathOptions::allow_steep`].
+    pub fn allow_steep(mut self, allow: bool) -> Self {
+        self.allow_steep = allow;
+        self
+    }
+
+    /// Sets [`PathOptions::steep_penalty`].
+    pub fn steep_penalty(mut self, penalty: f32) -> Self {
+        self.steep_penalty = penalty;
+        self
+    }
+
+    /// Sets [`PathOptions::steep`].
+    pub fn steep_threshold(mut self, threshold: SteepThreshold) -> Self {
+        self.steep = threshold;
+        self
+    }
+
+    /// Convenience: forbid steep links (`allow_steep = false`).
+    pub fn forbid_steep(mut self) -> Self {
+        self.allow_steep = false;
+        self
+    }
+
+    /// Effective penalty clamped to `[1.0, ..)`; non-finite means `1.0`.
+    #[inline]
+    fn effective_penalty(&self) -> f32 {
+        if self.steep_penalty.is_finite() && self.steep_penalty > 1.0 {
+            self.steep_penalty
+        } else {
+            1.0
+        }
+    }
+
+    /// `true` when the options cannot change the search result: every link is
+    /// allowed and no link is penalised (the hot path skips steep checks).
+    #[inline]
+    fn is_neutral(&self) -> bool {
+        self.allow_steep && self.effective_penalty() == 1.0
+    }
+}
 /// A found path: the node sequence plus its metrics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -100,7 +179,33 @@ pub struct Path {
 impl Path {
     /// World positions of the path nodes.
     pub fn points(&self, graph: &NavGraph) -> Vec<[f32; 3]> {
-        self.nodes.iter().map(|&id| graph.node_position(id)).collect()
+        self.nodes
+            .iter()
+            .map(|&id| graph.node_position(id))
+            .collect()
+    }
+
+    /// Number of steep links on the path under `threshold`.
+    ///
+    /// With [`SteepThreshold::DEFAULT`] this uses the precomputed per-link
+    /// flag; any other threshold is evaluated from the node positions.
+    pub fn steep_link_count(&self, graph: &NavGraph, threshold: &SteepThreshold) -> usize {
+        let default_threshold = *threshold == SteepThreshold::DEFAULT;
+        self.nodes
+            .windows(2)
+            .filter(|w| {
+                if default_threshold {
+                    graph.is_link_steep(w[0], w[1])
+                } else {
+                    graph.is_link_steep_with(w[0], w[1], threshold)
+                }
+            })
+            .count()
+    }
+
+    /// Whether any step of the path is a steep link under `threshold`.
+    pub fn has_steep_link(&self, graph: &NavGraph, threshold: &SteepThreshold) -> bool {
+        self.steep_link_count(graph, threshold) > 0
     }
 }
 
@@ -317,7 +422,45 @@ impl NavGraph {
         with_thread_context(|ctx| self.search(ctx, from, to, limits, Some(blocked)))
     }
 
-    /// A* path between two node ids with an explicit context and access mask.
+    /// A* path between two node ids with link options ([`PathOptions`]).
+    pub fn find_path_with_options(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        opts: &PathOptions,
+    ) -> PathResult {
+        with_thread_context(|ctx| self.search_with_options(ctx, from, to, limits, None, opts))
+    }
+
+    /// [`NavGraph::find_path_with_options`] with an explicit [`SearchContext`].
+    pub fn find_path_in_with_options(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        opts: &PathOptions,
+    ) -> PathResult {
+        self.search_with_options(ctx, from, to, limits, None, opts)
+    }
+
+    /// [`NavGraph::find_path_with_options`] plus an access mask.
+    pub fn find_path_masked_with_options(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        blocked: &[bool],
+        opts: &PathOptions,
+    ) -> PathResult {
+        with_thread_context(|ctx| {
+            self.search_with_options(ctx, from, to, limits, Some(blocked), opts)
+        })
+    }
+
+    /// A* path between two node ids with an explicit context and access mask
+    /// ([`PathOptions::default`]: every link is allowed).
     pub fn search(
         &self,
         ctx: &mut SearchContext,
@@ -325,6 +468,43 @@ impl NavGraph {
         to: NodeId,
         limits: PathLimits,
         blocked: Option<&[bool]>,
+    ) -> PathResult {
+        self.search_with_options(ctx, from, to, limits, blocked, &PathOptions::default())
+    }
+
+    /// A* path between two node ids with explicit context, access mask and
+    /// link options ([`PathOptions`]).
+    ///
+    /// Nodes in different strong components are rejected in `O(1)` before any
+    /// expansion: no directed path can exist between them.
+    pub fn search_with_options(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
+    ) -> PathResult {
+        // The neutral options take a separate monomorphisation in which every
+        // steep check is compiled out (`OPTIONS == false`): the default path
+        // runs the same code as the pre-options A*, only with the O(1)
+        // reachability rejection added.
+        if opts.is_neutral() {
+            self.search_inner::<false>(ctx, from, to, limits, blocked, opts)
+        } else {
+            self.search_inner::<true>(ctx, from, to, limits, blocked, opts)
+        }
+    }
+
+    fn search_inner<const OPTIONS: bool>(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
     ) -> PathResult {
         let n = self.node_count();
         if from as usize >= n {
@@ -351,6 +531,11 @@ impl NavGraph {
             });
         }
 
+        // No directed path on the condensation DAG: reject in O(1) instead of
+        // exhausting the A* search space.
+        if self.can_reach(from, to) == Some(false) {
+            return PathResult::Unreachable;
+        }
         let weight = if limits.heuristic_weight.is_finite() && limits.heuristic_weight > 0.0 {
             limits.heuristic_weight
         } else {
@@ -358,7 +543,10 @@ impl NavGraph {
         };
         let max_expansions = limits.max_expansions;
         let max_depth = limits.max_path_nodes;
-
+        let allow_steep = opts.allow_steep;
+        let penalty = opts.effective_penalty();
+        let steep_prepared = PreparedSteep::new(&opts.steep);
+        let steep_default = opts.steep == SteepThreshold::DEFAULT;
         ctx.prepare(n as usize);
         let gen = ctx.next_generation();
 
@@ -415,7 +603,12 @@ impl NavGraph {
             }
             let g = state.g;
             let next_depth = depth + 1;
-            for &next in self.links_slice(id) {
+            let steep_mask = if OPTIONS && steep_default {
+                self.node_steep_mask(id)
+            } else {
+                0
+            };
+            for (slot, &next) in self.links_slice(id).iter().enumerate() {
                 if is_blocked(next) {
                     continue;
                 }
@@ -425,7 +618,28 @@ impl NavGraph {
                     continue;
                 }
                 let next_pos = self.node_position(next);
-                let cost = g + dist(pos, next_pos);
+                let edge = if !OPTIONS {
+                    dist(pos, next_pos)
+                } else {
+                    let dx = next_pos[0] - pos[0];
+                    let dy = next_pos[1] - pos[1];
+                    let dz = next_pos[2] - pos[2];
+                    let steep = if steep_default {
+                        (steep_mask >> slot) & 1 != 0
+                    } else {
+                        steep_prepared.is_steep(dy.abs(), (dx * dx + dz * dz).sqrt())
+                    };
+                    if steep && !allow_steep {
+                        continue;
+                    }
+                    let length = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if steep {
+                        length * penalty
+                    } else {
+                        length
+                    }
+                };
+                let cost = g + edge;
                 if next_gen == gen && cost >= next_state.g {
                     continue;
                 }
@@ -467,7 +681,12 @@ impl NavGraph {
     /// Both points are snapped with [`NavGraph::nearest_node`] using
     /// [`PathLimits::snap_distance`]; `None` when a point has no node in that
     /// radius or when the snapped nodes are not connected.
-    pub fn find_path_points(&self, from: [f32; 3], to: [f32; 3], limits: PathLimits) -> Option<Path> {
+    pub fn find_path_points(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        limits: PathLimits,
+    ) -> Option<Path> {
         let start = self.nearest_node(from, limits.snap_distance)?;
         let goal = self.nearest_node(to, limits.snap_distance)?;
         self.find_path(start, goal, limits).path()
@@ -519,6 +738,60 @@ impl NavGraph {
             .map(|&(from, to)| self.find_path(from, to, limits))
             .collect()
     }
+
+    /// Deterministic parallel batch of node-to-node queries with link options
+    /// ([`PathOptions`]); same determinism and order guarantees as
+    /// [`NavGraph::find_paths_nodes_batch`].
+    pub fn find_paths_nodes_batch_with_options(
+        &self,
+        queries: &[(NodeId, NodeId)],
+        limits: PathLimits,
+        opts: &PathOptions,
+    ) -> Vec<PathResult> {
+        use rayon::prelude::*;
+        queries
+            .par_iter()
+            .map(|&(from, to)| self.find_path_with_options(from, to, limits, opts))
+            .collect()
+    }
+
+    /// Deterministic parallel batch of point-to-point queries with a node
+    /// filter (snapping both ends) and link options; one call per query is
+    /// [`NavGraph::find_path_points_filtered`].
+    pub fn find_paths_batch_with_options(
+        &self,
+        queries: &[([f32; 3], [f32; 3])],
+        limits: PathLimits,
+        filter: &NodeFilter,
+        opts: &PathOptions,
+    ) -> Vec<Option<Path>> {
+        use rayon::prelude::*;
+        queries
+            .par_iter()
+            .map(|&(from, to)| self.find_path_points_filtered(from, to, limits, filter, opts))
+            .collect()
+    }
+
+    /// Point-to-point path with a node filter and link options.
+    ///
+    /// Both ends are snapped with [`NavGraph::nearest_node_filtered`] inside
+    /// [`PathLimits::snap_distance`]; `filter` applies to both ends (e.g. a
+    /// floor band keeps the destination on the same storey), `opts` governs
+    /// steep links. `None` when an end has no accepted node in the snap radius
+    /// or the snapped nodes are not connected.
+    pub fn find_path_points_filtered(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        limits: PathLimits,
+        filter: &NodeFilter,
+        opts: &PathOptions,
+    ) -> Option<Path> {
+        let start = self.nearest_node_filtered(from, limits.snap_distance, filter)?;
+        let goal = self.nearest_node_filtered(to, limits.snap_distance, filter)?;
+        self.find_path_with_options(start, goal, limits, opts)
+            .path()
+    }
 }
 
 /// Rebuilds the node sequence of a finished search and its metrics.
@@ -531,7 +804,10 @@ fn build_path(
     expansions: u32,
 ) -> Path {
     let cost = ctx.states[to as usize].g;
-    let mut nodes = Vec::new();
+    // `depth` is the number of edges from the start, so the path has exactly
+    // `depth + 1` nodes: one allocation, no Vec regrowth while backtracking.
+    let capacity = ctx.states[to as usize].depth as usize + 1;
+    let mut nodes = Vec::with_capacity(capacity);
     let mut current = to;
     loop {
         nodes.push(current);

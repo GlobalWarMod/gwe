@@ -10,3 +10,7 @@ gwe-profiler = { path = "../gwe-profiler" }
 glam = "0.34"
 rayon = "1.12"
 log = "0.4"
+
+[dev-dependencies]
+gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
+png = "0.18"

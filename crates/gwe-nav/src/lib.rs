@@ -18,12 +18,26 @@
 //! * [`NavGraph::find_path`] / [`NavGraph::find_path_in`] — A* between node
 //!   ids with [`PathLimits`] (expansion budget, path length cap, heuristic
 //!   weight) and an optional X-Ray style per-node access mask
-//!   ([`NavGraph::find_path_masked`], [`NavGraph::search`]).
+//!   ([`NavGraph::find_path_masked`], [`NavGraph::search`],
+//!   [`NavGraph::find_path_with_options`]).
+//! * [`PathOptions`] — per-query link policy: forbid steep links
+//!   (`allow_steep = false`) or penalise them (`steep_penalty`), with a
+//!   configurable [`SteepThreshold`] (default `|dy| > 0.8 m` or slope `> 45°`,
+//!   precomputed at parse time as a per-node bitmask).
+//! * [`NodeFilter`] — floor/height band (levels are stacked by height: no
+//!   floor id exists in `level.ai`), geometry plane, weak connected component
+//!   and steep policy for [`NavGraph::nearest_node_filtered`],
+//!   [`NavGraph::nearest_node_in_ring`], [`NavGraph::choose_ring_node`],
+//!   [`NavGraph::ring_nodes`] and [`NavGraph::find_path_points_filtered`].
 //! * [`NavGraph::find_path_points`] — nearest node snapping plus A*.
 //! * [`SearchContext`] — reusable per-node scratch (one per thread); the
 //!   context-less entry points use a thread-local one.
 //! * [`NavGraph::find_paths_batch`] / [`NavGraph::find_paths_nodes_batch`] —
-//!   rayon-parallel batches with a deterministic result order.
+//!   rayon-parallel batches with a deterministic result order (plus the
+//!   `*_with_options` variants).
+//! * [`NavGraph::weak_component`] / [`NavGraph::strong_component`] — connected
+//!   components built once (`O(V + E)`); different strong components make an
+//!   A* query return [`crate::PathResult::Unreachable`] in `O(1)`.
 //!
 //! # Format
 //!
@@ -54,21 +68,34 @@
 //!   points of walkable space, a link is a walkable straight step. There is no
 //!   agent radius, no portal/physics check, no path smoothing (use the node
 //!   positions as waypoints).
-//! * Nodes at different heights share the xz plane, so [`NavGraph::nearest_node`]
-//!   compares 3D distances and the caller should keep the query point close in
-//!   height (`PathLimits::snap_distance`).
+//! * Nodes at different heights share the xz plane (levels/floors are stacked
+//!   by height), so [`NavGraph::nearest_node`] compares 3D distances and the
+//!   caller should keep the query point close in height
+//!   (`PathLimits::snap_distance`) or use [`NodeFilter::floor`] /
+//!   [`NavGraph::nearest_node_filtered`].
 //! * The graph is directed: only outgoing links are followed. Some real levels
-//!   are not fully connected (isolated islands, one-way links, doors, teleports).
+//!   are not fully connected (isolated islands, one-way links, doors,
+//!   teleports); [`NavGraph::strong_component`] exposes that split and lets the
+//!   A* reject unreachable pairs in `O(1)`.
+//!
+//! [`NavGraph::parse_level_ai`] builds the spatial grid, the steep bitmask and
+//! the component indices eagerly (a few ms on the 223k-node `factory` graph);
+//! [`NavGraph::parse_level_ai_lazy`] defers them to the first query that needs
+//! them (`ensure_grid` / `ensure_components`, or automatically).
 
+mod components;
 mod error;
+mod filter;
 mod graph;
 mod search;
 
 pub use error::NavError;
+pub use filter::{LinkInfo, NodeFilter, SteepStats, SteepThreshold};
 pub use graph::{
     GridInfo, NavGraph, NavGraphStats, NavHeader, NodeCover, NodeDef, NodeId, HEADER_SIZE,
     INVALID_NODE, MAX_LINKS,
 };
 pub use search::{
-    Path, PathLimits, PathResult, SearchContext, DEFAULT_MAX_EXPANSIONS, DEFAULT_SNAP_DISTANCE,
+    Path, PathLimits, PathOptions, PathResult, SearchContext, DEFAULT_MAX_EXPANSIONS,
+    DEFAULT_SNAP_DISTANCE,
 };

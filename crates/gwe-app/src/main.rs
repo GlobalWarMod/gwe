@@ -7,6 +7,9 @@
 
 mod level;
 mod npc;
+mod player;
+mod sim_app;
+mod sim_view;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,7 +20,7 @@ use std::time::Instant;
 use gwe_platform::{Flow, InputEvent, Key, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
-use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewId};
+use gwe_render::{animate_default_views, animate_views, Renderer, RendererConfig, ViewFocus, ViewId};
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
 use gwe_rhi_wgpu::WgpuInstance;
@@ -45,6 +48,16 @@ struct Config {
     log_level: Option<String>,
     /// Number of animated skinned NPC instances to render (`--npcs`, 0 = off).
     npcs: u32,
+    /// First-person play mode (`--play`): player physics on `level.cform`,
+    /// mouse look, WASD movement and the player camera.
+    play: bool,
+    /// World simulation (`--sim`): ticks `WorldSim` for the loaded level and
+    /// renders its agents as skinned NPCs.
+    sim: bool,
+    /// Number of simulated agents (`--sim-agents`, default 200).
+    sim_agents: usize,
+    /// Maximum number of simulated agents rendered as skinned NPCs (`--sim-render`, default 32).
+    sim_render: usize,
 }
 
 impl Default for Config {
@@ -63,6 +76,10 @@ impl Default for Config {
             metrics_out: None,
             log_level: None,
             npcs: 6,
+            play: false,
+            sim: false,
+            sim_agents: 200,
+            sim_render: 32,
         }
     }
 }
@@ -82,6 +99,10 @@ fn print_help() {
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             animated skinned NPC instances, 0 = none (default 6)");
+    println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
+    println!("  --sim-agents N       number of simulated agents (default 200)");
+    println!("  --sim-render N       max simulated agents rendered as skinned NPCs (default 32)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -137,6 +158,18 @@ fn parse_args() -> Result<Config, String> {
                 cfg.npcs = next("--npcs")?
                     .parse()
                     .map_err(|e| format!("bad --npcs: {e}"))?
+            }
+            "--play" => cfg.play = true,
+            "--sim" => cfg.sim = true,
+            "--sim-agents" => {
+                cfg.sim_agents = next("--sim-agents")?
+                    .parse()
+                    .map_err(|e| format!("bad --sim-agents: {e}"))?
+            }
+            "--sim-render" => {
+                cfg.sim_render = next("--sim-render")?
+                    .parse()
+                    .map_err(|e| format!("bad --sim-render: {e}"))?
             }
             "--log-level" => {
                 let value = next("--log-level")?;
@@ -305,6 +338,9 @@ fn print_summary(
     device: &dyn Device,
     renderer: &Renderer,
     npcs: Option<&npc::NpcSystem>,
+    sim: Option<&sim_app::SimRuntime>,
+    sim_view: Option<&sim_view::SimNpcView>,
+    player: Option<&player::PlayerSystem>,
     frames_done: u64,
     wall_ms: f64,
 ) {
@@ -363,6 +399,38 @@ fn print_summary(
             n.avg_sample_ms(),
             n.avg_upload_ms(),
             n.updates()
+        );
+    }
+    if let Some(sv) = sim_view {
+        for line in sv.report_lines() {
+            println!("{line}");
+        }
+        if let Some(pl) = player {
+            let eye = pl.controller.eye();
+            let fwd = player::look_dir(pl.controller.player.yaw, pl.controller.player.pitch);
+            let (pw, ph) = renderer.primary_size();
+            let aspect = pw.max(1) as f32 / ph.max(1) as f32;
+            let half_h = (aspect * (pl.controller.cfg.fov_y_deg.to_radians() * 0.5).tan()).atan();
+            let (in_view, total) = sv.visible_count(eye, fwd, half_h.cos());
+            println!(
+                "sim npcs in view: {in_view} of {total} rendered actors inside the Primary frustum cone (half angle {:.1} deg, no occlusion test)",
+                half_h.to_degrees()
+            );
+        }
+    }
+    if let Some(rt) = sim {
+        for line in rt.report_lines() {
+            println!("{line}");
+        }
+    }
+    if let Some(pl) = player {
+        println!("player: {}", pl.controller.summary_line());
+    }
+    let gpu = renderer.gpu_stats();
+    for g in &gpu {
+        println!(
+            "gpu pass {:<9} / {:<10} {:>5} samples | avg {:.4} ms | p95 {:.4} ms | max {:.4} ms",
+            g.view, g.pass, g.count, g.avg_ms, g.p95_ms, g.max_ms
         );
     }
     println!(
@@ -459,10 +527,46 @@ fn attach_npcs(
     }
 }
 
+/// Uploads the sim NPC model/texture to the renderer (the skinned mesh is
+/// shared with the decorative system, which is off in sim mode). Disables the
+/// sim NPC rendering (keeping the rest intact) when the setup fails.
+fn attach_sim_view(
+    renderer: &mut Renderer,
+    sim_view: &mut Option<sim_view::SimNpcView>,
+    assets: Option<&level::LevelAssets>,
+) {
+    let Some(view) = sim_view.as_mut() else {
+        return;
+    };
+    let mut report = Vec::new();
+    let res = view.attach(renderer, assets.map(|a| &a.texture), &mut report);
+    for line in &report {
+        println!("  {line}");
+        log::info!("{line}");
+    }
+    if let Err(e) = res {
+        log::warn!("sim npc setup failed: {e}");
+        println!("sim npcs: disabled ({e})");
+        *sim_view = None;
+    }
+}
+
+/// First-person camera position for the sim-driven NPC selection: the player
+/// eye when play mode is active, otherwise the level focus centre.
+fn camera_point(player: &Option<player::PlayerSystem>, focus: Option<ViewFocus>) -> glam::Vec3 {
+    match player {
+        Some(p) => p.controller.eye(),
+        None => focus.unwrap_or_default().center,
+    }
+}
+
 fn run_headless(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
     mut npcs: Option<npc::NpcSystem>,
+    mut sim: Option<sim_app::SimRuntime>,
+    mut sim_view: Option<sim_view::SimNpcView>,
+    mut player: Option<player::PlayerSystem>,
 ) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
@@ -486,41 +590,83 @@ fn run_headless(
         None => None,
     };
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
+    attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut last_frame = Instant::now();
+    // Deterministic headless stepping: one sim tick and one player step per frame.
+    let fixed_dt = 1.0f32 / 60.0;
     loop {
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
         }
         let _zframe = gwe_profiler::zone!("frame");
-        let t = start.elapsed().as_secs_f32();
-        match focus {
-            Some(focus) => animate_views(renderer.views_mut(), focus, t),
-            None => animate_default_views(renderer.views_mut(), t),
+        // 1) world simulation: exactly one fixed tick per frame.
+        if let Some(rt) = sim.as_mut() {
+            rt.tick_once();
         }
-        // Clip clocks advance by the real frame delta, clamped to a sane
-        // range so fast headless loops still animate and hitches do not jump.
+        // 2) player physics step (no input in headless mode: gravity settles the capsule).
+        if let Some(pl) = player.as_mut() {
+            let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
+            if let Err(e) = pl.apply(&player::PlayerInput::default(), fixed_dt, shared) {
+                log::warn!("player move failed: {e}");
+            }
+        }
+        // 3) camera views.
+        let t = start.elapsed().as_secs_f32();
+        if let Some(pl) = player.as_ref() {
+            pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
+        } else {
+            match focus {
+                Some(focus) => animate_views(renderer.views_mut(), focus, t),
+                None => animate_default_views(renderer.views_mut(), t),
+            }
+        }
+        // 4) NPCs: sim-driven agents, or the decorative ring.
         let now = Instant::now();
         let dt = (now - last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
         last_frame = now;
-        let npc_frame = match npcs.as_mut() {
-            Some(sys) => match sys.update(dt, &mut renderer) {
-                Ok(st) => Some(st),
-                Err(e) => {
-                    log::warn!("npc update failed: {e}");
-                    None
+        let frame_no = frames_done + 1;
+        let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
+        if let (Some(sv), Some(rt)) = (sim_view.as_mut(), sim.as_ref()) {
+            let cam = camera_point(&player, focus);
+            match sv.update(rt.dt, &rt.sim, cam, &mut renderer) {
+                Ok(st) => {
+                    if verbose {
+                        log::debug!(
+                            "sim npcs: {} rendered | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                            st.count,
+                            st.sample_ms,
+                            st.upload_ms,
+                            st.prep_ms()
+                        );
+                    }
                 }
-            },
-            None => None,
-        };
+                Err(e) => log::warn!("sim npc update failed: {e}"),
+            }
+        } else if let Some(sys) = npcs.as_mut() {
+            match sys.update(dt, &mut renderer) {
+                Ok(st) => {
+                    if verbose {
+                        log::debug!(
+                            "npcs: {} actors | sample {:.4} ms | palette upload {:.4} ms | prep {:.4} ms",
+                            st.count,
+                            st.sample_ms,
+                            st.upload_ms,
+                            st.prep_ms()
+                        );
+                    }
+                }
+                Err(e) => log::warn!("npc update failed: {e}"),
+            }
+        }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
-        if frames_done <= 2 || frames_done % 10 == 0 || cfg.frames == frames_done {
+        if verbose {
             log::debug!(
                 "frame {}: cpu {:.3} ms | views: {}",
                 report.frame_index,
@@ -541,15 +687,6 @@ fn run_headless(
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            if let Some(st) = npc_frame {
-                log::debug!(
-                    "npcs: {} actors | sample {:.4} ms | palette upload {:.4} ms | prep {:.4} ms",
-                    st.count,
-                    st.sample_ms,
-                    st.upload_ms,
-                    st.prep_ms()
-                );
-            }
         }
         if frames_done % 10 == 0 || frames_done == cfg.frames {
             device.poll(false);
@@ -558,13 +695,50 @@ fn run_headless(
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     capture_screenshot(cfg, &*device, &renderer)?;
-    print_summary(&*device, &renderer, npcs.as_ref(), frames_done, wall_ms);
+    print_summary(
+        &*device,
+        &renderer,
+        npcs.as_ref(),
+        sim.as_ref(),
+        sim_view.as_ref(),
+        player.as_ref(),
+        frames_done,
+        wall_ms,
+    );
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Windowed mode (winit)
 // ---------------------------------------------------------------------------
+
+/// Interactive input state of `--play` (windowed mode).
+#[derive(Default)]
+struct PlayInput {
+    /// Currently held keys.
+    keys: HashSet<Key>,
+    /// Space pressed since the last frame (edge-triggered jump).
+    jump_queued: bool,
+    /// Cursor capture is active (mouse deltas steer the camera).
+    captured: bool,
+    /// Paused: capture released (Escape menu / focus loss) — no input or sim.
+    paused: bool,
+}
+
+impl PlayInput {
+    /// Drops all held keys and the pending jump (focus loss / pause).
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.jump_queued = false;
+    }
+
+    /// Builds the frame input from the held keys and the queued jump.
+    fn input(&mut self) -> player::PlayerInput {
+        let jump = std::mem::take(&mut self.jump_queued);
+        let keys = &self.keys;
+        player::PlayerInput::from_state(|k| keys.contains(&k), jump)
+    }
+}
 
 struct WindowedState {
     surface: rhi::Surface,
@@ -578,12 +752,23 @@ struct WindowedState {
     npcs: Option<npc::NpcSystem>,
     /// Timestamp of the previous redraw (real frame delta for clip clocks).
     last_frame: Instant,
+    /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
+    sim: Option<sim_app::SimRuntime>,
+    /// Sim-driven skinned NPCs (`--sim`).
+    sim_view: Option<sim_view::SimNpcView>,
+    /// First-person player (`--play`).
+    player: Option<player::PlayerSystem>,
+    /// Play-mode input state (keys, capture, pause).
+    input: PlayInput,
 }
 
 fn run_windowed(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
+    sim: Option<sim_app::SimRuntime>,
+    sim_view: Option<sim_view::SimNpcView>,
+    player: Option<player::PlayerSystem>,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -602,6 +787,13 @@ fn run_windowed(
     let level_for_handler = level_slot.clone();
     let npc_slot: Rc<RefCell<Option<npc::NpcSystem>>> = Rc::new(RefCell::new(npcs));
     let npc_for_handler = npc_slot.clone();
+    let sim_slot: Rc<RefCell<Option<sim_app::SimRuntime>>> = Rc::new(RefCell::new(sim));
+    let sim_for_handler = sim_slot.clone();
+    let sim_view_slot: Rc<RefCell<Option<sim_view::SimNpcView>>> =
+        Rc::new(RefCell::new(sim_view));
+    let sim_view_for_handler = sim_view_slot.clone();
+    let player_slot: Rc<RefCell<Option<player::PlayerSystem>>> = Rc::new(RefCell::new(player));
+    let player_for_handler = player_slot.clone();
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -618,6 +810,9 @@ fn run_windowed(
                         &*st.device,
                         &st.renderer,
                         st.npcs.as_ref(),
+                        st.sim.as_ref(),
+                        st.sim_view.as_ref(),
+                        st.player.as_ref(),
                         st.frames_done,
                         wall_ms,
                     );
@@ -664,7 +859,14 @@ fn run_windowed(
                         };
                         let mut npcs = npc_for_handler.borrow_mut().take();
                         attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
+                        let mut sim_view = sim_view_for_handler.borrow_mut().take();
+                        attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
+                        let sim = sim_for_handler.borrow_mut().take();
+                        let player = player_for_handler.borrow_mut().take();
                         drop(level_assets);
+                        if let Some(pl) = player.as_ref() {
+                            pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
+                        }
                         Ok(WindowedState {
                             surface,
                             device,
@@ -674,10 +876,25 @@ fn run_windowed(
                             focus,
                             npcs,
                             last_frame: Instant::now(),
+                            sim,
+                            sim_view,
+                            player,
+                            input: PlayInput::default(),
                         })
                     })();
                     match result {
-                        Ok(st) => {
+                        Ok(mut st) => {
+                            if cfg.play && st.player.is_some() {
+                                // Capture the cursor for first-person mouse look.
+                                window.set_cursor_capture(true);
+                                st.input.captured = window.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "play: cursor capture requested -> captured {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
+                            }
                             state = Some(st);
                             window.request_redraw();
                             Flow::Continue
@@ -697,7 +914,106 @@ fn run_windowed(
                     key: Key::Escape,
                     pressed: true,
                     ..
-                }) => finish(&mut state, wref),
+                }) => {
+                    let playing = cfg.play
+                        && state
+                            .as_ref()
+                            .map_or(false, |st| st.player.is_some());
+                    if playing {
+                        // First Escape releases the cursor capture (pause/menu);
+                        // Escape again (or the window close) exits.
+                        let paused = state.as_ref().map_or(true, |st| st.input.paused);
+                        if paused {
+                            finish(&mut state, wref)
+                        } else {
+                            if let Some(st) = state.as_mut() {
+                                st.input.paused = true;
+                                st.input.clear();
+                            }
+                            wref.set_cursor_capture(false);
+                            log::info!("play: paused (cursor released); Escape again exits");
+                            Flow::Continue
+                        }
+                    } else {
+                        finish(&mut state, wref)
+                    }
+                }
+                PlatformEvent::Input(InputEvent::Key {
+                    key,
+                    pressed,
+                    repeat,
+                }) => {
+                    if cfg.play {
+                        if let Some(st) = state.as_mut() {
+                            if st.player.is_some() {
+                                if pressed {
+                                    if !repeat && key == Key::Space {
+                                        st.input.jump_queued = true;
+                                    }
+                                    st.input.keys.insert(key);
+                                } else {
+                                    st.input.keys.remove(&key);
+                                }
+                            }
+                        }
+                    }
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::MouseButton { pressed: true, .. }) => {
+                    if cfg.play {
+                        if let Some(st) = state.as_mut() {
+                            if st.player.is_some() && !st.input.captured {
+                                // Click restores the capture after Escape / Alt+Tab.
+                                wref.set_cursor_capture(true);
+                                st.input.captured = wref.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "play: click -> capture {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
+                            }
+                        }
+                    }
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::MouseDelta { dx, dy }) => {
+                    if cfg.play {
+                        if let Some(st) = state.as_mut() {
+                            if st.input.captured && !st.input.paused {
+                                if let Some(pl) = st.player.as_mut() {
+                                    pl.controller.look(dx as f32, dy as f32);
+                                }
+                            }
+                        }
+                    }
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::CursorCaptureChanged { captured }) => {
+                    if let Some(st) = state.as_mut() {
+                        st.input.captured = captured;
+                        if captured {
+                            st.input.paused = false;
+                        } else {
+                            st.input.paused = true;
+                            st.input.clear();
+                        }
+                        log::info!(
+                            "play: cursor capture changed -> captured {} (paused {})",
+                            st.input.captured,
+                            st.input.paused
+                        );
+                    }
+                    Flow::Continue
+                }
+                PlatformEvent::Input(InputEvent::Focused(focused)) => {
+                    if !focused {
+                        if let Some(st) = state.as_mut() {
+                            st.input.clear();
+                        }
+                    }
+                    Flow::Continue
+                }
                 PlatformEvent::Input(InputEvent::Resized { width, height }) => {
                     if let Some(st) = state.as_mut() {
                         match st.device.configure_surface(&st.surface, width, height, cfg.vsync) {
@@ -713,16 +1029,56 @@ fn run_windowed(
                     let Some(st) = state.as_mut() else {
                         return Flow::Continue;
                     };
-                    let t = st.start.elapsed().as_secs_f32();
-                    match st.focus {
-                        Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
-                        None => animate_default_views(st.renderer.views_mut(), t),
-                    }
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
                     let dt = (now - st.last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
                     st.last_frame = now;
-                    if let Some(sys) = st.npcs.as_mut() {
+                    let playing = st.player.is_some();
+                    let paused = playing && (st.input.paused || !st.input.captured);
+
+                    // 1) player step (only while the cursor is captured).
+                    if !paused && playing {
+                        let input = st.input.input();
+                        let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                        if let Some(pl) = st.player.as_mut() {
+                            if let Err(e) = pl.apply(&input, dt, shared) {
+                                log::warn!("player move failed: {e}");
+                            }
+                        }
+                    }
+                    // 2) camera views.
+                    if let Some(pl) = st.player.as_ref() {
+                        pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
+                    } else {
+                        let t = st.start.elapsed().as_secs_f32();
+                        match st.focus {
+                            Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
+                            None => animate_default_views(st.renderer.views_mut(), t),
+                        }
+                    }
+                    // 3) world simulation: fixed 60 Hz steps from the frame time.
+                    if !paused {
+                        if let Some(rt) = st.sim.as_mut() {
+                            rt.advance(dt);
+                        }
+                    }
+                    // 4) NPCs: sim-driven agents, or the decorative ring.
+                    if st.sim_view.is_some() {
+                        let cam = camera_point(&st.player, st.focus);
+                        let sdt = if paused { 0.0 } else { dt };
+                        if let (Some(sv), Some(rt)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
+                            match sv.update(sdt, &rt.sim, cam, &mut st.renderer) {
+                                Ok(s) => log::debug!(
+                                    "sim npcs: {} rendered | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
+                                    s.count,
+                                    s.sample_ms,
+                                    s.upload_ms,
+                                    s.prep_ms()
+                                ),
+                                Err(e) => log::warn!("sim npc update failed: {e}"),
+                            }
+                        }
+                    } else if let Some(sys) = st.npcs.as_mut() {
                         match sys.update(dt, &mut st.renderer) {
                             Ok(s) => log::debug!(
                                 "npcs: {} actors | sample {:.4} ms | palette upload {:.4} ms",
@@ -848,10 +1204,135 @@ fn main() {
             }
         }
     }
+    // World simulation (`--sim`) and the first-person player (`--play`): both need
+    // a real loaded level (`level.cform`).
+    let mut sim: Option<sim_app::SimRuntime> = None;
+    let mut player_state: Option<player::PlayerSystem> = None;
+    if cfg.sim || cfg.play {
+        match &assets {
+            Some(a) => {
+                let level = a.level_name.clone();
+                let focus = a.focus;
+                if cfg.sim {
+                    match sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents) {
+                        Ok(rt) => {
+                            for line in rt.build_lines() {
+                                println!("{line}");
+                                log::info!("{line}");
+                            }
+                            sim = Some(rt);
+                        }
+                        Err(e) => {
+                            log::warn!("sim disabled: {e}");
+                            println!("sim: disabled ({e})");
+                        }
+                    }
+                }
+                if cfg.play {
+                    let pcfg = player::PlayerConfig::default();
+                    let res = match sim.as_mut() {
+                        // Share the sim physics world (one level trimesh).
+                        Some(rt) => {
+                            player::PlayerSystem::new_shared(&mut rt.sim.physics, pcfg, focus)
+                        }
+                        None => {
+                            player::PlayerSystem::new_standalone(&cfg.root, &level, pcfg, focus)
+                        }
+                    };
+                    match res {
+                        Ok(mut sys) => {
+                            let line = format!(
+                                "player: spawned on '{}' — {}",
+                                level,
+                                sys.controller.summary_line()
+                            );
+                            println!("{line}");
+                            log::info!("{line}");
+                            // With a world simulation, start looking at the nearest agent
+                            // so the first-person frame shows the simulated NPCs.
+                            if let Some(rt) = sim.as_ref() {
+                                let eye = sys.controller.eye();
+                                let mut best: Option<(f32, glam::Vec3)> = None;
+                                for i in 0..rt.sim.agent_count() {
+                                    if let Some(p) = rt.sim.character_position(i) {
+                                        let dx = p.x - eye.x;
+                                        let dy = p.y - eye.y;
+                                        let dz = p.z - eye.z;
+                                        let d2 = dx * dx + dy * dy + dz * dz;
+                                        if d2.is_finite()
+                                            && best.map_or(true, |(b, _)| d2 < b)
+                                        {
+                                            // Aim at chest height of the agent.
+                                            best = Some((
+                                                d2,
+                                                glam::Vec3::new(
+                                                    p.x,
+                                                    p.y - player::CAPSULE_CENTER + 1.2,
+                                                    p.z,
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some((d2, target)) = best {
+                                    sys.controller.face_point(target);
+                                    log::info!(
+                                        "play: facing nearest sim agent at {:.1} m (yaw {:.1} deg)",
+                                        d2.sqrt(),
+                                        sys.controller.player.yaw.to_degrees()
+                                    );
+                                }
+                            }
+                            player_state = Some(sys);
+                        }
+                        Err(e) => {
+                            log::warn!("play disabled: {e}");
+                            println!("play: disabled ({e})");
+                        }
+                    }
+                }
+            }
+            None => {
+                println!("sim/play: disabled (no real level loaded)");
+            }
+        }
+    }
     // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
-    // CPU here and uploaded to the renderer on attach.
+    // CPU here and uploaded to the renderer on attach. With an active world
+    // simulation the rendered NPCs are the simulation agents (`--sim-render`),
+    // so the decorative `--npcs` ring is skipped.
     let mut npcs: Option<npc::NpcSystem> = None;
-    if cfg.npcs == 0 {
+    let mut sim_view: Option<sim_view::SimNpcView> = None;
+    if sim.is_some() {
+        if cfg.npcs > 0 {
+            println!(
+                "npcs: decorative ring disabled (--sim renders simulation agents; --npcs {})",
+                cfg.npcs
+            );
+        }
+        if cfg.sim_render > 0 && root_exists {
+            let _z = gwe_profiler::zone!("assets/load_npcs");
+            let t = Instant::now();
+            match sim_view::SimNpcView::load(&cfg.root, cfg.sim_render) {
+                Ok(v) => {
+                    for line in v.report() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    println!(
+                        "sim npcs: up to {} agents rendered | model load {:.1} ms (CPU)",
+                        cfg.sim_render,
+                        t.elapsed().as_secs_f64() * 1000.0
+                    );
+                    sim_view = Some(v);
+                }
+                Err(e) => {
+                    log::warn!("sim npcs requested ({}), model not loaded: {e}", cfg.sim_render);
+                    println!("sim npcs: disabled ({e})");
+                }
+            }
+        }
+    } else if cfg.npcs == 0 {
         println!("npcs: disabled (--npcs 0)");
     } else if !root_exists {
         println!("npcs: disabled (root '{}' does not exist)", cfg.root);
@@ -878,9 +1359,9 @@ fn main() {
         }
     }
     let result = if cfg.headless {
-        run_headless(&cfg, assets, npcs)
+        run_headless(&cfg, assets, npcs, sim, sim_view, player_state)
     } else {
-        run_windowed(&cfg, assets, npcs)
+        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state)
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.

@@ -830,6 +830,14 @@ pub trait RenderPassEncoder {
     fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, offset: u64);
     fn set_index_buffer(&mut self, buffer: &Buffer, format: IndexFormat, offset: u64);
     fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32);
+    /// Restricts rasterization to the given pixel rectangle of the current
+    /// render target (top-left origin; `width`/`height` describe the target
+    /// bounds used for clamping). The default implementation is a no-op so
+    /// existing adapters keep working; adapters that support scissor override
+    /// it. Empty rectangles are ignored by implementations.
+    fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let _ = (x, y, width, height);
+    }
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>);
 }

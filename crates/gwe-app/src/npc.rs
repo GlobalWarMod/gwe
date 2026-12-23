@@ -516,6 +516,33 @@ impl NpcModel {
     pub fn report(&self) -> &[String] {
         &self.report
     }
+
+    /// Picks the albedo texture used with the skinned mesh: the model's own
+    /// DDS when installed in the asset root, else the level texture, else a
+    /// procedural checker. Returns `(report note, texture)`.
+    pub fn resolve_texture(
+        &self,
+        level_texture: Option<&WorldTexture>,
+    ) -> (String, WorldTexture) {
+        if let Some((path, tex)) = self.self_texture.clone() {
+            (format!("model texture {path}"), tex)
+        } else if let Some(tex) = level_texture {
+            (
+                format!("fallback: level texture {}x{}", tex.width, tex.height),
+                tex.clone(),
+            )
+        } else {
+            let size = 64u32;
+            (
+                format!("fallback: procedural checker {size}x{size}"),
+                WorldTexture {
+                    width: size,
+                    height: size,
+                    rgba8: checker_texture_rgba8(size),
+                },
+            )
+        }
+    }
 }
 
 /// Per-frame CPU timing of the NPC subsystem.
@@ -621,24 +648,7 @@ impl NpcSystem {
     ) -> Result<(), String> {
         let _z = gwe_profiler::zone!("anim/npc_attach");
         // --- texture: model DDS if installed, else the level DDS, else checker.
-        let (tex_note, texture) = if let Some((path, tex)) = self.model.self_texture.clone() {
-            (format!("model texture {path}"), tex)
-        } else if let Some(tex) = level_texture {
-            (
-                format!("fallback: level texture {}x{}", tex.width, tex.height),
-                tex.clone(),
-            )
-        } else {
-            let size = 64u32;
-            (
-                format!("fallback: procedural checker {size}x{size}"),
-                WorldTexture {
-                    width: size,
-                    height: size,
-                    rgba8: checker_texture_rgba8(size),
-                },
-            )
-        };
+        let (tex_note, texture) = self.model.resolve_texture(level_texture);
         report.push(format!("npc texture: {tex_note}"));
 
         // --- placements -------------------------------------------------------
