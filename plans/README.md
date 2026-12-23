@@ -15,6 +15,7 @@
 | [07-decisions.md](07-decisions.md) | §1 принятые решения (R1–R10, D1–D9); §2 оставшиеся вопросы (D5, D8a, D7, D10–D16); §3 факты |
 | [08-scripting.md](08-scripting.md) | Скрипты и моды: сравнение LuaJIT/Luau/WASM/QuickJS/Rhai, рекомендация LuaJIT через `mlua` без LuaBind, MT-модель (потоки/события), спайк S10 |
 | [09-profiling.md](09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги: рубежи off (feature `tracy` + `ProfileMode`), `gwe-profiler`, GPU-таймеры в RHI, покрытие зон, CLI, критерии приёмки |
+| [10-phase0-results.md](10-phase0-results.md) | Итоги фазы 0: цифры всех спайков S1–S11, находка по физике персонажей и её решение, выводы и следующие шаги |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

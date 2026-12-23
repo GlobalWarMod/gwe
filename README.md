@@ -78,6 +78,8 @@
 | [plans/06-roadmap.md](plans/06-roadmap.md) | Фазы/спайки S1–S10, критерии выхода, риски, ближайшие шаги |
 | [plans/07-decisions.md](plans/07-decisions.md) | Принятые решения; оставшиеся вопросы с вариантами и рекомендациями |
 | [plans/08-scripting.md](plans/08-scripting.md) | Скрипты/моды: LuaJIT vs Luau vs WASM vs QuickJS vs Rhai, API без LuaBind, MT-модель, спайк S10 |
+| [plans/09-profiling.md](plans/09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги (D18): `gwe-profiler`, CLI `--profile`, GPU-таймеры RHI, покрытие зон |
+| [plans/10-phase0-results.md](plans/10-phase0-results.md) | Итоги фазы 0: результаты всех спайков (цифры), физика персонажей, выводы |
 
 ## 5. Открытые вопросы
 

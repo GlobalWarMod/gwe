@@ -17,7 +17,27 @@
 | S10 Скрипты | `gwe-script`, `gwe-script-lua` | LuaJIT 2.1.1794386141 через `mlua 0.12.3` vendored (собрался cc/MSVC), jit=true. Кросс-поточный вызов ~2.5–3.2 мкс, in-VM Rust-натив 134 нс, Lua→Lua 0.39 нс, JIT-цикл 0.42 нс/итер; события: build+emit 4.9 нс/событие, доставка в Lua 352 нс/событие (10k = 3.5 мс/тик на VM — нужна позиционная доставка/батч «тик модуля»); 8 VM параллельно ~3.8М вызовов/с; hot-reload 29 мкс; userdata Vector/Entity/Lua-классы; sandbox/лимиты (count-hook не работает в JIT-трассах → с лимитами JIT off: 2.2 vs 0.42 нс/итер) |
 | S7 Звук | `gwe-audio`, `gwe-audio-cpal` | cpal 0.18.2 + symphonia 0.6.1; 43 теста. Декод OGG ~1.05 мс/файл; колбэк микшера на WASAPI 48 кГц stereo: avg 33 мкс, max 294 мкс, overruns 0; Null-fallback работает. Все скопированные OGG GW — тихие плейсхолдеры (peak 0) — для демо добавлен `--tone`; нужны реальные звуки |
 | S4 Физика | `gwe-physics*` | 36 тестов. Синтетика (200 персонажей, 2000 лучей, 20 рэгдоллов): Rapier 4.5–4.8 мс/шаг (персонажи 2.87–2.91, лучи 0.93–0.95 = 2.1–2.2 млн/с, world.step 0.72–0.99); Jolt (oxijolt 2.0.1): world.step 0.57–1.22 мс, но raycast через обёртку ~33 мкс/луч (2000 = 67 мс) — не подходит без своего тонкого слоя; KCC/рэгдоллы в спайке Jolt не проверены. **Реальный `level.cform`** (`level_bench`): labx8 (197k граней): build 56 мс, WS 27 МБ, 200 NPC — 90.3 мс/шаг, лучи 2000 — 2.38 мс (1.19 мкс/луч), world.step 0.12 мс; factory (2.77М граней): parse 23 мс, build 878 мс, WS 305 МБ (пик 608 МБ), 200 NPC — 104.9 мс/шаг, лучи 3.18 мс (1.59 мкс/луч), grounded 76.5%, 200/200 финитны, 0 провалов. **Узкое место — кинематический character controller Rapier на тримеше** (много shape-cast на контакт: autostep/slide/grounded/snap × ~4 контакта/персонаж/шаг), а не мир/лучи. Вывод D4: Rapier — база (динамика, лучи, тримеш, чистый Rust); для персонажей нужен облегчённый/батчевый контроллер или физ-LOD; Jolt — второй заход при необходимости (CharacterVirtual) |
-| S11 Профилирование (D18) | `gwe-profiler` + инструментирование | В работе (волна 3): `zone!`/TLS-метрики, CLI `--profile <off|metrics|tracy|all>`/`--metrics-out`/`--log-level`, Tracy за feature `tracy`, GPU-тайминги через контракт `gwe-rhi` (метки пассов/видов), нулевая цена в Off |
+| S11 Профилирование (D18) | `gwe-profiler` + инструментирование | Готово: `zone!`/TLS-метрики (29 зон), JSON/таблица, CLI `--profile <off|metrics|tracy|all>`/`--metrics-out`/`--log-level`; `Off` — в пределах шума (−0.8%), `metrics` +~0.07 мс/кадр (GPU-таймеры), Tracy за feature `tracy` (`tracy-client 0.17.6`, protocol 69 = GUI 0.11.1); GPU-тайминги через `gwe-rhi` (`GpuTimers`, Vulkan, timestamps=true): `Primary/Scene` 0.58 мс, `ScopeLens/Scene` 0.045, `RearView/Scene` 0.095 (через кадр), `Primary/Composite` 0.0035 (labx8). Зоны в app/render/rhi/world/jobs/goap/script/assets/audio |
+
+### 1а. Оптимизация персонажной физики (волна 3, после находки S4)
+
+Реализованы `ControllerMode::Fast` (ray-based контроллер NPC: веер 3 лучей по капсуле + ground-probe +
+slide/step-up) и `move_characters_batch` в контракте `gwe-physics` (параллельный расчёт по read-only
+QueryPipeline через rayon + последовательное применение; результат детерминирован). `level_bench`
+(24 потока, 2000 лучей/шаг):
+
+| Уровень / NPC | Режим | chars, мс/шаг | total, мс/шаг |
+|---|---|---|---|
+| labx8 200 | full → batch-fast | 90.4 → 0.51 | 92.9 → 2.88 |
+| labx8 1000 | full → batch-fast | 342 → 0.75 | 346 → 4.13 |
+| factory 200 | full → batch-fast | 100.7 → 0.56 | 103.7 → 2.87 |
+| factory 1000 | full → batch-fast | 531 → 0.87 | 536 → 4.79–5.42 |
+
+1000/1000 valid, fall=0, stuck ≤5; grounded Fast 62–81% против Full 77–89% (плата за лучи на выпуклых
+кромках), `Fast` не моделирует сползание/депенетрацию, узкие препятствия (<0.2 м) — риск. Чанки cform
+касты не ускоряют (BVH один); параллельные capsule-cast'ы memory-bound (~3.5× на 24 потока) — выигрыш
+дал переход на лучи, а не только параллелизм. Вывод D4: база — **Rapier 0.36.1**; NPC — `Fast` + batch;
+Full (KCC) — игрок и ближние NPC; Jolt — второй заход при необходимости.
 
 ## 2. Ключевые архитектурные выводы из фазы 0
 
@@ -37,9 +57,13 @@
    для модов; OMF-файлов в тестовом наборе нет (добавить из GlobalWar при работе над анимациями);
    OGG-набор — плейсхолдеры (взять реальные звуки).
 
-## 3. Следующие шаги
+## 3. Следующие шаги (фаза 0 завершена)
 
-- Волна 3: профилирование/Tracy/GPU-тайминги (S11) + оптимизация персонажной физики (батч/упрощённый
-  контроллер) — параллельно.
-- Далее (фаза 1): интеграция simulation-тиков (ECS+GOAP+физика+анимации) в headless с реальными
-  данными, анимации (`gwe-anim`: OGF skeleton + OMF), материалы/лайтмапы, ALife/смарт-террейны.
+- Фаза 0 (S1–S11) выполнена: все крейты собираются, `cargo test --workspace` — 287 тестов, 0 ошибок;
+  release-прогоны проверены на `D:\Games\GlobalWarRust`.
+- Фаза 1: интеграция симуляции в один тик 60 Гц (ECS `gwe-world` + `gwe-ai`/GOAP с бюджетом + физика
+  `Fast`+batch на `level.cform` + `level.ai` навигация), headless-стенд 1000 NPC; анимации (`gwe-anim`:
+  OGF skeleton + OMF — добавить реальные `.omf` в тестовый корень), материалы/лайтмапы X-Ray, ALife
+  (вариант A: `smart_terrain`, отряды, `level.game`), скриптовый API v0 (LuaJIT через `gwe-script`).
+- Инструментирование физики зонами `gwe-profiler` (отложено из-за параллельной волны) и GPU-зоны
+  Tracy/plots — при следующем проходе.
