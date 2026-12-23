@@ -8,7 +8,7 @@
 //!
 //! Usage: `gwe-asset-dump --root <path> [--level <name>] [--samples N]`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::process::ExitCode;
@@ -17,7 +17,11 @@ use std::time::Instant;
 use gwe_assets::{AssetRoot, LtxDocument};
 use gwe_assets_xray::dds::DdsFile;
 use gwe_assets_xray::level::{
-    AllSpawnHeader, CformMesh, LevelAiHeader, LevelFile, LevelGeom, LevelGame, SpawnSummary,
+    is_lightmap_name, AllSpawnHeader, CformMesh, LevelAiHeader, LevelFile, LevelGeom, LevelGame,
+    SpawnSummary,
+};
+use gwe_assets_xray::materials::{
+    LevelTextureFile, LevelTextures, MaterialResolver, ResolvedMaterial,
 };
 use gwe_assets_xray::ogf::{mt_type_name, OgfFile};
 use gwe_assets_xray::omf::OmfFile;
@@ -172,6 +176,7 @@ fn main() -> ExitCode {
     dump_omf(&root, args.samples, &mut errors);
     dump_dds(&root, &args.level, args.samples, &mut errors);
     dump_thm(&root, args.samples, &mut errors);
+    dump_materials(&root, &args.level, args.samples, &mut errors);
 
     println!();
     println!("=== errors / warnings ===");
@@ -1115,5 +1120,318 @@ fn dump_thm(root: &AssetRoot, samples: usize, errors: &mut Errors) {
                 t.detail_name.as_deref()
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials (shader table, material groups, texture resolution, lightmaps)
+// ---------------------------------------------------------------------------
+
+fn pct(part: usize, total: usize) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        part as f64 * 100.0 / total as f64
+    }
+}
+
+fn non_empty(s: &str) -> &str {
+    if s.is_empty() {
+        "?"
+    } else {
+        s
+    }
+}
+
+fn tex_desc(f: &LevelTextureFile) -> String {
+    match &f.dds {
+        Some(d) => format!(
+            "{} ({} B, {}x{} {})",
+            f.name, f.bytes, d.width, d.height, d.format_desc
+        ),
+        None => format!("{} ({} B)", f.name, f.bytes),
+    }
+}
+
+fn print_material(m: &ResolvedMaterial, shader: Option<&str>) {
+    let dds = match &m.dds {
+        Some(d) => format!(
+            "{}x{} {} ({} B, mips={})",
+            d.width, d.height, d.format_desc, d.file_bytes, d.mipmaps
+        ),
+        None if m.exists => "unreadable header".to_owned(),
+        None => "missing".to_owned(),
+    };
+    let thm = match &m.thm {
+        Some(t) => format!(
+            "type={} fmt={} {}x{} alpha={} bump={} ({:?}) detail={} normal={}",
+            t.type_name,
+            t.format_name,
+            t.width,
+            t.height,
+            t.has_alpha,
+            t.bump_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("-"),
+            t.bump_mode,
+            t.detail_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("-"),
+            t.ext_normal_map_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("-"),
+        ),
+        None if m.has_thm() => "unparsable".to_owned(),
+        None => "none".to_owned(),
+    };
+    println!(
+        "  - {} [shader={}]: DDS={} {{{}}} THM={} {{{}}}",
+        m.name,
+        shader.unwrap_or("-"),
+        m.texture_path.as_deref().unwrap_or("-"),
+        dds,
+        m.thm_path.as_deref().unwrap_or("-"),
+        thm
+    );
+}
+
+fn dump_materials(root: &AssetRoot, level: &str, samples: usize, errors: &mut Errors) {
+    println!();
+    println!("=== Materials ===");
+    let level_vp = format!("levels/{level}/level");
+    if !root.exists(&level_vp) {
+        println!("level '{level}': not found (materials skipped)");
+        return;
+    }
+    let lf = match root
+        .read(&level_vp)
+        .map_err(|e| e.to_string())
+        .and_then(|d| LevelFile::parse(&d).map_err(|e| e.to_string()))
+    {
+        Ok(l) => l,
+        Err(e) => {
+            errors.push(format!("{level_vp}: {e}"));
+            println!("level: ERROR {e}");
+            return;
+        }
+    };
+
+    // --- shader table ---
+    let valid = lf.valid_shader_count();
+    let mut shader_names: BTreeMap<String, usize> = BTreeMap::new();
+    let mut base_textures: BTreeSet<String> = BTreeSet::new();
+    let mut lmap_names: BTreeSet<String> = BTreeSet::new();
+    let mut without_texture = 0usize;
+    let mut texture_shader: BTreeMap<String, String> = BTreeMap::new();
+    for s in &lf.shader_entries {
+        if s.is_empty() {
+            continue;
+        }
+        *shader_names.entry(s.name.clone()).or_insert(0) += 1;
+        if s.texture.is_empty() || is_lightmap_name(&s.texture) {
+            without_texture += 1;
+        }
+        for t in &s.textures {
+            let key = t.to_ascii_lowercase();
+            if is_lightmap_name(t) {
+                lmap_names.insert(key);
+            } else {
+                base_textures.insert(key.clone());
+                texture_shader.entry(key).or_insert_with(|| s.name.clone());
+            }
+        }
+    }
+    let mut top_names: Vec<(&String, &usize)> = shader_names.iter().collect();
+    top_names.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    println!(
+        "shader table: declared={} entries={} non_empty={} unique_shader_names={} unique_textures={} unique_lmap_refs={} without_texture={}",
+        lf.shader_count,
+        lf.shader_entries.len(),
+        valid,
+        shader_names.len(),
+        base_textures.len(),
+        lmap_names.len(),
+        without_texture
+    );
+    println!(
+        "  top shader names: {}",
+        top_names
+            .iter()
+            .take(6)
+            .map(|(k, v)| format!("{}={}", non_empty(k), v))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    // --- material groups ---
+    let groups = lf.material_groups();
+    let with_shader = groups.iter().filter(|g| g.has_shader()).count();
+    let unknown = groups.iter().filter(|g| !g.has_shader()).count();
+    let unknown_vis: usize = groups
+        .iter()
+        .filter(|g| !g.has_shader())
+        .map(|g| g.visuals.len())
+        .sum();
+    let unknown_idx: u64 = groups
+        .iter()
+        .filter(|g| !g.has_shader())
+        .map(|g| g.index_count)
+        .sum();
+    let unknown_ids: Vec<String> = groups
+        .iter()
+        .filter(|g| !g.has_shader())
+        .map(|g| g.shader_id.to_string())
+        .collect();
+    let covered: usize = groups.iter().map(|g| g.visuals.len()).sum();
+    let total_idx: u64 = groups.iter().map(|g| g.index_count).sum();
+    let total_vtx: u64 = groups.iter().map(|g| g.vertex_count).sum();
+    println!(
+        "material groups: total={} with_shader={} unknown_groups={} (visuals={} indices={} ids=[{}]) visuals_covered={}/{} indices={} vertices={}",
+        groups.len(),
+        with_shader,
+        unknown,
+        unknown_vis,
+        unknown_idx,
+        unknown_ids.join(","),
+        covered,
+        lf.visuals.len(),
+        total_idx,
+        total_vtx
+    );
+    println!("  top material groups by indices:");
+    for g in groups.iter().take(5) {
+        println!(
+            "  - shader_id={} shader={} tex={} visuals={} indices={} vertices={} tris={} ranges={}",
+            g.shader_id,
+            non_empty(&g.shader_name),
+            non_empty(&g.texture),
+            g.visuals.len(),
+            g.index_count,
+            g.vertex_count,
+            g.triangle_count(),
+            g.ranges.len()
+        );
+    }
+
+    // --- resolve shader textures in the asset root ---
+    let resolver = MaterialResolver::new(root);
+    let resolved = resolver.resolve_base_textures(&lf, level);
+    let dds_found = resolved.iter().filter(|m| m.exists).count();
+    let dds_parsed = resolved.iter().filter(|m| m.dds.is_some()).count();
+    let thm_found = resolved.iter().filter(|m| m.has_thm()).count();
+    let thm_parsed = resolved.iter().filter(|m| m.thm.is_some()).count();
+    let missing: Vec<&ResolvedMaterial> = resolved.iter().filter(|m| !m.exists).collect();
+    println!(
+        "resolve textures in root: unique={} dds_found={} ({:.1}%) dds_header_ok={} thm_found={} ({:.1}%) thm_parsed={} missing_dds={}",
+        resolved.len(),
+        dds_found,
+        pct(dds_found, resolved.len()),
+        dds_parsed,
+        thm_found,
+        pct(thm_found, resolved.len()),
+        thm_parsed,
+        missing.len()
+    );
+    if !missing.is_empty() {
+        println!(
+            "  missing sample: {}",
+            missing
+                .iter()
+                .take(6)
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let mut lmap_resolved = 0usize;
+    let mut lmap_missing: Vec<&str> = Vec::new();
+    for name in &lmap_names {
+        if resolver.resolve(name, level).exists {
+            lmap_resolved += 1;
+        } else {
+            lmap_missing.push(name.as_str());
+        }
+    }
+    println!(
+        "resolve lmap refs: unique={} found={} missing={}",
+        lmap_names.len(),
+        lmap_resolved,
+        lmap_missing.len()
+    );
+
+    // --- level directory textures (header-only scan) ---
+    match LevelTextures::scan(root, level) {
+        Ok(tex) => {
+            let mut fmts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut dims: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+            for f in tex.dds_files() {
+                if let Some(d) = &f.dds {
+                    *fmts.entry(d.format_desc.clone()).or_insert(0) += 1;
+                    *dims.entry((d.width, d.height)).or_insert(0) += 1;
+                }
+            }
+            let lmap_bytes: u64 = tex.lmaps.iter().map(|f| f.bytes).sum();
+            let keys = tex.lmap_keys();
+            let sectors: BTreeSet<u32> = keys.iter().filter_map(|k| k.sector).collect();
+            let unkeyed = keys.iter().filter(|k| k.sector.is_none()).count();
+            println!(
+                "level textures (levels/{}): lmaps={} bytes={} ({:.2} MiB) sectors={} ({}..={}) unkeyed={} formats=[{}] dims=[{}]",
+                tex.level,
+                tex.lmaps.len(),
+                lmap_bytes,
+                lmap_bytes as f64 / (1024.0 * 1024.0),
+                sectors.len(),
+                sectors.iter().next().copied().unwrap_or(0),
+                sectors.iter().next_back().copied().unwrap_or(0),
+                unkeyed,
+                fmts.iter().map(|(k, v)| format!("{k}×{v}")).collect::<Vec<_>>().join(", "),
+                dims.iter().map(|((w, h), v)| format!("{w}x{h}×{v}")).collect::<Vec<_>>().join(", ")
+            );
+            if let Some(first) = tex.lmaps.first() {
+                println!("  first lmap: {}", tex_desc(first));
+            }
+            let lods = if tex.lods.is_empty() {
+                "none".to_owned()
+            } else {
+                tex.lods.iter().map(tex_desc).collect::<Vec<_>>().join(", ")
+            };
+            let lods_nm = if tex.lods_normal.is_empty() {
+                "none".to_owned()
+            } else {
+                tex.lods_normal.iter().map(tex_desc).collect::<Vec<_>>().join(", ")
+            };
+            println!("  lod textures: {lods}; normal maps: {lods_nm}");
+            println!(
+                "  build_details={} level_stat={} other_dds={} total={} B ({:.2} MiB)",
+                tex.build_details.as_ref().map(tex_desc).unwrap_or_else(|| "none".to_owned()),
+                tex.level_stat.as_ref().map(tex_desc).unwrap_or_else(|| "none".to_owned()),
+                tex.other_dds.len(),
+                tex.total_bytes(),
+                tex.total_bytes() as f64 / (1024.0 * 1024.0)
+            );
+            for w in tex.warnings.iter().take(5) {
+                errors.push(format!("levels/{level}: {w}"));
+                println!("  warning: {w}");
+            }
+        }
+        Err(e) => {
+            errors.push(format!("levels/{level}: {e}"));
+            println!("level textures: ERROR {e}");
+        }
+    }
+
+    // --- sample materials ---
+    let want = samples.clamp(1, 5);
+    println!("  sample materials ({want}):");
+    let mut printed = 0usize;
+    for m in resolved.iter().filter(|m| m.exists || m.has_thm()) {
+        if printed >= want {
+            break;
+        }
+        let shader = texture_shader.get(&m.name.to_ascii_lowercase()).map(|s| s.as_str());
+        print_material(m, shader);
+        printed += 1;
+    }
+    for m in resolved.iter().filter(|m| !m.exists && !m.has_thm()) {
+        if printed >= want {
+            break;
+        }
+        let shader = texture_shader.get(&m.name.to_ascii_lowercase()).map(|s| s.as_str());
+        print_material(m, shader);
+        printed += 1;
     }
 }

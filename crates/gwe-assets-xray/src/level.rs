@@ -13,6 +13,8 @@
 //! * `level.spawn` — flat chunk list, one spawn entity per chunk
 //!   (`xrServer_perform_sls_default.cpp`).
 
+use std::collections::BTreeMap;
+
 use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
 use crate::error::{XrayError, XrayResult};
 use crate::ogf::{mt_type_name, FSlideWindowItem, OgfFile, OgfGeomContainer};
@@ -350,6 +352,128 @@ impl LevelVisual {
     }
 }
 
+/// Whether a texture name from a shader texture list is a lightmap entry
+/// (`lmap#<sector>_<n>`; the old single-lmap `lmap#` also matches).
+pub fn is_lightmap_name(name: &str) -> bool {
+    name.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("lmap#"))
+}
+
+/// One entry of the `fsL_SHADERS` table (`CRender::level_Load`).
+///
+/// The chunk stores one Z-string per entry: `"<shader>/<texture>[,<texture>...]"`
+/// where `<shader>` is the blender/engine shader name (`default`,
+/// `def_shaders\def_vertex`, ...) and the texture list holds the base texture
+/// followed by the lightmaps (`lmap#<sector>_<n>`) and other extra slots.
+/// Entry `0` is the reserved empty string (`Shaders[0]` is never created).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LevelShader {
+    /// Position in the table; visuals reference it through `ogf_header.shader_id`.
+    pub id: u16,
+    /// Raw entry string as stored (empty for the reserved entry 0).
+    pub raw: String,
+    /// Engine shader / blender name (left of the first `/`).
+    pub name: String,
+    /// First texture of the list (the base diffuse texture), without extension.
+    pub texture: String,
+    /// Full texture list as written (base texture first).
+    pub textures: Vec<String>,
+    /// Lightmap entries (`lmap#*`) of the list, in order.
+    pub lightmaps: Vec<String>,
+}
+
+impl LevelShader {
+    /// Parse one raw table string (without the trailing NUL).
+    pub fn parse(id: u16, raw: &str) -> Self {
+        let raw = raw.trim_end_matches('\0');
+        let (name, tlist) = match raw.find('/') {
+            Some(pos) => (&raw[..pos], &raw[pos + 1..]),
+            None => (raw, ""),
+        };
+        let textures: Vec<String> = tlist
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_owned())
+            .collect();
+        let texture = textures.first().cloned().unwrap_or_default();
+        let lightmaps = textures
+            .iter()
+            .filter(|t| is_lightmap_name(t))
+            .cloned()
+            .collect();
+        Self {
+            id,
+            raw: raw.to_owned(),
+            name: name.trim().to_owned(),
+            texture,
+            textures,
+            lightmaps,
+        }
+    }
+
+    /// Whether this is the reserved empty entry (no shader).
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    /// Extra (non-base, non-lightmap) texture slots, e.g. detail maps.
+    pub fn extra_textures(&self) -> Vec<&str> {
+        self.textures
+            .iter()
+            .skip(1)
+            .filter(|t| !is_lightmap_name(t))
+            .map(|t| t.as_str())
+            .collect()
+    }
+}
+
+/// Shared VB/IB slice (`OGF_GCONTAINER`) of one visual inside a material group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialRange {
+    /// Index into `LevelFile::visuals`.
+    pub visual: usize,
+    /// Container slice in `level.geom` (`vertex`/`index` ids, base and count).
+    pub container: OgfGeomContainer,
+}
+
+/// All visuals that share one `shader_id`, with the totals a renderer batches by.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MaterialGroup {
+    /// `ogf_header.shader_id` shared by the visuals of this group.
+    pub shader_id: u16,
+    /// Table entry (`level.shader(shader_id)`); `None` for the reserved entry 0
+    /// and for out-of-range ids.
+    pub shader: Option<LevelShader>,
+    /// Shader name copied out of `shader` (`""` when unknown).
+    pub shader_name: String,
+    /// Base texture name copied out of `shader` (`""` when unknown).
+    pub texture: String,
+    /// Indices into `LevelFile::visuals`.
+    pub visuals: Vec<usize>,
+    /// Sum of `visual.vertex_count` over the group.
+    pub vertex_count: u64,
+    /// Sum of `visual.index_count` over the group.
+    pub index_count: u64,
+    /// Shared-buffer slices of the visuals that have a `GCONTAINER`.
+    pub ranges: Vec<MaterialRange>,
+}
+
+impl MaterialGroup {
+    pub fn visual_count(&self) -> usize {
+        self.visuals.len()
+    }
+
+    /// Triangles drawn by the group (`index_count / 3`).
+    pub fn triangle_count(&self) -> u64 {
+        self.index_count / 3
+    }
+
+    /// Whether the group resolved to a table entry (not the reserved id 0).
+    pub fn has_shader(&self) -> bool {
+        self.shader.is_some()
+    }
+}
+
 /// Parsed `level` file.
 #[derive(Debug, Clone, Default)]
 pub struct LevelFile {
@@ -358,6 +482,9 @@ pub struct LevelFile {
     pub shader_count: u32,
     /// Shader entries as written: `"name/params"`.
     pub shaders: Vec<String>,
+    /// Parsed shader table: one entry per stored string, `id` == index (so
+    /// `shader_entries[id]` matches `ogf_header.shader_id`); reserved entry 0 included.
+    pub shader_entries: Vec<LevelShader>,
     pub visuals: Vec<LevelVisual>,
     pub sectors: Vec<LevelSector>,
     pub portals_len: Option<usize>,
@@ -408,6 +535,13 @@ impl LevelFile {
                         }
                         i += 1;
                     }
+                    let entries: Vec<LevelShader> = out
+                        .shaders
+                        .iter()
+                        .enumerate()
+                        .map(|(n, raw)| LevelShader::parse(u16::try_from(n).unwrap_or(u16::MAX), raw))
+                        .collect();
+                    out.shader_entries = entries;
                 }
                 level_chunk::FS_L_VISUALS => {
                     let (vis_chunks, vis_tail) = read_chunks_lenient(payload);
@@ -497,6 +631,60 @@ impl LevelFile {
     /// Total indices of all visuals.
     pub fn total_indices(&self) -> u64 {
         self.visuals.iter().map(|v| v.index_count as u64).sum()
+    }
+
+    /// Shader table entry by `shader_id` (`ogf_header.shader_id`).
+    /// Returns `None` for out-of-range ids and for the reserved empty entry 0.
+    pub fn shader(&self, id: u16) -> Option<&LevelShader> {
+        self.shader_entries.get(id as usize).filter(|s| !s.is_empty())
+    }
+
+    /// Number of non-empty shader table entries (the reserved id 0 excluded).
+    pub fn valid_shader_count(&self) -> usize {
+        self.shader_entries.iter().filter(|s| !s.is_empty()).count()
+    }
+
+    /// Visuals grouped by `shader_id`, largest index count first (ties: vertex
+    /// count, then shader id) — deterministic, ready for per-material batching.
+    ///
+    /// Visuals whose `shader_id` is the reserved entry 0 or out of range are
+    /// grouped under that id with `shader == None` (normally the `MT_HIERRARHY`
+    /// root visuals, which draw no geometry of their own).
+    pub fn material_groups(&self) -> Vec<MaterialGroup> {
+        let mut index: BTreeMap<u16, usize> = BTreeMap::new();
+        let mut groups: Vec<MaterialGroup> = Vec::new();
+        for (vi, v) in self.visuals.iter().enumerate() {
+            let gi = *index.entry(v.shader_id).or_insert_with(|| {
+                let shader = self.shader(v.shader_id).cloned();
+                let shader_name = shader.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+                let texture = shader.as_ref().map(|s| s.texture.clone()).unwrap_or_default();
+                groups.push(MaterialGroup {
+                    shader_id: v.shader_id,
+                    shader,
+                    shader_name,
+                    texture,
+                    visuals: Vec::new(),
+                    vertex_count: 0,
+                    index_count: 0,
+                    ranges: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            let g = &mut groups[gi];
+            g.visuals.push(vi);
+            g.vertex_count += v.vertex_count as u64;
+            g.index_count += v.index_count as u64;
+            if let Some(container) = v.container {
+                g.ranges.push(MaterialRange { visual: vi, container });
+            }
+        }
+        groups.sort_by(|a, b| {
+            b.index_count
+                .cmp(&a.index_count)
+                .then(b.vertex_count.cmp(&a.vertex_count))
+                .then(a.shader_id.cmp(&b.shader_id))
+        });
+        groups
     }
 }
 

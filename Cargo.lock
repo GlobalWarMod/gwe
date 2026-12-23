@@ -1246,6 +1246,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-alife"
+version = "0.1.0"
+dependencies = [
+ "gwe-assets",
+ "gwe-assets-xray",
+ "gwe-profiler",
+ "thiserror 2.0.23",
+]
+
+[[package]]
 name = "gwe-anim"
 version = "0.1.0"
 dependencies = [
@@ -1343,6 +1353,7 @@ dependencies = [
  "gwe-assets-xray",
  "gwe-core",
  "gwe-goap",
+ "gwe-nav",
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-profiler",
@@ -1356,6 +1367,19 @@ dependencies = [
  "gwe-profiler",
  "num_cpus",
  "rayon",
+]
+
+[[package]]
+name = "gwe-lua-api"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "gwe-assets",
+ "gwe-profiler",
+ "gwe-script",
+ "gwe-script-lua",
+ "log",
+ "thiserror 2.0.23",
 ]
 
 [[package]]

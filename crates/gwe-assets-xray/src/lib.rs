@@ -10,12 +10,14 @@
 //! | [`skeleton`] | shared skeleton motion params / motion defs / key channels | `xrCore/Animation/SkeletonMotions.*` |
 //! | [`thm`] | `.thm` texture parameter files (`STextureParams`) | `xrRender/ETextureParams.*`, `TextureDescrManager.cpp` |
 //! | [`level`] | `level.geom`, `level` (shaders/visuals/sectors), `level.cform`, `level.ai`, `level.game`, `level.spawn`, `all.spawn` | `Common/LevelStructure.hpp`, `xrRender_R2/r2_loader.cpp`, `xrCDB/xr_area.cpp` |
+//! | [`materials`] | level texture scan (`lmap#*.dds`, LODs, details) + material resolution to `.dds`/`.thm` | `xrRender_R2/r2_loader.cpp`, `xrRender/ResourceManager.cpp`, `TextureDescrManager.cpp` |
 //! | [`chunk`] | X-Ray chunk container (`u32 id`, `u32 size`, payload) + cursor | `xrCore/FS.cpp` |
 
 pub mod chunk;
 pub mod dds;
 pub mod error;
 pub mod level;
+pub mod materials;
 pub mod ogf;
 pub mod omf;
 pub mod skeleton;
@@ -25,8 +27,13 @@ pub use chunk::{ChunkInfo, Cursor};
 pub use dds::{DdsFile, DdsFormatClass, DdsHeader, DdsPixelFormat};
 pub use error::{XrayError, XrayResult};
 pub use level::{
-    AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer, LevelAiHeader, LevelFile,
-    LevelGeom, LevelGame, LevelSector, LevelVisual, SpawnSummary, VertexElement,
+    is_lightmap_name, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer,
+    LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelSector, LevelShader, LevelVisual,
+    MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
+};
+pub use materials::{
+    parse_lmap_name, DdsInfo, LevelTextureFile, LevelTextures, LmapKey, MaterialResolver,
+    ResolvedMaterial, ThmInfo,
 };
 pub use ogf::{
     FSlideWindow, FSlideWindowItem, OgfBone, OgfBoneIk, OgfDesc, OgfFastPath, OgfFile,
