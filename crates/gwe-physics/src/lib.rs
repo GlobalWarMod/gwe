@@ -377,6 +377,26 @@ impl BodyDesc {
     }
 }
 
+/// Kinematic-controller implementation used by a character (see
+/// [`CharacterControllerDesc::mode`]).
+///
+/// The mode is chosen per character at [`PhysicsWorld::create_character`] time; it does not
+/// change the meaning of [`MoveResult`], only how faithfully (and how cheaply) the
+/// displacement is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ControllerMode {
+    /// High-fidelity controller: shape casts against the world with wall sliding, slope
+    /// climbing, autostep, ground snapping and full collision reporting. Costs several
+    /// shape casts per contact (tens of microseconds each on a multi-million-triangle
+    /// level mesh), so it is meant for the player and for a handful of nearby NPCs.
+    #[default]
+    Full,
+    /// Lightweight ray-based controller for NPC crowds: one ground probe plus a short fan
+    /// of rays along the desired movement, optional simple step-up, no full collision
+    /// list. Roughly an order of magnitude cheaper per character than [`Self::Full`].
+    Fast,
+}
+
 /// Character controller configuration (a kinematic capsule driven by shape casts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CharacterControllerDesc {
@@ -412,6 +432,13 @@ pub struct CharacterControllerDesc {
     pub gravity_scale: f32,
     /// Initial capsule center position.
     pub position: Vec3,
+    /// Controller implementation used for this character (see [`ControllerMode`]).
+    pub mode: ControllerMode,
+    /// Maximum number of slide iterations resolved per move (`1..=16`).
+    ///
+    /// Only [`ControllerMode::Fast`] uses this budget; [`ControllerMode::Full`] keeps the
+    /// backend's own iteration budget (20 for Rapier's kinematic controller).
+    pub max_slide_iterations: u32,
 }
 
 impl Default for CharacterControllerDesc {
@@ -431,6 +458,8 @@ impl Default for CharacterControllerDesc {
             jump_speed: 4.5,
             gravity_scale: 1.0,
             position: Vec3::Y,
+            mode: ControllerMode::Full,
+            max_slide_iterations: 4,
         }
     }
 }
@@ -480,6 +509,18 @@ impl CharacterControllerDesc {
         self
     }
 
+    /// Selects the controller implementation for this character.
+    pub fn with_mode(mut self, mode: ControllerMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets the slide-iteration budget of [`ControllerMode::Fast`] (`1..=16`).
+    pub fn with_max_slide_iterations(mut self, iterations: u32) -> Self {
+        self.max_slide_iterations = iterations;
+        self
+    }
+
     /// Total capsule height (`2 * (half_height + radius)`).
     pub fn total_height(&self) -> f32 {
         2.0 * (self.half_height + self.radius)
@@ -523,6 +564,9 @@ impl CharacterControllerDesc {
         if !self.gravity_scale.is_finite() || self.gravity_scale < 0.0 {
             return Err(PhysicsError::InvalidArgument("gravity_scale must be finite and >= 0"));
         }
+        if self.max_slide_iterations == 0 || self.max_slide_iterations > 16 {
+            return Err(PhysicsError::InvalidArgument("max_slide_iterations must be in 1..=16"));
+        }
         Ok(())
     }
 }
@@ -543,6 +587,18 @@ pub struct MoveCollision {
     pub translation_remaining: Vec3,
 }
 
+impl MoveCollision {
+    /// Sentinel "no collision" value used to fill the fixed-size collision slots of
+    /// [`CharacterMoveOutcome`].
+    pub const NONE: Self = Self {
+        body: None,
+        character: None,
+        toi: 0.0,
+        normal: Vec3::ZERO,
+        translation_remaining: Vec3::ZERO,
+    };
+}
+
 /// Result of one [`PhysicsWorld::move_character`] call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoveResult {
@@ -558,6 +614,81 @@ pub struct MoveResult {
     pub collisions: Vec<MoveCollision>,
 }
 
+
+/// Number of collisions captured inline per character in [`CharacterMoveOutcome`].
+pub const BATCH_MAX_COLLISIONS: usize = 4;
+
+/// One entry of a [`PhysicsWorld::move_characters_batch`] call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveRequest {
+    /// Character to move.
+    pub character: CharacterId,
+    /// Desired velocity in m/s (world space). Gravity along the controller's `up` axis and
+    /// jump velocity are integrated by the world, exactly like
+    /// [`PhysicsWorld::move_character`].
+    pub desired_velocity: Vec3,
+}
+
+impl CharacterMoveRequest {
+    /// Convenience constructor (`character`, `desired_velocity`).
+    pub const fn new(character: CharacterId, desired_velocity: Vec3) -> Self {
+        Self {
+            character,
+            desired_velocity,
+        }
+    }
+}
+
+/// Per-character outcome of [`PhysicsWorld::move_characters_batch`].
+///
+/// A plain `Copy` value: the batch call never allocates per character and never returns a
+/// `Result` per entry — an entry that could not be moved carries its [`PhysicsError`] in
+/// [`Self::error`] and leaves the character untouched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveOutcome {
+    /// Character this outcome belongs to (echo of the request).
+    pub character: CharacterId,
+    /// New capsule-center position after the move.
+    pub position: Vec3,
+    /// Displacement applied by this move (world space); includes ground snapping.
+    pub translation: Vec3,
+    /// Velocity implied by the applied displacement (`translation / dt`).
+    pub velocity: Vec3,
+    /// Whether the character rests on walkable ground after the move.
+    pub grounded: bool,
+    /// Whether the character is sliding down a too-steep slope.
+    pub sliding_down_slope: bool,
+    /// Total number of collisions met during the move (may exceed `collisions.len()`).
+    pub collision_count: u32,
+    /// The first [`BATCH_MAX_COLLISIONS`] collisions met, padded with
+    /// [`MoveCollision::NONE`].
+    pub collisions: [MoveCollision; BATCH_MAX_COLLISIONS],
+    /// `None` when the move was applied, `Some(err)` otherwise (bad id, non-finite input).
+    pub error: Option<PhysicsError>,
+}
+
+impl CharacterMoveOutcome {
+    /// A failed outcome for `character`; positions are echoed from `position`.
+    pub const fn failed(character: CharacterId, position: Vec3, error: PhysicsError) -> Self {
+        Self {
+            character,
+            position,
+            translation: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            grounded: false,
+            sliding_down_slope: false,
+            collision_count: 0,
+            collisions: [MoveCollision::NONE; BATCH_MAX_COLLISIONS],
+            error: Some(error),
+        }
+    }
+
+    /// Collisions recorded inline (never more than [`BATCH_MAX_COLLISIONS`]).
+    pub fn collisions(&self) -> &[MoveCollision] {
+        let n = self.collisions.len().min(self.collision_count as usize);
+        &self.collisions[..n]
+    }
+}
 /// Result of a ray cast against the world.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RaycastResult {
@@ -722,8 +853,69 @@ pub trait PhysicsWorld {
         dt: f32,
     ) -> Result<MoveResult, PhysicsError>;
 
+    /// Moves many characters in one call (batched form of [`Self::move_character`]).
+    ///
+    /// Semantics are identical to calling [`Self::move_character`] for each request in the
+    /// order given (gravity/jump integration, ground snapping, collision reporting).
+    /// Since the individual moves are independent — each one only reads the world through
+    /// spatial queries and mutates the state of its own character — backends are free to
+    /// resolve them in parallel; the outcomes are the same regardless of the thread count.
+    ///
+    /// Returns one outcome per request, in request order. `dt` must be finite and `> 0`
+    /// and every `desired_velocity` must be finite; otherwise
+    /// [`PhysicsError::InvalidArgument`] is returned and no character is moved. Unknown
+    /// character ids do not fail the whole call: such an outcome carries
+    /// [`PhysicsError::InvalidCharacter`] in [`CharacterMoveOutcome::error`] and the
+    /// character is left untouched. A character may appear at most once per call: a
+    /// duplicate id is rejected with [`PhysicsError::InvalidArgument`] (the whole batch is
+    /// resolved against one snapshot of the world, so two moves for the same character
+    /// cannot be chained).
+    ///
+    /// The default implementation loops over [`Self::move_character`]. Characters that
+    /// should not be simulated this tick (far-away physics LOD) are simply left out of
+    /// `requests`; the world keeps their last state.
+    fn move_characters_batch(
+        &mut self,
+        requests: &[CharacterMoveRequest],
+        dt: f32,
+    ) -> Result<Vec<CharacterMoveOutcome>, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("dt must be finite and > 0"));
+        }
+        if requests.iter().any(|r| !r.desired_velocity.is_finite()) {
+            return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
+        }
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for req in requests {
+            let before = self.character_position(req.character).unwrap_or(Vec3::ZERO);
+            match self.move_character(req.character, req.desired_velocity, dt) {
+                Ok(res) => {
+                    let mut collisions = [MoveCollision::NONE; BATCH_MAX_COLLISIONS];
+                    let n = res.collisions.len().min(BATCH_MAX_COLLISIONS);
+                    collisions[..n].copy_from_slice(&res.collisions[..n]);
+                    let position = self
+                        .character_position(req.character)
+                        .unwrap_or(before + res.translation);
+                    outcomes.push(CharacterMoveOutcome {
+                        character: req.character,
+                        position,
+                        translation: res.translation,
+                        velocity: res.velocity,
+                        grounded: res.grounded,
+                        sliding_down_slope: res.sliding_down_slope,
+                        collision_count: res.collisions.len() as u32,
+                        collisions,
+                        error: None,
+                    });
+                }
+                Err(err) => outcomes.push(CharacterMoveOutcome::failed(req.character, before, err)),
+            }
+        }
+        Ok(outcomes)
+    }
     /// Requests a jump: if the character is grounded, sets its vertical velocity to
     /// `desc.jump_speed`. Returns whether the jump was applied.
+    ///
     fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError>;
 
     /// Casts a ray from `origin` along `direction` up to `max_distance` meters.

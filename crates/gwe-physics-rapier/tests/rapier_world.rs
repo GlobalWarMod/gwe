@@ -1,8 +1,8 @@
-//! Integration tests for the Rapier backend against the `gwe-physics` contract.
+﻿//! Integration tests for the Rapier backend against the `gwe-physics` contract.
 
 use gwe_physics::{
-    BodyDesc, BodyId, BodyKind, CharacterControllerDesc, ColliderShape, PhysicsError, PhysicsWorld,
-    RaycastResult, Transform, Vec3, Velocity,
+    BodyDesc, BodyId, BodyKind, CharacterControllerDesc, CharacterMoveRequest, ColliderShape,
+    ControllerMode, PhysicsError, PhysicsWorld, RaycastResult, Transform, Vec3, Velocity,
 };
 use gwe_physics_rapier::{JointDesc, JointKind, RapierPhysicsWorld};
 
@@ -992,4 +992,469 @@ fn contract_is_object_safe_and_capabilities_are_reported() {
     world.remove_character(ch).unwrap();
     world.remove_body(ball).unwrap();
     world.remove_body(ground).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Ray-based controller (`ControllerMode::Fast`)
+// ---------------------------------------------------------------------------
+
+/// Human controller descriptor in the lightweight ray-based mode.
+fn fast_desc(position: Vec3) -> CharacterControllerDesc {
+    CharacterControllerDesc::human(position).with_mode(ControllerMode::Fast)
+}
+
+#[test]
+fn fast_character_stands_and_walks_on_flat_ground() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let ch = world.create_character(&fast_desc(Vec3::new(0.0, 0.93, 0.0))).unwrap();
+    world.step(DT);
+
+    let mut grounded_frames = 0;
+    for _ in 0..30 {
+        let r = world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        grounded_frames += r.grounded as usize;
+        world.step(DT);
+    }
+    assert!(
+        grounded_frames >= 28,
+        "fast controller grounded only {grounded_frames}/30 frames at rest"
+    );
+    let p0 = world.character_position(ch).unwrap();
+    assert!(approx(p0.y, 0.92, 0.03), "resting capsule centre y = {}", p0.y);
+
+    // Walk along +X at 4 m/s for one second.
+    let mut walk_grounded = 0;
+    let mut last = None;
+    for _ in 0..60 {
+        let r = world.move_character(ch, Vec3::new(4.0, 0.0, 0.0), DT).unwrap();
+        walk_grounded += r.grounded as usize;
+        last = Some(r);
+        world.step(DT);
+    }
+    let last = last.unwrap();
+    let end = world.character_position(ch).unwrap();
+    assert!(
+        last.grounded && walk_grounded >= 54,
+        "fast controller grounded only {walk_grounded}/60 frames while walking"
+    );
+    assert!(
+        approx(end.x - p0.x, 4.0, 0.3),
+        "walked {} m in 1 s at 4 m/s",
+        end.x - p0.x
+    );
+    assert!(approx(end.y, p0.y, 0.05), "y drifted from {} to {}", p0.y, end.y);
+    assert!(
+        last.velocity.x > 3.5 && last.velocity.x < 4.2,
+        "velocity.x = {}",
+        last.velocity.x
+    );
+    assert_eq!(world.character_grounded(ch), Some(true));
+}
+
+#[test]
+fn fast_character_is_blocked_by_wall_and_reports_collision() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let wall = world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 2.0, 5.0))
+                .at(Vec3::new(3.0, 2.0, 0.0))
+                .with_material(0.9, 0.0),
+        )
+        .unwrap();
+    let ch = world.create_character(&fast_desc(Vec3::new(0.0, 0.93, 0.0))).unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+
+    let mut total_collisions = 0usize;
+    let mut saw_wall = false;
+    let mut wall_normal_x = 0.0f32;
+    for _ in 0..120 {
+        let res = world.move_character(ch, Vec3::new(4.0, 0.0, 0.0), DT).unwrap();
+        total_collisions += res.collisions.len();
+        for c in &res.collisions {
+            if c.body == Some(wall) {
+                saw_wall = true;
+                wall_normal_x = c.normal.x;
+            }
+        }
+        world.step(DT);
+    }
+    let end = world.character_position(ch).unwrap();
+    // Wall face is at x = 2.5; capsule radius 0.35 + skin offset 0.02 -> stop near 2.13.
+    assert!(
+        end.x > 1.9 && end.x < 2.3,
+        "character should stop at the wall, x = {}",
+        end.x
+    );
+    assert!(total_collisions > 0, "expected collision events while pushed into the wall");
+    assert!(saw_wall, "expected a collision attributed to the wall body");
+    assert!(
+        wall_normal_x < -0.7,
+        "expected obstacle normal pointing back along -X, got {wall_normal_x}"
+    );
+}
+
+#[test]
+fn fast_character_climbs_gentle_slope_and_is_blocked_by_steep_slope() {
+    // Gentle 15-degree ramp: climbable (max_slope_climb_angle = 45 deg).
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(&BodyDesc::static_body(ramp(15.0)).with_material(0.9, 0.0))
+        .unwrap();
+    let slope = 15.0_f32.to_radians().tan();
+    let start_pos = Vec3::new(1.0, 1.0 * slope + 0.92, 0.0);
+    let ch = world.create_character(&fast_desc(start_pos)).unwrap();
+    world.step(DT);
+    let mut grounded_frames = 0;
+    for _ in 0..120 {
+        let r = world.move_character(ch, Vec3::new(3.0, 0.0, 0.0), DT).unwrap();
+        grounded_frames += r.grounded as usize;
+        world.step(DT);
+    }
+    let end = world.character_position(ch).unwrap();
+    let advanced = end.x - start_pos.x;
+    assert!(
+        advanced > 4.0,
+        "fast controller should climb a 15 degree slope, advanced {advanced} m (end {end:?})"
+    );
+    assert!(
+        end.y > start_pos.y + 0.5,
+        "fast controller should gain height on the ramp: start y {} end y {}",
+        start_pos.y,
+        end.y
+    );
+    assert!(
+        grounded_frames > 80,
+        "fast controller grounded only {grounded_frames}/120 frames on a gentle slope"
+    );
+
+    // Steep 60-degree ramp: not climbable.
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(&BodyDesc::static_body(ramp(60.0)).with_material(0.9, 0.0))
+        .unwrap();
+    let slope = 60.0_f32.to_radians().tan();
+    let start_pos = Vec3::new(0.5, 0.5 * slope + 0.92, 0.0);
+    let ch = world.create_character(&fast_desc(start_pos)).unwrap();
+    world.step(DT);
+    let mut sliding_frames = 0;
+    for _ in 0..90 {
+        let r = world.move_character(ch, Vec3::new(3.0, 0.0, 0.0), DT).unwrap();
+        sliding_frames += r.sliding_down_slope as usize;
+        world.step(DT);
+    }
+    let end = world.character_position(ch).unwrap();
+    assert!(
+        end.x - start_pos.x < 1.5,
+        "fast controller climbed a 60 degree slope: dx = {} (end {end:?})",
+        end.x - start_pos.x
+    );
+    assert!(
+        end.y - start_pos.y < 0.6,
+        "fast controller gained too much height on a 60 degree slope: dy = {}",
+        end.y - start_pos.y
+    );
+    assert!(
+        sliding_frames > 0,
+        "fast controller should report a non-walkable steep slope as sliding"
+    );
+}
+
+#[test]
+fn fast_character_steps_up_low_ledge() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    // Ledge 0.4 m high, 8 m long (z) starting at x = 1.5.
+    world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(2.0, 0.2, 4.0))
+                .at(Vec3::new(3.5, 0.2, 0.0))
+                .with_material(0.9, 0.0),
+        )
+        .unwrap();
+    let mut desc = fast_desc(Vec3::new(0.0, 0.93, 0.0));
+    desc.max_step_height = 0.5;
+    desc.min_step_width = 0.35;
+    let ch = world.create_character(&desc).unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+    let rest_y = world.character_position(ch).unwrap().y;
+    // 70 steps at 3 m/s = 3.5 m: enough to reach, step up and walk on the ledge.
+    for _ in 0..70 {
+        world.move_character(ch, Vec3::new(3.0, 0.0, 0.0), DT).unwrap();
+        world.step(DT);
+    }
+    let end = world.character_position(ch).unwrap();
+    assert!(
+        end.x > 2.2,
+        "fast controller should have stepped onto the ledge, x = {} (y = {})",
+        end.x,
+        end.y
+    );
+    assert!(
+        end.y > rest_y + 0.35,
+        "fast controller should stand on top of the 0.4 m ledge: y {} vs rest {rest_y}",
+        end.y
+    );
+}
+
+#[test]
+fn fast_character_jump_rises_and_lands() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let mut desc = fast_desc(Vec3::new(0.0, 0.93, 0.0));
+    desc.jump_speed = 4.5;
+    let ch = world.create_character(&desc).unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+    let rest_y = world.character_position(ch).unwrap().y;
+    assert_eq!(world.character_grounded(ch), Some(true));
+    assert_eq!(world.jump_character(ch).unwrap(), true);
+    assert_eq!(world.jump_character(ch).unwrap(), false);
+
+    let mut max_y = rest_y;
+    let mut landed = false;
+    for _ in 0..90 {
+        let r = world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+        let y = world.character_position(ch).unwrap().y;
+        max_y = max_y.max(y);
+        if max_y > rest_y + 0.5 && r.grounded && y < rest_y + 0.05 {
+            landed = true;
+        }
+    }
+    assert!(
+        max_y - rest_y > 0.7 && max_y - rest_y < 1.6,
+        "fast controller jump apex {} m above rest",
+        max_y - rest_y
+    );
+    assert!(landed, "fast controller should land after the jump");
+    assert_eq!(world.character_grounded(ch), Some(true));
+    let final_y = world.character_position(ch).unwrap().y;
+    assert!(approx(final_y, rest_y, 0.05), "final y {final_y} vs rest {rest_y}");
+}
+
+#[test]
+fn fast_character_walks_on_bumpy_trimesh_without_sinking() {
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(&BodyDesc::static_body(terrain_mesh(16, 2.0)).with_material(0.9, 0.0))
+        .unwrap();
+    let start = Vec3::new(0.0, terrain_height(0.0, 0.0) + 0.95, 0.0);
+    let ch = world.create_character(&fast_desc(start)).unwrap();
+    world.step(DT);
+    let mut grounded_frames = 0;
+    for i in 0..180 {
+        // Slowly turning walk so the capsule crosses ridges in different directions.
+        let yaw = (i / 30) as f32 * 1.1;
+        let v = Vec3::new(yaw.sin(), 0.0, yaw.cos()) * 3.0;
+        let r = world.move_character(ch, v, DT).unwrap();
+        grounded_frames += r.grounded as usize;
+        world.step(DT);
+        let p = world.character_position(ch).unwrap();
+        assert!(p.is_finite(), "non-finite position at frame {i}: {p:?}");
+        let ground = terrain_height(p.x, p.z);
+        assert!(
+            p.y > ground - 0.05,
+            "fast controller sank into the terrain at frame {i}: y={} ground={ground}",
+            p.y
+        );
+        assert!(
+            p.y < ground + 1.2,
+            "fast controller floated away at frame {i}: y={} ground={ground}",
+            p.y
+        );
+        assert!(
+            p.x.abs() < 16.0 && p.z.abs() < 16.0,
+            "fast controller left the terrain patch: {p:?}"
+        );
+    }
+    assert!(
+        grounded_frames >= 140,
+        "fast controller grounded only {grounded_frames}/180 frames on gentle terrain"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Batched character movement
+// ---------------------------------------------------------------------------
+
+/// Four characters on flat ground walking towards a wall; identical setup in two worlds.
+fn crowd_world(mode: ControllerMode) -> (RapierPhysicsWorld, Vec<gwe_physics::CharacterId>, BodyId) {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let wall = world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 2.0, 8.0))
+                .at(Vec3::new(4.0, 2.0, 0.0))
+                .with_material(0.9, 0.0),
+        )
+        .unwrap();
+    let mut chars = Vec::new();
+    for (i, x) in [-6.0f32, -3.0, 0.0, 2.5].into_iter().enumerate() {
+        let mut desc = CharacterControllerDesc::human(Vec3::new(x, 0.95, -2.0 + i as f32 * 0.4))
+            .with_mode(mode);
+        desc.max_step_height = 0.35;
+        desc.snap_to_ground = 0.25;
+        chars.push(world.create_character(&desc).unwrap());
+    }
+    world.step(DT);
+    (world, chars, wall)
+}
+
+/// Desired velocity of crowd member `i` on step `step`.
+fn crowd_velocity(i: usize, step: usize) -> Vec3 {
+    let yaw = 0.2 * (step as f32) * 0.05 + i as f32 * 0.7;
+    Vec3::new(yaw.sin() * 3.0 + 1.5, 0.0, yaw.cos() * 1.2)
+}
+
+#[test]
+fn batch_move_matches_single_moves_for_both_modes() {
+    for mode in [ControllerMode::Full, ControllerMode::Fast] {
+        let (mut single, chars_single, _) = crowd_world(mode);
+        let (mut batch, chars_batch, _) = crowd_world(mode);
+        for step in 0..90 {
+            for (i, id) in chars_single.iter().enumerate() {
+                single.move_character(*id, crowd_velocity(i, step), DT).unwrap();
+            }
+            single.step(DT);
+
+            let requests: Vec<CharacterMoveRequest> = chars_batch
+                .iter()
+                .enumerate()
+                .map(|(i, id)| CharacterMoveRequest::new(*id, crowd_velocity(i, step)))
+                .collect();
+            let outcomes = batch.move_characters_batch(&requests, DT).unwrap();
+            batch.step(DT);
+
+            assert_eq!(outcomes.len(), chars_batch.len());
+            for (i, out) in outcomes.iter().enumerate() {
+                assert_eq!(out.error, None, "mode {mode:?} step {step} char {i}");
+                let ps = single.character_position(chars_single[i]).unwrap();
+                assert!(
+                    vapprox(out.position, ps, 1.0e-5),
+                    "mode {mode:?} step {step} char {i}: batch {:?} vs single {ps:?}",
+                    out.position
+                );
+                assert_eq!(
+                    out.grounded,
+                    single.character_grounded(chars_single[i]).unwrap(),
+                    "mode {mode:?} step {step} char {i}: grounded mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_move_validates_arguments_and_reports_unknown_ids() {
+    let mut world = RapierPhysicsWorld::new();
+    add_flat_ground(&mut world);
+    let ch = world.create_character(&fast_desc(Vec3::new(0.0, 0.93, 0.0))).unwrap();
+    world.step(DT);
+    for _ in 0..10 {
+        world.move_character(ch, Vec3::ZERO, DT).unwrap();
+        world.step(DT);
+    }
+
+    // Unknown ids do not fail the whole call: the outcome carries the error.
+    let bogus = gwe_physics::CharacterId(7777);
+    let requests = [
+        CharacterMoveRequest::new(bogus, Vec3::X),
+        CharacterMoveRequest::new(ch, Vec3::new(1.0, 0.0, 0.0)),
+    ];
+    let out = world.move_characters_batch(&requests, DT).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].error, Some(PhysicsError::InvalidCharacter(bogus)));
+    assert_eq!(out[1].error, None);
+    assert_eq!(out[1].character, ch);
+    assert!(out[1].grounded);
+    assert!(vapprox(out[1].translation, Vec3::new(1.0, 0.0, 0.0) * DT, 1.0e-5));
+    assert!(vapprox(world.character_position(ch).unwrap(), out[1].position, 1.0e-6));
+    assert!(out[1].collisions().len() <= out[1].collision_count as usize);
+
+    // A character may appear only once per batch.
+    let dup = [
+        CharacterMoveRequest::new(ch, Vec3::X),
+        CharacterMoveRequest::new(ch, Vec3::X),
+    ];
+    assert!(matches!(
+        world.move_characters_batch(&dup, DT),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    // Invalid dt / velocity fail the whole call.
+    assert!(matches!(
+        world.move_characters_batch(&[CharacterMoveRequest::new(ch, Vec3::X)], 0.0),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        world.move_characters_batch(
+            &[CharacterMoveRequest::new(ch, Vec3::new(f32::NAN, 0.0, 0.0))],
+            DT
+        ),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    // An empty batch is fine.
+    assert!(world.move_characters_batch(&[], DT).unwrap().is_empty());
+    // The character is still usable after the rejected calls.
+    let before = world.character_position(ch).unwrap();
+    let out = world
+        .move_characters_batch(&[CharacterMoveRequest::new(ch, Vec3::ZERO)], DT)
+        .unwrap();
+    assert_eq!(out[0].error, None);
+    assert!(out[0].translation.length() < 0.01);
+    assert!(vapprox(world.character_position(ch).unwrap(), before, 0.01));
+}
+
+#[test]
+fn batch_move_handles_a_crowd_and_reports_wall_collisions() {
+    for mode in [ControllerMode::Full, ControllerMode::Fast] {
+        let (mut world, chars, wall) = crowd_world(mode);
+        let mut wall_hits = 0u64;
+        let mut grounded = 0u64;
+        let mut samples = 0u64;
+        for step in 0..90 {
+            let requests: Vec<CharacterMoveRequest> = chars
+                .iter()
+                .enumerate()
+                .map(|(i, id)| CharacterMoveRequest::new(*id, crowd_velocity(i, step)))
+                .collect();
+            let outcomes = world.move_characters_batch(&requests, DT).unwrap();
+            world.step(DT);
+            for out in &outcomes {
+                assert_eq!(out.error, None);
+                assert!(out.position.is_finite(), "mode {mode:?}: non-finite position");
+                samples += 1;
+                grounded += out.grounded as u64;
+                for c in out.collisions() {
+                    if c.body == Some(wall) {
+                        wall_hits += 1;
+                        assert!(c.normal.is_finite());
+                    }
+                }
+            }
+        }
+        assert!(
+            grounded as f64 / samples as f64 > 0.8,
+            "mode {mode:?}: crowd grounded only {grounded}/{samples}"
+        );
+        assert!(wall_hits > 0, "mode {mode:?}: crowd never reported the wall");
+        for id in &chars {
+            let p = world.character_position(*id).unwrap();
+            assert!(p.is_finite(), "mode {mode:?}: character left with a non-finite position");
+            assert!(p.x < 5.8, "mode {mode:?}: character went through the wall: x = {}", p.x);
+            assert!(p.y > -1.0, "mode {mode:?}: character fell through the ground: y = {}", p.y);
+        }
+    }
 }

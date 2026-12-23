@@ -1,10 +1,21 @@
-//! Level collision benchmark: loads a real GlobalWar `level.cform` (X-Ray collision
+﻿//! Level collision benchmark: loads a real GlobalWar `level.cform` (X-Ray collision
 //! triangles), builds a Rapier static trimesh, spawns capsule character controllers on
 //! walkable surfaces, steps the world at `--hz` and casts `--rays` rays per step.
 //!
 //! Usage:
 //!   level_bench [--root DIR] [--level NAME] [--bodies N] [--rays N] [--steps M]
 //!               [--hz HZ] [--limit-faces K] [--warmup W]
+//!               [--mode full|fast|batch-full|batch-fast|all] [--threads N]
+//!
+//! `--mode` selects how the characters are moved:
+//!
+//! * `full`        — `move_character` loop, `ControllerMode::Full` (Rapier KCC, shape casts);
+//! * `fast`        — `move_character` loop, `ControllerMode::Fast` (ray-based controller);
+//! * `batch-full`  — `move_characters_batch`, `ControllerMode::Full` (parallel shape casts);
+//! * `batch-fast`  — `move_characters_batch`, `ControllerMode::Fast` (recommended);
+//! * `all`         — runs all four and prints a comparison table (default).
+//!
+//! `--threads N` caps the rayon pool (`RAYON_NUM_THREADS`), useful to measure scaling.
 //!
 //! `--limit-faces K` keeps a uniform stride subsample of the cform triangles (every
 //! `ceil(faces / K)`-th triangle) so that meshes too heavy to build/simulate in full
@@ -15,7 +26,8 @@ use std::time::Instant;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::CformMesh;
 use gwe_physics::{
-    BodyDesc, CharacterControllerDesc, CharacterId, ColliderShape, PhysicsWorld, Vec3,
+    BodyDesc, CharacterControllerDesc, CharacterId, CharacterMoveRequest, ColliderShape,
+    ControllerMode, PhysicsWorld, Vec3,
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 
@@ -173,6 +185,41 @@ fn elapsed_ms(start: Instant) -> f64 {
 // CLI.
 // ---------------------------------------------------------------------------
 
+/// Character-movement strategy exercised by one run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Full,
+    Fast,
+    BatchFull,
+    BatchFast,
+}
+
+impl Mode {
+    fn all() -> [Mode; 4] {
+        [Mode::Full, Mode::Fast, Mode::BatchFull, Mode::BatchFast]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Full => "full",
+            Mode::Fast => "fast",
+            Mode::BatchFull => "batch-full",
+            Mode::BatchFast => "batch-fast",
+        }
+    }
+
+    fn controller(self) -> ControllerMode {
+        match self {
+            Mode::Full | Mode::BatchFull => ControllerMode::Full,
+            Mode::Fast | Mode::BatchFast => ControllerMode::Fast,
+        }
+    }
+
+    fn is_batch(self) -> bool {
+        matches!(self, Mode::BatchFull | Mode::BatchFast)
+    }
+}
+
 struct Args {
     root: String,
     level: String,
@@ -182,10 +229,13 @@ struct Args {
     hz: f32,
     limit_faces: Option<usize>,
     warmup: usize,
+    modes: Vec<Mode>,
+    threads: Option<usize>,
 }
 
 const USAGE: &str = "usage: level_bench [--root DIR] [--level NAME] [--bodies N] [--rays N] \
-[--steps M] [--hz HZ] [--limit-faces K] [--warmup W]";
+[--steps M] [--hz HZ] [--limit-faces K] [--warmup W] \
+[--mode full|fast|batch-full|batch-fast|all] [--threads N]";
 
 impl Args {
     fn parse() -> Result<Self, String> {
@@ -198,6 +248,8 @@ impl Args {
             hz: 60.0,
             limit_faces: None,
             warmup: 10,
+            modes: Mode::all().to_vec(),
+            threads: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -238,6 +290,23 @@ impl Args {
                         .parse()
                         .map_err(|_| "invalid value for --warmup")?
                 }
+                "--mode" => {
+                    let v = take("--mode")?;
+                    a.modes = match v.as_str() {
+                        "all" => Mode::all().to_vec(),
+                        "full" => vec![Mode::Full],
+                        "fast" => vec![Mode::Fast],
+                        "batch-full" | "batch" => vec![Mode::BatchFull],
+                        "batch-fast" => vec![Mode::BatchFast],
+                        other => return Err(format!("unknown mode: {other}")),
+                    };
+                }
+                "--threads" => {
+                    let v: usize = take("--threads")?
+                        .parse()
+                        .map_err(|_| "invalid value for --threads")?;
+                    a.threads = if v == 0 { None } else { Some(v) };
+                }
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
@@ -272,12 +341,80 @@ struct Char {
     fell: bool,
     blocked_steps: u64,
     total_travel: f32,
+    /// Previous capsule-centre y (diagnostic: falling vs hovering while not grounded).
+    last_y: f32,
+    /// Current/longest run of consecutive airborne ticks (diagnostic).
+    fall_run: u32,
+    fall_runs: u32,
+    fall_ticks: u32,
 }
 
 /// Horizontal forward vector for a yaw angle (unit length, in the XZ plane).
 #[inline]
 fn forward(yaw: f32) -> Vec3 {
     Vec3::new(yaw.sin(), 0.0, yaw.cos())
+}
+
+// ---------------------------------------------------------------------------
+// Level data (parsed once, shared by every mode run).
+// ---------------------------------------------------------------------------
+
+struct LevelData {
+    verts: Vec<Vec3>,
+    indices: Vec<[u32; 3]>,
+    /// Raw cform vertices, kept for spawn probing (sampling real cform vertices).
+    raw_verts: Vec<[f32; 3]>,
+    aabb: [f32; 6],
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    total_verts: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Report of one mode run.
+// ---------------------------------------------------------------------------
+
+struct Report {
+    mode: &'static str,
+    created: usize,
+    total: Stats,
+    chars: Stats,
+    step: Stats,
+    rays: Stats,
+    rays_per_sec: f64,
+    us_per_ray: f64,
+    grounded_pct: f64,
+    /// Non-grounded samples where the capsule was really descending (free fall).
+    ng_falling_pct: f64,
+    /// Non-grounded samples where the capsule did not descend (standing over a gap or the
+    /// ground probe found nothing within the snap range).
+    ng_hover_pct: f64,
+    /// Airborne episodes (grounded -> airborne transitions) and the longest one in ticks.
+    fall_runs: u64,
+    max_fall_run: u32,
+    collisions_per_step: f64,
+    level_collisions_per_step: f64,
+    char_collisions_per_step: f64,
+    travel_per_step: f64,
+    moved_mps: f64,
+    blocked_per_step: f64,
+    finite_chars: usize,
+    fell_chars: usize,
+    valid_final: usize,
+    stuck_chars: usize,
+    blocked_char_steps: u64,
+    move_errors: u64,
+    fell_events: u64,
+    avg_total_travel: f32,
+    avg_final_dist: f32,
+    ray_hits: u64,
+    total_rays: u64,
+    peak_mb: Option<f64>,
+    ws_mb: Option<f64>,
+    world_steps: u64,
+    colliders: u32,
+    characters: u32,
+    build_ms: f64,
 }
 
 fn main() {
@@ -288,11 +425,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Must happen before rayon initialises its global pool.
+    if let Some(threads) = args.threads {
+        std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
+    }
     let dt = 1.0 / args.hz;
 
     println!("=== GWE level physics bench (gwe-physics-rapier) ===");
-    let mut world = RapierPhysicsWorld::new();
-    let caps = world.capabilities();
+    let caps = RapierPhysicsWorld::new().capabilities();
     println!("backend          : {}", caps.backend);
     println!(
         "capabilities     : parallel={} deterministic={} trimesh={} character_controller={} joints={}",
@@ -306,10 +446,11 @@ fn main() {
     #[cfg(not(feature = "parallel"))]
     let rayon_threads = 1usize;
     println!(
-        "cpu threads      : os={} rayon_pool={} (parallel feature={})",
+        "cpu threads      : os={} rayon_pool={} (parallel feature={} threads_override={:?})",
         os_threads,
         rayon_threads,
-        cfg!(feature = "parallel")
+        cfg!(feature = "parallel"),
+        args.threads
     );
 
     // --- 1) Read + parse level.cform -------------------------------------------------
@@ -366,7 +507,10 @@ fn main() {
         aabb[4] - aabb[1],
         aabb[5] - aabb[2]
     );
-    println!("read/parse       : read={read_ms:.1} ms parse={parse_ms:.1} ms (parse {:.1} MB/s)", file_bytes as f64 / 1e6 / (parse_ms / 1e3).max(1e-9));
+    println!(
+        "read/parse       : read={read_ms:.1} ms parse={parse_ms:.1} ms (parse {:.1} MB/s)",
+        file_bytes as f64 / 1e6 / (parse_ms / 1e3).max(1e-9)
+    );
 
     if total_verts == 0 || total_faces == 0 {
         fail(format!(
@@ -415,54 +559,68 @@ fn main() {
         indices.push(tri);
     }
     let prep_ms = elapsed_ms(t_prep);
-    // Faces and the remap table are not needed anymore; keep original vertices for spawn
-    // probing (sampling real cform vertices).
     mesh.faces = Vec::new();
     drop(remap);
-    let verts_used = verts.len();
-    let tris_used = indices.len();
-    if tris_used == 0 {
+    if indices.is_empty() {
         fail("no valid cform triangles left to build a trimesh from");
     }
     println!(
         "mesh             : tris_used={} verts_used={} stride={} limit_active={} dropped_by_stride={} invalid_skipped={} prep={:.1} ms",
-        tris_used, verts_used, stride, limit_active, dropped_by_stride, skipped_invalid, prep_ms
+        indices.len(),
+        verts.len(),
+        stride,
+        limit_active,
+        dropped_by_stride,
+        skipped_invalid,
+        prep_ms
+    );
+    println!(
+        "memory (MB WS)   : after_parse={} peak_parse={} after_mesh={} peak={}",
+        fmt_mb(mem_after_parse),
+        fmt_mb(peak_after_parse),
+        fmt_mb(mem_working_mb()),
+        fmt_mb(mem_peak_mb())
     );
 
-    let shape = ColliderShape::trimesh(verts, indices);
+    let level = LevelData {
+        verts,
+        indices,
+        raw_verts: mesh.vertices,
+        aabb,
+        aabb_min,
+        aabb_max,
+        total_verts,
+    };
+
+    // --- 3) Run every requested mode ---------------------------------------------------
+    let mut reports = Vec::new();
+    for mode in &args.modes {
+        let report = run_mode(&args, &level, *mode, dt);
+        println!();
+        println!("---- mode {} : detail ----", report.mode);
+        print_report(&args, &report);
+        reports.push(report);
+    }
+
+    // --- 4) Comparison table ------------------------------------------------------------
+    print_table(&args, &reports);
+}
+
+/// Runs one mode: fresh world, trimesh, spawned characters, warmup and the measured loop.
+fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
+    let mut world = RapierPhysicsWorld::new();
+    let shape = ColliderShape::trimesh(level.verts.clone(), level.indices.clone());
     let t_build = Instant::now();
-    let terrain = match world.add_body(&BodyDesc::static_body(shape).with_material(0.9, 0.0)) {
+    let _terrain = match world.add_body(&BodyDesc::static_body(shape).with_material(0.9, 0.0)) {
         Ok(b) => b,
         Err(e) => fail(format!("trimesh body rejected: {e}")),
     };
     let build_ms = elapsed_ms(t_build);
-    let mem_after_build = mem_working_mb();
-    let peak_after_build = mem_peak_mb();
-    println!(
-        "trimesh build    : {build_ms:.1} ms  (terrain body {terrain:?}, total build+prep {:.1} ms)",
-        prep_ms + build_ms
-    );
-    println!(
-        "memory (MB WS)   : after_parse={} peak_parse={} after_trimesh={} peak={}",
-        fmt_mb(mem_after_parse),
-        fmt_mb(peak_after_parse),
-        fmt_mb(mem_after_build),
-        fmt_mb(peak_after_build)
-    );
-
     // One step so the broad-phase BVH sees the newly added terrain (see contract docs).
-    let t_first = Instant::now();
     world.step(dt);
-    let first_step_ms = elapsed_ms(t_first);
-    println!("first step       : {first_step_ms:.1} ms (broad-phase insertion of terrain)");
 
-    // --- 3) Spawn characters on walkable cform surfaces --------------------------------
-    let t_spawn = Instant::now();
+    // --- Spawn characters on walkable cform surfaces ----------------------------------
     let mut spawn_rng = Rng(0x1234_5678_9ABC_DEF1);
-    let mut probe_tries: usize = 0;
-    let mut probe_hits: usize = 0;
-    let mut probe_walkable: usize = 0;
-    let mut headroom_rejected: usize = 0;
     let mut spawns: Vec<Vec3> = Vec::with_capacity(args.bodies);
     let sep_schedule = [2.0f32, 1.2, 0.8, 0.0];
     'sep: for &sep in &sep_schedule {
@@ -471,9 +629,8 @@ fn main() {
             if spawns.len() >= args.bodies {
                 break 'sep;
             }
-            probe_tries += 1;
-            let vi = (spawn_rng.next_u64() % total_verts as u64) as usize;
-            let v = mesh.vertices[vi];
+            let vi = (spawn_rng.next_u64() % level.total_verts as u64) as usize;
+            let v = level.raw_verts[vi];
             if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
                 continue;
             }
@@ -483,25 +640,21 @@ fn main() {
             if !hit.hit {
                 continue;
             }
-            probe_hits += 1;
             if hit.normal.y < 0.7 {
                 // Walkable slope: normal.y >= 0.7 ~ up to 45.6 degrees.
                 continue;
             }
-            probe_walkable += 1;
             let center = Vec3::new(
                 hit.point.x,
                 hit.point.y + CAPSULE_CENTER + 0.06,
                 hit.point.z,
             );
-            // Headroom check: a ray up from the capsule top must be clear for 0.6 m.
             let head = world.cast_ray(
                 center + Vec3::new(0.0, CAPSULE_CENTER - 0.15, 0.0),
                 Vec3::new(0.0, 1.0, 0.0),
                 0.6,
             );
             if head.hit {
-                headroom_rejected += 1;
                 continue;
             }
             if sep > 0.0 {
@@ -517,7 +670,6 @@ fn main() {
             spawns.push(center);
         }
     }
-    let spawn_probe_ms = elapsed_ms(t_spawn);
 
     let want = args.bodies.min(spawns.len());
     let mut chars: Vec<Char> = Vec::with_capacity(want);
@@ -526,6 +678,7 @@ fn main() {
         let mut desc = CharacterControllerDesc::human(*pos);
         desc.max_step_height = 0.35;
         desc.snap_to_ground = 0.25;
+        desc.mode = mode.controller();
         match world.create_character(&desc) {
             Ok(id) => chars.push(Char {
                 id,
@@ -535,47 +688,34 @@ fn main() {
                 fell: false,
                 blocked_steps: 0,
                 total_travel: 0.0,
+                last_y: pos.y,
+                fall_run: 0,
+                fall_runs: 0,
+                fall_ticks: 0,
             }),
-            Err(e) => {
-                eprintln!("warning: create_character {i} failed: {e}");
-            }
+            Err(e) => eprintln!("warning: create_character {i} failed: {e}"),
         }
     }
-    println!(
-        "spawn            : wanted={} candidates={} created={} probes={} probe_ray_hits={} walkable={} headroom_rejected={} probe_time={:.1} ms",
-        args.bodies,
-        spawns.len(),
-        chars.len(),
-        probe_tries,
-        probe_hits,
-        probe_walkable,
-        headroom_rejected,
-        spawn_probe_ms
-    );
     if chars.is_empty() {
         fail("no characters could be spawned (no walkable surface found)");
     }
-    let mem_after_spawn = mem_working_mb();
-    let peak_after_spawn = mem_peak_mb();
 
-    // --- 4) Warmup: let characters settle on the surface --------------------------------
+    // --- Warmup: let characters settle on the surface ----------------------------------
     for _ in 0..args.warmup {
         for ch in &mut chars {
             if ch.fell {
                 continue;
             }
-            let vel = forward(ch.yaw) * 0.0;
-            let _ = world.move_character(ch.id, vel, dt);
+            let _ = world.move_character(ch.id, Vec3::ZERO, dt);
         }
         world.step(dt);
     }
-    // Reset per-character counters so warmup is not part of the measured workload.
     for ch in &mut chars {
         ch.total_travel = 0.0;
         ch.blocked_steps = 0;
     }
 
-    // --- 5) Measured loop ----------------------------------------------------------------
+    // --- Measured loop ------------------------------------------------------------------
     let mut ray_rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut total_ms = Vec::with_capacity(args.steps);
     let mut chars_ms = Vec::with_capacity(args.steps);
@@ -591,65 +731,145 @@ fn main() {
     let mut blocked_events: u64 = 0;
     let mut move_errors: u64 = 0;
     let mut fell_events: u64 = 0;
-
-    // Ray categories: 0 = down from character, 1 = forward from character eye,
-    // 2 = random scatter inside the level AABB.
-    let mut ray_cat_count = [0u64; 3];
-    let mut ray_cat_hits = [0u64; 3];
     let mut ray_hits: u64 = 0;
+    // Not-grounded samples split into "really falling" and "standing over a gap / probe
+    // missed" (diagnostic for the lightweight controller quality).
+    let mut ng_falling: u64 = 0;
+    let mut ng_hover: u64 = 0;
 
-    let fall_limit_y = aabb_min.y - 20.0;
-    let char_height = CharacterControllerDesc::human(Vec3::ZERO).total_height();
+    let fall_limit_y = level.aabb_min.y - 20.0;
+
+    // Batch bookkeeping (reused every step).
+    let mut requests: Vec<CharacterMoveRequest> = Vec::with_capacity(chars.len());
+    let mut active: Vec<usize> = Vec::with_capacity(chars.len());
 
     for _step in 0..args.steps {
         let t_frame = Instant::now();
 
         // 1) Characters walk and steer around obstacles.
         let t0 = Instant::now();
-        for ch in &mut chars {
-            if ch.fell {
-                continue;
+        if mode.is_batch() {
+            requests.clear();
+            active.clear();
+            for (i, ch) in chars.iter_mut().enumerate() {
+                if ch.fell {
+                    continue;
+                }
+                ch.yaw += sim_rng.range(-0.08, 0.08);
+                let vel = forward(ch.yaw) * ch.speed;
+                requests.push(CharacterMoveRequest::new(ch.id, vel));
+                active.push(i);
             }
-            // Gentle wander so paths are not perfectly straight.
-            ch.yaw += sim_rng.range(-0.08, 0.08);
-            let vel = forward(ch.yaw) * ch.speed;
-            let res = match world.move_character(ch.id, vel, dt) {
-                Ok(r) => r,
-                Err(_) => {
+            let outcomes = match world.move_characters_batch(&requests, dt) {
+                Ok(o) => o,
+                Err(e) => fail(format!("move_characters_batch: {e}")),
+            };
+            for (k, out) in outcomes.iter().enumerate() {
+                let ch = &mut chars[active[k]];
+                if let Some(err) = out.error {
+                    let _ = err;
                     move_errors += 1;
                     ch.fell = true;
                     fell_events += 1;
                     continue;
                 }
-            };
-            let horiz = Vec3::new(res.translation.x, 0.0, res.translation.z).length();
-            ch.total_travel += horiz;
-            char_travel += horiz;
-            char_samples += 1;
-            grounded_count += res.grounded as u64;
-            char_collisions += res.collisions.len() as u64;
-            for c in &res.collisions {
-                if c.character.is_some() {
-                    char_char_collisions += 1;
-                } else {
-                    char_level_collisions += 1;
+                let horiz = Vec3::new(out.translation.x, 0.0, out.translation.z).length();
+                ch.total_travel += horiz;
+                char_travel += horiz;
+                char_samples += 1;
+                grounded_count += out.grounded as u64;
+                char_collisions += out.collision_count as u64;
+                for c in out.collisions() {
+                    if c.character.is_some() {
+                        char_char_collisions += 1;
+                    } else {
+                        char_level_collisions += 1;
+                    }
                 }
-            }
-            let expected = ch.speed * dt;
-            if horiz < 0.35 * expected {
-                ch.blocked_steps += 1;
-                blocked_events += 1;
-                // Turn sharply away from the obstacle.
-                ch.yaw += sim_rng.sign() * sim_rng.range(0.8, 2.6);
-            }
-            if let Some(pos) = world.character_position(ch.id) {
+                let expected = ch.speed * dt;
+                if horiz < 0.35 * expected {
+                    ch.blocked_steps += 1;
+                    blocked_events += 1;
+                    ch.yaw += sim_rng.sign() * sim_rng.range(0.8, 2.6);
+                }
+                let pos = out.position;
+                if !out.grounded {
+                    ch.fall_run += 1;
+                    ch.fall_ticks += 1;
+                    if ch.last_y - pos.y > 0.002 {
+                        ng_falling += 1;
+                    } else {
+                        ng_hover += 1;
+                    }
+                } else if ch.fall_run > 0 {
+                    ch.fall_runs += 1;
+                    ch.fall_run = 0;
+                }
+                ch.last_y = pos.y;
                 if !pos.is_finite() || pos.y < fall_limit_y {
                     ch.fell = true;
                     fell_events += 1;
                 }
-            } else {
-                ch.fell = true;
-                fell_events += 1;
+            }
+        } else {
+            for ch in &mut chars {
+                if ch.fell {
+                    continue;
+                }
+                // Gentle wander so paths are not perfectly straight.
+                ch.yaw += sim_rng.range(-0.08, 0.08);
+                let vel = forward(ch.yaw) * ch.speed;
+                let res = match world.move_character(ch.id, vel, dt) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        move_errors += 1;
+                        ch.fell = true;
+                        fell_events += 1;
+                        continue;
+                    }
+                };
+                let horiz = Vec3::new(res.translation.x, 0.0, res.translation.z).length();
+                ch.total_travel += horiz;
+                char_travel += horiz;
+                char_samples += 1;
+                grounded_count += res.grounded as u64;
+                char_collisions += res.collisions.len() as u64;
+                for c in &res.collisions {
+                    if c.character.is_some() {
+                        char_char_collisions += 1;
+                    } else {
+                        char_level_collisions += 1;
+                    }
+                }
+                let expected = ch.speed * dt;
+                if horiz < 0.35 * expected {
+                    ch.blocked_steps += 1;
+                    blocked_events += 1;
+                    // Turn sharply away from the obstacle.
+                    ch.yaw += sim_rng.sign() * sim_rng.range(0.8, 2.6);
+                }
+                if let Some(pos) = world.character_position(ch.id) {
+                    if !res.grounded {
+                        ch.fall_run += 1;
+                        ch.fall_ticks += 1;
+                        if ch.last_y - pos.y > 0.002 {
+                            ng_falling += 1;
+                        } else {
+                            ng_hover += 1;
+                        }
+                    } else if ch.fall_run > 0 {
+                        ch.fall_runs += 1;
+                        ch.fall_run = 0;
+                    }
+                    ch.last_y = pos.y;
+                    if !pos.is_finite() || pos.y < fall_limit_y {
+                        ch.fell = true;
+                        fell_events += 1;
+                    }
+                } else {
+                    ch.fell = true;
+                    fell_events += 1;
+                }
             }
         }
         chars_ms.push(elapsed_ms(t0));
@@ -666,7 +886,6 @@ fn main() {
             let cat = if any_active { r % 3 } else { 2 };
             let result = match cat {
                 0 => {
-                    // Downward ray from a character's head with lateral jitter.
                     let ch = &chars[(ray_rng.next_u64() % chars.len() as u64) as usize];
                     let pos = world.character_position(ch.id).unwrap_or(ch.spawn);
                     let origin = Vec3::new(
@@ -682,7 +901,6 @@ fn main() {
                     world.cast_ray(origin, dir, 50.0)
                 }
                 1 => {
-                    // Forward-ish ray from the character's eye along the movement yaw.
                     let ch = &chars[(ray_rng.next_u64() % chars.len() as u64) as usize];
                     let pos = world.character_position(ch.id).unwrap_or(ch.spawn);
                     let eye = Vec3::new(pos.x, pos.y + 0.6, pos.z);
@@ -693,11 +911,10 @@ fn main() {
                     world.cast_ray(eye, dir, 60.0)
                 }
                 _ => {
-                    // Random scatter ray inside the level bounding box.
                     let origin = Vec3::new(
-                        ray_rng.range(aabb_min.x, aabb_max.x),
-                        ray_rng.range(aabb_min.y, aabb_max.y),
-                        ray_rng.range(aabb_min.z, aabb_max.z),
+                        ray_rng.range(level.aabb_min.x, level.aabb_max.x),
+                        ray_rng.range(level.aabb_min.y, level.aabb_max.y),
+                        ray_rng.range(level.aabb_min.z, level.aabb_max.z),
                     );
                     let dir = Vec3::new(
                         ray_rng.range(-0.5, 0.5),
@@ -707,9 +924,7 @@ fn main() {
                     world.cast_ray(origin, dir, 150.0)
                 }
             };
-            ray_cat_count[cat] += 1;
             if result.hit {
-                ray_cat_hits[cat] += 1;
                 ray_hits += 1;
             }
         }
@@ -718,14 +933,13 @@ fn main() {
         total_ms.push(elapsed_ms(t_frame));
     }
 
-    // --- 6) Aggregate & report ------------------------------------------------------------
+    // --- Aggregate ------------------------------------------------------------------------
     let total = stats(&mut total_ms);
     let chars_st = stats(&mut chars_ms);
     let step_st = stats(&mut step_ms);
     let rays_st = stats(&mut rays_ms);
-    let mem_after_sim = mem_working_mb();
-    let peak_after_sim = mem_peak_mb();
-
+    let ws_mb = mem_working_mb();
+    let peak_mb = mem_peak_mb();
     let world_stats = world.stats();
 
     // Final character state classification.
@@ -735,12 +949,6 @@ fn main() {
     let mut stuck_chars = 0usize;
     let mut avg_final_dist = 0.0f32;
     let mut avg_total_travel = 0.0f32;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_z = f32::INFINITY;
-    let mut max_z = f32::NEG_INFINITY;
     for ch in &chars {
         let Some(pos) = world.character_position(ch.id) else {
             continue;
@@ -752,12 +960,12 @@ fn main() {
         if fell {
             fell_chars += 1;
         } else {
-            let inside = pos.x >= aabb[0] - 10.0
-                && pos.x <= aabb[3] + 10.0
-                && pos.y >= aabb[1] - 2.0
-                && pos.y <= aabb[4] + 10.0
-                && pos.z >= aabb[2] - 10.0
-                && pos.z <= aabb[5] + 10.0;
+            let inside = pos.x >= level.aabb[0] - 10.0
+                && pos.x <= level.aabb[3] + 10.0
+                && pos.y >= level.aabb[1] - 2.0
+                && pos.y <= level.aabb[4] + 10.0
+                && pos.z >= level.aabb[2] - 10.0
+                && pos.z <= level.aabb[5] + 10.0;
             if inside {
                 valid_final += 1;
             }
@@ -769,12 +977,6 @@ fn main() {
         let dz = pos.z - ch.spawn.z;
         avg_final_dist += (dx * dx + dz * dz).sqrt();
         avg_total_travel += ch.total_travel;
-        min_y = min_y.min(pos.y);
-        max_y = max_y.max(pos.y);
-        min_x = min_x.min(pos.x);
-        max_x = max_x.max(pos.x);
-        min_z = min_z.min(pos.z);
-        max_z = max_z.max(pos.z);
     }
     let n = chars.len().max(1) as f32;
     avg_final_dist /= n;
@@ -787,146 +989,182 @@ fn main() {
     } else {
         0.0
     };
-    let hit_rate = if total_rays > 0 {
-        ray_hits as f64 / total_rays as f64 * 100.0
-    } else {
-        0.0
-    };
+    let steps = args.steps as f64;
 
-    println!();
+    Report {
+        mode: mode.label(),
+        created: chars.len(),
+        total,
+        chars: chars_st,
+        step: step_st,
+        rays: rays_st,
+        rays_per_sec,
+        us_per_ray: if total_rays > 0 {
+            total_ray_ms * 1e3 / total_rays as f64
+        } else {
+            0.0
+        },
+        grounded_pct: if char_samples > 0 {
+            grounded_count as f64 / char_samples as f64 * 100.0
+        } else {
+            0.0
+        },
+        ng_falling_pct: if char_samples > 0 {
+            ng_falling as f64 / char_samples as f64 * 100.0
+        } else {
+            0.0
+        },
+        ng_hover_pct: if char_samples > 0 {
+            ng_hover as f64 / char_samples as f64 * 100.0
+        } else {
+            0.0
+        },
+        collisions_per_step: char_collisions as f64 / steps,
+        level_collisions_per_step: char_level_collisions as f64 / steps,
+        char_collisions_per_step: char_char_collisions as f64 / steps,
+        travel_per_step: if char_samples > 0 {
+            char_travel as f64 / char_samples as f64
+        } else {
+            0.0
+        },
+        moved_mps: if char_samples > 0 {
+            char_travel as f64 / (dt as f64 * char_samples as f64)
+        } else {
+            0.0
+        },
+        blocked_per_step: blocked_events as f64 / steps,
+        finite_chars,
+        fell_chars,
+        valid_final,
+        stuck_chars,
+        fall_runs: chars.iter().map(|c| c.fall_runs as u64).sum::<u64>(),
+        max_fall_run: chars.iter().map(|c| c.fall_run.max(c.fall_ticks)).max().unwrap_or(0),
+        blocked_char_steps: chars.iter().map(|c| c.blocked_steps).sum::<u64>(),
+        move_errors,
+        fell_events,
+        avg_total_travel,
+        avg_final_dist,
+        ray_hits,
+        total_rays,
+        peak_mb,
+        ws_mb,
+        world_steps: world_stats.steps,
+        colliders: world_stats.colliders,
+        characters: world_stats.characters,
+        build_ms,
+    }
+}
+
+fn print_report(args: &Args, r: &Report) {
+    let dt = 1.0 / args.hz;
     println!(
-        "scenario         : bodies={} (created {}) rays/step={} steps={} hz={:.0} dt={:.5}s warmup={}",
-        args.bodies,
-        chars.len(),
-        args.rays,
-        args.steps,
-        args.hz,
-        dt,
-        args.warmup
+        "scenario         : mode={} bodies={} (created {}) rays/step={} steps={} hz={:.0} dt={:.5}s warmup={}",
+        r.mode, args.bodies, r.created, args.rays, args.steps, args.hz, dt, args.warmup
     );
     println!(
-        "world stats      : bodies={} colliders={} characters={} steps={}",
-        world.body_count(),
-        world_stats.colliders,
-        world_stats.characters,
-        world_stats.steps
+        "world stats      : colliders={} characters={} steps={} trimesh_build={:.1} ms",
+        r.colliders, r.characters, r.world_steps, r.build_ms
     );
     println!(
-        "memory (MB WS)   : after_spawn={} peak={} after_sim={} peak={}",
-        fmt_mb(mem_after_spawn),
-        fmt_mb(peak_after_spawn),
-        fmt_mb(mem_after_sim),
-        fmt_mb(peak_after_sim)
+        "memory (MB WS)   : after_sim={} peak={}",
+        fmt_mb(r.ws_mb),
+        fmt_mb(r.peak_mb)
     );
     println!();
     println!("-- per-step timings (ms) --");
     println!(
         "total frame      : avg {:.3}  p95 {:.3}  max {:.3}  min {:.3}",
-        total.avg, total.p95, total.max, total.min
+        r.total.avg, r.total.p95, r.total.max, r.total.min
     );
     println!(
-        "  characters ({:>4}) : avg {:.3}  p95 {:.3}  max {:.3}   => {:.3} ms per 200 characters",
-        chars.len(),
-        chars_st.avg,
-        chars_st.p95,
-        chars_st.max,
-        if !chars.is_empty() {
-            chars_st.avg * 200.0 / chars.len() as f64
+        "  characters ({:>4}) : avg {:.3}  p95 {:.3}  max {:.3}   => {:.3} ms per 100 characters",
+        r.created,
+        r.chars.avg,
+        r.chars.p95,
+        r.chars.max,
+        if r.created > 0 {
+            r.chars.avg * 100.0 / r.created as f64
         } else {
             0.0
         }
     );
     println!(
         "  world.step     : avg {:.3}  p95 {:.3}  max {:.3}",
-        step_st.avg, step_st.p95, step_st.max
+        r.step.avg, r.step.p95, r.step.max
     );
     println!(
         "  ray casts ({:>4}): avg {:.3}  p95 {:.3}  max {:.3}   => {:.0} rays/sec ({:.2} us/ray)",
-        args.rays,
-        rays_st.avg,
-        rays_st.p95,
-        rays_st.max,
-        rays_per_sec,
-        if total_rays > 0 {
-            total_ray_ms * 1e3 / total_rays as f64
-        } else {
-            0.0
-        }
+        args.rays, r.rays.avg, r.rays.p95, r.rays.max, r.rays_per_sec, r.us_per_ray
     );
     println!();
     println!("-- scenario counters --");
     println!(
         "characters       : grounded={:.1}%  avg travel/step={:.3} m  collisions/step={:.2} (level={:.2} char={:.2})  moved={:.2} m/s  blocked_events/step={:.2}",
-        if char_samples > 0 {
-            grounded_count as f64 / char_samples as f64 * 100.0
-        } else {
-            0.0
-        },
-        if char_samples > 0 {
-            char_travel as f64 / char_samples as f64
-        } else {
-            0.0
-        },
-        if args.steps > 0 {
-            char_collisions as f64 / args.steps as f64
-        } else {
-            0.0
-        },
-        if args.steps > 0 {
-            char_level_collisions as f64 / args.steps as f64
-        } else {
-            0.0
-        },
-        if args.steps > 0 {
-            char_char_collisions as f64 / args.steps as f64
-        } else {
-            0.0
-        },
-        if char_samples > 0 {
-            char_travel as f64 / (dt as f64 * char_samples as f64)
-        } else {
-            0.0
-        },
-        blocked_events as f64 / args.steps as f64
+        r.grounded_pct,
+        r.travel_per_step,
+        r.collisions_per_step,
+        r.level_collisions_per_step,
+        r.char_collisions_per_step,
+        r.moved_mps,
+        r.blocked_per_step
+    );
+    println!(
+        "grounded detail  : not_grounded_falling={:.1}%  not_grounded_over_gap={:.1}%  airborne_episodes={}  longest_airborne_ticks={}",
+        r.ng_falling_pct, r.ng_hover_pct, r.fall_runs, r.max_fall_run
     );
     println!(
         "final state      : finite={} fell={} valid_final={} stuck(<1m travel)={} blocked_char_steps={} move_errors={} fell_events={}",
-        finite_chars,
-        fell_chars,
-        valid_final,
-        stuck_chars,
-        chars.iter().map(|c| c.blocked_steps).sum::<u64>(),
-        move_errors,
-        fell_events
+        r.finite_chars,
+        r.fell_chars,
+        r.valid_final,
+        r.stuck_chars,
+        r.blocked_char_steps,
+        r.move_errors,
+        r.fell_events
     );
     println!(
         "travel           : avg total travel={:.1} m  avg final dist from spawn={:.1} m  capsule_height={:.2} m",
-        avg_total_travel, avg_final_dist, char_height
+        r.avg_total_travel,
+        r.avg_final_dist,
+        CharacterControllerDesc::human(Vec3::ZERO).total_height()
     );
+    println!("ray casts        : hits={} ({:.1}%)", r.ray_hits, if r.total_rays > 0 { r.ray_hits as f64 / r.total_rays as f64 * 100.0 } else { 0.0 });
+}
+
+fn print_table(args: &Args, reports: &[Report]) {
+    println!();
+    println!("=== comparison ({} steps, {} rays/step, hz={:.0}) ===", args.steps, args.rays, args.hz);
     println!(
-        "final positions  : x=[{:.1}, {:.1}] y=[{:.1}, {:.1}] z=[{:.1}, {:.1}]",
-        min_x, max_x, min_y, max_y, min_z, max_z
+        "{:<11} {:>5} {:>9} {:>9} {:>9} {:>8} {:>9} {:>9} {:>8} {:>10} {:>4} {:>5} {:>5} {:>7}",
+        "mode", "npc", "ms/step", "ms/100npc", "chars", "w.step", "chars/100", "grounded%", "blocked", "coll/step", "fall", "stuck", "valid", "peakMB"
     );
-    println!(
-        "ray casts        : hits={} ({:.1}%)",
-        ray_hits, hit_rate
-    );
-    for (i, name) in ["down_from_char", "forward_from_char", "scatter_aabb"]
-        .iter()
-        .enumerate()
-    {
-        let cnt = ray_cat_count[i];
-        let hits = ray_cat_hits[i];
-        println!(
-            "  {:>17}: rays={} hits={} ({:.1}%)",
-            name,
-            cnt,
-            hits,
-            if cnt > 0 {
-                hits as f64 / cnt as f64 * 100.0
+    for r in reports {
+        let per100 = |v: f64| {
+            if r.created > 0 {
+                v * 100.0 / r.created as f64
             } else {
                 0.0
             }
+        };
+        println!(
+            "{:<11} {:>5} {:>9.3} {:>9.3} {:>9.3} {:>8.3} {:>9.3} {:>9.1} {:>8.1} {:>10.2} {:>4} {:>5} {:>5} {:>7}",
+            r.mode,
+            r.created,
+            r.total.avg,
+            per100(r.total.avg),
+            r.chars.avg,
+            r.step.avg,
+            per100(r.chars.avg),
+            r.grounded_pct,
+            r.blocked_per_step,
+            r.collisions_per_step,
+            r.fell_chars,
+            r.stuck_chars,
+            r.valid_final,
+            fmt_mb(r.peak_mb)
         );
     }
+    println!(
+        "(coll/step counts every collision reported by the batch outcome; level/char split and blocked_events are in the per-mode detail blocks)"
+    );
 }

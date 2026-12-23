@@ -284,3 +284,63 @@ fn contract_types_are_plain_values() {
     let miss = RaycastResult::miss();
     assert!(!miss.hit && miss.body.is_none() && miss.character.is_none() && miss.distance == 0.0);
 }
+
+#[test]
+fn default_batch_impl_matches_single_moves() {
+    // The trait's default `move_characters_batch` must behave like a loop over
+    // `move_character`: same translations and grounded flags, per-entry errors for unknown
+    // ids, whole-call errors for invalid arguments.
+    let mut world: Box<dyn PhysicsWorld> = Box::new(MockWorld::default());
+    world.set_gravity(Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let a = world
+        .create_character(&CharacterControllerDesc::human(Vec3::new(0.0, 1.0, 0.0)))
+        .unwrap();
+    let b = world
+        .create_character(&CharacterControllerDesc::human(Vec3::new(5.0, 1.0, 0.0)))
+        .unwrap();
+    let bogus = CharacterId(4242);
+    let dt = 1.0 / 60.0;
+    let requests = [
+        CharacterMoveRequest::new(a, Vec3::new(1.0, 0.0, 0.0)),
+        CharacterMoveRequest::new(bogus, Vec3::X),
+        CharacterMoveRequest::new(b, Vec3::new(0.0, 0.0, 2.0)),
+    ];
+    let out = world.move_characters_batch(&requests, dt).unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0].character, a);
+    assert_eq!(out[0].error, None);
+    assert_eq!(out[1].error, Some(PhysicsError::InvalidCharacter(bogus)));
+    assert_eq!(out[2].error, None);
+    assert!((out[0].translation - Vec3::new(1.0, 0.0, 0.0) * dt).length() < 1e-6);
+    assert!(out[0].grounded);
+    assert_eq!(out[0].collision_count, 0);
+    assert!(out[0].collisions().is_empty());
+    assert!((world.character_position(a).unwrap() - out[0].position).length() < 1e-6);
+
+    // Invalid dt / velocity fail the whole call and move nothing.
+    let before = world.character_position(a).unwrap();
+    assert!(matches!(
+        world.move_characters_batch(&requests, 0.0),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        world.move_characters_batch(&[CharacterMoveRequest::new(a, Vec3::new(f32::NAN, 0.0, 0.0))], dt),
+        Err(PhysicsError::InvalidArgument(_))
+    ));
+    assert!((world.character_position(a).unwrap() - before).length() < 1e-6);
+    // Nothing to do is not an error.
+    assert!(world.move_characters_batch(&[], dt).unwrap().is_empty());
+}
+
+#[test]
+fn controller_desc_mode_and_iterations_are_validated() {
+    let d = CharacterControllerDesc::human(Vec3::new(0.0, 1.0, 0.0));
+    assert_eq!(d.mode, ControllerMode::Full);
+    assert!(d.max_slide_iterations >= 1);
+    let fast = d.clone().with_mode(ControllerMode::Fast);
+    assert_eq!(fast.mode, ControllerMode::Fast);
+    assert!(fast.validate().is_ok());
+    assert!(d.clone().with_max_slide_iterations(0).validate().is_err());
+    assert!(d.clone().with_max_slide_iterations(17).validate().is_err());
+    assert!(d.clone().with_max_slide_iterations(8).validate().is_ok());
+}

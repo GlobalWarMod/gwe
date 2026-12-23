@@ -1,9 +1,14 @@
-//! Rapier 3D backend for the [`gwe_physics`] contract (spike S4).
+﻿//! Rapier 3D backend for the [`gwe_physics`] contract (spike S4).
 //!
 //! Implements [`PhysicsWorld`] on top of `rapier3d` 0.36 (glam-based math, BVH broad-phase):
 //!
 //! * rigid bodies (`RigidBodySet`) with capsule / box / sphere / triangle-mesh colliders;
-//! * `KinematicCharacterController` for NPCs (mountains of the contract are mapped 1:1);
+//! * character controllers for NPCs and the player in two flavours (see
+//!   [`ControllerMode`]): [`ControllerMode::Full`] maps the contract 1:1 onto Rapier's
+//!   `KinematicCharacterController`, [`ControllerMode::Fast`] is a ray-based controller that
+//!   resolves one move with a handful of rays instead of dozens of shape casts;
+//! * batched character movement (`move_characters_batch`) that resolves independent moves
+//!   against the read-only query structures in parallel;
 //! * scene queries through `BroadPhaseBvh::as_query_pipeline` (ray casts, sphere overlaps);
 //! * joints ([`JointDesc`]) for ragdolls — an extension on top of the contract, since the
 //!   contract does not (yet) expose constraints.
@@ -12,22 +17,25 @@
 //! the adapter converts to/from rapier's glam-based `Vector`/`Rotation`/`Pose`.
 //!
 //! Threading: enable the default `parallel` feature to let Rapier use rayon for its
-//! island solver and broad-phase.
+//! island solver and broad-phase. Independently of that feature, `parallel` also enables
+//! rayon for [`PhysicsWorld::move_characters_batch`] — a batch resolves the same way with
+//! any number of threads (each character only reads the world and mutates its own state).
 
 use std::collections::HashMap;
 
 use gwe_physics::{
-    BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId, ColliderShape,
-    MoveCollision, MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3,
-    Velocity, WorldStats,
+    BodyDesc, BodyId, BodyKind, Capabilities, CharacterControllerDesc, CharacterId,
+    CharacterMoveOutcome, CharacterMoveRequest, ColliderShape, ControllerMode, MoveCollision,
+    MoveResult, PhysicsError, PhysicsWorld, Quat, RaycastResult, Transform, Vec3, Velocity,
+    WorldStats, BATCH_MAX_COLLISIONS,
 };
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
-use rapier3d::parry::query::Ray;
+use rapier3d::parry::query::{QueryDispatcher, Ray};
 use rapier3d::prelude::{
     Ball, BroadPhaseBvh, CCDSolver, Capsule, ColliderBuilder, ColliderHandle, ColliderSet,
     ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase, Pose,
-    PhysicsPipeline, QueryFilter, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation,
-    SoftBodySet, SphericalJointBuilder, FixedJointBuilder, RevoluteJointBuilder, Vector,
+    PhysicsPipeline, QueryFilter, QueryPipeline, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
+    Rotation, SoftBodySet, SphericalJointBuilder, FixedJointBuilder, RevoluteJointBuilder, Vector,
 };
 
 // ---------------------------------------------------------------------------
@@ -149,6 +157,630 @@ struct CharacterEntry {
     sliding: bool,
     body: RigidBodyHandle,
     collider: ColliderHandle,
+}
+
+impl CharacterEntry {
+    /// Read-only view of the character needed to resolve one move.
+    fn setup(&self) -> CharSetup<'_> {
+        CharSetup {
+            desc: &self.desc,
+            kcc: &self.controller,
+            shape: &self.shape,
+            up: self.up,
+            body: self.body,
+        }
+    }
+
+    /// Snapshot of the mutable movement state.
+    fn state(&self) -> CharMoveState {
+        CharMoveState {
+            position: self.position,
+            vertical_velocity: self.vertical_velocity,
+            grounded: self.grounded,
+        }
+    }
+
+    /// Writes the resolved move back into the entry.
+    fn apply(&mut self, computed: &MoveComputation) {
+        self.position = computed.position;
+        self.velocity = computed.velocity;
+        self.vertical_velocity = computed.vertical_velocity;
+        self.grounded = computed.grounded;
+        self.sliding = computed.sliding_down_slope;
+    }
+}
+
+/// Per-character mutable movement state (everything a move reads and writes).
+#[derive(Debug, Clone, Copy)]
+struct CharMoveState {
+    position: Vector,
+    vertical_velocity: f32,
+    grounded: bool,
+}
+
+/// Read-only per-character data needed to resolve a move.
+struct CharSetup<'a> {
+    desc: &'a CharacterControllerDesc,
+    kcc: &'a KinematicCharacterController,
+    shape: &'a Capsule,
+    up: Vector,
+    body: RigidBodyHandle,
+}
+
+/// Collision collector: either unbounded (single `move_character` call, returns the full
+/// list) or bounded to [`BATCH_MAX_COLLISIONS`] inline slots plus a total counter (batch).
+struct CollisionLog {
+    full: Option<Vec<MoveCollision>>,
+    inline: [MoveCollision; BATCH_MAX_COLLISIONS],
+    count: u32,
+}
+
+impl CollisionLog {
+    fn bounded() -> Self {
+        Self {
+            full: None,
+            inline: [MoveCollision::NONE; BATCH_MAX_COLLISIONS],
+            count: 0,
+        }
+    }
+
+    fn unbounded() -> Self {
+        Self {
+            full: Some(Vec::new()),
+            inline: [MoveCollision::NONE; BATCH_MAX_COLLISIONS],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, collision: MoveCollision) {
+        if let Some(list) = self.full.as_mut() {
+            list.push(collision);
+        } else if (self.count as usize) < BATCH_MAX_COLLISIONS {
+            self.inline[self.count as usize] = collision;
+        }
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+/// Result of resolving one character move, independent of the world state.
+struct MoveComputation {
+    position: Vector,
+    /// Requested velocity (horizontal + integrated vertical), stored on the character.
+    velocity: Vector,
+    translation: Vector,
+    vertical_velocity: f32,
+    grounded: bool,
+    sliding_down_slope: bool,
+    log: CollisionLog,
+}
+
+/// Limiting result of the horizontal ray fan of [`ControllerMode::Fast`].
+#[derive(Debug, Clone, Copy)]
+struct FanHit {
+    /// Largest safe travel distance along the movement direction.
+    travel: f32,
+    /// World-space obstacle normal of the limiting hit (zero when nothing constrained).
+    normal: Vector,
+    /// Collider that limited the movement.
+    handle: Option<ColliderHandle>,
+    /// Whether any ray constrained the movement.
+    blocked: bool,
+}
+
+/// Read-only view of the world used to resolve character moves. All members are shared
+/// references into `Sync` data, so a `MoveCtx` can be sent to rayon workers; every worker
+/// builds its own [`QueryPipeline`] (four references, no allocation) per character.
+struct MoveCtx<'a> {
+    broad_phase: &'a BroadPhaseBvh,
+    dispatcher: &'a dyn QueryDispatcher,
+    bodies: &'a RigidBodySet,
+    colliders: &'a ColliderSet,
+    collider_body: &'a HashMap<ColliderHandle, BodyId>,
+    collider_character: &'a HashMap<ColliderHandle, CharacterId>,
+    gravity: Vector,
+}
+
+/// Height offset of the extra ground-probe rays used when the centre ray misses (keeps the
+/// ground detection from flickering on triangle edges / mesh seams).
+const GROUND_FALLBACK_OFFSET: f32 = 0.2;
+
+/// How far beyond the requested movement distance the horizontal ray fan reaches, as a
+/// multiple of `radius + offset` (see `MoveCtx::horizontal_limit`).
+const FAN_REACH_FACTOR: f32 = 4.0;
+
+impl MoveCtx<'_> {
+    /// Builds a query pipeline that ignores the character's own kinematic body.
+    fn pipeline(&self, exclude: RigidBodyHandle) -> QueryPipeline<'_> {
+        self.broad_phase.as_query_pipeline(
+            self.dispatcher,
+            self.bodies,
+            self.colliders,
+            QueryFilter::default().exclude_rigid_body(exclude),
+        )
+    }
+
+    /// Maps a hit collider to the contract ids it belongs to.
+    #[inline]
+    fn collider_ids(&self, handle: ColliderHandle) -> (Option<BodyId>, Option<CharacterId>) {
+        (
+            self.collider_body.get(&handle).copied(),
+            self.collider_character.get(&handle).copied(),
+        )
+    }
+
+    /// Resolves one character move against the read-only world state.
+    ///
+    /// `keep_all_collisions` makes the returned log collect every collision (single
+    /// `move_character` call); otherwise only the first [`BATCH_MAX_COLLISIONS`] are kept.
+    fn compute_move(
+        &self,
+        setup: &CharSetup<'_>,
+        state: CharMoveState,
+        desired_velocity: Vector,
+        dt: f32,
+        keep_all_collisions: bool,
+    ) -> MoveComputation {
+        let desc = setup.desc;
+        let up = setup.up;
+        let g_up = self.gravity.dot(up) * desc.gravity_scale;
+        let v_up_req = desired_velocity.dot(up);
+        let v_horiz = desired_velocity - up * v_up_req;
+
+        // Vertical velocity state machine (identical for both controller modes):
+        // * grounded and not requesting upward speed -> reset accumulated fall speed;
+        // * caller-provided upward speed (jump pad, launch) raises vertical velocity;
+        // * gravity is always integrated along `up`.
+        let mut grounded = state.grounded;
+        let mut vertical_velocity = state.vertical_velocity;
+        if grounded && vertical_velocity <= 0.0 && v_up_req <= 0.0 {
+            vertical_velocity = 0.0;
+        }
+        if v_up_req > 0.0 {
+            if vertical_velocity < v_up_req {
+                vertical_velocity = v_up_req;
+            }
+            grounded = false;
+        }
+        // Small downward probe when standing so snapping/slopes keep ground contact.
+        let stick = if grounded && vertical_velocity <= 0.0 {
+            (g_up * dt).min(0.0).max(-0.25)
+        } else {
+            0.0
+        };
+        let mut v_vert = vertical_velocity + g_up * dt;
+        if grounded && v_vert < stick {
+            // Standing: do not accumulate fall speed, apply a small downward probe instead.
+            v_vert = stick;
+        }
+        vertical_velocity = v_vert;
+
+        let velocity = v_horiz + up * v_vert;
+        let desired_translation = velocity * dt;
+        let mut log = if keep_all_collisions {
+            CollisionLog::unbounded()
+        } else {
+            CollisionLog::bounded()
+        };
+
+        match desc.mode {
+            ControllerMode::Full => {
+                let queries = self.pipeline(setup.body);
+                let character_pose = Pose::from_translation(state.position);
+                let movement = setup.kcc.move_shape(
+                    dt,
+                    &queries,
+                    setup.shape,
+                    &character_pose,
+                    desired_translation,
+                    |collision| {
+                        // `normal1` comes out of Rapier's composite shape cast in world space and
+                        // points from the obstacle back toward the character — which is exactly the
+                        // contract's obstacle surface normal.
+                        let obstacle_normal = character_pose.rotation * collision.hit.normal1;
+                        let (body, character) = self.collider_ids(collision.handle);
+                        log.push(MoveCollision {
+                            body,
+                            character,
+                            toi: collision.hit.time_of_impact,
+                            normal: from_vec(obstacle_normal).normalize_or_zero(),
+                            translation_remaining: from_vec(collision.translation_remaining),
+                        });
+                    },
+                );
+                let position = state.position + movement.translation;
+                if movement.grounded && vertical_velocity < 0.0 {
+                    vertical_velocity = 0.0;
+                }
+                MoveComputation {
+                    position,
+                    velocity,
+                    translation: movement.translation,
+                    vertical_velocity,
+                    grounded: movement.grounded,
+                    sliding_down_slope: movement.is_sliding_down_slope,
+                    log,
+                }
+            }
+            ControllerMode::Fast => {
+                let queries = self.pipeline(setup.body);
+                let solved = self.fast_move(setup, &queries, state, velocity, dt, &mut log);
+                if solved.grounded && vertical_velocity < 0.0 {
+                    vertical_velocity = 0.0;
+                }
+                MoveComputation {
+                    position: solved.position,
+                    velocity,
+                    translation: solved.translation,
+                    vertical_velocity,
+                    grounded: solved.grounded,
+                    sliding_down_slope: solved.sliding_down_slope,
+                    log,
+                }
+            }
+        }
+    }
+
+    /// Ray-based [`ControllerMode::Fast`] move.
+    ///
+    /// Costs at most `max_slide_iterations * 3` horizontal rays plus one ground probe ray
+    /// per character (and three more rays when a step-up is attempted), against dozens of
+    /// capsule shape casts for [`ControllerMode::Full`].
+    fn fast_move(
+        &self,
+        setup: &CharSetup<'_>,
+        queries: &QueryPipeline<'_>,
+        state: CharMoveState,
+        velocity: Vector,
+        dt: f32,
+        log: &mut CollisionLog,
+    ) -> FastMove {
+        let desc = setup.desc;
+        let up = setup.up;
+        let hh = desc.half_height;
+        let r = desc.radius;
+        let o = desc.offset;
+        let snap = desc.snap_to_ground;
+        let step_h = desc.max_step_height;
+        let cos_climb = desc.max_slope_climb_angle.cos();
+
+        let mut pos = state.position;
+        let mut translation = Vector::ZERO;
+        let mut sliding = false;
+
+        // ---- horizontal: ray fan with a bounded slide loop --------------------------------
+        let v_up = velocity.dot(up);
+        let mut remaining = (velocity - up * v_up) * dt;
+        let max_iters = desc.max_slide_iterations.clamp(1, 16);
+        for _ in 0..max_iters {
+            let dist = remaining.length();
+            if dist < 1.0e-5 {
+                break;
+            }
+            let dir = remaining / dist;
+            let fan = self.horizontal_limit(queries, pos, up, dir, dist, hh, r, o, cos_climb);
+            if fan.travel > 0.0 {
+                let step = dir * fan.travel;
+                pos += step;
+                translation += step;
+            }
+            if !fan.blocked || fan.travel >= dist - 1.0e-6 {
+                break;
+            }
+            if let Some(handle) = fan.handle {
+                let (body, character) = self.collider_ids(handle);
+                log.push(MoveCollision {
+                    body,
+                    character,
+                    toi: (fan.travel / dist).clamp(0.0, 1.0),
+                    normal: from_vec(fan.normal).normalize_or_zero(),
+                    translation_remaining: from_vec(dir * (dist - fan.travel)),
+                });
+            }
+            // Blocked: try to walk up a low ledge instead of sliding along it.
+            if step_h > 0.0 && desc.slide {
+                let need = dist - fan.travel;
+                if let Some(stepped) = self.try_step_up(
+                    queries,
+                    pos,
+                    up,
+                    dir,
+                    need,
+                    hh,
+                    r,
+                    o,
+                    step_h,
+                    desc.min_step_width,
+                    cos_climb,
+                ) {
+                    translation += stepped - pos;
+                    pos = stepped;
+                    break;
+                }
+            }
+            if !desc.slide {
+                break;
+            }
+            // Slide: drop the part of the remaining movement that goes into the obstacle.
+            remaining -= dir * fan.travel;
+            let into_wall = fan.normal.dot(remaining);
+            if into_wall < 0.0 {
+                remaining -= fan.normal * into_wall;
+            }
+            // Never slide *upwards* along a wall or a too-steep face: re-directing the blocked
+            // movement along the plane would otherwise let the character climb steep surfaces.
+            if fan.normal.dot(up) < cos_climb {
+                let upward = remaining.dot(up);
+                if upward > 0.0 {
+                    remaining -= up * upward;
+                }
+            }
+        }
+
+        // ---- vertical: ground probe, snapping and free fall -------------------------------
+        let dy = v_up * dt;
+        let foot = hh + r;
+        // The probe must see a resting surface on any standable slope: the vertical distance
+        // to a face at `cos_g` is `(radius + offset) / cos_g` instead of `radius + offset`.
+        let look = foot + snap + (r + o) * FAN_REACH_FACTOR + (-dy).max(0.0) + 0.05;
+        let mut grounded = false;
+        // Vertical room left before the surface below is touched (None: nothing in range).
+        let mut floor_limit: Option<f32> = None;
+        if let Some((h, normal, _handle, from_fallback)) = self.ground_probe(queries, pos, up, look) {
+            let cos_g = normal.dot(up);
+            // Upward-facing surfaces can carry the character; slopes steeper than
+            // `max_slope_climb_angle` count as sliding, near-vertical/ceiling faces do not
+            // hold the character at all.
+            let walkable = cos_g >= cos_climb;
+            let standable = cos_g > 0.1;
+            if standable {
+                // Resting height of the capsule centre: on a walkable slope the bottom sphere
+                // touches the plane, so the perpendicular distance `radius + offset` becomes
+                // `(radius + offset) / cos(slope)` along `up`. On steeper faces the sphere
+                // rests on the facet edge, not on its plane, so the flat height is used.
+                let target = if walkable {
+                    hh + (r + o) / cos_g.max(0.2)
+                } else {
+                    hh + r + o
+                };
+                let delta = h - target;
+                let max_drop = snap + (-dy).max(0.0) + 1.0e-3;
+                // Upward corrections come from walking up a slope or from being slightly
+                // embedded after a fall; they are capped so that a distant surface can never
+                // teleport the character upwards. Hits from a fallback ray only allow a tiny
+                // correction, otherwise standing next to a step would pop the capsule up.
+                let max_push = if from_fallback { 0.05 } else { 0.2 + hh * 0.5 };
+                if delta >= -max_push {
+                    floor_limit = Some(delta.max(0.0));
+                    // Only stick to the ground while not moving up: a jump (or a launch pad)
+                    // must not be cancelled by the ground snap.
+                    if dy <= 0.0 && delta <= max_drop {
+                        let shift = -delta;
+                        pos += up * shift;
+                        translation += up * shift;
+                        grounded = true;
+                        sliding = !walkable;
+                    }
+                }
+            }
+        }
+        if !grounded {
+            let mut dy_apply = dy;
+            if dy_apply < 0.0 {
+                // Never fall through the surface found by the ground probe.
+                if let Some(limit) = floor_limit {
+                    dy_apply = dy_apply.max(-limit);
+                }
+            } else if dy_apply > 0.0 {
+                // Ceiling check when moving up: the ray starts at the top sphere centre.
+                let ray = Ray::new(pos + up * hh, up);
+                if let Some((_, inter)) =
+                    queries.cast_ray_and_get_normal(&ray, dy_apply + r + o, true)
+                {
+                    dy_apply = dy_apply.min((inter.time_of_impact - r - o).max(0.0));
+                }
+            }
+            let shift = up * dy_apply;
+            pos += shift;
+            translation += shift;
+        }
+
+        FastMove {
+            position: pos,
+            translation,
+            grounded,
+            sliding_down_slope: sliding,
+        }
+    }
+
+    /// Casts the horizontal ray fan along `dir` and returns the largest travel distance
+    /// that keeps the capsule clear of the geometry.
+    ///
+    /// The fan samples the capsule's core segment (bottom sphere centre, middle, top sphere
+    /// centre). Each ray hit is interpreted as a supporting plane: the capsule may travel
+    /// until the sphere that cast the ray is `radius + offset` away from that plane, which
+    /// keeps the limit geometrically exact for walls, corners and overhangs at any
+    /// incidence angle. Hits on walkable floors (normal within `max_slope_climb_angle` of
+    /// `up`) are ignored here — the ground probe handles climbing and snapping.
+    #[allow(clippy::too_many_arguments)]
+    fn horizontal_limit(
+        &self,
+        queries: &QueryPipeline<'_>,
+        pos: Vector,
+        up: Vector,
+        dir: Vector,
+        dist: f32,
+        hh: f32,
+        r: f32,
+        o: f32,
+        cos_climb: f32,
+    ) -> FanHit {
+        let mut fan = FanHit {
+            travel: dist,
+            normal: Vector::ZERO,
+            handle: None,
+            blocked: false,
+        };
+        // The ray must reach the plane that would stop the capsule, which for a surface hit
+        // at an angle is up to `(radius + offset) / |n · dir|` further away than `dist`. The
+        // factor below covers incidence angles up to ~75 degrees; steeper (nearly parallel)
+        // surfaces are handled by the slide projection instead.
+        let max_toi = dist + (r + o) * FAN_REACH_FACTOR + 0.01;
+        for y in [-hh, 0.0, hh] {
+            let ray = Ray::new(pos + up * y, dir);
+            let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, max_toi, true) else {
+                continue;
+            };
+            let n = inter.normal;
+            // Walkable floors are climbed by the vertical pass, not blocked horizontally.
+            if n.dot(up) >= cos_climb {
+                continue;
+            }
+            let n_dot_dir = n.dot(dir);
+            // Parallel or receding surface: no constraint on this movement.
+            if n_dot_dir > -1.0e-3 {
+                continue;
+            }
+            // Travel limit: the sphere that cast the ray must stay `radius + offset` away
+            // from the hit plane.
+            let travel = inter.time_of_impact + (r + o) / n_dot_dir;
+            if travel < fan.travel {
+                fan.travel = travel;
+                fan.normal = n;
+                fan.handle = Some(handle);
+                fan.blocked = true;
+            }
+        }
+        fan.travel = fan.travel.clamp(0.0, dist);
+        fan
+    }
+
+    /// Ground probe: vertical ray from `pos` along `-up`. When the centre ray misses, four
+    /// rays offset by [`GROUND_FALLBACK_OFFSET`] are cast (the capsule still stands on a
+    /// ledge the centre ray slipped past, and a triangle seam can swallow a single ray).
+    /// Character capsules are ignored: in a crowd a neighbouring capsule directly below the
+    /// probe must not be mistaken for ground. The returned flag tells the caller whether the
+    /// hit came from a fallback ray (such a hit may only lift the capsule by a fraction of a
+    /// step).
+    fn ground_probe(
+        &self,
+        queries: &QueryPipeline<'_>,
+        pos: Vector,
+        up: Vector,
+        look: f32,
+    ) -> Option<(f32, Vector, ColliderHandle, bool)> {
+        let ray = Ray::new(pos, -up);
+        if let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, look, true) {
+            if !self.collider_character.contains_key(&handle) {
+                return Some((inter.time_of_impact, inter.normal, handle, false));
+            }
+        }
+        let side = lateral_axis(up) * GROUND_FALLBACK_OFFSET;
+        let side2 = up.cross(side);
+        let mut best: Option<(f32, Vector, ColliderHandle, bool)> = None;
+        for origin in [pos + side, pos - side, pos + side2, pos - side2] {
+            let ray = Ray::new(origin, -up);
+            let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, look, true) else {
+                continue;
+            };
+            // Only upward-facing surfaces of the static/dynamic world can hold the capsule.
+            if inter.normal.dot(up) <= 0.1 || self.collider_character.contains_key(&handle) {
+                continue;
+            }
+            let candidate = (inter.time_of_impact, inter.normal, handle, true);
+            best = Some(match best {
+                Some(current) if current.0 <= candidate.0 => current,
+                _ => candidate,
+            });
+        }
+        best
+    }
+
+    /// Tries to step over a low obstacle: raises the capsule by up to `step_h`, moves it
+    /// forward by `reach` and lands it on walkable ground. Returns `None` when there is no
+    /// room, the way is still blocked at the raised height, or the ground in front is not
+    /// within one step.
+    ///
+    /// `reach` is `need` (the movement left over after the blocked fan) plus at least
+    /// `min_step_width` (or the capsule radius): the landing probe has to get past the edge
+    /// of the ledge, otherwise it would look at the ground in front of the obstacle. Like
+    /// Rapier's own autostep, a successful step therefore advances the character by `reach`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_step_up(
+        &self,
+        queries: &QueryPipeline<'_>,
+        pos: Vector,
+        up: Vector,
+        dir: Vector,
+        need: f32,
+        hh: f32,
+        r: f32,
+        o: f32,
+        step_h: f32,
+        min_step_width: f32,
+        cos_climb: f32,
+    ) -> Option<Vector> {
+        if need <= 1.0e-4 {
+            return None;
+        }
+        let reach = need + min_step_width.max(r);
+        // 1) Head room: the top sphere centre must be able to rise by `step_h`.
+        let head_ray = Ray::new(pos + up * hh, up);
+        if queries
+            .cast_ray_and_get_normal(&head_ray, step_h + r + 0.01, true)
+            .is_some()
+        {
+            return None;
+        }
+        // 2) Forward clearance at the raised height (sampled at the foot sphere centre).
+        let raised = pos + up * step_h;
+        let foot = raised - up * hh;
+        let forward = Ray::new(foot, dir);
+        if let Some((_, inter)) =
+            queries.cast_ray_and_get_normal(&forward, reach + (r + o) * FAN_REACH_FACTOR + 0.01, true)
+        {
+            // Walkable floors do not block the raised move either.
+            if inter.normal.dot(up) < cos_climb {
+                let n_dot_dir = inter.normal.dot(dir);
+                if n_dot_dir < -1.0e-3 {
+                    let travel = inter.time_of_impact + (r + o) / n_dot_dir;
+                    if travel < reach - 1.0e-4 {
+                        return None;
+                    }
+                }
+            }
+        }
+        // 3) Landing surface below the raised destination.
+        let down = Ray::new(foot + dir * reach, -up);
+        let (drop, normal) = queries
+            .cast_ray_and_get_normal(&down, step_h + r + 0.02, true)
+            .map(|(_, inter)| (inter.time_of_impact, inter.normal))?;
+        let cos_g = normal.dot(up);
+        if cos_g < cos_climb {
+            return None;
+        }
+        let rest = r / cos_g.max(0.2);
+        if drop > step_h + rest + 1.0e-3 {
+            return None;
+        }
+        let lift = (drop - rest).clamp(0.0, step_h);
+        Some(raised + dir * reach - up * lift)
+    }
+}
+
+/// Resolved [`ControllerMode::Fast`] move.
+struct FastMove {
+    position: Vector,
+    translation: Vector,
+    grounded: bool,
+    sliding_down_slope: bool,
+}
+
+/// Horizontal unit vector perpendicular to `up` (deterministic, any direction is fine).
+fn lateral_axis(up: Vector) -> Vector {
+    let helper = if up.x.abs() < 0.9 { Vector::X } else { Vector::Y };
+    let side = up.cross(helper);
+    side.try_normalize().unwrap_or(Vector::X)
 }
 
 /// Rigid-body physics world backed by Rapier 3D.
@@ -294,13 +926,26 @@ impl RapierPhysicsWorld {
     }
 
     /// Builds a query pipeline over the current broad-phase state.
-    fn query_pipeline<'a>(&'a self, filter: QueryFilter<'a>) -> rapier3d::prelude::QueryPipeline<'a> {
+    fn query_pipeline<'a>(&'a self, filter: QueryFilter<'a>) -> QueryPipeline<'a> {
         self.broad_phase.as_query_pipeline(
             self.narrow_phase.query_dispatcher(),
             &self.bodies,
             &self.colliders,
             filter,
         )
+    }
+
+    /// Read-only context for resolving character moves (usable from rayon workers).
+    fn move_ctx(&self) -> MoveCtx<'_> {
+        MoveCtx {
+            broad_phase: &self.broad_phase,
+            dispatcher: self.narrow_phase.query_dispatcher(),
+            bodies: &self.bodies,
+            colliders: &self.colliders,
+            collider_body: &self.collider_body,
+            collider_character: &self.collider_character,
+            gravity: self.gravity,
+        }
     }
 
     fn cast_ray_with_filter(
@@ -691,98 +1336,129 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !desired_velocity.is_finite() {
             return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
         }
-        // Temporarily take the entry out so the query pipeline can borrow the sets immutably.
+        // Take the entry out so the (immutable) query structures can be borrowed while the
+        // entry's own state is rewritten.
         let mut ch = self
             .characters
             .remove(&id)
             .ok_or(PhysicsError::InvalidCharacter(id))?;
-
-        let up = ch.up;
-        let g_up = self.gravity.dot(up) * ch.desc.gravity_scale;
-        let desired = to_vec(desired_velocity);
-        let v_up_req = desired.dot(up);
-        let v_horiz = desired - up * v_up_req;
-
-        // Vertical velocity state machine:
-        // * grounded and not requesting upward speed -> reset accumulated fall speed;
-        // * caller-provided upward speed (jump pad, launch) raises vertical velocity;
-        // * gravity is always integrated along `up`.
-        let mut grounded = ch.grounded;
-        if grounded && ch.vertical_velocity <= 0.0 && v_up_req <= 0.0 {
-            ch.vertical_velocity = 0.0;
-        }
-        if v_up_req > 0.0 {
-            if ch.vertical_velocity < v_up_req {
-                ch.vertical_velocity = v_up_req;
-            }
-            grounded = false;
-        }
-        // Small downward probe when standing so snapping/slopes keep ground contact.
-        let stick = if grounded && ch.vertical_velocity <= 0.0 {
-            (g_up * dt).min(0.0).max(-0.25)
-        } else {
-            0.0
-        };
-        let mut v_vert = ch.vertical_velocity + g_up * dt;
-        if grounded && v_vert < stick {
-            // Standing: do not accumulate fall speed, apply a small downward probe instead.
-            v_vert = stick;
-        }
-        ch.vertical_velocity = v_vert;
-
-        let velocity = v_horiz + up * v_vert;
-        let desired_translation = velocity * dt;
-        let character_pose = Pose::from_translation(ch.position);
-
-        let mut collisions: Vec<MoveCollision> = Vec::new();
-        let movement = {
-            let filter = QueryFilter::default().exclude_rigid_body(ch.body);
-            let queries = self.query_pipeline(filter);
-            let collider_body = &self.collider_body;
-            let collider_character = &self.collider_character;
-            ch.controller.move_shape(
+        let computed = {
+            let ctx = self.move_ctx();
+            ctx.compute_move(
+                &ch.setup(),
+                ch.state(),
+                to_vec(desired_velocity),
                 dt,
-                &queries,
-                &ch.shape,
-                &character_pose,
-                desired_translation,
-                |collision| {
-                    // `normal1` comes out of Rapier's composite shape cast in world space and
-                    // points from the obstacle back toward the character — which is exactly the
-                    // contract's obstacle surface normal.
-                    let obstacle_normal = character_pose.rotation * collision.hit.normal1;
-                    collisions.push(MoveCollision {
-                        body: collider_body.get(&collision.handle).copied(),
-                        character: collider_character.get(&collision.handle).copied(),
-                        toi: collision.hit.time_of_impact,
-                        normal: from_vec(obstacle_normal).normalize_or_zero(),
-                        translation_remaining: from_vec(collision.translation_remaining),
-                    });
-                },
+                true,
             )
         };
-
-        ch.position += movement.translation;
-        ch.velocity = velocity;
-        ch.grounded = movement.grounded;
-        ch.sliding = movement.is_sliding_down_slope;
-        if movement.grounded && ch.vertical_velocity < 0.0 {
-            ch.vertical_velocity = 0.0;
-        }
-
+        ch.apply(&computed);
         // Advance the kinematic query body so later queries/rays see the new pose.
         if let Some(rb) = self.bodies.get_mut(ch.body) {
             rb.set_next_kinematic_translation(ch.position);
         }
         let result = MoveResult {
-            translation: from_vec(movement.translation),
-            velocity: from_vec(movement.translation) / dt,
-            grounded: movement.grounded,
-            sliding_down_slope: movement.is_sliding_down_slope,
-            collisions,
+            translation: from_vec(computed.translation),
+            velocity: from_vec(computed.translation) / dt,
+            grounded: computed.grounded,
+            sliding_down_slope: computed.sliding_down_slope,
+            collisions: computed.log.full.unwrap_or_default(),
         };
         self.characters.insert(id, ch);
         Ok(result)
+    }
+
+    fn move_characters_batch(
+        &mut self,
+        requests: &[CharacterMoveRequest],
+        dt: f32,
+    ) -> Result<Vec<CharacterMoveOutcome>, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("dt must be finite and > 0"));
+        }
+        if requests.iter().any(|r| !r.desired_velocity.is_finite()) {
+            return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
+        }
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A character may appear at most once: the moves are resolved against one snapshot
+        // of the world and applied afterwards.
+        if requests.len() > 1 {
+            let mut seen: std::collections::HashSet<CharacterId> =
+                std::collections::HashSet::with_capacity(requests.len());
+            for req in requests {
+                if !seen.insert(req.character) {
+                    return Err(PhysicsError::InvalidArgument(
+                        "duplicate character id in batch",
+                    ));
+                }
+            }
+        }
+
+        // 1) Detach the character entries so they can be mutated independently.
+        let mut slots: Vec<Option<CharacterEntry>> = Vec::with_capacity(requests.len());
+        for req in requests {
+            slots.push(self.characters.remove(&req.character));
+        }
+
+        // 2) Resolve every move against the read-only world (parallel when enabled).
+        let mut computed: Vec<Option<MoveComputation>> = {
+            let ctx = self.move_ctx();
+            let compute = |slot: &Option<CharacterEntry>, req: &CharacterMoveRequest| {
+                slot.as_ref().map(|entry| {
+                    ctx.compute_move(&entry.setup(), entry.state(), to_vec(req.desired_velocity), dt, false)
+                })
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                slots
+                    .par_iter()
+                    .zip(requests.par_iter())
+                    .map(|(slot, req)| compute(slot, req))
+                    .collect()
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                slots
+                    .iter()
+                    .zip(requests.iter())
+                    .map(|(slot, req)| compute(slot, req))
+                    .collect()
+            }
+        };
+
+        // 3) Apply the results sequentially and re-attach the entries.
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for (i, req) in requests.iter().enumerate() {
+            let Some(mut entry) = slots[i].take() else {
+                outcomes.push(CharacterMoveOutcome::failed(
+                    req.character,
+                    Vec3::ZERO,
+                    PhysicsError::InvalidCharacter(req.character),
+                ));
+                continue;
+            };
+            let computed = computed[i].take().expect("entry present implies a computed move");
+            entry.apply(&computed);
+            if let Some(rb) = self.bodies.get_mut(entry.body) {
+                rb.set_next_kinematic_translation(entry.position);
+            }
+            outcomes.push(CharacterMoveOutcome {
+                character: req.character,
+                position: from_vec(computed.position),
+                translation: from_vec(computed.translation),
+                velocity: from_vec(computed.translation) / dt,
+                grounded: computed.grounded,
+                sliding_down_slope: computed.sliding_down_slope,
+                collision_count: computed.log.count,
+                collisions: computed.log.inline,
+                error: None,
+            });
+            self.characters.insert(req.character, entry);
+        }
+        Ok(outcomes)
     }
 
     fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError> {

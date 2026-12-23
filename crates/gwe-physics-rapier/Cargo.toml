@@ -9,6 +9,10 @@ gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-physics = { path = "../gwe-physics" }
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
+# Used for the parallel character batch (`move_characters_batch`); independent of Rapier's
+# own `parallel` feature so that the batch API can be threaded even with a single-threaded
+# solver (the batch result is identical either way).
+rayon = "1"
 
 [features]
 default = ["parallel"]
