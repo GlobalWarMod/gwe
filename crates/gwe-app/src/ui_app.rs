@@ -276,7 +276,7 @@ impl UiScreen {
          -> u32 {
             let idx = match decode_ui_texture(&gamedata, name) {
                 Ok((tex, _fmt)) => {
-                    *decoded_bytes += tex.rgba8.len() as u64;
+                    *decoded_bytes += tex.data.len() as u64;
                     let idx = textures.len() as u32;
                     textures.push(tex);
                     idx
@@ -327,11 +327,11 @@ impl UiScreen {
         let atlas_base = textures.len() as u32;
         let pages = self.shaper.pages();
         for page in pages {
-            textures.push(WorldTexture {
-                width: page.width,
-                height: page.height,
-                rgba8: page.pixels.clone(),
-            });
+            textures.push(WorldTexture::rgba8(
+                page.width,
+                page.height,
+                page.pixels.clone(),
+            ));
             decoded_bytes += page.pixels.len() as u64;
         }
         for tb in &draw.text_batches {
@@ -510,23 +510,12 @@ fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTexture, Strin
             rgba8.len()
         ));
     }
-    Ok((
-        WorldTexture {
-            width: w,
-            height: h,
-            rgba8,
-        },
-        format_desc,
-    ))
+    Ok((WorldTexture::rgba8(w, h, rgba8), format_desc))
 }
 
 /// Shared 1x1 white fallback for unresolved/missing UI textures.
 fn white_texture() -> WorldTexture {
-    WorldTexture {
-        width: 1,
-        height: 1,
-        rgba8: vec![255, 255, 255, 255],
-    }
+    WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255])
 }
 
 #[cfg(test)]

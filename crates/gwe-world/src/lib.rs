@@ -10,6 +10,7 @@
 
 pub mod components;
 pub mod demo;
+pub mod snapshot;
 pub mod systems;
 
 use bevy_ecs::prelude::*;

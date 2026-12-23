@@ -1,9 +1,10 @@
-//! Retained UI tree: nodes, layout properties, authoring builders, hit-test
-//! and keyboard/gamepad focus traversal.
+//! Retained UI tree: nodes, layout properties, authoring builders, hit-test,
+//! widget state, event handling and keyboard/gamepad focus traversal.
 
 use crate::layout::UiLayout;
 use crate::style::{Border, Color, EdgeInsets, State, StyleOverride, TextAlign, TextWrap, Theme};
 use crate::units::{Dimension, Rect};
+use crate::widgets::*;
 
 /// Index of a node in the [`UiTree`] arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -192,6 +193,29 @@ pub enum NodeKind {
     Image(ImageData),
     Button(String),
     Spacer,
+    /// Clipping scroll container (children shifted by `offset`).
+    Scroll(ScrollData),
+    /// Virtualised list of rows (only visible rows are drawn).
+    VirtualList(VirtualListData),
+    /// Slider (`min..=max`, drag / arrow keys).
+    Slider(SliderData),
+    /// Checkbox with label.
+    Checkbox(CheckboxData),
+    /// Row of tab headers.
+    Tabs(TabsData),
+    /// Modal overlay layer (backdrop, input capture).
+    Modal(ModalData),
+    /// Tooltip overlay (flag or hover-with-delay).
+    Tooltip(TooltipData),
+}
+
+impl NodeKind {
+    /// Overlay kinds are emitted after the normal layers and are skipped by
+    /// the normal tree walk.
+    #[inline]
+    pub fn is_overlay(&self) -> bool {
+        matches!(self, NodeKind::Modal(_) | NodeKind::Tooltip(_))
+    }
 }
 
 /// Authoring properties shared by all node kinds. Builders mutate and return
@@ -206,6 +230,8 @@ pub struct NodeProps {
     pub focusable: bool,
     pub pointer_events: bool,
     pub visible: bool,
+    /// Clip descendant drawing (and hit-testing) to this node's rect.
+    pub clip_children: bool,
     /// Image-only fields.
     pub texture_size: [f32; 2],
     pub nine_slice: [f32; 4],
@@ -223,6 +249,7 @@ impl Default for NodeProps {
             focusable: false,
             pointer_events: true,
             visible: true,
+            clip_children: false,
             texture_size: [0.0, 0.0],
             nine_slice: [0.0; 4],
             tint: None,
@@ -381,6 +408,11 @@ impl NodeProps {
         self.visible = on;
         self
     }
+    /// Clip descendants of this node to its rect (overflow hidden).
+    pub fn clip_children(mut self, on: bool) -> Self {
+        self.clip_children = on;
+        self
+    }
     pub fn texture_size(mut self, w: f32, h: f32) -> Self {
         self.texture_size = [w, h];
         self
@@ -413,6 +445,9 @@ pub struct UiNode {
     pub focusable: bool,
     pub pointer_events: bool,
     pub visible: bool,
+    pub clip_children: bool,
+    /// Animation phase `0..=1` (hover highlight fade; modal backdrop fade).
+    pub anim_t: f32,
     pub children: Vec<NodeId>,
     pub parent: Option<NodeId>,
 }
@@ -436,9 +471,67 @@ impl UiNode {
     pub fn text(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Text(t) | NodeKind::Button(t) => Some(t),
+            NodeKind::Checkbox(c) => Some(&c.label),
+            NodeKind::Tooltip(t) => Some(&t.text),
             _ => None,
         }
     }
+
+    pub fn slider(&self) -> Option<&SliderData> {
+        match &self.kind {
+            NodeKind::Slider(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn checkbox(&self) -> Option<&CheckboxData> {
+        match &self.kind {
+            NodeKind::Checkbox(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn tabs(&self) -> Option<&TabsData> {
+        match &self.kind {
+            NodeKind::Tabs(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn scroll(&self) -> Option<&ScrollData> {
+        match &self.kind {
+            NodeKind::Scroll(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn virtual_list(&self) -> Option<&VirtualListData> {
+        match &self.kind {
+            NodeKind::VirtualList(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn modal(&self) -> Option<&ModalData> {
+        match &self.kind {
+            NodeKind::Modal(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub fn tooltip(&self) -> Option<&TooltipData> {
+        match &self.kind {
+            NodeKind::Tooltip(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+/// Default transient state refresh: Disabled > Pressed > Hover > Focus > Normal.
+fn slider_value_at(d: &SliderData, rect: Rect, scale: f32, x: f32) -> f32 {
+    let thumb = scale * 9.0;
+    let x0 = rect.x + thumb;
+    let x1 = rect.right() - thumb;
+    let t = if x1 > x0 {
+        ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    d.clamp(d.min + (d.max - d.min) * t)
 }
 
 /// Retained UI tree. Nodes live in a flat arena; children are created in
@@ -448,7 +541,18 @@ pub struct UiTree {
     nodes: Vec<UiNode>,
     theme: Theme,
     revision: u64,
+    visual_revision: u64,
     root: NodeId,
+    // Input state (UI-3).
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    pressed_button: Option<PointerButton>,
+    focused: Option<NodeId>,
+    pointer: [f32; 2],
+    actions: Vec<UiAction>,
+    // Dirty tracking (per-node diagnostics; revision gates the caches).
+    dirty_flags: Vec<bool>,
+    dirty_list: Vec<u32>,
 }
 
 impl UiTree {
@@ -471,6 +575,8 @@ impl UiTree {
             focusable: false,
             pointer_events: false,
             visible: true,
+            clip_children: false,
+            anim_t: 0.0,
             children: Vec::new(),
             parent: None,
         };
@@ -478,7 +584,16 @@ impl UiTree {
             nodes: vec![root],
             theme,
             revision: 1,
+            visual_revision: 1,
             root: NodeId(0),
+            hovered: None,
+            pressed: None,
+            pressed_button: None,
+            focused: None,
+            pointer: [f32::NAN, f32::NAN],
+            actions: Vec::new(),
+            dirty_flags: vec![true],
+            dirty_list: vec![0],
         }
     }
 
@@ -499,9 +614,55 @@ impl UiTree {
         self.revision
     }
 
+    /// Revision bumped by changes that affect drawing but not layout
+    /// (animation phase, virtual-list scroll/hover). Used by the draw cache.
+    pub fn visual_revision(&self) -> u64 {
+        self.visual_revision
+    }
+
     /// Mark the tree as changed so layout/draw caches are invalidated.
     pub fn mark_dirty(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Mark one node dirty (bumps the tree revision and records the node).
+    fn touch(&mut self, id: NodeId) {
+        let idx = id.index();
+        if idx < self.dirty_flags.len() && !self.dirty_flags[idx] {
+            self.dirty_flags[idx] = true;
+            self.dirty_list.push(idx as u32);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn bump_visual(&mut self) {
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    /// Nodes changed since the last [`UiTree::clear_dirty`].
+    pub fn dirty_nodes(&self) -> Vec<NodeId> {
+        self.dirty_list.iter().map(|&i| NodeId(i)).collect()
+    }
+
+    pub fn dirty_count(&self) -> usize {
+        self.dirty_list.len()
+    }
+
+    pub fn is_dirty(&self, id: NodeId) -> bool {
+        self.dirty_flags
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Clear per-node dirty flags (the revision keeps its value).
+    pub fn clear_dirty(&mut self) {
+        for &i in &self.dirty_list {
+            if let Some(flag) = self.dirty_flags.get_mut(i as usize) {
+                *flag = false;
+            }
+        }
+        self.dirty_list.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -521,7 +682,7 @@ impl UiTree {
     }
 
     pub fn node_mut(&mut self, id: NodeId) -> &mut UiNode {
-        self.mark_dirty();
+        self.touch(id);
         &mut self.nodes[id.index()]
     }
 
@@ -544,12 +705,16 @@ impl UiTree {
             focusable: props.focusable,
             pointer_events: props.pointer_events,
             visible: props.visible,
+            clip_children: props.clip_children,
+            anim_t: 0.0,
             children: Vec::new(),
             parent: Some(parent),
         };
         self.nodes.push(node);
+        self.dirty_flags.push(true);
+        self.dirty_list.push(id.0);
         self.nodes[parent.index()].children.push(id);
-        self.mark_dirty();
+        self.revision = self.revision.wrapping_add(1);
         id
     }
 
@@ -581,54 +746,950 @@ impl UiTree {
         self.alloc(parent, NodeKind::Spacer, props)
     }
 
+    // ---- UI-3 widget builders ----
+
+    pub fn scroll(&mut self, parent: NodeId, data: ScrollData, props: NodeProps) -> NodeId {
+        self.alloc(parent, NodeKind::Scroll(data), props)
+    }
+
+    pub fn virtual_list(
+        &mut self,
+        parent: NodeId,
+        data: VirtualListData,
+        props: NodeProps,
+    ) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::VirtualList(data), props)
+    }
+
+    pub fn slider(&mut self, parent: NodeId, data: SliderData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::Slider(data), props)
+    }
+
+    pub fn checkbox(&mut self, parent: NodeId, data: CheckboxData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::Checkbox(data), props)
+    }
+
+    pub fn tabs(&mut self, parent: NodeId, data: TabsData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::Tabs(data), props)
+    }
+
+    pub fn modal(&mut self, parent: NodeId, data: ModalData, props: NodeProps) -> NodeId {
+        self.alloc(parent, NodeKind::Modal(data), props)
+    }
+
+    pub fn tooltip(&mut self, parent: NodeId, data: TooltipData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.pointer_events = false;
+        self.alloc(parent, NodeKind::Tooltip(data), props)
+    }
+
     pub fn set_state(&mut self, id: NodeId, state: State) {
         let node = &mut self.nodes[id.index()];
         if node.state != state {
             node.state = state;
-            self.mark_dirty();
+            self.touch(id);
         }
     }
 
     pub fn set_state_style(&mut self, id: NodeId, state: State, patch: StyleOverride) {
         let node = &mut self.nodes[id.index()];
         node.state_styles.push((state, patch));
-        self.mark_dirty();
+        self.touch(id);
     }
 
     pub fn set_style(&mut self, id: NodeId, patch: StyleOverride) {
         self.nodes[id.index()].style = patch;
-        self.mark_dirty();
+        self.touch(id);
     }
 
     pub fn set_when(&mut self, id: NodeId, when: Option<When>) {
         self.nodes[id.index()].when = when;
-        self.mark_dirty();
+        self.touch(id);
     }
 
     pub fn set_flex(&mut self, id: NodeId, flex: FlexProps) {
         self.nodes[id.index()].flex = flex;
-        self.mark_dirty();
+        self.touch(id);
     }
 
     pub fn flex_mut(&mut self, id: NodeId) -> &mut FlexProps {
-        self.mark_dirty();
+        self.touch(id);
         &mut self.nodes[id.index()].flex
     }
 
-    pub fn set_text(&mut self, id: NodeId, text: impl Into<String>) {
+    /// Set the text of a text/button/checkbox/tooltip node (marks the node
+    /// dirty, so the next layout/measure pass re-runs and the revision
+    /// changes even though the tree structure is unchanged).
+    pub fn set_text(&mut self, id: NodeId, text: impl Into<String>) -> bool {
+        let node = &mut self.nodes[id.index()];
+        let slot = match &mut node.kind {
+            NodeKind::Text(t) | NodeKind::Button(t) => Some(t),
+            NodeKind::Checkbox(c) => Some(&mut c.label),
+            NodeKind::Tooltip(t) => Some(&mut t.text),
+            _ => None,
+        };
+        let Some(slot) = slot else { return false };
+        let text = text.into();
+        if *slot == text {
+            return false;
+        }
+        *slot = text;
+        self.touch(id);
+        true
+    }
+
+    // ---- Runtime value setters (UI-3) ----
+
+    pub fn set_value(&mut self, id: NodeId, value: f32) -> bool {
+        let Some(d) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::Slider(d) => Some(d),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let v = d.clamp(value);
+        if (v - d.value).abs() <= 1e-6 {
+            return false;
+        }
+        d.value = v;
+        self.touch(id);
+        true
+    }
+
+    pub fn slider_value(&self, id: NodeId) -> Option<f32> {
+        self.nodes[id.index()].slider().map(|d| d.value)
+    }
+
+    pub fn set_checked(&mut self, id: NodeId, checked: bool) -> bool {
+        let Some(c) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::Checkbox(c) => Some(c),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if c.checked == checked {
+            return false;
+        }
+        c.checked = checked;
+        self.touch(id);
+        true
+    }
+
+    pub fn is_checked(&self, id: NodeId) -> Option<bool> {
+        self.nodes[id.index()].checkbox().map(|c| c.checked)
+    }
+
+    pub fn set_enabled(&mut self, id: NodeId, enabled: bool) -> bool {
+        let cur = self.nodes[id.index()].state;
+        let changed = if enabled {
+            cur == State::Disabled
+        } else {
+            cur != State::Disabled
+        };
+        if !changed {
+            return false;
+        }
+        self.nodes[id.index()].state = if enabled {
+            State::Normal
+        } else {
+            State::Disabled
+        };
+        self.touch(id);
+        if enabled {
+            self.refresh_visual(id);
+        }
+        true
+    }
+
+    pub fn set_list_items(&mut self, id: NodeId, items: Vec<String>) -> bool {
+        let Some(l) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::VirtualList(l) => Some(l),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if l.items == items {
+            return false;
+        }
+        l.items = items;
+        let max_row = l.items.len().saturating_sub(1) as u32;
+        if let Some(sel) = l.selected {
+            if sel > max_row {
+                l.selected = None;
+            }
+        }
+        l.hover = None;
+        self.touch(id);
+        true
+    }
+
+    pub fn set_list_len(&mut self, id: NodeId, len: usize) -> bool {
+        let Some(l) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::VirtualList(l) => Some(l),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if l.items.len() == len {
+            return false;
+        }
+        l.items.resize_with(len, String::new);
+        if let Some(sel) = l.selected {
+            if sel as usize >= len {
+                l.selected = None;
+            }
+        }
+        l.hover = None;
+        self.touch(id);
+        true
+    }
+
+    pub fn list_selected(&self, id: NodeId) -> Option<u32> {
+        self.nodes[id.index()]
+            .virtual_list()
+            .and_then(|l| l.selected)
+    }
+
+    /// Set the scroll offset (in `dp`) of a `Scroll` or `VirtualList` node.
+    pub fn set_offset(&mut self, id: NodeId, offset: f32) -> bool {
+        let offset = offset.max(0.0);
         let node = &mut self.nodes[id.index()];
         match &mut node.kind {
-            NodeKind::Text(t) | NodeKind::Button(t) => *t = text.into(),
-            _ => return,
+            NodeKind::Scroll(s) => {
+                if (s.offset - offset).abs() <= 1e-4 {
+                    return false;
+                }
+                s.offset = offset;
+                self.touch(id);
+                true
+            }
+            NodeKind::VirtualList(l) => {
+                if (l.offset - offset).abs() <= 1e-4 {
+                    return false;
+                }
+                l.offset = offset;
+                self.bump_visual();
+                true
+            }
+            _ => false,
         }
-        self.mark_dirty();
+    }
+
+    /// Scroll a `Scroll`/`VirtualList` node by `delta` design units (`dp`).
+    pub fn scroll_by(&mut self, id: NodeId, delta: f32) -> bool {
+        let cur = match &self.nodes[id.index()].kind {
+            NodeKind::Scroll(s) => s.offset,
+            NodeKind::VirtualList(l) => l.offset,
+            _ => return false,
+        };
+        self.set_offset(id, cur + delta)
+    }
+
+    pub fn scroll_offset(&self, id: NodeId) -> Option<f32> {
+        match &self.nodes[id.index()].kind {
+            NodeKind::Scroll(s) => Some(s.offset),
+            NodeKind::VirtualList(l) => Some(l.offset),
+            _ => None,
+        }
+    }
+
+    pub fn set_tabs_active(&mut self, id: NodeId, active: u32) -> bool {
+        let Some(t) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::Tabs(t) => Some(t),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if t.tabs.is_empty() {
+            return false;
+        }
+        let active = active.min(t.tabs.len() as u32 - 1);
+        if t.active == active {
+            return false;
+        }
+        t.active = active;
+        self.touch(id);
+        true
+    }
+
+    pub fn tabs_active(&self, id: NodeId) -> Option<u32> {
+        self.nodes[id.index()].tabs().map(|t| t.active)
+    }
+
+    pub fn set_modal_open(&mut self, id: NodeId, open: bool) -> bool {
+        let Some(m) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::Modal(m) => Some(m),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if m.open == open {
+            return false;
+        }
+        m.open = open;
+        if m.animated {
+            self.nodes[id.index()].anim_t = if open { 0.0 } else { 1.0 };
+        }
+        self.touch(id);
+        self.bump_visual();
+        true
+    }
+
+    pub fn modal_open(&self, id: NodeId) -> Option<bool> {
+        self.nodes[id.index()].modal().map(|m| m.open)
+    }
+
+    pub fn set_tooltip_visible(&mut self, id: NodeId, visible: bool) -> bool {
+        let Some(t) = (match &mut self.nodes[id.index()].kind {
+            NodeKind::Tooltip(t) => Some(t),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if t.visible == visible {
+            return false;
+        }
+        t.visible = visible;
+        self.touch(id);
+        true
+    }
+
+    pub fn tooltip_visible(&self, id: NodeId) -> Option<bool> {
+        self.nodes[id.index()].tooltip().map(|t| t.visible)
+    }
+
+    pub fn set_clip_children(&mut self, id: NodeId, on: bool) -> bool {
+        let node = &mut self.nodes[id.index()];
+        if node.clip_children == on {
+            return false;
+        }
+        node.clip_children = on;
+        self.touch(id);
+        true
+    }
+
+    // ---- Input state / events (UI-3) ----
+
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.hovered
+    }
+
+    pub fn pressed(&self) -> Option<NodeId> {
+        self.pressed
+    }
+
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    /// Actions emitted so far (not drained).
+    pub fn actions(&self) -> &[UiAction] {
+        &self.actions
+    }
+
+    /// Drain the pending actions.
+    pub fn take_actions(&mut self) -> Vec<UiAction> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// Programmatically move keyboard focus (no action emitted).
+    pub fn set_focus(&mut self, id: Option<NodeId>) -> bool {
+        if self.focused == id {
+            return false;
+        }
+        let old = self.focused;
+        self.focused = id;
+        if let Some(o) = old {
+            self.refresh_visual(o);
+        }
+        if let Some(n) = id {
+            self.refresh_visual(n);
+        }
+        true
+    }
+
+    /// Topmost open, visible modal (input/focus target while open).
+    pub fn top_modal(&self, layout: &UiLayout) -> Option<NodeId> {
+        self.nodes.iter().rev().find_map(|n| match &n.kind {
+            NodeKind::Modal(m) if m.open && layout.is_visible(n.id) => Some(n.id),
+            _ => None,
+        })
+    }
+
+    /// Recompute the transient visual state of a node from the input flags.
+    fn refresh_visual(&mut self, id: NodeId) {
+        let idx = id.index();
+        let cur = self.nodes[idx].state;
+        if cur == State::Disabled {
+            return;
+        }
+        let desired = if self.pressed == Some(id) {
+            State::Pressed
+        } else if self.hovered == Some(id) {
+            State::Hover
+        } else if self.focused == Some(id) && self.nodes[idx].focusable {
+            State::Focus
+        } else {
+            State::Normal
+        };
+        if desired != cur {
+            self.nodes[idx].state = desired;
+            self.touch(id);
+        }
+    }
+
+    fn set_focus_internal(&mut self, new: Option<NodeId>) {
+        if self.focused == new {
+            return;
+        }
+        self.set_focus(new);
+        self.actions.push(UiAction::FocusChanged(new));
+    }
+
+    fn set_hover(&mut self, new: Option<NodeId>, layout: &UiLayout) {
+        let old = self.hovered;
+        if old != new {
+            self.hovered = new;
+            if let Some(o) = old {
+                self.clear_pointer_parts(o);
+                self.refresh_visual(o);
+            }
+            if let Some(n) = new {
+                self.refresh_visual(n);
+            }
+        }
+        self.update_pointer_parts(new, layout);
+    }
+
+    fn update_pointer_parts(&mut self, id: Option<NodeId>, layout: &UiLayout) {
+        let Some(id) = id else { return };
+        let rect = layout.rect(id);
+        let scale = layout.scale.scale;
+        let pointer = self.pointer;
+        let mut visual = false;
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::VirtualList(l) => {
+                let row = l.row_at(rect, scale, pointer[1]);
+                if l.hover != row {
+                    l.hover = row;
+                    visual = true;
+                }
+            }
+            NodeKind::Tabs(t) => {
+                let tab = t.tab_at(rect, pointer[0]);
+                if t.hover != tab {
+                    t.hover = tab;
+                    visual = true;
+                }
+            }
+            _ => {}
+        }
+        if visual {
+            self.bump_visual();
+        }
+    }
+
+    fn clear_pointer_parts(&mut self, id: NodeId) {
+        let mut visual = false;
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::VirtualList(l) => {
+                if l.hover.is_some() {
+                    l.hover = None;
+                    visual = true;
+                }
+            }
+            NodeKind::Tabs(t) => {
+                if t.hover.is_some() {
+                    t.hover = None;
+                    visual = true;
+                }
+            }
+            _ => {}
+        }
+        if visual {
+            self.bump_visual();
+        }
+    }
+
+    fn drag_slider_at(&mut self, x: f32, layout: &UiLayout) {
+        let Some(pid) = self.pressed else { return };
+        let is_drag = matches!(&self.nodes[pid.index()].kind, NodeKind::Slider(d) if d.dragging);
+        if !is_drag {
+            return;
+        }
+        let rect = layout.rect(pid);
+        let scale = layout.scale.scale;
+        let mut new_val = None;
+        if let NodeKind::Slider(d) = &mut self.nodes[pid.index()].kind {
+            let v = slider_value_at(d, rect, scale, x);
+            if (v - d.value).abs() > 1e-6 {
+                d.value = v;
+                new_val = Some(v);
+            }
+        }
+        if let Some(v) = new_val {
+            self.touch(pid);
+            self.actions.push(UiAction::ValueChanged(pid, v));
+        }
+    }
+
+    /// Feed one input event into the tree. Hover/pressed/focus state is
+    /// updated and resulting [`UiAction`]s are queued (see [`UiTree::take_actions`]).
+    pub fn handle_event(&mut self, event: UiEvent, layout: &UiLayout) {
+        match event {
+            UiEvent::PointerMove { x, y } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return;
+                }
+                self.pointer = [x, y];
+                self.drag_slider_at(x, layout);
+                let hit = self.hit_test(layout, self.pointer);
+                self.set_hover(hit, layout);
+            }
+            UiEvent::PointerDown { button } => self.on_pointer_down(button, layout),
+            UiEvent::PointerUp { button } => self.on_pointer_up(button, layout),
+            UiEvent::Wheel { delta_y } => self.on_wheel(delta_y, layout),
+            UiEvent::Key { key, pressed } => {
+                if pressed {
+                    self.on_key(key, layout);
+                }
+            }
+            UiEvent::FocusLost => self.on_focus_lost(),
+        }
+    }
+
+    fn on_pointer_down(&mut self, button: PointerButton, layout: &UiLayout) {
+        self.pressed_button = Some(button);
+        if button != PointerButton::Left {
+            return;
+        }
+        let pointer = self.pointer;
+        let Some(id) = self.hit_test(layout, pointer) else {
+            return;
+        };
+        if self.nodes[id.index()].state == State::Disabled {
+            return;
+        }
+        let rect = layout.rect(id);
+        let scale = layout.scale.scale;
+        let focusable = self.nodes[id.index()].focusable;
+        if focusable {
+            self.set_focus_internal(Some(id));
+        }
+        self.pressed = Some(id);
+        let mut action = None;
+        let mut dirty = false;
+        let mut visual = false;
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::Slider(d) => {
+                d.dragging = true;
+                let v = slider_value_at(d, rect, scale, pointer[0]);
+                if (v - d.value).abs() > 1e-6 {
+                    d.value = v;
+                    action = Some(UiAction::ValueChanged(id, v));
+                    dirty = true;
+                }
+            }
+            NodeKind::Tabs(t) => {
+                if let Some(tab) = t.tab_at(rect, pointer[0]) {
+                    if t.active != tab {
+                        t.active = tab;
+                        action = Some(UiAction::TabChanged(id, tab));
+                        dirty = true;
+                    }
+                }
+            }
+            NodeKind::VirtualList(l) => {
+                if let Some(row) = l.row_at(rect, scale, pointer[1]) {
+                    l.selected = Some(row);
+                    visual = true;
+                    action = Some(UiAction::RowClicked(id, row));
+                }
+            }
+            NodeKind::Modal(m) => {
+                if m.close_on_backdrop {
+                    action = Some(UiAction::Dismiss(id));
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            self.touch(id);
+        }
+        if visual {
+            self.bump_visual();
+        }
+        if let Some(a) = action {
+            self.actions.push(a);
+        }
+        self.refresh_visual(id);
+    }
+
+    fn on_pointer_up(&mut self, button: PointerButton, layout: &UiLayout) {
+        if self.pressed_button != Some(button) {
+            return;
+        }
+        self.pressed_button = None;
+        if button != PointerButton::Left {
+            return;
+        }
+        let Some(pid) = self.pressed.take() else { return };
+        let hit = self.hit_test(layout, self.pointer);
+        let inside = hit == Some(pid);
+        let mut action = None;
+        let mut dirty = false;
+        match &mut self.nodes[pid.index()].kind {
+            NodeKind::Slider(d) => {
+                if d.dragging {
+                    d.dragging = false;
+                    dirty = true;
+                }
+            }
+            NodeKind::Checkbox(c) => {
+                if inside {
+                    c.checked = !c.checked;
+                    action = Some(UiAction::Checked(pid, c.checked));
+                    dirty = true;
+                }
+            }
+            NodeKind::Button(_) => {
+                if inside {
+                    action = Some(UiAction::Click(pid));
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            self.touch(pid);
+        }
+        if let Some(a) = action {
+            self.actions.push(a);
+        }
+        self.refresh_visual(pid);
+    }
+
+    fn on_wheel(&mut self, delta_y: f32, layout: &UiLayout) {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        let Some(hit) = self.hit_test(layout, self.pointer) else {
+            return;
+        };
+        let mut cur = Some(hit);
+        while let Some(id) = cur {
+            let kind = &self.nodes[id.index()].kind;
+            if matches!(kind, NodeKind::Scroll(_)) {
+                let scale = layout.scale.scale;
+                let max_dp = if scale > 0.0 {
+                    layout.scroll_max(id) / scale
+                } else {
+                    0.0
+                };
+                let mut changed = false;
+                if let NodeKind::Scroll(s) = &mut self.nodes[id.index()].kind {
+                    let n = (s.offset + delta_y).clamp(0.0, max_dp.max(0.0));
+                    if (n - s.offset).abs() > 1e-4 {
+                        s.offset = n;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.touch(id);
+                    self.actions.push(UiAction::Scrolled(id));
+                }
+                return;
+            }
+            if matches!(kind, NodeKind::VirtualList(_)) {
+                let rect = layout.rect(id);
+                let scale = layout.scale.scale;
+                let mut changed = false;
+                if let NodeKind::VirtualList(l) = &mut self.nodes[id.index()].kind {
+                    let m = l.metrics(rect, scale);
+                    let max_dp = if scale > 0.0 {
+                        m.max_offset_px / scale
+                    } else {
+                        0.0
+                    };
+                    let n = (l.offset + delta_y).clamp(0.0, max_dp.max(0.0));
+                    if (n - l.offset).abs() > 1e-4 {
+                        l.offset = n;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.bump_visual();
+                    self.actions.push(UiAction::Scrolled(id));
+                }
+                return;
+            }
+            cur = self.nodes[id.index()].parent;
+        }
+    }
+
+    fn on_key(&mut self, key: UiKey, layout: &UiLayout) {
+        match key {
+            UiKey::Tab => {
+                let next = self.focus_next(layout, self.focused, true);
+                self.set_focus_internal(next);
+            }
+            UiKey::BackTab => {
+                let prev = self.focus_next(layout, self.focused, false);
+                self.set_focus_internal(prev);
+            }
+            UiKey::Enter | UiKey::Space => self.activate_focused(),
+            UiKey::Escape => {
+                if let Some(m) = self.top_modal(layout) {
+                    self.actions.push(UiAction::Dismiss(m));
+                }
+            }
+            UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down => self.on_arrow(key, layout),
+        }
+    }
+
+    fn activate_focused(&mut self) {
+        let Some(id) = self.focused else { return };
+        if self.nodes[id.index()].state == State::Disabled {
+            return;
+        }
+        let mut action = None;
+        let mut dirty = false;
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::Button(_) => action = Some(UiAction::Click(id)),
+            NodeKind::Checkbox(c) => {
+                c.checked = !c.checked;
+                action = Some(UiAction::Checked(id, c.checked));
+                dirty = true;
+            }
+            NodeKind::VirtualList(l) => {
+                if let Some(sel) = l.selected {
+                    action = Some(UiAction::RowClicked(id, sel));
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            self.touch(id);
+        }
+        if let Some(a) = action {
+            self.actions.push(a);
+        }
+    }
+
+    fn on_arrow(&mut self, key: UiKey, layout: &UiLayout) {
+        let forward = matches!(key, UiKey::Right | UiKey::Down);
+        if let Some(id) = self.focused {
+            let rect = layout.rect(id);
+            let scale = layout.scale.scale;
+            let mut action = None;
+            let mut dirty = false;
+            let mut visual = false;
+            let mut handled = true;
+            match &mut self.nodes[id.index()].kind {
+                NodeKind::Slider(d) => {
+                    let step = if d.step > 0.0 {
+                        d.step
+                    } else {
+                        let range = d.max - d.min;
+                        if range > 0.0 {
+                            range / 20.0
+                        } else {
+                            1.0
+                        }
+                    };
+                    let delta = if forward { step } else { -step };
+                    let v = d.clamp(d.value + delta);
+                    if (v - d.value).abs() > 1e-6 {
+                        d.value = v;
+                        action = Some(UiAction::ValueChanged(id, v));
+                        dirty = true;
+                    }
+                }
+                NodeKind::Tabs(t) => {
+                    if !t.tabs.is_empty() && matches!(key, UiKey::Left | UiKey::Right) {
+                        let n = t.tabs.len() as i32;
+                        let cur = t.active as i32;
+                        let next = (cur + if forward { 1 } else { -1 }).clamp(0, n - 1) as u32;
+                        if next != t.active {
+                            t.active = next;
+                            action = Some(UiAction::TabChanged(id, next));
+                            dirty = true;
+                        }
+                    } else {
+                        handled = false;
+                    }
+                }
+                NodeKind::VirtualList(l) => {
+                    if matches!(key, UiKey::Up | UiKey::Down) && !l.items.is_empty() {
+                        let m = l.metrics(rect, scale);
+                        let n = l.items.len() as i32;
+                        let cur = l.selected.map(|s| s as i32).unwrap_or(-1);
+                        let next = (cur + if forward { 1 } else { -1 }).clamp(0, n - 1) as u32;
+                        l.selected = Some(next);
+                        visual = true;
+                        action = Some(UiAction::RowClicked(id, next));
+                        // Keep the selected row inside the viewport.
+                        let row_top = next as f32 * m.row_height_px;
+                        let row_bot = row_top + m.row_height_px;
+                        let mut off = m.offset_px;
+                        if row_top < off {
+                            off = row_top;
+                        }
+                        if row_bot > off + rect.h {
+                            off = row_bot - rect.h;
+                        }
+                        off = off.clamp(0.0, m.max_offset_px);
+                        if (off - m.offset_px).abs() > 0.01 && scale > 0.0 {
+                            l.offset = off / scale;
+                        }
+                    } else {
+                        handled = false;
+                    }
+                }
+                _ => {
+                    handled = false;
+                }
+            }
+            if dirty {
+                self.touch(id);
+            }
+            if visual {
+                self.bump_visual();
+            }
+            if let Some(a) = action {
+                self.actions.push(a);
+            }
+            if handled {
+                return;
+            }
+        }
+        let next = self.focus_next(layout, self.focused, forward);
+        self.set_focus_internal(next);
+    }
+
+    fn on_focus_lost(&mut self) {
+        self.pressed_button = None;
+        let pressed = self.pressed.take();
+        if let Some(pid) = pressed {
+            if let NodeKind::Slider(d) = &mut self.nodes[pid.index()].kind {
+                d.dragging = false;
+            }
+        }
+        let old_hover = self.hovered.take();
+        let old_focus = self.focused.take();
+        if let Some(o) = old_hover {
+            self.clear_pointer_parts(o);
+            self.refresh_visual(o);
+        }
+        if let Some(o) = old_focus {
+            self.refresh_visual(o);
+        }
+        if let Some(p) = pressed {
+            self.refresh_visual(p);
+        }
+        if old_focus.is_some() {
+            self.actions.push(UiAction::FocusChanged(None));
+        }
+    }
+
+    /// Advance time-driven state (hover highlight fade, modal backdrop fade,
+    /// tooltip hover delay). Returns `true` when anything changed; layout is
+    /// not invalidated, only the draw revision changes.
+    pub fn advance(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        const FADE_SECS: f32 = 0.12;
+        let mut visual = false;
+        let mut tooltip_changed: Vec<NodeId> = Vec::new();
+        let mut tooltip_dirty: Vec<NodeId> = Vec::new();
+        for i in 0..self.nodes.len() {
+            let parent_hover = self.nodes[i]
+                .parent
+                .map(|p| self.nodes[p.index()].state == State::Hover)
+                .unwrap_or(false);
+            let node = &mut self.nodes[i];
+            let target = match &node.kind {
+                NodeKind::Modal(m) => {
+                    if m.animated {
+                        if m.open {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        node.anim_t
+                    }
+                }
+                _ => {
+                    if node.state == State::Disabled {
+                        0.0
+                    } else if matches!(node.state, State::Hover | State::Pressed | State::Focus) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            if (node.anim_t - target).abs() > 1e-6 {
+                let step = dt / FADE_SECS;
+                node.anim_t = if target > node.anim_t {
+                    (node.anim_t + step).min(target)
+                } else {
+                    (node.anim_t - step).max(target)
+                };
+                visual = true;
+            }
+            if let NodeKind::Tooltip(t) = &mut node.kind {
+                if t.delay > 0.0 {
+                    if parent_hover {
+                        t.hover_time += dt;
+                        if !t.visible && t.hover_time >= t.delay {
+                            t.visible = true;
+                            tooltip_changed.push(NodeId(i as u32));
+                        }
+                    } else {
+                        t.hover_time = 0.0;
+                        if t.visible {
+                            t.visible = false;
+                            tooltip_dirty.push(NodeId(i as u32));
+                        }
+                    }
+                }
+            }
+        }
+        for id in tooltip_changed.into_iter().chain(tooltip_dirty) {
+            self.touch(id);
+        }
+        if visual {
+            self.bump_visual();
+        }
+        visual
     }
 
     /// Deepest visible node accepting pointer events at `point` (topmost,
-    /// i.e. last in tree order, wins). Clip/scroll is not implemented yet.
+    /// i.e. last in tree order, wins). While a modal is open only the modal
+    /// subtree receives hits (a hit on the backdrop returns the modal node).
     pub fn hit_test(&self, layout: &UiLayout, point: [f32; 2]) -> Option<NodeId> {
         if !point[0].is_finite() || !point[1].is_finite() {
             return None;
+        }
+        if let Some(m) = self.top_modal(layout) {
+            if let Some(hit) = self.hit_rec(m, layout, point) {
+                return Some(hit);
+            }
+            return if layout.rect(m).contains(point) {
+                Some(m)
+            } else {
+                None
+            };
         }
         self.hit_rec(self.root, layout, point)
     }
@@ -641,7 +1702,9 @@ impl UiTree {
         if !layout.rect(id).contains(point) {
             return None;
         }
-        // Later siblings are on top: iterate children in reverse.
+        // Later siblings are on top: iterate children in reverse. Because the
+        // point must be inside this node's rect, clipped children (Scroll /
+        // clip_children) are automatically excluded outside the viewport.
         for &child in node.children.iter().rev() {
             if let Some(hit) = self.hit_rec(child, layout, point) {
                 return Some(hit);
@@ -672,7 +1735,7 @@ impl UiTree {
         forward: bool,
     ) -> Option<NodeId> {
         let mut order: Vec<NodeId> = Vec::new();
-        self.focus_walk(self.root, layout, &mut order);
+        self.focus_walk(self.focus_root(layout), layout, &mut order);
         if order.is_empty() {
             return None;
         }
@@ -698,6 +1761,10 @@ impl UiTree {
         Some(order[next])
     }
 
+    fn focus_root(&self, layout: &UiLayout) -> NodeId {
+        self.top_modal(layout).unwrap_or(self.root)
+    }
+
     fn focus_walk(&self, id: NodeId, layout: &UiLayout, out: &mut Vec<NodeId>) {
         if !layout.is_visible(id) {
             return;
@@ -713,14 +1780,14 @@ impl UiTree {
     /// First focusable node (in tree order).
     pub fn focus_first(&self, layout: &UiLayout) -> Option<NodeId> {
         let mut order: Vec<NodeId> = Vec::new();
-        self.focus_walk(self.root, layout, &mut order);
+        self.focus_walk(self.focus_root(layout), layout, &mut order);
         order.first().copied()
     }
 
     /// All focusable nodes in tree order (debug/tests helper).
     pub fn focus_order(&self, layout: &UiLayout) -> Vec<NodeId> {
         let mut order = Vec::new();
-        self.focus_walk(self.root, layout, &mut order);
+        self.focus_walk(self.focus_root(layout), layout, &mut order);
         order
     }
 }

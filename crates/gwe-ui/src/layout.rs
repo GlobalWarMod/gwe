@@ -26,6 +26,10 @@ pub struct UiLayout {
     pub rects: Vec<Rect>,
     /// Effective visibility (user flag + breakpoint condition + ancestors).
     pub visible: Vec<bool>,
+    /// Content height (pixels) of each `Scroll` node (0 for other nodes).
+    pub scroll_content: Vec<f32>,
+    /// Clamped scroll offset actually applied (pixels) per `Scroll` node.
+    pub scroll_offsets: Vec<f32>,
     /// Physical viewport size in pixels.
     pub viewport: [f32; 2],
     pub scale: UiScale,
@@ -36,6 +40,8 @@ impl Default for UiLayout {
         Self {
             rects: Vec::new(),
             visible: Vec::new(),
+            scroll_content: Vec::new(),
+            scroll_offsets: Vec::new(),
             viewport: [0.0, 0.0],
             scale: UiScale::from_viewport([UiScale::BASE_WIDTH, UiScale::BASE_HEIGHT], 1.0),
         }
@@ -54,6 +60,30 @@ impl UiLayout {
     #[inline]
     pub fn is_visible(&self, id: NodeId) -> bool {
         self.visible.get(id.index()).copied().unwrap_or(false)
+    }
+
+    /// Content height in pixels of a `Scroll` node.
+    #[inline]
+    pub fn scroll_content(&self, id: NodeId) -> f32 {
+        self.scroll_content
+            .get(id.index())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Applied (clamped) scroll offset in pixels.
+    #[inline]
+    pub fn scroll_offset(&self, id: NodeId) -> f32 {
+        self.scroll_offsets
+            .get(id.index())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Maximum scroll offset (`content - viewport`) in pixels.
+    #[inline]
+    pub fn scroll_max(&self, id: NodeId) -> f32 {
+        (self.scroll_content(id) - self.rect(id).h).max(0.0)
     }
 
     pub fn viewport_rect(&self) -> Rect {
@@ -159,10 +189,18 @@ impl LayoutEngine {
         self.mapping.reserve(n);
         for (i, node) in nodes.iter().enumerate() {
             let when_ok = node.when.map(|w| w.matches(viewport)).unwrap_or(true);
-            let visible = node.visible && when_ok;
+            let visible = node.visible && when_ok && kind_visible(&node.kind);
             let extra = when_extra(node, viewport);
             let resolved = tree.theme().resolve_with(node, extra);
-            let style = build_taffy_style(node, &resolved, &scale, visible);
+            let mut style = build_taffy_style(node, &resolved, &scale, visible);
+            // Direct children of a `Scroll` container keep their height
+            // instead of shrinking to the viewport (content overflows and is
+            // scrolled/clipped instead).
+            if let Some(p) = node.parent {
+                if matches!(nodes[p.index()].kind, NodeKind::Scroll(_)) {
+                    style.flex_shrink = 0.0;
+                }
+            }
             let taffy_id = self
                 .taffy
                 .new_leaf_with_context(style, NodeId(i as u32))
@@ -214,6 +252,10 @@ impl LayoutEngine {
         cache.rects.resize(n, Rect::default());
         cache.visible.clear();
         cache.visible.resize(n, false);
+        cache.scroll_content.clear();
+        cache.scroll_content.resize(n, 0.0);
+        cache.scroll_offsets.clear();
+        cache.scroll_offsets.resize(n, 0.0);
         for (i, node) in nodes.iter().enumerate() {
             let layout = self.taffy.layout(self.mapping[i]).copied().unwrap_or_default();
             let (mut x, mut y) = (layout.location.x, layout.location.y);
@@ -232,7 +274,7 @@ impl LayoutEngine {
             );
             let parent_visible = node.parent.map(|p| cache.visible[p.index()]).unwrap_or(true);
             let when_ok = node.when.map(|w| w.matches(viewport)).unwrap_or(true);
-            cache.visible[i] = node.visible && when_ok && parent_visible;
+            cache.visible[i] = node.visible && when_ok && kind_visible(&node.kind) && parent_visible;
         }
 
         // Anchor post-pass: position anchored nodes inside their parent rect
@@ -267,6 +309,46 @@ impl LayoutEngine {
                 shift_subtree(&mut cache.rects, tree, NodeId(i as u32), dx, dy);
             }
         }
+
+        // Scroll post-pass: measure content height of every `Scroll` node,
+        // clamp its offset and shift its children up by the applied offset.
+        // Processed in reverse tree order so nested scrolls are shifted before
+        // their parents measure them.
+        for i in (0..n).rev() {
+            if !cache.visible[i] {
+                continue;
+            }
+            let node = &nodes[i];
+            let offset_dp = match &node.kind {
+                NodeKind::Scroll(s) => s.offset,
+                _ => continue,
+            };
+            let rect = cache.rects[i];
+            let mut content_bottom = 0.0f32;
+            for &child in &node.children {
+                let cr = cache.rects[child.index()];
+                content_bottom = content_bottom.max(cr.bottom() - rect.y);
+            }
+            let content_h = content_bottom.max(rect.h).max(0.0);
+            let max_off = (content_h - rect.h).max(0.0);
+            let off = (offset_dp.max(0.0) * scale.scale).min(max_off);
+            cache.scroll_content[i] = content_h;
+            cache.scroll_offsets[i] = off;
+            if off != 0.0 {
+                for &child in &node.children {
+                    shift_subtree(&mut cache.rects, tree, child, 0.0, -off);
+                }
+            }
+        }
+    }
+}
+
+/// Widget kinds whose visibility is driven by their own data flags.
+fn kind_visible(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::Modal(m) => m.open,
+        NodeKind::Tooltip(t) => t.visible,
+        _ => true,
     }
 }
 
@@ -485,40 +567,64 @@ fn measure_leaf(
     avail: TSize<AvailableSpace>,
 ) -> TSize<f32> {
     let text = match (&node.kind, node.children.is_empty()) {
-        (NodeKind::Text(t), _) => t.as_str(),
-        (NodeKind::Button(t), true) => t.as_str(),
-        _ => return TSize::ZERO,
-    };
-    if text.is_empty() {
-        return TSize::ZERO;
-    }
-    let extra = when_patch(node, scale.viewport);
-    let style = tree.theme().resolve_with(node, extra);
-    let px = scale.dp(style.font_size);
-    let avail_w = known.width.or(match avail.width {
-        AvailableSpace::Definite(w) => Some(w),
+        (NodeKind::Text(t), _) => Some(t.as_str()),
+        (NodeKind::Button(t), true) => Some(t.as_str()),
+        (NodeKind::Tooltip(t), _) => Some(t.text.as_str()),
+        (NodeKind::Checkbox(c), _) => Some(c.label.as_str()),
         _ => None,
-    });
-    let wrap = style.line_wrap == TextWrap::Wrap;
-    let max_width = if wrap || style.ellipsis {
-        avail_w.filter(|w| w.is_finite() && *w > 0.0)
-    } else {
-        None
     };
-    let id = shaper.shape(&ShapeRequest {
-        text,
-        family: style.family,
-        px,
-        weight: style.font_weight,
-        wrap,
-        max_width,
-        ellipsis: style.ellipsis,
-        max_lines: style.max_lines,
-    });
-    let shaped = shaper.shaped(id);
-    TSize {
-        width: sanitize(shaped.width).max(0.0),
-        height: sanitize(shaped.height).max(0.0),
+    if let Some(text) = text {
+        if !text.is_empty() {
+            let extra = when_patch(node, scale.viewport);
+            let style = tree.theme().resolve_with(node, extra);
+            let px = scale.dp(style.font_size);
+            let avail_w = known.width.or(match avail.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            });
+            let wrap = style.line_wrap == TextWrap::Wrap;
+            let max_width = if wrap || style.ellipsis {
+                avail_w.filter(|w| w.is_finite() && *w > 0.0)
+            } else {
+                None
+            };
+            let id = shaper.shape(&ShapeRequest {
+                text,
+                family: style.family,
+                px,
+                weight: style.font_weight,
+                wrap,
+                max_width,
+                ellipsis: style.ellipsis,
+                max_lines: style.max_lines,
+            });
+            let shaped = shaper.shaped(id);
+            let mut w = sanitize(shaped.width).max(0.0);
+            let mut h = sanitize(shaped.height).max(0.0);
+            if matches!(node.kind, NodeKind::Checkbox(_)) {
+                // Box + gap + label.
+                w += scale.dp(18.0) + scale.dp(8.0);
+                h = h.max(scale.dp(18.0));
+            }
+            return TSize { width: w, height: h };
+        }
+        if matches!(node.kind, NodeKind::Checkbox(_)) {
+            return TSize {
+                width: scale.dp(18.0),
+                height: scale.dp(18.0),
+            };
+        }
+    }
+    match &node.kind {
+        NodeKind::Tabs(t) => TSize {
+            width: 0.0,
+            height: scale.dp(t.tab_height.max(1.0)),
+        },
+        NodeKind::Slider(_) => TSize {
+            width: 0.0,
+            height: scale.dp(24.0),
+        },
+        _ => TSize::ZERO,
     }
 }
 

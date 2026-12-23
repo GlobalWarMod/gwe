@@ -88,6 +88,7 @@
 | [plans/16-phase1-wave7.md](plans/16-phase1-wave7.md) | Волна 7: играбельный каркас в `gwe-app`, UI-пасс/свет/инстансный скиннинг, адаптивная параллельная запись, nav-фильтры |
 | [plans/17-ui-1-core.md](plans/17-ui-1-core.md) | UI-1: ядро `gwe-ui` (taffy + parley/swash) и перенос legacy в `gwe-ui-xray` |
 | [plans/18-wave8b.md](plans/18-wave8b.md) | Волна 8b: UI-2 (GW-экраны в `gwe-app`, реальные DDS), инстансный батч NPC + отсев, nav-фильтры в симуляции, bbox/секторы/порталы, DDS-мипы/BC |
+| [plans/19-wave9.md](plans/19-wave9.md) | Волна 9: нативные BC-текстуры с мипами (R-4), UI-3 (виджеты/скролл/clip/ввод/рантайм), снапшоты мира |
 
 ## 5. Открытые вопросы
 

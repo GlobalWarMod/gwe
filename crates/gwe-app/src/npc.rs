@@ -352,14 +352,7 @@ fn load_ogf_texture(
                 "  texture: {path} ({w}x{h} {}) found in root",
                 dds.format_desc
             ));
-            return Some((
-                path,
-                WorldTexture {
-                    width: w,
-                    height: h,
-                    rgba8: rgba.clone(),
-                },
-            ));
+            return Some((path, WorldTexture::rgba8(w, h, rgba.clone())));
         }
     }
     None
@@ -535,11 +528,7 @@ impl NpcModel {
             let size = 64u32;
             (
                 format!("fallback: procedural checker {size}x{size}"),
-                WorldTexture {
-                    width: size,
-                    height: size,
-                    rgba8: checker_texture_rgba8(size),
-                },
+                WorldTexture::rgba8(size, size, checker_texture_rgba8(size)),
             )
         }
     }

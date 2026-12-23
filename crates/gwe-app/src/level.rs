@@ -13,12 +13,13 @@ use std::time::Instant;
 
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{
-    is_lightmap_name, CformMesh, DdsFile, GeomVertexBuffer, LevelFile, LevelGeom, LevelVisual,
-    MaterialResolver, VertexElement,
+    is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer, LevelFile, LevelGeom,
+    LevelVisual, MaterialResolver, ResolvedMaterial, VertexElement,
 };
 use gwe_render::{
-    MaterialBatch, ViewFocus, WorldMesh, WorldTexture, WORLD_VERTEX_FLOATS,
+    MaterialBatch, ViewFocus, WorldMesh, WorldTexture, WorldTextureFormat, WORLD_VERTEX_FLOATS,
 };
+use rayon::prelude::*;
 
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
@@ -476,11 +477,7 @@ fn stub_texture() -> WorldTexture {
     for _ in 0..N * N {
         rgba8.extend_from_slice(&[GREY, GREY, GREY, 255]);
     }
-    WorldTexture {
-        width: N,
-        height: N,
-        rgba8,
-    }
+    WorldTexture::rgba8(N, N, rgba8)
 }
 
 /// Index of the shared stub texture, created on first use.
@@ -494,17 +491,66 @@ fn stub_texture_index(textures: &mut Vec<WorldTexture>, stub: &mut Option<u32>) 
     i
 }
 
-/// Decodes one DDS file of the asset root into a [`WorldTexture`] (first mip,
-/// RGBA8) and returns it with the format description of the file.
+/// Loads one DDS file of the asset root into a [`WorldTexture`].
 ///
-/// Refuses images that cannot be uploaded as an RGBA8 texture (no decoded
-/// pixels, empty, or larger than 4096 per side).
-fn decode_texture(root: &AssetRoot, path: &str) -> Result<(WorldTexture, String), String> {
-    const MAX_DIM: u32 = 4096;
+/// Block-compressed files (BC1..BC5) are kept in their GPU block format: the
+/// raw mip chain present in the file is copied as is (no CPU decode, 4..8x
+/// less VRAM than RGBA8). Unpacked files are decoded to RGBA8 as before.
+/// Refuses images larger than 4096 per side.
+fn load_texture(root: &AssetRoot, path: &str) -> Result<(WorldTexture, String), String> {
     let bytes = root.read(path).map_err(|e| format!("read: {e}"))?;
-    let mut dds = DdsFile::parse(&bytes).map_err(|e| format!("parse: {e}"))?;
+    parse_dds_texture(&bytes)
+}
+
+/// Parses one DDS buffer into a [`WorldTexture`] (see [`load_texture`]).
+fn parse_dds_texture(bytes: &[u8]) -> Result<(WorldTexture, String), String> {
+    const MAX_DIM: u32 = 4096;
+    let dds = DdsFile::parse_header(bytes).map_err(|e| format!("parse: {e}"))?;
     let (w, h) = (dds.width(), dds.height());
     let format_desc = dds.format_desc.clone();
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("unusable image {w}x{h} ({format_desc})"));
+    }
+    let compressed = match dds.format {
+        DdsFormatClass::Bc1 => Some(WorldTextureFormat::Bc1),
+        DdsFormatClass::Bc2 => Some(WorldTextureFormat::Bc2),
+        DdsFormatClass::Bc3 => Some(WorldTextureFormat::Bc3),
+        DdsFormatClass::Bc4 => Some(WorldTextureFormat::Bc4),
+        DdsFormatClass::Bc5 => Some(WorldTextureFormat::Bc5),
+        _ => None,
+    };
+    if let Some(fmt) = compressed {
+        let chain = dds.mip_chain();
+        if chain.mips.is_empty() {
+            return Err(format!("no mip level fits in the file ({format_desc})"));
+        }
+        let mut data = Vec::with_capacity(chain.total_bytes);
+        for m in &chain.mips {
+            let end = m
+                .offset
+                .checked_add(m.size)
+                .ok_or_else(|| format!("mip {} offset overflow", m.level))?;
+            let slice = bytes
+                .get(m.offset..end)
+                .ok_or_else(|| format!("mip {} out of file bounds", m.level))?;
+            let expected = fmt.level_size(m.width, m.height);
+            if slice.len() != expected {
+                return Err(format!(
+                    "mip {} holds {} bytes, expected {expected} ({format_desc})",
+                    m.level,
+                    slice.len()
+                ));
+            }
+            data.extend_from_slice(slice);
+        }
+        let tex = WorldTexture::compressed(w, h, fmt, chain.mips.len() as u32, data);
+        if !tex.is_valid() {
+            return Err(format!("compressed mip chain is inconsistent ({format_desc})"));
+        }
+        return Ok((tex, format_desc));
+    }
+    // Unpacked formats: CPU decode of the base level to RGBA8 (as before).
+    let mut dds = DdsFile::parse(bytes).map_err(|e| format!("parse: {e}"))?;
     let decode_note = dds.decode_note.clone();
     let Some(rgba8) = dds.rgba8.take() else {
         return Err(format!(
@@ -514,25 +560,13 @@ fn decode_texture(root: &AssetRoot, path: &str) -> Result<(WorldTexture, String)
                 .unwrap_or_default()
         ));
     };
-    if w == 0
-        || h == 0
-        || w > MAX_DIM
-        || h > MAX_DIM
-        || rgba8.len() != (w as usize) * (h as usize) * 4
-    {
+    if rgba8.len() != (w as usize) * (h as usize) * 4 {
         return Err(format!(
             "unusable image {w}x{h} ({} bytes, {format_desc})",
             rgba8.len()
         ));
     }
-    Ok((
-        WorldTexture {
-            width: w,
-            height: h,
-            rgba8,
-        },
-        format_desc,
-    ))
+    Ok((WorldTexture::rgba8(w, h, rgba8), format_desc))
 }
 
 /// Loads a whole level (geometry, material textures + batches, camera focus)
@@ -659,64 +693,119 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         keys.sort();
         // Texture identity -> indices of all material keys using it. `""` is
         // the shared stub; everything else is the lowercase virtual path of
-        // the decoded DDS file (two names may resolve to one file).
+        // the DDS file (two names may resolve to one file).
         let mut identity_texture: HashMap<String, u32> = HashMap::new();
         let mut identity_indices: HashMap<String, Vec<u32>> = HashMap::new();
         let mut decoded_files = 0u32;
         let mut decoded_bytes: u64 = 0;
+        let mut compressed_files = 0u32;
+        let mut total_mips = 0u32;
         let mut found = 0u32;
         let mut missing = 0u32;
         let mut decode_failed = 0u32;
         let mut no_material = 0u32;
         let mut formats: HashMap<String, u32> = HashMap::new();
-        for key in keys.iter().copied() {
-            let identity: String;
-            let tex_index: u32;
-            if key.is_empty() {
-                no_material += 1;
-                identity = String::new();
-                tex_index = stub_texture_index(&mut textures, &mut stub);
-            } else {
-                let resolved = resolver.resolve(key, &level_name);
-                match resolved.texture_path {
-                    Some(path) if resolved.exists => {
-                        let lower = path.to_ascii_lowercase();
-                        if let Some(&ti) = identity_texture.get(&lower) {
-                            found += 1;
-                            identity = lower;
-                            tex_index = ti;
-                        } else {
-                            match decode_texture(&root, &path) {
-                                Ok((tex, format_desc)) => {
-                                    let ti = textures.len() as u32;
-                                    decoded_files += 1;
-                                    decoded_bytes += tex.rgba8.len() as u64;
-                                    *formats.entry(format_desc).or_default() += 1;
-                                    found += 1;
-                                    textures.push(tex);
-                                    identity = lower.clone();
-                                    tex_index = ti;
-                                }
-                                Err(e) => {
-                                    decode_failed += 1;
-                                    if decode_failed <= 3 {
-                                        report.push(format!(
-                                            "  texture decode failed: '{key}' -> {path}: {e}"
-                                        ));
-                                    }
-                                    identity = String::new();
-                                    tex_index = stub_texture_index(&mut textures, &mut stub);
-                                }
-                            }
-                        }
+
+        // --- resolve every material key in parallel -------------------------
+        let t_resolve = Instant::now();
+        let resolved: Vec<Option<ResolvedMaterial>> = {
+            let _zr = gwe_profiler::zone!("assets/load_level/resolve");
+            keys.par_iter()
+                .map(|k| {
+                    if k.is_empty() {
+                        None
+                    } else {
+                        Some(resolver.resolve(k, &level_name))
                     }
+                })
+                .collect()
+        };
+        let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
+
+        // Unique DDS files in first-occurrence order (identity = lowercase
+        // virtual path; `""` selects the shared stub).
+        let mut unique_paths: Vec<(String, String)> = Vec::new();
+        let mut unique_pos: HashMap<String, usize> = HashMap::new();
+        let mut key_identity: Vec<String> = Vec::with_capacity(keys.len());
+        for (ki, key) in keys.iter().enumerate() {
+            let identity = if key.is_empty() {
+                no_material += 1;
+                String::new()
+            } else {
+                match resolved[ki].as_ref() {
+                    Some(r) if r.exists => match &r.texture_path {
+                        Some(path) => {
+                            found += 1;
+                            let lower = path.to_ascii_lowercase();
+                            if !unique_pos.contains_key(&lower) {
+                                unique_pos.insert(lower.clone(), unique_paths.len());
+                                unique_paths.push((lower.clone(), path.clone()));
+                            }
+                            lower
+                        }
+                        None => {
+                            missing += 1;
+                            String::new()
+                        }
+                    },
                     _ => {
                         missing += 1;
-                        identity = String::new();
-                        tex_index = stub_texture_index(&mut textures, &mut stub);
+                        String::new()
                     }
                 }
-            }
+            };
+            key_identity.push(identity);
+        }
+
+        // --- load the unique DDS files in parallel: BC files are copied as
+        // GPU blocks (with their mip chain), unpacked ones decoded to RGBA8 --
+        let t_parallel = Instant::now();
+        let mut loaded: Vec<Result<(WorldTexture, String), String>> = {
+            let _zd = gwe_profiler::zone!("assets/load_level/decode");
+            unique_paths
+                .par_iter()
+                .map(|(_, path)| load_texture(&root, path))
+                .collect()
+        };
+        let parallel_ms = t_parallel.elapsed().as_secs_f64() * 1000.0;
+
+        let mut unique_texture: Vec<Option<u32>> = vec![None; unique_paths.len()];
+        for (ki, key) in keys.iter().enumerate() {
+            let identity = key_identity[ki].clone();
+            let tex_index = if identity.is_empty() {
+                stub_texture_index(&mut textures, &mut stub)
+            } else {
+                let pos = unique_pos[&identity];
+                if let Some(ti) = unique_texture[pos] {
+                    ti
+                } else {
+                    match &mut loaded[pos] {
+                        Ok((tex, format_desc)) => {
+                            let ti = textures.len() as u32;
+                            decoded_files += 1;
+                            decoded_bytes += tex.data.len() as u64;
+                            if tex.format.is_compressed() {
+                                compressed_files += 1;
+                            }
+                            total_mips += tex.mips;
+                            *formats.entry(format_desc.clone()).or_default() += 1;
+                            textures.push(std::mem::take(tex));
+                            unique_texture[pos] = Some(ti);
+                            ti
+                        }
+                        Err(e) => {
+                            decode_failed += 1;
+                            if decode_failed <= 3 {
+                                report.push(format!(
+                                    "  texture decode failed: '{key}' -> {}: {e}",
+                                    unique_paths[pos].1
+                                ));
+                            }
+                            stub_texture_index(&mut textures, &mut stub)
+                        }
+                    }
+                }
+            };
             identity_texture.entry(identity.clone()).or_insert(tex_index);
             identity_indices
                 .entry(identity)
@@ -767,20 +856,24 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
             visual_emitted
         ));
         report.push(format!(
-            "textures: {} uploaded ({} DDS files decoded, {:.1} MB rgba8) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub | formats [{}] | resolve+decode+upload {:.1} ms",
+            "textures: {} uploaded ({} DDS files, {:.1} MB payload, {} compressed, {} mips) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub | formats [{}] | resolve {:.1} ms (par), load {:.1} ms (par), resolve+load+upload {:.1} ms",
             textures.len(),
             decoded_files,
             decoded_bytes as f64 / (1024.0 * 1024.0),
+            compressed_files,
+            total_mips,
             keys.len(),
             found,
             missing,
             decode_failed,
             no_material,
             fmt_list.join(", "),
+            resolve_ms,
+            parallel_ms,
             textures_ms
         ));
         log::info!(
-            "level '{level_name}': {} shader entries, {} material keys -> {} batches, {} indices, {} textures uploaded ({} DDS, {:.1} MB), {:.1} ms",
+            "level '{level_name}': {} shader entries, {} material keys -> {} batches, {} indices, {} textures uploaded ({} DDS, {:.1} MB, {} compressed, {} mips), {:.1} ms (resolve {:.1}, load {:.1})",
             shader_entries,
             keys.len(),
             batches.len(),
@@ -788,7 +881,11 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
             textures.len(),
             decoded_files,
             decoded_bytes as f64 / (1024.0 * 1024.0),
-            textures_ms
+            compressed_files,
+            total_mips,
+            textures_ms,
+            resolve_ms,
+            parallel_ms
         );
         let unresolved = missing + decode_failed + no_material;
         if unresolved > 0 {
@@ -985,13 +1082,82 @@ mod tests {
     fn stub_texture_is_a_valid_neutral_image() {
         let t = stub_texture();
         assert!(t.is_valid());
-        assert_eq!(t.rgba8.len(), (t.width * t.height * 4) as usize);
+        assert_eq!(t.data.len(), (t.width * t.height * 4) as usize);
         // Every pixel is the same neutral grey with full alpha.
-        for px in t.rgba8.chunks_exact(4) {
+        for px in t.data.chunks_exact(4) {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
             assert_eq!(px[3], 255);
         }
+    }
+
+    /// Builds a legacy DXT1 (BC1) DDS file: 4-byte magic + 124-byte header +
+    /// `payload`.
+    fn synthetic_dxt1_dds(width: u32, height: u32, mip_count: u32, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(128 + payload.len());
+        b.extend_from_slice(b"DDS ");
+        b.extend_from_slice(&124u32.to_le_bytes()); // dwSize
+        b.extend_from_slice(&0x0002_1007u32.to_le_bytes()); // CAPS|HEIGHT|WIDTH|PIXELFORMAT|MIPMAPCOUNT
+        b.extend_from_slice(&height.to_le_bytes());
+        b.extend_from_slice(&width.to_le_bytes());
+        b.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // pitch/linear size
+        b.extend_from_slice(&0u32.to_le_bytes()); // depth
+        b.extend_from_slice(&mip_count.to_le_bytes());
+        for _ in 0..11 {
+            b.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+        }
+        // DDS_PIXELFORMAT
+        b.extend_from_slice(&32u32.to_le_bytes());
+        b.extend_from_slice(&4u32.to_le_bytes()); // DDPF_FOURCC
+        b.extend_from_slice(b"DXT1");
+        for _ in 0..5 {
+            b.extend_from_slice(&0u32.to_le_bytes()); // bit count + masks
+        }
+        b.extend_from_slice(&0x0040_1008u32.to_le_bytes()); // caps: COMPLEX|TEXTURE|MIPMAP
+        b.extend_from_slice(&0u32.to_le_bytes()); // caps2
+        b.extend_from_slice(&0u32.to_le_bytes()); // caps3
+        b.extend_from_slice(&0u32.to_le_bytes()); // caps4
+        b.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+        b.extend_from_slice(payload);
+        b
+    }
+
+    #[test]
+    fn parse_dds_texture_keeps_bc_blocks_and_mip_chain() {
+        // 8x8 DXT1: base 4 blocks (32 bytes) + 4x4 mip (8 bytes).
+        let mut payload = vec![0u8; 32];
+        for (i, v) in payload.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        payload.extend_from_slice(&[0xAA; 8]);
+        let bytes = synthetic_dxt1_dds(8, 8, 2, &payload);
+        let (tex, desc) = parse_dds_texture(&bytes).expect("parse BC1 dds");
+        assert!(desc.contains("DXT1"), "desc: {desc}");
+        assert_eq!(tex.format, WorldTextureFormat::Bc1);
+        assert_eq!((tex.width, tex.height), (8, 8));
+        assert_eq!(tex.mips, 2);
+        assert_eq!(tex.data.len(), 32 + 8);
+        assert_eq!(&tex.data[..32], &payload[..32]);
+        assert_eq!(&tex.data[32..], &[0xAA; 8]);
+        assert!(tex.is_valid());
+        assert_eq!(tex.mip(1), Some((4, 4, 32..40)));
+    }
+
+    #[test]
+    fn parse_dds_texture_rejects_truncated_and_unsupported() {
+        // Declared 3 mips but only the base level fits: mips are cut to what
+        // the file holds (base only) instead of failing.
+        let mut payload = vec![0u8; 32];
+        payload.extend_from_slice(&[1u8; 8]);
+        let bytes = synthetic_dxt1_dds(8, 8, 3, &payload);
+        let (tex, _) = parse_dds_texture(&bytes).expect("cut chain still loads");
+        assert_eq!(tex.mips, 2);
+        assert!(tex.is_valid());
+        // No pixel payload at all -> error.
+        let empty = synthetic_dxt1_dds(8, 8, 1, &[]);
+        assert!(parse_dds_texture(&empty).is_err());
+        // Not a DDS -> error.
+        assert!(parse_dds_texture(b"not a dds").is_err());
     }
 
     fn test_shader_entries() -> Vec<gwe_assets_xray::LevelShader> {

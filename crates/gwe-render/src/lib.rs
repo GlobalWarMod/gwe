@@ -23,8 +23,8 @@ pub use view::{
     ViewPriority, ViewTarget,
 };
 pub use world::{
-    MaterialBatch, ViewFocus, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS,
-    WORLD_VERTEX_STRIDE,
+    MaterialBatch, ViewFocus, WorldMesh, WorldStats, WorldTexture, WorldTextureFormat,
+    WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
 pub use ui::{
     UiBatch, UiClip, UiDrawCmd, UiFrame, UiVertex, UI_VERTEX_FLOATS, UI_VERTEX_STRIDE,

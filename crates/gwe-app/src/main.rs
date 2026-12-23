@@ -251,7 +251,7 @@ fn rerr(e: RhiError) -> String {
 
 fn format_caps(caps: &Capabilities) -> String {
     format!(
-        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} timestamps={} gpu_timestamps={} max_color_attachments={}",
+        "parallel_encoding={} multi_view={} rt={} mesh_shaders={} bindless={} compute={} timestamps={} gpu_timestamps={} max_color_attachments={} bc_textures={}",
         caps.parallel_encoding,
         caps.multi_view,
         caps.rt,
@@ -260,7 +260,8 @@ fn format_caps(caps: &Capabilities) -> String {
         caps.compute_shaders,
         caps.timestamp_queries,
         caps.gpu_timestamps,
-        caps.max_color_attachments
+        caps.max_color_attachments,
+        caps.bc_textures
     )
 }
 
@@ -405,14 +406,17 @@ fn print_summary(
     }
     if let Some(w) = renderer.world_stats() {
         println!(
-            "world: {} vertices | {} indices | {} triangles | {} material batches | {} textures (largest {}x{})",
+            "world: {} vertices | {} indices | {} triangles | {} material batches | {} textures (largest {}x{}, {:.1} MB, {} compressed, {} mips)",
             w.vertices,
             w.indices,
             w.triangles,
             w.batches,
             w.textures,
             w.texture_width,
-            w.texture_height
+            w.texture_height,
+            w.texture_bytes as f64 / (1024.0 * 1024.0),
+            w.compressed_textures,
+            w.texture_mips
         );
     }
     if let Some(s) = renderer.skinned_stats() {
@@ -505,7 +509,7 @@ fn upload_level(
         .map_err(rerr)?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "world upload: {} vertices, {} indices ({} triangles), {} batches, {} material textures (largest {}x{}) | GPU upload {:.1} ms",
+        "world upload: {} vertices, {} indices ({} triangles), {} batches, {} material textures (largest {}x{}, {:.1} MB, {} compressed, {} mips) | GPU upload {:.1} ms",
         stats.vertices,
         stats.indices,
         stats.triangles,
@@ -513,10 +517,13 @@ fn upload_level(
         stats.textures,
         stats.texture_width,
         stats.texture_height,
+        stats.texture_bytes as f64 / (1024.0 * 1024.0),
+        stats.compressed_textures,
+        stats.texture_mips,
         ms
     );
     log::info!(
-        "world '{}' uploaded to GPU in {:.1} ms: {} vertices, {} indices, {} batches, {} textures (largest {}x{})",
+        "world '{}' uploaded to GPU in {:.1} ms: {} vertices, {} indices, {} batches, {} textures (largest {}x{}, {:.1} MB, {} compressed, {} mips)",
         assets.level_name,
         ms,
         stats.vertices,
@@ -524,7 +531,10 @@ fn upload_level(
         stats.batches,
         stats.textures,
         stats.texture_width,
-        stats.texture_height
+        stats.texture_height,
+        stats.texture_bytes as f64 / (1024.0 * 1024.0),
+        stats.compressed_textures,
+        stats.texture_mips
     );
     Ok(assets.focus)
 }

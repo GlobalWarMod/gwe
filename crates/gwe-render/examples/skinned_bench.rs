@@ -53,11 +53,7 @@ fn make_texture() -> WorldTexture {
             rgba8.extend_from_slice(&[c, c.saturating_add(40), c, 255]);
         }
     }
-    WorldTexture {
-        width: size,
-        height: size,
-        rgba8,
-    }
+    WorldTexture::rgba8(size, size, rgba8)
 }
 
 struct CaseData {

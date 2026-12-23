@@ -26,11 +26,7 @@ fn solid_texture(width: u32, height: u32, rgba: [u8; 4]) -> WorldTexture {
     for _ in 0..width * height {
         rgba8.extend_from_slice(&rgba);
     }
-    WorldTexture {
-        width,
-        height,
-        rgba8,
-    }
+    WorldTexture::rgba8(width, height, rgba8)
 }
 
 fn checker_texture(size: u32) -> WorldTexture {
@@ -47,11 +43,7 @@ fn checker_texture(size: u32) -> WorldTexture {
             rgba8.extend_from_slice(&c);
         }
     }
-    WorldTexture {
-        width: size,
-        height: size,
-        rgba8,
-    }
+    WorldTexture::rgba8(size, size, rgba8)
 }
 
 fn gradient_alpha_texture(size: u32) -> WorldTexture {
@@ -63,11 +55,7 @@ fn gradient_alpha_texture(size: u32) -> WorldTexture {
             rgba8.extend_from_slice(&[0, 255, 0, a]);
         }
     }
-    WorldTexture {
-        width: size,
-        height: size,
-        rgba8,
-    }
+    WorldTexture::rgba8(size, size, rgba8)
 }
 
 /// Pushes an axis-aligned quad; returns the index range it occupies.

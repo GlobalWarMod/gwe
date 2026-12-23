@@ -23,10 +23,11 @@ pub mod style;
 pub mod text;
 pub mod tree;
 pub mod units;
+pub mod widgets;
 
 pub use draw::{
-    emit_nine_slice_quads, TextBatch, TextureBatch, UiDrawList, UiVertex, MODE_QUAD, MODE_SOLID,
-    MODE_TEXT, SOLID_TEXTURE,
+    emit_nine_slice_quads, ClipRange, TextBatch, TextureBatch, UiDrawList, UiVertex, MODE_QUAD,
+    MODE_SOLID, MODE_TEXT, SOLID_TEXTURE,
 };
 pub use layout::{LayoutEngine, UiLayout};
 pub use tree::rect_inside;
@@ -43,3 +44,7 @@ pub use tree::{
     JustifyContent, NodeId, NodeKind, NodeProps, UiNode, UiTree, When,
 };
 pub use units::{Dimension, Rect, UiScale};
+pub use widgets::{
+    CheckboxData, ModalData, PointerButton, ScrollData, SliderData, TabsData, TooltipData,
+    UiAction, UiEvent, UiKey, VirtualListData, VirtualListMetrics,
+};

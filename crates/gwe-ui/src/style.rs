@@ -449,6 +449,59 @@ impl Theme {
                 }
                 text_color = st.text.color;
             }
+        } else {
+            // Default styles for UI-3 widgets (state-aware tokens; inline
+            // style overrides and state patches still win below).
+            use crate::tree::NodeKind;
+            let t = &self.tokens;
+            let focus_border = node.state == State::Focus;
+            let disabled = node.state == State::Disabled;
+            match &node.kind {
+                NodeKind::Scroll(_) | NodeKind::VirtualList(_) => {
+                    background = Some(if disabled { t.disabled_bg } else { t.surface });
+                    border = Some(if focus_border {
+                        Border::new(t.focus_ring, 2.0)
+                    } else {
+                        Border::new(t.border, 1.0)
+                    });
+                    radius = t.radius_small;
+                    padding = EdgeInsets::zero();
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                    font_size = t.font_size_small;
+                    font_weight = 400;
+                }
+                NodeKind::Slider(_) => {
+                    radius = t.radius_small;
+                    if focus_border {
+                        border = Some(Border::new(t.focus_ring, 2.0));
+                    }
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
+                NodeKind::Checkbox(_) => {
+                    if focus_border {
+                        border = Some(Border::new(t.focus_ring, 2.0));
+                    }
+                    font_size = t.font_size_body;
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
+                NodeKind::Tabs(_) => {
+                    radius = t.radius_small;
+                    if focus_border {
+                        border = Some(Border::new(t.focus_ring, 2.0));
+                    }
+                    font_size = t.font_size_small;
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
+                NodeKind::Tooltip(_) => {
+                    background = Some(t.surface_alt);
+                    border = Some(Border::new(t.border, 1.0));
+                    radius = t.radius_small;
+                    padding = EdgeInsets::xy(t.spacing_sm, t.spacing_xs);
+                    font_size = t.font_size_small;
+                    text_color = t.text;
+                }
+                _ => {}
+            }
         }
 
         // Inline style of the node overrides theme defaults.

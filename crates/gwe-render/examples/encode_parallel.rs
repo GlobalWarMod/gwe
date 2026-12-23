@@ -51,11 +51,7 @@ fn make_world(cols: u32, rows: u32, label: &str) -> (WorldMesh, WorldTexture, Ve
             });
         }
     }
-    let tex = WorldTexture {
-        width: 4,
-        height: 4,
-        rgba8: vec![180u8; 4 * 4 * 4],
-    };
+    let tex = WorldTexture::rgba8(4, 4, vec![180u8; 4 * 4 * 4]);
     (WorldMesh { vertices, indices }, tex, batches)
 }
 

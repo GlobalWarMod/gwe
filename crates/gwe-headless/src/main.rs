@@ -90,6 +90,12 @@ struct Config {
     lua_events: usize,
     /// `sim_tick` interval in ticks (`--lua-tick-interval`).
     lua_tick_interval: u64,
+    /// Snapshot output path (`--save-snapshot`).
+    save_snapshot: Option<String>,
+    /// Snapshot input path (`--load-snapshot`).
+    load_snapshot: Option<String>,
+    /// Save the snapshot after this many simulated ticks (`--snapshot-tick`).
+    snapshot_tick: Option<usize>,
     /// Allowed height band of the navigation node filters, metres (`--nav-floor`).
     nav_floor: f32,
     /// Forbids steep links in the navigation A* (`--nav-forbid-steep`).
@@ -127,6 +133,9 @@ impl Default for Config {
             nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
             nav_pick_cheap: true,
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
+            save_snapshot: None,
+            load_snapshot: None,
+            snapshot_tick: None,
         }
     }
 }
@@ -164,6 +173,9 @@ fn usage() -> String {
          \x20 --lua <module>     World sim: load Lua mod scripts/<module>/main.lua\n\
          \x20 --lua-events <N>   World sim: Lua event budget per tick (default {DEFAULT_LUA_EVENTS})\n\
          \x20 --lua-tick-interval <T> World sim: sim_tick interval in ticks, 0 = never (default {DEFAULT_LUA_TICK_INTERVAL})\n\
+         \x20 --save-snapshot <path> World sim: save a snapshot after --ticks (or at --snapshot-tick)\n\
+         \x20 --load-snapshot <path> World sim: load a snapshot after init and continue with --ticks\n\
+         \x20 --snapshot-tick <N>  World sim: save the snapshot after N ticks of this run (requires --save-snapshot)\n\
          \x20 -h, --help          Print this help\n"
     )
 }
@@ -314,8 +326,24 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                     .parse()
                     .map_err(|_| "invalid value for --lua-tick-interval".to_owned())?;
             }
+            "--save-snapshot" => {
+                config.save_snapshot = Some(next_value(args, &mut index, "--save-snapshot")?);
+            }
+            "--load-snapshot" => {
+                config.load_snapshot = Some(next_value(args, &mut index, "--load-snapshot")?);
+            }
+            "--snapshot-tick" => {
+                config.snapshot_tick = Some(
+                    next_value(args, &mut index, "--snapshot-tick")?
+                        .parse()
+                        .map_err(|_| "invalid value for --snapshot-tick".to_owned())?,
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if config.snapshot_tick.is_some() && config.save_snapshot.is_none() {
+        return Err("--snapshot-tick requires --save-snapshot".to_owned());
     }
     Ok(Some(config))
 }
@@ -452,7 +480,29 @@ fn run_demo_bench(config: &Config, pool_threads: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Encodes `sim` as a snapshot, writes it to `path` and prints size/time.
+fn save_snapshot_file(sim: &WorldSim, path: &str) -> Result<(), String> {
+    let t = Instant::now();
+    let bytes = sim.save_snapshot()?;
+    let encode_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    std::fs::write(path, &bytes).map_err(|e| format!("cannot write snapshot '{path}': {e}"))?;
+    let write_ms = t.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "snapshot : save path={} bytes={} ({:.2} MB) encode={:.2} ms write={:.2} ms total={:.2} ms tick={}",
+        path,
+        bytes.len(),
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        encode_ms,
+        write_ms,
+        encode_ms + write_ms,
+        sim.tick
+    );
+    Ok(())
+}
 /// World-sim mode: real level physics + GOAP planning + a fixed 60 Hz tick.
+
+
 fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     let level = config.level.as_deref().unwrap_or("factory");
     let sim_config = SimConfig {
@@ -566,21 +616,84 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         );
     }
 
-    // Unmeasured warm-up ticks.
-    for _ in 0..config.warmup {
-        sim.tick();
+    // Snapshot load (replaces the warm-up: the loaded state is the start state)
+    // or the unmeasured warm-up ticks of a fresh world.
+    if let Some(path) = config.load_snapshot.as_deref() {
+        let read_start = Instant::now();
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) => {
+                eprintln!("error: cannot read snapshot '{path}': {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let read_ms = read_start.elapsed().as_secs_f64() * 1e3;
+        let load_start = Instant::now();
+        if let Err(e) = sim.load_snapshot(&data) {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+        let load_ms = load_start.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "snapshot : load path={} bytes={} ({:.2} MB) read={:.2} ms restore={:.2} ms total={:.2} ms tick={}",
+            path,
+            data.len(),
+            data.len() as f64 / (1024.0 * 1024.0),
+            read_ms,
+            load_ms,
+            read_ms + load_ms,
+            sim.tick
+        );
+    } else {
+        for _ in 0..config.warmup {
+            sim.tick();
+        }
     }
     gwe_profiler::frame_mark!();
     gwe_profiler::reset();
-    sim.reset_stats();
+    if config.load_snapshot.is_none() {
+        sim.reset_stats();
+    }
+
+    // Snapshot save point: `--snapshot-tick N` (clamped to `--ticks`) or the
+    // end of the measured run. The save runs outside the timed tick.
+    let save_at = config.snapshot_tick.unwrap_or(config.ticks).min(config.ticks);
+    let mut snapshot_saved = false;
+    if save_at == 0 {
+        if let Some(path) = config.save_snapshot.as_deref() {
+            if let Err(e) = save_snapshot_file(&sim, path) {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+            snapshot_saved = true;
+        }
+    }
 
     let mut samples = Vec::with_capacity(config.ticks);
     let total_start = Instant::now();
-    for _ in 0..config.ticks {
+    for i in 0..config.ticks {
         let tick_start = Instant::now();
         sim.tick();
+        let tick_elapsed = tick_start.elapsed();
         gwe_profiler::frame_mark!();
-        samples.push(tick_start.elapsed().as_secs_f64() * 1e3);
+        samples.push(tick_elapsed.as_secs_f64() * 1e3);
+        if !snapshot_saved && i + 1 == save_at {
+            if let Some(path) = config.save_snapshot.as_deref() {
+                if let Err(e) = save_snapshot_file(&sim, path) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+            snapshot_saved = true;
+        }
+    }
+    if !snapshot_saved {
+        if let Some(path) = config.save_snapshot.as_deref() {
+            if let Err(e) = save_snapshot_file(&sim, path) {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
     }
     let total = total_start.elapsed();
     let total_ms = total.as_secs_f64() * 1e3;
@@ -746,6 +859,45 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             lua.pending_timers()
         );
     }
+    println!(
+        "final    : tick={} agents={}",
+        sim.tick,
+        sim.agent_count()
+    );
+    let c = sim.counters;
+    println!(
+        "counters : planned={} solved={} failed={} executed={} reached={} starts={} arrivals={} stuck={} alerts={} wounds={} heals={} kills={} raycasts={} ray_hits={} collisions={} samples={} grounded={} moving_last={} nav_requests={} nav_queries={} nav_solved={} nav_failed={} nav_fallback={} nav_reroutes={} nav_path_nodes={} nav_stuck_path={} nav_stuck_wait={} nav_stuck_plain={} nav_path_steep={} move_errors={}",
+        c.planned,
+        c.solved,
+        c.failed,
+        c.executed,
+        c.reached,
+        c.starts,
+        c.arrivals,
+        c.stuck,
+        c.alerts,
+        c.wounds,
+        c.heals,
+        c.kills,
+        c.raycasts,
+        c.ray_hits,
+        c.collisions,
+        c.samples,
+        c.grounded,
+        c.moving_last,
+        c.nav_requests,
+        c.nav_queries,
+        c.nav_solved,
+        c.nav_failed,
+        c.nav_fallback,
+        c.nav_reroutes,
+        c.nav_path_nodes,
+        c.nav_stuck_path,
+        c.nav_stuck_wait,
+        c.nav_stuck_plain,
+        c.nav_path_steep,
+        c.move_errors
+    );
     report_metrics(config);
     ExitCode::SUCCESS
 }
@@ -823,6 +975,9 @@ mod tests {
                 nav_forbid_steep: false,
                 nav_angle_steep: DEFAULT_NAV_ANGLE_STEEP,
                 nav_pick_cheap: true,
+                save_snapshot: None,
+                load_snapshot: None,
+                snapshot_tick: None,
             }
         );
     }
@@ -960,6 +1115,43 @@ mod tests {
         assert!(parse_args(&args(&["--lua"])).is_err());
         assert!(parse_args(&args(&["--lua-events", "x"])).is_err());
         assert!(parse_args(&args(&["--lua-tick-interval", "x"])).is_err());
+    }
+
+    #[test]
+    fn parses_snapshot_flags() {
+        let config = parse_args(&args(&[
+            "--level",
+            "labx8",
+            "--save-snapshot",
+            "out.gwesnap",
+            "--load-snapshot",
+            "in.gwesnap",
+            "--snapshot-tick",
+            "600",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.save_snapshot.as_deref(), Some("out.gwesnap"));
+        assert_eq!(config.load_snapshot.as_deref(), Some("in.gwesnap"));
+        assert_eq!(config.snapshot_tick, Some(600));
+        let defaults = Config::default();
+        assert!(defaults.save_snapshot.is_none());
+        assert!(defaults.load_snapshot.is_none());
+        assert!(defaults.snapshot_tick.is_none());
+        assert!(parse_args(&args(&["--save-snapshot"])).is_err());
+        assert!(parse_args(&args(&["--load-snapshot"])).is_err());
+        assert!(parse_args(&args(&["--snapshot-tick", "x"])).is_err());
+        // `--snapshot-tick` requires `--save-snapshot`.
+        assert!(parse_args(&args(&["--snapshot-tick", "10"])).is_err());
+        assert!(parse_args(&args(&[
+            "--level",
+            "labx8",
+            "--save-snapshot",
+            "s.bin",
+            "--snapshot-tick",
+            "10"
+        ]))
+        .is_ok());
     }
 
     #[test]

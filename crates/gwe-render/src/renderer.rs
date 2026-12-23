@@ -14,7 +14,8 @@ use gwe_rhi::{
     DepthStencilDesc, Device, Format, FragmentState, GpuTimers, GpuTimingFrame, IndexFormat,
     LoadOpColor, LoadOpDepth, PipelineDesc, PrimitiveDesc, RenderPassDesc, RenderPassEncoder,
     RenderPipeline as Pipeline, RhiError, Sampler, SamplerDesc, Shader, ShaderDesc, ShaderSource,
-    ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureResource, TextureUsage, TextureView,
+    ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureMipData, TextureResource,
+    TextureUsage, TextureView,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
@@ -48,6 +49,41 @@ const ENV_UNIFORM_BYTES: u64 = 64;
 const SKIN_BATCH_UNIFORM_BYTES: u64 = 80;
 /// Clear colour of every view (near-black blue).
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
+
+/// Uploads one [`WorldTexture`] (RGBA8 or block-compressed, with its whole
+/// mip chain) to the device in its native format — no CPU decode/copy.
+fn upload_world_texture(
+    device: &dyn Device,
+    label: &str,
+    t: &WorldTexture,
+) -> Result<TextureResource, RhiError> {
+    let mips_count = t.mips.max(1);
+    let desc = TextureDesc {
+        label: label.to_string(),
+        width: t.width,
+        height: t.height,
+        format: t.format.rhi_format(),
+        usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+        sample_count: 1,
+        mip_levels: mips_count,
+    };
+    let mut mips: Vec<TextureMipData<'_>> = Vec::with_capacity(mips_count as usize);
+    for level in 0..mips_count {
+        let (w, h, range) = t.mip(level).ok_or_else(|| {
+            RhiError::Backend(format!(
+                "texture '{label}' has no mip {level} ({} stored)",
+                t.mips
+            ))
+        })?;
+        mips.push(TextureMipData {
+            level,
+            width: w,
+            height: h,
+            data: &t.data[range],
+        });
+    }
+    device.create_texture_with_mips(&desc, &mips)
+}
 
 /// GPU timestamp slots reserved per view: start mark, mark after pass 0, mark
 /// after pass 1, one spare.
@@ -229,6 +265,10 @@ struct WorldGpu {
     /// Size of the largest uploaded material texture (the "primary" one).
     texture_width: u32,
     texture_height: u32,
+    /// Total uploaded texture bytes (all mips) and compressed texture count.
+    texture_bytes: u64,
+    texture_mips: u32,
+    compressed_textures: u32,
     /// Material textures, indexed by [`MaterialBatch::texture`].
     textures: Vec<WorldTextureGpu>,
     /// Per-texture group 1 bind groups (texture + repeat sampler), parallel to
@@ -982,11 +1022,14 @@ impl Renderer {
         })?;
 
         // World textures tile across level surfaces: repeat addressing, linear
-        // filtering; works for any texture size (not only powers of two).
+        // filtering with linear mip blending and anisotropic filtering (clamped
+        // by the adapter); works for any texture size (not only powers of two).
         let world_sampler = device.create_sampler(&SamplerDesc {
             label: "world-repeat".to_string(),
             mag_filter: rhi::FilterMode::Linear,
             min_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            anisotropy: Some(8),
             address_u: rhi::AddressMode::Repeat,
             address_v: rhi::AddressMode::Repeat,
             address_w: rhi::AddressMode::Repeat,
@@ -997,6 +1040,8 @@ impl Renderer {
             label: "linear-clamp".to_string(),
             mag_filter: rhi::FilterMode::Linear,
             min_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Nearest,
+            anisotropy: None,
             address_u: rhi::AddressMode::ClampToEdge,
             address_v: rhi::AddressMode::ClampToEdge,
             address_w: rhi::AddressMode::ClampToEdge,
@@ -1367,10 +1412,12 @@ impl Renderer {
         for (ti, t) in textures.iter().enumerate() {
             if !t.is_valid() {
                 return Err(RhiError::Backend(format!(
-                    "world texture {ti} is invalid: {}x{} with {} bytes",
+                    "world texture {ti} is invalid: {}x{} {} with {} mips and {} bytes",
                     t.width,
                     t.height,
-                    t.rgba8.len()
+                    t.format.name(),
+                    t.mips,
+                    t.data.len()
                 )));
             }
         }
@@ -1439,19 +1486,16 @@ impl Renderer {
         // --- material textures + per-texture group 1 bind groups -------------
         let mut tex_gpus: Vec<WorldTextureGpu> = Vec::with_capacity(textures.len());
         let mut texture_bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
-        let mut tex_bytes = 0usize;
+        let mut tex_bytes = 0u64;
+        let mut tex_mips = 0u32;
+        let mut compressed_textures = 0u32;
         let mut primary = (0u32, 0u32);
         let mut primary_area = 0u64;
         for (ti, t) in textures.iter().enumerate() {
-            let tex = self.device.create_texture_with_data(
-                &TextureDesc::new(
-                    &format!("world-texture-{ti}"),
-                    t.width,
-                    t.height,
-                    Format::Rgba8Unorm,
-                    TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-                ),
-                &t.rgba8,
+            let tex = upload_world_texture(
+                &*self.device,
+                &format!("world-texture-{ti}"),
+                t,
             )?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("world-texture-bg-{ti}"),
@@ -1467,7 +1511,11 @@ impl Renderer {
                     },
                 ],
             })?;
-            tex_bytes += t.rgba8.len();
+            tex_bytes += t.data.len() as u64;
+            tex_mips += t.mips.max(1);
+            if t.format.is_compressed() {
+                compressed_textures += 1;
+            }
             let area = t.width as u64 * t.height as u64;
             if area > primary_area {
                 primary_area = area;
@@ -1519,17 +1567,22 @@ impl Renderer {
             texture_width: primary.0,
             texture_height: primary.1,
             textures: tex_gpus.len() as u32,
+            texture_bytes: tex_bytes,
+            texture_mips: tex_mips,
+            compressed_textures,
             batches: drawable.len() as u32,
         };
         log::info!(
-            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({} bytes, largest {}x{}), {} batches",
+            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches",
             stats.vertices,
             vb_bytes.len(),
             stats.indices,
             stats.triangles,
             ib_bytes.len(),
             stats.textures,
-            tex_bytes,
+            stats.texture_bytes as f64 / (1024.0 * 1024.0),
+            stats.compressed_textures,
+            stats.texture_mips,
             stats.texture_width,
             stats.texture_height,
             stats.batches
@@ -1541,6 +1594,9 @@ impl Renderer {
             index_count: stats.indices,
             texture_width: stats.texture_width,
             texture_height: stats.texture_height,
+            texture_bytes: stats.texture_bytes,
+            texture_mips: stats.texture_mips,
+            compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
             texture_bind_groups,
             batches: drawable,
@@ -1564,6 +1620,9 @@ impl Renderer {
             texture_width: w.texture_width,
             texture_height: w.texture_height,
             textures: w.textures.len() as u32,
+            texture_bytes: w.texture_bytes,
+            texture_mips: w.texture_mips,
+            compressed_textures: w.compressed_textures,
             batches: w.batches.len() as u32,
         })
     }
@@ -1585,10 +1644,12 @@ impl Renderer {
         mesh.validate().map_err(RhiError::Backend)?;
         if !texture.is_valid() {
             return Err(RhiError::Backend(format!(
-                "skinned texture is invalid: {}x{} with {} bytes",
+                "skinned texture is invalid: {}x{} {} with {} mips and {} bytes",
                 texture.width,
                 texture.height,
-                texture.rgba8.len()
+                texture.format.name(),
+                texture.mips,
+                texture.data.len()
             )));
         }
         let vertex_count = mesh.vertices.len() as u32;
@@ -1614,16 +1675,9 @@ impl Renderer {
         self.device.write_buffer(&ib, 0, &ib_bytes);
 
         // --- texture ---------------------------------------------------------
-        let tex = self.device.create_texture_with_data(
-            &TextureDesc::new(
-                "skinned-texture",
-                texture.width,
-                texture.height,
-                Format::Rgba8Unorm,
-                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-            ),
-            &texture.rgba8,
-        )?;
+        // Accepts RGBA8 and block-compressed textures (the NPC fallback may be
+        // a level material texture uploaded in its native format).
+        let tex = upload_world_texture(&*self.device, "skinned-texture", texture)?;
 
         // --- per-view group 0 (view_proj + texture + sampler) ----------------
         let mut view_uniforms = Vec::with_capacity(self.views.len());
@@ -2043,26 +2097,19 @@ impl Renderer {
         for (i, t) in textures.iter().enumerate() {
             if !t.is_valid() {
                 return Err(RhiError::Backend(format!(
-                    "ui texture {i} is invalid: {}x{} with {} bytes",
+                    "ui texture {i} is invalid: {}x{} {} with {} mips and {} bytes",
                     t.width,
                     t.height,
-                    t.rgba8.len()
+                    t.format.name(),
+                    t.mips,
+                    t.data.len()
                 )));
             }
         }
         let mut gpus: Vec<UiTextureGpu> = Vec::with_capacity(textures.len());
         let mut bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
-            let tex = self.device.create_texture_with_data(
-                &TextureDesc::new(
-                    &format!("ui-texture-{i}"),
-                    t.width,
-                    t.height,
-                    Format::Rgba8Unorm,
-                    TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
-                ),
-                &t.rgba8,
-            )?;
+            let tex = upload_world_texture(&*self.device, &format!("ui-texture-{i}"), t)?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("ui-texture-bg-{i}"),
                 layout: self.quad_layout.clone(),

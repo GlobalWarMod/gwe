@@ -293,6 +293,20 @@ pub enum Format {
     Depth16Unorm,
     Depth24Plus,
     Depth32Float,
+    // --- block-compressed (BC) formats (DDS DXT1/DXT3/DXT5, ATI1/ATI2) ----
+    /// BC1 (DXT1): RGB + 1-bit punch-through alpha, 8 bytes per 4x4 block.
+    Bc1RgbaUnorm,
+    Bc1RgbaUnormSrgb,
+    /// BC2 (DXT3): RGBA with explicit 4-bit alpha, 16 bytes per 4x4 block.
+    Bc2RgbaUnorm,
+    Bc2RgbaUnormSrgb,
+    /// BC3 (DXT5): RGBA with interpolated alpha, 16 bytes per 4x4 block.
+    Bc3RgbaUnorm,
+    Bc3RgbaUnormSrgb,
+    /// BC4 (ATI1): single channel, 8 bytes per 4x4 block.
+    Bc4Unorm,
+    /// BC5 (ATI2): two channels (RG), 16 bytes per 4x4 block.
+    Bc5Unorm,
 }
 
 impl Format {
@@ -303,6 +317,38 @@ impl Format {
         )
     }
 
+    /// `true` for block-compressed formats (4x4 texel blocks, see
+    /// [`Format::block_bytes`]).
+    pub fn is_block_compressed(self) -> bool {
+        matches!(
+            self,
+            Format::Bc1RgbaUnorm
+                | Format::Bc1RgbaUnormSrgb
+                | Format::Bc2RgbaUnorm
+                | Format::Bc2RgbaUnormSrgb
+                | Format::Bc3RgbaUnorm
+                | Format::Bc3RgbaUnormSrgb
+                | Format::Bc4Unorm
+                | Format::Bc5Unorm
+        )
+    }
+
+    /// Bytes of one 4x4 block for the compressed formats, `None` otherwise.
+    pub fn block_bytes(self) -> Option<u32> {
+        match self {
+            Format::Bc1RgbaUnorm | Format::Bc1RgbaUnormSrgb | Format::Bc4Unorm => Some(8),
+            Format::Bc2RgbaUnorm
+            | Format::Bc2RgbaUnormSrgb
+            | Format::Bc3RgbaUnorm
+            | Format::Bc3RgbaUnormSrgb
+            | Format::Bc5Unorm => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Bytes per texel for the uncompressed formats (`0` for block-compressed
+    /// formats: use [`Format::block_bytes`] / [`Format::row_bytes`] /
+    /// [`Format::level_size`] for those).
     pub fn bytes_per_pixel(self) -> u32 {
         match self {
             Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb => 4,
@@ -311,7 +357,43 @@ impl Format {
             Format::Depth16Unorm => 2,
             Format::Depth24Plus => 4,
             Format::Depth32Float => 4,
+            Format::Bc1RgbaUnorm
+            | Format::Bc1RgbaUnormSrgb
+            | Format::Bc2RgbaUnorm
+            | Format::Bc2RgbaUnormSrgb
+            | Format::Bc3RgbaUnorm
+            | Format::Bc3RgbaUnormSrgb
+            | Format::Bc4Unorm
+            | Format::Bc5Unorm => 0,
         }
+    }
+
+    /// Number of rows of one mip level of the given height: blocks of 4 for
+    /// compressed formats, texels otherwise.
+    pub fn rows(self, height: u32) -> u32 {
+        if self.is_block_compressed() {
+            (height.max(1)).div_ceil(4)
+        } else {
+            height.max(1)
+        }
+    }
+
+    /// Bytes of one row of one mip level of the given width: `blocks_x *
+    /// block_bytes` for compressed formats, `width * bytes_per_pixel`
+    /// otherwise.
+    pub fn row_bytes(self, width: u32) -> u64 {
+        let w = width.max(1) as u64;
+        match self.block_bytes() {
+            Some(bb) => w.div_ceil(4) * bb as u64,
+            None => w * self.bytes_per_pixel() as u64,
+        }
+    }
+
+    /// Tightly packed byte size of one mip level of the given dimensions
+    /// (compressed formats: `blocks_x * blocks_y * block_bytes`, the padding
+    /// of the last partial row of blocks is not included twice).
+    pub fn level_size(self, width: u32, height: u32) -> u64 {
+        self.row_bytes(width) * self.rows(height) as u64
     }
 }
 
@@ -554,6 +636,8 @@ pub struct Capabilities {
     pub gpu_timestamps: bool,
     /// Max colour attachments per render pass.
     pub max_color_attachments: u32,
+    /// Block-compressed texture formats (BC1..BC5) are supported.
+    pub bc_textures: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -642,6 +726,12 @@ pub struct SamplerDesc {
     pub label: String,
     pub mag_filter: FilterMode,
     pub min_filter: FilterMode,
+    /// Filtering between mip levels (ignored for single-level textures).
+    pub mipmap_filter: FilterMode,
+    /// Requested anisotropic filtering level (`None` or `Some(1)` = off).
+    /// Adapters clamp it to what they support (and disable it when a filter
+    /// mode is not linear).
+    pub anisotropy: Option<u8>,
     pub address_u: AddressMode,
     pub address_v: AddressMode,
     pub address_w: AddressMode,
@@ -653,11 +743,27 @@ impl Default for SamplerDesc {
             label: "sampler".to_string(),
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
+            // Preserves the historical behaviour (wgpu default) for callers
+            // that do not ask for mip filtering explicitly.
+            mipmap_filter: FilterMode::Nearest,
+            anisotropy: None,
             address_u: AddressMode::ClampToEdge,
             address_v: AddressMode::ClampToEdge,
             address_w: AddressMode::ClampToEdge,
         }
     }
+}
+
+/// One mip level passed to [`Device::create_texture_with_mips`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextureMipData<'a> {
+    /// Mip level (`0` = base image).
+    pub level: u32,
+    /// Dimensions of this level (halved per level from the base size).
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed level payload (block rows for compressed formats).
+    pub data: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
@@ -875,12 +981,36 @@ pub trait Device: Send + Sync {
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError>;
     /// Creates a texture and uploads tightly packed `data` (row-major, bpp of
-    /// the format). Requires `COPY_DST | TEXTURE_BINDING` in the descriptor.
+    /// the format; block rows for compressed formats). Requires `COPY_DST |
+    /// TEXTURE_BINDING` in the descriptor. Only mip level 0 is uploaded.
     fn create_texture_with_data(
         &self,
         desc: &TextureDesc,
         data: &[u8],
     ) -> Result<TextureResource, RhiError>;
+    /// Creates a texture and uploads one slice per mip level (`level` 0 is the
+    /// base image; block-compressed formats take tightly packed block rows).
+    /// `desc.mip_levels` must cover every uploaded level. Levels without a
+    /// slice stay zero-initialised.
+    ///
+    /// The default implementation delegates single-level uploads to
+    /// [`Device::create_texture_with_data`]; adapters override it to upload
+    /// full mip chains.
+    fn create_texture_with_mips(
+        &self,
+        desc: &TextureDesc,
+        mips: &[TextureMipData<'_>],
+    ) -> Result<TextureResource, RhiError> {
+        if desc.mip_levels > 1 || mips.len() > 1 {
+            return Err(RhiError::Unsupported(
+                "multi-mip texture upload is not supported by this adapter".to_string(),
+            ));
+        }
+        match mips.first() {
+            Some(m) => self.create_texture_with_data(desc, m.data),
+            None => self.create_texture(desc),
+        }
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError>;
     fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError>;
     fn create_bind_group_layout(
@@ -977,4 +1107,77 @@ pub trait RhiInstance: Send + Sync {
         surface: Option<&Surface>,
         desc: &DeviceDesc,
     ) -> Result<Box<dyn Device>, RhiError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_uncompressed_helpers() {
+        let f = Format::Rgba8Unorm;
+        assert!(!f.is_block_compressed());
+        assert_eq!(f.block_bytes(), None);
+        assert_eq!(f.bytes_per_pixel(), 4);
+        assert_eq!(f.rows(17), 17);
+        assert_eq!(f.row_bytes(10), 40);
+        assert_eq!(f.level_size(10, 20), 800);
+        assert_eq!(Format::R8Unorm.level_size(3, 5), 15);
+        assert_eq!(Format::Rgba16Float.row_bytes(2), 16);
+        assert_eq!(Format::Depth16Unorm.level_size(4, 4), 32);
+    }
+
+    #[test]
+    fn format_bc_helpers() {
+        for f in [
+            Format::Bc1RgbaUnorm,
+            Format::Bc1RgbaUnormSrgb,
+            Format::Bc2RgbaUnorm,
+            Format::Bc2RgbaUnormSrgb,
+            Format::Bc3RgbaUnorm,
+            Format::Bc3RgbaUnormSrgb,
+            Format::Bc4Unorm,
+            Format::Bc5Unorm,
+        ] {
+            assert!(f.is_block_compressed(), "{f:?} must be block compressed");
+            assert_eq!(f.bytes_per_pixel(), 0, "{f:?} has no per-pixel size");
+        }
+        assert_eq!(Format::Bc1RgbaUnorm.block_bytes(), Some(8));
+        assert_eq!(Format::Bc4Unorm.block_bytes(), Some(8));
+        assert_eq!(Format::Bc2RgbaUnorm.block_bytes(), Some(16));
+        assert_eq!(Format::Bc3RgbaUnorm.block_bytes(), Some(16));
+        assert_eq!(Format::Bc5Unorm.block_bytes(), Some(16));
+
+        // 1024x1024 BC1: 256x256 blocks * 8 bytes = 512 KiB.
+        let bc1 = Format::Bc1RgbaUnorm;
+        assert_eq!(bc1.rows(1024), 256);
+        assert_eq!(bc1.row_bytes(1024), 256 * 8);
+        assert_eq!(bc1.level_size(1024, 1024), 512 * 1024);
+        // Partial blocks round up: 10x6 -> 3x2 blocks.
+        assert_eq!(bc1.rows(6), 2);
+        assert_eq!(bc1.row_bytes(10), 3 * 8);
+        assert_eq!(bc1.level_size(10, 6), 3 * 2 * 8);
+        // 1x1 mip still occupies one full block.
+        assert_eq!(bc1.level_size(1, 1), 8);
+        assert_eq!(Format::Bc5Unorm.level_size(3, 3), 16);
+        // Full BC1 chain of 8x8: 32 + 8 + 8 + 8 = 56 bytes.
+        let mut total = 0u64;
+        let (mut w, mut h) = (8u32, 8u32);
+        for _ in 0..4 {
+            total += bc1.level_size(w, h);
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        assert_eq!(total, 56);
+    }
+
+    #[test]
+    fn sampler_desc_defaults() {
+        let d = SamplerDesc::default();
+        assert_eq!(d.mag_filter, FilterMode::Linear);
+        assert_eq!(d.min_filter, FilterMode::Linear);
+        assert_eq!(d.mipmap_filter, FilterMode::Nearest);
+        assert_eq!(d.anisotropy, None);
+        assert_eq!(d.address_u, AddressMode::ClampToEdge);
+    }
 }

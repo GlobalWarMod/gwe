@@ -15,7 +15,7 @@ use rhi::{
     DepthStencilDesc, Device, DeviceDesc, FinishedCommands, IndexFormat, LoadOpColor, LoadOpDepth,
     PipelineDesc, RenderPassDesc, RenderPassEncoder, RenderPipeline, RhiError, RhiInstance, Sampler,
     SamplerDesc, Shader, ShaderDesc, ShaderSource, ShaderStages, StoreOp, Surface, SurfaceFrame,
-    Texture, TextureData, TextureDesc, TextureResource, TextureUsage, TextureView,
+    Texture, TextureData, TextureDesc, TextureMipData, TextureResource, TextureUsage, TextureView,
 };
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,14 @@ fn to_wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
         rhi::Format::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
         rhi::Format::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
         rhi::Format::Depth32Float => wgpu::TextureFormat::Depth32Float,
+        rhi::Format::Bc1RgbaUnorm => wgpu::TextureFormat::Bc1RgbaUnorm,
+        rhi::Format::Bc1RgbaUnormSrgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        rhi::Format::Bc2RgbaUnorm => wgpu::TextureFormat::Bc2RgbaUnorm,
+        rhi::Format::Bc2RgbaUnormSrgb => wgpu::TextureFormat::Bc2RgbaUnormSrgb,
+        rhi::Format::Bc3RgbaUnorm => wgpu::TextureFormat::Bc3RgbaUnorm,
+        rhi::Format::Bc3RgbaUnormSrgb => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+        rhi::Format::Bc4Unorm => wgpu::TextureFormat::Bc4RUnorm,
+        rhi::Format::Bc5Unorm => wgpu::TextureFormat::Bc5RgUnorm,
     }
 }
 
@@ -51,6 +59,14 @@ fn from_wgpu_format(f: wgpu::TextureFormat) -> Option<rhi::Format> {
         wgpu::TextureFormat::Depth16Unorm => rhi::Format::Depth16Unorm,
         wgpu::TextureFormat::Depth24Plus => rhi::Format::Depth24Plus,
         wgpu::TextureFormat::Depth32Float => rhi::Format::Depth32Float,
+        wgpu::TextureFormat::Bc1RgbaUnorm => rhi::Format::Bc1RgbaUnorm,
+        wgpu::TextureFormat::Bc1RgbaUnormSrgb => rhi::Format::Bc1RgbaUnormSrgb,
+        wgpu::TextureFormat::Bc2RgbaUnorm => rhi::Format::Bc2RgbaUnorm,
+        wgpu::TextureFormat::Bc2RgbaUnormSrgb => rhi::Format::Bc2RgbaUnormSrgb,
+        wgpu::TextureFormat::Bc3RgbaUnorm => rhi::Format::Bc3RgbaUnorm,
+        wgpu::TextureFormat::Bc3RgbaUnormSrgb => rhi::Format::Bc3RgbaUnormSrgb,
+        wgpu::TextureFormat::Bc4RUnorm => rhi::Format::Bc4Unorm,
+        wgpu::TextureFormat::Bc5RgUnorm => rhi::Format::Bc5Unorm,
         _ => return None,
     })
 }
@@ -112,6 +128,13 @@ fn to_wgpu_filter(f: rhi::FilterMode) -> wgpu::FilterMode {
     match f {
         rhi::FilterMode::Nearest => wgpu::FilterMode::Nearest,
         rhi::FilterMode::Linear => wgpu::FilterMode::Linear,
+    }
+}
+
+fn to_wgpu_mipmap_filter(f: rhi::FilterMode) -> wgpu::MipmapFilterMode {
+    match f {
+        rhi::FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+        rhi::FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
     }
 }
 
@@ -320,6 +343,11 @@ impl RhiInstance for WgpuInstance {
             required_features |=
                 wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         }
+        // Block-compressed (BC1..BC5) material textures need this feature.
+        let bc_textures = features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        if bc_textures {
+            required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(desc.label.as_str()),
             required_features,
@@ -343,6 +371,7 @@ impl RhiInstance for WgpuInstance {
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             gpu_timestamps,
             max_color_attachments: limits.max_color_attachments,
+            bc_textures,
         };
         let adapter_info = AdapterInfo {
             name: info.name.clone(),
@@ -452,8 +481,7 @@ impl Device for WgpuDevice {
         desc: &TextureDesc,
         data: &[u8],
     ) -> Result<TextureResource, RhiError> {
-        let bpp = desc.format.bytes_per_pixel();
-        let expected = (desc.width * desc.height * bpp) as usize;
+        let expected = desc.format.level_size(desc.width, desc.height) as usize;
         if data.len() < expected {
             return Err(RhiError::Backend(format!(
                 "texture data too small: {} < {}",
@@ -461,34 +489,98 @@ impl Device for WgpuDevice {
                 expected
             )));
         }
+        let mip = TextureMipData {
+            level: 0,
+            width: desc.width,
+            height: desc.height,
+            data: &data[..expected],
+        };
+        self.create_texture_with_mips(desc, &[mip])
+    }
+
+    fn create_texture_with_mips(
+        &self,
+        desc: &TextureDesc,
+        mips: &[TextureMipData<'_>],
+    ) -> Result<TextureResource, RhiError> {
         let handle = self.make_texture(desc)?;
         let wt = handle
             .texture()
             .backend::<WgpuTexture>()
             .expect("texture from another adapter");
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &wt.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data[..expected],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(desc.width * bpp),
-                rows_per_image: Some(desc.height),
-            },
-            wgpu::Extent3d {
-                width: desc.width,
-                height: desc.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let compressed = desc.format.is_block_compressed();
+        let block_bytes = desc.format.block_bytes().unwrap_or(0);
+        for m in mips {
+            let exp_w = (desc.width >> m.level).max(1);
+            let exp_h = (desc.height >> m.level).max(1);
+            if m.level >= desc.mip_levels.max(1) || m.width != exp_w || m.height != exp_h {
+                return Err(RhiError::Backend(format!(
+                    "mip {} of {}x{} has size {}x{} (expected {}x{} at level {})",
+                    m.level,
+                    desc.width,
+                    desc.height,
+                    m.width,
+                    m.height,
+                    exp_w,
+                    exp_h,
+                    m.level
+                )));
+            }
+            let expected = desc.format.level_size(m.width, m.height) as usize;
+            if m.data.len() < expected {
+                return Err(RhiError::Backend(format!(
+                    "mip {} data too small: {} < {}",
+                    m.level,
+                    m.data.len(),
+                    expected
+                )));
+            }
+            // BC formats are copied in whole 4x4 blocks: the copy box is the
+            // physical (block-aligned) mip size and the row pitch is the
+            // number of block columns times the block size.
+            let (copy_w, copy_h, bytes_per_row, rows) = if compressed {
+                let bx = m.width.max(1).div_ceil(4);
+                let by = m.height.max(1).div_ceil(4);
+                (bx * 4, by * 4, bx * block_bytes, by)
+            } else {
+                let bpp = desc.format.bytes_per_pixel();
+                (m.width, m.height, m.width * bpp, m.height)
+            };
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &wt.texture,
+                    mip_level: m.level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &m.data[..expected],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(rows),
+                },
+                wgpu::Extent3d {
+                    width: copy_w,
+                    height: copy_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         Ok(handle)
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError> {
+        // Anisotropy needs every filter linear; the backend clamps the
+        // requested factor to what the hardware supports (1..=16 in wgpu).
+        let requested = desc.anisotropy.unwrap_or(1).max(1);
+        let all_linear = desc.mag_filter == rhi::FilterMode::Linear
+            && desc.min_filter == rhi::FilterMode::Linear
+            && desc.mipmap_filter == rhi::FilterMode::Linear;
+        let anisotropy_clamp = if requested > 1 && all_linear {
+            requested.min(16) as u16
+        } else {
+            1
+        };
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some(desc.label.as_str()),
             address_mode_u: to_wgpu_address(desc.address_u),
@@ -496,7 +588,8 @@ impl Device for WgpuDevice {
             address_mode_w: to_wgpu_address(desc.address_w),
             mag_filter: to_wgpu_filter(desc.mag_filter),
             min_filter: to_wgpu_filter(desc.min_filter),
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mipmap_filter: to_wgpu_mipmap_filter(desc.mipmap_filter),
+            anisotropy_clamp,
             ..Default::default()
         });
         Ok(Sampler::new(WgpuSampler(sampler)))
@@ -801,10 +894,18 @@ impl Device for WgpuDevice {
         let wt = texture
             .backend::<WgpuTexture>()
             .ok_or_else(|| RhiError::Backend("texture from another adapter".into()))?;
-        let bpp = wt.format.bytes_per_pixel();
-        let row_bytes = wt.width * bpp;
+        let compressed = wt.format.is_block_compressed();
+        let (copy_w, copy_h, row_bytes, rows) = if compressed {
+            let bb = wt.format.block_bytes().unwrap_or(0);
+            let bx = wt.width.max(1).div_ceil(4);
+            let by = wt.height.max(1).div_ceil(4);
+            (bx * 4, by * 4, bx * bb, by)
+        } else {
+            let bpp = wt.format.bytes_per_pixel();
+            (wt.width, wt.height, wt.width * bpp, wt.height)
+        };
         let padded_row = align_up(row_bytes, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging_size = (padded_row as u64) * (wt.height as u64);
+        let staging_size = (padded_row as u64) * (rows as u64);
 
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gwe-readback"),
@@ -829,12 +930,12 @@ impl Device for WgpuDevice {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(wt.height),
+                    rows_per_image: Some(rows),
                 },
             },
             wgpu::Extent3d {
-                width: wt.width,
-                height: wt.height,
+                width: copy_w,
+                height: copy_h,
                 depth_or_array_layers: 1,
             },
         );
@@ -854,8 +955,8 @@ impl Device for WgpuDevice {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| err("get_mapped_range", e))?;
-        let mut data = vec![0u8; (row_bytes as usize) * (wt.height as usize)];
-        for y in 0..wt.height as usize {
+        let mut data = vec![0u8; (row_bytes as usize) * (rows as usize)];
+        for y in 0..rows as usize {
             let src = y * padded_row as usize;
             let dst = y * row_bytes as usize;
             data[dst..dst + row_bytes as usize]
@@ -1320,5 +1421,325 @@ impl RenderPassEncoder for WgpuRenderPass<'_> {
         instances: std::ops::Range<u32>,
     ) {
         self.pass.draw_indexed(indices, base_vertex, instances);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_rhi as rhi;
+
+    const SAMPLE_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let xy = p[i];
+    var out: VsOut;
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = vec2<f32>(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Left half: full base image at lod 0. Right half: mip 1 at the centre.
+    let right = in.pos.x >= 4.0;
+    let uv = select(
+        vec2<f32>(fract(in.pos.x / 4.0), fract(in.pos.y / 4.0)),
+        vec2<f32>(0.5, 0.5),
+        right,
+    );
+    let lod = select(0.0, 1.0, right);
+    return textureSampleLevel(tex, samp, uv, lod);
+}
+"#;
+
+    fn test_device() -> Option<Arc<dyn rhi::Device>> {
+        let instance = WgpuInstance::new().ok()?;
+        let device: Arc<dyn rhi::Device> = Arc::from(instance.open_device(None, &rhi::DeviceDesc::default()).ok()?);
+        if !device.capabilities().bc_textures {
+            eprintln!("adapter does not support BC textures; skipping");
+            return None;
+        }
+        Some(device)
+    }
+
+    fn bc1_solid(rgb: u16) -> [u8; 8] {
+        let c = rgb.to_le_bytes();
+        [c[0], c[1], c[0], c[1], 0, 0, 0, 0]
+    }
+
+    fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+        (((r as u16 >> 3) & 0x1f) << 11) | (((g as u16 >> 2) & 0x3f) << 5) | ((b as u16 >> 3) & 0x1f)
+    }
+
+    fn bc3_solid(rgb: u16, alpha: u8) -> [u8; 16] {
+        let c = rgb.to_le_bytes();
+        let mut out = [0u8; 16];
+        out[0] = alpha;
+        out[1] = alpha;
+        out[8] = c[0];
+        out[9] = c[1];
+        out[10] = c[0];
+        out[11] = c[1];
+        out
+    }
+
+    /// Renders the sample shader sampling `texture` at lod 0 (left 4x4) and
+    /// lod 1 (right 4x4) into an 8x8 RGBA8 target and returns its pixels.
+    fn render_probe(
+        device: &dyn rhi::Device,
+        texture: &rhi::TextureResource,
+    ) -> Result<Vec<u8>, rhi::RhiError> {
+        let target = device.create_texture(&rhi::TextureDesc {
+            label: "bc-test-target".into(),
+            width: 8,
+            height: 8,
+            format: rhi::Format::Rgba8Unorm,
+            usage: rhi::TextureUsage::RENDER_ATTACHMENT | rhi::TextureUsage::COPY_SRC,
+            sample_count: 1,
+            mip_levels: 1,
+        })?;
+        let shader = device.create_shader(&rhi::ShaderDesc {
+            label: "bc-test".into(),
+            source: rhi::ShaderSource::Wgsl(SAMPLE_WGSL.to_string()),
+        })?;
+        let layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDesc {
+            label: "bc-test-bgl".into(),
+            entries: vec![
+                rhi::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: rhi::ShaderStages::FRAGMENT,
+                    ty: rhi::BindingType::Texture2D,
+                },
+                rhi::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: rhi::ShaderStages::FRAGMENT,
+                    ty: rhi::BindingType::SamplerFiltering,
+                },
+            ],
+        })?;
+        let sampler = device.create_sampler(&rhi::SamplerDesc {
+            label: "bc-test-sampler".into(),
+            mag_filter: rhi::FilterMode::Linear,
+            min_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            anisotropy: None,
+            address_u: rhi::AddressMode::ClampToEdge,
+            address_v: rhi::AddressMode::ClampToEdge,
+            address_w: rhi::AddressMode::ClampToEdge,
+        })?;
+        let bind_group = device.create_bind_group(&rhi::BindGroupDesc {
+            label: "bc-test-bg".into(),
+            layout: layout.clone(),
+            entries: vec![
+                rhi::BindGroupEntry {
+                    binding: 0,
+                    resource: rhi::BindingResource::Texture(texture.clone()),
+                },
+                rhi::BindGroupEntry {
+                    binding: 1,
+                    resource: rhi::BindingResource::Sampler(sampler),
+                },
+            ],
+        })?;
+        let pipeline = device.create_pipeline(&rhi::PipelineDesc {
+            label: "bc-test-pipeline".into(),
+            layout: vec![layout],
+            vertex: rhi::VertexState {
+                shader: shader.clone(),
+                entry_point: "vs_main".into(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(rhi::FragmentState {
+                shader,
+                entry_point: "fs_main".into(),
+                targets: vec![rhi::ColorTargetState {
+                    format: rhi::Format::Rgba8Unorm,
+                    blend: rhi::BlendMode::Replace,
+                }],
+            }),
+            primitive: rhi::PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: rhi::CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        })?;
+        let mut encoder = device.begin_encoder("bc-test")?;
+        let pass_desc = rhi::RenderPassDesc {
+            label: "bc-test-pass",
+            colors: vec![rhi::ColorAttachment {
+                view: target.view(),
+                load: rhi::LoadOpColor::Clear(rhi::Color::rgb(0.0, 0.0, 0.0)),
+                store: rhi::StoreOp::Store,
+            }],
+            depth: None,
+        };
+        encoder.begin_render_pass(&pass_desc, &mut |pass| {
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        });
+        device.submit(vec![encoder.finish()?])?;
+        device.poll(true);
+        let data = device.read_texture(target.texture())?;
+        Ok(data.data)
+    }
+
+    fn px(data: &[u8], x: usize, y: usize, width: usize) -> [u8; 4] {
+        let o = (y * width + x) * 4;
+        [data[o], data[o + 1], data[o + 2], data[o + 3]]
+    }
+
+    fn near(actual: [u8; 4], expected: [u8; 4]) -> bool {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, e)| (*a as i32 - *e as i32).abs() <= 2)
+    }
+
+    #[test]
+    fn bc1_mip_chain_samples_on_gpu() {
+        let Some(device) = test_device() else { return };
+        let red = rgb565(255, 0, 0);
+        let blue = rgb565(0, 0, 255);
+        let green = rgb565(0, 255, 0);
+        let white = rgb565(255, 255, 255);
+        let magenta = rgb565(255, 0, 255);
+        // 8x8 base: four 4x4 solid blocks (R B / G W), mip 1: solid magenta.
+        let mut base = Vec::new();
+        base.extend_from_slice(&bc1_solid(red));
+        base.extend_from_slice(&bc1_solid(blue));
+        base.extend_from_slice(&bc1_solid(green));
+        base.extend_from_slice(&bc1_solid(white));
+        let mip1 = bc1_solid(magenta);
+        let desc = rhi::TextureDesc {
+            label: "bc1".into(),
+            width: 8,
+            height: 8,
+            format: rhi::Format::Bc1RgbaUnorm,
+            usage: rhi::TextureUsage::TEXTURE_BINDING
+                | rhi::TextureUsage::COPY_DST
+                | rhi::TextureUsage::COPY_SRC,
+            sample_count: 1,
+            mip_levels: 2,
+        };
+        let tex = device
+            .create_texture_with_mips(
+                &desc,
+                &[
+                    rhi::TextureMipData {
+                        level: 0,
+                        width: 8,
+                        height: 8,
+                        data: &base,
+                    },
+                    rhi::TextureMipData {
+                        level: 1,
+                        width: 4,
+                        height: 4,
+                        data: &mip1,
+                    },
+                ],
+            )
+            .expect("create BC1 texture with mips");
+        // Raw block readback (base level) equals the uploaded blocks.
+        let raw = device.read_texture(tex.texture()).expect("read BC1");
+        assert_eq!(raw.format, rhi::Format::Bc1RgbaUnorm);
+        assert_eq!(raw.data.len(), 32);
+        assert_eq!(&raw.data[..8], &bc1_solid(red)[..]);
+
+        let out = render_probe(&*device, &tex).expect("render probe");
+        assert_eq!(out.len(), 8 * 8 * 4);
+        assert!(near(px(&out, 0, 0, 8), [255, 0, 0, 255]), "base R: {:?}", px(&out, 0, 0, 8));
+        assert!(near(px(&out, 3, 0, 8), [0, 0, 255, 255]), "base B: {:?}", px(&out, 3, 0, 8));
+        assert!(near(px(&out, 0, 3, 8), [0, 255, 0, 255]), "base G: {:?}", px(&out, 0, 3, 8));
+        assert!(near(px(&out, 3, 3, 8), [255, 255, 255, 255]), "base W: {:?}", px(&out, 3, 3, 8));
+        for y in 0..4 {
+            for x in 4..8 {
+                assert!(
+                    near(px(&out, x, y, 8), [255, 0, 255, 255]),
+                    "mip1 at ({x},{y}): {:?}",
+                    px(&out, x, y, 8)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bc3_alpha_mip_chain_samples_on_gpu() {
+        let Some(device) = test_device() else { return };
+        let red = rgb565(255, 0, 0);
+        let blue = rgb565(0, 0, 255);
+        let base = bc3_solid(red, 128);
+        let mip1 = bc3_solid(blue, 255);
+        let desc = rhi::TextureDesc {
+            label: "bc3".into(),
+            width: 4,
+            height: 4,
+            format: rhi::Format::Bc3RgbaUnorm,
+            usage: rhi::TextureUsage::TEXTURE_BINDING | rhi::TextureUsage::COPY_DST,
+            sample_count: 1,
+            mip_levels: 2,
+        };
+        let tex = device
+            .create_texture_with_mips(
+                &desc,
+                &[
+                    rhi::TextureMipData {
+                        level: 0,
+                        width: 4,
+                        height: 4,
+                        data: &base,
+                    },
+                    rhi::TextureMipData {
+                        level: 1,
+                        width: 2,
+                        height: 2,
+                        data: &mip1,
+                    },
+                ],
+            )
+            .expect("create BC3 texture with mips");
+        let out = render_probe(&*device, &tex).expect("render probe");
+        assert!(near(px(&out, 0, 0, 8), [255, 0, 0, 128]), "base: {:?}", px(&out, 0, 0, 8));
+        assert!(near(px(&out, 3, 3, 8), [255, 0, 0, 128]), "base: {:?}", px(&out, 3, 3, 8));
+        for y in 0..4 {
+            for x in 4..8 {
+                assert!(
+                    near(px(&out, x, y, 8), [0, 0, 255, 255]),
+                    "mip1 at ({x},{y}): {:?}",
+                    px(&out, x, y, 8)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bc_format_mapping_roundtrip() {
+        for f in [
+            rhi::Format::Bc1RgbaUnorm,
+            rhi::Format::Bc1RgbaUnormSrgb,
+            rhi::Format::Bc2RgbaUnorm,
+            rhi::Format::Bc2RgbaUnormSrgb,
+            rhi::Format::Bc3RgbaUnorm,
+            rhi::Format::Bc3RgbaUnormSrgb,
+            rhi::Format::Bc4Unorm,
+            rhi::Format::Bc5Unorm,
+        ] {
+            assert_eq!(from_wgpu_format(to_wgpu_format(f)), Some(f), "{f:?}");
+        }
     }
 }

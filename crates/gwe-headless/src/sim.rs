@@ -655,6 +655,12 @@ pub struct WorldSim {
     /// `goal_reached` events collected by the commit phase of this tick
     /// (`(agent index, goal label)`), forwarded to Lua after the tick.
     goal_events: Vec<(u64, &'static str)>,
+    /// Asset root of the loaded level (`SimConfig::root`), for snapshot headers.
+    config_root: String,
+    /// Level name of the loaded level (`SimConfig::level`), for snapshot compatibility checks.
+    config_level: String,
+    /// Lua VFS root override (`SimConfig::lua_root`), used to re-open the module on load.
+    config_lua_root: Option<String>,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1121,6 +1127,9 @@ impl WorldSim {
             alife_online: Vec::new(),
             lua,
             goal_events: Vec::new(),
+            config_root: config.root.clone(),
+            config_level: config.level.clone(),
+            config_lua_root: config.lua_root.clone(),
         })
     }
 
@@ -2528,6 +2537,9 @@ impl WorldSim {
     }
 
 }
+#[path = "sim_snapshot.rs"]
+mod sim_snapshot;
+
 #[cfg(test)]
 mod tests {
     use super::*;

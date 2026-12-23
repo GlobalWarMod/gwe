@@ -289,6 +289,134 @@ fn build_screen(theme: Theme) -> UiTree {
 
     tree
 }
+fn build_widgets_screen(theme: Theme) -> (UiTree, NodeId, NodeId, u64) {
+    let tokens = theme.tokens.clone();
+    let mut tree = UiTree::new(theme);
+    let root = tree.root();
+
+    let panel = tree.view(
+        root,
+        NodeProps::new()
+            .anchor(Anchor::center())
+            .size(Dimension::pct(75.0), Dimension::pct(85.0))
+            .column()
+            .gap(8.0)
+            .padding(12.0)
+            .background(tokens.surface)
+            .border(tokens.border, 1.0)
+            .radius(tokens.radius_large),
+    );
+    let tabs = tree.tabs(
+        panel,
+        TabsData::new(
+            vec![
+                "General".into(),
+                "Video".into(),
+                "Audio".into(),
+                "Controls".into(),
+                "Addons".into(),
+            ],
+            1,
+        ),
+        NodeProps::new().width(Dimension::pct(100.0)),
+    );
+    let _ = tabs;
+    // Toolbar row: checkboxes + slider + buttons.
+    let toolbar = tree.view(
+        panel,
+        NodeProps::new().row().gap(10.0).height(Dimension::dp(32.0)),
+    );
+    for i in 0..3 {
+        tree.checkbox(
+            toolbar,
+            CheckboxData::new(format!("Option {}", i + 1), i % 2 == 0),
+            NodeProps::new().height(Dimension::dp(24.0)),
+        );
+    }
+    let slider = tree.slider(
+        toolbar,
+        SliderData::new(0.0, 100.0, 65.0).step(5.0),
+        NodeProps::new()
+            .height(Dimension::dp(28.0))
+            .width(Dimension::dp(220.0)),
+    );
+    tree.spacer(toolbar, NodeProps::new().grow(1.0));
+    let action_btn = tree.button(
+        toolbar,
+        "Apply",
+        NodeProps::new()
+            .font_size(14.0)
+            .size(Dimension::dp(110.0), Dimension::dp(30.0)),
+    );
+    // Wide slider.
+    tree.slider(
+        panel,
+        SliderData::new(0.0, 1.0, 0.35),
+        NodeProps::new().height(Dimension::dp(26.0)),
+    );
+    // Virtual list with 1000 rows, 400dp tall viewport, 24dp rows (17 visible).
+    let items: Vec<String> = (0..1000).map(|i| format!("List item {}", i + 1)).collect();
+    let list = tree.virtual_list(
+        panel,
+        VirtualListData::new(items, 24.0).font_size(13.0),
+        NodeProps::new()
+            .width(Dimension::pct(100.0))
+            .height(Dimension::dp(400.0)),
+    );
+    // Settings grid: 8 columns x 12 rows of small cells (icon + label).
+    let grid = tree.view(
+        panel,
+        NodeProps::new()
+            .grow(1.0)
+            .grid(
+                (0..8).map(|_| Dimension::pct(12.5)).collect(),
+                (0..12).map(|_| Dimension::dp(22.0)).collect(),
+            )
+            .gap(4.0),
+    );
+    let mut cells = 0u64;
+    for i in 0..96 {
+        let cell = tree.view(
+            grid,
+            NodeProps::new()
+                .row()
+                .gap(4.0)
+                .padding_xy(4.0, 2.0)
+                .size(Dimension::pct(100.0), Dimension::dp(22.0))
+                .background(tokens.surface_alt)
+                .radius(2.0),
+        );
+        tree.text(
+            cell,
+            format!("S{}", i + 1),
+            NodeProps::new()
+                .font_size(11.0)
+                .text_color(tokens.text_muted),
+        );
+        cells += 1;
+    }
+    let footer = tree.view(panel, NodeProps::new().row().gap(8.0));
+    tree.button(
+        footer,
+        "Reset",
+        NodeProps::new().height(Dimension::dp(32.0)),
+    );
+    tree.spacer(footer, NodeProps::new().grow(1.0));
+    tree.button(
+        footer,
+        "Close",
+        NodeProps::new().height(Dimension::dp(32.0)),
+    );
+    tree.tooltip(
+        action_btn,
+        TooltipData::new("Apply settings").visible(true),
+        NodeProps::new()
+            .anchor(Anchor::bottom_left().with_offset(0.0, 4.0))
+            .width(Dimension::dp(140.0)),
+    );
+    (tree, list, slider, cells)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut book = FontBook::new();
@@ -513,6 +641,262 @@ fn main() {
         "total allocations during run: {} ({} bytes)",
         total_allocs, total_bytes
     );
+
+    // ---- Wave 9 (UI-3) widgets screen: tabs + sliders + checkboxes +
+    // virtual list (1000 rows) + 96-cell grid + tooltip ----
+    let mut theme_w = Theme::default();
+    theme_w.tokens.font_family = "DroidSans".to_string();
+    let (mut wtree, wlist, wslider, wcells) = build_widgets_screen(theme_w);
+    let mut wengine = LayoutEngine::new();
+    let mut wshaper = TextShaper::new({
+        let mut b = FontBook::new();
+        b.add("DroidSans", FONT_BYTES.to_vec());
+        b
+    });
+    let mut wlist_draw = UiDrawList::new();
+    let wnodes = wtree.len();
+    println!(
+        "widgets screen: {} nodes ({} grid cells, virtual list 1000 rows, 2 sliders, 3 checkboxes, tabs, tooltip)",
+        wnodes, wcells
+    );
+    let mut wrecords: Vec<String> = Vec::new();
+    for viewport in viewports {
+        wengine.invalidate();
+        let t0 = Instant::now();
+        {
+            let _ = wengine.layout(&wtree, &mut wshaper, viewport, 1.0);
+        }
+        let cold_layout_us = t0.elapsed().as_secs_f64() * 1e6;
+        let hit_iters = 100u32;
+        let t1 = Instant::now();
+        for _ in 0..hit_iters {
+            let _ = wengine.layout(&wtree, &mut wshaper, viewport, 1.0);
+        }
+        let hit_us = t1.elapsed().as_secs_f64() * 1e6 / hit_iters as f64;
+        let layout = wengine.layout(&wtree, &mut wshaper, viewport, 1.0).clone();
+
+        let mut visible_nodes = 0usize;
+        for node in wtree.nodes() {
+            if layout.is_visible(node.id) {
+                visible_nodes += 1;
+                let r = layout.rect(node.id);
+                assert!(r.is_finite(), "non-finite rect for {:?}", node.id);
+            }
+        }
+        let list_rect = layout.rect(wlist);
+        let m = wtree
+            .node(wlist)
+            .virtual_list()
+            .unwrap()
+            .metrics(list_rect, layout.scale.scale);
+        let rows_visible = m.last_row - m.first_row;
+
+        // Cold draw list build (first at this viewport: shapes visible rows).
+        let allocs0 = ALLOCS.load(Ordering::Relaxed);
+        let t2 = Instant::now();
+        wlist_draw.build_into(&wtree, &layout, &mut wshaper);
+        let cold_draw_us = t2.elapsed().as_secs_f64() * 1e6;
+        let cold_allocs = ALLOCS.load(Ordering::Relaxed) - allocs0;
+        let verts = wlist_draw.vertex_count();
+        let indices = wlist_draw.index_count();
+        let tex_batches = wlist_draw.texture_batch_count();
+        let text_batches = wlist_draw.text_batch_count();
+        let quads = wlist_draw.quad_count;
+        let glyphs = wlist_draw.glyph_quads;
+        let clips = wlist_draw.clip_count();
+
+        // Warm rebuilds: timing + allocations (must be 0).
+        let warm_iters = 50u32;
+        let allocs1 = ALLOCS.load(Ordering::Relaxed);
+        let t3 = Instant::now();
+        for _ in 0..warm_iters {
+            wlist_draw.build_into(&wtree, &layout, &mut wshaper);
+        }
+        let warm_draw_us = t3.elapsed().as_secs_f64() * 1e6 / warm_iters as f64;
+        let warm_allocs = ALLOCS.load(Ordering::Relaxed) - allocs1;
+        assert_eq!(
+            (wlist_draw.vertex_count(), wlist_draw.index_count()),
+            (verts, indices)
+        );
+
+        // Cached rebuild: second call must be a no-op (~0 us).
+        assert!(wlist_draw.build_cached(&wtree, &layout, &mut wshaper));
+        let cache_iters = 100u32;
+        let t4 = Instant::now();
+        for _ in 0..cache_iters {
+            let _ = wlist_draw.build_cached(&wtree, &layout, &mut wshaper);
+        }
+        let cache_hit_us = t4.elapsed().as_secs_f64() * 1e6 / cache_iters as f64;
+
+        // Warm layout recompute (taffy rebuild with warm text shape cache),
+        // averaged over 20 invalidate+layout rounds to smooth scheduling noise.
+        let warm_layout_iters = 20u32;
+        let t5 = Instant::now();
+        for _ in 0..warm_layout_iters {
+            wengine.invalidate();
+            let _ = wengine.layout(&wtree, &mut wshaper, viewport, 1.0);
+        }
+        let warm_layout_us = t5.elapsed().as_secs_f64() * 1e6 / warm_layout_iters as f64;
+
+        println!(
+            "    widgets {}x{} scale={:.3} visible={} rows={}/1000 | layout cold={:.3}ms warm={:.3}ms hit={:.3}us | draw cold={:.3}ms warm={:.3}ms cached_hit={:.3}us allocs cold={} warm={} | verts={} idx={} tex_batches={} text_batches={} clips={} quads={} glyphs={}",
+            viewport[0] as u32,
+            viewport[1] as u32,
+            layout.scale.scale,
+            visible_nodes,
+            rows_visible,
+            cold_layout_us / 1000.0,
+            warm_layout_us / 1000.0,
+            hit_us,
+            cold_draw_us / 1000.0,
+            warm_draw_us / 1000.0,
+            cache_hit_us,
+            cold_allocs,
+            warm_allocs,
+            verts,
+            indices,
+            tex_batches,
+            text_batches,
+            clips,
+            quads,
+            glyphs
+        );
+        println!(
+            "    widgets targets: layout_warm {:.3}ms <= 0.300ms: {} | draw_warm {:.3}ms <= 0.500ms: {} | warm allocs/rebuild: {} | rows drawn {} of 1000",
+            warm_layout_us / 1000.0,
+            warm_layout_us <= 300.0,
+            warm_draw_us / 1000.0,
+            warm_draw_us <= 500.0,
+            warm_allocs / warm_iters as usize,
+            rows_visible
+        );
+        wrecords.push(format!(
+            "  {{\"width\": {}, \"height\": {}, \"scale\": {:.5}, \"nodes\": {}, \"visible\": {}, \"layout_cold_us\": {:.2}, \"layout_warm_us\": {:.2}, \"layout_hit_us\": {:.4}, \"draw_cold_us\": {:.2}, \"draw_warm_us\": {:.2}, \"draw_cached_hit_us\": {:.4}, \"allocs_cold\": {}, \"allocs_warm\": {}, \"vertices\": {}, \"indices\": {}, \"texture_batches\": {}, \"text_batches\": {}, \"clips\": {}, \"quads\": {}, \"glyph_quads\": {}, \"vlist_rows_drawn\": {}}}",
+            viewport[0] as u32,
+            viewport[1] as u32,
+            layout.scale.scale,
+            wnodes,
+            visible_nodes,
+            cold_layout_us,
+            warm_layout_us,
+            hit_us,
+            cold_draw_us,
+            warm_draw_us,
+            cache_hit_us,
+            cold_allocs,
+            warm_allocs / warm_iters as usize,
+            verts,
+            indices,
+            tex_batches,
+            text_batches,
+            clips,
+            quads,
+            glyphs,
+            rows_visible
+        ));
+    }
+
+    // Virtual list scrolling: wheel to middle and to the end at 1920x1080.
+    {
+        let viewport = [1920.0f32, 1080.0];
+        let layout = wengine.layout(&wtree, &mut wshaper, viewport, 1.0).clone();
+        let lr = layout.rect(wlist);
+        let cx = lr.center()[0];
+        let cy = lr.center()[1];
+        wtree.handle_event(UiEvent::PointerMove { x: cx, y: cy }, &layout);
+        let layout = wengine.layout(&wtree, &mut wshaper, viewport, 1.0).clone();
+        let layout_count_before = wengine.layout_count;
+        let t = Instant::now();
+        wtree.handle_event(UiEvent::Wheel { delta_y: 12000.0 }, &layout);
+        let wheel_mid_us = t.elapsed().as_secs_f64() * 1e6;
+        let list_a = UiDrawList::build(&wtree, &layout, &mut wshaper);
+        let mid_off = wtree.scroll_offset(wlist).unwrap();
+        let mid_rows = {
+            let m = wtree
+                .node(wlist)
+                .virtual_list()
+                .unwrap()
+                .metrics(lr, 1.0);
+            (m.first_row, m.last_row)
+        };
+        let t = Instant::now();
+        wtree.handle_event(UiEvent::Wheel { delta_y: 1.0e6 }, &layout);
+        let wheel_end_us = t.elapsed().as_secs_f64() * 1e6;
+        let list_b = UiDrawList::build(&wtree, &layout, &mut wshaper);
+        let end_rows = {
+            let m = wtree
+                .node(wlist)
+                .virtual_list()
+                .unwrap()
+                .metrics(lr, 1.0);
+            (m.first_row, m.last_row)
+        };
+        // Layout cache must not be invalidated by virtual-list scrolling.
+        let _ = wengine.layout(&wtree, &mut wshaper, viewport, 1.0);
+        let layout_after = wengine.layout_count;
+        println!(
+            "    vlist scroll @1920x1080: mid offset={:.0}dp rows={:?} quads={} glyphs={} wheel={:.2}us | end rows={:?} quads={} glyphs={} wheel={:.2}us | layout_recomputes_from_scrolling={}",
+            mid_off,
+            mid_rows,
+            list_a.quad_count,
+            list_a.glyph_quads,
+            wheel_mid_us,
+            end_rows,
+            list_b.quad_count,
+            list_b.glyph_quads,
+            wheel_end_us,
+            layout_after - layout_count_before
+        );
+        // Slider drag check (no panic, updates value + emits action).
+        let sr = layout.rect(wslider);
+        wtree.handle_event(
+            UiEvent::PointerMove {
+                x: sr.x + sr.w * 0.5,
+                y: sr.center()[1],
+            },
+            &layout,
+        );
+        wtree.handle_event(
+            UiEvent::PointerDown {
+                button: PointerButton::Left,
+            },
+            &layout,
+        );
+        wtree.handle_event(
+            UiEvent::PointerUp {
+                button: PointerButton::Left,
+            },
+            &layout,
+        );
+        let actions = wtree.take_actions().len();
+        println!(
+            "    slider interaction: value={:.2} actions_emitted={}",
+            wtree.slider_value(wslider).unwrap_or(-1.0),
+            actions
+        );
+    }
+
+    let total_allocs_b = ALLOCS.load(Ordering::Relaxed);
+    let total_bytes_b = ALLOC_BYTES.load(Ordering::Relaxed);
+    println!(
+        "total allocations during run (incl. widgets screen): {} ({} bytes)",
+        total_allocs_b, total_bytes_b
+    );
+
+    if let Ok(dir) = std::env::var("PI_SCRATCH_DIR") {
+        let path = std::path::Path::new(&dir).join("w9_ui_widgets.json");
+        let json = format!(
+            "{{\n  \"crate\": \"gwe-ui\",\n  \"nodes\": {},\n  \"results\": [\n{}\n  ]\n}}\n",
+            wnodes,
+            wrecords.join(",\n")
+        );
+        if let Err(e) = std::fs::write(&path, json) {
+            println!("warning: cannot write {}: {}", path.display(), e);
+        } else {
+            println!("widgets dump written: {}", path.display());
+        }
+    }
+    let _ = (&mut wtree, &mut wengine);
 
     if let Ok(dir) = std::env::var("PI_SCRATCH_DIR") {
         let path = std::path::Path::new(&dir).join("w7_ui_core.json");

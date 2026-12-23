@@ -63,21 +63,193 @@ impl WorldMesh {
     }
 }
 
-/// Tightly packed RGBA8 texture uploaded together with a [`WorldMesh`].
+/// Pixel storage of a [`WorldTexture`].
+///
+/// `Rgba8` is tightly packed 4 bytes per texel; the `Bc*` variants are the
+/// block-compressed GPU formats (4x4 texel blocks, uploaded without a CPU
+/// decode — see [`WorldTextureFormat::level_size`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorldTextureFormat {
+    #[default]
+    Rgba8,
+    /// BC1 / DXT1: RGB + 1-bit alpha, 8 bytes per 4x4 block.
+    Bc1,
+    /// BC2 / DXT3: RGBA with explicit 4-bit alpha, 16 bytes per 4x4 block.
+    Bc2,
+    /// BC3 / DXT5: RGBA with interpolated alpha, 16 bytes per 4x4 block.
+    Bc3,
+    /// BC4 / ATI1: single channel, 8 bytes per 4x4 block.
+    Bc4,
+    /// BC5 / ATI2: two channels, 16 bytes per 4x4 block.
+    Bc5,
+}
+
+impl WorldTextureFormat {
+    /// `true` for the block-compressed formats.
+    pub fn is_compressed(self) -> bool {
+        self != WorldTextureFormat::Rgba8
+    }
+
+    /// Bytes per 4x4 block for the compressed formats, `None` for `Rgba8`.
+    pub fn block_bytes(self) -> Option<u32> {
+        match self {
+            WorldTextureFormat::Rgba8 => None,
+            WorldTextureFormat::Bc1 | WorldTextureFormat::Bc4 => Some(8),
+            WorldTextureFormat::Bc2 | WorldTextureFormat::Bc3 | WorldTextureFormat::Bc5 => Some(16),
+        }
+    }
+
+    /// RHI format used to upload the texture.
+    pub fn rhi_format(self) -> gwe_rhi::Format {
+        use gwe_rhi::Format;
+        match self {
+            WorldTextureFormat::Rgba8 => Format::Rgba8Unorm,
+            WorldTextureFormat::Bc1 => Format::Bc1RgbaUnorm,
+            WorldTextureFormat::Bc2 => Format::Bc2RgbaUnorm,
+            WorldTextureFormat::Bc3 => Format::Bc3RgbaUnorm,
+            WorldTextureFormat::Bc4 => Format::Bc4Unorm,
+            WorldTextureFormat::Bc5 => Format::Bc5Unorm,
+        }
+    }
+
+    /// Short name (`rgba8`, `bc1`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            WorldTextureFormat::Rgba8 => "rgba8",
+            WorldTextureFormat::Bc1 => "bc1",
+            WorldTextureFormat::Bc2 => "bc2",
+            WorldTextureFormat::Bc3 => "bc3",
+            WorldTextureFormat::Bc4 => "bc4",
+            WorldTextureFormat::Bc5 => "bc5",
+        }
+    }
+
+    /// Tightly packed byte size of one mip level of the given dimensions.
+    pub fn level_size(self, width: u32, height: u32) -> usize {
+        let w = width.max(1) as u64;
+        let h = height.max(1) as u64;
+        match self.block_bytes() {
+            Some(bb) => (w.div_ceil(4) * h.div_ceil(4) * bb as u64) as usize,
+            None => (w * h * 4) as usize,
+        }
+    }
+}
+
+/// One material texture uploaded together with a [`WorldMesh`].
+///
+/// The payload is a tightly packed mip chain: mip 0 (`width` x `height`),
+/// then the halved levels down to 1x1, in the format selected by `format`.
 #[derive(Clone, Debug, Default)]
 pub struct WorldTexture {
     pub width: u32,
     pub height: u32,
-    /// `width * height * 4` bytes, row-major, top-down.
-    pub rgba8: Vec<u8>,
+    /// Storage format of `data`.
+    pub format: WorldTextureFormat,
+    /// Number of mip levels stored in `data` (`1` = base level only).
+    pub mips: u32,
+    /// Tightly packed mip chain payload (RGBA8 rows or BC block rows).
+    pub data: Vec<u8>,
 }
 
 impl WorldTexture {
-    /// Checks that dimensions and payload size agree.
+    /// Single-level RGBA8 texture (`width * height * 4` bytes).
+    pub fn rgba8(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            format: WorldTextureFormat::Rgba8,
+            mips: 1,
+            data,
+        }
+    }
+
+    /// RGBA8 texture with a prebuilt mip chain (`data` holds every level
+    /// back to back, base level first).
+    pub fn rgba8_with_mips(width: u32, height: u32, mips: u32, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            format: WorldTextureFormat::Rgba8,
+            mips: mips.max(1),
+            data,
+        }
+    }
+
+    /// Block-compressed texture (`format` must be a `Bc*` variant) with a
+    /// prebuilt mip chain in `data` (base level first).
+    pub fn compressed(
+        width: u32,
+        height: u32,
+        format: WorldTextureFormat,
+        mips: u32,
+        data: Vec<u8>,
+    ) -> Self {
+        debug_assert!(format.is_compressed(), "not a compressed format: {format:?}");
+        Self {
+            width,
+            height,
+            format,
+            mips: mips.max(1),
+            data,
+        }
+    }
+
+    /// Number of levels a full mip chain of `width` x `height` has.
+    pub fn full_mip_count(width: u32, height: u32) -> u32 {
+        let max_dim = width.max(height).max(1);
+        32 - max_dim.leading_zeros()
+    }
+
+    /// Byte size of the stored mip chain.
+    pub fn payload_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Byte range of mip `level` inside `data` and its dimensions, or `None`
+    /// when the level is beyond the stored chain.
+    pub fn mip(&self, level: u32) -> Option<(u32, u32, std::ops::Range<usize>)> {
+        if level >= self.mips {
+            return None;
+        }
+        let mut offset = 0usize;
+        let (mut w, mut h) = (self.width, self.height);
+        for l in 0..self.mips {
+            let size = self.format.level_size(w, h);
+            if l == level {
+                let end = offset.checked_add(size)?;
+                return Some((w, h, offset..end.min(self.data.len())));
+            }
+            offset += size;
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        None
+    }
+
+    /// Expected tightly packed byte size of the stored mip chain.
+    pub fn expected_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let (mut w, mut h) = (self.width, self.height);
+        for _ in 0..self.mips.max(1) {
+            total += self.format.level_size(w, h);
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        total
+    }
+
+    /// Checks dimensions, mip count and payload size.
     pub fn is_valid(&self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.rgba8.len() == (self.width as usize) * (self.height as usize) * 4
+        if self.width == 0 || self.height == 0 || self.mips == 0 {
+            return false;
+        }
+        if self.mips > Self::full_mip_count(self.width, self.height) {
+            return false;
+        }
+        if self.format.is_compressed() && self.format.block_bytes().is_none() {
+            return false;
+        }
+        self.data.len() == self.expected_bytes()
     }
 }
 
@@ -118,6 +290,12 @@ pub struct WorldStats {
     pub texture_height: u32,
     /// Number of distinct material textures uploaded for this mesh.
     pub textures: u32,
+    /// Total texture payload uploaded across all mips and textures, in bytes.
+    pub texture_bytes: u64,
+    /// Total mip levels uploaded across all textures.
+    pub texture_mips: u32,
+    /// Number of uploaded textures stored in a block-compressed format.
+    pub compressed_textures: u32,
     /// Number of material batches (one draw call per batch and view).
     pub batches: u32,
 }
@@ -187,18 +365,59 @@ mod tests {
 
     #[test]
     fn texture_validity() {
-        let ok = WorldTexture {
-            width: 2,
-            height: 2,
-            rgba8: vec![0u8; 16],
-        };
+        let ok = WorldTexture::rgba8(2, 2, vec![0u8; 16]);
         assert!(ok.is_valid());
-        let bad = WorldTexture {
-            width: 2,
-            height: 2,
-            rgba8: vec![0u8; 15],
-        };
+        let bad = WorldTexture::rgba8(2, 2, vec![0u8; 15]);
         assert!(!bad.is_valid());
+        // A full RGBA8 chain of 2x2: 16 + 4 = 20 bytes, 2 mips.
+        let chained = WorldTexture::rgba8_with_mips(2, 2, 2, vec![0u8; 20]);
+        assert!(chained.is_valid());
+        assert_eq!(chained.mip(0), Some((2, 2, 0..16)));
+        assert_eq!(chained.mip(1), Some((1, 1, 16..20)));
+        assert_eq!(chained.mip(2), None);
+        assert!(!WorldTexture::rgba8_with_mips(2, 2, 2, vec![0u8; 19]).is_valid());
+    }
+
+    #[test]
+    fn compressed_texture_validity_and_mips() {
+        // 8x8 BC1: base 32 bytes + 4x4 (8) + 2x2 (8) + 1x1 (8) = 56 bytes.
+        let bc1 = WorldTexture::compressed(8, 8, WorldTextureFormat::Bc1, 4, vec![0u8; 56]);
+        assert!(bc1.is_valid());
+        assert_eq!(WorldTextureFormat::Bc1.rhi_format(), gwe_rhi::Format::Bc1RgbaUnorm);
+        assert_eq!(WorldTextureFormat::Bc5.rhi_format(), gwe_rhi::Format::Bc5Unorm);
+        assert_eq!(WorldTextureFormat::Bc3.level_size(8, 8), 64);
+        assert_eq!(WorldTextureFormat::Bc1.level_size(8, 8), 32);
+        assert_eq!(WorldTextureFormat::Bc4.level_size(3, 5), 2 * 8);
+        assert_eq!(WorldTextureFormat::Rgba8.level_size(8, 8), 256);
+        assert_eq!(bc1.mip(0), Some((8, 8, 0..32)));
+        assert_eq!(bc1.mip(1), Some((4, 4, 32..40)));
+        assert_eq!(bc1.mip(3), Some((1, 1, 48..56)));
+        assert_eq!(bc1.mip(4), None);
+        // Missing bytes / too many mips / zero dims are all invalid.
+        assert!(!WorldTexture::compressed(8, 8, WorldTextureFormat::Bc1, 4, vec![0u8; 55]).is_valid());
+        assert!(!WorldTexture::compressed(8, 8, WorldTextureFormat::Bc1, 5, vec![0u8; 64]).is_valid());
+        assert!(!WorldTexture::compressed(0, 8, WorldTextureFormat::Bc1, 1, vec![0u8; 0]).is_valid());
+        assert!(!WorldTexture {
+            width: 8,
+            height: 8,
+            format: WorldTextureFormat::Bc1,
+            mips: 0,
+            data: vec![0u8; 32],
+        }
+        .is_valid());
+        // Non-square chain: 8x4 BC3 -> 32 + 16 + 16 + 16 = 80 bytes.
+        let bc3 = WorldTexture::compressed(8, 4, WorldTextureFormat::Bc3, 4, vec![0u8; 80]);
+        assert!(bc3.is_valid(), "expected 80 bytes, got {}", bc3.expected_bytes());
+        assert_eq!(bc3.mip(1), Some((4, 2, 32..48)));
+        assert_eq!(bc3.mip(2), Some((2, 1, 48..64)));
+        assert_eq!(bc3.mip(3), Some((1, 1, 64..80)));
+        assert!(WorldTextureFormat::Bc1.is_compressed());
+        assert!(!WorldTextureFormat::Rgba8.is_compressed());
+        assert_eq!(WorldTextureFormat::Bc1.block_bytes(), Some(8));
+        assert_eq!(WorldTextureFormat::Bc3.block_bytes(), Some(16));
+        assert_eq!(WorldTextureFormat::Rgba8.block_bytes(), None);
+        assert_eq!(WorldTexture::full_mip_count(8, 4), 4);
+        assert_eq!(WorldTexture::full_mip_count(1, 1), 1);
     }
 
     #[test]
