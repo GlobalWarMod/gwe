@@ -8,6 +8,9 @@ license.workspace = true
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-physics = { path = "../gwe-physics" }
+# Profiling zones (`phys/*`) and the CLI profiling of `level_bench`. The Tracy backend is
+# only compiled in through the optional `tracy` feature (off by default).
+gwe-profiler = { path = "../gwe-profiler" }
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 # Used for the parallel character batch (`move_characters_batch`); independent of Rapier's
 # own `parallel` feature so that the batch API can be threaded even with a single-threaded
@@ -22,6 +25,8 @@ parallel = ["rapier3d/parallel"]
 enhanced-determinism = ["rapier3d/enhanced-determinism"]
 # 8-lane SIMD solver (f32 only; benefits from -C target-feature=+avx2,+fma).
 simd8 = ["rapier3d/simd8"]
+# Enables the Tracy backend of `gwe-profiler` (protocol 69 = Tracy GUI 0.11.1).
+tracy = ["gwe-profiler/tracy"]
 
 [[bin]]
 name = "phys_bench"

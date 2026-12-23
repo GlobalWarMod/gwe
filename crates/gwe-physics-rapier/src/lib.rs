@@ -11,7 +11,11 @@
 //!   against the read-only query structures in parallel;
 //! * scene queries through `BroadPhaseBvh::as_query_pipeline` (ray casts, sphere overlaps);
 //! * joints ([`JointDesc`]) for ragdolls — an extension on top of the contract, since the
-//!   contract does not (yet) expose constraints.
+//!   contract does not (yet) expose constraints;
+//! * profiling zones through `gwe-profiler` (a single branch per zone when the profiler is
+//!   off): `phys/step`, `phys/build_trimesh` (trimesh collider construction in `add_body`),
+//!   `phys/character_move`, `phys/characters_batch` (the whole batch, not per character),
+//!   `phys/raycast` (one per ray cast) and `phys/overlap`.
 //!
 //! Coordinates: every [`PhysicsWorld`] method takes/returns [`gwe_physics`] value types;
 //! the adapter converts to/from rapier's glam-based `Vector`/`Rotation`/`Pose`.
@@ -78,6 +82,7 @@ fn build_collider(desc: &BodyDesc) -> Result<ColliderBuilder, PhysicsError> {
         }
         ColliderShape::Sphere { radius } => ColliderBuilder::ball(*radius),
         ColliderShape::Trimesh { vertices, indices } => {
+            let _zone = gwe_profiler::zone!("phys/build_trimesh");
             let verts: Vec<Vector> = vertices.iter().map(|v| to_vec(*v)).collect();
             ColliderBuilder::trimesh(verts, indices.clone()).map_err(|_| {
                 PhysicsError::InvalidShape("trimesh rejected by backend (degenerate mesh)")
@@ -962,6 +967,8 @@ impl RapierPhysicsWorld {
         if !origin.is_finite() || !max_distance.is_finite() || max_distance <= 0.0 {
             return RaycastResult::miss();
         }
+        // One zone per ray cast (both `cast_ray` and `cast_ray_excluding` go through here).
+        let _zone = gwe_profiler::zone!("phys/raycast");
         let ray = Ray::new(to_vec(origin), to_vec(dir));
         let queries = self.query_pipeline(filter);
         match queries.cast_ray_and_get_normal(&ray, max_distance, true) {
@@ -1207,6 +1214,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        let _zone = gwe_profiler::zone!("phys/step");
         self.integration_parameters.dt = dt;
         self.pipeline.step(
             self.gravity,
@@ -1336,6 +1344,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !desired_velocity.is_finite() {
             return Err(PhysicsError::InvalidArgument("desired_velocity must be finite"));
         }
+        let _zone = gwe_profiler::zone!("phys/character_move");
         // Take the entry out so the (immutable) query structures can be borrowed while the
         // entry's own state is rewritten.
         let mut ch = self
@@ -1382,6 +1391,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
+        // One zone for the whole batch on the calling thread: the per-character work runs in
+        // parallel (rayon) inside it, so a per-character zone would only add noise.
+        let _zone = gwe_profiler::zone!("phys/characters_batch");
         // A character may appear at most once: the moves are resolved against one snapshot
         // of the world and applied afterwards.
         if requests.len() > 1 {
@@ -1504,6 +1516,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return Vec::new();
         }
+        let _zone = gwe_profiler::zone!("phys/overlap");
         let shape = Ball::new(radius);
         let pos = Pose::from_translation(to_vec(center));
         let queries = self.query_pipeline(QueryFilter::default());

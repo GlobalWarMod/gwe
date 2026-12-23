@@ -6,6 +6,7 @@
 //!   level_bench [--root DIR] [--level NAME] [--bodies N] [--rays N] [--steps M]
 //!               [--hz HZ] [--limit-faces K] [--warmup W]
 //!               [--mode full|fast|batch-full|batch-fast|all] [--threads N]
+//!               [--profile off|metrics|tracy|all] [--metrics-out PATH]
 //!
 //! `--mode` selects how the characters are moved:
 //!
@@ -20,6 +21,15 @@
 //! `--limit-faces K` keeps a uniform stride subsample of the cform triangles (every
 //! `ceil(faces / K)`-th triangle) so that meshes too heavy to build/simulate in full
 //! can still be exercised with even spatial coverage.
+//!
+//! `--profile MODE` (default: the `GWE_PROFILE` environment variable, else `off`) selects
+//! the `gwe-profiler` runtime mode. Every measured step runs inside a `level_bench/step`
+//! zone and ends with `frame_mark!()`, so the physics zones emitted by the adapter
+//! (`phys/step`, `phys/characters_batch`, `phys/character_move`, `phys/raycast`,
+//! `phys/overlap`, `phys/build_trimesh`) land in the profiler table. With `metrics`/`all`
+//! the table is printed after the run and `--metrics-out PATH` writes it as JSON; with
+//! `off` nothing profiler-related is printed or written. `tracy`/`all` emit Tracy zones,
+//! frames and plots and need the `tracy` Cargo feature of `gwe-physics-rapier`.
 
 use std::time::Instant;
 
@@ -30,6 +40,7 @@ use gwe_physics::{
     ControllerMode, PhysicsWorld, Vec3,
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
+use gwe_profiler::{ProfileConfig, ProfileMode};
 
 /// Character capsule center height above the ground plane for the 1.8 m human capsule.
 const CAPSULE_CENTER: f32 = 0.90;
@@ -231,11 +242,26 @@ struct Args {
     warmup: usize,
     modes: Vec<Mode>,
     threads: Option<usize>,
+    /// `gwe-profiler` runtime mode (`--profile`, else `GWE_PROFILE`, else `off`).
+    profile: ProfileMode,
+    /// Where the profiler JSON snapshot is written (`--metrics-out`).
+    metrics_out: Option<String>,
 }
 
 const USAGE: &str = "usage: level_bench [--root DIR] [--level NAME] [--bodies N] [--rays N] \
 [--steps M] [--hz HZ] [--limit-faces K] [--warmup W] \
-[--mode full|fast|batch-full|batch-fast|all] [--threads N]";
+[--mode full|fast|batch-full|batch-fast|all] [--threads N] \
+[--profile off|metrics|tracy|all] [--metrics-out PATH]";
+
+/// `GWE_PROFILE` as the default profiling mode (`off` when unset/empty).
+fn profile_from_env() -> Result<ProfileMode, String> {
+    match std::env::var("GWE_PROFILE") {
+        Ok(v) if !v.trim().is_empty() => ProfileMode::parse(&v).ok_or_else(|| {
+            format!("invalid GWE_PROFILE value '{v}' (expected off|metrics|tracy|all)")
+        }),
+        _ => Ok(ProfileMode::Off),
+    }
+}
 
 impl Args {
     fn parse() -> Result<Self, String> {
@@ -250,6 +276,8 @@ impl Args {
             warmup: 10,
             modes: Mode::all().to_vec(),
             threads: None,
+            profile: profile_from_env()?,
+            metrics_out: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -307,6 +335,12 @@ impl Args {
                         .map_err(|_| "invalid value for --threads")?;
                     a.threads = if v == 0 { None } else { Some(v) };
                 }
+                "--profile" => {
+                    let v = take("--profile")?;
+                    a.profile = ProfileMode::parse(&v)
+                        .ok_or_else(|| format!("invalid value for --profile: {v}"))?;
+                }
+                "--metrics-out" => a.metrics_out = Some(take("--metrics-out")?),
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     std::process::exit(0);
@@ -431,6 +465,24 @@ fn main() {
     }
     let dt = 1.0 / args.hz;
 
+    // Profiler first: the trimesh build, every measured physics step and the ray casts of
+    // the adapter land in its aggregates. With `off` every zone is a single branch.
+    gwe_profiler::init(ProfileConfig {
+        mode: args.profile,
+        ..ProfileConfig::default()
+    });
+    if args.profile != ProfileMode::Off {
+        // Rare event: a Tracy message that marks the run on the timeline.
+        gwe_profiler::tracy_message!(
+            "level_bench: level={} bodies={} rays={} steps={} profile={}",
+            args.level,
+            args.bodies,
+            args.rays,
+            args.steps,
+            args.profile.as_str()
+        );
+    }
+
     println!("=== GWE level physics bench (gwe-physics-rapier) ===");
     let caps = RapierPhysicsWorld::new().capabilities();
     println!("backend          : {}", caps.backend);
@@ -452,6 +504,14 @@ fn main() {
         cfg!(feature = "parallel"),
         args.threads
     );
+    if args.profile != ProfileMode::Off {
+        println!(
+            "profile          : mode={} tracy_feature={} metrics_out={}",
+            args.profile.as_str(),
+            gwe_profiler::tracy_feature(),
+            args.metrics_out.as_deref().unwrap_or("-")
+        );
+    }
 
     // --- 1) Read + parse level.cform -------------------------------------------------
     let root = match AssetRoot::open(&args.root) {
@@ -604,6 +664,20 @@ fn main() {
 
     // --- 4) Comparison table ------------------------------------------------------------
     print_table(&args, &reports);
+
+    // --- 5) Profiler table / JSON --------------------------------------------------------
+    // Only when the mode collects metrics: with `--profile off` (or `tracy`) nothing is
+    // printed and no file is written.
+    if args.profile.collects_metrics() {
+        println!();
+        gwe_profiler::print_table();
+        if let Some(path) = &args.metrics_out {
+            match gwe_profiler::write_json(path) {
+                Ok(()) => println!("profiler json    : {path}"),
+                Err(e) => eprintln!("error: cannot write profiler json '{path}': {e}"),
+            }
+        }
+    }
 }
 
 /// Runs one mode: fresh world, trimesh, spawned characters, warmup and the measured loop.
@@ -701,6 +775,14 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
     }
 
     // --- Warmup: let characters settle on the surface ----------------------------------
+    // Warmup is not measured: when metrics are collected the profiler is suspended for it,
+    // so the table describes the measured loop only (the trimesh build above is already
+    // recorded). Tracy-only mode has no table, so its timeline keeps the warmup spans.
+    let saved_profile = gwe_profiler::mode();
+    let suspend_profiler = saved_profile.collects_metrics();
+    if suspend_profiler {
+        gwe_profiler::set_mode(ProfileMode::Off);
+    }
     for _ in 0..args.warmup {
         for ch in &mut chars {
             if ch.fell {
@@ -709,6 +791,9 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
             let _ = world.move_character(ch.id, Vec3::ZERO, dt);
         }
         world.step(dt);
+    }
+    if suspend_profiler {
+        gwe_profiler::set_mode(saved_profile);
     }
     for ch in &mut chars {
         ch.total_travel = 0.0;
@@ -745,6 +830,9 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
 
     for _step in 0..args.steps {
         let t_frame = Instant::now();
+        // Umbrella zone of one simulated step; the adapter adds `phys/step`,
+        // `phys/characters_batch`/`phys/character_move` and `phys/raycast` inside it.
+        let step_zone = gwe_profiler::zone!("level_bench/step");
 
         // 1) Characters walk and steer around obstacles.
         let t0 = Instant::now();
@@ -930,7 +1018,13 @@ fn run_mode(args: &Args, level: &LevelData, mode: Mode, dt: f32) -> Report {
         }
         rays_ms.push(elapsed_ms(t2));
 
-        total_ms.push(elapsed_ms(t_frame));
+        let total_step_ms = elapsed_ms(t_frame);
+        total_ms.push(total_step_ms);
+        // Close the umbrella zone before the frame boundary so its record is flushed by
+        // this frame; `plot` publishes the step time to a Tracy plot (no-op unless Tracy).
+        drop(step_zone);
+        gwe_profiler::plot("level_bench/step_ms", total_step_ms);
+        gwe_profiler::frame_mark!();
     }
 
     // --- Aggregate ------------------------------------------------------------------------

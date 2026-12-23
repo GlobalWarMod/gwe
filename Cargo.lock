@@ -1330,7 +1330,14 @@ dependencies = [
 name = "gwe-headless"
 version = "0.1.0"
 dependencies = [
+ "bevy_ecs",
+ "gwe-ai",
+ "gwe-assets",
+ "gwe-assets-xray",
  "gwe-core",
+ "gwe-goap",
+ "gwe-physics",
+ "gwe-physics-rapier",
  "gwe-profiler",
  "gwe-world",
 ]
@@ -1342,6 +1349,14 @@ dependencies = [
  "gwe-profiler",
  "num_cpus",
  "rayon",
+]
+
+[[package]]
+name = "gwe-nav"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "thiserror 2.0.23",
 ]
 
 [[package]]
@@ -1363,6 +1378,7 @@ dependencies = [
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-physics",
+ "gwe-profiler",
  "rapier3d",
  "rayon",
 ]

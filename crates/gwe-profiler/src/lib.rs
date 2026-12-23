@@ -21,6 +21,19 @@
 //!
 //! GPU pass timings are recorded by the renderer with [`record_gpu_pass`] (only
 //! when the mode includes metrics) and end up in the same snapshot.
+//! [`gpu_plot`] does the same and additionally emits a Tracy plot point.
+//!
+//! # Tracy plots and messages
+//!
+//! [`plot`] (a numeric value on a named plot, e.g. the milliseconds of the last
+//! frame or physics step) and [`message`] / [`message_fmt`] (rare text events)
+//! are available with the `tracy` Cargo feature and only emit when the mode
+//! includes Tracy and a client is running; without the feature, or in
+//! [`ProfileMode::Off`] / [`ProfileMode::Metrics`], they are a branch and
+//! nothing else. `tracy-client` 0.17.6 has GPU spans, but they need raw GPU
+//! timestamps (`Client::new_gpu_context` + `GpuSpan`) supplied by the graphics
+//! API, which the renderer does not expose to the profiler, so GPU timings
+//! reach Tracy through the `gpu/<view>/<pass>` plots of [`gpu_plot`].
 //!
 //! # Example
 //!
@@ -44,7 +57,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
@@ -758,6 +771,184 @@ pub fn record_gpu_pass(view: &str, pass: &'static str, ms: f64) {
     agg.add_gpu(view, pass, ms.max(0.0));
 }
 
+/// Convenience wrapper for GPU pass timings: stores `ms` in the
+/// [`record_gpu_pass`] table and, with the `tracy` feature and a Tracy mode,
+/// adds the same value to a Tracy plot named `gpu/<view>/<pass>` (milliseconds,
+/// so a pass is visible on the timeline even though no GPU zone is emitted).
+///
+/// Existing callers of [`record_gpu_pass`] keep working unchanged.
+pub fn gpu_plot(view: &str, pass: &'static str, ms: f64) {
+    if !enabled() || !ms.is_finite() {
+        return;
+    }
+    record_gpu_pass(view, pass, ms);
+    #[cfg(feature = "tracy")]
+    {
+        if mode().emits_tracy() {
+            plot_dynamic(&format!("gpu/{view}/{pass}"), ms.max(0.0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tracy plots / messages (only emitted with the `tracy` feature)
+// ---------------------------------------------------------------------------
+
+/// Number of points actually forwarded to Tracy plots (diagnostics / tests).
+static PLOT_EMITS: AtomicU64 = AtomicU64::new(0);
+/// Number of messages actually forwarded to Tracy (diagnostics / tests).
+static MESSAGE_EMITS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a sample was forwarded to a Tracy plot so far (monotonic; not
+/// reset by [`reset`]).
+pub fn plots_emitted() -> u64 {
+    PLOT_EMITS.load(Ordering::Relaxed)
+}
+
+/// How many times a message was forwarded to Tracy so far (monotonic; not reset
+/// by [`reset`]).
+pub fn messages_emitted() -> u64 {
+    MESSAGE_EMITS.load(Ordering::Relaxed)
+}
+
+/// Emits one value (for example the milliseconds of the last frame or physics
+/// step) to the Tracy plot named `name`.
+///
+/// No-op when the profiler is off, when the mode does not emit Tracy, when no
+/// Tracy client is running, or when the `tracy` feature is not compiled in; in
+/// those cases the call is a single branch plus a finite check. Non-finite
+/// values are dropped. Plot names are cached, so repeated calls with the same
+/// static name neither allocate nor leak.
+pub fn plot(name: &'static str, value: f64) {
+    if !enabled() || !value.is_finite() {
+        return;
+    }
+    #[cfg(feature = "tracy")]
+    {
+        if mode().emits_tracy() {
+            if let Some(client) = tracy_client::Client::running() {
+                client.plot(static_plot_name(name), value);
+                PLOT_EMITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(not(feature = "tracy"))]
+    {
+        let _ = name;
+    }
+}
+
+/// [`plot`] with a run-time built plot name (e.g. `gpu/<view>/<pass>`). The
+/// name is interned after its first use, so the leaked string stays bounded by
+/// the number of distinct names.
+#[cfg(feature = "tracy")]
+fn plot_dynamic(name: &str, value: f64) {
+    if !enabled() || !value.is_finite() {
+        return;
+    }
+    let Some(client) = tracy_client::Client::running() else {
+        return;
+    };
+    if !mode().emits_tracy() {
+        return;
+    }
+    static NAMES: OnceLock<Mutex<HashMap<String, tracy_client::PlotName>>> = OnceLock::new();
+    let map = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let plot_name = {
+        let mut guard = match map.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.get(name) {
+            Some(p) => *p,
+            None => {
+                // `PlotName::new_leak` appends the NUL terminator Tracy requires.
+                let p = tracy_client::PlotName::new_leak(name.to_owned());
+                guard.insert(name.to_owned(), p);
+                p
+            }
+        }
+    };
+    client.plot(plot_name, value);
+    PLOT_EMITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Cached [`tracy_client::PlotName`] for a `&'static str` plot name.
+#[cfg(feature = "tracy")]
+fn static_plot_name(name: &'static str) -> tracy_client::PlotName {
+    static NAMES: OnceLock<Mutex<HashMap<&'static str, tracy_client::PlotName>>> = OnceLock::new();
+    let map = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match map.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match guard.get(name) {
+        Some(p) => *p,
+        None => {
+            let p = tracy_client::PlotName::new_leak(name.to_owned());
+            guard.insert(name, p);
+            p
+        }
+    }
+}
+
+/// Emits a text message to Tracy with no callstack attached.
+///
+/// Same gating as [`plot`]: nothing happens unless the `tracy` feature is
+/// compiled in, the mode emits Tracy and a client is running. Meant for rare
+/// events (level load, mode switch), not for per-frame logging.
+pub fn message(text: &str) {
+    if !enabled() {
+        return;
+    }
+    #[cfg(feature = "tracy")]
+    {
+        if mode().emits_tracy() {
+            if let Some(client) = tracy_client::Client::running() {
+                // `callstack_depth = 0`: collecting a stack is expensive and a
+                // rare event does not need it.
+                client.message(text, 0);
+                MESSAGE_EMITS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(not(feature = "tracy"))]
+    {
+        let _ = text;
+    }
+}
+
+/// Formats and emits a message (see [`message`]). The text is only formatted
+/// when the message would actually be emitted.
+pub fn message_fmt(args: std::fmt::Arguments<'_>) {
+    if !enabled() {
+        return;
+    }
+    #[cfg(feature = "tracy")]
+    {
+        if mode().emits_tracy() && tracy_client::Client::running().is_some() {
+            message(&args.to_string());
+            return;
+        }
+    }
+    let _ = args;
+}
+
+/// Emits a formatted Tracy message (`format_args!` syntax); nothing is
+/// formatted when the profiler is off. See [`message_fmt`].
+///
+/// ```
+/// gwe_profiler::tracy_message!("level {} loaded", "labx8");
+/// ```
+#[macro_export]
+macro_rules! tracy_message {
+    ($($arg:tt)*) => {{
+        if $crate::enabled() {
+            $crate::message_fmt(format_args!($($arg)*));
+        }
+    }};
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot / export
 // ---------------------------------------------------------------------------
@@ -1458,5 +1649,101 @@ mod tests {
         }, 10);
         assert!(empty.contains("CPU zones: (empty)"));
         assert!(empty.contains("GPU passes: (empty)"));
+    }
+
+    #[test]
+    fn plot_and_message_are_inert_when_off() {
+        let _lock = guard();
+        set_mode(ProfileMode::Off);
+        let plots = plots_emitted();
+        let messages = messages_emitted();
+        plot("test/plot", 1.0);
+        message("test message");
+        message_fmt(format_args!("test {} {}", 1, "x"));
+        crate::tracy_message!("test {}", 2);
+        gpu_plot("Primary", "Scene", 1.5);
+        assert_eq!(plots_emitted(), plots);
+        assert_eq!(messages_emitted(), messages);
+        let s = snapshot();
+        assert!(s.gpu.is_empty(), "gpu_plot must not record while off: {:?}", s.gpu);
+        assert!(s.cpu.is_empty());
+    }
+
+    #[test]
+    fn plot_and_message_are_no_ops_in_metrics_mode() {
+        let _lock = guard();
+        init(metrics());
+        let plots = plots_emitted();
+        let messages = messages_emitted();
+        for _ in 0..10 {
+            plot("test/metrics_plot", 2.5);
+            message("metrics message");
+            message_fmt(format_args!("metrics {}", 42));
+        }
+        // Metrics mode does not emit Tracy data: nothing is forwarded.
+        assert_eq!(plots_emitted(), plots);
+        assert_eq!(messages_emitted(), messages);
+        // Non-finite plot values are dropped instead of reaching the plot.
+        plot("test/nan", f64::NAN);
+        plot("test/inf", f64::INFINITY);
+        assert_eq!(plots_emitted(), plots);
+        assert!(snapshot().cpu.is_empty());
+    }
+
+    #[test]
+    fn gpu_plot_records_the_pass_and_keeps_record_gpu_pass_working() {
+        let _lock = guard();
+        init(metrics());
+        gpu_plot("Primary", "Scene", 1.5);
+        gpu_plot("Primary", "Scene", 2.5);
+        // The legacy entry point keeps working exactly as before.
+        record_gpu_pass("Primary", "Scene", 3.0);
+        record_gpu_pass("ScopeLens", "Scene", 0.5);
+        let s = snapshot();
+        let primary = s.gpu.iter().find(|g| g.view == "Primary").unwrap();
+        assert_eq!(primary.pass, "Scene");
+        assert_eq!(primary.count, 3);
+        assert!((primary.avg_ms - 7.0 / 3.0).abs() < 1e-9, "avg = {}", primary.avg_ms);
+        assert!((primary.max_ms - 3.0).abs() < 1e-9);
+        let lens = s.gpu.iter().find(|g| g.view == "ScopeLens").unwrap();
+        assert_eq!(lens.count, 1);
+        // `record_gpu_pass` alone does not emit a plot point.
+        let plots = plots_emitted();
+        record_gpu_pass("Primary", "Scene", 1.0);
+        assert_eq!(plots_emitted(), plots);
+    }
+
+    #[test]
+    fn plot_and_message_follow_the_tracy_mode() {
+        let _lock = guard();
+        set_mode(ProfileMode::Tracy);
+        let plots = plots_emitted();
+        let messages = messages_emitted();
+        plot("test/tracy_plot", 1.25);
+        plot("test/tracy_plot", 2.25); // same static name: cached PlotName
+        plot("test/other_plot", 0.5);
+        message("tracy message");
+        message_fmt(format_args!("tracy {} {}", 1, 2));
+        crate::tracy_message!("tracy macro {}", 3);
+        gpu_plot("Primary", "Scene", 1.5);
+        gpu_plot("Primary", "Scene", 2.0);
+        if cfg!(feature = "tracy") {
+            // `set_mode(Tracy)` starts a client: every point and message is forwarded.
+            assert_eq!(plots_emitted(), plots + 5);
+            assert_eq!(messages_emitted(), messages + 3);
+        } else {
+            // Without the `tracy` feature nothing can be emitted.
+            assert_eq!(plots_emitted(), plots);
+            assert_eq!(messages_emitted(), messages);
+        }
+        set_mode(ProfileMode::Off);
+        // Switching off drops further plots/messages even with a live client.
+        plot("test/tracy_plot", 3.0);
+        message("off message");
+        gpu_plot("Primary", "Scene", 3.0);
+        if cfg!(feature = "tracy") {
+            assert_eq!(plots_emitted(), plots + 5);
+            assert_eq!(messages_emitted(), messages + 3);
+        }
     }
 }
