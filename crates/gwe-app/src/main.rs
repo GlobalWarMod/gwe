@@ -1379,6 +1379,7 @@ fn run_windowed(
                                     );
                                 }
                             }
+                            state = Some(st);
                             window.request_redraw();
                             Flow::Continue
                         }
