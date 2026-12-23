@@ -32,6 +32,11 @@ const DEFAULT_ROOT: &str = r"D:\Games\GlobalWarRust";
 const DEFAULT_PLAN_BUDGET: usize = 32;
 /// Default planning time budget per tick in microseconds (`0` = unlimited).
 const DEFAULT_PLAN_BUDGET_US: u64 = 500;
+/// Default number of navigation path queries solved per tick in the world-sim mode
+/// (`0` = unlimited).
+const DEFAULT_NAV_BUDGET: usize = 32;
+/// Default navigation time budget per tick in microseconds (`0` = unlimited).
+const DEFAULT_NAV_BUDGET_US: u64 = 500;
 /// Default number of unmeasured warm-up ticks.
 const DEFAULT_WARMUP: usize = 1;
 
@@ -55,6 +60,12 @@ struct Config {
     plan_budget_us: u64,
     /// Unmeasured warm-up ticks (`--warmup`).
     warmup: usize,
+    /// Maximum navigation path queries solved per tick (`--nav-budget`, 0 = unlimited).
+    nav_budget: usize,
+    /// Navigation time budget per tick in microseconds (`--nav-budget-us`, 0 = unlimited).
+    nav_budget_us: u64,
+    /// Disables `level.ai` navigation (`--no-nav`): straight-line destinations.
+    no_nav: bool,
 }
 
 impl Default for Config {
@@ -71,6 +82,9 @@ impl Default for Config {
             plan_budget: DEFAULT_PLAN_BUDGET,
             plan_budget_us: DEFAULT_PLAN_BUDGET_US,
             warmup: DEFAULT_WARMUP,
+            nav_budget: DEFAULT_NAV_BUDGET,
+            nav_budget_us: DEFAULT_NAV_BUDGET_US,
+            no_nav: false,
         }
     }
 }
@@ -94,6 +108,9 @@ fn usage() -> String {
          \x20 --level <name>      Level name: enables the world-sim mode\n\
          \x20 --plan-budget <N>   World sim: max GOAP plans per tick, 0 = unlimited (default {DEFAULT_PLAN_BUDGET})\n\
          \x20 --plan-budget-us <U> World sim: planning time budget per tick in us, 0 = unlimited (default {DEFAULT_PLAN_BUDGET_US})\n\
+         \x20 --nav-budget <N>    World sim: max navigation paths solved per tick, 0 = unlimited (default {DEFAULT_NAV_BUDGET})\n\
+         \x20 --nav-budget-us <U> World sim: navigation A* time budget per tick in us, 0 = unlimited (default {DEFAULT_NAV_BUDGET_US})\n\
+         \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
          \x20 -h, --help          Print this help\n"
     )
 }
@@ -168,6 +185,19 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 config.plan_budget_us = next_value(args, &mut index, "--plan-budget-us")?
                     .parse()
                     .map_err(|_| "invalid value for --plan-budget-us".to_owned())?;
+            }
+            "--nav-budget" => {
+                config.nav_budget = next_value(args, &mut index, "--nav-budget")?
+                    .parse()
+                    .map_err(|_| "invalid value for --nav-budget".to_owned())?;
+            }
+            "--nav-budget-us" => {
+                config.nav_budget_us = next_value(args, &mut index, "--nav-budget-us")?
+                    .parse()
+                    .map_err(|_| "invalid value for --nav-budget-us".to_owned())?;
+            }
+            "--no-nav" => {
+                config.no_nav = true;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -317,6 +347,9 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         hz: config.hz,
         plan_budget: config.plan_budget,
         plan_budget_us: config.plan_budget_us,
+        nav_budget: config.nav_budget,
+        nav_budget_us: config.nav_budget_us,
+        no_nav: config.no_nav,
     };
     let mut sim = match WorldSim::new(&sim_config) {
         Ok(sim) => sim,
@@ -327,8 +360,17 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     };
     let build = sim.build.clone();
     println!(
-        "gwe-headless: world sim | level={} agents={} ticks={} @ {} Hz | plan budget {} plans / {} us per tick | {} ECS worker threads",
-        level, config.agents, config.ticks, config.hz, config.plan_budget, config.plan_budget_us, pool_threads
+        "gwe-headless: world sim | level={} agents={} ticks={} @ {} Hz | plan budget {} plans / {} us per tick | nav budget {} paths / {} us per tick{} | {} ECS worker threads",
+        level,
+        config.agents,
+        config.ticks,
+        config.hz,
+        config.plan_budget,
+        config.plan_budget_us,
+        config.nav_budget,
+        config.nav_budget_us,
+        if config.no_nav { " (disabled)" } else { "" },
+        pool_threads
     );
     println!(
         "level    : root={} path=levels/{}/level.cform bytes={} ({:.1} MB) verts={} faces={}",
@@ -353,6 +395,25 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         "spawn    : agents={} walkable_points={} waypoints={}",
         build.spawned, build.walkable, build.waypoints
     );
+    if build.nav_loaded {
+        println!(
+            "nav      : root=levels/{}/level.ai bytes={} ({:.2} MB) nodes={} links={} | read={:.2} ms | parse={:.2} ms | grid={:.2} ms | node->capsule y offset={:+.3} m",
+            level,
+            build.nav_bytes,
+            build.nav_bytes as f64 / (1024.0 * 1024.0),
+            build.nav_nodes,
+            build.nav_links,
+            build.nav_read_ms,
+            build.nav_parse_ms,
+            build.nav_grid_ms,
+            build.nav_y_offset
+        );
+    } else {
+        println!(
+            "nav      : disabled or level.ai missing - straight-line goals ({} level)",
+            if config.no_nav { "--no-nav" } else { "fallback" }
+        );
+    }
 
     // Unmeasured warm-up ticks.
     for _ in 0..config.warmup {
@@ -393,14 +454,25 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     );
     let ph = sim.avg_phase_times();
     println!(
-        "phases (avg ms/tick): sensors {:.3} | planning {:.3} | moves {:.3} | move_batch {:.3} | world_step {:.3} | commit {:.3} | sum {:.3}",
+        "phases (avg ms/tick): sensors {:.3} | planning {:.3} | nav_request {:.3} | nav_paths {:.3} | nav_follow {:.3} | moves {:.3} | move_batch {:.3} | world_step {:.3} | commit {:.3} | sum {:.3}",
         ph.sensors_ms,
         ph.planning_ms,
+        ph.nav_request_ms,
+        ph.nav_paths_ms,
+        ph.nav_follow_ms,
         ph.moves_ms,
         ph.move_batch_ms,
         ph.world_step_ms,
         ph.commit_ms,
-        ph.sensors_ms + ph.planning_ms + ph.moves_ms + ph.move_batch_ms + ph.world_step_ms + ph.commit_ms
+        ph.sensors_ms
+            + ph.planning_ms
+            + ph.nav_request_ms
+            + ph.nav_paths_ms
+            + ph.nav_follow_ms
+            + ph.moves_ms
+            + ph.move_batch_ms
+            + ph.world_step_ms
+            + ph.commit_ms
     );
     println!(
         "budget: {:.3} ms/tick at {} Hz -> avg {:.1}% (headroom {:.1}x), p95 {:.1}%, max {:.1}%",
@@ -425,6 +497,32 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         c.reached as f64 / ticks,
         c.replans
     );
+    if build.nav_loaded || c.nav_requests > 0 || c.nav_queries > 0 {
+        // Wall time per query includes the parallel batch speed-up.
+        let avg_path_nodes = c.nav_path_nodes as f64 / c.nav_solved.max(1) as f64;
+        let avg_path_m = c.nav_path_len_m / c.nav_solved.max(1) as f64;
+        let avg_expansions = c.nav_expansions as f64 / c.nav_solved.max(1) as f64;
+        let ast_us_per_query =
+            ph.nav_paths_ms * ticks / c.nav_queries.max(1) as f64 * 1000.0;
+        println!(
+            "nav-path : requests/tick {:.2} | queries/tick {:.2} (max {}) | solved {} | failed {} | fallback {} | reroutes {} | backlog avg {:.2} (integral) | avg path {:.1} nodes / {:.1} m | expansions/solved path {:.0} | A* {:.1} us/query wall | stuck path/wait/plain {}/{}/{} | steep {}",
+            c.nav_requests as f64 / ticks,
+            c.nav_queries as f64 / ticks,
+            c.nav_queries_max,
+            c.nav_solved,
+            c.nav_failed,
+            c.nav_fallback,
+            c.nav_reroutes,
+            c.nav_backlog_sum as f64 / ticks,
+            avg_path_nodes,
+            avg_path_m,
+            avg_expansions,
+            ast_us_per_query,
+            c.nav_stuck_path,
+            c.nav_stuck_wait,
+            c.nav_stuck_plain, c.nav_path_steep
+        );
+    }
     let grounded_pct = c.grounded as f64 / c.samples.max(1) as f64 * 100.0;
     println!(
         "agents: online {} | walking(last tick) {} | grounded {:.1}% | arrivals/tick {:.2} | stuck {} | reached>=1 goal {} | never reached a goal {}",
@@ -511,6 +609,9 @@ mod tests {
                 plan_budget: DEFAULT_PLAN_BUDGET,
                 plan_budget_us: DEFAULT_PLAN_BUDGET_US,
                 warmup: DEFAULT_WARMUP,
+                nav_budget: DEFAULT_NAV_BUDGET,
+                nav_budget_us: DEFAULT_NAV_BUDGET_US,
+                no_nav: false,
             }
         );
     }
@@ -542,6 +643,31 @@ mod tests {
         assert_eq!(config.warmup, 0);
         assert_eq!(config.plan_budget, 16);
         assert_eq!(config.plan_budget_us, 0);
+    }
+
+    #[test]
+    fn parses_navigation_flags() {
+        let config = parse_args(&args(&[
+            "--level",
+            "factory",
+            "--nav-budget",
+            "64",
+            "--nav-budget-us",
+            "0",
+            "--no-nav",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.nav_budget, 64);
+        assert_eq!(config.nav_budget_us, 0);
+        assert!(config.no_nav, "--no-nav disables navigation");
+        let defaults = Config::default();
+        assert_eq!(defaults.nav_budget, 32);
+        assert_eq!(defaults.nav_budget_us, 500);
+        assert!(!defaults.no_nav);
+        let parsed = parse_args(&args(&["--level", "labx8"])).unwrap().unwrap();
+        assert_eq!(parsed.nav_budget, DEFAULT_NAV_BUDGET);
+        assert_eq!(parsed.nav_budget_us, DEFAULT_NAV_BUDGET_US);
     }
 
     #[test]
@@ -581,6 +707,9 @@ mod tests {
         assert!(parse_args(&args(&["--plan-budget", "x"])).is_err());
         assert!(parse_args(&args(&["--plan-budget-us", "x"])).is_err());
         assert!(parse_args(&args(&["--warmup", "x"])).is_err());
+        assert!(parse_args(&args(&["--nav-budget", "x"])).is_err());
+        assert!(parse_args(&args(&["--nav-budget-us", "x"])).is_err());
+        assert!(parse_args(&args(&["--nav-budget"])).is_err());
     }
 
     #[test]

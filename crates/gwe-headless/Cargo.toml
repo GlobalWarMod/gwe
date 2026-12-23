@@ -19,6 +19,7 @@ gwe-profiler = { path = "../gwe-profiler" }
 # World-sim mode: GOAP planning, physics character controllers and level assets.
 gwe-goap = { path = "../gwe-goap" }
 gwe-ai = { path = "../gwe-ai" }
+gwe-nav = { path = "../gwe-nav" }
 gwe-physics = { path = "../gwe-physics" }
 gwe-physics-rapier = { path = "../gwe-physics-rapier" }
 gwe-assets = { path = "../gwe-assets" }
