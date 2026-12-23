@@ -16,6 +16,8 @@ members = [
     "crates/gwe-goap",
     "crates/gwe-ai",
     "crates/gwe-nav",
+    "crates/gwe-alife",
+    "crates/gwe-lua-api",
     "crates/gwe-physics",
     "crates/gwe-physics-rapier",
     "crates/gwe-physics-jolt",
