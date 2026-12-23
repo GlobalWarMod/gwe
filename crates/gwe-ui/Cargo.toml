@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ab_glyph = "0.2"
-png = "0.18"
-quick-xml = "0.41"
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "calc", "content_size"] }
+parley = { version = "0.14", default-features = false, features = ["std"] }
+swash = "0.2"
 
 [[bin]]
-name = "ui_bench"
-path = "src/bin/ui_bench.rs"
+name = "ui_core_bench"
+path = "src/bin/ui_core_bench.rs"

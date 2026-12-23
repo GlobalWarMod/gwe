@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gwe_ui::{
+use gwe_ui_xray::{
     normalize_gamedata_root, StringTable, UiDocument, UiDrawList, UiLayout,
     UiResources,
 };
@@ -222,8 +222,8 @@ fn main() {
         shaper.rasterized_glyphs,
         shaper.glyph_cache_len(),
         shaper.page_count(),
-        gwe_ui::atlas::ATLAS_PAGE_SIZE,
-        gwe_ui::atlas::ATLAS_PAGE_SIZE,
+        gwe_ui_xray::atlas::ATLAS_PAGE_SIZE,
+        gwe_ui_xray::atlas::ATLAS_PAGE_SIZE,
         shaper.atlas_bytes(),
         shaper.atlas_bytes() as f64 / (1024.0 * 1024.0),
         shaper.missing_outlines
@@ -462,7 +462,7 @@ fn collect_xml_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn collect_font_names(doc: &UiDocument, out: &mut BTreeSet<String>) {
-    fn walk(node: &gwe_ui::UiNode, out: &mut BTreeSet<String>) {
+    fn walk(node: &gwe_ui_xray::UiNode, out: &mut BTreeSet<String>) {
         if let Some(font) = node.attr("font") {
             let f = font.trim();
             if !f.is_empty() {

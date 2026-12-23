@@ -5,15 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gwe_ui::atlas::TextShaper;
-use gwe_ui::draw::UiDrawList;
-use gwe_ui::encoding::{decode_bytes, Encoding};
-use gwe_ui::fonts::FontBook;
-use gwe_ui::layout::{parse_color_runs, UiResources};
-use gwe_ui::ltx::LtxDocument;
-use gwe_ui::strings::StringTable;
-use gwe_ui::textures::{ColorDefs, TextureCatalog};
-use gwe_ui::xml::UiDocument;
+use gwe_ui_xray::atlas::TextShaper;
+use gwe_ui_xray::draw::UiDrawList;
+use gwe_ui_xray::encoding::{decode_bytes, Encoding};
+use gwe_ui_xray::fonts::FontBook;
+use gwe_ui_xray::layout::{parse_color_runs, UiResources};
+use gwe_ui_xray::ltx::LtxDocument;
+use gwe_ui_xray::strings::StringTable;
+use gwe_ui_xray::textures::{ColorDefs, TextureCatalog};
+use gwe_ui_xray::xml::UiDocument;
 
 const FONT_BYTES: &[u8] = include_bytes!("fixtures/DroidSans.ttf");
 
