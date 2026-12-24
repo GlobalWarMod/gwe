@@ -8,7 +8,8 @@
   свободно** (добавлять/заменять текстуры, шейдеры, конфиги, данные для отладки).
 - `C:\Games\stalker\GW\GlobalWar` — ресурсы мода отдельно, **только чтение** (их использует xray-16).
 - `C:\Games\stalker\GW\gw-site` — вики мода xray-16, **не трогать**; доки GWE — только в `gwe/docs/`.
-- Шейдеры GWE — WGSL в исходниках `crates/gwe-render/src/*.rs`; HLSL в `gamedata/shaders` движок не читает.
+- Шейдеры GWE — WGSL в исходниках `crates/gwe-render/src/*.rs`; HLSL в `gamedata/shaders` движок не читает. (Обновлено 2026-12: WGSL вынесены в `gwe/shaders/gwe/*.wgsl` и читаются из `<root>/gamedata/shaders/gwe/` — план 42.)
+- **После перезагрузки ПК (пауза 2026-12-25):** в `crates/gwe-app/src/main.rs` у теста `wave22_water_mode_and_camera_flags_parse` (~строка 4446) отсутствует закрывающая `}` и лишняя `}` в конце файла — из-за этого `cloud_flags_parse_and_fill_the_overrides` и последующие тесты вложены внутрь и не запускаются (`cannot test inner items`); поправить и прогнать `cargo test -p gwe-app --bin gwe`. `D:` почти заполнен (свободно ~3 ГБ) — чистить `D:\Games\gwe-targets\agent-*` и переносить сборки при необходимости. В очереди: врезка CVars+консоли и оверлея статистики (F3/`r_showfps`, ОС-метрики RAM/CPU, VRAM-отчёт) в `main.rs`; перф-оптимизации (кольцо `samples_ms`, скретчи `Renderer::frame`, кэш `TextureView`, `PortalCuller`, seq-скиннинг ≤128 NPC); ревью накопленного диффа; 21C `NetSession`; планы 38 §2 (погода v2), 39 (cutaway).
 
 
 | Файл | Что внутри |
