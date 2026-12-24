@@ -1496,6 +1496,13 @@ name = "gwe-net"
 version = "0.1.0"
 
 [[package]]
+name = "gwe-net-udp"
+version = "0.1.0"
+dependencies = [
+ "gwe-net",
+]
+
+[[package]]
 name = "gwe-physics"
 version = "0.1.0"
 

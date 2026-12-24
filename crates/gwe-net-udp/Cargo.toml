@@ -1,0 +1,9 @@
+[package]
+name = "gwe-net-udp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Only `std` (sockets, time) plus the `gwe-net` contract crate: no external dependencies.
+[dependencies]
+gwe-net = { path = "../gwe-net" }

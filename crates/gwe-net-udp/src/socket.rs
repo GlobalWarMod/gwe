@@ -1,0 +1,249 @@
+//! Datagram socket: non-blocking UDP I/O plus optional deterministic fault simulation.
+//!
+//! The socket is always bound non-blocking ([`std::net::UdpSocket::set_nonblocking`]); [`recv`]
+//! never blocks and [`DatagramSocket::send`] may delay/duplicate/drop a datagram when
+//! [`crate::LinkFaults`] is configured (tests and demos only; the default link is clean).
+//!
+//! [`recv`]: DatagramSocket::recv
+
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+
+use gwe_net::{SplitMix64, TransportError};
+
+use crate::config::LinkFaults;
+
+struct DelayedDatagram {
+    deliver_at_ms: u64,
+    addr: SocketAddr,
+    bytes: Vec<u8>,
+}
+
+/// Non-blocking UDP socket wrapper with optional simulated faults.
+pub struct DatagramSocket {
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    faults: LinkFaults,
+    rng: SplitMix64,
+    delayed: VecDeque<DelayedDatagram>,
+}
+
+impl DatagramSocket {
+    /// Resolves `addr` (`"127.0.0.1:27015"`, `"example.org:27015"`) and binds a non-blocking
+    /// UDP socket to it. `":0"` picks a free ephemeral port.
+    pub fn bind(addr: &str, faults: LinkFaults) -> Result<Self, TransportError> {
+        let resolved = resolve_addr(addr)?;
+        Self::bind_addr(resolved, faults)
+    }
+
+    /// Binds a non-blocking UDP socket to an already resolved address.
+    pub fn bind_addr(addr: SocketAddr, faults: LinkFaults) -> Result<Self, TransportError> {
+        let socket = UdpSocket::bind(addr)
+            .map_err(|err| TransportError::Other(format!("udp bind {addr}: {err}")))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|err| TransportError::Other(format!("udp nonblocking {addr}: {err}")))?;
+        let local_addr = socket
+            .local_addr()
+            .map_err(|err| TransportError::Other(format!("udp local_addr {addr}: {err}")))?;
+        Ok(Self {
+            socket,
+            local_addr,
+            faults,
+            rng: SplitMix64::new(faults.seed),
+            delayed: VecDeque::new(),
+        })
+    }
+
+    /// The real address the socket is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Sends one datagram now, or queues it when the simulated link delay is non-zero.
+    ///
+    /// Returns `false` when the simulated link dropped the datagram (loss fault); real socket
+    /// errors are ignored (UDP is best-effort).
+    pub fn send(&mut self, addr: SocketAddr, bytes: Vec<u8>, now_ms: u64) -> bool {
+        if self.faults.loss > 0.0 && self.rng.chance(self.faults.loss) {
+            return false;
+        }
+        let delay = if self.faults.delay_max_ms > 0 {
+            self.rng
+                .range_u32(self.faults.delay_min_ms, self.faults.delay_max_ms)
+        } else {
+            0
+        };
+        let duplicate = self.faults.duplicate > 0.0 && self.rng.chance(self.faults.duplicate);
+        if delay == 0 {
+            let _ = self.socket.send_to(&bytes, addr);
+            if duplicate {
+                self.delayed.push_back(DelayedDatagram {
+                    deliver_at_ms: now_ms
+                        .saturating_add(self.faults.duplicate_delay_ms.max(1) as u64),
+                    addr,
+                    bytes,
+                });
+            }
+        } else {
+            let deliver_at_ms = now_ms.saturating_add(delay as u64);
+            if duplicate {
+                let copy = bytes.clone();
+                self.delayed.push_back(DelayedDatagram {
+                    deliver_at_ms: deliver_at_ms
+                        .saturating_add(self.faults.duplicate_delay_ms.max(1) as u64),
+                    addr,
+                    bytes: copy,
+                });
+            }
+            self.delayed.push_back(DelayedDatagram {
+                deliver_at_ms,
+                addr,
+                bytes,
+            });
+        }
+        true
+    }
+
+    /// Releases every delayed datagram that is due at `now_ms`.
+    pub fn flush_delayed(&mut self, now_ms: u64) {
+        if self.delayed.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let mut pending = VecDeque::with_capacity(self.delayed.len());
+        while let Some(datagram) = self.delayed.pop_front() {
+            if datagram.deliver_at_ms <= now_ms {
+                due.push(datagram);
+            } else {
+                pending.push_back(datagram);
+            }
+        }
+        due.sort_by_key(|datagram| datagram.deliver_at_ms);
+        for datagram in due {
+            let _ = self.socket.send_to(&datagram.bytes, datagram.addr);
+        }
+        self.delayed = pending;
+    }
+
+    /// Non-blocking receive: returns `None` when nothing is queued (or the readiness probe was
+    /// interrupted/reset by a previous ICMP error).
+    pub fn recv(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        match self.socket.recv_from(buf) {
+            Ok(received) => Some(received),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock
+                        | ErrorKind::TimedOut
+                        | ErrorKind::Interrupted
+                        | ErrorKind::ConnectionReset
+                ) =>
+            {
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// Resolves `addr` to its first socket address.
+pub fn resolve_addr(addr: &str) -> Result<SocketAddr, TransportError> {
+    addr.to_socket_addrs()
+        .map_err(|err| TransportError::Other(format!("cannot resolve {addr}: {err}")))?
+        .next()
+        .ok_or_else(|| TransportError::Other(format!("cannot resolve {addr}: no address")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn bind_to_ephemeral_port_and_send_between_two_sockets() {
+        let mut a = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        let b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        assert_ne!(a.local_addr().port(), 0);
+        assert!(a.send(b.local_addr(), b"ping".to_vec(), 0));
+        let mut buf = [0u8; 64];
+        let mut received = None;
+        for _ in 0..100 {
+            if let Some(packet) = b.recv(&mut buf) {
+                received = Some(packet);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (len, from) = received.expect("datagram must arrive on loopback");
+        assert_eq!(&buf[..len], b"ping");
+        assert_eq!(from, a.local_addr());
+        assert!(b.recv(&mut buf).is_none(), "recv must not block");
+    }
+
+    #[test]
+    fn loss_fault_drops_deterministically() {
+        let mut a = DatagramSocket::bind(
+            "127.0.0.1:0",
+            LinkFaults::new().with_loss(0.5).with_seed(7),
+        )
+        .unwrap();
+        let b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        let mut delivered = 0;
+        for _ in 0..100 {
+            if a.send(b.local_addr(), b"x".to_vec(), 0) {
+                delivered += 1;
+            }
+        }
+        assert!(delivered > 20 && delivered < 80, "delivered {delivered}");
+    }
+
+    #[test]
+    fn delay_fault_holds_datagrams_until_due() {
+        let mut a = DatagramSocket::bind(
+            "127.0.0.1:0",
+            LinkFaults::new().with_delay(40, 40).with_seed(3),
+        )
+        .unwrap();
+        let b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        assert!(a.send(b.local_addr(), b"late".to_vec(), 10));
+        let mut buf = [0u8; 64];
+        assert!(b.recv(&mut buf).is_none(), "must be held by the simulated link");
+        a.flush_delayed(49);
+        assert!(b.recv(&mut buf).is_none(), "not due yet");
+        a.flush_delayed(50);
+        let (len, _) = b.recv(&mut buf).expect("due datagram must be sent");
+        assert_eq!(&buf[..len], b"late");
+    }
+
+    #[test]
+    fn duplicate_fault_sends_a_second_copy_later() {
+        let mut a = DatagramSocket::bind(
+            "127.0.0.1:0",
+            LinkFaults::new().with_duplicate(1.0).with_seed(5),
+        )
+        .unwrap();
+        let b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        assert!(a.send(b.local_addr(), b"dup".to_vec(), 0));
+        let mut buf = [0u8; 64];
+        let mut first = None;
+        for _ in 0..100 {
+            if let Some(packet) = b.recv(&mut buf) {
+                first = Some(packet);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(first.is_some());
+        a.flush_delayed(10_000);
+        let second = b.recv(&mut buf).expect("duplicate copy must be sent");
+        assert_eq!(&buf[..second.0], b"dup");
+    }
+
+    #[test]
+    fn resolve_rejects_garbage() {
+        assert!(resolve_addr("not an address").is_err());
+        assert!(resolve_addr("127.0.0.1:27015").is_ok());
+    }
+}
