@@ -1,0 +1,841 @@
+# GWE Lua API (GlobalWar Engine)
+
+Documentation of the **GWE (GlobalWar Engine, Rust)** engine Lua API. Maintained in this repository only;
+the xray-16 mod wiki (gw-site, ddons.*) is separate and is not mirrored here.
+Moved from gw-site (waves 13–19).
+
+Russian version: [lua_api.md](lua_api.md).
+## `gwe.input` — actions and bindings
+
+`gwe` is the Lua API table of the GWE engine (GlobalWar Engine, Rust; the LuaJIT virtual machine `gwe-lua-api`). `gwe.input.*` reads and changes the **live** action layout: a rebind from Lua takes effect in the application immediately, and the layout itself is saved to `<root>/appdata/controls.ltx`.
+
+Actions are the 22 named engine actions (`move_forward`, `move_back`, `move_left`, `move_right`, `jump`, `sprint`, `crouch`, `interact`, `use`, `aim`, `fire`, `reload`, `inventory`, `pause`, `ui_accept`, `ui_cancel`, `ui_up`, `ui_down`, `ui_left`, `ui_right`, `ui_tab`, `ui_back_tab`); an action name is not case-sensitive and ignores `_` and `-`. Contexts are `gameplay` (in-game controls) and `menu` (menus and UI): one key name may belong to different actions in different contexts (`Escape` is `pause` in game and `ui_cancel` in menus). An action has its own slot list in each context: `0` is the primary binding, `1` the alternate, further slots are added later; every slot has a priority (higher goes first, equal priorities tie-break by engine action order).
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.input.actions()` | — | array `{name, context, ui}` | every engine action; `context` is the default context, `ui = true` marks a UI action |
+| `gwe.input.bindings(action[, context])` | action name; context (default: the action's context) | array of binding names by slot | an empty array means the action has no bindings. Names are the same as in `controls.ltx`: `KeyW`, `Space`, `ShiftLeft`, `ArrowUp`, `Digit3`, `Mouse0` (left), `Mouse1` (right), `WheelUp`, `WheelDown`; modifiers are written `Shift+`, `Ctrl+`, `Alt+` (`Shift+Tab`) |
+| `gwe.input.entries([context])` | context (default: the live one, `gwe.input.context()`) | array `{action, slot, priority, binding, context}` | every binding of the context in engine action and slot order |
+| `gwe.input.rebind(action, slot, binding[, context])` | action, slot number (integer `0..4294967295`), binding name, context (default: the action's context) | `true, {conflicts = {…}}` or `nil, err` | replaces the binding of the slot (a slot past the end appends a binding with the primary slot's priority); the file is saved before the live layout is replaced. `conflicts` are other actions of this context on the same input (the action itself is excluded); a conflict is not an error |
+| `gwe.input.unbind(action, slot[, context])` | action, slot, context | `true` or `nil, err` | removes the slot binding, later slots shift up; an empty slot also returns `true` (nothing to change) |
+| `gwe.input.unbind_all(action[, context])` | action, context | `true` or `nil, err` | removes every slot of the action in the context |
+| `gwe.input.reset([context])` | context (without an argument — both contexts) | `true` or `nil, err` | restores the built-in default layout and saves the file |
+| `gwe.input.conflicts(binding[, context])` | binding name, context (default: the live one) | array of action names | who occupies the binding in the context, including the owning action; ordered by priority |
+| `gwe.input.save()` | — | `bool` | writes the current layout to `<root>/appdata/controls.ltx`; `false` means the file was not written (the reason is logged as `gwe.input.save: ...`) |
+| `gwe.input.context()` | — | `"gameplay"` or `"menu"` | the live application context: `gameplay` while a game is running and the cursor is captured, `menu` otherwise |
+| `gwe.input.capture_key(callback)` | function or `nil` | `true` | arms capture: the next key or mouse button press (not a repeat) is swallowed by the application and delivered to `callback(name)` — `"KeyJ"`, `"Mouse0"`; actions and menus do not fire meanwhile. `nil` arms capture without a handler |
+| `gwe.input.cancel_capture()` | — | `bool` | cancels the capture; `true` means a capture was armed |
+| `gwe.input.is_capturing()` | — | `bool` | whether a capture is armed right now |
+
+The built-in default layout (`gwe.input.reset()`): `gameplay` — `W`/`S`/`A`/`D` and arrows — `move_*`, `Space` — `jump`, `ShiftLeft`/`ShiftRight` — `sprint`, `ControlLeft`/`KeyC` — `crouch`, `KeyE` — `interact` (priority 10) and `use` (0), `Mouse1` — `aim`, `Mouse0` — `fire`, `KeyR` — `reload`, `KeyI`/`Tab` — `inventory`, `Escape` — `pause`; `menu` — `Enter`/`NumpadEnter` — `ui_accept`, `Escape` — `ui_cancel` (10) and `pause` (0), arrows and `W`/`S`/`A`/`D` — `ui_up`/`ui_down`/`ui_left`/`ui_right`, `Tab` — `ui_tab`, `Shift+Tab` — `ui_back_tab`.
+
+### Example: controls screen
+
+```lua
+local mod = {}
+local capturing = nil   -- { action, slot, context }
+
+-- A click on a slot: wait for the next press and rebind.
+local function begin_capture(action, slot, context)
+  capturing = { action = action, slot = slot, context = context }
+  -- the next key / mouse press arrives in the callback as "KeyJ" / "Mouse0"
+  gwe.input.capture_key(function(binding)
+    local target = capturing
+    capturing = nil
+    if not target then
+      return
+    end
+    local ok, extra = gwe.input.rebind(target.action, target.slot, binding, target.context)
+    if ok then
+      -- a conflict is not an error: show the clashing actions
+      local conflicts = extra.conflicts or {}
+      gwe.log("controls: bound " .. target.action .. " -> " .. binding
+        .. " (conflicts: " .. table.concat(conflicts, ", ") .. ")")
+    else
+      gwe.log("controls: rebind failed: " .. tostring(extra))
+    end
+  end)
+end
+
+-- Slot caption: gwe.input.bindings(action, context)[slot + 1]
+local jump_keys = gwe.input.bindings("jump", "gameplay")      -- { "Space" }
+local clashes = gwe.input.conflicts("KeyE", "gameplay")       -- { "interact", "use" }
+local live = gwe.input.context()                              -- "menu" while a menu is open
+-- begin_capture("jump", 0, "gameplay")
+
+function mod.on_unload()
+  if gwe.input.is_capturing() then
+    gwe.input.cancel_capture()
+  end
+end
+
+return mod
+```
+
+### `gwe.input` limitations
+
+- The layout lives in `<root>/appdata/controls.ltx`: sections `[gameplay]` and `[menu]`, lines `action|slot|priority|binding` (for example `jump|0|0|Space`). `rebind`, `unbind`, `unbind_all`, and `reset` save the file themselves; a failed write returns `nil, err` (a message like `save <path>: ...`) and leaves the live layout untouched. An invalid binding name in `rebind` is also `nil, err`, and neither the file nor the layout is touched.
+- A binding conflict is not rejected: `rebind` returns `true` with the `conflicts` list, while `conflicts(binding)` reports occupancy.
+- Lua errors (not `nil, err`): an unknown action (`gwe.input: unknown action ...`), an unknown context (`gwe.input: unknown context ...`), an argument of the wrong type (including a non-integer or negative `slot`), an invalid binding name in `conflicts`, a `callback` in `capture_key` that is neither a function nor `nil`.
+- There is one capture: a repeated `capture_key` replaces the handler. While a capture is armed, actions and menus do not fire, and the mouse wheel and pointer movement do not reach the UI; the completing press is delivered to `callback` and ends the capture.
+- `context()`, `entries()`, and `conflicts()` without a context use the live application context (`gameplay` while a game is running and the cursor is captured, `menu` otherwise).
+
+## `gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events` — items, inventory, player state and events
+
+The live player state in GWE: the item definition registry (`gwe.items.*`), the inventory and wallet (`gwe.inventory.*`), actor health, stamina, and ammo (`gwe.actor.*`), and named events (`gwe.events.*`). Lua reads and changes the same state as the application, so changes are visible to the game at once; `gwe.inventory` and `gwe.actor` share one wallet.
+
+### `gwe.items` — item registry
+
+The engine builds definitions from configs (`configs/system.ltx`, `weapons/*.ltx`, `misc/items/*.ltx`, `misc/outfit/*.ltx`); sections and lookups are case-insensitive.
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.items.list()` | — | array of section names | every definition in the registry, names in lower case |
+| `gwe.items.get(section)` | section string | table or `nil` | `{section, name, weight, cost, kind, class, visual, weapon, outfit}`: `name` is the `inv_name` value (a localization string id), `weight` is in kg, `cost` is the price, `kind` is `"item"`, `"weapon"`, `"ammo"`, or `"outfit"` (the raw class for anything else), `class` is the section class (`AMMO`, `WP_PM`, ...), `visual` is the model or `nil`. `weapon = {hit_power, rpm, mag_size, fire_modes, ammo_class}` and `outfit = {max_weight}` exist only for weapons and outfits, otherwise `nil` (a field missing from the config is `nil`). A non-string argument is a Lua error |
+
+### `gwe.inventory` — inventory and wallet
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.inventory.list()` | — | array `{section, count}` | stacks in insertion order |
+| `gwe.inventory.count(section)` | section | number | stack size; `0` when the item is absent (a non-string argument is also `0`) |
+| `gwe.inventory.weight()` | — | number | total weight in kg against the registry (unknown sections weigh 0) |
+| `gwe.inventory.money()` | — | integer | wallet balance |
+| `gwe.inventory.add(section, n)` | section, count | `true` or `nil, err` | `n` is an integer greater than zero; adds a stack or increases it |
+| `gwe.inventory.remove(section, n)` | section, count | `true` or `nil, err` | `nil, err` when fewer than `n` items are held or the section is not in the inventory |
+| `gwe.inventory.add_money(n)` | number | new balance or `nil, err` | a negative amount lowers the balance (never below zero); on success emits `money_changed {money}` |
+| `gwe.inventory.spend_money(n)` | number | `true` or `nil, err` | `nil, err` when the wallet holds less than `n` (or `n` is negative); on success emits `money_changed {money}` |
+| `gwe.inventory.set_money(n)` | number | new balance or `nil, err` | sets the balance directly (negative becomes 0); on success emits `money_changed {money}` |
+
+### `gwe.actor` — player state
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.actor.state()` | — | `{hp, max_hp, stamina, max_stamina, ammo, max_ammo, money}` plus the equipment fields (`armor`, `hit_fraction_actor`, `protection`, `weight`, `max_weight`, `weight_bonus`, `artefact_count`, `upgrades_applied`, `equipped`) | `money` is the shared wallet balance (`gwe.inventory.money()`); the equipment fields are described in "Equipment, upgrades and stats" below |
+| `gwe.actor.apply_damage(n)` | number | `{damage, hp, max_hp}` | subtracts health (never below 0), `damage` is what was actually taken; `player_damaged` is emitted only when `damage > 0` |
+| `gwe.actor.heal(n)` | number | new health | capped at `max_hp`, negative values are ignored |
+| `gwe.actor.set_hp(hp)` | number | stored health | clamped to `0..max_hp` |
+| `gwe.actor.set_stamina(s)` | number | stored stamina | clamped to `0..max_stamina` |
+| `gwe.actor.set_ammo(n)` | integer ≥ 0 | stored ammo | clamped to `max_ammo`; a non-integer or negative value is a Lua error |
+| `gwe.actor.reload_ammo()` | — | ammo | sets `ammo = max_ammo` |
+| `gwe.actor.set_money(n)` | number | new balance or `nil, err` | writes to the shared wallet and emits `money_changed {money}` |
+
+A non-numeric argument of `apply_damage`, `heal`, `set_hp`, `set_stamina` and a non-integer/negative one of `set_ammo` are Lua errors (`gwe.actor.<function>: expected ...`).
+
+### Equipment, upgrades and stats (`gwe.actor.*`)
+
+The equipment layer (`gwe-items::EquipmentState`) keeps slots, equipped items, upgrades and derived stats: item slots and the upgrade catalog are built from the configs (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`, `misc/upgrade_infos/**`) when the Lua API opens. Equipped items leave the shared inventory: `equip` takes one item out, `unequip` puts it back.
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.actor.equip(item)` | item section | `{ok, slot, slot_name, item, replaced}` or `nil, err` | puts one item into its engine slot; the item that occupied the same slot goes back into the inventory (`replaced` is its section or `nil`) |
+| `gwe.actor.unequip(slot_or_item)` | slot number (integer `0..255`) or item section | `{ok, slot, slot_name, section}` or `nil, err` | takes the item off and puts it into the inventory |
+| `gwe.actor.equipped()` | — | array `{slot, slot_name, item}` | equipped items in ascending slot order |
+| `gwe.actor.equipment_stats()` | — | `{ok, armor, hit_fraction_actor, protection, weight, max_weight, weight_bonus, artefact_count, power_loss, control_inertion_factor, upgrades_applied, modifiers, equipped}` | derived stats of the equipped set (fields in the table below) |
+| `gwe.actor.apply_upgrade(item, upgrade)` | item section, upgrade node section | `{ok, item, upgrade, target, cost, value, money, upgrades_applied}` or `nil, err` | installs an upgrade node (the item must be equipped or in the inventory), pays `cost` from the shared wallet and emits `money_changed {money}` on success |
+| `gwe.actor.upgrades(item)` | item section | array of node sections | which nodes the item already has |
+| `gwe.actor.available_upgrades(item)` | item section | array `{section, target, cost, value, property, name, description, icon, known, has_script_hooks}` | nodes installable right now: from the item's unlocked groups, not installed yet, with an effect section (`target`) |
+
+Fields of the `gwe.actor.equipment_stats()` table:
+
+| Field | Meaning |
+|---|---|
+| `armor` | armour rating `1 - hit_fraction_actor` (`0.0` without armour) |
+| `hit_fraction_actor` | fraction of incoming damage that passes through, `0..1` (`1.0` — no reduction) |
+| `protection` | `{burn, shock, radiation, chemical_burn, telepatic, strike, explosion, wound, fire_wound, hit_fraction_actor}` — equipped outfit values plus upgrade deltas |
+| `weight` | weight of the equipped items, kg (including `inv_weight` deltas) |
+| `max_weight` | carry limit `50 + weight_bonus`, kg |
+| `weight_bonus` | extra carry weight from the outfit (`additional_inventory_weight2`) and upgrades, kg |
+| `artefact_count` | outfit artefact slots plus upgrades |
+| `power_loss`, `control_inertion_factor` | equipped outfit values (the maximum over the equipped items) |
+| `upgrades_applied` | how many upgrades are installed on the equipped items |
+| `modifiers` | `{ [delta key] = sum }` — raw numeric deltas of every equipped upgrade |
+| `equipped` | array `{slot, slot_name, item}` (same as `gwe.actor.equipped()`) |
+
+`gwe.actor.state()` additionally reports the equipped-set fields: `armor`, `hit_fraction_actor`, `protection`, `weight`, `max_weight`, `weight_bonus`, `artefact_count`, `upgrades_applied` and `equipped`; the original fields (`hp`, `max_hp`, `stamina`, `max_stamina`, `ammo`, `max_ammo`, `money`) are unchanged.
+
+Engine slots (slot number and `slot_name`): `0` `none` (no slot), `1` `knife`, `2` `pistol`, `3` `rifle`, `4` `grenade`, `5` `binocular`, `6` `bolt`, `7` `outfit`, `8` `pda`, `9` `detector`, `10` `torch`, `11` `artefact`, `12` `helmet`, `13` `backpack`. The number comes from the `slot` key of the config section using SoC numbering: engine slot = `slot + 1`, valid ids are `1..13`. The `slot = 13` of food and medkits is the quick-use marker (it maps to `14`, outside the range), not a slot.
+
+Upgrade groups: an item supports the groups in its `upgrades = up_gr_*`; an installed node unlocks the groups in its `effects = up_gr_*`; a node is available when it is an element of any unlocked group. `available_upgrades` and `apply_upgrade` check the same chain.
+
+#### Example: equipping an outfit and installing an upgrade
+
+```lua
+local mod = {}
+
+function mod.on_load()
+  -- Put an outfit on from the inventory: the item leaves it for slot 7 (outfit).
+  local res, err = gwe.actor.equip("stalker_outfit")
+  if not res then
+    gwe.log("equip failed: " .. tostring(err))
+    return
+  end
+  gwe.log(string.format("equipped %s -> slot %d (%s), replaced=%s",
+    res.item, res.slot, res.slot_name, tostring(res.replaced)))
+
+  -- Derived stats of the equipped set.
+  local stats = gwe.actor.equipment_stats()
+  gwe.log(string.format("armor=%.2f hit_fraction=%.2f max_weight=%.1f equipped=%d",
+    stats.armor, stats.hit_fraction_actor, stats.max_weight, #stats.equipped))
+
+  -- What can be installed on this outfit and how much it costs.
+  for _, up in ipairs(gwe.actor.available_upgrades("stalker_outfit")) do
+    gwe.log(string.format("upgrade %s cost=%d value=%.0f known=%s hooks=%s",
+      up.section, up.cost, up.value, tostring(up.known), tostring(up.has_script_hooks)))
+  end
+
+  -- Install a node: the cost is paid from the shared wallet (money_changed).
+  local receipt, up_err = gwe.actor.apply_upgrade("stalker_outfit", "up_firsta_stalker_outfit")
+  if receipt then
+    gwe.log(string.format("applied %s -> %s: cost=%d money=%d upgrades=%d",
+      receipt.upgrade, tostring(receipt.target), receipt.cost, receipt.money,
+      receipt.upgrades_applied))
+  else
+    gwe.log("apply_upgrade failed: " .. tostring(up_err))
+  end
+
+  -- The player state now carries the equipment fields.
+  local state = gwe.actor.state()
+  gwe.log(string.format("state: armor=%.2f weight=%.1f/%.1f fire_wound=%.2f upgrades=%d",
+    state.armor, state.weight, state.max_weight, state.protection.fire_wound,
+    state.upgrades_applied))
+
+  -- Take everything equipped off, back into the inventory.
+  for _, item in ipairs(gwe.actor.equipped()) do
+    gwe.actor.unequip(item.slot)
+  end
+end
+
+return mod
+```
+
+#### Equipment and upgrade limitations
+
+- A non-string or empty argument is a Lua error from the prelude (`gwe.actor.equip: item must be a non-empty string`, `gwe.actor.unequip: expected a slot id or an item section`, `gwe.actor.apply_upgrade: upgrade must be a non-empty string`); the slot number in `unequip` must be an integer `0..255`. Domain failures return `nil, err` with the engine text: `item '<section>' is not in the inventory`, `item '<section>' has no slot`, `slot <N> (<name>) is empty`, `item '<section>' is not equipped`, `item '<section>' is neither equipped nor in the inventory`, `unknown upgrade '<section>'`, `item '<section>' does not support upgrade '<node>'`, `upgrade '<node>' is not unlocked on item '<section>'`, `upgrade '<node>' is already installed on '<section>'`, `not enough money: need <N>, have <M>`.
+- Every mutating call is transactional: on a failure the inventory, the wallet and the equipment state stay as they were; `apply_upgrade` with a zero cost does not touch the balance but still emits `money_changed` on success.
+- Stats are computed from equipped items only: upgrades installed on an item in the inventory are remembered for it (`gwe.actor.upgrades(item)`) but do not show up in `equipment_stats()` and `actor.state()` until the item is equipped.
+- Protection, armour, `power_loss` and `control_inertion_factor` come from the outfits of the equipment database (`configs/misc/outfit/*`): the first one found is taken as is, the protection values of the rest are summed, and `hit_fraction_actor` takes the minimum; the weight of equipped items missing from the equipment database comes from the `gwe.items` registry.
+- Script functors of upgrades (`precondition_functor`, `effect_functor`, `prereq_functor`, `*_parameter`) are not evaluated — a node is only flagged with `has_script_hooks`; technician availability tables (`misc/upgrade_infos/**`) are not exposed to Lua, and the layer performs no "technician/tool required" checks.
+- The `inventory_demo` sample (`--ui-lua inventory_demo --ui-hud --hud-inventory`) fills the inventory, equips the first outfit through `gwe.actor.equip` (the call is guarded by `if gwe.actor.equip`) and logs the number of equipped slots. The HUD is enabled by `--ui-hud` and reads the same `gwe.actor.*` / `gwe.inventory.*` state (health, stamina, ammo, money, inventory stacks); `--ui-hud` works only together with `--ui-lua`, and `--hud-inventory` only with `--ui-hud`.
+
+### `gwe.events` — events
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.events.on(name, fn)` | event name, function | subscription index (`1..`) | `fn(fields)` is called for every dispatch; a non-string/empty name or a non-function `fn` is a Lua error |
+| `gwe.events.off(name[, fn])` | name, function or `nil` | `bool` | with `fn` removes one subscription to that function; without `fn` removes only the calling module's subscriptions (outside a module — unowned ones); `false` when there was nothing to remove |
+| `gwe.events.emit(name, payload)` | name, table or `nil` | number of handlers called | a custom event; `payload` reaches the handlers as is (`{}` when `nil`); an empty/non-string name or a non-table `payload` is a Lua error |
+| `gwe.events.handlers(name)` | name | number | how many subscriptions the event has right now |
+
+**Engine events** (dispatched by the application; fields arrive as a table):
+
+| Event | When | Fields |
+|---|---|---|
+| `item_picked` | a `level.spawn` item was picked up in the world (the `interact` action, `E` by default) | `section`, `count` — the picked stack; `money` — the balance after the pickup; `weight` — inventory weight after the pickup, kg; `taken` — how many items have been picked up; `total` — total items on the level |
+| `player_damaged` | after `gwe.actor.apply_damage`, when more than zero health was taken | `damage` — health taken, `hp`, `max_hp` |
+| `money_changed` | `gwe.inventory.add_money` / `spend_money` / `set_money`, `gwe.actor.set_money`, or the application changing the wallet | `money` — the new balance |
+
+A handler that fails with a Lua error is isolated (`pcall`): the error is logged through `gwe.log` (`gwe.events: handler for '<name>' failed: ...`), and the remaining handlers still run. Handlers may subscribe and unsubscribe during a dispatch — they are taken from a snapshot of the list.
+
+Limitations:
+
+- Subscriptions are bound to the module: the owner is the module whose code (chunk, `on_load`, `on_unload`) runs at the moment of `gwe.events.on`. When the module is unloaded or reloaded, the engine drops its subscriptions without touching other modules' ones; `gwe.events.off(name)` without a function drops only the calling module's subscriptions.
+- Events are synchronous: `emit` and events from Lua (`money_changed`, `player_damaged`) are dispatched right in the call, while `item_picked` arrives from an application frame.
+
+### Engine named events
+
+Besides the application events from the table above (`item_picked`, `player_damaged`, `money_changed`), the engine dispatches named simulation events through `gwe.events.on(name, fn)`. The fields arrive as a table, and subscribing/unsubscribing works the same way (module ownership, `pcall` error isolation).
+
+| Event | When | Fields |
+|---|---|---|
+| `hit` | a shot hit (successful hit roll, `--combat`) | `attacker`, `victim` — agent indices; `damage` — damage dealt |
+| `actor_damaged` | a hit on the actor stand-in agent — agent `0` only (`--combat`); the same hit also emits `hit` | `entity`, `attacker`, `damage`, `hp` — health after the hit |
+| `death` | an agent died (`hp <= 0`, `--combat`) | `entity` — the dead agent, `killer` — the shooter |
+| `hear` | a shot as a noise event (`--combat`, up to 8 processed per tick) | `source` — the shooter, `radius` — hearing radius (60 m), `x`, `y`, `z` — the shooter position |
+| `squad_alert` | a squad member was wounded or killed (`--combat`); emitted only when at least one ally was alerted (alive, without a target, within 40 m) | `squad` — the ALife squad id or `0`; `members` — how many allies were alerted; `x`, `y`, `z` — the victim position |
+| `trade_started` | reserved for wave 19: the variant and the event name exist, but the simulation does not emit it yet | `trader`, `actor` |
+| `scheme_switched` | an agent switched its logic scheme/section (by a section rule or a `gwe.logic.set_scheme` / `switch_section` command) | `entity` — agent index, `scheme` — scheme name, `section` — section name as a string |
+
+Limitations:
+
+- `hit`, `actor_damaged`, `death`, `hear` and `squad_alert` are emitted by the combat part of the simulation (`--combat`); `scheme_switched` comes from the logic layer and also works without `--combat`.
+- The per-tick event budget is shared — `--lua-events` (200 by default): excess named events are dropped and counted as throttled. Additionally `scheme_switched` is capped at 16 events per tick, and `hear` / `squad_alert` at 8 processed per tick each.
+- In `actor_damaged` the `entity` field is always `0`; other agents are visible in `hit` and `death`.
+
+### Example: HUD driven by events
+
+```lua
+local mod = {}
+local hp, max_hp = 100, 100
+local pickups = {}
+
+gwe.events.on("item_picked", function(p)
+  -- p = { section, count, money, weight, taken, total }
+  pickups[#pickups + 1] = string.format("+ %s x%d", tostring(p.section), p.count)
+  gwe.log("picked " .. tostring(p.section) .. ", taken "
+    .. tostring(p.taken) .. "/" .. tostring(p.total))
+end)
+
+gwe.events.on("player_damaged", function(p)
+  -- p = { damage, hp, max_hp }
+  hp, max_hp = p.hp, p.max_hp
+  gwe.log(string.format("hit for %d HP -> %d/%d",
+    math.floor(p.damage + 0.5), math.floor(p.hp + 0.5), math.floor(p.max_hp + 0.5)))
+end)
+
+gwe.events.on("money_changed", function(p)
+  gwe.log("money: " .. tostring(p.money))
+end)
+
+-- Querying state and acting from Lua.
+local state = gwe.actor.state()             -- { hp, max_hp, stamina, max_stamina, ammo, max_ammo, money }
+local def = gwe.items.get("bread")          -- name = "st_bread", kind = "item", weight = 0.3
+if def then
+  gwe.inventory.add("bread", 2)             -- true or nil, err
+end
+if gwe.actor.state().money >= 500 then
+  gwe.inventory.spend_money(500)            -- emits money_changed { money }
+end
+
+function mod.on_unload()
+  -- the engine would drop them on module unload too; explicit so it does not depend on that
+  gwe.events.off("item_picked")
+  gwe.events.off("player_damaged")
+  gwe.events.off("money_changed")
+end
+
+return mod
+```
+
+## `gwe.classes` — X-Ray classes, `cse_*` and `se_*`
+
+`gwe.classes.*` — X-Ray server classes in Lua: the `class "name"(parent)` syntax, global `cse_*` prototypes, a dispatcher from a server class to a Lua class, and the object factory over `all.spawn` / `level.spawn`. Code is written in the X-Ray `.script` style: `class "se_actor"(cse_alife_creature_actor)`, `function se_actor:__init(section) super(section) ... end`.
+
+### X-Ray class syntax
+
+A module source passes the `transform_class_syntax` rewrite before it reaches the VM: `class "Name"(parent)` becomes `class("Name", parent)`, and `class "Name"` becomes `class("Name")`. The rewrite is applied when a module is loaded or reloaded from VFS (`load_module_vfs` / `reload_module_vfs`); raw Lua passed to `eval` is not transformed.
+
+| Form | What it does |
+|---|---|
+| `class "Name"(parent)` | declares a class with a parent class; the class table is exported as the global `Name` |
+| `class "Name"` | a root class without a parent |
+| `class(parent)` / `class()` | the old anonymous wrapper (`cls.new(...)`, `self:init(...)`) — for compatibility |
+| `super(...)` | calls the parent class method with the same name for the current `self` |
+| `isinstance(obj, target)` | `true` when `obj` is an instance of the class `target` (a class table or a name string) or of its descendant |
+| `get_class(obj)` | the class name of the instance as a string or `nil`; there is no `obj:get_class()` method |
+
+Example:
+
+```lua
+class "se_actor"(cse_alife_creature_actor)
+
+function se_actor:__init(section)
+  super(section)                 -- cse_alife_creature_actor.__init
+  self.m_registred = false
+end
+
+function se_actor:on_register()
+  cse_alife_creature_actor.on_register(self)
+  self.m_registred = true
+end
+
+function se_actor:describe()
+  return tostring(self:name()) .. " section=" .. tostring(self:section_name())
+end
+
+class "se_stalker"(se_actor)
+
+function se_stalker:__init(section)
+  super(section)                 -- se_actor.__init -> cse_alife_creature_actor.__init
+  self.online = false
+end
+```
+
+### `cse_*` and `se_*` prototypes
+
+The global `cse_*` tables are built once from the `gwe-classes` registry (69 xray-16 classes). Each `cse_*` is a class table with `__index` over the parent chain (`cse_alife_human_stalker` → `cse_alife_human_abstract` → … → `cse_abstract`). Root classes carry default methods inherited by the whole chain:
+
+| Method | What it does |
+|---|---|
+| `__init(self, section)` | stores `_section_name = section` (when passed) and sets `_initialized = true` |
+| `on_register(self)` | sets `_registered = true` |
+| `on_unregister(self)` | sets `_registered = false` |
+| `update(self)` | empty |
+| `name(self)` | returns `self.m_name` |
+| `clsid(self)` | returns `self.class_id`, or `self.clsid` when it is absent |
+| `position(self)` | returns `self.position` |
+| `spawn_ini(self)` | returns `nil` |
+| `section_name(self)` | returns `self._section_name` |
+
+Instances (from the factory, `create`, `instantiate`) carry the fields: `id`, `spawn_id`, `parent`, `_section_name`, `class_name`, `platform_class` (the same value), `class_id`, `clsid`, `version`, `script_class`, `m_name`, `position`, `angle`, `respawn_time`, `flags`. `position` and `angle` are `{x, y, z}` tables with `__call`: both `obj.position` and `obj:position()` work (the same table). The X-Ray call style `cse_alife_item.on_register(self)` and `self:on_register()` are equivalent. Registry categories (`gwe.classes.registry()[i].category`): `abstract`, `alife_object`, `dynamic_object`, `item`, `weapon`, `ammo`, `outfit`, `creature`, `actor`, `monster`, `zone`, `anomaly`, `smart_cover`, `vehicle`, `helicopter`, `squad`, `trader`, `restrictor`, `other`.
+
+`se_*` are **script classes** declared by a mod (`class "se_actor"(…)`). The registry has a default per server class (`gwe.classes.registry()[i].script_class`): for example `cse_alife_creature_actor` → `se_actor`, `cse_alife_human_stalker` → `se_stalker`, `cse_alife_item` → `se_item`, `cse_alife_item_weapon` → `se_weapon`, `cse_anomalous_zone` → `se_zone_anom`, `cse_alife_space_restrictor` → `se_restrictor`, `cse_alife_smart_zone` → `se_smart_terrain`, `cse_alife_monster_base` → `se_monster`, `cse_alife_online_offline_group` → `se_squad`, `cse_smart_cover` → `se_smart_cover`. The full list of defaults (GlobalWar class ports): `se_car`, `se_actor`, `se_heli`, `se_stalker`, `se_invbox`, `se_item` (and `se_eatable`, `CSE_NewAttachableItem`), `se_ammo`, `se_artefact`, `se_item_bolt`, `se_outfit`, `se_detector`, `se_explosive`, `se_grenade`, `se_helmet`, `se_pda`, `se_item_torch`, `se_weapon`, `se_weapon_automatic_shotgun`, `se_weapon_magazined`, `se_weapon_magazined_w_gl`, `se_weapon_shotgun`, `se_level_changer`, `se_monster`, `se_mgun`, `se_lamp`, `se_physic` (and `se_layout_decor`), `se_squad` (and `sim_squad_scripted`), `se_smart_terrain`, `se_restrictor`, `se_trader`, `se_zone_anom`, `se_smart_cover`, `se_zone_torrid`, `se_zone_visual`. These are only defaults: the actual Lua class is picked by the dispatcher (`gwe.classes.register` and section rules). 8-character CLSID texts from `class = ...` (including the GlobalWar aliases `AI_STL_S`, `AI_TRD_S`, `S_ACTOR`, `SM_*`, `SMRTTRRN`, `ZS_*`, `WP_*`, …) also resolve to a registry class — both `register` and `resolve` work with them.
+
+### Dispatcher and factory `gwe.classes.*`
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.classes.register(key, script_class)` | class name, 8-character CLSID text or integer | `true` or `nil, err` | binds a server class to a Lua class; re-registering the same key replaces the script class (the counter does not grow). `nil, err` — an empty/non-string key, a non-integer number or an empty class name |
+| `gwe.classes.set_section_class(section, class_name)` | section, class name or `false` | `true` or `nil, err` | an explicit section-to-class rule (case-insensitive); `false` clears the rule |
+| `gwe.classes.set_section_prefix(prefix, class_name)` | prefix, class name or `false` | `true` or `nil, err` | a rule for every section starting with the prefix; the longest matching prefix wins, and an exact section rule always takes priority; `false` clears the rule |
+| `gwe.classes.spawn_all([opts])` | table `{all, level, path, limit}` or `nil` | statistics table or `nil, err` | the factory over `all.spawn` / `level.spawn`; see the fields below |
+| `gwe.classes.create(class_or_clsid, fields)` | name/CLSID (string or number), fields table or `nil` | object or `nil, err` | for a single object: resolves the script class through the dispatcher, calls `__init(section)` and `on_register()` |
+| `gwe.classes.instantiate(class_or_name, fields)` | class table or name string, fields table | object or `nil, err` | no dispatcher and no `on_register()`: only `__init(section)`; an unknown class — `nil, err` |
+| `gwe.classes.resolve(key)` | name/CLSID | script class name or `nil` | never raises: a bad argument gives `nil` |
+| `gwe.classes.registered()` | — | array `{key, script_class}` | in registration order (1-based) |
+| `gwe.classes.count()` | — | number | number of registrations |
+| `gwe.classes.registry()` | — | array `{name, parent, clsid, script_class, category, clsid_texts}` | a copy of the `gwe-classes` registry list (69 classes); `clsid_texts` is a 1-based array of the class CLSID texts |
+| `gwe.classes.registry_count()` | — | number | registry size |
+| `gwe.classes.is_a(class_name, base_name)` | two name strings | `bool` or `nil, err` | along the full C++ inheritance graph (secondary bases included); `is_a(x, x)` is `true`; a non-string argument gives `nil, err` |
+
+`spawn_all` options: `all` (`true` — `spawns/all.spawn`), `level` (`levels/<level>/level.spawn`), `path` (a file path; the format follows the file name: `level.spawn` is level, otherwise all), `limit` (a non-negative integer: above zero — take only the first N objects, `0` — no limit). Without `level` and `path` it reads `all.spawn`. The file is looked up both as `<root>/spawns/...` and `<root>/gamedata/spawns/...` (the `gamedata` folder itself also works as the root). A bad option type (not a table, a non-boolean `all`, a negative/non-integer `limit`) gives `nil, err`; a missing file gives `nil, err`.
+
+How the class of a spawn object is resolved by its section:
+
+1. a Lua rule — an exact `set_section_class`, otherwise the longest matching `set_section_prefix` (case-insensitive);
+2. the `gwe-configs` database: the section's `class = <text>` (with LTX inheritance) → the `gwe-classes` registry class and the numeric `class_id` (an FNV hash of the text);
+3. the class key → script class: `register` (by class name, CLSID text or number), then the registry default `script_class`, then a Lua class of the same name.
+
+Configs are loaded lazily on the first `spawn_all`; a root without `configs/` yields an empty database and step 2 is skipped.
+
+Fields of the `spawn_all` statistics table:
+
+| Field | Meaning |
+|---|---|
+| `source` | path of the spawn file that was read |
+| `source_format` | `"all"` or `"level"` |
+| `source_total` | total objects in the file |
+| `total` | how many objects were processed (with `limit` applied) |
+| `spawned` | objects created |
+| `skipped` | objects skipped (a class without a Lua class, or an `__init` / `on_register` error) |
+| `errors` | how many were skipped due to a Lua error in `__init` / `on_register` |
+| `by_class` | `{ [script class name] = count }` of created objects |
+| `skipped_by_class` | `{ [class or section] = count }`: the mapped class/section when the class is missing, the script class name on an error |
+| `skipped_by_section` | `{ [section] = count }` |
+| `warnings` | array of spawn reader warnings |
+| `error_messages` | up to 8 Lua error texts |
+| `objects` | array of created instances (1-based); the factory also stores the latest results in `gwe.classes.objects` and `gwe.classes.last_stats` |
+
+### Example: dispatcher and `spawn_all`
+
+```lua
+local mod = {}
+
+function mod.on_load()
+  -- server class (or a CLSID text/number) -> our Lua class
+  gwe.classes.register("cse_alife_creature_actor", "se_actor")
+  gwe.classes.register("cse_alife_human_stalker", "se_stalker")
+  gwe.classes.register("cse_alife_item", "se_item")
+  gwe.classes.register("cse_anomalous_zone", "se_zone_anom")
+  -- sections without a class in the configs — by explicit rules
+  gwe.classes.set_section_class("actor", "cse_alife_creature_actor")
+  gwe.classes.set_section_class("anomal_zone", "cse_anomalous_zone")
+  gwe.classes.set_section_prefix("zone_", "cse_anomalous_zone")
+
+  local stats, err = gwe.classes.spawn_all({ all = true })
+  if not stats then
+    gwe.log("classes: spawn_all failed: " .. tostring(err))
+    return
+  end
+  gwe.log(string.format("classes: spawned %d / skipped %d of %d (errors=%d, objects=%d)",
+    stats.spawned, stats.skipped, stats.total, stats.errors, #stats.objects))
+  for class_name, n in pairs(stats.by_class) do
+    gwe.log("classes: " .. tostring(class_name) .. " = " .. tostring(n))
+  end
+end
+
+return mod
+```
+
+The `classes_demo` sample ports 7 classes (`se_actor`, `se_stalker`, `se_item`, `se_zone_anom`, `se_restrictor`, `se_monster`, `se_smart_terrain`), registers 10 server-class → script-class pairs (including `cse_alife_trader` → `se_stalker`, `cse_alife_item_weapon` and `cse_alife_item_ammo` → `se_item`) and the section rules `actor`, `m_trader`, `anomal_zone`, `space_restrictor` plus the `zone_`, `fireball_` prefixes.
+
+### `gwe.classes` limitations
+
+- The `class "..."` rewrite is a byte scanner, not a Lua parser: comments (`--`, `--[[ … ]]`, `--[==[ … ]==]`) and strings are left alone; a `class` after `.` or `:` is not rewritten (`foo.class "x"()` stays as is); the parent is a single `[A-Za-z0-9_.:]` identifier, and expressions such as `class "x"(a or b)` are not supported and produce a regular Lua syntax error. The line count is preserved, so error positions match the original source.
+- `super(...)` works only inside a class method (outside one it raises `super() called outside of a class method`); when the parent has no method of that name it raises `parent of class '...' has no method '...'`. A method wrapper costs one `pcall` per call and drops the inner traceback frames; a method set through `rawset` is not wrapped and cannot use `super`.
+- Re-declaring `class "Name"(parent)` (a module hot reload) with the same parent clears the class table and its methods in place (methods not re-declared disappear, live instances see the new ones); a different parent is an error `class '...' is already defined with another parent`.
+- `spawn_all` is synchronous: the file, the spawn graph and (when needed) the configs are read at the call moment on the VM thread. It is a one-shot operation, not a per-frame path; the ~96 MB game-level graph is skipped.
+- Classes without a registered Lua class are not created and go to `skipped`. Example of `classes_demo` on the real `all.spawn` (22,081 objects): `spawned 8036 / skipped 14045` (`se_zone_anom=5446`, `se_restrictor=1241`, `se_smart_terrain=569`, `se_item=777`, `se_stalker=2`, `se_actor=1`), `errors=0` — the skipped ones are classes without a ported `se_*` in the demo or without a class alias.
+- `create` and `instantiate` differ: `create` resolves the script class through the dispatcher and calls `__init(section)` + `on_register()`, while `instantiate` calls only `__init(section)` (no dispatcher, no `on_register`). A Lua error during initialization is not hidden: the object does not enter `objects`, `errors` and `skipped` grow, and `create`/`instantiate` return `nil, err`.
+- `obj:clsid()` returns `class_id` — the numeric hash of the 8-character `class = ...` text from the config (or `clsid` from the fields), not the 64-bit X-Ray `CLASS_ID`. `isinstance` and `get_class` only understand objects created by the factory / `create` / `instantiate`; on arbitrary tables `get_class` returns `nil`.
+
+## `gwe.logic`, `gwe.ai` — NPC schemes and selectors
+
+`gwe.logic.*` and `gwe.ai.*` — the NPC logic layer: the active scheme and section of an agent, switching commands, statistics and custom Lua selector predicates. The model is X-Ray: LTX logic sections of the scheme families `walker`, `camper` (including `animpoint`), `patrol`, `sleeper`, `combat`, `meet`, `follow`, `mob_home`; section rules (`on_actor_dist_le/ge`, `on_timer`, `on_hit`, `on_actor_damaged`, `on_signal`, `on_info`, `active`), `logic@...` wrappers. The simulation performs the rule-based switches itself (deterministically, within a budget), while Lua can read the state, queue commands and add its own selectors and rules.
+
+### Schemes, sections and selectors
+
+| Scheme | Default section | Name aliases |
+|---|---|---|
+| `walker` | `walker@default` | `walk` |
+| `camper` | `camper@guard` | `camp`, `animpoint` |
+| `patrol` | `patrol@route` | — |
+| `sleeper` | `sleeper@wounded` | `sleep` |
+| `combat` | `combat@engage` | `combat_camper` |
+| `meet` | `meet@default` | — |
+| `follow` | `follow@leader` | — |
+| `mob_home` | `mob_home@zone` | `mobhome`, `home` |
+
+Built-in rule selectors: `Always` (unconditional), `DistanceLe(m)` and `DistanceGe(m)` (horizontal distance to the current destination; an agent that is not walking carries infinity, so distance rules never fire), `HpPctBelow(pct)` (strictly below, 0..100), `DamagedRecent` (damage within the last 90 ticks), `HeardRecent` (a stimulus within the last 120 ticks; in the simulation — an enemy spotted), `EnemySeen` (alert/combat or a current combat target), `TimerElapsed(secs)` (time since the section was activated, seconds). Section rules are checked in declaration order: the first matching one with a different target wins; a switch to the same section is a no-op.
+
+The built-in table (used when no LTX logic is loaded) gives a cycle: `walker@default` → (hp < 40 %) `sleeper@wounded`, (distance to the destination ≤ 2 m) `camper@guard`, (2.5 s) `walker@patrol`; `camper@guard` and `walker@patrol` → (hp < 40 %) `sleeper@wounded`; `camper@guard` → (4 s) `walker@patrol`; `walker@patrol` → (10 s) `walker@default`; `sleeper@wounded` → (8 s) `walker@default`; `camper@rest` → (6 s) `walker@default`; `meet@default` → (5 s) `walker@default`; `patrol@route`, `follow@leader` and `mob_home@zone` → (30 s), `combat@engage` → (10 s) `walker@default`. `logic@...` blocks and the sections of the scheme families are read from the `gwe-configs` files (`logic@` is a wrapper whose rules come from `active`); the supported LTX fields are `on_actor_dist_le*`, `on_actor_dist_ge*`, `on_timer` / `on_game_timer`, `on_hit` / `on_actor_damaged` (→ `DamagedRecent`), `on_signal` (→ `HeardRecent`), `on_info` (branches `{condition} target`). Section parameters (`path_walk`, `path_look`, `use_camp`, `def_state_standing`, `def_state_moving*`, `sound_idle`, `radius`, `meet_distance`, `close_distance`, `far_distance`, `combat_range`, `sniper` / `sniper_mode`, `shoot`, `wakeable`, `move_type`, `formation`, `commander`, `active`, `prior`) are stored in the section table; unresolved rule targets and skipped sections do not break the table.
+
+### `gwe.logic` — state and commands
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.logic.get_logic(id)` | non-negative integer (agent index) | `{id, scheme, section, switches}` or `nil` | `scheme` is the scheme name as a string; `section` is the **numeric** section index (not a name!); `switches` — switches of the agent. A bad `id` gives `nil` without an error |
+| `gwe.logic.list()` | — | array of the same `{id, scheme, section, switches}` tables | for every agent of the last published snapshot (1-based) |
+| `gwe.logic.stats()` | — | `{tick, switches, arrivals, evaluated, agents, sections, selectors, rules}` | `tick` — the snapshot tick; `switches` — total scheme switches; `arrivals` — destination arrivals; `evaluated` — agent evaluations by the selector phase (cumulative); `agents` — agent count; `sections` — 1-based array of section names (`sections[section + 1]` is the name for the `get_logic` section); `selectors` and `rules` — how many Lua selectors and rules are registered |
+| `gwe.logic.set_scheme(id, scheme[, section])` | agent id, scheme name, section name or `nil` | `bool` | queues a command that the host applies on the next tick; `false` — the queue is full (4096). `scheme` must be a non-empty string, otherwise a Lua error; without `section` the scheme default section is used |
+| `gwe.logic.switch_section(id, section)` | agent id, section name | `bool` | the same for a concrete section (`camper@guard`); an empty/non-string section is a Lua error |
+
+The `id` of `set_scheme` / `switch_section` is a non-negative integer (or an object with a numeric `.id` field); otherwise a Lua error `expected a non-negative integer entity id`. Unknown schemes, sections and out-of-range agent ids are silently skipped by the host.
+
+### `gwe.ai` — custom selectors and rules
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.ai.register_selector(name, fn)` | name (non-empty string), predicate function | `bool` | `fn(input) -> bool`; `true` — the selector is registered or updated; `false` — an empty name or the limit is reached (64); a non-string name or a non-function is a Lua error |
+| `gwe.ai.bind_selector(from_section, selector, to_section)` | section name, selector name, section name | `bool` | a rule: while the agent is in `from_section`, switch to `to_section` when `selector` is true. `false` — the selector is not registered, a section name has no `@`, a name is empty or the limit is reached (256); a duplicate rule is not added again; non-string arguments are a Lua error |
+
+`fn(input)` receives a table: `id` — agent index, `tick`, `hp_pct` (0..100), `dist_to_goal` (horizontal distance to the destination, m; infinity for a standing agent), `scheme` (scheme name as a string), `section` (numeric section index), `enemy_seen` (bool), `damaged` (bool — damage within the last 90 ticks). Any `true` or non-`false`/non-`nil` value counts as true; a Lua error inside the predicate counts as `false`.
+
+### Example: the `low_health` selector and `scheme_switched`
+
+```lua
+local mod = { switches = 0 }
+
+local function low_health(input)
+  if type(input) ~= "table" then
+    return false
+  end
+  return input.hp_pct ~= nil and input.hp_pct < 35
+end
+
+function mod.on_load()
+  -- a custom Lua selector and a switch rule: walker@default -> sleeper@wounded
+  gwe.ai.register_selector("low_health", low_health)
+  gwe.ai.bind_selector("walker@default", "low_health", "sleeper@wounded")
+
+  gwe.events.on("scheme_switched", function(ev)
+    -- ev = { entity, scheme, section }
+    mod.switches = mod.switches + 1
+    gwe.log(string.format("logic: agent %d -> %s (%s)",
+      ev.entity, tostring(ev.scheme), tostring(ev.section)))
+  end)
+
+  gwe.on("sim_tick", function(ev)
+    if ev and ev.int and ev.int % 60 == 0 then
+      local stats = gwe.logic.stats()
+      local a0 = gwe.logic.get_logic(0)
+      if a0 then
+        gwe.log(string.format(
+          "logic: tick=%d switches=%d agents=%d | agent 0: %s / %s",
+          stats.tick, stats.switches, stats.agents, tostring(a0.scheme),
+          tostring(stats.sections[a0.section + 1])))
+      end
+      -- switch agent 0 to the sleeper scheme (default section — sleeper@wounded)
+      gwe.logic.set_scheme(0, "sleeper")
+    end
+  end)
+end
+
+return mod
+```
+
+### `gwe.logic` and `gwe.ai` limitations
+
+- Lua runs on the VM thread while the simulation runs on the host thread. `set_scheme` and `switch_section` only queue a command (FIFO, at most 4096); the host applies it on the next tick and skips unknown schemes/sections/ids. `get_logic`, `list` and `stats` read the last published snapshot (updated every 8 ticks), so they may lag behind the current state.
+- Selectors and rules are read by the host through a registration version counter; the limits are 64 selectors and 256 rules. `bind_selector` requires the selector to be registered already and both section names to contain `@`; it does not check whether the sections exist in the logic table — a rule for a missing section simply never fires.
+- Lua rules are checked only when the built-in section rules did not switch the agent. The predicate is called inside the budgeted selector phase: at most 64 calls per tick, and the result is cached for 32 ticks per agent/selector; with no registered selectors the phase never enters Lua.
+- `scheme_switched` is emitted for every section switch (by a rule or by a Lua command), at most 16 events per tick; `entity` is the agent index, `scheme` is the scheme name, `section` is the section name as a string. Further switches of the tick beyond the event budget are not reported.
+
+## `gwe.alife` — squads, terrains and offline jobs
+
+`gwe.alife.*` — a summary of the offline ALife world (squads, online/offline state, smart terrains, derived jobs). The functions are always available when the Lua bridge is open (the prelude is installed when the VM opens), including without `--combat`: the synchronization runs every Lua tick (`run_lua_step`) and publishes the snapshot only when it changed. Without `--alife` the offline world is not built — the functions exist but return zeros.
+
+### `gwe.alife.squads()` and `gwe.alife.terrain_count()`
+
+| Function | Returns | Notes |
+|---|---|---|
+| `gwe.alife.squads()` | a table | `total`, `online`, `offline` — squads; `agents_online`, `agents_offline` — members; `terrains`, `terrains_real`, `terrains_synthetic` — smart terrains; `purposes = {trade, rest, outpost, generic}`; `jobs = {idle, guard, patrol, sleep, trade}` — squads per derived job |
+| `gwe.alife.terrain_count()` | number | number of registered smart terrains (same as `terrains`) |
+
+The offline world is enabled by `--alife`: the squad count comes from `--alife-squads` (200 by default), the step runs every `--alife-rate` ticks (60 by default, that is 1 Hz). Smart terrains come from the level data, and synthetic ones are added when places are short (`terrains_real` / `terrains_synthetic`); the 120 m online bubble around the agent centroid tags squads online/offline. Squad jobs: `idle`, `guard`, `patrol`, `sleep`, `trade`.
+
+### Example: offline world summary
+
+```lua
+local mod = {}
+
+function mod.report()
+  local s = gwe.alife.squads()
+  local j = s.jobs
+  gwe.log(string.format(
+    "alife: squads total=%d online=%d offline=%d agents=%d/%d terrains=%d (real=%d synthetic=%d) jobs=%d/%d/%d/%d/%d",
+    s.total, s.online, s.offline, s.agents_online, s.agents_offline,
+    s.terrains, s.terrains_real, s.terrains_synthetic,
+    j.idle, j.guard, j.patrol, j.sleep, j.trade))
+  gwe.log(string.format(
+    "alife: terrain_count=%d trade=%d rest=%d outpost=%d generic=%d",
+    gwe.alife.terrain_count(),
+    s.purposes.trade, s.purposes.rest, s.purposes.outpost, s.purposes.generic))
+end
+
+function mod.on_load()
+  gwe.on("sim_tick", function(ev)
+    if ev and ev.int and ev.int % 60 == 0 then
+      mod.report()
+    end
+  end)
+end
+
+return mod
+```
+
+### `gwe.alife` limitations
+
+- The summary is read-only: the functions change nothing in the world, and `squads()` builds a fresh table from the last snapshot on every call.
+- Without `--alife` (or before the first ALife step) all fields are zero: `total = 0`, `terrains = 0`, `terrain_count() = 0`.
+- The snapshot is refreshed on every Lua tick even without `--combat`, but the offline world itself steps once per `--alife-rate` ticks, so the values change at that frequency.
+- Jobs and terrain purposes are derived estimates of the simulation (from the squad state and the terrain type), not saved data; across runs with the same `--alife` and seed they are deterministic.
+
+## `gwe.trade` — trade
+
+`gwe.trade.*` — trading between the actor and traders: the trader list, prices, buying and selling, trader stock and the carry limit. Traders are read from the configs when the Lua API opens (`configs/misc/trade/**`: `trader.ltx`, `trade_*.ltx`, the `[buy_*]` / `[sell_*]` profiles, `discounts.ltx`); without a `configs/` folder the market is empty and can be filled from Lua through `register_trader`. The inventory, wallet and item registry are the same as in `gwe.inventory.*` and `gwe.items.*`. The semantics follow the engine (`xray-16/src/xrGame/trade2.cpp`): `buy` is the actor buying from a trader, `sell` is the actor selling to a trader.
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.trade.list_traders()` | — | array of ids | trader ids (strings, sorted) |
+| `gwe.trade.trader(id)` | id | table or `nil` | the trader description (fields in the table below); a non-string id is a Lua error |
+| `gwe.trade.price(trader, item[, count[, side]])` | trader id, item section, count (integer ≥ 1, 1 by default), `"buy"` (default) or `"sell"` | `{ok, trader, item, count, unit, total, side}` or `nil, err` | the price at item condition `1.0`: `unit` per item, `total` for `count`; `side` is case-sensitive |
+| `gwe.trade.buy(trader, item, count)` | id, section, count | receipt or `nil, err` | a purchase: the item must be in the trader's `[sell_*]` list and in stock |
+| `gwe.trade.sell(trader, item, count)` | id, section, count | receipt or `nil, err` | selling to the trader: the item must be in the `[buy_*]` list, the condition counts as `1.0` |
+| `gwe.trade.stock(trader, item)` | id, section | number | the trader's stock of the item; `0` when absent |
+| `gwe.trade.max_weight()` | — | number | carry limit in kg (`50` by default) |
+| `gwe.trade.set_max_weight(kg)` | number | the stored limit | clamped at zero from below; a non-number is a Lua error |
+| `gwe.trade.register_trader(def)` | table | `true` or `nil, err` | a synthetic trader (replaces a same-named one) together with its stock |
+
+A purchase/sale receipt: `{ok, trader, item, count, unit_price, total, money, stock, weight}` — `unit_price` per item, `total` spent (purchase) or earned (sale), `money` — the balance after the deal, `stock` — the trader's remaining stock of the item, `weight` — inventory weight after the deal, kg. A successful deal emits `money_changed {money}`.
+
+Fields of the `gwe.trade.trader(id)` table:
+
+| Field | Meaning |
+|---|---|
+| `id`, `file` | trader id (the `[trader]` section name in lower case) and the config file path relative to `configs/` |
+| `buy_condition`, `sell_condition`, `buy_supplies`, `price_profile` | section names and values from the config (`nil` when absent) |
+| `condition_factor` | `buy_item_condition_factor`: the minimum condition at which the trader accepts an item (`0.3` in the base configs) |
+| `discounts` | array of discount section names from the `discounts` list (`{= ...}` prefixes stripped) |
+| `discount_section`, `discount_buy`, `discount_sell` | the unconditional discount section picked and its `buy` / `sell` multipliers (`1.0` when there is no discount) |
+| `buy`, `sell` | `{ [item section] = price factor }` — the `[buy_*]` (the trader buys from the actor) and `[sell_*]` (the trader sells to the actor) whitelists |
+| `goods` | the `[supplies_*]` assortment: array `{section, count, probability, price, sell_price, stock}`, where `price` is the price the actor pays and `sell_price` the price the actor gets at condition `1.0` |
+| `stock` | array `{section, count}` of the current stock |
+| `max_weight` | the current carry limit, kg |
+
+`register_trader(def)` takes `{id, buy, sell, goods, condition_factor, discount_buy, discount_sell}`: `buy` and `sell` are `{section = factor}`, `goods` is `{section = count}`; only `id` is required, the rest defaults to empty lists, `condition_factor = 0.3` and `discount_buy = discount_sell = 1.0`. The stock of the new trader is seeded from `goods`.
+
+The price is `cost * condition_factor(condition) * factor * discount`, where `condition_factor(condition) = (condition * 0.9 + 0.1) ^ 0.75` (`1.0` at `1.0`), `factor` is the trader whitelist factor and `discount` is `discount_buy` for a purchase and `discount_sell` for a sale; the result is floored and clamped to `1..1_000_000`.
+
+The order of `buy` checks: count, trader, item definition in the registry, the `sell` whitelist, stock, whether the wallet covers the total, and the carry limit (inventory weight plus the purchase weight must not exceed `max_weight`). The order of `sell` checks: count, trader, definition, how many items are held, the `buy` whitelist, and a condition not below `condition_factor`. A success is applied as a whole: a purchase spends money, adds the item and reduces the stock; a sale removes the items, adds money and increases the stock.
+
+**Errors.** Domain failures return `nil, err` with the engine text, and a failed call changes neither the inventory, nor the wallet, nor the trader stock: `unknown trader '<id>'`, `unknown item '<section>'`, `trader '<id>' does not sell '<section>'`, `trader '<id>' does not buy '<section>'`, `trader '<id>' has <N> of '<section>', wanted <M>`, `not enough '<section>': have <N>, wanted <M>`, `not enough money: need <N>, have <M>`, `too heavy: <W> kg > <M> kg`, `item condition <c> is below the accepted <m>`, `count must be positive`. Argument errors are raised by the prelude with `error(...)`: `gwe.trade.buy: trader must be a non-empty string`, `gwe.trade.buy: count must be a positive integer`, `gwe.trade.price: count must be a positive integer`, `gwe.trade.price: side must be "buy" or "sell"`, `gwe.trade.trader: id must be a string`, `gwe.trade.set_max_weight: kg must be a number`, `gwe.trade.register_trader: expected a table`, `gwe.trade.register_trader: <buy|sell|goods> must be a table`; malformed keys and values inside `buy`/`sell`/`goods` are Lua errors too (`... keys must be item sections`, `... must be a number`, `... must be a non-negative integer`).
+
+### Example: trade (trade_demo)
+
+```lua
+local mod = {}
+
+function mod.trade()
+  -- 1. Traders from the configs.
+  local traders = gwe.trade.list_traders()          -- { "trade_barman", ... }
+  local barman = gwe.trade.trader("trade_barman")   -- { id, goods = {...}, stock = {...}, ... }
+
+  -- 2. Price: buying and selling.
+  local price = assert(gwe.trade.price("trade_barman", "bread", 3))
+  gwe.log(string.format("bread x3: unit=%d total=%d side=%s",
+    price.unit, price.total, price.side))
+
+  -- 3. A custom trader (headless runs, tests, an addition to the configs).
+  assert(gwe.trade.register_trader({
+    id = "trade_demo_shop",
+    buy = { bread = 0.5, medkit = 0.5 },   -- the trader buys from the actor
+    sell = { bread = 1.0, medkit = 1.0 },  -- the trader sells to the actor
+    goods = { bread = 5, medkit = 2 },     -- initial stock
+    condition_factor = 0.3,
+    discount_buy = 1.0,
+    discount_sell = 0.9,
+  }))
+
+  -- 4. A deal: a receipt or nil, err; a failure changes nothing.
+  gwe.inventory.set_money(1000)
+  local receipt, err = gwe.trade.buy("trade_demo_shop", "bread", 2)
+  if receipt then
+    gwe.log(string.format("buy: unit=%d total=%d money=%d stock=%d weight=%.2f",
+      receipt.unit_price, receipt.total, receipt.money, receipt.stock, receipt.weight))
+  else
+    gwe.log("buy failed: " .. tostring(err))
+  end
+
+  local sold, sell_err = gwe.trade.sell("trade_demo_shop", "bread", 1)
+  if not sold then
+    gwe.log("sell failed: " .. tostring(sell_err))
+  end
+
+  -- 5. Failures: stock, the trader's whitelist, an unknown trader, the carry limit.
+  gwe.trade.buy("trade_demo_shop", "bread", 99)        -- out of stock
+  gwe.trade.buy("trade_demo_shop", "wpn_pm_bas", 1)    -- not sold by this trader
+  gwe.trade.buy("no_such_trader", "bread", 1)          -- unknown trader
+  gwe.trade.set_max_weight(0.1)
+  local heavy, heavy_err = gwe.trade.buy("trade_demo_shop", "bread", 1)  -- too heavy
+  gwe.trade.set_max_weight(50)
+
+  -- 6. An argument error is a Lua error (caught with pcall).
+  local ok, call_err = pcall(gwe.trade.buy, "trade_demo_shop", "bread", 0)
+  gwe.log("count=0 -> " .. tostring(ok) .. " / " .. tostring(call_err))
+end
+
+return mod
+```
+
+### `gwe.trade` limitations
+
+- Script discount functors (`{= heavy_pockets_functor_5} discount_...`) cannot be evaluated from Rust: the unconditional entry of the `discounts` list (the first one without a `{=}` prefix, usually `discount_0`) is picked and its `buy` / `sell` multipliers go into the price. Conditional discounts (rank, faction, reputation) are ignored; with no unconditional entry the multipliers are `1.0`.
+- The `probability` of `[supplies_*]` is informational: the market stocks the full `count` at once (deterministically, without rolls).
+- Selling from Lua always counts at condition `1.0` (the engine `sell_with_condition` is not exposed to Lua), while the trader's `condition_factor` is still checked: an item with a worse condition cannot be sold through Lua.
+- The `gwe.trade.max_weight()` limit is separate from `actor.state().max_weight` (equipment): `buy` compares the inventory weight (`gwe.inventory.weight()`) with `gwe.trade.max_weight()`.
+- The configs are read when the Lua API opens (not lazily); without a `configs/` folder the market is empty and `list_traders()` returns an empty array.
+- There is no direct stock API (`set_stock` / `restock`) in Lua: the stock is changed by purchases, sales and `register_trader`; registering the same id again replaces the trader and re-seeds the stock from `goods`.
+- The market state lives in run memory: items bought and sold change the stock until the run ends and it never returns to the configs.
+- The `trade_started` event is not dispatched yet (see "Engine named events").
+- Deals are serialized by a mutex (Lua and the host may trade from different threads); the lock order is market first, then inventory. The headless demo run: `gwe-headless --root <game folder> --level factory --lua trade_demo --lua-events 200 --ticks 600 --agents 20`.
+
+## `gwe.dialogs` — X-Ray dialogs
+
+`gwe.dialogs.*` — X-Ray dialogue graphs: the XML catalog (`configs/gameplay/dialogs*.xml`, `character_dialogs*.xml`, NPC profiles `character_desc*.xml`), the dialog session (current phrase, replies, conditions, actions), the actor's info flags and Lua predicate and action hooks. The real GW data: 87 XML files, 841 dialogs, 4445 phrases. The database loads lazily, on the first `gwe.dialogs.*` call (57–62 ms — longer than the API open itself, so not at `LuaApi::open`); the measured time is reported in `info().load_ms`. A missing or broken catalog yields an empty database with diagnostics and never panics.
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.dialogs.list()` | — | array of ids | every dialog in the database, sorted |
+| `gwe.dialogs.has(id)` | id | `bool` | whether the dialog is in the database |
+| `gwe.dialogs.available(id[, profile])` | id, NPC profile name or `nil` | `true` or `false, reasons` | dialog-level conditions (`precondition`, `has_info`, `dont_has_info`); with `profile` the dialog must also be listed by the profile (`start_dialog` / `actor_dialog`). `reasons` is an array of labels (see below) |
+| `gwe.dialogs.open(id)` | id | state table or `nil, err` | starts a session; it does not check the dialog conditions — call `available` first |
+| `gwe.dialogs.current()` | — | state table or `nil` | the open session or `nil` |
+| `gwe.dialogs.select(index)` | the `index` of `replies[i].index` | step table or `nil, err` | `index` is the 0-based engine reply index |
+| `gwe.dialogs.close()` | — | `bool` | drops the session; `true` when one was open |
+| `gwe.dialogs.info()` | — | table | session state, database counters, event log |
+| `gwe.dialogs.set_info(id[, on])` | id, `bool` (`true` by default) | `bool` | sets or clears an actor info flag (game state that lives between sessions) |
+| `gwe.dialogs.has_info(id)` | id | `bool` | whether the info flag is set |
+| `gwe.dialogs.register_predicate(name, fn)` | name (`module.func`), function | `bool` | the callback for `<precondition>module.func` / `{=module.func}`; `false` — an empty name or the limit is reached (128) |
+| `gwe.dialogs.register_action(name, fn)` | name, function | `bool` | the callback for `<action>module.func`; the limit is 128 |
+
+The state table (`open`, `current`):
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true` — in `open` only |
+| `id` | dialog id |
+| `phrase` | current phrase id (`"0"` for the start phrase) |
+| `text` | the phrase `<text>`: a localization key or a literal (localize with `gwe.loc`) |
+| `script_text` | the phrase `<script_text>` or `nil` (not executed) |
+| `caption` | the dialog `<caption>` or `nil` |
+| `finished`, `finish_reason` | whether the session ended and why: `no_replies`, `no_available_replies`, `step_limit`, `jump:<dialog>` |
+| `replies` | array of the current phrase replies (see below) |
+| `actions` | in `open` and `select` only: the actions the engine invoked, `{name, args, ok}`; in `select` only `name` and `ok` are filled |
+| `events` | in `open` and `select` only: the log lines the call added |
+
+A reply `replies[i]`: `index` (0-based, the value to pass to `select`), `phrase` (target phrase id), `to_dialog` (dialog id for a cross-dialog jump), `text`, `script_text`, `is_final`, `is_dummy` (the phrase has neither `text` nor `script_text`), `available`, `reason` (the first failed condition label or `nil`) and `blocked_by` (the array of every failed label).
+
+The step table (`select`): `ok`, `index`, `phrase`, `text`, `script_text`, `jump_to` (dialog id on a cross-dialog jump), `finished`, `finish_reason`, `actions`, `events`, `snapshot` (the state table after the step; `nil` on a cross-dialog jump).
+
+Fields of `gwe.dialogs.info()`: `loaded` (always `true`), `load_ms`, `dialogs`, `phrases`, `replies` (number of `next` links in the database), `errors_total` (XML parse errors), `money`, `relation`, `infos`, `facts`, `predicates`, `actions` (registered hook names), `events` (session log lines), `dialog`, `phrase`, `steps`, `finished`, `finish_reason` and `errors` (Lua hook errors, accumulated since the last `open`).
+
+Reason labels (in `reasons`, `reason` and `blocked_by`): `unknown_dialog:<id>`, `profile_unknown:<profile>`, `profile_no_dialog:<profile>`, `has_info:<id>`, `dont_has_info:<id>`, `predicate_false:<module.func>`, `predicate_unknown:<module.func>`, `expr_false:<expression>`, `expr_unknown:<name>`, `missing_phrase:<id>`.
+
+The engine also understands the built-in X-Ray conditions and actions: conditions `{actor_has_info(id)}`, `{actor_has_item(section[, count])}`, `{actor_has_money(amount)}`, `{actor_relation_ge(value)}`, `{actor_faction_is(id)}`, `{actor_has_fact(name)}`; actions `{actor_give_item}`, `{actor_take_item}`, `{actor_add_money}`, `{actor_take_money}`, `{actor_give_info}`, `{actor_disable_info}`, `{actor_set_fact}`, `{actor_change_relation}`, plus the `<give_info>` / `<disable_info>` tags of a dialog and a phrase. Money and items come from the shared inventory (`gwe.inventory.money()` / `count`), and the info flags are the ones of `gwe.dialogs.has_info`. A session is protected from cycles: at most 512 said phrases (`step_limit`).
+
+### Lua hooks: predicates and actions
+
+A Rust native cannot call back into Lua (the VM thread is busy), so the prelude collects the predicate results before the native call itself: the internal `_predicts(id)` lists every `(name, args)` pair of the dialog graph (the dialog, phrases, `next cond`), the prelude calls the registered function of each one with the context `{name, args, dialog, phrase, money, relation, faction, infos, facts}` and passes the results to the native. The result key is `name`, or `name(a,b)` for a call with arguments.
+
+- A Lua error in a predicate is isolated with `pcall`: the predicate counts as `false` and the error text goes to `info().errors` (`predicate <name>: ...`).
+- An unregistered predicate fails its condition with `predicate_unknown:<name>`; an unregistered action is logged with `ok = false`.
+- An action runs after the native returns: `open` and `select` report `actions` (name, arguments, `ok`), and the prelude invokes the functions right away; an action error goes to `info().errors` (`action <name>: ...`). In `select` no arguments are passed to an action (`args = {}`).
+- In the context `money` is the shared wallet balance (`gwe.inventory.money()`), `infos` and `facts` are the current sets of the actor, `relation` is `0` by default and `faction` is `nil` until the host sets it; `relation`, `faction` and `facts` cannot be changed from Lua (facts change only through built-in dialog actions).
+
+### Example: walking a dialogue branch (dialogs_demo)
+
+```lua
+local mod = { action_hook_calls = 0 }
+local DIALOG = "bar_arena_man_job"   -- the Bar arena manager dialog
+
+function mod.walk()
+  -- 1. Hooks: the arena dialog runs a script action when a fight starts.
+  gwe.dialogs.register_action("dialogs.break_dialog", function(ctx)
+    -- ctx = { name, args, dialog, phrase, money, relation, faction, infos, facts }
+    mod.action_hook_calls = mod.action_hook_calls + 1
+  end)
+  gwe.dialogs.register_predicate("dialogs_demo.always_false", function(ctx)
+    return false
+  end)
+
+  -- 2. The catalog (the database is parsed on this first call).
+  local ids = gwe.dialogs.list()
+  local info = gwe.dialogs.info()
+  gwe.log(string.format("%d dialog(s), %d dialogs / %d phrases in db, load %.2f ms",
+    #ids, info.dialogs, info.phrases, info.load_ms))
+
+  -- 3. Availability: a real dialog has no reasons, a foreign id does.
+  local ok, reasons = gwe.dialogs.available(DIALOG)
+  local bad, bad_reasons = gwe.dialogs.available("no_such_dialog")
+  gwe.log(string.format("available(%s)=%s; available(no_such_dialog)=%s reason=%s",
+    DIALOG, tostring(ok), tostring(bad), tostring(bad_reasons and bad_reasons[1])))
+
+  -- 4. Open it: phrase 0 with eight replies, exactly one available.
+  local state, err = gwe.dialogs.open(DIALOG)
+  if not state then
+    gwe.log("open failed: " .. tostring(err))
+    return
+  end
+  for _, reply in ipairs(state.replies) do
+    gwe.log(string.format("reply[%d] '%s' available=%s reason=%s",
+      reply.index, gwe.loc(reply.text), tostring(reply.available), tostring(reply.reason)))
+  end
+
+  -- 5. A locked reply: nil, err, the state stays on phrase 0.
+  local bad_select, bad_err = gwe.dialogs.select(state.replies[2].index)
+  gwe.log(string.format("select(locked) -> %s, err='%s'; phrase=%s",
+    tostring(bad_select), tostring(bad_err), gwe.dialogs.current().phrase))
+
+  -- 6. The available reply -> phrase 11 ("I am ready." / "I am not ready.").
+  local step = assert(gwe.dialogs.select(state.replies[1].index))
+  gwe.log(string.format("select(0) -> phrase '%s' '%s' finished=%s",
+    step.phrase, gwe.loc(step.text), tostring(step.finished)))
+
+  -- 7. "I am ready." -> phrase 111: info flags and the dialogs.break_dialog action.
+  local last = assert(gwe.dialogs.select(gwe.dialogs.current().replies[1].index))
+  gwe.log(string.format("phrase '%s' finished=%s reason=%s fight_1=%s hook_calls=%d",
+    last.phrase, tostring(last.finished), tostring(last.finish_reason),
+    tostring(gwe.dialogs.has_info("bar_arena_fight_1")), mod.action_hook_calls))
+
+  -- 8. The session log and closing.
+  local done = gwe.dialogs.info()
+  gwe.log(table.concat(done.events, " | "))
+  gwe.log("close()=" .. tostring(gwe.dialogs.close()))
+end
+
+return mod
+```
+
+### `gwe.dialogs` limitations
+
+- Dynamic dialogs (`<init_func>`, about 100 in the GW database, for example `hello_dialog`, `dm_universal_dialog`) are not executed: the script builds the phrases, the database has no static phrase `"0"`, so `open` returns `nil, err` `dialog '<id>' has no start phrase '0'`.
+- `<script_text>` (`dialog_manager.create_bye_phrase` and the like) is not executed — the value is only reported in `script_text`.
+- Dialog texts are localized through the string table (`gwe.loc`); when the key is missing from `text/rus`, the key itself is shown. In the real GW data about 39 % of the phrases have no translation in `text/rus` (1573 out of 4101).
+- `open(id)` does not check the dialog conditions (just like the engine) — check availability with `available(id[, profile])`.
+- `available`, `open` and `select` recompute the predicates over the whole dialog graph on every call; with different arguments the key is `name(a,b)`, falling back to `name`.
+- The hook registries are their own (not `gwe.ai`), with limits of 128 predicates and 128 actions; a hook belongs to its owner module (`__gwe_module`) and is dropped when the module is unloaded or reloaded (like `gwe.events` subscriptions); a failed reload rolls back the hooks the failed attempt added.
+- One active session per engine: `open` replaces the previous one; `select` after the session finished gives `nil, err` `dialog session already finished`, and `select` with an out-of-range index gives `reply index <N> is out of range (0..<M>)`.
+- Argument errors are raised by the prelude (`gwe.dialogs.has: dialog id must be a non-empty string`, `gwe.dialogs.select: index must be a non-negative integer`, `gwe.dialogs.register_predicate: predicate must be a function`, `gwe.dialogs.set_info: on must be a boolean`); domain failures return `nil, err` (`unknown dialog '<id>'`, `dialog '<id>' has no start phrase '0'`, `dialog '<id>' has no phrase '<id>'`, `reply <N> ('<phrase>') is not available: ...`, `dialog session already finished`).
+- The `events` list is a diagnostic line format (`started:`, `phrase:`, `info:`, `action:`, `builtin:`, `condition:`, `jump:`, `finished:`, `diag:`) and is not a public contract.
+- The dialog window in the application: `gwe.exe --root <game folder> --level factory --play --dialog bar_arena_man_job` (the dialog panel in the UI pass; with `--ui-lua` the UI pass runs in overlay mode) and `--dialog-profile <profile>` — additionally check that the dialog is offered to the NPC profile (requires `--dialog`); a foreign profile gives `profile_no_dialog:<id>`, an unknown one `profile_unknown:<id>`. The panel's own strings (`Choose`, `Close`, `[locked]`, `(final)`) are English: there is no localization for `gwe-ui` in the project. The headless demo run: `gwe-headless --root <game folder> --level factory --lua dialogs_demo --lua-events 200 --ticks 120 --agents 20`.

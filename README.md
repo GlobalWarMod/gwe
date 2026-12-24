@@ -103,6 +103,8 @@
 | [plans/32-wave17.md](plans/32-wave17.md) | Волна 17: `gwe-classes` (69 `CSE_*`, CLSID/алиасы), `gwe-configs` (17 133 секции), Lua-классы/`cse_*`/`se_*`, `spawn_all` (8036/22081); 824 теста |
 | [plans/33-wave18.md](plans/33-wave18.md) | Волна 18: схемы X-Ray/селекторы/`gwe.logic`, автомат анимаций NPC (10 клипов OMF), события/реакции/отряды/`gwe.alife`; tick 1000 NPC 1.20 мс / 10k 5.66 мс, grounded 99.7 %; 880 тестов |
 | [plans/34-wave19.md](plans/34-wave19.md) | Волна 19: торговля (`gwe-items/src/trade.rs`, `gwe.trade.*`, 70 торговцев/6596 позиций), экипировка/апгрейды (`gwe.actor.*`, 362 аутфита/1522 апгрейда), HUD+инвентарь (`gwe-ui/src/hud.rs`, `--ui-hud`), диалоги (`gwe-dialogs`, `gwe.dialogs.*`, экран `--dialog`, ветка `bar_arena_man_job`); 999 тестов |
+| [docs/lua_api.md](docs/lua_api.md) | **GWE Lua API** (движок): `gwe.input`, `gwe.items`/`gwe.inventory`/`gwe.actor`/`gwe.events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, экипировка/апгрейды, `gwe.dialogs`; английская версия — `docs/lua_api.en.md` |
+| [docs/changelog.md](docs/changelog.md) | Changelog движка GWE (волны 13–19 и далее) |
 
 ## 5. Открытые вопросы
 
