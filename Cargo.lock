@@ -1606,6 +1606,7 @@ version = "0.1.0"
 dependencies = [
  "gwe-assets",
  "gwe-assets-xray",
+ "png",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@
 ///
 /// The two `vec4` padding slots hold the tone mapping controls:
 /// `sun_color.w` = exposure, `ambient.w` = tone map mode code
-/// (`0` = none, `1` = Reinhard, `2` = ACES).
+/// (`0` = none, `1` = Reinhard, `2` = ACES, `3` = X-Ray white-point 1.7).
 const ENV_STRUCT: &str = r#"
 struct EnvironmentUniform {
     sun_dir: vec4<f32>,
@@ -33,6 +33,11 @@ fn tonemap_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {
     let x = max(c, vec3<f32>(0.0, 0.0, 0.0)) * exposure;
     if (mode < 1.5) {
         return clamp(x / (vec3<f32>(1.0, 1.0, 1.0) + x), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+    }
+    if (mode > 2.5) {
+        // X-Ray `tonemap()` (`common_functions.h`): white intensity 1.7
+        // (1.7 * 1.7 = 2.89), `rgb * (1 + rgb / 2.89) / (rgb + 1)`.
+        return clamp(x * (vec3<f32>(1.0, 1.0, 1.0) + x / vec3<f32>(2.89, 2.89, 2.89)) / (x + vec3<f32>(1.0, 1.0, 1.0)), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
     }
     let a = 2.51;
     let b = 0.03;
@@ -881,7 +886,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 }
 
 // Same curves as `tonemap_color` in `ENV_STRUCT`: `mode` = 0 none, 1 Reinhard,
-// 2 ACES. `none` keeps `c * exposure` (clamped by the LDR target).
+// 2 ACES, 3 X-Ray white-point 1.7. `none` keeps `c * exposure` (clamped by the LDR target).
 fn tonemap_hdr(c: vec3<f32>, exposure: f32, mode: f32) -> vec3<f32> {
     // Same rule as the legacy in-shader tonemap: a non-positive exposure
     // falls back to 1.0 (the `--exposure 0` case).
@@ -892,6 +897,10 @@ fn tonemap_hdr(c: vec3<f32>, exposure: f32, mode: f32) -> vec3<f32> {
     let x = max(c, vec3<f32>(0.0, 0.0, 0.0)) * exp;
     if (mode < 1.5) {
         return clamp(x / (vec3<f32>(1.0, 1.0, 1.0) + x), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+    }
+    if (mode > 2.5) {
+        // X-Ray `tonemap()` (`common_functions.h`): white intensity 1.7.
+        return clamp(x * (vec3<f32>(1.0, 1.0, 1.0) + x / vec3<f32>(2.89, 2.89, 2.89)) / (x + vec3<f32>(1.0, 1.0, 1.0)), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
     }
     let a = 2.51;
     let b = 0.03;

@@ -1,0 +1,521 @@
+# Рендер GWE
+
+Справка по пайплайну рендера **GWE (GlobalWar Engine)**: forward и deferred-lite,
+классификатор шейдеров GW, пресеты `--rpreset`/`--rspec`, погода/небо/облака/вода/дождь,
+флаги CLI, инструменты метрик и финальные замеры волны 20.
+
+Код рендера: `crates/gwe-render/` (`renderer.rs`, `framegraph.rs`, `shaders.rs`, `shadow.rs`,
+`sky.rs`, `environment.rs`, `world.rs`, `skinned.rs`, `view.rs`, `scene.rs`, `ui.rs`,
+`preset.rs`, `shader_names.rs`), контракт RHI — `crates/gwe-rhi/`, адаптер wgpu —
+`crates/gwe-rhi-wgpu/`, CLI и сцены — `crates/gwe-app/src/main.rs`.
+
+## 1. Кадр и виды
+
+Кадр строится на FrameGraph (пул транзиентных текстур, один граф на вид; до 12 слотов
+GPU-таймеров на вид). Виды по умолчанию (`view.rs`):
+
+| Вид | Назначение | Цель | Размер | Интервал | Приоритет |
+|---|---|---|---|---|---|
+| `Primary` | основной вид (swapchain/окно) | swapchain | `--width` × `--height` (по умолчанию 1280×720) | 1 | Critical |
+| `ScopeLens` | 3D-прицел | offscreen | 320×320, FOV 28°, zoom 2.0 | 1 | High |
+| `RearView` | вид назад | offscreen | 320×180, FOV 70°, lod_bias 1 | 2 (каждый 2-й кадр) | Low |
+
+Общие параметры:
+
+* **HDR** — `RendererConfig::hdr` (`--hdr` по умолчанию, `--no-hdr` — legacy): при HDR сцена
+  рисуется в `Rgba16Float`, экспозиция и тонмап выполняются в пассе **Composite** (только
+  `Primary`); при `--no-hdr` сцена пишется в LDR `Rgba8Unorm`, а экспозиция/тонмап встроены в
+  шейдеры (`tonemap_color`). `--no-hdr` полезен как A/B-переключатель старого
+  LDR-конвейера (без HDR-цели и Composite-квада).
+* **Окружение** (`Environment`, `environment.rs`): `sun_dir` (направление *на* солнце),
+  `sun_color`, `sun_intensity` (по умолчанию 0.70), `ambient` (0.30,0.30,0.30), `fog_color`,
+  `fog_density` (0 — туман выключен). Дефолт подобран под прежний вид сцены и **не меняется**
+  без явных флагов/погоды/пресета.
+* **Тонмап** (`TonemapSettings`, `shadow.rs`): `exposure` (0..=100, по умолчанию 1.0) и
+  `mode`: `None` (x), `Reinhard` (`x/(1+x)`), `Aces` (Narkowicz), `Xray`
+  (`x*(1+x/1.7²)/(x+1)`, кривая X-Ray из `r3/common_functions.h`, с 20C используется для
+  `r2_tonemap on`).
+* **Очистка**: `CLEAR_BG = (0.045, 0.06, 0.09)` (8-бит `(12, 15, 23)`), этот же цвет
+  возвращает lighting-пасс для пикселей без геометрии.
+* Завершение кадра — Present-блит (`Present/BlitPass`).
+
+## 2. Forward-пайплайн (по умолчанию, `--no-deferred`)
+
+Для каждого активного вида в этом кадре:
+
+1. **Shadow** — `N` depth-only проходов (по одному на каскад, `--shadows`; по умолчанию
+   выключены и пассов нет). Кастеры — world opaque + alpha-test (aref), скиннинг NPC и
+   тест-сцена. CSM: `ShadowSettings` по умолчанию 2 каскада × 2048², `max_distance` 120 м,
+   `split_lambda` 0.8, `depth_bias` 0.0015, `normal_bias` 0.04, PCF 3×3 (`--shadow-*`
+   переопределяют). Каскады считаются на CPU (`compute_shadow_cascades`), выбор каскада по
+   глубине вида, PCF вручную в WGSL (`shadow_visibility`, `textureLoad` без sampler-compare).
+2. **Scene** — один MRT-проход в HDR-цель вида (в legacy — LDR):
+   * тест-сцена (`--test-scene` / без ассетов);
+   * world opaque + alpha-test: material batches, `world_pipeline` (замена цвета) —
+     base-текстура, alpha-test `discard`, detail-текстура (THM `detail_scale`, затухание
+     по глубине), bump-нормаль (THM, encoding 1/2) через TBN из `dpdx/dpdy` (тангентов в
+     уровне нет), lightmap `lmap#N_1` + hemi/статическая маска `lmap#N_2` (`g` — sun mask,
+     `a` — occlusion), Blinn-Phong-спекул (`spec_weight`, gloss), экспоненциальный туман
+     `mix(color, fog_color, 1-exp(-density*depth))`, PCF-тень;
+   * скиннинг NPC: per-instance (`skin_pipeline`) и пакетный (`skinned_batch_pipeline`,
+     storage-буфер инстансов и палитр);
+   * прозрачные материалы мира: `world_blend_pipeline` (AlphaBlend) и
+     `world_additive_pipeline` (Additive — `effects\glow`, `lightplanes`, `selflight`);
+     alpha-blend-ветка `effects\water` идёт через `water_pipeline` (см. §6);
+   * дождь (CPU-квады, см. §6) — после неба, чтобы far-plane треугольник неба не затирал
+     штрихи;
+   * **небо** — полноэкранный треугольник на дальней плоскости (`z=1`, depth LessEqual, без
+     записи глубины), процедурный градиент или кубокарта/облака из погоды (§6).
+3. **Composite** (только `Primary`, HDR) — тональный квад `Rgba16Float → LDR`: экспозиция и
+   кривая тонмапа (`TONEMAP_QUAD_WGSL.tonemap_hdr`).
+4. **UI** (если включён `--ui`/`--ui-lua`/`--ui-hud`/`--dialog`) — отдельный UI-пасс поверх.
+5. **Present** — блит итогового изображения `Primary`.
+
+Формула света world-шейдера (`shaders.rs`, `world_wgsl_for`):
+
+* без lightmap: `albedo * (ambient + sun_color * sun_intensity * ndl * vis)`;
+* с lightmap: `light = 2 * (lm.rgb + ambient * (0.6 + 0.4 * hm.a) + sun * hm.g)`,
+  `sun = sun_color * sun_intensity * ndl * vis` (как `lmape.ps`/`combine_1.ps` X-Ray;
+  `hm.g` — статическая маска солнца, `hm.a` — hemisphere occlusion; при отсутствии второй
+  страницы биндится белая 1×1);
+* спекул только при `spec_weight > 0`: `pow(ndh, gloss) * spec_weight * vis * sun_mask`,
+  добавляется `0.85 * sun_color * sun_intensity`.
+
+## 3. Deferred-lite (`--deferred`)
+
+Включается флагом `--deferred` (`Renderer::set_deferred`), пайплайны и G-буферы создаются
+один раз при включении; выключение возвращает картинку forward пиксель-в-пиксель
+(проверяется тестом `deferred_matches_forward_and_toggle_restores_the_forward_image`).
+
+### 3.1 G-буфер (на каждый вид)
+
+| Цель | Формат | Содержимое | Байт/пиксель |
+|---|---|---|---|
+| `G0` | `Rgba8UnormSrgb` | albedo.rgb (sRGB-кодированные 8 бит) + `a = gloss/256` | 4 |
+| `G1` | `Rgba16Float` | world-space нормаль после bump (xyz) + `.w` — множитель солнца (`1` без lmap, `2*hm.g` с lmap) | 8 |
+| `G2` | `Rgba16Float` | статический свет (`ambient` без lmap; `2*(lm.rgb + ambient*(0.6+0.4*hm.a))` с lmap) + `.a = spec_weight * hm.g` | 8 |
+| `Depth` | `Depth32Float` | глубина сцены (в GBuffer-пассе — attachment `Store`, в Sky/Transparent — read-only тест) | 4 |
+
+Итого **24 байта/пиксель**: `G0 4 + G1 8 + G2 8 + Depth 4` (до 20C в `print_summary`
+считалось 20 Б/пикс из-за ошибки в константе `GBUFFER_COLOR_BYTES_PER_PIXEL = 16`; исправлено
+в 20C: `20 + 4`).
+
+Память при 1280×720 (все три вида: 921 600 + 102 400 + 57 600 = 1 081 600 пикселей):
+
+| Вид | Пикселей | G-buffer, МБ |
+|---|---|---|
+| `Primary` 1280×720 | 921 600 | 21.09 |
+| `ScopeLens` 320×320 | 102 400 | 2.34 |
+| `RearView` 320×180 | 57 600 | 1.32 |
+| **Σ (3 вида)** | 1 081 600 | **24.76** |
+
+Forward дополнительных целей не требует (HDR-цель `Rgba16Float` есть в обоих режимах).
+Строка `print_summary`: `deferred: on | G-buffer 24.76 MB (G0 Rgba8UnormSrgb + G1/G2 Rgba16Float + Depth32Float, all views)`.
+
+### 3.2 Порядок проходов вида
+
+1. **Shadow** — без изменений (тот же CSM/PCF, что в forward).
+2. **GBuffer** (`deffer`-вариант world/skinned/тест-сцены, MRT `G0+G1+G2+Depth`): только
+   opaque и alpha-test (alpha-blend/additive пропускаются). В G-буфер пишутся base/detail →
+   albedo, bump → нормаль, lmap/hemi → статический свет и множители. Никаких PCF-теней,
+   спекула и тумана в G-буфере нет.
+3. **Lighting** (`accum`-вариант, один полноэкранный треугольник): по `Depth` +
+   `inv_view_proj` восстанавливается world-позиция, читаются `G0/G1/G2`, один раз на пиксель
+   считаются CSM + PCF, солнечный член, статический свет, Blinn-Phong-спекул и туман; выход —
+   в HDR (в legacy — сразу с тонмапом). Пиксели без геометрии (`depth >= 1`) получают
+   `CLEAR_BG`, поэтому выключенное небо даёт тот же фон, что forward.
+4. **Sky** — тот же sky-треугольник, но поверх lighting (`AttachmentLoad::Load` в HDR).
+5. **Transparent** (forward) — alpha-blend/additive мира (включая воду) и дождь поверх
+   готового HDR, с depth-test по глубине G-буфера (без записи глубины).
+6. **Composite / UI / Present** (`Primary`) — как в forward.
+
+Parity с forward (тесты и замеры 20C): mean abs diff 0.12–0.25 LSB, PSNR 48.7–55.5 dB,
+пикселей с разницей >4 LSB — ≤0.25% (различия — порядок вычислений и квантование `G0`/`G2`,
+`gloss` 8 бит).
+
+### 3.3 Отличия от r3 X-Ray и что не перенесено
+
+| Механизм X-Ray r3 | GWE |
+|---|---|
+| G-буфер `rt_Position A16B16G16R16F` + `rt_Normal` + `rt_Color`/`rt_Accumulator` | `G0/G1/G2 + Depth32Float`; позиция не хранится, восстанавливается из глубины |
+| 3 каскада теней 20/40/160 (жёстко) | 2 каскада 2048², 120 м, lambda 0.8 (настраивается `--shadow-*`) |
+| `combine_1` + `combine_2_aa/naa` (LDR MRT `low/high`, `rt_Generic_0/1`) | один HDR-пасс Lighting + один Composite-квад (тонмап в `Primary`) |
+| тонмап `low = rgb*(1+rgb/1.7²)/(rgb+1)` + `tm_scale` из `rt_LUM_pool`/адаптации | кривая `Xray` в Composite (`--tonemap xray`) без адаптации; `r2_tonemap_*` зарезервированы |
+| ССAO (HBAO/HDAO, half-res + blur, `ssao*`) | не перенесено |
+| объёмные лучи/дым (`accum_volumetric*`, `r3_volumetric_smoke`) | не перенесено |
+| min/max-SM (`create_minmax_sm`) | не перенесено |
+| GI `accum_indirect`, `r2_gi` | не перенесено |
+| динамические мокрые поверхности (`rain_apply_gloss/normal`, `rt_smap_rain`) | не перенесено |
+| MSAA (`*_msaa`, `mark_msaa_edges`) | не используется (1 семпл), `*_nomsaa`-путь |
+| bloom + luminance (`bloom_*`, `rt_LUM_*`), `r2_ls_bloom_threshold` | не перенесено |
+| DOF (`depth_of_field`), distortion-пасс, грязь/маска/газ/`nightvision`, `img_corrections` | не перенесено |
+| `rt_secondVP` и второй вьюпорт прицела | вид `ScopeLens` — отдельный вид со своим G-буфером |
+| спекул по 3D LUT `s_material` 128×256×4 | упрощён до Blinn-Phong (`pow(ndh, gloss) * spec_weight`) |
+| вода `water_soft`/`waterd`/distortion/пена/`.seq`-анимации | упрощённая вода (§6), soft/distort отложены |
+| TSM, 3D-флюид (`fluid_*`), `lmape`-forward | не перенесено / LOD-архитектура своя |
+
+## 4. Классификатор шейдеров GW (`gwe-render/src/shader_names.rs`)
+
+`classify(name) -> GweShaderFamily` нормализует имя блендера из таблицы материалов уровня:
+trim, нижний регистр, `/` → `\`, последний компонент пути; от `stem` отрезаются `%`-вариант и
+декорации (`_msaa*`, `_nomsaa`, `_lod0..3`, `_minmax`, `_hq`/`-hq`, `_d`/`_db`/`-hq`, `_new`,
+`_old`, `_d`, `_v`). Неизвестное/пустое имя → `Unknown` (без паники).
+
+16 семейств: `deffer`, `accum`, `combine`, `water`, `flui`, `sky`, `ssao`, `gloss`, `hud`,
+`effects`, `particle`, `rain`, `lmap`, `postprocess`, `stub`, `unknown`.
+Пайплайн GWE есть (`is_supported()`) у `deffer`, `combine`, `lmap`, `sky`, `stub`; остальные
+зарезервированы под будущие пассы (часть из них уже используется приложением напрямую:
+`water` — шейдер воды, `rain` — штрихи дождя; см. §6).
+
+Сбор имён (`gwe-assets-xray/src/shader_inventory.rs`): `ShaderInventory::from_level` читает
+`fsL_SHADERS` файла `levels/<уровень>/level` (отдельной папки материалов в контенте нет).
+`--report-shaders` печатает отчёт без GPU (`gwe-app/src/shader_report.rs`):
+
+| Уровень | Записей таблицы | Именованных | Уникальных имён | `deffer` | `water` | `effects` | Покрыто пайплайном | Зарезервировано | `unknown` |
+|---|---|---|---|---|---|---|---|---|---|
+| `factory` | 1022 | 1021 | 17 | 1013 исп. / 13 имён | 1 / 1 | 7 / 3 | **1013 / 1021 (99.2%)** | 8 | **0** |
+| `labx8` | 155 | 154 | 11 | 139 исп. / 5 имён | 1 / 1 | 14 / 5 | **139 / 154 (90.3%)** | 15 | **0** |
+
+Пример вывода `--report-shaders` (`factory`):
+
+```
+shader report: level factory
+  shader table: 1022 entries (1021 non-empty, 1021 named, 0 unnamed), 17 unique names, 1021 total uses
+  families (pipeline: supported/reserved):
+    deffer        1013 uses  13 names  Deferred base (deffer)  [supported]
+    water            1 uses   1 names  Water surfaces (water)  [reserved]
+    effects          7 uses   3 names  Effects: glow/wallmark/flare  [reserved]
+  coverage: 1013/1021 uses (99.2%) in families with a GWE pipeline, 8 reserved, 0 unknown
+```
+
+## 5. Пресеты `--rpreset` и `--rspec` (`gwe-render/src/preset.rs`)
+
+* `--rpreset <minimum|low|default|high|extreme|gw_competitive>` — читает
+  `gamedata/configs/rspec_<name>.ltx`; если рядом есть `shaders_new_<name>.ltx`
+  (`default`, `high`), он накладывается поверх (там `r2_sun_lumscale 2.5`,
+  `r2_sun_lumscale_amb 1.0`, `ssfx_*`).
+* `--rspec <путь>` — явный файл (`rspec_*.ltx`, `shaders_new_*.ltx`,
+  `shaders_vanilla.ltx`); взаимоисключим с `--rpreset`.
+* Формат `rspec` — безсекционный `key value`; синтаксис типизируется (`on/off` → bool,
+  целое → i32, дробное → f32, прочее/кортежи → строка). Объединение 9 файлов —
+  **87 уникальных ключей** (64 из `rspec_*`, 23 из `shaders_new_*`/`shaders_vanilla`).
+* Вывод при загрузке: `preset: 83 key(s) from …, … | types: bool 19, i32 24, f32 15, string 25 | applied 6, reserved 77`
+  и список `applied`-ключей с источником.
+
+Применяются к рендеру 6 ключей (`APPLIED_KEYS`); явные CLI-флаги (`--shadows`,
+`--shadow-distance`, `--shadow-pcf`, `--tonemap`) имеют приоритет:
+
+| Ключ | Куда | Правило |
+|---|---|---|
+| `r2_sun` | `ShadowSettings.enabled` (`cfg.shadows`) | `on`/`off` |
+| `r2_sun_far` | `ShadowSettings.max_distance` | clamp 1..=5000 |
+| `r2_sun_quality` | `ShadowSettings.pcf_radius` | `st_opt_off/low`→0 (1×1), `st_opt_medium`→1 (3×3), `st_opt_high`→2 (5×5) |
+| `r2_tonemap` | `TonemapSettings.mode` | `on`→`Xray` (кривая X-Ray, с 20C; до этого был `Reinhard`), `off`→`None` |
+| `r2_sun_lumscale` | `Environment.sun_intensity *= x` | clamp 0..=8 (`1.0` без пресета — без изменений) |
+| `r2_sun_lumscale_amb` | `Environment.ambient *= x` | clamp 0..=8 |
+
+Остальные 77 ключей сохраняются в пресете и считаются (`reserved`): группа `accum/combine`
+deferred-lite (`r2_sun_*` bias/scale/tsm/near/far-доп., `r2_gi`, `r2_exp_donttest_shad`,
+`r2_volumetric_lights`, `r2_soft_water/particles`), SSAO (`r2_ssao*`), DOF/bloom
+(`r2_dof*`, `r2_ls_bloom*`, `r2_ls_squality`), параметры тонмапа
+(`r2_tonemap_adaptation/amount/lowlum/middlegray`), MSAA/тесселяция (`r3_msaa`,
+`r4_enable_tessellation`), влажные поверхности/SSFX (`r3_dynamic_wet_surfaces`,
+`r3_volumetric_smoke`, все `ssfx_*`), LOD/анизотропия/детали (`r__geometry_lod`,
+`r__render_scale`, `r__supersample`, `r__tf_aniso`, `r2_tf_mipbias`, `r__detail_*`,
+`r__dtex_range`, `r__wallmark_ttl`, `texture_lod`, `r__actor_shadow`), R1-наследие (`r1_*`),
+звук/скелет (`snd_*`, `rs_*`), `ph_iterations`, `ai_use_torch_dynamic_lights`,
+`r4_new_shader_support`.
+
+### Сверка с ориентирами X-Ray (волна 20C)
+
+Числовые ориентиры (конфиги `GlobalWar/gamedata/configs/rspec_*.ltx`, `shaders_new_*.ltx`,
+`shaders_vanilla.ltx`; исходники `xray-16`):
+
+* `r2_sun` — `off` во всех rspec GW, кроме `extreme` (`on`); `shaders_new_*` задают
+  `r2_sun_lumscale 2.5`, `r2_sun_lumscale_amb 1.0`, `r2_sun_lumscale_hemi 1.1`
+  (`shaders_vanilla`: 1/1/1). `Light_DB.cpp:273`: цвет солнца = `sun_color * lumscale`.
+* `r2_sun_far 180`, `r2_sun_near 30`, `r2_sun_quality st_opt_medium`, `r2_sun_depth_*`
+  bias 0.00007 / −0.00002; `r2_ssao st_opt_low/medium`, `r2_ls_bloom_threshold 1`,
+  `r2_gi off`, `r3_msaa off`.
+* `r2_tonemap on`, `r2_tonemap_adaptation 0.2`, `_amount 1`, `_lowlum 0.4`,
+  `_middlegray 1.1`; кривая (`r3/common_functions.h:15-26`):
+  `low = rgb * (1 + rgb / 1.7²) / (rgb + 1)`, `rgb *= tm_scale` (масштаб из адаптации
+  яркости `rt_LUM_pool`), `high = rgb / 8`.
+* Смешивание (`combine_1.ps`): `color = D * (L + hdiffuse) + spec`; статическое солнце
+  `L += Ldynamic_color * sun_occ * plight_infinity(...)`; lmap-ветка GWE
+  `2*(lm + amb*(0.6+0.4*hm.a) + sun*hm.g)` совпадает с формулой X-Ray.
+
+Таблица кривых (входная линейная яркость → выход):
+
+| x | X-Ray (`white 1.7`) | GWE Reinhard | GWE ACES | линейный clamp |
+|---|---|---|---|---|
+| 0.1 | 0.094 | 0.091 | 0.093 | 0.10 |
+| 0.25 | 0.207 | 0.200 | 0.238 | 0.25 |
+| 0.5 | 0.391 | 0.333 | 0.460 | 0.50 |
+| 1.0 | 0.673 | 0.500 | 0.803 | 1.00 |
+| 2.0 | 1.000 (1.128→clamp) | 0.667 | 0.973 | 1.00 |
+
+**Что подтянуто в 20C:** `r2_tonemap on` в `--rpreset` переведён с generic Reinhard на
+кривую X-Ray (`TonemapMode::Xray`, `--tonemap xray`; коды 0..3 в униформе). До/после на
+`factory --play --shadows --weather weather_default_clear --rpreset high` (1280×720,
+headless, `--fixed-time 1.0`):
+
+| Вариант тонамапа | mean RGB | luma mean | median | p5 / p95 | clip >250 |
+|---|---|---|---|---|---|
+| Reinhard (до) | (53.5, 51.9, 51.1) | 52.16 | 43.86 | 29.50 / 117.85 | 0.000% |
+| X-Ray кривая (после) | (61.1, 59.0, 57.9) | 59.35 | 47.00 | 30.78 / 152.84 | 0.000% |
+
+Разница между вариантами: mean abs 7.18 LSB, PSNR 26.0 dB, 72.0% пикселей >2 LSB (из-за
+нелинейной кривой). Прирост среднего +13.8% (в линейном свете — совпадает с разницей кривых
+на 0.5–1.0); клиппинга нет у обоих.
+
+**Оценка соответствия:** дефолтный кадр GWE (без пресета, `--weather weather_default_clear`,
+`--play --shadows`) — luma mean 73.18, median 63.57, p5/p95 36.21/127.02, клиппинг >250 —
+0.000%, <5 — 0.001% (нет ни пересвета, ни провала). Дефолтный `Environment` (sun 0.70,
+ambient 0.30, без тонмапа) решено **не менять**: он даёт нейтральную экспозицию без клиппинга,
+эталона X-Ray (RenderDoc-кадра) нет, а изменение сломало бы совместимость дефолтного вида.
+`--rpreset high` после подтяжки даёт mean luma 59.35 (см. таблицу выше); оставшаяся разница с
+дефолтом — из-за самого пресета (`r2_sun_far 180`: 75.7→62.0 luma mean при
+`--shadow-distance 180` без пресета) и `r2_sun_lumscale 2.5` (солнце 1.75), а не из-за
+кривой. Пресеты `low`/`extreme` (без `shaders_new_*`-оверлея: `r2_sun_lumscale 1`,
+`_amb 0.5`) дают mean luma 36.96 — тоже без клиппинга.
+
+## 6. Погода, небо, облака, вода, дождь
+
+### 6.1 Погода (`sky.rs`, `Weather`)
+
+`--weather <name>` читает `gamedata/configs/weathers/<name>.ltx`. Секция выбирается по часу:
+`--weather-hour HH` (0..=23, по умолчанию 12 → `*_12`), иначе первая секция с ключами
+погоды. Читаются ключи: `sky_color`, `sky_texture`, `sky_rotation`, `clouds_texture`,
+`clouds_color` (5 чисел: rgb, w = прозрачность слоя, 5-е = множитель; эффективный цвет
+`rgb * 0.5 * multiplier`), `clouds_rotation` (по умолчанию = `sky_rotation`), `far_plane`
+(лог/информ.), `fog_color`, `fog_density`, `fog_distance` (→ плотность тумана
+`fog_density / fog_distance` в `Environment`), `sun_color`, `sun_dir` (`[высота, азимут]`,
+`setHP`), `hemi_color` (информ.), `ambient` (только парсится), `rain_density` (clamp 0..1),
+`rain_color`, `wind_velocity`, `wind_direction`.
+
+`Weather::apply_to_environment` меняет только `fog_color` (производный от `fog_color` цвет
+горизонта) и `fog_density`; `sun_intensity`/`ambient` остаются дефолтными (умножаются
+`--rpreset`). Нет файла/секции → предупреждение и дефолтное чистое небо.
+
+### 6.2 Небо и облака
+
+* Без `sky_texture` (или при отсутствии DDS) рисуется прежний процедурный градиент
+  (`zenith_color → horizon_color` по `pow(dir.y, 0.55)`, полоса дымки, диск/ореол солнца по
+  `sun_dir`/`sun_color`).
+* С `sky_texture` (например `sky\sky_19_cube`): DDS-кубокарта раскладывается в атлас 3×2
+  (`gwe_assets_xray::dds_cube_atlas`, BC1..BC5, порядок фейсов `+X -X +Y -Y +Z -Z`), в
+  шейдере выбор фейса по направлению луча, `pow(cube, 2.2) * sky_color`, поворот
+  `sky_rotation`, слияние с горизонтом/землёй.
+* **11 из 27 имён `sky_texture` в контенте отсутствуют** (`sky_1_cube`, `sky_11_cube`,
+  `sky_21_cube`, `sky_yantar_cube`, `sky_black`, `sky_{3,8,17,18,19,20,21}_dx9_cube`) — для
+  них фолбэк на процедурный градиент и одна строка в логе
+  (`weather sky: … missing — keeping the procedural gradient`).
+* Облака (`clouds_texture`, `sky\sky_oblaka`, BC3 512²): купол-полусфера (масштаб
+  `(10, 0.4, 10)`), два прокручиваемых слоя (`CLOUD_TILE0 0.7 / SPEED0 0.05·2`,
+  `TILE1 2.8 / SPEED1 0.025·2` из `cloudconfig.h`), `alpha = clouds_alpha * dome.y^25 * sum.a`,
+  цвет `mix(sky, clouds_color.rgb * sum.rgb, a)`. `--no-clouds` обнуляет `clouds_alpha` и не
+  грузит текстуру.
+* `--no-sky` отключает sky-пасс и uniform целиком.
+
+### 6.3 Вода
+
+Материал уровня считается водой, если последний компонент имени блендера — `water`
+(`is_water_shader`; `effects\water` → вода; `def_aref\water\water_pool1` — лужи — остаются
+alpha-test). Воде назначается `water_pipeline`: base-текстура (alpha = прозрачность),
+`water\water_normal` (две прокрутки UV по `watermove.h`: tile 1.0/1.1, amp 0.15/0.55),
+TBN из `dpdx/dpdy`, рябь от `rain_density`, отражение неба (sky-атлас ×2 или процедурный
+градиент), fresnel `pow(saturate(dot(vreflect, v2point)), 9)`, `amount = 0.15 + 0.25*power`,
+смешение `mix(env*amount, base*light, base.a)`, туман. `--no-water` возвращает обычный
+alpha-blend (`--no-water` vs clear: diff 0.02 LSB mean, 0.3% >2 LSB на factory — вода видна
+на малой площади). Отложено: soft-water по глубине, distort-копия, пена, `.seq`-анимация.
+
+### 6.4 Дождь
+
+CPU-квады в стиле `dxRainRender.cpp`/`Rain.cpp`: до 2500 квадов (`RAIN_MAX_QUADS`),
+`source_radius 12.5`, `source_offset 40`, длина капли 5, ширина 0.30, скорость 40..80 м/с,
+наклон от ветра. Число квадов `floor(0.5*(1+rain_density)*2500)` (0 → 0, 0.5 → 1875,
+0.85 → 2312, 1.0 → 2500). Вершины — детерминированная функция времени (`Renderer::set_time`),
+цвет `rain_color`, текстура `fx\fx_rain` (или встроенный процедурный штрих). Рисуется
+alpha-blend пассом: в forward — в Scene после неба, в deferred — в Transparent; +1 draw call
+на вид при `quads > 0`. `rain_density < eps` или `--no-rain` → 0 вершин, кадр без изменений
+(`--no-rain` vs rain: mean 1.39 LSB, 25.3% пикселей >2 LSB — доля дождя).
+
+Отложено: брызги, молнии/гром (`thunderbolt.ltx`), линзовые флэйры (`flares.ltx`),
+`env_ambient.particles`, `level.ps_static`/`env_mod`/`fog_vol`, парсер `particles.xr`, снег
+(данных `snow` в ltx нет), интерполяция по часам/маршруты `environment.ltx`.
+
+## 7. Флаги рендера CLI (`gwe-app/src/main.rs`)
+
+| Флаг | Назначение / диапазон |
+|---|---|
+| `--root <path>` | корень контента (по умолчанию `D:\Games\GlobalWarRust`) |
+| `--level <name>` | уровень (`factory` по умолчанию/первый) |
+| `--test-scene` | процедурная тест-сцена без ассетов |
+| `--frames N` | число кадров (0 = бесконечно) |
+| `--width W`, `--height H` | размер Primary (по умолчанию 1280×720) |
+| `--screenshot <png>` | сохранить последний Primary-кадр и напечатать статистику пикселей |
+| `--headless` | offscreen-рендер без окна (детерминированный шаг 1/60 с для `--play`/`--sim`) |
+| `--no-vsync` | отключить вертикальную синхронизацию (оконный режим) |
+| `--fixed-time S` | заморозить часы анимации (камера/вода/облака/дождь) |
+| `--profile off\|metrics\|tracy\|all` | режим профилирования (env `GWE_PROFILE`); `metrics` включает GPU-таймеры пассов |
+| `--metrics-out <json>` | записать метрики CPU/GPU в JSON |
+| `--npcs N` | декоративные скиннинг-NPC (по умолчанию 6) |
+| `--play`, `--sim`, `--sim-agents N`, `--sim-render N`, `--sim-distance M`, `--combat` | игрок/симуляция (влияют на сцену и нагрузку) |
+| `--no-cull`, `--cull-stats`, `--cull-budget N`, `--no-portal-cull` | куллинг мира (A/B и статистика) |
+| `--view-far M` | дальняя плоскость камер всех видов, м (для `--play` по умолчанию 700) |
+| `--no-statics` | не спавнить статические объекты `level.spawn` |
+| `--draw-colliders` | оверлей коллайдеров `level.cform` |
+| `--no-pbr` | отключить PBR-lite (bump/спекул THM) |
+| `--shadows` | включить CSM-тени (по умолчанию выкл.) |
+| `--shadow-res N` | разрешение карты на каскад, 256..4096 (2048) |
+| `--shadow-cascades N` | число каскадов, 1..4 (2) |
+| `--shadow-distance M` | дальность теней, 1..5000 м (120) |
+| `--shadow-pcf N` | радиус PCF: 0 = 1×1, 1 = 3×3, 2 = 5×5 (1) |
+| `--tonemap none\|reinhard\|aces\|xray` | кривая тонмапа (по умолчанию none) |
+| `--exposure F` | экспозиция до тонмапа, 0..=100 (1.0) |
+| `--hdr` / `--no-hdr` | HDR-конвейер (по умолчанию on) / legacy LDR |
+| `--deferred` / `--no-deferred` | deferred-lite G-буфер (по умолчанию forward) |
+| `--sky` / `--no-sky` | пасс неба (по умолчанию on) |
+| `--weather <name>` | файл `gamedata/configs/weathers/<name>.ltx` |
+| `--weather-hour HH` | час секции погоды 0..=23 (12) |
+| `--clouds` / `--no-clouds` | слой облаков погоды (по умолчанию on) |
+| `--water` / `--no-water` | шейдер воды для `effects\water` (по умолчанию on) |
+| `--rain` / `--no-rain` | штрихи дождя по `rain_density` (по умолчанию on) |
+| `--rpreset <name>` | `minimum\|low\|default\|high\|extreme\|gw_competitive` |
+| `--rspec <file>` | явный файл пресета |
+| `--report-shaders` | отчёт покрытия шейдеров уровня без GPU и выход |
+| `--dump-bindings`, `--bind A=B`, `--reset-bindings` | привязки ввода (`appdata/controls.ltx`) |
+| `--ui`, `--ui-lang`, `--ui-lua`, `--ui-screen`, `--ui-hud`, `--hud-inventory`, `--dialog`, `--dialog-profile` | UI-оверлеи |
+| `--no-audio`, `--audio-volume F`, `--items-selftest` | звук/предметы |
+| `--log-level <level>` | фильтр лога (env `RUST_LOG` приоритетнее) |
+
+## 8. Метрики и регрессионные прогоны
+
+### 8.1 `frame-metrics` (`crates/gwe-tools/src/bin/frame_metrics.rs`)
+
+Утилита на Rust (крейт `png` из общего `Cargo.lock`, внешних бинарей не требует):
+
+```
+frame-metrics [--json] [--out <file>] --quiet <a.png> [b.png]
+```
+
+Один файл: размеры, по каналам R/G/B/A и luma — min/max/mean/median; перцентили luma
+p5/p50/p95; гистограмма по 16 бинам (шаг 16 LSB); доля «клиппинга» luma >250 и <5; доля
+уникальных цветов не считается (для неё есть статистика `--screenshot` самого `gwe`: `mean`,
+`non_clear`, `unique_colors`).
+Пара файлов: средняя абсолютная разница (по R/G/B и по luma), max, MSE, PSNR, доли пикселей с
+разницей >2/>4/>8/>16 LSB (по максимальному каналу), доля отличающихся пикселей.
+Соглашения: luma = Rec.709 по 8-битным sRGB-значениям (`0.2126R+0.7152G+0.0722B`),
+перцентили — nearest-rank `ceil(p*n)-1`, PSNR = `10*lg(255²/MSE)` (у идентичных — `inf`/`null`).
+
+### 8.2 Сценарий-раннер `tools/w20_baseline.py`
+
+```
+python tools/w20_baseline.py --suite baseline \
+    --exe <target>/release/gwe.exe --root D:\Games\GlobalWarRust \
+    --out-dir <каталог>
+```
+
+* `--suite baseline` — эталонный набор (120 кадров, 1280×720, `--headless --fixed-time 1.0
+  --no-vsync`): `factory` день `--play` с `--weather weather_default_clear` (без теней и с
+  `--shadows`), `--deferred`, `--no-sky`, `--no-water`, `--no-clouds`, `--weather
+  weather_default_rain` (и `--no-rain`), `weather_default_groza`, `weather_default`,
+  `--rpreset high/default/low/extreme` (с и без погоды), `labx8` (forward/`--deferred`/
+  `--rpreset high`). Сохраняет PNG, `--metrics-out` JSON, логи, `baseline.json` (полные
+  числа + `frame-metrics` по каждому PNG + попарные diff по A/B-парам) и сводку
+  `summary.md`.
+* `--suite final` — финальный набор производительности (240 кадров, `--no-vsync
+  --profile metrics`, оконный режим): forward/deferred для `factory --play`, `--shadows`,
+  rain, groza, `labx8 --shadows`, `--rpreset high/default/low/extreme`, sim 1000 (forward/
+  deferred), sim 10000 с `--view-far 900`, headless sim 1000/10000 (контроль tick/grounded).
+* Полезные ключи: `--only name1,name2`, `--frames`, `--width/--height`, `--metrics-bin`,
+  `--timeout`.
+
+Скриншоты эталонного набора складываются в `out-dir`; при `--headless` кадр почти
+детерминирован (остаточный шум анимации NPC ~0.02 LSB mean abs diff). Для регрессий «до/после»
+сравнение одного и того же сценария делать через `frame-metrics`.
+
+## 9. Финальные замеры волны 20 (20C)
+
+Release-сборка, 1280×720, 240 кадров, `--no-vsync --profile metrics --no-audio`, оконный
+режим. Пассы — avg мс по `gpu pass` (в таблице — только `Primary`; пассы `ScopeLens` и
+`RearView` есть в `baseline.json`); ΣGPU — сумма avg всех пассов всех видов (Primary +
+ScopeLens + RearView + Present).
+
+| Сценарий | Пассы Primary (avg мс) | ΣGPU, мс | CPU кадра, мс | Draw calls | FPS | G-buffer, МБ |
+|---|---|---|---|---|---|---|
+| factory `--play` forward | Scene 0.1850, Composite 0.0091 | 0.3817 | 1.068 | 1707.5 | 429.0 | — |
+| factory `--play` deferred | GBuffer 0.1939, Lighting 0.0166, Sky 0.0048, Transparent 0.0055, Composite 0.0084 | 0.4585 | 1.076 | 1710.0 | 426.7 | 24.76 |
+| factory `--play --shadows` forward | Shadow 0.2759, Scene 0.2439, Composite 0.0091 | 0.9972 | 1.368 | 3926.0 | 328.1 | — |
+| factory `--play --shadows` deferred | Shadow 0.2765, GBuffer 0.1773, Lighting 0.0372, Sky 0.0055, Transparent 0.0056, Composite 0.0087 | 0.9665 | 1.267 | 3928.5 | 345.2 | 24.76 |
+| factory `--play --shadows` rain (forward) | Shadow 0.2807, Scene 0.2565, Composite 0.0090 | 1.0163 | 1.383 | 3928.5 | 316.3 | — |
+| factory `--play --shadows` rain (deferred) | Shadow 0.2771, GBuffer 0.1793, Lighting 0.0370, Sky 0.0071, Transparent 0.0170, Composite 0.0090 | 0.9907 | 1.629 | 3931.0 | 292.4 | 24.76 |
+| factory `--play --shadows` groza (forward) | Shadow 0.2772, Scene 0.2627, Composite 0.0100 | 1.0348 | 1.381 | 3928.5 | 321.3 | — |
+| factory `--play --shadows` groza (deferred) | Shadow 0.2907, GBuffer 0.1829, Lighting 0.0370, Sky 0.0064, Transparent 0.0186, Composite 0.0096 | 1.0190 | 1.413 | 3931.0 | 318.2 | 24.76 |
+| labx8 `--play --shadows` forward | Shadow 0.1101, Scene 0.0702, Composite 0.0084 | 0.3450 | 0.685 | 919.7 | 757.5 | — |
+| labx8 `--play --shadows` deferred | Shadow 0.1070, GBuffer 0.0497, Lighting 0.0267, Sky 0.0100, Transparent 0.0038, Composite 0.0093 | 0.3701 | 0.762 | 922.2 | 714.3 | 24.76 |
+| factory `--play --rpreset high` (forward) | Scene 0.1931, Composite 0.0094 | 0.3916 | 1.000 | 1707.5 | 456.1 | — |
+| factory `--play --rpreset default` | Scene 0.1937, Composite 0.0094 | 0.3988 | 1.031 | 1707.5 | 447.7 | — |
+| factory `--play --rpreset low` | Scene 0.1920, Composite 0.0093 | 0.3931 | 0.989 | 1707.5 | 461.1 | — |
+| factory `--play --rpreset extreme` | Shadow 0.3685, Scene 0.3369, Composite 0.0094 | 1.2385 | 1.214 | 4238.5 | 361.1 | — |
+| sim 1000 `--play --combat` forward | Scene 0.2467, Composite 0.0101 | 0.4955 | 1.050 | 1870.5 | 359.2 | — |
+| sim 1000 `--play --combat` deferred | GBuffer 0.2503, Lighting 0.0169, Sky 0.0054, Transparent 0.0093, Composite 0.0087 | 0.5780 | 1.000 | 1873.0 | 368.9 | 24.76 |
+| sim 10000 `--view-far 900` forward | Scene 0.3922, Composite 0.0094 | 0.8952 | 1.582 | 2403.8 | 177.5 | — |
+
+(Полная таблица по всем видам, включая ScopeLens/RearView, — в `baseline.json` раннера и в
+отчёте волны 20C; там же пассы Shadow/Scene/GBuffer/Lighting/Sky/Transparent по каждому
+виду.)
+
+Контроль регрессий симуляции (headless, 240 кадров):
+
+| Сценарий | Tick avg / p95, мс | Grounded |
+|---|---|---|
+| sim 1000 (headless) | 1.151 / 1.618 | 99.8% |
+| sim 10000 (headless) | 5.387 / 6.226 | 99.9% |
+
+Память G-буферов: **24.76 МБ** на 1280×720 (все три вида; Primary 21.09 МБ); forward
+дополнительной памяти не требует. Deferred на текущей сцене даёт примерно паритет по GPU
+(ΣGPU 0.46 vs 0.38 мс на `factory --play` без теней; 0.97 vs 1.00 мс с тенями; на `labx8`
+0.37 vs 0.35 мс) — выигрыш проявится на сценах с большим overdraw/тяжёлым фрагментным
+шейдингом; на текущих сценах основной вклад — вершины/тени.
+
+Скриншоты набора (1280×720, статистика из вывода `gwe` `--screenshot`):
+
+| Файл | Сценарий | mean RGB | non_clear | unique_colors |
+|---|---|---|---|---|
+| `w20c_clear.png` | factory `--play --weather weather_default_clear` (fixed-time) | (82.9, 79.5, 76.7) | 99.9% | 54401 |
+| `w20c_clear_shadows.png` | factory `--play --shadows --weather weather_default_clear` | (75.7, 72.7, 70.8) | 99.9% | 53316 |
+| `w20c_forward.png` | factory `--play --shadows` | (74.1, 73.8, 74.6) | 99.9% | 41488 |
+| `w20c_deferred.png` | factory `--play --shadows --deferred` | (74.1, 73.7, 74.5) | 99.9% | 39217 |
+| `w20c_rain.png` | factory `--play --shadows --weather weather_default_rain` | (69.1, 65.2, 61.1) | 99.9% | 44545 |
+| `w20c_groza.png` | factory `--play --shadows --weather weather_default_groza` | (69.3, 65.5, 61.4) | 99.9% | 45345 |
+| `w20c_labx8.png` | labx8 `--play --shadows` | (145.8, 132.9, 109.1) | 99.8% | 62076 |
+| `w20c_labx8_deferred.png` | labx8 `--play --shadows --deferred` | (145.8, 132.9, 109.1) | 99.8% | 58673 |
+| `w20c_rpreset_high.png` | factory clear + `--rpreset high` (X-Ray кривая) | (61.1, 59.0, 57.9) | 99.9% | 44434 |
+| `w20c_rpreset_high_reinhard.png` | то же с `--tonemap reinhard` (до 20C) | (53.5, 51.9, 51.1) | 99.9% | 26294 |
+| `w20c_rpreset_low.png` | factory clear + `--rpreset low` | (37.7, 36.7, 37.2) | 99.9% | 20215 |
+
+Попарные diff (frame-metrics): deferred vs forward — mean 0.12–0.25 LSB, PSNR 48.7–55.5 dB,
+>4 LSB ≤ 0.25%; `--no-water` vs clear — 0.04 LSB mean / 0.5% >2 LSB; `--no-clouds` vs clear —
+0.85 LSB / 10.6% >2 LSB; `--no-rain` vs rain — 1.38 LSB / 25.2% >2 LSB; `--no-sky` vs clear —
+8.77 LSB / 12.0% >2 LSB; `--rpreset high` (X-Ray) vs clear — 23.60 LSB mean / 98.7% >2 LSB.
+
+Проверка неизменности дефолта после правок 20C (`--play --shadows --weather
+weather_default_clear`, `--headless --fixed-time 1.0`, 120 кадров): mean RGB до/после
+совпадает до 0.1 (`(75.7, 72.7, 70.8)`), mean abs diff 0.025 LSB (остаточный шум анимации
+NPC), PSNR 53.2 dB.
+
+## 10. Ограничения
+
+* Нет эталонных кадров X-Ray (RenderDoc-дампы `captures/` и `screenshots/` пусты) — сверка
+  только численная, по формулам и конфигам; сравнение с реальным кадром GW требует отдельного
+  прогона с RenderDoc.
+* `--rpreset` применяет 6 ключей из 87; остальные (SSAO, bloom, DOF, MSAA, wet, LOD/анизо,
+  параметры тонмапа и т.д.) зарезервированы.
+* Из r3 не перенесены SSAO, volumetric, min/max-SM, GI, динамические мокрые поверхности,
+  MSAA, bloom/luminance, DOF/distortion/gasmask/nightvision, TSM, 3D-флюид, мягкая вода и
+  distort-копия, пена, `.seq`-анимации, молнии/флэйры/частицы, снег, интерполяция погоды по
+  часам и маршруты `environment.ltx`.
+* Deferred-lite не быстрее forward на текущих тестовых сценах (см. §9) — выигрыш ожидается
+  на сценах с большим числом перекрытий (overdraw) и тяжёлым фрагментным шейдингом.

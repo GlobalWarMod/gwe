@@ -322,7 +322,7 @@ fn print_help() {
     println!("  --shadow-cascades N  number of shadow cascades, 1..4 (default 2)");
     println!("  --shadow-distance M  furthest shadow distance in meters, 1..5000 (default 120)");
     println!("  --shadow-pcf N       PCF kernel radius: 0 = 1x1, 1 = 3x3, 2 = 5x5 (default 1)");
-    println!("  --tonemap MODE       tone mapping: none|reinhard|aces (default none)");
+    println!("  --tonemap MODE       tone mapping: none|reinhard|aces|xray (default none; `xray` = X-Ray white-point 1.7 curve)");
     println!("  --exposure F         exposure multiplier before tone mapping (default 1.0)");
     println!("  --hdr                HDR pipeline: Rgba16Float scene targets + tone map in Composite (default)");
     println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
@@ -565,9 +565,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     "none" => TonemapMode::None,
                     "reinhard" => TonemapMode::Reinhard,
                     "aces" => TonemapMode::Aces,
+                    "xray" => TonemapMode::Xray,
                     _ => {
                         return Err(format!(
-                            "bad --tonemap: {value} (expected none|reinhard|aces)"
+                            "bad --tonemap: {value} (expected none|reinhard|aces|xray)"
                         ))
                     }
                 };
@@ -789,8 +790,11 @@ fn apply_preset_to_config(cfg: &mut Config, preset: &RenderPreset) {
     }
     if !cfg.cli_tonemap {
         if let Some(on) = preset.get_bool("r2_tonemap") {
+            // `r2_tonemap on` selects the X-Ray curve
+            // (`common_functions.h`: `rgb*(1+rgb/1.7^2)/(rgb+1)`), not the
+            // generic Reinhard used before wave 20C.
             cfg.tonemap = if on {
-                TonemapMode::Reinhard
+                TonemapMode::Xray
             } else {
                 TonemapMode::None
             };
@@ -1087,6 +1091,7 @@ fn print_render_options(cfg: &Config) {
             TonemapMode::None => "none",
             TonemapMode::Reinhard => "reinhard",
             TonemapMode::Aces => "aces",
+            TonemapMode::Xray => "xray",
         },
         t.exposure
     );
@@ -3392,6 +3397,7 @@ mod tests {
             ("none", TonemapMode::None),
             ("reinhard", TonemapMode::Reinhard),
             ("aces", TonemapMode::Aces),
+            ("xray", TonemapMode::Xray),
         ] {
             let c = parse(&["--tonemap", text]).expect("mode");
             assert_eq!(c.tonemap, mode);
@@ -3618,11 +3624,11 @@ mod tests {
         assert!(summary[0].contains("applied 6"), "{}", summary[0]);
         apply_preset_to_config(&mut cfg, &preset);
         // r2_sun off -> shadows off; r2_sun_far 180; st_opt_medium -> pcf 1;
-        // r2_tonemap on -> Reinhard; lumscales from shaders_new_high.
+        // r2_tonemap on -> X-Ray white-point curve; lumscales from shaders_new_high.
         assert!(!cfg.shadows);
         assert_eq!(cfg.shadow_distance, 180.0);
         assert_eq!(cfg.shadow_pcf, 1);
-        assert_eq!(cfg.tonemap, TonemapMode::Reinhard);
+        assert_eq!(cfg.tonemap, TonemapMode::Xray);
         assert_eq!(cfg.sun_lumscale, 2.5);
         assert_eq!(cfg.amb_lumscale, 1.0);
         // Explicit CLI flags win over the preset.

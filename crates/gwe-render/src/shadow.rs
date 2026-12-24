@@ -113,6 +113,11 @@ pub enum TonemapMode {
     Reinhard,
     /// ACES filmic approximation (Narkowicz 2015).
     Aces,
+    /// X-Ray `tonemap()` curve from `gamedata/shaders/r3/common_functions.h`:
+    /// `x * (1 + x / 1.7^2) / (x + 1)` (`fWhiteIntensity = 1.7`, `1.7^2 =
+    /// 2.89`), clamped to `0..=1` like the X-Ray LDR `low` target. Maps
+    /// `1.0 -> 0.673` (Reinhard maps it to `0.5`) and `2.0 -> 1.0`.
+    Xray,
 }
 
 impl TonemapMode {
@@ -122,6 +127,7 @@ impl TonemapMode {
             TonemapMode::None => 0.0,
             TonemapMode::Reinhard => 1.0,
             TonemapMode::Aces => 2.0,
+            TonemapMode::Xray => 3.0,
         }
     }
 }
@@ -435,6 +441,14 @@ pub fn tonemap_cpu(c: [f32; 3], settings: &TonemapSettings) -> [f32; 3] {
             };
             [f(x[0]), f(x[1]), f(x[2])]
         }
+        TonemapMode::Xray => {
+            // `common_functions.h`: white intensity 1.7 -> 1.7^2 = 2.89.
+            let f = |v: f32| {
+                let v = v.max(0.0);
+                (v * (1.0 + v / 2.89) / (v + 1.0)).clamp(0.0, 1.0)
+            };
+            [f(x[0]), f(x[1]), f(x[2])]
+        }
     }
 }
 
@@ -514,6 +528,18 @@ mod tests {
             .exposure,
             0.0
         );
+        // X-Ray white-point curve (`common_functions.h`): 1.0 -> 0.673, 0.5 -> 0.391.
+        let xr = tonemap_cpu(
+            [1.0, 0.5, 2.0],
+            &TonemapSettings {
+                exposure: 1.0,
+                mode: TonemapMode::Xray,
+            },
+        );
+        assert!((xr[0] - 0.6727).abs() < 1e-3, "xray(1.0) = {}", xr[0]);
+        assert!((xr[1] - 0.3906).abs() < 1e-3, "xray(0.5) = {}", xr[1]);
+        assert!((xr[2] - 1.0).abs() < 1e-6, "xray(2.0) clamps to 1: {}", xr[2]);
+        assert_eq!(TonemapMode::Xray.code(), 3.0);
         // None + exposure 1 is the identity; ACES compresses a bright value.
         let c = [0.9, 0.5, 0.2];
         assert_eq!(tonemap_cpu(c, &d), c);

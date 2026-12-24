@@ -104,6 +104,7 @@
 | [plans/33-wave18.md](plans/33-wave18.md) | Волна 18: схемы X-Ray/селекторы/`gwe.logic`, автомат анимаций NPC (10 клипов OMF), события/реакции/отряды/`gwe.alife`; tick 1000 NPC 1.20 мс / 10k 5.66 мс, grounded 99.7 %; 880 тестов |
 | [plans/34-wave19.md](plans/34-wave19.md) | Волна 19: торговля (`gwe-items/src/trade.rs`, `gwe.trade.*`, 70 торговцев/6596 позиций), экипировка/апгрейды (`gwe.actor.*`, 362 аутфита/1522 апгрейда), HUD+инвентарь (`gwe-ui/src/hud.rs`, `--ui-hud`), диалоги (`gwe-dialogs`, `gwe.dialogs.*`, экран `--dialog`, ветка `bar_arena_man_job`); 999 тестов |
 | [docs/lua_api.md](docs/lua_api.md) | **GWE Lua API** (движок): `gwe.input`, `gwe.items`/`gwe.inventory`/`gwe.actor`/`gwe.events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, экипировка/апгрейды, `gwe.dialogs`; английская версия — `docs/lua_api.en.md` |
+| [docs/render.md](docs/render.md) | **Рендер GWE**: forward и deferred-lite (G0/G1/G2 + depth, пассы, память, отличия от r3 X-Ray), классификатор шейдеров GW (`--report-shaders`), пресеты `--rpreset`/`--rspec` и сверка с ориентирами X-Ray, погода/небо/облака/вода/дождь, флаги рендера CLI, метрики (`frame-metrics`, `tools/w20_baseline.py`) и финальные замеры волны 20 |
 | [docs/changelog.md](docs/changelog.md) | Changelog движка GWE (волны 13–19 и далее) |
 
 ## 5. Открытые вопросы

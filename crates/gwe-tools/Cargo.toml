@@ -8,6 +8,11 @@ license.workspace = true
 name = "gwe-asset-dump"
 path = "src/main.rs"
 
+[[bin]]
+name = "frame-metrics"
+path = "src/bin/frame_metrics.rs"
+
 [dependencies]
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+png = "0.18"

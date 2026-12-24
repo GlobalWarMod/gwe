@@ -332,8 +332,8 @@ const GBUFFER_G1_FORMAT: Format = Format::Rgba16Float;
 /// GBuffer static light term + specular factor target.
 const GBUFFER_G2_FORMAT: Format = Format::Rgba16Float;
 /// Bytes per pixel of the three deferred G-buffer colour targets
-/// (`G0` 4 + `G1` 8 + `G2` 8).
-const GBUFFER_COLOR_BYTES_PER_PIXEL: u64 = 16;
+/// (`G0` 4 + `G1` 8 + `G2` 8 = 20).
+const GBUFFER_COLOR_BYTES_PER_PIXEL: u64 = 20;
 /// Bytes added by the persistent deferred depth target (`Depth32Float`).
 const GBUFFER_DEPTH_BYTES_PER_PIXEL: u64 = 4;
 
@@ -7002,6 +7002,17 @@ mod tests {
     use gwe_rhi::{DeviceDesc, RhiInstance};
     use gwe_rhi_wgpu::WgpuInstance;
 
+    /// Serializes tests that create or use a GPU device.
+    ///
+    /// Parallel wgpu/Vulkan device creation and use under the Rust test
+    /// runner has been observed to deadlock on this machine (24 test
+    /// threads against one GPU), so every GPU test holds this lock for its
+    /// whole body.
+    fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn test_device() -> Option<Arc<dyn Device>> {
         let inst = WgpuInstance::new().ok()?;
         let dev = inst.open_device(None, &DeviceDesc::default()).ok()?;
@@ -7077,6 +7088,7 @@ mod tests {
 
     #[test]
     fn world_view_ranges_draw_only_visible_ranges() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7170,6 +7182,7 @@ mod tests {
 
     #[test]
     fn world_view_ranges_validate_inputs_and_keep_previous_list() {
+        let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
             return;
         };
@@ -7285,6 +7298,7 @@ mod tests {
 
     #[test]
     fn shadows_off_is_noop_and_on_darkens_never_brightens() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7387,6 +7401,7 @@ mod tests {
     #[test]
     fn tonemap_none_is_noop_and_modes_change_the_image() {
         use crate::shadow::TonemapMode;
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7448,6 +7463,7 @@ mod tests {
     /// darkens the ground below it.
     #[test]
     fn skinned_mesh_casts_shadow_when_enabled() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7551,6 +7567,7 @@ mod tests {
     /// rejected and `clear_world_shadow_ranges` restores the scene ranges.
     #[test]
     fn world_shadow_ranges_validate_and_drive_the_shadow_pass() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7701,6 +7718,7 @@ mod tests {
     /// (<= 1 LSB per channel); Reinhard / ACES / exposure still apply.
     #[test]
     fn hdr_pipeline_matches_legacy_within_rounding_and_tonemaps() {
+        let _gpu = gpu_test_lock();
         let Some((device_h, mut h)) = test_renderer_mode(true) else {
             return;
         };
@@ -7784,6 +7802,7 @@ mod tests {
     /// background pixel) — nothing further may change.
     #[test]
     fn sky_fills_only_uncovered_pixels_and_toggles() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -7874,6 +7893,7 @@ mod tests {
     /// arc) while the centre is fully covered; plain quads keep square corners.
     #[test]
     fn ui_sdf_rounded_quad_cuts_corners_with_antialiasing() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -8029,6 +8049,7 @@ mod tests {
     /// pixel for pixel.
     #[test]
     fn deferred_matches_forward_and_toggle_restores_the_forward_image() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -8058,9 +8079,9 @@ mod tests {
         // Deferred-lite: G-buffers allocated once, one extra lighting draw.
         r.set_deferred(true).expect("enable deferred");
         assert!(r.deferred());
-        // 3 views: 128x72 + 320x320 + 320x180 px, 20 bytes per pixel
+        // 3 views: 128x72 + 320x320 + 320x180 px, 24 bytes per pixel
         // (G0 4 + G1 8 + G2 8 + depth 4).
-        let expect_bytes = (128u64 * 72 + 320 * 320 + 320 * 180) * 20;
+        let expect_bytes = (128u64 * 72 + 320 * 320 + 320 * 180) * 24;
         assert_eq!(r.gbuffer_bytes(), expect_bytes);
         let deferred_dc = r.frame(None).expect("warm deferred frame").draw_calls;
         let deferred = render_bytes(&mut r, &device, 3);
@@ -8110,6 +8131,7 @@ mod tests {
     /// holds without the HDR Composite pass.
     #[test]
     fn deferred_legacy_ldr_matches_forward() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer_mode(false) else {
             return;
         };
@@ -8138,6 +8160,7 @@ mod tests {
     /// shadow + Composite + Ui + Present slots; toggling back restores `Scene`.
     #[test]
     fn deferred_gpu_slot_layout_lists_the_new_passes() {
+        let _gpu = gpu_test_lock();
         let Some((_device, mut r)) = test_renderer() else {
             return;
         };
@@ -8261,6 +8284,7 @@ mod tests {
     #[test]
     fn wave20b_rain_draw_is_toggled_and_off_matches_baseline() {
         // Every scenario uses a fresh renderer and the same frame count, so
+        let _gpu = gpu_test_lock();
         // the comparison is byte-exact regardless of any time-based scene
         // animation in the test scene.
         let Some((device, mut r)) = test_renderer() else {
@@ -8348,6 +8372,7 @@ mod tests {
     }
     #[test]
     fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
@@ -8385,6 +8410,7 @@ mod tests {
 
     #[test]
     fn wave20b_water_toggle_is_a_noop_without_water_materials() {
+        let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
             return;
         };
