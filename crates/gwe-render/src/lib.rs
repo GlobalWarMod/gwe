@@ -32,8 +32,9 @@ pub use view::{
     ViewPriority, ViewTarget,
 };
 pub use world::{
-    MaterialBatch, ViewFocus, WorldBlendMode, WorldDrawRange, WorldMesh, WorldStats, WorldTexture,
-    WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
+    MaterialBatch, ViewFocus, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh,
+    WorldStats, WorldTexture, WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
+    WORLD_VERTEX_STRIDE,
 };
 pub use ui::{
     UiBatch, UiClip, UiDrawCmd, UiFrame, UiVertex, UI_MODE_SDF, UI_VERTEX_FLOATS, UI_VERTEX_STRIDE,

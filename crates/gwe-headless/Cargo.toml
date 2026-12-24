@@ -28,4 +28,8 @@ gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-alife = { path = "../gwe-alife" }
 gwe-lua-api = { path = "../gwe-lua-api" }
 gwe-script = { path = "../gwe-script" }
+# Deterministic chunked parallelism for the sequential simulation phases (sensors,
+# steering, commit helpers): results land in index order, so a 1-thread run is
+# bit-identical to the multi-threaded run.
+rayon = "1"
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }

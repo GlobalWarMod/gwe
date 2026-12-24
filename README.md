@@ -99,6 +99,7 @@
 | [plans/28-wave14.md](plans/28-wave14.md) | Волна 14: статические объекты спавна + `--draw-colliders`, `gwe.input.*`/экран управления, HDR + тонмап в Composite, небо/погода, SDF-UI |
 | [plans/29-wave15.md](plans/29-wave15.md) | Волна 15: звук (`gwe-sound`, Cpal), предметы/инвентарь (`gwe-items`, подбор по E), `gwe.items/inventory/actor/events`, HUD `hud_demo`; 759 тестов |
 | [plans/31-sdk-editors.md](plans/31-sdk-editors.md) | План SDK / in-game редакторов (D28): отдельный `gwe-sdk` на общем рантайме `gwe-game`, ImGui-оверлей, свои проекты/кэш, Level Editor, SDK-0…SDK-6 |
+| [plans/30-wave16.md](plans/30-wave16.md) | Волна 16: PBR-lite/тени, возврат NPC на пол (99.8 % grounded), симуляция 10k tick 6.5 мс / 143 FPS, палитры скиннинга ×3, вики Lua API |
 
 ## 5. Открытые вопросы
 

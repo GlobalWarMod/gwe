@@ -36,10 +36,11 @@ use gwe_physics::{
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::{QueryDispatcher, Ray};
 use rapier3d::prelude::{
-    Ball, BroadPhaseBvh, CCDSolver, Capsule, ColliderBuilder, ColliderHandle, ColliderSet,
-    ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet, NarrowPhase, Pose,
-    PhysicsPipeline, QueryFilter, QueryPipeline, RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
-    Rotation, SoftBodySet, SphericalJointBuilder, FixedJointBuilder, RevoluteJointBuilder, Vector,
+    Ball, BroadPhaseBvh, CCDSolver, Capsule, Collider, ColliderBuilder, ColliderHandle,
+    ColliderSet, FixedJointBuilder, ImpulseJointSet, IntegrationParameters, IslandManager,
+    MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose, QueryFilter, QueryPipeline,
+    RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
+    SphericalJointBuilder, Vector,
 };
 
 // ---------------------------------------------------------------------------
@@ -305,6 +306,26 @@ impl MoveCtx<'_> {
         )
     }
 
+    /// Like [`Self::pipeline`], with an extra collider predicate (used by the ground
+    /// probe to skip every character capsule so a neighbouring NPC never hides the floor).
+    fn filtered_pipeline<'b, F>(
+        &'b self,
+        exclude: RigidBodyHandle,
+        predicate: &'b F,
+    ) -> QueryPipeline<'b>
+    where
+        F: Fn(ColliderHandle, &Collider) -> bool + 'b,
+    {
+        self.broad_phase.as_query_pipeline(
+            self.dispatcher,
+            self.bodies,
+            self.colliders,
+            QueryFilter::default()
+                .exclude_rigid_body(exclude)
+                .predicate(predicate),
+        )
+    }
+
     /// Maps a hit collider to the contract ids it belongs to.
     #[inline]
     fn collider_ids(&self, handle: ColliderHandle) -> (Option<BodyId>, Option<CharacterId>) {
@@ -416,7 +437,15 @@ impl MoveCtx<'_> {
             }
             ControllerMode::Fast => {
                 let queries = self.pipeline(setup.body);
-                let solved = self.fast_move(setup, &queries, state, velocity, dt, &mut log);
+                // Ground probes must ignore every character capsule: in a dense crowd an
+                // overlapping neighbour used to hide the floor below the probe rays and the
+                // capsule lost support (falling through the terrain).
+                let no_characters = |handle: ColliderHandle, _: &Collider| {
+                    !self.collider_character.contains_key(&handle)
+                };
+                let ground_queries = self.filtered_pipeline(setup.body, &no_characters);
+                let solved =
+                    self.fast_move(setup, &queries, &ground_queries, state, velocity, dt, &mut log);
                 if solved.grounded && vertical_velocity < 0.0 {
                     vertical_velocity = 0.0;
                 }
@@ -442,6 +471,7 @@ impl MoveCtx<'_> {
         &self,
         setup: &CharSetup<'_>,
         queries: &QueryPipeline<'_>,
+        ground_queries: &QueryPipeline<'_>,
         state: CharMoveState,
         velocity: Vector,
         dt: f32,
@@ -538,7 +568,9 @@ impl MoveCtx<'_> {
         let mut grounded = false;
         // Vertical room left before the surface below is touched (None: nothing in range).
         let mut floor_limit: Option<f32> = None;
-        if let Some((h, normal, _handle, from_fallback)) = self.ground_probe(queries, pos, up, look) {
+        if let Some((h, normal, _handle, from_fallback)) =
+            self.ground_probe(ground_queries, pos, up, look)
+        {
             let cos_g = normal.dot(up);
             // Upward-facing surfaces can carry the character; slopes steeper than
             // `max_slope_climb_angle` count as sliding, near-vertical/ceiling faces do not
@@ -815,8 +847,15 @@ pub struct RapierPhysicsWorld {
     collider_body: HashMap<ColliderHandle, BodyId>,
     joints: HashMap<JointId, rapier3d::prelude::ImpulseJointHandle>,
 
-    characters: HashMap<CharacterId, CharacterEntry>,
+    /// Dense character slots indexed by `CharacterId::0` (`next_character_id` is
+    /// monotonic, so the table only grows; removed characters leave `None`).
+    characters: Vec<Option<CharacterEntry>>,
     collider_character: HashMap<ColliderHandle, CharacterId>,
+    /// Reusable batch scratch: per-request resolved move (`None` between calls).
+    batch_computed: Vec<Option<MoveComputation>>,
+    /// Per-character epoch stamps for the O(1) duplicate check of a batch.
+    batch_seen: Vec<u32>,
+    batch_epoch: u32,
 
     next_body_id: u32,
     next_character_id: u32,
@@ -855,8 +894,11 @@ impl RapierPhysicsWorld {
             body_id_by_handle: HashMap::new(),
             collider_body: HashMap::new(),
             joints: HashMap::new(),
-            characters: HashMap::new(),
+            characters: Vec::new(),
             collider_character: HashMap::new(),
+            batch_computed: Vec::new(),
+            batch_seen: Vec::new(),
+            batch_epoch: 0,
             next_body_id: 0,
             next_character_id: 0,
             next_joint_id: 0,
@@ -947,6 +989,32 @@ impl RapierPhysicsWorld {
         )
     }
 
+    /// Dense lookup of a live character entry (`CharacterId` indexes the slot table).
+    #[inline]
+    fn character(&self, id: CharacterId) -> Option<&CharacterEntry> {
+        self.characters
+            .get(id.0 as usize)
+            .and_then(|slot| slot.as_ref())
+    }
+
+    /// Dense mutable lookup of a live character entry.
+    #[inline]
+    fn character_mut(&mut self, id: CharacterId) -> Option<&mut CharacterEntry> {
+        self.characters
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
+    }
+
+    /// Stores a character entry in its dense slot (growing the table as needed).
+    #[inline]
+    fn put_character(&mut self, id: CharacterId, entry: CharacterEntry) {
+        let idx = id.0 as usize;
+        if self.characters.len() <= idx {
+            self.characters.resize_with(idx + 1, || None);
+        }
+        self.characters[idx] = Some(entry);
+    }
+
     /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
         MoveCtx {
@@ -998,7 +1066,8 @@ impl RapierPhysicsWorld {
     fn remove_character_internal(&mut self, id: CharacterId) -> Result<CharacterEntry, PhysicsError> {
         let entry = self
             .characters
-            .remove(&id)
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.take())
             .ok_or(PhysicsError::InvalidCharacter(id))?;
         self.collider_character.remove(&entry.collider);
         self.bodies.remove(
@@ -1284,7 +1353,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
         let id = CharacterId(self.next_character_id);
         self.next_character_id += 1;
-        self.characters.insert(
+        self.put_character(
             id,
             CharacterEntry {
                 desc: desc.clone(),
@@ -1309,15 +1378,15 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn character_position(&self, id: CharacterId) -> Option<Vec3> {
-        self.characters.get(&id).map(|c| from_vec(c.position))
+        self.character(id).map(|c| from_vec(c.position))
     }
 
     fn character_grounded(&self, id: CharacterId) -> Option<bool> {
-        self.characters.get(&id).map(|c| c.grounded)
+        self.character(id).map(|c| c.grounded)
     }
 
     fn character_state(&self, id: CharacterId) -> Option<CharacterState> {
-        self.characters.get(&id).map(|c| CharacterState {
+        self.character(id).map(|c| CharacterState {
             position: from_vec(c.position),
             vertical_velocity: c.vertical_velocity,
             grounded: c.grounded,
@@ -1336,7 +1405,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         let ch = self
             .characters
-            .get_mut(&id)
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
             .ok_or(PhysicsError::InvalidCharacter(id))?;
         ch.position = to_vec(state.position);
         ch.velocity = Vector::ZERO;
@@ -1362,7 +1432,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         let ch = self
             .characters
-            .get_mut(&id)
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
             .ok_or(PhysicsError::InvalidCharacter(id))?;
         ch.position = to_vec(position);
         ch.velocity = Vector::ZERO;
@@ -1392,7 +1463,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // entry's own state is rewritten.
         let mut ch = self
             .characters
-            .remove(&id)
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.take())
             .ok_or(PhysicsError::InvalidCharacter(id))?;
         let computed = {
             let ctx = self.move_ctx();
@@ -1416,7 +1488,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             sliding_down_slope: computed.sliding_down_slope,
             collisions: computed.log.full.unwrap_or_default(),
         };
-        self.characters.insert(id, ch);
+        self.characters[id.0 as usize] = Some(ch);
         Ok(result)
     }
 
@@ -1437,57 +1509,92 @@ impl PhysicsWorld for RapierPhysicsWorld {
         // One zone for the whole batch on the calling thread: the per-character work runs in
         // parallel (rayon) inside it, so a per-character zone would only add noise.
         let _zone = gwe_profiler::zone!("phys/characters_batch");
+        let n = requests.len();
         // A character may appear at most once: the moves are resolved against one snapshot
-        // of the world and applied afterwards.
-        if requests.len() > 1 {
-            let mut seen: std::collections::HashSet<CharacterId> =
-                std::collections::HashSet::with_capacity(requests.len());
+        // of the world and applied afterwards. `CharacterId`s are dense, so the duplicate
+        // check is an O(1) epoch stamp per slot instead of a hash set.
+        if n > 1 {
+            self.batch_epoch = self.batch_epoch.wrapping_add(1);
+            if self.batch_epoch == 0 {
+                self.batch_seen.fill(0);
+                self.batch_epoch = 1;
+            }
+            let epoch = self.batch_epoch;
             for req in requests {
-                if !seen.insert(req.character) {
+                let idx = req.character.0 as usize;
+                if idx >= self.characters.len() {
+                    // Unknown ids fail individually in step 2; never grow the
+                    // stamp table by a bogus id (e.g. `u32::MAX`).
+                    continue;
+                }
+                if self.batch_seen.len() <= idx {
+                    self.batch_seen.resize(idx + 1, 0);
+                }
+                if self.batch_seen[idx] == epoch {
                     return Err(PhysicsError::InvalidArgument(
                         "duplicate character id in batch",
                     ));
                 }
+                self.batch_seen[idx] = epoch;
             }
         }
 
-        // 1) Detach the character entries so they can be mutated independently.
-        let mut slots: Vec<Option<CharacterEntry>> = Vec::with_capacity(requests.len());
-        for req in requests {
-            slots.push(self.characters.remove(&req.character));
+        // 1) Resolve every move against the read-only world (parallel when enabled). The
+        // character entries stay in their dense slots and the resolved moves land in a
+        // reusable scratch buffer: no detach/re-attach hashing and no per-tick allocation
+        // once the buffers are warm.
+        if self.batch_computed.len() < n {
+            self.batch_computed.resize_with(n, || None);
         }
-
-        // 2) Resolve every move against the read-only world (parallel when enabled).
-        let mut computed: Vec<Option<MoveComputation>> = {
-            let ctx = self.move_ctx();
-            let compute = |slot: &Option<CharacterEntry>, req: &CharacterMoveRequest| {
-                slot.as_ref().map(|entry| {
-                    ctx.compute_move(&entry.setup(), entry.state(), to_vec(req.desired_velocity), dt, false)
-                })
+        {
+            let ctx = MoveCtx {
+                broad_phase: &self.broad_phase,
+                dispatcher: self.narrow_phase.query_dispatcher(),
+                bodies: &self.bodies,
+                colliders: &self.colliders,
+                collider_body: &self.collider_body,
+                collider_character: &self.collider_character,
+                gravity: self.gravity,
+            };
+            let characters = &self.characters;
+            let computed = &mut self.batch_computed[..n];
+            let compute = |slot: &mut Option<MoveComputation>, req: &CharacterMoveRequest| {
+                *slot = characters
+                    .get(req.character.0 as usize)
+                    .and_then(|entry| entry.as_ref())
+                    .map(|entry| {
+                        ctx.compute_move(
+                            &entry.setup(),
+                            entry.state(),
+                            to_vec(req.desired_velocity),
+                            dt,
+                            false,
+                        )
+                    });
             };
             #[cfg(feature = "parallel")]
             {
                 use rayon::prelude::*;
-                slots
-                    .par_iter()
+                computed
+                    .par_iter_mut()
                     .zip(requests.par_iter())
-                    .map(|(slot, req)| compute(slot, req))
-                    .collect()
+                    .for_each(|(slot, req)| compute(slot, req));
             }
             #[cfg(not(feature = "parallel"))]
             {
-                slots
-                    .iter()
+                computed
+                    .iter_mut()
                     .zip(requests.iter())
-                    .map(|(slot, req)| compute(slot, req))
-                    .collect()
+                    .for_each(|(slot, req)| compute(slot, req));
             }
-        };
+        }
 
-        // 3) Apply the results sequentially and re-attach the entries.
-        let mut outcomes = Vec::with_capacity(requests.len());
+        // 2) Apply the results sequentially: write each entry back into its slot and
+        // advance the kinematic query body.
+        let mut outcomes = Vec::with_capacity(n);
         for (i, req) in requests.iter().enumerate() {
-            let Some(mut entry) = slots[i].take() else {
+            let idx = req.character.0 as usize;
+            let Some(mut entry) = self.characters.get_mut(idx).and_then(|slot| slot.take()) else {
                 outcomes.push(CharacterMoveOutcome::failed(
                     req.character,
                     Vec3::ZERO,
@@ -1495,7 +1602,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 ));
                 continue;
             };
-            let computed = computed[i].take().expect("entry present implies a computed move");
+            let computed = self.batch_computed[i]
+                .take()
+                .expect("entry present implies a computed move");
             entry.apply(&computed);
             if let Some(rb) = self.bodies.get_mut(entry.body) {
                 rb.set_next_kinematic_translation(entry.position);
@@ -1511,15 +1620,14 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 collisions: computed.log.inline,
                 error: None,
             });
-            self.characters.insert(req.character, entry);
+            self.characters[idx] = Some(entry);
         }
         Ok(outcomes)
     }
 
     fn jump_character(&mut self, id: CharacterId) -> Result<bool, PhysicsError> {
         let ch = self
-            .characters
-            .get_mut(&id)
+            .character_mut(id)
             .ok_or(PhysicsError::InvalidCharacter(id))?;
         if !ch.grounded {
             return Ok(false);
@@ -1548,11 +1656,23 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
         if let Some(char_id) = exclude_character {
-            if let Some(ch) = self.characters.get(&char_id) {
+            if let Some(ch) = self.character(char_id) {
                 filter = filter.exclude_rigid_body(ch.body);
             }
         }
         self.cast_ray_with_filter(origin, direction, max_distance, filter)
+    }
+
+    fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
+        let characters = &self.collider_character;
+        let skip_characters =
+            |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
+        self.cast_ray_with_filter(
+            origin,
+            direction,
+            max_distance,
+            QueryFilter::default().predicate(&skip_characters),
+        )
     }
 
     fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId> {
@@ -1580,7 +1700,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         WorldStats {
             bodies: self.bodies_by_id.len() as u32,
             colliders: self.colliders.len() as u32,
-            characters: self.characters.len() as u32,
+            characters: self.characters.iter().flatten().count() as u32,
             steps: self.steps,
         }
     }

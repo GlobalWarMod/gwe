@@ -43,8 +43,8 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{
-    MaterialBatch, WorldBlendMode, WorldDrawRange, WorldMesh, WorldStats, WorldTexture,
-    WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
+    MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh, WorldStats,
+    WorldTexture, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
@@ -52,6 +52,17 @@ const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
 /// buffer (`model: mat4` + `tint: vec4` = 80 bytes, matches WGSL
 /// `BatchInstance`).
 const SKIN_INSTANCE_STRIDE: usize = 80;
+/// Floats per batched instance record (`model` 16 + `tint` 4).
+const SKIN_INSTANCE_FLOATS: usize = SKIN_INSTANCE_STRIDE / 4;
+/// Floats per bone matrix in the palette (`mat4` = 16 floats = 64 bytes).
+const SKIN_MATRIX_FLOATS: usize = SKIN_MATRIX_BYTES / 4;
+/// Column-major floats of `Mat4::IDENTITY`, used to pad short palettes.
+const SKIN_IDENTITY_COLS: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0, //
+];
 /// Size of the shared environment uniform (`EnvironmentUniform`).
 const ENV_UNIFORM_BYTES: u64 = 64;
 /// Size of the tone mapping quad uniform (`TonemapQuadUniform`: rect + tonemap).
@@ -434,9 +445,10 @@ struct SkinnedGpu {
     batch_palettes_cap: u64,
     /// Number of instances currently in the batch (0 = batch disabled).
     batch_instances_count: u32,
-    /// Reused CPU staging buffers (no per-frame allocations after warm-up).
-    batch_instances_staging: Vec<u8>,
-    batch_palettes_staging: Vec<u8>,
+    /// Reused CPU staging buffers (no per-frame allocations after warm-up):
+    /// one flat `f32` staging buffer per byte-level GPU buffer.
+    batch_instances_staging: Vec<f32>,
+    batch_palettes_staging: Vec<f32>,
 }
 
 /// One uploaded UI texture kept alive alongside its group 0 bind group.
@@ -883,8 +895,16 @@ impl Renderer {
                 },
                 // Lightmap page 2 (`lmap#<sector>_2`): hemi occlusion (alpha)
                 // + static sun mask (green).
+                // Lightmap page 2 (`lmap#<sector>_2`): hemi occlusion (alpha)
+                // + static sun mask (green).
                 BindGroupLayoutEntry {
                     binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                // Bump / normal map (THM `bump_name`, PBR-lite).
+                BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2D,
                 },
@@ -2414,7 +2434,13 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<(u32, u32, u32, u32, u32, u32, bool), u32> = HashMap::new();
+        let mut material_map: HashMap<
+            (u32, u32, u32, u32, u32, u32, bool, u32, u32, u32, u32, u32),
+            u32,
+        > = HashMap::new();
+        let mut bump_materials = 0u32;
+        let mut bump_encodings = [0u32; 3];
+        let mut spec_materials = 0u32;
         let mut materials: Vec<WorldMaterialGpu> = Vec::new();
         let mut drawable: Vec<WorldBatchGpu> = Vec::with_capacity(ordered.len());
         for b in &ordered {
@@ -2439,6 +2465,11 @@ impl Renderer {
                 detail_scale.to_bits(),
                 blend_code.to_bits(),
                 b.lightmap_base_uv,
+                b.bump,
+                b.bump_strength.to_bits(),
+                b.bump_encoding.code().to_bits(),
+                b.specular.to_bits(),
+                b.gloss.to_bits(),
             );
             let material = match material_map.get(&key) {
                 Some(&m) => m,
@@ -2446,13 +2477,22 @@ impl Renderer {
                     let mi = materials.len();
                     let uniform = self.device.create_buffer(&BufferDesc::new(
                         &format!("world-material-uniform-{mi}"),
-                        16,
+                        32,
                         BufferUsage::UNIFORM | BufferUsage::COPY_DST,
                     ))?;
-                    let mut params = [0u8; 16];
-                    for (k, v) in [lmap_mode, detail_scale, blend_code, 0.0]
-                        .iter()
-                        .enumerate()
+                    let mut params = [0u8; 32];
+                    for (k, v) in [
+                        lmap_mode,
+                        detail_scale,
+                        blend_code,
+                        b.specular,
+                        b.bump_strength,
+                        b.bump_encoding.code(),
+                        b.gloss,
+                        0.0,
+                    ]
+                    .iter()
+                    .enumerate()
                     {
                         params[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
                     }
@@ -2498,7 +2538,7 @@ impl Renderer {
                                 resource: BindingResource::UniformBuffer {
                                     buffer: uniform.clone(),
                                     offset: 0,
-                                    size: 16,
+                                    size: 32,
                                 },
                             },
                             BindGroupEntry {
@@ -2511,8 +2551,30 @@ impl Renderer {
                                 binding: 6,
                                 resource: BindingResource::Texture(hemi.clone()),
                             },
+                            BindGroupEntry {
+                                binding: 7,
+                                resource: BindingResource::Texture(
+                                    if b.bump == WORLD_NO_TEXTURE {
+                                        white_tex.clone()
+                                    } else {
+                                        tex_gpus[b.bump as usize].texture.clone()
+                                    },
+                                ),
+                            },
                         ],
                     })?;
+                    if b.bump != WORLD_NO_TEXTURE && b.bump_strength > 0.0 {
+                        bump_materials += 1;
+                        let ei = match b.bump_encoding {
+                            WorldBumpEncoding::Rgb => 0,
+                            WorldBumpEncoding::Alpha => 1,
+                            WorldBumpEncoding::TwoChannel => 2,
+                        };
+                        bump_encodings[ei] += 1;
+                    }
+                    if b.specular > 0.0 {
+                        spec_materials += 1;
+                    }
                     materials.push(WorldMaterialGpu {
                         uniform,
                         bind_group,
@@ -2537,7 +2599,7 @@ impl Renderer {
         for vi in 0..self.views.len() {
             let uniform = self.device.create_buffer(&BufferDesc::new(
                 &format!("view{vi}-world-uniform"),
-                128,
+                144,
                 BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             ))?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
@@ -2549,7 +2611,7 @@ impl Renderer {
                         resource: BindingResource::UniformBuffer {
                             buffer: uniform.clone(),
                             offset: 0,
-                            size: 128,
+                            size: 144,
                         },
                     },
                     BindGroupEntry {
@@ -2583,8 +2645,16 @@ impl Renderer {
             .iter()
             .filter(|b| b.lightmap != WORLD_NO_TEXTURE)
             .count();
+        let pbr = if bump_materials > 0 || spec_materials > 0 {
+            format!(
+                ", PBR: {} bump materials ({} rgb / {} alpha / {} two-channel), {} specular",
+                bump_materials, bump_encodings[0], bump_encodings[1], bump_encodings[2], spec_materials
+            )
+        } else {
+            String::new()
+        };
         log::info!(
-            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches ({} materials, {} lightmapped, {} transparent)",
+            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches ({} materials, {} lightmapped, {} transparent){}",
             stats.vertices,
             vb_bytes.len(),
             stats.indices,
@@ -2599,7 +2669,8 @@ impl Renderer {
             stats.batches,
             materials.len(),
             lightmapped_batches,
-            transparent_batches
+            transparent_batches,
+            pbr
         );
         self.world = Some(WorldGpu {
             vb,
@@ -2817,6 +2888,7 @@ impl Renderer {
             )));
         }
         let vertex_count = mesh.vertices.len() as u32;
+        let index_count = mesh.indices.len() as u32;
         let index_count = mesh.indices.len() as u32;
 
         // --- vertex / index buffers -----------------------------------------
@@ -3188,45 +3260,49 @@ impl Renderer {
             })?);
         }
 
-        // Fill the reusable staging buffers and upload each storage buffer
-        // with a single write.
-        skinned.batch_instances_staging.clear();
-        skinned.batch_palettes_staging.clear();
-        for inst in instances {
-            for c in inst.model.to_cols_array() {
-                skinned
-                    .batch_instances_staging
-                    .extend_from_slice(&c.to_le_bytes());
-            }
-            for c in inst.tint {
-                skinned
-                    .batch_instances_staging
-                    .extend_from_slice(&c.to_le_bytes());
-            }
-            for b in 0..bones {
-                let cols = inst
-                    .skin
-                    .get(b)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY)
-                    .to_cols_array();
-                for c in cols {
-                    skinned
-                        .batch_palettes_staging
-                        .extend_from_slice(&c.to_le_bytes());
+        // Fill the reusable float staging buffers and upload each storage
+        // buffer with a single write. Each instance's model/tint and its whole
+        // palette slice are copied in bulk (no per-float conversions /
+        // `extend_from_slice` calls); the f32 staging vectors are viewed as
+        // bytes only for `write_buffer` (all supported hosts are
+        // little-endian, matching the previous `to_le_bytes` layout).
+        {
+            let _z = gwe_profiler::zone!("render/skinned_batch_pack");
+            let inst_stage = &mut skinned.batch_instances_staging;
+            let pal_stage = &mut skinned.batch_palettes_staging;
+            inst_stage.clear();
+            pal_stage.clear();
+            inst_stage.reserve(n * SKIN_INSTANCE_FLOATS);
+            pal_stage.reserve(n * bones * SKIN_MATRIX_FLOATS);
+            for inst in instances {
+                let model: &[f32; 16] = inst.model.as_ref();
+                inst_stage.extend_from_slice(model);
+                inst_stage.extend_from_slice(&inst.tint);
+                let skin = inst.skin;
+                let have = skin.len().min(bones);
+                if have > 0 {
+                    // The whole palette slice is copied in one bulk extend.
+                    let cols: &[f32] = bytemuck::cast_slice(&skin[..have]);
+                    pal_stage.extend_from_slice(cols);
+                }
+                for _ in have..bones {
+                    pal_stage.extend_from_slice(&SKIN_IDENTITY_COLS);
                 }
             }
         }
-        self.device.write_buffer(
-            skinned.batch_instances.as_ref().unwrap(),
-            0,
-            &skinned.batch_instances_staging,
-        );
-        self.device.write_buffer(
-            skinned.batch_palettes.as_ref().unwrap(),
-            0,
-            &skinned.batch_palettes_staging,
-        );
+        {
+            let _z = gwe_profiler::zone!("render/skinned_batch_write");
+            self.device.write_buffer(
+                skinned.batch_instances.as_ref().unwrap(),
+                0,
+                bytemuck::cast_slice(&skinned.batch_instances_staging),
+            );
+            self.device.write_buffer(
+                skinned.batch_palettes.as_ref().unwrap(),
+                0,
+                bytemuck::cast_slice(&skinned.batch_palettes_staging),
+            );
+        }
         skinned.batch_instances_count = n as u32;
         Ok(())
     }
@@ -4286,11 +4362,17 @@ impl Renderer {
         // World mesh: world-space vertices, so the model matrix is identity.
         if let Some(world) = &self.world {
             if let Some(uniform) = world.uniforms.get(view_index) {
-                let mut data = [0u8; 128];
+                let mut data = [0u8; 144];
                 let id = Mat4::IDENTITY.to_cols_array();
                 for i in 0..16 {
                     data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
                     data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
+                }
+                // Camera position (PBR-lite specular view vector): world
+                // uniform tail `cam_pos: vec4<f32>` at byte 128.
+                let cam = self.views[view_index].camera.position.to_array();
+                for k in 0..3 {
+                    data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
                 }
                 self.device.write_buffer(uniform, 0, &data);
             }

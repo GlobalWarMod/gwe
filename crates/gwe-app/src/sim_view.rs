@@ -322,6 +322,10 @@ pub struct SimNpcView {
     states: Vec<SimActor>,
     /// Reused scratch: `(agent, feet)` of every agent with a finite position.
     positions: Vec<(usize, Vec3)>,
+    /// Reused dense buffer: feet position per agent (index == agent id).
+    feet_buf: Vec<Vec3>,
+    /// `1` when `feet_buf[i]` holds a finite position this frame.
+    feet_valid: Vec<u8>,
     /// Reused scratch: `(distance_sq, agent, class)` of the last cull pass.
     classified: Vec<(f32, usize, u8)>,
     /// Reused scratch: nearest visible `(distance_sq, agent)` pairs.
@@ -358,6 +362,8 @@ impl SimNpcView {
             max_instances,
             states: Vec::new(),
             positions: Vec::new(),
+            feet_buf: Vec::new(),
+            feet_valid: Vec::new(),
             classified: Vec::new(),
             candidates: Vec::new(),
             selected: Vec::new(),
@@ -467,15 +473,22 @@ impl SimNpcView {
             }
         }
         self.positions.clear();
+        self.feet_buf.clear();
+        self.feet_valid.clear();
+        self.feet_buf.reserve(n);
+        self.feet_valid.reserve(n);
         for i in 0..n {
-            let Some(pos) = sim.character_position(i) else {
-                continue;
-            };
-            if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite()) {
-                continue;
+            let mut feet = Vec3::ZERO;
+            let mut ok = 0u8;
+            if let Some(pos) = sim.character_position(i) {
+                if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
+                    feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                    ok = 1;
+                    self.positions.push((i, feet));
+                }
             }
-            self.positions
-                .push((i, Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z)));
+            self.feet_buf.push(feet);
+            self.feet_valid.push(ok);
         }
 
         // --- distance + frustum cull, nearest-first limit ------------------
@@ -498,13 +511,10 @@ impl SimNpcView {
             let states = &mut self.states;
             let selected = &self.selected;
             for &agent in selected.iter() {
-                let Some(pos) = sim.character_position(agent) else {
-                    continue;
-                };
-                if !(pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite()) {
+                if self.feet_valid.get(agent).copied().unwrap_or(0) == 0 {
                     continue;
                 }
-                let feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
+                let feet = self.feet_buf[agent];
                 let actor = &mut states[agent];
                 if !actor.primed {
                     actor.prev = feet;

@@ -108,6 +108,9 @@ struct Config {
     no_statics: bool,
     /// Append the `level.cform` collider overlay (`--draw-colliders`).
     draw_colliders: bool,
+    /// PBR-lite materials (THM bump maps + specular): on by default,
+    /// `--no-pbr` turns the bump / specular slots off (A/B baseline).
+    pbr: bool,
     /// Cascaded shadow maps (`--shadows`): off by default (pixel-identical to
     /// no shadows); the other `--shadow-*` flags tune the settings.
     shadows: bool,
@@ -184,6 +187,7 @@ impl Default for Config {
             no_portal_cull: false,
             no_statics: false,
             draw_colliders: false,
+            pbr: true,
             shadows: false,
             shadow_res: ShadowSettings::default().resolution,
             shadow_cascades: ShadowSettings::default().cascades,
@@ -237,6 +241,7 @@ fn print_help() {
     println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
     println!("  --no-statics         skip the spawn static objects from level.spawn (default: drawn)");
     println!("  --draw-colliders     draw the level.cform collider trimesh (green additive lines, debug)");
+    println!("  --no-pbr             disable PBR-lite world materials (THM bump maps / specular; default on)");
     println!("  --shadows            enable cascaded shadow maps (default: off)");
     println!("  --shadow-res N       shadow map resolution per cascade, 256..4096 (default 2048)");
     println!("  --shadow-cascades N  number of shadow cascades, 1..4 (default 2)");
@@ -388,6 +393,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-statics" => cfg.no_statics = true,
             "--items-selftest" => cfg.items_selftest = true,
             "--draw-colliders" => cfg.draw_colliders = true,
+            "--no-pbr" => cfg.pbr = false,
             "--shadows" => cfg.shadows = true,
             "--shadow-res" => {
                 let value = next("--shadow-res")?;
@@ -2279,6 +2285,7 @@ fn main() {
             level::LoadOptions {
                 statics: !cfg.no_statics,
                 draw_colliders: cfg.draw_colliders,
+                pbr: cfg.pbr,
             },
         ) {
             Ok(loaded) => {
@@ -2635,11 +2642,22 @@ mod tests {
         let opts = level::LoadOptions {
             statics: !cfg.no_statics,
             draw_colliders: cfg.draw_colliders,
+            ..level::LoadOptions::default()
         };
         assert!(!opts.statics && opts.draw_colliders);
         let d = level::LoadOptions::default();
         assert!(d.statics && !d.draw_colliders);
         assert!(parse(&["--no-static"]).is_err());
+        // PBR-lite is on by default and disabled by `--no-pbr`.
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.pbr, "PBR is on by default");
+        let cfg = parse(&["--no-pbr"]).expect("no-pbr");
+        assert!(!cfg.pbr);
+        let no_pbr = level::LoadOptions {
+            pbr: false,
+            ..level::LoadOptions::default()
+        };
+        assert!(!no_pbr.pbr);
     }
 
     #[test]

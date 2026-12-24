@@ -24,6 +24,7 @@
 //! only owns the capsule controllers and the static level trimesh.
 
 use std::collections::HashMap;
+use rayon::prelude::*;
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
@@ -36,7 +37,7 @@ use gwe_goap::{Context, PlanLimits};
 use gwe_nav::{NavGraph, NodeFilter, NodeId, PathLimits, PathOptions, PathResult, SteepThreshold};
 use gwe_physics::{
     BodyDesc, CharacterControllerDesc, CharacterId, CharacterMoveOutcome, CharacterMoveRequest,
-    ColliderShape, ControllerMode, PhysicsWorld, Vec3,
+    CharacterState, ColliderShape, ControllerMode, PhysicsWorld, Vec3,
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
@@ -54,6 +55,10 @@ const ARRIVE_RADIUS: f32 = 0.7;
 const STUCK_TICKS: u32 = 60;
 /// Every `SENSOR_STRIDE`-th agent is processed by the event sensor on a given tick.
 const SENSOR_STRIDE: usize = 32;
+/// Agents per rayon chunk of the parallel sensor/steering phases.
+const SENSOR_CHUNK: usize = 256;
+/// Agents per rayon chunk of the parallel movement-request phase.
+const STEER_CHUNK: usize = 256;
 /// Chance that a sensor candidate spots an enemy.
 const ALERT_CHANCE: f32 = 0.03;
 /// Chance that a sensor candidate takes a wound.
@@ -82,6 +87,22 @@ const MAX_DROP: f32 = 0.8;
 /// Cell size of the waypoint spatial hash (m).
 const WP_CELL: f32 = 4.0;
 const CVEC_ZERO: CVec3 = CVec3::ZERO;
+/// Fallback ground recovery (`sim/resnap`): downward world ray starts at the
+/// capsule centre (never above the head, so ceilings/beams cannot be mistaken
+/// for floor) and reaches 5 m down.
+const RESNAP_DOWN: f32 = 5.0;
+/// Skin kept between the capsule and the floor after a resnap (m).
+const RESNAP_SKIN: f32 = 0.02;
+/// Capsule geometry of the simulated human controller (`CharacterControllerDesc::human`).
+const RESNAP_HALF_HEIGHT: f32 = 0.55;
+const RESNAP_RADIUS: f32 = 0.35;
+const RESNAP_OFFSET: f32 = 0.02;
+/// Minimum normal-Y of a surface the fallback may land an agent on (45 degrees).
+const RESNAP_WALKABLE_COS: f32 = 0.7;
+/// Downward speed (m/s) above which an unsupported agent is clearly falling.
+const RESNAP_FALL_SPEED: f32 = -2.0;
+/// Maximum upward correction of a resnap (m).
+const RESNAP_MAX_LIFT: f32 = 0.05;
 
 /// Navigation destination nodes are picked in this 3D distance range from the agent (m).
 const NAV_DEST_MIN: f32 = 5.0;
@@ -377,6 +398,9 @@ pub struct TickCounters {
     pub moving_last: u64,
     /// Grounded character samples.
     pub grounded: u64,
+    /// Agents snapped back onto the floor (or returned to a walkable point) after
+    /// losing ground contact in `sim/resnap`.
+    pub resnapped: u64,
     /// Character move samples.
     pub samples: u64,
     /// Collisions reported by the character controller.
@@ -461,6 +485,7 @@ impl TickCounters {
         self.stuck += other.stuck;
         self.moving_last = other.moving_last;
         self.grounded += other.grounded;
+        self.resnapped += other.resnapped;
         self.samples += other.samples;
         self.collisions += other.collisions;
         self.raycasts += other.raycasts;
@@ -657,6 +682,11 @@ pub struct WorldSim {
     fallback_point: Vec3,
     wp_grid: WaypointGrid,
     pick_candidates: Vec<u32>,
+    /// Reused dense buffer: ECS `Position` of every agent pulled at the start of a
+    /// tick (index == agent index).
+    pos_buf: Vec<CVec3>,
+    /// `1` when `pos_buf[i]` mirrors the agent's `Position` component (`0` = missing).
+    pos_valid: Vec<u8>,
     /// Parsed `level.ai` graph (`None`: `--no-nav` or the file is missing).
     nav: Option<NavGraph>,
     /// A* limits used by agent path requests.
@@ -772,6 +802,17 @@ impl SepGrid {
         self.points.entry(key).or_default().push((x, z));
     }
 }
+/// Per-chunk accumulators of the parallel sensor pass (merged in chunk order).
+#[derive(Default)]
+struct SensorChunk {
+    raycasts: u64,
+    ray_hits: u64,
+    alerts: u64,
+    wounds: u64,
+    /// `(agent, new hp)` of the wounds applied in this chunk (rare).
+    wounded: Vec<(usize, f32)>,
+}
+
 impl WorldSim {
     /// Loads the level, builds the physics world and spawns `agents` NPCs.
     pub fn new(config: &SimConfig) -> Result<Self, String> {
@@ -1112,7 +1153,7 @@ impl WorldSim {
         } else {
             SteepThreshold::dy_only(NAV_STEEP_LINK)
         };
-        Ok(Self {
+        let mut sim = Self {
             world,
             physics,
             brains,
@@ -1137,6 +1178,8 @@ impl WorldSim {
             fallback_point,
             wp_grid,
             pick_candidates: Vec::new(),
+            pos_buf: Vec::new(),
+            pos_valid: Vec::new(),
             nav,
             nav_limits: PathLimits::default()
                 .max_expansions(NAV_MAX_EXPANSIONS)
@@ -1170,7 +1213,11 @@ impl WorldSim {
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
             combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
-        })
+        };
+        // Prime the dense position mirror read by the tick phases (kept in sync by the
+        // commit phase and refreshed after a snapshot restore).
+        sim.pull_positions();
+        Ok(sim)
     }
 
     /// Number of spawned agents.
@@ -1355,7 +1402,7 @@ impl WorldSim {
 
         // d) character batch --------------------------------------------------------------
         let t = Instant::now();
-        let outcomes: Vec<CharacterMoveOutcome> = {
+        let mut outcomes: Vec<CharacterMoveOutcome> = {
             let _z = gwe_profiler::zone!("sim/move_batch");
             match self.physics.move_characters_batch(&self.requests, dt) {
                 Ok(outcomes) => outcomes,
@@ -1377,6 +1424,10 @@ impl WorldSim {
 
         // f) commit -----------------------------------------------------------------------
         let t = Instant::now();
+        {
+            let _z = gwe_profiler::zone!("sim/resnap");
+            self.resnap_grounded(&mut outcomes, &mut counters);
+        }
         {
             let _z = gwe_profiler::zone!("sim/commit");
             self.commit(&outcomes, &mut counters);
@@ -1415,85 +1466,242 @@ impl WorldSim {
         self.tick += 1;
         counters
     }
+    /// Pulls the ECS `Position` of every agent into the reused dense buffer.
+    ///
+    /// Positions only change in the commit phase, so one pass at the start of a tick
+    /// serves the sensors, navigation-request, path-follow and steering phases.
+    fn pull_positions(&mut self) {
+        let n = self.agents.len();
+        self.pos_buf.clear();
+        self.pos_valid.clear();
+        self.pos_buf.reserve(n);
+        self.pos_valid.reserve(n);
+        for agent in &self.agents {
+            match self.world.get::<Position>(agent.entity) {
+                Some(p) => {
+                    self.pos_buf.push(p.0);
+                    self.pos_valid.push(1);
+                }
+                None => {
+                    self.pos_buf.push(CVEC_ZERO);
+                    self.pos_valid.push(0);
+                }
+            }
+        }
+    }
+
     /// Sensors: distance to the destination for every agent plus a staggered slice of
     /// perception/damage events driven by per-agent RNG.
+    ///
+    /// Every agent is independent (own RNG stream, own brain, own ECS entity), so the
+    /// loop runs in deterministic rayon chunks; the per-chunk counters merge in index
+    /// order and the results are identical to the sequential loop.
     fn sensors(&mut self, tick: u64, counters: &mut TickCounters) {
+        // Positions come from the dense mirror kept in sync by the commit phase.
         if self.combat.enabled {
             // Real combat replaces the synthetic perception/wound slice.
             self.combat_sensors_distance();
             return;
         }
         let slot = (tick as usize) % SENSOR_STRIDE;
-        for i in 0..self.agents.len() {
+        let n = self.agents.len();
+        if n == 0 {
+            return;
+        }
+        // Health of the staggered slice, read once up front: the ECS is not touched
+        // inside the parallel pass (wounds are written back afterwards).
+        let mut slice_hp: Vec<f32> = Vec::with_capacity(n / SENSOR_STRIDE + 1);
+        for i in (slot..n).step_by(SENSOR_STRIDE) {
             let entity = self.agents[i].entity;
-            let Some(position) = self.world.get::<Position>(entity) else {
-                continue;
-            };
-            let pos = position.0;
-            let point = self.agents[i].point;
-            let dx = point.x - pos.x;
-            let dz = point.z - pos.z;
-            let dist = (dx * dx + dz * dz).sqrt();
-            let mut rng = self.agents[i].rng;
+            slice_hp.push(
+                self.world
+                    .get::<Agent>(entity)
+                    .map(|a| a.hp)
+                    .unwrap_or(0.0),
+            );
+        }
+        let pos = &self.pos_buf[..n];
+        let valid = &self.pos_valid[..n];
+        let physics = &self.physics;
+        let agents: &mut [AgentSim] = &mut self.agents;
+        let paired = self.brains.len().min(n);
+        let brains: &mut [AgentBrain] = &mut self.brains.brains_mut()[..paired];
 
-            if i % SENSOR_STRIDE == slot {
-                // Perception ray towards the destination (exercises the physics query path).
-                let origin = Vec3::new(pos.x, pos.y + 0.6, pos.z);
-                let hit = self.physics.cast_ray_excluding(
-                    origin,
-                    Vec3::new(dx, 0.0, dz),
-                    20.0,
-                    None,
-                    Some(self.agents[i].character),
-                );
-                counters.raycasts += 1;
-                if hit.hit {
-                    counters.ray_hits += 1;
-                }
-                let alert_roll = next_f32(&mut rng);
-                let wound_roll = next_f32(&mut rng);
-                let hp = self.world.get::<Agent>(entity).map(|a| a.hp).unwrap_or(0.0);
-                if let Some(brain) = self.brains.brain_mut(i) {
-                    let busy = brain.ws.get_fact(npc::F_ALERT)
-                        || brain.ws.get_fact(npc::F_IN_COMBAT)
-                        || brain.ws.get_fact(npc::F_ENEMY_DEAD);
-                    let mut became_dirty = false;
-                    if !busy && alert_roll < ALERT_CHANCE {
-                        brain.ws.set_fact(npc::F_ALERT);
-                        brain.ws.set_num(npc::N_ENEMY_HP, npc::ENEMY_HP);
-                        brain.ws.set_num(npc::N_AMMO, npc::MAGAZINE);
-                        brain.goal = None;
-                        became_dirty = true;
-                        counters.alerts += 1;
-                    } else if !busy
-                        && wound_roll < WOUND_CHANCE
-                        && hp >= npc::HEAL_TO
-                        && !brain.ws.get_fact(npc::F_LOW_HP)
-                    {
-                        let new_hp = (hp - WOUND_DAMAGE).max(0.0);
-                        brain.ws.set_num(npc::N_HP, new_hp);
-                        brain.ws.set_fact(npc::F_LOW_HP);
-                        brain.goal = None;
-                        became_dirty = true;
-                        if let Some(mut agent) = self.world.get_mut::<Agent>(entity) {
-                            agent.hp = new_hp;
+        let totals: Vec<SensorChunk> = agents[..paired]
+            .par_chunks_mut(SENSOR_CHUNK)
+            .zip(brains.par_chunks_mut(SENSOR_CHUNK))
+            .enumerate()
+            .map(|(c, (ag_chunk, br_chunk))| {
+                let base = c * SENSOR_CHUNK;
+                let mut t = SensorChunk::default();
+                for k in 0..ag_chunk.len() {
+                    let i = base + k;
+                    if valid[i] == 0 {
+                        continue;
+                    }
+                    let p = pos[i];
+                    let point = ag_chunk[k].point;
+                    let dx = point.x - p.x;
+                    let dz = point.z - p.z;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    let mut rng = ag_chunk[k].rng;
+
+                    if i % SENSOR_STRIDE == slot {
+                        // Perception ray towards the destination (exercises the physics query path).
+                        let origin = Vec3::new(p.x, p.y + 0.6, p.z);
+                        let hit = physics.cast_ray_excluding(
+                            origin,
+                            Vec3::new(dx, 0.0, dz),
+                            20.0,
+                            None,
+                            Some(ag_chunk[k].character),
+                        );
+                        t.raycasts += 1;
+                        if hit.hit {
+                            t.ray_hits += 1;
                         }
-                        counters.wounds += 1;
+                        let alert_roll = next_f32(&mut rng);
+                        let wound_roll = next_f32(&mut rng);
+                        let hp = slice_hp[(i - slot) / SENSOR_STRIDE];
+                        if let Some(brain) = br_chunk.get_mut(k) {
+                            let busy = brain.ws.get_fact(npc::F_ALERT)
+                                || brain.ws.get_fact(npc::F_IN_COMBAT)
+                                || brain.ws.get_fact(npc::F_ENEMY_DEAD);
+                            let mut became_dirty = false;
+                            if !busy && alert_roll < ALERT_CHANCE {
+                                brain.ws.set_fact(npc::F_ALERT);
+                                brain.ws.set_num(npc::N_ENEMY_HP, npc::ENEMY_HP);
+                                brain.ws.set_num(npc::N_AMMO, npc::MAGAZINE);
+                                brain.goal = None;
+                                became_dirty = true;
+                                t.alerts += 1;
+                            } else if !busy
+                                && wound_roll < WOUND_CHANCE
+                                && hp >= npc::HEAL_TO
+                                && !brain.ws.get_fact(npc::F_LOW_HP)
+                            {
+                                let new_hp = (hp - WOUND_DAMAGE).max(0.0);
+                                brain.ws.set_num(npc::N_HP, new_hp);
+                                brain.ws.set_fact(npc::F_LOW_HP);
+                                brain.goal = None;
+                                became_dirty = true;
+                                t.wounded.push((i, new_hp));
+                                t.wounds += 1;
+                            }
+                            brain.ws.set_num(npc::N_DIST, dist);
+                            if became_dirty {
+                                brain.mark_dirty();
+                            }
+                        }
+                    } else if let Some(brain) = br_chunk.get_mut(k) {
+                        brain.ws.set_num(npc::N_DIST, dist);
                     }
-                    brain.ws.set_num(npc::N_DIST, dist);
-                    if became_dirty {
-                        brain.mark_dirty();
-                    }
+                    ag_chunk[k].rng = rng;
                 }
-            } else if let Some(brain) = self.brains.brain_mut(i) {
-                brain.ws.set_num(npc::N_DIST, dist);
+                t
+            })
+            .collect();
+
+        // Wounds are written back to the ECS after the parallel pass (in agent order).
+        for t in &totals {
+            counters.raycasts += t.raycasts;
+            counters.ray_hits += t.ray_hits;
+            counters.alerts += t.alerts;
+            counters.wounds += t.wounds;
+            for &(i, hp) in &t.wounded {
+                let entity = self.agents[i].entity;
+                if let Some(mut agent) = self.world.get_mut::<Agent>(entity) {
+                    agent.hp = hp;
+                }
             }
+        }
+        // Defensive tail (agents and brains are built together, so normally empty):
+        // mirrors the sequential loop's RNG draws without a brain.
+        for i in paired..n {
+            if valid[i] == 0 || i % SENSOR_STRIDE != slot {
+                continue;
+            }
+            let mut rng = self.agents[i].rng;
+            let _ = next_f32(&mut rng);
+            let _ = next_f32(&mut rng);
             self.agents[i].rng = rng;
         }
     }
 
     /// Builds the desired velocity of every agent for `move_characters_batch`.
+    ///
+    /// Non-combat steering is pure per-agent math on the pulled position buffer, so it
+    /// runs in deterministic rayon chunks (index order); combat steering falls back to
+    /// the sequential loop (it reads the ECS).
     fn build_requests(&mut self) {
+        let n = self.agents.len();
+        self.requests.clear();
+        if self.combat.enabled || self.brains.len() != n || self.pos_buf.len() != n {
+            self.build_requests_seq();
+            return;
+        }
+        let nav = self.nav.is_some();
+        let max_turn = NAV_TURN_RATE * self.dt;
+        self.requests
+            .resize(n, CharacterMoveRequest::new(CharacterId(0), Vec3::ZERO));
+        let pos = &self.pos_buf[..n];
+        let valid = &self.pos_valid[..n];
+        let agents: &mut [AgentSim] = &mut self.agents;
+        let brains: &mut [AgentBrain] = self.brains.brains_mut();
+        let requests: &mut [CharacterMoveRequest] = &mut self.requests;
+        agents
+            .par_chunks_mut(STEER_CHUNK)
+            .zip(brains.par_chunks_mut(STEER_CHUNK))
+            .zip(requests.par_chunks_mut(STEER_CHUNK))
+            .enumerate()
+            .for_each(|(c, ((ag_chunk, br_chunk), rq_chunk))| {
+                let base = c * STEER_CHUNK;
+                for k in 0..ag_chunk.len() {
+                    let i = base + k;
+                    let mut velocity = Vec3::ZERO;
+                    let speed = ag_chunk[k].speed;
+                    if ag_chunk[k].moving && valid[i] != 0 {
+                        if let Some(brain) = br_chunk.get(k) {
+                            if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT)
+                            {
+                                let p = pos[i];
+                                let target = if nav {
+                                    ag_chunk[k].steer_target
+                                } else {
+                                    ag_chunk[k].point
+                                };
+                                let dx = target.x - p.x;
+                                let dz = target.z - p.z;
+                                let dist = (dx * dx + dz * dz).sqrt();
+                                if dist > ARRIVE_RADIUS * 0.5 {
+                                    if nav {
+                                        let heading = ag_chunk[k].heading;
+                                        let (hx, hz) = smooth_heading(
+                                            heading.x,
+                                            heading.z,
+                                            dx / dist,
+                                            dz / dist,
+                                            max_turn,
+                                        );
+                                        ag_chunk[k].heading = Vec3::new(hx, 0.0, hz);
+                                        velocity = Vec3::new(hx * speed, 0.0, hz * speed);
+                                    } else {
+                                        let scale = speed / dist;
+                                        velocity = Vec3::new(dx * scale, 0.0, dz * scale);
+                                    }
+                                } else if nav {
+                                    ag_chunk[k].heading = Vec3::ZERO;
+                                }
+                            }
+                        }
+                    }
+                    rq_chunk[k] = CharacterMoveRequest::new(ag_chunk[k].character, velocity);
+                }
+            });
+    }
+
+    /// Sequential steering loop (combat mode reads the ECS; also the defensive fallback).
+    fn build_requests_seq(&mut self) {
         self.requests.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
@@ -1563,6 +1771,10 @@ impl WorldSim {
             let pos = out.position;
             if let Some(mut position) = self.world.get_mut::<Position>(entity) {
                 position.0 = cv(pos);
+                if i < self.pos_buf.len() {
+                    self.pos_buf[i] = cv(pos);
+                    self.pos_valid[i] = 1;
+                }
             }
             if let Some(mut velocity) = self.world.get_mut::<Velocity>(entity) {
                 velocity.0 = cv(out.velocity);
@@ -1724,6 +1936,170 @@ impl WorldSim {
                 self.agents[i].idle_ticks = 0;
             }
         }
+    }
+
+    /// Fallback ground recovery run after the character batch and the physics step.
+    ///
+    /// A dense crowd, a triangle seam or a hole in the level collision can leave a
+    /// capsule without ground contact for a tick; without a recovery it would keep
+    /// accumulating fall speed and drop through the terrain. Every agent the batch
+    /// reported as not grounded is probed with a character-ignoring downward ray
+    /// (world geometry only, so a neighbouring NPC capsule never hides the floor):
+    ///
+    /// * floor below within [`RESNAP_DOWN`]: the capsule is placed on it (lifted out
+    ///   when it sank into the floor, dropped over a gap), vertical speed is zeroed
+    ///   and the character state is marked grounded;
+    /// * no floor below and the agent clearly fell out of the world (below the level
+    ///   bounds, falling faster than [`RESNAP_FALL_SPEED`] or standing idle without
+    ///   support): the agent is returned to the nearest navigation node floor (or the
+    ///   closest sampled walkable point) with zero velocity.
+    ///
+    /// Sequential in agent-index order: deterministic and independent of the steering
+    /// thread count. Grounded agents never enter the probe, and an agent moving upward
+    /// (a jump/launch) is never snapped down.
+    fn resnap_grounded(
+        &mut self,
+        outcomes: &mut [CharacterMoveOutcome],
+        counters: &mut TickCounters,
+    ) {
+        let n = self.agents.len().min(outcomes.len());
+        for i in 0..n {
+            let out = &mut outcomes[i];
+            if out.error.is_some() || out.grounded {
+                continue;
+            }
+            let pos = out.position;
+            if !pos.is_finite() {
+                continue;
+            }
+            // Actual vertical velocity of the controller (not the clipped
+            // translation): an agent jumping / launched upward must never be
+            // snapped down.
+            let vertical_velocity = self
+                .physics
+                .character_state(self.agents[i].character)
+                .map(|state| state.vertical_velocity)
+                .unwrap_or(out.velocity.y);
+            // 1) Floor directly below the capsule. The probe starts at the
+            // capsule centre — never above the head, so a ceiling / beam /
+            // shelf in the probe path cannot be mistaken for a floor — and a
+            // hit counts only when it is strictly below the centre.
+            let origin = Vec3::new(pos.x, pos.y, pos.z);
+            let hit = self
+                .physics
+                .cast_ray_world(origin, Vec3::new(0.0, -1.0, 0.0), RESNAP_DOWN);
+            let floor_below = hit.hit
+                && hit.distance > 0.01
+                && hit.normal.y >= RESNAP_WALKABLE_COS
+                && hit.point.y <= pos.y - 0.02;
+            if floor_below {
+                if vertical_velocity <= 0.0 {
+                    let cos_g = hit.normal.y.clamp(0.2, 1.0);
+                    let rest = RESNAP_HALF_HEIGHT
+                        + (RESNAP_RADIUS + RESNAP_OFFSET) / cos_g
+                        + RESNAP_SKIN;
+                    let snapped_y = hit.point.y + rest;
+                    // Only settle onto the floor: a small lift out of a
+                    // sunken capsule is fine, a large one would be a
+                    // teleport onto the wrong surface.
+                    if (snapped_y - pos.y).abs() <= RESNAP_MAX_LIFT
+                        || snapped_y < pos.y
+                    {
+                        let snapped = Vec3::new(pos.x, snapped_y, pos.z);
+                        self.place_grounded(i, out, snapped, false, counters);
+                    }
+                }
+                continue;
+            }
+            // 2) No floor within reach: recover only agents that clearly lost the world.
+            let below_bounds = pos.y < self.aabb_min.y - 1.0;
+            let fast_fall = vertical_velocity < RESNAP_FALL_SPEED;
+            let idle_unsupported = !self.agents[i].moving && self.tick > 0 && vertical_velocity <= 0.0;
+            if !(below_bounds || fast_fall || idle_unsupported) {
+                continue;
+            }
+            if let Some(target) = self.recovery_point(pos) {
+                self.place_grounded(i, out, target, true, counters);
+            }
+        }
+    }
+
+    /// Writes a recovered position into the move outcome and the character controller
+    /// state: zero vertical velocity, grounded flag set, counter incremented.
+    fn place_grounded(
+        &mut self,
+        index: usize,
+        out: &mut CharacterMoveOutcome,
+        position: Vec3,
+        teleported: bool,
+        counters: &mut TickCounters,
+    ) {
+        let state = CharacterState {
+            position,
+            vertical_velocity: 0.0,
+            grounded: true,
+        };
+        if self
+            .physics
+            .set_character_state(self.agents[index].character, &state)
+            .is_err()
+        {
+            return;
+        }
+        out.position = position;
+        out.velocity = if teleported {
+            Vec3::ZERO
+        } else {
+            Vec3::new(out.velocity.x, 0.0, out.velocity.z)
+        };
+        if teleported {
+            out.translation = Vec3::ZERO;
+        }
+        out.grounded = true;
+        out.sliding_down_slope = false;
+        counters.resnapped += 1;
+    }
+
+    /// Nearest safe floor point for a fallen agent: the closest `level.ai` node mapped
+    /// to the capsule-centre frame (snapped onto the collision surface below it when
+    /// the ray hits), or the closest sampled walkable point without a graph.
+    fn recovery_point(&self, pos: Vec3) -> Option<Vec3> {
+        if let Some(graph) = self.nav.as_ref() {
+            if let Some(id) = graph.nearest_node([pos.x, pos.y, pos.z], 0.0) {
+                let node = graph.node_position(id);
+                let base = Vec3::new(node[0], node[1] + self.nav_y_offset, node[2]);
+                let hit = self.physics.cast_ray_world(
+                    Vec3::new(base.x, base.y, base.z),
+                    Vec3::new(0.0, -1.0, 0.0),
+                    RESNAP_DOWN,
+                );
+                if hit.hit
+                    && hit.distance > 0.01
+                    && hit.normal.y >= RESNAP_WALKABLE_COS
+                    && hit.point.y <= base.y - 0.02
+                {
+                    let cos_g = hit.normal.y.clamp(0.2, 1.0);
+                    let rest = RESNAP_HALF_HEIGHT
+                        + (RESNAP_RADIUS + RESNAP_OFFSET) / cos_g
+                        + RESNAP_SKIN;
+                    let snapped_y = hit.point.y + rest;
+                    if snapped_y <= base.y + RESNAP_MAX_LIFT {
+                        return Some(Vec3::new(base.x, snapped_y, base.z));
+                    }
+                }
+                return Some(base);
+            }
+        }
+        let mut best: Option<(f32, Vec3)> = None;
+        for p in &self.waypoints {
+            let dx = p.x - pos.x;
+            let dz = p.z - pos.z;
+            let d2 = dx * dx + dz * dz;
+            if best.map_or(true, |(b, _)| d2 < b) {
+                best = Some((d2, *p));
+            }
+        }
+        Some(best.map_or(self.fallback_point, |(_, p)| p))
     }
 
     /// Offline ALife bridge (diagnostics/reporting).
@@ -2145,7 +2521,7 @@ impl WorldSim {
         };
         let y_offset = self.nav_y_offset;
         let radius_sq = NAV_NODE_RADIUS * NAV_NODE_RADIUS;
-        for agent in self.agents.iter_mut() {
+        for (i, agent) in self.agents.iter_mut().enumerate() {
             if !agent.moving {
                 continue;
             }
@@ -2154,11 +2530,11 @@ impl WorldSim {
                 agent.steer_target = agent.point;
                 continue;
             }
-            let pos = self
-                .world
-                .get::<Position>(agent.entity)
-                .map(|p| p.0)
-                .unwrap_or(CVEC_ZERO);
+            let pos = if self.pos_valid[i] != 0 {
+                self.pos_buf[i]
+            } else {
+                CVEC_ZERO
+            };
             if agent.path.is_empty() {
                 // Path not solved yet: stand still instead of pushing straight at the goal.
                 agent.steer_target = Vec3::new(pos.x, pos.y, pos.z);
@@ -2206,9 +2582,10 @@ impl WorldSim {
                 self.agents[i].nav_pending = false;
                 continue;
             };
-            let Some(pos) = self.world.get::<Position>(self.agents[i].entity).map(|p| p.0) else {
+            if self.pos_valid[i] == 0 {
                 continue;
-            };
+            }
+            let pos = self.pos_buf[i];
             // Graph-space height of the agent: stacked storeys share the xz plane.
             let gy = pos.y - y_offset;
             let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
@@ -3659,4 +4036,192 @@ return mod
         assert!((amount - 25.0).abs() < 1e-9, "amount {amount}");
     }
 
+
+    /// Moves agent `index` to `position` in both the physics character and the ECS mirror.
+    fn place_agent(
+        sim: &mut WorldSim,
+        index: usize,
+        position: Vec3,
+        vertical_velocity: f32,
+        grounded: bool,
+    ) {
+        let character = sim.agents[index].character;
+        let entity = sim.agents[index].entity;
+        sim.physics
+            .set_character_state(
+                character,
+                &CharacterState {
+                    position,
+                    vertical_velocity,
+                    grounded,
+                },
+            )
+            .expect("set character state");
+        if let Some(mut pos) = sim.world.get_mut::<Position>(entity) {
+            pos.0 = cv(position);
+        }
+        if let Some(mut vel) = sim.world.get_mut::<Velocity>(entity) {
+            vel.0 = CVEC_ZERO;
+        }
+    }
+
+    #[test]
+    fn resnap_recovers_agent_below_terrain() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        sim.tick();
+        let spawn = sim.character_position(0).expect("character");
+        // Push the capsule 1.5 m below its floor with fall speed: the controller cannot
+        // see a surface above it, and without the fallback the agent drops forever.
+        place_agent(
+            &mut sim,
+            0,
+            Vec3::new(spawn.x, spawn.y - 1.5, spawn.z),
+            -5.0,
+            false,
+        );
+        let before = sim.counters.resnapped;
+        sim.tick();
+        assert!(
+            sim.counters.resnapped > before,
+            "a fallen agent must be recovered (resnapped {} -> {})",
+            before,
+            sim.counters.resnapped
+        );
+        let p = sim.character_position(0).expect("character");
+        assert!(p.is_finite(), "recovered position must be finite: {p:?}");
+        assert!(
+            p.y > sim.aabb_min.y - 1.0,
+            "agent still below the level bounds: {p:?}"
+        );
+        assert_eq!(
+            sim.physics.character_grounded(sim.agents[0].character),
+            Some(true),
+            "recovered agent must be grounded"
+        );
+        let hit = sim.physics.cast_ray_world(
+            Vec3::new(p.x, p.y + 0.5, p.z),
+            Vec3::new(0.0, -1.0, 0.0),
+            3.0,
+        );
+        assert!(
+            hit.hit && (p.y - hit.point.y) > 0.5 && (p.y - hit.point.y) < 1.6,
+            "recovered agent is not standing on the floor: p {p:?} hit {hit:?}"
+        );
+        // The next tick must not drop it again.
+        sim.tick();
+        let p2 = sim.character_position(0).expect("character");
+        assert!(p2.is_finite() && p2.y > sim.aabb_min.y - 1.0, "{p2:?}");
+    }
+
+    #[test]
+    fn resnap_lifts_airborne_agent_back_onto_the_floor() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(8, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        sim.tick();
+        let spawn = sim.character_position(0).expect("character");
+        place_agent(
+            &mut sim,
+            0,
+            Vec3::new(spawn.x, spawn.y + 1.2, spawn.z),
+            0.0,
+            false,
+        );
+        let before = sim.counters.resnapped;
+        sim.tick();
+        assert!(
+            sim.counters.resnapped > before,
+            "an airborne agent must be snapped down"
+        );
+        let p = sim.character_position(0).expect("character");
+        assert!(
+            (p.y - spawn.y).abs() < 0.6,
+            "agent must land at its floor: {p:?} vs spawn {spawn:?}"
+        );
+        assert_eq!(
+            sim.physics.character_grounded(sim.agents[0].character),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn resnap_does_not_fire_on_grounded_agents() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(16, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Walk normally until every agent reports grounded on the same tick.
+        let mut settled = false;
+        for _ in 0..120 {
+            sim.tick();
+            if sim
+                .agents
+                .iter()
+                .all(|a| sim.physics.character_grounded(a.character) == Some(true))
+            {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "agents must stand on the floor after the warm-up");
+        let before = sim.counters.resnapped;
+        let mut counters = TickCounters::default();
+        for tick in 0..60 {
+            let requests: Vec<CharacterMoveRequest> = sim
+                .agents
+                .iter()
+                .map(|a| CharacterMoveRequest::new(a.character, Vec3::ZERO))
+                .collect();
+            let mut outcomes = sim
+                .physics
+                .move_characters_batch(&requests, sim.dt)
+                .expect("character batch");
+            assert!(
+                outcomes.iter().all(|o| o.error.is_none() && o.grounded),
+                "tick {tick}: a grounded agent lost contact on the floor"
+            );
+            sim.physics.step(sim.dt);
+            sim.resnap_grounded(&mut outcomes, &mut counters);
+        }
+        assert_eq!(
+            counters.resnapped, 0,
+            "the fallback must not fire for agents standing on the floor"
+        );
+        assert_eq!(sim.counters.resnapped, before, "tick counter must not change");
+    }
+
+    #[test]
+    fn resnap_stays_rare_during_normal_walking() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(48, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..120 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert!(c.samples > 0, "no character samples");
+        let grounded_pct = c.grounded as f64 / c.samples as f64;
+        assert!(
+            grounded_pct > 0.99,
+            "grounded {grounded_pct:.3} of {} samples",
+            c.samples
+        );
+        assert!(
+            c.resnapped * 100 < c.samples,
+            "resnapped {} of {} samples (more than 1%): the fallback is thrashing",
+            c.resnapped,
+            c.samples
+        );
+        assert_eq!(c.move_errors, 0);
+        assert!(sim.ecs_physics_max_error() < 1e-3);
+    }
 }

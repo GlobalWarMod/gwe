@@ -1384,6 +1384,18 @@ fn batch_move_validates_arguments_and_reports_unknown_ids() {
     assert!(vapprox(world.character_position(ch).unwrap(), out[1].position, 1.0e-6));
     assert!(out[1].collisions().len() <= out[1].collision_count as usize);
 
+    // A bogus huge id must not resize the duplicate-stamp table (OOM guard):
+    // it still fails individually in the outcome.
+    let huge = gwe_physics::CharacterId(u32::MAX);
+    let requests = [
+        CharacterMoveRequest::new(huge, Vec3::X),
+        CharacterMoveRequest::new(ch, Vec3::new(0.5, 0.0, 0.0)),
+    ];
+    let out = world.move_characters_batch(&requests, DT).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].error, Some(PhysicsError::InvalidCharacter(huge)));
+    assert_eq!(out[1].error, None);
+
     // A character may appear only once per batch.
     let dup = [
         CharacterMoveRequest::new(ch, Vec3::X),

@@ -304,6 +304,42 @@ impl WorldBlendMode {
     }
 }
 
+/// Channel layout of a X-Ray bump / normal-map texture (THM `bump_name`).
+///
+/// X-Ray bump maps store the tangent-space normal in the "swizzled" channel
+/// order `normal = (x, y, z)` = `(alpha-or-red, blue, green)` — the X-Ray
+/// unpack is `Nu.wzy`; z is reconstructed in the shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WorldBumpEncoding {
+    /// DXT1 / uncompressed bump: `x = R`, `y = B` (z reconstructed).
+    #[default]
+    Rgb,
+    /// DXT3 / DXT5 bump: `x = A`, `y = B` (z reconstructed).
+    Alpha,
+    /// Two-channel normal map (BC5 / ATI2): `x = R`, `y = G` (z reconstructed).
+    TwoChannel,
+}
+
+impl WorldBumpEncoding {
+    /// Code passed to the world shader (`MaterialUniform::params2.y`).
+    pub fn code(self) -> f32 {
+        match self {
+            WorldBumpEncoding::Rgb => 1.0,
+            WorldBumpEncoding::Alpha => 2.0,
+            WorldBumpEncoding::TwoChannel => 3.0,
+        }
+    }
+
+    /// Short name (`rgb`, `alpha`, `two-channel`).
+    pub fn name(self) -> &'static str {
+        match self {
+            WorldBumpEncoding::Rgb => "rgb",
+            WorldBumpEncoding::Alpha => "alpha",
+            WorldBumpEncoding::TwoChannel => "two-channel",
+        }
+    }
+}
+
 /// "No texture" sentinel of the optional [`MaterialBatch`] texture slots.
 pub const WORLD_NO_TEXTURE: u32 = u32::MAX;
 
@@ -341,6 +377,18 @@ pub struct MaterialBatch {
     /// `true` = sample the lightmap with the base UV instead of `lm_uv`
     /// (terrain lightmaps, which share the terrain UV tiling).
     pub lightmap_base_uv: bool,
+    /// Index of the bump / normal map texture (THM `bump_name` or
+    /// `ext_normal_map_name`), or [`WORLD_NO_TEXTURE`] when the material has
+    /// none (PBR-lite off: the shader only lights with the vertex normal).
+    pub bump: u32,
+    /// Normal-map perturbation strength (`0` = no bump; THM bump mode used).
+    pub bump_strength: f32,
+    /// Channel layout of [`MaterialBatch::bump`].
+    pub bump_encoding: WorldBumpEncoding,
+    /// Blinn-Phong specular weight (`0` = no specular; THM `material_weight`).
+    pub specular: f32,
+    /// Blinn-Phong specular exponent (THM `material` class; e.g. `8..96`).
+    pub gloss: f32,
 }
 
 impl Default for MaterialBatch {
@@ -355,6 +403,11 @@ impl Default for MaterialBatch {
             detail_scale: 1.0,
             blend: WorldBlendMode::Opaque,
             lightmap_base_uv: false,
+            bump: WORLD_NO_TEXTURE,
+            bump_strength: 0.0,
+            bump_encoding: WorldBumpEncoding::Rgb,
+            specular: 0.0,
+            gloss: 8.0,
         }
     }
 }
@@ -375,7 +428,13 @@ impl MaterialBatch {
         (self.lightmap == WORLD_NO_TEXTURE || (self.lightmap as usize) < texture_count)
             && (self.hemi == WORLD_NO_TEXTURE || (self.hemi as usize) < texture_count)
             && (self.detail == WORLD_NO_TEXTURE || (self.detail as usize) < texture_count)
+            && (self.bump == WORLD_NO_TEXTURE || (self.bump as usize) < texture_count)
             && self.detail_scale.is_finite()
+            && self.bump_strength.is_finite()
+            && self.bump_strength >= 0.0
+            && self.specular.is_finite()
+            && self.specular >= 0.0
+            && self.gloss.is_finite()
     }
 }
 
@@ -611,5 +670,40 @@ mod tests {
         .map(|m| m.code())
         .collect();
         assert_eq!(codes, vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(codes, vec![0.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn material_batch_pbr_lite_slots_default_off_and_validate() {
+        let d = MaterialBatch::default();
+        assert_eq!(d.bump, WORLD_NO_TEXTURE);
+        assert_eq!(d.bump_strength, 0.0);
+        assert_eq!(d.bump_encoding, WorldBumpEncoding::Rgb);
+        assert_eq!(d.specular, 0.0);
+        assert!(d.gloss > 0.0);
+        assert!(d.has_valid_slots(1));
+        let encs = [
+            WorldBumpEncoding::Rgb,
+            WorldBumpEncoding::Alpha,
+            WorldBumpEncoding::TwoChannel,
+        ];
+        assert_eq!(encs.map(|e| e.code()), [1.0, 2.0, 3.0]);
+        assert_eq!(
+            encs.map(|e| e.name()),
+            ["rgb", "alpha", "two-channel"]
+        );
+        let with_bump = MaterialBatch {
+            bump: 2,
+            bump_strength: 1.0,
+            bump_encoding: WorldBumpEncoding::Alpha,
+            specular: 0.5,
+            gloss: 24.0,
+            ..d
+        };
+        assert!(with_bump.has_valid_slots(3));
+        assert!(!with_bump.has_valid_slots(2), "bump slot out of range");
+        assert!(!MaterialBatch { bump_strength: -1.0, ..with_bump }.has_valid_slots(3));
+        assert!(!MaterialBatch { specular: f32::NAN, ..with_bump }.has_valid_slots(3));
+        assert!(!MaterialBatch { gloss: f32::INFINITY, ..with_bump }.has_valid_slots(3));
     }
 }

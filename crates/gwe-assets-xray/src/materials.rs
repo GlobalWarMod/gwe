@@ -103,6 +103,9 @@ pub struct ThmInfo {
     pub detail_scale: Option<f32>,
     pub ext_normal_map_name: Option<String>,
     pub material: Option<u32>,
+    /// `THM_CHUNK_MATERIAL` weight (`STextureParams::material_weight`):
+    /// X-Ray `xmaterial`, the specular / reflection strength (0..1).
+    pub material_weight: Option<f32>,
 }
 
 impl ThmInfo {
@@ -123,6 +126,7 @@ impl ThmInfo {
             detail_scale: t.detail_scale,
             ext_normal_map_name: t.ext_normal_map_name.clone(),
             material: t.material,
+            material_weight: t.material_weight,
         }
     }
 

@@ -854,10 +854,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     }
     let grounded_pct = c.grounded as f64 / c.samples.max(1) as f64 * 100.0;
     println!(
-        "agents: online {} | walking(last tick) {} | grounded {:.1}% | arrivals/tick {:.2} | stuck {} | reached>=1 goal {} | never reached a goal {}",
+        "agents: online {} | walking(last tick) {} | grounded {:.1}% | resnapped {} | arrivals/tick {:.2} | stuck {} | reached>=1 goal {} | never reached a goal {}",
         sim.agent_count(),
         c.moving_last,
         grounded_pct,
+        c.resnapped,
         c.arrivals as f64 / ticks,
         c.stuck,
         sim.agent_count() - sim.agents_without_goal(),
@@ -966,7 +967,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     );
     let c = sim.counters;
     println!(
-        "counters : planned={} solved={} failed={} executed={} reached={} starts={} arrivals={} stuck={} alerts={} wounds={} heals={} kills={} raycasts={} ray_hits={} collisions={} samples={} grounded={} moving_last={} nav_requests={} nav_queries={} nav_solved={} nav_failed={} nav_fallback={} nav_reroutes={} nav_path_nodes={} nav_stuck_path={} nav_stuck_wait={} nav_stuck_plain={} nav_path_steep={} move_errors={}",
+        "counters : planned={} solved={} failed={} executed={} reached={} starts={} arrivals={} stuck={} alerts={} wounds={} heals={} kills={} raycasts={} ray_hits={} collisions={} samples={} grounded={} resnapped={} moving_last={} nav_requests={} nav_queries={} nav_solved={} nav_failed={} nav_fallback={} nav_reroutes={} nav_path_nodes={} nav_stuck_path={} nav_stuck_wait={} nav_stuck_plain={} nav_path_steep={} move_errors={}",
         c.planned,
         c.solved,
         c.failed,
@@ -984,6 +985,7 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         c.collisions,
         c.samples,
         c.grounded,
+        c.resnapped,
         c.moving_last,
         c.nav_requests,
         c.nav_queries,

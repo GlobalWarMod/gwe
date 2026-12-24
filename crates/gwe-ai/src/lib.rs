@@ -331,6 +331,12 @@ pub struct BrainSet {
     budget: PlanBudget,
     /// Round-robin start of the budgeted candidate window.
     cursor: usize,
+    /// Reused per-tick scratch buffers of [`BrainSet::plan_tick`] (empty between
+    /// calls; kept on the set so a steady-state tick allocates nothing).
+    scratch_candidates: Vec<(usize, GoalId)>,
+    scratch_no_goal: Vec<usize>,
+    scratch_window: Vec<(usize, GoalId)>,
+    scratch_items: Vec<BatchItem>,
 }
 
 impl Default for BrainSet {
@@ -345,6 +351,10 @@ impl Default for BrainSet {
             reduced_exec_interval: REDUCED_EXEC_INTERVAL,
             budget: PlanBudget::default(),
             cursor: 0,
+            scratch_candidates: Vec::new(),
+            scratch_no_goal: Vec::new(),
+            scratch_window: Vec::new(),
+            scratch_items: Vec::new(),
         }
     }
 }
@@ -363,6 +373,10 @@ impl BrainSet {
             ctxs: Vec::with_capacity(capacity),
             plan_last_tick: vec![0; capacity],
             exec_last_tick: vec![0; capacity],
+            scratch_candidates: Vec::with_capacity(capacity),
+            scratch_no_goal: Vec::new(),
+            scratch_window: Vec::new(),
+            scratch_items: Vec::new(),
             ..Self::default()
         }
     }
@@ -504,8 +518,16 @@ impl BrainSet {
         let started = Instant::now();
         let selector = GoalSelector::default();
 
-        let mut candidates: Vec<(usize, GoalId)> = Vec::new();
-        let mut no_goal: Vec<usize> = Vec::new();
+        // Scratch buffers reused across ticks (empty between calls); the set keeps
+        // them so a steady-state tick allocates nothing.
+        let mut candidates = std::mem::take(&mut self.scratch_candidates);
+        let mut no_goal = std::mem::take(&mut self.scratch_no_goal);
+        let mut window = std::mem::take(&mut self.scratch_window);
+        let mut items = std::mem::take(&mut self.scratch_items);
+        candidates.clear();
+        no_goal.clear();
+        window.clear();
+
         for i in 0..self.brains.len() {
             let tier = self.tiers[i];
             if tier == Tier::Offline || !self.brains[i].dirty || !self.plan_due(i, tier, tick) {
@@ -533,18 +555,17 @@ impl BrainSet {
         // Count budget: take a rotating window so that every dirty agent is
         // eventually planned even when new dirty agents keep arriving.
         let total = candidates.len();
-        let selected: Vec<(usize, GoalId)> =
-            match self.budget.max_plans_per_tick {
-                max if max > 0 && total > max => {
-                    let start = self.cursor % total;
-                    let mut window: Vec<(usize, GoalId)> =
-                        (0..max).map(|k| candidates[(start + k) % total]).collect();
-                    window.sort_unstable_by_key(|(i, _)| *i);
-                    self.cursor = (start + max) % total;
-                    window
-                }
-                _ => candidates,
-            };
+        let max = self.budget.max_plans_per_tick;
+        let use_window = max > 0 && total > max;
+        if use_window {
+            let start = self.cursor % total;
+            for k in 0..max {
+                window.push(candidates[(start + k) % total]);
+            }
+            window.sort_unstable_by_key(|(i, _)| *i);
+            self.cursor = (start + max) % total;
+        }
+        let selected: &[(usize, GoalId)] = if use_window { &window } else { &candidates };
         let mut deferred = total - selected.len();
 
         // Time budget: plan in chunks and stop once the budget is spent.
@@ -554,7 +575,10 @@ impl BrainSet {
             no_goal: no_goal.len(),
             ..TickReport::default()
         };
-        let mut items: Vec<BatchItem> = Vec::with_capacity(selected.len().min(chunk.max(1)));
+        let warm = selected.len().min(chunk.max(1));
+        if items.capacity() < warm {
+            items.reserve(warm - items.len());
+        }
         let mut index = 0usize;
         while index < selected.len() {
             let end = if time_budget_ns == 0 {
@@ -606,6 +630,11 @@ impl BrainSet {
         deferred += selected.len() - index;
         report.deferred = deferred;
         report.elapsed_ns = started.elapsed().as_nanos() as u64;
+        // Return the buffers to the set for the next tick.
+        self.scratch_candidates = candidates;
+        self.scratch_no_goal = no_goal;
+        self.scratch_window = window;
+        self.scratch_items = items;
         report
     }
 

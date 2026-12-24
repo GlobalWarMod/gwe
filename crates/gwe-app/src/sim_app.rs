@@ -191,9 +191,10 @@ impl SimRuntime {
                 self.max_ms()
             ),
             format!(
-                "sim agents: moving(last tick) {} | grounded {:.1}% | arrivals {} reached-goal {} stuck {} | phases avg (ms/tick): sensors {:.3} planning {:.3} nav_request {:.3} nav_paths {:.3} nav_follow {:.3} moves {:.3} move_batch {:.3} world_step {:.3} commit {:.3}",
+                "sim agents: moving(last tick) {} | grounded {:.1}% | resnapped {} | arrivals {} reached-goal {} stuck {} | phases avg (ms/tick): sensors {:.3} planning {:.3} nav_request {:.3} nav_paths {:.3} nav_follow {:.3} moves {:.3} move_batch {:.3} world_step {:.3} commit {:.3}",
                 c.moving_last,
                 grounded_pct,
+                c.resnapped,
                 c.arrivals,
                 self.sim.agent_count() - self.sim.agents_without_goal(),
                 c.stuck,

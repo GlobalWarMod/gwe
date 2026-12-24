@@ -18,8 +18,8 @@ use gwe_assets_xray::{
     VertexElement,
 };
 use gwe_render::{
-    MaterialBatch, ViewFocus, WorldBlendMode, WorldMesh, WorldTexture, WorldTextureFormat,
-    WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
+    MaterialBatch, ViewFocus, WorldBlendMode, WorldBumpEncoding, WorldMesh, WorldTexture,
+    WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
 };
 use rayon::prelude::*;
 
@@ -1095,14 +1095,18 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
     })
 }
 
-/// Load options of [`load_with_options`]: the spawn static objects and the
-/// debug `--draw-colliders` overlay.
+/// Load options of [`load_with_options`]: the spawn static objects, the
+/// debug `--draw-colliders` overlay and the PBR-lite material conversion
+/// (THM bump / specular; `--no-pbr` turns it off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadOptions {
     /// Load the `level.spawn` static objects (`--no-statics` turns them off).
     pub statics: bool,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
+    /// Convert THM bump maps and specular weights of the materials
+    /// (`--no-pbr` disables; default on).
+    pub pbr: bool,
 }
 
 impl Default for LoadOptions {
@@ -1110,6 +1114,7 @@ impl Default for LoadOptions {
         Self {
             statics: true,
             draw_colliders: false,
+            pbr: true,
         }
     }
 }
@@ -1269,6 +1274,11 @@ pub fn load_with_options(
             detail_scale: f32,
             blend: WorldBlendMode,
             lightmap_base_uv: bool,
+            bump: String,
+            bump_strength: f32,
+            bump_encoding: WorldBumpEncoding,
+            specular: f32,
+            gloss: f32,
         }
         // Material identity -> material description; also the batch grouping
         // keys. `""` is the shared stub batch.
@@ -1355,6 +1365,71 @@ pub fn load_with_options(
                                     }
                                 }
                             }
+                            // PBR-lite from the base texture THM: the bump /
+                            // normal map (`bump_name` when the bump mode is
+                            // used — 2 = tbmUse, 3 = tbmUseParallax — else
+                            // `ext_normal_map_name`), its channel layout from
+                            // the DDS format, plus the specular weight
+                            // (`material_weight`, X-Ray `xmaterial`) and the
+                            // Blinn-Phong exponent of the THM material class.
+                            let mut bump = String::new();
+                            let mut bump_strength = 0.0f32;
+                            let mut bump_encoding = WorldBumpEncoding::Rgb;
+                            let mut specular = 0.0f32;
+                            let mut gloss = 8.0f32;
+                            if opts.pbr {
+                                if let Some(thm) = &r.thm {
+                                    let w = thm.material_weight.unwrap_or(0.0);
+                                    if w.is_finite() && w > 0.01 {
+                                        specular = w.clamp(0.0, 1.0);
+                                        gloss = match thm.material.unwrap_or(0) {
+                                            0 => 8.0,
+                                            1 => 24.0,
+                                            2 => 96.0,
+                                            _ => 32.0,
+                                        };
+                                    }
+                                    let mode_used = matches!(thm.bump_mode, Some(2) | Some(3));
+                                    let primary = thm
+                                        .bump_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| mode_used && !s.is_empty());
+                                    let fallback = thm
+                                        .ext_normal_map_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    if let Some(name) = primary.or(fallback) {
+                                        let br = resolver.resolve(name, &level_name);
+                                        if br.exists {
+                                            if let Some(bp) = &br.texture_path {
+                                                let enc = match br
+                                                    .dds
+                                                    .as_ref()
+                                                    .map(|d| d.format_class)
+                                                {
+                                                    Some(DdsFormatClass::Bc2)
+                                                    | Some(DdsFormatClass::Bc3) => {
+                                                        Some(WorldBumpEncoding::Alpha)
+                                                    }
+                                                    Some(DdsFormatClass::Bc5) => {
+                                                        Some(WorldBumpEncoding::TwoChannel)
+                                                    }
+                                                    // BC4 stores one channel only: no normal.
+                                                    Some(DdsFormatClass::Bc4) => None,
+                                                    _ => Some(WorldBumpEncoding::Rgb),
+                                                };
+                                                if let Some(enc) = enc {
+                                                    bump = register_path(bp);
+                                                    bump_strength = 1.0;
+                                                    bump_encoding = enc;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Static lightmap (`lmap#<sector>_1` or terrain `_lm`)
                             // and its optional hemi / sun-mask page (`_2`).
                             let mut lightmap = String::new();
@@ -1394,6 +1469,15 @@ pub fn load_with_options(
                                 identity.push('|');
                                 identity.push_str(&format!("{detail_scale:.3}"));
                             }
+                            if !bump.is_empty() {
+                                identity.push_str("|b=");
+                                identity.push_str(&bump);
+                                identity.push('|');
+                                identity.push_str(bump_encoding.name());
+                            }
+                            if specular > 0.0 {
+                                identity.push_str(&format!("|sp={specular:.2}:{gloss:.0}"));
+                            }
                             if spec.blend != WorldBlendMode::Opaque {
                                 identity.push_str("|bl=");
                                 identity.push_str(spec.blend.name());
@@ -1408,6 +1492,11 @@ pub fn load_with_options(
                                     detail_scale,
                                     blend: spec.blend,
                                     lightmap_base_uv: spec.lightmap_base_uv,
+                                    bump,
+                                    bump_strength,
+                                    bump_encoding,
+                                    specular,
+                                    gloss,
                                 });
                         }
                         None => missing_here = true,
@@ -1495,6 +1584,9 @@ pub fn load_with_options(
         identities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         // Material identity -> (batch index, base of its indices in `indices`).
         let mut identity_final: HashMap<String, (u16, u32)> = HashMap::new();
+        let mut bump_batches = 0u32;
+        let mut bump_enc_counts = [0u32; 3];
+        let mut spec_batches = 0u32;
         for (identity, count) in &identities {
             let start = indices.len() as u32;
             if batches.len() > u16::MAX as usize {
@@ -1502,57 +1594,90 @@ pub fn load_with_options(
                     "level '{level_name}': too many material batches for the visual draw map"
                 ));
             }
-            let (tex_index, lightmap, hemi, detail, detail_scale, blend, lightmap_base_uv) =
-                if identity.is_empty() {
-                    (
-                        stub_texture_index(&mut textures, &mut stub),
-                        WORLD_NO_TEXTURE,
-                        WORLD_NO_TEXTURE,
-                        WORLD_NO_TEXTURE,
-                        0.0,
-                        WorldBlendMode::Opaque,
-                        false,
-                    )
-                } else {
-                    let m = &identity_material[identity];
-                    let base_i = resolve_tex(&m.base, &mut stub, &mut textures);
-                    // Resolve an optional material slot: an unresolved/decode
-                    // failed lmap, hemi or detail stays disabled
-                    // (`WORLD_NO_TEXTURE`) rather than sampling the mid-grey
-                    // base stub (which would brighten or double-modulate the
-                    // albedo).
-                    let resolve_opt = |key: &str| -> u32 {
-                        if key.is_empty() {
-                            return WORLD_NO_TEXTURE;
-                        }
-                        unique_pos
-                            .get(key)
-                            .copied()
-                            .and_then(|p| unique_texture[p])
-                            .unwrap_or(WORLD_NO_TEXTURE)
-                    };
-                    let lm_i = resolve_opt(&m.lightmap);
-                    let hm_i = if lm_i == WORLD_NO_TEXTURE {
-                        WORLD_NO_TEXTURE
-                    } else {
-                        resolve_opt(&m.hemi)
-                    };
-                    let dt_i = resolve_opt(&m.detail);
-                    let detail_scale = if dt_i == WORLD_NO_TEXTURE {
-                        0.0
-                    } else {
-                        m.detail_scale
-                    };
-                    (
-                        base_i,
-                        lm_i,
-                        hm_i,
-                        dt_i,
-                        detail_scale,
-                        m.blend,
-                        m.lightmap_base_uv,
-                    )
+            let (
+                tex_index,
+                lightmap,
+                hemi,
+                detail,
+                detail_scale,
+                blend,
+                lightmap_base_uv,
+                bump,
+                bump_strength,
+                bump_encoding,
+                specular,
+                gloss,
+            ) = if identity.is_empty() {
+                (
+                    stub_texture_index(&mut textures, &mut stub),
+                    WORLD_NO_TEXTURE,
+                    WORLD_NO_TEXTURE,
+                    WORLD_NO_TEXTURE,
+                    0.0,
+                    WorldBlendMode::Opaque,
+                    false,
+                    WORLD_NO_TEXTURE,
+                    0.0,
+                    WorldBumpEncoding::Rgb,
+                    0.0,
+                    8.0,
+                )
+            } else {
+                let m = &identity_material[identity];
+                let base_i = resolve_tex(&m.base, &mut stub, &mut textures);
+                // Resolve an optional material slot: an unresolved/decode
+                // failed lmap, hemi, detail or bump stays disabled
+                // (`WORLD_NO_TEXTURE`) rather than sampling the mid-grey
+                // base stub (which would brighten or double-modulate the
+                // albedo).
+                let resolve_opt = |key: &str| -> u32 {
+                    if key.is_empty() {
+                        return WORLD_NO_TEXTURE;
+                    }
+                    unique_pos
+                        .get(key)
+                        .copied()
+                        .and_then(|p| unique_texture[p])
+                        .unwrap_or(WORLD_NO_TEXTURE)
                 };
+                let lm_i = resolve_opt(&m.lightmap);
+                let hm_i = if lm_i == WORLD_NO_TEXTURE {
+                    WORLD_NO_TEXTURE
+                } else {
+                    resolve_opt(&m.hemi)
+                };
+                let dt_i = resolve_opt(&m.detail);
+                let detail_scale = if dt_i == WORLD_NO_TEXTURE {
+                    0.0
+                } else {
+                    m.detail_scale
+                };
+                let bp_i = resolve_opt(&m.bump);
+                let bump_strength = if bp_i == WORLD_NO_TEXTURE {
+                    0.0
+                } else {
+                    m.bump_strength
+                };
+                let specular = if m.specular.is_finite() {
+                    m.specular.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (
+                    base_i,
+                    lm_i,
+                    hm_i,
+                    dt_i,
+                    detail_scale,
+                    m.blend,
+                    m.lightmap_base_uv,
+                    bp_i,
+                    bump_strength,
+                    m.bump_encoding,
+                    specular,
+                    m.gloss,
+                )
+            };
             let batch_index = batches.len() as u16;
             indices.extend_from_slice(&identity_indices[identity]);
             batches.push(MaterialBatch {
@@ -1565,12 +1690,28 @@ pub fn load_with_options(
                 detail_scale,
                 blend,
                 lightmap_base_uv,
+                bump,
+                bump_strength,
+                bump_encoding,
+                specular,
+                gloss,
             });
             if lightmap != WORLD_NO_TEXTURE {
                 lightmapped_batches += 1;
             }
             if detail != WORLD_NO_TEXTURE {
                 detail_batches += 1;
+            }
+            if bump != WORLD_NO_TEXTURE && bump_strength > 0.0 {
+                bump_batches += 1;
+                bump_enc_counts[match bump_encoding {
+                    WorldBumpEncoding::Rgb => 0,
+                    WorldBumpEncoding::Alpha => 1,
+                    WorldBumpEncoding::TwoChannel => 2,
+                }] += 1;
+            }
+            if specular > 0.0 {
+                spec_batches += 1;
             }
             batch_blend_counts[match blend {
                 WorldBlendMode::Opaque => 0,
@@ -1647,6 +1788,24 @@ pub fn load_with_options(
             batch_blend_counts[2],
             batch_blend_counts[3]
         ));
+        let bump_textures = identity_material
+            .values()
+            .filter(|m| !m.bump.is_empty())
+            .map(|m| m.bump.as_str())
+            .collect::<HashSet<_>>()
+            .len() as u32;
+        let pbr_line = format!(
+            "pbr: {} bump batches ({} bump textures; encodings rgb {} / alpha {} / two-channel {}), {} specular batches (THM material_weight){}",
+            bump_batches,
+            bump_textures,
+            bump_enc_counts[0],
+            bump_enc_counts[1],
+            bump_enc_counts[2],
+            spec_batches,
+            if opts.pbr { "" } else { " — disabled (--no-pbr)" }
+        );
+        report.push(pbr_line.clone());
+        log::info!("{pbr_line}");
         report.push(format!(
             "textures: {} uploaded ({} DDS files, {:.1} MB payload, {} compressed, {} mips) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub | formats [{}] | resolve {:.1} ms (par), load {:.1} ms (par), resolve+load+upload {:.1} ms",
             textures.len(),
@@ -1856,6 +2015,7 @@ pub fn load_with_options(
         crate::statics::StaticOptions {
             statics: opts.statics,
             draw_colliders: opts.draw_colliders,
+            pbr: opts.pbr,
         },
         cform_mesh.as_ref(),
         [focus.center.x, focus.center.y, focus.center.z],

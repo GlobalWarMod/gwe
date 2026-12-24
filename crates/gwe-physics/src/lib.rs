@@ -1002,6 +1002,17 @@ pub trait PhysicsWorld {
         exclude_character: Option<CharacterId>,
     ) -> RaycastResult;
 
+    /// Casts a ray against the world geometry only, ignoring every character
+    /// capsule. Used by the simulation ground fallback: another NPC overlapping
+    /// the probe ray must never hide the level floor.
+    ///
+    /// The default implementation has no way to tell character colliders apart and
+    /// falls back to [`Self::cast_ray`]; backends that track character colliders
+    /// should override it.
+    fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
+        self.cast_ray(origin, direction, max_distance)
+    }
+
     /// Returns all rigid bodies whose collider overlaps the given sphere.
     fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId>;
 

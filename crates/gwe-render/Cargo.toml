@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-profiler = { path = "../gwe-profiler" }
-glam = "0.34"
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = "1"
 rayon = "1.12"
 log = "0.4"
 

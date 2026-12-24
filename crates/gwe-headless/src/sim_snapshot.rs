@@ -10,7 +10,7 @@
 //! | id | name | payload |
 //! |---|---|---|
 //! | 1 | `Sim` | tick, agent count, hz, dt, GOAP plan budget, brain cursor, per-agent record |
-//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks` |
+//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` is optional for readers (older snapshots without it load as 0; older builds cannot read newer snapshots) |
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions` |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
@@ -407,7 +407,7 @@ fn validate_header_compat(
 }
 
 fn encode_counters(c: &TickCounters, t: &PhaseTimes, measured_ticks: u64) -> Vec<u8> {
-    let mut w = Writer::with_capacity(40 * 8 + 12 * 8 + 8);
+    let mut w = Writer::with_capacity(40 * 8 + 12 * 8 + 16);
     let words = [
         c.planned,
         c.solved,
@@ -470,6 +470,8 @@ fn encode_counters(c: &TickCounters, t: &PhaseTimes, measured_ticks: u64) -> Vec
         w.f64(v);
     }
     w.u64(measured_ticks);
+    // Optional trailing extension (older snapshots end right after `measured_ticks`).
+    w.u64(c.resnapped);
     w.finish()
 }
 
@@ -485,6 +487,8 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         *t = r.f64()?;
     }
     let measured_ticks = r.u64()?;
+    // Optional trailing extension written by newer builds; older snapshots end here.
+    let resnapped = if r.is_empty() { 0 } else { r.u64()? };
     if !r.is_empty() {
         return Err(SnapshotError::InvalidData(
             "trailing bytes in Counters section".to_owned(),
@@ -507,6 +511,7 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         stuck: words[13],
         moving_last: words[14],
         grounded: words[15],
+        resnapped,
         samples: words[16],
         collisions: words[17],
         raycasts: words[18],
@@ -1513,6 +1518,9 @@ impl WorldSim {
                 .set_character_state(agent.character, &rec.character_state)
                 .map_err(|e| format!("cannot restore physics character {i}: {e}"))?;
         }
+        // Refresh the dense position mirror right after the agent/ECS restore
+        // loop: a later error in this function must not leave a stale mirror.
+        self.pull_positions();
         // Propagate the re-positioned kinematic capsules into the query
         // broad-phase so the very next tick's ray casts / character moves see
         // the restored positions (the static trimesh is untouched).
@@ -1590,6 +1598,8 @@ impl WorldSim {
         }
 
         // Transient per-tick buffers never survive a tick boundary.
+        // The dense position mirror is re-primed from the restored ECS components.
+        self.pull_positions();
         self.requests.clear();
         self.pick_candidates.clear();
         self.nav_queries.clear();
@@ -1701,7 +1711,7 @@ mod tests {
     }
 
     fn assert_counters_eq(a: &TickCounters, b: &TickCounters, ctx: &str) {
-        let pairs: [(&str, u64, u64); 39] = [
+        let pairs: [(&str, u64, u64); 40] = [
             ("planned", a.planned, b.planned),
             ("solved", a.solved, b.solved),
             ("failed", a.failed, b.failed),
@@ -1718,6 +1728,7 @@ mod tests {
             ("stuck", a.stuck, b.stuck),
             ("moving_last", a.moving_last, b.moving_last),
             ("grounded", a.grounded, b.grounded),
+            ("resnapped", a.resnapped, b.resnapped),
             ("samples", a.samples, b.samples),
             ("collisions", a.collisions, b.collisions),
             ("raycasts", a.raycasts, b.raycasts),

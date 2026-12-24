@@ -44,9 +44,12 @@ use gwe_assets_xray::ogf::{
     OGF_VERTEXFORMAT_FVF_1L, OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L,
     OGF_VERTEXFORMAT_FVF_4L, OGF_VERTEXFORMAT_FVF_NL,
 };
-use gwe_assets_xray::{BoundsSource, CformMesh, LevelBounds, VisualBounds};
+use gwe_assets_xray::{
+    BoundsSource, CformMesh, DdsFormatClass, LevelBounds, MaterialResolver, VisualBounds,
+};
 use gwe_render::{
-    MaterialBatch, WorldBlendMode, WorldMesh, WorldTexture, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
+    MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldMesh, WorldTexture, WORLD_NO_TEXTURE,
+    WORLD_VERTEX_FLOATS,
 };
 
 use crate::level::VisualDrawRef;
@@ -71,6 +74,9 @@ pub struct StaticOptions {
     pub statics: bool,
     /// Append the `level.cform` debug overlay (`--draw-colliders`).
     pub draw_colliders: bool,
+    /// PBR-lite THM bump / specular conversion of the static materials
+    /// (`--no-pbr` turns it off; default on).
+    pub pbr: bool,
 }
 
 impl Default for StaticOptions {
@@ -78,6 +84,7 @@ impl Default for StaticOptions {
         Self {
             statics: true,
             draw_colliders: false,
+            pbr: true,
         }
     }
 }
@@ -707,15 +714,42 @@ fn transform_aabb(mat: &Mat4, lo: [f32; 3], hi: [f32; 3]) -> [f32; 6] {
 /// (`None` = missing/failed, resolved to the shared grey stub).
 struct TextureCache {
     map: HashMap<String, Option<u32>>,
+    /// PBR-lite material parameters of each static texture (from its THM;
+    /// default = no bump / no specular).
+    pbr: HashMap<String, StaticPbr>,
     stub: Option<u32>,
     loaded: usize,
     missing: usize,
+}
+
+/// PBR-lite parameters of one static texture: THM bump map slot + encoding
+/// and the specular weight / gloss exponent.
+#[derive(Clone, Copy, Debug)]
+struct StaticPbr {
+    bump: u32,
+    bump_strength: f32,
+    bump_encoding: WorldBumpEncoding,
+    specular: f32,
+    gloss: f32,
+}
+
+impl Default for StaticPbr {
+    fn default() -> Self {
+        Self {
+            bump: WORLD_NO_TEXTURE,
+            bump_strength: 0.0,
+            bump_encoding: WorldBumpEncoding::Rgb,
+            specular: 0.0,
+            gloss: 8.0,
+        }
+    }
 }
 
 impl TextureCache {
     fn new() -> Self {
         Self {
             map: HashMap::new(),
+            pbr: HashMap::new(),
             stub: None,
             loaded: 0,
             missing: 0,
@@ -760,6 +794,89 @@ impl TextureCache {
             Some(i) => i,
             None => self.stub_index(textures),
         }
+    }
+
+    /// Resolves the THM PBR-lite parameters of one static texture (`pbr ==
+    /// false` = `--no-pbr`): the bump / normal map DDS is loaded into
+    /// `textures` through the same cache. Cached per texture name.
+    fn pbr_of(
+        &mut self,
+        root: &AssetRoot,
+        level_name: &str,
+        raw_name: &str,
+        pbr: bool,
+        textures: &mut Vec<WorldTexture>,
+    ) -> StaticPbr {
+        if !pbr || raw_name.is_empty() {
+            return StaticPbr::default();
+        }
+        if let Some(&cached) = self.pbr.get(raw_name) {
+            return cached;
+        }
+        let mut out = StaticPbr::default();
+        let resolver = MaterialResolver::new(root);
+        if let Some(thm) = resolver.resolve(raw_name, level_name).thm {
+            let w = thm.material_weight.unwrap_or(0.0);
+            if w.is_finite() && w > 0.01 {
+                out.specular = w.clamp(0.0, 1.0);
+                out.gloss = match thm.material.unwrap_or(0) {
+                    0 => 8.0,
+                    1 => 24.0,
+                    2 => 96.0,
+                    _ => 32.0,
+                };
+            }
+            let mode_used = matches!(thm.bump_mode, Some(2) | Some(3));
+            let name = thm
+                .bump_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| mode_used && !s.is_empty())
+                .or_else(|| {
+                    thm.ext_normal_map_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(bname) = name {
+                let br = resolver.resolve(bname, level_name);
+                let enc = match br.dds.as_ref().map(|d| d.format_class) {
+                    Some(DdsFormatClass::Bc2) | Some(DdsFormatClass::Bc3) => {
+                        Some(WorldBumpEncoding::Alpha)
+                    }
+                    Some(DdsFormatClass::Bc5) => Some(WorldBumpEncoding::TwoChannel),
+                    Some(DdsFormatClass::Bc4) => None,
+                    _ => Some(WorldBumpEncoding::Rgb),
+                };
+                if br.exists {
+                    if let (Some(_path), Some(enc)) = (&br.texture_path, enc) {
+                        let norm = normalize_texture_name(bname);
+                        if !norm.is_empty() {
+                            if let Some(&cached) = self.map.get(&norm) {
+                                if let Some(i) = cached {
+                                    out.bump = i;
+                                    out.bump_strength = 1.0;
+                                    out.bump_encoding = enc;
+                                }
+                            } else {
+                                let resolved = self.resolve(root, &norm, textures);
+                                if resolved != self.stub.unwrap_or(u32::MAX) {
+                                    out.bump = resolved;
+                                    out.bump_strength = 1.0;
+                                    out.bump_encoding = enc;
+                                } else {
+                                    // A failed decode leaves the slot off, not
+                                    // the grey base stub.
+                                    out.bump = WORLD_NO_TEXTURE;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.pbr.insert(raw_name.to_owned(), out);
+        out
     }
 }
 
@@ -837,6 +954,7 @@ fn append_spawn_statics(
     bounds: &mut LevelBounds,
     draws: &mut Vec<VisualDrawRef>,
     cull_map: bool,
+    pbr: bool,
     stats: &mut StaticStats,
     report: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -990,6 +1108,7 @@ fn append_spawn_statics(
             ));
         }
         let texture = tc.resolve(root, &key.1, textures);
+        let mat = tc.pbr_of(root, level_name, &key.1, pbr, textures);
         let index_start = mesh.indices.len() as u32;
         mesh.indices.extend_from_slice(indices);
         let batch_index = batches.len() as u16;
@@ -1003,6 +1122,11 @@ fn append_spawn_statics(
             detail_scale: 0.0,
             blend: key.0,
             lightmap_base_uv: false,
+            bump: mat.bump,
+            bump_strength: mat.bump_strength,
+            bump_encoding: mat.bump_encoding,
+            specular: mat.specular,
+            gloss: mat.gloss,
         });
         final_of.insert(key.clone(), (batch_index, index_start));
         stats.batches += 1;
@@ -1229,6 +1353,7 @@ fn append_colliders(
             detail_scale: 0.0,
             blend: WorldBlendMode::Additive,
             lightmap_base_uv: false,
+            ..MaterialBatch::default()
         });
         stats.collider_edges = edges.len();
         stats.collider_triangles = tris;
@@ -1292,7 +1417,8 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, level_name, mesh, textures, batches, bounds, draws, cull_map, &mut stats, report,
+            root, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, &mut stats,
+            report,
         ) {
             log::warn!("statics: {e}");
             report.push(format!("statics: disabled ({e})"));
@@ -1661,6 +1787,7 @@ mod tests {
             crate::level::LoadOptions {
                 statics: false,
                 draw_colliders: false,
+                ..crate::level::LoadOptions::default()
             },
         )
         .expect("factory without statics");
@@ -1670,6 +1797,7 @@ mod tests {
             crate::level::LoadOptions {
                 statics: true,
                 draw_colliders: false,
+                ..crate::level::LoadOptions::default()
             },
         )
         .expect("factory with statics");
@@ -1708,13 +1836,13 @@ mod tests {
         let off = crate::level::load_with_options(
             ROOT,
             Some("labx8"),
-            crate::level::LoadOptions { statics: false, draw_colliders: false },
+            crate::level::LoadOptions { statics: false, ..crate::level::LoadOptions::default() },
         )
         .expect("labx8 without statics");
         let on = crate::level::load_with_options(
             ROOT,
             Some("labx8"),
-            crate::level::LoadOptions { statics: true, draw_colliders: false },
+            crate::level::LoadOptions { statics: true, ..crate::level::LoadOptions::default() },
         )
         .expect("labx8 with statics");
         let added = on.mesh.triangle_count() - off.mesh.triangle_count();
@@ -1736,13 +1864,13 @@ mod tests {
         let off = crate::level::load_with_options(
             ROOT,
             Some("factory"),
-            crate::level::LoadOptions { statics: false, draw_colliders: false },
+            crate::level::LoadOptions { statics: false, ..crate::level::LoadOptions::default() },
         )
         .expect("factory plain");
         let on = crate::level::load_with_options(
             ROOT,
             Some("factory"),
-            crate::level::LoadOptions { statics: false, draw_colliders: true },
+            crate::level::LoadOptions { statics: false, draw_colliders: true, ..crate::level::LoadOptions::default() },
         )
         .expect("factory with colliders");
         assert_eq!(on.batches.len(), off.batches.len() + 1, "one additive collider batch");
