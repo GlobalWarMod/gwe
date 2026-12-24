@@ -1,4 +1,11 @@
-//! Fragment reassembly: reassembles fragmented messages per peer with TTL and count limits.
+//! Fragment reassembly: reassembles fragmented messages per peer with TTL, count and byte
+//! limits.
+//!
+//! The table is bounded by [`TransportConfig::max_reassemblies`] (count) and
+//! [`TransportConfig::max_reassembly_bytes`] (sum of stored fragment bytes). When a new message
+//! would exceed either limit, the oldest incomplete assembly is evicted (its bytes are released
+//! and the eviction is counted so the peer can account it as dropped); this keeps fragmented
+//! traffic flowing instead of letting one peer block reassembly for a whole TTL period.
 
 use std::collections::BTreeMap;
 
@@ -69,13 +76,18 @@ impl Assembly {
 
 /// Per-peer reassembly table. Incomplete assemblies expire after
 /// [`TransportConfig::reassembly_ttl_ms`]; no more than
-/// [`TransportConfig::max_reassemblies`] assemblies may be in progress at once.
+/// [`TransportConfig::max_reassemblies`] assemblies and
+/// [`TransportConfig::max_reassembly_bytes`] bytes may be buffered at once (the oldest assembly is
+/// evicted first when a new one does not fit).
 #[derive(Clone, Debug)]
 pub struct Reassemblies {
     entries: BTreeMap<(u8, u32), Assembly>,
     ttl_ms: u64,
     max_entries: usize,
+    max_bytes: usize,
     max_fragments: usize,
+    total_bytes: usize,
+    evicted: u64,
 }
 
 impl Reassemblies {
@@ -85,7 +97,10 @@ impl Reassemblies {
             entries: BTreeMap::new(),
             ttl_ms: config.reassembly_ttl_ms,
             max_entries: config.max_reassemblies.max(1),
+            max_bytes: config.max_reassembly_bytes.max(MAX_FRAGMENT_PAYLOAD),
             max_fragments: config.max_fragments_clamped(),
+            total_bytes: 0,
+            evicted: 0,
         }
     }
 
@@ -104,7 +119,26 @@ impl Reassemblies {
     /// Total bytes buffered by incomplete assemblies.
     #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        self.entries.values().map(|entry| entry.bytes).sum()
+        self.total_bytes
+    }
+
+    /// Number of assemblies evicted because of the count/byte budget since the last call,
+    /// resetting the counter. The caller accounts them as dropped.
+    pub fn take_evicted(&mut self) -> u64 {
+        std::mem::take(&mut self.evicted)
+    }
+
+    /// Removes the oldest incomplete assembly, if any, and returns its byte count.
+    fn evict_oldest(&mut self) -> Option<usize> {
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, assembly)| assembly.created_ms)
+            .map(|(key, _)| *key)?;
+        let removed = self.entries.remove(&oldest)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        self.evicted += 1;
+        Some(removed.bytes)
     }
 
     /// Feeds one fragment. The key is `(channel, message_id)`; fragments of one message must carry
@@ -121,16 +155,22 @@ impl Reassemblies {
         if frag_count == 0 || frag_count as usize > self.max_fragments || frag_index >= frag_count {
             return ReassemblyOutcome::Rejected;
         }
-        if payload.len() > MAX_FRAGMENT_PAYLOAD {
+        if payload.len() > MAX_FRAGMENT_PAYLOAD || payload.len() > self.max_bytes {
             return ReassemblyOutcome::Rejected;
         }
         let key = (channel.as_u8(), message_id);
         if !self.entries.contains_key(&key) {
-            if self.entries.len() >= self.max_entries {
-                return ReassemblyOutcome::Rejected;
+            // Make room: evict the oldest incomplete assemblies until both budgets fit.
+            while self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(payload.len()) > self.max_bytes
+            {
+                if self.evict_oldest().is_none() {
+                    return ReassemblyOutcome::Rejected;
+                }
             }
             self.entries.insert(key, Assembly::new(frag_count, now_ms));
         }
+        let payload_len = payload.len();
         let complete = {
             let Some(assembly) = self.entries.get_mut(&key) else {
                 return ReassemblyOutcome::Rejected;
@@ -141,12 +181,14 @@ impl Reassemblies {
             if !assembly.insert(frag_index, payload) {
                 return ReassemblyOutcome::Duplicate;
             }
+            self.total_bytes += payload_len;
             assembly.is_complete()
         };
         if complete {
             let Some(assembly) = self.entries.remove(&key) else {
                 return ReassemblyOutcome::Rejected;
             };
+            self.total_bytes = self.total_bytes.saturating_sub(assembly.bytes);
             ReassemblyOutcome::Complete(assembly.assemble())
         } else {
             ReassemblyOutcome::Partial
@@ -159,7 +201,11 @@ impl Reassemblies {
         let before = self.entries.len();
         self.entries
             .retain(|_, assembly| now_ms.saturating_sub(assembly.created_ms) <= ttl);
-        before - self.entries.len()
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.total_bytes = self.entries.values().map(|entry| entry.bytes).sum();
+        }
+        removed
     }
 }
 
@@ -195,6 +241,7 @@ mod tests {
             ReassemblyOutcome::Complete(b"aabbcc".to_vec())
         );
         assert!(table.is_empty());
+        assert_eq!(table.bytes(), 0);
 
         // Different channels with the same message id stay separate.
         assert_eq!(
@@ -210,6 +257,7 @@ mod tests {
             table.insert(Channel::ReliableUnordered, 1, 1, 2, b"z".to_vec(), 1),
             ReassemblyOutcome::Complete(b"xz".to_vec())
         );
+        assert_eq!(table.bytes(), 1);
     }
 
     #[test]
@@ -252,7 +300,7 @@ mod tests {
             ),
             ReassemblyOutcome::Rejected
         );
-        // Limit of concurrent assemblies.
+        // Limit of concurrent assemblies: the oldest (the only) assembly is evicted, not rejected.
         assert_eq!(
             table.insert(Channel::ReliableOrdered, 10, 0, 2, b"a".to_vec(), 0),
             ReassemblyOutcome::Partial
@@ -260,8 +308,46 @@ mod tests {
         assert_eq!(table.len(), 2);
         assert_eq!(
             table.insert(Channel::ReliableOrdered, 11, 0, 2, b"a".to_vec(), 0),
-            ReassemblyOutcome::Rejected
+            ReassemblyOutcome::Partial
         );
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.take_evicted(), 1);
+        assert_eq!(table.take_evicted(), 0);
+    }
+
+    #[test]
+    fn byte_budget_evicts_the_oldest_assembly() {
+        let mut table = table(8, 4, 1000);
+        table.max_bytes = 10;
+        assert_eq!(
+            table.insert(Channel::ReliableUnordered, 1, 0, 2, b"aaaaaa".to_vec(), 10),
+            ReassemblyOutcome::Partial
+        );
+        assert_eq!(table.bytes(), 6);
+        // 6 + 6 > 10 → the oldest assembly (message 1) is evicted, message 2 fits.
+        assert_eq!(
+            table.insert(Channel::ReliableUnordered, 2, 0, 2, b"bbbbbb".to_vec(), 20),
+            ReassemblyOutcome::Partial
+        );
+        assert_eq!(table.take_evicted(), 1);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.bytes(), 6);
+        // Evicted message 1 can no longer complete: its second fragment starts a new assembly.
+        assert_eq!(
+            table.insert(Channel::ReliableUnordered, 1, 1, 2, b"zz".to_vec(), 30),
+            ReassemblyOutcome::Partial
+        );
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.bytes(), 8);
+        // Completing message 2 now completes and releases its bytes.
+        assert_eq!(
+            table.insert(Channel::ReliableUnordered, 2, 1, 2, b"bb".to_vec(), 31),
+            ReassemblyOutcome::Complete(b"bbbbbbbb".to_vec())
+        );
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.bytes(), 2);
+        // The partially re-created message 1 has only fragment 1.
+        assert_eq!(table.take_evicted(), 0);
     }
 
     #[test]
@@ -277,6 +363,7 @@ mod tests {
         );
         assert_eq!(table.expire(120), 1);
         assert_eq!(table.len(), 1);
+        assert_eq!(table.bytes(), 1);
         assert_eq!(table.expire(121), 0);
     }
 }

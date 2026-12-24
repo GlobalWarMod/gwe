@@ -1,26 +1,48 @@
 //! Per-peer protocol state: outgoing frame queue, ack/retransmit/RTT bookkeeping, channel
-//! receive state and timers.
+//! receive state, handshake phase and timers.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 
-use gwe_net::{Channel, PeerId};
+use gwe_net::{Channel, PeerId, TransportError};
 
 use crate::channels::{ChannelRecv, PushOutcome};
 use crate::config::{
-    TransportConfig, MAX_DATAGRAM_LEN, MAX_FRAGMENT_PAYLOAD, MAX_FRAME_PAYLOAD,
+    TransportConfig, FRAGMENT_HEADER_EXTRA, FRAME_HEADER_LEN, MAX_DATAGRAM_LEN,
+    MAX_FRAGMENT_PAYLOAD, MAX_FRAME_PAYLOAD,
 };
 use crate::packet::{self, frame_wire_len, FrameSlice, PacketKind, PacketWriter};
 use crate::reassembly::{Reassemblies, ReassemblyOutcome};
 use crate::socket::DatagramSocket;
-use crate::stats::{Counters, PeerStats};
+use crate::stats::PeerStats;
 
-/// Disconnect reason: no datagrams from the peer within `timeout_ms`.
+/// Disconnect reason: no fresh datagrams from the peer within `timeout_ms`.
 pub const REASON_TIMEOUT: &str = "timeout";
 /// Disconnect reason: a frame exceeded `max_retransmits` without being acknowledged.
 pub const REASON_RETRANSMIT_LIMIT: &str = "retransmit limit";
-/// Disconnect reason: the `ReliableOrdered` reorder buffer overflowed (`max_ordered_messages`).
+/// Disconnect reason: the `ReliableOrdered` reorder buffer overflowed (`max_ordered_messages` or
+/// `max_ordered_bytes`).
 pub const REASON_ORDERED_OVERFLOW: &str = "ordered buffer overflow";
+/// Text of the `TransportError::Other` returned by `send` when the outgoing frame queue (stalled
+/// by `rate_limit_pps`) would exceed `TransportConfig::max_pending_bytes`.
+pub const SEND_QUEUE_FULL: &str = "send queue is full";
+
+/// Half of the `u32` range: distances at or beyond it are not "newer".
+const HALF_RANGE: u32 = 0x8000_0000;
+
+/// Client-side handshake phase of a peer. Server peers are always [`Handshake::Done`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handshake {
+    /// Server-side peer, or a fully handshaken client.
+    Done,
+    /// Client: `Connect` (no tail) is retried every `connect_retry_ms` until a `ConnectAck`
+    /// with a valid assigned peer id arrives.
+    Connecting,
+    /// Client: `ConnectAck { assigned }` arrived; `Connect [assigned]` is retried every
+    /// `connect_retry_ms` (proof of liveness) until the server answers with another
+    /// `ConnectAck`. `Connected` has not been emitted yet.
+    Confirming(u16),
+}
 
 /// Outcome of [`PeerState::poll_timers`].
 pub enum PeerTimer {
@@ -88,14 +110,16 @@ pub struct PeerState {
     pub peer: PeerId,
     /// Remote socket address.
     pub addr: SocketAddr,
-    /// `true` once the handshake completed.
-    pub connected: bool,
+    /// Handshake phase: [`Handshake::Done`] for server peers and connected clients.
+    pub handshake: Handshake,
     /// Next datagram sequence number to assign.
     pub next_packet_seq: u32,
     /// Next per-channel `message_id`.
     next_message_id: [u32; 4],
     /// Frames waiting to be packed into datagrams.
     pending: VecDeque<OutgoingFrame>,
+    /// Wire bytes currently queued in `pending`.
+    pending_bytes: usize,
     /// Reliable frames waiting for acknowledgement, keyed by datagram `seq`.
     in_flight: BTreeMap<u32, SentPacket>,
     /// Highest datagram `seq` received from the peer.
@@ -107,7 +131,7 @@ pub struct PeerState {
     channels: [ChannelRecv; 4],
     /// Fragment reassembly table of this peer.
     reassembly: Reassemblies,
-    /// Time of the last valid datagram received from the peer.
+    /// Time of the last fresh datagram received from the peer.
     pub last_recv_ms: u64,
     /// Time of the last datagram sent to the peer.
     pub last_send_ms: u64,
@@ -125,22 +149,23 @@ pub struct PeerState {
 }
 
 impl PeerState {
-    /// Creates fresh state for `peer` reachable at `addr`. `connected` is `false` for the client
-    /// side of a pending handshake.
+    /// Creates fresh state for `peer` reachable at `addr`. Server-side peers use
+    /// [`Handshake::Done`]; a client starts with [`Handshake::Connecting`].
     pub fn new(
         peer: PeerId,
         addr: SocketAddr,
-        connected: bool,
+        handshake: Handshake,
         now_ms: u64,
         config: &TransportConfig,
     ) -> Self {
         Self {
             peer,
             addr,
-            connected,
+            handshake,
             next_packet_seq: 0,
             next_message_id: [0; 4],
             pending: VecDeque::new(),
+            pending_bytes: 0,
             in_flight: BTreeMap::new(),
             recv_ack: 0,
             recv_ack_bits: 0,
@@ -163,6 +188,11 @@ impl PeerState {
             send_window_start_ms: now_ms,
             send_window_packets: 0,
         }
+    }
+
+    /// `true` when the handshake completed (server peers and connected clients).
+    pub fn is_connected(&self) -> bool {
+        self.handshake == Handshake::Done
     }
 
     /// RTT estimate in milliseconds, `None` until the first acknowledged datagram.
@@ -212,6 +242,10 @@ impl PeerState {
     }
 
     /// Records the arrival of datagram `seq`; returns `true` when it was not seen before.
+    ///
+    /// Uses unsigned wrapping arithmetic only: `seq` is "newer" when
+    /// `seq.wrapping_sub(recv_ack)` lies in `1..0x8000_0000`, and "behind" otherwise (exactly half
+    /// the range away is ambiguous and treated as a duplicate). No input can overflow.
     pub fn observe_seq(&mut self, seq: u32) -> bool {
         if !self.recv_any {
             self.recv_any = true;
@@ -219,24 +253,25 @@ impl PeerState {
             self.recv_ack_bits = 0;
             return true;
         }
-        let diff = seq.wrapping_sub(self.recv_ack) as i32;
-        if diff > 0 {
-            let shift = diff as u32;
-            if shift >= 32 {
-                self.recv_ack_bits = if shift == 32 { 1u32 << 31 } else { 0 };
+        let ahead = seq.wrapping_sub(self.recv_ack);
+        if ahead == 0 {
+            return false;
+        }
+        if ahead < HALF_RANGE {
+            if ahead >= 32 {
+                self.recv_ack_bits = if ahead == 32 { 1u32 << 31 } else { 0 };
             } else {
-                self.recv_ack_bits = (self.recv_ack_bits << shift) | (1u32 << (shift - 1));
+                self.recv_ack_bits = (self.recv_ack_bits << ahead) | (1u32 << (ahead - 1));
             }
             self.recv_ack = seq;
             true
-        } else if diff == 0 {
-            false
         } else {
-            let age = (-diff) as u32;
-            if age > 32 {
+            // Older than (or half the range away from) `recv_ack`.
+            let back = self.recv_ack.wrapping_sub(seq);
+            if back > 32 {
                 return false;
             }
-            let bit = 1u32 << (age - 1);
+            let bit = 1u32 << (back - 1);
             if self.recv_ack_bits & bit != 0 {
                 false
             } else {
@@ -254,12 +289,11 @@ impl PeerState {
         }
         let mut acked: Vec<(u32, u64, bool)> = Vec::new();
         for (&seq, sent) in &self.in_flight {
-            let diff = ack.wrapping_sub(seq) as i32;
-            let is_acked = if diff == 0 {
+            let ahead = ack.wrapping_sub(seq);
+            let is_acked = if ahead == 0 {
                 true
-            } else if diff > 0 {
-                let age = diff as u32;
-                age <= 32 && (ack_bits & (1u32 << (age - 1))) != 0
+            } else if ahead < HALF_RANGE {
+                ahead <= 32 && (ack_bits & (1u32 << (ahead - 1))) != 0
             } else {
                 false
             };
@@ -298,13 +332,13 @@ impl PeerState {
         config.retransmit_ms.max(by_rtt)
     }
 
-    /// Sends a control packet (`Connect`, `ConnectAck`, `KeepAlive`, `Disconnect`).
+    /// Sends a control packet (`Connect`, `ConnectAck`, `KeepAlive`, `Disconnect`) and counts it
+    /// in this peer's statistics (single accounting path).
     pub fn send_control(
         &mut self,
         kind: PacketKind,
         extra: &[u8],
         socket: &mut DatagramSocket,
-        counters: &mut Counters,
         now_ms: u64,
     ) {
         let seq = self.next_packet_seq;
@@ -319,36 +353,64 @@ impl PeerState {
         }
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += len as u64;
-        counters.control_packets_sent += 1;
-        counters.control_bytes_sent += len as u64;
         if !delivered {
-            counters.dropped += 1;
+            self.stats.dropped += 1;
         }
     }
 
     /// Queues one message on `channel` (fragmenting it when it does not fit into one frame) and
     /// flushes the send queue to the socket.
+    ///
+    /// Everything is validated **before** the channel `message_id`, `messages_sent` or the frame
+    /// queue are touched: a message is either fully accepted or rejected without side effects.
+    /// While `rate_limit_pps` paces outgoing datagrams, queued frames are bounded by
+    /// `TransportConfig::max_pending_bytes`; a send that would exceed it fails with
+    /// [`TransportError::Other`] and [`SEND_QUEUE_FULL`].
     pub fn queue_send(
         &mut self,
         channel: Channel,
         payload: &[u8],
         config: &TransportConfig,
         socket: &mut DatagramSocket,
-        counters: &mut Counters,
         now_ms: u64,
-    ) -> Result<(), gwe_net::TransportError> {
+    ) -> Result<(), TransportError> {
         let max = config.max_payload();
         if payload.len() > max {
-            return Err(gwe_net::TransportError::PayloadTooLarge {
+            return Err(TransportError::PayloadTooLarge {
                 len: payload.len(),
                 max,
             });
         }
+        // Plan the frames first: number of fragments and their wire size.
+        let frag_count = if payload.len() <= MAX_FRAME_PAYLOAD {
+            1u16
+        } else {
+            let count = payload.len().div_ceil(MAX_FRAGMENT_PAYLOAD);
+            if count > config.max_fragments_clamped() || count > u16::MAX as usize {
+                return Err(TransportError::PayloadTooLarge {
+                    len: payload.len(),
+                    max,
+                });
+            }
+            count as u16
+        };
+        let wire_cost = if frag_count == 1 {
+            payload.len() + FRAME_HEADER_LEN
+        } else {
+            payload.len() + frag_count as usize * (FRAME_HEADER_LEN + FRAGMENT_HEADER_EXTRA)
+        };
+        let pending_limit = config.max_pending_bytes.max(1);
+        if self.pending_bytes.saturating_add(wire_cost) > pending_limit {
+            return Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()));
+        }
+
+        // Commit: consume the message id and account the message only now.
         let slot = channel.as_u8() as usize;
         let message_id = self.next_message_id[slot];
         self.next_message_id[slot] = message_id.wrapping_add(1);
         self.stats.messages_sent += 1;
-        if payload.len() <= MAX_FRAME_PAYLOAD {
+        self.pending_bytes += wire_cost;
+        if frag_count == 1 {
             self.pending.push_back(OutgoingFrame {
                 channel,
                 message_id,
@@ -358,26 +420,19 @@ impl PeerState {
                 attempts: 0,
             });
         } else {
-            let frag_count = payload.len().div_ceil(MAX_FRAGMENT_PAYLOAD);
-            if frag_count > config.max_fragments_clamped() || frag_count > u16::MAX as usize {
-                return Err(gwe_net::TransportError::PayloadTooLarge {
-                    len: payload.len(),
-                    max,
-                });
-            }
             for (index, chunk) in payload.chunks(MAX_FRAGMENT_PAYLOAD).enumerate() {
                 self.pending.push_back(OutgoingFrame {
                     channel,
                     message_id,
                     frag_index: index as u16,
-                    frag_count: frag_count as u16,
+                    frag_count,
                     payload: chunk.to_vec(),
                     attempts: 0,
                 });
                 self.stats.fragments_sent += 1;
             }
         }
-        self.flush(socket, config, counters, now_ms);
+        self.flush(socket, config, now_ms);
         Ok(())
     }
 
@@ -393,12 +448,13 @@ impl PeerState {
     }
 
     /// Packs pending frames into datagrams (coalescing frames up to [`MAX_DATAGRAM_LEN`]) and
-    /// sends them. Reliable frames are remembered until acknowledged.
+    /// sends them. Reliable frames are remembered until acknowledged. When `rate_limit_pps`
+    /// stops the flush, the remaining frames stay in `pending` (still bounded by
+    /// `max_pending_bytes`) and are retried on the next timer tick.
     pub fn flush(
         &mut self,
         socket: &mut DatagramSocket,
         config: &TransportConfig,
-        counters: &mut Counters,
         now_ms: u64,
     ) {
         if self.pending.is_empty() {
@@ -414,7 +470,7 @@ impl PeerState {
                 .is_some_and(|(writer, _)| writer.len() + front.wire_len() <= MAX_DATAGRAM_LEN);
             if !fits {
                 if let Some((writer, frames)) = current.take() {
-                    self.emit_packet(writer, frames, socket, counters, now_ms);
+                    self.emit_packet(writer, frames, socket, now_ms);
                 }
                 if !self.send_window_allows(config, now_ms) {
                     break;
@@ -424,6 +480,7 @@ impl PeerState {
             let Some(frame) = self.pending.pop_front() else {
                 break;
             };
+            self.pending_bytes = self.pending_bytes.saturating_sub(frame.wire_len());
             let reliable = frame.channel.is_reliable();
             let (writer, frames) = current.as_mut().expect("packet started above");
             writer.push_frame(&frame.as_slice());
@@ -432,7 +489,7 @@ impl PeerState {
             }
         }
         if let Some((writer, frames)) = current.take() {
-            self.emit_packet(writer, frames, socket, counters, now_ms);
+            self.emit_packet(writer, frames, socket, now_ms);
         }
     }
 
@@ -441,7 +498,6 @@ impl PeerState {
         writer: PacketWriter,
         frames: Vec<OutgoingFrame>,
         socket: &mut DatagramSocket,
-        counters: &mut Counters,
         now_ms: u64,
     ) {
         let seq = self.next_packet_seq;
@@ -459,7 +515,7 @@ impl PeerState {
             self.stats.retransmits += 1;
         }
         if !delivered {
-            counters.dropped += 1;
+            self.stats.dropped += 1;
         }
         if !frames.is_empty() {
             self.in_flight.insert(
@@ -474,15 +530,14 @@ impl PeerState {
     }
 
     /// Runs per-peer timers and then flushes whatever was queued:
-    /// 1. timeout (`timeout_ms` without any datagram from the peer);
+    /// 1. timeout (`timeout_ms` without any fresh datagram from the peer);
     /// 2. retransmission of unacknowledged frames older than the effective interval;
-    /// 3. `Connect` retry (client before the handshake) or keep-alive (`heartbeat_ms` without
-    ///    sending anything).
+    /// 3. handshake retries (`Connect` in [`Handshake::Connecting`], `Connect [assigned]` in
+    ///    [`Handshake::Confirming`]) or keep-alive (`heartbeat_ms` without sending anything).
     pub fn poll_timers(
         &mut self,
         socket: &mut DatagramSocket,
         config: &TransportConfig,
-        counters: &mut Counters,
         now_ms: u64,
     ) -> PeerTimer {
         if now_ms.saturating_sub(self.last_recv_ms) > config.timeout_ms {
@@ -505,27 +560,59 @@ impl PeerState {
                     return PeerTimer::Disconnect(REASON_RETRANSMIT_LIMIT);
                 }
                 frame.attempts += 1;
+                self.pending_bytes = self.pending_bytes.saturating_add(frame.wire_len());
                 self.pending.push_front(frame);
             }
         }
 
-        if !self.connected {
-            if now_ms.saturating_sub(self.last_handshake_ms) >= config.connect_retry_ms {
-                self.send_control(PacketKind::Connect, &[], socket, counters, now_ms);
+        match self.handshake {
+            Handshake::Connecting => {
+                if now_ms.saturating_sub(self.last_handshake_ms) >= config.connect_retry_ms {
+                    self.send_control(PacketKind::Connect, &[], socket, now_ms);
+                }
             }
-        } else if self.ack_due || now_ms.saturating_sub(self.last_send_ms) >= config.heartbeat_ms {
-            // Acknowledge received datagrams promptly (even when there is nothing to send) or
-            // refresh the peer's keep-alive timer when the link is idle.
-            self.send_control(PacketKind::KeepAlive, &[], socket, counters, now_ms);
+            Handshake::Confirming(assigned) => {
+                if now_ms.saturating_sub(self.last_handshake_ms) >= config.connect_retry_ms {
+                    self.send_control(
+                        PacketKind::Connect,
+                        &assigned.to_le_bytes(),
+                        socket,
+                        now_ms,
+                    );
+                }
+            }
+            Handshake::Done => {
+                if self.ack_due || now_ms.saturating_sub(self.last_send_ms) >= config.heartbeat_ms
+                {
+                    // Acknowledge received data promptly (even when there is nothing to send) or
+                    // refresh the peer's keep-alive timer when the link is idle.
+                    self.send_control(PacketKind::KeepAlive, &[], socket, now_ms);
+                }
+            }
         }
 
-        self.flush(socket, config, counters, now_ms);
+        self.flush(socket, config, now_ms);
         PeerTimer::None
     }
 
     /// Processes the frames of a fresh (not duplicate) Data datagram and appends delivered
-    /// messages to `out`. Returns `Err(reason)` when the peer must be disconnected.
+    /// messages to `out`. Returns `Err(reason)` when the peer must be disconnected; messages
+    /// already appended to `out` before the error stay appended and keep matching `messages_recv`.
     pub fn handle_frames(
+        &mut self,
+        frames: &[FrameSlice<'_>],
+        config: &TransportConfig,
+        now_ms: u64,
+        out: &mut Vec<(Channel, Vec<u8>)>,
+    ) -> Result<(), &'static str> {
+        let result = self.handle_frames_inner(frames, config, now_ms, out);
+        // Reassembly evictions release memory for other messages; account them as dropped.
+        let evicted = self.reassembly.take_evicted();
+        self.stats.dropped += evicted;
+        result
+    }
+
+    fn handle_frames_inner(
         &mut self,
         frames: &[FrameSlice<'_>],
         config: &TransportConfig,
@@ -591,6 +678,7 @@ impl PeerState {
             payload,
             &mut ready,
             config.max_ordered_messages,
+            config.max_ordered_bytes,
         );
         match outcome {
             PushOutcome::Duplicate | PushOutcome::Stale => {
@@ -623,7 +711,11 @@ mod tests {
     }
 
     fn peer_state(config: &TransportConfig) -> PeerState {
-        PeerState::new(PeerId::FIRST_CLIENT, addr(), true, 0, config)
+        PeerState::new(PeerId::FIRST_CLIENT, addr(), Handshake::Done, 0, config)
+    }
+
+    fn client_state(config: &TransportConfig) -> PeerState {
+        PeerState::new(PeerId::SERVER, addr(), Handshake::Connecting, 0, config)
     }
 
     #[test]
@@ -653,6 +745,71 @@ mod tests {
         assert_eq!(peer.recv_ack_bits, 0);
         assert!(peer.observe_seq(200 - 32));
         assert_eq!(peer.recv_ack_bits, 1 << 31);
+    }
+
+    #[test]
+    fn observe_seq_edge_values_do_not_panic() {
+        let config = TransportConfig::default();
+        let mut peer = peer_state(&config);
+        assert!(peer.observe_seq(0));
+        // Exactly half the range ahead/behind: ambiguous → duplicate, no overflow.
+        assert!(!peer.observe_seq(0x8000_0000));
+        assert_eq!((peer.recv_ack, peer.recv_ack_bits), (0, 0));
+        // Largest unambiguous "newer" step.
+        assert!(peer.observe_seq(0x7FFF_FFFF));
+        assert_eq!(peer.recv_ack, 0x7FFF_FFFF);
+        // 0 is now exactly half the range behind → not acknowledged, no panic.
+        assert!(!peer.observe_seq(0));
+        // An old packet just inside the window still sets its bit.
+        assert!(peer.observe_seq(0x7FFF_FFFF - 31));
+        assert_eq!(peer.recv_ack_bits, 1 << 30);
+        // Wrap boundary: next seq wraps to 0 and is accepted.
+        assert!(peer.observe_seq(0xFFFF_FFFE));
+        assert_eq!(peer.recv_ack, 0xFFFF_FFFE);
+        assert!(peer.observe_seq(0));
+        assert_eq!(peer.recv_ack, 0);
+        // 0x8000_0000 away from 0 again → duplicate, never a panic.
+        assert!(!peer.observe_seq(0x8000_0000));
+        assert!(peer.observe_seq(0xFFFF_FFFF));
+        assert_eq!(peer.recv_ack, 0);
+        assert_eq!(peer.recv_ack_bits, 0b11);
+    }
+
+    #[test]
+    fn apply_ack_edge_values_do_not_panic() {
+        let config = TransportConfig::default();
+        let mut peer = peer_state(&config);
+        let frame = |id: u32| OutgoingFrame {
+            channel: Channel::ReliableOrdered,
+            message_id: id,
+            frag_index: 0,
+            frag_count: 1,
+            payload: b"x".to_vec(),
+            attempts: 0,
+        };
+        for seq in [0u32, 1, 0x8000_0000, 0xFFFF_FFFF] {
+            peer.in_flight.insert(
+                seq,
+                SentPacket {
+                    sent_at_ms: 0,
+                    retransmitted: false,
+                    frames: vec![frame(seq)],
+                },
+            );
+        }
+        // ack == 1 confirms seq 1 and seq 0 (bit 0); 0x8000_0000 and 0xFFFF_FFFF stay in flight.
+        peer.apply_ack(1, 0b1, 10);
+        assert_eq!(peer.in_flight_frames(), 2);
+        assert!(peer.in_flight.contains_key(&0x8000_0000));
+        assert!(peer.in_flight.contains_key(&0xFFFF_FFFF));
+        // Half-range away from 0x8000_0000: ack 0x8000_0000 confirms only that packet, the
+        // wrapped 0xFFFF_FFFF stays in flight.
+        peer.apply_ack(0x8000_0000, 0, 20);
+        assert_eq!(peer.in_flight_frames(), 1);
+        assert!(peer.in_flight.contains_key(&0xFFFF_FFFF));
+        // Wrapped ack confirms 0xFFFF_FFFF with bit 0 (seq 0xFFFF_FFFE was never sent).
+        peer.apply_ack(0, 0b1, 30);
+        assert_eq!(peer.in_flight_frames(), 0);
     }
 
     #[test]
@@ -749,5 +906,99 @@ mod tests {
         assert!(!peer.allow_incoming(999, 5));
         assert!(peer.allow_incoming(1_000, 5));
         assert!(peer.allow_incoming(0, 0), "limit 0 disables the check");
+    }
+
+    #[test]
+    fn oversized_payload_is_rejected_before_consuming_the_message_id() {
+        let config = TransportConfig::new()
+            .with_timeouts(20, 100, 5000)
+            .with_max_fragments(2);
+        let mut peer = peer_state(&config);
+        let mut socket =
+            DatagramSocket::bind("127.0.0.1:0", crate::config::LinkFaults::new()).unwrap();
+        let max = config.max_payload();
+        let oversized = vec![0u8; max + 1];
+        assert_eq!(
+            peer.queue_send(Channel::ReliableOrdered, &oversized, &config, &mut socket, 0),
+            Err(TransportError::PayloadTooLarge { len: max + 1, max })
+        );
+        assert_eq!(peer.next_message_id, [0; 4]);
+        assert_eq!(peer.stats.messages_sent, 0);
+        assert!(peer.pending.is_empty());
+        assert_eq!(peer.pending_bytes, 0);
+
+        // A valid message gets id 0 and its frames.
+        let ok = vec![7u8; max];
+        peer.queue_send(Channel::ReliableOrdered, &ok, &config, &mut socket, 0)
+            .unwrap();
+        assert_eq!(peer.next_message_id[Channel::ReliableOrdered.as_u8() as usize], 1);
+        assert_eq!(peer.stats.messages_sent, 1);
+        assert_eq!(
+            peer.stats.fragments_sent,
+            2,
+            "a max-size message is exactly two fragments"
+        );
+    }
+
+    #[test]
+    fn send_queue_is_bounded_when_rate_limited() {
+        let mut config = TransportConfig::new().with_timeouts(20, 100, 5000);
+        config.rate_limit_pps = 1;
+        config.max_pending_bytes = 40;
+        let mut peer = peer_state(&config);
+        let mut socket = DatagramSocket::bind("127.0.0.1:0", crate::config::LinkFaults::new()).unwrap();
+        // Same-millisecond sends: the rate window allows exactly one datagram per second.
+        // payload of 10 bytes → frame wire cost 18 bytes.
+        peer.queue_send(Channel::Unreliable, &[1u8; 10], &config, &mut socket, 0)
+            .unwrap();
+        assert_eq!(peer.pending_bytes, 0, "the first datagram is sent immediately");
+        peer.queue_send(Channel::Unreliable, &[2u8; 10], &config, &mut socket, 0)
+            .unwrap();
+        assert_eq!(peer.pending_bytes, 18, "rate limited: frame stays queued");
+        peer.queue_send(Channel::Unreliable, &[3u8; 10], &config, &mut socket, 0)
+            .unwrap();
+        assert_eq!(peer.pending_bytes, 36);
+        // 36 + 18 > 40 → backpressure, no state change.
+        let before_messages = peer.stats.messages_sent;
+        let before_pending = peer.stats.packets_sent;
+        assert_eq!(
+            peer.queue_send(Channel::Unreliable, &[4u8; 10], &config, &mut socket, 0),
+            Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()))
+        );
+        assert_eq!(peer.stats.messages_sent, before_messages);
+        assert_eq!(peer.stats.packets_sent, before_pending);
+        assert_eq!(peer.pending_bytes, 36);
+        assert_eq!(peer.pending.len(), 2);
+
+        // After the rate window rolls over the queued frames are flushed by the timers.
+        peer.poll_timers(&mut socket, &config, 1_000);
+        assert_eq!(peer.pending_bytes, 0);
+        assert_eq!(peer.pending.len(), 0);
+        assert_eq!(peer.stats.packets_sent, 3);
+    }
+
+    #[test]
+    fn handshake_phases_drive_the_retry_kind() {
+        let mut config = TransportConfig::new().with_timeouts(20, 50, 5000);
+        config.connect_retry_ms = 10;
+        let mut peer = client_state(&config);
+        assert!(!peer.is_connected());
+        let mut socket = DatagramSocket::bind("127.0.0.1:0", crate::config::LinkFaults::new()).unwrap();
+        // Connecting: sends Connect at t=10; Confirming: sends Connect with the assigned id.
+        peer.poll_timers(&mut socket, &config, 10);
+        assert_eq!(peer.handshake, Handshake::Connecting);
+        assert_eq!(peer.stats.packets_sent, 1);
+        peer.handshake = Handshake::Confirming(7);
+        peer.last_recv_ms = 10;
+        peer.poll_timers(&mut socket, &config, 20);
+        assert_eq!(peer.stats.packets_sent, 2);
+        assert_eq!(peer.handshake, Handshake::Confirming(7));
+        // Done: keep-alive is used instead of Connect.
+        peer.handshake = Handshake::Done;
+        peer.last_recv_ms = 20;
+        peer.last_send_ms = 20;
+        peer.poll_timers(&mut socket, &config, 70);
+        assert_eq!(peer.stats.packets_sent, 3);
+        assert!(peer.is_connected());
     }
 }

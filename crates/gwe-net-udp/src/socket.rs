@@ -1,10 +1,13 @@
 //! Datagram socket: non-blocking UDP I/O plus optional deterministic fault simulation.
 //!
-//! The socket is always bound non-blocking ([`std::net::UdpSocket::set_nonblocking`]); [`recv`]
-//! never blocks and [`DatagramSocket::send`] may delay/duplicate/drop a datagram when
-//! [`crate::LinkFaults`] is configured (tests and demos only; the default link is clean).
-//!
-//! [`recv`]: DatagramSocket::recv
+//! The socket is always bound non-blocking ([`std::net::UdpSocket::set_nonblocking`]);
+//! [`DatagramSocket::recv`] never blocks. It retries on `Interrupted` internally and reports
+//! `WouldBlock`/`TimedOut` as [`RecvOutcome::Pending`] and every other socket error as
+//! [`RecvOutcome::Error`], so the caller can keep draining the socket instead of aborting the
+//! receive loop on a transient error (on Windows an ICMP port-unreachable from an earlier send
+//! surfaces as `ConnectionReset` on the next receive). [`DatagramSocket::send`] may
+//! delay/duplicate/drop a datagram when [`crate::LinkFaults`] is configured (tests and demos
+//! only; the default link is clean).
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -18,6 +21,27 @@ struct DelayedDatagram {
     deliver_at_ms: u64,
     addr: SocketAddr,
     bytes: Vec<u8>,
+}
+
+/// Outcome of one non-blocking [`DatagramSocket::recv`] attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvOutcome {
+    /// A datagram was read into the caller's buffer.
+    Datagram {
+        /// Number of bytes copied into the buffer.
+        len: usize,
+        /// Source address.
+        from: SocketAddr,
+    },
+    /// Nothing is available right now (`WouldBlock` / `TimedOut`): the receive loop should stop.
+    Pending,
+    /// A transient socket error (for example `ConnectionReset` caused by an ICMP error of an
+    /// earlier send). The error is reported so the caller can count it; the receive loop may
+    /// continue with the next datagram.
+    Error {
+        /// Error kind reported by the operating system.
+        kind: ErrorKind,
+    },
 }
 
 /// Non-blocking UDP socket wrapper with optional simulated faults.
@@ -127,23 +151,21 @@ impl DatagramSocket {
         self.delayed = pending;
     }
 
-    /// Non-blocking receive: returns `None` when nothing is queued (or the readiness probe was
-    /// interrupted/reset by a previous ICMP error).
-    pub fn recv(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
-        match self.socket.recv_from(buf) {
-            Ok(received) => Some(received),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::WouldBlock
-                        | ErrorKind::TimedOut
-                        | ErrorKind::Interrupted
-                        | ErrorKind::ConnectionReset
-                ) =>
-            {
-                None
+    /// Non-blocking receive.
+    ///
+    /// `Interrupted` is retried internally; `WouldBlock` / `TimedOut` produce
+    /// [`RecvOutcome::Pending`]; every other error is returned as [`RecvOutcome::Error`] (the
+    /// caller counts it and may keep receiving).
+    pub fn recv(&self, buf: &mut [u8]) -> RecvOutcome {
+        loop {
+            match self.socket.recv_from(buf) {
+                Ok((len, from)) => return RecvOutcome::Datagram { len, from },
+                Err(err) => match err.kind() {
+                    ErrorKind::Interrupted => continue,
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut => return RecvOutcome::Pending,
+                    kind => return RecvOutcome::Error { kind },
+                },
             }
-            Err(_) => None,
         }
     }
 }
@@ -161,6 +183,17 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn pending(outcome: RecvOutcome) -> bool {
+        matches!(outcome, RecvOutcome::Pending)
+    }
+
+    fn datagram(outcome: RecvOutcome) -> Option<(usize, SocketAddr)> {
+        match outcome {
+            RecvOutcome::Datagram { len, from } => Some((len, from)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn bind_to_ephemeral_port_and_send_between_two_sockets() {
         let mut a = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
@@ -170,7 +203,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let mut received = None;
         for _ in 0..100 {
-            if let Some(packet) = b.recv(&mut buf) {
+            if let Some(packet) = datagram(b.recv(&mut buf)) {
                 received = Some(packet);
                 break;
             }
@@ -179,7 +212,7 @@ mod tests {
         let (len, from) = received.expect("datagram must arrive on loopback");
         assert_eq!(&buf[..len], b"ping");
         assert_eq!(from, a.local_addr());
-        assert!(b.recv(&mut buf).is_none(), "recv must not block");
+        assert!(pending(b.recv(&mut buf)), "recv must not block when empty");
     }
 
     #[test]
@@ -209,11 +242,11 @@ mod tests {
         let b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
         assert!(a.send(b.local_addr(), b"late".to_vec(), 10));
         let mut buf = [0u8; 64];
-        assert!(b.recv(&mut buf).is_none(), "must be held by the simulated link");
+        assert!(pending(b.recv(&mut buf)), "must be held by the simulated link");
         a.flush_delayed(49);
-        assert!(b.recv(&mut buf).is_none(), "not due yet");
+        assert!(pending(b.recv(&mut buf)), "not due yet");
         a.flush_delayed(50);
-        let (len, _) = b.recv(&mut buf).expect("due datagram must be sent");
+        let (len, _) = datagram(b.recv(&mut buf)).expect("due datagram must be sent");
         assert_eq!(&buf[..len], b"late");
     }
 
@@ -229,7 +262,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let mut first = None;
         for _ in 0..100 {
-            if let Some(packet) = b.recv(&mut buf) {
+            if let Some(packet) = datagram(b.recv(&mut buf)) {
                 first = Some(packet);
                 break;
             }
@@ -237,8 +270,39 @@ mod tests {
         }
         assert!(first.is_some());
         a.flush_delayed(10_000);
-        let second = b.recv(&mut buf).expect("duplicate copy must be sent");
+        let second = datagram(b.recv(&mut buf)).expect("duplicate copy must be sent");
         assert_eq!(&buf[..second.0], b"dup");
+    }
+
+    #[test]
+    fn socket_stays_usable_after_icmp_errors() {
+        // Sending to a closed loopback port makes Windows deliver an ICMP error as a
+        // `ConnectionReset` on the next receive. The socket must report it via `RecvOutcome`
+        // and stay usable for normal traffic afterwards.
+        let mut a = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        let mut b = DatagramSocket::bind("127.0.0.1:0", LinkFaults::new()).unwrap();
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let mut buf = [0u8; 64];
+        for _ in 0..5 {
+            let _ = a.send(dead_addr, b"icmp".to_vec(), 0);
+            for _ in 0..10 {
+                let _ = a.recv(&mut buf);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(b.send(a.local_addr(), b"alive".to_vec(), 0));
+        let mut got = None;
+        for _ in 0..100 {
+            if let RecvOutcome::Datagram { len, .. } = a.recv(&mut buf) {
+                got = Some(len);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let len = got.expect("socket must stay usable after transient receive errors");
+        assert_eq!(&buf[..len], b"alive");
     }
 
     #[test]

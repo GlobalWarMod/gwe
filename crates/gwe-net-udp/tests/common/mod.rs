@@ -225,3 +225,135 @@ pub fn until_quiet2(
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wire-level helpers for hostile / hand-crafted datagram tests.
+// ---------------------------------------------------------------------------------------------
+
+/// Builds a raw packet header (18 bytes) by hand.
+pub fn raw_header(kind: u8, seq: u32, frame_count: u16) -> Vec<u8> {
+    let mut buf = vec![0u8; 18];
+    buf[0] = b'G';
+    buf[1] = b'W';
+    buf[2] = 1;
+    buf[3] = kind & 0x0F;
+    buf[4..8].copy_from_slice(&seq.to_le_bytes());
+    buf[16..18].copy_from_slice(&frame_count.to_le_bytes());
+    buf
+}
+
+/// Builds one raw frame: channel, flags, message id, optional fragment header, length, payload.
+pub fn raw_frame(
+    channel: u8,
+    flags: u8,
+    message_id: u32,
+    frag_index: u16,
+    frag_count: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(channel);
+    buf.push(flags);
+    buf.extend_from_slice(&message_id.to_le_bytes());
+    if flags & 0x01 != 0 {
+        buf.extend_from_slice(&frag_index.to_le_bytes());
+        buf.extend_from_slice(&frag_count.to_le_bytes());
+    }
+    buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+/// Builds a Data packet (kind 0) carrying `frames`.
+pub fn raw_data(seq: u32, frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf = raw_header(0, seq, frames.len() as u16);
+    for frame in frames {
+        buf.extend_from_slice(frame);
+    }
+    buf
+}
+
+/// Sends a datagram from a raw socket (errors ignored).
+pub fn send_raw(socket: &std::net::UdpSocket, target: &str, bytes: &[u8]) {
+    let address: std::net::SocketAddr = target.parse().expect("target address");
+    let _ = socket.send_to(bytes, address);
+}
+
+/// Sends a raw `Connect []` from `socket`, pumps `server` and waits for the `ConnectAck`;
+/// returns `(assigned peer id, ack seq)`. Drained server events are appended to `events`.
+/// The socket is switched to non-blocking mode.
+pub fn raw_connect(
+    server: &mut UdpTransport,
+    socket: &std::net::UdpSocket,
+    target: &str,
+    connect_seq: u32,
+    events: &mut Vec<NetEvent>,
+) -> (u16, u32) {
+    socket.set_nonblocking(true).expect("nonblocking raw socket");
+    send_raw(socket, target, &raw_header(1, connect_seq, 0));
+    let started = Instant::now();
+    let mut buf = [0u8; 128];
+    loop {
+        server.poll(events);
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) => {
+                if len >= 20 && &buf[0..2] == b"GW" && buf[3] & 0x0F == 2 {
+                    let ack_seq = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let assigned = u16::from_le_bytes([buf[18], buf[19]]);
+                    return (assigned, ack_seq);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("raw recv failed: {err}"),
+        }
+        assert!(
+            started.elapsed().as_millis() < 1000,
+            "no ConnectAck within 1 s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Full client-side handshake over a raw socket, pumping `server`: `Connect []` (seq 0) → wait
+/// `ConnectAck` → `Connect [assigned]` confirmation (seq 1) → wait for the server's `Connected`
+/// event (appended to `events`). Returns the assigned peer id. After this the server's `recv_ack`
+/// for the peer is 1, so the next Data datagram should use seq 2.
+pub fn raw_handshake(
+    server: &mut UdpTransport,
+    socket: &std::net::UdpSocket,
+    target: &str,
+    events: &mut Vec<NetEvent>,
+) -> u16 {
+    let (assigned, _ack_seq) = raw_connect(server, socket, target, 0, events);
+    let mut confirm = raw_header(1, 1, 0);
+    confirm.extend_from_slice(&assigned.to_le_bytes());
+    send_raw(socket, target, &confirm);
+    let started = Instant::now();
+    while !events
+        .iter()
+        .any(|event| matches!(event, NetEvent::Connected { .. }))
+    {
+        server.poll(events);
+        if events
+            .iter()
+            .any(|event| matches!(event, NetEvent::Connected { .. }))
+        {
+            break;
+        }
+        assert!(
+            started.elapsed().as_millis() < 1000,
+            "server did not promote the peer within 1 s"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assigned
+}
+
+/// Pumps `server` once (with a tiny sleep beforehand so the datagram has arrived) and returns
+/// the drained events.
+pub fn poll_after(server: &mut UdpTransport, wait_ms: u64) -> Vec<NetEvent> {
+    std::thread::sleep(Duration::from_millis(wait_ms));
+    let mut events = Vec::new();
+    server.poll(&mut events);
+    events
+}

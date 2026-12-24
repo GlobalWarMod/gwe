@@ -35,6 +35,8 @@ pub const DEFAULT_MAX_PEERS: usize = 64;
 pub const DEFAULT_MAX_FRAGMENTS: usize = 32;
 /// Default maximum number of concurrent fragment reassemblies per peer.
 pub const DEFAULT_MAX_REASSEMBLIES: usize = 16;
+/// Default byte budget of incomplete fragment reassemblies per peer (`512 KiB`).
+pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 512 * 1024;
 /// Default lifetime of an incomplete reassembly, in milliseconds.
 pub const DEFAULT_REASSEMBLY_TTL_MS: u64 = 5_000;
 /// Default base retransmit interval, in milliseconds.
@@ -49,7 +51,18 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_CONNECT_RETRY_MS: u64 = 100;
 /// Default limit of messages buffered out of order on a `ReliableOrdered` channel.
 pub const DEFAULT_MAX_ORDERED_MESSAGES: usize = 1024;
-/// Default receive rate limit per peer, packets per second (`0` disables the limit).
+/// Default byte budget of the `ReliableOrdered` reorder buffer per peer (`512 KiB`).
+pub const DEFAULT_MAX_ORDERED_BYTES: usize = 512 * 1024;
+/// Default byte budget of the outgoing frame queue per peer (`256 KiB`).
+pub const DEFAULT_MAX_PENDING_BYTES: usize = 256 * 1024;
+/// Default maximum number of half-open (not yet confirmed) `Connect` handshakes on a server.
+pub const DEFAULT_MAX_HALF_OPEN: usize = 8;
+/// Default lifetime of a half-open handshake entry, in milliseconds.
+pub const DEFAULT_HALF_OPEN_TIMEOUT_MS: u64 = 1_000;
+/// Default global limit of new `Connect` handshakes accepted per second on a server
+/// (`0` disables the limit).
+pub const DEFAULT_CONNECT_RATE_LIMIT_PPS: u32 = 32;
+/// Default per-peer rate limit, packets per second (`0` disables the limit).
 pub const DEFAULT_RATE_LIMIT_PPS: u32 = 0;
 /// Default delay of a duplicated datagram produced by [`LinkFaults::duplicate`], in milliseconds.
 pub const DEFAULT_DUPLICATE_DELAY_MS: u32 = 10;
@@ -138,7 +151,10 @@ fn clamp01(value: f32) -> f32 {
 /// Limits, timers and simulated faults of a [`crate::UdpTransport`].
 ///
 /// The defaults are tuned for a 60 Hz listen server on a LAN/WAN: 100 ms base retransmit, 500 ms
-/// keep-alive, 5 s peer timeout, up to 64 connected clients, up to 37 440-byte messages.
+/// keep-alive, 5 s peer timeout, up to 64 connected clients, up to 37 440-byte messages, 512 KiB
+/// out-of-order and reassembly budgets per peer, 256 KiB outgoing queue per peer, and a
+/// half-open handshake cap of 8 entries refreshed within 1 s at no more than 32 new `Connect`
+/// handshakes per second.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportConfig {
     /// Maximum number of connected peers on a server (`1..=MAX_CLIENTS`, default 64).
@@ -148,6 +164,9 @@ pub struct TransportConfig {
     pub max_fragments: usize,
     /// Maximum number of concurrent fragment reassemblies per peer (default 16).
     pub max_reassemblies: usize,
+    /// Byte budget of incomplete fragment reassemblies per peer (default 512 KiB). When a new
+    /// fragment would exceed either limit, the oldest incomplete assembly is evicted.
+    pub max_reassembly_bytes: usize,
     /// Lifetime of an incomplete reassembly, in milliseconds (default 5000).
     pub reassembly_ttl_ms: u64,
     /// Base retransmit interval of unacknowledged reliable frames, in milliseconds (default 100).
@@ -157,15 +176,37 @@ pub struct TransportConfig {
     pub max_retransmits: u32,
     /// Keep-alive interval, in milliseconds (default 500).
     pub heartbeat_ms: u64,
-    /// Peer timeout: no datagrams received for this long → `Disconnected { reason: "timeout" }`
-    /// (default 5000).
+    /// Peer timeout: no fresh datagrams received for this long → `Disconnected { reason: "timeout" }`
+    /// (default 5000). Duplicate/stale datagrams do not refresh it.
     pub timeout_ms: u64,
     /// Connect handshake retry interval of a client, in milliseconds (default 100).
     pub connect_retry_ms: u64,
     /// Limit of messages buffered out of order on a `ReliableOrdered` channel (default 1024).
     pub max_ordered_messages: usize,
-    /// Per-peer receive rate limit, packets per second (`0` = disabled, default 0).
+    /// Byte budget of the `ReliableOrdered` reorder buffer per peer (default 512 KiB). Exceeding
+    /// either this or [`TransportConfig::max_ordered_messages`] disconnects the peer with
+    /// `reason: "ordered buffer overflow"`.
+    pub max_ordered_bytes: usize,
+    /// Byte budget of the outgoing frame queue per peer (default 256 KiB, wire bytes). While
+    /// `rate_limit_pps` paces outgoing datagrams, further sends that would exceed this budget
+    /// fail with [`crate::SEND_QUEUE_FULL`] (`TransportError::Other`).
+    pub max_pending_bytes: usize,
+    /// Per-peer packet rate, packets per second (`0` = disabled, default 0). Applies to **both
+    /// directions**: incoming datagrams above the limit are dropped (counted, the peer stays
+    /// connected) and outgoing datagrams are paced (excess frames stay queued, bounded by
+    /// [`TransportConfig::max_pending_bytes`]).
     pub rate_limit_pps: u32,
+    /// Maximum number of half-open server handshakes (addresses that sent `Connect` and got a
+    /// `ConnectAck`, but have not yet confirmed the assigned id). Default 8, clamped to
+    /// `max_peers`. When full, new `Connect` requests are dropped.
+    pub max_half_open: usize,
+    /// Lifetime of a half-open server handshake entry, in milliseconds (default 1000): entries
+    /// that are not confirmed (or refreshed by a repeated `Connect`) within this time are
+    /// discarded without emitting `Connected`.
+    pub half_open_timeout_ms: u64,
+    /// Global limit of **new** server handshakes accepted per second (`0` = disabled, default
+    /// 32). Repeated `Connect` datagrams for an existing half-open entry do not consume budget.
+    pub connect_rate_limit_pps: u32,
     /// Simulated outgoing link faults (default: clean link).
     pub faults: LinkFaults,
 }
@@ -176,6 +217,7 @@ impl Default for TransportConfig {
             max_peers: DEFAULT_MAX_PEERS,
             max_fragments: DEFAULT_MAX_FRAGMENTS,
             max_reassemblies: DEFAULT_MAX_REASSEMBLIES,
+            max_reassembly_bytes: DEFAULT_MAX_REASSEMBLY_BYTES,
             reassembly_ttl_ms: DEFAULT_REASSEMBLY_TTL_MS,
             retransmit_ms: DEFAULT_RETRANSMIT_MS,
             max_retransmits: DEFAULT_MAX_RETRANSMITS,
@@ -183,7 +225,12 @@ impl Default for TransportConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             connect_retry_ms: DEFAULT_CONNECT_RETRY_MS,
             max_ordered_messages: DEFAULT_MAX_ORDERED_MESSAGES,
+            max_ordered_bytes: DEFAULT_MAX_ORDERED_BYTES,
+            max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
             rate_limit_pps: DEFAULT_RATE_LIMIT_PPS,
+            max_half_open: DEFAULT_MAX_HALF_OPEN,
+            half_open_timeout_ms: DEFAULT_HALF_OPEN_TIMEOUT_MS,
+            connect_rate_limit_pps: DEFAULT_CONNECT_RATE_LIMIT_PPS,
             faults: LinkFaults::default(),
         }
     }
@@ -215,7 +262,8 @@ impl TransportConfig {
         self
     }
 
-    /// Sets the per-peer receive rate limit, packets per second (`0` disables it).
+    /// Sets the per-peer rate limit, packets per second (`0` disables it). Applies to incoming
+    /// drops and outgoing pacing alike.
     pub fn with_rate_limit_pps(mut self, rate_limit_pps: u32) -> Self {
         self.rate_limit_pps = rate_limit_pps;
         self
@@ -224,6 +272,24 @@ impl TransportConfig {
     /// Sets the maximum number of retransmission attempts of one frame.
     pub fn with_max_retransmits(mut self, max_retransmits: u32) -> Self {
         self.max_retransmits = max_retransmits;
+        self
+    }
+
+    /// Sets the byte budget of the `ReliableOrdered` reorder buffer per peer.
+    pub fn with_max_ordered_bytes(mut self, max_ordered_bytes: usize) -> Self {
+        self.max_ordered_bytes = max_ordered_bytes;
+        self
+    }
+
+    /// Sets the byte budget of incomplete fragment reassemblies per peer.
+    pub fn with_max_reassembly_bytes(mut self, max_reassembly_bytes: usize) -> Self {
+        self.max_reassembly_bytes = max_reassembly_bytes;
+        self
+    }
+
+    /// Sets the byte budget of the outgoing frame queue per peer.
+    pub fn with_max_pending_bytes(mut self, max_pending_bytes: usize) -> Self {
+        self.max_pending_bytes = max_pending_bytes;
         self
     }
 
@@ -241,6 +307,11 @@ impl TransportConfig {
     /// Maximum number of connected peers, clamped to `1..=MAX_CLIENTS`.
     pub fn max_peers_clamped(&self) -> usize {
         self.max_peers.clamp(1, MAX_CLIENTS as usize)
+    }
+
+    /// Maximum number of half-open handshakes, clamped to `1..=max_peers_clamped()`.
+    pub fn max_half_open_clamped(&self) -> usize {
+        self.max_half_open.clamp(1, self.max_peers_clamped())
     }
 
     /// Maximum message payload accepted by [`gwe_net::Transport::send`], in bytes:
@@ -278,25 +349,46 @@ mod tests {
         assert_eq!(config.heartbeat_ms, 500);
         assert_eq!(config.timeout_ms, 5000);
         assert_eq!(config.rate_limit_pps, 0);
+        assert_eq!(config.max_ordered_messages, 1024);
+        assert_eq!(config.max_ordered_bytes, 512 * 1024);
+        assert_eq!(config.max_reassembly_bytes, 512 * 1024);
+        assert_eq!(config.max_pending_bytes, 256 * 1024);
+        assert_eq!(config.max_half_open, 8);
+        assert_eq!(config.half_open_timeout_ms, 1000);
+        assert_eq!(config.connect_rate_limit_pps, 32);
+        assert_eq!(config.max_half_open_clamped(), 8);
         assert!(config.faults.is_clean());
         assert!(config.faults.duplicate_delay_ms > 0);
     }
 
     #[test]
     fn clamps_and_builders() {
-        let config = TransportConfig::new()
+        let mut config = TransportConfig::new()
             .with_max_peers(0)
             .with_max_fragments(100_000)
             .with_timeouts(20, 30, 40)
-            .with_rate_limit_pps(7);
+            .with_rate_limit_pps(7)
+            .with_max_ordered_bytes(1234)
+            .with_max_reassembly_bytes(4321)
+            .with_max_pending_bytes(999);
         assert_eq!(config.max_peers_clamped(), 1);
+        assert_eq!(config.max_half_open_clamped(), 1);
         assert_eq!(config.max_fragments_clamped(), MAX_FRAGMENTS_LIMIT);
         assert_eq!(config.max_payload(), MAX_FRAGMENTS_LIMIT * MAX_FRAGMENT_PAYLOAD);
         assert_eq!(config.retransmit_ms, 20);
         assert_eq!(config.heartbeat_ms, 30);
         assert_eq!(config.timeout_ms, 40);
         assert_eq!(config.rate_limit_pps, 7);
+        assert_eq!(config.max_ordered_bytes, 1234);
+        assert_eq!(config.max_reassembly_bytes, 4321);
+        assert_eq!(config.max_pending_bytes, 999);
         assert_eq!(config.max_peers_clamped(), 1);
+
+        config.max_peers = 4;
+        config.max_half_open = 100;
+        assert_eq!(config.max_half_open_clamped(), 4);
+        config.max_half_open = 0;
+        assert_eq!(config.max_half_open_clamped(), 1);
 
         let faults = LinkFaults::new()
             .with_loss(5.0)

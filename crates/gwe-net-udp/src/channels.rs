@@ -4,6 +4,12 @@
 //! Every channel numbers its outgoing messages with a per-channel `message_id` (0, 1, 2, ...).
 //! The receive side of each channel applies its delivery guarantee to complete messages (fragments
 //! are reassembled before the message reaches this module).
+//!
+//! All sequence comparisons use **unsigned wrapping arithmetic**: an id is "newer" when
+//! `id.wrapping_sub(reference)` lies in `1..0x8000_0000`, and "behind" when the difference is
+//! `0..=0x8000_0000`. Distances of exactly half the `u32` range (`0x8000_0000`) are ambiguous
+//! and are treated as old/duplicate (dropped); no signed negation is ever performed, so no input
+//! can overflow.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +17,8 @@ use gwe_net::Channel;
 
 /// Width of the sliding dedup window of `ReliableUnordered` (messages).
 pub const DEDUP_WINDOW: u32 = 256;
+/// Half of the `u32` range: distances at or beyond it are not "newer".
+const HALF_RANGE: u32 = 0x8000_0000;
 
 /// Result of pushing one complete message into a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +31,8 @@ pub enum PushOutcome {
     Duplicate,
     /// The message is older than the last delivered one (`UnreliableSequenced`): dropped.
     Stale,
-    /// The reorder buffer is full: the peer violated the ordering window and must be dropped.
+    /// The reorder buffer is full (message count or byte budget): the peer violated the ordering
+    /// window and must be dropped.
     Overflow,
 }
 
@@ -41,20 +50,22 @@ impl DedupWindow {
         Self::default()
     }
 
-    /// `true` when `message_id` was already marked (ids older than the window count as seen).
+    /// `true` when `message_id` was already marked (ids older than the window, and ids exactly
+    /// half the `u32` range away, count as seen).
     pub fn contains(&self, message_id: u32) -> bool {
         if !self.initialized {
             return false;
         }
-        let ahead = message_id.wrapping_sub(self.newest) as i32;
-        if ahead > 0 {
+        let back = self.newest.wrapping_sub(message_id);
+        if back > HALF_RANGE {
+            // `message_id` is newer than `newest` (wrapping): not seen yet.
             return false;
         }
-        let age = (-ahead) as u32;
-        if age >= DEDUP_WINDOW {
+        if back >= DEDUP_WINDOW {
+            // Older than the window (or ambiguous half-range distance): treat as duplicate.
             return true;
         }
-        self.seen[(age / 64) as usize] & (1u64 << (age % 64)) != 0
+        self.seen[(back / 64) as usize] & (1u64 << (back % 64)) != 0
     }
 
     /// Marks `message_id` as seen. Returns `true` when it was new (`false` = duplicate).
@@ -65,25 +76,25 @@ impl DedupWindow {
             self.seen = [1, 0, 0, 0];
             return true;
         }
-        let ahead = message_id.wrapping_sub(self.newest) as i32;
-        if ahead > 0 {
-            self.shift_left(ahead as u32);
+        let ahead = message_id.wrapping_sub(self.newest);
+        if ahead > 0 && ahead < HALF_RANGE {
+            self.shift_left(ahead);
             self.newest = message_id;
             self.seen[0] |= 1;
-            true
+            return true;
+        }
+        // Same as, older than, or half-range away from `newest`.
+        let back = self.newest.wrapping_sub(message_id);
+        if back >= DEDUP_WINDOW {
+            return false;
+        }
+        let word = (back / 64) as usize;
+        let mask = 1u64 << (back % 64);
+        if self.seen[word] & mask != 0 {
+            false
         } else {
-            let age = (-ahead) as u32;
-            if age >= DEDUP_WINDOW {
-                return false;
-            }
-            let word = (age / 64) as usize;
-            let mask = 1u64 << (age % 64);
-            if self.seen[word] & mask != 0 {
-                false
-            } else {
-                self.seen[word] |= mask;
-                true
-            }
+            self.seen[word] |= mask;
+            true
         }
     }
 
@@ -113,8 +124,14 @@ impl DedupWindow {
 
 /// `true` when sequence number `candidate` is newer than `reference` (wrapping arithmetic).
 pub fn seq_is_newer(candidate: u32, reference: u32) -> bool {
-    let diff = candidate.wrapping_sub(reference) as i32;
-    diff > 0
+    let ahead = candidate.wrapping_sub(reference);
+    ahead > 0 && ahead < HALF_RANGE
+}
+
+/// `true` when `candidate` lies behind `reference` (equal counts as behind; the exact
+/// half-range distance is ambiguous and also counts as behind).
+fn is_behind(candidate: u32, reference: u32) -> bool {
+    candidate.wrapping_sub(reference) >= HALF_RANGE
 }
 
 /// Receive side of one channel.
@@ -123,6 +140,7 @@ pub struct ChannelRecv {
     channel: Channel,
     next_expected: u32,
     reorder: BTreeMap<u32, Vec<u8>>,
+    buffered_bytes: usize,
     dedup: DedupWindow,
     last_sequenced: Option<u32>,
 }
@@ -134,6 +152,7 @@ impl ChannelRecv {
             channel,
             next_expected: 0,
             reorder: BTreeMap::new(),
+            buffered_bytes: 0,
             dedup: DedupWindow::new(),
             last_sequenced: None,
         }
@@ -143,6 +162,12 @@ impl ChannelRecv {
     #[cfg(test)]
     pub fn buffered(&self) -> usize {
         self.reorder.len()
+    }
+
+    /// Payload bytes waiting in the reorder buffer.
+    #[cfg(test)]
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
     }
 
     /// Next `message_id` expected by a `ReliableOrdered` channel.
@@ -157,7 +182,7 @@ impl ChannelRecv {
     pub fn is_duplicate(&self, message_id: u32) -> bool {
         match self.channel {
             Channel::ReliableOrdered => {
-                if (message_id.wrapping_sub(self.next_expected) as i32) < 0 {
+                if is_behind(message_id, self.next_expected) {
                     return true;
                 }
                 self.reorder.contains_key(&message_id)
@@ -168,13 +193,18 @@ impl ChannelRecv {
     }
 
     /// Pushes a complete message; every message that becomes deliverable is appended to `out` in
-    /// delivery order. `max_buffered` bounds the `ReliableOrdered` reorder buffer.
+    /// delivery order.
+    ///
+    /// The `ReliableOrdered` reorder buffer is bounded by both `max_messages` (message count) and
+    /// `max_bytes` (sum of buffered payload bytes); exceeding either returns
+    /// [`PushOutcome::Overflow`] without buffering the message.
     pub fn push(
         &mut self,
         message_id: u32,
         payload: Vec<u8>,
         out: &mut Vec<Vec<u8>>,
-        max_buffered: usize,
+        max_messages: usize,
+        max_bytes: usize,
     ) -> PushOutcome {
         match self.channel {
             Channel::Unreliable => {
@@ -203,14 +233,14 @@ impl ChannelRecv {
                 }
             }
             Channel::ReliableOrdered => {
-                let ahead = message_id.wrapping_sub(self.next_expected) as i32;
-                if ahead < 0 {
+                if is_behind(message_id, self.next_expected) {
                     return PushOutcome::Duplicate;
                 }
-                if ahead == 0 {
+                if message_id == self.next_expected {
                     out.push(payload);
                     self.next_expected = self.next_expected.wrapping_add(1);
                     while let Some(queued) = self.reorder.remove(&self.next_expected) {
+                        self.buffered_bytes = self.buffered_bytes.saturating_sub(queued.len());
                         out.push(queued);
                         self.next_expected = self.next_expected.wrapping_add(1);
                     }
@@ -219,9 +249,12 @@ impl ChannelRecv {
                 if self.reorder.contains_key(&message_id) {
                     return PushOutcome::Duplicate;
                 }
-                if self.reorder.len() >= max_buffered.max(1) {
+                if self.reorder.len() >= max_messages.max(1)
+                    || self.buffered_bytes.saturating_add(payload.len()) > max_bytes
+                {
                     return PushOutcome::Overflow;
                 }
+                self.buffered_bytes += payload.len();
                 self.reorder.insert(message_id, payload);
                 PushOutcome::Buffered
             }
@@ -235,6 +268,10 @@ mod tests {
 
     fn payload(tag: u8) -> Vec<u8> {
         vec![tag]
+    }
+
+    fn filled_payload(tag: u8, len: usize) -> Vec<u8> {
+        vec![tag; len]
     }
 
     #[test]
@@ -293,28 +330,97 @@ mod tests {
     }
 
     #[test]
+    fn dedup_window_edge_ids_do_not_panic() {
+        // Every id at +/- half the u32 range from `newest` is handled with unsigned arithmetic.
+        let mut window = DedupWindow::new();
+        assert!(window.mark(0));
+        // 0x8000_0000 behind 0 is ambiguous → counts as seen/duplicate and is never marked.
+        assert!(window.contains(0x8000_0000));
+        assert!(!window.mark(0x8000_0000));
+        // 0x8000_0001 is 0x7FFF_FFFF behind 0 (too old): duplicate, never marked.
+        assert!(!window.mark(0x8000_0001));
+        // Exactly behind-by-one and ahead-by-one still work across the wrap boundary.
+        assert!(window.mark(0xFFFF_FFFF));
+        assert!(window.contains(0));
+        assert!(window.contains(0xFFFF_FFFF));
+        assert!(!window.contains(1));
+        // A jump to the highest "newer" distance is accepted (and resets the window).
+        assert!(window.mark(0x7FFF_FFFE));
+        assert!(window.contains(0x7FFF_FFFE));
+        // A jump of exactly half the range is treated as old/duplicate, never a panic.
+        let newest = window.newest;
+        assert!(!window.mark(newest.wrapping_add(0x8000_0000)));
+        assert!(window.contains(newest.wrapping_add(0x8000_0000)));
+    }
+
+    #[test]
+    fn ordered_and_sequenced_edge_ids_do_not_panic() {
+        let mut ordered = ChannelRecv::new(Channel::ReliableOrdered);
+        let mut out = Vec::new();
+        // Half-range ahead is ambiguous → duplicate, not buffered, no panic.
+        assert_eq!(
+            ordered.push(0x8000_0000, payload(1), &mut out, 8, 1024),
+            PushOutcome::Duplicate
+        );
+        assert!(ordered.is_duplicate(0x8000_0000));
+        // Highest unambiguous future id is accepted as buffered.
+        assert_eq!(
+            ordered.push(0x7FFF_FFFF, payload(2), &mut out, 8, 1024),
+            PushOutcome::Buffered
+        );
+        // Still expected at 0; a near-behind id (wrap) is a duplicate.
+        assert_eq!(
+            ordered.push(0xFFFF_FFFF, payload(3), &mut out, 8, 1024),
+            PushOutcome::Duplicate
+        );
+        assert!(out.is_empty());
+
+        // Sequenced: half-range away is never "newer".
+        assert!(!seq_is_newer(0x8000_0000, 0));
+        assert!(!seq_is_newer(0, 0x8000_0000));
+        assert!(seq_is_newer(0x7FFF_FFFF, 0));
+        assert!(seq_is_newer(0, 0x8000_0001));
+        let mut sequenced = ChannelRecv::new(Channel::UnreliableSequenced);
+        let mut out = Vec::new();
+        assert_eq!(
+            sequenced.push(0, payload(0), &mut out, 8, 1024),
+            PushOutcome::Delivered
+        );
+        assert_eq!(
+            sequenced.push(0x8000_0000, payload(1), &mut out, 8, 1024),
+            PushOutcome::Stale
+        );
+        assert_eq!(
+            sequenced.push(0xFFFF_FFFF, payload(2), &mut out, 8, 1024),
+            PushOutcome::Stale
+        );
+        assert_eq!(out, vec![payload(0)]);
+    }
+
+    #[test]
     fn reliable_ordered_reorders_and_dedups() {
         let mut channel = ChannelRecv::new(Channel::ReliableOrdered);
         let mut out = Vec::new();
         assert_eq!(
-            channel.push(1, payload(1), &mut out, 8),
+            channel.push(1, payload(1), &mut out, 8, 1024),
             PushOutcome::Buffered
         );
         assert_eq!(
-            channel.push(0, payload(0), &mut out, 8),
+            channel.push(0, payload(0), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(out, vec![payload(0), payload(1)]);
         assert_eq!(channel.next_expected(), 2);
         assert_eq!(channel.buffered(), 0);
+        assert_eq!(channel.buffered_bytes(), 0);
         // Duplicates of already delivered messages.
         out.clear();
         assert_eq!(
-            channel.push(1, payload(1), &mut out, 8),
+            channel.push(1, payload(1), &mut out, 8, 1024),
             PushOutcome::Duplicate
         );
         assert_eq!(
-            channel.push(0, payload(0), &mut out, 8),
+            channel.push(0, payload(0), &mut out, 8, 1024),
             PushOutcome::Duplicate
         );
         assert!(out.is_empty());
@@ -323,14 +429,15 @@ mod tests {
         assert!(!channel.is_duplicate(2));
         // Duplicate of a buffered message is not buffered twice.
         assert_eq!(
-            channel.push(5, payload(5), &mut out, 8),
+            channel.push(5, payload(5), &mut out, 8, 1024),
             PushOutcome::Buffered
         );
         assert_eq!(
-            channel.push(5, payload(5), &mut out, 8),
+            channel.push(5, payload(5), &mut out, 8, 1024),
             PushOutcome::Duplicate
         );
         assert_eq!(channel.buffered(), 1);
+        assert_eq!(channel.buffered_bytes(), 1);
         assert!(channel.is_duplicate(5));
     }
 
@@ -340,15 +447,62 @@ mod tests {
         let mut out = Vec::new();
         for id in 1..=4u32 {
             assert_eq!(
-                channel.push(id, payload(id as u8), &mut out, 4),
+                channel.push(id, payload(id as u8), &mut out, 4, 1024),
                 PushOutcome::Buffered
             );
         }
         assert_eq!(
-            channel.push(5, payload(5), &mut out, 4),
+            channel.push(5, payload(5), &mut out, 4, 1024),
             PushOutcome::Overflow
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reliable_ordered_byte_budget_overflows_and_recovers() {
+        let mut channel = ChannelRecv::new(Channel::ReliableOrdered);
+        let mut out = Vec::new();
+        assert_eq!(
+            channel.push(1, filled_payload(1, 6), &mut out, 100, 10),
+            PushOutcome::Buffered
+        );
+        assert_eq!(channel.buffered_bytes(), 6);
+        // 6 + 6 > 10 → overflow, message is not buffered.
+        assert_eq!(
+            channel.push(2, filled_payload(2, 6), &mut out, 100, 10),
+            PushOutcome::Overflow
+        );
+        assert_eq!(channel.buffered(), 1);
+        assert_eq!(channel.buffered_bytes(), 6);
+        // A smaller message fits exactly (6 + 4 = 10).
+        assert_eq!(
+            channel.push(2, filled_payload(2, 4), &mut out, 100, 10),
+            PushOutcome::Buffered
+        );
+        assert_eq!(channel.buffered_bytes(), 10);
+        // Filling the hole delivers everything in order and releases the budget.
+        assert_eq!(
+            channel.push(0, filled_payload(0, 20), &mut out, 100, 10),
+            PushOutcome::Delivered
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], filled_payload(0, 20));
+        assert_eq!(out[1], filled_payload(1, 6));
+        assert_eq!(out[2], filled_payload(2, 4));
+        assert_eq!(channel.buffered(), 0);
+        assert_eq!(channel.buffered_bytes(), 0);
+        // A single message larger than the whole budget overflows when out of order.
+        assert_eq!(
+            channel.push(5, filled_payload(3, 11), &mut out, 100, 10),
+            PushOutcome::Overflow
+        );
+        assert_eq!(channel.buffered(), 0);
+        // The in-order next message is delivered regardless of the budget.
+        assert_eq!(
+            channel.push(3, filled_payload(3, 11), &mut out, 100, 10),
+            PushOutcome::Delivered
+        );
+        assert_eq!(channel.buffered(), 0);
     }
 
     #[test]
@@ -356,19 +510,19 @@ mod tests {
         let mut channel = ChannelRecv::new(Channel::ReliableUnordered);
         let mut out = Vec::new();
         assert_eq!(
-            channel.push(2, payload(2), &mut out, 8),
+            channel.push(2, payload(2), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(
-            channel.push(0, payload(0), &mut out, 8),
+            channel.push(0, payload(0), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(
-            channel.push(2, payload(2), &mut out, 8),
+            channel.push(2, payload(2), &mut out, 8, 1024),
             PushOutcome::Duplicate
         );
         assert_eq!(
-            channel.push(1, payload(1), &mut out, 8),
+            channel.push(1, payload(1), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(out, vec![payload(2), payload(0), payload(1)]);
@@ -379,7 +533,7 @@ mod tests {
         // Ids older than the dedup window count as duplicates.
         assert!(channel.is_duplicate(0));
         assert_eq!(
-            channel.push(500, payload(7), &mut out, 8),
+            channel.push(500, payload(7), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert!(!channel.is_duplicate(499));
@@ -392,7 +546,7 @@ mod tests {
         let mut out = Vec::new();
         for id in [3u32, 1, 3, 2] {
             assert_eq!(
-                unreliable.push(id, payload(id as u8), &mut out, 8),
+                unreliable.push(id, payload(id as u8), &mut out, 8, 1024),
                 PushOutcome::Delivered
             );
         }
@@ -410,7 +564,7 @@ mod tests {
             (1, PushOutcome::Stale),
         ];
         for (id, expected) in sequence {
-            let outcome = sequenced.push(id, payload(id as u8), &mut out, 8);
+            let outcome = sequenced.push(id, payload(id as u8), &mut out, 8, 1024);
             assert_eq!(outcome, expected, "id {id}");
         }
         assert_eq!(out, vec![payload(5), payload(7), payload(8)]);
@@ -426,15 +580,15 @@ mod tests {
         let mut sequenced = ChannelRecv::new(Channel::UnreliableSequenced);
         let mut out = Vec::new();
         assert_eq!(
-            sequenced.push(u32::MAX, payload(0), &mut out, 8),
+            sequenced.push(u32::MAX, payload(0), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(
-            sequenced.push(0, payload(1), &mut out, 8),
+            sequenced.push(0, payload(1), &mut out, 8, 1024),
             PushOutcome::Delivered
         );
         assert_eq!(
-            sequenced.push(u32::MAX, payload(2), &mut out, 8),
+            sequenced.push(u32::MAX, payload(2), &mut out, 8, 1024),
             PushOutcome::Stale
         );
     }
