@@ -49,8 +49,9 @@ pub use pose::{
 };
 pub use skeleton::{bind_local_from_ik, BindPoseSource, Skeleton, SkeletonBone};
 pub use state::{
-    AnimClipSet, AnimEvent, AnimLibrary, AnimSignals, AnimState, AnimTransition, AnimTrigger,
-    AnimationStateMachine, DEFAULT_FADE_TIME, MAX_EVENTS,
+    stride_rate, AnimClipSet, AnimEvent, AnimLibrary, AnimSignals, AnimState, AnimTransition,
+    AnimTrigger, AnimationStateMachine, DEFAULT_FADE_TIME, MAX_EVENTS, MAX_STRIDE_RATE,
+    MIN_STRIDE_RATE, RUN_STRIDE_SPEED, WALK_STRIDE_SPEED,
 };
 
 /// Key sampling rate of the X-Ray skeleton motions (`SAMPLE_FPS`).

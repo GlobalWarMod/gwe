@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gwe_core::logging;
-use gwe_headless::sim::{SimConfig, WorldSim};
+use gwe_headless::sim::{SimConfig, WorldSim, SIM_ACCEL};
 use gwe_profiler::ProfileMode;
 use gwe_world::demo;
 use gwe_world::init_task_pool;
@@ -625,6 +625,23 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         "spawn    : agents={} walkable_points={} waypoints={}",
         build.spawned, build.walkable, build.waypoints
     );
+    {
+        let sp = sim.movement_speeds();
+        println!(
+            "speeds   : source={} travel={:.2} m/s | walk free {:.2} / danger {:.2}, run free {:.2} / danger {:.2}, crouch walk {:.2} / run {:.2}, ALife going {:.2}, search {:.2} | accel {:.1} m/s^2",
+            sim.speed_source(),
+            sp.travel_speed(),
+            sp.free_walk,
+            sp.danger_walk,
+            sp.free_run,
+            sp.danger_run,
+            sp.crouch_walk,
+            sp.crouch_run,
+            sp.going,
+            sp.search,
+            SIM_ACCEL
+        );
+    }
     if build.nav_loaded {
         println!(
             "nav      : root=levels/{}/level.ai bytes={} ({:.2} MB) nodes={} links={} | read={:.2} ms | parse={:.2} ms | grid={:.2} ms | node->capsule y offset={:+.3} m",

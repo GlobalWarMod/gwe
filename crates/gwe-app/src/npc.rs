@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use gwe_anim::{
-    sample_skinning_batch, ActorAnim, AnimationClip, AnimationStateMachine, AnimLibrary,
+    sample_skinning_batch, stride_rate, ActorAnim, AnimationClip, AnimationStateMachine, AnimLibrary,
     AnimSignals, AnimState, Skeleton,
 };
 use gwe_assets::AssetRoot;
@@ -569,6 +569,10 @@ impl NpcFrameStats {
 /// uploads them to the renderer every frame.
 /// Frame interval of the animated state histogram log line.
 const STATE_LOG_FRAMES: u64 = 60;
+/// Up to this many actors the per-frame `ActorAnim`/`SkinnedInstance` view
+/// arrays live on the stack (no heap allocation per frame; the caller keeps
+/// one reusable `models` vector). Above it the frame falls back to `Vec`s.
+const STACK_ACTORS: usize = 128;
 
 /// `idle=2 walk=1 ...` of the non-zero entries of a per-state counter array.
 pub(crate) fn state_counts_line<T: Copy + Into<u64>>(counts: &[T; AnimState::COUNT]) -> String {
@@ -592,6 +596,8 @@ pub struct NpcSystem {
     model: NpcModel,
     actors: Vec<Actor>,
     palettes: Vec<Vec<Mat4>>,
+    /// Reused per-frame model matrices of the actors (no allocation once warm).
+    models: Vec<Mat4>,
     elapsed: f32,
     last_sample_ms: f64,
     updates: u64,
@@ -638,6 +644,7 @@ impl NpcSystem {
             player_camera: false,
             transitions: [0; AnimState::COUNT],
             last_tick_states: [0; AnimState::COUNT],
+            models: Vec::new(),
         })
     }
 
@@ -865,51 +872,94 @@ impl NpcSystem {
             let counts = &mut self.last_tick_states;
             for a in self.actors.iter_mut() {
                 let sig = a.demo_signals(time);
-                if let Some(tr) = a.sm.update(lib, &sig, dt) {
+                // Stride-matched clip rate: the walk/run clips follow the
+                // actor's synthetic speed, one-shot/aim/idle clips stay at
+                // real time (`stride_rate` returns 1.0 for them).
+                let rate = stride_rate(sig.target_state(), sig.speed);
+                if let Some(tr) = a.sm.update_with_rate(lib, &sig, dt, rate) {
                     transitions[tr.to.index()] += 1;
                 }
                 counts[a.sm.state().index()] += 1;
             }
         }
-        let mut anims: Vec<ActorAnim<'_>> = Vec::with_capacity(self.actors.len());
-        {
-            let lib = &self.model.library;
-            let skeleton = &self.model.skeleton;
-            for a in &self.actors {
-                anims.push(a.sm.actor_anim(lib, skeleton));
-            }
-        }
         {
             let _zs = gwe_profiler::zone!("anim/sample_batch");
-            sample_skinning_batch(&anims, &mut self.palettes);
+            let lib = &self.model.library;
+            let skeleton = &self.model.skeleton;
+            let actors = &self.actors;
+            let palettes = &mut self.palettes;
+            if actors.len() <= STACK_ACTORS {
+                // Fixed stack scratch: one reusable view array, no per-frame
+                // heap allocation for the typical `--npcs` count.
+                let template = ActorAnim {
+                    skeleton,
+                    clip: lib.clip(AnimState::Idle),
+                    time: 0.0,
+                    fade_clip: None,
+                    fade_time: 0.0,
+                    fade: 0.0,
+                };
+                let mut anims = [template; STACK_ACTORS];
+                for (i, a) in actors.iter().enumerate() {
+                    anims[i] = a.sm.actor_anim(lib, skeleton);
+                }
+                sample_skinning_batch(&anims[..actors.len()], palettes);
+            } else {
+                let anims: Vec<ActorAnim<'_>> = actors
+                    .iter()
+                    .map(|a| a.sm.actor_anim(lib, skeleton))
+                    .collect();
+                sample_skinning_batch(&anims, palettes);
+            }
         }
         self.last_sample_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
     /// Uploads the current palettes + instance transforms into the renderer.
-    fn upload(&self, renderer: &mut Renderer) -> Result<(), String> {
+    ///
+    /// `models` is a reused field and the `SkinnedInstance` views live on the
+    /// stack up to [`STACK_ACTORS`] actors, so the typical frame allocates
+    /// nothing here.
+    fn upload(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         if !self.placed {
             return Ok(());
         }
-        let models: Vec<Mat4> = self
-            .actors
-            .iter()
-            .map(|a| Mat4::from_translation(a.pos) * Mat4::from_rotation_y(a.yaw))
-            .collect();
-        let instances: Vec<SkinnedInstance<'_>> = self
-            .actors
-            .iter()
-            .zip(models.iter())
-            .zip(self.palettes.iter())
-            .map(|((a, model), skin)| SkinnedInstance {
-                model: *model,
-                tint: a.tint,
-                skin: skin.as_slice(),
-            })
-            .collect();
-        renderer
-            .set_skinned_instances(&instances)
-            .map_err(|e| format!("set_skinned_instances: {e}"))
+        let n = self.actors.len();
+        self.models.clear();
+        self.models.reserve(n);
+        for a in &self.actors {
+            self.models
+                .push(Mat4::from_translation(a.pos) * Mat4::from_rotation_y(a.yaw));
+        }
+        let template = SkinnedInstance {
+            model: Mat4::IDENTITY,
+            tint: [1.0; 4],
+            skin: &[],
+        };
+        if n <= STACK_ACTORS {
+            let mut instances = [template; STACK_ACTORS];
+            for i in 0..n {
+                instances[i] = SkinnedInstance {
+                    model: self.models[i],
+                    tint: self.actors[i].tint,
+                    skin: self.palettes[i].as_slice(),
+                };
+            }
+            renderer
+                .set_skinned_instances(&instances[..n])
+                .map_err(|e| format!("set_skinned_instances: {e}"))
+        } else {
+            let instances: Vec<SkinnedInstance<'_>> = (0..n)
+                .map(|i| SkinnedInstance {
+                    model: self.models[i],
+                    tint: self.actors[i].tint,
+                    skin: self.palettes[i].as_slice(),
+                })
+                .collect();
+            renderer
+                .set_skinned_instances(&instances)
+                .map_err(|e| format!("set_skinned_instances: {e}"))
+        }
     }
 
     /// Advances the animation by `dt` seconds, uploads the palettes and

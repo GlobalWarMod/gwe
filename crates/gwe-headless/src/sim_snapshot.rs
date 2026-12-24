@@ -21,9 +21,9 @@
 //! `Goal`, `Agent`), the physics character id and full
 //! [`CharacterState`](gwe_physics::CharacterState) (position, accumulated
 //! vertical velocity, grounded flag), the full [`AgentSim`] state (destination
-//! point, walk/path state, RNG, squad label, speed) and the GOAP brain (goal,
-//! plan, step cursor, dirty flag, world state, LOD tier). All floats are
-//! written as raw bit patterns so a load restores the exact bit state.
+//! point, walk/path state, RNG, squad label, speed, speed ramp step) and the
+//! GOAP brain (goal, plan, step cursor, dirty flag, world state, LOD tier). All
+//! floats are written as raw bit patterns so a load restores the exact bit state.
 //!
 //! # Known limitations (honest scope)
 //!
@@ -106,6 +106,8 @@ struct AgentRecord {
     heading: Vec3,
     squad: Option<u32>,
     speed: f32,
+    /// Acceleration grid index of the current speed ([`WorldSim`] walkers).
+    cur_steps: u32,
     brain_goal: Option<GoalId>,
     brain_plan: Vec<ActionId>,
     brain_step: usize,
@@ -246,6 +248,7 @@ impl AgentSim {
             }
         }
         w.f32(self.speed);
+        w.u32(self.cur_steps);
         match brain.goal {
             Some(g) => {
                 w.bool(true);
@@ -1283,6 +1286,7 @@ impl WorldSim {
             let squad_raw = r.u32()?;
             let squad = if has_squad { Some(squad_raw) } else { None };
             let speed = read_finite(&mut r, "agent speed")?;
+            let cur_steps = r.u32()?;
             let has_brain_goal = r.bool()?;
             let brain_goal_raw = r.u32()?;
             let brain_goal = if has_brain_goal {
@@ -1352,6 +1356,7 @@ impl WorldSim {
                 heading,
                 squad,
                 speed,
+                cur_steps,
                 brain_goal,
                 brain_plan,
                 brain_step,
@@ -1618,6 +1623,7 @@ impl WorldSim {
             agent.heading = rec.heading;
             agent.squad = rec.squad;
             agent.speed = rec.speed;
+            agent.cur_steps = rec.cur_steps;
             if rec.character != agent.character.0 {
                 return Err(format!(
                     "cannot restore agent {i}: character id {} vs {}",

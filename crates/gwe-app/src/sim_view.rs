@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use gwe_anim::{
-    sample_skinning_batch, ActorAnim, AnimationStateMachine, AnimLibrary, AnimSignals, AnimState,
+    sample_skinning_batch, stride_rate, ActorAnim, AnimationStateMachine, AnimLibrary, AnimSignals,
+    AnimState,
 };
 use gwe_headless::sim::WorldSim;
 use gwe_render::{Camera, Renderer, SkinnedInstance, ViewId, WorldTexture};
@@ -48,8 +49,12 @@ const TINTS: [[f32; 4]; 8] = [
 
 /// Horizontal speed (m/s) above which an agent counts as moving.
 const MOVE_SPEED_MIN: f32 = 0.25;
-/// Exponential smoothing factor of the per-agent speed.
-const SPEED_SMOOTH: f32 = 0.35;
+/// Walk -> Run threshold (m/s) of the state hysteresis (`AnimSignals::walk_speed`).
+const RUN_ENTER_SPEED: f32 = 2.3;
+/// Run -> Walk threshold (m/s): lower than [`RUN_ENTER_SPEED`], so a speed
+/// hovering around 2 m/s does not chatter between the walk and run clips
+/// (each change costs a 0.2 s cross-fade).
+const RUN_EXIT_SPEED: f32 = 1.7;
 /// Turn rate (rad/s) of the agent yaw towards its movement direction.
 const TURN_RATE: f32 = 8.0;
 /// Duration of the `Fire` state after a magazine drop (a shot), seconds.
@@ -270,10 +275,9 @@ struct SimActor {
     tint: [f32; 4],
     /// Facing yaw from the movement direction (model forward is +Z).
     yaw: f32,
-    /// Smoothed horizontal speed (m/s).
+    /// Travel speed (m/s) of the agent from the simulation (its acceleration
+    /// ramp; `0` while it stands).
     speed: f32,
-    /// Previous frame feet position (movement delta source).
-    prev: Vec3,
     /// Current feet position (model origin).
     feet: Vec3,
     /// Previous position initialized from the sim.
@@ -310,7 +314,6 @@ impl SimActor {
             tint,
             yaw: (fi * 2.399_963) % TAU,
             speed: 0.0,
-            prev: Vec3::ZERO,
             feet: Vec3::ZERO,
             primed: false,
             sm,
@@ -585,23 +588,29 @@ impl SimNpcView {
                 let feet = self.feet_buf[agent];
                 let actor = &mut states[agent];
                 if !actor.primed {
-                    actor.prev = feet;
                     actor.feet = feet;
                     actor.primed = true;
-                } else if dt > 1e-4 {
-                    let d = feet - actor.prev;
-                    let hs = ((d.x * d.x + d.z * d.z).sqrt()) / dt;
-                    if hs.is_finite() {
-                        actor.speed += (hs - actor.speed) * SPEED_SMOOTH;
-                    }
-                    if hs > MOVE_SPEED_MIN {
+                }
+                actor.feet = feet;
+                // Speed comes from the simulation's own travel speed (the
+                // agent's acceleration ramp), not from a per-frame position
+                // delta: the sim steps at 60 Hz while the window renders at
+                // several hundred FPS, so a position delta reads 0 m/s on
+                // most frames and ~14 m/s on the tick frame (the collision
+                // clipped `Velocity` would chatter the same way per tick).
+                // The facing direction still follows the achieved velocity.
+                actor.speed = sim
+                    .agent_travel_speed(agent)
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(0.0);
+                if let Some(v) = sim.agent_velocity(agent) {
+                    let hs = (v.x * v.x + v.z * v.z).sqrt();
+                    if hs.is_finite() && hs > MOVE_SPEED_MIN {
                         // Model forward is +Z: rotate yaw so +Z points along the movement.
-                        let target = d.x.atan2(d.z);
+                        let target = v.x.atan2(v.z);
                         actor.yaw = lerp_angle(actor.yaw, target, dt * TURN_RATE);
                     }
                 }
-                actor.prev = actor.feet;
-                actor.feet = feet;
 
                 // --- combat signals of the sim (`--combat`) ------------------
                 // The hp/ammo deltas and the pulse timers were refreshed for
@@ -612,6 +621,13 @@ impl SimNpcView {
                 let aiming = combat && sim.agent_combat_target(agent).is_some();
                 let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
                 let reloading = combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
+                // Walk <-> Run hysteresis: the threshold drops while the actor
+                // already runs, so a speed hovering around it does not chatter
+                // between the two clips (every change costs a 0.2 s fade).
+                let run_now = matches!(
+                    actor.sm.state(),
+                    AnimState::Run | AnimState::RunAim
+                );
                 let sig = AnimSignals {
                     speed: actor.speed,
                     grounded: true,
@@ -620,9 +636,17 @@ impl SimNpcView {
                     reloading,
                     hit_recent: actor.hit_timer > 0.0,
                     dead: !alive,
+                    walk_speed: if run_now {
+                        RUN_EXIT_SPEED
+                    } else {
+                        RUN_ENTER_SPEED
+                    },
                     ..Default::default()
                 };
-                if let Some(tr) = actor.sm.update(lib, &sig, dt) {
+                // Stride-matched clip rate: the locomotion clips follow the
+                // actor's horizontal speed, one-shot clips stay at real time.
+                let rate = stride_rate(sig.target_state(), sig.speed);
+                if let Some(tr) = actor.sm.update_with_rate(lib, &sig, dt, rate) {
                     transitions[tr.to.index()] += 1;
                 }
                 frame_states[actor.sm.state().index()] += 1;

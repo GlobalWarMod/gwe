@@ -49,6 +49,16 @@ const FOOTSTEP_PHASES: [f32; 2] = [0.2, 0.7];
 const MAX_DT: f32 = 0.25;
 /// Relative tolerance of the clip-phase event tests.
 const PHASE_EPS: f32 = 1e-5;
+/// Reference horizontal speed (m/s) the walk locomotion clips were authored for
+/// (`norm_walk_fwd_0`; `m_stalker.ltx` `[stalker_movement_speeds] free_stand_walk_forward`).
+pub const WALK_STRIDE_SPEED: f32 = 1.1;
+/// Reference horizontal speed (m/s) the run locomotion clips were authored for
+/// (`norm_run_fwd_0`; `m_stalker.ltx` `free_stand_run_forward`).
+pub const RUN_STRIDE_SPEED: f32 = 3.0;
+/// Slowest stride playback rate accepted (`set_rate` / [`stride_rate`]).
+pub const MIN_STRIDE_RATE: f32 = 0.25;
+/// Fastest stride playback rate accepted (`set_rate` / [`stride_rate`]).
+pub const MAX_STRIDE_RATE: f32 = 3.0;
 
 /// Logical animation state of an NPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,6 +143,49 @@ impl AnimState {
     /// `true` for looping states.
     pub const fn is_looping(self) -> bool {
         !self.is_oneshot()
+    }
+
+    /// `true` for the looping locomotion states (Walk, Run and their aiming
+    /// variants): the only states whose clip time follows the stride rate.
+    pub const fn is_locomotion(self) -> bool {
+        matches!(
+            self,
+            AnimState::Walk | AnimState::Run | AnimState::WalkAim | AnimState::RunAim
+        )
+    }
+
+    /// Horizontal speed (m/s) the locomotion clip of `state` was authored for;
+    /// `None` for every non-locomotion state (one-shots, idle, crouch, jump).
+    pub const fn stride_speed(self) -> Option<f32> {
+        match self {
+            AnimState::Walk | AnimState::WalkAim => Some(WALK_STRIDE_SPEED),
+            AnimState::Run | AnimState::RunAim => Some(RUN_STRIDE_SPEED),
+            _ => None,
+        }
+    }
+}
+
+/// Stride playback rate of `state` at a horizontal `speed` (m/s):
+/// `speed / reference speed of the clip`, clamped to
+/// [`MIN_STRIDE_RATE`]`..=`[`MAX_STRIDE_RATE`]. Non-locomotion states
+/// (one-shot `Fire`/`Reload`/`Hit`/`Death`, `Jump`, `Idle`, `Crouch`) always
+/// play at `1.0`, so a stride rate never distorts them.
+pub fn stride_rate(state: AnimState, speed: f32) -> f32 {
+    match state.stride_speed() {
+        Some(reference) if speed.is_finite() && reference > 0.0 => {
+            (speed.max(0.0) / reference).clamp(MIN_STRIDE_RATE, MAX_STRIDE_RATE)
+        }
+        _ => 1.0,
+    }
+}
+
+/// Clamps a playback rate into [`MIN_STRIDE_RATE`]`..=`[`MAX_STRIDE_RATE`]
+/// (`1.0` for a non-finite value).
+fn sanitize_rate(rate: f32) -> f32 {
+    if rate.is_finite() {
+        rate.clamp(MIN_STRIDE_RATE, MAX_STRIDE_RATE)
+    } else {
+        1.0
     }
 }
 
@@ -713,6 +766,8 @@ pub struct AnimationStateMachine {
     events: [AnimEvent; MAX_EVENTS],
     event_len: usize,
     end_emitted: bool,
+    /// Stride playback rate of the locomotion states (see [`stride_rate`]).
+    rate: f32,
 }
 
 impl AnimationStateMachine {
@@ -737,6 +792,7 @@ impl AnimationStateMachine {
             events: [AnimEvent::Footstep; MAX_EVENTS],
             event_len: 0,
             end_emitted: false,
+            rate: 1.0,
         }
     }
 
@@ -768,6 +824,20 @@ impl AnimationStateMachine {
         } else {
             0.0
         };
+    }
+
+    /// Stride playback rate applied to the locomotion states (`1.0` default).
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    /// Sets the stride playback rate of the locomotion states (`Walk`, `Run`,
+    /// `WalkAim`, `RunAim`), clamped to
+    /// [`MIN_STRIDE_RATE`]`..=`[`MAX_STRIDE_RATE`]; non-finite values reset it
+    /// to `1.0`. Derive it from the horizontal speed with [`stride_rate`].
+    /// One-shot and idle states ignore the rate.
+    pub fn set_rate(&mut self, rate: f32) {
+        self.rate = sanitize_rate(rate);
     }
 
     /// `true` while a cross-fade between two clips is in progress.
@@ -836,7 +906,8 @@ impl AnimationStateMachine {
         self.event_len = 0;
     }
 
-    /// Advances the machine by `dt` seconds under `signals`.
+    /// Advances the machine by `dt` seconds under `signals` at the stored
+    /// stride rate ([`Self::rate`], `1.0` by default).
     ///
     /// Returns `Some(transition)` when the state changed in this call (the new
     /// clip starts from `0` and cross-fades in from the previous clip over
@@ -847,6 +918,34 @@ impl AnimationStateMachine {
         lib: &AnimLibrary,
         signals: &AnimSignals,
         dt: f32,
+    ) -> Option<AnimTransition> {
+        self.update_core(lib, signals, dt, self.rate)
+    }
+
+    /// [`Self::update`] with an explicit stride `rate` for this call (e.g.
+    /// [`stride_rate`] of the target state and the actor's speed).
+    ///
+    /// The rate is stored ([`Self::rate`] reflects it afterwards) and only
+    /// applied to the locomotion states: one-shot `Fire`/`Reload`/`Hit`/
+    /// `Death`, `Jump`, `Idle` and `Crouch` always advance at real time.
+    pub fn update_with_rate(
+        &mut self,
+        lib: &AnimLibrary,
+        signals: &AnimSignals,
+        dt: f32,
+        rate: f32,
+    ) -> Option<AnimTransition> {
+        self.rate = sanitize_rate(rate);
+        let rate = self.rate;
+        self.update_core(lib, signals, dt, rate)
+    }
+
+    fn update_core(
+        &mut self,
+        lib: &AnimLibrary,
+        signals: &AnimSignals,
+        dt: f32,
+        rate: f32,
     ) -> Option<AnimTransition> {
         let dt = if dt.is_finite() {
             dt.clamp(0.0, MAX_DT)
@@ -880,26 +979,37 @@ impl AnimationStateMachine {
                 fade_time: if self.fading { self.fade_duration } else { 0.0 },
             });
         }
-        self.advance(lib, dt);
+        self.advance(lib, dt, rate);
         transition
     }
 
     /// Advances the clip time, the cross-fade and the clip-timeline events.
-    fn advance(&mut self, lib: &AnimLibrary, dt: f32) {
+    ///
+    /// `rate` is the stride playback rate of the locomotion states (see
+    /// [`stride_rate`]): their clip time advances by `dt * rate`, every other
+    /// state (one-shot `Fire`/`Reload`/`Hit`/`Death`, `Jump`, `Idle`,
+    /// `Crouch`, and locomotion states that fell back to a foreign clip)
+    /// advances by the real `dt`. The cross-fade itself always runs in real
+    /// time.
+    fn advance(&mut self, lib: &AnimLibrary, dt: f32, rate: f32) {
         let oneshot = self.state.is_oneshot();
         let duration = lib.clip(self.clip_state).duration.max(0.0);
         let is_fx = lib.clip(self.clip_state).is_fx;
         let hold_end = (duration - 1.0 / SAMPLE_FPS).max(0.0);
+        // Stride-matched time step: only a locomotion state playing its own
+        // clip follows the actor's horizontal speed.
+        let striding = self.state.is_locomotion() && self.clip_state == self.state;
+        let clip_dt = if striding { dt * rate } else { dt };
         let start = self.time;
         if duration <= 0.0 {
             self.time = 0.0;
         } else if oneshot || is_fx {
-            self.time = (start + dt).min(hold_end);
+            self.time = (start + clip_dt).min(hold_end);
         } else {
-            self.time = (start + dt).rem_euclid(duration);
+            self.time = (start + clip_dt).rem_euclid(duration);
         }
         // Footsteps of the looping move states: crossings of the cycle marks.
-        if dt > 0.0
+        if clip_dt > 0.0
             && duration > 0.0
             && matches!(
                 self.state,
@@ -908,7 +1018,7 @@ impl AnimationStateMachine {
         {
             let mut stepped = false;
             let p0 = start / duration;
-            let p1 = p0 + dt / duration;
+            let p1 = p0 + clip_dt / duration;
             let first_cycle = p0.floor() as i64;
             let last_cycle = p1.floor() as i64;
             'cycles: for k in first_cycle..=last_cycle {
@@ -937,11 +1047,19 @@ impl AnimationStateMachine {
                 _ => {}
             }
         }
-        // Cross-fade progress; the previous clip keeps running meanwhile.
+        // Cross-fade progress (real time); the previous clip keeps running
+        // meanwhile at its own (locomotion or real-time) pace.
         if self.fading {
             let pdur = lib.clip(self.prev_clip_state).duration.max(0.0);
             if pdur > 0.0 {
-                self.prev_time = (self.prev_time + dt).rem_euclid(pdur);
+                let prev_dt = if self.prev_clip_state.is_locomotion()
+                    && !lib.is_fallback(self.prev_clip_state)
+                {
+                    dt * rate
+                } else {
+                    dt
+                };
+                self.prev_time = (self.prev_time + prev_dt).rem_euclid(pdur);
             }
             self.fade_elapsed += dt;
             if self.fade_elapsed >= self.fade_duration {
@@ -1758,5 +1876,146 @@ mod tests {
             }
             assert_eq!(sm.state(), sig.target_state());
         }
+    }
+
+    #[test]
+    fn stride_rate_maps_speed_to_reference_speed() {
+        // Walk reference 1.1 m/s, run reference 3.0 m/s.
+        assert!((stride_rate(AnimState::Walk, 1.1) - 1.0).abs() < 1e-6);
+        assert!((stride_rate(AnimState::Run, 3.0) - 1.0).abs() < 1e-6);
+        assert!((stride_rate(AnimState::Walk, 2.2) - 2.0).abs() < 1e-6);
+        assert!((stride_rate(AnimState::Run, 1.5) - 0.5).abs() < 1e-6);
+        assert!((stride_rate(AnimState::WalkAim, 1.1) - 1.0).abs() < 1e-6);
+        assert!((stride_rate(AnimState::RunAim, 3.0) - 1.0).abs() < 1e-6);
+        // Clamped to the accepted range.
+        assert_eq!(stride_rate(AnimState::Walk, 0.0), MIN_STRIDE_RATE);
+        assert_eq!(stride_rate(AnimState::Run, 20.0), MAX_STRIDE_RATE);
+        // Never finite speed -> neutral rate.
+        assert_eq!(stride_rate(AnimState::Run, f32::NAN), 1.0);
+        // Non-locomotion states always play at real time.
+        for st in [
+            AnimState::Idle,
+            AnimState::Fire,
+            AnimState::Reload,
+            AnimState::Hit,
+            AnimState::Death,
+            AnimState::Crouch,
+            AnimState::Jump,
+        ] {
+            assert_eq!(stride_rate(st, 3.0), 1.0, "state {st:?}");
+            assert_eq!(stride_rate(st, 0.3), 1.0, "state {st:?}");
+        }
+        assert!(AnimState::Walk.is_locomotion() && AnimState::RunAim.is_locomotion());
+        assert!(!AnimState::Idle.is_locomotion() && !AnimState::Fire.is_locomotion());
+    }
+
+    #[test]
+    fn stride_rate_scales_locomotion_phase() {
+        let lib = test_lib();
+        // Walk clip: 30 keys = 1.0 s.
+        let walk = AnimSignals::moving(1.0);
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.reset(&lib, AnimState::Walk);
+        assert_eq!(sm.rate(), 1.0);
+        sm.set_rate(2.0);
+        assert_eq!(sm.rate(), 2.0);
+        // 0.1 s of real time at rate 2.0 -> 0.2 s of clip time.
+        assert!(sm.update(&lib, &walk, 0.1).is_none());
+        assert!((sm.time() - 0.2).abs() < 1e-5, "time {}", sm.time());
+        // update_with_rate stores the rate and scales the same way.
+        let mut sm2 = AnimationStateMachine::new(&lib);
+        sm2.reset(&lib, AnimState::Walk);
+        sm2.update_with_rate(&lib, &walk, 0.1, 0.5);
+        assert_eq!(sm2.rate(), 0.5);
+        assert!((sm2.time() - 0.05).abs() < 1e-5, "time {}", sm2.time());
+        // The run clip (30 keys in the test library) follows the same rule.
+        let run = AnimSignals::moving(3.5);
+        let mut sm3 = AnimationStateMachine::new(&lib);
+        sm3.reset(&lib, AnimState::Run);
+        sm3.update_with_rate(&lib, &run, 0.1, 1.5);
+        assert!((sm3.time() - 0.15).abs() < 1e-5, "time {}", sm3.time());
+        // A locomotion state that fell back to a foreign clip keeps real time.
+        let idle_only = AnimLibrary::from_clips(
+            vec![spin_clip("norm_idle_0", 30, 0.0)],
+            &AnimClipSet::DEFAULT,
+        )
+        .expect("library");
+        let mut fallback = AnimationStateMachine::new(&idle_only);
+        fallback.reset(&idle_only, AnimState::Run);
+        fallback.update_with_rate(&idle_only, &run, 0.1, 2.5);
+        assert!(
+            (fallback.time() - 0.1).abs() < 1e-5,
+            "fallback clip must play at real time: {}",
+            fallback.time()
+        );
+    }
+
+    #[test]
+    fn stride_rate_ignores_oneshots_and_idle() {
+        let lib = test_lib();
+        let dt = 0.1;
+        // Fire: one-shot 10-key clip (0.3 s); 0.1 s of clip time at rate 0.5.
+        let fire = AnimSignals {
+            firing: true,
+            ..Default::default()
+        };
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.reset(&lib, AnimState::Fire);
+        sm.update_with_rate(&lib, &fire, dt, 0.5);
+        assert_eq!(sm.state(), AnimState::Fire);
+        assert!((sm.time() - dt).abs() < 1e-5, "fire time {}", sm.time());
+        // Hit: one-shot 12-key clip; a 3.0 rate must not accelerate it.
+        let hit = AnimSignals {
+            hit_recent: true,
+            ..Default::default()
+        };
+        let mut sh = AnimationStateMachine::new(&lib);
+        sh.reset(&lib, AnimState::Hit);
+        sh.update_with_rate(&lib, &hit, dt, 3.0);
+        assert!((sh.time() - dt).abs() < 1e-5, "hit time {}", sh.time());
+        // Death: the clip still reaches its end at real time with a high rate.
+        let dead = AnimSignals {
+            dead: true,
+            ..Default::default()
+        };
+        let mut sd = AnimationStateMachine::new(&lib);
+        let mut death_done_frame = None;
+        for frame in 0..200 {
+            sd.update_with_rate(&lib, &dead, 1.0 / 60.0, 3.0);
+            if sd.events().contains(&AnimEvent::DeathDone) && death_done_frame.is_none() {
+                death_done_frame = Some(frame);
+            }
+        }
+        // 24 keys = 0.8 s, hold end at 0.8 - 1/30 s -> ~46 updates at 60 Hz.
+        assert_eq!(death_done_frame, Some(45), "DeathDone frame");
+        assert_eq!(sd.events(), &[] as &[AnimEvent]);
+        // Reload: ReloadDone timing is unchanged by the stride rate.
+        let reload = AnimSignals {
+            reloading: true,
+            ..Default::default()
+        };
+        let mut sr = AnimationStateMachine::new(&lib);
+        sr.reset(&lib, AnimState::Reload);
+        let mut done_frame = None;
+        for frame in 0..120 {
+            sr.update_with_rate(&lib, &reload, 1.0 / 60.0, 2.0);
+            if sr.events().contains(&AnimEvent::ReloadDone) && done_frame.is_none() {
+                done_frame = Some(frame);
+            }
+        }
+        assert_eq!(done_frame, Some(57), "ReloadDone frame");
+        // Idle: looping clip but not locomotion -> real time.
+        let mut si = AnimationStateMachine::new(&lib);
+        si.reset(&lib, AnimState::Idle);
+        si.update_with_rate(&lib, &AnimSignals::idle(), dt, 2.5);
+        assert!((si.time() - dt).abs() < 1e-5, "idle time {}", si.time());
+        // set_rate clamps and sanitizes.
+        let mut sc = AnimationStateMachine::new(&lib);
+        sc.set_rate(99.0);
+        assert_eq!(sc.rate(), MAX_STRIDE_RATE);
+        sc.set_rate(-1.0);
+        assert_eq!(sc.rate(), MIN_STRIDE_RATE);
+        sc.set_rate(f32::INFINITY);
+        assert_eq!(sc.rate(), 1.0);
     }
 }

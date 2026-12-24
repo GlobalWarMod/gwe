@@ -30,7 +30,7 @@ use std::time::Instant;
 use bevy_ecs::prelude::*;
 use gwe_ai::scheme::{LogicDb, Scheme, SchemeRuntime, SelectorInput, NEVER_TICK};
 use gwe_ai::{AgentBrain, BrainSet, PlanBudget, StepOutcome, Tier};
-use gwe_assets::AssetRoot;
+use gwe_assets::{AssetRoot, LtxDocument};
 use gwe_assets_xray::CformMesh;
 use gwe_core::{EntityId, Vec3 as CVec3};
 use gwe_goap::sim::npc;
@@ -50,6 +50,144 @@ use gwe_lua_api::{AgentLogicView, GweCommand, LogicCommand, ScriptValue, Vector 
 const CAPSULE_CENTER: f32 = 0.90;
 /// Walking speed of a simulated NPC (m/s).
 const WALK_SPEED: f32 = 3.5;
+
+/// Movement speeds of the game's stalkers, read from `m_stalker.ltx`
+/// (`[stalker_movement_speeds]` and `[stalker]`), in m/s.
+///
+/// The sim uses [`Self::travel_speed`] as the default speed of an agent
+/// walking to its destination point; [`Self::FALLBACK`] keeps the old
+/// hardcoded speed when the configs are not installed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovementSpeeds {
+    /// `free_stand_walk_forward`.
+    pub free_walk: f32,
+    /// `free_stand_run_forward` (the sim's travel speed).
+    pub free_run: f32,
+    /// `danger_stand_walk_forward`.
+    pub danger_walk: f32,
+    /// `danger_stand_run_forward`.
+    pub danger_run: f32,
+    /// `danger_crouch_walk_forward`.
+    pub crouch_walk: f32,
+    /// `danger_crouch_run_forward`.
+    pub crouch_run: f32,
+    /// `[stalker] going_speed` (ALife travel speed).
+    pub going: f32,
+    /// `[stalker] search_speed` (ALife search speed).
+    pub search: f32,
+}
+/// Relative path of the stalker creature config in the asset root (the
+/// `gamedata` directory; `configs/` lives directly inside it).
+const STALKER_LTX: &str = "configs/creatures/m_stalker.ltx";
+/// Range a parsed speed must fall into (m/s) to be accepted.
+const SPEED_MIN: f32 = 0.1;
+const SPEED_MAX: f32 = 12.0;
+
+impl MovementSpeeds {
+    /// Fallback speeds used when `m_stalker.ltx` is missing: the historical
+    /// hardcoded travel speed for every walking mode.
+    pub const FALLBACK: Self = Self {
+        free_walk: 1.1,
+        free_run: WALK_SPEED,
+        danger_walk: 1.8,
+        danger_run: WALK_SPEED,
+        crouch_walk: 1.1,
+        crouch_run: 2.5,
+        going: WALK_SPEED,
+        search: 0.5,
+    };
+
+    /// Default travel speed (m/s) of a simulated `go_to_point` walker: the
+    /// free-mode run speed (`free_stand_run_forward`, 3.0 m/s in `m_stalker.ltx`).
+    #[inline]
+    pub fn travel_speed(&self) -> f32 {
+        self.free_run
+    }
+
+    /// Reads the speeds from `<root>/gamedata/configs/creatures/m_stalker.ltx`.
+    ///
+    /// Returns `None` when the file is missing or holds no speed keys. Keys
+    /// that are absent, unparsable or outside [`SPEED_MIN`]`..=`[`SPEED_MAX`]
+    /// keep the [`Self::FALLBACK`] value; the text after `;` of a value (an
+    /// X-Ray inline comment such as `going_speed = 3;2`) is ignored.
+    pub fn load(root_path: &str) -> Option<Self> {
+        let root = AssetRoot::open(root_path).ok()?;
+        let doc = LtxDocument::load(&root, STALKER_LTX).ok()?;
+        let mut out = Self::FALLBACK;
+        let mut found = 0usize;
+        {
+            let mut take = |section: &str, key: &str, slot: &mut f32| {
+                if let Some(v) = doc.get(section, key).and_then(parse_ltx_speed) {
+                    *slot = v;
+                    found += 1;
+                }
+            };
+            take(
+                "stalker_movement_speeds",
+                "free_stand_walk_forward",
+                &mut out.free_walk,
+            );
+            take(
+                "stalker_movement_speeds",
+                "free_stand_run_forward",
+                &mut out.free_run,
+            );
+            take(
+                "stalker_movement_speeds",
+                "danger_stand_walk_forward",
+                &mut out.danger_walk,
+            );
+            take(
+                "stalker_movement_speeds",
+                "danger_stand_run_forward",
+                &mut out.danger_run,
+            );
+            take(
+                "stalker_movement_speeds",
+                "danger_crouch_walk_forward",
+                &mut out.crouch_walk,
+            );
+            take(
+                "stalker_movement_speeds",
+                "danger_crouch_run_forward",
+                &mut out.crouch_run,
+            );
+            take("stalker", "going_speed", &mut out.going);
+            take("stalker", "search_speed", &mut out.search);
+        }
+        (found > 0).then_some(out)
+    }
+}
+
+/// First float of an LTX value (`"3;2"` -> `3.0`), accepted only when finite
+/// and inside [`SPEED_MIN`]`..=`[`SPEED_MAX`].
+fn parse_ltx_speed(raw: &str) -> Option<f32> {
+    let head = raw.split(';').next()?.trim();
+    let v: f32 = head.parse().ok()?;
+    (v.is_finite() && (SPEED_MIN..=SPEED_MAX).contains(&v)).then_some(v)
+}
+
+/// Horizontal acceleration of a simulated walker toward its target speed
+/// (m/s^2): the speed ramps up one grid step (`SIM_ACCEL * dt`) per tick
+/// (0 -> 3 m/s in 0.5 s at 60 Hz) instead of jumping to the target at once.
+pub const SIM_ACCEL: f32 = 6.0;
+
+/// Width of one acceleration step (`SIM_ACCEL * dt`, m/s): every current
+/// speed of a walker is an integer multiple of it (stored as the step count
+/// `AgentSim::cur_steps`, which snapshots serialize exactly).
+fn speed_step(dt: f32) -> f32 {
+    (SIM_ACCEL * dt).max(1e-3)
+}
+
+/// Grid index of a target speed (`0` for a non-positive speed, at least one
+/// step for any positive one) on the [`speed_step`] grid.
+fn speed_steps(speed: f32, step: f32) -> u32 {
+    if !speed.is_finite() || speed <= 0.0 || !(step > 0.0) {
+        0
+    } else {
+        (speed / step).round().max(1.0) as u32
+    }
+}
 /// Horizontal distance at which an agent stands on its destination point.
 const ARRIVE_RADIUS: f32 = 0.7;
 /// Consecutive blocked ticks after which the destination point is abandoned.
@@ -317,6 +455,11 @@ pub struct BuildReport {
     pub nav_y_offset: f32,
     /// Whether the navigation graph was loaded.
     pub nav_loaded: bool,
+    /// Default travel speed of the simulated NPCs (m/s, `m_stalker.ltx`
+    /// `free_stand_run_forward` or the fallback constant).
+    pub travel_speed: f32,
+    /// Source of [`Self::travel_speed`] (`m_stalker.ltx` or `fallback`).
+    pub speed_source: &'static str,
 }
 
 /// Average wall time per phase of one tick (milliseconds).
@@ -659,8 +802,13 @@ struct AgentSim {
     heading: Vec3,
     /// ALife squad this agent is bound to (online bubble composition).
     squad: Option<u32>,
-    /// Walk speed override (`move_to` speed argument, m/s).
+    /// Target horizontal speed (`move_to` speed argument or the configured
+    /// travel speed of `m_stalker.ltx`, m/s).
     speed: f32,
+    /// Current horizontal speed on the [`speed_step`] grid (integer number of
+    /// acceleration steps): ramps toward `speed` instead of jumping to it and
+    /// is serialized in snapshots.
+    cur_steps: u32,
     /// Real-combat state (wave 12; defaults when `--combat` is off).
     combat: combat::AgentCombat,
 }
@@ -757,6 +905,10 @@ pub struct WorldSim {
     config_lua_root: Option<String>,
     /// Real-combat context (`--combat`, wave 12).
     combat: combat::CombatCtx,
+    /// Stalker movement speeds (`m_stalker.ltx` or [`MovementSpeeds::FALLBACK`]).
+    speeds: MovementSpeeds,
+    /// Where [`Self::speeds`] came from (report note).
+    speed_source: &'static str,
     /// Scheme/selector logic table (wave 18A): sections, parameters and switch rules.
     logic: LogicDb,
     /// Per-agent scheme runtime (index == agent index).
@@ -871,6 +1023,15 @@ impl WorldSim {
             return Err("--alife-rate must be greater than zero".to_owned());
         }
         let mut build = BuildReport::default();
+        // Movement speeds of the stalkers: `m_stalker.ltx` when the configs are
+        // installed, the historical hardcoded travel speed otherwise.
+        let (speeds, speed_source) = match MovementSpeeds::load(&config.root) {
+            Some(speeds) => (speeds, "m_stalker.ltx"),
+            None => (MovementSpeeds::FALLBACK, "fallback"),
+        };
+        let travel_speed = speeds.travel_speed();
+        build.travel_speed = travel_speed;
+        build.speed_source = speed_source;
         let dt = 1.0 / config.hz as f32;
 
         // --- 1) read + parse the cform -------------------------------------------------
@@ -1173,7 +1334,8 @@ impl WorldSim {
                 steer_target: *pos,
                 heading: Vec3::ZERO,
                 squad: None,
-                speed: WALK_SPEED,
+                speed: travel_speed,
+                cur_steps: 0,
                 combat: combat::AgentCombat::new(i),
             });
         }
@@ -1267,6 +1429,8 @@ impl WorldSim {
             lua,
             goal_events: Vec::new(),
             config_root: config.root.clone(),
+            speeds,
+            speed_source,
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
             combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
@@ -1318,6 +1482,39 @@ impl WorldSim {
     pub fn agent_position(&self, index: usize) -> Option<CVec3> {
         let entity = self.agents.get(index)?.entity;
         self.world.get::<Position>(entity).map(|p| p.0)
+    }
+
+    /// ECS `Velocity` of agent `index` (written by the previous tick's commit;
+    /// its horizontal part is the travel velocity at that moment, m/s).
+    pub fn agent_velocity(&self, index: usize) -> Option<CVec3> {
+        let entity = self.agents.get(index)?.entity;
+        self.world.get::<Velocity>(entity).map(|v| v.0)
+    }
+
+    /// Horizontal speed (m/s) of agent `index` from its ECS `Velocity`.
+    pub fn agent_speed(&self, index: usize) -> Option<f32> {
+        let v = self.agent_velocity(index)?;
+        let s = (v.x * v.x + v.z * v.z).sqrt();
+        s.is_finite().then_some(s)
+    }
+
+    /// Intended horizontal travel speed (m/s) of agent `index`: the current
+    /// step of its acceleration ramp (`0` while idle). Stable between ticks,
+    /// unlike [`Self::agent_speed`] which is the collision-clipped velocity
+    /// the physics controller actually achieved on the last tick.
+    pub fn agent_travel_speed(&self, index: usize) -> Option<f32> {
+        let agent = self.agents.get(index)?;
+        Some(agent.cur_steps as f32 * speed_step(self.dt))
+    }
+
+    /// Stalker movement speeds (`m_stalker.ltx`) used by this sim.
+    pub fn movement_speeds(&self) -> MovementSpeeds {
+        self.speeds
+    }
+
+    /// Source of [`Self::movement_speeds`] (`m_stalker.ltx` or `fallback`).
+    pub fn speed_source(&self) -> &'static str {
+        self.speed_source
     }
 
     /// Physics capsule-center position of agent `index`.
@@ -1727,6 +1924,7 @@ impl WorldSim {
         }
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
+        let step = speed_step(self.dt);
         self.requests
             .resize(n, CharacterMoveRequest::new(CharacterId(0), Vec3::ZERO));
         let pos = &self.pos_buf[..n];
@@ -1743,44 +1941,63 @@ impl WorldSim {
                 let base = c * STEER_CHUNK;
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
-                    let mut velocity = Vec3::ZERO;
-                    let speed = ag_chunk[k].speed;
-                    if ag_chunk[k].moving && valid[i] != 0 {
+                    let ag = &mut ag_chunk[k];
+                    // Steering direction toward the current target (unit XZ).
+                    let mut dir = (0.0f32, 0.0f32);
+                    let mut wants_move = false;
+                    if ag.moving && valid[i] != 0 {
                         if let Some(brain) = br_chunk.get(k) {
                             if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT)
                             {
                                 let p = pos[i];
-                                let target = if nav {
-                                    ag_chunk[k].steer_target
-                                } else {
-                                    ag_chunk[k].point
-                                };
+                                let target = if nav { ag.steer_target } else { ag.point };
                                 let dx = target.x - p.x;
                                 let dz = target.z - p.z;
                                 let dist = (dx * dx + dz * dz).sqrt();
                                 if dist > ARRIVE_RADIUS * 0.5 {
-                                    if nav {
-                                        let heading = ag_chunk[k].heading;
-                                        let (hx, hz) = smooth_heading(
-                                            heading.x,
-                                            heading.z,
-                                            dx / dist,
-                                            dz / dist,
-                                            max_turn,
-                                        );
-                                        ag_chunk[k].heading = Vec3::new(hx, 0.0, hz);
-                                        velocity = Vec3::new(hx * speed, 0.0, hz * speed);
+                                    let (ux, uz) = if dist > 0.0 {
+                                        (dx / dist, dz / dist)
                                     } else {
-                                        let scale = speed / dist;
-                                        velocity = Vec3::new(dx * scale, 0.0, dz * scale);
+                                        (0.0, 0.0)
+                                    };
+                                    if nav {
+                                        let heading = ag.heading;
+                                        let (hx, hz) =
+                                            smooth_heading(heading.x, heading.z, ux, uz, max_turn);
+                                        ag.heading = Vec3::new(hx, 0.0, hz);
+                                        dir = (hx, hz);
+                                    } else {
+                                        dir = (ux, uz);
                                     }
+                                    wants_move = true;
                                 } else if nav {
-                                    ag_chunk[k].heading = Vec3::ZERO;
+                                    ag.heading = Vec3::ZERO;
                                 }
                             }
                         }
                     }
-                    rq_chunk[k] = CharacterMoveRequest::new(ag_chunk[k].character, velocity);
+                    // Accelerate toward the target speed (`SIM_ACCEL`): the
+                    // current speed climbs one grid step per tick and drops
+                    // back to zero as soon as there is nothing to walk to.
+                    let target_steps = speed_steps(ag.speed, step);
+                    let cur = ag.cur_steps;
+                    let next = if !wants_move {
+                        0
+                    } else if cur < target_steps {
+                        cur + 1
+                    } else if cur > target_steps {
+                        cur - 1
+                    } else {
+                        cur
+                    };
+                    ag.cur_steps = next;
+                    let velocity = if wants_move && next > 0 {
+                        let speed = next as f32 * step;
+                        Vec3::new(dir.0 * speed, 0.0, dir.1 * speed)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
             });
     }
@@ -1790,9 +2007,10 @@ impl WorldSim {
         self.requests.clear();
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
+        let step = speed_step(self.dt);
         for i in 0..self.agents.len() {
-            let mut velocity = Vec3::ZERO;
-            let speed = self.agents[i].speed;
+            let mut dir = (0.0f32, 0.0f32);
+            let mut wants_move = false;
             if self.agents[i].moving {
                 if let Some(brain) = self.brains.brain(i) {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT) {
@@ -1807,21 +2025,26 @@ impl WorldSim {
                             let dz = target.z - pos.z;
                             let dist = (dx * dx + dz * dz).sqrt();
                             if dist > ARRIVE_RADIUS * 0.5 {
+                                let (ux, uz) = if dist > 0.0 {
+                                    (dx / dist, dz / dist)
+                                } else {
+                                    (0.0, 0.0)
+                                };
                                 if nav {
                                     let heading = self.agents[i].heading;
                                     let (hx, hz) = smooth_heading(
                                         heading.x,
                                         heading.z,
-                                        dx / dist,
-                                        dz / dist,
+                                        ux,
+                                        uz,
                                         max_turn,
                                     );
                                     self.agents[i].heading = Vec3::new(hx, 0.0, hz);
-                                    velocity = Vec3::new(hx * speed, 0.0, hz * speed);
+                                    dir = (hx, hz);
                                 } else {
-                                    let scale = speed / dist;
-                                    velocity = Vec3::new(dx * scale, 0.0, dz * scale);
+                                    dir = (ux, uz);
                                 }
+                                wants_move = true;
                             } else if nav {
                                 self.agents[i].heading = Vec3::ZERO;
                             }
@@ -1829,6 +2052,25 @@ impl WorldSim {
                     }
                 }
             }
+            // Accelerate toward the target speed: one grid step per tick.
+            let target_steps = speed_steps(self.agents[i].speed, step);
+            let cur = self.agents[i].cur_steps;
+            let next = if !wants_move {
+                0
+            } else if cur < target_steps {
+                cur + 1
+            } else if cur > target_steps {
+                cur - 1
+            } else {
+                cur
+            };
+            self.agents[i].cur_steps = next;
+            let mut velocity = if wants_move && next > 0 {
+                let speed = next as f32 * step;
+                Vec3::new(dir.0 * speed, 0.0, dir.1 * speed)
+            } else {
+                Vec3::ZERO
+            };
             if self.combat.enabled {
                 velocity = self.combat_velocity(i, velocity);
             }
@@ -1840,7 +2082,6 @@ impl WorldSim {
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
     fn commit(&mut self, outcomes: &[CharacterMoveOutcome], counters: &mut TickCounters) {
         let n = self.agents.len().min(outcomes.len());
-        let expected_step = WALK_SPEED * self.dt;
         let stuck_limit = if self.nav.is_some() {
             NAV_STUCK_TICKS
         } else {
@@ -1902,6 +2143,10 @@ impl WorldSim {
                     let moved =
                         (out.translation.x * out.translation.x + out.translation.z * out.translation.z)
                             .sqrt();
+                    // Expected step of this agent: its current (ramped) speed, so
+                    // the first accelerating ticks do not count as blocked.
+                    let speed_now = self.agents[i].cur_steps as f32 * speed_step(self.dt);
+                    let expected_step = speed_now * self.dt;
                     if moved < 0.25 * expected_step {
                         self.agents[i].stuck_ticks += 1;
                         let blocked_ticks = self.agents[i].stuck_ticks;
@@ -5249,5 +5494,71 @@ return mod
         assert!(calls > 0, "Lua selector must be evaluated by the host phase: {calls}");
         let avg = sim.avg_phase_times();
         assert!(avg.schemes_ms < 2.0, "schemes + selector phase {:.3} ms/tick", avg.schemes_ms);
+    }
+
+    #[test]
+    fn movement_speeds_are_read_from_m_stalker_ltx() {
+        // Inline comments and garbage values of the LTX value parser.
+        assert_eq!(parse_ltx_speed("3;2"), Some(3.0));
+        assert_eq!(parse_ltx_speed(" 1.5 "), Some(1.5));
+        assert_eq!(parse_ltx_speed("abc"), None);
+        assert_eq!(parse_ltx_speed("0"), None);
+        assert_eq!(parse_ltx_speed("999"), None);
+        // The fallback keeps the historical hardcoded travel speed.
+        assert_eq!(MovementSpeeds::FALLBACK.travel_speed(), WALK_SPEED);
+        if !level_available() {
+            return;
+        }
+        let sp = MovementSpeeds::load(ROOT).expect("m_stalker.ltx movement speeds");
+        assert!((sp.free_walk - 1.1).abs() < 1e-4, "free walk {}", sp.free_walk);
+        assert!((sp.free_run - 3.0).abs() < 1e-4, "free run {}", sp.free_run);
+        assert!((sp.danger_walk - 1.8).abs() < 1e-4, "danger walk {}", sp.danger_walk);
+        assert!((sp.danger_run - 3.6).abs() < 1e-4, "danger run {}", sp.danger_run);
+        assert!((sp.crouch_walk - 1.1).abs() < 1e-4, "crouch walk {}", sp.crouch_walk);
+        assert!((sp.crouch_run - 2.5).abs() < 1e-4, "crouch run {}", sp.crouch_run);
+        assert!((sp.going - 3.0).abs() < 1e-4, "going {}", sp.going);
+        assert!((sp.search - 0.5).abs() < 1e-4, "search {}", sp.search);
+        assert_eq!(sp.travel_speed(), sp.free_run);
+        // A root without configs falls back to the constant.
+        assert!(MovementSpeeds::load(r"Z:\no-such-root-gwe").is_none());
+    }
+
+    #[test]
+    fn speed_ramp_steps_on_the_accel_grid() {
+        let step = speed_step(1.0 / 60.0);
+        assert!((step - 0.1).abs() < 1e-6, "step {step}");
+        assert_eq!(speed_steps(3.0, step), 30);
+        assert_eq!(speed_steps(0.0, step), 0);
+        assert_eq!(speed_steps(0.01, step), 1);
+        assert_eq!(speed_steps(f32::NAN, step), 0);
+        assert_eq!(speed_steps(3.0, 0.0), 0);
+    }
+
+    #[test]
+    fn agents_ramp_up_to_the_travel_speed() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(16, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let target = sim.movement_speeds().travel_speed();
+        let mut saw_ramp = false;
+        let mut saw_full = false;
+        for _ in 0..180 {
+            sim.tick();
+            for i in 0..sim.agent_count() {
+                if let Some(s) = sim.agent_speed(i) {
+                    if s > 0.0 && s < target * 0.95 {
+                        saw_ramp = true;
+                    }
+                    if s >= target * 0.999 {
+                        saw_full = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_ramp, "expected a speed ramp below the target {target} m/s");
+        assert!(saw_full, "expected agents to reach the target {target} m/s");
+        assert_eq!(sim.counters.move_errors, 0);
     }
 }
