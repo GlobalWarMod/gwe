@@ -16,12 +16,12 @@
 use crate::environment::Environment;
 
 /// Size in bytes of the sky uniform (`SkyUniform` in WGSL):
-/// `inv_view_proj` (64 bytes) + 6 `vec4` (96 bytes) = 160 bytes.
-pub const SKY_UNIFORM_BYTES: u64 = 160;
-/// Floats in the sky uniform (= 160 bytes).
-pub const SKY_UNIFORM_FLOATS: usize = 40;
+/// `inv_view_proj` (64 bytes) + 9 `vec4` (144 bytes) = 208 bytes.
+pub const SKY_UNIFORM_BYTES: u64 = 208;
+/// Floats in the sky uniform (= 208 bytes).
+pub const SKY_UNIFORM_FLOATS: usize = 52;
 
-/// Sky / atmosphere parameters of the procedural sky pass.
+/// Sky / atmosphere parameters of the sky pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkySettings {
     /// The sky triangle is drawn only when enabled (`--sky` / `--no-sky`).
@@ -41,11 +41,25 @@ pub struct SkySettings {
     pub horizon_exponent: f32,
     /// Strength of the haze band hugging the horizon (`0..=1`).
     pub haze: f32,
+    /// `sky_color` multiplier of the sky cube map texture.
+    pub sky_color: [f32; 3],
+    /// Y-axis rotation of the sky cube map in radians (`sky_rotation`).
+    pub sky_rotation: f32,
+    /// Direction *towards* the sun for the sky disc / glow; `[0; 3]` = use the
+    /// environment sun direction.
+    pub sun_dir: [f32; 3],
+    /// Linear RGB tint of the cloud layer (`clouds_color.rgb * 0.5 * multiplier`
+    /// as in X-Ray); unused when [`SkySettings::clouds_alpha`] is `0`.
+    pub clouds_color: [f32; 3],
+    /// Cloud layer opacity (`clouds_color.w`); `0` = no clouds.
+    pub clouds_alpha: f32,
+    /// Y-axis rotation of the cloud dome in radians (`clouds_rotation`).
+    pub clouds_rotation: f32,
 }
 
 impl Default for SkySettings {
     /// Clear day sky: blue zenith, light bluish haze at the horizon, warm
-    /// white sun.
+    /// white sun. No sky textures and no clouds: the procedural gradient.
     fn default() -> Self {
         Self {
             enabled: true,
@@ -56,6 +70,12 @@ impl Default for SkySettings {
             sun_intensity: 1.0,
             horizon_exponent: 0.55,
             haze: 0.35,
+            sky_color: [1.0, 1.0, 1.0],
+            sky_rotation: 0.0,
+            sun_dir: [0.0, 0.0, 0.0],
+            clouds_color: [0.0, 0.0, 0.0],
+            clouds_alpha: 0.0,
+            clouds_rotation: 0.0,
         }
     }
 }
@@ -82,19 +102,38 @@ impl SkySettings {
             sun_intensity: clean(self.sun_intensity, d.sun_intensity).clamp(0.0, 8.0),
             horizon_exponent: clean(self.horizon_exponent, d.horizon_exponent).clamp(0.05, 8.0),
             haze: clean(self.haze, d.haze).clamp(0.0, 1.0),
+            sky_color: color(self.sky_color, d.sky_color),
+            sky_rotation: clean(self.sky_rotation, d.sky_rotation),
+            sun_dir: [
+                clean(self.sun_dir[0], 0.0),
+                clean(self.sun_dir[1], 0.0),
+                clean(self.sun_dir[2], 0.0),
+            ],
+            clouds_color: color(self.clouds_color, d.clouds_color),
+            clouds_alpha: clean(self.clouds_alpha, d.clouds_alpha).clamp(0.0, 1.0),
+            clouds_rotation: clean(self.clouds_rotation, d.clouds_rotation),
         }
     }
 }
 
-/// Packs the sky uniform (`SkyUniform` in WGSL):
-/// `inv_view_proj` (16), `cam_pos` (4), `sun_dir.xyz + intensity` (4),
-/// `sun_color.rgb` (4), `zenith.rgb + horizon_exponent` (4),
-/// `horizon.rgb + haze` (4), `ground.rgb` (4).
-pub fn pack_sky_uniform(
+/// Packs the sky uniform (`SkyUniform` in WGSL): `inv_view_proj` (16),
+/// `cam_pos` (4), `sun_dir.xyz + intensity` (4), `sun_color.rgb` (4),
+/// `zenith.rgb + horizon_exponent` (4), `horizon.rgb + haze` (4),
+/// `ground.rgb` (4), `sky_params` = `(sky_rotation, has_sky_cube,
+/// clouds_alpha, time)` (4), `clouds_color.rgb + clouds_rotation` (4),
+/// `sky_color.rgb` (4).
+///
+/// `time` is the animation clock in seconds (cloud scroll); `has_sky_cube`
+/// / `has_clouds` tell the shader whether the cube map atlas / cloud layer
+/// are bound (`false` keeps the pure procedural gradient).
+pub fn pack_sky_uniform_ex(
     sky: &SkySettings,
     env: &Environment,
     inv_view_proj: &[f32; 16],
     cam_pos: [f32; 3],
+    time: f32,
+    has_sky_cube: bool,
+    has_clouds: bool,
 ) -> [f32; SKY_UNIFORM_FLOATS] {
     let s = sky.sanitized();
     let ep = env.pack();
@@ -106,7 +145,21 @@ pub fn pack_sky_uniform(
         if cam_pos[2].is_finite() { cam_pos[2] } else { 0.0 },
     ]);
     // Sun direction (normalized) + intensity = environment sun * sky scale.
-    out[20..23].copy_from_slice(&ep[0..3]);
+    // A sky-level `sun_dir` (weather `sun_dir`) replaces the environment one.
+    let dir = if s.sun_dir == [0.0, 0.0, 0.0] {
+        [ep[0], ep[1], ep[2]]
+    } else {
+        let len = (s.sun_dir[0] * s.sun_dir[0]
+            + s.sun_dir[1] * s.sun_dir[1]
+            + s.sun_dir[2] * s.sun_dir[2])
+            .sqrt();
+        if len > 1e-6 {
+            [s.sun_dir[0] / len, s.sun_dir[1] / len, s.sun_dir[2] / len]
+        } else {
+            [ep[0], ep[1], ep[2]]
+        }
+    };
+    out[20..23].copy_from_slice(&dir);
     out[23] = ep[3] * s.sun_intensity;
     out[24..27].copy_from_slice(&s.sun_color);
     out[28..31].copy_from_slice(&s.zenith_color);
@@ -114,7 +167,25 @@ pub fn pack_sky_uniform(
     out[32..35].copy_from_slice(&s.horizon_color);
     out[35] = s.haze;
     out[36..39].copy_from_slice(&s.ground_color);
+    out[40] = s.sky_rotation;
+    out[41] = if has_sky_cube { 1.0 } else { 0.0 };
+    out[42] = if has_clouds { s.clouds_alpha } else { 0.0 };
+    out[43] = if time.is_finite() { time } else { 0.0 };
+    out[44..47].copy_from_slice(&s.clouds_color);
+    out[47] = s.clouds_rotation;
+    out[48..51].copy_from_slice(&s.sky_color);
     out
+}
+
+/// Packs the sky uniform without animation time and sky textures (procedural
+/// gradient path).
+pub fn pack_sky_uniform(
+    sky: &SkySettings,
+    env: &Environment,
+    inv_view_proj: &[f32; 16],
+    cam_pos: [f32; 3],
+) -> [f32; SKY_UNIFORM_FLOATS] {
+    pack_sky_uniform_ex(sky, env, inv_view_proj, cam_pos, 0.0, false, false)
 }
 
 /// Weather parameters parsed from an X-Ray weather file
@@ -127,6 +198,23 @@ pub struct Weather {
     pub section: String,
     /// RGB sky tint (`sky_color`).
     pub sky_color: [f32; 3],
+    /// `sky_texture` (`sky\sky_19_cube`); empty when the key is missing.
+    pub sky_texture: String,
+    /// `sky_rotation` in radians (X-Ray `deg2rad`).
+    pub sky_rotation: f32,
+    /// `clouds_texture` (`sky\sky_oblaka`); empty when the key is missing.
+    pub clouds_texture: String,
+    /// `clouds_color` rgb as written in the file (`clouds_color_effective`
+    /// applies the X-Ray `* 0.5 * multiplier`).
+    pub clouds_color: [f32; 3],
+    /// `clouds_color` 4th value: cloud layer opacity (`0..=1`, `1` = dense).
+    pub clouds_alpha: f32,
+    /// `clouds_color` 5th value: colour multiplier of the rgb part.
+    pub clouds_multiplier: f32,
+    /// `clouds_rotation` in radians (defaults to `sky_rotation`).
+    pub clouds_rotation: f32,
+    /// `far_plane` in metres (X-Ray weather view distance; informational).
+    pub far_plane: f32,
     /// RGB fog / horizon colour (`fog_color`).
     pub fog_color: [f32; 3],
     /// Raw `fog_density` (`0..=1`-ish X-Ray factor).
@@ -135,10 +223,20 @@ pub struct Weather {
     pub fog_distance: f32,
     /// RGB sun colour (`sun_color`).
     pub sun_color: [f32; 3],
+    /// `sun_dir` as written: `[elevation, azimuth]` in degrees (X-Ray calls
+    /// `setHP(azimuth, elevation)`; a negative elevation is below the horizon).
+    pub sun_dir: [f32; 2],
+    /// `hemi_color` rgba (informational).
+    pub hemi_color: [f32; 4],
     /// RGB ambient (`ambient`), kept for reporting.
     pub ambient: [f32; 3],
-    /// `wind_velocity` (m/s) and `wind_direction` (degrees), informational.
+    /// `rain_density` clamped to `0..=1`.
+    pub rain_density: f32,
+    /// RGB `rain_color`.
+    pub rain_color: [f32; 3],
+    /// `wind_velocity` (m/s), informational + rain drift.
     pub wind_velocity: f32,
+    /// `wind_direction` in degrees as written in the file.
     pub wind_direction: f32,
 }
 
@@ -148,27 +246,47 @@ fn parse_f32(text: &str) -> Option<f32> {
     t.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-/// Parses up to three comma separated floats (`0.4, 0.5, 0.6`).
-fn parse_rgb(text: &str) -> Option<[f32; 3]> {
+/// Parses the first `n` comma separated floats (`0.4, 0.5, 0.6`).
+fn parse_floats(text: &str, n: usize) -> Option<Vec<f32>> {
     let parts: Vec<&str> = text.split(',').collect();
-    if parts.len() < 3 {
+    if parts.len() < n {
         return None;
     }
-    Some([
-        parse_f32(parts[0])?,
-        parse_f32(parts[1])?,
-        parse_f32(parts[2])?,
-    ])
+    let mut out = Vec::with_capacity(n);
+    for p in parts.iter().take(n) {
+        out.push(parse_f32(p)?);
+    }
+    Some(out)
+}
+
+/// Parses up to three comma separated floats (`0.4, 0.5, 0.6`).
+fn parse_rgb(text: &str) -> Option<[f32; 3]> {
+    let v = parse_floats(text, 3)?;
+    Some([v[0], v[1], v[2]])
+}
+
+/// X-Ray `Fvector::setHP(heading, pitch)` (both in radians): `x = cos(p)*cos(h)`,
+/// `y = sin(p)`, `z = cos(p)*sin(h)`.
+pub fn dir_from_hp(heading_rad: f32, pitch_rad: f32) -> [f32; 3] {
+    let cp = pitch_rad.cos();
+    [cp * heading_rad.cos(), pitch_rad.sin(), cp * heading_rad.sin()]
 }
 
 impl Weather {
-    /// Parses the weather section of `<name>.ltx` text.
-    ///
-    /// Sections are `[default_weather_clear_12]`-style blocks; the noon
-    /// (`*_12`) section is preferred, otherwise the first section that
-    /// carries colour keys is used. Returns `None` when the text has no
-    /// usable weather section (no `fog_color` / `sky_color` / `sun_color`).
+    /// Parses the noon (`_12`) section of `<name>.ltx` text (see
+    /// [`Weather::parse_at_hour`]).
     pub fn parse(name: &str, text: &str) -> Option<Self> {
+        Self::parse_at_hour(name, text, 12)
+    }
+
+    /// Parses one hour section (`*_<hour>`) of `<name>.ltx` text.
+    ///
+    /// Sections are `[default_weather_clear_12]`-style blocks; the
+    /// `*_<hour>` section (`hour` in `0..=23`, two digits) is preferred,
+    /// otherwise the first section that carries colour keys is used. Returns
+    /// `None` when the text has no usable weather section (no `fog_color` /
+    /// `sky_color` / `sun_color`).
+    pub fn parse_at_hour(name: &str, text: &str, hour: u8) -> Option<Self> {
         type Section = (String, Vec<(String, String)>);
         let mut sections: Vec<Section> = Vec::new();
         for raw_line in text.lines() {
@@ -200,9 +318,10 @@ impl Weather {
                 .iter()
                 .any(|(k, _)| matches!(k.as_str(), "fog_color" | "sky_color" | "sun_color"))
         };
+        let suffix = format!("_{:02}", hour.min(23));
         let chosen = sections
             .iter()
-            .find(|s| s.0.ends_with("_12") && has_weather_keys(s))
+            .find(|s| s.0.ends_with(&suffix) && has_weather_keys(s))
             .or_else(|| {
                 sections
                     .iter()
@@ -227,16 +346,63 @@ impl Weather {
             .and_then(parse_rgb)
             .unwrap_or(default.sun_color);
         let ambient = get("ambient").and_then(parse_rgb).unwrap_or([0.0; 3]);
+        let clouds = get("clouds_color")
+            .and_then(|t| parse_floats(t, 5))
+            .unwrap_or_default();
+        let clouds_color = if clouds.len() >= 5 {
+            [clouds[0], clouds[1], clouds[2]]
+        } else {
+            [0.0; 3]
+        };
+        let clouds_alpha = clouds.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let clouds_multiplier = clouds.get(4).copied().unwrap_or(0.0).max(0.0);
+        let hemi = get("hemi_color").and_then(|t| parse_floats(t, 4));
+        let hemi_color = match hemi {
+            Some(v) if v.len() >= 4 => [v[0], v[1], v[2], v[3]],
+            _ => [1.0, 1.0, 1.0, 1.0],
+        };
+        let sun = get("sun_dir").and_then(|t| parse_floats(t, 2));
+        let sun_dir = match sun {
+            Some(v) if v.len() >= 2 => [v[0], v[1]],
+            _ => [0.0, 0.0],
+        };
+        let sky_rotation = get("sky_rotation")
+            .and_then(parse_f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .to_radians();
+        let clouds_rotation = get("clouds_rotation")
+            .and_then(parse_f32)
+            .filter(|v| v.is_finite())
+            .map(|v| v.to_radians())
+            .unwrap_or(sky_rotation);
         let clean = |v: Option<f32>| v.filter(|x| x.is_finite()).unwrap_or(0.0).max(0.0);
         Some(Self {
             name: name.to_string(),
             section: chosen.0.clone(),
             sky_color,
+            sky_texture: get("sky_texture").map(str::trim).unwrap_or("").to_string(),
+            sky_rotation,
+            clouds_texture: get("clouds_texture")
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            clouds_color,
+            clouds_alpha,
+            clouds_multiplier,
+            clouds_rotation,
+            far_plane: clean(get("far_plane").and_then(parse_f32)),
             fog_color,
             sun_color,
+            sun_dir,
+            hemi_color,
             ambient,
             fog_density: clean(get("fog_density").and_then(parse_f32)),
             fog_distance: clean(get("fog_distance").and_then(parse_f32)),
+            rain_density: clean(get("rain_density").and_then(parse_f32)).clamp(0.0, 1.0),
+            rain_color: get("rain_color")
+                .and_then(parse_rgb)
+                .unwrap_or([1.0, 1.0, 1.0]),
             wind_velocity: clean(get("wind_velocity").and_then(parse_f32)),
             wind_direction: clean(get("wind_direction").and_then(parse_f32)),
         })
@@ -253,9 +419,30 @@ impl Weather {
         }
     }
 
+    /// Effective cloud tint as X-Ray computes it
+    /// (`clouds_color.rgb *= 0.5 * multiplier`).
+    pub fn clouds_color_effective(&self) -> [f32; 3] {
+        let k = 0.5 * self.clouds_multiplier;
+        [
+            self.clouds_color[0] * k,
+            self.clouds_color[1] * k,
+            self.clouds_color[2] * k,
+        ]
+    }
+
+    /// Unit direction *towards* the sun from `sun_dir`
+    /// (`setHP(azimuth, elevation)`, both degrees).
+    pub fn sun_dir_vector(&self) -> [f32; 3] {
+        dir_from_hp(
+            self.sun_dir[1].to_radians(),
+            self.sun_dir[0].to_radians(),
+        )
+    }
+
     /// Sky parameters derived from this weather: zenith = base blue tinted by
     /// `sky_color`, horizon = `fog_color` haze, sun disc tinted by `sun_color`
-    /// with its luminance as intensity.
+    /// with its luminance as intensity, plus the sky cube rotation, the
+    /// `sun_dir` direction and the cloud layer parameters.
     pub fn sky_settings(&self) -> SkySettings {
         let base_zenith = [0.14f32, 0.30, 0.60];
         let zenith = [
@@ -285,6 +472,12 @@ impl Weather {
             sun_intensity: lum.clamp(0.0, 2.0),
             horizon_exponent: 0.55,
             haze: 0.35,
+            sky_color: self.sky_color,
+            sky_rotation: self.sky_rotation,
+            sun_dir: self.sun_dir_vector(),
+            clouds_color: self.clouds_color_effective(),
+            clouds_alpha: self.clouds_alpha,
+            clouds_rotation: self.clouds_rotation,
         }
         .sanitized()
     }
@@ -319,14 +512,36 @@ sun_color = 0.3, 0.3, 0.3
 
 [default_weather_clear_12]
 sky_color = 1.0, 1.0, 1.0
+sky_texture = sky\\sky_19_cube
+sky_rotation = 0
+clouds_texture = sky\\sky_oblaka
+clouds_color = 0.675, 0.675, 0.620, 0.5, 1.7
+far_plane = 350
 fog_distance = 350
 fog_color = 0.478, 0.506, 0.545
 fog_density = 0.9
+rain_density = 0.85 ;	=	0.85
+rain_color = 0.62, 0.66, 0.76
 wind_velocity = 20.0
 wind_direction = 0.0
 ambient = 0.0725, 0.075, 0.0775
+hemi_color = 0.625, 0.65, 0.675, 1.0
 sun_color = 0.50, 0.47, 0.415
 sun_dir = -47.0, 10
+";
+
+    /// Later-hour section of the same file (differs in `sun_dir` + clouds).
+    const SAMPLE_HOURS: &str = "\
+[default_weather_clear_08]
+sky_color = 1.0, 0.9, 0.8
+fog_color = 0.6, 0.5, 0.4
+sun_color = 0.9, 0.7, 0.5
+sky_rotation = 180
+clouds_rotation = 90
+clouds_color = 0.5, 0.5, 0.5, 0.0, 1.0
+far_plane = 9000
+sun_dir = -25.0, 291
+rain_density = 3.0
 ";
 
     #[test]
@@ -355,6 +570,12 @@ sun_dir = -47.0, 10
             sun_intensity: f32::NAN,
             horizon_exponent: -5.0,
             haze: 9.0,
+            sky_color: [f32::NAN, 1.0, 2.0],
+            sky_rotation: f32::INFINITY,
+            sun_dir: [f32::NAN, 1.0, 0.0],
+            clouds_color: [-1.0, 0.5, 20.0],
+            clouds_alpha: 5.0,
+            clouds_rotation: f32::NAN,
         }
         .sanitized();
         let d = SkySettings::default();
@@ -364,6 +585,12 @@ sun_dir = -47.0, 10
         assert_eq!(s.sun_intensity, d.sun_intensity);
         assert_eq!(s.horizon_exponent, 0.05);
         assert_eq!(s.haze, 1.0);
+        assert_eq!(s.sky_color, [d.sky_color[0], 1.0, 2.0]);
+        assert_eq!(s.sky_rotation, 0.0, "non-finite rotation falls back");
+        assert_eq!(s.sun_dir[1], 1.0);
+        assert_eq!(s.clouds_color, [0.0, 0.5, 8.0]);
+        assert_eq!(s.clouds_alpha, 1.0, "cloud alpha clamps to 0..=1");
+        assert_eq!(s.clouds_rotation, 0.0);
     }
 
     #[test]
@@ -382,12 +609,79 @@ sun_dir = -47.0, 10
             "horizon brightens the fog tint"
         );
         assert!(sky.sun_intensity > 0.4 && sky.sun_intensity < 0.55);
+        // Wave 20B keys: sky texture name, rotation, clouds, far plane, rain.
+        assert_eq!(w.sky_texture, "sky\\sky_19_cube");
+        assert_eq!(w.clouds_texture, "sky\\sky_oblaka");
+        assert_eq!(w.sky_rotation, 0.0);
+        assert_eq!(w.clouds_rotation, 0.0, "clouds_rotation defaults to sky_rotation");
+        assert_eq!(w.clouds_color, [0.675, 0.675, 0.620]);
+        assert_eq!(w.clouds_alpha, 0.5);
+        assert_eq!(w.clouds_multiplier, 1.7);
+        let eff = w.clouds_color_effective();
+        assert!((eff[0] - 0.675 * 0.5 * 1.7).abs() < 1e-6, "X-Ray applies 0.5*multiplier");
+        assert!((w.far_plane - 350.0).abs() < 1e-6);
+        assert!((w.rain_density - 0.85).abs() < 1e-6);
+        assert_eq!(w.rain_color, [0.62, 0.66, 0.76]);
+        assert_eq!(w.hemi_color, [0.625, 0.65, 0.675, 1.0]);
+        assert_eq!(w.sun_dir, [-47.0, 10.0]);
+        let sv = w.sun_dir_vector();
+        assert!(sv[1] < 0.0, "sun below the horizon (elevation -47 deg)");
+        assert!((sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2] - 1.0).abs() < 1e-5);
+        assert!((sky.sky_rotation - 0.0).abs() < 1e-7);
+        assert_eq!(sky.sky_color, [1.0, 1.0, 1.0]);
+        assert_eq!(sky.clouds_alpha, 0.5);
+        assert!((sky.clouds_color[0] - eff[0]).abs() < 1e-6);
+        assert!((sky.sun_dir[1] - sv[1]).abs() < 1e-6);
+        // The packed uniform carries the weather sky/cloud parameters.
+        let p = pack_sky_uniform_ex(&sky, &Environment::default(), &[0.0; 16], [0.0; 3], 7.5, true, true);
+        assert_eq!(p.len(), SKY_UNIFORM_FLOATS);
+        assert_eq!(p[41], 1.0, "has sky cube flag");
+        assert!((p[42] - 0.5).abs() < 1e-6, "clouds alpha");
+        assert!((p[43] - 7.5).abs() < 1e-6, "cloud time");
+        assert!((p[23] - 0.70 * sky.sun_intensity).abs() < 1e-5);
+        // Without a bound texture/time the default sky pack is unchanged.
+        let d = pack_sky_uniform(&SkySettings::default(), &Environment::default(), &[0.0; 16], [0.0; 3]);
+        assert_eq!(d[41], 0.0);
+        assert_eq!(d[42], 0.0);
+        assert_eq!(d[43], 0.0);
         let mut env = Environment::default();
         let old_sun = env.sun_color;
         w.apply_to_environment(&mut env);
         assert_eq!(env.fog_color, sky.horizon_color);
         assert!((env.fog_density - 0.9 / 350.0).abs() < 1e-6);
         assert_eq!(env.sun_color, old_sun, "lighting stays untouched");
+    }
+
+    #[test]
+    fn parses_weather_hour_sections_and_rotations() {
+        let w = Weather::parse_at_hour("weather_default_clear", SAMPLE_HOURS, 8)
+            .expect("hour 8 section");
+        assert_eq!(w.section, "default_weather_clear_08");
+        assert!((w.sky_rotation - std::f32::consts::PI).abs() < 1e-6, "180 deg -> pi");
+        assert!((w.clouds_rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6, "90 deg -> pi/2");
+        assert_eq!(w.clouds_alpha, 0.0, "clear hour: clouds invisible");
+        assert!((w.far_plane - 9000.0).abs() < 1e-3);
+        assert_eq!(w.rain_density, 1.0, "rain_density clamps to 0..=1");
+        assert_eq!(w.sun_dir, [-25.0, 291.0]);
+        // clouds_rotation defaults to sky_rotation when absent.
+        let only_sky = Weather::parse(
+            "w",
+            "[w_3]\nfog_color = 0.1, 0.2, 0.3\nsky_rotation = 180\nrain_density = 0.25\n",
+        )
+        .expect("sky rotation only");
+        assert!((only_sky.clouds_rotation - std::f32::consts::PI).abs() < 1e-6);
+        assert!((only_sky.rain_density - 0.25).abs() < 1e-6);
+        // An unknown hour falls back to the weather-named section (no panic).
+        let any = Weather::parse_at_hour("weather_default_clear", SAMPLE_HOURS, 23).expect("fallback");
+        assert_eq!(any.section, "default_weather_clear_08");
+        // Missing sky/clouds keys stay empty and clouds stay invisible.
+        let bare = Weather::parse("w", "[marsh_7]\nfog_color = 0.1, 0.2, 0.3\n").expect("bare");
+        assert_eq!(bare.sky_texture, "");
+        assert_eq!(bare.clouds_texture, "");
+        assert_eq!(bare.clouds_alpha, 0.0);
+        assert_eq!(bare.clouds_color_effective(), [0.0, 0.0, 0.0]);
+        assert_eq!(bare.far_plane, 0.0);
+        assert_eq!(bare.rain_density, 0.0);
     }
 
     #[test]

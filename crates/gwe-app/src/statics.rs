@@ -1127,6 +1127,7 @@ fn append_spawn_statics(
             bump_encoding: mat.bump_encoding,
             specular: mat.specular,
             gloss: mat.gloss,
+            water: false,
         });
         final_of.insert(key.clone(), (batch_index, index_start));
         stats.batches += 1;

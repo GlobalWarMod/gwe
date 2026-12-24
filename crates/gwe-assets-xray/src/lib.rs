@@ -35,7 +35,10 @@ pub use bounds::{
     cull_visuals_sphere, verify_visual_bounds, visible_batch_count, BoundsSource, CullStats,
     Frustum, LevelBounds, SectorAssignment, SectorBounds, VertexBoundsStats, VisualBounds,
 };
-pub use dds::{DdsFile, DdsFormatClass, DdsHeader, DdsMip, DdsMipChain, DdsPixelFormat};
+pub use dds::{
+    dds_cube_atlas, DdsCubeAtlas, DdsCubeInfo, DdsFile, DdsFormatClass, DdsHeader, DdsMip,
+    DdsMipChain, DdsPixelFormat,
+};
 pub use error::{XrayError, XrayResult};
 pub use level::{
     is_lightmap_name, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer,

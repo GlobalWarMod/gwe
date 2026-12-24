@@ -32,10 +32,14 @@ pub use shadow::{
 };
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use renderer::{
-    FrameReport, GpuPassStat, RenderStats, Renderer, RendererConfig, ShadowFrameStat, ViewFrameStat,
-    ViewPass, ViewStats,
+    build_rain_vertices, rain_quad_count, FrameReport, GpuPassStat, RainSettings, RenderStats,
+    Renderer, RendererConfig, ShadowFrameStat, SkyTextures, ViewFrameStat, ViewPass, ViewStats,
+    RAIN_DROP_LENGTH, RAIN_DROP_WIDTH, RAIN_MAX_QUADS, RAIN_SOURCE_OFFSET, RAIN_SOURCE_RADIUS,
 };
-pub use sky::{pack_sky_uniform, SkySettings, Weather, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS};
+pub use sky::{
+    dir_from_hp, pack_sky_uniform, pack_sky_uniform_ex, SkySettings, Weather, SKY_UNIFORM_BYTES,
+    SKY_UNIFORM_FLOATS,
+};
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,
     ViewPriority, ViewTarget,

@@ -389,6 +389,11 @@ pub struct MaterialBatch {
     pub specular: f32,
     /// Blinn-Phong specular exponent (THM `material` class; e.g. `8..96`).
     pub gloss: f32,
+    /// `true` = X-Ray water material (`effects\water` blender, wave 20B):
+    /// drawn in the transparent pass with the water shader (sky reflection,
+    /// scrolling normal map, fresnel, rain ripples). Ignored while the
+    /// renderer water branch is off (`--no-water` / `set_water(false)`).
+    pub water: bool,
 }
 
 impl Default for MaterialBatch {
@@ -408,6 +413,7 @@ impl Default for MaterialBatch {
             bump_encoding: WorldBumpEncoding::Rgb,
             specular: 0.0,
             gloss: 8.0,
+            water: false,
         }
     }
 }

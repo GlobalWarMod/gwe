@@ -539,12 +539,16 @@ struct MaterialSpec {
     lightmap_base_uv: bool,
     /// Blend mode (X-Ray blender classification of the shader name).
     blend: WorldBlendMode,
+    /// `true` = X-Ray water surface (`effects\water`, wave 20B): the batch is
+    /// flagged so the renderer can draw it with the water shader.
+    water: bool,
 }
 
 impl MaterialSpec {
     /// Canonical bucket key: the base texture name, with `|lm=...` for a
-    /// lightmap, `|lmuv` for a base-UV lightmap and `|bl=<mode>` for a
-    /// non-opaque blend mode. Materials with the same key share one batch.
+    /// lightmap, `|lmuv` for a base-UV lightmap, `|water` for a water surface
+    /// and `|bl=<mode>` for a non-opaque blend mode. Materials with the same
+    /// key share one batch.
     fn key(&self) -> String {
         let mut k = self.base.clone();
         if !self.lightmap.is_empty() {
@@ -554,12 +558,24 @@ impl MaterialSpec {
                 k.push_str("|lmuv");
             }
         }
+        if self.water {
+            k.push_str("|water");
+        }
         if self.blend != WorldBlendMode::Opaque {
             k.push_str("|bl=");
             k.push_str(self.blend.name());
         }
         k
     }
+}
+
+/// `true` for the X-Ray water surface blender (`effects\water`): the visual's
+/// material is a water plane (`water\water_water`) drawn with the water shader
+/// (sky reflection, scrolling `water_normal`, fresnel, rain ripples).
+fn is_water_shader(shader_name: &str) -> bool {
+    let n = shader_name.trim().replace('/', "\\").to_ascii_lowercase();
+    let last = n.rsplit('\\').next().unwrap_or(n.as_str());
+    last == "water"
 }
 
 /// Classifies a `level` shader entry name (the blender name left of `/` in
@@ -629,6 +645,7 @@ fn visual_material_spec(level: &LevelFile, visual: &LevelVisual) -> Option<Mater
         hemi,
         lightmap_base_uv,
         blend,
+        water: is_water_shader(&shader.name),
     })
 }
 
@@ -1250,7 +1267,8 @@ pub fn load_with_options(
     let mut batches: Vec<MaterialBatch> = Vec::new();
     let mut batch_blend_counts: [u32; 4] = [0; 4];
     let mut lightmapped_batches = 0u32;
-    let mut detail_batches = 0u32;
+        let mut detail_batches = 0u32;
+        let mut water_batches = 0u32;
     let lightmap_textures;
     let detail_textures;
     {
@@ -1279,6 +1297,7 @@ pub fn load_with_options(
             bump_encoding: WorldBumpEncoding,
             specular: f32,
             gloss: f32,
+            water: bool,
         }
         // Material identity -> material description; also the batch grouping
         // keys. `""` is the shared stub batch.
@@ -1482,6 +1501,9 @@ pub fn load_with_options(
                                 identity.push_str("|bl=");
                                 identity.push_str(spec.blend.name());
                             }
+                            if spec.water {
+                                identity.push_str("|water");
+                            }
                             identity_material
                                 .entry(identity.clone())
                                 .or_insert_with(|| BatchMaterial {
@@ -1497,6 +1519,7 @@ pub fn load_with_options(
                                     bump_encoding,
                                     specular,
                                     gloss,
+                                    water: spec.water,
                                 });
                         }
                         None => missing_here = true,
@@ -1607,6 +1630,7 @@ pub fn load_with_options(
                 bump_encoding,
                 specular,
                 gloss,
+                water,
             ) = if identity.is_empty() {
                 (
                     stub_texture_index(&mut textures, &mut stub),
@@ -1621,6 +1645,7 @@ pub fn load_with_options(
                     WorldBumpEncoding::Rgb,
                     0.0,
                     8.0,
+                    false,
                 )
             } else {
                 let m = &identity_material[identity];
@@ -1676,6 +1701,7 @@ pub fn load_with_options(
                     m.bump_encoding,
                     specular,
                     m.gloss,
+                    m.water,
                 )
             };
             let batch_index = batches.len() as u16;
@@ -1695,7 +1721,11 @@ pub fn load_with_options(
                 bump_encoding,
                 specular,
                 gloss,
+                water,
             });
+            if water {
+                water_batches += 1;
+            }
             if lightmap != WORLD_NO_TEXTURE {
                 lightmapped_batches += 1;
             }
@@ -1778,11 +1808,12 @@ pub fn load_with_options(
             visual_emitted
         ));
         report.push(format!(
-            "material features: {} lightmapped batches ({} lmap textures), {} detail batches ({} detail textures), blends [{} opaque, {} alpha-test, {} alpha-blend, {} additive]",
+            "material features: {} lightmapped batches ({} lmap textures), {} detail batches ({} detail textures), {} water batches, blends [{} opaque, {} alpha-test, {} alpha-blend, {} additive]",
             lightmapped_batches,
             lightmap_textures,
             detail_batches,
             detail_textures,
+            water_batches,
             batch_blend_counts[0],
             batch_blend_counts[1],
             batch_blend_counts[2],
@@ -2710,6 +2741,7 @@ mod tests {
                     "levels\\la14_rostok_factory_earth/terrain\\terrain_la_metal-works,terrain\\terrain_la_metal-works_lm",
                 ),
                 LevelShader::parse(5, "effects\\glow/glow\\glow_orange"),
+                LevelShader::parse(6, "def_shaders\\def_aref/water\\water_pool1,lmap#2_1"),
             ],
             ..Default::default()
         };
@@ -2725,7 +2757,11 @@ mod tests {
         let s2 = spec(2).expect("water");
         assert_eq!(s2.blend, WorldBlendMode::AlphaBlend);
         assert_eq!(s2.lightmap, "");
-        assert_eq!(s2.key(), "water\\water_water|bl=blend");
+        assert!(s2.water, "effects\\water is classified as a water surface");
+        assert_eq!(s2.key(), "water\\water_water|water|bl=blend");
+        // `def_aref` pools are NOT water (A/B: water flag stays false).
+        let pool = spec(6).expect("pool");
+        assert!(!pool.water, "def_aref water_pool1 stays an alpha-test material");
         // Alpha-test keeps its lightmap and gets the blend suffix.
         let s3 = spec(3).expect("aref");
         assert_eq!(s3.blend, WorldBlendMode::AlphaTest);
@@ -2816,5 +2852,41 @@ mod tests {
     fn real_level_materials_use_lightmap_detail_and_blends() {
         check_real_level_materials("factory");
         check_real_level_materials("labx8");
+    }
+
+    /// Wave 20B: the real levels flag exactly their `effects\water` material
+    /// as water (one batch per level; `def_aref\water\water_pool1` puddles
+    /// stay alpha-test materials).
+    #[test]
+    fn real_levels_mark_exactly_one_water_batch() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        for name in ["factory", "labx8"] {
+            if !std::path::Path::new(ROOT)
+                .join("gamedata")
+                .join("levels")
+                .join(name)
+                .join("level")
+                .exists()
+            {
+                eprintln!("skip: level '{name}' is not present");
+                continue;
+            }
+            let a = load(ROOT, Some(name)).unwrap_or_else(|e| panic!("load {name}: {e}"));
+            let water: Vec<&MaterialBatch> = a.batches.iter().filter(|b| b.water).collect();
+            assert_eq!(water.len(), 1, "{name}: expected exactly one water material batch");
+            let b = water[0];
+            assert_eq!(b.blend, WorldBlendMode::AlphaBlend, "{name}: water is alpha-blended");
+            assert!(b.index_count > 0, "{name}: empty water batch");
+            assert!(
+                (b.texture as usize) < a.textures.len(),
+                "{name}: water texture index out of range"
+            );
+            // The `def_aref` water pools are not water: no alpha-test batch is flagged.
+            assert!(
+                a.batches.iter().all(|b| !(b.water && b.blend == WorldBlendMode::AlphaTest)),
+                "{name}: alpha-test puddles must not be water"
+            );
+            eprintln!("{name}: water batch indices {} + {}", b.index_start, b.index_count);
+        }
     }
 }

@@ -980,8 +980,242 @@ pub(crate) fn decode_bc(payload: &[u8], w: usize, h: usize, kind: u8) -> Result<
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Cube maps: 3x2 face atlas
+// ---------------------------------------------------------------------------
+
+/// `DdsHeader::caps2` bits declaring a cube map and its faces.
+pub mod caps2 {
+    pub const CUBEMAP: u32 = 0x200;
+    pub const CUBEMAP_POSITIVEX: u32 = 0x400;
+    pub const CUBEMAP_NEGATIVEX: u32 = 0x800;
+    pub const CUBEMAP_POSITIVEY: u32 = 0x1000;
+    pub const CUBEMAP_NEGATIVEY: u32 = 0x2000;
+    pub const CUBEMAP_POSITIVEZ: u32 = 0x4000;
+    pub const CUBEMAP_NEGATIVEZ: u32 = 0x8000;
+    pub const ALL_FACES: u32 = 0xFC00;
+}
+
+/// Cube map description of a DDS header (the 6 faces, `+X -X +Y -Y +Z -Z`,
+/// stored face after face at `DdsFile::data_offset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DdsCubeInfo {
+    /// Edge length of every (square) face.
+    pub face_size: u32,
+    /// Number of faces present (`6` for a complete cube map).
+    pub faces: u32,
+    /// Format class of the pixel payload.
+    pub format: DdsFormatClass,
+    /// Bytes of one 4x4 block (`8` for BC1/BC4, `16` for BC2/BC3/BC5).
+    pub block_bytes: u32,
+    /// Mip levels declared per face (`1` = base level only).
+    pub mip_levels: u32,
+}
+
+/// The six faces of a block-compressed DDS cube map packed into one 2D
+/// atlas (3 columns x 2 rows, base level only):
+///
+/// ```text
+/// +X (0,0)  -X (1,0)  +Y (2,0)
+/// -Y (0,1)  +Z (1,1)  -Z (2,1)
+/// ```
+///
+/// The face order is the DDS/D3D cube map order; the pixel payload stays in
+/// its GPU block format (no CPU decode).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdsCubeAtlas {
+    /// Edge length of one atlas face cell (texels).
+    pub face_size: u32,
+    /// Number of packed faces (`6`).
+    pub faces: u32,
+    pub columns: u32,
+    pub rows: u32,
+    /// Atlas width in texels (`face_size * columns`).
+    pub width: u32,
+    /// Atlas height in texels (`face_size * rows`).
+    pub height: u32,
+    /// Block-compressed format of `data`.
+    pub format: DdsFormatClass,
+    /// Tightly packed block rows of the atlas (row 0 = top).
+    pub data: Vec<u8>,
+}
+
+impl DdsCubeAtlas {
+    /// Atlas column / row of face `face` (`0..6`, DDS order).
+    pub fn face_cell(&self, face: u32) -> Option<(u32, u32)> {
+        if face >= self.faces {
+            return None;
+        }
+        Some((face % self.columns, face / self.columns))
+    }
+}
+
+impl DdsFile {
+    /// Cube map description of this header (`None` for a plain 2D texture or
+    /// an incomplete face set).
+    pub fn cube_info(&self) -> Option<DdsCubeInfo> {
+        let c = self.header.caps2;
+        if c & caps2::CUBEMAP == 0 || c & caps2::ALL_FACES != caps2::ALL_FACES {
+            return None;
+        }
+        if self.header.width != self.header.height {
+            return None;
+        }
+        let block_bytes = self.format.block_bytes()?;
+        let face_size = self.header.width;
+        if face_size == 0 {
+            return None;
+        }
+        Some(DdsCubeInfo {
+            face_size,
+            faces: 6,
+            format: self.format,
+            block_bytes,
+            mip_levels: self.mip_count(),
+        })
+    }
+}
+
+/// Packs a block-compressed DDS cube map (all 6 faces, base level only) into
+/// a 3x2 2D atlas (see [`DdsCubeAtlas`]).
+///
+/// Fails for non-cube files, uncompressed formats, faces not aligned to the
+/// 4x4 block grid or a truncated payload.
+pub fn dds_cube_atlas(bytes: &[u8]) -> XrayResult<DdsCubeAtlas> {
+    let dds = DdsFile::parse_header(bytes)?;
+    let info = dds.cube_info().ok_or_else(|| {
+        XrayError::invalid(
+            "dds cubemap",
+            format!(
+                "{}x{} {} is not a complete block-compressed cube map (caps2=0x{:X})",
+                dds.header.width, dds.header.height, dds.format_desc, dds.header.caps2
+            ),
+        )
+    })?;
+    let face = info.face_size;
+    if face % 4 != 0 {
+        return Err(XrayError::invalid(
+            "dds cubemap",
+            format!("face size {face} is not a multiple of the 4x4 block size"),
+        ));
+    }
+    let bb = info.block_bytes as usize;
+    let bw = (face / 4) as usize;
+    let bh = (face / 4) as usize;
+    let face_bytes = bw * bh * bb;
+    let need = dds.data_offset + info.faces as usize * face_bytes;
+    if bytes.len() < need {
+        return Err(XrayError::invalid(
+            "dds cubemap",
+            format!(
+                "payload truncated: need {need} bytes for {} faces of {face}x{face}, have {}",
+                info.faces,
+                bytes.len()
+            ),
+        ));
+    }
+    let columns = 3u32;
+    let rows = 2u32;
+    let aw = bw * columns as usize;
+    let mut data = vec![0u8; aw * bh * rows as usize * bb];
+    for f in 0..info.faces {
+        let col = (f % columns) as usize;
+        let row = (f / columns) as usize;
+        let src_face = dds.data_offset + f as usize * face_bytes;
+        for by in 0..bh {
+            let src = src_face + by * bw * bb;
+            let dst = (((row * bh + by) * aw) + col * bw) * bb;
+            data[dst..dst + bw * bb].copy_from_slice(&bytes[src..src + bw * bb]);
+        }
+    }
+    Ok(DdsCubeAtlas {
+        face_size: face,
+        faces: info.faces,
+        columns,
+        rows,
+        width: face * columns,
+        height: face * rows,
+        format: info.format,
+        data,
+    })
+}
+
 impl fmt::Display for DdsFormatClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod cube_tests {
+    use super::*;
+
+    /// Synthetic DXT1 cube map: `face_size` x `face_size`, 6 faces, each face
+    /// byte-filled with `0x10 + face`.
+    fn dxt1_cube(face_size: u32) -> Vec<u8> {
+        let blocks = ((face_size / 4) * (face_size / 4)) as usize;
+        let face_bytes = blocks * 8;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DDS ");
+        out.extend_from_slice(&124u32.to_le_bytes());
+        out.extend_from_slice(&0x1007u32.to_le_bytes()); // flags
+        out.extend_from_slice(&face_size.to_le_bytes()); // height
+        out.extend_from_slice(&face_size.to_le_bytes()); // width
+        out.extend_from_slice(&(face_bytes as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // depth
+        out.extend_from_slice(&1u32.to_le_bytes()); // mipmap count
+        out.extend_from_slice(&[0u8; 44]); // reserved
+        // DDS_PIXELFORMAT
+        out.extend_from_slice(&32u32.to_le_bytes());
+        out.extend_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+        out.extend_from_slice(b"DXT1");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&0x1000u32.to_le_bytes()); // caps: TEXTURE
+        out.extend_from_slice(&0xFE00u32.to_le_bytes()); // caps2: CUBEMAP | all faces
+        out.extend_from_slice(&[0u8; 12]); // caps3, caps4, reserved2
+        assert_eq!(out.len(), 128);
+        for face in 0..6u8 {
+            out.extend(std::iter::repeat(0x10 + face).take(face_bytes));
+        }
+        out
+    }
+
+    #[test]
+    fn cube_atlas_packs_six_faces_in_3x2_cells() {
+        let bytes = dxt1_cube(8);
+        let atlas = dds_cube_atlas(&bytes).expect("cube atlas");
+        assert_eq!(atlas.face_size, 8);
+        assert_eq!(atlas.faces, 6);
+        assert_eq!((atlas.columns, atlas.rows), (3, 2));
+        assert_eq!((atlas.width, atlas.height), (24, 16));
+        assert_eq!(atlas.format, DdsFormatClass::Bc1);
+        // 24x16 BC1 = 6x4 blocks * 8 bytes.
+        assert_eq!(atlas.data.len(), 6 * 4 * 8);
+        // Each face is 2x2 blocks; face f lives at cell (f % 3, f / 3).
+        for f in 0..6u32 {
+            let (col, row) = atlas.face_cell(f).expect("cell");
+            assert_eq!((col, row), (f % 3, f / 3));
+            let blocks_x = atlas.width as usize / 4;
+            for by in 0..2usize {
+                let start = (((row as usize * 2 + by) * blocks_x) + col as usize * 2) * 8;
+                assert!(
+                    atlas.data[start..start + 16].iter().all(|&b| b == 0x10 + f as u8),
+                    "face {f} block row {by} misplaced"
+                );
+            }
+        }
+        assert_eq!(atlas.face_cell(6), None);
+    }
+
+    #[test]
+    fn cube_atlas_rejects_plain_2d_and_truncated_cubes() {
+        let mut two_d = dxt1_cube(8);
+        // Clear the cube map caps bits: a plain 2D DXT1 texture.
+        two_d[112..116].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(dds_cube_atlas(&two_d).is_err());
+        let mut truncated = dxt1_cube(8);
+        truncated.truncate(truncated.len() - 8);
+        assert!(dds_cube_atlas(&truncated).is_err());
+        assert!(dds_cube_atlas(b"not a dds").is_err());
     }
 }

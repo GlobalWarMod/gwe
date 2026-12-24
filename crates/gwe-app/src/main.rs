@@ -32,9 +32,12 @@ use gwe_input::{ActionId, Context};
 use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
+use gwe_assets::AssetRoot;
+use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
 use gwe_render::{
-    animate_default_views, animate_views, RenderPreset, Renderer, RendererConfig, ShadowSettings,
-    SkySettings, TonemapMode, TonemapSettings, ViewFocus, ViewId, Weather,
+    animate_default_views, animate_views, RainSettings, RenderPreset, Renderer, RendererConfig,
+    ShadowSettings, SkySettings, SkyTextures, TonemapMode, TonemapSettings, ViewFocus, ViewId,
+    Weather, WorldTexture, WorldTextureFormat,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -155,6 +158,15 @@ struct Config {
     /// Weather file name (`--weather <name>` → `weathers/<name>.ltx`) for the
     /// sky colours + fog; `None` = default clear sky.
     weather: Option<String>,
+    /// Hour section of the weather file (`--weather-hour HH`, 0..=23; default
+    /// 12 = the noon `*_12` section).
+    weather_hour: u8,
+    /// Cloud layer of the weather (`--no-clouds` disables it; A/B).
+    clouds: bool,
+    /// Water shader branch for `effects\water` materials (`--no-water` = A/B).
+    water: bool,
+    /// Rain streaks from `rain_density` (`--no-rain` = A/B).
+    rain: bool,
     /// `--dump-bindings`: print the serialized binding layout and exit.
     dump_bindings: bool,
     /// `--bind <action>=<binding>` entries (applied in order, saved to
@@ -244,6 +256,10 @@ impl Default for Config {
             deferred: false,
             sky: true,
             weather: None,
+            weather_hour: 12,
+            clouds: true,
+            water: true,
+            rain: true,
             dump_bindings: false,
             binds: Vec::new(),
             reset_bindings: false,
@@ -315,6 +331,10 @@ fn print_help() {
     println!("  --sky                procedural sky pass (default)");
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
+    println!("  --weather-hour HH    hour section of the weather file (0..=23, default 12 = noon `*_12`)");
+    println!("  --no-clouds          no weather cloud layer (`clouds_texture`, `clouds_color`; default on)");
+    println!("  --no-water           water materials keep the plain alpha-blend pipeline (default: water shader)");
+    println!("  --no-rain            no rain streaks (`rain_density`; default on)");
     println!("  --rpreset <name>     X-Ray render preset gamedata/configs/rspec_<name>.ltx (+ shaders_new_<name>.ltx if present)");
     println!("                       names: minimum|low|default|high|extreme|gw_competitive");
     println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
@@ -569,6 +589,23 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-deferred" => cfg.deferred = false,
             "--sky" => cfg.sky = true,
             "--no-sky" => cfg.sky = false,
+            "--weather-hour" => {
+                let value = next("--weather-hour")?;
+                let h: u32 = value
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("bad --weather-hour: {e}"))?;
+                if h > 23 {
+                    return Err(format!("bad --weather-hour: {value} (expected 0..=23)"));
+                }
+                cfg.weather_hour = h as u8;
+            }
+            "--clouds" => cfg.clouds = true,
+            "--no-clouds" => cfg.clouds = false,
+            "--water" => cfg.water = true,
+            "--no-water" => cfg.water = false,
+            "--rain" => cfg.rain = true,
+            "--no-rain" => cfg.rain = false,
             "--weather" => {
                 let value = next("--weather")?;
                 let name = value.trim();
@@ -785,38 +822,182 @@ fn weather_path(root: &str, name: &str) -> std::path::PathBuf {
         .join(file)
 }
 
+/// Converts a packed cube map atlas ([`dds_cube_atlas`]) into a renderer
+/// texture: a single-level block-compressed 3x2 face atlas.
+fn cube_atlas_texture(atlas: &DdsCubeAtlas) -> Option<WorldTexture> {
+    let fmt = match atlas.format {
+        gwe_assets_xray::DdsFormatClass::Bc1 => WorldTextureFormat::Bc1,
+        gwe_assets_xray::DdsFormatClass::Bc2 => WorldTextureFormat::Bc2,
+        gwe_assets_xray::DdsFormatClass::Bc3 => WorldTextureFormat::Bc3,
+        gwe_assets_xray::DdsFormatClass::Bc4 => WorldTextureFormat::Bc4,
+        gwe_assets_xray::DdsFormatClass::Bc5 => WorldTextureFormat::Bc5,
+        _ => return None,
+    };
+    let tex = WorldTexture::compressed(atlas.width, atlas.height, fmt, 1, atlas.data.clone());
+    tex.is_valid().then_some(tex)
+}
+
+/// Loads the wave 20B weather textures into the renderer: the `sky_texture`
+/// cube map (`sky\sky_19_cube.dds` → 3x2 BC1 atlas), the `clouds_texture`
+/// layer (`sky\sky_oblaka`), the `water_normal` map of the water shader and
+/// the `fx_rain` streak texture.
+///
+/// Missing / unreadable files keep the previous look (procedural sky
+/// gradient, no clouds, flat water, procedural rain streak) and are reported
+/// once at startup (never per frame).
+fn apply_weather_textures(
+    renderer: &mut Renderer,
+    root: &AssetRoot,
+    weather: Option<&Weather>,
+    cfg: &Config,
+) {
+    let mut sky_tex: Option<WorldTexture> = None;
+    let mut clouds_tex: Option<WorldTexture> = None;
+    if let Some(w) = weather {
+        if !w.sky_texture.is_empty() {
+            let vpath = format!("textures/{}.dds", w.sky_texture.replace('\\', "/"));
+            match root.read(&vpath) {
+                Ok(bytes) => match dds_cube_atlas(&bytes) {
+                    Ok(atlas) => match cube_atlas_texture(&atlas) {
+                        Some(tex) => {
+                            log::info!(
+                                "weather sky: '{}' -> {}x{} {} atlas ({} faces), rotation {:.1} deg",
+                                w.sky_texture,
+                                tex.width,
+                                tex.height,
+                                tex.format.name(),
+                                atlas.faces,
+                                w.sky_rotation.to_degrees()
+                            );
+                            sky_tex = Some(tex);
+                        }
+                        None => log::info!(
+                            "weather sky: {} ({}), keeping the procedural gradient",
+                            vpath,
+                            atlas.format.name()
+                        ),
+                    },
+                    Err(e) => log::info!("weather sky: {vpath}: {e} — keeping the procedural gradient"),
+                },
+                Err(_) => log::info!("weather sky: {vpath} missing — keeping the procedural gradient"),
+            }
+        }
+        if cfg.clouds && !w.clouds_texture.is_empty() {
+            let vpath = format!("textures/{}.dds", w.clouds_texture.replace('\\', "/"));
+            match level::load_world_texture(root, &vpath) {
+                Ok(tex) => {
+                    log::info!(
+                        "weather clouds: '{}' -> {}x{} {} ({} mips), alpha {:.2}, tint {:?}, rotation {:.1} deg",
+                        w.clouds_texture,
+                        tex.width,
+                        tex.height,
+                        tex.format.name(),
+                        tex.mips,
+                        w.clouds_alpha,
+                        w.clouds_color_effective(),
+                        w.clouds_rotation.to_degrees()
+                    );
+                    clouds_tex = Some(tex);
+                }
+                Err(e) => log::info!("weather clouds: {vpath}: {e} — no cloud layer"),
+            }
+        }
+    }
+    if let Err(e) = renderer.set_sky_textures(SkyTextures {
+        sky: sky_tex,
+        clouds: clouds_tex,
+    }) {
+        log::warn!("weather sky textures: upload failed: {e}");
+    }
+    if cfg.water {
+        match level::load_world_texture(root, "textures/water/water_normal.dds") {
+            Ok(tex) => {
+                log::info!(
+                    "water normal: water\\water_normal -> {}x{} {} ({} mips)",
+                    tex.width,
+                    tex.height,
+                    tex.format.name(),
+                    tex.mips
+                );
+                if let Err(e) = renderer.set_water_normal(Some(&tex)) {
+                    log::warn!("water normal: upload failed: {e}");
+                }
+            }
+            Err(e) => log::info!("water normal: water\\water_normal: {e} — flat water surface"),
+        }
+    }
+    if cfg.rain {
+        match level::load_world_texture(root, "textures/fx/fx_rain.dds") {
+            Ok(tex) => {
+                if let Err(e) = renderer.set_rain_texture(Some(&tex)) {
+                    log::warn!("rain streak texture: upload failed: {e}");
+                }
+            }
+            Err(e) => log::info!("rain streak texture: fx\\fx_rain: {e} — procedural streak fallback"),
+        }
+    }
+}
+
 /// Applies the sky / weather flags: `--no-sky` disables the procedural sky,
-/// `--weather <name>` loads `gamedata/configs/weathers/<name>.ltx` (noon
-/// section) for the sky colours + fog and falls back to the default clear
-/// sky with a warning when the file or a usable section is missing.
+/// `--weather <name>` loads `gamedata/configs/weathers/<name>.ltx` (the
+/// `--weather-hour` section, default `_12`) for the sky colours + fog + the
+/// wave 20B sky / clouds / rain parameters and falls back to the default
+/// clear sky with a warning when the file or a usable section is missing.
 fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
     let mut sky = SkySettings {
         enabled: cfg.sky,
         ..SkySettings::default()
     };
+    let mut rain = RainSettings {
+        enabled: cfg.rain,
+        ..RainSettings::default()
+    };
+    let mut weather: Option<Weather> = None;
     if let Some(name) = &cfg.weather {
         let path = weather_path(&cfg.root, name);
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                match Weather::parse(name, &text) {
+                match Weather::parse_at_hour(name, &text, cfg.weather_hour) {
                     Some(w) => {
                         sky = w.sky_settings();
                         sky.enabled = cfg.sky;
+                        if !cfg.clouds {
+                            sky.clouds_alpha = 0.0;
+                        }
+                        rain = RainSettings {
+                            enabled: cfg.rain,
+                            density: w.rain_density,
+                            color: w.rain_color,
+                            wind_velocity: w.wind_velocity,
+                            wind_direction: w.wind_direction,
+                        };
                         let mut env = renderer.environment();
                         w.apply_to_environment(&mut env);
                         renderer.set_environment(env);
                         log::info!(
-                            "weather '{}': section '{}' -> sky zenith {:?}, horizon {:?}, sun {:?} (scale {:.2}), fog colour {:?}, fog density {:.5}/m",
+                            "weather '{}': section '{}' -> sky zenith {:?}, horizon {:?}, sun {:?} (scale {:.2}), sky_texture '{}' rotation {:.1} deg, sun_dir {:?}, clouds '{:.2}' alpha {:.2} tint {:?}, far_plane {:.0}, rain {:.2} {:?} wind {:.1} m/s @ {:.0} deg, fog colour {:?}, fog density {:.5}/m",
                             name,
                             w.section,
                             sky.zenith_color,
                             sky.horizon_color,
                             sky.sun_color,
                             sky.sun_intensity,
+                            w.sky_texture,
+                            w.sky_rotation.to_degrees(),
+                            w.sun_dir_vector(),
+                            w.clouds_alpha,
+                            sky.clouds_alpha,
+                            sky.clouds_color,
+                            w.far_plane,
+                            w.rain_density,
+                            w.rain_color,
+                            w.wind_velocity,
+                            w.wind_direction,
                             env.fog_color,
                             env.fog_density
                         );
+                        weather = Some(w);
                     }
                     None => log::warn!(
                         "weather '{}': no usable weather section in {} — using the default clear sky",
@@ -833,6 +1014,14 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         }
     }
     renderer.set_sky(sky);
+    renderer.set_rain(rain);
+    match AssetRoot::open(&cfg.root) {
+        Ok(root) => apply_weather_textures(renderer, &root, weather.as_ref(), cfg),
+        Err(e) => log::warn!(
+            "weather textures: cannot open asset root '{}': {e}",
+            cfg.root
+        ),
+    }
 }
 
 /// Applies the shadow / tone mapping / sky / weather flags to a freshly
@@ -842,6 +1031,8 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
 fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
+    // Wave 20B water shader branch (`--no-water` keeps the plain blend path).
+    renderer.set_water(cfg.water);
     apply_sky_options(renderer, cfg);
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
@@ -1456,6 +1647,8 @@ fn run_headless(
         }
         // 3) camera views.
         let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
+        // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
+        renderer.set_time(t);
         if let Some(pl) = player.as_ref() {
             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
         } else {
@@ -2357,6 +2550,8 @@ fn run_windowed(
                         pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
                     } else {
                         let t = cfg.fixed_time.unwrap_or_else(|| st.start.elapsed().as_secs_f32());
+                        // Wave 20B animation clock: cloud / water scroll, rain phase.
+                        st.renderer.set_time(t);
                         match st.focus {
                             Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
                             None => animate_default_views(st.renderer.views_mut(), t),
@@ -3298,6 +3493,54 @@ mod tests {
         assert!(parse(&["--weather"]).is_err(), "missing weather name rejected");
         assert!(parse(&["--weather", ""]).is_err(), "empty weather name rejected");
         assert!(parse(&["--weather", "a/b"]).is_err(), "path separators rejected");
+    }
+
+    #[test]
+    fn wave20b_weather_toggle_and_hour_flags_parse() {
+        let c = parse(&[]).expect("defaults");
+        assert_eq!(c.weather_hour, 12, "noon section by default");
+        assert!(c.clouds && c.water && c.rain, "clouds, water and rain default on");
+        let c = parse(&["--no-clouds", "--no-water", "--no-rain"]).expect("toggles");
+        assert!(!c.clouds && !c.water && !c.rain);
+        let c = parse(&["--no-clouds", "--no-water", "--no-rain", "--clouds", "--water", "--rain"])
+            .expect("re-enabled");
+        assert!(c.clouds && c.water && c.rain);
+        let c = parse(&["--weather", "weather_default_clear", "--weather-hour", "8"])
+            .expect("hour 8");
+        assert_eq!(c.weather_hour, 8);
+        assert_eq!(c.weather.as_deref(), Some("weather_default_clear"));
+        assert_eq!(parse(&["--weather-hour", "0"]).expect("midnight").weather_hour, 0);
+        assert_eq!(parse(&["--weather-hour", "23"]).expect("late").weather_hour, 23);
+        assert!(parse(&["--weather-hour", "24"]).is_err(), "hour > 23 rejected");
+        assert!(parse(&["--weather-hour", "-1"]).is_err(), "negative hour rejected");
+        assert!(parse(&["--weather-hour", "noon"]).is_err(), "non-numeric hour rejected");
+        assert!(parse(&["--weather-hour"]).is_err(), "missing hour rejected");
+    }
+
+    #[test]
+    fn wave20b_cube_atlas_becomes_a_valid_sky_world_texture() {
+        use gwe_assets_xray::DdsFormatClass;
+        let atlas = DdsCubeAtlas {
+            face_size: 8,
+            faces: 6,
+            columns: 3,
+            rows: 2,
+            width: 24,
+            height: 16,
+            format: DdsFormatClass::Bc1,
+            data: vec![0u8; 6 * 4 * 8],
+        };
+        let tex = super::cube_atlas_texture(&atlas).expect("bc1 atlas texture");
+        assert_eq!((tex.width, tex.height), (24, 16));
+        assert_eq!(tex.format, WorldTextureFormat::Bc1);
+        assert_eq!(tex.mips, 1, "single face level atlas");
+        assert!(tex.is_valid());
+        // Uncompressed atlas payloads have no GPU block format: rejected.
+        let bad = DdsCubeAtlas {
+            format: DdsFormatClass::Unsupported,
+            ..atlas.clone()
+        };
+        assert!(super::cube_atlas_texture(&bad).is_none());
     }
 
     #[test]

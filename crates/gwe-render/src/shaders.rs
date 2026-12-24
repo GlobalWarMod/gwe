@@ -910,8 +910,88 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Procedural sky template (see `sky_wgsl`): full-screen triangle at the far
-/// plane (`z = 1.0`), analytic gradient + horizon haze + sun disc / glow.
+/// Shared sky / cube-atlas / cloud-layer WGSL block used by the sky and the
+/// water shader (sample of the 3x2 cube atlas by direction, cloud dome
+/// projection, Y rotation).
+const SKY_SAMPLING: &str = r#"
+fn sky_rot_y(v: vec3<f32>, ang: f32) -> vec3<f32> {
+    let c = cos(ang);
+    let s = sin(ang);
+    return vec3<f32>(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+// Cube map face selection for the 3x2 atlas (`+X -X +Y -Y +Z -Z` in DDS face
+// order, face f at cell (f % 3, f / 3)) with the D3D cube map texel mapping.
+fn sky_cube_uv(dir: vec3<f32>) -> vec2<f32> {
+    let a = abs(dir);
+    var face = 0;
+    var uv = vec2<f32>(0.0, 0.0);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (dir.x >= 0.0) {
+            face = 0;
+            uv = vec2<f32>(-dir.z, -dir.y) / a.x;
+        } else {
+            face = 1;
+            uv = vec2<f32>(dir.z, -dir.y) / a.x;
+        }
+    } else if (a.y >= a.z) {
+        if (dir.y >= 0.0) {
+            face = 2;
+            uv = vec2<f32>(dir.x, dir.z) / a.y;
+        } else {
+            face = 3;
+            uv = vec2<f32>(dir.x, -dir.z) / a.y;
+        }
+    } else {
+        if (dir.z >= 0.0) {
+            face = 4;
+            uv = vec2<f32>(dir.x, -dir.y) / a.z;
+        } else {
+            face = 5;
+            uv = vec2<f32>(-dir.x, -dir.y) / a.z;
+        }
+    }
+    let fuv = uv * 0.5 + vec2<f32>(0.5, 0.5);
+    let col = f32(face % 3);
+    let row = f32(face / 3);
+    return vec2<f32>((col + fuv.x) / 3.0, (row + fuv.y) / 2.0);
+}
+
+// Cloud layer texel pair: the clouds dome is a unit hemisphere scaled by
+// (10, 0.4, 10) around the camera (`xrHemisphereVertices(2)` in X-Ray), so a
+// view direction `dir` hits it at `q`; the dome-space horizontal position
+// `p = q.xz / 10` drives the two X-Ray scroll layers (`cloudconfig.h`:
+// CLOUD_TILE0 0.7 / SPEED0 0.1, CLOUD_TILE1 2.8 / SPEED1 0.05, fixed wind
+// directions 45 deg and 67.5 deg).
+fn cloud_uv(dir: vec3<f32>, rot: f32, time: f32) -> array<vec2<f32>, 2> {
+    let dr = sky_rot_y(dir, -rot);
+    let denom = (dr.x * dr.x + dr.z * dr.z) / 100.0 + (dr.y * dr.y) / 0.16;
+    let d = dr / sqrt(max(denom, 1e-6));
+    let p = vec2<f32>(d.x, d.z) * 0.1;
+    let d0 = vec2<f32>(0.70710678, 0.70710678);
+    let d1 = vec2<f32>(0.38268343, 0.92387953);
+    var out: array<vec2<f32>, 2>;
+    out[0] = p * 0.7 + d0 * time * 0.1;
+    out[1] = p * 2.8 + d1 * time * 0.05;
+    return out;
+}
+
+// Dome height of the cloud shell at view direction `dir` (`p.y` of the X-Ray
+// hemisphere vertex, `0` at the horizon and `1` at the zenith).
+fn cloud_height(dir: vec3<f32>, rot: f32) -> f32 {
+    let dr = sky_rot_y(dir, -rot);
+    let denom = (dr.x * dr.x + dr.z * dr.z) / 100.0 + (dr.y * dr.y) / 0.16;
+    let d = dr / sqrt(max(denom, 1e-6));
+    return clamp(d.y / 0.4, 0.0, 1.0);
+}
+"#;
+
+/// Sky template (see `sky_wgsl`): full-screen triangle at the far plane
+/// (`z = 1.0`). The analytic gradient + horizon haze + sun disc / glow is
+/// used when no weather cube map is bound; with a bound `sky_texture` the
+/// cube atlas is sampled along the view ray (`sky_rotation`, `sky_color`) and
+/// blended into the horizon haze / ground, and the optional cloud layer
+/// (`clouds_texture`, `clouds_color`, `clouds_rotation`) is composited on top.
 const SKY_TEMPLATE: &str = r#"
 struct SkyUniform {
     inv_view_proj: mat4x4<f32>,
@@ -921,11 +1001,19 @@ struct SkyUniform {
     zenith_color: vec4<f32>,
     horizon_color: vec4<f32>,
     ground_color: vec4<f32>,
+    sky_params: vec4<f32>,
+    clouds_color: vec4<f32>,
+    sky_color: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> sky: SkyUniform;
 @group(0) @binding(1) var<uniform> env: EnvironmentUniform;
+@group(0) @binding(2) var sky_tex: texture_2d<f32>;
+@group(0) @binding(3) var sky_sampler: sampler;
+@group(0) @binding(4) var clouds_tex: texture_2d<f32>;
+@group(0) @binding(5) var clouds_sampler: sampler;
 __ENV__
 __FINISH__
+__SKY_SAMPLING__
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) ndc: vec2<f32>,
@@ -957,14 +1045,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let zenith = sky.zenith_color.rgb;
     let horizon = sky.horizon_color.rgb;
     let ground = sky.ground_color.rgb;
-    let exponent = max(sky.zenith_color.w, 0.05);
-    let t = pow(clamp(y, 0.0, 1.0), exponent);
-    var color = mix(horizon, zenith, t);
     let haze = clamp(exp(-max(y, 0.0) * 8.0) * sky.horizon_color.w, 0.0, 1.0) * 0.35;
-    color = mix(color, horizon, haze);
-    if (y < 0.0) {
-        let below = clamp(-y * 6.0, 0.0, 1.0);
-        color = mix(horizon, ground, below);
+    var color: vec3<f32>;
+    if (sky.sky_params.y > 0.5) {
+        // Weather cube map (`sky_texture`): sample the 3x2 face atlas along
+        // the view ray rotated by `-sky_rotation`, tint by `sky_color` and
+        // merge into the horizon haze / ground like the procedural sky.
+        let d = sky_rot_y(dir, -sky.sky_params.x);
+        let raw = textureSample(sky_tex, sky_sampler, sky_cube_uv(d)).rgb;
+        let cube = pow(max(raw, vec3<f32>(0.0, 0.0, 0.0)), vec3<f32>(2.2, 2.2, 2.2));
+        color = cube * sky.sky_color.rgb;
+        // The cube sky mixes into the horizon fog band (stronger near y = 0)
+        // and below the horizon fades into the ground tint.
+        color = mix(color, horizon, clamp(haze * 1.6, 0.0, 1.0));
+        if (y < 0.0) {
+            let below = clamp(-y * 6.0, 0.0, 1.0);
+            color = mix(horizon, ground, below);
+        }
+    } else {
+        let exponent = max(sky.zenith_color.w, 0.05);
+        let t = pow(clamp(y, 0.0, 1.0), exponent);
+        color = mix(horizon, zenith, t);
+        color = mix(color, horizon, haze);
+        if (y < 0.0) {
+            let below = clamp(-y * 6.0, 0.0, 1.0);
+            color = mix(horizon, ground, below);
+        }
     }
     let sun = safe_normalize(sky.sun_dir.xyz);
     let s = max(dot(dir, sun), 0.0);
@@ -972,13 +1078,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let glow = pow(s, 24.0) * 0.22 + pow(s, 3.0) * 0.06;
     let visible = smoothstep(-0.10, 0.02, y);
     color = color + sky.sun_color.rgb * (sky.sun_dir.w * (disc * 2.5 + glow) * visible);
+    // Cloud layer (`sky_oblaka`): two scrolling samples of the clouds texture
+    // on the scaled dome, alpha = clouds_color.w * pow(dome.y, 25) * mask.
+    if (sky.sky_params.z > 0.0 && y > 0.0) {
+        let rot = sky.clouds_color.w;
+        let tc = cloud_uv(dir, rot, sky.sky_params.w);
+        let s0 = textureSample(clouds_tex, clouds_sampler, tc[0]);
+        let s1 = textureSample(clouds_tex, clouds_sampler, tc[1]);
+        let sum = s0 + s1;
+        let fade = pow(cloud_height(dir, rot), 25.0);
+        let a = clamp(sky.sky_params.z * fade * sum.a, 0.0, 1.0);
+        color = mix(color, sky.clouds_color.rgb * sum.rgb, a);
+    }
     return vec4<f32>(finish_color(color, env), 1.0);
 }
 "#;
 
-/// Procedural sky shader: `hdr == true` outputs linear HDR colour for the
-/// renderer tone mapping pass, `false` tone maps inside the shader (legacy
-/// LDR path).
+/// Sky shader: `hdr == true` outputs linear HDR colour for the renderer tone
+/// mapping pass, `false` tone maps inside the shader (legacy LDR path).
 pub fn sky_wgsl(hdr: bool) -> String {
     let finish_body = if hdr {
         "return c;"
@@ -991,8 +1108,266 @@ pub fn sky_wgsl(hdr: bool) -> String {
     SKY_TEMPLATE
         .replace("__ENV__", ENV_STRUCT)
         .replace("__FINISH__", &finish)
+        .replace("__SKY_SAMPLING__", SKY_SAMPLING)
 }
 
+
+// ---------------------------------------------------------------------------
+// Water (wave 20B): X-Ray `water_soft` surface (`effects\water` materials)
+// ---------------------------------------------------------------------------
+
+/// Size of the per-frame water uniform (`WaterUniform` in WGSL): 6 `vec4`
+/// (`params`, `misc`, `zenith`, `horizon`, `ground`, `sky_color`) = 96 bytes.
+pub const WATER_UNIFORM_BYTES: u64 = 96;
+
+/// Water template (see [`water_wgsl`]): follows the X-Ray `water_soft`
+/// fragment shader (`r3/water.ps`): base texture (alpha = body opacity),
+/// two scrolling taps of the `water_normal` normal map (`watermove.h` /
+/// `waterconfig.h`), sky reflection out of the cube map atlas (or the
+/// analytic gradient when no sky texture is bound) with the X-Ray reflection
+/// remap, `fresnel = pow(dot(vreflect, v2point), 9)`,
+/// `amount = 0.15 + 0.25 * power`, rain ripples scaled by `rain_density`, fog
+/// and output alpha `(1 - fog)^2`.
+///
+/// Bind groups: 0 = view (`view_proj`/`model`/`cam_pos` + environment),
+/// 1 = material (base texture + sampler; the level material bind group is
+/// reused), 2 = per-view shadow group (unused by this shader, bound by the
+/// pass), 3 = water group (`WaterUniform`, sky atlas + sampler, normal map +
+/// sampler).
+pub fn water_wgsl(hdr: bool) -> String {
+    let finish_body = if hdr {
+        "return c;"
+    } else {
+        "return tonemap_color(c, env);"
+    };
+    let finish = format!(
+        "fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {{\n    {finish_body}\n}}\n"
+    );
+    WATER_TEMPLATE
+        .replace("__ENV__", ENV_STRUCT)
+        .replace("__FINISH__", &finish)
+        .replace("__SKY_SAMPLING__", SKY_SAMPLING)
+}
+
+const WATER_TEMPLATE: &str = r#"
+struct WorldUniform {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+};
+struct WaterUniform {
+    params: vec4<f32>,
+    misc: vec4<f32>,
+    zenith: vec4<f32>,
+    horizon: vec4<f32>,
+    ground: vec4<f32>,
+    sky_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> obj: WorldUniform;
+@group(0) @binding(1) var<uniform> env: EnvironmentUniform;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var tex_sampler: sampler;
+@group(3) @binding(0) var<uniform> water: WaterUniform;
+@group(3) @binding(1) var sky_tex: texture_2d<f32>;
+@group(3) @binding(2) var sky_sampler: sampler;
+@group(3) @binding(3) var nmap_tex: texture_2d<f32>;
+@group(3) @binding(4) var nmap_sampler: sampler;
+__ENV__
+__FINISH__
+__SKY_SAMPLING__
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) lm_uv: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) depth: f32,
+    @location(3) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let world = obj.model * vec4<f32>(in.pos, 1.0);
+    out.clip = obj.view_proj * world;
+    out.uv = in.uv;
+    out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.depth = max(out.clip.w, 0.0);
+    out.world_pos = world.xyz;
+    return out;
+}
+
+// `watermove.h` `watermove_tc`: scrolling offset of one normal-map tap.
+fn water_uv(base: vec2<f32>, p: vec2<f32>, amp: f32, time: f32) -> vec2<f32> {
+    let wave = vec2<f32>(0.2111, 0.2333) * amp;
+    let angle = time * 0.1 + dot(p, wave);
+    return base + amp * vec2<f32>(sin(angle), cos(angle));
+}
+
+// Reflected sky: the weather cube map atlas when bound, else the analytic
+// gradient of the current sky settings.
+fn water_sky(dir: vec3<f32>) -> vec3<f32> {
+    let y = dir.y;
+    let zenith = water.zenith.rgb;
+    let horizon = water.horizon.rgb;
+    let ground = water.ground.rgb;
+    let haze = clamp(exp(-max(y, 0.0) * 8.0) * water.horizon.w, 0.0, 1.0) * 0.35;
+    var c: vec3<f32>;
+    if (water.params.z > 0.5) {
+        let d = sky_rot_y(dir, -water.misc.x);
+        let raw = textureSample(sky_tex, sky_sampler, sky_cube_uv(d)).rgb;
+        let cube = pow(max(raw, vec3<f32>(0.0, 0.0, 0.0)), vec3<f32>(2.2, 2.2, 2.2));
+        c = cube * water.sky_color.rgb;
+    } else {
+        let t = pow(clamp(y, 0.0, 1.0), max(water.zenith.w, 0.05));
+        c = mix(horizon, zenith, t);
+    }
+    c = mix(c, horizon, haze);
+    if (y < 0.0) {
+        let below = clamp(-y * 6.0, 0.0, 1.0);
+        c = mix(horizon, ground, below);
+    }
+    return c;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let time = water.params.x;
+    let base = textureSample(tex, tex_sampler, in.uv);
+    // `s_nmap` = water\water_normal: two scrolling taps (`waterconfig.h`:
+    // tile 1.0 / 1.1, amplitude 0.15 / 0.55).
+    let p = in.world_pos.xz;
+    let tn0 = water_uv(in.uv * 1.0, p, 0.15, time);
+    let tn1 = water_uv(in.uv * 1.1, p, 0.55, time);
+    let n0 = textureSample(nmap_tex, nmap_sampler, tn0).xyz;
+    let n1 = textureSample(nmap_tex, nmap_sampler, tn1).xyz;
+    let navg = n0 + n1 - vec3<f32>(1.0, 1.0, 1.0);
+    var xy = navg.xy;
+    // Rain ripples: `rain_density` scales a cheap animated perturbation.
+    let rain = water.params.y;
+    if (rain > 0.0) {
+        let ripple = vec2<f32>(
+            sin(p.x * 3.1 + time * 9.0 + p.y * 1.7),
+            cos(p.y * 3.3 - time * 8.0 + p.x * 1.3),
+        );
+        xy = xy + ripple * (0.25 * rain);
+    }
+    var n = safe_normalize(in.normal);
+    // Tangent basis from the screen-space derivatives (the level format has
+    // no vertex tangents): same construction as the world bump shader.
+    let dpw_x = dpdx(in.world_pos);
+    let dpw_y = dpdy(in.world_pos);
+    let duv_x = dpdx(in.uv);
+    let duv_y = dpdy(in.uv);
+    let det = duv_x.x * duv_y.y - duv_y.x * duv_x.y;
+    if (abs(det) > 1e-10) {
+        let inv = 1.0 / det;
+        let t_raw = (dpw_x * duv_y.y - dpw_y * duv_x.y) * inv;
+        let b_raw = (dpw_y * duv_x.x - dpw_x * duv_y.x) * inv;
+        let t_orth = t_raw - n * dot(n, t_raw);
+        let b_orth = b_raw - n * dot(n, b_raw);
+        let tl = length(t_orth);
+        let bl = length(b_orth);
+        if (tl > 1e-6 && bl > 1e-6) {
+            let tn = t_orth / tl;
+            let bn = b_orth / bl;
+            n = safe_normalize(tn * xy.x + bn * xy.y + n * max(navg.z, 1e-3));
+        }
+    }
+    let v2point = safe_normalize(in.world_pos - obj.cam_pos.xyz);
+    var vreflect = reflect(v2point, n);
+    let vmax = max(max(abs(vreflect.x), abs(vreflect.y)), abs(vreflect.z));
+    if (vmax > 1e-6) {
+        vreflect = vreflect / vmax;
+    }
+    if (vreflect.y < 0.999) {
+        vreflect.y = vreflect.y * 2.0 - 1.0;
+    }
+    let refl_env = water_sky(safe_normalize(vreflect)) * 2.0;
+    let fresnel = clamp(dot(vreflect, v2point), 0.0, 1.0);
+    let power = pow(fresnel, 9.0);
+    let amount = 0.15 + 0.25 * power;
+    let c_reflection = refl_env * amount;
+    let l = safe_normalize(env.sun_dir.xyz);
+    let ndl = max(dot(n, l), 0.0);
+    let surf_light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * ndl);
+    let body = base.rgb * surf_light;
+    var color = mix(c_reflection, body, base.a);
+    let density = max(env.fog_color.w, 0.0);
+    let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
+    color = mix(color, env.fog_color.rgb, fog);
+    let clear = clamp(1.0 - fog, 0.0, 1.0);
+    return vec4<f32>(finish_color(color, env), clear * clear);
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Rain (wave 20B): CPU-built city-space streak quads (`effects\rain`)
+// ---------------------------------------------------------------------------
+
+/// Rain streak template (see [`rain_wgsl`]): world-space quads built on the
+/// CPU every frame (`dxRainRender.cpp`: `max_desired_items` 2500, radius
+/// 12.5 m, source offset 40 m, drop length 5 m, drop width 0.30 m), textured
+/// with `fx\fx_rain` and tinted by the weather `rain_color`.
+///
+/// Group 0: `RainUniform` (view_proj), streak texture + sampler, environment.
+pub const RAIN_TEMPLATE: &str = r#"
+struct RainUniform {
+    view_proj: mat4x4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> rain: RainUniform;
+@group(0) @binding(1) var rain_tex: texture_2d<f32>;
+@group(0) @binding(2) var rain_sampler: sampler;
+@group(0) @binding(3) var<uniform> env: EnvironmentUniform;
+__ENV__
+// The shared environment chunk declares `shade_surface`, which calls
+// `finish_color`; the rain streaks are already in display space and blend
+// over the composited scene, so the streak shader leaves colours untouched.
+fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {
+    return c;
+}
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) depth: f32,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip = rain.view_proj * vec4<f32>(in.pos, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.depth = max(out.clip.w, 0.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(rain_tex, rain_sampler, in.uv);
+    let density = max(env.fog_color.w, 0.0);
+    let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
+    let rgb = mix(t.rgb * in.color.rgb, env.fog_color.rgb, fog);
+    return vec4<f32>(rgb, clamp(t.a * in.color.a, 0.0, 1.0));
+}
+"#;
+
+/// Rain streak shader source (`RAIN_TEMPLATE` with the shared environment
+/// uniform block).
+pub fn rain_wgsl() -> String {
+    RAIN_TEMPLATE.replace("__ENV__", ENV_STRUCT)
+}
 // ---------------------------------------------------------------------------
 // Deferred-lite (wave 20A2): GBuffer write shaders + full-screen lighting
 // ---------------------------------------------------------------------------
@@ -1758,5 +2133,91 @@ mod tests {
         assert!(ldr.contains("return tonemap_color(c, env);"));
         // LightUniform layout: 2 mat4x4 + 3 vec4 = 176 bytes.
         assert_eq!(LIGHT_UNIFORM_BYTES, 2 * 64 + 3 * 16);
+    }
+
+    #[test]
+    fn wave20b_sky_water_rain_shaders_are_valid_wgsl() {
+        let cases: [(&str, String); 5] = [
+            ("sky_hdr", sky_wgsl(true)),
+            ("sky_legacy", sky_wgsl(false)),
+            ("water_hdr", water_wgsl(true)),
+            ("water_legacy", water_wgsl(false)),
+            ("rain", rain_wgsl()),
+        ];
+        for (name, src) in &cases {
+            assert!(
+                !src.contains("__ENV__") && !src.contains("__FINISH__") && !src.contains("__SKY_SAMPLING__"),
+                "{name}: placeholder left in shader source"
+            );
+            naga_validate(name, src);
+        }
+    }
+
+    #[test]
+    fn wave20b_sky_shader_samples_cube_atlas_and_clouds() {
+        for src in [sky_wgsl(true), sky_wgsl(false)] {
+            for needle in [
+                "@group(0) @binding(2) var sky_tex: texture_2d<f32>;",
+                "@group(0) @binding(4) var clouds_tex: texture_2d<f32>;",
+                "sky_params: vec4<f32>",
+                "clouds_color: vec4<f32>",
+                "sky_color: vec4<f32>",
+                "fn sky_cube_uv(",
+                "fn cloud_uv(",
+                "fn cloud_height(",
+                "if (sky.sky_params.y > 0.5) {",
+                "if (sky.sky_params.z > 0.0 && y > 0.0) {",
+                "textureSample(sky_tex, sky_sampler, sky_cube_uv(d))",
+                "color = cube * sky.sky_color.rgb;",
+                "pow(cloud_height(dir, rot), 25.0)",
+                "out[0] = p * 0.7 + d0 * time * 0.1;",
+                "out[1] = p * 2.8 + d1 * time * 0.05;",
+                // The procedural gradient stays as the fallback branch.
+                "color = mix(horizon, zenith, t);",
+                "let exponent = max(sky.zenith_color.w, 0.05);",
+            ] {
+                assert!(src.contains(needle), "sky shader missing {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave20b_water_shader_follows_xray_water_ps() {
+        for src in [water_wgsl(true), water_wgsl(false)] {
+            for needle in [
+                "@group(1) @binding(0) var tex: texture_2d<f32>;",
+                "@group(3) @binding(0) var<uniform> water: WaterUniform;",
+                "@group(3) @binding(3) var nmap_tex: texture_2d<f32>;",
+                "let tn0 = water_uv(in.uv * 1.0, p, 0.15, time);",
+                "let tn1 = water_uv(in.uv * 1.1, p, 0.55, time);",
+                "let navg = n0 + n1 - vec3<f32>(1.0, 1.0, 1.0);",
+                "let power = pow(fresnel, 9.0);",
+                "let amount = 0.15 + 0.25 * power;",
+                "var color = mix(c_reflection, body, base.a);",
+                "let clear = clamp(1.0 - fog, 0.0, 1.0);",
+                "return vec4<f32>(finish_color(color, env), clear * clear);",
+                "vreflect.y = vreflect.y * 2.0 - 1.0;",
+                "sin(p.x * 3.1 + time * 9.0 + p.y * 1.7)",
+            ] {
+                assert!(src.contains(needle), "water shader missing {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave20b_rain_shader_is_alpha_blended_streaks() {
+        let src = rain_wgsl();
+        for needle in [
+            "struct RainUniform {",
+            "@group(0) @binding(0) var<uniform> rain: RainUniform;",
+            "@group(0) @binding(1) var rain_tex: texture_2d<f32>;",
+            "out.clip = rain.view_proj * vec4<f32>(in.pos, 1.0);",
+            "let t = textureSample(rain_tex, rain_sampler, in.uv);",
+            "let rgb = mix(t.rgb * in.color.rgb, env.fog_color.rgb, fog);",
+            "return vec4<f32>(rgb, clamp(t.a * in.color.a, 0.0, 1.0));",
+        ] {
+            assert!(src.contains(needle), "rain shader missing {needle}");
+        }
+        assert!(!src.contains("fog_color_rgb"));
     }
 }

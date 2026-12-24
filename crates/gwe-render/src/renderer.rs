@@ -33,12 +33,12 @@ use crate::shadow::{
     SHADOW_UNIFORM_BYTES,
 };
 use crate::shaders::{
-    lighting_wgsl, scene_gbuffer_wgsl, scene_wgsl_for, shadow_skinned_batch_wgsl,
+    lighting_wgsl, rain_wgsl, scene_gbuffer_wgsl, scene_wgsl_for, shadow_skinned_batch_wgsl,
     shadow_skinned_wgsl, skinned_batch_gbuffer_wgsl, skinned_batch_wgsl_for, skinned_gbuffer_wgsl,
-    skinned_wgsl_for, sky_wgsl, world_gbuffer_wgsl, world_wgsl_for, LIGHT_UNIFORM_BYTES, QUAD_WGSL,
-    SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL,
+    skinned_wgsl_for, sky_wgsl, water_wgsl, world_gbuffer_wgsl, world_wgsl_for, LIGHT_UNIFORM_BYTES,
+    QUAD_WGSL, SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL, WATER_UNIFORM_BYTES,
 };
-use crate::sky::{pack_sky_uniform, SkySettings, SKY_UNIFORM_BYTES};
+use crate::sky::{pack_sky_uniform_ex, SkySettings, SKY_UNIFORM_BYTES};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };
@@ -48,6 +48,188 @@ use crate::world::{
     MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh, WorldStats,
     WorldTexture, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
+/// Maximum number of rain streak quads per frame (`dxRainRender.cpp`
+/// `max_desired_items`).
+pub const RAIN_MAX_QUADS: usize = 2500;
+/// Rain streak spawn disc radius around the camera in metres (`source_radius`).
+pub const RAIN_SOURCE_RADIUS: f32 = 12.5;
+/// Height of the rain source plane above the camera (`source_offset`).
+pub const RAIN_SOURCE_OFFSET: f32 = 40.0;
+/// Rain streak length at full density (`drop_length`).
+pub const RAIN_DROP_LENGTH: f32 = 5.0;
+/// Rain streak width in metres (`drop_width`).
+pub const RAIN_DROP_WIDTH: f32 = 0.30;
+/// Floats per rain vertex: `pos.xyz` (3) + `uv` (2) + `color.rgba` (4).
+const RAIN_VERTEX_FLOATS: usize = 9;
+/// Stride of one rain vertex in bytes.
+const RAIN_VERTEX_STRIDE: u32 = (RAIN_VERTEX_FLOATS * 4) as u32;
+/// Size of the per-view rain uniform (`RainUniform`: view_proj + params).
+const RAIN_UNIFORM_BYTES: u64 = 80;
+/// Sky / cloud textures set by the app (wave 20B): the weather `sky_texture`
+/// cube map packed as a 3x2 face atlas ([`gwe_assets_xray`] `dds_cube_atlas`)
+/// and the `clouds_texture` 2D layer (`sky\sky_oblaka`). `None` keeps the
+/// procedural gradient / no cloud layer.
+#[derive(Clone, Debug, Default)]
+pub struct SkyTextures {
+    pub sky: Option<WorldTexture>,
+    pub clouds: Option<WorldTexture>,
+}
+
+/// Rain layer parameters of the weather (`--no-rain` / `rain_density` /
+/// `rain_color` / wind). `density <= 0` or `enabled == false` draws no rain
+/// (0 vertices), leaving the frame identical to a weather without rain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RainSettings {
+    pub enabled: bool,
+    /// `rain_density`, clamped to `0..=1`.
+    pub density: f32,
+    /// Linear RGB tint (`rain_color`).
+    pub color: [f32; 3],
+    /// `wind_velocity` in m/s (tilts the streaks, `drop_max_wind_vel` = 20).
+    pub wind_velocity: f32,
+    /// `wind_direction` in degrees as written in the weather file.
+    pub wind_direction: f32,
+}
+
+impl Default for RainSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            density: 0.0,
+            color: [1.0, 1.0, 1.0],
+            wind_velocity: 0.0,
+            wind_direction: 0.0,
+        }
+    }
+}
+
+/// Number of rain streak quads for a `rain_density`
+/// (`dxRainRender.cpp`: `floor(0.5 * (1 + factor) * max_desired_items)`,
+/// `0` below the epsilon or at density `0`).
+pub fn rain_quad_count(density: f32) -> u32 {
+    if !density.is_finite() || density <= 1e-4 {
+        return 0;
+    }
+    let d = density.clamp(0.0, 1.0);
+    ((0.5 * (1.0 + d) * RAIN_MAX_QUADS as f32).floor() as u32).min(RAIN_MAX_QUADS as u32)
+}
+
+/// Deterministic hash of a rain item index (`0..=1`), so the streaks are a
+/// pure function of the animation time (no per-frame state, `--fixed-time`
+/// reproduces a frame exactly).
+fn rain_hash(i: u32, k: u32) -> f32 {
+    let mut x = (i as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((k as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 11) as f64 / (1u64 << 53) as f64) as f32
+}
+
+/// Builds one frame of rain streak quads on the CPU (`dxRainRender.cpp` /
+/// `Rain.cpp`): up to [`RAIN_MAX_QUADS`] camera-facing quads spawned in a
+/// [`RAIN_SOURCE_RADIUS`] disc [`RAIN_SOURCE_OFFSET`] above the camera,
+/// falling at 40..80 m/s along `-Y` tilted up to 10 degrees by the wind,
+/// [`RAIN_DROP_LENGTH`] long (scaled by `density/2 + 0.5`) and
+/// [`RAIN_DROP_WIDTH`] wide, tinted by `rain_color` with alpha
+/// `density/2 + 0.5`.
+///
+/// `out` receives `quads * 4` vertices of [`RAIN_VERTEX_FLOATS`] floats
+/// (`pos.xyz`, `uv`, `color.rgba`); it is cleared first so a staging buffer
+/// can be reused across frames without allocating.
+pub fn build_rain_vertices(out: &mut Vec<f32>, quads: u32, cam: [f32; 3], time: f32, s: &RainSettings) {
+    out.clear();
+    if quads == 0 || !s.density.is_finite() || s.density <= 1e-4 || !time.is_finite() {
+        return;
+    }
+    let density = s.density.clamp(0.0, 1.0);
+    let factor_visual = density / 2.0 + 0.5;
+    let streak = RAIN_DROP_LENGTH * factor_visual;
+    let fall_distance = RAIN_SOURCE_OFFSET * 1.25;
+    let wind_heading = s.wind_direction.to_radians();
+    let k = (s.wind_velocity.max(0.0) / 20.0).clamp(0.0, 1.0);
+    let base_pitch = 10f32.to_radians() * k - std::f32::consts::FRAC_PI_2;
+    let cone = 3f32.to_radians();
+    let color = [
+        if s.color[0].is_finite() { s.color[0].max(0.0) } else { 1.0 },
+        if s.color[1].is_finite() { s.color[1].max(0.0) } else { 1.0 },
+        if s.color[2].is_finite() { s.color[2].max(0.0) } else { 1.0 },
+        factor_visual,
+    ];
+    out.reserve(quads as usize * 4 * RAIN_VERTEX_FLOATS);
+    const UV: [[f32; 8]; 2] = [
+        [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    ];
+    for i in 0..quads {
+        // Spawn point in the disc around the camera.
+        let angle = rain_hash(i, 1) * std::f32::consts::TAU;
+        let dist = rain_hash(i, 2).sqrt() * RAIN_SOURCE_RADIUS;
+        let x = dist * angle.cos();
+        let z = dist * angle.sin();
+        // Fall direction: down, tilted to the wind heading + 3 degree cone.
+        let heading = wind_heading + (rain_hash(i, 3) * 2.0 - 1.0) * cone;
+        let pitch = base_pitch + (rain_hash(i, 4) * 2.0 - 1.0) * cone;
+        let cp = pitch.cos();
+        let d = [cp * heading.cos(), pitch.sin(), cp * heading.sin()];
+        let speed = 40.0 + 40.0 * rain_hash(i, 5);
+        // Birth point (`Rain.cpp` `Born`): `x, source_offset, z` shifted back
+        // along the fall direction so drops drift into the camera disc.
+        let birth = [
+            cam[0] + x - d[0] * RAIN_SOURCE_OFFSET,
+            cam[1] + RAIN_SOURCE_OFFSET,
+            cam[2] + z - d[2] * RAIN_SOURCE_OFFSET,
+        ];
+        // Travel along D: cycle of `fall_distance` metres (`speed * life`).
+        let phase = rain_hash(i, 6);
+        let travel = ((time * speed / fall_distance + phase).rem_euclid(1.0)) * fall_distance;
+        let head = [
+            birth[0] + d[0] * travel,
+            birth[1] + d[1] * travel,
+            birth[2] + d[2] * travel,
+        ];
+        let trail = [
+            head[0] - d[0] * streak,
+            head[1] - d[1] * streak,
+            head[2] - d[2] * streak,
+        ];
+        // Camera-facing side vector: cross(view direction, drop direction).
+        let mid = [
+            (head[0] + trail[0]) * 0.5 - cam[0],
+            (head[1] + trail[1]) * 0.5 - cam[1],
+            (head[2] + trail[2]) * 0.5 - cam[2],
+        ];
+        let ml = (mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]).sqrt();
+        let cam_dir = if ml > 1e-6 {
+            [mid[0] / ml, mid[1] / ml, mid[2] / ml]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let side = [
+            cam_dir[1] * d[2] - cam_dir[2] * d[1],
+            cam_dir[2] * d[0] - cam_dir[0] * d[2],
+            cam_dir[0] * d[1] - cam_dir[1] * d[0],
+        ];
+        let sl = (side[0] * side[0] + side[1] * side[1] + side[2] * side[2]).sqrt().max(1e-6);
+        let w = RAIN_DROP_WIDTH / sl;
+        let side = [side[0] * w, side[1] * w, side[2] * w];
+        let uv = &UV[if rain_hash(i, 7) > 0.5 { 1 } else { 0 }];
+        let corners = [
+            [trail[0] - side[0], trail[1] - side[1], trail[2] - side[2]],
+            [trail[0] + side[0], trail[1] + side[1], trail[2] + side[2]],
+            [head[0] - side[0], head[1] - side[1], head[2] - side[2]],
+            [head[0] + side[0], head[1] + side[1], head[2] + side[2]],
+        ];
+        for (c, p) in corners.iter().enumerate() {
+            out.extend_from_slice(&[
+                p[0], p[1], p[2], uv[c * 2], uv[c * 2 + 1], color[0], color[1], color[2], color[3],
+            ]);
+        }
+    }
+}
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
 /// Stride of one per-instance record in the batched skinned instance storage
@@ -357,6 +539,9 @@ struct WorldMaterialGpu {
     uniform: Buffer,
     bind_group: BindGroup,
     blend: WorldBlendMode,
+    /// `true` = X-Ray water material (`effects\water`, wave 20B): drawn with
+    /// the water pipeline while the renderer water branch is enabled.
+    water: bool,
 }
 /// One drawable material range of the world mesh (full material batch).
 struct WorldBatchGpu {
@@ -529,11 +714,35 @@ impl UiGpu {
     }
 }
 
-/// GPU side of the procedural sky pass: per-view uniform buffer
-/// (`SkyUniform`, 160 bytes) and group 0 bind group (sky + environment).
+/// GPU side of the sky pass: per-view uniform buffer (`SkyUniform`, 208
+/// bytes) and group 0 bind group (sky uniform + environment + sky atlas /
+/// clouds texture + samplers, wave 20B).
 struct SkyGpu {
     uniforms: Vec<Buffer>,
     bind_groups: Vec<BindGroup>,
+    /// 1x1 white texture bound for the sky atlas / clouds layer while the
+    /// weather supplies none (`sky_params.y/z` then keep the gradient).
+    fallback: TextureResource,
+    /// Weather `sky_texture` cube atlas (3x2 faces) and `clouds_texture`.
+    sky_texture: Option<TextureResource>,
+    clouds_texture: Option<TextureResource>,
+}
+
+/// GPU side of the rain layer (wave 20B): reusable vertex buffer of
+/// [`RAIN_MAX_QUADS`] quads, one index buffer, the streak texture and the
+/// per-view uniforms (`RainUniform`: view_proj + params).
+struct RainGpu {
+    vb: Buffer,
+    ib: Buffer,
+    texture: TextureResource,
+    uniforms: Vec<Buffer>,
+    bind_groups: Vec<BindGroup>,
+    /// CPU staging reused every frame (no per-frame allocation).
+    staging: Vec<f32>,
+    /// Little-endian byte form of `staging` (reused upload buffer).
+    staging_bytes: Vec<u8>,
+    /// Quads written for the current frame (`0` = no rain draw).
+    quads: u32,
 }
 
 /// GPU side of the cascaded shadow maps (CSM): per-view sampling uniforms and
@@ -754,6 +963,47 @@ pub struct Renderer {
     sky_pipeline: Pipeline,
     sky_gpu: SkyGpu,
     sky: SkySettings,
+    /// `true` while a weather sky cube atlas is bound (`sky_params.y`); the
+    /// sky shader then samples the cube instead of the procedural gradient.
+    sky_cube_bound: bool,
+    /// `true` while a weather clouds texture is bound (`sky_params.z`).
+    clouds_bound: bool,
+
+    // --- water (wave 20B) ---------------------------------------------------
+    /// Water pipeline (transparent pass, `effects\water` materials): group 0
+    /// = view + environment, group 1 = level material, group 2 = shadow
+    /// (unused, bound by the pass), group 3 = `WaterUniform` + sky + normal.
+    water_pipeline: Pipeline,
+    /// Bind group layout of the water group (group 3 of the water pipeline).
+    water_layout: BindGroupLayout,
+    /// Water group bind group (uniform + sky atlas + `water_normal`).
+    water_bind_group: BindGroup,
+    /// Per-frame `WaterUniform` (`WATER_UNIFORM_BYTES`).
+    water_uniform: Buffer,
+    /// `true` = draw water materials with the water shader (`--no-water`
+    /// switches it off: water falls back to the plain alpha-blend pipeline).
+    water_enabled: bool,
+    /// Bound sky atlas / normal map of the water group (replaced by
+    /// [`Renderer::set_sky_textures`] / [`Renderer::set_water_normal`]).
+    water_sky_tex: Option<TextureResource>,
+    water_normal_tex: Option<TextureResource>,
+    /// 1x1 white fallback texture of the water group (no sky / no normal).
+    water_fallback: TextureResource,
+    /// 1x1 neutral-normal (`128,128,255`) fallback of the `water_normal` slot.
+    water_normal_fallback: TextureResource,
+
+    // --- rain (wave 20B) ----------------------------------------------------
+    /// Rain pipeline: alpha-blended camera-facing streaks (`effects\rain`),
+    /// depth test on / depth write off, no culling.
+    rain_pipeline: Pipeline,
+    /// Bind group layout of the rain group (group 0: uniform + texture + env).
+    rain_layout: BindGroupLayout,
+    /// Current rain parameters (`set_rain`).
+    rain: RainSettings,
+    rain_gpu: RainGpu,
+    /// Animation clock in seconds (`set_time`): cloud scroll, water scroll
+    /// and the rain fall phase. `0` (default) keeps every frame static.
+    anim_time: f32,
 
     // --- deferred-lite (wave 20A2) -----------------------------------------
     /// Deferred-lite pipeline (`set_deferred`): `false` (default) keeps the
@@ -856,6 +1106,120 @@ fn batch_pass_uniform_bytes(view_proj: &Mat4, bones: u32) -> [u8; 80] {
 fn grow_capacity(needed: u64, current: u64) -> u64 {
     let next = current.saturating_mul(2).max(needed).max(16);
     next.next_multiple_of(16)
+}
+
+/// Procedural fallback rain streak texture (8x32 RGBA8): a soft vertical
+/// streak, used until the app supplies `fx\fx_rain`.
+fn rain_streak_texture_rgba8() -> Vec<u8> {
+    let (w, h) = (8u32, 32u32);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let v = y as f32 / (h - 1) as f32;
+        let along = (1.0 - v).powf(0.6);
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32 * 2.0 - 1.0;
+            let across = (1.0 - u.abs()).clamp(0.0, 1.0).powf(1.6);
+            let a = (along * across * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    out
+}
+
+/// Builds the sky pass group 0 bind group (sky uniform, environment uniform,
+/// sky atlas + clamp sampler, clouds layer + repeat sampler).
+#[allow(clippy::too_many_arguments)]
+fn make_sky_bind_group(
+    device: &dyn Device,
+    layout: &BindGroupLayout,
+    uniform: &Buffer,
+    env: &Buffer,
+    sampler_clamp: &Sampler,
+    sampler_repeat: &Sampler,
+    sky_tex: &TextureResource,
+    clouds_tex: &TextureResource,
+) -> Result<BindGroup, RhiError> {
+    device.create_bind_group(&BindGroupDesc {
+        label: "sky-bg".to_string(),
+        layout: layout.clone(),
+        entries: vec![
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::UniformBuffer {
+                    buffer: uniform.clone(),
+                    offset: 0,
+                    size: SKY_UNIFORM_BYTES,
+                },
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::UniformBuffer {
+                    buffer: env.clone(),
+                    offset: 0,
+                    size: ENV_UNIFORM_BYTES,
+                },
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Texture(sky_tex.clone()),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(sampler_clamp.clone()),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::Texture(clouds_tex.clone()),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::Sampler(sampler_repeat.clone()),
+            },
+        ],
+    })
+}
+
+/// Builds the water group bind group (group 3 of the water pipeline):
+/// `WaterUniform` + sky atlas + clamp sampler + normal map + repeat sampler.
+fn make_water_bind_group(
+    device: &dyn Device,
+    layout: &BindGroupLayout,
+    uniform: &Buffer,
+    sampler_clamp: &Sampler,
+    sampler_repeat: &Sampler,
+    sky_tex: &TextureResource,
+    normal_tex: &TextureResource,
+) -> Result<BindGroup, RhiError> {
+    device.create_bind_group(&BindGroupDesc {
+        label: "water-bg".to_string(),
+        layout: layout.clone(),
+        entries: vec![
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::UniformBuffer {
+                    buffer: uniform.clone(),
+                    offset: 0,
+                    size: WATER_UNIFORM_BYTES,
+                },
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Texture(sky_tex.clone()),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(sampler_clamp.clone()),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Texture(normal_tex.clone()),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::Sampler(sampler_repeat.clone()),
+            },
+        ],
+    })
 }
 
 impl Renderer {
@@ -1103,8 +1467,10 @@ impl Renderer {
             }],
         })?;
 
-        // Sky pass group 0: `SkyUniform` (binding 0, 160 bytes) + the shared
-        // environment uniform (binding 1, used by the legacy tone map path).
+        // Sky pass group 0: `SkyUniform` (binding 0, 208 bytes), the shared
+        // environment uniform (binding 1), the weather sky cube atlas
+        // (binding 2 + clamp sampler 3) and the clouds layer (binding 4 +
+        // repeat sampler 5) — wave 20B.
         let sky_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "sky-layout".to_string(),
             entries: vec![
@@ -1115,6 +1481,87 @@ impl Renderer {
                 },
                 BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+            ],
+        })?;
+        // Water group (group 3 of the water pipeline): per-frame
+        // `WaterUniform`, the sky cube atlas + clamp sampler and the
+        // `water_normal` map + repeat sampler (wave 20B).
+        let water_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+            ],
+        })?;
+        // Rain group (group 0 of the rain pipeline): per-view `RainUniform`
+        // (view_proj + params), the streak texture + sampler and the
+        // environment uniform (fog) — wave 20B.
+        let rain_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "rain-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
@@ -1188,6 +1635,14 @@ impl Renderer {
         let sky_shader = device.create_shader(&ShaderDesc {
             label: "sky.wgsl".to_string(),
             source: ShaderSource::Wgsl(sky_wgsl(hdr)),
+        })?;
+        let water_shader = device.create_shader(&ShaderDesc {
+            label: "water.wgsl".to_string(),
+            source: ShaderSource::Wgsl(water_wgsl(hdr)),
+        })?;
+        let rain_shader = device.create_shader(&ShaderDesc {
+            label: "rain.wgsl".to_string(),
+            source: ShaderSource::Wgsl(rain_wgsl()),
         })?;
         let tonemap_quad_shader = device.create_shader(&ShaderDesc {
             label: "tonemap-quad.wgsl".to_string(),
@@ -1747,6 +2202,120 @@ impl Renderer {
             }),
         })?;
 
+        // --- water pipeline (wave 20B) --------------------------------------
+        // `effects\water` materials: transparent pass, alpha blend, depth test
+        // on / depth write off (X-Ray `water_soft`). Group 0/1 reuse the world
+        // view + material bind groups, group 2 is the pass shadow group, group
+        // 3 holds the water uniform, sky atlas and `water_normal` map.
+        let water_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "water-pipeline".to_string(),
+            layout: vec![
+                world_layout.clone(),
+                world_texture_layout.clone(),
+                shadow_sample_layout.clone(),
+                water_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: water_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: water_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::AlphaBlend,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: false,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
+        // --- rain pipeline (wave 20B) ---------------------------------------
+        // CPU-built streak quads; alpha blended over the scene, depth tested
+        // (occluded by geometry) without writing depth, no culling.
+        let rain_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "rain-pipeline".to_string(),
+            layout: vec![rain_layout.clone()],
+            vertex: VertexState {
+                shader: rain_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: RAIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: rain_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::AlphaBlend,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: false,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
         // by the adapter); works for any texture size (not only powers of two).
@@ -1795,6 +2364,102 @@ impl Renderer {
                 TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
             ),
             &checker_data,
+        )?;
+
+        // --- water group resources (wave 20B) --------------------------------
+        // 1x1 white / neutral-normal fallbacks so the water bind group always
+        // exists: without a weather sky texture the shader reflects the
+        // analytic gradient, without `water_normal` the surface stays flat.
+        let water_fallback = device.create_texture_with_data(
+            &TextureDesc::new(
+                "water-fallback",
+                1,
+                1,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &[255, 255, 255, 255],
+        )?;
+        let water_normal_fallback = device.create_texture_with_data(
+            &TextureDesc::new(
+                "water-normal-fallback",
+                1,
+                1,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &[128, 128, 255, 255],
+        )?;
+        let water_uniform = device.create_buffer(&BufferDesc::new(
+            "water-uniform",
+            WATER_UNIFORM_BYTES,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
+        let water_bind_group = device.create_bind_group(&BindGroupDesc {
+            label: "water-bg".to_string(),
+            layout: water_layout.clone(),
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: water_uniform.clone(),
+                        offset: 0,
+                        size: WATER_UNIFORM_BYTES,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(water_fallback.clone()),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(world_lmap_sampler.clone()),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Texture(water_normal_fallback.clone()),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::Sampler(world_sampler.clone()),
+                },
+            ],
+        })?;
+
+        // --- rain streak resources (wave 20B) --------------------------------
+        // One reusable vertex buffer of RAIN_MAX_QUADS quads (4 vertices, 36
+        // bytes each), a static index buffer (0,1,2, 2,1,3 per quad) and a
+        // procedural 8x32 streak texture used until the app supplies
+        // `fx\fx_rain`.
+        let rain_vb_bytes = (RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize) as u64;
+        let rain_vb = device.create_buffer(&BufferDesc::new(
+            "rain-vb",
+            rain_vb_bytes,
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        let rain_ib_bytes = (RAIN_MAX_QUADS * 6 * 4) as u64;
+        let rain_ib = device.create_buffer(&BufferDesc::new(
+            "rain-ib",
+            rain_ib_bytes,
+            BufferUsage::INDEX | BufferUsage::COPY_DST,
+        ))?;
+        let mut rain_indices: Vec<u32> = Vec::with_capacity(RAIN_MAX_QUADS * 6);
+        for q in 0..RAIN_MAX_QUADS as u32 {
+            let base = q * 4;
+            rain_indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        }
+        let rain_ib_bytes: Vec<u8> = rain_indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        device.write_buffer(&rain_ib, 0, &rain_ib_bytes);
+        let rain_streak_tex = device.create_texture_with_data(
+            &TextureDesc::new(
+                "rain-streak-fallback",
+                8,
+                32,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &rain_streak_texture_rgba8(),
         )?;
 
         // --- mesh buffers ---------------------------------------------------
@@ -2073,6 +2738,19 @@ impl Renderer {
         };
 
         // --- sky pass GPU state: per-view uniforms + bind groups -----------
+        // The 1x1 white fallback keeps the atlas / clouds bindings valid while
+        // no weather texture is bound (`sky_params.y/z` then select the
+        // procedural gradient and skip the cloud layer).
+        let sky_fallback = device.create_texture_with_data(
+            &TextureDesc::new(
+                "sky-fallback",
+                1,
+                1,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &[255, 255, 255, 255],
+        )?;
         let mut sky_uniforms = Vec::with_capacity(views.len());
         let mut sky_bind_groups = Vec::with_capacity(views.len());
         for vi in 0..views.len() {
@@ -2082,20 +2760,59 @@ impl Renderer {
                 BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             ))?;
             device.write_buffer(&uniform, 0, &[0u8; SKY_UNIFORM_BYTES as usize]);
+            let bind_group = make_sky_bind_group(
+                &*device,
+                &sky_layout,
+                &uniform,
+                &env_buffer,
+                &world_lmap_sampler,
+                &world_sampler,
+                &sky_fallback,
+                &sky_fallback,
+            )?;
+            sky_uniforms.push(uniform);
+            sky_bind_groups.push(bind_group);
+        }
+        let sky_gpu = SkyGpu {
+            uniforms: sky_uniforms,
+            bind_groups: sky_bind_groups,
+            fallback: sky_fallback,
+            sky_texture: None,
+            clouds_texture: None,
+        };
+
+        // --- rain per-view uniforms + bind groups (wave 20B) -----------------
+        let mut rain_uniforms = Vec::with_capacity(views.len());
+        let mut rain_bind_groups = Vec::with_capacity(views.len());
+        for vi in 0..views.len() {
+            let uniform = device.create_buffer(&BufferDesc::new(
+                &format!("rain-uniform-{vi}"),
+                RAIN_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&uniform, 0, &[0u8; RAIN_UNIFORM_BYTES as usize]);
             let bind_group = device.create_bind_group(&BindGroupDesc {
-                label: format!("sky-bg-{vi}"),
-                layout: sky_layout.clone(),
+                label: format!("rain-bg-{vi}"),
+                layout: rain_layout.clone(),
                 entries: vec![
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::UniformBuffer {
                             buffer: uniform.clone(),
                             offset: 0,
-                            size: SKY_UNIFORM_BYTES,
+                            size: RAIN_UNIFORM_BYTES,
                         },
                     },
                     BindGroupEntry {
                         binding: 1,
+                        resource: BindingResource::Texture(rain_streak_tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(sampler.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
                         resource: BindingResource::UniformBuffer {
                             buffer: env_buffer.clone(),
                             offset: 0,
@@ -2104,12 +2821,18 @@ impl Renderer {
                     },
                 ],
             })?;
-            sky_uniforms.push(uniform);
-            sky_bind_groups.push(bind_group);
+            rain_uniforms.push(uniform);
+            rain_bind_groups.push(bind_group);
         }
-        let sky_gpu = SkyGpu {
-            uniforms: sky_uniforms,
-            bind_groups: sky_bind_groups,
+        let rain_gpu = RainGpu {
+            vb: rain_vb,
+            ib: rain_ib,
+            texture: rain_streak_tex,
+            uniforms: rain_uniforms,
+            bind_groups: rain_bind_groups,
+            staging: Vec::new(),
+            staging_bytes: Vec::new(),
+            quads: 0,
         };
 
 
@@ -2330,6 +3053,22 @@ impl Renderer {
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
             pool: TransientPool::new(),
+        sky_cube_bound: false,
+        clouds_bound: false,
+        water_pipeline,
+        water_layout,
+        water_bind_group,
+        water_uniform,
+        water_enabled: false,
+        water_sky_tex: None,
+        water_normal_tex: None,
+        water_fallback,
+        water_normal_fallback,
+        rain_pipeline,
+        rain_layout,
+        rain: RainSettings::default(),
+        rain_gpu,
+        anim_time: 0.0,
             frame_index: 0,
             acc,
             parallel_encode,
@@ -2522,10 +3261,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<
-            (u32, u32, u32, u32, u32, u32, bool, u32, u32, u32, u32, u32),
-            u32,
-        > = HashMap::new();
+        let mut material_map: HashMap<[u32; 13], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -2545,20 +3281,22 @@ impl Renderer {
                 b.detail_scale
             };
             let blend_code = b.blend.code();
-            let key = (
+            // Every render-relevant material field, `water` (wave 20B) included.
+            let key: [u32; 13] = [
                 b.texture,
                 b.lightmap,
                 b.hemi,
                 b.detail,
                 detail_scale.to_bits(),
                 blend_code.to_bits(),
-                b.lightmap_base_uv,
+                b.lightmap_base_uv as u32,
                 b.bump,
                 b.bump_strength.to_bits(),
                 b.bump_encoding.code().to_bits(),
                 b.specular.to_bits(),
                 b.gloss.to_bits(),
-            );
+                b.water as u32,
+            ];
             let material = match material_map.get(&key) {
                 Some(&m) => m,
                 None => {
@@ -2667,6 +3405,7 @@ impl Renderer {
                         uniform,
                         bind_group,
                         blend: b.blend,
+                        water: b.water,
                     });
                     let m = mi as u32;
                     material_map.insert(key, m);
@@ -3515,6 +4254,242 @@ impl Renderer {
         self.sky
     }
 
+
+    // --- wave 20B: weather sky / clouds / water / rain ---------------------
+
+    /// Binds the weather sky textures (wave 20B): the `sky_texture` cube map
+    /// packed as a 3x2 atlas and the `clouds_texture` 2D layer. `None` (the
+    /// default) keeps the procedural gradient and disables the cloud layer.
+    ///
+    /// The sky bind groups are rebuilt with the new textures; errors leave
+    /// the previous textures bound.
+    pub fn set_sky_textures(&mut self, textures: SkyTextures) -> Result<(), RhiError> {
+        let device = self.device.clone();
+        let upload = |label: &str, t: &Option<WorldTexture>| -> Result<Option<TextureResource>, RhiError> {
+            match t {
+                Some(t) if t.is_valid() => upload_world_texture(&*device, label, t).map(Some),
+                _ => Ok(None),
+            }
+        };
+        let sky_tex = upload("sky-atlas", &textures.sky)?;
+        let clouds_tex = upload("sky-clouds", &textures.clouds)?;
+        let sky_ref = sky_tex.as_ref().unwrap_or(&self.sky_gpu.fallback);
+        let clouds_ref = clouds_tex.as_ref().unwrap_or(&self.sky_gpu.fallback);
+        let mut bind_groups = Vec::with_capacity(self.sky_gpu.uniforms.len());
+        for uniform in &self.sky_gpu.uniforms {
+            bind_groups.push(make_sky_bind_group(
+                &*self.device,
+                &self.sky_layout,
+                uniform,
+                &self.env_buffer,
+                &self.world_lmap_sampler,
+                &self.world_sampler,
+                sky_ref,
+                clouds_ref,
+            )?);
+        }
+        self.sky_gpu.bind_groups = bind_groups;
+        self.sky_gpu.sky_texture = sky_tex;
+        self.sky_gpu.clouds_texture = clouds_tex;
+        self.sky_cube_bound = self.sky_gpu.sky_texture.is_some();
+        self.clouds_bound = self.sky_gpu.clouds_texture.is_some();
+        // The water reflection uses the same sky cube atlas: rebuild its group.
+        self.rebuild_water_bind_group()
+    }
+
+    /// `true` while a weather sky cube atlas is bound to the sky pass.
+    pub fn sky_cube_bound(&self) -> bool {
+        self.sky_cube_bound
+    }
+
+    /// `true` while a weather clouds texture is bound to the sky pass.
+    pub fn clouds_bound(&self) -> bool {
+        self.clouds_bound
+    }
+
+    /// Enables the water branch (`--no-water` disables it): `effects\water`
+    /// materials are drawn with the water shader instead of the plain
+    /// alpha-blend pipeline. Off by default (pixel-identical legacy path).
+    pub fn set_water(&mut self, enabled: bool) {
+        self.water_enabled = enabled;
+    }
+
+    /// `true` while the water shader branch is active.
+    pub fn water_enabled(&self) -> bool {
+        self.water_enabled
+    }
+
+    /// Sets the `water_normal` map of the water shader (`None` = flat).
+    pub fn set_water_normal(&mut self, texture: Option<&WorldTexture>) -> Result<(), RhiError> {
+        let tex = match texture {
+            Some(t) if t.is_valid() => {
+                Some(upload_world_texture(&*self.device, "water-normal", t)?)
+            }
+            _ => None,
+        };
+        self.water_normal_tex = tex;
+        self.rebuild_water_bind_group()
+    }
+
+    /// Rebuilds the water group bind group from the current sky atlas /
+    /// `water_normal` map (1x1 white fallbacks when unset).
+    fn rebuild_water_bind_group(&mut self) -> Result<(), RhiError> {
+        let sky_tex = self
+            .sky_gpu
+            .sky_texture
+            .clone()
+            .unwrap_or_else(|| self.water_fallback.clone());
+        let normal_tex = self
+            .water_normal_tex
+            .clone()
+            .unwrap_or_else(|| self.water_normal_fallback.clone());
+        self.water_bind_group = make_water_bind_group(
+            &*self.device,
+            &self.water_layout,
+            &self.water_uniform,
+            &self.world_lmap_sampler,
+            &self.world_sampler,
+            &sky_tex,
+            &normal_tex,
+        )?;
+        Ok(())
+    }
+
+    /// Sets the rain layer parameters (`rain_density`, `rain_color`, wind).
+    /// With `enabled == false` or `density <= 0` no rain vertices are built
+    /// and the frame stays identical to a dry weather.
+    pub fn set_rain(&mut self, settings: RainSettings) {
+        self.rain = settings;
+    }
+
+    /// Rain parameters currently applied.
+    pub fn rain(&self) -> RainSettings {
+        self.rain
+    }
+
+    /// Sets the rain streak texture (`fx\fx_rain`); `None` restores the
+    /// built-in procedural streak fallback.
+    pub fn set_rain_texture(&mut self, texture: Option<&WorldTexture>) -> Result<(), RhiError> {
+        if let Some(t) = texture.filter(|t| t.is_valid()) {
+            let tex = upload_world_texture(&*self.device, "rain-streak", t)?;
+            for (vi, uniform) in self.rain_gpu.uniforms.iter().enumerate() {
+                let bg = self.device.create_bind_group(&BindGroupDesc {
+                    label: format!("rain-bg-{vi}"),
+                    layout: self.rain_layout.clone(),
+                    entries: vec![
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: uniform.clone(),
+                                offset: 0,
+                                size: RAIN_UNIFORM_BYTES,
+                            },
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: BindingResource::Texture(tex.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::Sampler(self.world_lmap_sampler.clone()),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::UniformBuffer {
+                                buffer: self.env_buffer.clone(),
+                                offset: 0,
+                                size: ENV_UNIFORM_BYTES,
+                            },
+                        },
+                    ],
+                })?;
+                if let Some(slot) = self.rain_gpu.bind_groups.get_mut(vi) {
+                    *slot = bg;
+                }
+            }
+            self.rain_gpu.texture = tex;
+        }
+        Ok(())
+    }
+
+    /// Number of rain quads uploaded for the current frame (`0` = no rain).
+    pub fn rain_quads(&self) -> u32 {
+        self.rain_gpu.quads
+    }
+
+    /// Sets the animation clock in seconds (`set_time`): cloud scroll, water
+    /// scroll and the rain fall phase. `0.0` (the default) keeps everything
+    /// static, so frames without a clock stay reproducible.
+    pub fn set_time(&mut self, seconds: f32) {
+        self.anim_time = if seconds.is_finite() && seconds >= 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+    }
+
+    /// Animation clock in seconds currently applied.
+    pub fn time(&self) -> f32 {
+        self.anim_time
+    }
+
+    /// Packs the per-frame `WaterUniform` (`params`, `misc`, `zenith`,
+    /// `horizon`, `ground`, `sky_color`): animation time, rain density, sky
+    /// atlas flag, sky rotation and the current sky gradient / tint.
+    fn water_uniform_floats(&self) -> [f32; 24] {
+        let s = self.sky.sanitized();
+        let rain = if self.rain.enabled {
+            self.rain.density.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut out = [0.0f32; 24];
+        out[0] = self.anim_time;
+        out[1] = if rain.is_finite() { rain } else { 0.0 };
+        out[2] = if self.sky_cube_bound { 1.0 } else { 0.0 };
+        out[4] = s.sky_rotation;
+        out[8..11].copy_from_slice(&s.zenith_color);
+        out[11] = s.horizon_exponent;
+        out[12..15].copy_from_slice(&s.horizon_color);
+        out[15] = s.haze;
+        out[16..19].copy_from_slice(&s.ground_color);
+        out[20..23].copy_from_slice(&s.sky_color);
+        out
+    }
+
+    /// Per-frame weather work before the views are encoded: the water
+    /// uniform and the CPU rain streak vertices.
+    fn prepare_frame_weather(&mut self) {
+        if self.water_enabled {
+            let packed = self.water_uniform_floats();
+            let device = self.device.clone();
+            device.write_buffer(&self.water_uniform, 0, &f32_bytes(&packed));
+        }
+        let quads = if self.rain.enabled {
+            rain_quad_count(self.rain.density)
+        } else {
+            0
+        };
+        let rg = &mut self.rain_gpu;
+        rg.quads = quads;
+        if quads == 0 {
+            return;
+        }
+        let cam = self
+            .views
+            .first()
+            .map(|v| v.camera.position.to_array())
+            .unwrap_or([0.0, 0.0, 0.0]);
+        build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
+        rg.staging_bytes.clear();
+        rg.staging_bytes.reserve(rg.staging.len() * 4);
+        for v in &rg.staging {
+            rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let max_bytes = RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
+        let len = rg.staging_bytes.len().min(max_bytes);
+        self.device.write_buffer(&rg.vb, 0, &rg.staging_bytes[..len]);
+    }
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
     /// `false` (the default) keeps the forward Scene pass untouched. `true`
@@ -4376,6 +5351,10 @@ impl Renderer {
         let frame_start = Instant::now();
         let frame_index = self.frame_index;
         self.frame_index += 1;
+        // Wave 20B: upload the shared water uniform and this frame's CPU rain
+        // streak vertices before the views are encoded (both are view
+        // independent; the per-view uniforms are written in `encode_view`).
+        self.prepare_frame_weather();
 
         let active: Vec<usize> = self
             .views
@@ -4753,16 +5732,32 @@ impl Renderer {
         }
 
         // --- sky pass: per-view inverse view-projection + camera position --
+        // The wave 20B sky uniform also carries the cloud time, the sky /
+        // clouds texture flags and the rotation / cloud tint of the weather.
         if self.sky.enabled {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
-                let packed = pack_sky_uniform(
+                let packed = pack_sky_uniform_ex(
                     &self.sky,
                     &self.environment,
                     &inv,
                     view.camera.position.to_array(),
+                    self.anim_time,
+                    self.sky_cube_bound,
+                    self.clouds_bound,
                 );
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
+            }
+        }
+        // --- rain: per-view `RainUniform` (view_proj + unused params) --------
+        if self.rain_gpu.quads > 0 {
+            if let Some(buf) = self.rain_gpu.uniforms.get(view_index) {
+                let vp = view_proj.to_cols_array();
+                let mut data = [0u8; RAIN_UNIFORM_BYTES as usize];
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+                }
+                self.device.write_buffer(buf, 0, &data);
             }
         }
 
@@ -5115,6 +6110,10 @@ impl Renderer {
         }
         if self.sky.enabled {
             // Procedural sky triangle at the end of the Scene pass.
+            n = n.saturating_add(1);
+        }
+        if self.rain_gpu.quads > 0 && self.rain_gpu.bind_groups.get(view_index).is_some() {
+            // Rain streaks: one indexed draw call in the transparent pass.
             n = n.saturating_add(1);
         }
         if self.deferred {
@@ -5472,8 +6471,11 @@ impl Renderer {
         if m.blend.is_transparent() != transparent_pass {
             return;
         }
+        // 3 = water shader branch (`effects\water` material plus an enabled
+        // water pass, wave 20B); otherwise the blend mode decides.
         let code: u8 = match m.blend {
             WorldBlendMode::Opaque | WorldBlendMode::AlphaTest => 0,
+            WorldBlendMode::AlphaBlend if m.water && self.water_enabled => 3,
             WorldBlendMode::AlphaBlend => 1,
             WorldBlendMode::Additive => 2,
         };
@@ -5481,9 +6483,14 @@ impl Renderer {
             let pipeline = match code {
                 0 => &self.world_pipeline,
                 1 => &self.world_blend_pipeline,
+                3 => &self.water_pipeline,
                 _ => &self.world_additive_pipeline,
             };
             pe.set_pipeline(pipeline);
+            if code == 3 {
+                // Water group: uniform + sky atlas + `water_normal`.
+                pe.set_bind_group(3, &self.water_bind_group, &[]);
+            }
             *bound_pipeline = code;
         }
         if material != *bound_material {
@@ -5622,6 +6629,9 @@ impl Renderer {
                 pe.draw(0..3, 0..1);
             }
         }
+        // Rain last: drawn after the sky so the far-plane sky triangle does
+        // not overwrite the streaks blended over it.
+        self.record_rain(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -5766,8 +6776,28 @@ impl Renderer {
     /// the G-buffer depth, no depth write).
     fn record_transparent(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
         self.record_world_pass(pe, view_index, true);
+        // Rain streaks over the lit HDR target (after sky, before Composite).
+        self.record_rain(pe, view_index);
     }
 
+
+    /// Draws the frame's rain streaks (wave 20B): `rain_gpu.quads`
+    /// camera-facing alpha-blended quads (`effects\rain`), depth tested
+    /// against the scene (no depth write, no shadows). `0` quads = no draw.
+    fn record_rain(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let quads = self.rain_gpu.quads;
+        if quads == 0 {
+            return;
+        }
+        let Some(bg) = self.rain_gpu.bind_groups.get(view_index) else {
+            return;
+        };
+        pe.set_pipeline(&self.rain_pipeline);
+        pe.set_bind_group(0, bg, &[]);
+        pe.set_vertex_buffer(0, &self.rain_gpu.vb, 0);
+        pe.set_index_buffer(&self.rain_gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(0..quads * 6, 0, 0..1);
+    }
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
     /// test-scene cubes, the world mesh ranges visible in this view, skinned
     /// instances and the batched skinned mesh. No fragment stage, no color.
@@ -7166,5 +8196,208 @@ mod tests {
         }
         r.set_deferred(false).expect("back to forward");
         assert!(names(&r, "Primary").contains(&"Scene"));
+    }
+
+    #[test]
+    fn wave20b_rain_quad_count_follows_rain_density() {
+        assert_eq!(rain_quad_count(0.0), 0, "no rain at density 0");
+        assert_eq!(rain_quad_count(-1.0), 0);
+        assert_eq!(rain_quad_count(f32::NAN), 0);
+        // dxRainRender.cpp: floor(0.5 * (1 + factor) * max_desired_items).
+        assert_eq!(rain_quad_count(0.5), 1875);
+        assert_eq!(rain_quad_count(0.85), 2312);
+        assert_eq!(rain_quad_count(1.0), 2500);
+        assert_eq!(rain_quad_count(5.0), 2500, "density clamps to 1");
+        let _ = (RAIN_MAX_QUADS, RAIN_SOURCE_RADIUS, RAIN_SOURCE_OFFSET, RAIN_DROP_LENGTH, RAIN_DROP_WIDTH);
+    }
+
+    #[test]
+    fn wave20b_rain_vertices_are_stateless_and_density_scaled() {
+        let mut out = Vec::new();
+        let dry = RainSettings {
+            enabled: true,
+            density: 0.0,
+            ..RainSettings::default()
+        };
+        build_rain_vertices(&mut out, rain_quad_count(dry.density), [0.0; 3], 3.0, &dry);
+        assert!(out.is_empty(), "density 0 builds no vertices");
+
+        let rain = RainSettings {
+            enabled: true,
+            density: 0.85,
+            color: [0.62, 0.66, 0.76],
+            wind_velocity: 20.0,
+            wind_direction: 0.0,
+        };
+        let quads = rain_quad_count(rain.density);
+        let cam = [10.0, 2.0, -5.0];
+        build_rain_vertices(&mut out, quads, cam, 4.25, &rain);
+        assert_eq!(out.len(), quads as usize * 4 * RAIN_VERTEX_FLOATS);
+        // Same time -> identical vertices (pure function of time, no state).
+        let mut again = Vec::new();
+        build_rain_vertices(&mut again, quads, cam, 4.25, &rain);
+        assert_eq!(out, again);
+        // Later time moves every streak.
+        let mut later = Vec::new();
+        build_rain_vertices(&mut later, quads, cam, 4.75, &rain);
+        let moved = out
+            .iter()
+            .zip(later.iter())
+            .filter(|(a, b)| (**a - **b).abs() > 1e-4)
+            .count();
+        assert!(moved > out.len() / 4, "rain falls with time ({moved} changed floats)");
+        // Every vertex stays inside the camera-centred rain volume (spawn
+        // disc 12.5 m + drift, 40 m above the camera, 50 m fall) and carries
+        // the weather tint (alpha = density / 2 + 0.5).
+        for v in out.chunks_exact(RAIN_VERTEX_FLOATS) {
+            let (dx, dy, dz) = (v[0] - cam[0], v[1] - cam[1], v[2] - cam[2]);
+            assert!(dx.abs() < 80.0 && dz.abs() < 80.0, "streak too far: {dx}, {dz}");
+            assert!(dy > -60.0 && dy < 60.0, "streak height out of range: {dy}");
+            assert_eq!(&v[5..8], &rain.color[..]);
+            assert!((v[8] - 0.925).abs() < 1e-6, "alpha = density/2 + 0.5");
+        }
+    }
+
+    #[test]
+    fn wave20b_rain_draw_is_toggled_and_off_matches_baseline() {
+        // Every scenario uses a fresh renderer and the same frame count, so
+        // the comparison is byte-exact regardless of any time-based scene
+        // animation in the test scene.
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.rain_quads(), 0, "no rain by default");
+        let wet = RainSettings {
+            enabled: true,
+            density: 0.85,
+            color: [1.0, 1.0, 1.0],
+            wind_velocity: 20.0,
+            wind_direction: 0.0,
+        };
+        // `--no-rain` (enabled = false) with a wet weather is a no-op.
+        {
+            let Some((dev, mut r2)) = test_renderer() else {
+                return;
+            };
+            r2.set_rain(RainSettings {
+                enabled: false,
+                density: 1.0,
+                ..RainSettings::default()
+            });
+            r2.set_time(1.5);
+            assert_eq!(render_bytes(&mut r2, &dev, 2), base, "--no-rain keeps the image");
+            assert_eq!(r2.rain_quads(), 0);
+            // Enabled rain at density 0 is a no-op as well (0 vertices).
+            r2.set_rain(RainSettings {
+                enabled: true,
+                density: 0.0,
+                ..RainSettings::default()
+            });
+            assert_eq!(render_bytes(&mut r2, &dev, 1), base);
+            assert_eq!(r2.rain_quads(), 0);
+        }
+        // Forward: wet weather draws streaks over the scene.
+        {
+            let Some((dev, mut r3)) = test_renderer() else {
+                return;
+            };
+            r3.set_rain(wet);
+            r3.set_time(1.5);
+            let wet_img = render_bytes(&mut r3, &dev, 2);
+            assert_eq!(r3.rain_quads(), 2312);
+            let changed = base
+                .chunks_exact(4)
+                .zip(wet_img.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(changed > 0, "forward rain must change the frame");
+        }
+        // Deferred: the Transparent pass draws the same streaks.
+        {
+            let Some((dev, mut r4)) = test_renderer() else {
+                return;
+            };
+            r4.set_deferred(true).expect("deferred");
+            r4.set_rain(wet);
+            r4.set_time(1.5);
+            let wet_def = render_bytes(&mut r4, &dev, 2);
+            assert_eq!(r4.rain_quads(), 2312);
+            let Some((dev2, mut r5)) = test_renderer() else {
+                return;
+            };
+            r5.set_deferred(true).expect("deferred");
+            r5.set_rain(RainSettings {
+                enabled: false,
+                density: 1.0,
+                ..RainSettings::default()
+            });
+            r5.set_time(1.5);
+            let dry_def = render_bytes(&mut r5, &dev2, 2);
+            let changed_def = dry_def
+                .chunks_exact(4)
+                .zip(wet_def.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(
+                changed_def > 0,
+                "rain must also draw in the deferred Transparent pass"
+            );
+        }
+
+    }
+    #[test]
+    fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        assert!(!r.sky_cube_bound() && !r.clouds_bound());
+        // A flat orange "cube atlas" (12x8 RGBA8 = 3x2 cells of 4x4) replaces
+        // the procedural gradient; the cloud layer is a flat white texture.
+        let sky = WorldTexture::rgba8(12, 8, [210u8, 90, 30, 255].repeat(12 * 8));
+        let clouds = WorldTexture::rgba8(8, 8, [255u8, 255, 255, 255].repeat(8 * 8));
+        r.set_sky_textures(SkyTextures {
+            sky: Some(sky),
+            clouds: Some(clouds),
+        })
+        .expect("sky textures");
+        assert!(r.sky_cube_bound() && r.clouds_bound());
+        r.set_sky(SkySettings {
+            clouds_alpha: 1.0,
+            clouds_color: [0.6, 0.6, 0.6],
+            ..SkySettings::default()
+        });
+        let textured = render_bytes(&mut r, &device, 2);
+        let changed = base
+            .chunks_exact(4)
+            .zip(textured.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "weather sky texture must replace the gradient");
+        // Clearing the textures and the cloud alpha restores the procedural
+        // gradient byte for byte.
+        r.set_sky(SkySettings::default());
+        r.set_sky_textures(SkyTextures::default()).expect("clear");
+        assert!(!r.sky_cube_bound() && !r.clouds_bound());
+        assert_eq!(render_bytes(&mut r, &device, 2), base, "gradient fallback must be pixel identical");
+    }
+
+    #[test]
+    fn wave20b_water_toggle_is_a_noop_without_water_materials() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        assert!(!r.water_enabled(), "water branch off by default");
+        r.set_water(true);
+        assert!(r.water_enabled());
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "no effects\\water materials in the cube scene: water branch is a no-op"
+        );
+        r.set_water(false);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
     }
 }
