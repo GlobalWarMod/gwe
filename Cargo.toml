@@ -8,6 +8,8 @@ members = [
     "crates/gwe-platform",
     "crates/gwe-platform-winit",
     "crates/gwe-input",
+    "crates/gwe-classes",
+    "crates/gwe-configs",
     "crates/gwe-rhi",
     "crates/gwe-rhi-wgpu",
     "crates/gwe-render",
