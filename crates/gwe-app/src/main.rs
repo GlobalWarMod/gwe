@@ -14,6 +14,8 @@ mod items_app;
 mod level;
 mod npc;
 mod player;
+mod player_clock;
+mod player_step;
 mod shader_report;
 mod sim_app;
 mod sim_view;
@@ -2828,12 +2830,15 @@ fn run_windowed(
                     if let Some(ui) = st.ui_lua.as_mut() {
                         ui.poll_input_capture();
                     }
-                    // 1) player step (only while the cursor is captured).
-                    if !paused && playing {
+                    // 1) player step: fixed 60 Hz steps accumulated from the real
+                    // frame time (so movement speed and jump do not depend on the
+                    // frame rate); the render camera interpolates between the last
+                    // two physics positions with the clock's alpha.
+                    if playing {
                         let input = st.input.input();
                         let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
                         if let Some(pl) = st.player.as_mut() {
-                            if let Err(e) = pl.apply(&input, dt, shared) {
+                            if let Err(e) = pl.apply_frame(&input, dt, paused, shared) {
                                 log::warn!("player move failed: {e}");
                             }
                         }
@@ -3304,7 +3309,7 @@ fn main() {
                     }
                 }
                 if cfg.play {
-                    let pcfg = player::PlayerConfig::default();
+                    let pcfg = player::PlayerConfig::from_root(&cfg.root);
                     let res = match sim.as_mut() {
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {

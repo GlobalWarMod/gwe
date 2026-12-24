@@ -447,10 +447,15 @@ pub struct CharacterControllerDesc {
     /// Maximum ledge height the character automatically steps over (`0.0` disables autostep).
     pub max_step_height: f32,
     /// Minimum free width required on top of a step (only used when autostep is enabled).
-    /// Must be large enough that the step-up probe lands past the ledge edge; for Rapier's
-    /// character controller this should be roughly the capsule radius (e.g. `0.3` for a
-    /// 0.35 m radius capsule), otherwise the probe hits the ledge corner at a steep angle
-    /// and the step is rejected.
+    ///
+    /// For Rapier's kinematic controller this is also the forward distance of the raised
+    /// landing probe and the cap on the horizontal advance of one autostep, so it must be
+    /// at least the capsule radius for the probe to clear the ledge edge *and* comparable
+    /// to the per-tick movement: a per-tick advance far smaller than this makes the
+    /// capsule lift in front of the ledge and drop back on the same tick (repeated
+    /// "stumble" on every curb). For smooth per-tick traversal of curbs and stair treads
+    /// keep autostep disabled (`max_step_height = 0`) and drive the step-up with a
+    /// terrain/chamfer procedure (see `gwe-app`'s `player_step`).
     pub min_step_width: f32,
     /// Ground-snap distance (`0.0` disables snapping).
     pub snap_to_ground: f32,

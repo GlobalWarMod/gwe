@@ -429,8 +429,12 @@ fn character_step_up_handles_low_ledge() {
         .unwrap();
     let mut desc = CharacterControllerDesc::human(Vec3::new(0.0, 0.93, 0.0));
     desc.max_step_height = 0.5;
-    // Autostep probe width must be large enough that the downward probe clears the ledge
-    // edge (see the `min_step_width` contract docs); 0.35 = capsule radius.
+    // `min_step_width` is both the raised landing-probe distance and the cap on one
+    // autostep's horizontal advance: at least the capsule radius lets the probe clear
+    // the ledge edge (0.5 m > `sqrt(2*r*0.4 - 0.4^2)` = 0.35 m), so the raw Rapier
+    // autostep does reach this single wide ledge when driven with 3 m/s. The player
+    // does not use it (small per-tick advances lift and drop the capsule in front of
+    // every curb); `gwe-app`'s `player_step` handles steps for the player instead.
     desc.min_step_width = 0.35;
     let ch = world.create_character(&desc).unwrap();
     world.step(DT);

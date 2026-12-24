@@ -22,17 +22,40 @@
 //! around `+Y` (so `yaw = +90 deg` looks down `-X`); `pitch > 0` looks up.
 
 use std::f32::consts::PI;
+use std::path::Path;
 
 use glam::Vec3;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::CformMesh;
 use gwe_physics::{
-    BodyDesc, CharacterControllerDesc, CharacterId, ColliderShape, ControllerMode, PhysicsWorld,
-    Vec3 as PVec3,
+    BodyDesc, CharacterControllerDesc, CharacterId, CharacterState, ColliderShape, ControllerMode,
+    PhysicsWorld, Vec3 as PVec3,
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::{RenderView, ViewFocus, ViewId};
 
+use crate::player_clock::FixedClock;
+use crate::player_step::{self, StepQuery};
+
+/// Baseline walking speed of the actor (m/s). `actor.ltx` stores only the
+/// relative multipliers (`run_coef`, `sprint_koef`, ...) and the acceleration
+/// (`walk_accel`), not absolute speeds, so the walk speed is GWE's constant and
+/// the run/sprint speeds are derived from it with the `actor.ltx` coefficients.
+pub const ACTOR_BASE_WALK_SPEED: f32 = 3.5;
+/// X-Ray world gravity magnitude (m/s^2): `xrPhysics/Physics.cpp`
+/// `default_world_gravity = 2 * 9.81`. Used for the player in both the
+/// standalone player world and the shared `--sim` world (whose own gravity is
+/// 9.81; the player controller scales it to this value).
+pub const XRAY_GRAVITY: f32 = 19.62;
+/// X-Ray actor jump take-off velocity (m/s): `actor.ltx` `jump_speed = 6`.
+/// With [`XRAY_GRAVITY`] this gives a 0.92 m apex and 0.61 s of airtime.
+pub const XRAY_JUMP_SPEED: f32 = 6.0;
+/// Jump input buffer / coyote window (s): a jump pressed shortly before landing
+/// fires on the first grounded tick instead of being swallowed.
+pub const JUMP_BUFFER_SECS: f32 = 0.15;
+/// Default vertical speed cap while climbing a step (m/s): keeps the step-up
+/// smooth at 60 Hz instead of popping the capsule up in one tick.
+pub const DEFAULT_STEP_RISE_SPEED: f32 = 2.0;
 /// Height of the eyes above the feet (m).
 pub const EYE_HEIGHT: f32 = 1.7;
 /// Capsule half height (cylinder half length, without caps), m.
@@ -59,14 +82,21 @@ pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
 pub struct PlayerConfig {
     /// Walking speed (m/s).
     pub walk_speed: f32,
-    /// Running speed while Shift is held (m/s).
+    /// Running speed while the run modifier is held (m/s): X-Ray
+    /// `walk_speed * run_coef` (`actor.ltx` `run_coef = 1.9`).
     pub run_speed: f32,
-    /// Ground acceleration toward the wish velocity (m/s^2).
+    /// Sprint speed (m/s): X-Ray `walk_speed * sprint_koef`
+    /// (`actor.ltx` `sprint_koef = 2.2`). Parsed and stored for the sprint
+    /// modifier; the input map currently binds Shift to the run speed.
+    pub sprint_speed: f32,
+    /// Ground acceleration toward the wish velocity (m/s^2): `actor.ltx`
+    /// `walk_accel = 18` / default 45.
     pub ground_accel: f32,
     /// Ground friction (deceleration without input, m/s^2).
     pub ground_friction: f32,
     /// Air control as a fraction of [`Self::ground_accel`]: how much the
-    /// horizontal velocity can still be steered while airborne.
+    /// horizontal velocity can still be steered while airborne
+    /// (`actor.ltx` `air_control_param = 0.02`).
     pub air_control: f32,
     /// Downward gravity acceleration (negative, m/s^2).
     pub gravity: f32,
@@ -82,6 +112,10 @@ pub struct PlayerConfig {
     pub max_slope_deg: f32,
     /// Maximum ledge height stepped over automatically (m).
     pub max_step_height: f32,
+    /// Maximum vertical speed while climbing a step (m/s): caps the per-tick
+    /// lift of the step assist so the capsule rises smoothly onto curbs and
+    /// stairs instead of popping up in one frame.
+    pub step_rise_speed: f32,
     /// Ground-snap distance of the controller (m).
     pub snap_to_ground: f32,
     /// Mouse look sensitivity (radians per raw mouse unit).
@@ -97,19 +131,24 @@ pub struct PlayerConfig {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
-            walk_speed: 3.5,
+            // Fallback values used when `actor.ltx` is missing: GWE's previous
+            // movement tuning plus the X-Ray engine constants (gravity 19.62,
+            // jump speed 6); `from_actor_ltx` overrides the actor values.
+            walk_speed: ACTOR_BASE_WALK_SPEED,
             run_speed: 5.5,
+            sprint_speed: 5.5,
             ground_accel: 45.0,
             ground_friction: 35.0,
             air_control: 0.2,
-            gravity: -14.0,
-            jump_speed: 5.2,
+            gravity: -XRAY_GRAVITY,
+            jump_speed: XRAY_JUMP_SPEED,
             eye_height: EYE_HEIGHT,
             capsule_half_height: CAPSULE_HALF_HEIGHT,
             capsule_radius: CAPSULE_RADIUS,
             max_slope_deg: 48.0,
             max_step_height: 0.35,
-            snap_to_ground: 0.35,
+            step_rise_speed: DEFAULT_STEP_RISE_SPEED,
+            snap_to_ground: 0.25,
             mouse_sensitivity: 0.002,
             max_pitch: 85.0_f32.to_radians(),
             fov_y_deg: 68.0,
@@ -122,6 +161,85 @@ impl PlayerConfig {
     /// Capsule-center height above the feet (`half_height + radius`).
     pub fn capsule_center_offset(&self) -> f32 {
         self.capsule_half_height + self.capsule_radius
+    }
+
+    /// Builds the player tuning from a `gamedata/configs/creatures/actor.ltx`
+    /// text ([`Self::from_actor_ltx`]) found under `root`; falls back to
+    /// [`Self::default`] when the file is missing.
+    pub fn from_root(root: &str) -> Self {
+        let path = Path::new(root)
+            .join("gamedata")
+            .join("configs")
+            .join("creatures")
+            .join("actor.ltx");
+        match std::fs::read(&path) {
+            Ok(bytes) => Self::from_actor_ltx(&String::from_utf8_lossy(&bytes)),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Parses the `[actor]` section of `actor.ltx` into the tuning.
+    ///
+    /// Read values:
+    /// * `jump_speed` -> [`Self::jump_speed`] (6 m/s);
+    /// * `walk_accel` -> [`Self::ground_accel`] (18 m/s^2);
+    /// * `air_control_param` -> [`Self::air_control`] (0.02);
+    /// * `run_coef` -> [`Self::run_speed`] = `walk_speed * run_coef` (1.9);
+    /// * `sprint_koef` -> [`Self::sprint_speed`] = `walk_speed * sprint_koef` (2.2).
+    ///
+    /// Gravity is not in `actor.ltx`: it is the X-Ray engine constant
+    /// [`XRAY_GRAVITY`] (19.62 m/s^2) kept by [`Self::default`]. Keys that are
+    /// missing or malformed keep their default.
+    pub fn from_actor_ltx(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut in_actor = false;
+        let mut run_coef: Option<f32> = None;
+        let mut sprint_koef: Option<f32> = None;
+        for raw in text.lines() {
+            let line = raw.split(';').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                let name = line
+                    .trim_start_matches('[')
+                    .split(']')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                in_actor = name.eq_ignore_ascii_case("actor");
+                continue;
+            }
+            if !in_actor {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.split(',').next().unwrap_or("").trim();
+            let Ok(num) = value.parse::<f32>() else {
+                continue;
+            };
+            if !num.is_finite() {
+                continue;
+            }
+            match key.as_str() {
+                "jump_speed" if num > 0.0 => cfg.jump_speed = num,
+                "walk_accel" if num > 0.0 => cfg.ground_accel = num,
+                "air_control_param" if num >= 0.0 => cfg.air_control = num,
+                "run_coef" if num > 0.0 => run_coef = Some(num),
+                "sprint_koef" if num > 0.0 => sprint_koef = Some(num),
+                _ => {}
+            }
+        }
+        if let Some(k) = run_coef {
+            cfg.run_speed = cfg.walk_speed * k;
+        }
+        if let Some(k) = sprint_koef {
+            cfg.sprint_speed = cfg.walk_speed * k;
+        }
+        cfg
     }
 }
 
@@ -319,14 +437,44 @@ pub trait PlayerPhysics {
     fn move_character(&mut self, desired_velocity: Vec3, dt: f32) -> Result<MoveOutcome, String>;
     /// Requests a jump; returns `false` when the character is not grounded.
     fn jump(&mut self) -> Result<bool, String>;
+
+    /// Vertical downward probe (world geometry only, other character capsules
+    /// ignored): height of the highest surface at or below `origin` within
+    /// `max_distance`, `None` when nothing is hit. Used by the step assist;
+    /// backends without ray queries keep the default `None` (no step assist).
+    fn surface_below(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+        let _ = (origin, max_distance);
+        None
+    }
+
+    /// Vertical upward probe from `origin` (world geometry only): distance to
+    /// the first obstacle within `max_distance`, `None` when clear.
+    fn obstacle_above(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+        let _ = (origin, max_distance);
+        None
+    }
+
+    /// Repositions the capsule centre directly (step assist): the next move
+    /// starts from `center` with the character grounded. Backends without
+    /// support return an error and the step assist is skipped.
+    fn place_center(&mut self, center: Vec3, grounded: bool) -> Result<(), String> {
+        let _ = (center, grounded);
+        Err("step assist is not supported by this physics backend".to_string())
+    }
 }
 
 /// Pure player controller: holds the player state and the tuning, applies
-/// input each frame through a [`PlayerPhysics`] backend.
+/// input each step through a [`PlayerPhysics`] backend.
 #[derive(Clone, Debug)]
 pub struct PlayerController {
     pub player: Player,
     pub cfg: PlayerConfig,
+    /// Feet position before the last [`Self::apply`] step: the render camera
+    /// interpolates between this and [`Player::position`].
+    pub prev_position: Vec3,
+    /// Remaining jump buffer time (s): a jump pressed while airborne (or while
+    /// the grounded flag flickered) fires on the first grounded tick.
+    jump_buffer: f32,
 }
 
 impl PlayerController {
@@ -343,6 +491,8 @@ impl PlayerController {
                 spawn: spawn_feet,
             },
             cfg,
+            prev_position: spawn_feet,
+            jump_buffer: 0.0,
         }
     }
 
@@ -360,11 +510,20 @@ impl PlayerController {
         self.player.pitch = pitch;
     }
 
-    /// Eye position of the first-person camera.
+    /// Eye position of the first-person camera (physics state).
     pub fn eye(&self) -> Vec3 {
         self.player.position + Vec3::new(0.0, self.cfg.eye_height, 0.0)
     }
 
+    /// Eye position of the render camera: the step start and end feet
+    /// positions interpolated with `alpha` (`0..=1`, from
+    /// [`crate::player_clock::FixedClock::alpha`]), so the 60 Hz physics state
+    /// renders smoothly at any frame rate instead of juddering at 400+ FPS.
+    pub fn interpolated_eye(&self, alpha: f32) -> Vec3 {
+        let a = alpha.clamp(0.0, 1.0);
+        self.prev_position.lerp(self.player.position, a)
+            + Vec3::new(0.0, self.cfg.eye_height, 0.0)
+    }
     /// Turns the view (yaw) toward a world point at eye level, clearing pitch.
     pub fn face_point(&mut self, target: Vec3) {
         let d = target - self.eye();
@@ -381,14 +540,20 @@ impl PlayerController {
         (d.x * d.x + d.z * d.z).sqrt()
     }
 
-    /// Advances the player by one step: the stored horizontal velocity is
-    /// accelerated toward the input (on the ground), kept with limited air
+    /// Advances the player by one fixed step: the stored horizontal velocity
+    /// is accelerated toward the input (on the ground), kept with limited air
     /// control (in the air) or slowed by friction (no input on the ground),
     /// then the jump request, gravity and collision resolution are delegated to
     /// the physics backend. The stored horizontal velocity is reconciled with
     /// the displacement actually applied, so running into a wall does not
     /// accumulate speed into it while sliding along it keeps the tangential
     /// speed.
+    ///
+    /// A jump pressed slightly before landing is buffered for
+    /// [`JUMP_BUFFER_SECS`] instead of being swallowed by an airborne tick.
+    /// When the controller is blocked (or strongly slowed) while walking on
+    /// the ground, the step assist ([`crate::player_step`]) carries the capsule
+    /// over a low curb / up a staircase smoothly.
     pub fn apply(
         &mut self,
         input: &PlayerInput,
@@ -399,9 +564,10 @@ impl PlayerController {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(format!("invalid player dt {dt}"));
         }
+        let was_grounded = self.player.grounded;
         let wish = horizontal_part(wish_velocity(self.player.yaw, input, &self.cfg));
         let mut hv = horizontal_part(self.player.horizontal_velocity);
-        if self.player.grounded {
+        if was_grounded {
             hv = if wish.length_squared() > 1.0e-8 {
                 accelerate_toward(hv, wish, self.cfg.ground_accel, dt)
             } else {
@@ -411,23 +577,78 @@ impl PlayerController {
             let air_accel = self.cfg.air_control * self.cfg.ground_accel;
             hv = accelerate_air(hv, wish, air_accel, dt);
         }
+        // Jump with a short input buffer: the request is remembered for
+        // `JUMP_BUFFER_SECS` and tried on every tick, so a press on a
+        // non-grounded frame (or one tick before landing) still jumps; the
+        // backend refuses an airborne jump, so there is no double jump.
         if input.jump {
-            // Physics only jumps when grounded; airborne presses are ignored.
-            // The horizontal velocity is kept across the jump.
-            let _ = physics.jump()?;
+            self.jump_buffer = JUMP_BUFFER_SECS;
+        }
+        let mut jumped = false;
+        if self.jump_buffer > 0.0 {
+            if physics.jump()? {
+                self.jump_buffer = 0.0;
+                jumped = true;
+            } else {
+                self.jump_buffer = (self.jump_buffer - dt).max(0.0);
+            }
         }
         let offset = self.cfg.capsule_center_offset();
+        self.prev_position = self.player.position;
         let before_center = self.player.position + Vec3::new(0.0, offset, 0.0);
-        let outcome = physics.move_character(hv, dt)?;
+        let mut outcome = physics.move_character(hv, dt)?;
+        // ---- step assist over curbs and stairs --------------------------------
+        let adv = hv.length() * dt;
+        let mut stepped = false;
+        if was_grounded && !jumped && adv > 1.0e-4 && self.cfg.max_step_height > 0.0 {
+            let dir = hv.normalize_or_zero();
+            let applied_along = horizontal_part(outcome.position - before_center).dot(dir);
+            if applied_along < 0.8 * adv {
+                let center_after = outcome.position;
+                let remaining = adv - applied_along.clamp(0.0, adv);
+                // The smoothness budget is the *total* rise of this tick: the
+                // capsule controller may already have lifted the capsule along
+                // a climbable corner arc before the assist adds its part.
+                let kcc_rise = (center_after.y - before_center.y).max(0.0);
+                let max_rise = (self.cfg.step_rise_speed * dt - kcc_rise).max(0.0);
+                let query = StepQuery {
+                    center: center_after,
+                    dir,
+                    remaining,
+                    half_height: self.cfg.capsule_half_height,
+                    radius: self.cfg.capsule_radius,
+                    feet_y: center_after.y - offset,
+                    max_step_height: self.cfg.max_step_height,
+                    max_rise,
+                };
+                if let Some(move_vec) = player_step::step_translation(physics, &query) {
+                    let center_new = center_after + move_vec;
+                    if physics.place_center(center_new, true).is_ok() {
+                        outcome = MoveOutcome {
+                            position: center_new,
+                            velocity: (center_new - before_center) / dt,
+                            grounded: true,
+                        };
+                        stepped = true;
+                    }
+                }
+            }
+        }
         self.player.position =
             Vec3::new(outcome.position.x, outcome.position.y - offset, outcome.position.z);
         self.player.velocity = outcome.velocity;
         self.player.grounded = outcome.grounded;
-        // Reconcile the state with what the controller actually did: a wall
-        // removes the into-wall component, a slope or a slide keeps the
-        // tangential part, free flight reproduces `hv` exactly.
-        let applied = (outcome.position - before_center) / dt;
-        self.player.horizontal_velocity = horizontal_part(applied);
+        if stepped {
+            // The step assist carried the capsule over the ledge: keep the
+            // intended horizontal speed instead of the blocked controller's.
+            self.player.horizontal_velocity = hv;
+        } else {
+            // Reconcile the state with what the controller actually did: a wall
+            // removes the into-wall component, a slope or a slide keeps the
+            // tangential part, free flight reproduces `hv` exactly.
+            let applied = (outcome.position - before_center) / dt;
+            self.player.horizontal_velocity = horizontal_part(applied);
+        }
         Ok(outcome)
     }
 
@@ -542,6 +763,33 @@ impl PlayerPhysics for RapierPlayerPhysics<'_> {
         self.world
             .jump_character(self.character)
             .map_err(|e| format!("jump_character: {e}"))
+    }
+
+    fn surface_below(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+        // `cast_ray_world` ignores the character capsules so a nearby NPC never
+        // hides the terrain under a step probe.
+        let hit = self
+            .world
+            .cast_ray_world(to_p(origin), PVec3::new(0.0, -1.0, 0.0), max_distance);
+        hit.hit.then_some(hit.point.y)
+    }
+
+    fn obstacle_above(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+        let hit = self
+            .world
+            .cast_ray_world(to_p(origin), PVec3::new(0.0, 1.0, 0.0), max_distance);
+        hit.hit.then_some(hit.distance)
+    }
+
+    fn place_center(&mut self, center: Vec3, grounded: bool) -> Result<(), String> {
+        let state = CharacterState {
+            position: to_p(center),
+            vertical_velocity: 0.0,
+            grounded,
+        };
+        self.world
+            .set_character_state(self.character, &state)
+            .map_err(|e| format!("set_character_state: {e}"))
     }
 }
 
@@ -694,6 +942,11 @@ pub struct PlayerSystem {
     pub character: CharacterId,
     /// Backend of the standalone player world (when no shared sim world is used).
     own_world: Option<RapierPhysicsWorld>,
+    /// Fixed 60 Hz accumulator of the player step.
+    clock: FixedClock,
+    /// Render interpolation factor (`0..=1`) between the previous and the
+    /// current physics position.
+    alpha: f32,
 }
 
 impl PlayerSystem {
@@ -721,9 +974,70 @@ impl PlayerSystem {
         spawn_player(world, &cfg, focus)
     }
 
-    /// Advances the player one step; `shared` is the `WorldSim` physics world
-    /// when the player does not own its world.
+    /// Advances the player by exactly one physics step; `shared` is the
+    /// `WorldSim` physics world when the player does not own its world. A
+    /// single step renders without interpolation (`alpha = 1`).
     pub fn apply(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<MoveOutcome, String> {
+        let out = self.apply_once(input, dt, shared)?;
+        self.clock.reset();
+        self.alpha = 1.0;
+        Ok(out)
+    }
+
+    /// Windowed frame: feeds `frame_dt` real seconds into the fixed-step clock
+    /// and runs one `1/60 s` physics step per due step (at most
+    /// [`crate::player_clock::MAX_STEPS_PER_FRAME`]; surplus time of a hitch is
+    /// dropped), then stores the render interpolation factor for
+    /// [`Self::apply_views`].
+    ///
+    /// The edge-triggered jump flag belongs to the frame, so only the first
+    /// step of the frame sees it. While `paused` nothing is stepped and the
+    /// interpolation factor stays frozen. Returns the number of steps run.
+    pub fn apply_frame(
+        &mut self,
+        input: &PlayerInput,
+        frame_dt: f32,
+        paused: bool,
+        mut shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<usize, String> {
+        let steps = self.clock.advance(frame_dt, paused);
+        for i in 0..steps {
+            let step_input = if i == 0 {
+                *input
+            } else {
+                PlayerInput {
+                    jump: false,
+                    ..*input
+                }
+            };
+            self.apply_once(&step_input, crate::player_clock::FIXED_DT, shared.as_deref_mut())?;
+        }
+        if !paused {
+            self.alpha = self.clock.alpha();
+        }
+        Ok(steps as usize)
+    }
+
+    /// Render interpolation factor between the previous and the current
+    /// physics positions (`0..1`).
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Eye position of the render camera: the last two fixed physics positions
+    /// interpolated with [`Self::alpha`], so the 60 Hz physics state renders
+    /// smoothly at any frame rate.
+    pub fn render_eye(&self) -> Vec3 {
+        self.controller.interpolated_eye(self.alpha())
+    }
+
+    /// One physics step of `dt` seconds (see [`PlayerController::apply`]).
+    fn apply_once(
         &mut self,
         input: &PlayerInput,
         dt: f32,
@@ -746,8 +1060,8 @@ impl PlayerSystem {
         }
     }
 
-    /// Places the render views from the player camera.
-    pub fn apply_views(&self, views: &mut [RenderView], focus: ViewFocus) {
+    /// Places the render views from the player camera (interpolated eye).
+    pub fn apply_views(&self, views: &mut [RenderView], _focus: ViewFocus) {
         // Fixed small near plane (X-Ray uses 0.05 m). Scaling it with the view
         // focus radius (was `max(r*0.002, 0.05)` -> ~0.6-0.9 m on 600 m levels)
         // clipped walls/objects closer than that, so geometry visibly
@@ -757,7 +1071,7 @@ impl PlayerSystem {
         let p = &self.controller.player;
         apply_player_views(
             views,
-            self.controller.eye(),
+            self.render_eye(),
             p.yaw,
             p.pitch,
             self.controller.cfg.fov_y_deg,
@@ -777,26 +1091,34 @@ impl PlayerSystem {
 /// KCC parameters (Rapier `KinematicCharacterController`):
 /// * `offset = 0.02` m skin gap: the capsule rests/stopped `radius + offset`
 ///   away from walls and floors without sticking to trimesh seams;
-/// * `snap_to_ground = 0.35` m (from `cfg`): keeps the capsule glued to stairs
-///   and slopes while walking down, disabled while rising (jump);
-/// * autostep `max_step_height = 0.35` m with `min_step_width = radius` (the
-///   probe has to land past the ledge edge) and `include_dynamic_bodies` on,
-///   so small crates can be stepped onto as well;
+/// * `snap_to_ground` from `cfg` (0.25 m): keeps the capsule glued to stairs
+///   and slopes while walking down (a 0.25 m riser at run speed drops ~0.2 m
+///   per 60 Hz tick), disabled while rising (jump);
+/// * Rapier's autostep is **disabled** (`max_step_height = 0`, autostep off):
+///   it lifts the capsule in one move and advances it horizontally by at most
+///   one tick's movement (0.06 m) while the landing probe needs `min_width`
+///   ~ capsule radius, so it lifted and dropped the capsule in front of every
+///   curb and rejected stair treads. The step-up is done by the terrain-profile
+///   assist in [`crate::player_step`] instead;
 /// * slopes: climb up to `max_slope_deg` (48 deg), slide down above
 ///   `max_slope_deg + 2` deg;
-/// * `slide` on (wall sliding), `up = +Y`, `gravity_scale = 1`.
+/// * `slide` on (wall sliding), `up = +Y`; `gravity_scale` is set by
+///   [`spawn_player`] so the character always falls with [`XRAY_GRAVITY`]
+///   even in the shared `--sim` world (whose gravity is 9.81 m/s^2).
 pub fn player_character_desc(cfg: &PlayerConfig, center: PVec3) -> CharacterControllerDesc {
     let mut desc = CharacterControllerDesc::human(center);
     desc.half_height = cfg.capsule_half_height;
     desc.radius = cfg.capsule_radius;
     desc.max_slope_climb_angle = cfg.max_slope_deg.to_radians();
     desc.min_slope_slide_angle = (cfg.max_slope_deg + 2.0).min(89.0).to_radians();
-    desc.max_step_height = cfg.max_step_height;
-    desc.min_step_width = cfg.capsule_radius;
+    // Rapier autostep off (see the doc comment above): `crate::player_step`
+    // climbs steps smoothly instead.
+    desc.max_step_height = 0.0;
+    desc.min_step_width = 0.0;
     desc.snap_to_ground = cfg.snap_to_ground;
     desc.offset = PLAYER_CONTROLLER_OFFSET;
     desc.slide = true;
-    desc.step_on_dynamic = true;
+    desc.step_on_dynamic = false;
     desc.jump_speed = cfg.jump_speed;
     desc.gravity_scale = 1.0;
     desc.mode = ControllerMode::Full;
@@ -814,7 +1136,14 @@ pub fn spawn_player(
     let _z = gwe_profiler::zone!("player/spawn");
     let center = find_spawn_center(world, focus, cfg)
         .ok_or_else(|| format!("no walkable floor found near ({:.1}, {:.1}, {:.1})", focus.center.x, focus.center.y, focus.center.z))?;
-    let desc = player_character_desc(cfg, center);
+    let mut desc = player_character_desc(cfg, center);
+    // The player always falls with the X-Ray gravity (19.62 m/s^2): in the
+    // shared `--sim` world the world gravity is 9.81 (NPC simulation), so scale
+    // it up for the player character.
+    let world_g = world.gravity().y;
+    if world_g < -1.0e-3 {
+        desc.gravity_scale = cfg.gravity / world_g;
+    }
     let character = world
         .create_character(&desc)
         .map_err(|e| format!("create player character: {e}"))?;
@@ -824,6 +1153,8 @@ pub fn spawn_player(
         controller: PlayerController::new(feet, *cfg),
         character,
         own_world: None,
+        clock: FixedClock::new(),
+        alpha: 1.0,
     })
 }
 
@@ -1992,5 +2323,334 @@ mod tests {
             radius: 450.0,
         };
         real_level_player_stands_and_walks("factory", focus);
+        real_level_player_stands_and_walks("factory", focus);
+    }
+
+    // -----------------------------------------------------------------------
+    // actor.ltx tuning, jump metrics, jump buffer, fixed step
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn player_config_reads_actor_ltx() {
+        // Inline copy of the movement keys of the real `actor.ltx`; keys of
+        // other sections and malformed values must be ignored.
+        let text = "\
+[actor]\n\
+jump_speed = 6\n\
+crouch_coef = 0.45\n\
+run_coef = 1.9\n\
+sprint_koef = 2.2\n\
+run_back_coef = 1.4\n\
+walk_back_coef = 0.8\n\
+air_control_param = 0.02\n\
+walk_accel = 18\n\
+\n\
+[other_section]\n\
+walk_accel = 999\n\
+jump_speed = 1\n";
+        let cfg = PlayerConfig::from_actor_ltx(text);
+        assert!(approx(cfg.walk_speed, ACTOR_BASE_WALK_SPEED, 1e-6));
+        assert!(
+            approx(cfg.run_speed, ACTOR_BASE_WALK_SPEED * 1.9, 1e-4),
+            "run speed {} (expected walk * 1.9)",
+            cfg.run_speed
+        );
+        assert!(
+            approx(cfg.sprint_speed, ACTOR_BASE_WALK_SPEED * 2.2, 1e-4),
+            "sprint speed {}",
+            cfg.sprint_speed
+        );
+        assert!(approx(cfg.ground_accel, 18.0, 1e-6), "accel {}", cfg.ground_accel);
+        assert!(approx(cfg.jump_speed, 6.0, 1e-6), "jump {}", cfg.jump_speed);
+        assert!(approx(cfg.air_control, 0.02, 1e-6), "air {}", cfg.air_control);
+        // Gravity is the X-Ray engine constant, not an actor.ltx key.
+        assert!(approx(cfg.gravity, -19.62, 1e-5), "gravity {}", cfg.gravity);
+        // Malformed / out-of-range values keep the defaults.
+        let broken = PlayerConfig::from_actor_ltx("[actor]\nwalk_accel = abc\njump_speed = -3\n");
+        assert_eq!(broken, PlayerConfig::default());
+        assert_eq!(PlayerConfig::from_actor_ltx(""), PlayerConfig::default());
+        println!(
+            "actor.ltx (inline): walk {:.2} run {:.2} sprint {:.2} m/s accel {:.1} m/s^2 jump {:.1} m/s air {:.3} gravity {:.2} m/s^2",
+            cfg.walk_speed, cfg.run_speed, cfg.sprint_speed, cfg.ground_accel, cfg.jump_speed, cfg.air_control, cfg.gravity
+        );
+        // Real install: parse the shipped `actor.ltx` when present.
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        let path = Path::new(ROOT).join("gamedata/configs/creatures/actor.ltx");
+        if path.exists() {
+            let real = PlayerConfig::from_root(ROOT);
+            assert!(approx(real.jump_speed, 6.0, 1e-4), "real jump {}", real.jump_speed);
+            assert!(approx(real.ground_accel, 18.0, 1e-4), "real accel {}", real.ground_accel);
+            assert!(approx(real.run_speed, 3.5 * 1.9, 0.01), "real run {}", real.run_speed);
+            assert!(approx(real.sprint_speed, 3.5 * 2.2, 0.01), "real sprint {}", real.sprint_speed);
+            assert!(approx(real.air_control, 0.02, 1e-4), "real air {}", real.air_control);
+            assert!(approx(real.gravity, -19.62, 1e-4));
+            println!(
+                "actor.ltx (real): walk {:.2} run {:.2} sprint {:.2} m/s accel {:.1} m/s^2 jump {:.1} m/s air {:.3} gravity {:.2}",
+                real.walk_speed, real.run_speed, real.sprint_speed, real.ground_accel, real.jump_speed, real.air_control, real.gravity
+            );
+        } else {
+            eprintln!("skip: {ROOT} actor.ltx not present");
+        }
+    }
+
+    #[test]
+    fn rapier_jump_apex_and_airtime_match_x_ray() {
+        let cfg = PlayerConfig::default();
+        // Expected X-Ray jump metrics from the tuning: apex v^2/(2g), airtime 2v/g.
+        let expected_apex = cfg.jump_speed * cfg.jump_speed / (2.0 * cfg.gravity.abs());
+        let expected_airtime = 2.0 * cfg.jump_speed / cfg.gravity.abs();
+        assert!(approx(expected_apex, 0.917, 0.01), "cfg apex {expected_apex}");
+        assert!(approx(expected_airtime, 0.612, 0.01), "cfg airtime {expected_airtime}");
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let rest = ctrl.player.position.y;
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(!ctrl.player.grounded, "must leave the ground on jump");
+        let mut peak = rest;
+        let mut air_ticks = 1u32;
+        for _ in 0..120 {
+            let out = tick(&mut ctrl, &mut world, ch, &PlayerInput::default());
+            peak = peak.max(ctrl.player.position.y);
+            if out.grounded {
+                break;
+            }
+            air_ticks += 1;
+        }
+        let apex = peak - rest;
+        let airtime = air_ticks as f32 * FIXED_DT;
+        // Measured X-Ray jump metrics: apex ~0.92 m, airtime ~0.61 s.
+        assert!(
+            approx(apex, expected_apex, 0.08),
+            "jump apex {apex:.3} m (expected {expected_apex:.3})"
+        );
+        assert!(
+            approx(airtime, expected_airtime, 0.07),
+            "jump airtime {airtime:.3} s (expected {expected_airtime:.3})"
+        );
+        let _ = cfg;
+        println!("jump: apex={apex:.3} m airtime={airtime:.3} s ({air_ticks} ticks)");
+    }
+
+    #[test]
+    fn buffered_jump_fires_near_landing_and_expires_early() {
+        let cfg = PlayerConfig::default();
+        let air = (2.0 * cfg.jump_speed / cfg.gravity.abs() / FIXED_DT).round() as i32;
+        // (1) Jump pressed 6 ticks (~0.1 s) before landing: it fires on landing.
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        let press_at = air - 6;
+        let mut fired_at: Option<i32> = None;
+        let mut prev_vy = ctrl.player.velocity.y;
+        for i in 0..(air + 40) {
+            tick(
+                &mut ctrl,
+                &mut world,
+                ch,
+                &PlayerInput {
+                    jump: i == press_at,
+                    ..Default::default()
+                },
+            );
+            let vy = ctrl.player.velocity.y;
+            // Falling -> fast rise in one tick = the buffered jump took off.
+            if fired_at.is_none() && i > 0 && prev_vy < -0.5 && vy > 3.0 {
+                fired_at = Some(i);
+            }
+            prev_vy = vy;
+        }
+        let fired = fired_at.unwrap_or_else(|| panic!("buffered jump did not fire (press at {press_at})"));
+        assert!(
+            fired >= press_at && fired - press_at <= 10,
+            "buffered jump fired {} ticks after the press (buffer is 0.15 s = 9 ticks)",
+            fired - press_at
+        );
+        println!("jump buffer: pressed at tick {press_at}, fired at tick {fired}");
+
+        // (2) The same press right after take-off (far from landing) expires:
+        // the capsule lands and stays on the floor (no delayed jump, no double).
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let ground_y = ctrl.player.position.y;
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        let mut prev_vy = ctrl.player.velocity.y;
+        let mut fired_early = false;
+        for i in 0..(air + 40) {
+            let out = tick(
+                &mut ctrl,
+                &mut world,
+                ch,
+                &PlayerInput {
+                    jump: i == 3,
+                    ..Default::default()
+                },
+            );
+            let vy = ctrl.player.velocity.y;
+            if i > 0 && prev_vy < -0.5 && vy > 3.0 {
+                fired_early = true;
+            }
+            prev_vy = vy;
+            let _ = out;
+        }
+        assert!(!fired_early, "an airborne press far from landing must expire");
+        assert!(ctrl.player.grounded, "capsule must rest on the floor at the end");
+        assert!(
+            approx(ctrl.player.position.y, ground_y, 0.03),
+            "feet {} vs ground {ground_y}",
+            ctrl.player.position.y
+        );
+    }
+
+    #[test]
+    fn fixed_step_distance_is_frame_rate_independent() {
+        // 2 s of wall time delivered at 60 FPS, 429 FPS and 15 FPS: the same
+        // walk input must cover the same distance (v*T - v^2/(2a)).
+        let cfg = PlayerConfig::default();
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let expected = cfg.walk_speed * 2.0
+            - cfg.walk_speed * cfg.walk_speed / (2.0 * cfg.ground_accel);
+        let patterns: [(&str, Vec<f32>); 3] = [
+            ("60fps", vec![1.0 / 60.0; 120]),
+            ("429fps", vec![0.00233; 858]),
+            ("15fps", vec![1.0 / 15.0; 30]),
+        ];
+        let mut moved_by_pattern = Vec::new();
+        for (name, frames) in patterns {
+            let mut clock = crate::player_clock::FixedClock::new();
+            let (mut ctrl, mut phys) = settled_controller(cfg);
+            let start = ctrl.player.position;
+            let mut steps = 0u32;
+            for ft in frames {
+                let n = clock.advance(ft, false);
+                for _ in 0..n {
+                    ctrl.apply(&walk, FIXED_DT, &mut phys).unwrap();
+                }
+                steps += n;
+                let alpha = clock.alpha();
+                assert!((0.0..1.0).contains(&alpha), "{name}: alpha {alpha}");
+            }
+            let moved = (ctrl.player.position.z - start.z).abs();
+            assert!(
+                approx(moved, expected, 0.16),
+                "{name}: moved {moved:.3} m in 2 s ({steps} steps, expected {expected:.3} m)"
+            );
+            moved_by_pattern.push((name, moved, steps));
+        }
+        let (_n0, first, _) = moved_by_pattern[0];
+        for (name, moved, steps) in &moved_by_pattern {
+            assert!(
+                (moved - first).abs() < 0.16,
+                "{name}: {moved:.3} m vs 60 FPS {first:.3} m ({steps} steps)"
+            );
+            println!("fixed step: {name} moved {moved:.3} m in {steps} steps");
+        }
+    }
+
+    #[test]
+    fn render_eye_interpolates_between_fixed_steps() {
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        // Run a few steps at full speed, then check the interpolation.
+        for _ in 0..30 {
+            ctrl.apply(&walk, FIXED_DT, &mut phys).unwrap();
+        }
+        let eye_before = ctrl.eye();
+        ctrl.apply(&walk, FIXED_DT, &mut phys).unwrap();
+        let eye_after = ctrl.eye();
+        for alpha in [0.0f32, 0.25, 0.5, 0.75, 0.999] {
+            let interp = ctrl.interpolated_eye(alpha);
+            let expected = eye_before.lerp(eye_after, alpha);
+            assert!(
+                (interp - expected).length() < 1.0e-5,
+                "alpha {alpha}: eye {interp:?} vs {expected:?}"
+            );
+        }
+        // A full step (alpha = 1) is the physics eye; at 429 FPS the eye moves
+        // in sub-step increments instead of a 60 Hz staircase.
+        assert!((ctrl.interpolated_eye(1.0) - eye_after).length() < 1.0e-5);
+        assert!((ctrl.interpolated_eye(0.0) - eye_before).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn rapier_player_in_shared_world_uses_x_ray_gravity() {
+        let cfg = PlayerConfig::default();
+        // The shared `--sim` world uses 9.81 m/s^2 for the NPC simulation; the
+        // player must still fall and jump with X-Ray's 19.62 m/s^2.
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, -9.81, 0.0));
+        world
+            .add_body(&BodyDesc::static_body(flat_ground_shape()).with_material(0.9, 0.0))
+            .unwrap();
+        world.step(FIXED_DT);
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, 0.5, 0.0),
+            radius: 4.0,
+        };
+        let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+        for _ in 0..30 {
+            sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world)).unwrap();
+        }
+        assert!(sys.controller.player.grounded, "player must settle in the shared world");
+        let rest = sys.controller.player.position.y;
+        sys.apply(
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+            FIXED_DT,
+            Some(&mut world),
+        )
+        .unwrap();
+        let mut peak = rest;
+        let mut air_ticks = 1u32;
+        for _ in 0..120 {
+            let out = sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world)).unwrap();
+            peak = peak.max(sys.controller.player.position.y);
+            if out.grounded {
+                break;
+            }
+            air_ticks += 1;
+        }
+        let apex = peak - rest;
+        assert!(
+            approx(apex, 0.917, 0.1),
+            "shared-world jump apex {apex:.3} m (expected ~0.92 at gravity 19.62, not 1.38 at 9.81)"
+        );
+        let airtime = air_ticks as f32 * FIXED_DT;
+        assert!(approx(airtime, 0.612, 0.08), "shared-world airtime {airtime:.3} s");
+        println!("shared world (g=9.81): apex={apex:.3} m airtime={airtime:.3} s");
     }
 }

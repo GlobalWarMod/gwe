@@ -375,7 +375,16 @@ impl MoveCtx<'_> {
             0.0
         };
         let mut v_vert = vertical_velocity + g_up * dt;
-        if grounded && v_vert < stick {
+        // Walking horizontally on the ground: keep the movement purely horizontal and
+        // let `snap_to_ground` follow slopes/steps. A downward probe here makes the
+        // forward shape cast touch the floor the capsule already rests on (its clearance
+        // equals the controller `offset` right after a snap), and the cast loop can burn
+        // all its iterations on sub-millimetre floor contacts and report the character
+        // as blocked while it walks on flat ground.
+        let walking_horizontally = v_horiz.length_squared() > 1.0e-8 && v_up_req <= 0.0;
+        if grounded && walking_horizontally && vertical_velocity <= 0.0 {
+            v_vert = 0.0;
+        } else if grounded && v_vert < stick {
             // Standing: do not accumulate fall speed, apply a small downward probe instead.
             v_vert = stick;
         }
