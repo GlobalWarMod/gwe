@@ -286,8 +286,20 @@ fn raw_short_pair(raw: &[u8], elem: &VertexElement) -> Option<[i16; 2]> {
 /// fractional offsets `du`/`dv` are the alpha channels of the visual's
 /// `TANGENT`/`BINORMAL` `D3DCOLOR` elements (`0` when absent). Float
 /// declarations are used as stored.
+///
+/// `SHORT4` (`type_ == 7`) is the `mu_model` / tree-instance layout
+/// (`OGF_GContainer_Vertices.hpp`): X-Ray's `deffer_tree_*.vs` reads it as
+/// `int4 tc` and computes `tc * consts` with `consts = 1 / (32768 / 16)`
+/// (`FTreeVisual_quant = 2048`) — i.e. `short * 16 / 32768`, without the
+/// tangent/binormal offset (`tc.z` is the wind fraction). Using the SHORT2
+/// scale here stretched the atlas 2× and made props/vehicles sample foreign
+/// atlas pieces ("wrong textures").
 fn unpack_tc_base(raw: &[u8], uv: &VertexElement, du: f32, dv: f32) -> [f32; 2] {
     if let Some(tc) = raw_short_pair(raw, uv) {
+        if uv.type_ == 7 {
+            let s = 16.0 / 32768.0;
+            return [tc[0] as f32 * s, tc[1] as f32 * s];
+        }
         let s = 32.0 / 32768.0;
         [
             (tc[0] as f32 + du) * s,
@@ -313,12 +325,19 @@ fn unpack_tc_lmap(raw: &[u8], lm: &VertexElement) -> [f32; 2] {
 }
 
 /// Vertex normal from its declaration element: `D3DCOLOR` stores the packed
-/// `normal * 0.5 + 0.5` in RGB (hemisphere occlusion in alpha, unpacked by
-/// the shader as `2 * v - 1`); float declarations are already in model space.
-fn decode_normal(raw: &[u8], elem: &VertexElement) -> Option<[f32; 3]> {
+/// normal in RGB. Regular static vertices use `normal * 0.5 + 0.5`
+/// (`unpack_normal` = `2 * v - 1`); `mu_model` (SHORT4 UV, tree instances)
+/// buffers use `unpack_bx4` = `4 * v - 2` (`deffer_tree_bump.vs:48`). Float
+/// declarations are already in model space.
+fn decode_normal(raw: &[u8], elem: &VertexElement, bx4: bool) -> Option<[f32; 3]> {
     if elem.type_ == 4 {
         let c = decode_color(raw, elem)?;
-        return Some([c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0]);
+        let (scale, bias) = if bx4 { (4.0, -2.0) } else { (2.0, -1.0) };
+        return Some([
+            c[0] * scale + bias,
+            c[1] * scale + bias,
+            c[2] * scale + bias,
+        ]);
     }
     let v = decode_element(raw, elem)?;
     Some([v[0], v[1], v[2]])
@@ -380,6 +399,9 @@ fn decode_vertex_buffers(
             continue;
         }
         let base = (vertices.len() / WORLD_VERTEX_FLOATS) as u32;
+        // `mu_model` (SHORT4 TEXCOORD0) buffers pack normals as `unpack_bx4`
+        // (`4 * v - 2`); regular SHORT2 / float UV buffers use `unpack_normal`.
+        let bx4 = uv_e.map(|e| e.type_ == 7).unwrap_or(false);
         vertices.resize(vertices.len() + count * WORLD_VERTEX_FLOATS, 0.0);
         let mut written = 0u32;
         for i in 0..count {
@@ -388,7 +410,7 @@ fn decode_vertex_buffers(
                 continue;
             };
             let nrm = nrm_e
-                .and_then(|e| decode_normal(raw, &e))
+                .and_then(|e| decode_normal(raw, &e, bx4))
                 .unwrap_or(DEFAULT_NORMAL);
             let (uv, lm_uv) = match (uv_e, lm_e) {
                 (Some(ue), Some(le)) => {
@@ -3036,6 +3058,56 @@ mod tests {
         let slots2 = decode_vertex_buffers(&geom2, &mut vertices2, &mut Vec::new());
         assert!(slots2[0].is_some());
         assert_eq!(&vertices2[8..10], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn mu_model_short4_uv_and_bx4_normals_decode_like_xray_tree_shader() {
+        // `mu_model_decl` (VB 0..3 in factory): pos FLOAT3 @0, NORMAL/TANGENT/
+        // BINORMAL D3DCOLOR @12/16/20, TEXCOORD0 SHORT4 @24 (no TEXCOORD1).
+        let mut raw = vec![0u8; 32];
+        raw[0..4].copy_from_slice(&1.5f32.to_le_bytes());
+        raw[4..8].copy_from_slice(&2.5f32.to_le_bytes());
+        raw[8..12].copy_from_slice(&3.5f32.to_le_bytes());
+        // Normal packed as `unpack_bx4` (4v - 2): v = 0.75 -> up.
+        raw[12] = 128; // B -> z
+        raw[13] = 191; // G -> y
+        raw[14] = 128; // R -> x
+        raw[15] = 255;
+        // Tangent/binormal alpha must NOT offset the SHORT4 UV.
+        raw[19] = 128;
+        raw[23] = 200;
+        // SHORT4 tc: x = 1024 -> u = 0.5, y = 2048 -> v = 1.0 (short * 16/32768).
+        raw[24..26].copy_from_slice(&1024i16.to_le_bytes());
+        raw[26..28].copy_from_slice(&2048i16.to_le_bytes());
+        raw[28..30].copy_from_slice(&1234i16.to_le_bytes());
+        raw[30..32].copy_from_slice(&5678i16.to_le_bytes());
+        let geom = LevelGeom {
+            vertex_buffers: vec![gwe_assets_xray::GeomVertexBuffer {
+                decl: vec![
+                    test_elem(0, 2, 0, 0),
+                    test_elem(12, 4, 3, 0),
+                    test_elem(16, 4, 6, 0),
+                    test_elem(20, 4, 7, 0),
+                    test_elem(24, 7, 5, 0), // TEXCOORD0 SHORT4
+                ],
+                vertex_count: 1,
+                vertex_size: 32,
+                raw,
+            }],
+            ..Default::default()
+        };
+        let mut vertices = Vec::new();
+        let slots = decode_vertex_buffers(&geom, &mut vertices, &mut Vec::new());
+        assert!(slots[0].is_some());
+        assert_eq!(vertices.len(), WORLD_VERTEX_FLOATS);
+        assert_eq!(&vertices[0..3], &[1.5, 2.5, 3.5]);
+        assert!((vertices[3] - 0.5).abs() < 1e-5, "u {}", vertices[3]);
+        assert!((vertices[4] - 1.0).abs() < 1e-5, "v {}", vertices[4]);
+        let e = 1.0 / 255.0;
+        assert!((vertices[5] - (128.0 * e * 4.0 - 2.0)).abs() < 1e-5);
+        assert!((vertices[6] - (191.0 * e * 4.0 - 2.0)).abs() < 1e-5);
+        assert!((vertices[7] - (128.0 * e * 4.0 - 2.0)).abs() < 1e-5);
+        assert_eq!(&vertices[8..10], &[0.0, 0.0]);
     }
 
     #[test]
