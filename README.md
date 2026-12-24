@@ -98,6 +98,7 @@
 | [plans/26-wave13.md](plans/26-wave13.md) | Волна 13: движение/коллизии игрока, `gwe-input` (действия/биндинги), материалы уровня (lmap/hemi, detail, blend, LOD-дедуп −58 % tris), ревью и стресс-тесты |
 | [plans/28-wave14.md](plans/28-wave14.md) | Волна 14: статические объекты спавна + `--draw-colliders`, `gwe.input.*`/экран управления, HDR + тонмап в Composite, небо/погода, SDF-UI |
 | [plans/29-wave15.md](plans/29-wave15.md) | Волна 15: звук (`gwe-sound`, Cpal), предметы/инвентарь (`gwe-items`, подбор по E), `gwe.items/inventory/actor/events`, HUD `hud_demo`; 759 тестов |
+| [plans/31-sdk-editors.md](plans/31-sdk-editors.md) | План SDK / in-game редакторов (D28): отдельный `gwe-sdk` на общем рантайме `gwe-game`, ImGui-оверлей, свои проекты/кэш, Level Editor, SDK-0…SDK-6 |
 
 ## 5. Открытые вопросы
 
