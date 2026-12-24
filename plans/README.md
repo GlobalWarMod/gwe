@@ -46,7 +46,7 @@
 | [36-wave20b-report.md](36-wave20b-report.md) | 20B: небо из кубокарты (атлас 3×2 BC1), облака `sky_oblaka`, шейдер воды, CPU-дождь; флаги `--no-clouds/--no-water/--no-rain`, `--weather-hour` |
 | [37-wave20.md](37-wave20.md) | Волна 20 целиком: deferred-lite (`--deferred`, паритет 0.12–0.27 LSB, G-буфер 24 Б/пикс), небо/облака/вода/дождь, `frame-metrics`, тонмап `xray`, `docs/render.md`; 1048 тестов |
 | [38-clouds-and-weather.md](38-clouds-and-weather.md) | План: система облаков слоями-деками (типы cirrus/altocumulus/cumulus/stratus/nimbus/cyclone, тени на земле, медленный дрейф) + настройки под другие игры/RTS (`CloudSettings`, `--clouds rts`) + погодные эффекты v2 (туман, дождь, молнии, флейры, часовой цикл) |
-| [39-cutaway-occlusion.md](39-cutaway-occlusion.md) | План: cutaway-окклюзия — крыши/перекрытия становятся полупрозрачными (dither) или скрываются над NPC/выделенными объектами; экранные цели ≤8 + top-down сетка NPC, forward/deferred, ≤0.05 мс GPU |
+| [39-cutaway-occlusion.md](39-cutaway-occlusion.md) | План: cutaway-окклюзия — cvar (`cutaway`), при выделении NPC/объекта лучи (вверх и к камере) через `cast_ray_world`, вырез (dither/hide) в перекрытии в точке попадания; forward/deferred, ≤0.03 мс GPU, 0 при выкл. |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
