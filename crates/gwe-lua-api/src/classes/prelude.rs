@@ -1,0 +1,862 @@
+//! Lua prelude of the `gwe.classes.*` binding layer (wave 17C, D23).
+//!
+//! Evaluated once after the native `gwe.classes._*` functions are registered.
+//! It installs the X-Ray Lua class model and the object factory:
+//!
+//! * `class(name, parent)` — defines a named class (`parent` may be `nil` or
+//!   another class table) and exports it as a global (`function se_actor:...`
+//!   in the X-Ray scripts keeps working because the class table is global).
+//!   `class(parent)` / `class()` still create the legacy anonymous class from
+//!   the `gwe-script-lua` prelude (`cls.new(...)`, `self:init(...)`).
+//! * `super(...)` — calls the parent class method of the same name with the
+//!   current `self` (see "super" below).
+//! * `isinstance(obj, class_name_or_table)` / `get_class(obj)` — helpers.
+//! * `cse_*` prototype tables — one global table per `cse_*` class of the
+//!   `gwe-classes` registry, linked through `__index` to its registry parent,
+//!   with default ALife methods (`__init(section)`, `on_register`,
+//!   `on_unregister`, `update`, `name()`, `clsid()`, `position()`,
+//!   `spawn_ini()`).
+//! * `gwe.classes.register(class_or_clsid, script_class)`,
+//!   `gwe.classes.set_section_class(section, class_name)`,
+//!   `gwe.classes.spawn_all([opts])`, `gwe.classes.create(class, fields)`,
+//!   `gwe.classes.resolve(key)`, `gwe.classes.registered()`,
+//!   `gwe.classes.count()`, `gwe.classes.registry()`,
+//!   `gwe.classes.is_a(class, base)`.
+//!
+//! # How `super` works (no `debug` library in the sandbox)
+//!
+//! X-Ray's `super(...)` is a compiler/runtime special: inside
+//! `function se_actor:__init(section) super(section) end` it resolves the
+//! parent method `__init` and passes the method's implicit `self`. The GWE
+//! sandbox never loads `debug`, so the caller frame cannot be inspected.
+//! Instead every method assigned to a class table (`function C:name(...)`
+//! assigns `C.name`, which hits the class metatable's `__newindex`) is stored
+//! wrapped in an internal per-class method table (not as a raw key of the
+//! class table, so re-assigning/overriding a method is wrapped as well): the
+//! wrapper pushes `{ self, method, class }` on an internal stack, calls the
+//! body with the exact argument/return counts, and pops it. `super(...)`
+//! looks the parent method up in the parent's method table (walking further
+//! up the chain) and calls it with the recorded `self`. The parent method is
+//! itself wrapped when it is a script class, so nested `super` calls work at
+//! any depth.
+//!
+//! Limitations of the model (documented, not hidden):
+//!
+//! * a method set via `rawset` on the class table is not wrapped and cannot
+//!   use `super` from inside;
+//! * the wrapper uses `pcall` to pop its context on errors, so a method call
+//!   costs one protected call and error tracebacks lose the inner frames;
+//! * `super` in a method called without `self` (a plain function call instead
+//!   of `obj:method(...)` / `cls.method(obj, ...)`) sees whatever first
+//!   argument was passed as `self`.
+//!
+//! `class "name"(parent)` called again with the same name and parent (module
+//! hot reload) clears the class table and its methods in place: live
+//! instances keep their class identity (`_object_class`) and see the new
+//! methods (clear semantics — methods not re-declared disappear). A
+//! conflicting parent is an error.
+//!
+//! Everything else (instance fields, `__index` lookup through the parent
+//! chain, `isinstance`, `section_name()`) uses plain Lua tables and
+//! metatables; the shared string metatable is not modified.
+
+/// Lua prelude extending `gwe` with `gwe.classes.*`, `class`, `super` and the
+/// `cse_*` prototypes.
+pub(crate) const CLASSES_PRELUDE: &str = r##"
+gwe = gwe or {}
+gwe.classes = gwe.classes or {}
+
+local classes = gwe.classes
+
+local _defined = {}                       -- class name -> class table
+local _is_class = {}                      -- class table -> true
+local _class_parent = {}                  -- class table -> parent class table
+local _class_name = {}                    -- class table -> name
+local _inst_mt = {}                       -- class table -> instance metatable
+local _methods = {}                       -- class table -> { method name -> wrapped function }
+local _object_class = setmetatable({}, { __mode = "k" })
+local _ctx = {}                           -- method call context stack (super)
+local _section_class = {}                 -- lowercase section -> class name
+local _section_prefix = {}                -- lowercase prefix -> class name (prefix rules)
+local _registered = {}                    -- key (class name / clsid) -> script class name
+local _defs_by_name = {}                  -- registry class name -> ClassDef table
+local _defs_by_text = {}                  -- 8-char CLSID text -> ClassDef table
+
+-- Legacy anonymous class from the gwe-script-lua prelude: class(parent) /
+-- class() keeps returning an anonymous class table with cls.new(...).
+local function legacy_class(parent)
+  local cls = {}
+  cls.__index = cls
+  cls.super = parent
+  if parent then
+    setmetatable(cls, { __index = parent })
+  end
+  function cls.new(...)
+    local self = setmetatable({}, cls)
+    if self.init then
+      self:init(...)
+    end
+    return self
+  end
+  return cls
+end
+
+-- Finds a member of a class chain: wrapped methods live in `_methods[cls]`,
+-- plain fields (and the `cse_*` default methods) are raw keys of the class
+-- table. Methods are deliberately not raw keys, so assigning a method to a
+-- class table always goes through `__newindex` (also on reassignment).
+local function class_member(cls, k)
+  while cls ~= nil do
+    local methods = _methods[cls]
+    if methods ~= nil then
+      local method = methods[k]
+      if method ~= nil then
+        return method
+      end
+    end
+    local raw = rawget(cls, k)
+    if raw ~= nil then
+      return raw
+    end
+    cls = _class_parent[cls]
+  end
+  return nil
+end
+
+local function class_index(t, k)
+  return class_member(t, k)
+end
+
+-- Like `class_member`, but returns only callable methods (for `super`).
+local function find_method(cls, k)
+  while cls ~= nil do
+    local methods = _methods[cls]
+    if methods ~= nil then
+      local method = methods[k]
+      if type(method) == "function" then
+        return method
+      end
+    end
+    local raw = rawget(cls, k)
+    if type(raw) == "function" then
+      return raw
+    end
+    cls = _class_parent[cls]
+  end
+  return nil
+end
+
+local function pack(...)
+  return { n = select("#", ...), ... }
+end
+
+-- Wraps an assigned class method so `super(...)` knows `self`, the method name
+-- and the owning class. See the module docs for the limitations. Trailing
+-- `nil` return values are preserved through `pack`/`unpack(..., 1, n)`.
+local function wrap_method(cls, name, fn)
+  return function(self, ...)
+    local args = pack(...)
+    local depth = #_ctx + 1
+    _ctx[depth] = { self = self, method = name, class = cls }
+    local r = pack(pcall(fn, self, unpack(args, 1, args.n)))
+    _ctx[depth] = nil
+    if not r[1] then
+      error(r[2], 0)
+    end
+    return unpack(r, 2, r.n)
+  end
+end
+
+local function class_newindex(t, k, v)
+  if type(v) == "function" then
+    local methods = _methods[t]
+    if methods == nil then
+      methods = {}
+      _methods[t] = methods
+    end
+    methods[k] = wrap_method(t, k, v)
+  else
+    local methods = _methods[t]
+    if methods ~= nil then
+      methods[k] = nil
+    end
+    rawset(t, k, v)
+  end
+end
+
+local function new_class_table()
+  return setmetatable({}, { __index = class_index, __newindex = class_newindex })
+end
+
+-- X-Ray style class definition: class "name"(parent) -> class("name", parent).
+-- Re-declaring an existing class with the same parent (hot reload of a module
+-- with `class "se_actor"(cse_alife_creature_actor)`) clears the class table
+-- and its methods in place: existing instances keep their class identity and
+-- see the new methods (clear semantics: methods not re-declared disappear).
+-- A conflicting parent is an error.
+function class(a, b)
+  if type(a) ~= "string" then
+    return legacy_class(a)
+  end
+  local name = a
+  local parent = b
+  if name == "" then
+    error("class: name must be a non-empty string", 2)
+  end
+  if parent ~= nil and (type(parent) ~= "table" or not _is_class[parent]) then
+    error("class '" .. name .. "': parent must be a class table", 2)
+  end
+  local existing = _defined[name]
+  if existing ~= nil then
+    if _class_parent[existing] ~= parent then
+      error("class '" .. name .. "' is already defined with another parent", 2)
+    end
+    local stale = {}
+    for key in pairs(existing) do
+      stale[#stale + 1] = key
+    end
+    for i = 1, #stale do
+      rawset(existing, stale[i], nil)
+    end
+    _methods[existing] = {}
+    _class_name[existing] = name
+    _G[name] = existing
+    _defined[name] = existing
+    return existing
+  end
+  local cls = new_class_table()
+  _is_class[cls] = true
+  _class_name[cls] = name
+  _class_parent[cls] = parent
+  _inst_mt[cls] = {
+    __index = cls,
+    __tostring = function(o)
+      return name .. "@" .. tostring(o.id or "?")
+    end,
+  }
+  _defined[name] = cls
+  _G[name] = cls
+  return cls
+end
+
+-- Calls the parent class method with the same name for the current `self`.
+function super(...)
+  local top = _ctx[#_ctx]
+  if top == nil then
+    error("super() called outside of a class method", 2)
+  end
+  local parent = _class_parent[top.class]
+  if parent ~= nil then
+    local method = find_method(parent, top.method)
+    if method ~= nil then
+      return method(top.self, ...)
+    end
+  end
+  error(
+    "super(): parent of class '" .. tostring(_class_name[top.class]) ..
+      "' has no method '" .. tostring(top.method) .. "'",
+    2
+  )
+end
+
+function isinstance(obj, target)
+  if type(obj) ~= "table" then
+    return false
+  end
+  if type(target) == "string" then
+    target = _defined[target]
+  end
+  if target == nil then
+    return false
+  end
+  local cls = _object_class[obj]
+  while cls ~= nil do
+    if cls == target then
+      return true
+    end
+    cls = _class_parent[cls]
+  end
+  return false
+end
+
+function get_class(obj)
+  if type(obj) ~= "table" then
+    return nil
+  end
+  local cls = _object_class[obj]
+  if cls == nil then
+    return nil
+  end
+  return _class_name[cls]
+end
+
+-- Marks a fresh table as an instance of `cls` (used by the factory).
+local function make_instance(cls, fields)
+  local obj = setmetatable(fields, _inst_mt[cls])
+  _object_class[obj] = cls
+  return obj
+end
+
+-- 3D vector table as exposed by spawn objects: plain `{x, y, z}` fields plus
+-- a `__call` metamethod so the X-Ray method form `obj:position()` returns the
+-- same table (the instance `position` field and the `cse_*.position()` method
+-- share the name, and a raw field shadows the method on instances).
+local _vec_mt = {
+  __call = function(vec)
+    return vec
+  end,
+}
+
+local function vector3(x, y, z)
+  return setmetatable({ x = x or 0, y = y or 0, z = z or 0 }, _vec_mt)
+end
+
+local function instance_fields(o)
+  return {
+    id = o.id,
+    spawn_id = o.spawn_id,
+    parent = o.parent,
+    _section_name = o.section,
+    platform_class = o.class_name,
+    class_name = o.class_name,
+    class_id = o.class_id,
+    clsid = o.clsid,
+    version = o.version,
+    script_class = o.script_class,
+    m_name = o.name,
+    position = vector3(o.x, o.y, o.z),
+    angle = vector3(o.ax, o.ay, o.az),
+    respawn_time = o.respawn_time or 0,
+    flags = o.flags or 0,
+  }
+end
+
+-- __init(section) then on_register() on one instance; errors are returned.
+local function run_init_and_register(obj, cls, section)
+  local ok, err = pcall(function()
+    local init = cls.__init
+    if type(init) == "function" then
+      init(obj, section)
+    end
+    local register = cls.on_register
+    if type(register) == "function" then
+      register(obj)
+    end
+  end)
+  if ok then
+    return true
+  end
+  return false, tostring(err)
+end
+
+-- Section/LTX factory: gwe.classes.create(class_or_clsid, fields).
+function classes.create(class_or_class_name, fields)
+  if type(class_or_class_name) ~= "string" and type(class_or_class_name) ~= "number" then
+    return nil, "gwe.classes.create: expected a class name or clsid"
+  end
+  if fields ~= nil and type(fields) ~= "table" then
+    return nil, "gwe.classes.create: fields must be a table"
+  end
+  fields = fields or {}
+  local key = class_or_class_name
+  local class_name = nil
+  if type(key) == "string" then
+    class_name = key
+  end
+  local script_name = nil
+  if class_name ~= nil then
+    script_name = _registered[class_name]
+    if script_name == nil then
+      local d = _defs_by_name[class_name]
+      if d ~= nil and d.script_class ~= nil then
+        script_name = d.script_class
+      end
+    end
+    if script_name == nil and _defined[class_name] ~= nil then
+      script_name = class_name
+    end
+  end
+  if script_name == nil then
+    local ok, res = pcall(classes._resolve, key)
+    if ok and type(res) == "string" then
+      script_name = res
+    end
+  end
+  local cls = script_name ~= nil and _defined[script_name] or nil
+  if cls == nil then
+    return nil, "gwe.classes.create: no script class registered for '" .. tostring(key) .. "'"
+  end
+  local pos = type(fields.position) == "table" and fields.position or {}
+  local ang = type(fields.angle) == "table" and fields.angle or {}
+  local o = {
+    id = fields.id or 0,
+    spawn_id = fields.spawn_id or 0,
+    parent = fields.parent or 65535,
+    section = fields.section or fields.section_name or "",
+    clsid = fields.clsid,
+    version = fields.version,
+    name = fields.name or "",
+    x = fields.x or pos.x,
+    y = fields.y or pos.y,
+    z = fields.z or pos.z,
+    ax = fields.ax or ang.x,
+    ay = fields.ay or ang.y,
+    az = fields.az or ang.z,
+    respawn_time = fields.respawn_time,
+    flags = fields.flags,
+    class_name = fields.class_name,
+    class_id = fields.class_id,
+    script_class = script_name,
+  }
+  local obj = make_instance(cls, instance_fields(o))
+  local ok, err = run_init_and_register(obj, cls, o.section)
+  if not ok then
+    return nil, "gwe.classes.create: " .. tostring(err)
+  end
+  return obj
+end
+
+-- Builds an instance of a script class directly (no registry dispatch, no
+-- `on_register`): `gwe.classes.instantiate(class_or_name[, fields])`.
+-- `fields` accepts the spawn-object shape (`id`, `spawn_id`, `parent`,
+-- `section`/`section_name`, `name`, `position`/`angle` tables or `x/y/z`/
+-- `ax/ay/az`) and runs `__init(section)` on the new object.
+function classes.instantiate(class_or_class, fields)
+  local cls = class_or_class
+  if type(cls) == "string" then
+    cls = _defined[cls]
+  end
+  if type(cls) ~= "table" or not _is_class[cls] then
+    return nil, "gwe.classes.instantiate: unknown class"
+  end
+  if fields ~= nil and type(fields) ~= "table" then
+    return nil, "gwe.classes.instantiate: fields must be a table"
+  end
+  fields = fields or {}
+  local pos = type(fields.position) == "table" and fields.position or {}
+  local ang = type(fields.angle) == "table" and fields.angle or {}
+  local o = {
+    id = fields.id or 0,
+    spawn_id = fields.spawn_id or 0,
+    parent = fields.parent or 65535,
+    section = fields.section or fields.section_name or "",
+    clsid = fields.clsid,
+    version = fields.version,
+    name = fields.name or "",
+    x = fields.x or pos.x,
+    y = fields.y or pos.y,
+    z = fields.z or pos.z,
+    ax = fields.ax or ang.x,
+    ay = fields.ay or ang.y,
+    az = fields.az or ang.z,
+    respawn_time = fields.respawn_time,
+    flags = fields.flags,
+    class_name = fields.class_name,
+    class_id = fields.class_id,
+    script_class = fields.script_class,
+  }
+  local obj = make_instance(cls, instance_fields(o))
+  local ok, err = pcall(function()
+    local init = cls.__init
+    if type(init) == "function" then
+      init(obj, o.section)
+    end
+  end)
+  if not ok then
+    return nil, "gwe.classes.instantiate: " .. tostring(err)
+  end
+  return obj
+end
+
+-- Resolves the script class name for a registry class name, an 8-character
+-- CLSID text (`class = AI_STL_S` from the configs), a numeric CLSID or a
+-- script class name. `register` overrides come first, then the registry's
+-- default `script_class` (`se_weapon`, ...), then a Lua class of that name.
+local function script_for(key)
+  local s = _registered[key]
+  if s ~= nil then
+    return s
+  end
+  local d = _defs_by_name[key] or _defs_by_text[key]
+  if d ~= nil then
+    if d.clsid ~= nil then
+      s = _registered[tostring(d.clsid)]
+      if s ~= nil then
+        return s
+      end
+    end
+    if type(d.clsid_texts) == "table" then
+      for _, text in ipairs(d.clsid_texts) do
+        s = _registered[text]
+        if s ~= nil then
+          return s
+        end
+      end
+    end
+    s = _registered[d.name]
+    if s ~= nil then
+      return s
+    end
+    if d.script_class ~= nil and d.script_class ~= "" then
+      return d.script_class
+    end
+  end
+  if _defined[key] ~= nil then
+    return key
+  end
+  return nil
+end
+
+-- Section -> class lookup: exact section rule first, then the longest
+-- matching prefix rule (added with `set_section_prefix`).
+local function class_for_section(section)
+  local lower = string.lower(section)
+  local exact = _section_class[lower]
+  if exact ~= nil then
+    return exact
+  end
+  local best_len = 0
+  local best = nil
+  for prefix, class_name in pairs(_section_prefix) do
+    if #prefix > best_len and string.sub(lower, 1, #prefix) == prefix then
+      best_len = #prefix
+      best = class_name
+    end
+  end
+  return best
+end
+
+-- Factory from all.spawn / level.spawn: creates one Lua object per spawn
+-- object whose section maps to a registered script class, calls
+-- __init(section) and on_register() on it and returns the statistics table
+-- { total, spawned, skipped, errors, by_class, skipped_by_class,
+--   skipped_by_section, source, source_total, warnings, objects }.
+function classes.spawn_all(opts)
+  if opts == nil then
+    opts = {}
+  end
+  if type(opts) ~= "table" then
+    return nil, "gwe.classes.spawn_all: opts must be a table"
+  end
+  local ok, got = pcall(classes._spawn_list, opts)
+  if not ok then
+    return nil, tostring(got)
+  end
+  if type(got) ~= "table" then
+    return nil, "gwe.classes.spawn_all: spawn reader returned no data"
+  end
+  local stats = {
+    source = got.source,
+    source_format = got.format,
+    source_total = got.count or 0,
+    total = got.listed or 0,
+    spawned = 0,
+    skipped = 0,
+    errors = 0,
+    by_class = {},
+    skipped_by_class = {},
+    skipped_by_section = {},
+    warnings = got.warnings or {},
+    error_messages = {},
+    objects = {},
+  }
+  local objects = stats.objects
+  for _, o in ipairs(got.objects or {}) do
+    -- Explicit Lua rules (`set_section_class` / `set_section_prefix`) win over
+    -- the config `class = ...`; otherwise the class comes from the configs:
+    -- the registry class name (`o.class_name`) or the raw CLSID text.
+    local mapped = class_for_section(o.section)
+    if mapped == nil then
+      mapped = o.class_name or o.class_text
+    end
+    local script_name = nil
+    if mapped ~= nil then
+      script_name = script_for(mapped)
+    end
+    local cls = script_name ~= nil and _defined[script_name] or nil
+    if cls == nil then
+      stats.skipped = stats.skipped + 1
+      local key = mapped or o.section
+      stats.skipped_by_class[key] = (stats.skipped_by_class[key] or 0) + 1
+      stats.skipped_by_section[o.section] = (stats.skipped_by_section[o.section] or 0) + 1
+    else
+      if o.class_name == nil then
+        o.class_name = mapped
+      end
+      if o.class_id == nil and mapped ~= nil then
+        local d = _defs_by_name[mapped] or _defs_by_text[mapped]
+        if d ~= nil then
+          o.class_id = d.clsid
+        end
+      end
+      o.script_class = script_name
+      local obj = make_instance(cls, instance_fields(o))
+      local okobj, err = run_init_and_register(obj, cls, o.section)
+      if okobj then
+        stats.spawned = stats.spawned + 1
+        stats.by_class[script_name] = (stats.by_class[script_name] or 0) + 1
+        objects[#objects + 1] = obj
+      else
+        stats.errors = stats.errors + 1
+        stats.skipped = stats.skipped + 1
+        stats.skipped_by_class[script_name] = (stats.skipped_by_class[script_name] or 0) + 1
+        stats.skipped_by_section[o.section] = (stats.skipped_by_section[o.section] or 0) + 1
+        if #stats.error_messages < 8 then
+          stats.error_messages[#stats.error_messages + 1] = tostring(err)
+        end
+      end
+    end
+  end
+  classes.objects = objects
+  classes.last_stats = stats
+  return stats
+end
+
+local function normalize_key(key)
+  if type(key) == "number" then
+    if key ~= key or key == math.huge or key == -math.huge or key % 1 ~= 0 then
+      return nil
+    end
+    return tostring(key)
+  end
+  if type(key) == "string" and key ~= "" then
+    return key
+  end
+  return nil
+end
+
+-- gwe.classes.register(class_name_or_clsid, script_class_name) -> true | nil, err
+function classes.register(key, script_class)
+  if normalize_key(key) == nil then
+    return nil, "gwe.classes.register: expected a class name or integer clsid"
+  end
+  if type(script_class) ~= "string" or script_class == "" then
+    return nil, "gwe.classes.register: expected a script class name"
+  end
+  local ok, res = pcall(classes._register, key, script_class)
+  if not ok then
+    return nil, tostring(res)
+  end
+  if type(res) ~= "table" then
+    return nil, "gwe.classes.register: native registration failed"
+  end
+  _registered[res.key] = script_class
+  if type(res.class_name) == "string" then
+    _registered[res.class_name] = script_class
+  end
+  if res.clsid ~= nil then
+    _registered[tostring(res.clsid)] = script_class
+  end
+  -- 8-character CLSID texts (`AI_STL_S`, `O_ACTOR`, ...) and the raw key.
+  local norm = normalize_key(key)
+  if norm ~= nil then
+    _registered[norm] = script_class
+  end
+  if type(res.clsid_texts) == "table" then
+    for _, text in ipairs(res.clsid_texts) do
+      if type(text) == "string" then
+        _registered[text] = script_class
+      end
+    end
+  end
+  return true
+end
+
+-- gwe.classes.set_section_class(section, class_name) -> true | nil, err
+-- `class_name = false` removes a mapping.
+function classes.set_section_class(section, class_name)
+  if type(section) ~= "string" or section == "" then
+    return nil, "gwe.classes.set_section_class: expected a non-empty section name"
+  end
+  if class_name ~= false and (type(class_name) ~= "string" or class_name == "") then
+    return nil, "gwe.classes.set_section_class: expected a class name (or false to clear)"
+  end
+  local ok, res = pcall(classes._set_section_class, section, class_name)
+  if not ok then
+    return nil, tostring(res)
+  end
+  local key = string.lower(section)
+  if class_name == false then
+    _section_class[key] = nil
+  else
+    _section_class[key] = class_name
+  end
+  return true
+end
+
+-- gwe.classes.set_section_prefix(prefix, class_name) -> true | nil, err
+-- Maps every section starting with `prefix` (ASCII case-insensitive) whose
+-- exact section has no rule; the longest matching prefix wins.
+function classes.set_section_prefix(prefix, class_name)
+  if type(prefix) ~= "string" or prefix == "" then
+    return nil, "gwe.classes.set_section_prefix: expected a non-empty prefix"
+  end
+  if class_name ~= false and (type(class_name) ~= "string" or class_name == "") then
+    return nil, "gwe.classes.set_section_prefix: expected a class name (or false to clear)"
+  end
+  local key = string.lower(prefix)
+  local ok, res = pcall(classes._set_section_class, key .. "*", class_name)
+  if not ok then
+    return nil, tostring(res)
+  end
+  if class_name == false then
+    _section_prefix[key] = nil
+  else
+    _section_prefix[key] = class_name
+  end
+  return true
+end
+
+-- gwe.classes.resolve(class_name_or_clsid) -> script class name | nil
+
+-- gwe.classes.resolve(class_name_or_clsid) -> script class name | nil
+function classes.resolve(key)
+  if normalize_key(key) == nil then
+    return nil
+  end
+  local ok, res = pcall(classes._resolve, key)
+  if ok and type(res) == "string" then
+    return res
+  end
+  return nil
+end
+
+-- gwe.classes.registered() -> { { key = ..., script_class = ... }, ... }
+function classes.registered()
+  local ok, res = pcall(classes._registered)
+  if ok and type(res) == "table" then
+    return res
+  end
+  return {}
+end
+
+-- gwe.classes.count() -> number of registered class -> script class mappings
+function classes.count()
+  local ok, res = pcall(classes._registered_count)
+  if ok and type(res) == "number" then
+    return res
+  end
+  return 0
+end
+
+-- gwe.classes.is_a(class_name, base_name) -> bool | nil, err
+function classes.is_a(name, base)
+  if type(name) ~= "string" or type(base) ~= "string" then
+    return nil, "gwe.classes.is_a: expected two class names"
+  end
+  local ok, res = pcall(classes._is_a, name, base)
+  if not ok then
+    return nil, tostring(res)
+  end
+  return res
+end
+
+local _registry_defs = {}
+
+-- gwe.classes.registry() -> copy of the registry ClassDef list
+function classes.registry()
+  local copy = {}
+  for i, d in ipairs(_registry_defs) do
+    copy[i] = d
+  end
+  return copy
+end
+
+-- gwe.classes.registry_count() -> number of classes in the registry
+function classes.registry_count()
+  return #_registry_defs
+end
+
+-- Builds the cse_* prototype globals from the gwe-classes registry.
+local function bootstrap_registry()
+  local defs = classes._registry()
+  if type(defs) ~= "table" then
+    return
+  end
+  _registry_defs = defs
+  for _, d in ipairs(defs) do
+    if type(d.name) == "string" then
+      _defs_by_name[d.name] = d
+      if type(d.clsid_texts) == "table" then
+        for _, text in ipairs(d.clsid_texts) do
+          if type(text) == "string" then
+            _defs_by_text[text] = d
+          end
+        end
+      end
+    end
+  end
+  local cse = {}
+  for _, d in ipairs(defs) do
+    local name = d.name
+    if type(name) == "string" and string.sub(name, 1, 4) == "cse_" then
+      local t = new_class_table()
+      _is_class[t] = true
+      _class_name[t] = name
+      _inst_mt[t] = {
+        __index = t,
+        __tostring = function(o)
+          return name .. "@" .. tostring(o.id or "?")
+        end,
+      }
+      cse[name] = t
+      _class_parent[t] = nil
+    end
+  end
+  for name, t in pairs(cse) do
+    local d = _defs_by_name[name]
+    local pname = d ~= nil and d.parent or nil
+    if type(pname) == "string" and cse[pname] ~= nil then
+      _class_parent[t] = cse[pname]
+    end
+  end
+  local defaults = {
+    __init = function(self, section)
+      if section ~= nil then
+        self._section_name = section
+      end
+      self._initialized = true
+    end,
+    section_name = function(self)
+      return self._section_name
+    end,
+    on_register = function(self)
+      self._registered = true
+    end,
+    on_unregister = function(self)
+      self._registered = false
+    end,
+    update = function(self) end,
+    name = function(self)
+      return self.m_name
+    end,
+    clsid = function(self)
+      if self.class_id ~= nil then
+        return self.class_id
+      end
+      return self.clsid
+    end,
+    position = function(self)
+      return self.position
+    end,
+    spawn_ini = function(self)
+      return nil
+    end,
+  }
+  for name, t in pairs(cse) do
+    if _class_parent[t] == nil then
+      for k, fn in pairs(defaults) do
+        if rawget(t, k) == nil then
+          rawset(t, k, fn)
+        end
+      end
+    end
+  end
+  for name, t in pairs(cse) do
+    _G[name] = t
+  end
+  classes.cse = cse
+end
+
+bootstrap_registry()
+"##;

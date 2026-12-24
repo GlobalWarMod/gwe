@@ -49,6 +49,7 @@ use gwe_script::{
 use gwe_script_lua::LuaEngine;
 use gwe_ui_xray::StringTable;
 
+use crate::classes::transform_class_syntax;
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
@@ -306,6 +307,7 @@ impl LuaApi {
         host.eval(EVENTS_PRELUDE)?;
         host.eval(INVENTORY_PRELUDE)?;
         host.eval(ACTOR_PRELUDE)?;
+        crate::classes::register_all(&host, root)?;
         Ok(Self {
             assets,
             host,
@@ -434,7 +436,7 @@ impl LuaApi {
         module_name: &str,
         virtual_path: &str,
     ) -> Result<(), LuaApiError> {
-        let source = self.read_vfs_source(virtual_path)?;
+        let source = transform_class_syntax(&self.read_vfs_source(virtual_path)?);
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
         let result = self.host.load_module(module_name, &source);
         self.ui.set_loading_script(None);
@@ -455,7 +457,7 @@ impl LuaApi {
         virtual_path: &str,
     ) -> Result<ReloadReport, LuaApiError> {
         let _zone = gwe_profiler::zone!("lua_api/reload");
-        let source = self.read_vfs_source(virtual_path)?;
+        let source = transform_class_syntax(&self.read_vfs_source(virtual_path)?);
         let snapshot = self.ui.snapshot();
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
         let result = self.host.reload_module(module_name, &source);

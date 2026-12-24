@@ -6,7 +6,10 @@ license.workspace = true
 description = "GWE Lua API v0: mod-facing facade over gwe-script/gwe-script-lua (VFS modules, events, commands, world snapshot)"
 
 [dependencies]
+gwe-alife = { path = "../gwe-alife" }
 gwe-assets = { path = "../gwe-assets" }
+gwe-classes = { path = "../gwe-classes" }
+gwe-configs = { path = "../gwe-configs" }
 gwe-input = { path = "../gwe-input" }
 gwe-items = { path = "../gwe-items" }
 gwe-profiler = { path = "../gwe-profiler" }

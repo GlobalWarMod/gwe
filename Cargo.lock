@@ -1375,6 +1375,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-classes"
+version = "0.1.0"
+
+[[package]]
+name = "gwe-configs"
+version = "0.1.0"
+dependencies = [
+ "gwe-assets",
+]
+
+[[package]]
 name = "gwe-contract-tests"
 version = "0.1.0"
 
@@ -1447,7 +1458,10 @@ name = "gwe-lua-api"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "gwe-alife",
  "gwe-assets",
+ "gwe-classes",
+ "gwe-configs",
  "gwe-input",
  "gwe-items",
  "gwe-profiler",

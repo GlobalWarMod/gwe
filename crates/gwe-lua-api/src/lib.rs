@@ -93,6 +93,7 @@
 #![warn(missing_docs)]
 
 mod api;
+mod classes;
 mod command;
 mod error;
 mod event;
@@ -102,6 +103,9 @@ mod ui;
 mod world;
 
 pub use api::{LuaApi, LuaApiConfig, TickReport};
+/// X-Ray `class "name"(parent)` declaration rewrite used when loading modules
+/// (see [`classes::transform`]).
+pub use classes::transform_class_syntax;
 pub use command::GweCommand;
 pub use error::LuaApiError;
 pub use event::{
