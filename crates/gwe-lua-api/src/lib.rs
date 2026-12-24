@@ -96,6 +96,7 @@ mod api;
 mod command;
 mod error;
 mod event;
+mod gameplay;
 mod input;
 mod ui;
 mod world;
@@ -107,6 +108,9 @@ pub use event::{
     GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
 };
 pub use input::{LuaInput, SharedInput};
+pub use gameplay::{
+    ActorSnapshot, ActorState, EventValue, SharedActor, SharedInventory, SharedItems,
+};
 pub use ui::{
     LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,
 };

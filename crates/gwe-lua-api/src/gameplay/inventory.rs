@@ -1,0 +1,347 @@
+//! `gwe.inventory.*` — live inventory + money wallet bindings.
+//!
+//! | Lua | Meaning |
+//! |---|---|
+//! | `gwe.inventory.list()` | array `{ { section, count }, ... }` |
+//! | `gwe.inventory.count(section)` | stack size (`0` when absent) |
+//! | `gwe.inventory.weight()` | total weight in kg (from the item registry) |
+//! | `gwe.inventory.money()` | wallet balance |
+//! | `gwe.inventory.add(section, n)` | `true` or `nil, err` |
+//! | `gwe.inventory.remove(section, n)` | `true` or `nil, err` |
+//! | `gwe.inventory.add_money(n)` / `spend_money(n)` / `set_money(n)` | update the wallet and dispatch `money_changed { money }` |
+//!
+//! Mutation wrappers live in the Lua prelude ([`INVENTORY_PRELUDE`]) because
+//! natives run on the VM thread and must not call back into Lua: the prelude
+//! dispatches `money_changed` synchronously after a successful native call.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gwe_items::Inventory;
+use gwe_script::{NativeFn, ScriptHost, ScriptResult, ScriptValue};
+
+use crate::error::LuaApiError;
+
+use super::items::SharedItems;
+use super::{array, native, table};
+
+/// Live inventory + wallet shared between the application (`items_app`) and
+/// the Lua `gwe.inventory.*` / `gwe.actor.*` APIs.
+#[derive(Clone, Debug)]
+pub struct SharedInventory {
+    inner: Arc<Mutex<Inventory>>,
+}
+
+impl Default for SharedInventory {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl SharedInventory {
+    /// Wraps an inventory.
+    pub fn new(inventory: Inventory) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inventory)),
+        }
+    }
+
+    /// Empty inventory, zero money.
+    pub fn empty() -> Self {
+        Self::new(Inventory::new())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inventory> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Adds `count` items (`0` = ignored); returns the resulting stack size.
+    pub fn add(&self, section: &str, count: u32) -> u32 {
+        self.lock().add(section, count)
+    }
+
+    /// Removes `count` items; `false` when fewer are held.
+    pub fn remove(&self, section: &str, count: u32) -> bool {
+        self.lock().remove(section, count)
+    }
+
+    /// Stack size of `section`.
+    pub fn count(&self, section: &str) -> u32 {
+        self.lock().count(section)
+    }
+
+    /// `(section, count)` pairs in insertion order.
+    pub fn list(&self) -> Vec<(String, u32)> {
+        self.lock().list()
+    }
+
+    /// Total weight in kg against `registry`.
+    pub fn weight(&self, registry: &gwe_items::ItemRegistry) -> f32 {
+        self.lock().total_weight(registry)
+    }
+
+    /// Wallet balance.
+    pub fn money(&self) -> i64 {
+        self.lock().money()
+    }
+
+    /// Adds money; returns the new balance (never negative).
+    pub fn add_money(&self, amount: i64) -> i64 {
+        self.lock().add_money(amount)
+    }
+
+    /// Spends money; `false` when the wallet holds less.
+    pub fn spend_money(&self, amount: i64) -> bool {
+        self.lock().spend_money(amount)
+    }
+
+    /// Sets the balance directly; returns the new balance.
+    pub fn set_money(&self, amount: i64) -> i64 {
+        self.lock().set_money(amount)
+    }
+}
+
+fn wrap<F>(host: &Arc<dyn ScriptHost>, name: &str, f: F) -> Result<(), LuaApiError>
+where
+    F: Fn(&[ScriptValue]) -> ScriptResult<ScriptValue> + Send + Sync + 'static,
+{
+    let native: NativeFn = native(f);
+    host.register_fn(name, native)?;
+    Ok(())
+}
+
+fn fail(message: &str) -> ScriptResult<ScriptValue> {
+    Ok(table(vec![
+        ("ok", ScriptValue::Bool(false)),
+        ("err", ScriptValue::Str(message.to_owned())),
+    ]))
+}
+
+fn ok_table(mut entries: Vec<(&str, ScriptValue)>) -> ScriptResult<ScriptValue> {
+    entries.insert(0, ("ok", ScriptValue::Bool(true)));
+    Ok(table(entries))
+}
+
+/// Parses `(section, count)` arguments; returns a Lua error table on failure.
+fn section_count(
+    args: &[ScriptValue],
+    what: &str,
+) -> Result<(String, u32), ScriptValue> {
+    let Some(ScriptValue::Str(section)) = args.first() else {
+        return Err(table(vec![
+            ("ok", ScriptValue::Bool(false)),
+            (
+                "err",
+                ScriptValue::Str(format!("gwe.inventory.{what}: expected a string section")),
+            ),
+        ]));
+    };
+    if section.trim().is_empty() {
+        return Err(table(vec![
+            ("ok", ScriptValue::Bool(false)),
+            (
+                "err",
+                ScriptValue::Str(format!("gwe.inventory.{what}: section must not be empty")),
+            ),
+        ]));
+    }
+    let count = match args.get(1) {
+        Some(ScriptValue::Int(n)) if *n > 0 => *n,
+        Some(ScriptValue::Number(n)) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => {
+            *n as i64
+        }
+        _ => {
+            return Err(table(vec![
+                ("ok", ScriptValue::Bool(false)),
+                (
+                    "err",
+                    ScriptValue::Str(format!(
+                        "gwe.inventory.{what}: count must be a positive integer"
+                    )),
+                ),
+            ]))
+        }
+    };
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    Ok((section.clone(), count))
+}
+
+fn parse_amount(args: &[ScriptValue], what: &str) -> Result<i64, ScriptValue> {
+    match args.first() {
+        Some(ScriptValue::Int(n)) => Ok(*n),
+        Some(ScriptValue::Number(n)) if n.is_finite() => Ok(n.round() as i64),
+        _ => Err(table(vec![
+            ("ok", ScriptValue::Bool(false)),
+            (
+                "err",
+                ScriptValue::Str(format!("gwe.inventory.{what}: expected a number")),
+            ),
+        ])),
+    }
+}
+
+pub(crate) fn register(
+    host: &Arc<dyn ScriptHost>,
+    inventory: &SharedInventory,
+    items: &SharedItems,
+) -> Result<(), LuaApiError> {
+    let inv_list = inventory.clone();
+    wrap(host, "gwe.inventory._list", move |_args| {
+        let rows = inv_list
+            .list()
+            .into_iter()
+            .map(|(section, count)| {
+                table(vec![
+                    ("section", ScriptValue::Str(section)),
+                    ("count", ScriptValue::Int(i64::from(count))),
+                ])
+            })
+            .collect();
+        Ok(array(rows))
+    })?;
+
+    let inv_count = inventory.clone();
+    wrap(host, "gwe.inventory._count", move |args| {
+        let Some(ScriptValue::Str(section)) = args.first() else {
+            return Ok(ScriptValue::Int(0));
+        };
+        Ok(ScriptValue::Int(i64::from(inv_count.count(section))))
+    })?;
+
+    let inv_weight = inventory.clone();
+    let weight_items = items.clone();
+    wrap(host, "gwe.inventory._weight", move |_args| {
+        let weight = inv_weight.weight(weight_items.registry());
+        Ok(ScriptValue::Number(f64::from(weight)))
+    })?;
+
+    let inv_money = inventory.clone();
+    wrap(host, "gwe.inventory._money", move |_args| {
+        Ok(ScriptValue::Int(inv_money.money()))
+    })?;
+
+    let inv_add = inventory.clone();
+    wrap(host, "gwe.inventory._add", move |args| {
+        let (section, count) = match section_count(args, "add") {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
+        let total = inv_add.add(&section, count);
+        ok_table(vec![("count", ScriptValue::Int(i64::from(total)))])
+    })?;
+
+    let inv_remove = inventory.clone();
+    wrap(host, "gwe.inventory._remove", move |args| {
+        let (section, count) = match section_count(args, "remove") {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
+        if inv_remove.remove(&section, count) {
+            ok_table(vec![])
+        } else {
+            fail("gwe.inventory.remove: not enough items or unknown section")
+        }
+    })?;
+
+    let inv_add_money = inventory.clone();
+    wrap(host, "gwe.inventory._add_money", move |args| {
+        let amount = match parse_amount(args, "add_money") {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
+        let money = inv_add_money.add_money(amount);
+        ok_table(vec![("money", ScriptValue::Int(money))])
+    })?;
+
+    let inv_spend = inventory.clone();
+    wrap(host, "gwe.inventory._spend_money", move |args| {
+        let amount = match parse_amount(args, "spend_money") {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
+        if inv_spend.spend_money(amount) {
+            ok_table(vec![("money", ScriptValue::Int(inv_spend.money()))])
+        } else {
+            fail("gwe.inventory.spend_money: not enough money")
+        }
+    })?;
+
+    let inv_set = inventory.clone();
+    wrap(host, "gwe.inventory._set_money", move |args| {
+        let amount = match parse_amount(args, "set_money") {
+            Ok(v) => v,
+            Err(err) => return Ok(err),
+        };
+        let money = inv_set.set_money(amount);
+        ok_table(vec![("money", ScriptValue::Int(money))])
+    })?;
+    Ok(())
+}
+
+/// Lua prelude of `gwe.inventory.*` (evaluated once when the VM opens).
+pub(crate) const INVENTORY_PRELUDE: &str = r#"
+gwe = gwe or {}
+gwe.inventory = gwe.inventory or {}
+
+local inv = gwe.inventory
+
+function inv.list()
+    return inv._list()
+end
+
+function inv.count(section)
+    return inv._count(section)
+end
+
+function inv.weight()
+    return inv._weight()
+end
+
+function inv.money()
+    return inv._money()
+end
+
+function inv.add(section, n)
+    local res = inv._add(section, n)
+    if type(res) == "table" and res.ok then
+        return true
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.inventory.add failed"
+end
+
+function inv.remove(section, n)
+    local res = inv._remove(section, n)
+    if type(res) == "table" and res.ok then
+        return true
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.inventory.remove failed"
+end
+
+function inv.add_money(n)
+    local res = inv._add_money(n)
+    if type(res) == "table" and res.ok then
+        gwe.events._dispatch("money_changed", { money = res.money })
+        return res.money
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.inventory.add_money failed"
+end
+
+function inv.spend_money(n)
+    local res = inv._spend_money(n)
+    if type(res) == "table" and res.ok then
+        gwe.events._dispatch("money_changed", { money = res.money })
+        return true
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.inventory.spend_money failed"
+end
+
+function inv.set_money(n)
+    local res = inv._set_money(n)
+    if type(res) == "table" and res.ok then
+        gwe.events._dispatch("money_changed", { money = res.money })
+        return res.money
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.inventory.set_money failed"
+end
+"#;

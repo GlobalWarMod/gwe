@@ -1310,8 +1310,11 @@ dependencies = [
  "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-audio",
+ "gwe-audio-cpal",
  "gwe-headless",
  "gwe-input",
+ "gwe-items",
  "gwe-lua-api",
  "gwe-physics",
  "gwe-physics-rapier",
@@ -1321,6 +1324,7 @@ dependencies = [
  "gwe-render",
  "gwe-rhi",
  "gwe-rhi-wgpu",
+ "gwe-sound",
  "gwe-ui",
  "gwe-ui-xray",
  "log",
@@ -1416,6 +1420,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-items"
+version = "0.1.0"
+dependencies = [
+ "gwe-alife",
+ "gwe-assets",
+ "gwe-profiler",
+ "log",
+]
+
+[[package]]
 name = "gwe-jobs"
 version = "0.1.0"
 dependencies = [
@@ -1431,6 +1445,7 @@ dependencies = [
  "env_logger",
  "gwe-assets",
  "gwe-input",
+ "gwe-items",
  "gwe-profiler",
  "gwe-script",
  "gwe-script-lua",
@@ -1542,6 +1557,16 @@ dependencies = [
  "gwe-profiler",
  "gwe-script",
  "mlua",
+]
+
+[[package]]
+name = "gwe-sound"
+version = "0.1.0"
+dependencies = [
+ "gwe-audio",
+ "gwe-audio-cpal",
+ "gwe-profiler",
+ "log",
 ]
 
 [[package]]

@@ -34,12 +34,24 @@ impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
     /// graph, `agents` NPCs) with the default 60 Hz fixed step.
     pub fn new(root: &str, level: &str, agents: usize) -> Result<Self, String> {
+        Self::new_with_combat(root, level, agents, false)
+    }
+
+    /// Like [`Self::new`], with real combat (`--combat`) optionally enabled so
+    /// the simulation fires and counts shots (`WorldSim::counters.shots`).
+    pub fn new_with_combat(
+        root: &str,
+        level: &str,
+        agents: usize,
+        combat: bool,
+    ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("sim/build");
         let cfg = SimConfig {
             root: root.to_owned(),
             level: level.to_owned(),
             agents,
             hz: 60,
+            combat,
             ..SimConfig::default()
         };
         let sim = WorldSim::new(&cfg).map_err(|e| format!("world sim: {e}"))?;

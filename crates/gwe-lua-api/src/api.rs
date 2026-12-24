@@ -53,6 +53,10 @@ use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
 use crate::input::{self, LuaInput, SharedInput};
+use crate::gameplay::events::{payload_table, EVENTS_PRELUDE};
+use crate::gameplay::inventory::INVENTORY_PRELUDE;
+use crate::gameplay::actor::ACTOR_PRELUDE;
+use crate::gameplay::{self, EventValue, SharedActor, SharedInventory, SharedItems};
 use crate::ui::{natives, prelude::UI_PRELUDE, LuaUi, UiInner};
 use crate::world::WorldView;
 /// Lua prelude that extends the `gwe` table registered by native functions.
@@ -110,10 +114,20 @@ pub struct LuaApiConfig {
     /// `gwe.input.rebind/unbind/reset` take effect immediately. Default: the
     /// built-in default layout.
     pub input: SharedInput,
+    /// Shared item registry (`gwe.items.*`, `gwe.inventory.weight`).
+    /// Default: empty registry.
+    pub items: SharedItems,
+    /// Live inventory + wallet (`gwe.inventory.*`, `gwe.actor.state().money`).
+    /// Default: empty inventory.
+    pub inventory: SharedInventory,
+    /// Live actor vitals (`gwe.actor.*`); its wallet is `inventory`.
+    /// Default: fresh actor (`hp 100 / stamina 100 / ammo 0`) over `inventory`.
+    pub actor: SharedActor,
 }
 
 impl Default for LuaApiConfig {
     fn default() -> Self {
+        let inventory = SharedInventory::empty();
         Self {
             vm_name: "mods".to_owned(),
             sandbox: SandboxLevel::Standard,
@@ -122,6 +136,9 @@ impl Default for LuaApiConfig {
             sync_world_view_from_events: true,
             lang: "rus".to_owned(),
             input: SharedInput::default_map(),
+            items: SharedItems::empty(),
+            actor: SharedActor::new(Default::default(), inventory.clone()),
+            inventory,
         }
     }
 }
@@ -175,6 +192,30 @@ impl LuaApiConfig {
         self
     }
 
+    /// Sets the shared item registry (`gwe.items.*`,
+    /// `gwe.inventory.weight`). Default: empty registry.
+    pub fn with_items(mut self, items: SharedItems) -> Self {
+        self.items = items;
+        self
+    }
+
+    /// Sets the shared inventory + wallet (`gwe.inventory.*`). Default: empty
+    /// inventory. When [`LuaApiConfig::with_actor`] is not called the default
+    /// actor is rebuilt over this inventory so `gwe.actor.state().money`
+    /// reads the same wallet.
+    pub fn with_inventory(mut self, inventory: SharedInventory) -> Self {
+        self.actor = SharedActor::new(Default::default(), inventory.clone());
+        self.inventory = inventory;
+        self
+    }
+
+    /// Sets the shared actor vitals (`gwe.actor.*`). Call after
+    /// [`LuaApiConfig::with_inventory`] so both share one wallet.
+    pub fn with_actor(mut self, actor: SharedActor) -> Self {
+        self.actor = actor;
+        self
+    }
+
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -206,6 +247,9 @@ pub struct LuaApi {
     opened_at: Instant,
     ui: LuaUi,
     input: LuaInput,
+    items: SharedItems,
+    inventory: SharedInventory,
+    actor: SharedActor,
     strings: Arc<StringTable>,
     loc_missing: Arc<Mutex<HashSet<String>>>,
 }
@@ -258,6 +302,10 @@ impl LuaApi {
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
         host.eval(input::prelude::INPUT_PRELUDE)?;
+        gameplay::register_all(&host, &config.items, &config.inventory, &config.actor)?;
+        host.eval(EVENTS_PRELUDE)?;
+        host.eval(INVENTORY_PRELUDE)?;
+        host.eval(ACTOR_PRELUDE)?;
         Ok(Self {
             assets,
             host,
@@ -269,6 +317,9 @@ impl LuaApi {
             opened_at,
             ui,
             input,
+            items: config.items,
+            inventory: config.inventory,
+            actor: config.actor,
             strings,
             loc_missing,
         })
@@ -285,6 +336,21 @@ impl LuaApi {
     /// `appdata/controls.ltx`, conflict queries and key capture delivery.
     pub fn input(&self) -> &LuaInput {
         &self.input
+    }
+
+    /// Shared item registry backing `gwe.items.*`.
+    pub fn items(&self) -> &SharedItems {
+        &self.items
+    }
+
+    /// Shared inventory + wallet backing `gwe.inventory.*`.
+    pub fn inventory(&self) -> &SharedInventory {
+        &self.inventory
+    }
+
+    /// Shared actor vitals backing `gwe.actor.*`.
+    pub fn actor(&self) -> &SharedActor {
+        &self.actor
     }
 
     /// Localized string for `id` from the X-Ray string table loaded at
@@ -449,6 +515,24 @@ impl LuaApi {
         }
         self.host.emit(batch)?;
         Ok(count)
+    }
+
+    /// Dispatches one named gameplay event (`gwe.events.on(name, fn)`
+    /// handlers) with a table payload built from `fields`. Runs on the host
+    /// thread (the Lua `gwe.events._dispatch` prelude helper invokes the
+    /// handlers synchronously, isolating failures with `pcall`). Returns the
+    /// number of handlers invoked (`0` when nobody is subscribed).
+    pub fn emit_named(
+        &self,
+        name: &str,
+        fields: &[(&str, EventValue)],
+    ) -> Result<usize, LuaApiError> {
+        let payload = payload_table(fields);
+        let value = self.host.call(
+            "gwe.events._dispatch",
+            &[ScriptValue::Str(name.to_owned()), payload],
+        )?;
+        Ok(value.as_i64().unwrap_or(0).max(0) as usize)
     }
 
     // ---- driving the VM --------------------------------------------------

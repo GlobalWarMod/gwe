@@ -614,9 +614,38 @@ impl VmRuntime {
             let mut slot = self.active_module.borrow_mut();
             std::mem::replace(&mut *slot, module.map(str::to_owned))
         };
+        // Expose the active module to Lua (`__gwe_module`) so module-scoped
+        // helpers such as `gwe.events.on` can attribute their subscriptions.
+        let previous_lua = self.lua.globals().get::<Value>("__gwe_module").ok();
+        let _ = match module {
+            Some(name) => self.lua.globals().set("__gwe_module", name),
+            None => self.lua.globals().set("__gwe_module", Value::Nil),
+        };
         let result = body(self);
+        let _ = match previous_lua {
+            Some(value) => self.lua.globals().set("__gwe_module", value),
+            None => self.lua.globals().set("__gwe_module", Value::Nil),
+        };
         *self.active_module.borrow_mut() = previous;
         result
+    }
+
+    /// Drops Lua-side named-event handlers (`gwe.events.on`) owned by
+    /// `module` on unload / hot-reload: host `on`/`off` subscriptions are
+    /// already module-scoped in `self.subscribers`; this mirrors the same
+    /// ownership for the table-based `gwe.events` API.
+    fn drop_lua_named_event_subs(&self, module: &str) {
+        let globals = self.lua.globals();
+        let Ok(gwe) = globals.get::<Table>("gwe") else {
+            return;
+        };
+        let Ok(events) = gwe.get::<Table>("events") else {
+            return;
+        };
+        let Ok(drop_module) = events.get::<Function>("_drop_module") else {
+            return;
+        };
+        let _ = drop_module.call::<i64>(module.to_owned());
     }
 
     fn collect_sub_ops(&mut self) {
@@ -796,6 +825,7 @@ impl VmRuntime {
         self.subscribers
             .subs
             .retain(|sub| sub.module.as_deref() != Some(name));
+        self.drop_lua_named_event_subs(name);
         self.pending_sub_ops.borrow_mut().extend(new_ops);
         self.collect_sub_ops();
         Ok(ReloadReport {
@@ -819,6 +849,7 @@ impl VmRuntime {
                 self.subscribers
                     .subs
                     .retain(|sub| sub.module.as_deref() != Some(name));
+                self.drop_lua_named_event_subs(name);
                 self.subscribers.rebuild();
                 let _ = self.lua.globals().set(name, Value::Nil);
                 Ok(())

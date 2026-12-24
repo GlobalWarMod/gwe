@@ -1,0 +1,12 @@
+[package]
+name = "gwe-sound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE sound layer: OGG sound bank and high-level sound director on top of gwe-audio"
+
+[dependencies]
+gwe-audio = { path = "../gwe-audio" }
+gwe-audio-cpal = { path = "../gwe-audio-cpal" }
+gwe-profiler = { path = "../gwe-profiler" }
+log = "0.4"

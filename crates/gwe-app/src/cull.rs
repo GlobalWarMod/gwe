@@ -87,6 +87,9 @@ struct CullWorld {
     /// visible because their world header box does not describe the rendered
     /// (untransformed) geometry.
     local_space_visuals: u32,
+    /// Hidden visuals (`hidden[visual] == true`): excluded from every view
+    /// and shadow pass (picked-up world items). Empty = nothing hidden.
+    hidden: Vec<bool>,
     /// Sector / portal graph of the level (portal culling). `None` when the
     /// level has no `level` sector table (fallback geometry): the cull then
     /// stays frustum + far only.
@@ -147,6 +150,7 @@ impl CullWorld {
             batch_order,
             total_triangles,
             bounds_triangles,
+            hidden: Vec::new(),
             local_space_visuals,
             graph: if assets.sectors.sectors.is_empty() {
                 None
@@ -351,6 +355,60 @@ impl CullContext {
     /// currently draws for them.
     pub fn uncullable_visuals(&self) -> u32 {
         self.world.local_space_visuals
+    }
+
+    /// Hides the given level visual ids from every view and shadow pass
+    /// (picked-up world items). Returns the number of newly hidden visuals;
+    /// cached draw lists are invalidated so the next
+    /// [`CullContext::update`] re-culls without them.
+    pub fn hide_visuals(&mut self, visuals: impl IntoIterator<Item = u32>) -> usize {
+        let count = self.world.bounds.len();
+        if self.world.hidden.len() < count {
+            self.world.hidden.resize(count, false);
+        }
+        let mut newly = 0usize;
+        for visual in visuals {
+            if let Some(slot) = self.world.hidden.get_mut(visual as usize) {
+                if !*slot {
+                    *slot = true;
+                    newly += 1;
+                }
+            }
+        }
+        if newly > 0 {
+            for cache in self.views.iter_mut() {
+                cache.valid = false;
+            }
+        }
+        newly
+    }
+
+    /// Shows every hidden visual again (resets [`CullContext::hide_visuals`]).
+    #[allow(dead_code)]
+    pub fn clear_hidden_visuals(&mut self) {
+        if self.world.hidden.iter().any(|h| *h) {
+            for slot in self.world.hidden.iter_mut() {
+                *slot = false;
+            }
+            for cache in self.views.iter_mut() {
+                cache.valid = false;
+            }
+        }
+    }
+
+    /// Number of currently hidden visuals.
+    pub fn hidden_visuals(&self) -> usize {
+        self.world.hidden.iter().filter(|h| **h).count()
+    }
+
+    /// Whether a level visual id is currently hidden.
+    #[allow(dead_code)]
+    pub fn is_visual_hidden(&self, visual: u32) -> bool {
+        self.world
+            .hidden
+            .get(visual as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Updates the per-view visible draw lists and hands them to the
@@ -676,6 +734,9 @@ fn cull_view(
             empty += 1;
             continue;
         }
+        if world.hidden.get(b.visual as usize).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some((n, gen)) = sector_filter {
             if let Some(s) = b.sector {
                 if (s as usize) < n && cache.sector_visible[s as usize] != gen {
@@ -885,6 +946,9 @@ fn shadow_cascade_ranges(
             if b.index_count < 3 {
                 continue;
             }
+            if world.hidden.get(b.visual as usize).copied().unwrap_or(false) {
+                continue;
+            }
             if b.is_valid() && !light.intersects_aabb(b.min, b.max) {
                 continue;
             }
@@ -980,6 +1044,7 @@ mod tests {
             total_triangles,
             bounds_triangles: total_triangles,
             local_space_visuals: 0,
+            hidden: Vec::new(),
             graph: None,
         }
     }
@@ -1075,6 +1140,26 @@ mod tests {
         assert_eq!(cache.ranges.len(), 1);
         assert_eq!(cache.ranges[0].index_start, 12);
         assert_eq!(cache.ranges[0].texture, 2);
+    }
+
+    #[test]
+    fn hidden_visuals_are_excluded_from_the_draw_list() {
+        let bounds = vec![
+            visual_bounds(0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+        ];
+        let draws = [draw(0, 0, 0, 6), draw(1, 0, 6, 6)];
+        let mut world = test_world(bounds, &draws);
+        let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
+        let mut cache = ViewCache::new(world.batch_count());
+        let out = cull_view(&world, &cam, 16.0 / 9.0, false, None, &mut cache);
+        assert_eq!(out.visible_visuals, 2);
+        world.hidden = vec![false, true];
+        let out = cull_view(&world, &cam, 16.0 / 9.0, false, None, &mut cache);
+        assert_eq!(out.visible_visuals, 1, "hidden visual 1 skipped");
+        assert_eq!(out.visible_triangles, 2);
+        assert_eq!(cache.ranges.len(), 1);
+        assert_eq!(cache.ranges[0].index_count, 6);
     }
 
     #[test]

@@ -34,6 +34,7 @@
 | [26-wave13.md](26-wave13.md) | Волна 13: движение/коллизии игрока (импульс в прыжке, KCC), `gwe-input` (D20: действия/биндинги/`controls.ltx`), материалы уровня (lmap/hemi, detail, blend, LOD-окна и дедуп → −58 % треугольников factory); приёмка, ревью, стресс-тесты |
 | [27-wave14b-atlas-upload-note.md](27-wave14b-atlas-upload-note.md) | Заметка 14B: что нужно для инкрементального GPU-аплоада атласа UI (`Device::write_texture`, `Renderer::update_ui_atlas_pages`) |
 | [28-wave14.md](28-wave14.md) | Волна 14: статические объекты из `level.spawn` и `--draw-colliders`, `gwe.input.*` в Lua + экран `controls`, HDR `Rgba16Float` + тонмап в Composite, небо/погода, SDF-UI; приёмка/ревью/стресс |
+| [29-wave15.md](29-wave15.md) | Волна 15: звук (`gwe-sound`/`audio_app`: OGG-банк, шаги/выстрелы/эмбиент, 32 голоса), предметы/инвентарь (`gwe-items`, подбор по E, скрытие в куллинге), Lua API `gwe.items/inventory/actor/events`, HUD `hud_demo`; 759 тестов, ревью 1 major + 3 minor |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

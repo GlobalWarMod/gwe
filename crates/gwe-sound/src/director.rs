@@ -1,0 +1,504 @@
+//! Sound director: turns game events (player footsteps, NPC shots, ambient
+//! loops, UI clicks) into voices on an [`AudioEngine`].
+//!
+//! * The listener follows the player camera: eye position (`feet + eye_height`)
+//!   and the look direction of `(yaw, pitch)` (`yaw = 0` looks down `-Z`, the
+//!   GlobalWar/X-Ray convention).
+//! * Voices carry priorities: UI and footsteps outrank shots and the looping
+//!   ambient bed. When the director's own voice budget is full, the lowest
+//!   priority (oldest on ties) voice is stolen; a new voice whose priority is
+//!   not strictly higher than the victim's is rejected instead.
+//! * Anti-spam: footsteps follow a speed-dependent cooldown (standing = silent,
+//!   walk ~2/s, run ~3/s) and NPC shots are rate-limited per update.
+//! * [`SoundDirector::poll_events`] drains `VoiceFinished` / `VoiceRejected`
+//!   events from the engine and frees those voice slots.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gwe_audio::{
+    Attenuation, AudioEngine, AudioEvent, ListenerPose, VoiceDesc, VoiceId, VoiceIdGen,
+};
+
+use crate::bank::{SoundBank, SoundBankStats};
+
+/// Priority of the looping ambient bed (lowest: stolen first).
+pub const PRIORITY_AMBIENT: i32 = 1;
+/// Priority of NPC/gunfire shots.
+pub const PRIORITY_SHOT: i32 = 6;
+/// Priority of player footsteps.
+pub const PRIORITY_STEP: i32 = 8;
+/// Priority of UI one-shots.
+pub const PRIORITY_UI: i32 = 9;
+
+/// Player movement/camera state of one frame (world units in metres).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerState {
+    /// Feet position (capsule bottom).
+    pub position: [f32; 3],
+    /// Linear velocity (m/s).
+    pub velocity: [f32; 3],
+    /// Whether the player rests on walkable ground.
+    pub grounded: bool,
+    /// Yaw in radians (`0` looks down `-Z`, counter-clockwise around `+Y`).
+    pub yaw: f32,
+    /// Pitch in radians (positive looks up).
+    pub pitch: f32,
+    /// Eye height above the feet (m).
+    pub eye_height: f32,
+}
+
+impl PlayerState {
+    /// Horizontal (XZ) speed in m/s.
+    pub fn horizontal_speed(&self) -> f32 {
+        (self.velocity[0] * self.velocity[0] + self.velocity[2] * self.velocity[2]).sqrt()
+    }
+
+    /// Listener pose of the player camera: eye position and look direction.
+    pub fn listener_pose(&self) -> ListenerPose {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        ListenerPose {
+            position: [
+                self.position[0],
+                self.position[1] + self.eye_height,
+                self.position[2],
+            ],
+            forward: [-sy * cp, sp, -cy * cp],
+        }
+    }
+}
+
+/// Simulation counters relevant to sound (`--sim` with `--combat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SimSnapshot {
+    /// Cumulative number of shots fired by the simulation (`WorldSim::counters.shots`).
+    pub shots: u64,
+}
+
+/// Tuning of the [`SoundDirector`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectorConfig {
+    /// Maximum number of simultaneous voices the director keeps alive.
+    pub max_voices: usize,
+    /// Below this horizontal speed (m/s) the player makes no footstep sounds.
+    pub step_min_speed: f32,
+    /// At or above this speed (m/s) footsteps use the running interval.
+    pub step_run_speed: f32,
+    /// Interval between footsteps while walking (s).
+    pub step_walk_interval: f32,
+    /// Interval between footsteps while running (s).
+    pub step_run_interval: f32,
+    /// Footstep voice volume multiplier.
+    pub step_volume: f32,
+    /// Maximum number of NPC shots started by one [`SoundDirector::update`].
+    pub max_shots_per_update: usize,
+    /// NPC shot volume multiplier (non-spatial, quiet).
+    pub shot_volume: f32,
+    /// Ambient loop volume multiplier.
+    pub ambient_volume: f32,
+    /// UI one-shot volume multiplier.
+    pub ui_volume: f32,
+    /// Distance (m) at which a positional shot becomes inaudible.
+    pub max_shot_distance: f32,
+    /// Footstep sound names in the bank, alternated round-robin.
+    pub footstep_names: Vec<String>,
+    /// Shot sound name in the bank.
+    pub shot_name: String,
+    /// Ambient loop sound name in the bank.
+    pub ambient_name: String,
+}
+
+impl Default for DirectorConfig {
+    fn default() -> Self {
+        Self {
+            max_voices: 32,
+            step_min_speed: 0.5,
+            step_run_speed: 4.5,
+            step_walk_interval: 0.5,
+            step_run_interval: 0.32,
+            step_volume: 0.6,
+            max_shots_per_update: 2,
+            shot_volume: 0.35,
+            ambient_volume: 0.25,
+            ui_volume: 0.8,
+            max_shot_distance: 80.0,
+            footstep_names: vec!["footstep_a".to_owned(), "footstep_b".to_owned()],
+            shot_name: "shot".to_owned(),
+            ambient_name: "ambient".to_owned(),
+        }
+    }
+}
+
+/// Runtime statistics of the director (cumulative since creation).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SoundStats {
+    /// Voices currently alive (started and not yet finished/stolen).
+    pub voices_active: usize,
+    /// Total voices started.
+    pub voices_started: u64,
+    /// Footsteps played.
+    pub footsteps: u64,
+    /// Shot voices played.
+    pub shots: u64,
+    /// NPC shots skipped by the per-update budget.
+    pub shots_dropped: u64,
+    /// Ambient loops started.
+    pub ambient_started: u64,
+    /// UI one-shots played.
+    pub ui_started: u64,
+    /// Voices stolen to make room for a higher-priority voice.
+    pub stolen: u64,
+    /// `VoiceFinished` events that released an active voice.
+    pub finished: u64,
+    /// Voices rejected (budget full of higher/equal priority or engine error).
+    pub rejected: u64,
+    /// Events that asked for a sound missing from the bank.
+    pub missing_sounds: u64,
+}
+
+struct ActiveVoice {
+    priority: i32,
+    seq: u64,
+}
+
+/// High-level sound events driver over an [`AudioEngine`].
+pub struct SoundDirector {
+    engine: Arc<dyn AudioEngine>,
+    bank: SoundBank,
+    cfg: DirectorConfig,
+    voices: VoiceIdGen,
+    active: HashMap<VoiceId, ActiveVoice>,
+    seq: u64,
+    listener: ListenerPose,
+    step_clock: f32,
+    step_variant: usize,
+    ambient_voice: Option<VoiceId>,
+    last_shots: u64,
+    stats: SoundStats,
+}
+
+impl SoundDirector {
+    /// Creates the director and submits every loaded bank sound to `engine`.
+    pub fn new(engine: Arc<dyn AudioEngine>, bank: SoundBank, cfg: DirectorConfig) -> Self {
+        bank.submit_to(&*engine);
+        Self {
+            engine,
+            bank,
+            cfg,
+            voices: VoiceIdGen::new(),
+            active: HashMap::new(),
+            seq: 0,
+            listener: ListenerPose::default(),
+            step_clock: 0.0,
+            step_variant: 0,
+            ambient_voice: None,
+            last_shots: 0,
+            stats: SoundStats::default(),
+        }
+    }
+
+    /// Director tuning.
+    pub fn config(&self) -> &DirectorConfig {
+        &self.cfg
+    }
+
+    /// Loaded sound bank.
+    pub fn bank(&self) -> &SoundBank {
+        &self.bank
+    }
+
+    /// Bank stats of the last load.
+    pub fn bank_stats(&self) -> SoundBankStats {
+        self.bank.stats()
+    }
+
+    /// Snapshot of the audio callback timing counters of the engine.
+    pub fn engine_stats(&self) -> gwe_audio::CallbackStatsSnapshot {
+        self.engine.stats()
+    }
+
+    /// Current listener pose (eye position + look direction).
+    pub fn listener(&self) -> ListenerPose {
+        self.listener
+    }
+
+    /// Sets the master volume on the engine and remembers it.
+    pub fn set_master_volume(&mut self, volume: f32) {
+        if let Err(err) = self.engine.set_master_volume(volume) {
+            log::warn!("sound: set_master_volume failed: {err}");
+        }
+    }
+
+    /// Per-frame update: listener, footsteps from the player state, NPC shots
+    /// from the simulation shot counter, then event polling.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        listener: ListenerPose,
+        player: Option<&PlayerState>,
+        sim: Option<SimSnapshot>,
+    ) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        if listener != self.listener {
+            if let Err(err) = self.engine.set_listener(listener) {
+                log::debug!("sound: set_listener failed: {err}");
+            }
+            self.listener = listener;
+        }
+        match player {
+            Some(p) => self.update_footsteps(dt, p),
+            None => self.step_clock = self.cfg.step_walk_interval,
+        }
+        if let Some(snap) = sim {
+            if snap.shots > self.last_shots {
+                let delta = snap.shots - self.last_shots;
+                self.last_shots = snap.shots;
+                let budget = self.cfg.max_shots_per_update as u64;
+                let play = delta.min(budget);
+                for _ in 0..play {
+                    self.play_shot(None, self.cfg.shot_volume);
+                }
+                self.stats.shots_dropped += delta - play;
+            } else if snap.shots < self.last_shots {
+                // Counter reset (new simulation): resync without firing.
+                self.last_shots = snap.shots;
+            }
+        }
+        self.poll_events();
+    }
+
+    fn update_footsteps(&mut self, dt: f32, player: &PlayerState) {
+        let speed = player.horizontal_speed();
+        if !player.grounded || speed < self.cfg.step_min_speed {
+            // Ready to step on the first moving frame.
+            self.step_clock = self.cfg.step_walk_interval;
+            return;
+        }
+        let interval = if speed >= self.cfg.step_run_speed {
+            self.cfg.step_run_interval
+        } else {
+            self.cfg.step_walk_interval
+        };
+        self.step_clock = self.step_clock.min(interval) + dt;
+        if self.step_clock + 1e-4 >= interval {
+            self.step_clock = (self.step_clock - interval).max(0.0);
+            if self.step_clock > interval {
+                self.step_clock = 0.0;
+            }
+            self.play_footstep(speed);
+        }
+    }
+
+    /// Starts one footstep voice (alternating the footstep variants that
+    /// exist in the bank). Returns `false` when no footstep sound is loaded.
+    pub fn play_footstep(&mut self, speed: f32) -> bool {
+        let available: Vec<&str> = self
+            .cfg
+            .footstep_names
+            .iter()
+            .filter(|name| self.bank.has(name))
+            .map(|name| name.as_str())
+            .collect();
+        if available.is_empty() {
+            self.stats.missing_sounds += 1;
+            return false;
+        }
+        let name = available[self.step_variant % available.len()];
+        let Some(sound) = self.bank.sound(name) else {
+            self.stats.missing_sounds += 1;
+            return false;
+        };
+        self.step_variant = self.step_variant.wrapping_add(1);
+        let faster = ((speed - self.cfg.step_min_speed)
+            / (self.cfg.step_run_speed - self.cfg.step_min_speed).max(0.1))
+        .clamp(0.0, 1.0);
+        let volume = self.cfg.step_volume * (0.85 + 0.15 * faster);
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(volume)
+            .with_priority(PRIORITY_STEP);
+        if self.start_voice(desc).is_some() {
+            self.stats.footsteps += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts one shot voice. A `Some(position)` shot is spatial (attenuated
+    /// from `max_shot_distance`); `None` is a quiet non-spatial shot with a
+    /// slight alternating pan (NPC fire without a known shooter position).
+    pub fn play_shot(&mut self, position: Option<[f32; 3]>, volume: f32) -> bool {
+        let Some(sound) = self.bank.sound(&self.cfg.shot_name) else {
+            self.stats.missing_sounds += 1;
+            return false;
+        };
+        let mut desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(volume.max(0.0))
+            .with_priority(PRIORITY_SHOT);
+        if let Some(pos) = position {
+            desc = desc.with_spatial(
+                pos,
+                Attenuation {
+                    min_distance: 4.0,
+                    max_distance: self.cfg.max_shot_distance,
+                    rolloff: 1.5,
+                },
+            );
+        } else {
+            let pan = if self.stats.shots % 2 == 0 { -0.25 } else { 0.25 };
+            desc = desc.with_pan(pan);
+        }
+        if self.start_voice(desc).is_some() {
+            self.stats.shots += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts the looping ambient bed under `name` (replacing a previous
+    /// ambient voice). Returns `false` when the sound is missing or the voice
+    /// budget is full of higher-priority voices.
+    pub fn play_ambient(&mut self, name: &str) -> bool {
+        let Some(sound) = self.bank.sound(name) else {
+            self.stats.missing_sounds += 1;
+            return false;
+        };
+        if let Some(old) = self.ambient_voice.take() {
+            let _ = self.engine.stop_voice(old);
+            self.active.remove(&old);
+        }
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(self.cfg.ambient_volume)
+            .with_looping(true)
+            .with_priority(PRIORITY_AMBIENT);
+        match self.start_voice(desc) {
+            Some(voice) => {
+                self.ambient_voice = Some(voice);
+                self.stats.ambient_started += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts a non-spatial UI one-shot.
+    pub fn play_ui(&mut self, name: &str) -> bool {
+        let Some(sound) = self.bank.sound(name) else {
+            self.stats.missing_sounds += 1;
+            return false;
+        };
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(self.cfg.ui_volume)
+            .with_priority(PRIORITY_UI);
+        if self.start_voice(desc).is_some() {
+            self.stats.ui_started += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts `desc` under the voice budget: when full, the lowest-priority
+    /// (oldest on ties) voice is stolen if its priority is strictly lower than
+    /// the new voice's; otherwise the new voice is rejected.
+    fn start_voice(&mut self, mut desc: VoiceDesc) -> Option<VoiceId> {
+        if self.cfg.max_voices == 0 {
+            self.stats.rejected += 1;
+            return None;
+        }
+        while self.active.len() >= self.cfg.max_voices {
+            let victim = self
+                .active
+                .iter()
+                .min_by(|a, b| {
+                    a.1.priority
+                        .cmp(&b.1.priority)
+                        .then(a.1.seq.cmp(&b.1.seq))
+                })
+                .map(|(id, v)| (*id, v.priority));
+            match victim {
+                Some((voice, priority)) if priority < desc.priority => {
+                    let _ = self.engine.stop_voice(voice);
+                    self.active.remove(&voice);
+                    if self.ambient_voice == Some(voice) {
+                        self.ambient_voice = None;
+                    }
+                    self.stats.stolen += 1;
+                }
+                _ => {
+                    self.stats.rejected += 1;
+                    return None;
+                }
+            }
+        }
+        let voice = self.voices.next();
+        desc.voice = voice;
+        match self.engine.play_voice(desc) {
+            Ok(()) => {
+                self.seq += 1;
+                self.active.insert(
+                    voice,
+                    ActiveVoice {
+                        priority: desc.priority,
+                        seq: self.seq,
+                    },
+                );
+                self.stats.voices_started += 1;
+                Some(voice)
+            }
+            Err(err) => {
+                log::debug!("sound: play_voice failed: {err}");
+                self.stats.rejected += 1;
+                None
+            }
+        }
+    }
+
+    /// Drains pending engine events and frees finished/rejected voice slots.
+    /// Returns the number of events processed.
+    pub fn poll_events(&mut self) -> usize {
+        let mut processed = 0;
+        while let Some(event) = self.engine.poll_event() {
+            processed += 1;
+            let (voice, finished) = match event {
+                AudioEvent::VoiceFinished { voice } => (voice, true),
+                AudioEvent::VoiceRejected { voice } => (voice, false),
+            };
+            if self.active.remove(&voice).is_some() {
+                if finished {
+                    self.stats.finished += 1;
+                } else {
+                    self.stats.rejected += 1;
+                }
+            }
+            if self.ambient_voice == Some(voice) {
+                self.ambient_voice = None;
+            }
+        }
+        processed
+    }
+
+    /// Number of voices currently tracked as active.
+    pub fn active_voices(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Cumulative director statistics.
+    pub fn stats(&self) -> SoundStats {
+        let mut stats = self.stats;
+        stats.voices_active = self.active.len();
+        stats
+    }
+
+    /// Stops every voice and shuts the audio engine down.
+    pub fn shutdown(&self) {
+        let _ = self.engine.stop_all();
+        self.engine.shutdown();
+    }
+}

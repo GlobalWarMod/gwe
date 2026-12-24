@@ -102,6 +102,9 @@ pub struct StaticStats {
     pub triangles: usize,
     pub batches: usize,
     pub visuals: usize,
+    /// `(spawn_id, visual id)` of every placed static visual (spawn order
+    /// per part): lets gameplay map `level.spawn` objects to cull records.
+    pub spawn_visuals: Vec<(u32, u32)>,
     pub collider_edges: usize,
     pub collider_triangles: usize,
     pub collider_vertices: usize,
@@ -769,6 +772,8 @@ struct PendingVisual {
     count: u32,
     aabb: [f32; 6],
     vtype: u8,
+    /// Owning `level.spawn` object (for the `spawn_id -> visual` map).
+    spawn_id: u32,
 }
 
 /// Appends visual bounds + draw record for one visual id if the level has a
@@ -954,6 +959,7 @@ fn append_spawn_statics(
                 count,
                 aabb,
                 vtype: model.vtype,
+                spawn_id: obj.spawn_id,
             });
             placed_vertices += vcount;
             placed_indices += part.indices.len();
@@ -1019,6 +1025,10 @@ fn append_spawn_statics(
             BoundsSource::OgfHeader,
         ) {
             stats.visuals += 1;
+            // The visual id just appended (== index of the new last bounds).
+            if let Some(vid) = bounds.visuals.last().map(|b| b.visual) {
+                stats.spawn_visuals.push((pv.spawn_id, vid));
+            }
         }
     }
 

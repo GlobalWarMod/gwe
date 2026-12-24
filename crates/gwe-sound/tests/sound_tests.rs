@@ -1,0 +1,496 @@
+//! Unit tests of `gwe-sound` on a mock [`AudioEngine`] that records commands.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use gwe_audio::{
+    AudioCommand, AudioEngine, AudioError, AudioEvent, BackendKind, CallbackStatsSnapshot,
+    Capabilities, DecodedAudio, DeviceInfo, ListenerPose, SoundId, VoiceDesc, VoiceId,
+};
+use gwe_sound::{
+    BankConfig, DirectorConfig, PlayerState, SimSnapshot, SoundBank, SoundDirector,
+    PRIORITY_AMBIENT, PRIORITY_SHOT, PRIORITY_STEP,
+};
+
+/// Test root with real GlobalWar `.ogg` files (tests are skipped when absent).
+const TEST_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+#[derive(Default)]
+struct MockInner {
+    commands: Vec<AudioCommand>,
+    events: VecDeque<AudioEvent>,
+    started: Vec<VoiceId>,
+}
+
+struct MockEngine {
+    info: DeviceInfo,
+    caps: Capabilities,
+    inner: Mutex<MockInner>,
+}
+
+impl MockEngine {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            info: DeviceInfo {
+                name: "mock".to_owned(),
+                sample_rate: 48_000,
+                channels: 2,
+                backend: BackendKind::Null,
+            },
+            caps: Capabilities {
+                max_voices: 32,
+                spatial: true,
+                resampling: true,
+            },
+            inner: Mutex::new(MockInner::default()),
+        })
+    }
+
+    fn voices(&self) -> Vec<VoiceDesc> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                AudioCommand::PlayVoice(d) => Some(*d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn stopped(&self) -> Vec<VoiceId> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                AudioCommand::StopVoice(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn listeners(&self) -> Vec<ListenerPose> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                AudioCommand::SetListener(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn master_volumes(&self) -> Vec<f32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                AudioCommand::SetMasterVolume(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn registered(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| matches!(c, AudioCommand::RegisterSound { .. }))
+            .count()
+    }
+
+    fn push_event(&self, event: AudioEvent) {
+        self.inner.lock().unwrap().events.push_back(event);
+    }
+
+    /// Simulates the audio thread finishing every started non-looping voice.
+    fn finish_started(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let started: Vec<VoiceId> = inner.started.drain(..).collect();
+        for voice in started {
+            inner.events.push_back(AudioEvent::VoiceFinished { voice });
+        }
+    }
+}
+
+impl AudioEngine for MockEngine {
+    fn device_info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    fn submit_sound(&self, sound: SoundId, audio: Arc<DecodedAudio>) -> Result<(), AudioError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .push(AudioCommand::RegisterSound { sound, audio });
+        Ok(())
+    }
+
+    fn unregister_sound(&self, sound: SoundId) -> Result<(), AudioError> {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .push(AudioCommand::UnregisterSound { sound });
+        Ok(())
+    }
+
+    fn send_command(&self, command: AudioCommand) -> Result<(), AudioError> {
+        let mut inner = self.inner.lock().unwrap();
+        if let AudioCommand::PlayVoice(desc) = &command {
+            inner.started.push(desc.voice);
+        }
+        inner.commands.push(command);
+        Ok(())
+    }
+
+    fn poll_event(&self) -> Option<AudioEvent> {
+        self.inner.lock().unwrap().events.pop_front()
+    }
+
+    fn stats(&self) -> CallbackStatsSnapshot {
+        CallbackStatsSnapshot::default()
+    }
+
+    fn shutdown(&self) {}
+}
+
+fn tone(seconds: f32) -> Arc<DecodedAudio> {
+    let rate = 48_000u32;
+    let frames = (rate as f32 * seconds) as usize;
+    Arc::new(DecodedAudio {
+        sample_rate: rate,
+        channels: 1,
+        samples: vec![0.1; frames],
+    })
+}
+
+fn bank_with(names: &[&str]) -> SoundBank {
+    let mut bank = SoundBank::new();
+    for name in names {
+        bank.register_decoded(name, tone(0.1));
+    }
+    bank.load(Path::new("."));
+    bank
+}
+
+fn listener() -> ListenerPose {
+    ListenerPose::default()
+}
+
+#[test]
+fn bank_loads_real_ogg_with_cache_and_reports_errors() {
+    let root = Path::new(TEST_ROOT);
+    if !root.join("gamedata/sounds/help_4.ogg").is_file() || !root.join("gamedata/sounds/help_6.ogg").is_file() {
+        eprintln!("skip: no test root ogg at {TEST_ROOT}");
+        return;
+    }
+    let mut bank = SoundBank::new();
+    bank.register("step_a", "gamedata/sounds/help_4.ogg");
+    bank.register("step_b", "gamedata/sounds/help_6.ogg");
+    bank.register("step_copy", "gamedata/sounds/help_4.ogg");
+    bank.register("missing", "gamedata/sounds/no_such_file_xyz.ogg");
+    let stats = bank.load(root);
+
+    assert_eq!(stats.sounds, 3, "three names loaded");
+    assert_eq!(stats.failed, 1, "missing file reported");
+    assert_eq!(bank.errors().len(), 1);
+    assert!(bank.errors()[0].contains("missing"));
+    assert!(stats.bytes > 0);
+    assert!(stats.load_ms >= 0.0);
+    assert!(stats.file_bytes > 0);
+
+    let id_a = bank.sound("step_a").expect("step_a id");
+    let id_b = bank.sound("step_b").expect("step_b id");
+    let id_copy = bank.sound("step_copy").expect("step_copy id");
+    let audio_a = bank.audio(id_a).expect("step_a audio");
+    let audio_b = bank.audio(id_b).expect("step_b audio");
+    let audio_copy = bank.audio(id_copy).expect("step_copy audio");
+    assert!(audio_a.sample_rate > 0 && audio_a.channels > 0);
+    assert!(audio_a.duration_secs() > 0.0);
+    assert!(!audio_b.is_empty());
+    // Path cache: the same file maps to the same shared buffer.
+    assert!(Arc::ptr_eq(audio_a, audio_copy), "same path shares the decoded buffer");
+    // Unique decoded memory: two files only.
+    let unique_bytes = (audio_a.samples.len() * 4 + audio_b.samples.len() * 4) as u64;
+    assert_eq!(stats.bytes, unique_bytes, "bytes count unique buffers");
+    assert!(bank.duration("step_a").unwrap() > 0.0);
+    assert!(bank.has("step_b") && !bank.has("missing"));
+}
+
+#[test]
+fn bank_rejects_oversized_and_over_budget_files() {
+    let root = Path::new(TEST_ROOT);
+    if !root.join("gamedata/sounds/help_4.ogg").is_file() {
+        eprintln!("skip: no test root ogg");
+        return;
+    }
+    // Per-file size limit.
+    let mut bank = SoundBank::with_config(BankConfig {
+        max_file_bytes: 100,
+        ..BankConfig::default()
+    });
+    bank.register("big", "gamedata/sounds/help_4.ogg");
+    let stats = bank.load(root);
+    assert_eq!(stats.sounds, 0);
+    assert_eq!(stats.failed, 1);
+    assert!(bank.errors()[0].contains("too large"), "errors: {:?}", bank.errors());
+
+    // Total decoded memory limit (one buffer is far larger than 8 bytes).
+    let mut bank = SoundBank::with_config(BankConfig {
+        max_total_pcm_bytes: 8,
+        ..BankConfig::default()
+    });
+    bank.register("first", "gamedata/sounds/help_4.ogg");
+    let stats = bank.load(root);
+    assert_eq!(stats.sounds, 0);
+    assert_eq!(stats.failed, 1);
+    assert!(bank.errors()[0].contains("memory limit"), "errors: {:?}", bank.errors());
+}
+
+#[test]
+fn director_submits_bank_and_missing_sounds_are_silent() {
+    let engine = MockEngine::new();
+    let mut bank = SoundBank::new();
+    bank.register_decoded("tone", tone(0.05));
+    bank.register("missing", "no/such/file.ogg");
+    let stats = bank.load(Path::new("."));
+    assert_eq!(stats.sounds, 1);
+    assert_eq!(stats.failed, 1);
+
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    assert_eq!(engine.registered(), 1, "bank buffers submitted on creation");
+
+    // Empty roles are silent and counted, never a panic.
+    assert!(!director.play_footstep(3.0));
+    assert!(!director.play_shot(None, 0.3));
+    assert!(!director.play_ambient("ambient"));
+    assert!(!director.play_ui("click"));
+    assert_eq!(director.stats().missing_sounds, 4);
+    assert_eq!(director.active_voices(), 0);
+    assert!(engine.voices().is_empty());
+}
+
+#[test]
+fn footsteps_follow_player_speed_and_ground() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["footstep_a", "footstep_b"]);
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    let mut state = PlayerState {
+        position: [1.0, 0.0, 2.0],
+        velocity: [0.0, 0.0, 0.0],
+        grounded: true,
+        yaw: 0.0,
+        pitch: 0.0,
+        eye_height: 1.7,
+    };
+    let dt = 1.0 / 60.0;
+    let tick = |director: &mut SoundDirector, state: &PlayerState, frames: usize, engine: &MockEngine| {
+        for _ in 0..frames {
+            director.update(dt, state.listener_pose(), Some(state), None);
+            engine.finish_started();
+        }
+    };
+
+    // Standing 2 s: silent.
+    tick(&mut director, &state, 120, &engine);
+    assert_eq!(director.stats().footsteps, 0, "standing makes no steps");
+
+    // Walking 4 s at 3 m/s (~2 steps/s: interval 0.5 s).
+    state.velocity = [3.0, 0.0, 0.0];
+    tick(&mut director, &state, 240, &engine);
+    let walk = director.stats().footsteps;
+    assert!((walk as i64 - 8).abs() <= 1, "walking steps in 4 s = {walk}");
+
+    // Airborne: no steps.
+    state.grounded = false;
+    tick(&mut director, &state, 60, &engine);
+    assert_eq!(director.stats().footsteps, walk, "airborne is silent");
+
+    // Running 4 s at 5.5 m/s: visibly more frequent than walking.
+    state.grounded = true;
+    state.velocity = [5.5, 0.0, 0.0];
+    tick(&mut director, &state, 240, &engine);
+    let run = director.stats().footsteps - walk;
+    assert!(run > walk, "run steps {run} > walk steps {walk}");
+    assert!(run >= 10, "running steps in 4 s = {run}");
+
+    // Both footstep variants are used (round-robin).
+    let used: HashSet<SoundId> = engine.voices().iter().map(|v| v.sound).collect();
+    assert_eq!(used.len(), 2, "both footstep variants played");
+    // Footsteps are non-spatial, step priority.
+    for voice in engine.voices() {
+        assert!(!voice.spatial);
+        assert_eq!(voice.priority, PRIORITY_STEP);
+        assert!(voice.volume > 0.0 && voice.volume <= 1.0);
+    }
+    assert_eq!(director.stats().footsteps, walk + run);
+}
+
+#[test]
+fn ambient_is_stolen_by_higher_priority_and_shots_are_budgeted() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["ambient", "shot", "footstep_a"]);
+    let cfg = DirectorConfig {
+        max_voices: 2,
+        ..DirectorConfig::default()
+    };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    assert!(director.play_ambient("ambient"));
+    let ambient_voice = engine.voices()[0].voice;
+    assert!(engine.voices()[0].looping);
+    assert_eq!(engine.voices()[0].priority, PRIORITY_AMBIENT);
+
+    // 5 sim shots in one update: only 2 started, 3 dropped by the budget.
+    director.update(
+        1.0 / 60.0,
+        listener(),
+        None,
+        Some(SimSnapshot { shots: 5 }),
+    );
+    let stats = director.stats();
+    assert_eq!(stats.shots, 2, "per-update shot budget");
+    assert_eq!(stats.shots_dropped, 3);
+    assert_eq!(stats.stolen, 1, "ambient voice stolen by the first shot");
+    assert!(engine.stopped().contains(&ambient_voice), "ambient stopped");
+    assert_eq!(director.active_voices(), 2, "voice budget respected");
+
+    // No new shots while the counter does not move (spam protection).
+    director.update(
+        1.0 / 60.0,
+        listener(),
+        None,
+        Some(SimSnapshot { shots: 5 }),
+    );
+    assert_eq!(director.stats().shots, 2);
+
+    // Non-spatial NPC shots: quiet, panned, shot priority.
+    let shots: Vec<VoiceDesc> = engine
+        .voices()
+        .into_iter()
+        .filter(|v| v.priority == PRIORITY_SHOT)
+        .collect();
+    assert_eq!(shots.len(), 2);
+    for shot in &shots {
+        assert!(!shot.spatial);
+        assert!(shot.pan.abs() <= 0.5 && shot.pan != 0.0);
+        assert_eq!(shot.volume, DirectorConfig::default().shot_volume);
+    }
+    assert_ne!(shots[0].pan, shots[1].pan, "pan alternates");
+}
+
+#[test]
+fn voice_budget_rejects_equal_or_higher_priority_and_events_free_slots() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["footstep_a", "shot"]);
+    let cfg = DirectorConfig {
+        max_voices: 1,
+        ..DirectorConfig::default()
+    };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    assert!(director.play_footstep(3.0));
+    assert_eq!(director.active_voices(), 1);
+    // A shot (lower priority than a step) cannot steal the step.
+    assert!(!director.play_shot(None, 0.3));
+    assert_eq!(director.stats().shots, 0);
+    assert_eq!(director.stats().rejected, 1);
+    assert!(engine.stopped().is_empty());
+
+    // VoiceFinished releases the slot.
+    let voice = engine.voices()[0].voice;
+    engine.push_event(AudioEvent::VoiceFinished { voice });
+    assert_eq!(director.poll_events(), 1);
+    assert_eq!(director.active_voices(), 0);
+    assert_eq!(director.stats().finished, 1);
+
+    // Spatial shot after the slot is free: attenuated from the shooter.
+    assert!(director.play_shot(Some([12.0, 3.0, -4.0]), 0.4));
+    let last = *engine.voices().last().unwrap();
+    assert!(last.spatial);
+    assert_eq!(last.position, [12.0, 3.0, -4.0]);
+    assert_eq!(last.attenuation.max_distance, DirectorConfig::default().max_shot_distance);
+    assert_eq!(last.priority, PRIORITY_SHOT);
+    assert_eq!(last.volume, 0.4);
+    assert_eq!(director.stats().shots, 1);
+
+    // VoiceRejected also frees a tracked voice.
+    engine.push_event(AudioEvent::VoiceRejected { voice: last.voice });
+    director.poll_events();
+    assert_eq!(director.active_voices(), 0);
+    assert_eq!(director.stats().rejected, 2);
+}
+
+#[test]
+fn listener_follows_player_camera_and_master_volume_is_sent() {
+    let state = PlayerState {
+        position: [10.0, 2.0, -5.0],
+        velocity: [0.0, 0.0, 0.0],
+        grounded: true,
+        yaw: 0.0,
+        pitch: 0.0,
+        eye_height: 1.7,
+    };
+    let pose = state.listener_pose();
+    assert!((pose.position[0] - 10.0).abs() < 1e-6);
+    assert!((pose.position[1] - 3.7).abs() < 1e-6);
+    assert!((pose.position[2] + 5.0).abs() < 1e-6);
+    // yaw = 0 looks down -Z.
+    assert!((pose.forward[0]).abs() < 1e-6);
+    assert!((pose.forward[1]).abs() < 1e-6);
+    assert!((pose.forward[2] + 1.0).abs() < 1e-6);
+
+    // yaw = +90 deg looks down -X (GlobalWar convention).
+    let mut turned = state;
+    turned.yaw = std::f32::consts::FRAC_PI_2;
+    let pose = turned.listener_pose();
+    assert!((pose.forward[0] + 1.0).abs() < 1e-5, "forward = {:?}", pose.forward);
+    assert!(pose.forward[1].abs() < 1e-5);
+    assert!(pose.forward[2].abs() < 1e-5);
+
+    // pitch > 0 looks up.
+    let mut up = state;
+    up.pitch = (30.0f32).to_radians();
+    let fwd = up.listener_pose().forward;
+    assert!((fwd[1] - 0.5).abs() < 1e-3, "forward.y = {}", fwd[1]);
+
+    let engine = MockEngine::new();
+    let bank = bank_with(&["shot"]);
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    director.update(1.0 / 60.0, pose, Some(&turned), None);
+    let sent = engine.listeners();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0], pose);
+    // Unchanged pose is not re-sent.
+    director.update(1.0 / 60.0, pose, Some(&turned), None);
+    assert_eq!(engine.listeners().len(), 1);
+
+    director.set_master_volume(0.5);
+    assert_eq!(engine.master_volumes(), vec![0.5]);
+    director.set_master_volume(0.0);
+    assert_eq!(engine.master_volumes(), vec![0.5, 0.0]);
+}
+
+#[test]
+fn default_director_config_limits() {
+    let cfg = DirectorConfig::default();
+    assert_eq!(cfg.max_voices, 32);
+    assert!(cfg.step_walk_interval > cfg.step_run_interval);
+    assert!(cfg.step_min_speed < cfg.step_run_speed);
+    assert!(cfg.max_shots_per_update >= 1);
+    assert!(PRIORITY_STEP > PRIORITY_AMBIENT && PRIORITY_SHOT > PRIORITY_AMBIENT);
+}

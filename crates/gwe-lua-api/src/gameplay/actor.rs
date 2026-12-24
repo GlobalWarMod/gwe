@@ -1,0 +1,340 @@
+//! `gwe.actor.*` — live actor vitals (`hp`, `stamina`, `ammo`, `money`).
+//!
+//! | Lua | Meaning |
+//! |---|---|
+//! | `gwe.actor.state()` | `{ hp, max_hp, stamina, max_stamina, ammo, max_ammo, money }` |
+//! | `gwe.actor.apply_damage(amount)` | subtracts hp, dispatches `player_damaged { damage, hp, max_hp }`, returns the same table |
+//! | `gwe.actor.heal(amount)` | adds hp (clamped to `max_hp`), returns the new hp |
+//! | `gwe.actor.set_hp(hp)` / `set_stamina(s)` / `set_ammo(n)` | clamps + stores, returns the stored value |
+//! | `gwe.actor.reload_ammo()` | sets `ammo = max_ammo`, returns it |
+//! | `gwe.actor.set_money(n)` | sets the shared inventory wallet, dispatches `money_changed { money }` |
+//!
+//! `money` is not stored in [`ActorState`]: it always reads the shared
+//! inventory wallet (`gwe.inventory.money()`), so both APIs agree.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
+
+use crate::error::LuaApiError;
+
+use super::inventory::SharedInventory;
+use super::{native, table};
+
+/// Actor vitals (health / stamina / ammunition).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorState {
+    /// Current health points (`0..=max_hp`).
+    pub hp: f32,
+    /// Maximum health points (`> 0`).
+    pub max_hp: f32,
+    /// Current stamina (`0..=max_stamina`).
+    pub stamina: f32,
+    /// Maximum stamina (`> 0`).
+    pub max_stamina: f32,
+    /// Loaded rounds.
+    pub ammo: u32,
+    /// Magazine capacity.
+    pub max_ammo: u32,
+}
+
+impl Default for ActorState {
+    fn default() -> Self {
+        Self {
+            hp: 100.0,
+            max_hp: 100.0,
+            stamina: 100.0,
+            max_stamina: 100.0,
+            ammo: 0,
+            max_ammo: 30,
+        }
+    }
+}
+
+impl ActorState {
+    /// Applies `amount` damage (negative values are ignored); returns the
+    /// damage actually dealt.
+    pub fn apply_damage(&mut self, amount: f32) -> f32 {
+        let amount = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
+        let before = self.hp;
+        self.hp = (self.hp - amount).clamp(0.0, self.max_hp.max(1.0));
+        (before - self.hp).max(0.0)
+    }
+
+    /// Heals `amount` (negative values are ignored); returns the new hp.
+    pub fn heal(&mut self, amount: f32) -> f32 {
+        let amount = if amount.is_finite() { amount.max(0.0) } else { 0.0 };
+        self.hp = (self.hp + amount).clamp(0.0, self.max_hp.max(1.0));
+        self.hp
+    }
+
+    /// Sets hp (clamped to `0..=max_hp`); returns the stored value.
+    pub fn set_hp(&mut self, hp: f32) -> f32 {
+        let hp = if hp.is_finite() { hp } else { 0.0 };
+        self.hp = hp.clamp(0.0, self.max_hp.max(1.0));
+        self.hp
+    }
+
+    /// Sets stamina (clamped to `0..=max_stamina`); returns the stored value.
+    pub fn set_stamina(&mut self, stamina: f32) -> f32 {
+        let stamina = if stamina.is_finite() { stamina } else { 0.0 };
+        self.stamina = stamina.clamp(0.0, self.max_stamina.max(1.0));
+        self.stamina
+    }
+
+    /// Sets the loaded ammo (clamped to `max_ammo`); returns the stored value.
+    pub fn set_ammo(&mut self, ammo: u32) -> u32 {
+        self.ammo = ammo.min(self.max_ammo);
+        self.ammo
+    }
+
+    /// Refills the magazine; returns the stored ammo.
+    pub fn reload_ammo(&mut self) -> u32 {
+        self.ammo = self.max_ammo;
+        self.ammo
+    }
+}
+
+/// Snapshot of [`SharedActor`] combined with the inventory wallet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorSnapshot {
+    /// Current health.
+    pub hp: f32,
+    /// Maximum health.
+    pub max_hp: f32,
+    /// Current stamina.
+    pub stamina: f32,
+    /// Maximum stamina.
+    pub max_stamina: f32,
+    /// Loaded rounds.
+    pub ammo: u32,
+    /// Magazine capacity.
+    pub max_ammo: u32,
+    /// Wallet balance (from the shared inventory).
+    pub money: i64,
+}
+
+/// Live actor state shared between the application and the Lua `gwe.actor.*`
+/// API; the wallet (`money`) is the shared inventory's.
+#[derive(Clone, Debug)]
+pub struct SharedActor {
+    state: Arc<Mutex<ActorState>>,
+    inventory: SharedInventory,
+}
+
+impl Default for SharedActor {
+    fn default() -> Self {
+        Self::new(ActorState::default(), SharedInventory::empty())
+    }
+}
+
+impl SharedActor {
+    /// Wraps actor vitals + the wallet inventory.
+    pub fn new(state: ActorState, inventory: SharedInventory) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            inventory,
+        }
+    }
+
+    /// Shared inventory used for the wallet (`money`).
+    pub fn inventory(&self) -> &SharedInventory {
+        &self.inventory
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ActorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Current vitals + wallet snapshot.
+    pub fn snapshot(&self) -> ActorSnapshot {
+        let s = self.lock();
+        ActorSnapshot {
+            hp: s.hp,
+            max_hp: s.max_hp,
+            stamina: s.stamina,
+            max_stamina: s.max_stamina,
+            ammo: s.ammo,
+            max_ammo: s.max_ammo,
+            money: self.inventory.money(),
+        }
+    }
+
+    /// Applies damage; returns `(dealt, hp, max_hp)`.
+    pub fn apply_damage(&self, amount: f32) -> (f32, f32, f32) {
+        let mut s = self.lock();
+        let dealt = s.apply_damage(amount);
+        (dealt, s.hp, s.max_hp)
+    }
+
+    /// Heals; returns the new hp.
+    pub fn heal(&self, amount: f32) -> f32 {
+        self.lock().heal(amount)
+    }
+
+    /// Sets hp (clamped); returns the stored value.
+    pub fn set_hp(&self, hp: f32) -> f32 {
+        self.lock().set_hp(hp)
+    }
+
+    /// Sets stamina (clamped); returns the stored value.
+    pub fn set_stamina(&self, stamina: f32) -> f32 {
+        self.lock().set_stamina(stamina)
+    }
+
+    /// Sets loaded ammo (clamped); returns the stored value.
+    pub fn set_ammo(&self, ammo: u32) -> u32 {
+        self.lock().set_ammo(ammo)
+    }
+
+    /// Refills the magazine; returns the stored ammo.
+    pub fn reload_ammo(&self) -> u32 {
+        self.lock().reload_ammo()
+    }
+}
+
+fn wrap<F>(host: &Arc<dyn ScriptHost>, name: &str, f: F) -> Result<(), LuaApiError>
+where
+    F: Fn(&[ScriptValue]) -> ScriptResult<ScriptValue> + Send + Sync + 'static,
+{
+    let native: NativeFn = native(f);
+    host.register_fn(name, native)?;
+    Ok(())
+}
+
+fn number_arg(args: &[ScriptValue], what: &str) -> ScriptResult<f32> {
+    match args.first() {
+        Some(ScriptValue::Number(n)) if n.is_finite() => Ok(*n as f32),
+        Some(ScriptValue::Int(n)) => Ok(*n as f32),
+        _ => Err(ScriptError::native(format!(
+            "gwe.actor.{what}: expected a number"
+        ))),
+    }
+}
+
+fn count_arg(args: &[ScriptValue], what: &str) -> ScriptResult<u32> {
+    match args.first() {
+        Some(ScriptValue::Int(n)) if *n >= 0 => u32::try_from(*n)
+            .map_err(|_| ScriptError::native(format!("gwe.actor.{what}: number out of range"))),
+        Some(ScriptValue::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+            Ok(*n as u32)
+        }
+        _ => Err(ScriptError::native(format!(
+            "gwe.actor.{what}: expected a non-negative integer"
+        ))),
+    }
+}
+
+pub(crate) fn register(
+    host: &Arc<dyn ScriptHost>,
+    actor: &SharedActor,
+) -> Result<(), LuaApiError> {
+    let state_actor = actor.clone();
+    wrap(host, "gwe.actor._state", move |_args| {
+        let s = state_actor.snapshot();
+        Ok(table(vec![
+            ("hp", ScriptValue::Number(f64::from(s.hp))),
+            ("max_hp", ScriptValue::Number(f64::from(s.max_hp))),
+            ("stamina", ScriptValue::Number(f64::from(s.stamina))),
+            ("max_stamina", ScriptValue::Number(f64::from(s.max_stamina))),
+            ("ammo", ScriptValue::Int(i64::from(s.ammo))),
+            ("max_ammo", ScriptValue::Int(i64::from(s.max_ammo))),
+            ("money", ScriptValue::Int(s.money)),
+        ]))
+    })?;
+
+    let damage_actor = actor.clone();
+    wrap(host, "gwe.actor._apply_damage", move |args| {
+        let amount = number_arg(args, "apply_damage")?;
+        let (dealt, hp, max_hp) = damage_actor.apply_damage(amount);
+        Ok(table(vec![
+            ("damage", ScriptValue::Number(f64::from(dealt))),
+            ("hp", ScriptValue::Number(f64::from(hp))),
+            ("max_hp", ScriptValue::Number(f64::from(max_hp))),
+        ]))
+    })?;
+
+    let heal_actor = actor.clone();
+    wrap(host, "gwe.actor._heal", move |args| {
+        let amount = number_arg(args, "heal")?;
+        Ok(ScriptValue::Number(f64::from(heal_actor.heal(amount))))
+    })?;
+
+    let hp_actor = actor.clone();
+    wrap(host, "gwe.actor._set_hp", move |args| {
+        let hp = number_arg(args, "set_hp")?;
+        Ok(ScriptValue::Number(f64::from(hp_actor.set_hp(hp))))
+    })?;
+
+    let stamina_actor = actor.clone();
+    wrap(host, "gwe.actor._set_stamina", move |args| {
+        let stamina = number_arg(args, "set_stamina")?;
+        Ok(ScriptValue::Number(f64::from(
+            stamina_actor.set_stamina(stamina),
+        )))
+    })?;
+
+    let ammo_actor = actor.clone();
+    wrap(host, "gwe.actor._set_ammo", move |args| {
+        let ammo = count_arg(args, "set_ammo")?;
+        Ok(ScriptValue::Int(i64::from(ammo_actor.set_ammo(ammo))))
+    })?;
+
+    let reload_actor = actor.clone();
+    wrap(host, "gwe.actor._reload_ammo", move |_args| {
+        Ok(ScriptValue::Int(i64::from(reload_actor.reload_ammo())))
+    })?;
+
+    Ok(())
+}
+
+/// Lua prelude of `gwe.actor.*` (evaluated once when the VM opens).
+pub(crate) const ACTOR_PRELUDE: &str = r#"
+gwe = gwe or {}
+gwe.actor = gwe.actor or {}
+
+local actor = gwe.actor
+
+function actor.state()
+    return actor._state()
+end
+
+function actor.apply_damage(amount)
+    local res = actor._apply_damage(amount)
+    if res and res.damage > 0 then
+        gwe.events._dispatch("player_damaged", res)
+    end
+    return res
+end
+
+function actor.heal(amount)
+    return actor._heal(amount)
+end
+
+function actor.set_hp(hp)
+    return actor._set_hp(hp)
+end
+
+function actor.set_stamina(stamina)
+    return actor._set_stamina(stamina)
+end
+
+function actor.set_ammo(n)
+    return actor._set_ammo(n)
+end
+
+function actor.reload_ammo()
+    return actor._reload_ammo()
+end
+
+function actor.set_money(n)
+    local res = gwe.inventory._set_money(n)
+    if type(res) == "table" and res.ok then
+        gwe.events._dispatch("money_changed", { money = res.money })
+        return res.money
+    end
+    return nil, (type(res) == "table" and res.err) or "gwe.actor.set_money failed"
+end
+"#;

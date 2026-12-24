@@ -1,0 +1,167 @@
+//! `gwe-items` integration tests: real configs + inventory + spawn items.
+
+use std::path::Path;
+
+use gwe_items::{ItemKind, ItemRegistry, Inventory};
+
+const ROOT: &str = r"D:\Games\GlobalWarRust";
+
+#[test]
+fn real_configs_registry_loads_items_weapons_ammo_outfits() {
+    if !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    let s = reg.stats();
+    eprintln!(
+        "items: {} definitions (weapons {}, ammo {}, items {}, outfits {}, other {}), {} files, {} sections scanned, {} warnings, {:.1} ms",
+        s.total,
+        s.weapons,
+        s.ammo,
+        s.items,
+        s.outfits,
+        s.other,
+        s.files_loaded,
+        s.sections_scanned,
+        s.warnings,
+        s.load_ms
+    );
+    assert!(s.total > 500, "definitions: {}", s.total);
+    assert!(s.weapons > 50, "weapons: {}", s.weapons);
+    assert!(s.ammo > 30, "ammo: {}", s.ammo);
+    assert!(s.items > 20, "items: {}", s.items);
+    assert!(s.outfits > 5, "outfits: {}", s.outfits);
+    // Real definitions resolve with parsed fields.
+    let pm = reg.get("wpn_pm_bas").expect("wpn_pm_bas");
+    assert_eq!(pm.kind, ItemKind::Weapon);
+    assert_eq!(pm.name_id, "st_wpn_pm_bas");
+    assert!((pm.weight - 0.73).abs() < 1e-4, "weight {}", pm.weight);
+    assert_eq!(pm.cost, 5635);
+    assert!(pm.visual.as_deref().unwrap_or("").contains("wpn_pm"));
+    let ws = pm.weapon.as_ref().expect("weapon stats");
+    assert_eq!(ws.rpm, Some(315.0));
+    assert_eq!(ws.mag_size, Some(8));
+    assert!(ws.ammo_class.iter().any(|a| a == "ammo_9x18_fmj"));
+    let ammo = reg.get("ammo_9x18_fmj").expect("ammo_9x18_fmj");
+    assert_eq!(ammo.kind, ItemKind::Ammo);
+    assert_eq!(ammo.cost, 660);
+    assert!((ammo.weight - 0.5).abs() < 1e-4);
+    let bread = reg.get("bread").expect("bread");
+    assert_eq!(bread.kind, ItemKind::Item);
+    assert!((bread.weight - 0.3).abs() < 1e-4);
+    assert_eq!(bread.cost, 165);
+    // Case-insensitive lookup.
+    assert!(reg.get("WPN_PM_BAS").is_some());
+    assert!(reg.get("__no_such_item__").is_none());
+    assert!(!reg.sections().is_empty());
+}
+
+#[test]
+fn missing_root_yields_empty_registry_without_panic() {
+    let reg = ItemRegistry::load(Path::new(r"Z:\definitely\not\here\gwe"));
+    assert!(reg.is_empty());
+    assert_eq!(reg.len(), 0);
+    assert!(!reg.warnings().is_empty());
+}
+
+#[test]
+fn inventory_add_remove_weight_and_money() {
+    if !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    let mut inv = Inventory::new();
+    assert!(inv.is_empty());
+    assert_eq!(inv.add("bread", 2), 2);
+    assert_eq!(inv.add("BREAD", 1), 3, "stack grows case-insensitively");
+    assert_eq!(inv.count("bread"), 3);
+    let weight = inv.total_weight(&reg);
+    assert!((weight - 0.9).abs() < 1e-3, "3 x 0.3 kg = {weight}");
+    assert!(inv.remove("bread", 2));
+    assert_eq!(inv.count("bread"), 1);
+    assert!(!inv.remove("bread", 5), "cannot remove more than held");
+    assert!(!inv.remove("medkit", 1), "absent section");
+    assert_eq!(inv.count("bread"), 1);
+    assert!(inv.remove("bread", 1));
+    assert!(inv.is_empty());
+    assert_eq!(inv.add("unknown_section", 4), 4);
+    assert_eq!(inv.list(), vec![("unknown_section".to_owned(), 4)]);
+    assert_eq!(inv.total_weight(&reg), 0.0);
+
+    assert_eq!(inv.money(), 0);
+    assert_eq!(inv.add_money(1500), 1500);
+    assert_eq!(inv.money(), 1500);
+    assert!(inv.spend_money(500));
+    assert_eq!(inv.money(), 1000);
+    assert!(!inv.spend_money(5000), "insufficient funds");
+    assert!(!inv.spend_money(-10), "negative spend refused");
+    assert_eq!(inv.money(), 1000);
+    assert_eq!(inv.set_money(-5), 0);
+    assert_eq!(inv.add_money(-50), 0, "never negative");
+}
+
+#[test]
+fn items_from_spawn_filters_item_sections_only() {
+    use gwe_alife::spawn::SpawnObject;
+    use gwe_items::items_from_spawn;
+
+    if !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root {ROOT}");
+        return;
+    }
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    let obj = |spawn_id: u32, section: &str, pos: [f32; 3]| SpawnObject {
+        spawn_id,
+        id: 0,
+        parent: 0,
+        section: section.to_owned(),
+        name: String::new(),
+        position: pos,
+        angle: [0.0; 3],
+        respawn_time: 0,
+        flags: 0,
+        version: 0,
+    };
+    let objects = vec![
+        obj(1, "bread", [1.0, 2.0, 3.0]),
+        obj(2, "stalker", [4.0, 5.0, 6.0]),
+        obj(3, "ammo_9x18_fmj", [7.0, 8.0, 9.0]),
+        obj(4, "zone_radioactive", [0.0; 3]),
+    ];
+    let items = items_from_spawn(&objects, &reg);
+    let sections: Vec<&str> = items.iter().map(|i| i.section.as_str()).collect();
+    assert_eq!(sections, vec!["bread", "ammo_9x18_fmj"]);
+    assert_eq!(items[0].spawn_id, 1);
+    assert_eq!(items[0].position, [1.0, 2.0, 3.0]);
+    assert_eq!(items[0].count, 1);
+    assert!(items[0].visual_index.is_none());
+    assert!(!items[0].taken);
+}
+
+#[test]
+fn real_labx8_spawn_has_item_objects() {
+    use gwe_alife::spawn::SpawnFile;
+    use gwe_items::items_from_spawn;
+
+    let path = Path::new(ROOT).join("gamedata/levels/labx8/level.spawn");
+    if !path.is_file() || !Path::new(ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no test root/level");
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read level.spawn");
+    let spawn = SpawnFile::parse_level_spawn(&bytes).expect("parse level.spawn");
+    let reg = ItemRegistry::load(Path::new(ROOT));
+    let items = items_from_spawn(&spawn.objects, &reg);
+    eprintln!(
+        "labx8: {} spawn objects, {} item spawns",
+        spawn.objects.len(),
+        items.len()
+    );
+    assert!(!spawn.objects.is_empty());
+    // Every item section resolves to a registry entry.
+    for item in &items {
+        assert!(reg.get(&item.section).is_some(), "{}", item.section);
+    }
+}

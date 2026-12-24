@@ -46,6 +46,10 @@ pub struct LevelAssets {
     /// Sector / portal graph of the `level` sector table (portal culling,
     /// `cull.rs`); empty (`Default`) for the VB/IB pairing fallback.
     pub sectors: SectorGraph,
+    /// `(spawn_id, visual id)` of every placeable spawn object that got static
+    /// geometry records (statics pass): lets gameplay hide picked-up items by
+    /// visual id.
+    pub static_visuals: Vec<(u32, u32)>,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
@@ -1882,6 +1886,7 @@ pub fn load_with_options(
         visuals: visual_draws,
         bounds,
         sectors,
+        static_visuals: statics_stats.spawn_visuals,
         focus,
         report,
     })

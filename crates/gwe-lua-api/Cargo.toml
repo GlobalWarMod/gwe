@@ -8,6 +8,7 @@ description = "GWE Lua API v0: mod-facing facade over gwe-script/gwe-script-lua 
 [dependencies]
 gwe-assets = { path = "../gwe-assets" }
 gwe-input = { path = "../gwe-input" }
+gwe-items = { path = "../gwe-items" }
 gwe-profiler = { path = "../gwe-profiler" }
 gwe-script = { path = "../gwe-script" }
 gwe-script-lua = { path = "../gwe-script-lua" }

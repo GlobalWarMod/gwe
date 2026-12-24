@@ -41,7 +41,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gwe_lua_api::{LuaApi, LuaApiConfig, UiActionResult};
+use gwe_lua_api::{
+    ActorSnapshot, EventValue, LuaApi, LuaApiConfig, SharedActor, SharedInventory, SharedItems,
+    UiActionResult,
+};
 use gwe_render::{Renderer, UiBatch, UiClip, UiFrame, UiVertex, WorldTexture};
 use gwe_ui::{FontBook, TextShaper, UiDrawList, UiEvent};
 
@@ -169,6 +172,25 @@ impl LuaUiApp {
         lang: &str,
         input: gwe_lua_api::SharedInput,
     ) -> Result<Self, String> {
+        let items = SharedItems::empty();
+        let inventory = SharedInventory::empty();
+        let actor = SharedActor::new(Default::default(), inventory.clone());
+        Self::load_with_gameplay(root, module, screen, lang, input, items, inventory, actor)
+    }
+
+    /// Same as [`LuaUiApp::load_with_input`] plus the live gameplay handles
+    /// shared with `gwe.items.*` / `gwe.inventory.*` / `gwe.actor.*`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_gameplay(
+        root: &str,
+        module: &str,
+        screen: Option<&str>,
+        lang: &str,
+        input: gwe_lua_api::SharedInput,
+        items: SharedItems,
+        inventory: SharedInventory,
+        actor: SharedActor,
+    ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("ui_lua/load");
         let root_path = Path::new(root);
         let gamedata = gwe_ui_xray::normalize_gamedata_root(root_path);
@@ -193,7 +215,12 @@ impl LuaUiApp {
         let t_open = Instant::now();
         let api = LuaApi::open(
             root_path,
-            LuaApiConfig::new().with_lang(lang).with_input(input),
+            LuaApiConfig::new()
+                .with_lang(lang)
+                .with_input(input)
+                .with_items(items)
+                .with_inventory(inventory.clone())
+                .with_actor(actor),
         )
             .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
@@ -538,6 +565,32 @@ impl LuaUiApp {
         self.api.input().poll_capture()
     }
 
+
+    /// Dispatches one named gameplay event to the mod's `gwe.events.on(name,
+    /// fn)` handlers (`item_picked`, `player_damaged`, `money_changed`, ...).
+    /// Returns the number of handlers invoked (`0` when none subscribed).
+    pub fn emit_event(&mut self, name: &str, fields: &[(&str, EventValue)]) -> usize {
+        match self.api.emit_named(name, fields) {
+            Ok(count) => count,
+            Err(e) => {
+                log::warn!(target: "ui_lua", "emit event '{name}' failed: {e}");
+                0
+            }
+        }
+    }
+
+    /// Evaluates a Lua chunk in the VM (host-driven scripts / self tests).
+    pub fn eval_lua(&mut self, source: &str) -> Result<(), String> {
+        self.api
+            .eval(source)
+            .map(|_| ())
+            .map_err(|e| format!("eval failed: {e}"))
+    }
+
+    /// Current actor vitals + wallet snapshot (`gwe.actor.state()` from Rust).
+    pub fn actor_snapshot(&self) -> ActorSnapshot {
+        self.api.actor().snapshot()
+    }
     /// Pushes a `sim_tick` event to Lua and drains the VM (`--sim`).
     pub fn push_sim_tick(&self, tick: u64) {
         let _z = gwe_profiler::zone!("ui_lua/sim_tick");

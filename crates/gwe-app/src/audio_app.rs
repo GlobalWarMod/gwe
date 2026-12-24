@@ -1,0 +1,313 @@
+//! Application-level sound of the windowed app.
+//!
+//! [`AudioApp`] owns the `cpal`/symphonia backend (`gwe-audio-cpal`), the sound
+//! bank built from [`Config::root`]'s `gamedata/sounds` (`gwe-sound`) and the
+//! per-frame [`SoundDirector`] update:
+//!
+//! * listener pose from the player camera (`PlayerSystem`: feet + eye height,
+//!   look direction of `yaw`/`pitch`);
+//! * footsteps driven by the player horizontal speed and ground contact;
+//! * NPC combat shots from the `--sim --combat` shot counter;
+//! * one looping ambient sound for the level.
+//!
+//! Missing audio hardware is not an error: `CpalAudio::start` falls back to the
+//! null backend (logged) and a start failure only logs a warning — the app
+//! keeps running silently.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gwe_audio::{AudioEngine, ListenerPose};
+use gwe_audio_cpal::{AudioConfig, CpalAudio};
+use gwe_sound::{
+    BankConfig, DirectorConfig, PlayerState, SimSnapshot, SoundBank, SoundDirector,
+};
+
+use crate::player::PlayerSystem;
+
+/// Maximum number of simultaneous voices (matches the audio engine budget).
+pub const MAX_VOICES: usize = 32;
+
+/// Sounds larger than this are skipped (keeps huge ambient tracks out of the
+/// start-up decode).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound of decoded PCM memory kept in the bank.
+const MAX_TOTAL_PCM_BYTES: usize = 64 * 1024 * 1024;
+
+/// Logical sound role -> candidate files relative to the game root. The first
+/// existing file wins: full GlobalWar data first, then the light test root
+/// (`D:\Games\GlobalWarRust`) placeholder files.
+const ROLE_CANDIDATES: &[(&str, &[&str])] = &[
+    (
+        "footstep_a",
+        &[
+            "gamedata/sounds/material/human/step/asphalt1.ogg",
+            "gamedata/sounds/help_4.ogg",
+        ],
+    ),
+    (
+        "footstep_b",
+        &[
+            "gamedata/sounds/material/human/step/asphalt2.ogg",
+            "gamedata/sounds/help_6.ogg",
+        ],
+    ),
+    (
+        "shot",
+        &[
+            "gamedata/sounds/weapons/ak/ak_shoot1.ogg",
+            "gamedata/sounds/real/attack_3.ogg",
+        ],
+    ),
+    (
+        "ambient",
+        &[
+            "gamedata/sounds/ambient/background/marsh_bkg_1.ogg",
+            "gamedata/sounds/intro_music_1.ogg",
+        ],
+    ),
+];
+
+/// Player snapshot for the sound director, taken from the play-mode system.
+pub fn player_state(player: &PlayerSystem) -> PlayerState {
+    let p = &player.controller.player;
+    PlayerState {
+        position: [p.position.x, p.position.y, p.position.z],
+        velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
+        grounded: p.grounded,
+        yaw: p.yaw,
+        pitch: p.pitch,
+        eye_height: player.controller.cfg.eye_height,
+    }
+}
+
+/// Running sound of the app: engine + bank + director.
+pub struct AudioApp {
+    director: SoundDirector,
+    listener: ListenerPose,
+    /// Chosen role -> file lines (logged at start, repeated in the summary).
+    role_lines: Vec<String>,
+    fallback: bool,
+    device_name: String,
+    backend: String,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioApp {
+    /// Starts the audio engine and loads the sound bank. Returns `None` when
+    /// sound is disabled (`--no-audio`) or the engine failed to start (a
+    /// warning is logged; the app runs silently).
+    pub fn start(root: &str, enabled: bool, master_volume: f32) -> Option<Self> {
+        if !enabled {
+            log::info!("audio: disabled (--no-audio)");
+            println!("audio: disabled (--no-audio)");
+            return None;
+        }
+        let started = Instant::now();
+        let engine = match CpalAudio::start(AudioConfig {
+            max_voices: MAX_VOICES,
+            master_volume,
+            force_null: false,
+            device_name: None,
+        }) {
+            Ok(engine) => engine,
+            Err(err) => {
+                log::warn!("audio: engine start failed ({err}); continuing without sound");
+                println!("audio: disabled (engine start failed: {err})");
+                return None;
+            }
+        };
+        let device = engine.device_info().clone();
+        let fallback = engine.is_fallback();
+
+        let root_path = Path::new(root);
+        let mut bank = SoundBank::with_config(BankConfig {
+            max_file_bytes: MAX_FILE_BYTES,
+            max_total_pcm_bytes: MAX_TOTAL_PCM_BYTES,
+            ..BankConfig::default()
+        });
+        let mut role_lines = Vec::new();
+        for (role, candidates) in ROLE_CANDIDATES {
+            let chosen = candidates
+                .iter()
+                .find(|rel| root_path.join(rel).is_file());
+            match chosen {
+                Some(rel) => {
+                    bank.register(*role, *rel);
+                    role_lines.push(format!("audio: sound '{role}' <- {rel}"));
+                }
+                None => {
+                    let line = format!(
+                        "audio: sound '{role}' missing (no candidate of {candidates:?}); role stays silent"
+                    );
+                    log::warn!("{line}");
+                    println!("{line}");
+                }
+            }
+        }
+        let bank_stats = bank.load(root_path);
+        for err in bank.errors() {
+            log::warn!("audio: bank: {err}");
+        }
+        let engine: Arc<dyn AudioEngine> = Arc::new(engine);
+        let cfg = DirectorConfig::default();
+        let mut director = SoundDirector::new(engine, bank, cfg.clone());
+        let ambient_started = director.play_ambient(&cfg.ambient_name);
+        if !ambient_started && director.bank().has(&cfg.ambient_name) {
+            log::warn!("audio: ambient voice rejected by the voice budget");
+        }
+
+        let summary = format!(
+            "audio: backend {:?} device '{}' ({} Hz, {} ch) fallback {} | sounds {} ({:.2} MB, errors {}) in {:.1} ms | voices max {}",
+            device.backend,
+            device.name,
+            device.sample_rate,
+            device.channels,
+            fallback,
+            bank_stats.sounds,
+            bank_stats.bytes as f64 / (1024.0 * 1024.0),
+            bank_stats.failed,
+            bank_stats.load_ms,
+            MAX_VOICES
+        );
+        log::info!("{summary}");
+        println!("{summary}");
+        for line in &role_lines {
+            log::info!("{line}");
+            println!("{line}");
+        }
+        let ambient_line = format!(
+            "audio: ambient {} | start {:.1} ms (master volume {:.2})",
+            if ambient_started {
+                "looping"
+            } else {
+                "silent (no file or budget)"
+            },
+            started.elapsed().as_secs_f64() * 1000.0,
+            master_volume
+        );
+        log::info!("{ambient_line}");
+        println!("{ambient_line}");
+
+        Some(Self {
+            director,
+            listener: ListenerPose::default(),
+            role_lines,
+            fallback,
+            device_name: device.name.clone(),
+            backend: format!("{:?}", device.backend),
+            sample_rate: device.sample_rate,
+            channels: device.channels,
+        })
+    }
+
+    /// Per-frame update: listener from the player camera, footsteps, NPC shots
+    /// and voice event polling. `paused` silences movement; `sim_shots` is the
+    /// cumulative shot counter of `WorldSim::counters.shots`.
+    pub fn frame(
+        &mut self,
+        dt: f32,
+        paused: bool,
+        player: Option<PlayerState>,
+        sim_shots: Option<u64>,
+    ) {
+        let player = player.map(|mut p| {
+            if paused {
+                p.velocity = [0.0; 3];
+            }
+            p
+        });
+        if let Some(p) = player.as_ref() {
+            self.listener = p.listener_pose();
+        }
+        let sim = sim_shots.map(|shots| SimSnapshot { shots });
+        self.director
+            .update(dt, self.listener, player.as_ref(), sim);
+    }
+
+    /// Diagnostics printed in the final summary (audio backend, bank, voices,
+    /// events, audio callback timings).
+    pub fn report_lines(&self) -> Vec<String> {
+        let stats = self.director.stats();
+        let bank = self.director.bank_stats();
+        let cb = self.director.engine_stats();
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "audio: backend {} device '{}' ({} Hz, {} ch) fallback {} | sounds {} ({:.2} MB, errors {}) in {:.1} ms | voices max {}",
+            self.backend,
+            self.device_name,
+            self.sample_rate,
+            self.channels,
+            self.fallback,
+            bank.sounds,
+            bank.bytes as f64 / (1024.0 * 1024.0),
+            bank.failed,
+            bank.load_ms,
+            MAX_VOICES,
+        ));
+        lines.extend(self.role_lines.iter().cloned());
+        lines.push(format!(
+            "audio: voices started {} | active {} | footsteps {} | shots {} (dropped {}) | ambient {} | ui {} | stolen {} | finished {} | rejected {} | missing {}",
+            stats.voices_started,
+            stats.voices_active,
+            stats.footsteps,
+            stats.shots,
+            stats.shots_dropped,
+            stats.ambient_started,
+            stats.ui_started,
+            stats.stolen,
+            stats.finished,
+            stats.rejected,
+            stats.missing_sounds,
+        ));
+        lines.push(format!(
+            "audio: callbacks {} | avg {:.1} us max {:.1} us | overruns {}",
+            cb.callbacks,
+            cb.avg_us(),
+            cb.max_us(),
+            cb.overruns,
+        ));
+        lines
+    }
+
+    /// Stops sound playback and shuts the audio engine down (idempotent).
+    pub fn shutdown(&self) {
+        self.director.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_candidates_are_relative_paths() {
+        for (role, candidates) in ROLE_CANDIDATES {
+            assert!(!candidates.is_empty(), "role {role} has candidates");
+            for rel in candidates.iter() {
+                assert!(
+                    rel.starts_with("gamedata/sounds/"),
+                    "role {role} path {rel}"
+                );
+                assert!(rel.ends_with(".ogg"), "role {role} path {rel}");
+            }
+        }
+        // The light test root fallback exists on the machine (read-only check).
+        let root = Path::new(r"D:\Games\GlobalWarRust");
+        if root.join("gamedata/sounds").is_dir() {
+            for (role, candidates) in ROLE_CANDIDATES {
+                assert!(
+                    candidates.iter().any(|rel| root.join(rel).is_file()),
+                    "role {role} has no existing candidate in the test root"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_audio_returns_none() {
+        assert!(AudioApp::start(r"D:\Games\GlobalWarRust", false, 1.0).is_none());
+    }
+}

@@ -5,9 +5,11 @@
 //! a real DDS texture) through `gwe-assets` / `gwe-assets-xray` and renders it;
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
+mod audio_app;
 mod controls_app;
 mod cull;
 mod input_app;
+mod items_app;
 mod level;
 mod npc;
 mod player;
@@ -73,6 +75,8 @@ struct Config {
     sim_render: usize,
     /// Culling distance of the simulated agents from the camera (`--sim-distance`, default 100 m).
     sim_distance: f32,
+    /// Real combat inside the world simulation (`--combat`): NPC shots/damage.
+    sim_combat: bool,
     /// GlobalWar UI screen shown over the scene (`--ui <screen>`), e.g.
     /// `gw_main_tiles`, `maingame_16`, `ui_mm_opt`; `None` = no UI overlay.
     ui: Option<String>,
@@ -136,7 +140,14 @@ struct Config {
     binds: Vec<String>,
     /// `--reset-bindings`: restore the default layout and save it.
     reset_bindings: bool,
-
+    /// Sound (`--no-audio` disables it; enabled by default).
+    no_audio: bool,
+    /// Master volume multiplier (`--audio-volume F`, 0..=2, default 1.0).
+    audio_volume: f32,
+    /// `--items-selftest`: scripted pickup + `player_damaged` event at
+    /// startup (verifies the item/inventory/event pipeline and logs the
+    /// results).
+    items_selftest: bool,
 }
 
 impl Default for Config {
@@ -160,6 +171,7 @@ impl Default for Config {
             sim_agents: 200,
             sim_render: 64,
             sim_distance: sim_view::DEFAULT_CULL_DISTANCE,
+            sim_combat: false,
             ui: None,
             ui_lang: "rus".to_string(),
             ui_lua: None,
@@ -185,6 +197,9 @@ impl Default for Config {
             dump_bindings: false,
             binds: Vec::new(),
             reset_bindings: false,
+            no_audio: false,
+            audio_volume: 1.0,
+            items_selftest: false,
         }
     }
 }
@@ -209,6 +224,7 @@ fn print_help() {
     println!("  --sim-agents N       number of simulated agents (default 200)");
     println!("  --sim-render N       max simulated agents rendered as skinned NPCs (default 64)");
     println!("  --sim-distance M     culling distance of simulated agents from the camera (default 100 m)");
+    println!("  --combat             real combat in the world simulation (--sim): NPC shots and damage");
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
@@ -236,6 +252,9 @@ fn print_help() {
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
+    println!("  --no-audio           disable sound (audio is on by default)");
+    println!("  --items-selftest     scripted pickup + player_damaged event at startup (logs results)");
+    println!("  --audio-volume F     master sound volume 0..=2 (default 1.0)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -301,10 +320,22 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .parse()
                     .map_err(|e| format!("bad --npcs: {e}"))?
             }
+            "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
             "--sim" => cfg.sim = true,
             "--dump-bindings" => cfg.dump_bindings = true,
             "--reset-bindings" => cfg.reset_bindings = true,
+            "--no-audio" => cfg.no_audio = true,
+            "--audio-volume" => {
+                let value = next("--audio-volume")?;
+                let volume: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --audio-volume: {e}"))?;
+                if !(volume.is_finite() && (0.0..=2.0).contains(&volume)) {
+                    return Err(format!("bad --audio-volume: {value} (expected 0..=2)"));
+                }
+                cfg.audio_volume = volume;
+            }
             "--bind" => cfg.binds.push(next("--bind")?),
             "--sim-agents" => {
                 cfg.sim_agents = next("--sim-agents")?
@@ -355,6 +386,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--no-portal-cull" => cfg.no_portal_cull = true,
             "--no-statics" => cfg.no_statics = true,
+            "--items-selftest" => cfg.items_selftest = true,
             "--draw-colliders" => cfg.draw_colliders = true,
             "--shadows" => cfg.shadows = true,
             "--shadow-res" => {
@@ -1218,9 +1250,12 @@ fn run_headless(
             }
         }
         if let Some(lua_ui) = ui_lua.as_mut() {
-            if sim.is_some() {
-                lua_ui.push_sim_tick(sim_ticks);
-            }
+            let tick = if sim.is_some() {
+                sim_ticks
+            } else {
+                frames_done + 1
+            };
+            lua_ui.push_sim_tick(tick);
             if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer) {
                 log::warn!("ui_lua frame failed: {e}");
             }
@@ -1366,6 +1401,9 @@ struct WindowedState {
     /// Per-view world culling context (`None` = full batches: `--no-cull`,
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
+    /// Items gameplay state (registry, inventory, spawn items, hidden
+    /// visuals for picked-up items); `None` when the root is missing.
+    items: Option<items_app::ItemsApp>,
 }
 
 fn run_windowed(
@@ -1378,6 +1416,7 @@ fn run_windowed(
     ui: Option<ui_app::UiScreen>,
     ui_lua: Option<ui_lua_app::LuaUiApp>,
     bindings: controls_app::SharedBindings,
+    items: Option<items_app::ItemsApp>,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -1410,6 +1449,12 @@ fn run_windowed(
     let ui_lua_slot: Rc<RefCell<Option<ui_lua_app::LuaUiApp>>> =
         Rc::new(RefCell::new(ui_lua));
     let ui_lua_for_handler = ui_lua_slot.clone();
+    let items_slot: Rc<RefCell<Option<items_app::ItemsApp>>> = Rc::new(RefCell::new(items));
+    let items_for_handler = items_slot.clone();
+    // Sound (`--no-audio` disables it): engine + sound bank + per-frame director.
+    let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
+    ));
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
@@ -1435,6 +1480,13 @@ fn run_windowed(
                         st.frames_done,
                         wall_ms,
                     );
+                    if let Some(aud) = audio_for_handler.borrow().as_ref() {
+                        for line in aud.report_lines() {
+                            println!("{line}");
+                            log::info!("{line}");
+                        }
+                        aud.shutdown();
+                    }
                 }
                 wref.request_close();
                 Flow::Exit
@@ -1495,9 +1547,10 @@ fn run_windowed(
                         if let Some(lua_ui) = ui_lua.as_mut() {
                             lua_ui.reattach();
                         }
+                        let items = items_for_handler.borrow_mut().take();
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
-                        let cull = if cfg.no_cull {
+                        let mut cull = if cfg.no_cull {
                             None
                         } else {
                             level_assets.as_deref().and_then(|a| {
@@ -1510,6 +1563,14 @@ fn run_windowed(
                                 .map(|c| c.with_portal_culling(!cfg.no_portal_cull))
                             })
                         };
+                        // Apply visuals already hidden before the window
+                        // existed (e.g. `--items-selftest` pickups ran at
+                        // startup): they must not be drawn in the first frame.
+                        if let (Some(c), Some(it)) = (cull.as_mut(), items.as_ref()) {
+                            if !it.hidden_visuals().is_empty() {
+                                c.hide_visuals(it.hidden_visuals().iter().copied());
+                            }
+                        }
                         print_cull_mode(&cull, &cfg);
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
@@ -1531,6 +1592,7 @@ fn run_windowed(
                             ui,
                             ui_lua,
                             cull,
+                            items,
                         })
                     })();
                     match result {
@@ -1897,6 +1959,68 @@ fn run_windowed(
                             }
                         }
                     }
+                    // 1b) pickup (`Interact` / E): nearest world item within
+                    // reach in front of the player; hides its static visuals
+                    // in the culler and dispatches `item_picked` to Lua.
+                    if !paused && playing && st.input.just_pressed(ActionId::Interact) {
+                        let picked = match (st.player.as_ref(), st.items.as_mut()) {
+                            (Some(pl), Some(app)) => {
+                                let eye = pl.controller.eye().to_array();
+                                app.try_pickup(eye, pl.controller.player.yaw)
+                            }
+                            _ => None,
+                        };
+                        if let Some(pickup) = picked {
+                            match st.cull.as_mut() {
+                                Some(cull) => {
+                                    let n = cull.hide_visuals(pickup.visual_ids.iter().copied());
+                                    log::info!(
+                                        "pickup: {} visual(s) hidden in cull ({} total)",
+                                        n,
+                                        cull.hidden_visuals()
+                                    );
+                                }
+                                None => log::warn!(
+                                    "pickup: culling disabled (--no-cull) — visual of '{}' stays visible",
+                                    pickup.section
+                                ),
+                            }
+                            let fields = [
+                                (
+                                    "section",
+                                    gwe_lua_api::EventValue::Str(pickup.section.clone()),
+                                ),
+                                (
+                                    "count",
+                                    gwe_lua_api::EventValue::Num(f64::from(pickup.count)),
+                                ),
+                                (
+                                    "money",
+                                    gwe_lua_api::EventValue::Num(pickup.money as f64),
+                                ),
+                                (
+                                    "weight",
+                                    gwe_lua_api::EventValue::Num(f64::from(pickup.weight)),
+                                ),
+                                (
+                                    "taken",
+                                    gwe_lua_api::EventValue::Num(pickup.taken as f64),
+                                ),
+                                (
+                                    "total",
+                                    gwe_lua_api::EventValue::Num(pickup.total as f64),
+                                ),
+                            ];
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                let n = ui.emit_event("item_picked", &fields);
+                                log::info!(
+                                    "item_picked: '{}' dispatched to {} handler(s)",
+                                    pickup.section,
+                                    n
+                                );
+                            }
+                        }
+                    }
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     // 2) camera views.
@@ -1956,15 +2080,23 @@ fn run_windowed(
                             Err(e) => log::warn!("npc update failed: {e}"),
                         }
                     }
+                    // 4c) sound: listener from the player camera, footsteps, NPC shots.
+                    if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
+                        let pl_state = st.player.as_ref().map(audio_app::player_state);
+                        let sim_shots = st.sim.as_ref().map(|rt| rt.sim.counters.shots);
+                        aud.frame(dt, paused, pl_state, sim_shots);
+                    }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
                             log::warn!("ui resize rebuild failed: {e}");
                         }
                     }
                     if let Some(lua_ui) = st.ui_lua.as_mut() {
-                        if let Some(rt) = st.sim.as_ref() {
-                            lua_ui.push_sim_tick(rt.ticks());
-                        }
+                        let tick = match st.sim.as_ref() {
+                            Some(rt) => rt.ticks(),
+                            None => st.frames_done + 1,
+                        };
+                        lua_ui.push_sim_tick(tick);
                         if let Err(e) = lua_ui.frame(dt, &mut st.renderer) {
                             log::warn!("ui_lua frame failed: {e}");
                         }
@@ -2172,7 +2304,17 @@ fn main() {
                 let level = a.level_name.clone();
                 let focus = a.focus;
                 if cfg.sim {
-                    match sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents) {
+                    let sim_built = if cfg.sim_combat {
+                        sim_app::SimRuntime::new_with_combat(
+                            &cfg.root,
+                            &level,
+                            cfg.sim_agents,
+                            true,
+                        )
+                    } else {
+                        sim_app::SimRuntime::new(&cfg.root, &level, cfg.sim_agents)
+                    };
+                    match sim_built {
                         Ok(rt) => {
                             for line in rt.build_lines() {
                                 println!("{line}");
@@ -2349,6 +2491,25 @@ fn main() {
             }
         }
     }
+    // Items (`gwe-items`): item registry, live inventory / actor state
+    // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
+    // `gwe.actor.*`) and the level's `level.spawn` item list.
+    let items_app: Option<items_app::ItemsApp> = if root_exists {
+        let _z = gwe_profiler::zone!("assets/load_items");
+        let level = assets.as_deref().map(|a| a.level_name.clone());
+        let static_visuals: Vec<(u32, u32)> = assets
+            .as_deref()
+            .map(|a| a.static_visuals.clone())
+            .unwrap_or_default();
+        let app = items_app::ItemsApp::load(&cfg.root, level.as_deref(), &static_visuals);
+        let line = app.report_line();
+        println!("{line}");
+        log::info!("{line}");
+        Some(app)
+    } else {
+        println!("items: disabled (root '{}' does not exist)", cfg.root);
+        None
+    };
     let mut ui_lua: Option<ui_lua_app::LuaUiApp> = None;
     if let Some(module) = cfg.ui_lua.as_deref() {
         let _z = gwe_profiler::zone!("assets/load_ui_lua");
@@ -2356,12 +2517,28 @@ fn main() {
         if !root_exists {
             println!("ui-lua: disabled (root '{}' does not exist)", cfg.root);
         } else {
-            match ui_lua_app::LuaUiApp::load_with_input(
+            let (shared_items, shared_inventory, shared_actor) = match items_app.as_ref() {
+                Some(app) => (
+                    app.shared_items(),
+                    app.shared_inventory(),
+                    app.shared_actor(),
+                ),
+                None => {
+                    let inventory = gwe_lua_api::SharedInventory::empty();
+                    let actor =
+                        gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+                    (gwe_lua_api::SharedItems::empty(), inventory, actor)
+                }
+            };
+            match ui_lua_app::LuaUiApp::load_with_gameplay(
                 &cfg.root,
                 module,
                 cfg.ui_screen.as_deref(),
                 &cfg.ui_lang,
                 shared_bindings.clone(),
+                shared_items,
+                shared_inventory,
+                shared_actor,
             ) {
                 Ok(app) => {
                     println!(
@@ -2383,7 +2560,15 @@ fn main() {
             }
         }
     }
+    let mut items_app = items_app;
+    if cfg.items_selftest {
+        let ok = items_app::run_selftest(items_app.as_mut(), ui_lua.as_mut());
+        let line = format!("items selftest: {}", if ok { "OK" } else { "FAILED" });
+        println!("{line}");
+        log::info!("{line}");
+    }
     let result = if cfg.headless {
+        drop(items_app);
         run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     } else {
         run_windowed(
@@ -2396,6 +2581,7 @@ fn main() {
             ui,
             ui_lua,
             shared_bindings,
+            items_app,
         )
     };
     // Profiling report: only when metrics are collected (`--profile

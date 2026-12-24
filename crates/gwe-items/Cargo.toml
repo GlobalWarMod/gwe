@@ -1,0 +1,12 @@
+[package]
+name = "gwe-items"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE items: LTX item/weapon/ammo/outfit registry, inventory model and level.spawn item list"
+
+[dependencies]
+gwe-assets = { path = "../gwe-assets" }
+gwe-alife = { path = "../gwe-alife" }
+gwe-profiler = { path = "../gwe-profiler" }
+log = "0.4"
