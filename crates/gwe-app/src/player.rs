@@ -748,8 +748,11 @@ impl PlayerSystem {
 
     /// Places the render views from the player camera.
     pub fn apply_views(&self, views: &mut [RenderView], focus: ViewFocus) {
-        let r = focus.radius.max(1.0);
-        let near = (r * 0.002).max(0.05);
+        // Fixed small near plane (X-Ray uses 0.05 m). Scaling it with the view
+        // focus radius (was `max(r*0.002, 0.05)` -> ~0.6-0.9 m on 600 m levels)
+        // clipped walls/objects closer than that, so geometry visibly
+        // "intersected the camera".
+        let near = 0.05;
         let far = PLAY_VIEW_FAR_M;
         let p = &self.controller.player;
         apply_player_views(

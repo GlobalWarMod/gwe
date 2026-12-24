@@ -56,7 +56,7 @@ impl Camera {
             target,
             up: Vec3::Y,
             fov_y_deg,
-            near: 0.1,
+            near: 0.05,
             far: 300.0,
         }
     }

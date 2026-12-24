@@ -1932,7 +1932,7 @@ fn run_headless(
         }
         // 4) NPCs: sim-driven agents, or the decorative ring.
         let now = Instant::now();
-        let dt = (now - last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
+        let dt = (now - last_frame).as_secs_f32().clamp(1.0e-4, 0.25);
         last_frame = now;
         let frame_no = frames_done + 1;
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
@@ -2809,7 +2809,7 @@ fn run_windowed(
                     };
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
-                    let dt = (now - st.last_frame).as_secs_f32().clamp(1.0 / 240.0, 1.0 / 20.0);
+                    let dt = (now - st.last_frame).as_secs_f32().clamp(1.0e-4, 0.25);
                     st.last_frame = now;
                     let playing = st.player.is_some();
                     let paused = playing && (st.input.paused || !st.input.captured);
