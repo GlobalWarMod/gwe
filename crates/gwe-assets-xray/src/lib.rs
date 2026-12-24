@@ -24,6 +24,7 @@ pub mod level;
 pub mod materials;
 pub mod ogf;
 pub mod omf;
+pub mod shader_inventory;
 pub mod skeleton;
 pub mod portal;
 pub mod thm;
@@ -50,6 +51,7 @@ pub use ogf::{
     OgfGeomContainer, OgfHeader, OgfIndices, OgfTexture, OgfVertices,
 };
 pub use omf::OmfFile;
+pub use shader_inventory::{ShaderInventory, ShaderName};
 pub use skeleton::{MotionChannel, MotionChunk, MotionDef, MotionMark, MotionSet, SmBone, SmParams};
 pub use thm::ThmFile;
 

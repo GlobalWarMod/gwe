@@ -13,6 +13,7 @@ mod items_app;
 mod level;
 mod npc;
 mod player;
+mod shader_report;
 mod sim_app;
 mod sim_view;
 mod statics;
@@ -32,8 +33,8 @@ use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, Share
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
 use gwe_render::{
-    animate_default_views, animate_views, Renderer, RendererConfig, ShadowSettings, SkySettings,
-    TonemapMode, TonemapSettings, ViewFocus, ViewId, Weather,
+    animate_default_views, animate_views, RenderPreset, Renderer, RendererConfig, ShadowSettings,
+    SkySettings, TonemapMode, TonemapSettings, ViewFocus, ViewId, Weather,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -167,6 +168,27 @@ struct Config {
     /// startup (verifies the item/inventory/event pipeline and logs the
     /// results).
     items_selftest: bool,
+    /// `--rpreset <name>`: X-Ray render preset (wave 20A):
+    /// `gamedata/configs/rspec_<name>.ltx` (+ optional
+    /// `shaders_new_<name>.ltx` overlay), names in [`gwe_render::RPRESET_NAMES`].
+    rpreset: Option<String>,
+    /// `--rspec <path>`: explicit render preset/spec file (`rspec_*.ltx`,
+    /// `shaders_new_*.ltx`, `shaders_vanilla.ltx`); mutually exclusive with
+    /// `--rpreset`.
+    rspec: Option<String>,
+    /// `--report-shaders`: print the level blender-name inventory + GWE
+    /// family coverage (no GPU) and exit.
+    report_shaders: bool,
+    /// CLI flags explicitly given (preset values do not override them).
+    cli_shadows: bool,
+    cli_shadow_distance: bool,
+    cli_shadow_pcf: bool,
+    cli_tonemap: bool,
+    /// Multipliers applied to the [`gwe_render::Environment`] after the
+    /// preset (`r2_sun_lumscale`, `r2_sun_lumscale_amb`); `1.0` without a
+    /// preset keeps the renderer defaults unchanged.
+    sun_lumscale: f32,
+    amb_lumscale: f32,
 }
 
 impl Default for Config {
@@ -224,6 +246,15 @@ impl Default for Config {
             no_audio: false,
             audio_volume: 1.0,
             items_selftest: false,
+            rpreset: None,
+            rspec: None,
+            report_shaders: false,
+            cli_shadows: false,
+            cli_shadow_distance: false,
+            cli_shadow_pcf: false,
+            cli_tonemap: false,
+            sun_lumscale: 1.0,
+            amb_lumscale: 1.0,
         }
     }
 }
@@ -278,6 +309,10 @@ fn print_help() {
     println!("  --sky                procedural sky pass (default)");
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
+    println!("  --rpreset <name>     X-Ray render preset gamedata/configs/rspec_<name>.ltx (+ shaders_new_<name>.ltx if present)");
+    println!("                       names: minimum|low|default|high|extreme|gw_competitive");
+    println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
+    println!("  --report-shaders     print the level blender-name inventory + GWE family coverage and exit (no GPU)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -420,9 +455,31 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-portal-cull" => cfg.no_portal_cull = true,
             "--no-statics" => cfg.no_statics = true,
             "--items-selftest" => cfg.items_selftest = true,
+            "--report-shaders" => cfg.report_shaders = true,
+            "--rpreset" => {
+                let value = next("--rpreset")?;
+                let name = value.trim().to_ascii_lowercase();
+                if !gwe_render::RPRESET_NAMES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "bad --rpreset: {value} (expected {})",
+                        gwe_render::RPRESET_NAMES.join("|")
+                    ));
+                }
+                cfg.rpreset = Some(name);
+            }
+            "--rspec" => {
+                let value = next("--rspec")?;
+                if value.trim().is_empty() {
+                    return Err("bad --rspec: empty path".to_string());
+                }
+                cfg.rspec = Some(value);
+            }
             "--draw-colliders" => cfg.draw_colliders = true,
             "--no-pbr" => cfg.pbr = false,
-            "--shadows" => cfg.shadows = true,
+            "--shadows" => {
+                cfg.shadows = true;
+                cfg.cli_shadows = true;
+            }
             "--shadow-res" => {
                 let value = next("--shadow-res")?;
                 let res: u32 = value
@@ -463,6 +520,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     ));
                 }
                 cfg.shadow_distance = d;
+                cfg.cli_shadow_distance = true;
             }
             "--shadow-pcf" => {
                 let value = next("--shadow-pcf")?;
@@ -473,6 +531,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     return Err(format!("bad --shadow-pcf: {value} (expected 0|1|2)"));
                 }
                 cfg.shadow_pcf = n;
+                cfg.cli_shadow_pcf = true;
             }
             "--tonemap" => {
                 let value = next("--tonemap")?;
@@ -486,6 +545,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                         ))
                     }
                 };
+                cfg.cli_tonemap = true;
             }
             "--exposure" => {
                 let value = next("--exposure")?;
@@ -570,6 +630,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.dialog_profile.is_some() && cfg.dialog.is_none() {
         return Err("--dialog-profile requires --dialog".to_string());
     }
+    if cfg.rpreset.is_some() && cfg.rspec.is_some() {
+        return Err("--rpreset and --rspec are mutually exclusive".to_string());
+    }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
@@ -594,6 +657,109 @@ fn tonemap_settings(cfg: &Config) -> TonemapSettings {
     TonemapSettings {
         exposure: cfg.exposure,
         mode: cfg.tonemap,
+    }
+}
+
+/// Path of a render preset / spec file under `<root>/gamedata/configs`.
+fn preset_config_path(root: &str, file: &str) -> std::path::PathBuf {
+    Path::new(root).join("gamedata").join("configs").join(file)
+}
+
+/// Loads the `--rpreset` / `--rspec` render preset (`None` when neither is
+/// given).
+///
+/// * `--rpreset <name>` loads `gamedata/configs/rspec_<name>.ltx` and overlays
+///   `gamedata/configs/shaders_new_<name>.ltx` when that file exists (its
+///   `r2_sun_lumscale*` values win, as in the GW shader pack);
+/// * `--rspec <path>` loads exactly the given file (`rspec_*.ltx`,
+///   `shaders_new_*.ltx`, `shaders_vanilla.ltx`; absolute or relative).
+fn load_preset(cfg: &Config) -> Result<Option<RenderPreset>, String> {
+    if let Some(path) = &cfg.rspec {
+        let p = RenderPreset::from_file(Path::new(path))?;
+        return Ok(Some(p));
+    }
+    let Some(name) = &cfg.rpreset else {
+        return Ok(None);
+    };
+    let path = preset_config_path(&cfg.root, &format!("rspec_{name}.ltx"));
+    let mut preset = RenderPreset::from_file(&path)?;
+    let new_path = preset_config_path(&cfg.root, &format!("shaders_new_{name}.ltx"));
+    if new_path.is_file() {
+        preset.merge(RenderPreset::from_file(&new_path)?);
+    }
+    Ok(Some(preset))
+}
+
+/// Summary lines of a loaded preset (sources, key/type counts, applied vs
+/// reserved).
+fn preset_summary_lines(preset: &RenderPreset) -> Vec<String> {
+    let tc = preset.type_counts();
+    let mut lines = vec![format!(
+        "preset: {} key(s) from {} | types: bool {}, i32 {}, f32 {}, string {} | applied {}, reserved {}",
+        preset.len(),
+        preset.sources.join(", "),
+        tc.get("bool").copied().unwrap_or(0),
+        tc.get("i32").copied().unwrap_or(0),
+        tc.get("f32").copied().unwrap_or(0),
+        tc.get("string").copied().unwrap_or(0),
+        preset.applied_keys().len(),
+        preset.reserved_keys().len(),
+    )];
+    for w in &preset.warnings {
+        lines.push(format!("  preset warning: {w}"));
+    }
+    for k in preset.applied_keys() {
+        let v = preset.get(k);
+        lines.push(format!(
+            "  applied {k} = {v:?} (from {})",
+            preset.source_of(k).unwrap_or("?")
+        ));
+    }
+    lines
+}
+
+/// Applies the preset keys the current renderer consumes to `cfg`; explicit
+/// CLI flags (`--shadows`, `--shadow-*`, `--tonemap`) win over the preset.
+/// Keys without a GWE consumer stay recorded in the preset only (reserved for
+/// the deferred-lite chain / special families).
+fn apply_preset_to_config(cfg: &mut Config, preset: &RenderPreset) {
+    if !cfg.cli_shadows {
+        if let Some(on) = preset.get_bool("r2_sun") {
+            cfg.shadows = on;
+        }
+    }
+    if !cfg.cli_shadow_distance {
+        if let Some(far) = preset.get_f32("r2_sun_far") {
+            if far.is_finite() {
+                cfg.shadow_distance = far.clamp(1.0, 5000.0);
+            }
+        }
+    }
+    if !cfg.cli_shadow_pcf {
+        if let Some(q) = preset.get("r2_sun_quality") {
+            if let Some(pcf) = gwe_render::shadow_quality_to_pcf(q) {
+                cfg.shadow_pcf = pcf;
+            }
+        }
+    }
+    if !cfg.cli_tonemap {
+        if let Some(on) = preset.get_bool("r2_tonemap") {
+            cfg.tonemap = if on {
+                TonemapMode::Reinhard
+            } else {
+                TonemapMode::None
+            };
+        }
+    }
+    if let Some(v) = preset.get_f32("r2_sun_lumscale") {
+        if v.is_finite() {
+            cfg.sun_lumscale = v.clamp(0.0, 8.0);
+        }
+    }
+    if let Some(v) = preset.get_f32("r2_sun_lumscale_amb") {
+        if v.is_finite() {
+            cfg.amb_lumscale = v.clamp(0.0, 8.0);
+        }
     }
 }
 
@@ -669,6 +835,23 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
     apply_sky_options(renderer, cfg);
+    // Preset luminance scales (`r2_sun_lumscale`, `r2_sun_lumscale_amb`):
+    // both are `1.0` without a preset, so the defaults stay unchanged.
+    if cfg.sun_lumscale != 1.0 || cfg.amb_lumscale != 1.0 {
+        let mut env = renderer.environment();
+        env.sun_intensity = (env.sun_intensity * cfg.sun_lumscale).max(0.0);
+        for c in &mut env.ambient {
+            *c = (*c * cfg.amb_lumscale).max(0.0);
+        }
+        log::info!(
+            "preset luminance: sun intensity {:.3} (x{:.2}), ambient {:?} (x{:.2})",
+            env.sun_intensity,
+            cfg.sun_lumscale,
+            env.ambient,
+            cfg.amb_lumscale
+        );
+        renderer.set_environment(env);
+    }
 }
 
 /// Prints the shadow / tone mapping configuration of this run.
@@ -704,6 +887,17 @@ fn print_render_options(cfg: &Config) {
         if cfg.sky { "on" } else { "off" },
         cfg.weather.as_deref().unwrap_or("none (default clear sky)")
     );
+    if let Some(name) = &cfg.rpreset {
+        println!(
+            "preset: --rpreset {name} (configs/rspec_{name}.ltx) | sun x{:.2}, ambient x{:.2}",
+            cfg.sun_lumscale, cfg.amb_lumscale
+        );
+    } else if let Some(path) = &cfg.rspec {
+        println!(
+            "preset: --rspec {path} | sun x{:.2}, ambient x{:.2}",
+            cfg.sun_lumscale, cfg.amb_lumscale
+        );
+    }
 }
 
 /// Initializes `env_logger`: `--log-level` is the default filter, an explicit
@@ -2364,6 +2558,43 @@ fn main() {
             gwe_profiler::tracy_running()
         );
     }
+    // `--report-shaders`: blender-name inventory + family coverage (no GPU).
+    if cfg.report_shaders {
+        match shader_report::load_inventory(&cfg.root, cfg.level.as_deref()) {
+            Ok((level, inv)) => {
+                for line in shader_report::report_lines(&level, &inv) {
+                    println!("{line}");
+                    log::info!("{line}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    // Render preset (`--rpreset` / `--rspec`): parsed, logged and applied to
+    // the settings the current renderer consumes (`apply_preset_to_config`);
+    // without the flags every default stays untouched.
+    let preset = match load_preset(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            eprintln!("run with --help for usage");
+            std::process::exit(2);
+        }
+    };
+    if let Some(p) = &preset {
+        for line in preset_summary_lines(p) {
+            println!("{line}");
+            log::info!("{line}");
+        }
+    }
+    let mut cfg = cfg;
+    if let Some(p) = &preset {
+        apply_preset_to_config(&mut cfg, p);
+    }
     let root_exists = Path::new(&cfg.root).exists();
     println!(
         "root: {} ({})",
@@ -3046,5 +3277,105 @@ mod tests {
         // The overlay rides the Lua UI pass: no `--ui-lua` is an error.
         assert!(parse(&["--ui-hud"]).is_err());
         assert!(parse(&["--ui-lua", "inventory_demo", "--hud-inventory"]).is_err());
+    }
+
+    #[test]
+    fn wave20_preset_and_report_flags_parse() {
+        let c = parse(&[]).expect("defaults");
+        assert_eq!(c.rpreset, None);
+        assert_eq!(c.rspec, None);
+        assert!(!c.report_shaders);
+        assert_eq!(c.sun_lumscale, 1.0);
+        assert_eq!(c.amb_lumscale, 1.0);
+        // `--rpreset` accepts the six X-Ray preset names (case-insensitive).
+        for name in gwe_render::RPRESET_NAMES {
+            let c = parse(&["--rpreset", name]).expect("preset");
+            assert_eq!(c.rpreset.as_deref(), Some(*name));
+        }
+        let c = parse(&["--rpreset", "HIGH"]).expect("upper-case preset");
+        assert_eq!(c.rpreset.as_deref(), Some("high"));
+        assert!(parse(&["--rpreset"]).is_err());
+        assert!(parse(&["--rpreset", "ultra"]).is_err());
+        // `--rspec` takes an explicit file path.
+        let c = parse(&["--rspec", r"D:\x\rspec_high.ltx"]).expect("rspec path");
+        assert_eq!(c.rspec.as_deref(), Some(r"D:\x\rspec_high.ltx"));
+        assert!(parse(&["--rspec"]).is_err());
+        assert!(parse(&["--rspec", "  "]).is_err());
+        // The two preset sources are mutually exclusive.
+        assert!(parse(&["--rpreset", "high", "--rspec", "x.ltx"]).is_err());
+        let c = parse(&["--report-shaders"]).expect("report flag");
+        assert!(c.report_shaders);
+        // Explicit CLI flags are recorded (a preset cannot override them).
+        let c = parse(&[
+            "--shadows",
+            "--tonemap",
+            "aces",
+            "--shadow-pcf",
+            "2",
+            "--shadow-distance",
+            "90",
+        ])
+        .expect("cli flags");
+        assert!(c.cli_shadows && c.cli_tonemap && c.cli_shadow_pcf && c.cli_shadow_distance);
+    }
+
+    #[test]
+    fn wave20_preset_applies_to_config_and_cli_wins() {
+        let root = r"D:\Games\GlobalWarRust";
+        let configs = Path::new(root).join("gamedata").join("configs");
+        if !configs.join("rspec_high.ltx").is_file() {
+            eprintln!("skip: preset files not present");
+            return;
+        }
+        let mut cfg = parse(&["--root", root, "--rpreset", "high"]).expect("flags");
+        let preset = load_preset(&cfg).expect("load").expect("some preset");
+        assert_eq!(preset.sources.len(), 2, "rspec_high + shaders_new_high overlay");
+        assert!(preset
+            .source_of("r2_sun")
+            .is_some_and(|s| s.ends_with("rspec_high.ltx")));
+        assert!(preset
+            .source_of("r2_sun_lumscale")
+            .is_some_and(|s| s.ends_with("shaders_new_high.ltx")));
+        let summary = preset_summary_lines(&preset);
+        assert!(summary[0].contains("applied 6"), "{}", summary[0]);
+        apply_preset_to_config(&mut cfg, &preset);
+        // r2_sun off -> shadows off; r2_sun_far 180; st_opt_medium -> pcf 1;
+        // r2_tonemap on -> Reinhard; lumscales from shaders_new_high.
+        assert!(!cfg.shadows);
+        assert_eq!(cfg.shadow_distance, 180.0);
+        assert_eq!(cfg.shadow_pcf, 1);
+        assert_eq!(cfg.tonemap, TonemapMode::Reinhard);
+        assert_eq!(cfg.sun_lumscale, 2.5);
+        assert_eq!(cfg.amb_lumscale, 1.0);
+        // Explicit CLI flags win over the preset.
+        let mut cfg = parse(&[
+            "--root",
+            root,
+            "--rpreset",
+            "high",
+            "--tonemap",
+            "aces",
+            "--shadows",
+            "--shadow-distance",
+            "60",
+        ])
+        .expect("flags");
+        let preset = load_preset(&cfg).expect("load").expect("some preset");
+        apply_preset_to_config(&mut cfg, &preset);
+        assert!(cfg.shadows);
+        assert_eq!(cfg.shadow_distance, 60.0);
+        assert_eq!(cfg.tonemap, TonemapMode::Aces);
+        // `--rspec` loads a single explicit file (`shaders_vanilla.ltx`).
+        let vanilla = configs.join("shaders_vanilla.ltx");
+        let cfg2 = parse(&["--root", root, "--rspec", vanilla.to_str().unwrap()]).expect("flags");
+        let preset = load_preset(&cfg2).expect("load").expect("some preset");
+        assert_eq!(preset.sources.len(), 1);
+        assert_eq!(preset.len(), 4);
+        // A missing explicit file is an error, not a panic.
+        let cfg3 = parse(&["--root", root, "--rspec", r"D:\nope\missing.ltx"]).expect("flags");
+        assert!(load_preset(&cfg3).is_err());
+        // No preset flags -> nothing loaded (defaults untouched).
+        let cfg4 = parse(&[]).expect("defaults");
+        assert!(load_preset(&cfg4).expect("load").is_none());
     }
 }

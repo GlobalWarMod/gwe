@@ -4,8 +4,10 @@
 
 pub mod environment;
 pub mod framegraph;
+pub mod preset;
 pub mod renderer;
 pub mod scene;
+pub mod shader_names;
 pub mod shadow;
 pub mod shaders;
 pub mod skinned;
@@ -15,6 +17,13 @@ pub mod view;
 pub mod world;
 
 pub use environment::Environment;
+pub use preset::{
+    is_applied_key, shadow_quality_to_pcf, PresetValue, RenderPreset, RenderSpec, APPLIED_KEYS,
+    RPRESET_NAMES,
+};
+pub use shader_names::{
+    classify, normalize_shader_name, FamilyCoverage, GweShaderFamily, ShaderCoverage,
+};
 pub use shadow::{
     cascade_splits, compute_shadow_cascades, frustum_slice_corners, pack_environment_with_tonemap,
     pack_shadow_uniform, ShadowCascade, ShadowCascades, ShadowSettings, TonemapMode,

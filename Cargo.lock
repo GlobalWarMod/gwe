@@ -1546,6 +1546,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam 0.34.4",
+ "gwe-assets",
  "gwe-profiler",
  "gwe-rhi",
  "gwe-rhi-wgpu",
