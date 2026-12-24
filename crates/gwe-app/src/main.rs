@@ -375,6 +375,9 @@ fn print_help() {
     println!("                       names: minimum|low|default|high|extreme|gw_competitive");
     println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
     println!("  --report-shaders     print the level blender-name inventory + GWE family coverage and exit (no GPU)");
+    println!("  --shader-dir <dir>   extra WGSL shader directory (searched first; default <root>/gamedata/shaders/gwe/)");
+    println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache-clear wipes it at start");
+    println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into <root>/gamedata/shaders/gwe/ (default on)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -530,6 +533,16 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--screenshot" => cfg.screenshot = Some(next("--screenshot")?),
             "--headless" => cfg.headless = true,
+            // External shaders and the compilation cache (parsed by
+            // `ShaderFileOptions::from_args`; consumed here so unknown-flag
+            // validation does not reject them).
+            "--shader-dir" => {
+                let _ = next("--shader-dir")?;
+            }
+            "--shader-cache" => {
+                let _ = next("--shader-cache")?;
+            }
+            "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders" => {}
             "--no-vsync" => cfg.vsync = false,
             "--profile" => {
                 let value = next("--profile")?;
@@ -3170,6 +3183,26 @@ fn main() {
         }
     };
     init_logging(cfg.log_level.as_deref());
+    // External WGSL shaders (game resources `gamedata/shaders/gwe/`) and the
+    // compilation cache; must run before the first `Renderer::new`.
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let shader_opts =
+            match gwe_render::shader_files::ShaderFileOptions::from_args(&raw_args) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("shader options: {e}");
+                    std::process::exit(2);
+                }
+            };
+        if let Err(e) = gwe_render::shader_files::init_shader_files(
+            Some(std::path::Path::new(&cfg.root)),
+            &shader_opts,
+        ) {
+            eprintln!("shader files: {e}");
+            std::process::exit(2);
+        }
+    }
     gwe_profiler::init(gwe_profiler::ProfileConfig {
         mode: cfg.profile,
         ..gwe_profiler::ProfileConfig::default()
