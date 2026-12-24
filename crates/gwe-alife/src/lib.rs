@@ -64,6 +64,9 @@
 //! shape, custom data) are ignored; only the common spawn packet head is
 //! parsed.
 
+/// Wave 18C (D24 item 5): simulation board — smart terrain purposes and
+/// derived squad jobs (`SimBoard`, `SquadJob`, `TerrainPurpose`).
+pub mod board;
 pub mod error;
 pub mod game_graph;
 pub mod loader;
@@ -91,3 +94,6 @@ pub use spawn::{
     M_SPAWN, M_SPAWN_VERSION, SMART_TERRAIN_SECTION,
 };
 pub use squad::{load_squad_defs, SquadDef, SquadDefs, SQUAD_DESCR_PATH};
+pub use board::{
+    job_for_terrain, SimBoard, SimBoardEntry, SimBoardStats, SquadJob, TerrainPurpose,
+};

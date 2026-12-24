@@ -99,6 +99,7 @@ mod error;
 mod event;
 mod gameplay;
 mod input;
+mod logic;
 mod ui;
 mod world;
 
@@ -112,6 +113,9 @@ pub use event::{
     GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
 };
 pub use input::{LuaInput, SharedInput};
+pub use logic::{
+    AgentLogicView, LogicCommand, LogicRule, LogicShared, LogicSnapshot,
+};
 pub use gameplay::{
     ActorSnapshot, ActorState, EventValue, SharedActor, SharedInventory, SharedItems,
 };

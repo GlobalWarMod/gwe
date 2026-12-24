@@ -1,0 +1,1762 @@
+//! Animation state machine for NPC actors: state selection from movement and
+//! combat signals, a per-state clip library decoded from a motion file
+//! (only the clips the states need are decoded), cross-faded transitions and
+//! clip-timeline events.
+//!
+//! ```text
+//! AnimSignals -> target_state() -> AnimState
+//!   priority: Death > !grounded (Jump) > Hit > Fire > Reload > Crouch
+//!             > RunAim / WalkAim / Run / Walk / Idle
+//! ```
+//!
+//! [`AnimLibrary`] resolves one [`AnimationClip`] per [`AnimState`]: the first
+//! candidate motion of [`AnimClipSet`] that decodes for the skeleton wins,
+//! otherwise the state falls back to the library entry of its fallback state
+//! (recorded in [`AnimLibrary::fallback_states`] and in
+//! [`AnimLibrary::summary_line`]). In `stalker_animation.omf` there is no crouch
+//! motion at all, so `Crouch` falls back to `Idle`.
+//!
+//! [`AnimationStateMachine`] holds the current state, the clip time and the
+//! cross-fade to the previous clip (default [`DEFAULT_FADE_TIME`] seconds).
+//! `Fire`, `Reload`, `Hit` and `Death` are one-shot states: their clip time
+//! clamps at the last key (`duration - 1/30 s`) and holds; the others loop.
+//! Events ([`AnimEvent`]): `Shot` on entering `Fire`, `Footstep` when a looping
+//! move clip crosses 20% / 70% of its cycle, `ReloadDone` / `DeathDone` when the
+//! corresponding one-shot clip reaches its end.
+//!
+//! The machine produces an [`ActorAnim`] view for the existing parallel
+//! skinning batch ([`crate::sample_skinning_batch`]), so its per-frame cost is
+//! a few float operations and it allocates nothing.
+
+use glam::Mat4;
+use gwe_assets_xray::omf::OmfFile;
+use gwe_assets_xray::skeleton::{MotionChunk, MotionDef, MotionSet};
+
+use crate::batch::{sample_skinning_actor, ActorAnim, PoseScratch};
+use crate::clip::AnimationClip;
+use crate::error::AnimError;
+use crate::pose::{blend, sample_clip_into, LocalPose};
+use crate::skeleton::Skeleton;
+use crate::SAMPLE_FPS;
+
+/// Default cross-fade duration of a state change (seconds).
+pub const DEFAULT_FADE_TIME: f32 = 0.2;
+/// Maximum callbacks kept per update (larger updates drop the extra events).
+pub const MAX_EVENTS: usize = 4;
+/// Normalised clip phase of the footstep events of a move cycle.
+const FOOTSTEP_PHASES: [f32; 2] = [0.2, 0.7];
+/// Maximum `dt` accepted by one [`AnimationStateMachine::update`] call.
+const MAX_DT: f32 = 0.25;
+/// Relative tolerance of the clip-phase event tests.
+const PHASE_EPS: f32 = 1e-5;
+
+/// Logical animation state of an NPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimState {
+    /// Standing still.
+    Idle,
+    /// Moving slowly (`move_speed < speed < walk_speed`).
+    Walk,
+    /// Moving fast (`speed >= walk_speed`).
+    Run,
+    /// Aiming while walking or standing still (aim pose).
+    WalkAim,
+    /// Aiming while running.
+    RunAim,
+    /// One-shot shot pose (`Shot` event on entry).
+    Fire,
+    /// One-shot reload (`ReloadDone` at the clip end).
+    Reload,
+    /// One-shot flinch (`hit_recent`).
+    Hit,
+    /// One-shot death poses, holds the last frame (`DeathDone` at the end).
+    Death,
+    /// Crouched (no crouch motion in `stalker_animation.omf`: falls back to `Idle`).
+    Crouch,
+    /// Airborne (`!grounded`).
+    Jump,
+}
+
+impl AnimState {
+    /// Number of states.
+    pub const COUNT: usize = 11;
+    /// All states in priority-free display order.
+    pub const ALL: [AnimState; AnimState::COUNT] = [
+        AnimState::Idle,
+        AnimState::Walk,
+        AnimState::Run,
+        AnimState::WalkAim,
+        AnimState::RunAim,
+        AnimState::Fire,
+        AnimState::Reload,
+        AnimState::Hit,
+        AnimState::Death,
+        AnimState::Crouch,
+        AnimState::Jump,
+    ];
+
+    /// Dense index in `0..COUNT`.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// State of a dense index.
+    pub fn from_index(index: usize) -> Option<AnimState> {
+        AnimState::ALL.get(index).copied()
+    }
+
+    /// Lower-case report/log name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AnimState::Idle => "idle",
+            AnimState::Walk => "walk",
+            AnimState::Run => "run",
+            AnimState::WalkAim => "walk_aim",
+            AnimState::RunAim => "run_aim",
+            AnimState::Fire => "fire",
+            AnimState::Reload => "reload",
+            AnimState::Hit => "hit",
+            AnimState::Death => "death",
+            AnimState::Crouch => "crouch",
+            AnimState::Jump => "jump",
+        }
+    }
+
+    /// `true` for one-shot states (clamp and hold the last key).
+    pub const fn is_oneshot(self) -> bool {
+        match self {
+            AnimState::Fire | AnimState::Reload | AnimState::Hit | AnimState::Death => true,
+            _ => false,
+        }
+    }
+
+    /// `true` for looping states.
+    pub const fn is_looping(self) -> bool {
+        !self.is_oneshot()
+    }
+}
+
+/// Clip-timeline event emitted by [`AnimationStateMachine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnimEvent {
+    /// A footstep of a looping move clip (20% / 70% of the cycle).
+    Footstep,
+    /// Entered `Fire`.
+    Shot,
+    /// The `Reload` clip reached its end.
+    ReloadDone,
+    /// The `Death` clip reached its end.
+    DeathDone,
+}
+
+impl AnimEvent {
+    /// Lower-case report/log name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AnimEvent::Footstep => "footstep",
+            AnimEvent::Shot => "shot",
+            AnimEvent::ReloadDone => "reload_done",
+            AnimEvent::DeathDone => "death_done",
+        }
+    }
+}
+
+/// Alternative name of [`AnimEvent`] (clip triggers).
+pub type AnimTrigger = AnimEvent;
+
+/// Candidate motion names and fallback states per [`AnimState`].
+///
+/// The default table uses the real motions of
+/// `gamedata/meshes/actors/stalker_animation.omf` (990 motions; names checked
+/// against the file). `Crouch` has no motion in that set and falls back to
+/// `Idle`.
+#[derive(Clone, Debug)]
+pub struct AnimClipSet {
+    candidates: [&'static [&'static str]; AnimState::COUNT],
+    fallback: [AnimState; AnimState::COUNT],
+}
+
+impl AnimClipSet {
+    /// The default table (`stalker_animation.omf` names).
+    pub const DEFAULT: AnimClipSet = AnimClipSet {
+        candidates: [
+            // Idle
+            &["norm_idle_0", "cr_idle_0", "cl_idle_1", "norm_idle_1"],
+            // Walk
+            &["norm_walk_fwd_0", "cr_walk_fwd_0", "norm_walk_fwd_1"],
+            // Run
+            &[
+                "norm_run_fwd_0",
+                "cr_run_fwd_0",
+                "norm_run_fwd_1",
+                "cl_run_fwd_0",
+            ],
+            // WalkAim
+            &["norm_torso_0_aim_0", "cr_torso_0_aim_0", "cl_torso_0_aim_0"],
+            // RunAim
+            &["norm_torso_1_aim_0", "cr_torso_1_aim_0"],
+            // Fire
+            &["norm_torso_1_attack_0", "cr_torso_1_attack_0"],
+            // Reload
+            &["norm_torso_1_reload_0", "cr_torso_1_reload_0"],
+            // Hit
+            &["norm_damage_0", "cr_damage_0"],
+            // Death
+            &["norm_death_0", "cr_death_0", "norm_dead_stop_0"],
+            // Crouch (no crouch motion exists in stalker_animation.omf)
+            &[],
+            // Jump
+            &[
+                "norm_jump_idle",
+                "cr_jump_idle",
+                "norm_jump_begin",
+                "cr_jump_begin",
+            ],
+        ],
+        fallback: [
+            AnimState::Idle,
+            AnimState::Idle,
+            AnimState::Walk,
+            AnimState::Walk,
+            AnimState::Run,
+            AnimState::WalkAim,
+            AnimState::WalkAim,
+            AnimState::Idle,
+            AnimState::Idle,
+            AnimState::Idle,
+            AnimState::Idle,
+        ],
+    };
+
+    /// Candidate motion names of `state` in priority order.
+    pub fn candidates(&self, state: AnimState) -> &[&'static str] {
+        self.candidates[state.index()]
+    }
+
+    /// State whose clip is used when no candidate of `state` is available.
+    pub fn fallback(&self, state: AnimState) -> AnimState {
+        self.fallback[state.index()]
+    }
+
+    /// Replaces the candidate names of `state`.
+    pub fn set_candidates(&mut self, state: AnimState, names: &'static [&'static str]) {
+        self.candidates[state.index()] = names;
+    }
+
+    /// Replaces the fallback state of `state` (must not be a cycle).
+    pub fn set_fallback(&mut self, state: AnimState, fallback: AnimState) {
+        self.fallback[state.index()] = fallback;
+    }
+}
+
+impl Default for AnimClipSet {
+    fn default() -> Self {
+        AnimClipSet::DEFAULT.clone()
+    }
+}
+
+/// Movement and combat signals that drive an [`AnimationStateMachine`].
+#[derive(Clone, Copy, Debug)]
+pub struct AnimSignals {
+    /// Horizontal speed (m/s).
+    pub speed: f32,
+    /// On the ground (a `false` value selects `Jump`).
+    pub grounded: bool,
+    /// Crouched.
+    pub crouched: bool,
+    /// Has a target / weapon raised.
+    pub aiming: bool,
+    /// Firing this frame (shot pulse).
+    pub firing: bool,
+    /// Reloading.
+    pub reloading: bool,
+    /// Took damage recently.
+    pub hit_recent: bool,
+    /// Dead.
+    pub dead: bool,
+    /// Speed above which the actor counts as moving (m/s).
+    pub move_speed: f32,
+    /// Speed from which the actor runs instead of walking (m/s).
+    pub walk_speed: f32,
+}
+
+impl Default for AnimSignals {
+    fn default() -> Self {
+        Self {
+            speed: 0.0,
+            grounded: true,
+            crouched: false,
+            aiming: false,
+            firing: false,
+            reloading: false,
+            hit_recent: false,
+            dead: false,
+            move_speed: 0.25,
+            walk_speed: 2.0,
+        }
+    }
+}
+
+impl AnimSignals {
+    /// Standing still on the ground.
+    pub fn idle() -> Self {
+        Self::default()
+    }
+
+    /// Moving on the ground at `speed` m/s.
+    pub fn moving(speed: f32) -> Self {
+        Self {
+            speed,
+            ..Self::default()
+        }
+    }
+
+    /// State selected by these signals (the priority table of the module).
+    pub fn target_state(&self) -> AnimState {
+        let speed = if self.speed.is_finite() {
+            self.speed.max(0.0)
+        } else {
+            0.0
+        };
+        if self.dead {
+            return AnimState::Death;
+        }
+        if !self.grounded {
+            return AnimState::Jump;
+        }
+        if self.hit_recent {
+            return AnimState::Hit;
+        }
+        if self.firing {
+            return AnimState::Fire;
+        }
+        if self.reloading {
+            return AnimState::Reload;
+        }
+        if self.crouched {
+            return AnimState::Crouch;
+        }
+        if speed >= self.walk_speed {
+            return if self.aiming {
+                AnimState::RunAim
+            } else {
+                AnimState::Run
+            };
+        }
+        if speed > self.move_speed {
+            return if self.aiming {
+                AnimState::WalkAim
+            } else {
+                AnimState::Walk
+            };
+        }
+        if self.aiming {
+            AnimState::WalkAim
+        } else {
+            AnimState::Idle
+        }
+    }
+}
+
+/// Description of one state change returned by
+/// [`AnimationStateMachine::update`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimTransition {
+    /// Previous state.
+    pub from: AnimState,
+    /// New state.
+    pub to: AnimState,
+    /// Clip state that was fading out (resolved state, see
+    /// [`AnimLibrary::clip_state`]).
+    pub clip_from: AnimState,
+    /// Clip state that fades in.
+    pub clip_to: AnimState,
+    /// Cross-fade duration used (`0.0` = instant switch).
+    pub fade_time: f32,
+}
+
+/// Per-state animation clips of one model skeleton.
+///
+/// The library resolves one clip per [`AnimState`]: the first candidate motion
+/// of the [`AnimClipSet`] that decodes for the skeleton, otherwise the clip of
+/// the fallback state (recorded in [`Self::fallback_states`]). `from_omf*`
+/// decodes only the selected motions (about 10 of the 990 in
+/// `stalker_animation.omf`), not the whole file.
+#[derive(Clone, Debug)]
+pub struct AnimLibrary {
+    clips: Vec<AnimationClip>,
+    clip_index: [usize; AnimState::COUNT],
+    resolved: [AnimState; AnimState::COUNT],
+    fallback_states: Vec<AnimState>,
+    motions_total: usize,
+}
+
+impl AnimLibrary {
+    /// Decodes the default state clips of an `.omf` file for `skeleton`.
+    pub fn from_omf(omf: &OmfFile, skeleton: &Skeleton) -> Result<Self, AnimError> {
+        Self::from_omf_with(omf, skeleton, &AnimClipSet::DEFAULT)
+    }
+
+    /// [`Self::from_omf`] with an explicit clip table.
+    ///
+    /// The skeleton must have its motion parameters applied
+    /// ([`Skeleton::apply_smparams`]) for the `.omf` slot mapping.
+    pub fn from_omf_with(
+        omf: &OmfFile,
+        skeleton: &Skeleton,
+        set: &AnimClipSet,
+    ) -> Result<Self, AnimError> {
+        let motions = omf.motions.as_ref().ok_or(AnimError::NoMotions)?;
+        let defs = omf.smparams.as_ref().map(|s| s.motion_defs.as_slice());
+        let mut clips: Vec<AnimationClip> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        // Idle candidates first; the generic idle fallback (any decodable
+        // motion whose name mentions "idle", else the first decodable motion)
+        // is only decoded when no idle candidate exists.
+        let mut idle_clip: Option<usize> = None;
+        for &cand in set.candidates(AnimState::Idle) {
+            if let Some(i) = omf_lookup(motions, defs, skeleton, cand, &mut clips, &mut names) {
+                idle_clip = Some(i);
+                break;
+            }
+        }
+        let idle_fallback = match idle_clip {
+            Some(i) => i,
+            None => omf_find_containing(motions, defs, skeleton, "idle", &mut clips, &mut names)
+                .or_else(|| omf_find_first(motions, defs, skeleton, &mut clips, &mut names))
+                .ok_or(AnimError::NoClips)?,
+        };
+        let (clip_index, resolved, fallback_states) = resolve_states(
+            set,
+            |name| omf_lookup(motions, defs, skeleton, name, &mut clips, &mut names),
+            Some(idle_fallback),
+        )?;
+        Ok(Self {
+            clips,
+            clip_index,
+            resolved,
+            fallback_states,
+            motions_total: motions.motions.len(),
+        })
+    }
+
+    /// Builds a library from already decoded clips, matched by
+    /// [`AnimationClip::name`] (clips that match no candidate are kept but
+    /// unused; handy for tests and procedural clips).
+    pub fn from_clips(clips: Vec<AnimationClip>, set: &AnimClipSet) -> Result<Self, AnimError> {
+        if clips.is_empty() {
+            return Err(AnimError::NoClips);
+        }
+        let idle_fallback = clips
+            .iter()
+            .position(|c| c.name.to_ascii_lowercase().contains("idle"))
+            .or(Some(0));
+        let (clip_index, resolved, fallback_states) = resolve_states(
+            set,
+            |name| clips.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
+            idle_fallback,
+        )?;
+        let motions_total = clips.len();
+        Ok(Self {
+            clips,
+            clip_index,
+            resolved,
+            fallback_states,
+            motions_total,
+        })
+    }
+
+    /// Clip played for `state` (the fallback clip when the state has no own
+    /// motion for this skeleton).
+    pub fn clip(&self, state: AnimState) -> &AnimationClip {
+        &self.clips[self.clip_index[state.index()]]
+    }
+
+    /// Name of the clip played for `state`.
+    pub fn clip_name(&self, state: AnimState) -> &str {
+        self.clip(state).name.as_str()
+    }
+
+    /// State whose clip is played for `state` (differs only for fallback
+    /// states).
+    pub fn clip_state(&self, state: AnimState) -> AnimState {
+        self.resolved[state.index()]
+    }
+
+    /// `true` when `state` has no own clip and uses its fallback state's clip.
+    pub fn is_fallback(&self, state: AnimState) -> bool {
+        self.resolved[state.index()] != state
+    }
+
+    /// States that resolved to a fallback clip.
+    pub fn fallback_states(&self) -> &[AnimState] {
+        &self.fallback_states
+    }
+
+    /// Decoded clips of the library.
+    pub fn clips(&self) -> &[AnimationClip] {
+        &self.clips
+    }
+
+    /// Number of decoded clips.
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    /// Whether the library holds no clip.
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    /// Number of motions in the source set (`0` for [`Self::from_clips`]).
+    pub fn motions_total(&self) -> usize {
+        self.motions_total
+    }
+
+    /// One-line startup report: clips per state and fallback states.
+    pub fn summary_line(&self) -> String {
+        let mut s = format!("npc anim: {} clips (states:", self.clips.len());
+        for state in AnimState::ALL {
+            if self.is_fallback(state) {
+                s.push_str(&format!(
+                    " {}->{}",
+                    state.as_str(),
+                    self.resolved[state.index()].as_str()
+                ));
+            } else {
+                s.push_str(&format!(" {}={}", state.as_str(), self.clip_name(state)));
+            }
+        }
+        if self.fallback_states.is_empty() {
+            s.push_str("; no fallbacks)");
+        } else {
+            let fb: Vec<String> = self
+                .fallback_states
+                .iter()
+                .map(|st| {
+                    format!(
+                        "{}->{}",
+                        st.as_str(),
+                        self.resolved[st.index()].as_str()
+                    )
+                })
+                .collect();
+            s.push_str(&format!(
+                "; fallback for {} state(s): {})",
+                self.fallback_states.len(),
+                fb.join(", ")
+            ));
+        }
+        s
+    }
+}
+
+/// Finds a motion by name (`motion.name`, else the motion definition name) and
+/// decodes it into `clips`/`names`, returning its index in `clips`.
+fn omf_lookup(
+    motions: &MotionSet,
+    defs: Option<&[MotionDef]>,
+    skeleton: &Skeleton,
+    name: &str,
+    clips: &mut Vec<AnimationClip>,
+    names: &mut Vec<String>,
+) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(i) = names.iter().position(|n| *n == lower) {
+        return Some(i);
+    }
+    let (motion, def) = motion_for(motions, defs, name)?;
+    let clip = AnimationClip::from_motion_chunk_with_def(motion, def, skeleton).ok()?;
+    let idx = clips.len();
+    clips.push(clip);
+    names.push(lower);
+    Some(idx)
+}
+
+/// Decodes the first motion whose name contains `needle`.
+fn omf_find_containing(
+    motions: &MotionSet,
+    defs: Option<&[MotionDef]>,
+    skeleton: &Skeleton,
+    needle: &str,
+    clips: &mut Vec<AnimationClip>,
+    names: &mut Vec<String>,
+) -> Option<usize> {
+    let candidates: Vec<String> = motions
+        .motions
+        .iter()
+        .map(|m| m.name.to_ascii_lowercase())
+        .filter(|n| !n.is_empty() && n.contains(needle))
+        .collect();
+    for name in candidates {
+        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Decodes the first motion of the set that decodes at all.
+fn omf_find_first(
+    motions: &MotionSet,
+    defs: Option<&[MotionDef]>,
+    skeleton: &Skeleton,
+    clips: &mut Vec<AnimationClip>,
+    names: &mut Vec<String>,
+) -> Option<usize> {
+    let candidates: Vec<String> = motions
+        .motions
+        .iter()
+        .map(|m| m.name.to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    for name in candidates {
+        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Motion chunk (and its definition, when present) for a motion name: first the
+/// chunk name, then the `S_SMPARAMS` definition name (`def.motion` indexes the
+/// chunks).
+fn motion_for<'a, 'b>(
+    motions: &'a MotionSet,
+    defs: Option<&'b [MotionDef]>,
+    name: &str,
+) -> Option<(&'a MotionChunk, Option<&'b MotionDef>)> {
+    if let Some(m) = motions
+        .motions
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(name))
+    {
+        let def = defs.and_then(|d| d.get(m.index as usize));
+        return Some((m, def));
+    }
+    let defs = defs?;
+    let def = defs.iter().find(|d| d.name.eq_ignore_ascii_case(name))?;
+    let m = motions.motions.iter().find(|m| m.index == def.motion as u32)?;
+    Some((m, Some(def)))
+}
+
+/// Resolves the clip index and resolved state of every [`AnimState`] from a
+/// candidate lookup, applying the fallback chain (states are resolved in
+/// [`AnimState::ALL`] order and fallbacks point to earlier states).
+type ResolvedStates = (
+    [usize; AnimState::COUNT],
+    [AnimState; AnimState::COUNT],
+    Vec<AnimState>,
+);
+
+fn resolve_states(
+    set: &AnimClipSet,
+    mut lookup: impl FnMut(&str) -> Option<usize>,
+    idle_fallback: Option<usize>,
+) -> Result<ResolvedStates, AnimError> {
+    let mut clip_index = [usize::MAX; AnimState::COUNT];
+    let mut resolved = [AnimState::Idle; AnimState::COUNT];
+    let mut fallback_states: Vec<AnimState> = Vec::new();
+    for state in AnimState::ALL {
+        let i = state.index();
+        let mut found = None;
+        for &cand in set.candidates(state) {
+            if let Some(ci) = lookup(cand) {
+                found = Some(ci);
+                break;
+            }
+        }
+        if let Some(ci) = found {
+            clip_index[i] = ci;
+            resolved[i] = state;
+            continue;
+        }
+        if state == AnimState::Idle {
+            clip_index[i] = idle_fallback.ok_or(AnimError::NoClips)?;
+            resolved[i] = AnimState::Idle;
+            continue;
+        }
+        let fb = set.fallback(state);
+        debug_assert!(
+            fb.index() < i,
+            "fallback of {:?} must be an earlier state (got {:?})",
+            state,
+            fb
+        );
+        let fb_idx = fb.index();
+        if clip_index[fb_idx] == usize::MAX {
+            // Degenerate table (unknown fallback): resolve to idle.
+            clip_index[i] = idle_fallback.ok_or(AnimError::NoClips)?;
+            resolved[i] = AnimState::Idle;
+        } else {
+            clip_index[i] = clip_index[fb_idx];
+            resolved[i] = resolved[fb_idx];
+        }
+        fallback_states.push(state);
+    }
+    Ok((clip_index, resolved, fallback_states))
+}
+
+/// State machine of one animated actor: current [`AnimState`], clip time,
+/// cross-fade to the previous clip and clip-timeline events.
+#[derive(Clone, Debug)]
+pub struct AnimationStateMachine {
+    state: AnimState,
+    clip_state: AnimState,
+    prev_clip_state: AnimState,
+    time: f32,
+    prev_time: f32,
+    fade_duration: f32,
+    fade_elapsed: f32,
+    fading: bool,
+    transitions: u64,
+    events: [AnimEvent; MAX_EVENTS],
+    event_len: usize,
+    end_emitted: bool,
+}
+
+impl AnimationStateMachine {
+    /// New machine in [`AnimState::Idle`] with the library's idle clip.
+    pub fn new(lib: &AnimLibrary) -> Self {
+        Self::with_state(lib, AnimState::Idle)
+    }
+
+    /// New machine already in `state` (no fade, time `0`).
+    pub fn with_state(lib: &AnimLibrary, state: AnimState) -> Self {
+        let clip_state = lib.clip_state(state);
+        Self {
+            state,
+            clip_state,
+            prev_clip_state: clip_state,
+            time: 0.0,
+            prev_time: 0.0,
+            fade_duration: DEFAULT_FADE_TIME,
+            fade_elapsed: 0.0,
+            fading: false,
+            transitions: 0,
+            events: [AnimEvent::Footstep; MAX_EVENTS],
+            event_len: 0,
+            end_emitted: false,
+        }
+    }
+
+    /// Current (requested) state.
+    pub fn state(&self) -> AnimState {
+        self.state
+    }
+
+    /// Resolved state whose clip is playing (differs from [`Self::state`] for
+    /// fallback states such as `Crouch`).
+    pub fn clip_state(&self) -> AnimState {
+        self.clip_state
+    }
+
+    /// Time inside the current clip (seconds).
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// Cross-fade duration of the next state change (seconds, `0` = instant).
+    pub fn fade_time(&self) -> f32 {
+        self.fade_duration
+    }
+
+    /// Sets the cross-fade duration (clamped to `0..=1` s).
+    pub fn set_fade_time(&mut self, seconds: f32) {
+        self.fade_duration = if seconds.is_finite() {
+            seconds.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// `true` while a cross-fade between two clips is in progress.
+    pub fn is_fading(&self) -> bool {
+        self.fading
+    }
+
+    /// Linear progress of the current cross-fade (`0` = previous clip,
+    /// `1` = current clip / not fading).
+    pub fn fade_progress(&self) -> f32 {
+        if !self.fading || self.fade_duration <= 0.0 {
+            1.0
+        } else {
+            (self.fade_elapsed / self.fade_duration).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Smoothed cross-fade weight toward the current clip (smoothstep of
+    /// [`Self::fade_progress`]); `1.0` when not fading.
+    pub fn fade_weight(&self) -> f32 {
+        let t = self.fade_progress();
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Number of state changes performed so far.
+    pub fn transitions(&self) -> u64 {
+        self.transitions
+    }
+
+    /// Events emitted by the last [`Self::update`] call.
+    pub fn events(&self) -> &[AnimEvent] {
+        &self.events[..self.event_len]
+    }
+
+    /// Clip of the current resolved state.
+    pub fn clip<'a>(&self, lib: &'a AnimLibrary) -> &'a AnimationClip {
+        lib.clip(self.clip_state)
+    }
+
+    /// Places the current clip at `time` seconds (wrapped into the clip
+    /// duration), keeping the state and dropping any fade; used to
+    /// decorrelate actors seeded with a phase offset.
+    pub fn seek(&mut self, lib: &AnimLibrary, time: f32) {
+        let dur = lib.clip(self.clip_state).duration.max(0.0);
+        self.time = if dur > 0.0 && time.is_finite() {
+            time.rem_euclid(dur)
+        } else {
+            0.0
+        };
+        self.fading = false;
+        self.fade_elapsed = 0.0;
+        self.end_emitted = false;
+    }
+
+    /// Switches to `state` immediately (no fade) and resets the clip time and
+    /// counters; used for teleports/respawns.
+    pub fn reset(&mut self, lib: &AnimLibrary, state: AnimState) {
+        self.state = state;
+        self.clip_state = lib.clip_state(state);
+        self.prev_clip_state = self.clip_state;
+        self.time = 0.0;
+        self.prev_time = 0.0;
+        self.fading = false;
+        self.fade_elapsed = 0.0;
+        self.end_emitted = false;
+        self.event_len = 0;
+    }
+
+    /// Advances the machine by `dt` seconds under `signals`.
+    ///
+    /// Returns `Some(transition)` when the state changed in this call (the new
+    /// clip starts from `0` and cross-fades in from the previous clip over
+    /// [`Self::fade_time`]). Emitted events of this call are available from
+    /// [`Self::events`] afterwards. Allocation-free.
+    pub fn update(
+        &mut self,
+        lib: &AnimLibrary,
+        signals: &AnimSignals,
+        dt: f32,
+    ) -> Option<AnimTransition> {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, MAX_DT)
+        } else {
+            0.0
+        };
+        self.event_len = 0;
+        let target = signals.target_state();
+        let mut transition = None;
+        if target != self.state {
+            let from = self.state;
+            let clip_from = self.clip_state;
+            let clip_to = lib.clip_state(target);
+            self.prev_clip_state = clip_from;
+            self.prev_time = self.time;
+            self.state = target;
+            self.clip_state = clip_to;
+            self.time = 0.0;
+            self.end_emitted = false;
+            self.transitions += 1;
+            self.fading = clip_from != clip_to && self.fade_duration > 0.0;
+            self.fade_elapsed = 0.0;
+            if target == AnimState::Fire {
+                self.push_event(AnimEvent::Shot);
+            }
+            transition = Some(AnimTransition {
+                from,
+                to: target,
+                clip_from,
+                clip_to,
+                fade_time: if self.fading { self.fade_duration } else { 0.0 },
+            });
+        }
+        self.advance(lib, dt);
+        transition
+    }
+
+    /// Advances the clip time, the cross-fade and the clip-timeline events.
+    fn advance(&mut self, lib: &AnimLibrary, dt: f32) {
+        let oneshot = self.state.is_oneshot();
+        let duration = lib.clip(self.clip_state).duration.max(0.0);
+        let is_fx = lib.clip(self.clip_state).is_fx;
+        let hold_end = (duration - 1.0 / SAMPLE_FPS).max(0.0);
+        let start = self.time;
+        if duration <= 0.0 {
+            self.time = 0.0;
+        } else if oneshot || is_fx {
+            self.time = (start + dt).min(hold_end);
+        } else {
+            self.time = (start + dt).rem_euclid(duration);
+        }
+        // Footsteps of the looping move states: crossings of the cycle marks.
+        if dt > 0.0
+            && duration > 0.0
+            && matches!(
+                self.state,
+                AnimState::Walk | AnimState::Run | AnimState::WalkAim | AnimState::RunAim
+            )
+        {
+            let mut stepped = false;
+            let p0 = start / duration;
+            let p1 = p0 + dt / duration;
+            let first_cycle = p0.floor() as i64;
+            let last_cycle = p1.floor() as i64;
+            'cycles: for k in first_cycle..=last_cycle {
+                for mark in FOOTSTEP_PHASES {
+                    let x = k as f32 + mark;
+                    if x > p0 + PHASE_EPS && x <= p1 + PHASE_EPS {
+                        self.push_event(AnimEvent::Footstep);
+                        stepped = true;
+                        break 'cycles;
+                    }
+                }
+            }
+            let _ = stepped;
+        }
+        // One-shot end events: `ReloadDone` / `DeathDone` at the clip end.
+        if dt > 0.0 && !self.end_emitted && duration > 0.0 && self.time >= hold_end - PHASE_EPS {
+            match self.state {
+                AnimState::Reload => {
+                    self.end_emitted = true;
+                    self.push_event(AnimEvent::ReloadDone);
+                }
+                AnimState::Death => {
+                    self.end_emitted = true;
+                    self.push_event(AnimEvent::DeathDone);
+                }
+                _ => {}
+            }
+        }
+        // Cross-fade progress; the previous clip keeps running meanwhile.
+        if self.fading {
+            let pdur = lib.clip(self.prev_clip_state).duration.max(0.0);
+            if pdur > 0.0 {
+                self.prev_time = (self.prev_time + dt).rem_euclid(pdur);
+            }
+            self.fade_elapsed += dt;
+            if self.fade_elapsed >= self.fade_duration {
+                self.fading = false;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_event(&mut self, event: AnimEvent) {
+        if self.event_len < MAX_EVENTS {
+            self.events[self.event_len] = event;
+            self.event_len += 1;
+        }
+    }
+
+    /// View of this machine for the parallel skinning batch
+    /// ([`crate::sample_skinning_batch`]): while fading, the previous clip is
+    /// the primary clip and the current clip is the cross-fade target with
+    /// weight [`Self::fade_weight`].
+    pub fn actor_anim<'a>(
+        &'a self,
+        lib: &'a AnimLibrary,
+        skeleton: &'a Skeleton,
+    ) -> ActorAnim<'a> {
+        let clip = lib.clip(self.clip_state);
+        if self.fading
+            && self.fade_duration > 0.0
+            && self.prev_clip_state != self.clip_state
+        {
+            let prev = lib.clip(self.prev_clip_state);
+            return ActorAnim {
+                skeleton,
+                clip: prev,
+                time: self.prev_time,
+                fade_clip: Some(clip),
+                fade_time: self.time,
+                fade: self.fade_weight(),
+            };
+        }
+        ActorAnim {
+            skeleton,
+            clip,
+            time: self.time,
+            fade_clip: None,
+            fade_time: 0.0,
+            fade: 0.0,
+        }
+    }
+
+    /// Samples the current (cross-faded) local pose into `out`, reusing
+    /// `scratch` (no allocation once the poses are sized).
+    pub fn sample_pose_into(
+        &self,
+        lib: &AnimLibrary,
+        skeleton: &Skeleton,
+        scratch: &mut PoseScratch,
+        out: &mut LocalPose,
+    ) {
+        let clip = lib.clip(self.clip_state);
+        sample_clip_into(skeleton, clip, self.time, clip.wrap(), out);
+        if self.fading
+            && self.fade_duration > 0.0
+            && self.prev_clip_state != self.clip_state
+        {
+            let prev = lib.clip(self.prev_clip_state);
+            sample_clip_into(skeleton, prev, self.prev_time, prev.wrap(), &mut scratch.pose);
+            // `out` holds the target clip: blend towards the previous clip by
+            // the complement of the fade weight.
+            blend(out, &scratch.pose, 1.0 - self.fade_weight());
+        }
+    }
+
+    /// Samples the current local pose into `out` (allocates the fade pose
+    /// scratch; use [`Self::sample_pose_into`] in hot loops).
+    pub fn sample_pose(&self, lib: &AnimLibrary, skeleton: &Skeleton, out: &mut LocalPose) {
+        let mut scratch = PoseScratch::new();
+        self.sample_pose_into(lib, skeleton, &mut scratch, out);
+    }
+
+    /// Builds the skinning matrices of the current pose into `out`, reusing
+    /// `scratch`.
+    pub fn sample_skinning(
+        &self,
+        lib: &AnimLibrary,
+        skeleton: &Skeleton,
+        scratch: &mut PoseScratch,
+        out: &mut Vec<Mat4>,
+    ) {
+        sample_skinning_actor(&self.actor_anim(lib, skeleton), scratch, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::BoneTrack;
+    use crate::pose::sample_clip;
+    use crate::tests_support::ogf_with_bones;
+    use glam::{Quat, Vec3};
+
+    const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+    fn skeleton() -> Skeleton {
+        let ogf = ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("mid", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("tip", "mid", [0.0; 3], [0.0, 1.0, 0.0]),
+        ]);
+        Skeleton::from_ogf(&ogf).expect("skeleton")
+    }
+
+    /// Clip rotating the `mid` bone from 0 to `angle` over `key_len` frames.
+    fn spin_clip(name: &str, key_len: u32, angle: f32) -> AnimationClip {
+        let mut tracks = vec![None; 3];
+        let frames = key_len.max(2) - 1;
+        let keys: Vec<Quat> = (0..key_len)
+            .map(|i| Quat::from_rotation_z(angle * i as f32 / frames as f32))
+            .collect();
+        let trans: Vec<Vec3> = vec![Vec3::new(0.0, 1.0, 0.0); key_len as usize];
+        tracks[1] = Some(BoneTrack::new(keys, trans));
+        AnimationClip::from_tracks(name, key_len, tracks)
+    }
+
+    /// Real motion names of `stalker_animation.omf` with distinct poses.
+    const TEST_NAMES: [(&str, u32, f32); 10] = [
+        ("norm_idle_0", 60, 0.0),
+        ("norm_walk_fwd_0", 30, 0.2),
+        ("norm_run_fwd_0", 24, 0.5),
+        ("norm_torso_0_aim_0", 60, 0.7),
+        ("norm_torso_1_aim_0", 60, 0.9),
+        ("norm_torso_1_attack_0", 10, 1.2),
+        ("norm_torso_1_reload_0", 30, 1.5),
+        ("norm_damage_0", 12, 1.8),
+        ("norm_death_0", 24, 2.2),
+        ("norm_jump_idle", 12, 2.5),
+    ];
+
+    fn test_lib() -> AnimLibrary {
+        let clips = TEST_NAMES
+            .iter()
+            .map(|&(n, k, a)| spin_clip(n, k, a))
+            .collect();
+        AnimLibrary::from_clips(clips, &AnimClipSet::DEFAULT).expect("library")
+    }
+
+    fn angles(a: Quat, b: Quat) -> f32 {
+        let v = (a * b.conjugate()).xyz().length().min(1.0);
+        2.0 * v.asin()
+    }
+
+    #[test]
+    fn default_signals_are_idle() {
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        assert_eq!(sm.state(), AnimState::Idle);
+        assert_eq!(sm.clip_state(), AnimState::Idle);
+        assert_eq!(sm.clip(&lib).name, "norm_idle_0");
+        let sig = AnimSignals::default();
+        assert_eq!(sig.target_state(), AnimState::Idle);
+        for _ in 0..30 {
+            assert!(sm.update(&lib, &sig, 1.0 / 60.0).is_none());
+        }
+        assert_eq!(sm.transitions(), 0);
+        assert!(!sm.is_fading());
+        assert!(sm.events().is_empty());
+        assert!(sm.time() > 0.4);
+    }
+
+    #[test]
+    fn speed_selects_walk_and_run() {
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        assert_eq!(AnimSignals::moving(0.1).target_state(), AnimState::Idle);
+        assert_eq!(AnimSignals::moving(1.0).target_state(), AnimState::Walk);
+        assert_eq!(AnimSignals::moving(3.5).target_state(), AnimState::Run);
+        let tr = sm.update(&lib, &AnimSignals::moving(1.0), 1.0 / 60.0).expect("walk");
+        assert_eq!((tr.from, tr.to), (AnimState::Idle, AnimState::Walk));
+        assert_eq!(sm.clip(&lib).name, "norm_walk_fwd_0");
+        let tr = sm.update(&lib, &AnimSignals::moving(3.5), 1.0 / 60.0).expect("run");
+        assert_eq!((tr.from, tr.to), (AnimState::Walk, AnimState::Run));
+        assert_eq!(sm.clip(&lib).name, "norm_run_fwd_0");
+        let tr = sm.update(&lib, &AnimSignals::idle(), 1.0 / 60.0).expect("idle");
+        assert_eq!(tr.to, AnimState::Idle);
+        assert_eq!(sm.transitions(), 3);
+    }
+
+    #[test]
+    fn priority_death_beats_everything() {
+        let lib = test_lib();
+        let sig = AnimSignals {
+            speed: 3.5,
+            grounded: false,
+            crouched: true,
+            aiming: true,
+            firing: true,
+            reloading: true,
+            hit_recent: true,
+            dead: true,
+            ..Default::default()
+        };
+        assert_eq!(sig.target_state(), AnimState::Death);
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.update(&lib, &AnimSignals::moving(3.5), 1.0 / 60.0);
+        let tr = sm.update(&lib, &sig, 1.0 / 60.0).expect("death");
+        assert_eq!(tr.to, AnimState::Death);
+        assert_eq!(sm.clip(&lib).name, "norm_death_0");
+        // Death sticks while the signals stay dead.
+        for _ in 0..10 {
+            assert!(sm.update(&lib, &sig, 1.0 / 60.0).is_none());
+        }
+        assert_eq!(sm.state(), AnimState::Death);
+    }
+
+    #[test]
+    fn priority_jump_beats_hit_and_fire() {
+        let sig = AnimSignals {
+            grounded: false,
+            hit_recent: true,
+            firing: true,
+            aiming: true,
+            speed: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(sig.target_state(), AnimState::Jump);
+        let grounded = AnimSignals {
+            grounded: true,
+            ..sig
+        };
+        assert_eq!(grounded.target_state(), AnimState::Hit);
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        let tr = sm.update(&lib, &sig, 1.0 / 60.0).expect("jump");
+        assert_eq!(tr.to, AnimState::Jump);
+        assert_eq!(sm.clip(&lib).name, "norm_jump_idle");
+    }
+
+    #[test]
+    fn priority_hit_beats_fire_and_reload() {
+        let hit = AnimSignals {
+            hit_recent: true,
+            firing: true,
+            reloading: true,
+            aiming: true,
+            speed: 2.5,
+            ..Default::default()
+        };
+        assert_eq!(hit.target_state(), AnimState::Hit);
+        let fire = AnimSignals {
+            hit_recent: false,
+            ..hit
+        };
+        assert_eq!(fire.target_state(), AnimState::Fire);
+        let reload = AnimSignals {
+            firing: false,
+            ..fire
+        };
+        assert_eq!(reload.target_state(), AnimState::Reload);
+        let crouch = AnimSignals {
+            reloading: false,
+            crouched: true,
+            ..reload
+        };
+        assert_eq!(crouch.target_state(), AnimState::Crouch);
+    }
+
+    #[test]
+    fn aim_states_while_moving_and_standing() {
+        let walk_aim = AnimSignals {
+            aiming: true,
+            speed: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(walk_aim.target_state(), AnimState::WalkAim);
+        let run_aim = AnimSignals {
+            aiming: true,
+            speed: 3.0,
+            ..Default::default()
+        };
+        assert_eq!(run_aim.target_state(), AnimState::RunAim);
+        let stand_aim = AnimSignals {
+            aiming: true,
+            ..Default::default()
+        };
+        assert_eq!(stand_aim.target_state(), AnimState::WalkAim);
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        let tr = sm.update(&lib, &walk_aim, 1.0 / 60.0).expect("walk aim");
+        assert_eq!(tr.to, AnimState::WalkAim);
+        assert_eq!(sm.clip(&lib).name, "norm_torso_0_aim_0");
+        let tr = sm.update(&lib, &run_aim, 1.0 / 60.0).expect("run aim");
+        assert_eq!(tr.to, AnimState::RunAim);
+        assert_eq!(sm.clip(&lib).name, "norm_torso_1_aim_0");
+        let tr = sm.update(&lib, &stand_aim, 1.0 / 60.0).expect("stand aim");
+        assert_eq!(tr.to, AnimState::WalkAim);
+    }
+
+    #[test]
+    fn crouch_falls_back_to_idle_clip() {
+        let lib = test_lib();
+        assert!(lib.is_fallback(AnimState::Crouch));
+        assert_eq!(lib.clip_state(AnimState::Crouch), AnimState::Idle);
+        assert_eq!(lib.clip(AnimState::Crouch).name, "norm_idle_0");
+        assert_eq!(lib.fallback_states(), &[AnimState::Crouch]);
+        let summary = lib.summary_line();
+        assert!(summary.contains("npc anim: 10 clips"), "{summary}");
+        assert!(summary.contains("crouch->idle"), "{summary}");
+        assert!(summary.contains("fallback for 1 state(s)"), "{summary}");
+
+        let mut sm = AnimationStateMachine::new(&lib);
+        let sig = AnimSignals {
+            crouched: true,
+            ..Default::default()
+        };
+        let tr = sm.update(&lib, &sig, 1.0 / 60.0).expect("crouch");
+        assert_eq!(tr.to, AnimState::Crouch);
+        assert_eq!(tr.clip_to, AnimState::Idle);
+        assert_eq!(sm.state(), AnimState::Crouch);
+        assert_eq!(sm.clip_state(), AnimState::Idle);
+        assert_eq!(sm.clip(&lib).name, "norm_idle_0");
+        // Same clip before and after: no cross-fade is needed.
+        assert!(!sm.is_fading());
+        assert_eq!(tr.fade_time, 0.0);
+    }
+
+    #[test]
+    fn fade_blends_then_reaches_target_clip() {
+        let skel = skeleton();
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.set_fade_time(0.2);
+        sm.seek(&lib, 0.0);
+        let mut scratch = PoseScratch::new();
+        let mut pose = LocalPose::bind(&skel);
+        let idle_pose = sample_clip(&skel, lib.clip(AnimState::Idle), 0.0);
+
+        let tr = sm
+            .update(&lib, &AnimSignals::moving(3.5), 0.05)
+            .expect("run transition");
+        assert_eq!(tr.to, AnimState::Run);
+        assert!((tr.fade_time - 0.2).abs() < 1e-6);
+        assert!(sm.is_fading());
+        assert!((sm.fade_progress() - 0.25).abs() < 1e-4, "{}", sm.fade_progress());
+        let w = sm.fade_weight();
+        assert!(w > 0.0 && w < 1.0, "weight {w}");
+
+        // Mid-fade: the pose is a blend, different from both clip endpoints.
+        sm.sample_pose_into(&lib, &skel, &mut scratch, &mut pose);
+        let mid = pose.bone(1).unwrap().rotation;
+        let run_now = sample_clip(&skel, lib.clip(AnimState::Run), sm.time());
+        let run_rot = run_now.bone(1).unwrap().rotation;
+        let idle_rot = idle_pose.bone(1).unwrap().rotation;
+        let d_idle = angles(mid, idle_rot);
+        let d_run = angles(mid, run_rot);
+        assert!(d_idle > 1e-3 && d_run > 1e-3, "mid idle {d_idle} run {d_run}");
+        // Expected: slerp(idle -> run, weight).
+        let expected = idle_rot.slerp(run_rot, w);
+        assert!(angles(mid, expected) < 1e-4, "blend {mid:?} vs {expected:?}");
+
+        // After the fade duration the pose equals the pure target clip.
+        sm.update(&lib, &AnimSignals::moving(3.5), 0.2);
+        assert!(!sm.is_fading());
+        assert_eq!(sm.fade_weight(), 1.0);
+        sm.sample_pose_into(&lib, &skel, &mut scratch, &mut pose);
+        let target = sample_clip(&skel, lib.clip(AnimState::Run), sm.time());
+        for (a, b) in pose.bones.iter().zip(target.bones.iter()) {
+            assert!(angles(a.rotation, b.rotation) < 1e-5);
+            assert!((a.translation - b.translation).length() < 1e-5);
+        }
+        // The batch view stops fading too.
+        let anim = sm.actor_anim(&lib, &skel);
+        assert!(anim.fade_clip.is_none());
+        assert_eq!(anim.fade, 0.0);
+    }
+
+    #[test]
+    fn events_shot_and_reload_done_and_death_done() {
+        let lib = test_lib();
+        let skel = skeleton();
+        let mut scratch = PoseScratch::new();
+        let mut out: Vec<Mat4> = Vec::new();
+        let dt = 1.0 / 60.0;
+
+        // --- Fire: Shot on entry, no repeat while holding Fire.
+        let mut sm = AnimationStateMachine::new(&lib);
+        let fire = AnimSignals {
+            firing: true,
+            aiming: true,
+            ..Default::default()
+        };
+        sm.update(&lib, &fire, dt);
+        assert_eq!(sm.state(), AnimState::Fire);
+        assert_eq!(sm.events(), &[AnimEvent::Shot]);
+        let mut shots = 1;
+        for _ in 0..20 {
+            sm.update(&lib, &fire, dt);
+            shots += sm.events().iter().filter(|e| **e == AnimEvent::Shot).count();
+        }
+        assert_eq!(shots, 1, "Shot must fire once per Fire entry");
+        // Firing ends -> back to Idle; re-entering Fire fires Shot again.
+        sm.update(&lib, &AnimSignals::idle(), dt);
+        assert_eq!(sm.state(), AnimState::Idle);
+        sm.update(&lib, &fire, dt);
+        assert_eq!(sm.events(), &[AnimEvent::Shot]);
+
+        // --- Reload: ReloadDone exactly once at the clip end.
+        let reload = AnimSignals {
+            reloading: true,
+            ..Default::default()
+        };
+        let mut done_frames = Vec::new();
+        let mut other: Vec<AnimEvent> = Vec::new();
+        for frame in 0..120 {
+            sm.update(&lib, &reload, dt);
+            for e in sm.events() {
+                match e {
+                    AnimEvent::ReloadDone => done_frames.push(frame),
+                    other_e => other.push(*other_e),
+                }
+            }
+        }
+        assert_eq!(sm.state(), AnimState::Reload);
+        assert_eq!(done_frames.len(), 1, "ReloadDone emitted once: {done_frames:?}");
+        // Reload clip: 30 frames = 1 s, last key at 29/30 s -> ~58 updates.
+        assert_eq!(done_frames[0], 57, "ReloadDone frame");
+        assert!(!other.contains(&AnimEvent::ReloadDone));
+        // Sample still works on the clamped one-shot clip.
+        sm.sample_skinning(&lib, &skel, &mut scratch, &mut out);
+        assert_eq!(out.len(), skel.bone_count());
+        assert!(out.iter().all(|m| m.to_cols_array().iter().all(|v| v.is_finite())));
+
+        // --- Death: DeathDone exactly once at the clip end.
+        let dead = AnimSignals {
+            dead: true,
+            ..Default::default()
+        };
+        let mut death_done = 0usize;
+        for _ in 0..120 {
+            sm.update(&lib, &dead, dt);
+            death_done += sm
+                .events()
+                .iter()
+                .filter(|e| **e == AnimEvent::DeathDone)
+                .count();
+        }
+        assert_eq!(sm.state(), AnimState::Death);
+        assert_eq!(death_done, 1, "DeathDone emitted once");
+    }
+
+    #[test]
+    fn footstep_events_follow_walk_timeline() {
+        let lib = test_lib();
+        let skel = skeleton();
+        let mut sm = AnimationStateMachine::new(&lib);
+        let walk = AnimSignals::moving(1.0);
+        let dt = 1.0 / 60.0;
+        let mut steps: Vec<f32> = Vec::new();
+        // Walk clip: 30 frames = 1 s. Run one full cycle.
+        let mut t = 0.0f32;
+        for _ in 0..60 {
+            sm.update(&lib, &walk, dt);
+            t += dt;
+            for e in sm.events() {
+                if *e == AnimEvent::Footstep {
+                    steps.push(t);
+                }
+            }
+        }
+        assert_eq!(sm.state(), AnimState::Walk);
+        assert_eq!(steps.len(), 2, "two footsteps per cycle: {steps:?}");
+        assert!((steps[0] - 0.2).abs() < 0.02, "first step at {:.3}", steps[0]);
+        assert!((steps[1] - 0.7).abs() < 0.02, "second step at {:.3}", steps[1]);
+        // Idle emits no footsteps.
+        sm.update(&lib, &AnimSignals::idle(), dt);
+        for _ in 0..120 {
+            sm.update(&lib, &AnimSignals::idle(), dt);
+            assert!(sm.events().iter().all(|e| *e != AnimEvent::Footstep));
+        }
+        // Jump is not a move state either.
+        let air = AnimSignals {
+            grounded: false,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            sm.update(&lib, &air, dt);
+            assert!(sm.events().iter().all(|e| *e != AnimEvent::Footstep));
+        }
+        let _ = skel;
+    }
+
+    #[test]
+    fn one_shot_fire_holds_last_frame() {
+        let lib = test_lib();
+        let skel = skeleton();
+        let mut sm = AnimationStateMachine::new(&lib);
+        let fire = AnimSignals {
+            firing: true,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            sm.update(&lib, &fire, 1.0 / 60.0);
+        }
+        assert_eq!(sm.state(), AnimState::Fire);
+        let clip = lib.clip(AnimState::Fire);
+        let hold_end = clip.duration - 1.0 / SAMPLE_FPS;
+        assert!((sm.time() - hold_end).abs() < 1e-5, "time {} vs {hold_end}", sm.time());
+        // Two samples an update apart are identical (last key is held).
+        let mut scratch = PoseScratch::new();
+        let mut a = LocalPose::bind(&skel);
+        let mut b = LocalPose::bind(&skel);
+        sm.sample_pose_into(&lib, &skel, &mut scratch, &mut a);
+        sm.update(&lib, &fire, 1.0 / 60.0);
+        assert!((sm.time() - hold_end).abs() < 1e-5);
+        sm.sample_pose_into(&lib, &skel, &mut scratch, &mut b);
+        for (x, y) in a.bones.iter().zip(b.bones.iter()) {
+            assert!(angles(x.rotation, y.rotation) < 1e-6);
+            assert!((x.translation - y.translation).length() < 1e-6);
+        }
+        // The held pose is the last key of the clip.
+        let last = sample_clip(&skel, clip, hold_end);
+        for (x, y) in a.bones.iter().zip(last.bones.iter()) {
+            assert!(angles(x.rotation, y.rotation) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn missing_clips_fall_back_without_panic() {
+        let skel = skeleton();
+        let idle = spin_clip("norm_idle_0", 30, 0.0);
+        let lib = AnimLibrary::from_clips(vec![idle], &AnimClipSet::DEFAULT).expect("library");
+        assert_eq!(lib.len(), 1);
+        assert!(!lib.is_fallback(AnimState::Idle));
+        for state in AnimState::ALL.iter().skip(1) {
+            assert!(lib.is_fallback(*state), "{state:?} must be a fallback");
+            assert_eq!(lib.clip_name(*state), "norm_idle_0");
+            assert_eq!(lib.clip_state(*state), AnimState::Idle);
+        }
+        assert_eq!(lib.fallback_states().len(), AnimState::COUNT - 1);
+        let summary = lib.summary_line();
+        assert!(summary.contains("fallback for 10 state(s)"), "{summary}");
+
+        // Driving through every signal combination never panics and always
+        // reports the requested state (the clip stays the idle fallback).
+        let mut sm = AnimationStateMachine::new(&lib);
+        let mut scratch = PoseScratch::new();
+        let mut skin: Vec<Mat4> = Vec::new();
+        let mut pose = LocalPose::bind(&skel);
+        let scripts = [
+            AnimSignals {
+                dead: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                grounded: false,
+                ..Default::default()
+            },
+            AnimSignals {
+                hit_recent: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                firing: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                reloading: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                crouched: true,
+                ..Default::default()
+            },
+            AnimSignals::moving(3.0),
+            AnimSignals::moving(1.0),
+            AnimSignals::idle(),
+        ];
+        for sig in scripts {
+            let tr = sm.update(&lib, &sig, 1.0 / 60.0);
+            assert_eq!(sm.state(), sig.target_state());
+            assert_eq!(sm.clip_state(), AnimState::Idle);
+            assert_eq!(sm.clip(&lib).name, "norm_idle_0");
+            if tr.is_some() {
+                assert!(!sm.is_fading());
+            }
+            sm.sample_pose_into(&lib, &skel, &mut scratch, &mut pose);
+            sm.sample_skinning(&lib, &skel, &mut scratch, &mut skin);
+            assert!(pose
+                .bones
+                .iter()
+                .all(|b| b.rotation.is_finite() && b.translation.is_finite()));
+            assert!(skin
+                .iter()
+                .all(|m| m.to_cols_array().iter().all(|v| v.is_finite())));
+        }
+        // No clips at all is an error, not a panic.
+        assert!(matches!(
+            AnimLibrary::from_clips(Vec::new(), &AnimClipSet::DEFAULT),
+            Err(AnimError::NoClips)
+        ));
+    }
+
+    #[test]
+    fn fallback_chain_is_transitive() {
+        // Only idle + walk available: Run -> Walk (resolves to walk clip),
+        // WalkAim -> Walk, Fire -> WalkAim -> Walk, Death -> Idle.
+        let clips = vec![
+            spin_clip("norm_idle_0", 30, 0.0),
+            spin_clip("norm_walk_fwd_0", 30, 0.5),
+        ];
+        let lib = AnimLibrary::from_clips(clips, &AnimClipSet::DEFAULT).expect("library");
+        assert_eq!(lib.clip_state(AnimState::Run), AnimState::Walk);
+        assert_eq!(lib.clip_name(AnimState::Run), "norm_walk_fwd_0");
+        assert_eq!(lib.clip_state(AnimState::WalkAim), AnimState::Walk);
+        assert_eq!(lib.clip_state(AnimState::RunAim), AnimState::Walk);
+        assert_eq!(lib.clip_state(AnimState::Fire), AnimState::Walk);
+        assert_eq!(lib.clip_state(AnimState::Reload), AnimState::Walk);
+        assert_eq!(lib.clip_state(AnimState::Crouch), AnimState::Idle);
+        assert_eq!(lib.clip_name(AnimState::Crouch), "norm_idle_0");
+        assert_eq!(lib.clip_state(AnimState::Death), AnimState::Idle);
+        assert_eq!(lib.clip_name(AnimState::Jump), "norm_idle_0");
+        assert!(lib.is_fallback(AnimState::Run));
+        assert!(!lib.is_fallback(AnimState::Walk));
+        assert!(!lib.is_fallback(AnimState::Idle));
+        // A state whose candidate is missing but whose fallback exists keeps
+        // the fallback's clip state (not Idle).
+        let only_run = AnimLibrary::from_clips(
+            vec![spin_clip("norm_idle_0", 30, 0.0), spin_clip("norm_run_fwd_0", 30, 0.5)],
+            &AnimClipSet::DEFAULT,
+        )
+        .expect("library");
+        assert_eq!(only_run.clip_name(AnimState::Run), "norm_run_fwd_0");
+        assert_eq!(only_run.clip_state(AnimState::RunAim), AnimState::Run);
+        assert_eq!(only_run.clip_name(AnimState::RunAim), "norm_run_fwd_0");
+    }
+
+    #[test]
+    fn deterministic_replay() {
+        let skel = skeleton();
+        let lib = test_lib();
+        let dt = 1.0 / 60.0;
+        let mut a = AnimationStateMachine::new(&lib);
+        let mut b = AnimationStateMachine::new(&lib);
+        let mut scratch_a = PoseScratch::new();
+        let mut scratch_b = PoseScratch::new();
+        let mut skin_a: Vec<Mat4> = Vec::new();
+        let mut skin_b: Vec<Mat4> = Vec::new();
+        let mut seen_states: Vec<AnimState> = Vec::new();
+        for frame in 0..200u32 {
+            let phase = (frame % 130) as u32;
+            let base = match phase {
+                0..=20 => AnimSignals::idle(),
+                21..=45 => AnimSignals::moving(1.0),
+                46..=65 => AnimSignals::moving(3.5),
+                66..=72 => AnimSignals {
+                    speed: 1.0,
+                    aiming: true,
+                    ..Default::default()
+                },
+                73..=78 => AnimSignals {
+                    aiming: true,
+                    firing: true,
+                    ..Default::default()
+                },
+                79..=84 => AnimSignals {
+                    aiming: true,
+                    reloading: true,
+                    ..Default::default()
+                },
+                85..=90 => AnimSignals {
+                    speed: 3.0,
+                    hit_recent: true,
+                    ..Default::default()
+                },
+                91..=96 => AnimSignals {
+                    grounded: false,
+                    ..Default::default()
+                },
+                97..=101 => AnimSignals {
+                    speed: 3.5,
+                    aiming: true,
+                    ..Default::default()
+                },
+                102..=106 => AnimSignals {
+                    crouched: true,
+                    ..Default::default()
+                },
+                _ => AnimSignals::moving(3.5),
+            };
+            let sig = if frame >= 160 {
+                AnimSignals {
+                    dead: true,
+                    ..Default::default()
+                }
+            } else {
+                base
+            };
+            let ta = a.update(&lib, &sig, dt);
+            let tb = b.update(&lib, &sig, dt);
+            assert_eq!(ta, tb);
+            assert_eq!(a.state(), b.state());
+            assert_eq!(a.clip_state(), b.clip_state());
+            assert_eq!(a.time().to_bits(), b.time().to_bits());
+            assert_eq!(a.fade_weight().to_bits(), b.fade_weight().to_bits());
+            assert_eq!(a.events(), b.events());
+            if let Some(tr) = ta {
+                seen_states.push(tr.to);
+            }
+            a.sample_skinning(&lib, &skel, &mut scratch_a, &mut skin_a);
+            b.sample_skinning(&lib, &skel, &mut scratch_b, &mut skin_b);
+            assert_eq!(skin_a, skin_b, "frame {frame}");
+        }
+        // The script visits the main states.
+        for state in [
+            AnimState::Idle,
+            AnimState::Walk,
+            AnimState::Run,
+            AnimState::WalkAim,
+            AnimState::Fire,
+            AnimState::Reload,
+            AnimState::Hit,
+            AnimState::Death,
+        ] {
+            assert!(seen_states.contains(&state), "state {state:?} never visited: {seen_states:?}");
+        }
+    }
+
+    #[test]
+    fn real_omf_library_smoke() {
+        if !std::path::Path::new(REAL_ROOT).exists() {
+            eprintln!("skip: {REAL_ROOT} is not present");
+            return;
+        }
+        let root = gwe_assets::AssetRoot::open(REAL_ROOT).expect("asset root");
+        let ogf_bytes = root
+            .read("meshes/actors/stalker_hero/stalker_hero_1.ogf")
+            .expect("hero ogf");
+        let ogf = gwe_assets_xray::ogf::OgfFile::parse(&ogf_bytes).expect("parse ogf");
+        let mut skel = Skeleton::from_ogf(&ogf).expect("skeleton");
+        let omf_bytes = root
+            .read("meshes/actors/stalker_animation.omf")
+            .expect("omf");
+        let omf = OmfFile::parse(&omf_bytes).expect("parse omf");
+        if let Some(sp) = omf.smparams.as_ref() {
+            skel.apply_smparams(sp);
+        }
+        let t = std::time::Instant::now();
+        let lib = AnimLibrary::from_omf(&omf, &skel).expect("anim library");
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "real library: {} clips in {:.1} ms: {}",
+            lib.len(),
+            ms,
+            lib.summary_line()
+        );
+        assert!(lib.len() >= 9, "clips: {}", lib.len());
+        assert!(lib.motions_total() == 990, "motions {}", lib.motions_total());
+        assert_eq!(lib.clip_name(AnimState::Idle), "norm_idle_0");
+        assert_eq!(lib.clip_name(AnimState::Walk), "norm_walk_fwd_0");
+        assert_eq!(lib.clip_name(AnimState::Run), "norm_run_fwd_0");
+        assert!(lib.is_fallback(AnimState::Crouch));
+        assert_eq!(lib.clip_state(AnimState::Crouch), AnimState::Idle);
+        let summary = lib.summary_line();
+        assert!(summary.starts_with("npc anim: "), "{summary}");
+
+        // Drive the machine through the states on the real clips.
+        let mut sm = AnimationStateMachine::new(&lib);
+        let mut scratch = PoseScratch::new();
+        let mut skin: Vec<Mat4> = Vec::new();
+        let scripts = [
+            AnimSignals::idle(),
+            AnimSignals::moving(1.0),
+            AnimSignals::moving(3.5),
+            AnimSignals {
+                speed: 1.0,
+                aiming: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                aiming: true,
+                firing: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                aiming: true,
+                firing: true,
+                reloading: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                hit_recent: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                grounded: false,
+                ..Default::default()
+            },
+            AnimSignals {
+                crouched: true,
+                ..Default::default()
+            },
+            AnimSignals {
+                dead: true,
+                ..Default::default()
+            },
+        ];
+        for sig in scripts {
+            for _ in 0..12 {
+                sm.update(&lib, &sig, 1.0 / 60.0);
+                sm.sample_skinning(&lib, &skel, &mut scratch, &mut skin);
+                assert_eq!(skin.len(), 47);
+                assert!(skin
+                    .iter()
+                    .all(|m| m.to_cols_array().iter().all(|v| v.is_finite())));
+            }
+            assert_eq!(sm.state(), sig.target_state());
+        }
+    }
+}

@@ -28,6 +28,7 @@ use rayon::prelude::*;
 use std::time::Instant;
 
 use bevy_ecs::prelude::*;
+use gwe_ai::scheme::{LogicDb, Scheme, SchemeRuntime, SelectorInput, NEVER_TICK};
 use gwe_ai::{AgentBrain, BrainSet, PlanBudget, StepOutcome, Tier};
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::CformMesh;
@@ -42,8 +43,8 @@ use gwe_physics::{
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
 use crate::alife_bridge::{AlifeBridge, OnlineSquad};
-use crate::lua_bridge::{CommandKind, LuaBridge};
-use gwe_lua_api::{GweCommand, Vector as LuaVector};
+use crate::lua_bridge::{CommandKind, LuaBridge, SimNamedEvent};
+use gwe_lua_api::{AgentLogicView, GweCommand, LogicCommand, ScriptValue, Vector as LuaVector};
 
 /// Capsule-center height above the ground for the 1.8 m human capsule.
 const CAPSULE_CENTER: f32 = 0.90;
@@ -161,6 +162,20 @@ const ORDER_MAX_SPEED: f32 = 20.0;
 const MAX_ALIFE_ORDERS_PER_STEP: usize = 64;
 /// Maximum squad members bound to simulation agents per online squad.
 const MAX_ALIFE_SQUAD_MEMBERS: usize = 8;
+/// Ticks between two scheme-selector evaluations of one agent (staggered by index).
+const SCHEME_EVAL_STRIDE: usize = 8;
+/// Ticks a cached Lua selector result stays valid.
+const LUA_SELECTOR_TTL_TICKS: u64 = 32;
+/// Maximum Lua selector evaluations per tick (zero when no selector is registered).
+const LUA_SELECTOR_EVAL_BUDGET: usize = 64;
+/// Maximum `scheme_switched` Lua events emitted per tick.
+const SCHEME_EVENT_BUDGET: usize = 16;
+/// Ticks between logic snapshot publications to Lua (`gwe.logic.*`).
+const LOGIC_PUBLISH_STRIDE: u64 = 8;
+/// Maximum patrol waypoint distance (m) of the `patrol` scheme picker.
+const PATROL_MAX: f32 = 25.0;
+/// Minimum distance (m) of a local-scheme waypoint from the agent.
+const LOCAL_MIN_DIST: f32 = 2.5;
 
 /// Link from an ECS agent entity to its physics character controller.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +344,8 @@ pub struct PhaseTimes {
     pub alife_ms: f64,
     /// Lua mod layer: world view sync, events, dispatch and command apply.
     pub lua_ms: f64,
+    /// Scheme/selector logic phase (`sim/schemes`, wave 18A).
+    pub schemes_ms: f64,
 }
 
 impl PhaseTimes {
@@ -344,6 +361,7 @@ impl PhaseTimes {
         self.nav_follow_ms += other.nav_follow_ms;
         self.alife_ms += other.alife_ms;
         self.lua_ms += other.lua_ms;
+        self.schemes_ms += other.schemes_ms;
     }
 
     fn scaled(&self, factor: f64) -> PhaseTimes {
@@ -359,6 +377,7 @@ impl PhaseTimes {
             nav_follow_ms: self.nav_follow_ms * factor,
             alife_ms: self.alife_ms * factor,
             lua_ms: self.lua_ms * factor,
+            schemes_ms: self.schemes_ms * factor,
         }
     }
 }
@@ -465,6 +484,12 @@ pub struct TickCounters {
     pub combat_los_blocked: u64,
     /// Retreats started by healing agents under fire.
     pub retreats: u64,
+    /// Agents evaluated by the scheme selector phase (`sim/schemes`).
+    pub scheme_eval: u64,
+    /// Scheme/section switches performed by the logic phase.
+    pub scheme_switches: u64,
+    /// Destination arrivals reached while a non-walker scheme was active.
+    pub scheme_arrivals: u64,
 }
 
 impl TickCounters {
@@ -518,6 +543,9 @@ impl TickCounters {
         self.combat_los += other.combat_los;
         self.combat_los_blocked += other.combat_los_blocked;
         self.retreats += other.retreats;
+        self.scheme_eval += other.scheme_eval;
+        self.scheme_switches += other.scheme_switches;
+        self.scheme_arrivals += other.scheme_arrivals;
     }
 }
 
@@ -729,6 +757,26 @@ pub struct WorldSim {
     config_lua_root: Option<String>,
     /// Real-combat context (`--combat`, wave 12).
     combat: combat::CombatCtx,
+    /// Scheme/selector logic table (wave 18A): sections, parameters and switch rules.
+    logic: LogicDb,
+    /// Per-agent scheme runtime (index == agent index).
+    scheme_rt: Vec<SchemeRuntime>,
+    /// Scheme switches of the current tick for Lua `scheme_switched`
+    /// (`(agent index, scheme name, section id)`), drained by `run_lua_step`.
+    scheme_events: Vec<(u64, &'static str, u32)>,
+    /// Lua switch rules synced from `LuaApi::logic` (`from section`, selector index, `to`).
+    lua_rules: Vec<(u32, usize, u32)>,
+    /// Lua selector names referenced by `lua_rules`.
+    lua_selector_names: Vec<String>,
+    /// Version of the Lua selector/rule set this world synced last.
+    lua_rules_version: u64,
+    /// Cached Lua selector results: `(tick << 1) | value`, index `agent * names + selector`.
+    lua_selector_cache: Vec<u64>,
+    /// Reused `[selector name, input table]` arguments of the Lua selector
+    /// hook (`gwe.ai._invoke_selector`), rewritten in place per evaluation.
+    lua_selector_scratch: [ScriptValue; 2],
+    /// Last tick the logic snapshot was published to Lua (`u64::MAX` = never).
+    logic_published_tick: u64,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1074,6 +1122,9 @@ impl WorldSim {
         let mut world = World::new();
         let mut agents = Vec::with_capacity(spawns.len());
         let mut brains = BrainSet::with_capacity(spawns.len());
+        let logic = LogicDb::builtin();
+        let initial_section = logic.default_section(Scheme::Walker).unwrap_or(0);
+        let mut scheme_rt: Vec<SchemeRuntime> = Vec::with_capacity(spawns.len());
         brains.set_plan_budget(PlanBudget {
             max_plans_per_tick: config.plan_budget,
             time_budget_us: config.plan_budget_us,
@@ -1098,6 +1149,12 @@ impl WorldSim {
                 .id();
             let ws = npc::ws(100.0);
             brains.push(AgentBrain::new(ws), Tier::Full, Context::new(i as u64));
+            scheme_rt.push(SchemeRuntime::new(
+                Scheme::Walker,
+                initial_section,
+                0,
+                [pos.x, pos.y, pos.z],
+            ));
             agents.push(AgentSim {
                 entity,
                 character,
@@ -1213,6 +1270,15 @@ impl WorldSim {
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
             combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
+            logic,
+            scheme_rt,
+            scheme_events: Vec::new(),
+            lua_rules: Vec::new(),
+            lua_selector_names: Vec::new(),
+            lua_rules_version: 0,
+            lua_selector_cache: Vec::new(),
+            lua_selector_scratch: [ScriptValue::Nil, ScriptValue::Nil],
+            logic_published_tick: u64::MAX,
         };
         // Prime the dense position mirror read by the tick phases (kept in sync by the
         // commit phase and refreshed after a snapshot restore).
@@ -1324,6 +1390,13 @@ impl WorldSim {
         let tick = self.tick;
         let dt = self.dt;
         let mut counters = TickCounters::default();
+        // The per-tick Lua event budget is shared by every event of the tick
+        // (typed events, named combat events and `scheme_switched`): reset it
+        // here, before the combat/logic phases queue named events, and never
+        // inside `run_lua_step`.
+        if let Some(lua) = self.lua.as_mut() {
+            lua.reset_event_budget();
+        }
 
         // a) sensors ---------------------------------------------------------------------
         let t = Instant::now();
@@ -1349,6 +1422,14 @@ impl WorldSim {
             let combat_fire_ns = t.elapsed().as_nanos() as u64;
             self.combat.record_times(combat_sensors_ns, combat_fire_ns);
         }
+
+        // a3) scheme/selector logic (budgeted X-Ray-style logic layer) --------------------
+        let t = Instant::now();
+        {
+            let _z = gwe_profiler::zone!("sim/schemes");
+            self.schemes_phase(tick, &mut counters);
+        }
+        let schemes_ns = t.elapsed().as_nanos() as u64;
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
         let t = Instant::now();
@@ -1458,10 +1539,14 @@ impl WorldSim {
             nav_follow_ms: nav_follow_ns as f64 / 1e6,
             alife_ms: alife_ns as f64 / 1e6,
             lua_ms: lua_ns as f64 / 1e6,
+            schemes_ms: schemes_ns as f64 / 1e6,
         };
         self.times.add(&times);
         counters.moving_last = self.moving_count() as u64;
         self.counters.add(&counters);
+        // Publish after the counters absorbed this tick's scheme switches /
+        // evaluations / arrivals, so the Lua snapshot never lags by one tick.
+        self.publish_logic_snapshot(tick);
         self.measured_ticks += 1;
         self.tick += 1;
         counters
@@ -1810,6 +1895,9 @@ impl WorldSim {
                     agent.nav_pending = false;
                     agent.heading = Vec3::ZERO;
                     counters.arrivals += 1;
+                    if self.scheme_rt[i].scheme != Scheme::Walker {
+                        counters.scheme_arrivals += 1;
+                    }
                 } else {
                     let moved =
                         (out.translation.x * out.translation.x + out.translation.z * out.translation.z)
@@ -1891,10 +1979,7 @@ impl WorldSim {
                     }
                 }
                 Some(npc::ACT_CHOOSE_POINT) => {
-                    let (point, dest) = match self.pick_nav_point(i, cv(pos)) {
-                        Some((node, point)) => (point, Some(node)),
-                        None => (self.pick_point(i, cv(pos)), None),
-                    };
+                    let (point, dest) = self.pick_scheme_point(i, cv(pos));
                     self.agents[i].point = point;
                     self.agents[i].dest_node = dest;
                     if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
@@ -2324,6 +2409,9 @@ impl WorldSim {
     /// Queues world -> Lua events of tick `tick`, drains the VM and applies the
     /// commands Lua issued.
     fn run_lua_step(&mut self, tick: u64) {
+        // Wave 18C: keep `gwe.alife.*` fresh for every `sim_tick` / named-event
+        // handler, whether or not combat perception ran this tick.
+        self.combat_publish_alife();
         let commands = {
             let Some(lua) = self.lua.as_mut() else {
                 self.goal_events.clear();
@@ -2359,8 +2447,35 @@ impl WorldSim {
                     .unwrap_or([0.0; 3]);
                 lua.queue_goal_reached(entity, goal, pos);
             }
+            // Scheme switches of this tick go through the same named-event
+            // batch as the combat events: they are charged to the shared
+            // per-tick budget and counted in `named_events` / `named_by_kind`.
+            for &(entity, scheme, section) in &self.scheme_events {
+                let name = self
+                    .logic
+                    .section(section)
+                    .map(|def| def.name.clone())
+                    .unwrap_or_default();
+                lua.queue_named(SimNamedEvent::SchemeSwitched {
+                    entity: entity.min(u64::from(u32::MAX)) as u32,
+                    scheme,
+                    section: name,
+                });
+            }
+            self.scheme_events.clear();
             lua.flush_and_dispatch()
         };
+        // Scheme/selector layer: apply commands queued by `gwe.logic.*`. The
+        // switches they trigger are queued as named events on the next tick;
+        // the logic snapshot is published at the end of `WorldSim::tick`
+        // (after the counters absorbed this tick).
+        let logic_commands = match self.lua.as_ref() {
+            Some(lua) => lua.api.logic().take_commands(),
+            None => Vec::new(),
+        };
+        if !logic_commands.is_empty() {
+            self.apply_logic_commands(logic_commands, tick);
+        }
         self.apply_lua_commands(commands, tick);
     }
 
@@ -2968,6 +3083,591 @@ impl WorldSim {
         chosen.unwrap_or(self.fallback_point)
     }
 
+    /// Destination radius of the active section of agent `index` (`radius` param).
+    fn section_radius(&self, index: usize) -> f32 {
+        self.scheme_rt
+            .get(index)
+            .and_then(|rt| self.logic.section(rt.section))
+            .map(|def| def.params.radius)
+            .unwrap_or(8.0)
+    }
+
+    /// Default destination picker of the walker scheme (navigation node or world point).
+    fn pick_default_point(&mut self, index: usize, pos: CVec3) -> (Vec3, Option<NodeId>) {
+        match self.pick_nav_point(index, pos) {
+            Some((node, point)) => (point, Some(node)),
+            None => (self.pick_point(index, pos), None),
+        }
+    }
+
+    /// Picks the next destination of agent `index` according to its active scheme
+    /// (wave 18A): `walker`/`combat` keep the default picker, `patrol` walks a
+    /// deterministic waypoint chain, `camper`/`sleeper`/`meet` pick local waypoints
+    /// around the section anchor, `mob_home` stays inside the home radius and
+    /// `follow` walks towards the next agent.
+    fn pick_scheme_point(&mut self, index: usize, pos: CVec3) -> (Vec3, Option<NodeId>) {
+        let (scheme, anchor, home) = match self.scheme_rt.get(index) {
+            Some(rt) => (rt.scheme, rt.anchor, rt.home),
+            None => return self.pick_default_point(index, pos),
+        };
+        match scheme {
+            Scheme::Walker | Scheme::Combat => self.pick_default_point(index, pos),
+            Scheme::Patrol => {
+                if let Some(rt) = self.scheme_rt.get_mut(index) {
+                    rt.patrol_cursor = rt.patrol_cursor.wrapping_add(1);
+                }
+                match self.pick_patrol_point(index, pos) {
+                    Some(p) => (p, None),
+                    None => self.pick_default_point(index, pos),
+                }
+            }
+            Scheme::Camper | Scheme::Sleeper | Scheme::Meet => {
+                let radius = self.section_radius(index);
+                match self.pick_local_point(index, pos, anchor, radius) {
+                    Some(p) => (p, None),
+                    None => self.pick_default_point(index, pos),
+                }
+            }
+            Scheme::MobHome => {
+                let radius = self.section_radius(index);
+                let dx = home[0] - pos.x;
+                let dz = home[2] - pos.z;
+                if dx * dx + dz * dz > radius * radius {
+                    (Vec3::new(home[0], home[1], home[2]), None)
+                } else {
+                    match self.pick_local_point(index, pos, home, radius) {
+                        Some(p) => (p, None),
+                        None => self.pick_default_point(index, pos),
+                    }
+                }
+            }
+            Scheme::Follow => {
+                let n = self.agents.len();
+                let leader = (index + 1) % n.max(1);
+                let leader_pos = if n > 1
+                    && leader != index
+                    && self.pos_valid.get(leader).copied().unwrap_or(0) != 0
+                {
+                    self.pos_buf[leader]
+                } else {
+                    pos
+                };
+                let dx = leader_pos.x - pos.x;
+                let dz = leader_pos.z - pos.z;
+                if n > 1 && leader != index && dx * dx + dz * dz > 4.0 {
+                    (Vec3::new(leader_pos.x, leader_pos.y, leader_pos.z), None)
+                } else {
+                    self.pick_default_point(index, pos)
+                }
+            }
+        }
+    }
+
+    /// Deterministic patrol waypoint chain: walks a cursor-rotated waypoint in the
+    /// `PATROL_MAX` annulus around `pos` on the agent's floor band.
+    fn pick_patrol_point(&mut self, index: usize, pos: CVec3) -> Option<Vec3> {
+        let lo = self.wp_grid.key(pos.x - PATROL_MAX, pos.z - PATROL_MAX);
+        let hi = self.wp_grid.key(pos.x + PATROL_MAX, pos.z + PATROL_MAX);
+        self.pick_candidates.clear();
+        for cx in lo.0..=hi.0 {
+            for cz in lo.1..=hi.1 {
+                let Some(list) = self.wp_grid.cells.get(&(cx, cz)) else {
+                    continue;
+                };
+                for &wi in list {
+                    let p = self.waypoints[wi as usize];
+                    let dx = p.x - pos.x;
+                    let dz = p.z - pos.z;
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < DEST_MIN * DEST_MIN || d2 > PATROL_MAX * PATROL_MAX {
+                        continue;
+                    }
+                    if (p.y - pos.y).abs() > DEST_FLOOR_TOLERANCE {
+                        continue;
+                    }
+                    self.pick_candidates.push(wi);
+                }
+            }
+        }
+        let count = self.pick_candidates.len();
+        if count == 0 {
+            return None;
+        }
+        let character = self.agents[index].character;
+        let origin = Vec3::new(pos.x, pos.y, pos.z);
+        let cursor = self.scheme_rt[index].patrol_cursor as usize;
+        for attempt in 0..PICK_TRIES {
+            let k = index
+                .wrapping_mul(31)
+                .wrapping_add(cursor.wrapping_mul(7))
+                .wrapping_add(attempt);
+            let p = self.waypoints[self.pick_candidates[k % count] as usize];
+            if self.walk_line_clear(origin, p, character) {
+                return Some(p);
+            }
+        }
+        Some(self.waypoints[self.pick_candidates[(index + cursor) % count] as usize])
+    }
+
+    /// Picks a waypoint at least `LOCAL_MIN_DIST` away from `pos`, inside `radius`
+    /// around `center` and on the agent's floor band (local schemes).
+    fn pick_local_point(
+        &mut self,
+        index: usize,
+        pos: CVec3,
+        center: [f32; 3],
+        radius: f32,
+    ) -> Option<Vec3> {
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius.clamp(3.0, 40.0)
+        } else {
+            8.0
+        };
+        let (cx, cz) = (center[0], center[2]);
+        let lo = self.wp_grid.key(cx - radius, cz - radius);
+        let hi = self.wp_grid.key(cx + radius, cz + radius);
+        self.pick_candidates.clear();
+        for gx in lo.0..=hi.0 {
+            for gz in lo.1..=hi.1 {
+                let Some(list) = self.wp_grid.cells.get(&(gx, gz)) else {
+                    continue;
+                };
+                for &wi in list {
+                    let p = self.waypoints[wi as usize];
+                    let d2c = (p.x - cx) * (p.x - cx) + (p.z - cz) * (p.z - cz);
+                    let d2p = (p.x - pos.x) * (p.x - pos.x) + (p.z - pos.z) * (p.z - pos.z);
+                    if d2c > radius * radius || d2p < LOCAL_MIN_DIST * LOCAL_MIN_DIST {
+                        continue;
+                    }
+                    if (p.y - pos.y).abs() > DEST_FLOOR_TOLERANCE {
+                        continue;
+                    }
+                    self.pick_candidates.push(wi);
+                }
+            }
+        }
+        let count = self.pick_candidates.len();
+        if count == 0 {
+            return None;
+        }
+        let character = self.agents[index].character;
+        let origin = Vec3::new(pos.x, pos.y, pos.z);
+        let mut rng = self.agents[index].rng;
+        let mut chosen = None;
+        for _ in 0..count.min(PICK_TRIES) {
+            let wi = self.pick_candidates[(next_u64(&mut rng) % count as u64) as usize] as usize;
+            let p = self.waypoints[wi];
+            if self.walk_line_clear(origin, p, character) {
+                chosen = Some(p);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            let wi = self.pick_candidates[(next_u64(&mut rng) % count as u64) as usize] as usize;
+            chosen = Some(self.waypoints[wi]);
+        }
+        self.agents[index].rng = rng;
+        chosen
+    }
+
+    /// Scheme/selector logic phase (X-Ray logic layer, wave 18A): evaluates a
+    /// staggered slice (`SCHEME_EVAL_STRIDE`) of the agents' switch rules on the
+    /// selector input and switches the active section when a rule matches. The
+    /// builtin rules use distance/health/timer selectors; Lua predicates
+    /// (`gwe.ai.register_selector` / `bind_selector`) are evaluated inside a
+    /// deterministic per-tick budget (cached per selector for `LUA_SELECTOR_TTL_TICKS`)
+    /// and never called when no selector is registered.
+    fn schemes_phase(&mut self, tick: u64, counters: &mut TickCounters) {
+        let n = self.agents.len();
+        if n == 0 || self.scheme_rt.len() != n {
+            return;
+        }
+        self.sync_lua_logic();
+        let hz = self.hz as f32;
+        let offset = (tick as usize) % SCHEME_EVAL_STRIDE;
+        let mut lua_budget = if self.lua_selector_names.is_empty() {
+            0
+        } else {
+            LUA_SELECTOR_EVAL_BUDGET
+        };
+        let mut events = std::mem::take(&mut self.scheme_events);
+        let mut i = offset;
+        while i < n {
+            if self.combat.enabled && !self.agents[i].combat.alive {
+                i += SCHEME_EVAL_STRIDE;
+                continue;
+            }
+            counters.scheme_eval += 1;
+            let pos = if self.pos_valid[i] != 0 {
+                self.pos_buf[i]
+            } else {
+                CVEC_ZERO
+            };
+            let (hp, max_hp) = match self.world.get::<Agent>(self.agents[i].entity) {
+                Some(agent) => (agent.hp, agent.max_hp),
+                None => (100.0, 100.0),
+            };
+            let hp_pct = if max_hp > 0.0 {
+                (hp / max_hp * 100.0).clamp(0.0, 100.0)
+            } else {
+                100.0
+            };
+            // Damage detection: synthetic wounds drop the ECS health; real combat
+            // records the hit tick directly.
+            if hp_pct + 0.5 < self.scheme_rt[i].last_hp_pct {
+                self.scheme_rt[i].last_damage_tick = tick;
+            }
+            self.scheme_rt[i].last_hp_pct = hp_pct;
+            if self.combat.enabled {
+                let hit_tick = self.agents[i].combat.last_damaged_tick;
+                if self.agents[i].combat.alive
+                    && hit_tick != 0
+                    && hit_tick <= tick
+                    && tick - hit_tick < SCHEME_EVAL_STRIDE as u64
+                {
+                    self.scheme_rt[i].last_damage_tick = hit_tick;
+                }
+            }
+            let enemy_seen = self
+                .brains
+                .brain(i)
+                .map(|brain| {
+                    brain.ws.get_fact(npc::F_ALERT) || brain.ws.get_fact(npc::F_IN_COMBAT)
+                })
+                .unwrap_or(false)
+                || self.agents[i].combat.target.is_some();
+            let point = self.agents[i].point;
+            let dist = if self.agents[i].moving {
+                let dx = point.x - pos.x;
+                let dz = point.z - pos.z;
+                (dx * dx + dz * dz).sqrt()
+            } else {
+                f32::INFINITY
+            };
+            let rt = self.scheme_rt[i];
+            let input = SelectorInput {
+                tick,
+                hz,
+                hp_pct,
+                dist_to_goal: dist,
+                section_tick: rt.section_tick,
+                last_damage_tick: rt.last_damage_tick,
+                last_heard_tick: rt.last_heard_tick,
+                enemy_seen,
+            };
+            let mut target = self.logic.next_section(rt.section, &input);
+            if target.is_none() && !self.lua_rules.is_empty() {
+                target = self.lua_rule_target(i, tick, &input, &mut lua_budget);
+            }
+            if let Some(next) = target {
+                if let Some(scheme) = self.logic.section(next).map(|def| def.scheme) {
+                    if self.scheme_rt[i].switch_to(scheme, next, tick, [pos.x, pos.y, pos.z]) {
+                        counters.scheme_switches += 1;
+                        if self.lua.is_some() && events.len() < SCHEME_EVENT_BUDGET {
+                            events.push((i as u64, scheme.name(), next));
+                        }
+                    }
+                }
+            }
+            i += SCHEME_EVAL_STRIDE;
+        }
+        self.scheme_events = events;
+    }
+
+    /// Syncs the Lua switch rules / selector names from `LuaApi::logic` when the
+    /// mod-side rule set changed (version counter).
+    fn sync_lua_logic(&mut self) {
+        let Some(lua) = self.lua.as_ref() else {
+            return;
+        };
+        let (version, selector_names, rules) = {
+            let shared = lua.api.logic();
+            (shared.version(), shared.selectors(), shared.rules())
+        };
+        if version == self.lua_rules_version {
+            return;
+        }
+        self.lua_rules_version = version;
+        let mut resolved: Vec<(u32, usize, u32)> = Vec::new();
+        let mut used_names: Vec<String> = Vec::new();
+        for rule in &rules {
+            let (Some(from), Some(to)) = (
+                self.logic.section_id(&rule.from_section),
+                self.logic.section_id(&rule.to_section),
+            ) else {
+                continue;
+            };
+            let Some(sel) = selector_names.iter().position(|name| name == &rule.selector) else {
+                continue;
+            };
+            let name = selector_names[sel].clone();
+            let idx = match used_names.iter().position(|n| n == &name) {
+                Some(idx) => idx,
+                None => {
+                    used_names.push(name);
+                    used_names.len() - 1
+                }
+            };
+            resolved.push((from, idx, to));
+        }
+        let cells = self.agents.len().saturating_mul(used_names.len());
+        self.lua_selector_cache.clear();
+        self.lua_selector_cache.resize(cells, 0);
+        self.lua_selector_names = used_names;
+        self.lua_rules = resolved;
+    }
+
+    /// Evaluates the Lua switch rules of the active section; returns the first
+    /// matching target section. Selector results are cached per agent/selector
+    /// (`LUA_SELECTOR_TTL_TICKS`) and evaluated within `budget` per tick.
+    fn lua_rule_target(
+        &mut self,
+        agent: usize,
+        tick: u64,
+        input: &SelectorInput,
+        budget: &mut usize,
+    ) -> Option<u32> {
+        let current = self.scheme_rt[agent].section;
+        let names = self.lua_selector_names.len();
+        if names == 0 {
+            return None;
+        }
+        for rule_idx in 0..self.lua_rules.len() {
+            let (from, selector_idx, to) = self.lua_rules[rule_idx];
+            if from != current || selector_idx >= names {
+                continue;
+            }
+            let cache_idx = agent * names + selector_idx;
+            if cache_idx >= self.lua_selector_cache.len() {
+                continue;
+            }
+            let cached = self.lua_selector_cache[cache_idx];
+            let have_cache = cached != 0;
+            let fresh = have_cache && tick.saturating_sub(cached >> 1) < LUA_SELECTOR_TTL_TICKS;
+            let result = if fresh {
+                cached & 1 != 0
+            } else if *budget > 0 {
+                *budget -= 1;
+                let scheme = self
+                    .scheme_rt
+                    .get(agent)
+                    .map(|rt| rt.scheme.name())
+                    .unwrap_or("walker");
+                let section = self.scheme_rt.get(agent).map(|rt| rt.section).unwrap_or(0);
+                let value = Self::eval_lua_selector(
+                    self.lua.as_ref(),
+                    &mut self.lua_selector_scratch,
+                    agent,
+                    scheme,
+                    section,
+                    self.lua_selector_names[selector_idx].as_str(),
+                    input,
+                );
+                self.lua_selector_cache[cache_idx] = (tick << 1) | u64::from(value);
+                value
+            } else if have_cache {
+                cached & 1 != 0
+            } else {
+                false
+            };
+            if result {
+                return Some(to);
+            }
+        }
+        None
+    }
+
+    /// Calls the registered Lua selector `name` on the VM with the agent input
+    /// table (`id`, `tick`, `hp_pct`, `dist_to_goal`, `scheme`, `section`,
+    /// `enemy_seen`, `damaged`). Failing or missing selectors evaluate to
+    /// `false`.
+    ///
+    /// `scratch` holds `[name_argument, input_table]` across calls: the table
+    /// structure and its key strings are built once and only the value slots
+    /// (and the name/scheme string buffers) are rewritten, so a warmed-up
+    /// evaluation performs no host-side heap allocation.
+    fn eval_lua_selector(
+        lua: Option<&LuaBridge>,
+        scratch: &mut [ScriptValue; 2],
+        agent: usize,
+        scheme: &'static str,
+        section: u32,
+        name: &str,
+        input: &SelectorInput,
+    ) -> bool {
+        if lua.is_none() {
+            return false;
+        }
+        let damaged = input.last_damage_tick != NEVER_TICK
+            && input.tick.saturating_sub(input.last_damage_tick)
+                <= gwe_ai::scheme::DAMAGE_RECENT_TICKS;
+        match &mut scratch[0] {
+            ScriptValue::Str(text) => {
+                text.clear();
+                text.push_str(name);
+            }
+            slot => *slot = ScriptValue::Str(name.to_owned()),
+        }
+        if !matches!(scratch[1], ScriptValue::Table(_)) {
+            scratch[1] = ScriptValue::Table(vec![
+                (ScriptValue::Str("id".to_owned()), ScriptValue::Number(0.0)),
+                (ScriptValue::Str("tick".to_owned()), ScriptValue::Number(0.0)),
+                (ScriptValue::Str("hp_pct".to_owned()), ScriptValue::Number(0.0)),
+                (
+                    ScriptValue::Str("dist_to_goal".to_owned()),
+                    ScriptValue::Number(0.0),
+                ),
+                (
+                    ScriptValue::Str("scheme".to_owned()),
+                    ScriptValue::Str(String::new()),
+                ),
+                (ScriptValue::Str("section".to_owned()), ScriptValue::Number(0.0)),
+                (
+                    ScriptValue::Str("enemy_seen".to_owned()),
+                    ScriptValue::Bool(false),
+                ),
+                (ScriptValue::Str("damaged".to_owned()), ScriptValue::Bool(false)),
+            ]);
+        }
+        let ScriptValue::Table(entries) = &mut scratch[1] else {
+            return false;
+        };
+        entries[0].1 = ScriptValue::Number(agent as f64);
+        entries[1].1 = ScriptValue::Number(input.tick as f64);
+        entries[2].1 = ScriptValue::Number(f64::from(input.hp_pct));
+        entries[3].1 = ScriptValue::Number(f64::from(input.dist_to_goal));
+        match &mut entries[4].1 {
+            ScriptValue::Str(text) => {
+                text.clear();
+                text.push_str(scheme);
+            }
+            slot => *slot = ScriptValue::Str(scheme.to_owned()),
+        }
+        entries[5].1 = ScriptValue::Number(section as f64);
+        entries[6].1 = ScriptValue::Bool(input.enemy_seen);
+        entries[7].1 = ScriptValue::Bool(damaged);
+        let Some(lua) = lua else {
+            return false;
+        };
+        matches!(
+            lua.api.call("gwe.ai._invoke_selector", &scratch[..]),
+            Ok(ScriptValue::Bool(true))
+        )
+    }
+
+    /// Applies the commands queued by Lua (`gwe.logic.set_scheme` / `switch_section`).
+    fn apply_logic_commands(&mut self, commands: Vec<LogicCommand>, tick: u64) {
+        let n = self.agents.len();
+        for command in commands {
+            let (entity, section_id) = match command {
+                LogicCommand::SetScheme {
+                    entity,
+                    scheme,
+                    section,
+                } => {
+                    let target = if !section.is_empty() {
+                        self.logic.section_id(&section)
+                    } else {
+                        None
+                    };
+                    let target = target.or_else(|| {
+                        Scheme::from_name(&scheme).and_then(|f| self.logic.default_section(f))
+                    });
+                    match target {
+                        Some(id) => (entity, id),
+                        None => continue,
+                    }
+                }
+                LogicCommand::SwitchSection { entity, section } => {
+                    match self.logic.section_id(&section) {
+                        Some(id) => (entity, id),
+                        None => continue,
+                    }
+                }
+            };
+            let idx = entity as usize;
+            if idx >= n {
+                continue;
+            }
+            let Some(family) = self.logic.section(section_id).map(|def| def.scheme) else {
+                continue;
+            };
+            let pos = if self.pos_valid.get(idx).copied().unwrap_or(0) != 0 {
+                self.pos_buf[idx]
+            } else {
+                CVEC_ZERO
+            };
+            if self.scheme_rt[idx].switch_to(family, section_id, tick, [pos.x, pos.y, pos.z]) {
+                self.counters.scheme_switches += 1;
+                self.push_scheme_event(entity, family, section_id);
+            }
+        }
+    }
+
+    /// Records a `scheme_switched` event of this tick (`(entity, scheme name,
+    /// section id)`), bounded to [`SCHEME_EVENT_BUDGET`] events per tick.
+    /// `run_lua_step` forwards the buffered events through
+    /// [`LuaBridge::queue_named`] (+ [`SimNamedEvent::SchemeSwitched`]) so they
+    /// share the per-tick event budget and the named-event counters with the
+    /// combat events.
+    fn push_scheme_event(&mut self, entity: u64, scheme: Scheme, section: u32) {
+        if self.lua.is_none() {
+            return;
+        }
+        if self.scheme_events.len() < SCHEME_EVENT_BUDGET {
+            self.scheme_events.push((entity, scheme.name(), section));
+        }
+    }
+
+    /// Publishes the logic snapshot (`gwe.logic.get_logic/list/stats`) to the Lua
+    /// layer every `LOGIC_PUBLISH_STRIDE` ticks.
+    fn publish_logic_snapshot(&mut self, tick: u64) {
+        let Some(lua_shared) = self.lua.as_ref().map(|lua| lua.api.logic().clone()) else {
+            return;
+        };
+        if self.logic_published_tick != u64::MAX
+            && tick.saturating_sub(self.logic_published_tick) < LOGIC_PUBLISH_STRIDE
+        {
+            return;
+        }
+        self.logic_published_tick = tick;
+        let switches = self.counters.scheme_switches;
+        let arrivals = self.counters.arrivals;
+        let evaluated = self.counters.scheme_eval;
+        let scheme_rt = &self.scheme_rt;
+        let logic = &self.logic;
+        // Update the published snapshot in place: the agent / section buffers
+        // keep their capacity and `scheme` is a `&'static str`, so a publish
+        // allocates no per-agent strings.
+        lua_shared.publish_update(|snapshot| {
+            snapshot.tick = tick;
+            snapshot.switches = switches;
+            snapshot.arrivals = arrivals;
+            snapshot.evaluated = evaluated;
+            snapshot.agents.clear();
+            snapshot
+                .agents
+                .extend(scheme_rt.iter().enumerate().map(|(i, rt)| AgentLogicView {
+                    id: i as u32,
+                    scheme: rt.scheme.name(),
+                    section: rt.section,
+                    switches: rt.switches,
+                }));
+            let sections = logic.sections();
+            if snapshot.sections.len() != sections.len() {
+                snapshot.sections.clear();
+                snapshot
+                    .sections
+                    .extend(sections.iter().map(|def| def.name.clone()));
+            } else {
+                for (slot, def) in snapshot.sections.iter_mut().zip(sections) {
+                    if *slot != def.name {
+                        slot.clone_from(&def.name);
+                    }
+                }
+            }
+        });
+    }
     /// Returns whether the agent can walk the straight line from `origin` to `target`:
     /// no level geometry in the way, walkable ground under the whole line and no drops.
     fn walk_line_clear(&self, origin: Vec3, target: Vec3, character: CharacterId) -> bool {
@@ -4017,6 +4717,7 @@ return mod
         );
         let mut lua = crate::lua_bridge::LuaBridge::open(&vfs.root_string(), "test_mod", 2, 0, 60)
             .expect("open lua bridge");
+        lua.reset_event_budget();
         lua.begin_tick(0);
         lua.queue_damage(5, 12.5);
         lua.queue_damage(5, 12.5);
@@ -4034,6 +4735,126 @@ return mod
         );
         let amount = lua.eval("return test_mod.amount").unwrap().as_f64().unwrap_or(0.0);
         assert!((amount - 25.0).abs() < 1e-9, "amount {amount}");
+    }
+
+    #[test]
+    fn named_events_share_the_tick_budget_with_typed_events() {
+        let vfs = TempVfs::new("shared_budget");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { damage = 0, hit = 0, sim_ticks = 0, switched = 0 }
+function mod.on_load()
+    gwe.on("damage", function(ev) mod.damage = mod.damage + 1 end)
+    gwe.on("sim_tick", function(ev) mod.sim_ticks = mod.sim_ticks + 1 end)
+    gwe.events.on("hit", function(ev) mod.hit = mod.hit + 1 end)
+    gwe.events.on("scheme_switched", function(ev) mod.switched = mod.switched + 1 end)
+end
+return mod
+"#,
+        );
+        // Budget 4 per tick: named combat events queued before `begin_tick`
+        // share it with `sim_tick`, damage and `scheme_switched`.
+        let mut lua = crate::lua_bridge::LuaBridge::open(&vfs.root_string(), "test_mod", 4, 1, 60)
+            .expect("open lua bridge");
+        // Tick 1: three named combat events before `begin_tick` (the world
+        // simulation resets the budget at the start of the tick).
+        lua.reset_event_budget();
+        for _ in 0..3 {
+            lua.queue_named(SimNamedEvent::Hit {
+                attacker: 0,
+                victim: 1,
+                damage: 5.0,
+            });
+        }
+        // `begin_tick` must not refill the budget: `sim_tick` takes the last
+        // unit; the two damage events, the fourth hit and the switch are
+        // throttled.
+        lua.begin_tick(0);
+        lua.queue_damage(1, 1.0);
+        lua.queue_damage(1, 1.0);
+        lua.queue_named(SimNamedEvent::Hit {
+            attacker: 0,
+            victim: 1,
+            damage: 5.0,
+        });
+        lua.queue_named(SimNamedEvent::SchemeSwitched {
+            entity: 2,
+            scheme: "camper",
+            section: "camper@guard".to_owned(),
+        });
+        lua.flush_and_dispatch();
+        assert_eq!(lua.named_events, 3, "only the three hits fit the budget");
+        assert_eq!(lua.named_by_kind[0], 3);
+        assert_eq!(lua.named_by_kind[6], 0, "scheme_switched was throttled");
+        assert_eq!(lua.named_throttled, 2, "one hit + one switch throttled");
+        assert_eq!(lua.events_throttled, 4, "named + damage events throttled");
+        assert_eq!(lua.eval("return test_mod.hit").unwrap().as_i64(), Some(3));
+        assert_eq!(lua.eval("return test_mod.sim_ticks").unwrap().as_i64(), Some(1));
+        assert_eq!(lua.eval("return test_mod.damage").unwrap().as_i64(), Some(0));
+        assert_eq!(lua.eval("return test_mod.switched").unwrap().as_i64(), Some(0));
+
+        // Tick 2: the budget is reset again; a switch fits the budget and is
+        // counted in `named_events` / `named_by_kind`.
+        lua.reset_event_budget();
+        lua.begin_tick(1);
+        lua.queue_named(SimNamedEvent::SchemeSwitched {
+            entity: 2,
+            scheme: "camper",
+            section: "camper@guard".to_owned(),
+        });
+        lua.flush_and_dispatch();
+        assert_eq!(lua.named_events, 4);
+        assert_eq!(lua.named_by_kind[6], 1);
+        assert_eq!(lua.eval("return test_mod.switched").unwrap().as_i64(), Some(1));
+    }
+
+    #[test]
+    fn logic_snapshot_is_published_with_the_current_tick_counters() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("logic_sync");
+        vfs.write_module(
+            "test_mod",
+            "local mod = {}\nfunction mod.on_load()\nend\nreturn mod\n",
+        );
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 32,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            lua_module: Some("test_mod".to_owned()),
+            lua_events: 128,
+            lua_tick_interval: 0,
+            lua_root: Some(vfs.root_string()),
+            nav_pick_cheap: true,
+            ..SimConfig::default()
+        };
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let mut published = 0u64;
+        for _ in 0..260 {
+            sim.tick();
+            let snapshot = sim.lua().expect("lua bridge").api.logic().snapshot();
+            if snapshot.tick == sim.tick - 1 {
+                // The publish happened at the end of this tick, after the
+                // counters absorbed it: the snapshot must match the counters.
+                published += 1;
+                assert_eq!(
+                    snapshot.switches, sim.counters.scheme_switches,
+                    "switch counter lags behind the published snapshot"
+                );
+                assert_eq!(snapshot.arrivals, sim.counters.arrivals);
+                assert_eq!(snapshot.evaluated, sim.counters.scheme_eval);
+                assert_eq!(snapshot.agents.len(), sim.agent_count());
+            }
+        }
+        assert!(published >= 20, "snapshot published every stride tick: {published}");
+        assert!(sim.counters.scheme_switches > 0);
     }
 
 
@@ -4223,5 +5044,210 @@ return mod
         );
         assert_eq!(c.move_errors, 0);
         assert!(sim.ecs_physics_max_error() < 1e-3);
+    }
+
+    #[test]
+    fn schemes_switch_and_reach_goals_in_the_real_sim() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(48, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..300 {
+            sim.tick();
+        }
+        let c = sim.counters;
+        assert!(c.scheme_eval > 0, "selector phase must evaluate agents");
+        assert!(c.scheme_switches > 0, "schemes must switch: {}", c.scheme_switches);
+        assert!(c.arrivals > 0, "agents must still reach destinations");
+        assert!(c.starts > 0);
+        assert_eq!(c.failed, 0);
+        assert_eq!(c.move_errors, 0);
+        // The switch counter of the runtimes agrees with the tick counters.
+        let rt_switches: u64 = sim.scheme_rt.iter().map(|rt| u64::from(rt.switches)).sum();
+        assert_eq!(rt_switches, c.scheme_switches);
+        // Some agents must currently run a non-walker scheme.
+        assert!(sim.scheme_rt.iter().any(|rt| rt.scheme != Scheme::Walker));
+        // The logic phase is cheap.
+        let avg = sim.avg_phase_times();
+        assert!(avg.schemes_ms < 0.5, "schemes phase {:.3} ms/tick", avg.schemes_ms);
+        assert!(sim.ecs_physics_max_error() < 1e-3);
+    }
+
+    #[test]
+    fn scheme_state_is_deterministic_and_snapshot_restores_it() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(32, 16);
+        let run = || {
+            let mut sim = WorldSim::new(&config).expect("world sim must build");
+            for _ in 0..140 {
+                sim.tick();
+            }
+            sim
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a.counters.scheme_switches, b.counters.scheme_switches);
+        assert_eq!(a.counters.scheme_eval, b.counters.scheme_eval);
+        assert_eq!(a.scheme_rt, b.scheme_rt, "scheme runtimes must be deterministic");
+        assert!(a.counters.scheme_switches > 0, "expected switches in 140 ticks");
+
+        // Snapshot round trip restores the logic state bit-exact and continues.
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut restored = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert_eq!(restored.scheme_rt, a.scheme_rt, "scheme runtimes restore");
+        assert_eq!(restored.counters.scheme_switches, a.counters.scheme_switches);
+        assert_eq!(restored.counters.scheme_arrivals, a.counters.scheme_arrivals);
+        assert_eq!(restored.counters.scheme_eval, a.counters.scheme_eval);
+        let mut full = a;
+        for _ in 0..80 {
+            full.tick();
+            restored.tick();
+        }
+        assert_eq!(restored.counters.scheme_switches, full.counters.scheme_switches);
+        assert_eq!(restored.counters.arrivals, full.counters.arrivals);
+        assert_eq!(restored.counters.reached, full.counters.reached);
+        assert_eq!(restored.scheme_rt, full.scheme_rt);
+        for (i, (sa, sb)) in full.snapshot().iter().zip(restored.snapshot().iter()).enumerate() {
+            for k in 0..3 {
+                assert_eq!(sa[k].to_bits(), sb[k].to_bits(), "agent {i} axis {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn lua_logic_layer_reads_snapshot_switches_and_commands() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("logic");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { events = 0, stats_agents = 0, stats_switches = 0, first = 0 }
+function mod.on_load()
+    gwe.events.on("scheme_switched", function(payload)
+        mod.events = mod.events + 1
+    end)
+    gwe.on("sim_tick", function(ev)
+        if mod.first == 0 then
+            mod.first = 1
+            -- Force agent 0 into the camper scheme through the host command queue.
+            gwe.logic.switch_section(0, "camper@guard")
+        end
+        local s = gwe.logic.stats()
+        if s then
+            mod.stats_agents = s.agents
+            mod.stats_switches = s.switches
+        end
+        local l = gwe.logic.get_logic(0)
+        if l then mod.agent0 = l.scheme end
+    end)
+end
+return mod
+"#,
+        );
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 32,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            no_nav: false,
+            lua_module: Some("test_mod".to_owned()),
+            lua_events: 128,
+            lua_tick_interval: 1,
+            lua_root: Some(vfs.root_string()),
+            nav_pick_cheap: true,
+            ..SimConfig::default()
+        };
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..200 {
+            sim.tick();
+        }
+        assert!(
+            sim.counters.scheme_switches > 0,
+            "scheme switches: {}",
+            sim.counters.scheme_switches
+        );
+        let lua = sim.lua().expect("lua bridge");
+        let events = lua.eval("return test_mod.events").unwrap().as_i64().unwrap_or(0);
+        assert!(events > 0, "Lua must see scheme_switched events: {events}");
+        let agents = lua.eval("return test_mod.stats_agents").unwrap().as_i64().unwrap_or(-1);
+        assert_eq!(agents, 32, "snapshot must list every agent");
+        // The host command forced agent 0 to the camper scheme.
+        assert_eq!(
+            lua.eval("return test_mod.agent0").unwrap().as_str(),
+            Some("camper"),
+            "gwe.logic.switch_section must switch agent 0"
+        );
+        assert!(
+            lua.eval("return test_mod.stats_switches").unwrap().as_i64().unwrap_or(0) > 0,
+            "stats().switches must be published"
+        );
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn lua_selector_rule_switches_agents() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("selector");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { calls = 0 }
+function mod.on_load()
+    gwe.ai.register_selector("always_here", function(input)
+        mod.calls = mod.calls + 1
+        return input.hp_pct ~= nil and input.tick ~= nil and true
+    end)
+    -- A Lua predicate drives a switch from walker@default to camper@guard.
+    gwe.ai.bind_selector("walker@default", "always_here", "camper@guard")
+end
+return mod
+"#,
+        );
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 16,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            no_nav: false,
+            lua_module: Some("test_mod".to_owned()),
+            lua_events: 64,
+            lua_tick_interval: 0,
+            lua_root: Some(vfs.root_string()),
+            nav_pick_cheap: true,
+            ..SimConfig::default()
+        };
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert!(
+            sim.scheme_rt.iter().any(|rt| rt.scheme == Scheme::Camper),
+            "Lua selector rule must switch agents to camper"
+        );
+        let calls = sim
+            .lua()
+            .expect("lua bridge")
+            .eval("return test_mod.calls")
+            .unwrap()
+            .as_i64()
+            .unwrap_or(0);
+        assert!(calls > 0, "Lua selector must be evaluated by the host phase: {calls}");
+        let avg = sim.avg_phase_times();
+        assert!(avg.schemes_ms < 2.0, "schemes + selector phase {:.3} ms/tick", avg.schemes_ms);
     }
 }

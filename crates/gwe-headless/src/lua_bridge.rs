@@ -16,7 +16,8 @@
 //!   `int` is the firing tick and `repeat = true` re-arms it every delay.
 
 use gwe_lua_api::{
-    DrainBudget, DrainStats, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError, ScriptValue,
+    DrainBudget, DrainStats, EventValue, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError,
+    ScriptValue,
     Vector,
 };
 use gwe_script::EventBatch;
@@ -37,6 +38,313 @@ struct HostTimer {
     repeat: bool,
 }
 
+/// World -> Lua named gameplay events (wave 18C) delivered through
+/// `gwe.events.on(name, fn)` ([`LuaApi::emit_named`]).
+///
+/// | variant | Lua event | payload fields |
+/// |---|---|---|
+/// | [`SimNamedEvent::Hit`] | `hit` | `attacker`, `victim`, `damage` |
+/// | [`SimNamedEvent::ActorDamaged`] | `actor_damaged` | `entity`, `attacker`, `damage`, `hp` |
+/// | [`SimNamedEvent::Death`] | `death` | `entity`, `killer` |
+/// | [`SimNamedEvent::Hear`] | `hear` | `source`, `radius`, `x`, `y`, `z` |
+/// | [`SimNamedEvent::SquadAlert`] | `squad_alert` | `squad`, `members`, `x`, `y`, `z` |
+/// | [`SimNamedEvent::TradeStarted`] | `trade_started` | `trader`, `actor` |
+/// | [`SimNamedEvent::SchemeSwitched`] | `scheme_switched` | `entity`, `scheme`, `section` |
+///
+/// Every queued named event is charged to the shared per-tick event budget
+/// (`--lua-events`) by [`LuaBridge::queue_named`] and delivered in one batch
+/// per tick.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SimNamedEvent {
+    /// A shot landed: attacker / victim agent indices and the damage dealt.
+    Hit {
+        /// Attacker agent index.
+        attacker: u32,
+        /// Victim agent index.
+        victim: u32,
+        /// Damage applied.
+        damage: f32,
+    },
+    /// The headless actor stand-in (agent index 0) took damage.
+    ActorDamaged {
+        /// Damaged entity (agent index).
+        entity: u32,
+        /// Attacker agent index.
+        attacker: u32,
+        /// Damage applied.
+        damage: f32,
+        /// Health left after the hit.
+        hp: f32,
+    },
+    /// An agent died.
+    Death {
+        /// Dead agent index.
+        entity: u32,
+        /// Killer agent index.
+        killer: u32,
+    },
+    /// A gunshot noise event was processed (`hear`): its source, hearing radius
+    /// and position.
+    Hear {
+        /// Shooter agent index.
+        source: u32,
+        /// Hearing radius in metres.
+        radius: f32,
+        /// Noise position X.
+        x: f32,
+        /// Noise position Y.
+        y: f32,
+        /// Noise position Z.
+        z: f32,
+    },
+    /// A squad member was hit/killed: the squad is alerted.
+    SquadAlert {
+        /// ALife squad id when the victim is bound to one, otherwise `0`.
+        squad: u32,
+        /// Allies alerted by this event.
+        members: u32,
+        /// Alert position X.
+        x: f32,
+        /// Alert position Y.
+        y: f32,
+        /// Alert position Z.
+        z: f32,
+    },
+    /// A trade dialog started (reserved for wave 19; not fired by the headless
+    /// sim yet — the variant and Lua event name exist so mods can subscribe).
+    TradeStarted {
+        /// Trader entity / agent index.
+        trader: u32,
+        /// Actor entity / agent index.
+        actor: u32,
+    },
+    /// An agent switched its logic scheme/section (host logic layer):
+    /// `entity`, `scheme` (canonical scheme name) and `section` (section name).
+    SchemeSwitched {
+        /// Agent / entity index.
+        entity: u32,
+        /// Canonical scheme family name (`walker`, `camper`, ...).
+        scheme: &'static str,
+        /// Target section name (`walker@patrol`, ...).
+        section: String,
+    },
+}
+
+impl SimNamedEvent {
+    /// Number of event kinds (indices of [`SimNamedEvent::kind_index`]).
+    pub const KIND_COUNT: usize = 7;
+
+    /// Lua event name (`hit`, `actor_damaged`, `death`, `hear`, `squad_alert`,
+    /// `trade_started`, `scheme_switched`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            SimNamedEvent::Hit { .. } => "hit",
+            SimNamedEvent::ActorDamaged { .. } => "actor_damaged",
+            SimNamedEvent::Death { .. } => "death",
+            SimNamedEvent::Hear { .. } => "hear",
+            SimNamedEvent::SquadAlert { .. } => "squad_alert",
+            SimNamedEvent::TradeStarted { .. } => "trade_started",
+            SimNamedEvent::SchemeSwitched { .. } => "scheme_switched",
+        }
+    }
+
+    /// Dense counter index (`0..` [`SimNamedEvent::KIND_COUNT`]).
+    pub fn kind_index(&self) -> usize {
+        match self {
+            SimNamedEvent::Hit { .. } => 0,
+            SimNamedEvent::ActorDamaged { .. } => 1,
+            SimNamedEvent::Death { .. } => 2,
+            SimNamedEvent::Hear { .. } => 3,
+            SimNamedEvent::SquadAlert { .. } => 4,
+            SimNamedEvent::TradeStarted { .. } => 5,
+            SimNamedEvent::SchemeSwitched { .. } => 6,
+        }
+    }
+
+    /// Payload table fields of the event (name -> value).
+    pub fn fields(&self) -> Vec<(&'static str, EventValue)> {
+        let f = |v: f32| EventValue::Num(v as f64);
+        let n = |v: u32| EventValue::Num(v as f64);
+        match self {
+            SimNamedEvent::Hit {
+                attacker,
+                victim,
+                damage,
+            } => vec![
+                ("attacker", n(*attacker)),
+                ("victim", n(*victim)),
+                ("damage", f(*damage)),
+            ],
+            SimNamedEvent::ActorDamaged {
+                entity,
+                attacker,
+                damage,
+                hp,
+            } => vec![
+                ("entity", n(*entity)),
+                ("attacker", n(*attacker)),
+                ("damage", f(*damage)),
+                ("hp", f(*hp)),
+            ],
+            SimNamedEvent::Death { entity, killer } => {
+                vec![("entity", n(*entity)), ("killer", n(*killer))]
+            }
+            SimNamedEvent::Hear {
+                source,
+                radius,
+                x,
+                y,
+                z,
+            } => vec![
+                ("source", n(*source)),
+                ("radius", f(*radius)),
+                ("x", f(*x)),
+                ("y", f(*y)),
+                ("z", f(*z)),
+            ],
+            SimNamedEvent::SquadAlert {
+                squad,
+                members,
+                x,
+                y,
+                z,
+            } => vec![
+                ("squad", n(*squad)),
+                ("members", n(*members)),
+                ("x", f(*x)),
+                ("y", f(*y)),
+                ("z", f(*z)),
+            ],
+            SimNamedEvent::TradeStarted { trader, actor } => {
+                vec![("trader", n(*trader)), ("actor", n(*actor))]
+            }
+            SimNamedEvent::SchemeSwitched {
+                entity,
+                scheme,
+                section,
+            } => vec![
+                ("entity", n(*entity)),
+                ("scheme", EventValue::Str((*scheme).to_owned())),
+                ("section", EventValue::Str(section.clone())),
+            ],
+        }
+    }
+}
+
+/// Appends `gwe.events._dispatch("name", { field = value, ... })` for `event`
+/// as a Lua expression (`Str` values are quoted and escaped, non-finite
+/// numbers become `0`).
+fn push_lua_dispatch(out: &mut String, event: &SimNamedEvent) {
+    use std::fmt::Write;
+    let _ = write!(out, "gwe.events._dispatch(\"{}\", {{", event.name());
+    for (i, (key, value)) in event.fields().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{key}=");
+        match value {
+            EventValue::Num(n) => {
+                if n.is_finite() {
+                    let _ = write!(out, "{n}");
+                } else {
+                    out.push('0');
+                }
+            }
+            EventValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            EventValue::Str(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+        }
+    }
+    out.push_str("})");
+}
+
+/// Snapshot of the offline ALife world published to Lua (`gwe.alife.squads()`,
+/// `gwe.alife.terrain_count()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlifeLuaView {
+    /// Total squads.
+    pub squads: u32,
+    /// Online squads.
+    pub online: u32,
+    /// Offline squads.
+    pub offline: u32,
+    /// Online agents (members of online squads).
+    pub agents_online: u32,
+    /// Offline agents.
+    pub agents_offline: u32,
+    /// Registered smart terrains (board size).
+    pub terrains: u32,
+    /// Terrains from the level data.
+    pub terrains_real: u32,
+    /// Synthetic / bench terrains.
+    pub terrains_synthetic: u32,
+    /// Board terrains by purpose: trade, rest, outpost, generic.
+    pub purpose_trade: u32,
+    /// Rest terrains.
+    pub purpose_rest: u32,
+    /// Outpost terrains.
+    pub purpose_outpost: u32,
+    /// Generic terrains.
+    pub purpose_generic: u32,
+    /// Squads per derived job: `[idle, guard, patrol, sleep, trade]`.
+    pub jobs: [u32; 5],
+}
+
+/// Lua prelude of `gwe.alife.*` (evaluated once when the bridge opens).
+const ALIFE_PRELUDE: &str = r#"
+gwe = gwe or {}
+gwe.alife = gwe.alife or {}
+gwe.alife._state = gwe.alife._state or {
+    total = 0, online = 0, offline = 0,
+    agents_online = 0, agents_offline = 0,
+    terrains = 0, terrains_real = 0, terrains_synthetic = 0,
+    trade = 0, rest = 0, outpost = 0, generic = 0,
+    jobs = { idle = 0, guard = 0, patrol = 0, sleep = 0, trade = 0 },
+}
+function gwe.alife._set(s)
+    gwe.alife._state = s
+end
+function gwe.alife.terrain_count()
+    return (gwe.alife._state and gwe.alife._state.terrains) or 0
+end
+function gwe.alife.squads()
+    local s = gwe.alife._state or {}
+    local j = s.jobs or {}
+    return {
+        total = s.total or 0,
+        online = s.online or 0,
+        offline = s.offline or 0,
+        agents_online = s.agents_online or 0,
+        agents_offline = s.agents_offline or 0,
+        terrains = s.terrains or 0,
+        terrains_real = s.terrains_real or 0,
+        terrains_synthetic = s.terrains_synthetic or 0,
+        purposes = {
+            trade = s.trade or 0,
+            rest = s.rest or 0,
+            outpost = s.outpost or 0,
+            generic = s.generic or 0,
+        },
+        jobs = {
+            idle = j.idle or 0,
+            guard = j.guard or 0,
+            patrol = j.patrol or 0,
+            sleep = j.sleep or 0,
+            trade = j.trade or 0,
+        },
+    }
+end
+"#;
 /// Kind of a command collected from Lua.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandKind {
@@ -122,6 +430,20 @@ pub struct LuaBridge {
     pub timers_rejected: u64,
     /// Emit/dispatch errors.
     pub errors: u64,
+    /// Named gameplay events queued for the current tick (reused buffer).
+    pending_named: Vec<SimNamedEvent>,
+    /// Named events queued within the per-tick budget (cumulative).
+    pub named_events: u64,
+    /// Named-event handlers invoked (`sum` of the handler counts reported by
+    /// `gwe.events._dispatch`).
+    pub named_delivered: u64,
+    /// Named events dropped because the per-tick event budget ran out.
+    pub named_throttled: u64,
+    /// Queued named events per kind (index = [`SimNamedEvent::kind_index`]):
+    /// `[hit, actor_damaged, death, hear, squad_alert, trade_started]`.
+    pub named_by_kind: [u64; SimNamedEvent::KIND_COUNT],
+    /// Last ALife view pushed into the VM (`None` before the first publish).
+    last_alife: Option<AlifeLuaView>,
 }
 
 impl LuaBridge {
@@ -136,6 +458,8 @@ impl LuaBridge {
     ) -> Result<Self, String> {
         let api = LuaApi::open(root, LuaApiConfig::new())
             .map_err(|e| format!("lua api root '{root}': {e}"))?;
+        api.eval(ALIFE_PRELUDE)
+            .map_err(|e| format!("lua alife prelude: {e}"))?;
         let vfs_path = format!("scripts/{module}/main.lua");
         api.load_module_vfs(module, &vfs_path)
             .map_err(|e| format!("lua module '{module}' ({vfs_path}): {e}"))?;
@@ -176,18 +500,33 @@ impl LuaBridge {
             timers_armed: 0,
             timers_rejected: 0,
             errors: 0,
+            pending_named: Vec::new(),
+            named_events: 0,
+            named_delivered: 0,
+            named_throttled: 0,
+            named_by_kind: [0; SimNamedEvent::KIND_COUNT],
+            last_alife: None,
         })
     }
 
+    /// Resets the shared per-tick event budget. Called once at the very start
+    /// of [`crate::sim::WorldSim::tick`] — before the combat/logic phases queue
+    /// named events — so every event of the tick (typed, named and
+    /// `scheme_switched`) is charged to the same `--lua-events` budget.
+    pub fn reset_event_budget(&mut self) {
+        self.budget_left = self.event_budget;
+        self.events_this_tick = 0;
+    }
+
     /// Starts one Lua tick: resets the per-tick buffers, updates `gwe.tick()`
-    /// and queues `sim_tick` when the tick interval is due.
+    /// and queues `sim_tick` when the tick interval is due. The event budget
+    /// is *not* reset here (see [`Self::reset_event_budget`]); `sim_tick`
+    /// consumes one unit of the remaining budget.
     pub fn begin_tick(&mut self, tick: u64) {
         self.api.set_tick(tick);
         self.current_tick = tick;
         self.pending_events.clear();
         self.pending_timers.clear();
-        self.budget_left = self.event_budget;
-        self.events_this_tick = 0;
         self.logs_this_tick = 0;
         if self.tick_interval > 0 && tick % self.tick_interval == 0 && self.budget_left > 0 {
             self.budget_left -= 1;
@@ -282,11 +621,72 @@ impl LuaBridge {
         self.timers.len()
     }
 
+    /// Queues one named gameplay event (wave 18C) when the per-tick event
+    /// budget allows it; excess events are dropped and counted in
+    /// [`Self::named_throttled`] / [`Self::events_throttled`].
+    pub fn queue_named(&mut self, event: SimNamedEvent) {
+        if self.budget_left == 0 {
+            self.named_throttled += 1;
+            self.events_throttled += 1;
+            return;
+        }
+        self.budget_left -= 1;
+        self.events_this_tick += 1;
+        self.named_events += 1;
+        let kind = event.kind_index();
+        self.named_by_kind[kind] += 1;
+        self.pending_named.push(event);
+    }
+
+    /// Publishes the offline ALife snapshot to Lua (`gwe.alife.squads()`,
+    /// `gwe.alife.terrain_count()`). Evaluates a small Lua chunk only when the
+    /// view changed; returns `true` when the VM was updated.
+    pub fn publish_alife(&mut self, view: &AlifeLuaView) -> bool {
+        if self.last_alife.as_ref() == Some(view) {
+            return false;
+        }
+        let view = *view;
+        let jobs = view.jobs;
+        let source = format!(
+            "gwe.alife._set({{total={}, online={}, offline={}, agents_online={}, \
+             agents_offline={}, terrains={}, terrains_real={}, terrains_synthetic={}, \
+             trade={}, rest={}, outpost={}, generic={}, jobs={{idle={}, guard={}, \
+             patrol={}, sleep={}, trade={}}}}})",
+            view.squads,
+            view.online,
+            view.offline,
+            view.agents_online,
+            view.agents_offline,
+            view.terrains,
+            view.terrains_real,
+            view.terrains_synthetic,
+            view.purpose_trade,
+            view.purpose_rest,
+            view.purpose_outpost,
+            view.purpose_generic,
+            jobs[0],
+            jobs[1],
+            jobs[2],
+            jobs[3],
+            jobs[4],
+        );
+        match self.api.eval(&source) {
+            Ok(_) => {
+                self.last_alife = Some(view);
+                true
+            }
+            Err(_) => {
+                self.errors += 1;
+                false
+            }
+        }
+    }
+
     /// Emits the queued events and drains the VM within the per-tick event
     /// budget; returns the commands Lua issued.
     pub fn flush_and_dispatch(&mut self) -> Vec<GweCommand> {
         let _z = gwe_profiler::zone!("lua_api/step");
-        if self.events_this_tick == 0 {
+        if self.events_this_tick == 0 && self.pending_named.is_empty() {
             // Nothing was emitted; still collect anything queued earlier.
             return self.api.take_commands();
         }
@@ -303,6 +703,28 @@ impl LuaBridge {
             if self.emit_timer_batch(&names).is_err() {
                 self.errors += 1;
             }
+        }
+        if !self.pending_named.is_empty() {
+            // Named gameplay events (`gwe.events.on(name, fn)`): one VM chunk
+            // per tick dispatches the whole batch through the
+            // `gwe.events._dispatch` prelude helper and returns the total
+            // number of handler calls (one VM roundtrip per tick, not per
+            // event — keeps the tick budget flat when combat is dense).
+            let events = std::mem::take(&mut self.pending_named);
+            let mut source = String::with_capacity(32 + events.len() * 72);
+            source.push_str("local __n = 0\n");
+            for event in &events {
+                source.push_str("__n = __n + ");
+                push_lua_dispatch(&mut source, event);
+                source.push('\n');
+            }
+            source.push_str("return __n\n");
+            match self.api.eval(&source) {
+                Ok(value) => self.named_delivered += value.as_i64().unwrap_or(0).max(0) as u64,
+                Err(_) => self.errors += 1,
+            }
+            self.pending_named = events;
+            self.pending_named.clear();
         }
         let budget = DrainBudget::UNLIMITED.with_max_events(self.event_budget.max(1));
         match self.api.dispatch(budget) {
@@ -374,5 +796,78 @@ impl LuaBridge {
     /// Evaluates a Lua chunk in the module VM (diagnostics/tests).
     pub fn eval(&self, source: &str) -> Result<ScriptValue, LuaApiError> {
         self.api.eval(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_event_names_and_kinds_are_stable() {
+        let events = [
+            (SimNamedEvent::Hit { attacker: 1, victim: 2, damage: 13.5 }, "hit", 0),
+            (
+                SimNamedEvent::ActorDamaged { entity: 0, attacker: 1, damage: 13.5, hp: 40.0 },
+                "actor_damaged",
+                1,
+            ),
+            (SimNamedEvent::Death { entity: 2, killer: 1 }, "death", 2),
+            (
+                SimNamedEvent::Hear { source: 1, radius: 60.0, x: 1.0, y: 2.0, z: 3.0 },
+                "hear",
+                3,
+            ),
+            (
+                SimNamedEvent::SquadAlert { squad: 7, members: 3, x: 1.0, y: 2.0, z: 3.0 },
+                "squad_alert",
+                4,
+            ),
+            (SimNamedEvent::TradeStarted { trader: 5, actor: 0 }, "trade_started", 5),
+            (
+                SimNamedEvent::SchemeSwitched {
+                    entity: 3,
+                    scheme: "walker",
+                    section: "walker@patrol".to_owned(),
+                },
+                "scheme_switched",
+                6,
+            ),
+        ];
+        for (event, name, kind) in events {
+            assert_eq!(event.name(), name);
+            assert_eq!(event.kind_index(), kind);
+            assert!(kind < SimNamedEvent::KIND_COUNT);
+            assert!(!event.fields().is_empty());
+        }
+    }
+
+    #[test]
+    fn lua_dispatch_source_is_valid_lua() {
+        let mut out = String::new();
+        push_lua_dispatch(
+            &mut out,
+            &SimNamedEvent::Hit { attacker: 1, victim: 2, damage: 12.5 },
+        );
+        assert_eq!(
+            out,
+            "gwe.events._dispatch(\"hit\", {attacker=1,victim=2,damage=12.5})"
+        );
+        let mut out = String::new();
+        push_lua_dispatch(
+            &mut out,
+            &SimNamedEvent::SquadAlert { squad: 0, members: 4, x: 1.0, y: -2.5, z: 0.0 },
+        );
+        assert_eq!(
+            out,
+            "gwe.events._dispatch(\"squad_alert\", {squad=0,members=4,x=1,y=-2.5,z=0})"
+        );
+        // Non-finite numbers never reach the Lua chunk.
+        let mut out = String::new();
+        push_lua_dispatch(
+            &mut out,
+            &SimNamedEvent::Hit { attacker: 1, victim: 2, damage: f32::NAN },
+        );
+        assert!(out.ends_with("damage=0})"), "{out}");
     }
 }

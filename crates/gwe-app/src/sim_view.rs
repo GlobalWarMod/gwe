@@ -1,11 +1,16 @@
 //! Sim-driven skinned NPCs: renders the agents of `gwe_headless::sim::WorldSim`
 //! with the hero model and the idle/run clips already used by the decorative
-//! [`crate::npc::NpcSystem`].
+//! [`crate::npc::NpcSystem`]: the same state-clip library (`gwe-anim`
+//! `AnimLibrary` decoded from `stalker_animation.omf`; idle/walk/run/aim/fire/
+//! reload/hit/death/jump) and one `AnimationStateMachine` per agent, fed with
+//! the agent's movement speed and (when `--combat` is on) its combat signals
+//! (alive, hp drop, magazine drop, target).
 //!
 //! Every frame the simulation agents are culled (max distance from the camera +
 //! sphere-vs-frustum-cone test around the Primary camera, radius ~0.7 m), the
-//! nearest `--sim-render` surviving agents are selected and sampled with the
-//! cross-faded idle/run clips. All selected instances are uploaded through
+//! nearest `--sim-render` surviving agents are selected, their state machines
+//! advance and their skinning palettes are sampled with the cross-faded state
+//! clips. All selected instances are uploaded through
 //! [`Renderer::set_skinned_batch`]: one storage-buffer batch, one draw call for
 //! the whole visible set (palettes in one storage buffer, transforms/tints in
 //! another). The GPU does the skinning.
@@ -19,12 +24,14 @@ use std::f32::consts::TAU;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
-use gwe_anim::{sample_skinning_batch, ActorAnim};
+use gwe_anim::{
+    sample_skinning_batch, ActorAnim, AnimationStateMachine, AnimLibrary, AnimSignals, AnimState,
+};
 use gwe_headless::sim::WorldSim;
 use gwe_render::{Camera, Renderer, SkinnedInstance, ViewId, WorldTexture};
 use rayon::prelude::*;
 
-use crate::npc::NpcModel;
+use crate::npc::{state_counts_line, NpcModel};
 use crate::player::CAPSULE_CENTER;
 
 /// Agent tints (same palette as the decorative NPC system).
@@ -41,14 +48,16 @@ const TINTS: [[f32; 4]; 8] = [
 
 /// Horizontal speed (m/s) above which an agent counts as moving.
 const MOVE_SPEED_MIN: f32 = 0.25;
-/// Horizontal speed (m/s) at which the run clip is fully faded in.
-const RUN_SPEED_FULL: f32 = 3.0;
 /// Exponential smoothing factor of the per-agent speed.
 const SPEED_SMOOTH: f32 = 0.35;
 /// Turn rate (rad/s) of the agent yaw towards its movement direction.
 const TURN_RATE: f32 = 8.0;
-/// Run-weight blend rate (1/s).
-const RUN_BLEND_RATE: f32 = 10.0;
+/// Duration of the `Fire` state after a magazine drop (a shot), seconds.
+const FIRE_PULSE: f32 = 0.30;
+/// Duration of the `Hit` state after a hp drop, seconds.
+const HIT_PULSE: f32 = 0.45;
+/// Frame interval of the animation-state log line.
+const STATE_LOG_FRAMES: u64 = 120;
 
 /// Default culling distance from the camera (`--sim-distance`).
 pub const DEFAULT_CULL_DISTANCE: f32 = 100.0;
@@ -256,29 +265,36 @@ impl SimNpcFrameStats {
 }
 
 /// One simulation agent's persistent animation state (indexed by agent).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SimActor {
-    /// Animation phase offset (s).
-    phase: f32,
-    /// Extra phase offset of the run clip (s).
-    run_phase: f32,
     tint: [f32; 4],
     /// Facing yaw from the movement direction (model forward is +Z).
     yaw: f32,
     /// Smoothed horizontal speed (m/s).
     speed: f32,
-    /// Idle -> run cross-fade weight.
-    run: f32,
     /// Previous frame feet position (movement delta source).
     prev: Vec3,
     /// Current feet position (model origin).
     feet: Vec3,
     /// Previous position initialized from the sim.
     primed: bool,
+    /// Animation state machine (per-state clip from the OMF library,
+    /// cross-fade, clip events).
+    sm: AnimationStateMachine,
+    /// Remaining time of the `Fire` pulse (magazine drop), seconds.
+    fire_timer: f32,
+    /// Remaining time of the `Hit` pulse (hp drop), seconds.
+    hit_timer: f32,
+    /// Combat signals of the previous frame.
+    prev_hp: f32,
+    prev_ammo: u32,
+    prev_alive: bool,
+    /// Combat signals primed from the sim.
+    signals_primed: bool,
 }
 
 impl SimActor {
-    fn new(agent: usize, own_texture: bool) -> Self {
+    fn new(agent: usize, own_texture: bool, lib: &AnimLibrary) -> Self {
         let fi = agent as f32;
         let tint = if own_texture {
             const SHADES: [f32; 6] = [1.0, 0.94, 0.90, 0.97, 0.86, 0.93];
@@ -287,16 +303,23 @@ impl SimActor {
         } else {
             TINTS[agent % TINTS.len()]
         };
+        let mut sm = AnimationStateMachine::new(lib);
+        // Decorrelate the actors: spread them over the idle clip.
+        sm.seek(lib, 0.37 * fi);
         Self {
-            phase: 0.37 * fi,
-            run_phase: 0.13 * fi,
             tint,
             yaw: (fi * 2.399_963) % TAU,
             speed: 0.0,
-            run: 0.0,
             prev: Vec3::ZERO,
             feet: Vec3::ZERO,
             primed: false,
+            sm,
+            fire_timer: 0.0,
+            hit_timer: 0.0,
+            prev_hp: 0.0,
+            prev_ammo: 0,
+            prev_alive: true,
+            signals_primed: false,
         }
     }
 }
@@ -349,6 +372,10 @@ pub struct SimNpcView {
     rendered_sum: u64,
     distance_sum: u64,
     frustum_sum: u64,
+    /// State transitions since attach per state (index = `AnimState::index`).
+    transitions: [u64; AnimState::COUNT],
+    /// Selected agent count per current animation state (last update).
+    frame_states: [u32; AnimState::COUNT],
 }
 
 impl SimNpcView {
@@ -380,6 +407,8 @@ impl SimNpcView {
             rendered_sum: 0,
             distance_sum: 0,
             frustum_sum: 0,
+            transitions: [0; AnimState::COUNT],
+            frame_states: [0; AnimState::COUNT],
         })
     }
 
@@ -388,11 +417,11 @@ impl SimNpcView {
     }
 
     pub fn idle_clip_name(&self) -> &str {
-        &self.model.idle_name
+        self.model.library.clip_name(AnimState::Idle)
     }
 
     pub fn run_clip_name(&self) -> &str {
-        &self.model.run_name
+        self.model.library.clip_name(AnimState::Run)
     }
 
     pub fn avg_sample_ms(&self) -> f64 {
@@ -468,8 +497,9 @@ impl SimNpcView {
         let n = sim.agent_count();
         if self.states.len() < n {
             let own_texture = self.own_texture;
+            let lib = &self.model.library;
             for i in self.states.len()..n {
-                self.states.push(SimActor::new(i, own_texture));
+                self.states.push(SimActor::new(i, own_texture, lib));
             }
         }
         self.positions.clear();
@@ -505,11 +535,49 @@ impl SimNpcView {
         self.last_select = select;
         debug_assert_eq!(self.selected.len(), select.visible);
 
-        // --- state from the simulation positions ---------------------------
+        // --- state from the simulation positions + combat signals ----------
         let t_sample = Instant::now();
+        self.frame_states = [0; AnimState::COUNT];
         {
+            // Update the combat-signal mirrors of *every* agent, including the
+            // ones outside the selection this frame: an agent that fired or
+            // was hit while culled must not replay that hp/ammo drop as a fake
+            // `Fire`/`Hit` pulse when it returns to view.
+            let combat = sim.combat_enabled();
+            let count = n.min(self.states.len());
+            for i in 0..count {
+                let actor = &mut self.states[i];
+                let alive = if combat { sim.agent_alive(i) } else { true };
+                let hp = if combat { sim.agent_hp(i) } else { 0.0 };
+                let ammo = if combat { sim.agent_ammo(i) } else { 0 };
+                if !actor.signals_primed {
+                    actor.prev_hp = hp;
+                    actor.prev_ammo = ammo;
+                    actor.prev_alive = alive;
+                    actor.signals_primed = true;
+                } else if alive && actor.prev_alive {
+                    // A magazine drop is a shot, a hp drop is a hit.
+                    if ammo < actor.prev_ammo {
+                        actor.fire_timer = FIRE_PULSE;
+                    }
+                    if hp + 0.5 < actor.prev_hp {
+                        actor.hit_timer = HIT_PULSE;
+                    }
+                }
+                actor.prev_hp = hp;
+                actor.prev_ammo = ammo;
+                actor.prev_alive = alive;
+                actor.fire_timer = (actor.fire_timer - dt).max(0.0);
+                actor.hit_timer = (actor.hit_timer - dt).max(0.0);
+            }
+        }
+        {
+            let lib = &self.model.library;
             let states = &mut self.states;
             let selected = &self.selected;
+            let transitions = &mut self.transitions;
+            let frame_states = &mut self.frame_states;
+            let combat = sim.combat_enabled();
             for &agent in selected.iter() {
                 if self.feet_valid.get(agent).copied().unwrap_or(0) == 0 {
                     continue;
@@ -520,9 +588,7 @@ impl SimNpcView {
                     actor.prev = feet;
                     actor.feet = feet;
                     actor.primed = true;
-                    continue;
-                }
-                if dt > 1e-4 {
+                } else if dt > 1e-4 {
                     let d = feet - actor.prev;
                     let hs = ((d.x * d.x + d.z * d.z).sqrt()) / dt;
                     if hs.is_finite() {
@@ -533,13 +599,33 @@ impl SimNpcView {
                         let target = d.x.atan2(d.z);
                         actor.yaw = lerp_angle(actor.yaw, target, dt * TURN_RATE);
                     }
-                    let target_run = ((actor.speed - MOVE_SPEED_MIN)
-                        / (RUN_SPEED_FULL - MOVE_SPEED_MIN))
-                        .clamp(0.0, 1.0);
-                    actor.run += (target_run - actor.run) * (dt * RUN_BLEND_RATE).min(1.0);
                 }
                 actor.prev = actor.feet;
                 actor.feet = feet;
+
+                // --- combat signals of the sim (`--combat`) ------------------
+                // The hp/ammo deltas and the pulse timers were refreshed for
+                // every agent above; only the state machine consumes them
+                // here (without combat every agent is alive, has no target and
+                // no weapon: only the movement signals drive the machine).
+                let alive = if combat { sim.agent_alive(agent) } else { true };
+                let aiming = combat && sim.agent_combat_target(agent).is_some();
+                let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
+                let reloading = combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
+                let sig = AnimSignals {
+                    speed: actor.speed,
+                    grounded: true,
+                    aiming,
+                    firing: actor.fire_timer > 0.0,
+                    reloading,
+                    hit_recent: actor.hit_timer > 0.0,
+                    dead: !alive,
+                    ..Default::default()
+                };
+                if let Some(tr) = actor.sm.update(lib, &sig, dt) {
+                    transitions[tr.to.index()] += 1;
+                }
+                frame_states[actor.sm.state().index()] += 1;
             }
         }
 
@@ -574,48 +660,28 @@ impl SimNpcView {
         }
         {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
-            let time = self.elapsed;
+            let lib = &self.model.library;
+            let skeleton = &self.model.skeleton;
             let states = &self.states;
             let selected = &self.selected;
-            let skeleton = &self.model.skeleton;
-            let idle = &self.model.idle;
-            let run = &self.model.run;
             let template = ActorAnim {
                 skeleton,
-                clip: idle,
+                clip: lib.clip(AnimState::Idle),
                 time: 0.0,
-                fade_clip: Some(run),
+                fade_clip: None,
                 fade_time: 0.0,
                 fade: 0.0,
             };
             if count <= STACK_INSTANCES {
                 let mut anims = [template; STACK_INSTANCES];
                 for (i, &agent) in selected.iter().enumerate() {
-                    let a = &states[agent];
-                    let local = time + a.phase;
-                    anims[i] = ActorAnim {
-                        skeleton,
-                        clip: idle,
-                        time: local,
-                        fade_clip: Some(run),
-                        fade_time: local + a.run_phase,
-                        fade: a.run.clamp(0.0, 1.0),
-                    };
+                    anims[i] = states[agent].sm.actor_anim(lib, skeleton);
                 }
                 sample_skinning_batch(&anims[..count], &mut self.palettes[..count]);
             } else {
                 let mut anims: Vec<ActorAnim<'_>> = Vec::with_capacity(count);
                 for &agent in selected.iter() {
-                    let a = &states[agent];
-                    let local = time + a.phase;
-                    anims.push(ActorAnim {
-                        skeleton,
-                        clip: idle,
-                        time: local,
-                        fade_clip: Some(run),
-                        fade_time: local + a.run_phase,
-                        fade: a.run.clamp(0.0, 1.0),
-                    });
+                    anims.push(states[agent].sm.actor_anim(lib, skeleton));
                 }
                 sample_skinning_batch(&anims, &mut self.palettes[..count]);
             }
@@ -700,6 +766,16 @@ impl SimNpcView {
         self.rendered_sum += select.visible as u64;
         self.distance_sum += select.culled_distance as u64;
         self.frustum_sum += select.culled_frustum as u64;
+        if self.updates % STATE_LOG_FRAMES == 0 {
+            log::info!(
+                "sim npc anim states (frame {}): {} rendered of {} agents | last frame states [{}] | transitions since attach [{}]",
+                self.updates,
+                self.selected.len(),
+                select.total,
+                state_counts_line(&self.frame_states),
+                state_counts_line(&self.transitions)
+            );
+        }
     }
 
     /// Counts rendered actors inside a cone around `forward` from `eye`
@@ -728,14 +804,10 @@ impl SimNpcView {
     /// Summary lines for the run report.
     pub fn report_lines(&self) -> Vec<String> {
         let frames = self.updates.max(1) as f64;
-        let moving = self
-            .selected
-            .iter()
-            .filter(|&&agent| self.states[agent].run > 0.5)
-            .count();
         let s = self.last_select;
+        let transitions_total: u64 = self.transitions.iter().sum();
         vec![format!(
-            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | 1 skinned batch draw call per frame (storage-buffer instances+palettes) | idle '{}' + run '{}' (cross-faded, yaw from movement) | {} moving (run>0.5) | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
+            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | 1 skinned batch draw call per frame (storage-buffer instances+palettes) | anim: state machine (last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
             self.rendered_sum as f64 / frames,
             s.visible,
             self.max_instances,
@@ -745,9 +817,11 @@ impl SimNpcView {
             self.last_distance,
             self.frustum_sum as f64 / frames,
             CULL_RADIUS,
+            state_counts_line(&self.frame_states),
+            transitions_total,
+            state_counts_line(&self.transitions),
             self.idle_clip_name(),
             self.run_clip_name(),
-            moving,
             self.avg_prep_ms(),
             self.avg_sample_ms(),
             self.avg_upload_ms(),

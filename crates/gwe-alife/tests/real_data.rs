@@ -519,3 +519,32 @@ fn world_from_real_level_data() {
         assert!(t.occupants + t.reserved <= t.capacity, "terrain {} over capacity", t.name);
     }
 }
+
+#[test]
+fn sim_board_from_all_spawn_real_data() {
+    let Some((root, _assets)) = open_root() else {
+        return;
+    };
+    // Wave 18C: the simulation board mirror built straight from the spawn file.
+    let spawn_path = root.join("gamedata").join("spawns").join("all.spawn");
+    let all = SpawnFile::load_all_spawn_file(&spawn_path).expect("load all.spawn");
+    let board = gwe_alife::SimBoard::from_spawn(&all);
+    let s = board.stats();
+    assert_eq!(s.terrains, 569, "smart_terrain objects of all.spawn");
+    assert_eq!(s.terrains, board.len());
+    assert_eq!(s.capacity, 0, "a spawn-only board carries no capacity");
+    assert_eq!(s.synthetic, 0);
+    assert_eq!(s.trade + s.rest + s.outpost + s.generic, s.terrains);
+    // Purpose derivation covers every terrain deterministically.
+    for e in board.entries() {
+        assert_eq!(e.purpose, gwe_alife::TerrainPurpose::from_name(&e.name));
+        assert!(!e.name.is_empty());
+    }
+    let lx8 = board
+        .entries()
+        .iter()
+        .filter(|e| e.name.starts_with("lx8_"))
+        .count();
+    assert_eq!(lx8, 3, "labx8 smart terrains in all.spawn");
+    assert_eq!(board.purpose(0), board.entries()[0].purpose);
+}

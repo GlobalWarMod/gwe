@@ -50,6 +50,7 @@ use gwe_script_lua::LuaEngine;
 use gwe_ui_xray::StringTable;
 
 use crate::classes::transform_class_syntax;
+use crate::logic::{self, LogicShared};
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
@@ -124,6 +125,9 @@ pub struct LuaApiConfig {
     /// Live actor vitals (`gwe.actor.*`); its wallet is `inventory`.
     /// Default: fresh actor (`hp 100 / stamina 100 / ammo 0`) over `inventory`.
     pub actor: SharedActor,
+    /// Shared scheme/selector layer state (`gwe.logic.*`, `gwe.ai.*`).
+    /// Default: fresh empty state.
+    pub logic: LogicShared,
 }
 
 impl Default for LuaApiConfig {
@@ -140,6 +144,7 @@ impl Default for LuaApiConfig {
             items: SharedItems::empty(),
             actor: SharedActor::new(Default::default(), inventory.clone()),
             inventory,
+            logic: LogicShared::new(),
         }
     }
 }
@@ -217,6 +222,12 @@ impl LuaApiConfig {
         self
     }
 
+    /// Sets the shared scheme/selector logic state (`gwe.logic.*`, `gwe.ai.*`).
+    pub fn with_logic(mut self, logic: LogicShared) -> Self {
+        self.logic = logic;
+        self
+    }
+
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -253,6 +264,7 @@ pub struct LuaApi {
     actor: SharedActor,
     strings: Arc<StringTable>,
     loc_missing: Arc<Mutex<HashSet<String>>>,
+    logic: LogicShared,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -281,6 +293,7 @@ impl LuaApi {
             strings.files_loaded,
             strings.warnings.len()
         );
+        let logic = config.logic.clone();
         let ui = LuaUi::new(host.clone(), assets.clone());
         let input = LuaInput::new(
             host.clone(),
@@ -307,6 +320,8 @@ impl LuaApi {
         host.eval(EVENTS_PRELUDE)?;
         host.eval(INVENTORY_PRELUDE)?;
         host.eval(ACTOR_PRELUDE)?;
+        logic::register_natives(&host, &logic)?;
+        host.eval(logic::LOGIC_PRELUDE)?;
         crate::classes::register_all(&host, root)?;
         Ok(Self {
             assets,
@@ -322,9 +337,16 @@ impl LuaApi {
             items: config.items,
             inventory: config.inventory,
             actor: config.actor,
+            logic,
             strings,
             loc_missing,
         })
+    }
+
+    /// Scheme/selector Lua layer shared state (`gwe.logic.*`, `gwe.ai.*`):
+    /// the host publishes logic snapshots and drains queued logic commands.
+    pub fn logic(&self) -> &LogicShared {
+        &self.logic
     }
 
     /// UI binding layer (`gwe.ui.*`): declarative screens, runtime setters,
@@ -460,21 +482,55 @@ impl LuaApi {
         let source = transform_class_syntax(&self.read_vfs_source(virtual_path)?);
         let snapshot = self.ui.snapshot();
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
+        // Logic selectors / switch rules are module-owned: the new version
+        // re-registers them while the old ones are still present, and the
+        // reload cycle drops what the new version did not keep (or rolls back
+        // the failed attempt).
+        self.logic.begin_module_reload(module_name);
         let result = self.host.reload_module(module_name, &source);
         self.ui.set_loading_script(None);
         match result {
-            Ok(report) => Ok(report),
+            Ok(report) => {
+                let dropped = self.logic.finish_module_reload(module_name, true);
+                self.clear_lua_selector_names(&dropped);
+                Ok(report)
+            }
             Err(error) => {
                 self.ui.restore(snapshot);
+                let dropped = self.logic.finish_module_reload(module_name, false);
+                self.clear_lua_selector_names(&dropped);
                 Err(error.into())
             }
         }
     }
 
     /// Unloads a module (runs `on_unload`, drops its subscriptions and global).
+    ///
+    /// The module's `gwe.ai` logic selectors and switch rules are dropped as
+    /// well (see [`LogicShared::drop_module`]); other modules' registrations and
+    /// host-registered ones stay untouched.
     pub fn unload_module(&self, module_name: &str) -> Result<(), LuaApiError> {
         self.host.unload_module(module_name)?;
+        let dropped = self.logic.drop_module(module_name);
+        self.clear_lua_selector_names(&dropped);
         Ok(())
+    }
+
+    /// Clears dropped selectors from the Lua-side `gwe.ai._selectors` table.
+    fn clear_lua_selector_names(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        use std::fmt::Write;
+        let mut source = String::new();
+        for name in names {
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                source,
+                "if gwe and gwe.ai and gwe.ai._selectors then gwe.ai._selectors[\"{escaped}\"] = nil end"
+            );
+        }
+        let _ = self.host.eval(&source);
     }
 
     /// Names of all loaded modules.

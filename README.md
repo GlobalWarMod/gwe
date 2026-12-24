@@ -101,6 +101,7 @@
 | [plans/31-sdk-editors.md](plans/31-sdk-editors.md) | План SDK / in-game редакторов (D28): отдельный `gwe-sdk` на общем рантайме `gwe-game`, ImGui-оверлей, свои проекты/кэш, Level Editor, SDK-0…SDK-6 |
 | [plans/30-wave16.md](plans/30-wave16.md) | Волна 16: PBR-lite/тени, возврат NPC на пол (99.8 % grounded), симуляция 10k tick 6.5 мс / 143 FPS, палитры скиннинга ×3, вики Lua API |
 | [plans/32-wave17.md](plans/32-wave17.md) | Волна 17: `gwe-classes` (69 `CSE_*`, CLSID/алиасы), `gwe-configs` (17 133 секции), Lua-классы/`cse_*`/`se_*`, `spawn_all` (8036/22081); 824 теста |
+| [plans/33-wave18.md](plans/33-wave18.md) | Волна 18: схемы X-Ray/селекторы/`gwe.logic`, автомат анимаций NPC (10 клипов OMF), события/реакции/отряды/`gwe.alife`; tick 1000 NPC 1.20 мс / 10k 5.66 мс, grounded 99.7 %; 880 тестов |
 
 ## 5. Открытые вопросы
 

@@ -33,6 +33,7 @@ pub mod error;
 pub mod ik;
 pub mod pose;
 pub mod skeleton;
+pub mod state;
 #[cfg(test)]
 pub(crate) mod tests_support;
 
@@ -47,6 +48,10 @@ pub use pose::{
     sample_clip_with, LocalPose, TimeWrap, Transform,
 };
 pub use skeleton::{bind_local_from_ik, BindPoseSource, Skeleton, SkeletonBone};
+pub use state::{
+    AnimClipSet, AnimEvent, AnimLibrary, AnimSignals, AnimState, AnimTransition, AnimTrigger,
+    AnimationStateMachine, DEFAULT_FADE_TIME, MAX_EVENTS,
+};
 
 /// Key sampling rate of the X-Ray skeleton motions (`SAMPLE_FPS`).
 pub const SAMPLE_FPS: f32 = 30.0;

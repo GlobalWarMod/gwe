@@ -17,6 +17,8 @@
 //!        BrainSet::tick_batch --plan_batch--> plans applied to brains
 //! ```
 
+pub mod scheme;
+
 use std::time::Instant;
 
 use gwe_goap::{

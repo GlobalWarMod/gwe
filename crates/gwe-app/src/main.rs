@@ -2447,7 +2447,7 @@ fn main() {
         let _z = gwe_profiler::zone!("assets/load_npcs");
         let t = Instant::now();
         match npc::NpcSystem::load(&cfg.root, cfg.npcs as usize) {
-            Ok(sys) => {
+            Ok(mut sys) => {
                 for line in sys.report() {
                     println!("  {line}");
                     log::info!("{line}");
@@ -2457,6 +2457,10 @@ fn main() {
                     cfg.npcs,
                     t.elapsed().as_secs_f64() * 1000.0
                 );
+                // `--play` without `--sim`: the decorative ring follows the
+                // first-person player camera; a free / orbit camera keeps the
+                // attach ring.
+                sys.set_player_camera(player_state.is_some());
                 npcs = Some(sys);
             }
             Err(e) => {

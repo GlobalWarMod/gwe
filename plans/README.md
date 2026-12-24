@@ -38,6 +38,7 @@
 | [31-sdk-editors.md](31-sdk-editors.md) | SDK / in-game редакторы (D28, предварительно): отдельный бинарь `gwe-sdk` на общем рантайме `gwe-game` (релизный `gwe` без SDK/ImGui), ImGui-оверлей через `gwe-rhi`, проекты GWE (импорт X-Ray, свои форматы/кэш), Level Editor (полигоны/объекты/детали/секции/порталы/навигация), экосистема редакторов, волны SDK-0…SDK-6 |
 | [30-wave16.md](30-wave16.md) | Волна 16: PBR-lite (THM bump/spec, 764 батча factory) + slope-bias теней, возврат NPC на пол (grounded 27.6→99.8 % на 10k), оптимизация симуляции (tick 9.00→6.5 мс), палитры скиннинга (upload 3.79→1.40 мс, 10k FPS 71→143), вики Lua API; 765 тестов |
 | [32-wave17.md](32-wave17.md) | Волна 17: `gwe-classes` (69 `CSE_*`, CLSID/алиасы GW, 34→38 `se_*`), `gwe-configs` (952 файла, 17 133 секции, 218 существ/127 зон/70 трейдов/1522 апгрейда, 0 ошибок), Lua-классы `class/super`, `cse_*`, `spawn_all` (8036/22081), ревью 4 major + 8 minor исправлены; 824 теста |
+| [33-wave18.md](33-wave18.md) | Волна 18: схемы/селекторы/`gwe.logic` (`gwe-ai/src/scheme.rs`, `gwe-lua-api/src/logic`), автомат анимаций NPC (`gwe-anim/src/state.rs`, 10 клипов OMF, 11 состояний), события/реакции/отряды/`SimBoard`/`gwe.alife` (`gwe-alife/src/board.rs`, `combat.rs`, `lua_bridge.rs`), снапшот `Logic` v1 + `Combat` v2, ревью 2 major + 13 minor исправлены; tick 1000 NPC 1.20 мс / 10k 5.66 мс, 880 тестов |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

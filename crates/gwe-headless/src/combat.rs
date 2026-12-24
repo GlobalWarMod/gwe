@@ -67,13 +67,16 @@
 
 use gwe_goap::ActionId;
 use gwe_world::snapshot::{Reader, SnapshotError, Writer};
+use crate::lua_bridge::SimNamedEvent;
 
 use super::*;
 
 /// Section id of the optional combat snapshot section (wave 12).
 pub(crate) const SECTION_COMBAT: u32 = 6;
 /// Version of the `Combat` section payload.
-const COMBAT_SECTION_VERSION: u32 = 1;
+/// Version of the `Combat` section payload (2 added the wave-18C panic and
+/// cover fields; version 1 payloads are still accepted with default fields).
+const COMBAT_SECTION_VERSION: u32 = 2;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -110,6 +113,30 @@ pub(crate) const WEAPON_INTERVAL_MAX_S: f32 = 1.0;
 /// Hit chance bounds.
 pub(crate) const WEAPON_ACCURACY_MIN: f32 = 0.55;
 pub(crate) const WEAPON_ACCURACY_MAX: f32 = 0.80;
+
+// ---- wave 18C: reactions (squad alert, panic, cover, hearing) --------------
+
+/// Radius (m) in which a wounded/killed member alerts its squad mates.
+pub(crate) const COMBAT_SQUAD_ALERT_RADIUS: f32 = 40.0;
+/// Radius (m) in which a gunshot is heard by enemies without a target.
+pub(crate) const COMBAT_HEAR_RADIUS: f32 = 60.0;
+/// `hp` at or below which a hit triggers panic (fleeing).
+pub(crate) const COMBAT_PANIC_HP: f32 = 20.0;
+/// Single-hit damage at or above which a hit triggers panic regardless of hp.
+pub(crate) const COMBAT_PANIC_HIT_DAMAGE: f32 = 18.0;
+/// Seconds a panic episode lasts before the agent may fight again.
+pub(crate) const COMBAT_PANIC_HOLD_SECS: f32 = 3.0;
+/// Seconds a retreating agent sidesteps towards cover before running away.
+pub(crate) const COMBAT_COVER_HOLD_SECS: f32 = 1.5;
+/// Lateral probe distance (m) used to look for blocking geometry (cover).
+pub(crate) const COMBAT_COVER_PROBE: f32 = 6.0;
+/// Squad alerts processed per tick (budget).
+pub(crate) const COMBAT_ALERT_BUDGET: usize = 8;
+/// Noise (`hear`) events processed per tick (budget).
+pub(crate) const COMBAT_HEAR_BUDGET: usize = 8;
+/// Agent index acting as the `actor` stand-in of the headless world (the
+/// `actor_damaged` event is emitted when agent 0 takes damage).
+pub(crate) const COMBAT_ACTOR_AGENT: usize = 0;
 
 /// Per-agent weapon parameters (derived from the agent index, not serialized).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,6 +178,16 @@ pub(crate) struct AgentCombat {
     pub timed_action: ActionId,
     /// Healing agent is walking away from its last attacker.
     pub retreating: bool,
+    /// Panicking (fleeing): set on low hp / heavy hit, cleared when the timer
+    /// expires (wave 18C).
+    pub panic: bool,
+    /// Tick until which the panic episode lasts.
+    pub panic_until_tick: u64,
+    /// Cover sidestep direction of a retreating agent (`-1`, `0` = no cover,
+    /// `+1`) and the tick until which the sidestep runs (wave 18C).
+    pub cover_side: i8,
+    /// Tick until which the cover sidestep runs.
+    pub cover_until_tick: u64,
 }
 
 impl AgentCombat {
@@ -168,6 +205,10 @@ impl AgentCombat {
             action_start_tick: 0,
             timed_action: NO_ACTION,
             retreating: false,
+            panic: false,
+            panic_until_tick: 0,
+            cover_side: 0,
+            cover_until_tick: 0,
         }
     }
 }
@@ -177,6 +218,9 @@ struct CombatTiming {
     reload_ticks: u64,
     heal_safe_ticks: u64,
     approach_timeout_ticks: u64,
+    /// Wave 18C: panic episode and cover sidestep durations in ticks.
+    panic_ticks: u64,
+    cover_ticks: u64,
 }
 
 /// World-level combat context: config, weapons, reused buffers and timing sums.
@@ -209,6 +253,18 @@ pub(crate) struct CombatCtx {
     pub fire_ns_sum: u64,
     /// Ticks accumulated in the combat phase timers.
     pub measured_ticks: u64,
+    /// Squad alerts that may still be processed this tick (wave 18C).
+    pub alert_budget: usize,
+    /// Noise (`hear`) events that may still be processed this tick.
+    pub hear_budget: usize,
+    /// Squad alerts emitted (`squad_alert`, wave 18C).
+    pub squad_alerts: u64,
+    /// Noise events processed (`hear`, wave 18C).
+    pub hear: u64,
+    /// Panic starts (low hp / heavy hit, wave 18C).
+    pub panics: u64,
+    /// Cover seeks started by retreating agents (wave 18C).
+    pub covers: u64,
 }
 
 /// Public combat diagnostics snapshot (reporting/tests).
@@ -240,6 +296,18 @@ pub struct CombatSummary {
     pub avg_interval_s: f32,
     /// Average hit chance.
     pub avg_accuracy: f32,
+    /// Agents currently panicking (wave 18C).
+    pub panicking: usize,
+    /// Agents currently sidestepping to cover while retreating (wave 18C).
+    pub covering: usize,
+    /// Squad alerts emitted (`squad_alert`).
+    pub squad_alerts: u64,
+    /// Noise events processed (`hear`).
+    pub hear: u64,
+    /// Panic starts.
+    pub panics: u64,
+    /// Cover seeks started.
+    pub covers: u64,
 }
 
 /// SplitMix64 finalizer.
@@ -329,6 +397,8 @@ impl CombatCtx {
             reload_ticks: secs_to_ticks(COMBAT_RELOAD_SECS),
             heal_safe_ticks: secs_to_ticks(COMBAT_HEAL_SAFE_SECS),
             approach_timeout_ticks: secs_to_ticks(COMBAT_APPROACH_TIMEOUT_SECS),
+            panic_ticks: secs_to_ticks(COMBAT_PANIC_HOLD_SECS),
+            cover_ticks: secs_to_ticks(COMBAT_COVER_HOLD_SECS),
         };
         Ok(Self {
             enabled: config.combat,
@@ -345,6 +415,12 @@ impl CombatCtx {
             sensors_ns_sum: 0,
             fire_ns_sum: 0,
             measured_ticks: 0,
+            alert_budget: COMBAT_ALERT_BUDGET,
+            hear_budget: COMBAT_HEAR_BUDGET,
+            squad_alerts: 0,
+            hear: 0,
+            panics: 0,
+            covers: 0,
         })
     }
 
@@ -353,8 +429,12 @@ impl CombatCtx {
         self.sensors_ns_sum = 0;
         self.fire_ns_sum = 0;
         self.measured_ticks = 0;
+        // Wave 18C reaction counters reset together with the tick counters.
+        self.squad_alerts = 0;
+        self.hear = 0;
+        self.panics = 0;
+        self.covers = 0;
     }
-
     /// Records one measured tick's combat phase times (nanoseconds).
     pub(crate) fn record_times(&mut self, sensors_ns: u64, fire_ns: u64) {
         self.sensors_ns_sum += sensors_ns;
@@ -437,6 +517,12 @@ impl WorldSim {
             if c.retreating {
                 s.retreating += 1;
             }
+            if c.panic && self.tick < c.panic_until_tick {
+                s.panicking += 1;
+            }
+            if c.retreating && c.cover_side != 0 && self.tick < c.cover_until_tick {
+                s.covering += 1;
+            }
             if let Some(brain) = self.brains.brain(i) {
                 if brain.goal == Some(npc::GOAL_COMBAT) {
                     s.engaged += 1;
@@ -466,6 +552,10 @@ impl WorldSim {
         s.dead = n - alive;
         s.alive_team0 = team0;
         s.alive_team1 = team1;
+        s.squad_alerts = self.combat.squad_alerts;
+        s.hear = self.combat.hear;
+        s.panics = self.combat.panics;
+        s.covers = self.combat.covers;
         s
     }
 
@@ -530,6 +620,33 @@ impl WorldSim {
             .map_or(false, |b| !b.dirty && b.has_plan() && b.current_action() == Some(npc::ACT_HEAL))
     }
 
+    /// Whether agent `i` is in an active panic episode (wave 18C).
+    #[inline]
+    fn combat_is_panicking(&self, i: usize) -> bool {
+        let c = &self.agents[i].combat;
+        c.panic && self.tick < c.panic_until_tick
+    }
+
+    /// Queues one named gameplay event to Lua (`gwe.events.on(name, fn)`);
+    /// no-op without `--lua`.
+    fn combat_emit_named(&mut self, event: SimNamedEvent) {
+        if let Some(lua) = self.lua.as_mut() {
+            lua.queue_named(event);
+        }
+    }
+
+    /// Publishes the offline ALife summary to Lua (`gwe.alife.*`). Called once
+    /// per combat perception tick so `gwe.alife.squads()` is fresh for every
+    /// `sim_tick` / named event handler.
+    pub(crate) fn combat_publish_alife(&mut self) {
+        let Some(view) = self.alife.as_ref().map(|a| a.lua_view()) else {
+            return;
+        };
+        if let Some(lua) = self.lua.as_mut() {
+            lua.publish_alife(&view);
+        }
+    }
+
     // ---- hooks called from the tick phases in `sim.rs` ----------------------
 
     /// Combat replacement of the synthetic sensor slice: updates only `N_DIST`.
@@ -564,6 +681,25 @@ impl WorldSim {
         if !c.alive {
             return Vec3::ZERO;
         }
+        // Wave 18C: panic (low hp / heavy hit) — flee from the last attacker.
+        if c.panic && self.tick < c.panic_until_tick {
+            if let Some(att) = c.last_attacker {
+                let a = att as usize;
+                if a < self.agents.len() && self.agents[a].combat.alive {
+                    let own = self.combat_ecs_pos(i);
+                    let ap = self.combat_ecs_pos(a);
+                    let dx = own.x - ap.x;
+                    let dz = own.z - ap.z;
+                    let d = (dx * dx + dz * dz).sqrt();
+                    if d > 1e-3 {
+                        let s = WALK_SPEED / d;
+                        return Vec3::new(dx * s, 0.0, dz * s);
+                    }
+                }
+            }
+            let side = if (i & 1) == 0 { WALK_SPEED } else { -WALK_SPEED };
+            return Vec3::new(side, 0.0, 0.0);
+        }
         if c.retreating {
             if let Some(att) = c.last_attacker {
                 let a = att as usize;
@@ -574,6 +710,14 @@ impl WorldSim {
                     let dz = own.z - ap.z;
                     let d = (dx * dx + dz * dz).sqrt();
                     if d > 1e-3 {
+                        // Wave 18C: sidestep towards the cover side while the
+                        // cover timer runs, then run straight away.
+                        if c.cover_side != 0 && self.tick < c.cover_until_tick {
+                            let px = dz / d;
+                            let pz = -dx / d;
+                            let k = if c.cover_side > 0 { 1.0 } else { -1.0 };
+                            return Vec3::new(px * k * WALK_SPEED, 0.0, pz * k * WALK_SPEED);
+                        }
                         let s = WALK_SPEED / d;
                         return Vec3::new(dx * s, 0.0, dz * s);
                     }
@@ -650,6 +794,196 @@ impl WorldSim {
         }
     }
 
+    // ---- wave 18C: reactions (panic, squad alert, hearing, cover) -----------
+
+    /// Panics on low hp or on a heavy single hit (see [`COMBAT_PANIC_HP`] /
+    /// [`COMBAT_PANIC_HIT_DAMAGE`]): the agent gives up its target and flees
+    /// for [`COMBAT_PANIC_HOLD_SECS`] (velocity override in
+    /// [`Self::combat_velocity`]).
+    fn combat_maybe_panic(&mut self, victim: usize, damage: f32, tick: u64) {
+        if !self.agents[victim].combat.alive || self.combat_is_panicking(victim) {
+            return;
+        }
+        let hp = self.combat_hp(victim);
+        if hp > COMBAT_PANIC_HP && damage < COMBAT_PANIC_HIT_DAMAGE {
+            return;
+        }
+        let hold = self.combat.timing.panic_ticks;
+        {
+            let c = &mut self.agents[victim].combat;
+            c.panic = true;
+            c.panic_until_tick = tick.saturating_add(hold);
+        }
+        self.combat.panics += 1;
+        if !self.combat_is_healing(victim) {
+            self.combat_drop_target(victim, true);
+        }
+    }
+
+    /// A hit/kill on `victim` alerts the squad: every living ally within
+    /// [`COMBAT_SQUAD_ALERT_RADIUS`] without a target acquires `attacker`, and
+    /// one `SquadAlert` event is queued for Lua. Allies are the members bound
+    /// to the same ALife squad when the victim has one (`--alife --combat`),
+    /// otherwise the agents of the same synthetic team. At most
+    /// [`COMBAT_ALERT_BUDGET`] alerts are processed per tick.
+    fn combat_squad_alert(
+        &mut self,
+        attacker: usize,
+        victim: usize,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) {
+        let n = self.agents.len();
+        if self.combat.alert_budget == 0 || victim >= n || attacker >= n {
+            return;
+        }
+        let pos = self.combat.pos[victim];
+        let r2 = COMBAT_SQUAD_ALERT_RADIUS * COMBAT_SQUAD_ALERT_RADIUS;
+        let squad = self.agents[victim].squad;
+        let team = self.agents[victim].combat.team;
+        let mut alerted = 0u32;
+        for j in 0..n {
+            if j == victim || j == attacker {
+                continue;
+            }
+            {
+                let cj = &self.agents[j].combat;
+                if !cj.alive || cj.target.is_some() {
+                    continue;
+                }
+                let ally = match squad {
+                    Some(s) => self.agents[j].squad == Some(s),
+                    None => cj.team == team,
+                };
+                if !ally {
+                    continue;
+                }
+            }
+            if self.combat_is_healing(j) || self.combat_is_panicking(j) {
+                continue;
+            }
+            let p = self.combat.pos[j];
+            let dx = p.x - pos.x;
+            let dy = p.y - pos.y;
+            let dz = p.z - pos.z;
+            if dx * dx + dy * dy + dz * dz > r2 {
+                continue;
+            }
+            self.combat.alert_budget -= 1;
+            self.combat_acquire(j, attacker, tick, counters);
+            alerted += 1;
+            if self.combat.alert_budget == 0 {
+                break;
+            }
+        }
+        if alerted == 0 {
+            return;
+        }
+        self.combat.squad_alerts += 1;
+        self.combat_emit_named(SimNamedEvent::SquadAlert {
+            squad: squad.unwrap_or(0),
+            members: alerted,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+        });
+    }
+
+    /// One gunshot noise event (`hear`): enemies within [`COMBAT_HEAR_RADIUS`]
+    /// without a target take the shooter as their next LOS candidate (they
+    /// still have to see it), and a `Hear` event is queued for Lua. At most
+    /// [`COMBAT_HEAR_BUDGET`] noise events are processed per tick.
+    fn combat_noise(&mut self, shooter: usize) {
+        let n = self.agents.len();
+        if self.combat.hear_budget == 0 || shooter >= n {
+            return;
+        }
+        self.combat.hear_budget -= 1;
+        self.combat.hear += 1;
+        let tick = self.tick;
+        let pos = self.combat.pos[shooter];
+        let team = self.agents[shooter].combat.team;
+        let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
+        for j in 0..n {
+            if j == shooter {
+                continue;
+            }
+            let heard = {
+                let cj = &self.agents[j].combat;
+                let _ = team;
+                cj.alive && cj.team != team && cj.target.is_none() && cj.los_candidate.is_none()
+            };
+            if !heard {
+                continue;
+            }
+            let p = self.combat.pos[j];
+            let dx = p.x - pos.x;
+            let dy = p.y - pos.y;
+            let dz = p.z - pos.z;
+            if dx * dx + dy * dy + dz * dz <= r2 {
+                self.agents[j].combat.los_candidate = Some(shooter as u32);
+                // The agent heard this shot: the logic layer's `HeardRecent`
+                // (`on_signal`) rules read the tick from its scheme runtime.
+                if let Some(rt) = self.scheme_rt.get_mut(j) {
+                    rt.last_heard_tick = tick;
+                }
+            }
+        }
+        self.combat_emit_named(SimNamedEvent::Hear {
+            source: shooter as u32,
+            radius: COMBAT_HEAR_RADIUS,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+        });
+    }
+
+    /// Picks the lateral cover side (`+1` / `-1`) of a retreating agent: both
+    /// sides perpendicular to the attacker line are probed for blocking
+    /// geometry within [`COMBAT_COVER_PROBE`] metres; without a wall the side
+    /// alternates by agent parity. Returns `0` when there is no live attacker.
+    fn combat_choose_cover_side(&self, i: usize) -> i8 {
+        let Some(att) = self.agents[i].combat.last_attacker else {
+            return 0;
+        };
+        let a = att as usize;
+        if a >= self.agents.len() || !self.agents[a].combat.alive {
+            return 0;
+        }
+        let own = self.combat_ecs_pos(i);
+        let ap = self.combat_ecs_pos(a);
+        let dx = own.x - ap.x;
+        let dz = own.z - ap.z;
+        let d = (dx * dx + dz * dz).sqrt();
+        if d < 1e-3 {
+            return 0;
+        }
+        // Unit vector away from the attacker; perpendicular = cover direction.
+        let px = dz / d;
+        let pz = -dx / d;
+        let character = self.agents[i].character;
+        let probe = |sx: f32, sz: f32| -> bool {
+            let origin = Vec3::new(own.x, own.y + 0.6, own.z);
+            let hit = self.physics.cast_ray_excluding(
+                origin,
+                Vec3::new(sx, 0.0, sz),
+                COMBAT_COVER_PROBE,
+                None,
+                Some(character),
+            );
+            hit.hit && hit.character.is_none() && hit.distance <= COMBAT_COVER_PROBE
+        };
+        if probe(px, pz) {
+            1
+        } else if probe(-px, -pz) {
+            -1
+        } else if (i & 1) == 0 {
+            1
+        } else {
+            -1
+        }
+    }
+
     /// LOS raycast from `i`'s eye to `j`'s eye; only static geometry blocks.
     fn combat_los_cast(&mut self, i: usize, j: usize, counters: &mut TickCounters) -> bool {
         let a = self.combat.pos[i];
@@ -715,6 +1049,8 @@ impl WorldSim {
         }
         self.combat.los_budget = COMBAT_LOS_BUDGET;
         self.combat_prepare_scan();
+        self.combat.alert_budget = COMBAT_ALERT_BUDGET;
+        self.combat.hear_budget = COMBAT_HEAR_BUDGET;
 
         // 1) cheap per-tick fact sync: hp, heal trigger (F_LOW_HP).
         let threshold = self.combat.heal_threshold;
@@ -870,6 +1206,8 @@ impl WorldSim {
                 self.agents[i].combat.los_candidate = None;
             }
         }
+        // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
+        self.combat_publish_alife();
     }
 
     // ---- combat executor (`sim/combat_fire`) --------------------------------
@@ -885,7 +1223,9 @@ impl WorldSim {
         counters: &mut TickCounters,
     ) {
         if hp_after <= 0.0 {
-            self.combat_kill(t, counters);
+            // Wave 18C: a killed member alerts its squad before it dies.
+            self.combat_squad_alert(i, t, tick, counters);
+            self.combat_kill(t, i, counters);
             return;
         }
         let threshold = self.combat.heal_threshold;
@@ -894,6 +1234,9 @@ impl WorldSim {
         }
         self.agents[t].combat.last_damaged_tick = tick;
         self.agents[t].combat.last_attacker = Some(i as u32);
+        // Wave 18C: panic on low hp / heavy hit, then the squad alarm.
+        self.combat_maybe_panic(t, hp_before - hp_after, tick);
+        self.combat_squad_alert(i, t, tick, counters);
         let healing = self.combat_is_healing(t);
         if self.agents[t].combat.target.is_none() && !healing {
             // Taking damage reveals the attacker.
@@ -912,7 +1255,7 @@ impl WorldSim {
     }
 
     /// Kills agent `victim`: cleared for planning/navigation/movement/reports.
-    fn combat_kill(&mut self, victim: usize, counters: &mut TickCounters) {
+    fn combat_kill(&mut self, victim: usize, killer: usize, counters: &mut TickCounters) {
         if !self.agents[victim].combat.alive {
             return;
         }
@@ -929,6 +1272,8 @@ impl WorldSim {
             a.retreating = false;
             a.last_attacker = None;
             a.timed_action = NO_ACTION;
+            a.panic = false;
+            a.cover_side = 0;
         }
         {
             let agent = &mut self.agents[victim];
@@ -954,6 +1299,11 @@ impl WorldSim {
             brain.step = 0;
             brain.dirty = false;
         }
+        // Wave 18C: `death` named event (entity = victim, killer = attacker).
+        self.combat_emit_named(SimNamedEvent::Death {
+            entity: victim as u32,
+            killer: killer as u32,
+        });
         counters.kills += 1;
         counters.deaths += 1;
     }
@@ -1020,6 +1370,8 @@ impl WorldSim {
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
         counters.shots += 1;
+        // Wave 18C: the shot is a noise event (`hear`, budgeted per tick).
+        self.combat_noise(i);
         let roll = {
             let mut rng = self.agents[i].rng;
             let r = next_f32(&mut rng);
@@ -1033,6 +1385,20 @@ impl WorldSim {
             let hp_after = (hp_before - wpn.damage).max(0.0);
             self.combat_set_hp(t, hp_after);
             self.combat.events.push((t as u64, wpn.damage as f64));
+            // Wave 18C: `hit` (and `actor_damaged` for the actor stand-in).
+            self.combat_emit_named(SimNamedEvent::Hit {
+                attacker: i as u32,
+                victim: t as u32,
+                damage: wpn.damage,
+            });
+            if t == COMBAT_ACTOR_AGENT {
+                self.combat_emit_named(SimNamedEvent::ActorDamaged {
+                    entity: t as u32,
+                    attacker: i as u32,
+                    damage: wpn.damage,
+                    hp: hp_after,
+                });
+            }
             self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
         }
         // Advance the GOAP plan, then restore the real enemy hp/ammo into the WS:
@@ -1137,6 +1503,13 @@ impl WorldSim {
         self.agents[i].combat.retreating = flee;
         if flee {
             counters.retreats += 1;
+            // Wave 18C: sidestep towards cover first (perpendicular to the line
+            // of fire), then run straight away.
+            let side = self.combat_choose_cover_side(i);
+            self.agents[i].combat.cover_side = side;
+            let until = self.tick.saturating_add(self.combat.timing.cover_ticks);
+            self.agents[i].combat.cover_until_tick = until;
+            self.combat.covers += 1;
         }
     }
 
@@ -1209,6 +1582,11 @@ impl WorldSim {
                 self.agents[i].combat.timed_action = NO_ACTION;
                 continue;
             }
+            // Wave 18C: a panicking agent flees; only healing keeps running.
+            if action != npc::ACT_HEAL && self.combat_is_panicking(i) {
+                self.agents[i].combat.timed_action = NO_ACTION;
+                continue;
+            }
             if self.agents[i].combat.timed_action != action {
                 self.agents[i].combat.timed_action = action;
                 self.agents[i].combat.action_start_tick = tick;
@@ -1266,6 +1644,11 @@ impl WorldSim {
             w.u64(c.action_start_tick);
             w.u32(c.timed_action);
             w.bool(c.retreating);
+            // Wave 18C (section version 2): panic and cover timers.
+            w.bool(c.panic);
+            w.u64(c.panic_until_tick);
+            w.u8(c.cover_side as u8);
+            w.u64(c.cover_until_tick);
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -1274,6 +1657,11 @@ impl WorldSim {
         w.u64(self.counters.combat_los);
         w.u64(self.counters.combat_los_blocked);
         w.u64(self.counters.retreats);
+        // Wave 18C reaction counters.
+        w.u64(self.combat.squad_alerts);
+        w.u64(self.combat.hear);
+        w.u64(self.combat.panics);
+        w.u64(self.combat.covers);
         w.u64(self.combat.sensors_ns_sum);
         w.u64(self.combat.fire_ns_sum);
         w.u64(self.combat.measured_ticks);
@@ -1296,7 +1684,7 @@ impl WorldSim {
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore combat state: {e}");
         let version = r.u32().map_err(err)?;
-        if version != COMBAT_SECTION_VERSION {
+        if version != 1 && version != COMBAT_SECTION_VERSION {
             return Err(format!(
                 "cannot restore combat state: unsupported Combat section version {version} (expected {COMBAT_SECTION_VERSION})"
             ));
@@ -1387,6 +1775,21 @@ impl WorldSim {
             let action_start_tick = r.u64().map_err(err)?;
             let timed_action = r.u32().map_err(err)?;
             let retreating = r.bool().map_err(err)?;
+            // Wave 18C fields (Combat section version 2).
+            let (panic, panic_until_tick, cover_side, cover_until_tick) = if version >= 2 {
+                let panic = r.bool().map_err(err)?;
+                let panic_until_tick = r.u64().map_err(err)?;
+                let side = r.u8().map_err(err)? as i8;
+                if side < -1 || side > 1 {
+                    return Err(format!(
+                        "Combat section agent {i} has invalid cover side {side}"
+                    ));
+                }
+                let cover_until_tick = r.u64().map_err(err)?;
+                (panic, panic_until_tick, side, cover_until_tick)
+            } else {
+                (false, 0, 0, 0)
+            };
             states.push(AgentCombat {
                 alive,
                 team,
@@ -1399,6 +1802,10 @@ impl WorldSim {
                 action_start_tick,
                 timed_action,
                 retreating,
+                panic,
+                panic_until_tick,
+                cover_side,
+                cover_until_tick,
             });
         }
         let shots = r.u64().map_err(err)?;
@@ -1408,6 +1815,17 @@ impl WorldSim {
         let combat_los = r.u64().map_err(err)?;
         let combat_los_blocked = r.u64().map_err(err)?;
         let retreats = r.u64().map_err(err)?;
+        // Wave 18C counters (Combat section version 2).
+        let (squad_alerts, hear, panics, covers) = if version >= 2 {
+            (
+                r.u64().map_err(err)?,
+                r.u64().map_err(err)?,
+                r.u64().map_err(err)?,
+                r.u64().map_err(err)?,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
         let sensors_ns = r.u64().map_err(err)?;
         let fire_ns = r.u64().map_err(err)?;
         let measured_ticks = r.u64().map_err(err)?;
@@ -1432,6 +1850,10 @@ impl WorldSim {
         self.combat.sensors_ns_sum = sensors_ns;
         self.combat.fire_ns_sum = fire_ns;
         self.combat.measured_ticks = measured_ticks;
+        self.combat.squad_alerts = squad_alerts;
+        self.combat.hear = hear;
+        self.combat.panics = panics;
+        self.combat.covers = covers;
         self.counters.shots = shots;
         self.counters.hits = hits;
         self.counters.damage_total = damage_total;

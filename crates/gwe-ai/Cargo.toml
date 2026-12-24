@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 gwe-goap = { path = "../gwe-goap" }
 gwe-profiler = { path = "../gwe-profiler" }
+gwe-configs = { path = "../gwe-configs" }

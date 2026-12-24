@@ -912,6 +912,28 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             s.avg_accuracy * 100.0,
             c.retreats
         );
+        let lua_named = sim
+            .lua()
+            .map(|l| (l.named_events, l.named_delivered, l.named_by_kind))
+            .unwrap_or((0, 0, [0; 7]));
+        println!(
+            "reactions: panics {} | panicking {} | covering {} | covers {} | retreats {} | squad alerts {} | hear {} | lua named queued {} handler-calls {} (hit {} actor_damaged {} death {} hear {} squad_alert {} trade_started {})",
+            s.panics,
+            s.panicking,
+            s.covering,
+            s.covers,
+            c.retreats,
+            s.squad_alerts,
+            s.hear,
+            lua_named.0,
+            lua_named.1,
+            lua_named.2[0],
+            lua_named.2[1],
+            lua_named.2[2],
+            lua_named.2[3],
+            lua_named.2[4],
+            lua_named.2[5]
+        );
     }
     if let Some(alife) = sim.alife() {
         let s = alife.world.stats();
@@ -930,6 +952,34 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             s.departures,
             s.target_failures,
             s.online_switches
+        );
+        let jobs = alife.world.squad_job_counts();
+        let board = alife.world.board_stats();
+        println!(
+            "alife squads: total {} | online {} | offline {} | agents online/offline {}/{} | jobs idle/guard/patrol/sleep/trade {}/{}/{}/{}/{} | board terrains {} (real {}, synthetic {}; trade {}, rest {}, outpost {}, generic {}; capacity {} agents) | offline moves {} arrivals {} jobs changed {} online entered {} left {}",
+            alife.world.squads().len(),
+            s.squads_online,
+            s.squads_offline,
+            s.agents_online,
+            s.agents_offline,
+            jobs[0],
+            jobs[1],
+            jobs[2],
+            jobs[3],
+            jobs[4],
+            board.terrains,
+            board.terrains.saturating_sub(board.synthetic),
+            board.synthetic,
+            board.trade,
+            board.rest,
+            board.outpost,
+            board.generic,
+            board.capacity,
+            alife.offline_moves,
+            alife.arrivals,
+            alife.jobs_changed,
+            alife.online_entered,
+            alife.online_left
         );
     }
     if let Some(lua) = sim.lua() {
@@ -958,6 +1008,20 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             lua.timers_armed,
             lua.timer_events,
             lua.pending_timers()
+        );
+        let kinds = lua.named_by_kind;
+        println!(
+            "lua-named: queued {} delivered(handler calls) {} throttled {} | hit {} actor_damaged {} death {} hear {} squad_alert {} trade_started {} scheme_switched {}",
+            lua.named_events,
+            lua.named_delivered,
+            lua.named_throttled,
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            kinds[3],
+            kinds[4],
+            kinds[5],
+            kinds[6]
         );
     }
     println!(

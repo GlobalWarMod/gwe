@@ -42,6 +42,7 @@
 
 use gwe_profiler::zone;
 
+use crate::board::{job_for_terrain, SimBoard, SimBoardStats, SquadJob, TerrainPurpose};
 use crate::error::{AlifeError, AlifeResult};
 use crate::game_graph::{GameGraph, PathScratch};
 
@@ -266,6 +267,11 @@ pub struct AlifeWorld {
     total_agents: u32,
     online_center: Option<[f32; 3]>,
     stats: AlifeStats,
+    /// Simulation board: smart terrains registered with their purpose (wave 18C).
+    board: SimBoard,
+    /// Whether derived squad jobs drive the dwell time at a terrain (wave 18C;
+    /// off by default, so the legacy dynamics and its tests are unchanged).
+    jobs_enabled: bool,
 }
 
 impl AlifeWorld {
@@ -285,6 +291,8 @@ impl AlifeWorld {
             total_agents: 0,
             online_center: None,
             stats: AlifeStats::default(),
+            board: SimBoard::new(),
+            jobs_enabled: false,
         }
     }
 
@@ -353,6 +361,9 @@ impl AlifeWorld {
             squads: Vec::with_capacity(spec.capacity as usize),
             synthetic: spec.synthetic,
         });
+        let terrain = &self.terrains[id as usize];
+        self.board
+            .register_named(id, &terrain.name, terrain.capacity, terrain.synthetic);
         id
     }
 
@@ -415,6 +426,13 @@ impl AlifeWorld {
 
     /// Exports the full mutable state of the world (configuration, terrains,
     /// squads, counters, RNG-less simulation memory) as a cloneable value.
+    ///
+    /// Derived / runtime-only settings are **not** part of the state:
+    /// the terrain purpose overrides set with [`AlifeWorld::set_terrain_purpose`]
+    /// (the board is rebuilt from the terrain names on import) and
+    /// [`AlifeWorld::set_jobs_enabled`] (`jobs_enabled` is a host switch). They
+    /// have to be re-applied by the caller after
+    /// [`AlifeWorld::import_state`].
     pub fn export_state(&self) -> AlifeWorldState {
         AlifeWorldState {
             config: self.config.clone(),
@@ -431,6 +449,12 @@ impl AlifeWorld {
     /// [`AlifeWorldState`]). The routing graph stays the one this world was
     /// built with; every vertex/terrain/squad reference is validated against
     /// it and against the state itself before anything is mutated.
+    ///
+    /// Derived host settings are not serialised (see
+    /// [`AlifeWorld::export_state`]): the simulation board is rebuilt from the
+    /// terrain names, so purpose overrides set via
+    /// [`AlifeWorld::set_terrain_purpose`] are reset to the name-derived
+    /// purpose, and `jobs_enabled` keeps its current value.
     pub fn import_state(&mut self, state: &AlifeWorldState) -> AlifeResult<()> {
         let n = self.graph.vertex_count() as u32;
         let bad = |reason: String| AlifeError::invalid("alife world state", reason);
@@ -572,6 +596,13 @@ impl AlifeWorld {
         self.total_agents = state.total_agents;
         self.online_center = state.online_center;
         self.stats = state.stats.clone();
+        // Wave 18C: the simulation board mirrors the restored terrains
+        // (purpose is a pure function of the terrain name).
+        self.board = SimBoard::new();
+        for t in &self.terrains {
+            self.board
+                .register_named(t.id, &t.name, t.capacity, t.synthetic);
+        }
         self.path_scratch.clear();
         Ok(())
     }
@@ -584,6 +615,76 @@ impl AlifeWorld {
     /// Set the online bubble centre used by [`AlifeWorld::tick`].
     pub fn set_online_center(&mut self, center: [f32; 3]) {
         self.online_center = Some(center);
+    }
+
+    /// Simulation board: smart terrains of the world with their purpose (wave 18C).
+    pub fn board(&self) -> &SimBoard {
+        &self.board
+    }
+
+    /// Summary of the simulation board (terrains by purpose, capacity).
+    pub fn board_stats(&self) -> SimBoardStats {
+        self.board.stats()
+    }
+
+    /// Overrides the purpose of a registered terrain; `false` for an unknown id.
+    ///
+    /// Runtime override only: not serialised by [`AlifeWorld::export_state`]
+    /// and reset to the name-derived purpose by [`AlifeWorld::import_state`].
+    pub fn set_terrain_purpose(&mut self, id: TerrainId, purpose: TerrainPurpose) -> bool {
+        self.board.set_purpose(id, purpose)
+    }
+
+    /// Whether derived squad jobs drive the dwell time at a terrain (wave 18C).
+    ///
+    /// Host switch, not part of [`AlifeWorldState`]: [`AlifeWorld::import_state`]
+    /// leaves it unchanged.
+    pub fn jobs_enabled(&self) -> bool {
+        self.jobs_enabled
+    }
+
+    /// Enables / disables the derived squad jobs (off = legacy dynamics: every
+    /// terrain is held for `AlifeConfig::dwell_time`).
+    ///
+    /// Host switch, not serialised by [`AlifeWorld::export_state`]; re-apply it
+    /// after [`AlifeWorld::import_state`] when restoring a world built with the
+    /// same setting.
+    pub fn set_jobs_enabled(&mut self, enabled: bool) {
+        self.jobs_enabled = enabled;
+    }
+
+    /// Derived job of squad `id` (wave 18C, see [`crate::board`]).
+    ///
+    /// `Idle` while the squad has neither a terrain nor a target; otherwise the
+    /// job is a pure function of the destination terrain purpose and the
+    /// `(squad, terrain)` ids, so it survives `export_state` / `import_state`
+    /// without extra serialised fields.
+    pub fn squad_job(&self, id: SquadId) -> SquadJob {
+        let Some(squad) = self.squad(id) else {
+            return SquadJob::Idle;
+        };
+        let Some(tid) = squad.target.or(squad.terrain) else {
+            return SquadJob::Idle;
+        };
+        if squad.state == SquadState::Idle {
+            return SquadJob::Idle;
+        }
+        job_for_terrain(self.board.purpose(tid), squad.id, tid)
+    }
+
+    /// Leader of squad `id`: its first member (`None` for an unknown squad).
+    pub fn squad_leader(&self, id: SquadId) -> Option<MemberId> {
+        self.squad(id).and_then(|s| s.members.first().copied())
+    }
+
+    /// Number of squads per derived job (index order of [`SquadJob::index`]).
+    pub fn squad_job_counts(&self) -> [u32; SquadJob::COUNT] {
+        let mut counts = [0u32; SquadJob::COUNT];
+        for squad in &self.squads {
+            let job = self.squad_job(squad.id);
+            counts[job.index()] += 1;
+        }
+        counts
     }
 
     /// Update the `online` flags of all squads against `center` and the
@@ -634,6 +735,8 @@ impl AlifeWorld {
             total_agents,
             online_center,
             stats,
+            board,
+            jobs_enabled,
             ..
         } = self;
         stats.ticks += 1;
@@ -683,7 +786,16 @@ impl AlifeWorld {
                     }
                 }
                 SquadState::Moving => {
-                    advance(graph, terrains, squad, dt, dwell_time, stats);
+                    advance(
+                        graph,
+                        terrains,
+                        board,
+                        *jobs_enabled,
+                        squad,
+                        dt,
+                        dwell_time,
+                        stats,
+                    );
                 }
             }
         }
@@ -803,6 +915,8 @@ fn select_target(
 fn advance(
     graph: &GameGraph,
     terrains: &mut [SmartTerrain],
+    board: &SimBoard,
+    jobs_enabled: bool,
     squad: &mut Squad,
     dt: f32,
     dwell_time: f32,
@@ -812,7 +926,7 @@ fn advance(
     loop {
         let len = squad.path.len();
         if len == 0 || squad.path_index + 1 >= len {
-            arrive(terrains, squad, dwell_time, stats);
+            arrive(terrains, board, jobs_enabled, squad, dwell_time, stats);
             return;
         }
         let u = squad.path[squad.path_index];
@@ -846,14 +960,21 @@ fn advance(
             squad.position = pv.level_point;
         }
         if squad.path_index + 1 >= len {
-            arrive(terrains, squad, dwell_time, stats);
+            arrive(terrains, board, jobs_enabled, squad, dwell_time, stats);
             return;
         }
     }
 }
 
 /// Enter the target terrain (or fall back to idle when there is none).
-fn arrive(terrains: &mut [SmartTerrain], squad: &mut Squad, dwell_time: f32, stats: &mut AlifeStats) {
+fn arrive(
+    terrains: &mut [SmartTerrain],
+    board: &SimBoard,
+    jobs_enabled: bool,
+    squad: &mut Squad,
+    dwell_time: f32,
+    stats: &mut AlifeStats,
+) {
     let Some(tid) = squad.target.take() else {
         squad.state = SquadState::Idle;
         squad.dwell_remaining = 0.0;
@@ -862,13 +983,23 @@ fn arrive(terrains: &mut [SmartTerrain], squad: &mut Squad, dwell_time: f32, sta
         squad.edge_progress = 0.0;
         return;
     };
+    // Wave 18C: the derived squad job sets how long the squad holds the terrain
+    // (Guard 1x, Patrol 0.25x, Sleep 2x, Trade 1.5x of `dwell_time`). The
+    // resulting timer is part of the serialised `Squad` state, so snapshots keep
+    // the job-dependent dwell.
+    let dwell = if jobs_enabled {
+        let job = job_for_terrain(board.purpose(tid), squad.id, tid);
+        dwell_time * job.dwell_factor()
+    } else {
+        dwell_time
+    };
     let terrain = &mut terrains[tid as usize];
     terrain.reserved = terrain.reserved.saturating_sub(squad.member_count);
     terrain.occupants += squad.member_count;
     terrain.squads.push(squad.id);
     squad.terrain = Some(tid);
     squad.state = SquadState::Occupying;
-    squad.dwell_remaining = dwell_time;
+    squad.dwell_remaining = dwell;
     squad.position = terrain.position;
     squad.vertex = terrain.vertex;
     squad.path.clear();

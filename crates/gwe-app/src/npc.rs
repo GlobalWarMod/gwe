@@ -1,11 +1,14 @@
 //! Animated skinned NPCs decoded from real game assets (`OGF` + `OMF`).
 //!
 //! The app decodes the hero model (`meshes/actors/stalker_hero/stalker_hero_1.ogf`)
-//! into a [`SkinnedMesh`], builds its skeleton with `gwe-anim`, decodes two
-//! clips from `meshes/actors/stalker_animation.omf` (`cl_idle_1` and
-//! `cl_run_back_0`), samples/cross-fades them in parallel every frame and
-//! uploads the per-instance skinning palettes to the renderer, which does the
-//! vertex skinning on the GPU.
+//! into a [`SkinnedMesh`], builds its skeleton with `gwe-anim`, decodes the
+//! state clips of `meshes/actors/stalker_animation.omf` into a
+//! [`gwe_anim::AnimLibrary`] (10 motions out of the 990 in the file: idle,
+//! walk, run, aim, run-aim, fire, reload, hit, death, jump; crouch falls back
+//! to idle), drives one [`gwe_anim::AnimationStateMachine`] per actor (state
+//! selection, cross-fade, clip events), samples/skins the actors in parallel
+//! every frame and uploads the per-instance palettes to the renderer, which
+//! does the vertex skinning on the GPU.
 //!
 //! Vertex layout of X-Ray skeletal models (`xrCore/Animation/Bone.hpp`,
 //! `OGF_VERTEXFORMAT_FVF_*`, all little-endian):
@@ -27,7 +30,10 @@ use std::f32::consts::TAU;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
-use gwe_anim::{sample_skinning_batch, ActorAnim, AnimationClip, Skeleton};
+use gwe_anim::{
+    sample_skinning_batch, ActorAnim, AnimationClip, AnimationStateMachine, AnimLibrary,
+    AnimSignals, AnimState, Skeleton,
+};
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::{
     OgfFile, OgfVertices, OGF_VERTEXFORMAT_FVF_1L, OGF_VERTEXFORMAT_FVF_2L,
@@ -36,15 +42,18 @@ use gwe_assets_xray::ogf::{
 use gwe_assets_xray::{DdsFile, OmfFile};
 use gwe_render::scene::checker_texture_rgba8;
 use gwe_render::{
-    Renderer, SkinnedInstance, SkinnedMesh, SkinnedVertex, ViewFocus, WorldMesh, WorldTexture,
+    Renderer, SkinnedInstance, SkinnedMesh, SkinnedVertex, ViewFocus, ViewId, WorldMesh,
+    WorldTexture,
 };
 
 /// Hero visual: root `MT_SKELETON_ANIM` with two `MT_SKELETON_GEOMDEF_ST` children.
 const HERO_OGF: &str = "meshes/actors/stalker_hero/stalker_hero_1.ogf";
-/// Shared stalker animation set (contains `cl_idle_1` and `cl_run_back_0`).
+/// Shared stalker animation set (990 motions; the state clips are decoded by
+/// [`AnimLibrary`], the rest of the file stays undecoded).
 const HERO_OMF: &str = "meshes/actors/stalker_animation.omf";
-const IDLE_CLIP: &str = "cl_idle_1";
-const RUN_CLIP: &str = "cl_run_back_0";
+/// Eye height of the first-person player above the feet (m); the decorative
+/// actors placed in front of the `--play` camera stand on that floor plane.
+const PLAYER_EYE_HEIGHT: f32 = 1.70;
 
 fn le_u16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
@@ -262,59 +271,6 @@ fn collect_visual(
     Ok(())
 }
 
-/// Finds and decodes one clip of an OMF by motion name.
-fn find_clip(omf: &OmfFile, skeleton: &Skeleton, name: &str) -> Result<AnimationClip, String> {
-    let set = omf.motions.as_ref().ok_or("OMF has no motions")?;
-    let defs = omf.smparams.as_ref().map(|s| s.motion_defs.as_slice());
-    if let Some(m) = set.motions.iter().find(|m| m.name == name) {
-        let def = defs.and_then(|d| d.get(m.index as usize));
-        return AnimationClip::from_motion_chunk_with_def(m, def, skeleton)
-            .map_err(|e| format!("clip '{name}': {e}"));
-    }
-    // Fall back to the motion definition name: `def.motion` indexes the chunks.
-    if let Some(defs) = defs {
-        if let Some(def) = defs.iter().find(|d| d.name == name) {
-            if let Some(m) = set.motions.iter().find(|m| m.index == def.motion as u32) {
-                return AnimationClip::from_motion_chunk_with_def(m, Some(def), skeleton)
-                    .map_err(|e| format!("clip '{name}': {e}"));
-            }
-        }
-    }
-    Err(format!("clip '{name}' not found in {HERO_OMF}"))
-}
-
-/// Picks a clip by name with substring fallbacks (idle / run).
-fn pick_clip(
-    omf: &OmfFile,
-    skeleton: &Skeleton,
-    primary: &str,
-    fallback_substring: &str,
-) -> Result<(String, AnimationClip), String> {
-    match find_clip(omf, skeleton, primary) {
-        Ok(clip) => return Ok((primary.to_string(), clip)),
-        Err(e) => log::warn!("npc: {e}"),
-    }
-    let names = omf
-        .motions
-        .as_ref()
-        .map(|s| s.motions.as_slice())
-        .unwrap_or(&[]);
-    let mut candidates: Vec<&str> = names
-        .iter()
-        .filter(|m| !m.name.is_empty() && m.name.contains(fallback_substring))
-        .map(|m| m.name.as_str())
-        .collect();
-    candidates.sort();
-    for name in candidates {
-        if let Ok(clip) = find_clip(omf, skeleton, name) {
-            return Ok((name.to_string(), clip));
-        }
-    }
-    Err(format!(
-        "no clip matching '{primary}' or containing '{fallback_substring}'"
-    ))
-}
-
 /// Tries to resolve an X-Ray texture name (`act\act_sviterok`) to a DDS in the
 /// asset root; returns `None` when the texture is not installed.
 fn load_ogf_texture(
@@ -358,38 +314,75 @@ fn load_ogf_texture(
     None
 }
 
-/// One animated NPC placement/animation profile.
-#[derive(Clone, Copy, Debug)]
+/// One animated NPC: placement, animation state machine and the demo driver
+/// that feeds it synthetic movement/combat signals.
+#[derive(Clone, Debug)]
 struct Actor {
     pos: Vec3,
     yaw: f32,
     tint: [f32; 4],
-    /// Time offset inside both clips (s).
+    /// Time offset of the demo driver (s).
     phase: f32,
-    /// Extra phase offset of the run clip.
-    run_phase: f32,
-    /// Cross-fade weight towards the run clip:
-    /// `fade_base + fade_amp * sin(t * fade_rate + blend_phase)`.
-    fade_base: f32,
-    fade_amp: f32,
-    fade_rate: f32,
-    blend_phase: f32,
+    /// Demo profile (`index % 7`): idle, walk, run, aim-walk, fire, hit, dead.
+    profile: u8,
+    /// Per-actor animation state machine (clip per state, cross-fade, events).
+    sm: AnimationStateMachine,
 }
 
 impl Actor {
-    fn run_weight(&self, time: f32) -> f32 {
-        (self.fade_base + self.fade_amp * (time * self.fade_rate + self.blend_phase).sin())
-            .clamp(0.0, 1.0)
+    /// Synthetic signals of the demo profiles, a deterministic function of
+    /// `time` (seconds since attach).
+    fn demo_signals(&self, time: f32) -> AnimSignals {
+        let t = (time + self.phase).max(0.0);
+        match self.profile {
+            0 => AnimSignals::idle(),
+            1 => AnimSignals::moving(1.1),
+            2 => AnimSignals::moving(3.6),
+            3 => AnimSignals {
+                speed: 1.2,
+                aiming: true,
+                ..Default::default()
+            },
+            4 => AnimSignals {
+                aiming: true,
+                firing: (t % 1.8) < 0.35,
+                ..Default::default()
+            },
+            5 => {
+                let hit = (t % 1.4) < 0.3;
+                AnimSignals {
+                    speed: if hit { 0.0 } else { 0.8 },
+                    hit_recent: hit,
+                    ..Default::default()
+                }
+            }
+            _ => AnimSignals {
+                dead: t > 1.2,
+                ..Default::default()
+            },
+        }
     }
 }
 
-/// Loaded NPC assets: skinned mesh, skeleton and the two animation clips.
+/// Loaded NPC assets: skinned mesh, skeleton and the per-state animation
+/// library (`idle`/`run` stay for API compatibility and are the library's
+/// `Idle`/`Run` clips).
 pub struct NpcModel {
     pub mesh: SkinnedMesh,
     pub skeleton: Skeleton,
+    /// Per-state clips decoded from `HERO_OMF` (the state machine plays these).
+    pub library: AnimLibrary,
+    /// Idle clip (kept for compatibility; the same clip the machine plays in
+    /// `AnimState::Idle`).
+    #[allow(dead_code)]
     pub idle: AnimationClip,
+    /// Run clip (kept for compatibility; the same clip the machine plays in
+    /// `AnimState::Run`).
+    #[allow(dead_code)]
     pub run: AnimationClip,
+    #[allow(dead_code)]
     pub idle_name: String,
+    #[allow(dead_code)]
     pub run_name: String,
     self_texture: Option<(String, WorldTexture)>,
     report: Vec<String>,
@@ -422,7 +415,7 @@ impl NpcModel {
             report.push(format!("  skeleton warning: {w}"));
         }
 
-        // --- clip set ---------------------------------------------------------
+        // --- clip library (only the state clips are decoded) ----------------
         let t = Instant::now();
         let omf_bytes = root
             .read(HERO_OMF)
@@ -433,18 +426,27 @@ impl NpcModel {
             None => 0,
         };
         let motion_count = omf.motions.as_ref().map(|m| m.motions.len()).unwrap_or(0);
-        let (idle_name, idle) = pick_clip(&omf, &skeleton, IDLE_CLIP, "idle")?;
-        let (run_name, run) = pick_clip(&omf, &skeleton, RUN_CLIP, "run")?;
+        let library = match AnimLibrary::from_omf(&omf, &skeleton) {
+            Ok(lib) => lib,
+            Err(e) => {
+                log::warn!("npc anim library: {e}");
+                return Err(format!("npc anim library ({HERO_OMF}): {e}"));
+            }
+        };
+        let decode_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let idle = library.clip(AnimState::Idle).clone();
+        let run = library.clip(AnimState::Run).clone();
+        let idle_name = library.clip_name(AnimState::Idle).to_owned();
+        let run_name = library.clip_name(AnimState::Run).to_owned();
         report.push(format!(
-            "npc clips: {HERO_OMF} — {motion_count} motions, {mapped} bone slots mapped | idle '{idle_name}' ({} frames, {:.2} s, {} tracks), run '{run_name}' ({} frames, {:.2} s, {} tracks) | decode {:.1} ms",
+            "npc clips: {HERO_OMF} — {motion_count} motions, {mapped} bone slots mapped | {} clips decoded in {decode_ms:.1} ms: idle '{idle_name}' ({} frames, {:.2} s), run '{run_name}' ({} frames, {:.2} s)",
+            library.len(),
             idle.key_len,
             idle.duration,
-            idle.track_count(),
             run.key_len,
-            run.duration,
-            run.track_count(),
-            t.elapsed().as_secs_f64() * 1000.0
+            run.duration
         ));
+        report.push(library.summary_line());
         drop(omf);
         drop(omf_bytes);
 
@@ -497,6 +499,7 @@ impl NpcModel {
         Ok(Self {
             mesh,
             skeleton,
+            library,
             idle,
             run,
             idle_name,
@@ -504,6 +507,12 @@ impl NpcModel {
             self_texture,
             report,
         })
+    }
+
+    /// Clip name the state machine plays for `state` (the fallback clip for a
+    /// state without an own motion, e.g. `Crouch` -> `Idle`).
+    pub fn clip_name(&self, state: AnimState) -> &str {
+        self.library.clip_name(state)
     }
 
     pub fn report(&self) -> &[String] {
@@ -558,6 +567,27 @@ impl NpcFrameStats {
 
 /// Animated NPC system: owns the loaded model, actor states, palettes and
 /// uploads them to the renderer every frame.
+/// Frame interval of the animated state histogram log line.
+const STATE_LOG_FRAMES: u64 = 60;
+
+/// `idle=2 walk=1 ...` of the non-zero entries of a per-state counter array.
+pub(crate) fn state_counts_line<T: Copy + Into<u64>>(counts: &[T; AnimState::COUNT]) -> String {
+    let mut s = String::new();
+    for st in AnimState::ALL {
+        let n: u64 = counts[st.index()].into();
+        if n > 0 {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(&format!("{}={}", st.as_str(), n));
+        }
+    }
+    if s.is_empty() {
+        s.push_str("none");
+    }
+    s
+}
+
 pub struct NpcSystem {
     model: NpcModel,
     actors: Vec<Actor>,
@@ -568,14 +598,29 @@ pub struct NpcSystem {
     sample_ms_sum: f64,
     upload_ms_sum: f64,
     placed: bool,
+    /// State transitions since attach per state (index = `AnimState::index`).
+    transitions: [u64; AnimState::COUNT],
+    /// Actor count per current state on the last tick.
+    last_tick_states: [u32; AnimState::COUNT],
+    /// View focus of the level (ring placement and camera-mode test).
+    focus: ViewFocus,
+    /// The first update placed the actors for the live camera (done once).
+    front_placed: bool,
+    /// Finite world-mesh vertex positions captured in [`Self::attach`] for the
+    /// ground-height samplers used by [`Self::place_in_front`].
+    ground: Vec<[f32; 3]>,
+    /// Whether the Primary view is the first-person player camera (`--play`):
+    /// the actors are then placed in front of the player.
+    player_camera: bool,
 }
 
 impl NpcSystem {
-    /// Loads the model and creates `count` actors with varied animation profiles.
+    /// Loads the model and creates `count` actors with varied animation
+    /// profiles and their own state machines.
     pub fn load(root_path: &str, count: usize) -> Result<Self, String> {
         let model = NpcModel::load(root_path)?;
         let bone_count = model.skeleton.bone_count();
-        let actors = build_actors(count, model.has_own_texture());
+        let actors = build_actors(count, model.has_own_texture(), &model.library);
         let palettes = vec![vec![Mat4::IDENTITY; bone_count]; actors.len()];
         Ok(Self {
             model,
@@ -587,7 +632,23 @@ impl NpcSystem {
             sample_ms_sum: 0.0,
             upload_ms_sum: 0.0,
             placed: false,
+            focus: ViewFocus::default(),
+            front_placed: false,
+            ground: Vec::new(),
+            player_camera: false,
+            transitions: [0; AnimState::COUNT],
+            last_tick_states: [0; AnimState::COUNT],
         })
+    }
+
+    /// Per-state clip library (the state machine plays these clips).
+    pub fn library(&self) -> &AnimLibrary {
+        &self.model.library
+    }
+
+    /// State transitions into `state` since attach.
+    pub fn transitions(&self, state: AnimState) -> u64 {
+        self.transitions[state.index()]
     }
 
     pub fn report(&self) -> &[String] {
@@ -599,11 +660,11 @@ impl NpcSystem {
     }
 
     pub fn idle_clip_name(&self) -> &str {
-        &self.model.idle_name
+        self.library().clip_name(AnimState::Idle)
     }
 
     pub fn run_clip_name(&self) -> &str {
-        &self.model.run_name
+        self.model.clip_name(AnimState::Run)
     }
 
     pub fn updates(&self) -> u64 {
@@ -630,6 +691,17 @@ impl NpcSystem {
         self.avg_sample_ms() + self.avg_upload_ms()
     }
 
+    /// Marks the Primary view as the first-person player camera (`--play`
+    /// without `--sim`): the decorative ring is then placed once in front of
+    /// the player on the ground ([`Self::place_in_front`]). With `false`
+    /// (orbit / free camera) the ring placement of [`Self::attach`] is kept.
+    pub fn set_player_camera(&mut self, on: bool) {
+        self.player_camera = on;
+        if !on {
+            self.front_placed = true;
+        }
+    }
+
     /// Places the actors in a ring around `focus` (on the ground when the level
     /// mesh has a walkable surface nearby), uploads the mesh and its texture
     /// and computes the first frame of palettes.
@@ -650,15 +722,22 @@ impl NpcSystem {
         let r = focus.radius.max(1.0);
         let ring = (r * 0.12).clamp(2.4, 9.0);
         let n = self.actors.len();
+        // The level focus centre is the centre of the level bounds and may sit
+        // far from any walkable surface (factory: ~11 m below the floor). The
+        // reference floor height is the dominant world-mesh surface near the
+        // ring, so the actors stand on the real floor. The compact vertex copy
+        // is kept for the front placement under the player camera.
+        let ground = world.map(ground_points).unwrap_or_default();
+        let floor_y = dominant_ground_y(&ground, focus.center.x, focus.center.z, ring + 2.0);
+        let y_ref = floor_y.unwrap_or(focus.center.y);
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for (i, actor) in self.actors.iter_mut().enumerate() {
             let angle = i as f32 * TAU / n.max(1) as f32 + 0.35;
             let x = focus.center.x + angle.cos() * ring;
             let z = focus.center.z + angle.sin() * ring;
-            let y = world
-                .and_then(|m| ground_height_near(m, x, z, (ring * 0.6).max(0.75), focus.center.y))
-                .unwrap_or(focus.center.y - 1.2);
+            let y = ground_height_near(&ground, x, z, (ring * 0.6).max(0.75), y_ref)
+                .unwrap_or(y_ref - 1.2);
             actor.pos = Vec3::new(x, y, z);
             // Face the centre (model forward assumed +Z).
             actor.yaw = f32::atan2(-angle.cos(), -angle.sin());
@@ -684,21 +763,93 @@ impl NpcSystem {
             stats.texture_height
         ));
         self.placed = true;
+        self.focus = focus;
+        self.ground = ground;
+        self.front_placed = false;
         self.tick(0.0);
         self.upload(renderer)?;
         // The initial palette computation is setup cost, not an animation tick.
         self.updates = 0;
         self.sample_ms_sum = 0.0;
         self.upload_ms_sum = 0.0;
+        self.transitions = [0; AnimState::COUNT];
+        self.last_tick_states = [0; AnimState::COUNT];
         Ok(())
     }
 
-    /// Advances the clocks by `dt` seconds and recomputes every actor's
-    /// skinning palette (`gwe-anim` parallel batch, idle + run cross-fade).
+    /// Places the actors on an arc in front of the Primary camera when it is
+    /// the first-person player camera (`--play`, see
+    /// [`Self::set_player_camera`]); each actor's feet are snapped to the
+    /// stored level ground under its position. Returns `true` when the actors
+    /// were placed, `false` when the camera is not usable yet (the caller
+    /// retries on the next frame instead of latching `front_placed`).
+    fn place_in_front(&mut self, renderer: &Renderer) -> bool {
+        if self.actors.is_empty() {
+            return false;
+        }
+        let Some(view) = renderer
+            .views()
+            .iter()
+            .find(|v| v.id == ViewId::PRIMARY)
+            .or_else(|| renderer.views().first())
+        else {
+            return false;
+        };
+        let cam = view.camera;
+        if !(cam.position.is_finite() && cam.target.is_finite()) {
+            return false;
+        }
+        let focus = self.focus;
+        let r = focus.radius.max(1.0);
+        // The player camera lives inside the level bounds (the AABB centre is
+        // the focus, the half diagonal is the radius): anything outside is not
+        // the game camera.
+        if (cam.position - focus.center).length() > r * 1.1 {
+            return false;
+        }
+        let fwd = (cam.target - cam.position)
+            .try_normalize()
+            .unwrap_or(Vec3::NEG_Z);
+        let Some(fwd_xz) = Vec3::new(fwd.x, 0.0, fwd.z).try_normalize() else {
+            return false;
+        };
+        let dist = ((r * 0.12).clamp(2.4, 9.0) * 1.3).max(5.0);
+        let half_arc = 0.52f32;
+        let eye_floor = cam.position.y - PLAYER_EYE_HEIGHT;
+        let n = self.actors.len();
+        for (i, actor) in self.actors.iter_mut().enumerate() {
+            let frac = if n > 1 {
+                (i as f32 / (n - 1) as f32) * 2.0 - 1.0
+            } else {
+                0.0
+            };
+            let (sa, ca) = (frac * half_arc).sin_cos();
+            let dir = Vec3::new(
+                fwd_xz.x * ca - fwd_xz.z * sa,
+                0.0,
+                fwd_xz.x * sa + fwd_xz.z * ca,
+            );
+            let mut pos = Vec3::new(cam.position.x, eye_floor, cam.position.z) + dir * dist;
+            // Stand the actor on the real floor below the spot when the level
+            // mesh has a walkable surface nearby (falls back to the eye plane).
+            if let Some(y) = ground_height_near(&self.ground, pos.x, pos.z, 1.2, eye_floor) {
+                pos.y = y;
+            }
+            actor.pos = pos;
+            // Face the camera (model forward is +Z).
+            actor.yaw = (cam.position.x - pos.x).atan2(cam.position.z - pos.z);
+        }
+        true
+    }
+
+    /// Advances the clocks by `dt` seconds: feeds each actor's state machine
+    /// with its demo signals, then recomputes every actor's skinning palette
+    /// (`gwe-anim` parallel batch, per-state clip + cross-fade).
     fn tick(&mut self, dt: f32) {
         let _z = gwe_profiler::zone!("anim/npc_tick");
         self.elapsed += dt.max(0.0);
         let time = self.elapsed;
+        self.last_tick_states = [0; AnimState::COUNT];
         if self.actors.is_empty() {
             self.last_sample_ms = 0.0;
             return;
@@ -708,17 +859,25 @@ impl NpcSystem {
         if self.palettes.len() != self.actors.len() {
             self.palettes = vec![vec![Mat4::IDENTITY; bone_count]; self.actors.len()];
         }
+        {
+            let lib = &self.model.library;
+            let transitions = &mut self.transitions;
+            let counts = &mut self.last_tick_states;
+            for a in self.actors.iter_mut() {
+                let sig = a.demo_signals(time);
+                if let Some(tr) = a.sm.update(lib, &sig, dt) {
+                    transitions[tr.to.index()] += 1;
+                }
+                counts[a.sm.state().index()] += 1;
+            }
+        }
         let mut anims: Vec<ActorAnim<'_>> = Vec::with_capacity(self.actors.len());
-        for a in &self.actors {
-            let local = time + a.phase;
-            anims.push(ActorAnim {
-                skeleton: &self.model.skeleton,
-                clip: &self.model.idle,
-                time: local,
-                fade_clip: Some(&self.model.run),
-                fade_time: local + a.run_phase,
-                fade: a.run_weight(local),
-            });
+        {
+            let lib = &self.model.library;
+            let skeleton = &self.model.skeleton;
+            for a in &self.actors {
+                anims.push(a.sm.actor_anim(lib, skeleton));
+            }
         }
         {
             let _zs = gwe_profiler::zone!("anim/sample_batch");
@@ -761,6 +920,14 @@ impl NpcSystem {
         renderer: &mut Renderer,
     ) -> Result<NpcFrameStats, String> {
         let _z = gwe_profiler::zone!("anim/npc_update");
+        if self.placed && !self.front_placed && self.player_camera {
+            // First frames after attach: the camera pose is live now. Latch
+            // `front_placed` only when the placement actually happened, so an
+            // unusable camera is retried on the next frame.
+            if self.place_in_front(renderer) {
+                self.front_placed = true;
+            }
+        }
         self.tick(dt);
         let t = Instant::now();
         self.upload(renderer)?;
@@ -768,6 +935,20 @@ impl NpcSystem {
         self.updates += 1;
         self.sample_ms_sum += self.last_sample_ms;
         self.upload_ms_sum += upload_ms;
+        if self.updates % STATE_LOG_FRAMES == 0 {
+            let total: u64 = AnimState::ALL
+                .iter()
+                .map(|st| self.transitions(*st))
+                .sum();
+            log::info!(
+                "npc anim states (frame {}): {} actors | last tick [{}] | {} transitions since attach [{}]",
+                self.updates,
+                self.actors.len(),
+                state_counts_line(&self.last_tick_states),
+                total,
+                state_counts_line(&self.transitions)
+            );
+        }
         Ok(NpcFrameStats {
             count: self.actors.len(),
             sample_ms: self.last_sample_ms,
@@ -776,10 +957,11 @@ impl NpcSystem {
     }
 }
 
-/// Builds `count` actors with varied animation phases and idle/run blends:
-/// every third actor is idle-only, the next one runs only, the rest smoothly
-/// cross-fade between the two clips.
-fn build_actors(count: usize, own_texture: bool) -> Vec<Actor> {
+/// Builds `count` actors for the decorative ring: each actor gets its own
+/// animation state machine (decorrelated clip phase) and a demo profile
+/// (`index % 7`: idle, walk, run, aim-walk, fire bursts, hit pulses, dead
+/// after 1.2 s).
+fn build_actors(count: usize, own_texture: bool, lib: &AnimLibrary) -> Vec<Actor> {
     const TINTS: [[f32; 4]; 8] = [
         [1.35, 0.95, 0.75, 1.0],
         [0.70, 1.05, 1.35, 1.0],
@@ -793,11 +975,8 @@ fn build_actors(count: usize, own_texture: bool) -> Vec<Actor> {
     let mut actors = Vec::with_capacity(count);
     for i in 0..count {
         let fi = i as f32;
-        let (fade_base, fade_amp) = match i % 3 {
-            0 => (0.0, 0.0), // idle only
-            1 => (1.0, 0.0), // run only
-            _ => (0.5, 0.5), // cross-fade idle <-> run
-        };
+        let mut sm = AnimationStateMachine::new(lib);
+        sm.seek(lib, 0.37 * fi);
         actors.push(Actor {
             pos: Vec3::ZERO,
             yaw: 0.0,
@@ -812,22 +991,63 @@ fn build_actors(count: usize, own_texture: bool) -> Vec<Actor> {
                 // showing the shared fallback texture as a clone army.
                 TINTS[i % TINTS.len()]
             },
-            phase: 0.37 * fi,
-            run_phase: 0.13 * fi,
-            fade_base,
-            fade_amp,
-            fade_rate: 1.6 + 0.17 * fi,
-            blend_phase: 0.9 * fi,
+            phase: 0.13 * fi,
+            profile: (i % 7) as u8,
+            sm,
         });
     }
     actors
+}
+
+/// Collects the finite vertex positions of a world mesh (`[x, y, z]` triples)
+/// for the ground samplers below. Kept by [`NpcSystem`] so the front placement
+/// can put the actors on the real floor without the mesh.
+fn ground_points(world: &WorldMesh) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(world.vertex_count());
+    for v in world.vertices.chunks_exact(gwe_render::WORLD_VERTEX_FLOATS) {
+        let (px, py, pz) = (v[0], v[1], v[2]);
+        if px.is_finite() && py.is_finite() && pz.is_finite() {
+            out.push([px, py, pz]);
+        }
+    }
+    out
+}
+
+/// Dominant world-mesh surface height near `(cx, cz)`: the most populated
+/// 0.5 m height bin inside the horizontal `radius` (mean of its vertices).
+/// Equally populated bins are broken deterministically towards the lower bin
+/// (`BTreeMap` order + `Reverse(key)`), never by hash iteration order.
+fn dominant_ground_y(points: &[[f32; 3]], cx: f32, cz: f32, radius: f32) -> Option<f32> {
+    use std::collections::BTreeMap;
+    let r2 = radius * radius;
+    let mut bins: BTreeMap<i32, (usize, f64)> = BTreeMap::new();
+    for &[px, py, pz] in points {
+        if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
+            continue;
+        }
+        if !(-100.0..=200.0).contains(&py) {
+            continue;
+        }
+        let dx = px - cx;
+        let dz = pz - cz;
+        if dx * dx + dz * dz > r2 {
+            continue;
+        }
+        let key = (py * 2.0).round() as i32;
+        let e = bins.entry(key).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += f64::from(py);
+    }
+    bins.into_iter()
+        .max_by_key(|(key, (count, _))| (*count, std::cmp::Reverse(*key)))
+        .map(|(_, (count, sum))| (sum / count as f64) as f32)
 }
 
 /// Highest world-mesh surface vertex near `(x, z)` that is not above the
 /// reference height by more than a small step; used to stand the NPCs on the
 /// level floor without a physics world.
 fn ground_height_near(
-    world: &WorldMesh,
+    points: &[[f32; 3]],
     x: f32,
     z: f32,
     radius: f32,
@@ -837,8 +1057,7 @@ fn ground_height_near(
     let lo = y_ref - 4.0;
     let hi = y_ref + 0.35;
     let mut best: Option<f32> = None;
-    for v in world.vertices.chunks_exact(gwe_render::WORLD_VERTEX_FLOATS) {
-        let (px, py, pz) = (v[0], v[1], v[2]);
+    for &[px, py, pz] in points {
         if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
             continue;
         }
@@ -853,7 +1072,6 @@ fn ground_height_near(
     }
     best
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,11 +1219,19 @@ mod tests {
         assert_eq!(sys.model.mesh.vertices.len(), 4050);
         assert_eq!(sys.model.mesh.indices.len(), 15192);
         assert_eq!(sys.model.mesh.bone_count, 47);
-        assert_eq!(sys.idle_clip_name(), IDLE_CLIP);
-        assert_eq!(sys.run_clip_name(), RUN_CLIP);
+        assert_eq!(sys.idle_clip_name(), "norm_idle_0");
+        assert_eq!(sys.run_clip_name(), "norm_run_fwd_0");
         assert!(!sys.model.idle.is_fx);
         assert!(sys.model.idle.key_len > 1);
         assert!(sys.model.run.key_len > 1);
+        // The library decodes only the state clips (not the 990 motions) and
+        // crouch falls back to the idle clip.
+        let lib = sys.library();
+        assert_eq!(lib.len(), 10, "{}", lib.summary_line());
+        assert_eq!(lib.motions_total(), 990);
+        assert!(lib.is_fallback(AnimState::Crouch));
+        assert_eq!(sys.model.clip_name(AnimState::Crouch), "norm_idle_0");
+        assert!(lib.summary_line().starts_with("npc anim: 10 clips"));
         // Weight sums are ~1 for every decoded vertex.
         for (i, v) in sys.model.mesh.vertices.iter().enumerate() {
             let sum: f32 = v.weights.iter().sum();
@@ -1042,8 +1268,114 @@ mod tests {
         assert!(p.is_finite());
     }
 
+    /// Real asset test (skipped when the game data install is absent): the
+    /// decorative actors run through the animation state machine and visit
+    /// the movement / combat / death states.
+    #[test]
+    fn real_hero_state_machine_profiles() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT).exists() {
+            eprintln!("skip: {ROOT} is not present");
+            return;
+        }
+        // 8 actors cover profiles 0..6 (idle, walk, run, walk-aim, fire, hit,
+        // dead) plus idle again.
+        let mut sys = NpcSystem::load(ROOT, 8).expect("load npc system");
+        sys.tick(0.0);
+        for _ in 0..240 {
+            sys.tick(1.0 / 60.0);
+        }
+        // `Idle` is the initial state (no transition into it with these
+        // profiles); the others are entered by the demo profiles.
+        for st in [
+            AnimState::Walk,
+            AnimState::Run,
+            AnimState::WalkAim,
+            AnimState::Fire,
+            AnimState::Hit,
+            AnimState::Death,
+        ] {
+            assert!(
+                sys.transitions(st) > 0,
+                "state {:?} never reached: idle={} walk={} run={} walk_aim={} fire={} hit={} death={}",
+                st,
+                sys.transitions(AnimState::Idle),
+                sys.transitions(AnimState::Walk),
+                sys.transitions(AnimState::Run),
+                sys.transitions(AnimState::WalkAim),
+                sys.transitions(AnimState::Fire),
+                sys.transitions(AnimState::Hit),
+                sys.transitions(AnimState::Death)
+            );
+        }
+        // The last tick keeps every actor in exactly one resolved state and
+        // produces finite skinning palettes. The exact histogram depends on
+        // demo-profile timing, so only the invariants are asserted: all 8
+        // actors counted once, the pure-idle profile(s) stay `Idle` and the
+        // dead profile (6) stays in `Death`.
+        let mut total = 0u32;
+        for st in AnimState::ALL {
+            total += sys.last_tick_states[st.index()];
+        }
+        assert_eq!(total, 8, "every actor must be in exactly one state");
+        assert!(
+            sys.last_tick_states[AnimState::Idle.index()] >= 1,
+            "the idle profile stays idle: {:?}",
+            sys.last_tick_states
+        );
+        assert!(
+            sys.last_tick_states[AnimState::Death.index()] >= 1,
+            "the dead profile stays dead: {:?}",
+            sys.last_tick_states
+        );
+        for st in AnimState::ALL {
+            assert!(sys.last_tick_states[st.index()] <= 8);
+        }
+        for p in &sys.palettes {
+            assert_eq!(p.len(), 47);
+            assert!(p.iter().all(|m| m.to_cols_array().iter().all(|v| v.is_finite())));
+        }
+    }
+
     #[test]
     fn ground_height_picks_nearest_surface() {
+        let points = [[0.0, 0.0, 0.0], [0.5, 0.05, 0.5], [10.0, 9.0, 10.0]];
+        assert_eq!(ground_height_near(&points, 0.2, 0.2, 1.0, 0.5), Some(0.05));
+        assert_eq!(ground_height_near(&points, 5.0, 5.0, 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn dominant_ground_y_picks_the_populated_floor_and_breaks_ties_deterministically() {
+        let mut points = Vec::new();
+        // A floor at y = 0.7 with many vertices, a roof at y = 9 (few), and
+        // far-away geometry outside the radius.
+        for i in 0..40 {
+            let x = (i % 8) as f32 * 0.25;
+            let z = (i / 8) as f32 * 0.25;
+            points.push([x, 0.7, z]);
+        }
+        for i in 0..3 {
+            points.push([i as f32 * 0.5, 9.0, 0.5]);
+        }
+        points.push([100.0, -50.0, 100.0]);
+        let y = dominant_ground_y(&points, 0.5, 0.5, 2.0).expect("floor");
+        assert!((y - 0.7).abs() < 0.05, "dominant ground {y}");
+        assert_eq!(dominant_ground_y(&points, 500.0, 500.0, 1.0), None);
+
+        // Two equally populated height bins (a floor and a roof): the lower
+        // bin wins deterministically, never by hash iteration order.
+        let tie = [
+            [0.0, 0.7, 0.0],
+            [0.2, 0.7, 0.2],
+            [0.0, 4.0, 0.0],
+            [0.2, 4.0, 0.2],
+        ];
+        for _ in 0..4 {
+            let y = dominant_ground_y(&tie, 0.1, 0.1, 5.0).expect("tie");
+            assert!((y - 0.7).abs() < 0.05, "tie must pick the lower bin: {y}");
+        }
+
+        // A world mesh still converts into the compact sampler input.
         use gwe_render::WORLD_VERTEX_FLOATS;
         let mut vertices = Vec::new();
         for (x, y, z) in [(0.0, 0.0, 0.0), (0.5, 0.05, 0.5), (10.0, 9.0, 10.0)] {
@@ -1054,7 +1386,9 @@ mod tests {
             vertices,
             indices: vec![0, 1, 2],
         };
-        assert_eq!(ground_height_near(&mesh, 0.2, 0.2, 1.0, 0.5), Some(0.05));
-        assert_eq!(ground_height_near(&mesh, 5.0, 5.0, 0.5, 0.5), None);
+        assert_eq!(
+            ground_points(&mesh),
+            vec![[0.0, 0.0, 0.0], [0.5, 0.05, 0.5], [10.0, 9.0, 10.0]]
+        );
     }
 }

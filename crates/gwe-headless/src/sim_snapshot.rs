@@ -14,6 +14,8 @@
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions` |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
+//! | 6 | `Combat` | real-combat state (`--combat`, wave 12) |
+//! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
 //! `Goal`, `Agent`), the physics character id and full
@@ -65,6 +67,10 @@ pub const SECTION_NAV: u32 = 3;
 pub const SECTION_ALIFE: u32 = 4;
 /// Section id of the Lua bridge metadata.
 pub const SECTION_LUA: u32 = 5;
+/// Section id of the scheme/selector logic state (wave 18A): per-agent scheme
+/// runtimes (scheme, section, activation tick, switches, anchor, home, patrol
+/// cursor, damage/hear ticks) and the logic counters.
+pub const SECTION_LOGIC: u32 = 7;
 /// Version of the `Alife` section payload (version 2 added the full offline
 /// world state; container format version 2).
 pub const ALIFE_SECTION_VERSION: u32 = 2;
@@ -495,6 +501,9 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         ));
     }
     let counters = TickCounters {
+        scheme_eval: 0,
+        scheme_switches: 0,
+        scheme_arrivals: 0,
         planned: words[0],
         solved: words[1],
         failed: words[2],
@@ -547,6 +556,7 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         retreats: 0,
     };
     let times = PhaseTimes {
+        schemes_ms: 0.0,
         sensors_ms: times[0],
         planning_ms: times[1],
         moves_ms: times[2],
@@ -895,13 +905,15 @@ impl WorldSim {
         let combat = self
             .encode_combat_section()
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
-        let sections: [(u32, &[u8]); 6] = [
+        let logic = self.encode_logic_section();
+        let sections: [(u32, &[u8]); 7] = [
             (SECTION_SIM, &sim),
             (SECTION_COUNTERS, &counters),
             (SECTION_NAV, &nav),
             (SECTION_ALIFE, &alife),
             (SECTION_LUA, &lua),
             (combat::SECTION_COMBAT, &combat),
+            (SECTION_LOGIC, &logic),
         ];
         container::encode_container(&header, &sections)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
@@ -1058,6 +1070,97 @@ impl WorldSim {
         w.u64(bridge.map_or(0, |l| l.tick_interval));
         w.u64(bridge.map_or(0, |l| l.command_budget as u64));
         w.finish()
+    }
+
+    /// Encodes the per-agent scheme runtimes and logic counters (`Logic` section).
+    fn encode_logic_section(&self) -> Vec<u8> {
+        let mut w = Writer::with_capacity(64 + self.scheme_rt.len() * 48);
+        w.u32(self.scheme_rt.len() as u32);
+        for rt in &self.scheme_rt {
+            w.u8(rt.scheme.to_u8());
+            w.u32(rt.section);
+            w.u64(rt.section_tick);
+            w.u32(rt.switches);
+            for v in rt.anchor {
+                w.f32(v);
+            }
+            for v in rt.home {
+                w.f32(v);
+            }
+            w.u32(rt.patrol_cursor);
+            w.f32(rt.last_hp_pct);
+            w.u64(rt.last_damage_tick);
+            w.u64(rt.last_heard_tick);
+        }
+        w.u64(self.counters.scheme_eval);
+        w.u64(self.counters.scheme_switches);
+        w.u64(self.counters.scheme_arrivals);
+        w.finish()
+    }
+
+    /// Decodes the `Logic` section: per-agent runtimes + the three logic counters.
+    fn decode_logic_section(
+        &self,
+        data: &[u8],
+    ) -> Result<(Vec<SchemeRuntime>, u64, u64, u64), SnapshotError> {
+        let mut r = Reader::new(data);
+        let count = r.u32()? as usize;
+        if count != self.agents.len() {
+            return Err(SnapshotError::InvalidData(format!(
+                "Logic section holds {count} agents, the world has {}",
+                self.agents.len()
+            )));
+        }
+        let mut runtimes = Vec::with_capacity(count);
+        for i in 0..count {
+            let raw_scheme = r.u8()?;
+            let scheme = Scheme::from_u8(raw_scheme).ok_or_else(|| {
+                SnapshotError::InvalidData(format!("agent {i} has invalid scheme {raw_scheme}"))
+            })?;
+            let section = r.u32()?;
+            if self.logic.section(section).is_none() {
+                return Err(SnapshotError::InvalidData(format!(
+                    "agent {i} scheme section {section} is out of range (logic table has {} sections)",
+                    self.logic.len()
+                )));
+            }
+            let section_tick = r.u64()?;
+            let switches = r.u32()?;
+            let mut anchor = [0.0f32; 3];
+            for v in anchor.iter_mut() {
+                *v = r.f32()?;
+            }
+            let mut home = [0.0f32; 3];
+            for v in home.iter_mut() {
+                *v = r.f32()?;
+            }
+            let patrol_cursor = r.u32()?;
+            let last_hp_pct = r.f32()?;
+            let last_damage_tick = r.u64()?;
+            let last_heard_tick = r.u64()?;
+            runtimes.push(SchemeRuntime {
+                scheme,
+                section,
+                section_tick,
+                switches,
+                anchor,
+                home,
+                patrol_cursor,
+                last_hp_pct,
+                last_damage_tick,
+                last_heard_tick,
+            });
+        }
+        let scheme_eval = r.u64()?;
+        let scheme_switches = r.u64()?;
+        let scheme_arrivals = r.u64()?;
+        if !r.is_empty() {
+            return Err(SnapshotError::InvalidData(format!(
+                "Logic section has {} trailing bytes",
+                r.remaining()
+            )));
+        }
+        Ok((runtimes, scheme_eval, scheme_switches, scheme_arrivals))
     }
 
     fn decode_sim_section(&self, data: &[u8]) -> Result<SimSection, SnapshotError> {
@@ -1414,7 +1517,10 @@ impl WorldSim {
             self.lua.is_some(),
         )?;
         for (id, _) in parsed.sections() {
-            if !(SECTION_SIM..=SECTION_LUA).contains(id) && *id != combat::SECTION_COMBAT {
+            if !(SECTION_SIM..=SECTION_LUA).contains(id)
+                && *id != combat::SECTION_COMBAT
+                && *id != SECTION_LOGIC
+            {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
                     parsed.version
@@ -1441,6 +1547,10 @@ impl WorldSim {
         let lua = self
             .decode_lua_section(section(SECTION_LUA, "Lua")?)
             .map_err(snap_err)?;
+        let logic_state = match parsed.section(SECTION_LOGIC) {
+            Some(data) => Some(self.decode_logic_section(data).map_err(snap_err)?),
+            None => None,
+        };
 
         // Validate the remaining cross-field invariants before mutating self.
         if sim.hz != self.hz {
@@ -1581,6 +1691,10 @@ impl WorldSim {
                 .world
                 .import_state(state)
                 .map_err(|e| format!("cannot restore ALife world state: {e}"))?;
+            // The comparison markers of the previous step belong to the world
+            // before the load: clear them so the first restored step does not
+            // report fake arrivals / moves / job or online deltas.
+            bridge.reset_step_markers();
         }
 
         // ---- apply: Lua bridge (re-opened fresh: VM state is not serialisable) -
@@ -1597,6 +1711,13 @@ impl WorldSim {
             self.lua = Some(fresh);
         }
 
+        // ---- apply: scheme/selector logic state (optional `Logic` section, wave 18A) ----
+        if let Some((runtimes, scheme_eval, scheme_switches, scheme_arrivals)) = logic_state {
+            self.scheme_rt = runtimes;
+            self.counters.scheme_eval = scheme_eval;
+            self.counters.scheme_switches = scheme_switches;
+            self.counters.scheme_arrivals = scheme_arrivals;
+        }
         // Transient per-tick buffers never survive a tick boundary.
         // The dense position mirror is re-primed from the restored ECS components.
         self.pull_positions();
@@ -1607,6 +1728,14 @@ impl WorldSim {
         self.nav_fastfail.clear();
         self.goal_events.clear();
         self.alife_online.clear();
+        // Scheme logic state is restored from the optional `Logic` section below when
+        // present; the transient buffers are always reset.
+        self.scheme_events.clear();
+        self.lua_rules.clear();
+        self.lua_selector_names.clear();
+        self.lua_selector_cache.clear();
+        self.lua_rules_version = 0;
+        self.logic_published_tick = u64::MAX;
         Ok(())
     }
 
@@ -2196,8 +2325,45 @@ return mod
             assert_eq!(a.agent_squad(i), b.agent_squad(i), "agent {i} squad at load");
         }
 
-        // Continuous continuation of both worlds with ALife steps interleaved.
-        for _ in 0..90 {
+        // Bridge-local step counters are not serialised: they start from zero,
+        // and the first restored ALife step must not report fake deltas against
+        // the pre-restore squads (the step markers are reset on restore).
+        let bridge = b.alife().unwrap();
+        assert_eq!(
+            (
+                bridge.arrivals,
+                bridge.offline_moves,
+                bridge.jobs_changed,
+                bridge.online_entered,
+                bridge.online_left
+            ),
+            (0, 0, 0, 0, 0),
+            "bridge step counters start at zero after a restore"
+        );
+        a.tick();
+        b.tick();
+        let bridge = b.alife().unwrap();
+        assert_eq!(bridge.arrivals, 0, "no fake arrivals on the first restored step");
+        assert_eq!(
+            bridge.offline_moves, 0,
+            "no fake offline moves on the first restored step"
+        );
+        assert_eq!(
+            bridge.jobs_changed, 0,
+            "no fake job changes on the first restored step"
+        );
+        assert_eq!(
+            bridge.online_entered, 0,
+            "no fake online entries on the first restored step"
+        );
+        assert_eq!(
+            bridge.online_left, 0,
+            "no fake online leaves on the first restored step"
+        );
+
+        // Continuous continuation of both worlds with ALife steps interleaved
+        // (the first tick after the restore is stepped above).
+        for _ in 0..89 {
             a.tick();
             b.tick();
         }
@@ -2262,7 +2428,9 @@ return mod
         assert!(parsed.section(SECTION_NAV).is_some());
         assert!(parsed.section(SECTION_ALIFE).is_some());
         assert!(parsed.section(SECTION_LUA).is_some());
-        assert_eq!(parsed.section_count(), 6);
+        assert!(parsed.section(SECTION_LOGIC).is_some());
+        assert_eq!(parsed.section_count(), 7);
+        assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
         assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
         assert_eq!(parsed.version, 2);
         // The Alife section starts with its own version (2 = full world state).
@@ -2278,7 +2446,7 @@ return mod
         );
         // Section ids are unique.
         let ids: Vec<u32> = parsed.sections().iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
         // 8 fixed fields in the Sim prefix; header is 40+4+4+4 bytes = 52 + strings.
     }
 }
