@@ -37,7 +37,7 @@ use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
 use gwe_render::{
     animate_default_views, animate_views, RainSettings, RenderPreset, Renderer, RendererConfig,
     ShadowSettings, SkySettings, SkyTextures, TonemapMode, TonemapSettings, ViewFocus, ViewId,
-    Weather, WorldTexture, WorldTextureFormat,
+    WaterMode, Weather, WorldTexture, WorldTextureFormat,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -165,6 +165,13 @@ struct Config {
     clouds: bool,
     /// Water shader branch for `effects\water` materials (`--no-water` = A/B).
     water: bool,
+    /// Water shader mode (`--water xray|high` / `--water-quality`): default
+    /// `xray` keeps the Wave 20B port, `high` is GWE water v2.
+    water_mode: WaterMode,
+    /// Free camera override (`--camera x,y,z,yaw_deg,pitch_deg`) applied to
+    /// every view after the orbit / player camera; `None` keeps the normal
+    /// camera logic.
+    camera: Option<[f32; 5]>,
     /// Rain streaks from `rain_density` (`--no-rain` = A/B).
     rain: bool,
     /// `--dump-bindings`: print the serialized binding layout and exit.
@@ -259,6 +266,8 @@ impl Default for Config {
             weather_hour: 12,
             clouds: true,
             water: true,
+            water_mode: WaterMode::Xray,
+            camera: None,
             rain: true,
             dump_bindings: false,
             binds: Vec::new(),
@@ -312,6 +321,7 @@ fn print_help() {
     println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the orbit camera clock at S seconds (reproducible screenshots)");
+    println!("  --camera X,Y,Z,YAW,PITCH  free camera override in meters / degrees (all views, after orbit/player camera)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
     println!("  --no-statics         skip the spawn static objects from level.spawn (default: drawn)");
@@ -334,6 +344,8 @@ fn print_help() {
     println!("  --weather-hour HH    hour section of the weather file (0..=23, default 12 = noon `*_12`)");
     println!("  --no-clouds          no weather cloud layer (`clouds_texture`, `clouds_color`; default on)");
     println!("  --no-water           water materials keep the plain alpha-blend pipeline (default: water shader)");
+    println!("  --water <xray|high>  water shader: xray = Wave 20B port (default), high = GWE water v2 (waves, Fresnel, sun glint, soft depth)");
+    println!("  --water-quality <xray|high>  alias of --water <mode> (low = xray)");
     println!("  --no-rain            no rain streaks (`rain_density`; default on)");
     println!("  --rpreset <name>     X-Ray render preset gamedata/configs/rspec_<name>.ltx (+ shaders_new_<name>.ltx if present)");
     println!("                       names: minimum|low|default|high|extreme|gw_competitive");
@@ -358,6 +370,59 @@ fn parse_log_level(text: &str) -> Option<String> {
     }
 }
 
+/// Parses `--camera x,y,z,yaw_deg,pitch_deg`: position in metres and the
+/// view direction (yaw around +Y: `0` looks along `+Z`, positive yaw turns
+/// towards `+X`; pitch `+` looks up, clamped to +-89 deg).
+fn parse_camera(text: &str) -> Result<[f32; 5], String> {
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 5 {
+        return Err(format!(
+            "bad --camera: '{text}' (expected x,y,z,yaw_deg,pitch_deg)"
+        ));
+    }
+    let mut out = [0.0f32; 5];
+    for (i, p) in parts.iter().enumerate() {
+        let v: f32 = p
+            .trim()
+            .parse()
+            .map_err(|e| format!("bad --camera component {i}: {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("bad --camera component {i}: not finite"));
+        }
+        out[i] = v;
+    }
+    if out[4].abs() > 89.0 {
+        return Err(format!(
+            "bad --camera pitch {} (expected -89..=89 degrees)",
+            out[4]
+        ));
+    }
+    Ok(out)
+}
+
+/// Places every view camera at the `--camera` override (if any): position +
+/// yaw / pitch direction looking `10 m` ahead. Applied after the orbit /
+/// player camera, before the culler reads the views, so `--play` / `--sim`
+/// keep running and only the rendered camera changes.
+fn apply_camera_override(views: &mut [gwe_render::RenderView], camera: Option<[f32; 5]>) {
+    let Some([x, y, z, yaw_deg, pitch_deg]) = camera else {
+        return;
+    };
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let dir = glam::Vec3::new(
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+        yaw.cos() * pitch.cos(),
+    );
+    let pos = glam::Vec3::new(x, y, z);
+    for v in views.iter_mut() {
+        v.camera.position = pos;
+        v.camera.target = pos + dir * 10.0;
+        v.camera.up = glam::Vec3::Y;
+    }
+}
+
 fn parse_args() -> Result<Config, String> {
     parse_args_from(std::env::args().skip(1), std::env::var("GWE_PROFILE").ok())
 }
@@ -370,7 +435,30 @@ fn parse_args_from<I: Iterator<Item = String>>(
 ) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut profile_given = false;
-    let mut args = args;
+    // `--water <mode>` shares the flag name with the bare `--water` toggle:
+    // rewrite it to the value-taking `--water-mode` before the main loop so
+    // a bare `--water` (followed by another flag or nothing) keeps working.
+    let raw: Vec<String> = args.collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(raw.len());
+    let mut k = 0;
+    while k < raw.len() {
+        if raw[k] == "--water" {
+            if let Some(mode) = raw.get(k + 1).and_then(|v| WaterMode::parse(v)) {
+                normalized.push("--water-mode".to_string());
+                normalized.push(mode.as_str().to_string());
+                k += 2;
+                continue;
+            }
+        }
+        if raw[k] == "--water-quality" {
+            normalized.push("--water-mode".to_string());
+            k += 1;
+            continue;
+        }
+        normalized.push(raw[k].clone());
+        k += 1;
+    }
+    let mut args = normalized.into_iter();
     while let Some(arg) = args.next() {
         let mut next = |name: &str| -> Result<String, String> {
             args.next().ok_or_else(|| format!("missing value for {name}"))
@@ -605,6 +693,19 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-clouds" => cfg.clouds = false,
             "--water" => cfg.water = true,
             "--no-water" => cfg.water = false,
+            "--water-mode" => {
+                let value = next("--water")?;
+                let mode = WaterMode::parse(&value)
+                    .ok_or_else(|| format!("bad --water: {value} (expected xray|high)"))?;
+                cfg.water_mode = mode;
+                // `--water <mode>` also enables the water branch (`--no-water`
+                // given later still wins).
+                cfg.water = true;
+            }
+            "--camera" => {
+                let value = next("--camera")?;
+                cfg.camera = Some(parse_camera(&value)?);
+            }
             "--rain" => cfg.rain = true,
             "--no-rain" => cfg.rain = false,
             "--weather" => {
@@ -978,6 +1079,7 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
                         };
                         let mut env = renderer.environment();
                         w.apply_to_environment(&mut env);
+                        renderer.set_water_intensity(w.water_intensity);
                         renderer.set_environment(env);
                         log::info!(
                             "weather '{}': section '{}' -> sky zenith {:?}, horizon {:?}, sun {:?} (scale {:.2}), sky_texture '{}' rotation {:.1} deg, sun_dir {:?}, clouds '{:.2}' alpha {:.2} tint {:?}, far_plane {:.0}, rain {:.2} {:?} wind {:.1} m/s @ {:.0} deg, fog colour {:?}, fog density {:.5}/m",
@@ -1037,6 +1139,13 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_tonemap(tonemap_settings(cfg));
     // Wave 20B water shader branch (`--no-water` keeps the plain blend path).
     renderer.set_water(cfg.water);
+    // `--water high`: GWE water v2 pipelines / depth targets (lazily, once).
+    if let Err(e) = renderer.set_water_mode(cfg.water_mode) {
+        log::warn!(
+            "water mode {} setup failed, keeping xray: {e}",
+            cfg.water_mode.as_str()
+        );
+    }
     apply_sky_options(renderer, cfg);
     // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
     // GBuffer / lighting pipelines once; the default stays the forward pass.
@@ -1111,6 +1220,15 @@ fn print_render_options(cfg: &Config) {
             "on (GBuffer -> full-screen lighting -> sky -> transparent forward)"
         } else {
             "off (forward scene pass)"
+        }
+    );
+    println!(
+        "water: {} | mode: {} | camera override: {}",
+        if cfg.water { "on" } else { "off (plain alpha blend)" },
+        cfg.water_mode.as_str(),
+        match cfg.camera {
+            Some(c) => format!("{:.2},{:.2},{:.2} yaw {:.1} pitch {:.1}", c[0], c[1], c[2], c[3], c[4]),
+            None => "none".to_string(),
         }
     );
     if let Some(name) = &cfg.rpreset {
@@ -1662,6 +1780,7 @@ fn run_headless(
                 None => animate_default_views(renderer.views_mut(), t),
             }
         }
+        apply_camera_override(renderer.views_mut(), cfg.camera);
         if let Some(far) = cfg.view_far {
             for v in renderer.views_mut() {
                 v.camera.far = far;
@@ -2562,6 +2681,7 @@ fn run_windowed(
                             None => animate_default_views(st.renderer.views_mut(), t),
                         }
                     }
+                    apply_camera_override(st.renderer.views_mut(), cfg.camera);
                     if let Some(far) = cfg.view_far {
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
@@ -3677,4 +3797,56 @@ mod tests {
             .expect("combined flags");
         assert!(cfg.deferred && !cfg.hdr && !cfg.sky && cfg.shadows);
     }
+    #[test]
+    fn wave22_water_mode_and_camera_flags_parse() {
+        // Defaults: xray water mode (parity with the Wave 20B port), no camera override.
+        let c = parse(&[]).expect("defaults");
+        assert_eq!(c.water_mode, WaterMode::Xray);
+        assert!(c.water, "water branch on by default");
+        assert_eq!(c.camera, None);
+        // Bare `--water` (followed by another flag or nothing) keeps working.
+        let c = parse(&["--no-water", "--water"]).expect("bare --water");
+        assert!(c.water);
+        assert_eq!(c.water_mode, WaterMode::Xray);
+        let c = parse(&["--no-water", "--water", "--rain"]).expect("bare --water + flag");
+        assert!(c.water && c.rain);
+        assert_eq!(c.water_mode, WaterMode::Xray);
+        // `--water <mode>` selects the shader and enables the branch.
+        let c = parse(&["--no-water", "--water", "high"]).expect("--water high");
+        assert!(c.water);
+        assert_eq!(c.water_mode, WaterMode::High);
+        let c = parse(&["--water", "xray"]).expect("--water xray");
+        assert_eq!(c.water_mode, WaterMode::Xray);
+        let c = parse(&["--water", "high", "--no-water"]).expect("high then off");
+        assert!(!c.water, "--no-water after --water high wins");
+        assert_eq!(c.water_mode, WaterMode::High);
+        // `--water-quality` alias (low = xray) and explicit `--water-mode`.
+        let c = parse(&["--water-quality", "high"]).expect("--water-quality high");
+        assert!(c.water && c.water_mode == WaterMode::High);
+        let c = parse(&["--water-quality", "low"]).expect("--water-quality low");
+        assert_eq!(c.water_mode, WaterMode::Xray);
+        let c = parse(&["--water-mode", "high"]).expect("--water-mode high");
+        assert_eq!(c.water_mode, WaterMode::High);
+        assert!(parse(&["--water", "ultra"]).is_err(), "bad water mode rejected");
+        assert!(parse(&["--water-mode", "high"]).is_ok());
+        assert!(parse(&["--water-mode"]).is_err(), "missing water mode rejected");
+        // `--camera x,y,z,yaw,pitch` parses 5 finite numbers, pitch clamped.
+        let c = parse(&["--camera", "1.5,-2,3.25,90,-12.5"]).expect("--camera");
+        assert_eq!(c.camera, Some([1.5, -2.0, 3.25, 90.0, -12.5]));
+        assert!(parse(&["--camera", "1,2,3,4"]).is_err(), "4 components rejected");
+        assert!(parse(&["--camera", "1,2,3,4,5,6"]).is_err(), "6 components rejected");
+        assert!(parse(&["--camera", "1,2,x,4,5"]).is_err(), "junk rejected");
+        assert!(parse(&["--camera", "1,2,NaN,4,5"]).is_err(), "NaN rejected");
+        assert!(parse(&["--camera", "1,2,3,4,95"]).is_err(), "pitch > 89 rejected");
+        assert!(parse(&["--camera"]).is_err(), "missing camera rejected");
+        // Camera override points the view at the yaw / pitch direction.
+        let mut views = gwe_render::default_views((64, 64));
+        apply_camera_override(&mut views, Some([0.0, 2.0, 0.0, 0.0, 0.0]));
+        let cam = views[0].camera;
+        assert_eq!(cam.position, glam::Vec3::new(0.0, 2.0, 0.0));
+        assert!((cam.target - glam::Vec3::new(0.0, 2.0, 10.0)).length() < 1e-4);
+        apply_camera_override(&mut views, None);
+        assert_eq!(views[0].camera.position, glam::Vec3::new(0.0, 2.0, 0.0));
+    }
+
 }

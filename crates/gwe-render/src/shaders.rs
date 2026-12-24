@@ -10,7 +10,7 @@
 /// The two `vec4` padding slots hold the tone mapping controls:
 /// `sun_color.w` = exposure, `ambient.w` = tone map mode code
 /// (`0` = none, `1` = Reinhard, `2` = ACES, `3` = X-Ray white-point 1.7).
-const ENV_STRUCT: &str = r#"
+pub(crate) const ENV_STRUCT: &str = r#"
 struct EnvironmentUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
@@ -922,7 +922,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// Shared sky / cube-atlas / cloud-layer WGSL block used by the sky and the
 /// water shader (sample of the 3x2 cube atlas by direction, cloud dome
 /// projection, Y rotation).
-const SKY_SAMPLING: &str = r#"
+pub(crate) const SKY_SAMPLING: &str = r#"
 fn sky_rot_y(v: vec3<f32>, ang: f32) -> vec3<f32> {
     let c = cos(ang);
     let s = sin(ang);
@@ -1125,9 +1125,11 @@ pub fn sky_wgsl(hdr: bool) -> String {
 // Water (wave 20B): X-Ray `water_soft` surface (`effects\water` materials)
 // ---------------------------------------------------------------------------
 
-/// Size of the per-frame water uniform (`WaterUniform` in WGSL): 6 `vec4`
-/// (`params`, `misc`, `zenith`, `horizon`, `ground`, `sky_color`) = 96 bytes.
-pub const WATER_UNIFORM_BYTES: u64 = 96;
+/// Size of the per-frame water uniform (`WaterUniform`): shared by the
+/// `xray` template (6 `vec4` used: `params`, `misc`, `zenith`, `horizon`,
+/// `ground`, `sky_color`) and the `high` template (8 `vec4`: `wave` +
+/// `extra` appended), 128 bytes ≤ 256 budget (defined in `crate::water`).
+pub use crate::water::WATER_UNIFORM_BYTES;
 
 /// Water template (see [`water_wgsl`]): follows the X-Ray `water_soft`
 /// fragment shader (`r3/water.ps`): base texture (alpha = body opacity),

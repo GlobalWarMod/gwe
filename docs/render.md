@@ -292,7 +292,8 @@ ambient 0.30, без тонмапа) решено **не менять**: он д
 (лог/информ.), `fog_color`, `fog_density`, `fog_distance` (→ плотность тумана
 `fog_density / fog_distance` в `Environment`), `sun_color`, `sun_dir` (`[высота, азимут]`,
 `setHP`), `hemi_color` (информ.), `ambient` (только парсится), `rain_density` (clamp 0..1),
-`rain_color`, `wind_velocity`, `wind_direction`.
+`rain_color`, `wind_velocity`, `wind_direction`, `water_intensity` (масштаб поглощения
+воды режима `high`, дефолт 1.0; ключ есть только в `weather_arena`).
 
 `Weather::apply_to_environment` меняет только `fog_color` (производный от `fog_color` цвет
 горизонта) и `fog_density`; `sun_intensity`/`ambient` остаются дефолтными (умножаются
@@ -320,15 +321,92 @@ ambient 0.30, без тонмапа) решено **не менять**: он д
 
 ### 6.3 Вода
 
-Материал уровня считается водой, если последний компонент имени блендера — `water`
-(`is_water_shader`; `effects\water` → вода; `def_aref\water\water_pool1` — лужи — остаются
-alpha-test). Воде назначается `water_pipeline`: base-текстура (alpha = прозрачность),
-`water\water_normal` (две прокрутки UV по `watermove.h`: tile 1.0/1.1, amp 0.15/0.55),
-TBN из `dpdx/dpdy`, рябь от `rain_density`, отражение неба (sky-атлас ×2 или процедурный
-градиент), fresnel `pow(saturate(dot(vreflect, v2point)), 9)`, `amount = 0.15 + 0.25*power`,
-смешение `mix(env*amount, base*light, base.a)`, туман. `--no-water` возвращает обычный
-alpha-blend (`--no-water` vs clear: diff 0.02 LSB mean, 0.3% >2 LSB на factory — вода видна
-на малой площади). Отложено: soft-water по глубине, distort-копия, пена, `.seq`-анимация.
+Режим выбирается флагом `--water <xray|high>` (алиасы: `--water-quality xray|high`,
+`--water-mode xray|high`; `low` = `xray`). Голый `--water` по-прежнему просто
+включает ветку воды; `--no-water` возвращает обычный alpha-blend. Дефолт —
+**`xray`** (порт Wave 20B, скриншоты/паритет не меняются). Оба режима рисуют
+материалы с последним компонентом блендера `water`(`is_water_shader`;
+`effects\water` → вода; `def_aref\water\water_pool1` — лужи — остаются alpha-test),
+имя шейдера/пайплайна у режимов своё.
+
+**Режим `xray` (порт X-Ray `water_soft`, по умолчанию).** `water_pipeline`:
+base-текстура (alpha = прозрачность), `water\water_normal` (две прокрутки UV по
+`watermove.h`: tile 1.0/1.1, amp 0.15/0.55), TBN из `dpdx/dpdy`, рябь от
+`rain_density`, отражение неба (sky-атлас ×2 или процедурный градиент), fresnel
+`pow(saturate(dot(vreflect, v2point)), 9)`, `amount = 0.15 + 0.25*power`, смешение
+`mix(env*amount, base*light, base.a)`, туман, альфа `(1-fog)^2`. Яркость/цвет
+согласованы с `sky_color`/`fog_color`/`sun_color` (ночью/в тумане вода тёмная).
+
+**Режим `high` (GWE water v2, `crates/gwe-render/src/water.rs`).** Отдельный
+шейдер `water_high_wgsl` + пайплайн `water-high-pipeline`, общий
+`WaterUniform` (8 `vec4` = 128 байт ≤ 256):
+
+| Слот | Содержимое |
+|---|---|
+| `params` | `time`, `rain_density`, `sky_cube_bound`, `water_intensity` |
+| `misc` | `sky_rotation`, эффективная скорость ветра (м/с), `wind_dir.xz` |
+| `zenith`/`horizon`/`ground`/`sky_color` | небо/горизонт/земля/тинт (как в `xray`) |
+| `wave` | `amplitude`, `roughness`, `foam`, `absorb_scale` (из `water_wave_params`) |
+| `extra` | резерв |
+
+* **Нормали/волны.** `water_normal` 3 прокрутки: два X-Ray тапа (tile 1.0/1.1,
+  amp 0.15/0.55) + мелкий третий тап той же карты (tile 2.7, свой ход —
+  заменяет вторую карту `water_dudv`, отдельный DDS не грузится) + 3
+  аналитические капиллярные волны (синусы по world XZ с дисперсией
+  `w = sqrt(g*k)`: λ = 1.30 / 0.57 / 0.21 м, повороты +15° / −55° / +100° от
+  направления ветра). Амплитуда/шероховатость от ветра и дождя:
+  `wind_speed = wind_velocity + 1.5 + 8*rain`, `amplitude = clamp(0.18 + 0.028*wind_speed,
+  0.18..1.1)`, `roughness = clamp(0.12 + 0.03*wind_speed + 0.25*rain, 0..1)`,
+  `foam = clamp(0.8*clamp((wind−9)/14,0..1) + 0.9*rain, 0..1)`; направление ветра —
+  `wind_direction` в градусах (`cos/sin`), при штиле фиксированное `(0.8, 0.6)`.
+  Капиллярный градиент добавляется в нормаль в мире (проекция на плоскость), TBN
+  по-прежнему из производных. Рябь от дождя (`0.25*rain`) и мелкая «дождевая
+  сыпь» (0.04*rain) добавляются к нормали.
+* **Френель по Шлику:** `F = F0 + (1−F0)*(1−cosθ)^5`, `F0 = 0.02`; отражение неба
+  (атлас/градиент) умножается на `refl_weight = F*(1 − 0.55*roughness)` — сильная
+  рябь гасит зеркальность.
+* **Солнечный блик:** нормированный Blinn-Phong `pow(N·H, shininess)*(shininess+8)/8π`,
+  `shininess = mix(900, 40, roughness)`, цвет `sun_color * sun_intensity`, гаснет при
+  заходе (`smoothstep(-0.02, 0.06, sun_dir.y)`) и ночью (по `sun_intensity`).
+* **Глубина/кромка (soft water).** Сэмплируется линейная глубина сцены →
+  `thickness = clamp(scene_depth − frag_depth, 0..60 м)`; поглощение
+  `absorb = vec3(0.55, 0.16, 0.11) * absorb_scale` (красный быстрее — мелко
+  бирюзово, глубоко тёмно-сине-зелёно), непрозрачность тела
+  `depth_t = 1 − exp(−0.55*thickness*absorb_scale)`, shore-fade
+  `smoothstep(0, 0.09 м, thickness)` в альфе; пена — тонкая полоса мелководья
+  (`smoothstep(0.015..0.06) * (1 − smoothstep(0.20..0.55))`), «барашки» от ветра
+  (`foam`) и дождевые пятна (`rain`). Туман `1 − exp(−density*depth)`, альфа
+  `(1−fog)^2`. При `water_intensity` из погоды (ключ `water_intensity`, дефолт
+  1.0; есть в `weather_arena`) масштабируется поглощение (clamp 0.05..4).
+* **Depth-copy (почему нужен пасс).** Глубину нельзя сэмплировать, пока она
+  attachment; в deferred это persistent G-buffer depth, но в forward Scene-пасс
+  один. Решение: один полноэкранный пасс `WaterDepth` (`water_depth_copy_wgsl`)
+  читает `Depth32Float` (`textureLoad`, bind-тип `Texture2DDepth`) и пишет
+  линейную view-глубину в метрах в per-view `R32Float` текстуру (bind-тип
+  `Texture2DUnfilterable`, `textureLoad` в water-шейдере, новый формат
+  `Format::R32Float` в RHI). В forward для `high` scene depth — persistent
+  per-view `Depth32Float` (sampleable), поэтому Scene-пасс пишет depth (`Store`),
+  затем `WaterDepth`, затем отдельный пасс `Water` только с water-диапазонами
+  (color `Load`, depth `Load`, без записи). В deferred `WaterDepth` идёт после
+  `Sky`, вода рисуется в `Transparent` (bind-группа 3 water-пайплайна включает
+  `depth_tex` на binding 5). Стоимость (замер 1280×720, RTX 5070, `--profile metrics`,
+  `factory --play --shadows`): forward — `WaterDepth` 0.0088 мс + `Water` 0.0041 мс
+  на Primary (+0.003–0.004 мс на малых видах), ΣGPU 1.0015 vs 0.9730 мс у `xray`
+  (+0.028 мс); deferred — `WaterDepth` 0.0075 мс, ΣGPU 0.9554 vs 0.9350 мс
+  (+0.020 мс); `cpu render/frame` в пределах шума (0.995 vs 0.970–1.005 мс).
+  Аллокаций CPU на кадр в water-пути нет: `WaterUniform` пишется со стековым
+  scratch, все bind-группы/таргеты создаются один раз при `set_water_mode(High)`
+  (`ensure_water_high_ready` на обычном кадре — no-op). Память: 3 вида ×
+  (R32Float copy + forward `Depth32Float`) = 8.25 МБ (`Renderer::water_high_bytes`),
+  в deferred forward depth не аллоцируется.
+* **Флаги/API:** `Renderer::set_water_mode(WaterMode)`, `water_mode()`,
+  `water_high_active()`, `set_water_intensity(f32)`; в CLI `--water <xray|high>`,
+  `--water-quality`, `--water-mode`; `WaterMode::parse`. Старый `water_wgsl`/
+  `water_pipeline` сохранён.
+
+Отложено для воды: SSR/рефракция (distort-копия кадра), FFT-спектр волн,
+загрузка `water_dudv.dds` отдельной картой, `.seq`-анимация `water_normal`,
+подповерхностное рассеяние, пена из `water_foam` текстуры.
 
 ### 6.4 Дождь
 
@@ -381,6 +459,8 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--weather-hour HH` | час секции погоды 0..=23 (12) |
 | `--clouds` / `--no-clouds` | слой облаков погоды (по умолчанию on) |
 | `--water` / `--no-water` | шейдер воды для `effects\water` (по умолчанию on) |
+| `--water <xray\|high>` (`--water-quality`, `--water-mode`) | режим воды: `xray` (по умолчанию, порт Wave 20B) / `high` (GWE water v2); голый `--water` = включить в текущем режиме; `low` = `xray` |
+| `--camera X,Y,Z,YAW,PITCH` | свободная камера для всех видов (метры / градусы, yaw 0 = +Z; после орбиты/игрока, `--play`/`--sim` не ломает) |
 | `--rain` / `--no-rain` | штрихи дождя по `rain_density` (по умолчанию on) |
 | `--rpreset <name>` | `minimum\|low\|default\|high\|extreme\|gw_competitive` |
 | `--rspec <file>` | явный файл пресета |
@@ -517,5 +597,7 @@ NPC), PSNR 53.2 dB.
   MSAA, bloom/luminance, DOF/distortion/gasmask/nightvision, TSM, 3D-флюид, мягкая вода и
   distort-копия, пена, `.seq`-анимации, молнии/флэйры/частицы, снег, интерполяция погоды по
   часам и маршруты `environment.ltx`.
+  Мягкая вода (глубина/кромка/пена) есть только в собственной воде `--water high`
+  (§6.3), в `xray`-порту её по-прежнему нет.
 * Deferred-lite не быстрее forward на текущих тестовых сценах (см. §9) — выигрыш ожидается
   на сценах с большим числом перекрытий (overdraw) и тяжёлым фрагментным шейдингом.

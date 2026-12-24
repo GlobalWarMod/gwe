@@ -290,6 +290,9 @@ pub enum Format {
     Bgra8UnormSrgb,
     R8Unorm,
     Rgba16Float,
+    /// Single-channel 32-bit float (`R32Float`): linear depth copy of the
+    /// water soft-depth pass (`textureLoad` only, unfilterable).
+    R32Float,
     Depth16Unorm,
     Depth24Plus,
     Depth32Float,
@@ -351,7 +354,11 @@ impl Format {
     /// [`Format::level_size`] for those).
     pub fn bytes_per_pixel(self) -> u32 {
         match self {
-            Format::Rgba8Unorm | Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb => 4,
+            Format::R32Float => 4,
+            Format::Rgba8Unorm
+            | Format::Rgba8UnormSrgb
+            | Format::Bgra8Unorm
+            | Format::Bgra8UnormSrgb => 4,
             Format::R8Unorm => 1,
             Format::Rgba16Float => 8,
             Format::Depth16Unorm => 2,
@@ -785,6 +792,9 @@ pub enum BindingType {
     UniformBuffer,
     StorageBufferReadOnly,
     Texture2D,
+    /// `texture_2d<f32>` with an **unfilterable** float sample type (e.g.
+    /// `R32Float`): bound for `textureLoad` only, no filtering sampler.
+    Texture2DUnfilterable,
     /// Depth texture sampled as `texture_depth_2d` (`textureLoad` in WGSL;
     /// depth formats are not filterable, so no filtering sampler applies).
     Texture2DDepth,

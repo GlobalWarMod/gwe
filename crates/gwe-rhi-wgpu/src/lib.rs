@@ -34,6 +34,7 @@ fn to_wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
         rhi::Format::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8UnormSrgb,
         rhi::Format::R8Unorm => wgpu::TextureFormat::R8Unorm,
         rhi::Format::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+        rhi::Format::R32Float => wgpu::TextureFormat::R32Float,
         rhi::Format::Depth16Unorm => wgpu::TextureFormat::Depth16Unorm,
         rhi::Format::Depth24Plus => wgpu::TextureFormat::Depth24Plus,
         rhi::Format::Depth32Float => wgpu::TextureFormat::Depth32Float,
@@ -56,6 +57,7 @@ fn from_wgpu_format(f: wgpu::TextureFormat) -> Option<rhi::Format> {
         wgpu::TextureFormat::Bgra8UnormSrgb => rhi::Format::Bgra8UnormSrgb,
         wgpu::TextureFormat::R8Unorm => rhi::Format::R8Unorm,
         wgpu::TextureFormat::Rgba16Float => rhi::Format::Rgba16Float,
+        wgpu::TextureFormat::R32Float => rhi::Format::R32Float,
         wgpu::TextureFormat::Depth16Unorm => rhi::Format::Depth16Unorm,
         wgpu::TextureFormat::Depth24Plus => rhi::Format::Depth24Plus,
         wgpu::TextureFormat::Depth32Float => rhi::Format::Depth32Float,
@@ -625,6 +627,11 @@ impl Device for WgpuDevice {
                     },
                     rhi::BindingType::Texture2D => wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    rhi::BindingType::Texture2DUnfilterable => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },

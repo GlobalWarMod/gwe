@@ -238,6 +238,9 @@ pub struct Weather {
     pub wind_velocity: f32,
     /// `wind_direction` in degrees as written in the file.
     pub wind_direction: f32,
+    /// `water_intensity` (default `1.0`): absorption scale of the `high`
+    /// water shader (missing key keeps the default).
+    pub water_intensity: f32,
 }
 
 /// Parses an X-Ray float (`1`, `0.5`, `5.f`) and returns `None` for junk.
@@ -405,6 +408,11 @@ impl Weather {
                 .unwrap_or([1.0, 1.0, 1.0]),
             wind_velocity: clean(get("wind_velocity").and_then(parse_f32)),
             wind_direction: clean(get("wind_direction").and_then(parse_f32)),
+            water_intensity: get("water_intensity")
+                .and_then(parse_f32)
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 4.0))
+                .unwrap_or(1.0),
         })
     }
 

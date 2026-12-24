@@ -14,6 +14,7 @@ pub mod skinned;
 pub mod sky;
 pub mod ui;
 pub mod view;
+pub mod water;
 pub mod world;
 
 pub use environment::Environment;
@@ -51,6 +52,12 @@ pub use world::{
 };
 pub use ui::{
     UiBatch, UiClip, UiDrawCmd, UiFrame, UiVertex, UI_MODE_SDF, UI_VERTEX_FLOATS, UI_VERTEX_STRIDE,
+};
+pub use water::{
+    fresnel_schlick, water_depth_copy_wgsl, water_depth_opacity, water_high_wgsl,
+    water_shoreline_fade, water_transmittance, water_wave_params, WaterMode, WaterWaveParams,
+    WATER_ABSORPTION_RGB, WATER_DEPTH_UNIFORM_BYTES, WATER_F0, WATER_UNIFORM_BYTES,
+    WATER_UNIFORM_FLOATS,
 };
 pub use skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
