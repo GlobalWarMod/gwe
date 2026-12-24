@@ -13,7 +13,7 @@ use gwe_rhi::{
     ColorAttachment, ColorTargetState, CommandEncoder, CompareFunction, CullMode, DepthAttachment,
     DepthStencilDesc, Device, Format, FragmentState, GpuTimers, GpuTimingFrame, IndexFormat,
     LoadOpColor, LoadOpDepth, PipelineDesc, PrimitiveDesc, RenderPassDesc, RenderPassEncoder,
-    RenderPipeline as Pipeline, RhiError, Sampler, SamplerDesc, Shader, ShaderDesc, ShaderSource,
+    RenderPipeline as Pipeline, RhiError, Sampler, SamplerDesc, Shader, ShaderDesc,
     ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureMipData, TextureResource,
     TextureUsage, TextureView,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
@@ -35,12 +35,8 @@ use crate::shadow::{
     TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
     SHADOW_UNIFORM_BYTES,
 };
-use crate::shaders::{
-    lighting_wgsl, rain_wgsl, scene_gbuffer_wgsl, scene_wgsl_for, shadow_skinned_batch_wgsl,
-    shadow_skinned_wgsl, skinned_batch_gbuffer_wgsl, skinned_batch_wgsl_for, skinned_gbuffer_wgsl,
-    skinned_wgsl_for, sky_wgsl, water_wgsl, world_gbuffer_wgsl, world_wgsl_for, LIGHT_UNIFORM_BYTES,
-    QUAD_WGSL, SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL, WATER_UNIFORM_BYTES,
-};
+use crate::shader_files::{shader_source, VARS_NONE, VARS_SHADOW_1, VARS_SHADOW_2, VARS_SKY};
+use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
 use crate::sky::{pack_sky_uniform_ex, SkySettings, SKY_UNIFORM_BYTES};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
@@ -48,8 +44,7 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::water::{
-    water_depth_copy_wgsl, water_high_wgsl, water_wave_params, WaterMode,
-    WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
+    water_wave_params, WaterMode, WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
 };
 use crate::world::{
     MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh, WorldStats,
@@ -1053,6 +1048,8 @@ pub struct Renderer {
     sky_cube_bound: bool,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
+    /// Last time the Vulkan `PipelineCache` blob was persisted to disk.
+    last_pipeline_cache_save: std::time::Instant,
 
     // --- clouds (wave 21, `clouds.rs`) --------------------------------------
     /// Cloud noise tile + per-view `CloudUniform` buffers.
@@ -1343,6 +1340,17 @@ impl Renderer {
     /// Creates all shared resources, pipelines, per-view targets and per-view
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
+        crate::shader_cache::reset_stats();
+        // Feed the persisted Vulkan pipeline cache (if any) before any
+        // pipeline is created so the driver can reuse compiled PSOs.
+        let pipeline_cache_blob =
+            crate::shader_files::pipeline_cache_path().and_then(|p| std::fs::read(p).ok());
+        if device.set_pipeline_cache(pipeline_cache_blob.as_deref()) {
+            log::debug!(
+                "renderer: pipeline cache installed ({} bytes)",
+                pipeline_cache_blob.as_ref().map(|b| b.len()).unwrap_or(0)
+            );
+        }
         let primary_size = (config.width.max(1), config.height.max(1));
         let hdr = config.hdr;
         let scene_color_format = if hdr {
@@ -1740,55 +1748,55 @@ impl Renderer {
         // --- shaders --------------------------------------------------------
         let scene_shader: Shader = device.create_shader(&ShaderDesc {
             label: "scene.wgsl".to_string(),
-            source: ShaderSource::Wgsl(scene_wgsl_for(hdr)),
+            source: shader_source(device.as_ref(), "scene.wgsl", hdr, VARS_SHADOW_1)?,
         })?;
         let quad_shader = device.create_shader(&ShaderDesc {
             label: "quad.wgsl".to_string(),
-            source: ShaderSource::Wgsl(QUAD_WGSL.to_string()),
+            source: shader_source(device.as_ref(), "quad.wgsl", false, VARS_NONE)?,
         })?;
         let skin_shader = device.create_shader(&ShaderDesc {
             label: "skinned.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_wgsl_for(hdr)),
+            source: shader_source(device.as_ref(), "skinned.wgsl", hdr, VARS_SHADOW_2)?,
         })?;
         let world_shader = device.create_shader(&ShaderDesc {
             label: "world.wgsl".to_string(),
-            source: ShaderSource::Wgsl(world_wgsl_for(hdr)),
+            source: shader_source(device.as_ref(), "world.wgsl", hdr, VARS_SHADOW_2)?,
         })?;
         let skin_batch_shader = device.create_shader(&ShaderDesc {
             label: "skinned-batch.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_batch_wgsl_for(hdr)),
+            source: shader_source(device.as_ref(), "skinned_batch.wgsl", hdr, VARS_SHADOW_2)?,
         })?;
         let ui_shader = device.create_shader(&ShaderDesc {
             label: "ui.wgsl".to_string(),
-            source: ShaderSource::Wgsl(UI_WGSL.to_string()),
+            source: shader_source(device.as_ref(), "ui.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_shader = device.create_shader(&ShaderDesc {
             label: "shadow.wgsl".to_string(),
-            source: ShaderSource::Wgsl(SHADOW_WGSL.to_string()),
+            source: shader_source(device.as_ref(), "shadow.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_shader = device.create_shader(&ShaderDesc {
             label: "shadow-skinned.wgsl".to_string(),
-            source: ShaderSource::Wgsl(shadow_skinned_wgsl()),
+            source: shader_source(device.as_ref(), "shadow_skinned.wgsl", false, VARS_NONE)?,
         })?;
         let shadow_skin_batch_shader = device.create_shader(&ShaderDesc {
             label: "shadow-skinned-batch.wgsl".to_string(),
-            source: ShaderSource::Wgsl(shadow_skinned_batch_wgsl()),
+            source: shader_source(device.as_ref(), "shadow_skinned_batch.wgsl", false, VARS_NONE)?,
         })?;
         let sky_shader = device.create_shader(&ShaderDesc {
             label: "sky.wgsl".to_string(),
-            source: ShaderSource::Wgsl(sky_wgsl(hdr)),
+            source: shader_source(device.as_ref(), "sky.wgsl", hdr, VARS_SKY)?,
         })?;
         let water_shader = device.create_shader(&ShaderDesc {
             label: "water.wgsl".to_string(),
-            source: ShaderSource::Wgsl(water_wgsl(hdr)),
+            source: shader_source(device.as_ref(), "water_xray.wgsl", hdr, VARS_NONE)?,
         })?;
         let rain_shader = device.create_shader(&ShaderDesc {
             label: "rain.wgsl".to_string(),
-            source: ShaderSource::Wgsl(rain_wgsl()),
+            source: shader_source(device.as_ref(), "rain.wgsl", false, VARS_NONE)?,
         })?;
         let tonemap_quad_shader = device.create_shader(&ShaderDesc {
             label: "tonemap-quad.wgsl".to_string(),
-            source: ShaderSource::Wgsl(TONEMAP_QUAD_WGSL.to_string()),
+            source: shader_source(device.as_ref(), "tonemap_quad.wgsl", false, VARS_NONE)?,
         })?;
 
         // --- scene pipeline -------------------------------------------------
@@ -3243,6 +3251,7 @@ impl Renderer {
             pool: TransientPool::new(),
         sky_cube_bound: false,
         clouds_bound: false,
+        last_pipeline_cache_save: std::time::Instant::now(),
         clouds_gpu: CloudsGpu {
             noise: clouds_noise,
             uniforms: clouds_uniforms,
@@ -3283,6 +3292,10 @@ impl Renderer {
             gpu_lag,
         };
         me.rebuild_gpu_slots();
+        me.last_pipeline_cache_save = std::time::Instant::now();
+        me.persist_pipeline_cache();
+        let blob = me.device.pipeline_cache_data().map(|b| b.len()).unwrap_or(0);
+        log::info!("renderer: {}", crate::shader_cache::stats_line(blob));
         Ok(me)
     }
 
@@ -4635,11 +4648,11 @@ impl Renderer {
         // --- shaders -------------------------------------------------------
         let water_shader = device.create_shader(&ShaderDesc {
             label: "water-high.wgsl".to_string(),
-            source: ShaderSource::Wgsl(water_high_wgsl(self.hdr)),
+            source: shader_source(device.as_ref(), "water_high.wgsl", self.hdr, VARS_NONE)?,
         })?;
         let depth_shader = device.create_shader(&ShaderDesc {
             label: "water-depth-copy.wgsl".to_string(),
-            source: ShaderSource::Wgsl(water_depth_copy_wgsl()),
+            source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, VARS_NONE)?,
         })?;
         // --- group 3 layout (same 5 slots + the depth copy) ----------------
         let layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -5227,23 +5240,23 @@ impl Renderer {
         // --- shaders -------------------------------------------------------
         let world_shader = device.create_shader(&ShaderDesc {
             label: "world-gbuffer.wgsl".to_string(),
-            source: ShaderSource::Wgsl(world_gbuffer_wgsl()),
+            source: shader_source(device.as_ref(), "world_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let scene_shader = device.create_shader(&ShaderDesc {
             label: "scene-gbuffer.wgsl".to_string(),
-            source: ShaderSource::Wgsl(scene_gbuffer_wgsl()),
+            source: shader_source(device.as_ref(), "scene_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let skin_shader = device.create_shader(&ShaderDesc {
             label: "skinned-gbuffer.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_gbuffer_wgsl()),
+            source: shader_source(device.as_ref(), "skinned_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let skin_batch_shader = device.create_shader(&ShaderDesc {
             label: "skinned-batch-gbuffer.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_batch_gbuffer_wgsl()),
+            source: shader_source(device.as_ref(), "skinned_batch_gbuffer.wgsl", false, VARS_NONE)?,
         })?;
         let lighting_shader = device.create_shader(&ShaderDesc {
             label: "lighting.wgsl".to_string(),
-            source: ShaderSource::Wgsl(lighting_wgsl(self.hdr)),
+            source: shader_source(device.as_ref(), "lighting.wgsl", self.hdr, VARS_SHADOW_1)?,
         })?;
         // --- lighting group 0 layout ----------------------------------------
         let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -5720,6 +5733,36 @@ impl Renderer {
         Ok(())
     }
 
+    /// Persists the Vulkan `PipelineCache` blob into the shader cache
+    /// directory (atomic replace through a `.tmp` file).
+    fn persist_pipeline_cache(&self) {
+        let Some(path) = crate::shader_files::pipeline_cache_path() else {
+            return;
+        };
+        let Some(blob) = self.device.pipeline_cache_data() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, &blob).is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::write(&path, &blob);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    /// Flushes the pipeline cache blob at most every 30 seconds.
+    fn maybe_persist_pipeline_cache(&mut self) {
+        if self.last_pipeline_cache_save.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        self.last_pipeline_cache_save = std::time::Instant::now();
+        self.persist_pipeline_cache();
+    }
+
     /// Rebuilds the GPU timestamp slot table for the current settings
     /// (shadow passes add `cascades` marks per view before the scene; the
     /// deferred pipeline splits the scene into GBuffer / Lighting / Sky /
@@ -6088,6 +6131,7 @@ impl Renderer {
         let _zframe = gwe_profiler::zone!("render/frame");
         let frame_start = Instant::now();
         let frame_index = self.frame_index;
+        self.maybe_persist_pipeline_cache();
         self.frame_index += 1;
         // Wave 20B: upload the shared water uniform and this frame's CPU rain
         // streak vertices before the views are encoded (both are view
@@ -7985,6 +8029,13 @@ impl Renderer {
     }
 }
 
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.persist_pipeline_cache();
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8701,6 +8752,100 @@ mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    /// External shader files + compilation cache, end to end on the real
+    /// device: the cold run compiles every shader to SPIR-V (cache misses)
+    /// and persists `pipeline_cache.bin`; the warm run with the same device
+    /// and cache directory serves all shaders from the SPIR-V cache.
+    #[test]
+    fn shader_cache_cold_populates_and_warm_run_hits() {
+        let _gpu = gpu_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "gwe-shader-cache-gpu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let opts = crate::shader_files::ShaderFileOptions {
+            dir: None,
+            cache: true,
+            cache_clear: false,
+            sync: true,
+        };
+        crate::shader_files::init_shader_files(Some(&root), &opts).unwrap();
+        let config = || RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        };
+        let Some(device) = test_device() else {
+            crate::shader_files::init_shader_files(
+                None,
+                &crate::shader_files::ShaderFileOptions::default(),
+            )
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+
+        let t0 = std::time::Instant::now();
+        let cold = Renderer::new(device.clone(), config()).expect("cold renderer");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (hits_cold, misses_cold, bytes_cold) = crate::shader_cache::stats();
+        assert_eq!(hits_cold, 0, "cold run must not hit the shader cache");
+        assert!(
+            misses_cold >= 13,
+            "cold run must compile the startup shaders, got {misses_cold}"
+        );
+        assert!(bytes_cold > 0);
+        // The canonical files were synced into the game root.
+        let game_dir = root.join(crate::shader_files::SHADER_SUBDIR);
+        assert!(game_dir.join("world.wgsl").is_file());
+        assert!(game_dir.join("tonemap_finish.wgsl").is_file());
+        // The SPIR-V entries are on disk.
+        let cache_dir = root.join(crate::shader_files::CACHE_SUBDIR);
+        let spv_files = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("spv"))
+            .count();
+        assert_eq!(spv_files as u64, misses_cold, "one .spv per compiled shader");
+        drop(cold);
+        // Renderer::drop persists the Vulkan pipeline cache blob.
+        let pc_path = cache_dir.join("pipeline_cache.bin");
+        let pc_len = std::fs::metadata(&pc_path).map(|m| m.len()).unwrap_or(0);
+        log::info!(
+            "shader cache test: cold {cold_ms:.1} ms, {misses_cold} misses, {bytes_cold} SPIR-V bytes, pipeline cache blob {pc_len} bytes"
+        );
+        assert!(pc_len > 0, "pipeline_cache.bin must be written on shutdown");
+
+        let t1 = std::time::Instant::now();
+        let warm = Renderer::new(device.clone(), config()).expect("warm renderer");
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let (hits_warm, misses_warm, _) = crate::shader_cache::stats();
+        log::info!(
+            "shader cache test: warm {warm_ms:.1} ms, {hits_warm} hits, {misses_warm} misses"
+        );
+        eprintln!(
+            "shader cache timing: cold {cold_ms:.1} ms ({misses_cold} misses, {bytes_cold} SPIR-V bytes, pipeline blob {pc_len} B) vs warm {warm_ms:.1} ms ({hits_warm} hits, {misses_warm} misses)"
+        );
+        assert_eq!(misses_warm, 0, "warm run must rebuild nothing");
+        assert!(
+            hits_warm >= 13,
+            "warm run must serve all startup shaders from cache, got {hits_warm}"
+        );
+        drop(warm);
+
+        crate::shader_files::init_shader_files(
+            None,
+            &crate::shader_files::ShaderFileOptions::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping runs in

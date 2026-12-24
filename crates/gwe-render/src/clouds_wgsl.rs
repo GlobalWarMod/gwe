@@ -1,169 +1,30 @@
-//! Cloud WGSL snippets and their tests (`plans/38-clouds-and-weather.md`
-//! §1.1, §1.4, §1.5): the shared `CloudUniform` layout + density math, the
-//! sky-pass compositing [`cloud_sky_wgsl`] and the ground shadow
-//! [`cloud_shadow_wgsl`] appended to the shared shadow block.
+//! Cloud WGSL snippets (`plans/38-clouds-and-weather.md` §1.1, §1.4, §1.5):
+//! the shared `CloudUniform` layout + density math (`clouds_common.wgsl`),
+//! the sky-pass compositing [`cloud_sky_wgsl`] (`cloud_sky.wgsl`) and the
+//! ground shadow [`cloud_shadow_wgsl`] (`cloud_shadow.wgsl`) appended to the
+//! shared shadow block. All of it lives in `gwe/shaders/gwe/*.wgsl` and is
+//! loaded through [`crate::shader_files`].
 
-// ---------------------------------------------------------------------------
-// WGSL
-// ---------------------------------------------------------------------------
+use std::sync::LazyLock;
+
+use crate::shader_files::load_shader;
 
 /// Shared cloud WGSL: the `CloudUniform` layout, the layer UV / swirl math
 /// and the density functions (no bindings — declared by the callers).
-pub const CLOUD_COMMON_WGSL: &str = r#"
-struct CloudLayer {
-    geom: vec4<f32>,
-    dens: vec4<f32>,
-    col: vec4<f32>,
-};
-struct CloudUniform {
-    params: vec4<f32>,
-    shape: vec4<f32>,
-    wind: vec4<f32>,
-    tint: vec4<f32>,
-    shadow: vec4<f32>,
-    layers: array<CloudLayer, 3>,
-};
+pub static CLOUD_COMMON_WGSL: LazyLock<String> =
+    LazyLock::new(|| load_shader("clouds_common.wgsl", false, &[]));
 
-fn cloud_wind_dir(cl: CloudUniform) -> vec2<f32> {
-    let len = length(cl.wind.xy);
-    return select(vec2<f32>(1.0, 0.0), cl.wind.xy / max(len, 1e-5), len > 1e-5);
-}
-
-// World-projected, wind-drifted, wind-stretched layer UV (tile units). The
-// drift is subtracted in world metres, so a lower layer (bigger `geom.w`)
-// scrolls visibly faster than a high one.
-fn cloud_layer_uv(cl: CloudUniform, layer: CloudLayer, pos: vec2<f32>) -> vec2<f32> {
-    let wd = cloud_wind_dir(cl);
-    let perp = vec2<f32>(-wd.y, wd.x);
-    let sc = max(layer.geom.y * max(cl.shape.x, 0.05), 1.0);
-    let drift = wd * (cl.wind.z * cl.wind.w * layer.geom.w);
-    let q = (pos - drift) / sc;
-    let local = vec2<f32>(dot(q, wd), dot(q, perp));
-    return vec2<f32>(local.x / max(layer.geom.z, 1.0), local.y);
-}
-
-// Cyclone swirl: rotates the sample position around a slowly drifting centre.
-fn cloud_swirl_pos(cl: CloudUniform, layer: CloudLayer, pos: vec2<f32>) -> vec2<f32> {
-    let s = layer.dens.w;
-    if (s <= 0.001) {
-        return pos;
-    }
-    let sc = max(layer.geom.y * max(cl.shape.x, 0.05), 1.0);
-    let centre = cloud_wind_dir(cl) * (cl.wind.z * cl.wind.w * 0.35);
-    let d = (pos - centre) / sc;
-    let ang = s * 1.7 / (length(d) + 0.35);
-    let c = cos(ang);
-    let sn = sin(ang);
-    let rot = vec2<f32>(d.x * c - d.y * sn, d.x * sn + d.y * c);
-    return centre + rot * sc;
-}
-
-// Noise channel of a tap: `col.w` = 0 smooth FBM (G), 1 puffy domes (R),
-// 2 ridged cirrus (A).
-fn cloud_channel(v: vec4<f32>, ch: f32) -> f32 {
-    var d = v.g;
-    if (ch > 0.5) {
-        d = select(d, v.r, ch < 1.5);
-        d = select(d, v.a, ch > 1.5);
-    }
-    return d;
-}
-
-// Second octave UV: own tile + a slow perpendicular drift (shape evolution).
-fn cloud_octave_uv(cl: CloudUniform, uv: vec2<f32>) -> vec2<f32> {
-    let wd = cloud_wind_dir(cl);
-    let perp = vec2<f32>(-wd.y, wd.x);
-    return uv * 2.17 + perp * (cl.wind.w * 0.021) + vec2<f32>(0.37, 0.61);
-}
-
-fn cloud_threshold(cl: CloudUniform, layer: CloudLayer, d: f32) -> f32 {
-    let cov = clamp(layer.dens.x * max(cl.shape.y, 0.0), 0.0, 1.0);
-    let thr = 1.0 - cov;
-    let sharp = max(layer.dens.z, 0.02);
-    return smoothstep(thr - sharp, thr + sharp, d);
-}
-
-// One-tap density (cloud shadow: 1 fetch per pixel).
-fn cloud_density_one(tex: texture_2d<f32>, samp: sampler, cl: CloudUniform, layer: CloudLayer, uv: vec2<f32>) -> f32 {
-    let v0 = textureSampleLevel(tex, samp, uv, 0.0);
-    return cloud_threshold(cl, layer, cloud_channel(v0, layer.col.w));
-}
-
-// Sky density: 1 octave at `low` quality, 2 octaves at `high`.
-fn cloud_density(tex: texture_2d<f32>, samp: sampler, cl: CloudUniform, layer: CloudLayer, uv: vec2<f32>) -> f32 {
-    let v0 = textureSampleLevel(tex, samp, uv, 0.0);
-    var d = cloud_channel(v0, layer.col.w);
-    if (cl.params.y > 0.5) {
-        let v1 = textureSampleLevel(tex, samp, cloud_octave_uv(cl, uv), 0.0);
-        d = mix(d, cloud_channel(v1, layer.col.w), 0.42);
-    }
-    return cloud_threshold(cl, layer, d);
-}
-"#;
-
-/// Sky-pass cloud compositing (plan §1.1, §1.4): intersects the view ray with
-/// every layer plane, evaluates the noise density + sun-side shading and
-/// returns the cloud colour (rgb) + coverage (a) of the whole stack.
-/// `uniform_binding` = binding of `clouds: CloudUniform` in group 0; the noise
-/// texture / repeat sampler are passed in from the sky shader's own bindings.
+/// Sky-pass cloud compositing: intersects the view ray with every layer plane,
+/// evaluates the noise density + sun-side shading and returns the cloud
+/// colour (rgb) + coverage (a) of the whole stack. `uniform_binding` = binding
+/// of `clouds: CloudUniform` in group 0; the noise texture / repeat sampler
+/// are passed in from the sky shader's own bindings.
 pub fn cloud_sky_wgsl(uniform_binding: u32) -> String {
-    format!(
-        r#"{CLOUD_COMMON_WGSL}
-@group(0) @binding({uniform_binding}) var<uniform> clouds: CloudUniform;
-
-fn cloud_sky(
-    dir: vec3<f32>,
-    sun: vec3<f32>,
-    cl: CloudUniform,
-    tex: texture_2d<f32>,
-    samp: sampler,
-    sun_color: vec3<f32>,
-    sun_intensity: f32,
-    ambient: vec3<f32>,
-    cam: vec3<f32>,
-) -> vec4<f32> {{
-    var col = vec3<f32>(0.0, 0.0, 0.0);
-    var alpha = 0.0;
-    let count = u32(clamp(cl.params.z, 0.0, 3.0));
-    let ey = max(dir.y, 0.04);
-    let wd = cloud_wind_dir(cl);
-    let perp = vec2<f32>(-wd.y, wd.x);
-    let sun_q = vec2<f32>(dot(sun.xz, wd), dot(sun.xz, perp));
-    for (var i = 0u; i < count; i = i + 1u) {{
-        let layer = cl.layers[i];
-        // Ray / plane intersection on the virtual layer altitude.
-        let alt = max(layer.geom.x, 40.0);
-        let t = max(alt - cam.y, alt * 0.25) / ey;
-        let pos = cloud_swirl_pos(cl, layer, cam.xz + dir.xz * t);
-        let uv = cloud_layer_uv(cl, layer, pos);
-        let d = cloud_density(tex, samp, cl, layer, uv);
-        if (d > 0.001) {{
-            // Sun-side tap: `d > d_sun` = the texel sits on the rim facing
-            // the sun (lit edge), `<` = the shaded body of the cloud.
-            let sun_uv = uv + vec2<f32>(sun_q.x / max(layer.geom.z, 1.0), sun_q.y)
-                * (0.13 / max(cl.shape.x, 0.05));
-            let v_sun = textureSampleLevel(tex, samp, sun_uv, 0.0);
-            let d_sun = cloud_channel(v_sun, layer.col.w);
-            let shade = clamp((d - d_sun) * 3.2 + 0.55, 0.0, 1.0);
-            let tint = layer.col.rgb * cl.tint.rgb;
-            let sun_lit = sun_color * (sun_intensity * (0.30 + 0.70 * shade));
-            let amb = ambient * (0.75 + 0.25 * shade);
-            var c = tint * (amb + sun_lit);
-            // Storm / nimbus darkening: bases darker, rims stay visible.
-            c = c * (1.0 - 0.5 * cl.tint.w * (1.0 - 0.45 * shade));
-            // Silver lining when looking towards the sun.
-            let cs = max(dot(dir, sun), 0.0);
-            c = c + sun_color * (pow(cs, 6.0) * 0.45 * sun_intensity * shade);
-            // Dissolve into the horizon haze.
-            let hfade = mix(1.0, smoothstep(0.0, 0.20, dir.y), clamp(cl.params.w, 0.0, 1.0));
-            let a = clamp(d * layer.dens.y * cl.shape.z * hfade, 0.0, 1.0);
-            col = col + c * (a * (1.0 - alpha));
-            alpha = alpha + a * (1.0 - alpha);
-        }}
-    }}
-    return vec4<f32>(col / max(alpha, 1e-4), alpha);
-}}
-"#
+    let binding = uniform_binding.to_string();
+    load_shader(
+        "cloud_sky.wgsl",
+        false,
+        &[("group", "0"), ("cloud_binding", &binding)],
     )
 }
 
@@ -173,47 +34,21 @@ fn cloud_sky(
 /// Off (`shadow.x == 0`) and at night (`env.sun_dir.w == 0`) the factor is
 /// exactly `1.0` and no noise is fetched.
 pub fn cloud_shadow_wgsl(group: u32, uniform_binding: u32) -> String {
-    format!(
-        r#"{CLOUD_COMMON_WGSL}
-@group({group}) @binding({uniform_binding}) var<uniform> clouds: CloudUniform;
-@group({group}) @binding({tex_binding}) var cloud_noise_tex: texture_2d<f32>;
-@group({group}) @binding({samp_binding}) var cloud_noise_sampler: sampler;
-
-// The cloud shadow strength: profile strength scaled by the sun intensity
-// (`0` at night → no shadow, no noise fetch).
-fn cloud_shadow(strength: f32, sun_intensity: f32) -> f32 {{
-    return max(strength, 0.0) * clamp(sun_intensity, 0.0, 1.0);
-}}
-
-// Sun visibility of the cloud deck at `world_pos` (`1.0` = full sun):
-// projects the point along the sun ray onto the lowest cloud layer and
-// returns `1 - strength * smoothstep(lo, hi, density)`.
-fn cloud_shadow_factor(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {{
-    let strength = cloud_shadow(clouds.shadow.x, env.sun_dir.w);
-    let count = u32(clamp(clouds.params.z, 0.0, 3.0));
-    if (strength <= 1e-4 || count == 0u) {{
-        return 1.0;
-    }}
-    let layer = clouds.layers[count - 1u];
-    let alt = max(layer.geom.x, 40.0);
-    let t = (alt + 30.0 - world_pos.y) / max(sun_dir.y, 0.12);
-    let pos = world_pos.xz + sun_dir.xz * max(t, 0.0);
-    let uv = cloud_layer_uv(clouds, layer, pos);
-    var d = cloud_density_one(cloud_noise_tex, cloud_noise_sampler, clouds, layer, uv);
-    if (clouds.shadow.w > 0.5) {{
-        // Soft edge (rain / storm): average a second, shifted tap.
-        let d2 = cloud_density_one(cloud_noise_tex, cloud_noise_sampler, clouds, layer, uv + vec2<f32>(0.31, 0.17));
-        d = 0.5 * (d + d2);
-    }}
-    let occ = smoothstep(clouds.shadow.y, clouds.shadow.z, d);
-    return clamp(1.0 - strength * occ, 0.0, 1.0);
-}}
-"#,
-        tex_binding = uniform_binding + 1,
-        samp_binding = uniform_binding + 2,
+    let group = group.to_string();
+    let binding = uniform_binding.to_string();
+    let tex = (uniform_binding + 1).to_string();
+    let samp = (uniform_binding + 2).to_string();
+    load_shader(
+        "cloud_shadow.wgsl",
+        false,
+        &[
+            ("group", &group),
+            ("cloud_binding", &binding),
+            ("cloud_tex_binding", &tex),
+            ("cloud_samp_binding", &samp),
+        ],
     )
 }
-
 /// The strength used by `cloud_shadow_factor`: the profile strength scaled by
 /// the sun intensity (`0` at night → no shadow, no noise fetch).
 pub fn cloud_shadow_strength(strength: f32, sun_intensity: f32) -> f32 {

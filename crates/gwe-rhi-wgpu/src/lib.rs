@@ -350,6 +350,17 @@ impl RhiInstance for WgpuInstance {
         if bc_textures {
             required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
         }
+        // Raw SPIR-V input (shader compilation cache): passthrough shaders
+        // hand precompiled SPIR-V straight to Vulkan; pipeline caches persist
+        // the compiled PSOs across runs.
+        let passthrough_shaders = features.contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        if passthrough_shaders {
+            required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
+        let pipeline_cache_supported = features.contains(wgpu::Features::PIPELINE_CACHE);
+        if pipeline_cache_supported {
+            required_features |= wgpu::Features::PIPELINE_CACHE;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(desc.label.as_str()),
             required_features,
@@ -390,6 +401,9 @@ impl RhiInstance for WgpuInstance {
             adapter,
             info: adapter_info,
             caps,
+            passthrough_shaders,
+            pipeline_cache_supported,
+            pipeline_cache: std::sync::Mutex::new(None),
         }))
     }
 }
@@ -403,6 +417,9 @@ struct WgpuDevice {
     adapter: wgpu::Adapter,
     info: AdapterInfo,
     caps: Capabilities,
+    passthrough_shaders: bool,
+    pipeline_cache_supported: bool,
+    pipeline_cache: std::sync::Mutex<Option<wgpu::PipelineCache>>,
 }
 
 fn poll_device(device: &wgpu::Device, wait: bool) {
@@ -598,12 +615,73 @@ impl Device for WgpuDevice {
     }
 
     fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError> {
-        let ShaderSource::Wgsl(code) = &desc.source;
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(desc.label.as_str()),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(code.as_str())),
-        });
+        let module = match &desc.source {
+            ShaderSource::Wgsl(code) => self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(desc.label.as_str()),
+                    source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(code.as_str())),
+                }),
+            ShaderSource::SpirV { words, entry_points } => {
+                if self.passthrough_shaders {
+                    // Raw SPIR-V straight to Vulkan: no naga WGSL parsing, no
+                    // naga IR validation/regeneration (the SPIR-V came from
+                    // our own validated naga build and is checksummed).
+                    let eps: Vec<wgpu::PassthroughShaderEntryPoint<'_>> = entry_points
+                        .iter()
+                        .map(|name| wgpu::PassthroughShaderEntryPoint {
+                            name: std::borrow::Cow::Borrowed(name.as_str()),
+                            workgroup_size: (1, 1, 1),
+                        })
+                        .collect();
+                    let descriptor = wgpu::ShaderModuleDescriptorPassthrough {
+                        label: Some(desc.label.as_str()),
+                        entry_points: std::borrow::Cow::Owned(eps),
+                        spirv: Some(std::borrow::Cow::Borrowed(words.as_slice())),
+                        ..Default::default()
+                    };
+                    unsafe { self.device.create_shader_module_passthrough(descriptor) }
+                } else {
+                    // Backends without PASSTHROUGH_SHADERS: wgpu still accepts
+                    // SPIR-V input under the `spirv` feature.
+                    self.device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(desc.label.as_str()),
+                            source: wgpu::ShaderSource::SpirV(std::borrow::Cow::Borrowed(
+                                words.as_slice(),
+                            )),
+                        })
+                }
+            }
+        };
         Ok(Shader::new(WgpuShader(module)))
+    }
+
+    fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {
+        if !self.pipeline_cache_supported {
+            log::debug!("pipeline cache: adapter has no PIPELINE_CACHE feature");
+            return false;
+        }
+        let cache = unsafe {
+            self.device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("gwe-pipeline-cache"),
+                data: blob,
+                fallback: true,
+            })
+        };
+        *self
+            .pipeline_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cache);
+        true
+    }
+
+    fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|cache| cache.get_data())
     }
 
     fn create_bind_group_layout(
@@ -844,6 +922,13 @@ impl Device for WgpuDevice {
                 bias: wgpu::DepthBiasState::default(),
             });
 
+        // The backend pipeline cache (when installed via `set_pipeline_cache`)
+        // lets the driver reuse compiled PSOs across runs.
+        let pipeline_cache = self
+            .pipeline_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -876,7 +961,7 @@ impl Device for WgpuDevice {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: fragment_state,
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
         Ok(RenderPipeline::new(WgpuPipeline(pipeline)))
     }

@@ -1,0 +1,548 @@
+//! External WGSL shader files: search order, minimal preprocessor
+//! (`#include` + `#if hdr`) and the process-wide resolver.
+//!
+//! Canonical files live in the repository at `gwe/shaders/gwe/*.wgsl`; at
+//! runtime the engine reads `<root>/gamedata/shaders/gwe/*.wgsl` so mods and
+//! developers can edit the shaders without rebuilding. Search order:
+//! `--shader-dir` → `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/`
+//! → repository `shaders/gwe/`.
+//!
+//! The preprocessor understands only:
+//! * `#include "name.wgsl"` — recursive (cycle + depth checked);
+//! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
+//! * `{{name}}` template variables (bind group / binding numbers) passed by
+//!   the Rust builder.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use gwe_rhi::{Device, RhiError, ShaderSource};
+
+use crate::shader_cache;
+
+/// Maximum `#include` nesting depth.
+pub const MAX_INCLUDE_DEPTH: usize = 16;
+/// Working shader directory inside the game root.
+pub const SHADER_SUBDIR: &str = "gamedata/shaders/gwe";
+/// Compilation cache directory inside the game root.
+pub const CACHE_SUBDIR: &str = "appdata/shaders_cache/gwe";
+
+/// Template variables without shadow/cloud placeholders.
+pub const VARS_NONE: &[(&str, &str)] = &[];
+/// `sky.wgsl`: cloud stack uniform at group 0, binding 6.
+pub const VARS_SKY: &[(&str, &str)] = &[("group", "0"), ("cloud_binding", "6")];
+/// Shadow block in group 1 (scene + lighting shaders).
+pub const VARS_SHADOW_1: &[(&str, &str)] = &[
+    ("group", "1"),
+    ("cloud_binding", "5"),
+    ("cloud_tex_binding", "6"),
+    ("cloud_samp_binding", "7"),
+];
+/// Shadow block in group 2 (world / skinned / shadowed forward shaders).
+pub const VARS_SHADOW_2: &[(&str, &str)] = &[
+    ("group", "2"),
+    ("cloud_binding", "5"),
+    ("cloud_tex_binding", "6"),
+    ("cloud_samp_binding", "7"),
+];
+
+/// CLI / runtime options for the external shader files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderFileOptions {
+    /// `--shader-dir <path>`: extra directory searched first.
+    pub dir: Option<PathBuf>,
+    /// `--shader-cache on|off` (default `on`).
+    pub cache: bool,
+    /// `--shader-cache-clear`: wipe the cache directory before starting.
+    pub cache_clear: bool,
+    /// `--sync-shaders` / `--no-sync-shaders` (default `on`): copy canonical
+    /// files missing in `<root>/gamedata/shaders/gwe/`.
+    pub sync: bool,
+}
+
+impl Default for ShaderFileOptions {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            cache: true,
+            cache_clear: false,
+            sync: true,
+        }
+    }
+}
+
+impl ShaderFileOptions {
+    /// Parses the shader-related flags out of a CLI argument list; unknown
+    /// arguments are ignored. Accepts both `--flag value` and `--flag=value`.
+    pub fn from_args(args: &[String]) -> Result<Self, String> {
+        let mut opts = Self::default();
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            let (name, inline) = match arg.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (arg, None),
+            };
+            let mut take_value = |flag: &str| -> Result<String, String> {
+                if let Some(v) = inline.clone() {
+                    return Ok(v);
+                }
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("{flag} requires a value"))
+            };
+            match name {
+                "--shader-dir" => opts.dir = Some(PathBuf::from(take_value("--shader-dir")?)),
+                "--shader-cache" => {
+                    let value = take_value("--shader-cache")?;
+                    opts.cache = match value.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" | "yes" => true,
+                        "off" | "false" | "0" | "no" => false,
+                        other => {
+                            return Err(format!(
+                                "--shader-cache expects `on` or `off`, got `{other}`"
+                            ))
+                        }
+                    };
+                }
+                "--shader-cache-clear" => opts.cache_clear = true,
+                "--sync-shaders" => opts.sync = true,
+                "--no-sync-shaders" => opts.sync = false,
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(opts)
+    }
+}
+
+/// Canonical shader directory shipped with the engine source tree.
+pub fn canonical_shader_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/gwe")
+}
+
+/// Search directories in priority order.
+pub fn search_dirs(root: Option<&Path>, opts: &ShaderFileOptions) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = &opts.dir {
+        dirs.push(dir.clone());
+    }
+    if let Some(root) = root {
+        dirs.push(root.join(SHADER_SUBDIR));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("shaders/gwe"));
+        }
+    }
+    dirs.push(canonical_shader_dir());
+    dirs
+}
+
+/// Copies canonical `.wgsl` files that are missing from `game_dir`; existing
+/// files are never overwritten (the game root takes precedence). Returns the
+/// number of files copied.
+pub fn sync_shader_files(canonical: &Path, game_dir: &Path) -> std::io::Result<usize> {
+    if !canonical.is_dir() {
+        return Ok(0);
+    }
+    let mut names: Vec<PathBuf> = std::fs::read_dir(canonical)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wgsl"))
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(game_dir)?;
+    let mut copied = 0;
+    for src in names {
+        let dest = game_dir.join(src.file_name().unwrap_or_default());
+        if !dest.exists() {
+            std::fs::copy(&src, &dest)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Shader file resolver (search directories + cache location).
+#[derive(Debug)]
+pub struct ShaderResolver {
+    dirs: Vec<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    cache_enabled: bool,
+}
+
+impl ShaderResolver {
+    /// Builds a resolver for `root` (game data root) and `opts`. Performs the
+    /// canonical-file sync and `--shader-cache-clear` when configured.
+    pub fn new(root: Option<&Path>, opts: &ShaderFileOptions) -> Result<Self, String> {
+        let dirs = search_dirs(root, opts);
+        if opts.sync {
+            if let Some(root) = root {
+                let game_dir = root.join(SHADER_SUBDIR);
+                match sync_shader_files(&canonical_shader_dir(), &game_dir) {
+                    Ok(0) => {}
+                    Ok(n) => log::info!(
+                        "shaders: synced {n} canonical file(s) into {}",
+                        game_dir.display()
+                    ),
+                    Err(e) => log::warn!(
+                        "shaders: sync into {} failed: {e}",
+                        game_dir.display()
+                    ),
+                }
+            }
+        }
+        let cache_dir = root.map(|r| r.join(CACHE_SUBDIR));
+        if opts.cache_clear {
+            if let Some(dir) = &cache_dir {
+                if dir.exists() {
+                    std::fs::remove_dir_all(dir).map_err(|e| {
+                        format!("cannot clear shader cache {}: {e}", dir.display())
+                    })?;
+                    log::info!("shaders: cache cleared ({})", dir.display());
+                }
+            }
+        }
+        Ok(Self {
+            dirs,
+            cache_dir,
+            cache_enabled: opts.cache,
+            })
+    }
+
+    /// Cache directory when the game root is known.
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache_dir.as_deref()
+    }
+
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled
+    }
+
+    /// Finds a shader file by name in the search directories.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        self.dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+
+    /// Loads and preprocesses `file` (`hdr` selects the `#if hdr` branch).
+    pub fn load(&self, file: &str, hdr: bool, vars: &[(&str, &str)]) -> Result<String, String> {
+        let path = self.find(file).ok_or_else(|| {
+            let searched = self
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("shader file `{file}` not found (searched: {searched})")
+        })?;
+        let mut pp = Preprocessor {
+            dirs: &self.dirs,
+            hdr,
+            vars,
+            stack: Vec::new(),
+            out: String::new(),
+        };
+        pp.process_file(&path, file, 0)?;
+        Ok(pp.out)
+    }
+}
+
+struct CondFrame {
+    parent_active: bool,
+    active: bool,
+    else_seen: bool,
+    line: usize,
+}
+
+struct Preprocessor<'a> {
+    dirs: &'a [PathBuf],
+    hdr: bool,
+    vars: &'a [(&'a str, &'a str)],
+    stack: Vec<PathBuf>,
+    out: String,
+}
+
+impl Preprocessor<'_> {
+    fn process_file(&mut self, path: &Path, display: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_INCLUDE_DEPTH {
+            return Err(format!(
+                "{display}: include nesting exceeds the limit of {MAX_INCLUDE_DEPTH}"
+            ));
+        }
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.stack.iter().any(|p| p == &canonical) {
+            let mut chain: Vec<String> = self
+                .stack
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .collect();
+            chain.push(display.to_string());
+            return Err(format!(
+                "{display}: include cycle: {}",
+                chain.join(" -> ")
+            ));
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("{display}: cannot read {}: {e}", path.display()))?;
+        self.stack.push(canonical);
+        let result = self.process_text(&text, path, display);
+        self.stack.pop();
+        result
+    }
+
+    fn process_text(&mut self, text: &str, path: &Path, display: &str) -> Result<(), String> {
+        let mut conds: Vec<CondFrame> = Vec::new();
+        for (idx, raw_line) in text.split('\n').enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim_end_matches('\r');
+            let active = conds.last().map(|f| f.active).unwrap_or(true);
+            let trimmed = line.trim_start();
+            if let Some(directive) = trimmed.strip_prefix('#') {
+                let mut parts = directive.trim().splitn(2, char::is_whitespace);
+                let word = parts.next().unwrap_or("").trim();
+                let rest = parts.next().unwrap_or("").trim();
+                match word {
+                    "include" => {
+                        if !active {
+                            continue;
+                        }
+                        let name = rest
+                            .strip_prefix('"')
+                            .and_then(|r| r.strip_suffix('"'))
+                            .ok_or_else(|| {
+                                format!(
+                                    "{display}:{line_no}: expected `#include \"<file>.wgsl\"`"
+                                )
+                            })?;
+                        let include_path = self
+                            .resolve_include(path, name)
+                            .ok_or_else(|| {
+                                format!("{display}:{line_no}: include file `{name}` not found")
+                            })?;
+                        self.process_file(&include_path, name, self.stack.len())?;
+                    }
+                    "if" => {
+                        let cond = match rest {
+                            "hdr" => self.hdr,
+                            "!hdr" => !self.hdr,
+                            other => {
+                                return Err(format!(
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr` or `!hdr`)"
+                                ))
+                            }
+                        };
+                        let parent_active = active;
+                        conds.push(CondFrame {
+                            parent_active,
+                            active: parent_active && cond,
+                            else_seen: false,
+                            line: line_no,
+                        });
+                    }
+                    "else" => {
+                        let frame = conds.last_mut().ok_or_else(|| {
+                            format!("{display}:{line_no}: `#else` without a matching `#if`")
+                        })?;
+                        if frame.else_seen {
+                            return Err(format!(
+                                "{display}:{line_no}: duplicate `#else`"
+                            ));
+                        }
+                        if !rest.is_empty() {
+                            return Err(format!(
+                                "{display}:{line_no}: `#else` does not take an argument"
+                            ));
+                        }
+                        frame.else_seen = true;
+                        frame.active = frame.parent_active && !frame.active;
+                    }
+                    "endif" => {
+                        if conds.pop().is_none() {
+                            return Err(format!(
+                                "{display}:{line_no}: `#endif` without a matching `#if`"
+                            ));
+                        }
+                    }
+                    "" => {
+                        return Err(format!("{display}:{line_no}: empty shader directive"));
+                    }
+                    other => {
+                        return Err(format!(
+                            "{display}:{line_no}: unknown shader directive `#{other}`"
+                        ));
+                    }
+                }
+                continue;
+            }
+            if !active {
+                continue;
+            }
+            let substituted = self.substitute(line, display, line_no)?;
+            self.out.push_str(&substituted);
+            self.out.push('\n');
+        }
+        if let Some(frame) = conds.last() {
+            return Err(format!(
+                "{display}: unterminated `#if` from line {} (missing `#endif`)",
+                frame.line
+            ));
+        }
+        Ok(())
+    }
+
+    fn substitute(&self, line: &str, display: &str, line_no: usize) -> Result<String, String> {
+        let mut out = line.to_string();
+        for (name, value) in self.vars {
+            if out.contains("{{") {
+                out = out.replace(&format!("{{{{{name}}}}}"), value);
+            }
+        }
+        if let Some(start) = out.find("{{") {
+            let tail = &out[start..];
+            let token = tail
+                .find("}}")
+                .map(|end| &tail[..end + 2])
+                .unwrap_or(tail);
+            return Err(format!(
+                "{display}:{line_no}: unresolved template variable `{token}`"
+            ));
+        }
+        Ok(out)
+    }
+
+    fn resolve_include(&self, from: &Path, name: &str) -> Option<PathBuf> {
+        if let Some(parent) = from.parent() {
+            let candidate = parent.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        self.dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+}
+
+static GLOBAL: RwLock<Option<Arc<ShaderResolver>>> = RwLock::new(None);
+
+/// Installs the process-wide resolver. Called once at startup (after CLI
+/// parsing, before the `Renderer` is created). Also resets the cache stats.
+pub fn init_shader_files(root: Option<&Path>, opts: &ShaderFileOptions) -> Result<(), String> {
+    let resolver = Arc::new(ShaderResolver::new(root, opts)?);
+    shader_cache::reset_stats();
+    *GLOBAL
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolver);
+    Ok(())
+}
+
+/// Returns the active resolver; lazily installs the default one (repository
+/// shaders, no game root, cache off) when [`init_shader_files`] was not called.
+pub fn active_resolver() -> Arc<ShaderResolver> {
+    if let Some(r) = GLOBAL
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return r.clone();
+    }
+    let mut slot = GLOBAL
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(r) = slot.as_ref() {
+        return r.clone();
+    }
+    let resolver = Arc::new(
+        ShaderResolver::new(None, &ShaderFileOptions::default())
+            .expect("default shader resolver cannot fail"),
+    );
+    *slot = Some(resolver.clone());
+    resolver
+}
+
+/// Loads a shader through the process-wide resolver, panicking with the file
+/// name and the preprocessor error when it cannot be loaded.
+pub fn load_shader(file: &str, hdr: bool, vars: &[(&str, &str)]) -> String {
+    try_load_shader(file, hdr, vars).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Fallible variant of [`load_shader`] (preprocessor errors with `file:line`).
+pub fn try_load_shader(file: &str, hdr: bool, vars: &[(&str, &str)]) -> Result<String, String> {
+    active_resolver().load(file, hdr, vars)
+}
+
+/// Path of the persisted Vulkan pipeline cache blob, when a cache directory is
+/// configured (`<root>/appdata/shaders_cache/gwe/pipeline_cache.bin`).
+pub fn pipeline_cache_path() -> Option<PathBuf> {
+    active_resolver()
+        .cache_dir()
+        .map(|d| d.join("pipeline_cache.bin"))
+}
+
+/// Entry point names declared by a shader module (vertex / fragment).
+fn entry_points(src: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for candidate in ["vs_main", "fs_main"] {
+        if src.contains(&format!("fn {candidate}(")) {
+            names.push(candidate.to_string());
+        }
+    }
+    if names.is_empty() {
+        names.push("vs_main".to_string());
+        names.push("fs_main".to_string());
+    }
+    names
+}
+
+/// Loads + preprocesses `file` and returns the RHI shader source to pass to
+/// `Device::create_shader`: precompiled SPIR-V when the cache is enabled
+/// (and compilation succeeded), plain WGSL otherwise.
+pub fn shader_source(
+    device: &dyn Device,
+    file: &str,
+    hdr: bool,
+    vars: &[(&str, &str)],
+) -> Result<ShaderSource, RhiError> {
+    let resolver = active_resolver();
+    let src = resolver
+        .load(file, hdr, vars)
+        .map_err(|e| RhiError::Backend(e))?;
+    if resolver.cache_enabled() {
+        if let Some(cache_dir) = resolver.cache_dir() {
+            let adapter = shader_cache::adapter_key(&device.adapter_info());
+            match shader_cache::load_or_compile_spirv(cache_dir, file, hdr, vars, &src, &adapter)
+            {
+                Ok((words, hit)) => {
+                    shader_cache::record_lookup(hit, (words.len() * 4) as u64);
+                    log::debug!(
+                        "shaders: {file} ({}) {}",
+                        if hdr { "hdr" } else { "legacy" },
+                        if hit { "cache hit" } else { "compiled" }
+                    );
+                    return Ok(ShaderSource::SpirV {
+                        entry_points: entry_points(&src),
+                        words,
+                    });
+                }
+                Err(e) => {
+                    log::warn!(
+                        "shaders: SPIR-V cache path failed for {file} ({e}); using WGSL input"
+                    );
+                }
+            }
+        }
+    }
+    Ok(ShaderSource::Wgsl(src))
+}

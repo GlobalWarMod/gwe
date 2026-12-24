@@ -779,6 +779,14 @@ pub struct TextureMipData<'a> {
 pub enum ShaderSource {
     /// WGSL source text.
     Wgsl(String),
+    /// Precompiled SPIR-V module (4-byte words, little endian on disk) with
+    /// the entry point names it exports. Backends that support raw SPIR-V
+    /// input (Vulkan passthrough) feed it to the driver without re-parsing
+    /// WGSL; other backends may reject it.
+    SpirV {
+        words: Vec<u32>,
+        entry_points: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1109,6 +1117,21 @@ pub trait Device: Send + Sync {
         GpuTimingFrame {
             marks_ms: self.poll_gpu_timers(timers),
         }
+    }
+
+    // --- backend pipeline cache -----------------------------------------
+
+    /// Installs a backend pipeline cache (Vulkan `VkPipelineCache`)
+    /// initialised from a previously persisted [`Device::pipeline_cache_data`]
+    /// blob (`None` starts an empty cache). Returns `true` when the backend
+    /// supports pipeline caches and accepted the blob.
+    fn set_pipeline_cache(&self, _blob: Option<&[u8]>) -> bool {
+        false
+    }
+
+    /// Serialises the current backend pipeline cache blob, if supported.
+    fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        None
     }
 }
 
