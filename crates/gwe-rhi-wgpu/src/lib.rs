@@ -800,6 +800,18 @@ impl Device for WgpuDevice {
                         blend: match t.blend {
                             rhi::BlendMode::Replace => None,
                             rhi::BlendMode::AlphaBlend => Some(wgpu::BlendState::ALPHA_BLENDING),
+                            rhi::BlendMode::Additive => Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
                         },
                         write_mask: wgpu::ColorWrites::ALL,
                     })

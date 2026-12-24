@@ -1310,6 +1310,7 @@ dependencies = [
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-headless",
+ "gwe-input",
  "gwe-lua-api",
  "gwe-physics",
  "gwe-physics-rapier",
@@ -1404,6 +1405,13 @@ dependencies = [
  "gwe-profiler",
  "gwe-script",
  "gwe-world",
+]
+
+[[package]]
+name = "gwe-input"
+version = "0.1.0"
+dependencies = [
+ "gwe-platform",
 ]
 
 [[package]]

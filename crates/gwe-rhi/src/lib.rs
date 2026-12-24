@@ -499,6 +499,8 @@ pub enum CompareFunction {
 pub enum BlendMode {
     Replace,
     AlphaBlend,
+    /// Additive blending (`src * 1 + dst * 1`): glows, light planes.
+    Additive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1047,7 +1047,7 @@ mod tests {
         use gwe_render::WORLD_VERTEX_FLOATS;
         let mut vertices = Vec::new();
         for (x, y, z) in [(0.0, 0.0, 0.0), (0.5, 0.05, 0.5), (10.0, 9.0, 10.0)] {
-            vertices.extend_from_slice(&[x, y, z, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            vertices.extend_from_slice(&[x, y, z, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
         }
         assert_eq!(vertices.len(), 3 * WORLD_VERTEX_FLOATS);
         let mesh = WorldMesh {

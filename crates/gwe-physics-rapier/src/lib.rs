@@ -397,6 +397,13 @@ impl MoveCtx<'_> {
                 if movement.grounded && vertical_velocity < 0.0 {
                     vertical_velocity = 0.0;
                 }
+                // Head bump: rising was cut short by a ceiling/overhang, so drop the
+                // accumulated rise speed instead of pushing into it for the rest of the
+                // jump (the capsule would otherwise stick under low ceilings).
+                let applied_up = movement.translation.dot(up);
+                if v_vert > 0.0 && applied_up < v_vert * dt * 0.5 {
+                    vertical_velocity = 0.0;
+                }
                 MoveComputation {
                     position,
                     velocity,

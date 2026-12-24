@@ -8,14 +8,15 @@
 use glam::Vec3;
 
 /// Size in bytes of one interleaved world vertex.
-pub const WORLD_VERTEX_STRIDE: u32 = 32;
+pub const WORLD_VERTEX_STRIDE: u32 = 40;
 /// Floats per interleaved world vertex.
-pub const WORLD_VERTEX_FLOATS: usize = 8;
+pub const WORLD_VERTEX_FLOATS: usize = 10;
 
 /// World-space static mesh (a whole level, or any other static geometry).
 ///
 /// Vertex layout matches the scene pipeline: `position(3 f32)`, `uv(2 f32)`,
-/// `normal(3 f32)` — 32 bytes per vertex.
+/// `normal(3 f32)`, `lm_uv(2 f32)` — 40 bytes per vertex. `lm_uv` is the
+/// X-Ray lightmap coordinate (`TEXCOORD1`, unpacked `short / 32768`).
 #[derive(Clone, Debug, Default)]
 pub struct WorldMesh {
     /// Interleaved vertex data, [`WORLD_VERTEX_FLOATS`] floats per vertex.
@@ -258,29 +259,123 @@ impl WorldTexture {
     }
 }
 
-/// One material batch of a [`WorldMesh`]: an index range drawn with a single
-/// texture out of the texture list passed together with the mesh.
+/// Blend mode of one material batch (X-Ray blender classification).
+///
+/// `Opaque` and `AlphaTest` are drawn in the opaque pass (depth write on,
+/// shadow caster); `AlphaBlend` and `Additive` are drawn after them with
+/// depth write off (`AlphaTest` discards texels with base alpha `< 0.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WorldBlendMode {
+    /// Opaque geometry (default).
+    #[default]
+    Opaque,
+    /// Opaque with alpha-test cutout (`def_aref`, flora leaves).
+    AlphaTest,
+    /// Straight alpha blending `SrcAlpha / OneMinusSrcAlpha` (water, glass, decals).
+    AlphaBlend,
+    /// Additive blending `One / One` (glows, light planes).
+    Additive,
+}
+
+impl WorldBlendMode {
+    /// `true` for modes drawn in the transparent pass (no depth write).
+    pub fn is_transparent(self) -> bool {
+        matches!(self, WorldBlendMode::AlphaBlend | WorldBlendMode::Additive)
+    }
+
+    /// Short name (`opaque`, `aref`, `blend`, `additive`).
+    pub fn name(self) -> &'static str {
+        match self {
+            WorldBlendMode::Opaque => "opaque",
+            WorldBlendMode::AlphaTest => "aref",
+            WorldBlendMode::AlphaBlend => "blend",
+            WorldBlendMode::Additive => "additive",
+        }
+    }
+
+    /// Code passed to the world shader (`MaterialUniform::params.z`).
+    pub fn code(self) -> f32 {
+        match self {
+            WorldBlendMode::Opaque => 0.0,
+            WorldBlendMode::AlphaTest => 1.0,
+            WorldBlendMode::AlphaBlend => 2.0,
+            WorldBlendMode::Additive => 3.0,
+        }
+    }
+}
+
+/// "No texture" sentinel of the optional [`MaterialBatch`] texture slots.
+pub const WORLD_NO_TEXTURE: u32 = u32::MAX;
+
+/// One material batch of a [`WorldMesh`]: an index range drawn with a base
+/// texture out of the texture list passed together with the mesh, plus the
+/// optional lightmap / detail slots and the blend mode.
 ///
 /// Batches of one level may cover the shared index buffer in any order; the
 /// renderer keeps the given order (callers normally sort them by `texture`
-/// and lay their index ranges out contiguously per material).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// and lay their index ranges out contiguously per material). Batches must
+/// cover the index buffer with disjoint ranges: view draw ranges
+/// ([`WorldDrawRange`]) are resolved to their material through the batch
+/// that contains them.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialBatch {
     /// First index (element of [`WorldMesh::indices`]) of this batch.
     pub index_start: u32,
     /// Number of indices of this batch (a multiple of 3 for triangle lists).
     pub index_count: u32,
-    /// Index into the texture list passed with the mesh.
+    /// Index into the texture list passed with the mesh (base diffuse texture).
     pub texture: u32,
+    /// Index of the static lightmap texture (`lmap#<sector>_1`), or
+    /// [`WORLD_NO_TEXTURE`] when the material is not lightmapped.
+    pub lightmap: u32,
+    /// Index of the lightmap's second page (`lmap#<sector>_2`: hemisphere
+    /// occlusion in alpha, static sun mask in green; X-Ray `s_hemi`), or
+    /// [`WORLD_NO_TEXTURE`].
+    pub hemi: u32,
+    /// Index of the detail texture (THM `detail_name`), or [`WORLD_NO_TEXTURE`].
+    pub detail: u32,
+    /// UV multiplier of the detail texture (THM `detail_scale`); `<= 0` = off.
+    pub detail_scale: f32,
+    /// Blend mode of the batch ([`WorldBlendMode::Opaque`] by default).
+    pub blend: WorldBlendMode,
+    /// `true` = sample the lightmap with the base UV instead of `lm_uv`
+    /// (terrain lightmaps, which share the terrain UV tiling).
+    pub lightmap_base_uv: bool,
+}
+
+impl Default for MaterialBatch {
+    fn default() -> Self {
+        Self {
+            index_start: 0,
+            index_count: 0,
+            texture: 0,
+            lightmap: WORLD_NO_TEXTURE,
+            hemi: WORLD_NO_TEXTURE,
+            detail: WORLD_NO_TEXTURE,
+            detail_scale: 1.0,
+            blend: WorldBlendMode::Opaque,
+            lightmap_base_uv: false,
+        }
+    }
 }
 
 impl MaterialBatch {
     /// Checks that the range lies inside an index buffer of `index_len`
-    /// indices and points at an existing texture of `texture_count`.
+    /// indices and points at an existing texture of `texture_count` (the
+    /// base texture; optional slots are checked by [`Self::has_valid_slots`]).
     pub fn is_valid_for(&self, index_len: usize, texture_count: usize) -> bool {
         self.index_count > 0
             && (self.index_start as usize) + (self.index_count as usize) <= index_len
             && (self.texture as usize) < texture_count
+    }
+
+    /// Checks the optional lightmap / detail slots against `texture_count`
+    /// (`WORLD_NO_TEXTURE` is always valid) and the finite detail scale.
+    pub fn has_valid_slots(&self, texture_count: usize) -> bool {
+        (self.lightmap == WORLD_NO_TEXTURE || (self.lightmap as usize) < texture_count)
+            && (self.hemi == WORLD_NO_TEXTURE || (self.hemi as usize) < texture_count)
+            && (self.detail == WORLD_NO_TEXTURE || (self.detail as usize) < texture_count)
+            && self.detail_scale.is_finite()
     }
 }
 
@@ -374,10 +469,15 @@ mod tests {
     fn mesh_aabb_and_counts() {
         let mesh = WorldMesh {
             vertices: vec![
-                1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 0.0, -4.0, 5.0, 0.5, 1.0, 1.0, 0.0, 0.0, 1.0,
+                // vertex 0: pos(1,2,3) uv(0,0) normal(0,1,0) lm_uv(0,0)
+                1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                // vertex 1: pos(-4,5,0.5) uv(1,1) normal(0,0,1) lm_uv(0.5,0.25)
+                -4.0, 5.0, 0.5, 1.0, 1.0, 0.0, 0.0, 1.0, 0.5, 0.25,
             ],
             indices: vec![0, 1, 0],
         };
+        assert_eq!(WORLD_VERTEX_FLOATS, 10);
+        assert_eq!(WORLD_VERTEX_STRIDE as usize, WORLD_VERTEX_FLOATS * 4);
         assert_eq!(mesh.vertex_count(), 2);
         assert_eq!(mesh.triangle_count(), 1);
         assert!(!mesh.is_empty());
@@ -458,15 +558,58 @@ mod tests {
             index_start: 6,
             index_count: 12,
             texture: 1,
+            ..Default::default()
         };
         assert!(b.is_valid_for(18, 2));
+        assert!(b.has_valid_slots(2), "optional slots unset are valid");
+        assert_eq!(b.blend, WorldBlendMode::Opaque);
+        assert_eq!(b.lightmap, WORLD_NO_TEXTURE);
+        assert_eq!(b.detail, WORLD_NO_TEXTURE);
         assert!(!b.is_valid_for(17, 2), "range past the index buffer");
         assert!(!b.is_valid_for(18, 1), "texture index out of range");
         let empty = MaterialBatch {
             index_start: 0,
             index_count: 0,
             texture: 0,
+            ..Default::default()
         };
         assert!(!empty.is_valid_for(18, 2), "empty batch is invalid");
+        // Optional slots are range-checked against the texture list.
+        let lm = MaterialBatch {
+            lightmap: 4,
+            ..b
+        };
+        assert!(lm.has_valid_slots(5));
+        assert!(!lm.has_valid_slots(4));
+        let dt = MaterialBatch {
+            detail: 9,
+            ..b
+        };
+        assert!(!dt.has_valid_slots(2));
+        let bad_scale = MaterialBatch {
+            detail_scale: f32::NAN,
+            ..b
+        };
+        assert!(!bad_scale.has_valid_slots(2));
+    }
+
+    #[test]
+    fn blend_modes_classify_and_encode() {
+        assert!(!WorldBlendMode::Opaque.is_transparent());
+        assert!(!WorldBlendMode::AlphaTest.is_transparent());
+        assert!(WorldBlendMode::AlphaBlend.is_transparent());
+        assert!(WorldBlendMode::Additive.is_transparent());
+        assert_eq!(WorldBlendMode::default(), WorldBlendMode::Opaque);
+        assert_eq!(WorldBlendMode::default().name(), "opaque");
+        let codes: Vec<f32> = [
+            WorldBlendMode::Opaque,
+            WorldBlendMode::AlphaTest,
+            WorldBlendMode::AlphaBlend,
+            WorldBlendMode::Additive,
+        ]
+        .iter()
+        .map(|m| m.code())
+        .collect();
+        assert_eq!(codes, vec![0.0, 1.0, 2.0, 3.0]);
     }
 }

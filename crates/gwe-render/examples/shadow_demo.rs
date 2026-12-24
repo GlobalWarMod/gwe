@@ -184,7 +184,7 @@ fn push_box(mesh: &mut WorldMesh, center: [f32; 3], half: [f32; 3]) {
         (-1.0, 1.0, 0.0, 0.0),
     ];
     for (n, u, v) in faces.iter() {
-        let base = (mesh.vertices.len() / 8) as u32;
+        let base = (mesh.vertices.len() / 10) as u32;
         for (su, sv, tu, tv) in corners.iter() {
             let mut p = [0.0f32; 3];
             for c in 0..3 {
@@ -192,8 +192,9 @@ fn push_box(mesh: &mut WorldMesh, center: [f32; 3], half: [f32; 3]) {
                     n[c] * half[c] + u[c] * half[c] * su + v[c] * half[c] * sv;
                 p[c] = center[c] + local;
             }
-            mesh.vertices
-                .extend_from_slice(&[p[0], p[1], p[2], *tu, *tv, n[0], n[1], n[2]]);
+            mesh.vertices.extend_from_slice(&[
+                p[0], p[1], p[2], *tu, *tv, n[0], n[1], n[2], 0.0, 0.0,
+            ]);
         }
         mesh.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -219,6 +220,7 @@ fn demo_world() -> (WorldMesh, Vec<WorldTexture>, Vec<gwe_render::MaterialBatch>
             index_start: (i * 36) as u32,
             index_count: 36,
             texture: 0,
+            ..Default::default()
         })
         .collect();
     (mesh, vec![tex], batches)

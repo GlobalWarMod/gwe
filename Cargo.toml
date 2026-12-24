@@ -7,6 +7,7 @@ members = [
     "crates/gwe-headless",
     "crates/gwe-platform",
     "crates/gwe-platform-winit",
+    "crates/gwe-input",
     "crates/gwe-rhi",
     "crates/gwe-rhi-wgpu",
     "crates/gwe-render",

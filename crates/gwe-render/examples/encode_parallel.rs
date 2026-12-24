@@ -20,7 +20,7 @@ fn make_world(cols: u32, rows: u32, label: &str) -> (WorldMesh, WorldTexture, Ve
     // `cols` x `rows` grid of quads (two triangles each) at y = 0.5, x/z in
     // [-3, 3], facing +Y; every quad is its own material batch.
     let _ = label;
-    let mut vertices = Vec::with_capacity((cols * rows * 4 * 8) as usize);
+    let mut vertices = Vec::with_capacity((cols * rows * 4 * 10) as usize);
     let mut indices = Vec::with_capacity((cols * rows * 6) as usize);
     let mut batches = Vec::with_capacity((cols * rows) as usize);
     let dx = 6.0 / cols as f32;
@@ -32,7 +32,7 @@ fn make_world(cols: u32, rows: u32, label: &str) -> (WorldMesh, WorldTexture, Ve
             let x1 = x0 + dx;
             let z1 = z0 + dz;
             let y = 0.5;
-            let base = (vertices.len() / 8) as u32;
+            let base = (vertices.len() / 10) as u32;
             let corners = [
                 ([x0, y, z0], [0.0, 0.0]),
                 ([x1, y, z0], [1.0, 0.0]),
@@ -40,7 +40,9 @@ fn make_world(cols: u32, rows: u32, label: &str) -> (WorldMesh, WorldTexture, Ve
                 ([x0, y, z1], [0.0, 1.0]),
             ];
             for (p, uv) in corners {
-                vertices.extend_from_slice(&[p[0], p[1], p[2], uv[0], uv[1], 0.0, 1.0, 0.0]);
+                vertices.extend_from_slice(&[
+                    p[0], p[1], p[2], uv[0], uv[1], 0.0, 1.0, 0.0, 0.0, 0.0,
+                ]);
             }
             let start = indices.len() as u32;
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -48,6 +50,7 @@ fn make_world(cols: u32, rows: u32, label: &str) -> (WorldMesh, WorldTexture, Ve
                 index_start: start,
                 index_count: 6,
                 texture: 0,
+                ..Default::default()
             });
         }
     }

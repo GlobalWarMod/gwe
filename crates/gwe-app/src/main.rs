@@ -6,6 +6,7 @@
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
 mod cull;
+mod input_app;
 mod level;
 mod npc;
 mod player;
@@ -20,7 +21,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gwe_platform::{Flow, InputEvent, Key, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
+use gwe_input::{ActionId, Context};
+use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, SharedWindow, WindowDesc, WindowRef};
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
 use gwe_render::{
@@ -111,6 +113,15 @@ struct Config {
     tonemap: TonemapMode,
     /// Exposure multiplier (`--exposure`, default 1.0).
     exposure: f32,
+    /// `--dump-bindings`: print the serialized binding layout and exit.
+    dump_bindings: bool,
+    /// `--bind <action>=<binding>` entries (applied in order, saved to
+    /// `<root>/appdata/controls.ltx`); `[context.]action=binding` or
+    /// `action=none` (unbind).
+    binds: Vec<String>,
+    /// `--reset-bindings`: restore the default layout and save it.
+    reset_bindings: bool,
+
 }
 
 impl Default for Config {
@@ -151,6 +162,9 @@ impl Default for Config {
             shadow_pcf: ShadowSettings::default().pcf_radius,
             tonemap: TonemapMode::None,
             exposure: 1.0,
+            dump_bindings: false,
+            binds: Vec::new(),
+            reset_bindings: false,
         }
     }
 }
@@ -192,6 +206,9 @@ fn print_help() {
     println!("  --shadow-pcf N       PCF kernel radius: 0 = 1x1, 1 = 3x3, 2 = 5x5 (default 1)");
     println!("  --tonemap MODE       tone mapping: none|reinhard|aces (default none)");
     println!("  --exposure F         exposure multiplier before tone mapping (default 1.0)");
+    println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
+    println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
+    println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -259,6 +276,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--play" => cfg.play = true,
             "--sim" => cfg.sim = true,
+            "--dump-bindings" => cfg.dump_bindings = true,
+            "--reset-bindings" => cfg.reset_bindings = true,
+            "--bind" => cfg.binds.push(next("--bind")?),
             "--sim-agents" => {
                 cfg.sim_agents = next("--sim-agents")?
                     .parse()
@@ -427,6 +447,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
         return Err("--ui-screen requires --ui-lua".to_string());
+    }
+    for spec in &cfg.binds {
+        gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
     Ok(cfg)
 }
@@ -1131,13 +1154,11 @@ fn run_headless(
 // Windowed mode (winit)
 // ---------------------------------------------------------------------------
 
-/// Interactive input state of `--play` (windowed mode).
-#[derive(Default)]
+/// Interactive input state of `--play` (windowed mode): the action state
+/// (`gwe-input`) plus cursor capture / pause flags of the window.
 struct PlayInput {
-    /// Currently held keys.
-    keys: HashSet<Key>,
-    /// Space pressed since the last frame (edge-triggered jump).
-    jump_queued: bool,
+    /// Action state evaluated in the current binding context (Menu / Gameplay).
+    input: input_app::AppInput,
     /// Cursor capture is active (mouse deltas steer the camera).
     captured: bool,
     /// Paused: capture released (Escape menu / focus loss) — no input or sim.
@@ -1145,17 +1166,52 @@ struct PlayInput {
 }
 
 impl PlayInput {
-    /// Drops all held keys and the pending jump (focus loss / pause).
-    fn clear(&mut self) {
-        self.keys.clear();
-        self.jump_queued = false;
+    fn new(bindings: gwe_input::BindingMap) -> Self {
+        Self {
+            input: input_app::AppInput::new(bindings),
+            captured: false,
+            paused: false,
+        }
     }
 
-    /// Builds the frame input from the held keys and the queued jump.
+    /// Drops all held actions and edge flags (focus loss / pause).
+    fn clear(&mut self) {
+        self.input.clear();
+    }
+
+    /// Builds the frame input from the action state.
     fn input(&mut self) -> player::PlayerInput {
-        let jump = std::mem::take(&mut self.jump_queued);
-        let keys = &self.keys;
-        player::PlayerInput::from_state(|k| keys.contains(&k), jump)
+        self.input.player_input()
+    }
+
+    /// Selects the binding context (Menu / Gameplay) of the action state.
+    fn set_context(&mut self, context: Context) {
+        self.input.set_context(context);
+    }
+
+    /// Feeds one platform input event into the action state.
+    fn feed(&mut self, event: &InputEvent) {
+        self.input.feed(event);
+    }
+
+    /// Clears the frame edge flags (`just_pressed` / `just_released`).
+    fn end_frame(&mut self) {
+        self.input.end_frame();
+    }
+
+    /// `true` when `action` was pressed this frame.
+    fn just_pressed(&self, action: ActionId) -> bool {
+        self.input.just_pressed(action)
+    }
+
+    /// `true` when any of `actions` was pressed this frame.
+    fn just_pressed_any(&self, actions: &[ActionId]) -> bool {
+        self.input.just_pressed_any(actions)
+    }
+
+    /// `gwe-ui` key edges of this frame (Menu actions mapped to `UiKey`).
+    fn ui_key_edges(&self) -> Vec<(UiKey, bool)> {
+        self.input.ui_key_edges()
     }
 }
 
@@ -1177,14 +1233,12 @@ struct WindowedState {
     sim_view: Option<sim_view::SimNpcView>,
     /// First-person player (`--play`).
     player: Option<player::PlayerSystem>,
-    /// Play-mode input state (keys, capture, pause).
+    /// Play-mode input state (action state, capture, pause).
     input: PlayInput,
     /// UI screen overlay (`--ui`).
     ui: Option<ui_app::UiScreen>,
     /// Lua UI overlay (`--ui-lua`).
     ui_lua: Option<ui_lua_app::LuaUiApp>,
-    /// Shift modifier state (Shift+Tab -> BackTab for the Lua UI).
-    shift: bool,
     /// Per-view world culling context (`None` = full batches: `--no-cull`,
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
@@ -1199,6 +1253,7 @@ fn run_windowed(
     player: Option<player::PlayerSystem>,
     ui: Option<ui_app::UiScreen>,
     ui_lua: Option<ui_lua_app::LuaUiApp>,
+    bindings: gwe_input::BindingMap,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -1209,6 +1264,8 @@ fn run_windowed(
         vsync: cfg.vsync,
     };
     let cfg = cfg.clone();
+    // Binding-flag fallback used only until the window state exists.
+    let mut early_input = input_app::AppInput::new(bindings.clone());
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let error_out = error.clone();
     // Level CPU data is handed over to the renderer on window resume, then
@@ -1345,10 +1402,9 @@ fn run_windowed(
                             sim,
                             sim_view,
                             player,
-                            input: PlayInput::default(),
+                            input: PlayInput::new(bindings.clone()),
                             ui,
                             ui_lua,
-                            shift: false,
                             cull,
                         })
                     })();
@@ -1394,32 +1450,52 @@ fn run_windowed(
                 PlatformEvent::Input(InputEvent::CloseRequested) => {
                     finish(&mut state, wref)
                 }
-                PlatformEvent::Input(InputEvent::Key {
-                    key: Key::Escape,
-                    pressed: true,
-                    ..
-                }) => {
-                    let playing = cfg.play
-                        && state
-                            .as_ref()
-                            .map_or(false, |st| st.player.is_some());
-                    let has_lua_ui = state.as_ref().map_or(false, |st| st.ui_lua.is_some());
-                    if has_lua_ui {
-                        let captured = state.as_ref().map_or(false, |st| st.input.captured);
-                        if playing && captured {
-                            // Return from gameplay to the Lua UI menu.
-                            if let Some(st) = state.as_mut() {
-                                st.input.paused = true;
-                                st.input.clear();
-                            }
+                PlatformEvent::Input(InputEvent::Key { key, pressed, repeat }) => {
+                    let event = InputEvent::Key {
+                        key,
+                        pressed,
+                        repeat,
+                    };
+                    let (playing, captured) = state.as_ref().map_or((false, false), |st| {
+                        (cfg.play && st.player.is_some(), st.input.captured)
+                    });
+                    // Captured in game → Gameplay actions, otherwise menu actions.
+                    let context = if playing && captured {
+                        Context::Gameplay
+                    } else {
+                        Context::Menu
+                    };
+                    let Some(st) = state.as_mut() else {
+                        // Before the window state exists only Escape exits.
+                        early_input.set_context(Context::Menu);
+                        early_input.feed(&event);
+                        let cancel = early_input.just_pressed(ActionId::UiCancel);
+                        early_input.end_frame();
+                        return if cancel {
+                            finish(&mut state, wref)
+                        } else {
+                            Flow::Continue
+                        };
+                    };
+                    st.input.set_context(context);
+                    st.input.feed(&event);
+                    if context == Context::Gameplay {
+                        // Escape (Pause) releases the capture and pauses the sim.
+                        if st.input.just_pressed(ActionId::Pause) {
+                            st.input.paused = true;
+                            st.input.clear();
                             wref.set_cursor_capture(false);
-                            log::info!("play+ui_lua: Escape -> menu (cursor released)");
-                            return Flow::Continue;
+                            log::info!("play: paused (cursor released); Escape again exits");
                         }
-                        // Menu: Escape dismisses an open modal (Lua callback),
-                        // otherwise it exits.
-                        let dismissed = match state.as_mut() {
-                            Some(st) => {
+                        return Flow::Continue;
+                    }
+                    // Menu context: the Lua UI owns the keyboard first.
+                    let lua_menu = st.ui_lua.is_some() && !st.input.captured;
+                    if lua_menu {
+                        if st.input.just_pressed(ActionId::UiCancel) {
+                            // Escape dismisses an open modal (Lua callback),
+                            // otherwise it exits.
+                            let dismissed = {
                                 let (w, h) = st.renderer.primary_size();
                                 let viewport = [w.max(1) as f32, h.max(1) as f32];
                                 match st.ui_lua.as_mut() {
@@ -1438,115 +1514,55 @@ fn run_windowed(
                                         }),
                                     None => false,
                                 }
+                            };
+                            if dismissed {
+                                st.input.end_frame();
+                                return Flow::Continue;
                             }
-                            None => false,
-                        };
-                        if dismissed {
+                            return finish(&mut state, wref);
+                        }
+                        let modal_open = st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.has_open_modal());
+                        if cfg.play
+                            && st.player.is_some()
+                            && !modal_open
+                            && st.input.just_pressed(ActionId::UiAccept)
+                        {
+                            // Enter / UiAccept with no modal open enters the
+                            // game (capture) as an alternative to clicking.
+                            wref.set_cursor_capture(true);
+                            st.input.captured = wref.is_cursor_captured();
+                            st.input.paused = !st.input.captured;
+                            log::info!(
+                                "play+ui_lua: Enter -> capture {} (paused {})",
+                                st.input.captured,
+                                st.input.paused
+                            );
+                            st.input.end_frame();
                             return Flow::Continue;
                         }
+                        let edges = st.input.ui_key_edges();
+                        if !edges.is_empty() {
+                            let (w, h) = st.renderer.primary_size();
+                            let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                for (key, pressed) in edges {
+                                    ui.send_event(viewport, UiEvent::Key { key, pressed });
+                                }
+                            }
+                        }
+                        st.input.end_frame();
+                        return Flow::Continue;
+                    }
+                    // Menu context without a Lua menu: Escape (UiCancel / Pause)
+                    // leaves a paused game or exits.
+                    if st
+                        .input
+                        .just_pressed_any(&[ActionId::UiCancel, ActionId::Pause])
+                    {
                         return finish(&mut state, wref);
-                    }
-                    if playing {
-                        // First Escape releases the cursor capture (pause/menu);
-                        // Escape again (or the window close) exits.
-                        let paused = state.as_ref().map_or(true, |st| st.input.paused);
-                        if paused {
-                            finish(&mut state, wref)
-                        } else {
-                            if let Some(st) = state.as_mut() {
-                                st.input.paused = true;
-                                st.input.clear();
-                            }
-                            wref.set_cursor_capture(false);
-                            log::info!("play: paused (cursor released); Escape again exits");
-                            Flow::Continue
-                        }
-                    } else {
-                        finish(&mut state, wref)
-                    }
-                }
-                PlatformEvent::Input(InputEvent::Key {
-                    key,
-                    pressed,
-                    repeat,
-                }) => {
-                    if let Some(st) = state.as_mut() {
-                        if matches!(key, Key::ShiftLeft | Key::ShiftRight) {
-                            st.shift = pressed;
-                        }
-                    }
-                    let lua_menu = state
-                        .as_ref()
-                        .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
-                    if lua_menu {
-                        if let Some(st) = state.as_mut() {
-                            let shift = st.shift;
-                            let mapped = match key {
-                                Key::Tab => Some(if shift { UiKey::BackTab } else { UiKey::Tab }),
-                                Key::Enter | Key::NumpadEnter => Some(UiKey::Enter),
-                                Key::Space => Some(UiKey::Space),
-                                Key::Escape => Some(UiKey::Escape),
-                                Key::ArrowUp => Some(UiKey::Up),
-                                Key::ArrowDown => Some(UiKey::Down),
-                                Key::ArrowLeft => Some(UiKey::Left),
-                                Key::ArrowRight => Some(UiKey::Right),
-                                _ => None,
-                            };
-                            if pressed
-                                && !repeat
-                                && key == Key::Enter
-                                && cfg.play
-                                && st.player.is_some()
-                                && !st
-                                    .ui_lua
-                                    .as_ref()
-                                    .map_or(false, |ui| ui.has_open_modal())
-                            {
-                                // Enter with no modal open enters the game
-                                // (capture) as an alternative to clicking.
-                                wref.set_cursor_capture(true);
-                                st.input.captured = wref.is_cursor_captured();
-                                st.input.paused = !st.input.captured;
-                                log::info!(
-                                    "play+ui_lua: Enter -> capture {} (paused {})",
-                                    st.input.captured,
-                                    st.input.paused
-                                );
-                                return Flow::Continue;
-                            }
-                            if let Some(ui_key) = mapped {
-                                if !(pressed && repeat) {
-                                    let (w, h) = st.renderer.primary_size();
-                                    let viewport = [w.max(1) as f32, h.max(1) as f32];
-                                    if let Some(ui) = st.ui_lua.as_mut() {
-                                        ui.send_event(
-                                            viewport,
-                                            UiEvent::Key {
-                                                key: ui_key,
-                                                pressed,
-                                            },
-                                        );
-                                    }
-                                }
-                                return Flow::Continue;
-                            }
-                        }
-                    }
-                    if cfg.play {
-                        if let Some(st) = state.as_mut() {
-                            if st.player.is_some()
-                                && (st.ui_lua.is_none() || st.input.captured)
-                            {
-                                if pressed {
-                                    if !repeat && key == Key::Space {
-                                        st.input.jump_queued = true;
-                                    }
-                                    st.input.keys.insert(key);
-                                } else {
-                                    st.input.keys.remove(&key);
-                                }
-                            }
-                        }
                     }
                     Flow::Continue
                 }
@@ -1560,6 +1576,16 @@ fn run_windowed(
                     let lua_menu = state
                         .as_ref()
                         .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
+                    if !lua_menu {
+                        // Captured in game: mouse buttons are Fire / Aim actions.
+                        if let Some(st) = state.as_mut() {
+                            if cfg.play && st.player.is_some() && st.input.captured {
+                                let event = InputEvent::MouseButton { button, pressed };
+                                st.input.set_context(Context::Gameplay);
+                                st.input.feed(&event);
+                            }
+                        }
+                    }
                     if lua_menu {
                         if let (Some(st), Some(ui_button)) = (state.as_mut(), ui_button) {
                             let (w, h) = st.renderer.primary_size();
@@ -1657,7 +1683,6 @@ fn run_windowed(
                     if !focused {
                         if let Some(st) = state.as_mut() {
                             st.input.clear();
-                            st.shift = false;
                             let (w, h) = st.renderer.primary_size();
                             let viewport = [w.max(1) as f32, h.max(1) as f32];
                             if let Some(ui) = st.ui_lua.as_mut() {
@@ -1689,6 +1714,14 @@ fn run_windowed(
                     let playing = st.player.is_some();
                     let paused = playing && (st.input.paused || !st.input.captured);
 
+                    // Action context of this frame: Gameplay while the cursor is
+                    // captured in game, Menu otherwise (menus / paused / UI).
+                    let action_context = if playing && st.input.captured {
+                        Context::Gameplay
+                    } else {
+                        Context::Menu
+                    };
+                    st.input.set_context(action_context);
                     // 1) player step (only while the cursor is captured).
                     if !paused && playing {
                         let input = st.input.input();
@@ -1699,6 +1732,8 @@ fn run_windowed(
                             }
                         }
                     }
+                    // Consume this frame's edge flags (jump / UI keys).
+                    st.input.end_frame();
                     // 2) camera views.
                     if let Some(pl) = st.player.as_ref() {
                         pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
@@ -1832,6 +1867,17 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseWheel { delta_y }) => {
                     if let Some(st) = state.as_mut() {
+                        // Wheel notches are bindable inputs (`WheelUp` /
+                        // `WheelDown` in `gwe-input`); feed them before the
+                        // Lua UI scroll handling below.
+                        let wheel_context =
+                            if cfg.play && st.player.is_some() && st.input.captured {
+                                Context::Gameplay
+                            } else {
+                                Context::Menu
+                            };
+                        st.input.set_context(wheel_context);
+                        st.input.feed(&InputEvent::MouseWheel { delta_y });
                         if st.ui_lua.is_some() && !st.input.captured {
                             // Platform wheel deltas are in notches; gwe-ui
                             // scrolls in dp (`Wheel.delta_y`).
@@ -1896,6 +1942,20 @@ fn main() {
         cfg.root,
         if root_exists { "exists" } else { "missing" }
     );
+    // Input bindings: load `appdata/controls.ltx` (defaults when absent),
+    // apply `--reset-bindings` / `--bind` (saves on change), `--dump-bindings`
+    // prints the layout and exits.
+    let bindings = match input_app::apply_cli(&cfg.root, &cfg.binds, cfg.reset_bindings) {
+        Ok(map) => map,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cfg.dump_bindings {
+        print!("{}", bindings.serialize_ltx());
+        return;
+    }
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. `--test-scene` (or any load failure) keeps the
@@ -2142,7 +2202,7 @@ fn main() {
     let result = if cfg.headless {
         run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     } else {
-        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
+        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua, bindings)
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.
@@ -2294,5 +2354,37 @@ mod tests {
         let cfg = parse_env(&["--profile", "off"], Some("metrics")).expect("flag wins");
         assert_eq!(cfg.profile, ProfileMode::Off);
         assert!(parse_env(&[], Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn binding_flags_parse_and_validate() {
+        let cfg = parse(&["--dump-bindings"]).expect("dump flag");
+        assert!(cfg.dump_bindings);
+        assert!(!cfg.reset_bindings);
+        assert!(cfg.binds.is_empty());
+        let cfg = parse(&[
+            "--reset-bindings",
+            "--bind",
+            "jump=KeyJ",
+            "--bind",
+            "menu.ui_accept=F",
+            "--bind",
+            "sprint=none",
+        ])
+        .expect("bind flags");
+        assert!(cfg.reset_bindings);
+        assert_eq!(
+            cfg.binds,
+            vec![
+                "jump=KeyJ".to_string(),
+                "menu.ui_accept=F".to_string(),
+                "sprint=none".to_string()
+            ]
+        );
+        // Missing value / unknown action / unknown key are rejected.
+        assert!(parse(&["--bind"]).is_err());
+        assert!(parse(&["--bind", "jump=NoSuchKey"]).is_err());
+        assert!(parse(&["--bind", "no_such_action=KeyJ"]).is_err());
+        assert!(parse(&["--bind", "jump"]).is_err());
     }
 }

@@ -42,7 +42,8 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::world::{
-    MaterialBatch, WorldDrawRange, WorldMesh, WorldStats, WorldTexture, WORLD_VERTEX_FLOATS,
+    MaterialBatch, WorldBlendMode, WorldDrawRange, WorldMesh, WorldStats, WorldTexture,
+    WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
@@ -305,12 +306,32 @@ struct WorldTextureGpu {
     #[allow(dead_code)]
     texture: TextureResource,
 }
-/// One drawable material range of the world mesh.
+/// One uploaded world material: group 1 bind group (base + lightmap +
+/// detail textures and the material uniform) plus the blend mode of its
+/// pipeline pass.
+struct WorldMaterialGpu {
+    /// 16-byte `MaterialUniform` (`{ lmap_mode, detail_scale, blend_code, 0 }`).
+    #[allow(dead_code)]
+    uniform: Buffer,
+    bind_group: BindGroup,
+    blend: WorldBlendMode,
+}
+/// One drawable material range of the world mesh (full material batch).
 struct WorldBatchGpu {
     index_start: u32,
     index_count: u32,
-    /// Index into [`WorldGpu::textures`].
-    texture: u32,
+    /// Index into [`WorldGpu::materials`].
+    material: u32,
+}
+/// One view draw range resolved to its material: the range's `texture` id is
+/// only validated in `set_world_view_ranges`; the material is the one of the
+/// batch that contains the range.
+#[derive(Clone, Copy)]
+struct WorldRangeGpu {
+    index_start: u32,
+    index_count: u32,
+    /// Index into [`WorldGpu::materials`].
+    material: u32,
 }
 
 /// GPU side of the world mesh (static level geometry) uploaded via
@@ -327,25 +348,48 @@ struct WorldGpu {
     texture_bytes: u64,
     texture_mips: u32,
     compressed_textures: u32,
-    /// Material textures, indexed by [`MaterialBatch::texture`].
+    /// All uploaded textures (base + lightmap + detail), indexed by the
+    /// texture ids of [`MaterialBatch`].
     textures: Vec<WorldTextureGpu>,
-    /// Per-texture group 1 bind groups (texture + repeat sampler), parallel to
-    /// [`WorldGpu::textures`].
-    texture_bind_groups: Vec<BindGroup>,
-    /// Material batches in draw order (grouped by texture).
+    /// Per-material group 1 bind groups (base/lightmap/detail + material
+    /// uniform), indexed by [`WorldBatchGpu::material`].
+    materials: Vec<WorldMaterialGpu>,
+    /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
+    /// Indices of `batches` sorted by `index_start` (draw-range -> batch /
+    /// material lookup; batches cover the index buffer with disjoint ranges).
+    batches_by_start: Vec<u32>,
     /// Per-view culled visible ranges (`set_world_view_ranges`): `None` = the
     /// view draws all `batches` (unculled), `Some(list)` = only the ranges of
     /// `list` (possibly empty).
-    view_ranges: Vec<Option<Vec<WorldBatchGpu>>>,
+    view_ranges: Vec<Option<Vec<WorldRangeGpu>>>,
     /// Per-view, per-cascade shadow-caster ranges (`set_world_shadow_ranges`):
     /// `None` = the cascade's shadow pass draws the view's scene ranges
     /// (`view_ranges` / all `batches`), `Some(list)` = only `list`.
-    shadow_ranges: Vec<Vec<Option<Vec<WorldBatchGpu>>>>,
+    shadow_ranges: Vec<Vec<Option<Vec<WorldRangeGpu>>>>,
     /// Per-view `view_proj + identity model` uniform buffers (group 0).
     uniforms: Vec<Buffer>,
     /// Per-view group 0 bind groups.
     view_bind_groups: Vec<BindGroup>,
+}
+
+impl WorldGpu {
+    /// Resolves an index range to the material of the batch containing it.
+    /// `None` when no batch covers `[start, start + count)` (batches are
+    /// disjoint, so a range has to lie inside a single batch).
+    fn material_of_range(&self, start: u32, count: u32) -> Option<u32> {
+        let end = start.checked_add(count)?;
+        let pos = self
+            .batches_by_start
+            .partition_point(|&bi| self.batches[bi as usize].index_start <= start);
+        let bi = *self.batches_by_start.get(pos.checked_sub(1)?)? as usize;
+        let b = &self.batches[bi];
+        if start >= b.index_start && end <= b.index_start.saturating_add(b.index_count) {
+            Some(b.material)
+        } else {
+            None
+        }
+    }
 }
 
 /// GPU side of the skinned mesh and its instances (see
@@ -520,13 +564,18 @@ pub struct Renderer {
     scene_pipeline: Pipeline,
     /// Group 0 of the world pipeline: per-view `view_proj + model` uniform.
     world_layout: BindGroupLayout,
-    /// Group 1 of the world pipeline: per-material texture + repeat sampler.
+    /// Group 1 of the world pipeline: per-material textures (base, lightmap,
+    /// detail), samplers and the material uniform.
     world_texture_layout: BindGroupLayout,
-    /// World geometry pipeline: same lighting as `scene_pipeline`, double
-    /// sided (X-Ray level geometry is D3D9-compiled and its winding is not
-    /// re-validated), per-material texture in group 1 so one shared VB/IB is
-    /// drawn as many material batches.
+    /// World geometry pipeline (opaque + alpha-test): same lighting as
+    /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
+    /// and its winding is not re-validated), per-material bind group in
+    /// group 1 so one shared VB/IB is drawn as many material batches.
     world_pipeline: Pipeline,
+    /// Transparent world pipeline (`AlphaBlend`, depth write off).
+    world_blend_pipeline: Pipeline,
+    /// Additive world pipeline (`One/One`, depth write off): glows/light planes.
+    world_additive_pipeline: Pipeline,
     /// Layout of the per-instance skinned bind group (instance uniform +
     /// skinning palette storage buffer).
     skin_layout: BindGroupLayout,
@@ -540,6 +589,8 @@ pub struct Renderer {
     /// Batched skinned pipeline (all instances of a mesh in one draw call).
     skin_batch_pipeline: Pipeline,
     world_sampler: Sampler,
+    /// Clamp-to-edge sampler for the static lightmaps (no atlas bleeding).
+    world_lmap_sampler: Sampler,
     quad_pipelines: HashMap<Format, Pipeline>,
     /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
     env_buffer: Buffer,
@@ -569,6 +620,9 @@ pub struct Renderer {
     /// Bind group layout of the shadow pass uniforms.
     shadow_pass_layout: BindGroupLayout,
     /// Depth-only pipeline for world batches and test-scene objects.
+    /// Depth-only pipeline for world batches (world vertex stride).
+    shadow_world_pipeline: Pipeline,
+    /// Depth-only pipeline for test-scene objects (scene vertex stride).
     shadow_pipeline: Pipeline,
     /// Depth-only pipeline for per-instance skinned meshes.
     shadow_skin_pipeline: Pipeline,
@@ -746,6 +800,10 @@ impl Renderer {
                 },
             ],
         })?;
+        // World material group (group 1): base texture, repeat sampler,
+        // static lightmap texture, detail texture, material uniform
+        // (`{ lmap_mode, detail_scale, blend_code, 0 }`) and a clamp sampler
+        // for the lightmap atlas.
         let world_texture_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "world-texture-layout".to_string(),
             entries: vec![
@@ -758,6 +816,33 @@ impl Renderer {
                     binding: 1,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+                // Lightmap page 2 (`lmap#<sector>_2`): hemi occlusion (alpha)
+                // + static sun mask (green).
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
                 },
             ],
         })?;
@@ -1020,9 +1105,13 @@ impl Renderer {
             }
         }
 
-        // --- world pipeline (level geometry, double-sided, material batches) -
-        let world_pipeline = device.create_pipeline(&PipelineDesc {
-            label: "world-pipeline".to_string(),
+        // --- world pipelines (level geometry, double-sided, material batches)
+        // Opaque + alpha-test share `world_pipeline` (alpha test = discard in
+        // the shader); transparent materials draw after them without depth
+        // writes: `world_blend_pipeline` (src-alpha / inv-src-alpha) and
+        // `world_additive_pipeline` (one / one for glows and light planes).
+        let world_pipeline_desc = |label: &str, blend: BlendMode, depth_write: bool| PipelineDesc {
+            label: label.to_string(),
             layout: vec![
                 world_layout.clone(),
                 world_texture_layout.clone(),
@@ -1032,7 +1121,7 @@ impl Renderer {
                 shader: world_shader.clone(),
                 entry_point: "vs_main".to_string(),
                 buffers: vec![VertexBufferLayout {
-                    stride: VERTEX_STRIDE,
+                    stride: WORLD_VERTEX_STRIDE,
                     step_mode: VertexStepMode::Vertex,
                     attributes: vec![
                         VertexAttribute {
@@ -1050,6 +1139,12 @@ impl Renderer {
                             offset: 20,
                             format: VertexFormat::Float32x3,
                         },
+                        // Lightmap UV (`TEXCOORD1`): X-Ray `lmh` = short / 32768.
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32x2,
+                        },
                     ],
                 }],
             },
@@ -1058,7 +1153,7 @@ impl Renderer {
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
                     format: OFFSCREEN_COLOR_FORMAT,
-                    blend: BlendMode::Replace,
+                    blend,
                 }],
             }),
             primitive: PrimitiveDesc {
@@ -1068,10 +1163,22 @@ impl Renderer {
             },
             depth: Some(DepthStencilDesc {
                 format: DEPTH_FORMAT,
-                depth_write: true,
+                depth_write,
                 depth_compare: CompareFunction::Less,
             }),
-        })?;
+        };
+        let world_pipeline =
+            device.create_pipeline(&world_pipeline_desc("world-pipeline", BlendMode::Replace, true))?;
+        let world_blend_pipeline = device.create_pipeline(&world_pipeline_desc(
+            "world-blend-pipeline",
+            BlendMode::AlphaBlend,
+            false,
+        ))?;
+        let world_additive_pipeline = device.create_pipeline(&world_pipeline_desc(
+            "world-additive-pipeline",
+            BlendMode::Additive,
+            false,
+        ))?;
 
         // --- skinned pipeline (GPU vertex skinning, double-sided) ------------
         let skin_pipeline = device.create_pipeline(&PipelineDesc {
@@ -1209,6 +1316,37 @@ impl Renderer {
                 entry_point: "vs_main".to_string(),
                 buffers: vec![VertexBufferLayout {
                     stride: VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![VertexAttribute {
+                        location: 0,
+                        offset: 0,
+                        format: VertexFormat::Float32x3,
+                    }],
+                }],
+            },
+            fragment: None,
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        // World geometry shadow pass: same depth-only shader, but the world
+        // vertex stride (pos/uv/normal/lm_uv = 40 bytes; test-scene meshes
+        // use the 32-byte scene stride).
+        let shadow_world_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-world-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
                     step_mode: VertexStepMode::Vertex,
                     attributes: vec![VertexAttribute {
                         location: 0,
@@ -1376,6 +1514,18 @@ impl Renderer {
             address_w: rhi::AddressMode::Repeat,
         })?;
 
+        // Lightmaps are baked atlases: clamp sampling so neighbouring pages do
+        // not bleed in at the UV border.
+        let world_lmap_sampler = device.create_sampler(&SamplerDesc {
+            label: "world-lmap-clamp".to_string(),
+            mag_filter: rhi::FilterMode::Linear,
+            min_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            anisotropy: None,
+            address_u: rhi::AddressMode::ClampToEdge,
+            address_v: rhi::AddressMode::ClampToEdge,
+            address_w: rhi::AddressMode::ClampToEdge,
+        })?;
         // --- sampler + procedural checker texture ---------------------------
         let sampler = device.create_sampler(&SamplerDesc {
             label: "linear-clamp".to_string(),
@@ -1796,12 +1946,15 @@ impl Renderer {
             world_layout,
             world_texture_layout,
             world_pipeline,
+            world_blend_pipeline,
+            world_additive_pipeline,
             skin_layout,
             skin_pipeline,
             skin_batch_layout,
             skin_batch_storage_layout,
             skin_batch_pipeline,
             world_sampler,
+            world_lmap_sampler,
             quad_pipelines,
             env_buffer,
             environment: Environment::default(),
@@ -1820,6 +1973,7 @@ impl Renderer {
             shadow_sample_layout,
             shadow_pass_layout,
             shadow_pipeline,
+            shadow_world_pipeline,
             shadow_skin_pipeline,
             shadow_skin_batch_pipeline,
             shadow_gpu,
@@ -1866,6 +2020,7 @@ impl Renderer {
             index_start: 0,
             index_count: mesh.indices.len() as u32,
             texture: 0,
+            ..Default::default()
         }];
         self.set_world_batches(mesh, std::slice::from_ref(texture), &batches)
     }
@@ -1917,9 +2072,11 @@ impl Renderer {
             self.world = None;
             return Ok(WorldStats::default());
         }
-        // Validate the batches, then order the draws by texture (stable) so
-        // consecutive draws reuse one bind group.
-        let mut drawable: Vec<WorldBatchGpu> = Vec::with_capacity(batches.len());
+        // Validate the batches, then order the draws by base texture
+        // (stable) so consecutive draws reuse one material bind group when
+        // the optional material slots match. Material slots are validated
+        // against the texture list too.
+        let mut ordered: Vec<MaterialBatch> = Vec::with_capacity(batches.len());
         for (bi, b) in batches.iter().enumerate() {
             if !b.is_valid_for(index_count, textures.len()) {
                 return Err(RhiError::Backend(format!(
@@ -1930,6 +2087,15 @@ impl Renderer {
                     textures.len()
                 )));
             }
+            if !b.has_valid_slots(textures.len()) {
+                return Err(RhiError::Backend(format!(
+                    "world batch {bi} has invalid material slots: lightmap {}, detail {} (of {} textures), detail scale {}",
+                    b.lightmap,
+                    b.detail,
+                    textures.len(),
+                    b.detail_scale
+                )));
+            }
             if b.index_count % 3 != 0 || b.index_start % 3 != 0 {
                 return Err(RhiError::Backend(format!(
                     "world batch {bi} range {}..{} is not triangle aligned",
@@ -1937,13 +2103,9 @@ impl Renderer {
                     b.index_start + b.index_count
                 )));
             }
-            drawable.push(WorldBatchGpu {
-                index_start: b.index_start,
-                index_count: b.index_count,
-                texture: b.texture,
-            });
+            ordered.push(*b);
         }
-        drawable.sort_by_key(|b| b.texture);
+        ordered.sort_by_key(|b| b.texture);
 
         // --- vertex / index buffers -----------------------------------------
         // Large uploads are split into chunks so no backend needs a single
@@ -1973,9 +2135,8 @@ impl Renderer {
                 .write_buffer(&ib, (i * UPLOAD_CHUNK) as u64, chunk);
         }
 
-        // --- material textures + per-texture group 1 bind groups -------------
+        // --- material textures ---------------------------------------------
         let mut tex_gpus: Vec<WorldTextureGpu> = Vec::with_capacity(textures.len());
-        let mut texture_bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
         let mut tex_bytes = 0u64;
         let mut tex_mips = 0u32;
         let mut compressed_textures = 0u32;
@@ -1987,20 +2148,6 @@ impl Renderer {
                 &format!("world-texture-{ti}"),
                 t,
             )?;
-            let bind_group = self.device.create_bind_group(&BindGroupDesc {
-                label: format!("world-texture-bg-{ti}"),
-                layout: self.world_texture_layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::Texture(tex.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(self.world_sampler.clone()),
-                    },
-                ],
-            })?;
             tex_bytes += t.data.len() as u64;
             tex_mips += t.mips.max(1);
             if t.format.is_compressed() {
@@ -2012,9 +2159,135 @@ impl Renderer {
                 primary = (t.width, t.height);
             }
             tex_gpus.push(WorldTextureGpu { texture: tex });
-            texture_bind_groups.push(bind_group);
         }
 
+        // --- per-material group 1 bind groups -------------------------------
+        // Batches that agree on every render-relevant field share one
+        // material (bind group + material uniform). Batches without a
+        // lightmap / detail bind a 1x1 white fallback texture and the shader
+        // skips the slot through the material uniform.
+        let white_tex = upload_world_texture(
+            &*self.device,
+            "world-white",
+            &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
+        )?;
+        let mut material_map: HashMap<(u32, u32, u32, u32, u32, u32, bool), u32> = HashMap::new();
+        let mut materials: Vec<WorldMaterialGpu> = Vec::new();
+        let mut drawable: Vec<WorldBatchGpu> = Vec::with_capacity(ordered.len());
+        for b in &ordered {
+            let lmap_mode: f32 = if b.lightmap == WORLD_NO_TEXTURE {
+                0.0
+            } else if b.lightmap_base_uv {
+                2.0
+            } else {
+                1.0
+            };
+            let detail_scale: f32 = if b.detail == WORLD_NO_TEXTURE {
+                0.0
+            } else {
+                b.detail_scale
+            };
+            let blend_code = b.blend.code();
+            let key = (
+                b.texture,
+                b.lightmap,
+                b.hemi,
+                b.detail,
+                detail_scale.to_bits(),
+                blend_code.to_bits(),
+                b.lightmap_base_uv,
+            );
+            let material = match material_map.get(&key) {
+                Some(&m) => m,
+                None => {
+                    let mi = materials.len();
+                    let uniform = self.device.create_buffer(&BufferDesc::new(
+                        &format!("world-material-uniform-{mi}"),
+                        16,
+                        BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+                    ))?;
+                    let mut params = [0u8; 16];
+                    for (k, v) in [lmap_mode, detail_scale, blend_code, 0.0]
+                        .iter()
+                        .enumerate()
+                    {
+                        params[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    self.device.write_buffer(&uniform, 0, &params);
+                    let base = &tex_gpus[b.texture as usize].texture;
+                    let lmap = if b.lightmap == WORLD_NO_TEXTURE {
+                        &white_tex
+                    } else {
+                        &tex_gpus[b.lightmap as usize].texture
+                    };
+                    let hemi = if b.hemi == WORLD_NO_TEXTURE {
+                        &white_tex
+                    } else {
+                        &tex_gpus[b.hemi as usize].texture
+                    };
+                    let detail = if detail_scale > 0.0 {
+                        &tex_gpus[b.detail as usize].texture
+                    } else {
+                        &white_tex
+                    };
+                    let bind_group = self.device.create_bind_group(&BindGroupDesc {
+                        label: format!("world-material-bg-{mi}"),
+                        layout: self.world_texture_layout.clone(),
+                        entries: vec![
+                            BindGroupEntry {
+                                binding: 0,
+                                resource: BindingResource::Texture(base.clone()),
+                            },
+                            BindGroupEntry {
+                                binding: 1,
+                                resource: BindingResource::Sampler(self.world_sampler.clone()),
+                            },
+                            BindGroupEntry {
+                                binding: 2,
+                                resource: BindingResource::Texture(lmap.clone()),
+                            },
+                            BindGroupEntry {
+                                binding: 3,
+                                resource: BindingResource::Texture(detail.clone()),
+                            },
+                            BindGroupEntry {
+                                binding: 4,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: uniform.clone(),
+                                    offset: 0,
+                                    size: 16,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 5,
+                                resource: BindingResource::Sampler(
+                                    self.world_lmap_sampler.clone(),
+                                ),
+                            },
+                            BindGroupEntry {
+                                binding: 6,
+                                resource: BindingResource::Texture(hemi.clone()),
+                            },
+                        ],
+                    })?;
+                    materials.push(WorldMaterialGpu {
+                        uniform,
+                        bind_group,
+                        blend: b.blend,
+                    });
+                    let m = mi as u32;
+                    material_map.insert(key, m);
+                    m
+                }
+            };
+            drawable.push(WorldBatchGpu {
+                index_start: b.index_start,
+                index_count: b.index_count,
+                material,
+            });
+        }
+        let mut batches_by_start: Vec<u32> = (0..drawable.len() as u32).collect();
+        batches_by_start.sort_by_key(|&i| drawable[i as usize].index_start);
         // --- per-view uniform buffers + group 0 bind groups ------------------
         let mut uniforms = Vec::with_capacity(self.views.len());
         let mut view_bind_groups = Vec::with_capacity(self.views.len());
@@ -2062,8 +2335,13 @@ impl Renderer {
             compressed_textures,
             batches: drawable.len() as u32,
         };
+        let transparent_batches = materials.iter().filter(|m| m.blend.is_transparent()).count();
+        let lightmapped_batches = ordered
+            .iter()
+            .filter(|b| b.lightmap != WORLD_NO_TEXTURE)
+            .count();
         log::info!(
-            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches",
+            "renderer: world mesh uploaded: {} vertices ({} bytes vb), {} indices ({} triangles, {} bytes ib), {} material textures ({:.1} MB, {} compressed, {} mips, largest {}x{}), {} batches ({} materials, {} lightmapped, {} transparent)",
             stats.vertices,
             vb_bytes.len(),
             stats.indices,
@@ -2075,7 +2353,10 @@ impl Renderer {
             stats.texture_mips,
             stats.texture_width,
             stats.texture_height,
-            stats.batches
+            stats.batches,
+            materials.len(),
+            lightmapped_batches,
+            transparent_batches
         );
         self.world = Some(WorldGpu {
             vb,
@@ -2088,8 +2369,9 @@ impl Renderer {
             texture_mips: stats.texture_mips,
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
-            texture_bind_groups,
+            materials,
             batches: drawable,
+            batches_by_start,
             view_ranges: (0..self.views.len()).map(|_| None).collect(),
             shadow_ranges: (0..self.views.len())
                 .map(|_| (0..MAX_SHADOW_CASCADES as usize).map(|_| None).collect())
@@ -2123,25 +2405,39 @@ impl Renderer {
                 "set_world_view_ranges: no world mesh is uploaded".to_string(),
             ));
         };
-        let Some(slot) = world.view_ranges.get_mut(view_index) else {
+        if view_index >= world.view_ranges.len() {
             return Err(RhiError::Backend(format!(
                 "set_world_view_ranges: view {view_index} is out of range ({} views)",
                 world.view_ranges.len()
             )));
-        };
+        }
         let index_count = world.index_count as usize;
         let texture_count = world.textures.len();
         // Validate before touching the stored list (a bad update keeps the
         // previous ranges intact).
         validate_world_ranges(ranges, index_count, texture_count).map_err(RhiError::Backend)?;
-        let list = slot.get_or_insert_with(|| Vec::with_capacity(ranges.len()));
+        // Resolve every range to the material of the batch containing it:
+        // batches cover the index buffer with disjoint ranges, so a range has
+        // to lie inside one batch (cull output always does).
+        let mut resolved: Vec<WorldRangeGpu> = Vec::with_capacity(ranges.len());
+        for (ri, r) in ranges.iter().enumerate() {
+            let Some(material) = world.material_of_range(r.index_start, r.index_count) else {
+                return Err(RhiError::Backend(format!(
+                    "set_world_view_ranges: range {ri} {}..{} is not inside a single material batch",
+                    r.index_start,
+                    r.index_start + r.index_count
+                )));
+            };
+            resolved.push(WorldRangeGpu {
+                index_start: r.index_start,
+                index_count: r.index_count,
+                material,
+            });
+        }
+        let slot = &mut world.view_ranges[view_index];
+        let list = slot.get_or_insert_with(|| Vec::with_capacity(resolved.len()));
         list.clear();
-        list.reserve(ranges.len());
-        list.extend(ranges.iter().map(|r| WorldBatchGpu {
-            index_start: r.index_start,
-            index_count: r.index_count,
-            texture: r.texture,
-        }));
+        list.extend_from_slice(&resolved);
         Ok(())
     }
 
@@ -2165,29 +2461,40 @@ impl Renderer {
                 "set_world_shadow_ranges: no world mesh is uploaded".to_string(),
             ));
         };
-        let Some(per_view) = world.shadow_ranges.get_mut(view_index) else {
+        if view_index >= world.shadow_ranges.len() {
             return Err(RhiError::Backend(format!(
                 "set_world_shadow_ranges: view {view_index} is out of range ({} views)",
                 world.shadow_ranges.len()
             )));
-        };
-        let Some(slot) = per_view.get_mut(cascade) else {
+        }
+        if cascade >= MAX_SHADOW_CASCADES as usize {
             return Err(RhiError::Backend(format!(
                 "set_world_shadow_ranges: cascade {cascade} is out of range ({MAX_SHADOW_CASCADES} cascades)"
             )));
-        };
+        }
         let index_count = world.index_count as usize;
         let texture_count = world.textures.len();
         validate_world_ranges(ranges, index_count, texture_count)
             .map_err(|m| RhiError::Backend(format!("shadow {m}")))?;
-        let list = slot.get_or_insert_with(|| Vec::with_capacity(ranges.len()));
+        let mut resolved: Vec<WorldRangeGpu> = Vec::with_capacity(ranges.len());
+        for (ri, r) in ranges.iter().enumerate() {
+            let Some(material) = world.material_of_range(r.index_start, r.index_count) else {
+                return Err(RhiError::Backend(format!(
+                    "set_world_shadow_ranges: range {ri} {}..{} is not inside a single material batch",
+                    r.index_start,
+                    r.index_start + r.index_count
+                )));
+            };
+            resolved.push(WorldRangeGpu {
+                index_start: r.index_start,
+                index_count: r.index_count,
+                material,
+            });
+        }
+        let slot = &mut world.shadow_ranges[view_index][cascade];
+        let list = slot.get_or_insert_with(|| Vec::with_capacity(resolved.len()));
         list.clear();
-        list.reserve(ranges.len());
-        list.extend(ranges.iter().map(|r| WorldBatchGpu {
-            index_start: r.index_start,
-            index_count: r.index_count,
-            texture: r.texture,
-        }));
+        list.extend_from_slice(&resolved);
         Ok(())
     }
 
@@ -3705,9 +4012,10 @@ impl Renderer {
     }
 
     /// Shadow draw calls of `view_index` over all cascades: test-scene
-    /// objects, the world ranges of each cascade (the per-cascade shadow
-    /// ranges of `set_world_shadow_ranges` when set, else the view's scene
-    /// ranges), skinned instances and the batched skinned mesh.
+    /// objects, the opaque world ranges of each cascade (the per-cascade
+    /// shadow ranges of `set_world_shadow_ranges` when set, else the view's
+    /// scene ranges; transparent batches do not cast shadows), skinned
+    /// instances and the batched skinned mesh.
     fn count_view_shadow_draw_calls(&self, view_index: usize) -> u32 {
         let cascades = if self.shadow_settings.enabled {
             self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
@@ -3731,12 +4039,32 @@ impl Renderer {
                 .world
                 .as_ref()
                 .filter(|w| w.view_bind_groups.get(view_index).is_some())
-                .map_or(0, |w| match self.world_shadow_ranges(view_index, c as usize) {
-                    Some(ranges) => ranges.len() as u32,
-                    None => match w.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
-                        Some(ranges) => ranges.len() as u32,
-                        None => w.batches.len() as u32,
-                    },
+                .map_or(0, |w| {
+                    let opaque_ranges = |ranges: &[WorldRangeGpu]| -> u32 {
+                        ranges
+                            .iter()
+                            .filter(|r| {
+                                w.materials
+                                    .get(r.material as usize)
+                                    .is_some_and(|m| !m.blend.is_transparent())
+                            })
+                            .count() as u32
+                    };
+                    match self.world_shadow_ranges(view_index, c as usize) {
+                        Some(ranges) => opaque_ranges(ranges),
+                        None => match w.view_ranges.get(view_index).and_then(|r| r.as_ref()) {
+                            Some(ranges) => opaque_ranges(ranges),
+                            None => w
+                                .batches
+                                .iter()
+                                .filter(|b| {
+                                    w.materials
+                                        .get(b.material as usize)
+                                        .is_some_and(|m| !m.blend.is_transparent())
+                                })
+                                .count() as u32,
+                        },
+                    }
                 });
             total = total.saturating_add(objects + world_draws + skin_draws);
         }
@@ -3749,7 +4077,7 @@ impl Renderer {
         &self,
         view_index: usize,
         cascade: usize,
-    ) -> Option<&[WorldBatchGpu]> {
+    ) -> Option<&[WorldRangeGpu]> {
         self.world
             .as_ref()?
             .shadow_ranges
@@ -3760,7 +4088,8 @@ impl Renderer {
 
     /// Triangles (rasterized twice: cull is off) the shadow passes of
     /// `view_index` process over all cascades (per-cascade caster ranges
-    /// when set, else the view's scene ranges).
+    /// when set, else the view's scene ranges; opaque world geometry only —
+    /// transparent batches are skipped in the shadow pass).
     fn view_shadow_triangles(&self, view_index: usize) -> u64 {
         let cascades = if self.shadow_settings.enabled {
             self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
@@ -3773,18 +4102,28 @@ impl Renderer {
             tris += objs * (self.index_count as u64 / 3);
             if let Some(world) = &self.world {
                 if world.view_bind_groups.get(view_index).is_some() {
+                    let opaque = |material: u32| -> bool {
+                        world
+                            .materials
+                            .get(material as usize)
+                            .is_some_and(|m| !m.blend.is_transparent())
+                    };
                     match self
                         .world_shadow_ranges(view_index, c as usize)
                         .or_else(|| world.view_ranges.get(view_index).and_then(|r| r.as_deref()))
                     {
                         Some(ranges) => {
                             for r in ranges {
-                                tris += r.index_count as u64 / 3;
+                                if opaque(r.material) {
+                                    tris += r.index_count as u64 / 3;
+                                }
                             }
                         }
                         None => {
                             for b in &world.batches {
-                                tris += b.index_count as u64 / 3;
+                                if opaque(b.material) {
+                                    tris += b.index_count as u64 / 3;
+                                }
                             }
                         }
                     }
@@ -3952,6 +4291,111 @@ impl Renderer {
         Ok(())
     }
 
+    /// Draws one world material range of the scene pass: switches the
+    /// pipeline (opaque / alpha blend / additive) and the material bind group
+    /// only when they change, and skips range whose material belongs to the
+    /// other pass (opaque vs transparent).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_range(
+        &self,
+        pe: &mut dyn RenderPassEncoder,
+        world: &WorldGpu,
+        transparent_pass: bool,
+        bound_pipeline: &mut u8,
+        bound_material: &mut u32,
+        index_start: u32,
+        index_count: u32,
+        material: u32,
+    ) {
+        let Some(m) = world.materials.get(material as usize) else {
+            return;
+        };
+        if m.blend.is_transparent() != transparent_pass {
+            return;
+        }
+        let code: u8 = match m.blend {
+            WorldBlendMode::Opaque | WorldBlendMode::AlphaTest => 0,
+            WorldBlendMode::AlphaBlend => 1,
+            WorldBlendMode::Additive => 2,
+        };
+        if code != *bound_pipeline {
+            let pipeline = match code {
+                0 => &self.world_pipeline,
+                1 => &self.world_blend_pipeline,
+                _ => &self.world_additive_pipeline,
+            };
+            pe.set_pipeline(pipeline);
+            *bound_pipeline = code;
+        }
+        if material != *bound_material {
+            pe.set_bind_group(1, &m.bind_group, &[]);
+            *bound_material = material;
+        }
+        pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+    }
+
+    /// Records one world pass of the scene for `view_index`: opaque
+    /// (`transparent_pass == false`: opaque + alpha-test, depth write) or
+    /// transparent (alpha blend / additive, no depth write). Bound buffers and
+    /// bind groups are set here, so both passes can be interleaved with the
+    /// skinned object pass (opaque world → skinned → transparent world).
+    fn record_world_pass(
+        &self,
+        pe: &mut dyn RenderPassEncoder,
+        view_index: usize,
+        transparent_pass: bool,
+    ) {
+        let Some(world) = &self.world else {
+            return;
+        };
+        let Some(bg0) = world.view_bind_groups.get(view_index) else {
+            return;
+        };
+        pe.set_vertex_buffer(0, &world.vb, 0);
+        pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+        pe.set_bind_group(0, bg0, &[]);
+        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
+            pe.set_bind_group(2, sbg, &[]);
+        }
+        // A view with a culled range list draws exactly those ranges (in the
+        // order the app sorted them); a view without one draws every material
+        // batch. Ranges whose material belongs to the other pass are skipped
+        // by `draw_world_range`.
+        let ranges = world
+            .view_ranges
+            .get(view_index)
+            .and_then(|r| r.as_ref());
+        let mut bound_pipeline = u8::MAX;
+        let mut bound_material = u32::MAX;
+        if let Some(ranges) = ranges {
+            for r in ranges {
+                self.draw_world_range(
+                    pe,
+                    world,
+                    transparent_pass,
+                    &mut bound_pipeline,
+                    &mut bound_material,
+                    r.index_start,
+                    r.index_count,
+                    r.material,
+                );
+            }
+        } else {
+            for batch in &world.batches {
+                self.draw_world_range(
+                    pe,
+                    world,
+                    transparent_pass,
+                    &mut bound_pipeline,
+                    &mut bound_material,
+                    batch.index_start,
+                    batch.index_count,
+                    batch.material,
+                );
+            }
+        }
+    }
+
     fn record_scene(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
         let shadow_bg = self.shadow_gpu.sample_bind_groups.get(view_index);
         pe.set_pipeline(&self.scene_pipeline);
@@ -3965,59 +4409,10 @@ impl Renderer {
             }
             pe.draw_indexed(0..self.index_count, 0, 0..1);
         }
-        if let Some(world) = &self.world {
-            if let Some(bg0) = world.view_bind_groups.get(view_index) {
-                pe.set_pipeline(&self.world_pipeline);
-                pe.set_vertex_buffer(0, &world.vb, 0);
-                pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
-                pe.set_bind_group(0, bg0, &[]);
-                if let Some(sbg) = shadow_bg {
-                    pe.set_bind_group(2, sbg, &[]);
-                }
-                // A view with a culled range list draws exactly those ranges
-                // (in the order the app sorted them, grouped by texture); a
-                // view without one draws every material batch. Either way the
-                // group 1 bind group is only swapped when the texture changes.
-                let ranges = world
-                    .view_ranges
-                    .get(view_index)
-                    .and_then(|r| r.as_ref());
-                let mut bound_texture = u32::MAX;
-                if let Some(ranges) = ranges {
-                    for r in ranges {
-                        if r.texture != bound_texture {
-                            let Some(bg1) = world.texture_bind_groups.get(r.texture as usize)
-                            else {
-                                continue;
-                            };
-                            pe.set_bind_group(1, bg1, &[]);
-                            bound_texture = r.texture;
-                        }
-                        pe.draw_indexed(
-                            r.index_start..r.index_start + r.index_count,
-                            0,
-                            0..1,
-                        );
-                    }
-                } else {
-                    for batch in &world.batches {
-                        if batch.texture != bound_texture {
-                            let Some(bg1) = world.texture_bind_groups.get(batch.texture as usize)
-                            else {
-                                continue;
-                            };
-                            pe.set_bind_group(1, bg1, &[]);
-                            bound_texture = batch.texture;
-                        }
-                        pe.draw_indexed(
-                            batch.index_start..batch.index_start + batch.index_count,
-                            0,
-                            0..1,
-                        );
-                    }
-                }
-            }
-        }
+        // Opaque world (opaque + alpha-test) first; transparent world
+        // materials are recorded after the skinned objects below so water /
+        // glass blend over them too.
+        self.record_world_pass(pe, view_index, false);
         // Skinned instances: GPU vertex skinning, one bind group per instance
         // (group 0 = this view, group 1 = instance transform + bone palette).
         if let Some(skin) = &self.skinned {
@@ -4055,6 +4450,9 @@ impl Renderer {
             }
             }
         }
+        // Transparent world materials (alpha blend / additive, no depth
+        // write) blend over the finished opaque world and skinned objects.
+        self.record_world_pass(pe, view_index, true);
     }
 
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
@@ -4087,21 +4485,32 @@ impl Renderer {
                     .get(view_index)
                     .and_then(|c| c.get(cascade))
                 {
-                    pe.set_pipeline(&self.shadow_pipeline);
+                    pe.set_pipeline(&self.shadow_world_pipeline);
                     pe.set_vertex_buffer(0, &world.vb, 0);
                     pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, pass_bg, &[]);
                     // Per-cascade culled caster ranges (`set_world_shadow_ranges`);
                     // without them the cascade draws the view's scene ranges.
+                    // Transparent materials (alpha blend / additive) do not
+                    // cast shadows: only opaque + alpha-test geometry is drawn.
                     let cascade_ranges = world
                         .shadow_ranges
                         .get(view_index)
                         .and_then(|per_view| per_view.get(cascade))
                         .and_then(|slot| slot.as_ref())
                         .or_else(|| world.view_ranges.get(view_index).and_then(|r| r.as_ref()));
+                    let opaque = |material: u32| -> bool {
+                        world
+                            .materials
+                            .get(material as usize)
+                            .is_some_and(|m| !m.blend.is_transparent())
+                    };
                     match cascade_ranges {
                         Some(ranges) => {
                             for r in ranges {
+                                if !opaque(r.material) {
+                                    continue;
+                                }
                                 pe.draw_indexed(
                                     r.index_start..r.index_start + r.index_count,
                                     0,
@@ -4111,6 +4520,9 @@ impl Renderer {
                         }
                         None => {
                             for batch in &world.batches {
+                                if !opaque(batch.material) {
+                                    continue;
+                                }
                                 pe.draw_indexed(
                                     batch.index_start..batch.index_start + batch.index_count,
                                     0,
@@ -4247,7 +4659,7 @@ mod tests {
     /// quad A (`indices 0..6`, red, texture 0) and quad B (`indices 6..12`,
     /// blue, texture 1).
     fn test_world() -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
-        // pos(3) uv(2) normal(3) = 8 floats per vertex.
+        // pos(3) uv(2) normal(3) lm_uv(2) = 10 floats per vertex.
         let mut vertices: Vec<f32> = Vec::new();
         for (x0, x1) in [(-3.0f32, -1.0f32), (1.0, 3.0)] {
             let quad: [[f32; 3]; 4] = [
@@ -4257,7 +4669,9 @@ mod tests {
                 [x0, 2.0, 0.0],
             ];
             for p in quad {
-                vertices.extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 0.0, 0.0, 1.0]);
+                vertices.extend_from_slice(&[
+                    p[0], p[1], p[2], 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                ]);
             }
         }
         let indices = vec![
@@ -4273,11 +4687,13 @@ mod tests {
                 index_start: 0,
                 index_count: 6,
                 texture: 0,
+                ..Default::default()
             },
             MaterialBatch {
                 index_start: 6,
                 index_count: 6,
                 texture: 1,
+                ..Default::default()
             },
         ];
         (WorldMesh { vertices, indices }, textures, batches)

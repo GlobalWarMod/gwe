@@ -8,6 +8,16 @@
 //! a [`ControllerMode::Full`] kinematic character controller (shape casts, wall
 //! sliding, slope climbing, autostep, ground snapping).
 //!
+//! Movement model: the horizontal (XZ) velocity is a state kept in
+//! [`Player::horizontal_velocity`]. On the ground it is accelerated toward the
+//! input (`ground_accel`, m/s^2) and slowed by `ground_friction` when there is
+//! no input; in the air there is no friction, so a jump keeps the horizontal
+//! momentum and the input only steers it with a fraction of the acceleration
+//! (`air_control`). After each move the state is reconciled with the
+//! displacement the controller actually applied, so sliding along a wall keeps
+//! the tangential speed and running straight into it does not accumulate speed
+//! into the obstacle.
+//!
 //! Coordinate convention: `yaw = 0` looks down `-Z`, `yaw` grows counter-clockwise
 //! around `+Y` (so `yaw = +90 deg` looks down `-X`); `pitch > 0` looks up.
 
@@ -38,6 +48,12 @@ pub const CAPSULE_CENTER: f32 = CAPSULE_HALF_HEIGHT + CAPSULE_RADIUS;
 /// `--view-far` overrides both.
 pub const PLAY_VIEW_FAR_M: f32 = 700.0;
 
+/// Skin gap kept by the kinematic character controller between the capsule and
+/// obstacles (m): Rapier stops the capsule this far from walls/floors, so the
+/// player rests `radius + offset` away from a wall and does not stick to
+/// trimesh seams.
+pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
+
 /// Tuning of the player controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerConfig {
@@ -45,6 +61,13 @@ pub struct PlayerConfig {
     pub walk_speed: f32,
     /// Running speed while Shift is held (m/s).
     pub run_speed: f32,
+    /// Ground acceleration toward the wish velocity (m/s^2).
+    pub ground_accel: f32,
+    /// Ground friction (deceleration without input, m/s^2).
+    pub ground_friction: f32,
+    /// Air control as a fraction of [`Self::ground_accel`]: how much the
+    /// horizontal velocity can still be steered while airborne.
+    pub air_control: f32,
     /// Downward gravity acceleration (negative, m/s^2).
     pub gravity: f32,
     /// Initial upward velocity of a jump (m/s).
@@ -76,6 +99,9 @@ impl Default for PlayerConfig {
         Self {
             walk_speed: 3.5,
             run_speed: 5.5,
+            ground_accel: 45.0,
+            ground_friction: 35.0,
+            air_control: 0.2,
             gravity: -14.0,
             jump_speed: 5.2,
             eye_height: EYE_HEIGHT,
@@ -115,7 +141,9 @@ pub struct PlayerInput {
 
 impl PlayerInput {
     /// Builds the input from the held-key predicate (WASD + Shift) and the
-    /// edge-triggered jump flag.
+    /// edge-triggered jump flag (used by the movement unit tests; the app
+    /// itself builds `PlayerInput` from `gwe-input` action state).
+    #[allow(dead_code)]
     pub fn from_state(held: impl Fn(gwe_platform::Key) -> bool, jump: bool) -> Self {
         use gwe_platform::Key;
         let axis = |positive: Key, negative: Key| -> f32 {
@@ -137,6 +165,11 @@ pub struct Player {
     pub position: Vec3,
     /// Last applied velocity of the capsule center (m/s).
     pub velocity: Vec3,
+    /// Horizontal (XZ, `y == 0`) velocity state (m/s). It is accelerated toward
+    /// the wish velocity on the ground, kept across a jump (air control only
+    /// steers it slightly) and reconciled with the displacement the physics
+    /// backend actually applied (wall sliding, ceiling, floor).
+    pub horizontal_velocity: Vec3,
     /// Yaw around `+Y` (radians); `0` looks down `-Z`.
     pub yaw: f32,
     /// Pitch (radians); positive looks up.
@@ -201,6 +234,53 @@ pub fn apply_mouse_look(
     (yaw, pitch)
 }
 
+/// Horizontal (XZ) part of `v` (`y` is zeroed).
+pub fn horizontal_part(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, 0.0, v.z)
+}
+
+/// Accelerates the horizontal velocity `vel` toward `wish` at `accel` m/s^2
+/// without ever overshooting `wish` (ground acceleration / turning).
+pub fn accelerate_toward(vel: Vec3, wish: Vec3, accel: f32, dt: f32) -> Vec3 {
+    let delta = wish - vel;
+    let step = (accel * dt).max(0.0);
+    let len = delta.length();
+    if len <= step || len <= 1.0e-6 {
+        wish
+    } else {
+        vel + delta * (step / len)
+    }
+}
+
+/// Ground friction: linear speed loss of `friction` m/s^2, never reversing.
+pub fn apply_friction(vel: Vec3, friction: f32, dt: f32) -> Vec3 {
+    let speed = vel.length();
+    let drop = (friction * dt).max(0.0);
+    if speed <= drop || speed <= 1.0e-6 {
+        Vec3::ZERO
+    } else {
+        vel * ((speed - drop) / speed)
+    }
+}
+
+/// Air control: adds at most `air_accel * dt` along the wish direction per
+/// step, only while the velocity along it is below the wish speed. Existing
+/// horizontal momentum is never reduced (there is no air friction), so
+/// releasing the keys in mid-air keeps the horizontal velocity.
+pub fn accelerate_air(vel: Vec3, wish: Vec3, air_accel: f32, dt: f32) -> Vec3 {
+    let wish_speed = wish.length();
+    if wish_speed <= 1.0e-6 || air_accel <= 0.0 || dt <= 0.0 {
+        return vel;
+    }
+    let dir = wish / wish_speed;
+    let add = wish_speed - vel.dot(dir);
+    if add <= 0.0 {
+        return vel;
+    }
+    let step = (air_accel * dt).min(add);
+    vel + dir * step
+}
+
 /// Horizontal desired velocity (m/s) from the local movement input relative to
 /// `yaw`: forward/back along [`forward_xz`], strafe along [`right_xz`].
 /// Diagonal input is normalized to the configured speed.
@@ -216,7 +296,6 @@ pub fn wish_velocity(yaw: f32, input: &PlayerInput, cfg: &PlayerConfig) -> Vec3 
         dir * speed
     }
 }
-
 // ---------------------------------------------------------------------------
 // Physics backend abstraction
 // ---------------------------------------------------------------------------
@@ -257,6 +336,7 @@ impl PlayerController {
             player: Player {
                 position: spawn_feet,
                 velocity: Vec3::ZERO,
+                horizontal_velocity: Vec3::ZERO,
                 yaw: cfg.start_yaw,
                 pitch: 0.0,
                 grounded: false,
@@ -301,9 +381,14 @@ impl PlayerController {
         (d.x * d.x + d.z * d.z).sqrt()
     }
 
-    /// Advances the player by one step: horizontal velocity from the input
-    /// relative to yaw, jump on request (only when grounded) and gravity via
-    /// the physics backend.
+    /// Advances the player by one step: the stored horizontal velocity is
+    /// accelerated toward the input (on the ground), kept with limited air
+    /// control (in the air) or slowed by friction (no input on the ground),
+    /// then the jump request, gravity and collision resolution are delegated to
+    /// the physics backend. The stored horizontal velocity is reconciled with
+    /// the displacement actually applied, so running into a wall does not
+    /// accumulate speed into it while sliding along it keeps the tangential
+    /// speed.
     pub fn apply(
         &mut self,
         input: &PlayerInput,
@@ -314,17 +399,35 @@ impl PlayerController {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(format!("invalid player dt {dt}"));
         }
-        let wanted = wish_velocity(self.player.yaw, input, &self.cfg);
+        let wish = horizontal_part(wish_velocity(self.player.yaw, input, &self.cfg));
+        let mut hv = horizontal_part(self.player.horizontal_velocity);
+        if self.player.grounded {
+            hv = if wish.length_squared() > 1.0e-8 {
+                accelerate_toward(hv, wish, self.cfg.ground_accel, dt)
+            } else {
+                apply_friction(hv, self.cfg.ground_friction, dt)
+            };
+        } else {
+            let air_accel = self.cfg.air_control * self.cfg.ground_accel;
+            hv = accelerate_air(hv, wish, air_accel, dt);
+        }
         if input.jump {
             // Physics only jumps when grounded; airborne presses are ignored.
+            // The horizontal velocity is kept across the jump.
             let _ = physics.jump()?;
         }
-        let outcome = physics.move_character(wanted, dt)?;
         let offset = self.cfg.capsule_center_offset();
+        let before_center = self.player.position + Vec3::new(0.0, offset, 0.0);
+        let outcome = physics.move_character(hv, dt)?;
         self.player.position =
             Vec3::new(outcome.position.x, outcome.position.y - offset, outcome.position.z);
         self.player.velocity = outcome.velocity;
         self.player.grounded = outcome.grounded;
+        // Reconcile the state with what the controller actually did: a wall
+        // removes the into-wall component, a slope or a slide keeps the
+        // tangential part, free flight reproduces `hv` exactly.
+        let applied = (outcome.position - before_center) / dt;
+        self.player.horizontal_velocity = horizontal_part(applied);
         Ok(outcome)
     }
 
@@ -661,6 +764,42 @@ impl PlayerSystem {
     }
 }
 
+/// Builds the player character-controller descriptor from the tuning.
+///
+/// `center` is the **capsule center** in world space (feet +
+/// [`PlayerConfig::capsule_center_offset`]); the controller, the shape casts and
+/// the reported positions all work in capsule-center coordinates, while
+/// [`Player::position`] stays on the feet.
+///
+/// KCC parameters (Rapier `KinematicCharacterController`):
+/// * `offset = 0.02` m skin gap: the capsule rests/stopped `radius + offset`
+///   away from walls and floors without sticking to trimesh seams;
+/// * `snap_to_ground = 0.35` m (from `cfg`): keeps the capsule glued to stairs
+///   and slopes while walking down, disabled while rising (jump);
+/// * autostep `max_step_height = 0.35` m with `min_step_width = radius` (the
+///   probe has to land past the ledge edge) and `include_dynamic_bodies` on,
+///   so small crates can be stepped onto as well;
+/// * slopes: climb up to `max_slope_deg` (48 deg), slide down above
+///   `max_slope_deg + 2` deg;
+/// * `slide` on (wall sliding), `up = +Y`, `gravity_scale = 1`.
+pub fn player_character_desc(cfg: &PlayerConfig, center: PVec3) -> CharacterControllerDesc {
+    let mut desc = CharacterControllerDesc::human(center);
+    desc.half_height = cfg.capsule_half_height;
+    desc.radius = cfg.capsule_radius;
+    desc.max_slope_climb_angle = cfg.max_slope_deg.to_radians();
+    desc.min_slope_slide_angle = (cfg.max_slope_deg + 2.0).min(89.0).to_radians();
+    desc.max_step_height = cfg.max_step_height;
+    desc.min_step_width = cfg.capsule_radius;
+    desc.snap_to_ground = cfg.snap_to_ground;
+    desc.offset = PLAYER_CONTROLLER_OFFSET;
+    desc.slide = true;
+    desc.step_on_dynamic = true;
+    desc.jump_speed = cfg.jump_speed;
+    desc.gravity_scale = 1.0;
+    desc.mode = ControllerMode::Full;
+    desc
+}
+
 /// Raycasts the floor near `focus`, creates the Rapier character controller
 /// (capsule, `ControllerMode::Full`, slope/step/snap from `cfg`) and returns
 /// the [`PlayerSystem`] bound to it.
@@ -672,17 +811,7 @@ pub fn spawn_player(
     let _z = gwe_profiler::zone!("player/spawn");
     let center = find_spawn_center(world, focus, cfg)
         .ok_or_else(|| format!("no walkable floor found near ({:.1}, {:.1}, {:.1})", focus.center.x, focus.center.y, focus.center.z))?;
-    let mut desc = CharacterControllerDesc::human(center);
-    desc.half_height = cfg.capsule_half_height;
-    desc.radius = cfg.capsule_radius;
-    desc.max_slope_climb_angle = cfg.max_slope_deg.to_radians();
-    desc.min_slope_slide_angle = (cfg.max_slope_deg + 2.0).min(89.0).to_radians();
-    desc.max_step_height = cfg.max_step_height;
-    desc.min_step_width = cfg.capsule_radius;
-    desc.snap_to_ground = cfg.snap_to_ground;
-    desc.jump_speed = cfg.jump_speed;
-    desc.gravity_scale = 1.0;
-    desc.mode = ControllerMode::Full;
+    let desc = player_character_desc(cfg, center);
     let character = world
         .create_character(&desc)
         .map_err(|e| format!("create player character: {e}"))?;
@@ -930,21 +1059,50 @@ mod tests {
     #[test]
     fn walks_forward_and_strafes_relative_to_yaw() {
         let cfg = PlayerConfig::default();
-        let (mut ctrl, mut phys) = settled_controller(cfg);
         let dt = 1.0 / 60.0;
         let input = PlayerInput {
             forward: 1.0,
             ..Default::default()
         };
-        // 60 frames = 1 s of walking forward at yaw 0 -> -Z by walk_speed.
+        // Ground acceleration: the first frame is one acceleration step, and
+        // the walk speed is held after the ramp.
+        let (mut ctrl, mut phys) = settled_controller(cfg);
+        ctrl.apply(&input, dt, &mut phys).unwrap();
+        let first = ctrl.player.velocity.length();
+        assert!(
+            approx(first, cfg.ground_accel * dt, 0.05),
+            "first frame speed {first} (expected one accel step {})",
+            cfg.ground_accel * dt
+        );
+        for _ in 1..60 {
+            ctrl.apply(&input, dt, &mut phys).unwrap();
+        }
+        assert!(
+            approx(ctrl.player.velocity.length(), cfg.walk_speed, 0.02),
+            "walk speed after 1 s: {}",
+            ctrl.player.velocity.length()
+        );
+        // Cruise at yaw 0 -> -Z: one second moves exactly `walk_speed`.
+        let cruise_start = ctrl.player.position;
         for _ in 0..60 {
             ctrl.apply(&input, dt, &mut phys).unwrap();
         }
-        assert!(approx(ctrl.player.position.z, -cfg.walk_speed, 0.02), "z {}", ctrl.player.position.z);
+        assert!(
+            approx(ctrl.player.position.z - cruise_start.z, -cfg.walk_speed, 0.02),
+            "z {}",
+            ctrl.player.position.z - cruise_start.z
+        );
         assert!(approx(ctrl.player.position.x, 0.0, 1e-5));
         assert!(approx(ctrl.player.position.y, 0.0, 1e-4), "feet y {}", ctrl.player.position.y);
         assert!(ctrl.player.grounded);
-        assert!(approx(ctrl.distance_from_spawn(), cfg.walk_speed, 0.02));
+        // Two seconds of walking: 2 v - v^2 / (2 a) (the acceleration ramp).
+        let expected = 2.0 * cfg.walk_speed
+            - cfg.walk_speed * cfg.walk_speed / (2.0 * cfg.ground_accel);
+        assert!(
+            approx(ctrl.distance_from_spawn(), expected, 0.1),
+            "distance {} vs expected {expected}",
+            ctrl.distance_from_spawn()
+        );
 
         // Turn to yaw +90 deg: forward now walks toward -X.
         let (mut ctrl, mut phys) = settled_controller(cfg);
@@ -952,8 +1110,16 @@ mod tests {
         for _ in 0..60 {
             ctrl.apply(&input, dt, &mut phys).unwrap();
         }
-        assert!(approx(ctrl.player.position.x, -cfg.walk_speed, 0.02), "x {}", ctrl.player.position.x);
-        assert!(approx(ctrl.player.position.z, 0.0, 0.02), "z {}", ctrl.player.position.z);
+        let cruise_start = ctrl.player.position;
+        for _ in 0..60 {
+            ctrl.apply(&input, dt, &mut phys).unwrap();
+        }
+        assert!(
+            approx(ctrl.player.position.x - cruise_start.x, -cfg.walk_speed, 0.02),
+            "x {}",
+            ctrl.player.position.x - cruise_start.x
+        );
+        assert!(approx(ctrl.player.position.z - cruise_start.z, 0.0, 0.02));
 
         // Strafe right at yaw 0 -> +X; with Shift -> run speed.
         let (mut ctrl, mut phys) = settled_controller(cfg);
@@ -965,8 +1131,21 @@ mod tests {
         for _ in 0..60 {
             ctrl.apply(&strafe_run, dt, &mut phys).unwrap();
         }
-        assert!(approx(ctrl.player.position.x, cfg.run_speed, 0.02), "x {}", ctrl.player.position.x);
-        assert!(approx(ctrl.player.position.z, 0.0, 1e-5));
+        assert!(
+            approx(ctrl.player.velocity.length(), cfg.run_speed, 0.02),
+            "run speed after 1 s: {}",
+            ctrl.player.velocity.length()
+        );
+        let cruise_start = ctrl.player.position;
+        for _ in 0..60 {
+            ctrl.apply(&strafe_run, dt, &mut phys).unwrap();
+        }
+        assert!(
+            approx(ctrl.player.position.x - cruise_start.x, cfg.run_speed, 0.02),
+            "x {}",
+            ctrl.player.position.x - cruise_start.x
+        );
+        assert!(approx(ctrl.player.position.z - cruise_start.z, 0.0, 1e-4));
     }
 
     #[test]
@@ -1051,6 +1230,691 @@ mod tests {
         assert!(look_dir(0.0, 1.0).y > 0.8);
     }
 
+    // -----------------------------------------------------------------------
+    // Rapier-backed movement tests (synthetic geometry, no GPU, no level)
+    // -----------------------------------------------------------------------
+
+    const FIXED_DT: f32 = 1.0 / 60.0;
+
+    /// Flat quad trimesh on the y = 0 plane covering [-50, 50]^2.
+    fn flat_ground_shape() -> ColliderShape {
+        let v = vec![
+            PVec3::new(-50.0, 0.0, -50.0),
+            PVec3::new(50.0, 0.0, -50.0),
+            PVec3::new(-50.0, 0.0, 50.0),
+            PVec3::new(50.0, 0.0, 50.0),
+        ];
+        ColliderShape::trimesh(v, vec![[0, 2, 1], [1, 2, 3]])
+    }
+
+    /// Ramp rising along +X from the origin (`angle_deg` from horizontal),
+    /// z in [-5, 5], x in [0, 20].
+    fn ramp_shape(angle_deg: f32) -> ColliderShape {
+        let slope = angle_deg.to_radians().tan();
+        let v = vec![
+            PVec3::new(0.0, 0.0, -5.0),
+            PVec3::new(20.0, 20.0 * slope, -5.0),
+            PVec3::new(0.0, 0.0, 5.0),
+            PVec3::new(20.0, 20.0 * slope, 5.0),
+        ];
+        ColliderShape::trimesh(v, vec![[0, 2, 1], [1, 2, 3]])
+    }
+
+    /// Physics world with the player gravity and a flat trimesh floor, stepped
+    /// once so the broad phase sees the floor.
+    fn test_world() -> RapierPhysicsWorld {
+        let cfg = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
+        world
+            .add_body(&BodyDesc::static_body(flat_ground_shape()).with_material(0.9, 0.0))
+            .unwrap();
+        world.step(FIXED_DT);
+        world
+    }
+
+    /// Adds a static box (`center` = box center, `half` = half extents) and steps once.
+    fn add_static_box(world: &mut RapierPhysicsWorld, center: Vec3, half: Vec3) {
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
+                    .at(PVec3::new(center.x, center.y, center.z))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+        world.step(FIXED_DT);
+    }
+
+    /// Creates the production player character capsule centered at `center`.
+    fn test_player(
+        world: &mut RapierPhysicsWorld,
+        center: Vec3,
+    ) -> (PlayerController, CharacterId) {
+        let cfg = PlayerConfig::default();
+        let desc = player_character_desc(&cfg, PVec3::new(center.x, center.y, center.z));
+        let character = world.create_character(&desc).unwrap();
+        let feet = center - Vec3::new(0.0, cfg.capsule_center_offset(), 0.0);
+        (PlayerController::new(feet, cfg), character)
+    }
+
+    /// One fixed tick: player move through the Rapier backend, then a physics step.
+    fn tick(
+        ctrl: &mut PlayerController,
+        world: &mut RapierPhysicsWorld,
+        character: CharacterId,
+        input: &PlayerInput,
+    ) -> MoveOutcome {
+        let outcome = {
+            let mut back = RapierPlayerPhysics {
+                world: &mut *world,
+                character,
+            };
+            ctrl.apply(input, FIXED_DT, &mut back).unwrap()
+        };
+        world.step(FIXED_DT);
+        outcome
+    }
+
+    /// Runs idle ticks so the capsule settles onto whatever is below it.
+    fn settle(ctrl: &mut PlayerController, world: &mut RapierPhysicsWorld, character: CharacterId) {
+        for _ in 0..30 {
+            tick(ctrl, world, character, &PlayerInput::default());
+        }
+    }
+
+    /// [`settle`] and require that the player ends up grounded.
+    fn stand(ctrl: &mut PlayerController, world: &mut RapierPhysicsWorld, character: CharacterId) {
+        settle(ctrl, world, character);
+        assert!(ctrl.player.grounded, "player must settle on the floor");
+    }
+
+    fn xz_dist(a: Vec3, b: Vec3) -> f32 {
+        ((a.x - b.x).powi(2) + (a.z - b.z).powi(2)).sqrt()
+    }
+
+    fn capsule_center(ctrl: &PlayerController) -> Vec3 {
+        ctrl.player.position + Vec3::new(0.0, ctrl.cfg.capsule_center_offset(), 0.0)
+    }
+
+    #[test]
+    fn rapier_ground_acceleration_and_friction() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let start = ctrl.player.position;
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        // First tick accelerates by one `ground_accel` step, not to full speed.
+        tick(&mut ctrl, &mut world, ch, &walk);
+        let first = ctrl.player.horizontal_velocity.length();
+        assert!(
+            approx(first, cfg.ground_accel * FIXED_DT, 0.08),
+            "first tick speed {first} (expected {})",
+            cfg.ground_accel * FIXED_DT
+        );
+        // Walk speed is reached within 10 ticks (1/6 s) and held.
+        let mut reached = None;
+        for i in 2..=30 {
+            tick(&mut ctrl, &mut world, ch, &walk);
+            if reached.is_none() && approx(ctrl.player.horizontal_velocity.length(), cfg.walk_speed, 0.05) {
+                reached = Some(i);
+            }
+        }
+        assert!(reached.unwrap_or(99) <= 10, "walk speed reached after {reached:?} ticks");
+        assert!(ctrl.player.grounded);
+        assert!(
+            approx(ctrl.player.horizontal_velocity.length(), cfg.walk_speed, 0.05),
+            "cruise speed {}",
+            ctrl.player.horizontal_velocity.length()
+        );
+        // Cruise displacement (0.5 s) is `walk_speed * 0.5` along -Z.
+        let cruise = ctrl.player.position;
+        for _ in 0..30 {
+            tick(&mut ctrl, &mut world, ch, &walk);
+        }
+        let moved = xz_dist(cruise, ctrl.player.position);
+        assert!(
+            approx(moved, cfg.walk_speed * 0.5, 0.03),
+            "cruise moved {moved} m in 0.5 s"
+        );
+        assert!(approx(ctrl.player.position.z - cruise.z, -cfg.walk_speed * 0.5, 0.03));
+        assert!(approx(ctrl.player.position.x, 0.0, 0.01));
+        // The whole 1 s of walking includes the ramp: v - v^2/(2 a).
+        let expected = cfg.walk_speed
+            - cfg.walk_speed * cfg.walk_speed / (2.0 * cfg.ground_accel);
+        assert!(
+            approx(xz_dist(start, ctrl.player.position), expected, 0.1),
+            "1 s walk {} vs expected {expected}",
+            xz_dist(start, ctrl.player.position)
+        );
+
+        // Release the keys: friction stops the player in a short slide.
+        let release = ctrl.player.position;
+        let idle = PlayerInput::default();
+        let mut stop_ticks = None;
+        for i in 1..=30 {
+            tick(&mut ctrl, &mut world, ch, &idle);
+            if ctrl.player.horizontal_velocity.length() < 0.02 {
+                stop_ticks = Some(i);
+                break;
+            }
+        }
+        let stop_ticks = stop_ticks.expect("player must stop after releasing the keys");
+        assert!(stop_ticks <= 12, "stopping took {stop_ticks} ticks");
+        let slide = xz_dist(release, ctrl.player.position);
+        let expected_slide = cfg.walk_speed * cfg.walk_speed / (2.0 * cfg.ground_friction);
+        assert!(
+            approx(slide, expected_slide, 0.06),
+            "friction slide {slide} m vs {expected_slide} m"
+        );
+        // No creep afterwards, still grounded at the skin offset above the floor.
+        let rest = ctrl.player.position;
+        for _ in 0..15 {
+            tick(&mut ctrl, &mut world, ch, &idle);
+        }
+        assert!(xz_dist(rest, ctrl.player.position) < 1.0e-3, "player drifts at rest");
+        assert!(ctrl.player.horizontal_velocity.length() < 0.02);
+        assert!(ctrl.player.grounded);
+        assert!(
+            approx(ctrl.player.position.y, PLAYER_CONTROLLER_OFFSET, 0.03),
+            "feet rest at {}",
+            ctrl.player.position.y
+        );
+        println!(
+            "ground: ticks_to_walk={reached:?} cruise={moved:.3} m/0.5s slide={slide:.3} m stop_ticks={stop_ticks} rest_feet={:.3} m",
+            ctrl.player.position.y
+        );
+    }
+
+    #[test]
+    fn rapier_jump_keeps_horizontal_momentum() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let run = PlayerInput {
+            forward: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            tick(&mut ctrl, &mut world, ch, &run);
+        }
+        assert!(approx(ctrl.player.horizontal_velocity.length(), cfg.run_speed, 0.05));
+        let takeoff = ctrl.player.position;
+        // Jump while running, then release every key in mid-air.
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                forward: 1.0,
+                run: true,
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(!ctrl.player.grounded, "must leave the ground on jump");
+        let idle = PlayerInput::default();
+        let mut air_ticks = 0;
+        let mut min_h = f32::MAX;
+        let mut peak = 0.0f32;
+        let mut landed = false;
+        for _ in 0..120 {
+            let out = tick(&mut ctrl, &mut world, ch, &idle);
+            if out.grounded {
+                landed = true;
+                break;
+            }
+            air_ticks += 1;
+            min_h = min_h.min(ctrl.player.horizontal_velocity.length());
+            peak = peak.max(ctrl.player.position.y - takeoff.y);
+        }
+        assert!(landed && ctrl.player.grounded, "must land after the jump");
+        let airtime = (air_ticks + 1) as f32 * FIXED_DT;
+        let carried = xz_dist(takeoff, ctrl.player.position);
+        let expected_carry = cfg.run_speed * 2.0 * cfg.jump_speed / cfg.gravity.abs();
+        assert!(
+            approx(airtime, 2.0 * cfg.jump_speed / cfg.gravity.abs(), 0.08),
+            "airtime {airtime} s"
+        );
+        // Released W in the air: the player keeps flying forward, never drops to
+        // a vertical fall, and covers the run speed times the airtime.
+        assert!(
+            carried > 0.5 && carried > expected_carry * 0.85,
+            "jump carried only {carried} m horizontally (expected ~{expected_carry} m, airtime {airtime} s)"
+        );
+        assert!(
+            min_h > cfg.run_speed * 0.9,
+            "horizontal speed dropped to {min_h} m/s in mid-air"
+        );
+        assert!(peak > 0.7 && peak < 1.3, "jump apex {peak} m");
+        // Direction kept (yaw 0 -> -Z), no sideways drift.
+        assert!(takeoff.z - ctrl.player.position.z > 3.0);
+        assert!(approx(ctrl.player.position.x, takeoff.x, 0.01));
+        println!(
+            "jump: airtime={airtime:.3} s carried={carried:.2} m min_h={min_h:.2} m/s apex={peak:.2} m"
+        );
+    }
+
+    #[test]
+    fn rapier_air_control_is_limited() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let run = PlayerInput {
+            forward: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        for _ in 0..60 {
+            tick(&mut ctrl, &mut world, ch, &run);
+        }
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                forward: 1.0,
+                run: true,
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(!ctrl.player.grounded);
+        // 0.3 s of perpendicular input in the air (the jump lasts ~0.74 s).
+        let strafe = PlayerInput {
+            strafe: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        let air_ticks = 18;
+        for _ in 0..air_ticks {
+            tick(&mut ctrl, &mut world, ch, &strafe);
+        }
+        assert!(!ctrl.player.grounded, "must still be airborne");
+        let v = ctrl.player.horizontal_velocity;
+        let forward_speed = -v.z;
+        let lateral_speed = v.x;
+        assert!(
+            forward_speed > cfg.run_speed * 0.85,
+            "forward momentum lost in the air: {forward_speed}"
+        );
+        assert!(lateral_speed > 0.2, "no air steering at all: {lateral_speed}");
+        let air_accel = lateral_speed / (air_ticks as f32 * FIXED_DT);
+        let limit = cfg.air_control * cfg.ground_accel;
+        assert!(
+            air_accel <= limit + 0.3,
+            "air acceleration {air_accel} m/s^2 exceeds the limit {limit} m/s^2"
+        );
+        assert!(
+            lateral_speed < cfg.run_speed * 0.6,
+            "air control too strong: lateral {lateral_speed} m/s"
+        );
+        // On the floor the same 0.3 s of strafe reaches the full run speed.
+        let mut ground = test_world();
+        let (mut gctrl, gch) = test_player(&mut ground, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut gctrl, &mut ground, gch);
+        for _ in 0..air_ticks {
+            tick(&mut gctrl, &mut ground, gch, &strafe);
+        }
+        let ground_lateral = gctrl.player.horizontal_velocity.x;
+        assert!(
+            approx(ground_lateral, cfg.run_speed, 0.05),
+            "ground strafe {ground_lateral}"
+        );
+        assert!(
+            lateral_speed < ground_lateral * 0.6,
+            "air lateral {lateral_speed} vs ground {ground_lateral}"
+        );
+        println!(
+            "air control: air_lateral={lateral_speed:.2} m/s (forward={forward_speed:.2}) air_accel={air_accel:.2} m/s^2 ground_lateral={ground_lateral:.2} m/s"
+        );
+    }
+
+    #[test]
+    fn rapier_player_stops_at_wall_and_slides_along_it() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Wall box: x in [2.5, 3.5], y in [0, 4], z in [-5, 5] -> face at x = 2.5.
+        add_static_box(&mut world, Vec3::new(3.0, 2.0, 0.0), Vec3::new(0.5, 2.0, 5.0));
+        let face_x = 2.5f32;
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        // Run straight into the wall (strafe right at yaw 0 -> +X).
+        let into = PlayerInput {
+            strafe: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        let mut min_gap = f32::MAX;
+        for _ in 0..120 {
+            tick(&mut ctrl, &mut world, ch, &into);
+            let gap = face_x - (capsule_center(&ctrl).x + cfg.capsule_radius);
+            min_gap = min_gap.min(gap);
+            assert!(gap > -0.02, "penetrated the wall: gap {gap} m");
+        }
+        let distance = face_x - capsule_center(&ctrl).x;
+        assert!(
+            distance >= cfg.capsule_radius - 0.05,
+            "stopped too close to the wall: capsule center {distance} m from the face"
+        );
+        assert!(
+            distance <= cfg.capsule_radius + 0.05,
+            "stopped too far from the wall: capsule center {distance} m from the face"
+        );
+        assert!(
+            approx(distance, cfg.capsule_radius + PLAYER_CONTROLLER_OFFSET, 0.03),
+            "expected radius + offset = {}, got {distance}",
+            cfg.capsule_radius + PLAYER_CONTROLLER_OFFSET
+        );
+        assert!(min_gap > -0.02, "minimum wall gap {min_gap} m");
+        // Pushing into the wall does not accumulate speed into it and does not
+        // creep through it (Rapier keeps the skin gap with a sub-millimetre
+        // normal nudge, so only a tiny jitter around the stopped position is
+        // allowed).
+        assert!(
+            ctrl.player.horizontal_velocity.x < 0.2,
+            "speed accumulated into the wall: {}",
+            ctrl.player.horizontal_velocity.x
+        );
+        let pinned = ctrl.player.position;
+        let mut pinned_min_gap = f32::MAX;
+        for _ in 0..60 {
+            tick(&mut ctrl, &mut world, ch, &into);
+            pinned_min_gap = pinned_min_gap.min(
+                face_x - (capsule_center(&ctrl).x + cfg.capsule_radius),
+            );
+        }
+        assert!(
+            xz_dist(pinned, ctrl.player.position) < 0.01,
+            "crept while pushing into the wall: {} m",
+            xz_dist(pinned, ctrl.player.position)
+        );
+        assert!(
+            pinned_min_gap > -0.005,
+            "crept into the wall while pushing: gap {pinned_min_gap} m"
+        );
+        // Diagonal input slides along the wall (-Z) while staying at the face.
+        let diag = PlayerInput {
+            forward: 1.0,
+            strafe: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        let before_slide = ctrl.player.position;
+        for _ in 0..60 {
+            tick(&mut ctrl, &mut world, ch, &diag);
+        }
+        let slid = before_slide.z - ctrl.player.position.z;
+        assert!(slid > 2.0, "did not slide along the wall: dz {slid} m");
+        let gap = face_x - (capsule_center(&ctrl).x + cfg.capsule_radius);
+        assert!(
+            gap > -0.02 && gap < 0.08,
+            "sliding left the wall face: gap {gap} m"
+        );
+        println!(
+            "wall: distance={distance:.3} m (radius+offset={:.3}) min_gap={min_gap:.3} pinned_gap={pinned_min_gap:.3} slide_dz={slid:.2} m wall_gap_after_slide={gap:.3}",
+            cfg.capsule_radius + PLAYER_CONTROLLER_OFFSET
+        );
+    }
+
+    #[test]
+    fn rapier_player_stops_at_crate_without_penetrating() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Dynamic crate (1 m cube) resting on the floor: x in [1.5, 2.5], y in [0, 1].
+        let crate_body = world
+            .add_body(
+                &BodyDesc::dynamic(ColliderShape::cuboid(0.5, 0.5, 0.5))
+                    .at(PVec3::new(2.0, 0.5, 0.0))
+                    .with_material(0.9, 0.0)
+                    .with_locked_rotations(),
+            )
+            .unwrap();
+        world.step(FIXED_DT);
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let face_x = 1.5f32;
+        let into = PlayerInput {
+            strafe: 1.0,
+            run: true,
+            ..Default::default()
+        };
+        let mut min_gap = f32::MAX;
+        for _ in 0..90 {
+            tick(&mut ctrl, &mut world, ch, &into);
+            let gap = face_x - (capsule_center(&ctrl).x + cfg.capsule_radius);
+            min_gap = min_gap.min(gap);
+            assert!(gap > -0.02, "penetrated the crate: gap {gap} m");
+        }
+        let distance = face_x - capsule_center(&ctrl).x;
+        assert!(
+            distance >= cfg.capsule_radius - 0.05,
+            "stopped too close to the crate: capsule center {distance} m from the face"
+        );
+        assert!(
+            distance <= cfg.capsule_radius + 0.05,
+            "stopped too far from the crate: capsule center {distance} m from the face"
+        );
+        assert!(min_gap > -0.02, "minimum crate gap {min_gap} m");
+        // The crate stays put (the controller does not tunnel through or throw it).
+        let t = world.body_transform(crate_body).unwrap();
+        assert!(approx(t.position.x, 2.0, 0.05), "crate moved to x = {}", t.position.x);
+        assert!(
+            t.position.y > 0.4 && t.position.y < 0.6,
+            "crate fell through the floor: y = {}",
+            t.position.y
+        );
+        println!(
+            "crate: distance={distance:.3} m min_gap={min_gap:.3} crate=({:.2}, {:.2}, {:.2})",
+            t.position.x, t.position.y, t.position.z
+        );
+    }
+
+    #[test]
+    fn rapier_player_falls_lands_and_does_not_sink() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Spawn 1.5 m above the floor: falls, lands, stays on the floor.
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 2.4, 0.0));
+        let idle = PlayerInput::default();
+        let mut landed = false;
+        let mut min_feet = f32::MAX;
+        for _ in 0..180 {
+            let out = tick(&mut ctrl, &mut world, ch, &idle);
+            min_feet = min_feet.min(ctrl.player.position.y);
+            if out.grounded {
+                landed = true;
+            }
+        }
+        assert!(landed && ctrl.player.grounded, "must land on the floor");
+        assert!(min_feet > -0.05, "sank below the floor: feet y {min_feet}");
+        let rest = ctrl.player.position.y;
+        assert!(
+            approx(rest, PLAYER_CONTROLLER_OFFSET, 0.03),
+            "feet rest at {rest} m (expected the skin offset above the floor)"
+        );
+        assert!(
+            ctrl.player.velocity.y.abs() < 0.05,
+            "vertical velocity at rest: {}",
+            ctrl.player.velocity.y
+        );
+        // Jump straight up: rises ~1 m and lands again at the same height.
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(!ctrl.player.grounded, "must leave the ground on jump");
+        let mut peak = rest;
+        let mut landed = false;
+        for _ in 0..120 {
+            let out = tick(&mut ctrl, &mut world, ch, &idle);
+            peak = peak.max(ctrl.player.position.y);
+            if out.grounded {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed && ctrl.player.grounded, "must land after the jump");
+        // The grounded flag flips while the capsule is still within the
+        // controller's ground-prediction band; a few idle ticks settle it.
+        for _ in 0..15 {
+            tick(&mut ctrl, &mut world, ch, &idle);
+        }
+        let expected_apex = cfg.jump_speed * cfg.jump_speed / (2.0 * cfg.gravity.abs());
+        assert!(
+            approx(peak - rest, expected_apex, 0.15),
+            "jump apex {} m vs expected {expected_apex} m",
+            peak - rest
+        );
+        assert!(
+            approx(ctrl.player.position.y, rest, 0.03),
+            "feet after landing {} vs {rest}",
+            ctrl.player.position.y
+        );
+        println!(
+            "landing: rest_feet={rest:.3} min_feet={min_feet:.3} apex={:.2} m landed_feet={:.3}",
+            peak - rest, ctrl.player.position.y
+        );
+    }
+
+    #[test]
+    fn rapier_jump_under_low_ceiling_does_not_stick() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Ceiling slab with its underside at y = 2.0 (standing capsule top is 1.82).
+        add_static_box(&mut world, Vec3::new(0.0, 2.5, 0.0), Vec3::new(5.0, 0.5, 5.0));
+        let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+        stand(&mut ctrl, &mut world, ch);
+        let rest_center = capsule_center(&ctrl).y;
+        tick(
+            &mut ctrl,
+            &mut world,
+            ch,
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        assert!(!ctrl.player.grounded);
+        let mut peak = rest_center;
+        let mut landed_tick = None;
+        for i in 1..=120 {
+            let out = tick(&mut ctrl, &mut world, ch, &PlayerInput::default());
+            peak = peak.max(capsule_center(&ctrl).y);
+            if out.grounded {
+                landed_tick = Some(i);
+                break;
+            }
+        }
+        let landed_tick = landed_tick.expect("must land under the low ceiling");
+        // Let the capsule settle to its resting height on the skin offset.
+        for _ in 0..10 {
+            tick(&mut ctrl, &mut world, ch, &PlayerInput::default());
+        }
+        // Head blocked at center y = 2.0 - (half_height + radius) - offset = 1.08;
+        // the rise speed is dropped on the bump, so the player falls back at once
+        // instead of grinding against the ceiling for the rest of the jump.
+        assert!(
+            peak <= 2.0 - cfg.capsule_center_offset() - PLAYER_CONTROLLER_OFFSET + 0.02,
+            "capsule center rose to {peak} through the ceiling"
+        );
+        assert!(
+            landed_tick <= 25,
+            "stuck under the ceiling: landed only after {landed_tick} ticks"
+        );
+        assert!(ctrl.player.grounded);
+        assert!(
+            approx(capsule_center(&ctrl).y, rest_center, 0.03),
+            "not back on the floor after the ceiling bump: {} vs {rest_center}",
+            capsule_center(&ctrl).y
+        );
+        println!(
+            "ceiling: landed_after={landed_tick} ticks peak_center={peak:.3} m rest_center={rest_center:.3} final_center={:.3}",
+            capsule_center(&ctrl).y
+        );
+    }
+
+    #[test]
+    fn rapier_player_climbs_gentle_slope_and_not_steep_slope() {
+        let cfg = PlayerConfig::default();
+        let up = PlayerInput {
+            strafe: 1.0,
+            ..Default::default()
+        };
+
+        // 20 deg ramp (below max_slope_deg = 48): walk up along +X.
+        let mut world = test_world();
+        world
+            .add_body(&BodyDesc::static_body(ramp_shape(20.0)).with_material(0.9, 0.0))
+            .unwrap();
+        world.step(FIXED_DT);
+        let slope = 20.0_f32.to_radians().tan();
+        let start_x = 1.0f32;
+        let (mut ctrl, ch) = test_player(
+            &mut world,
+            Vec3::new(start_x, start_x * slope + cfg.capsule_center_offset() + 0.05, 0.0),
+        );
+        stand(&mut ctrl, &mut world, ch);
+        let start = ctrl.player.position;
+        let mut grounded_ticks = 0;
+        for _ in 0..120 {
+            let out = tick(&mut ctrl, &mut world, ch, &up);
+            if out.grounded {
+                grounded_ticks += 1;
+            }
+        }
+        let end = ctrl.player.position;
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        assert!(dx > 3.0, "did not climb the 20 deg ramp: dx {dx} m");
+        assert!(dy > 0.8, "did not gain height on the 20 deg ramp: dy {dy} m");
+        assert!(
+            approx(dy, dx * slope, 0.3),
+            "not following the ramp surface: dx {dx} m dy {dy} m"
+        );
+        assert!(grounded_ticks > 90, "grounded only {grounded_ticks}/120 ticks on the ramp");
+        println!("slope20: dx={dx:.2} m dy={dy:.2} m grounded={grounded_ticks}/120");
+
+        // 60 deg ramp (above max_slope_deg = 48): cannot be climbed.
+        let mut world = test_world();
+        world
+            .add_body(&BodyDesc::static_body(ramp_shape(60.0)).with_material(0.9, 0.0))
+            .unwrap();
+        world.step(FIXED_DT);
+        let slope = 60.0_f32.to_radians().tan();
+        let start_x = 0.6f32;
+        let (mut ctrl, ch) = test_player(
+            &mut world,
+            Vec3::new(start_x, start_x * slope + cfg.capsule_center_offset() + 0.05, 0.0),
+        );
+        // It slides down the steep face before the walk starts.
+        settle(&mut ctrl, &mut world, ch);
+        let start = ctrl.player.position;
+        for _ in 0..120 {
+            tick(&mut ctrl, &mut world, ch, &up);
+        }
+        let end = ctrl.player.position;
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        assert!(dx < 0.8, "climbed a 60 deg ramp: dx {dx} m");
+        assert!(dy < 0.5, "gained height on a 60 deg ramp: dy {dy} m");
+        assert!(
+            end.y.is_finite() && end.y > -0.5,
+            "fell through the world on the steep ramp: {end:?}"
+        );
+        println!("slope60: dx={dx:.2} m dy={dy:.2} m end={end:?}");
+    }
+
     /// Real-level smoke test helper (skipped when the game data install is
     /// absent): the player spawns on the floor, settles, walks in some
     /// direction and never falls through the level.
@@ -1104,6 +1968,7 @@ mod tests {
             moved_max > 0.5,
             "player did not walk on {level} (best {moved_max} m in 1 s)"
         );
+        println!("{level}: spawn_feet={start:?} best_1s_walk={moved_max:.2} m");
     }
 
     #[test]

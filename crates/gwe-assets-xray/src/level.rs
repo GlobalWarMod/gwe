@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
 use crate::error::{XrayError, XrayResult};
-use crate::ogf::{mt_type_name, FSlideWindowItem, OgfFile, OgfGeomContainer};
+use crate::ogf::{mt_type, mt_type_name, FSlideWindowItem, OgfFile, OgfGeomContainer};
 
 /// `fsL_*` chunk ids (`Common/LevelStructure.hpp`).
 pub mod level_chunk {
@@ -445,6 +445,44 @@ pub struct LevelVisual {
 impl LevelVisual {
     pub fn type_name(&self) -> &'static str {
         mt_type_name(self.vtype)
+    }
+
+    /// Active (drawable) index range of this visual inside the index buffer
+    /// its container references: `(index_base, index_count)` relative to the
+    /// referenced IB.
+    ///
+    /// `MT_PROGRESSIVE` visuals (`vtype == 2`) store every LOD level of the
+    /// geometry stacked inside their container range as slide windows
+    /// (`OGF_SWIDATA` / [`crate::ogf::FSlideWindow`]); X-Ray draws only one
+    /// window per visual (`FProgressive::Render` uses `iBase + SW.offset`,
+    /// `SW.num_tris * 3`). The full container range of such a visual
+    /// therefore repeats the same surfaces many times (z-fighting and
+    /// massive overdraw if drawn whole). This returns the nearest /
+    /// highest-detail window (`sw[0]`, X-Ray `LOD = 1`) when the visual has
+    /// slide-window data and the window fits the container; otherwise the
+    /// full container range.
+    pub fn active_index_range(&self) -> Option<(u32, u32)> {
+        let c = self.container?;
+        if self.vtype == mt_type::MT_PROGRESSIVE {
+            if let Some(sw) = self
+                .ogf
+                .swi
+                .as_ref()
+                .and_then(|s| s.sw.first())
+            {
+                let count = sw.num_tris as u64 * 3;
+                if sw.num_tris > 0
+                    && sw.offset as u64 + count <= c.index.count as u64
+                    && (sw.num_verts as u32) <= c.vertex.count
+                {
+                    if let Some(base) = c.index.base.checked_add(sw.offset) {
+                        return Some((base, count as u32));
+                    }
+                    return None;
+                }
+            }
+        }
+        Some((c.index.base, c.index.count))
     }
 }
 
@@ -1120,3 +1158,100 @@ impl AllSpawnHeader {
         out
     }
 }
+
+#[cfg(test)]
+mod active_range_tests {
+    use super::*;
+    use crate::ogf::{mt_type, FSlideWindow, FSlideWindowItem, OgfBufferRef, OgfFile, OgfGeomContainer};
+
+    fn visual(vtype: u8, sw: Option<Vec<FSlideWindow>>) -> LevelVisual {
+        LevelVisual {
+            vtype,
+            shader_id: 1,
+            vertex_count: 100,
+            index_count: 300,
+            container: Some(OgfGeomContainer {
+                vertex: OgfBufferRef {
+                    id: 0,
+                    base: 10,
+                    count: 40,
+                },
+                index: OgfBufferRef {
+                    id: 0,
+                    base: 1000,
+                    count: 400,
+                },
+            }),
+            swi_count: sw.as_ref().map_or(0, |s| s.len()),
+            ogf: OgfFile {
+                swi: sw.map(|sw| FSlideWindowItem {
+                    reserved: [0; 4],
+                    sw,
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn progressive_uses_nearest_lod_window() {
+        // Full container 300 indices = all 4 LOD windows stacked; window 0 is
+        // the highest detail one at offset 204 (51 tris = 153 indices).
+        let sw = vec![
+            FSlideWindow {
+                offset: 204,
+                num_tris: 51,
+                num_verts: 40,
+            },
+            FSlideWindow {
+                offset: 0,
+                num_tris: 20,
+                num_verts: 22,
+            },
+        ];
+        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
+        assert_eq!(v.active_index_range(), Some((1000 + 204, 153)));
+    }
+
+    #[test]
+    fn non_progressive_keeps_full_container() {
+        let sw = vec![FSlideWindow {
+            offset: 0,
+            num_tris: 10,
+            num_verts: 8,
+        }];
+        for vtype in [mt_type::MT_NORMAL, mt_type::MT_HIERRARHY] {
+            let v = visual(vtype, Some(sw.clone()));
+            assert_eq!(v.active_index_range(), Some((1000, 400)));
+        }
+        // Progressive without slide windows also keeps the full container.
+        let v = visual(mt_type::MT_PROGRESSIVE, None);
+        assert_eq!(v.active_index_range(), Some((1000, 400)));
+    }
+
+    #[test]
+    fn progressive_bad_window_falls_back_and_no_container_is_none() {
+        // Window does not fit the container range -> full container.
+        let sw = vec![FSlideWindow {
+            offset: 380,
+            num_tris: 30,
+            num_verts: 40,
+        }];
+        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
+        assert_eq!(v.active_index_range(), Some((1000, 400)));
+        // Window needs more vertices than the container slice has -> fallback.
+        let sw = vec![FSlideWindow {
+            offset: 0,
+            num_tris: 10,
+            num_verts: 41,
+        }];
+        let v = visual(mt_type::MT_PROGRESSIVE, Some(sw));
+        assert_eq!(v.active_index_range(), Some((1000, 400)));
+        // No geometry container -> no range.
+        let mut v = visual(mt_type::MT_PROGRESSIVE, None);
+        v.container = None;
+        assert_eq!(v.active_index_range(), None);
+    }
+}
+
+

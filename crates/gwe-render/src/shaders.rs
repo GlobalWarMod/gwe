@@ -203,32 +203,59 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 /// World geometry shader: per-view transform in group 0 (binding 0 uniform,
-/// binding 1 environment) and the per-material texture + sampler in group 1,
-/// so one shared vertex/index buffer is drawn as many material batches (one
-/// bind group per texture, no per-batch uniform copy). Group 2 = shadows.
+/// binding 1 environment) and the per-material textures in group 1, so one
+/// shared vertex/index buffer is drawn as many material batches (one bind
+/// group per material, no per-batch uniform copy). Group 2 = shadows.
+///
+/// Material bindings (group 1): 0 base texture, 1 repeat sampler, 2 static
+/// lightmap (`lmap#<sector>_1`), 3 detail texture (THM `detail_name`),
+/// 4 `MaterialUniform` (`params = { lmap_mode, detail_scale, blend_code, 0 }`:
+/// `lmap_mode` 0 = none / 1 = vertex `lm_uv` / 2 = base uv; `blend_code`
+/// matches [`crate::WorldBlendMode::code`]), 5 clamp sampler for the lightmap.
+///
+/// Vertex attributes: 0 position, 1 base uv, 2 normal, 3 lightmap uv
+/// (`TEXCOORD1`, unpacked from the X-Ray `SHORT2`/32768).
+///
+/// Lighting: without a lightmap the existing Lambert sun + ambient term is
+/// used; with a lightmap the baked light replaces it (`2 * lmap.rgb`, as in
+/// X-Ray `lmape.ps`) plus a reduced dynamic sun term. Detail textures
+/// modulate the base color as `base * 2 * detail` and fade to neutral
+/// (`detail * 0.5`) with distance (`dt_params` range 50 m, `calc_detail`).
+/// `AlphaTest` discards base alpha below 0.5; `AlphaBlend` outputs base alpha;
+/// `Additive` (glow / light planes) is emitted unlit.
 pub fn world_wgsl() -> String {
     assemble(
         r#"struct WorldUniform {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
 };
+struct MaterialUniform {
+    params: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> obj: WorldUniform;
 @group(0) @binding(1) var<uniform> env: EnvironmentUniform;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var tex_sampler: sampler;
+@group(1) @binding(2) var lmap_tex: texture_2d<f32>;
+@group(1) @binding(3) var detail_tex: texture_2d<f32>;
+@group(1) @binding(4) var<uniform> material: MaterialUniform;
+@group(1) @binding(5) var lmap_sampler: sampler;
+@group(1) @binding(6) var hemi_tex: texture_2d<f32>;
 __ENV__
 __SHADOW__
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) normal: vec3<f32>,
+    @location(3) lm_uv: vec2<f32>,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) depth: f32,
-    @location(3) world_pos: vec3<f32>,
+    @location(1) lm_uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) depth: f32,
+    @location(4) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -237,6 +264,7 @@ fn vs_main(in: VsIn) -> VsOut {
     let world = obj.model * vec4<f32>(in.pos, 1.0);
     out.clip = obj.view_proj * world;
     out.uv = in.uv;
+    out.lm_uv = in.lm_uv;
     out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.depth = max(out.clip.w, 0.0);
     out.world_pos = world.xyz;
@@ -245,9 +273,59 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let albedo = textureSample(tex, tex_sampler, in.uv);
+    let lmap_mode = material.params.x;
+    let detail_scale = material.params.y;
+    let blend_code = material.params.z;
+    let base = textureSample(tex, tex_sampler, in.uv);
+    // Alpha test (cutout): discard transparent texels of opaque candidates.
+    if (blend_code > 0.5 && blend_code < 1.5) {
+        if (base.a < 0.5) {
+            discard;
+        }
+    }
+    var albedo = base.rgb;
+    if (detail_scale > 0.0) {
+        // X-Ray detail: base * 2 * detail, fading to neutral (0.5) with
+        // distance (dt_params.w = 1/50 m, `calc_detail`).
+        let d = textureSample(detail_tex, tex_sampler, in.uv * detail_scale).rgb;
+        let dtl = min(pow(in.depth * 0.02, 2.0), 1.0);
+        let dt_mul = 1.0 - dtl;
+        let dt_add = 0.5 * dtl;
+        albedo = albedo * (2.0 * (d * dt_mul + vec3<f32>(dt_add, dt_add, dt_add)));
+    }
+    let n = safe_normalize(in.normal);
+    let l = safe_normalize(env.sun_dir.xyz);
+    let ndl = max(dot(n, l), 0.0);
     let vis = shadow_visibility(in.world_pos, in.normal, in.depth);
-    return vec4<f32>(shade_surface(albedo.rgb, in.normal, in.depth, env, vis), 1.0);
+    let sun = env.sun_color.rgb * (env.sun_dir.w * ndl * vis);
+    var color: vec3<f32>;
+    var alpha = 1.0;
+    if (blend_code > 2.5) {
+        // Additive (glow / light planes): self-lit emission, no lighting.
+        color = albedo;
+    } else if (lmap_mode > 0.5) {
+        let luv = select(in.lm_uv, in.uv, lmap_mode > 1.5);
+        let lm = textureSample(lmap_tex, lmap_sampler, luv);
+        // Page 2 of the lightmap (`lmap#<sector>_2`, X-Ray `s_hemi`):
+        // alpha = hemisphere occlusion, green = static sun mask. Missing
+        // pages bind a white 1x1 (occlusion and sun mask = 1).
+        let hm = textureSample(hemi_tex, lmap_sampler, luv);
+        // X-Ray bakes the static light and scales the final light by 2
+        // (`lmape.ps`: `final = light * base * 2`).
+        // Occluded spots keep a floor of the ambient term (X-Ray adds its
+        // own `L_ambient`/hemi term on top of the baked light).
+        let light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a) + sun * hm.g);
+        color = albedo * light;
+    } else {
+        color = albedo * (env.ambient.rgb + sun);
+    }
+    if (blend_code > 1.5 && blend_code < 2.5) {
+        alpha = base.a;
+    }
+    let density = max(env.fog_color.w, 0.0);
+    let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
+    let fogged = mix(color, env.fog_color.rgb, fog);
+    return vec4<f32>(tonemap_color(fogged, env), alpha);
 }"#,
         2,
     )

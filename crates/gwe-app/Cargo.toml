@@ -15,6 +15,7 @@ tracy = ["gwe-profiler/tracy"]
 
 [dependencies]
 gwe-platform = { path = "../gwe-platform" }
+gwe-input = { path = "../gwe-input" }
 gwe-platform-winit = { path = "../gwe-platform-winit" }
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
