@@ -3,6 +3,9 @@
 //! Depends only on the `gwe-rhi` contract; no backend types leak in.
 
 pub mod environment;
+pub mod clouds;
+pub mod clouds_profile;
+pub mod clouds_wgsl;
 pub mod framegraph;
 pub mod preset;
 pub mod renderer;
@@ -17,6 +20,14 @@ pub mod view;
 pub mod water;
 pub mod world;
 
+pub use clouds::{
+    cloud_coverage, cloud_noise_texture, cloud_shadow_multiplier, cloud_shadow_wgsl,
+    cloud_shadow_strength, cloud_sky_wgsl, coverage_fraction, effective_profile, noise_sample,
+    pack_cloud_uniform, resolve_clouds, CloudLayer, CloudMode, CloudOverrides, CloudPreset,
+    CloudProfile, CloudProfileKind, CloudProfiles, CloudQuality, CloudSettings, CloudType,
+    CloudWeather, CLOUD_LAYERS_MAX, CLOUD_MODE_LEGACY, CLOUD_NOISE_SIZE, CLOUD_UNIFORM_BYTES,
+    CLOUD_UNIFORM_FLOATS,
+};
 pub use environment::Environment;
 pub use preset::{
     is_applied_key, shadow_quality_to_pcf, PresetValue, RenderPreset, RenderSpec, APPLIED_KEYS,

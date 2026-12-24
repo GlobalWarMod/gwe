@@ -36,9 +36,11 @@ use gwe_profiler::ProfileMode;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
 use gwe_render::{
-    animate_default_views, animate_views, RainSettings, RenderPreset, Renderer, RendererConfig,
-    ShadowSettings, SkySettings, SkyTextures, TonemapMode, TonemapSettings, ViewFocus, ViewId,
-    WaterMode, Weather, WorldTexture, WorldTextureFormat,
+    animate_default_views, animate_views, effective_profile, resolve_clouds, CloudMode,
+    CloudOverrides, CloudPreset, CloudProfileKind, CloudProfiles, CloudQuality, CloudSettings,
+    RainSettings, RenderPreset, Renderer, RendererConfig, ShadowSettings, SkySettings,
+    SkyTextures, TonemapMode, TonemapSettings, ViewFocus, ViewId, WaterMode, Weather,
+    WorldTexture, WorldTextureFormat,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -167,6 +169,10 @@ struct Config {
     weather_hour: u8,
     /// Cloud layer of the weather (`--no-clouds` disables it; A/B).
     clouds: bool,
+    /// Cloud system overrides (`--clouds <mode>`, `--cloud-density`,
+    /// `--cloud-opacity`, `--cloud-shadow`, `--cloud-speed`, `--cloud-scale`,
+    /// `--clouds-quality`; wave 21).
+    cloud_overrides: CloudOverrides,
     /// Water shader branch for `effects\water` materials (`--no-water` = A/B).
     water: bool,
     /// Water shader mode (`--water xray|high` / `--water-quality`): default
@@ -270,6 +276,7 @@ impl Default for Config {
             weather: None,
             weather_hour: 12,
             clouds: true,
+            cloud_overrides: CloudOverrides::default(),
             water: true,
             water_mode: WaterMode::Xray,
             camera: None,
@@ -348,7 +355,16 @@ fn print_help() {
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
     println!("  --weather-hour HH    hour section of the weather file (0..=23, default 12 = noon `*_12`)");
-    println!("  --no-clouds          no weather cloud layer (`clouds_texture`, `clouds_color`; default on)");
+    println!("  --no-clouds          no cloud layer at all (same as `--clouds off`; default on)");
+    println!("  --clouds <mode>      cloud system: auto = follow the weather profile (default), off = no clouds (zero cost),");
+    println!("                       legacy = the previous `sky_oblaka` two-layer look, cirrus|altocumulus|cumulus|stratus|nimbus|storm =");
+    println!("                       a fixed profile, rts = sparse high cirrus without ground shadows, cinematic = maximal layers");
+    println!("  --cloud-density F    cloud coverage multiplier (0 = empty, 1 = profile, default 1)");
+    println!("  --cloud-opacity F    cloud opacity multiplier (0.3-0.5 = translucent, default 1)");
+    println!("  --cloud-shadow F     ground cloud shadow strength 0..=1 (0 = no cloud shadows, default 1)");
+    println!("  --cloud-speed F      cloud drift / evolution speed multiplier (0 = static, default 1)");
+    println!("  --cloud-scale F      cloud form scale multiplier (bigger = larger, sparser clouds, default 1)");
+    println!("  --clouds-quality <low|high>  cloud sampling: low = 1 octave / 2 layers, high = 2 octaves / 3 layers (default high)");
     println!("  --no-water           water materials keep the plain alpha-blend pipeline (default: water shader)");
     println!("  --water <xray|high>  water shader: xray = Wave 20B port (default), high = GWE water v2 (waves, Fresnel, sun glint, soft depth)");
     println!("  --water-quality <xray|high>  alias of --water <mode> (low = xray)");
@@ -429,6 +445,15 @@ fn apply_camera_override(views: &mut [gwe_render::RenderView], camera: Option<[f
     }
 }
 
+/// Parses one numeric cloud flag value (`--cloud-density 0.6`).
+fn parse_cloud_number(flag: &str, text: &str) -> Result<f32, String> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("bad {flag}: {text} (expected a number)"))
+}
+
 fn parse_args() -> Result<Config, String> {
     parse_args_from(std::env::args().skip(1), std::env::var("GWE_PROFILE").ok())
 }
@@ -460,6 +485,19 @@ fn parse_args_from<I: Iterator<Item = String>>(
             normalized.push("--water-mode".to_string());
             k += 1;
             continue;
+        }
+        // `--clouds <mode>` shares the flag name with the bare `--clouds`
+        // toggle: rewrite it to `--clouds-mode` when the next argument is a
+        // cloud mode name (`off`, `legacy`, `cirrus`, `rts`, ...).
+        if raw[k] == "--clouds" {
+            if let Some(v) = raw.get(k + 1) {
+                let mut probe = CloudOverrides::default();
+                if probe.set_mode(v).is_ok() {
+                    normalized.push("--clouds-mode".to_string());
+                    k += 1;
+                    continue;
+                }
+            }
         }
         normalized.push(raw[k].clone());
         k += 1;
@@ -698,6 +736,44 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--clouds" => cfg.clouds = true,
             "--no-clouds" => cfg.clouds = false,
+            "--clouds-mode" => {
+                let value = next("--clouds")?;
+                cfg.cloud_overrides
+                    .set_mode(&value)
+                    .map_err(|e| format!("bad --clouds: {e}"))?;
+                if !matches!(cfg.cloud_overrides.mode, Some(CloudMode::Off)) {
+                    cfg.clouds = true;
+                }
+            }
+            "--cloud-density" => {
+                let value = next("--cloud-density")?;
+                cfg.cloud_overrides.density_scale = Some(parse_cloud_number("--cloud-density", &value)?);
+            }
+            "--cloud-opacity" => {
+                let value = next("--cloud-opacity")?;
+                cfg.cloud_overrides.opacity_scale = Some(parse_cloud_number("--cloud-opacity", &value)?);
+            }
+            "--cloud-shadow" => {
+                let value = next("--cloud-shadow")?;
+                cfg.cloud_overrides.shadow_strength_scale =
+                    Some(parse_cloud_number("--cloud-shadow", &value)?.clamp(0.0, 1.0));
+            }
+            "--cloud-speed" => {
+                let value = next("--cloud-speed")?;
+                cfg.cloud_overrides.speed_scale =
+                    Some(parse_cloud_number("--cloud-speed", &value)?.max(0.0));
+            }
+            "--cloud-scale" => {
+                let value = next("--cloud-scale")?;
+                cfg.cloud_overrides.scale =
+                    Some(parse_cloud_number("--cloud-scale", &value)?.clamp(0.05, 20.0));
+            }
+            "--clouds-quality" => {
+                let value = next("--clouds-quality")?;
+                cfg.cloud_overrides.quality = Some(CloudQuality::parse(&value).ok_or_else(|| {
+                    format!("bad --clouds-quality: {value} (expected low|high)")
+                })?);
+            }
             "--water" => cfg.water = true,
             "--no-water" => cfg.water = false,
             "--water-mode" => {
@@ -1131,6 +1207,8 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
     }
     renderer.set_sky(sky);
     renderer.set_rain(rain);
+    renderer.set_sky(sky);
+    renderer.set_rain(rain);
     match AssetRoot::open(&cfg.root) {
         Ok(root) => apply_weather_textures(renderer, &root, weather.as_ref(), cfg),
         Err(e) => log::warn!(
@@ -1138,6 +1216,58 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
             cfg.root
         ),
     }
+    // Clouds come last: they follow the weather profile and the rain wind.
+    apply_cloud_options(renderer, cfg, weather.as_ref());
+}
+
+/// Applies the wave 21 cloud system flags: the weather profile (`auto`), the
+/// CLI overrides, the `appdata/gwe_clouds.ltx` override (when present under
+/// `--root`) and the engine presets, in the priority order
+/// `code > LTX > CLI > auto` (plan §1.9).
+fn apply_cloud_options(renderer: &mut Renderer, cfg: &Config, weather: Option<&Weather>) {
+    // auto: the weather file selects the cloud profile (none = clear).
+    let auto_profile = match weather {
+        Some(w) => CloudProfiles::for_weather(w),
+        None => CloudProfiles::by_kind(CloudProfileKind::Clear),
+    };
+    // `--no-clouds` (the wave 20B toggle) forces the off mode.
+    let mut cli = cfg.cloud_overrides;
+    if !cfg.clouds {
+        let _ = cli.set_mode("off");
+    }
+    // Optional per-install override without a rebuild.
+    let ltx_path = std::path::Path::new(&cfg.root)
+        .join("appdata")
+        .join("gwe_clouds.ltx");
+    let mut ltx = CloudOverrides::default();
+    if let Ok(text) = std::fs::read_to_string(&ltx_path) {
+        match CloudOverrides::parse_ltx(&text) {
+            Ok(o) => {
+                log::info!("clouds: override '{}' applied", ltx_path.display());
+                ltx = o;
+            }
+            Err(e) => log::warn!("clouds: {}: {e} — override ignored", ltx_path.display()),
+        }
+    }
+    let settings = resolve_clouds(&CloudSettings::default(), &cli, &ltx, None);
+    let profile = effective_profile(&auto_profile, &settings);
+    renderer.set_clouds(settings, profile.clone());
+    log::info!(
+        "clouds: mode {:?}, preset {}, profile '{}' ({} layers, coverage {:.2}, shadow {:.2}), density x{:.2}, opacity x{:.2}, shadow x{:.2}, speed x{:.2}, scale x{:.2}, quality {}, horizon fade {:.2}",
+        settings.mode,
+        settings.preset.as_str(),
+        profile.name,
+        profile.layers.len(),
+        gwe_render::coverage_fraction(&profile, &settings),
+        profile.shadow_strength,
+        settings.density_scale,
+        settings.opacity_scale,
+        settings.shadow_strength_scale,
+        settings.speed_scale,
+        settings.scale,
+        settings.quality.as_str(),
+        settings.horizon_fade
+    );
 }
 
 /// Applies the shadow / tone mapping / sky / weather flags to a freshly
@@ -4034,6 +4164,90 @@ mod tests {
         assert!((cam.target - glam::Vec3::new(0.0, 2.0, 10.0)).length() < 1e-4);
         apply_camera_override(&mut views, None);
         assert_eq!(views[0].camera.position, glam::Vec3::new(0.0, 2.0, 0.0));
+
+    #[test]
+    fn cloud_flags_parse_and_fill_the_overrides() {
+        // Defaults: clouds on, no CLI overrides (auto follows the weather).
+        let c = parse(&[]).expect("defaults");
+        assert!(c.clouds);
+        assert_eq!(c.cloud_overrides, CloudOverrides::default());
+
+        // `--no-clouds` equals `--clouds off`.
+        let a = parse(&["--no-clouds"]).expect("--no-clouds");
+        let b = parse(&["--clouds", "off"]).expect("--clouds off");
+        assert!(!a.clouds && b.clouds);
+        assert_eq!(a.cloud_overrides.mode, None);
+        assert_eq!(b.cloud_overrides.mode, Some(CloudMode::Off));
+        assert_eq!(b.cloud_overrides.enabled, Some(false));
+        for c in [&a, &b] {
+            let mut cli = c.cloud_overrides;
+            if !c.clouds {
+                let _ = cli.set_mode("off");
+            }
+            let s = resolve_clouds(
+                &CloudSettings::default(),
+                &cli,
+                &CloudOverrides::default(),
+                None,
+            );
+            assert!(!s.enabled, "off disables the clouds");
+            assert_eq!(s.mode, CloudMode::Off);
+        }
+
+        // Every profile / mode value resolves to its cloud mode.
+        for (value, expect) in [
+            ("auto", CloudMode::Auto),
+            ("legacy", CloudMode::Legacy),
+            ("cirrus", CloudMode::Profile(CloudProfileKind::Cirrus)),
+            ("altocumulus", CloudMode::Profile(CloudProfileKind::Altocumulus)),
+            ("cumulus", CloudMode::Profile(CloudProfileKind::Cumulus)),
+            ("stratus", CloudMode::Profile(CloudProfileKind::Stratus)),
+            ("nimbus", CloudMode::Profile(CloudProfileKind::Nimbus)),
+            ("storm", CloudMode::Profile(CloudProfileKind::Storm)),
+        ] {
+            let c = parse(&["--clouds", value]).expect("cloud mode");
+            assert_eq!(c.cloud_overrides.mode, Some(expect), "--clouds {value}");
+            assert!(c.clouds);
+        }
+        let rts = parse(&["--clouds", "rts"]).expect("rts");
+        assert_eq!(rts.cloud_overrides.preset, Some(CloudPreset::Rts));
+        let cine = parse(&["--clouds", "cinematic"]).expect("cinematic");
+        assert_eq!(cine.cloud_overrides.preset, Some(CloudPreset::Cinematic));
+        assert!(parse(&["--clouds-mode", "nope"]).is_err());
+        // RTS resolves to one sparse low-cost cirrus layer with no shadows.
+        let settings = resolve_clouds(
+            &CloudSettings::default(),
+            &rts.cloud_overrides,
+            &CloudOverrides::default(),
+            None,
+        );
+        assert_eq!(settings.preset, CloudPreset::Rts);
+        assert_eq!(settings.shadow_strength_scale, 0.0);
+        assert_eq!(settings.max_layers, Some(1));
+        assert_eq!(settings.quality, CloudQuality::Low);
+
+        // Numeric / quality flags.
+        let c = parse(&[
+            "--cloud-density", "0.4", "--cloud-opacity", "0.5", "--cloud-shadow", "0.25",
+            "--cloud-speed", "2", "--cloud-scale", "1.5", "--clouds-quality", "low",
+        ])
+        .expect("numeric flags");
+        assert_eq!(c.cloud_overrides.density_scale, Some(0.4));
+        assert_eq!(c.cloud_overrides.opacity_scale, Some(0.5));
+        assert_eq!(c.cloud_overrides.shadow_strength_scale, Some(0.25));
+        assert_eq!(c.cloud_overrides.speed_scale, Some(2.0));
+        assert_eq!(c.cloud_overrides.scale, Some(1.5));
+        assert_eq!(c.cloud_overrides.quality, Some(CloudQuality::Low));
+        assert!(parse(&["--clouds-quality", "ultra"]).is_err());
+        assert!(parse(&["--cloud-density", "x"]).is_err());
+        assert!(parse(&["--cloud-shadow"]).is_err(), "missing value rejected");
+        let c = parse(&["--cloud-shadow", "0"]).expect("shadow 0");
+        assert_eq!(c.cloud_overrides.shadow_strength_scale, Some(0.0));
+        // A bare `--clouds` toggle still works next to the value flags.
+        let c = parse(&["--no-clouds", "--clouds", "--cloud-shadow", "0.5"]).expect("toggle");
+        assert!(c.clouds);
+        assert_eq!(c.cloud_overrides.shadow_strength_scale, Some(0.5));
+    }
     }
 
 }

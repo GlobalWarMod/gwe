@@ -152,7 +152,12 @@ fn shadow_visibility(world_pos: vec3<f32>, normal: vec3<f32>, view_depth: f32) -
 "#;
 
 fn shadow_block(group: u32) -> String {
-    SHADOW_TEMPLATE.replace("__GROUP__", &group.to_string())
+    // The shared shadow block also exposes the cloud shadow (`clouds.rs`):
+    // the `CloudUniform`, the cloud noise texture and its repeat sampler are
+    // bindings 5/6/7 of the same per-view shadow group.
+    let mut out = SHADOW_TEMPLATE.replace("__GROUP__", &group.to_string());
+    out.push_str(&crate::clouds::cloud_shadow_wgsl(group, 5));
+    out
 }
 
 /// Substitutes the shared WGSL chunks into a shader template.
@@ -397,7 +402,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
     let vis = shadow_visibility(in.world_pos, in.normal, in.depth);
-    let sun = env.sun_color.rgb * (env.sun_dir.w * ndl * vis);
+    // Cloud shadow: attenuates only the sun term (`world_pos` projected along
+    // the sun ray onto the cloud deck, `clouds.rs`).
+    let sun = env.sun_color.rgb * (env.sun_dir.w * ndl * vis * cloud_shadow_factor(in.world_pos, l));
     var color: vec3<f32>;
     var alpha = 1.0;
     var sun_mask = 1.0;
@@ -1035,6 +1042,7 @@ struct SkyUniform {
 __ENV__
 __FINISH__
 __SKY_SAMPLING__
+__CLOUDS__
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) ndc: vec2<f32>,
@@ -1111,6 +1119,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = clamp(sky.sky_params.z * fade * sum.a, 0.0, 1.0);
         color = mix(color, sky.clouds_color.rgb * sum.rgb, a);
     }
+    // GWE cloud layer decks (`clouds.rs`): `clouds.params.x` 1 = the
+    // procedural stack, 0 = off (skipped, zero cost), 2 = legacy above.
+    if (clouds.params.x > 0.5 && clouds.params.x < 1.5 && dir.y > 0.0) {
+        let ccloud = cloud_sky(
+            dir,
+            sun,
+            clouds,
+            clouds_tex,
+            clouds_sampler,
+            sky.sun_color.rgb,
+            sky.sun_dir.w,
+            env.ambient.rgb,
+            sky.cam_pos.xyz,
+        );
+        color = mix(color, ccloud.rgb, ccloud.a);
+    }
     return vec4<f32>(finish_color(color, env), 1.0);
 }
 "#;
@@ -1130,6 +1154,7 @@ pub fn sky_wgsl(hdr: bool) -> String {
         .replace("__ENV__", ENV_STRUCT)
         .replace("__FINISH__", &finish)
         .replace("__SKY_SAMPLING__", SKY_SAMPLING)
+        .replace("__CLOUDS__", &crate::clouds::cloud_sky_wgsl(6))
 }
 
 
@@ -1868,6 +1893,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let spec = pow(ndh, gloss) * g2.a * vis;
         color = color + env.sun_color.rgb * (env.sun_dir.w * spec * 0.85);
     }
+    // Cloud shadow (`clouds.rs`): scales only the dynamic sun contribution
+    // (`color - g0 * g2`), the static / ambient term `g0 * g2` stays.
+    let cloud_vis = cloud_shadow_factor(world_pos, l);
+    color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
     let fogged = mix(color, env.fog_color.rgb, fog);

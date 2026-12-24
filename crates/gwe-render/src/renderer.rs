@@ -27,6 +27,9 @@ use crate::scene::{
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
 use crate::environment::Environment;
+use crate::clouds::{
+    pack_cloud_uniform, CloudMode, CloudProfile, CloudSettings, CloudWeather, CLOUD_UNIFORM_BYTES,
+};
 use crate::shadow::{
     compute_shadow_cascades, pack_environment_with_tonemap, pack_shadow_uniform, ShadowSettings,
     TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
@@ -741,6 +744,17 @@ struct SkyGpu {
     clouds_texture: Option<TextureResource>,
 }
 
+/// GPU side of the cloud layer system (wave 21, `clouds.rs`): the 256x256
+/// procedural noise tile (256 KB, uploaded once) and one `CloudUniform`
+/// (224 bytes) per view, shared by the sky pass (group 0 binding 6) and the
+/// per-view shadow group (bindings 5/6/7 = uniform, noise, repeat sampler).
+struct CloudsGpu {
+    /// Tileable `R` domes / `G` smooth FBM / `B` fine / `A` ridged noise.
+    noise: TextureResource,
+    /// Per-view `CloudUniform` (written in `encode_view`).
+    uniforms: Vec<Buffer>,
+}
+
 /// GPU side of the rain layer (wave 20B): one reusable vertex buffer of
 /// [`RAIN_MAX_QUADS`] quads per view (each view's streak cloud is built
 /// around that view's own camera), one index buffer, the streak texture plus
@@ -1040,6 +1054,18 @@ pub struct Renderer {
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
 
+    // --- clouds (wave 21, `clouds.rs`) --------------------------------------
+    /// Cloud noise tile + per-view `CloudUniform` buffers.
+    clouds_gpu: CloudsGpu,
+    /// Engine cloud settings (`set_clouds`, plan §1.9).
+    clouds: CloudSettings,
+    /// Effective cloud profile uploaded per frame (empty = no clouds).
+    cloud_profile: CloudProfile,
+    /// `true` while the weather `clouds_texture` (`sky_oblaka`) is the bound
+    /// cloud texture (`clouds.mode == Legacy`); otherwise the procedural noise
+    /// tile is bound instead.
+    clouds_legacy: bool,
+
     // --- water (wave 20B) ---------------------------------------------------
     /// Water pipeline (transparent pass, `effects\water` materials): group 0
     /// = view + environment, group 1 = level material, group 2 = shadow
@@ -1220,6 +1246,7 @@ fn make_sky_bind_group(
     sampler_repeat: &Sampler,
     sky_tex: &TextureResource,
     clouds_tex: &TextureResource,
+    cloud_uniform: &Buffer,
 ) -> Result<BindGroup, RhiError> {
     device.create_bind_group(&BindGroupDesc {
         label: "sky-bg".to_string(),
@@ -1256,6 +1283,14 @@ fn make_sky_bind_group(
             BindGroupEntry {
                 binding: 5,
                 resource: BindingResource::Sampler(sampler_repeat.clone()),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::UniformBuffer {
+                    buffer: cloud_uniform.clone(),
+                    offset: 0,
+                    size: CLOUD_UNIFORM_BYTES,
+                },
             },
         ],
     })
@@ -1505,8 +1540,11 @@ impl Renderer {
                 ],
             })?;
         // Shadow sampling group (per view): the `ShadowUniform` (cascade
-        // matrices/splits/params) plus up to 4 cascade depth maps sampled as
-        // `texture_depth_2d` via `textureLoad` (no sampler needed).
+        // matrices/splits/params), up to 4 cascade depth maps sampled as
+        // `texture_depth_2d` via `textureLoad` (no sampler needed) and the
+        // cloud shadow inputs of `clouds.rs` (binding 5 = `CloudUniform`,
+        // 6 = cloud noise tile, 7 = repeat sampler: the shared shadow block
+        // of the world / lighting shaders calls `cloud_shadow_factor`).
         let shadow_sample_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow-sample-layout".to_string(),
             entries: vec![
@@ -1534,6 +1572,21 @@ impl Renderer {
                     binding: 4,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2DDepth,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
                 },
             ],
         })?;
@@ -1585,6 +1638,13 @@ impl Renderer {
                     binding: 5,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::SamplerFiltering,
+                },
+                // Cloud `CloudUniform` (wave 21, `clouds.rs`): the procedural
+                // cloud deck of the sky pass.
+                BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
                 },
             ],
         })?;
@@ -2695,6 +2755,29 @@ impl Renderer {
         let mut skin_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
         let mut batch_pass_uniforms: Vec<Vec<Buffer>> = Vec::with_capacity(n_views);
         let mut batch_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
+        // --- clouds (wave 21, `clouds.rs`) -----------------------------------
+        // One 256x256 tileable noise tile (256 KB, generated once in Rust) and
+        // one `CloudUniform` (224 bytes) per view, shared by the sky pass
+        // (group 0 binding 6) and the shadow sample group (5/6/7).
+        let clouds_noise = upload_world_texture(
+            &*device,
+            "clouds-noise",
+            &WorldTexture::rgba8(
+                crate::clouds::CLOUD_NOISE_SIZE,
+                crate::clouds::CLOUD_NOISE_SIZE,
+                crate::clouds::cloud_noise_texture(),
+            ),
+        )?;
+        let mut clouds_uniforms: Vec<Buffer> = Vec::with_capacity(n_views);
+        for vi in 0..n_views {
+            let buf = device.create_buffer(&BufferDesc::new(
+                &format!("clouds-uniform-{vi}"),
+                CLOUD_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&buf, 0, &[0u8; CLOUD_UNIFORM_BYTES as usize]);
+            clouds_uniforms.push(buf);
+        }
         for vi in 0..n_views {
             let su = make_pass_buf(
                 &format!("shadow-sample-uniform-{vi}"),
@@ -2728,6 +2811,22 @@ impl Renderer {
                     BindGroupEntry {
                         binding: 4,
                         resource: BindingResource::Texture(dummy_depth.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: clouds_uniforms[vi].clone(),
+                            offset: 0,
+                            size: CLOUD_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 6,
+                        resource: BindingResource::Texture(clouds_noise.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 7,
+                        resource: BindingResource::Sampler(world_sampler.clone()),
                     },
                 ],
             })?;
@@ -2846,6 +2945,7 @@ impl Renderer {
                 &world_sampler,
                 &sky_fallback,
                 &sky_fallback,
+                &clouds_uniforms[vi],
             )?;
             sky_uniforms.push(uniform);
             sky_bind_groups.push(bind_group);
@@ -3143,6 +3243,13 @@ impl Renderer {
             pool: TransientPool::new(),
         sky_cube_bound: false,
         clouds_bound: false,
+        clouds_gpu: CloudsGpu {
+            noise: clouds_noise,
+            uniforms: clouds_uniforms,
+        },
+        clouds: CloudSettings::default(),
+        cloud_profile: CloudProfile::empty(),
+        clouds_legacy: false,
         water_pipeline,
         water_layout,
         water_bind_group,
@@ -4365,10 +4472,36 @@ impl Renderer {
         };
         let sky_tex = upload("sky-atlas", &textures.sky)?;
         let clouds_tex = upload("sky-clouds", &textures.clouds)?;
-        let sky_ref = sky_tex.as_ref().unwrap_or(&self.sky_gpu.fallback);
-        let clouds_ref = clouds_tex.as_ref().unwrap_or(&self.sky_gpu.fallback);
+        self.sky_gpu.sky_texture = sky_tex;
+        self.sky_gpu.clouds_texture = clouds_tex;
+        self.sky_cube_bound = self.sky_gpu.sky_texture.is_some();
+        self.clouds_bound = self.sky_gpu.clouds_texture.is_some();
+        self.rebuild_sky_bind_groups()?;
+        self.rebuild_water_bind_group()
+    }
+
+    /// Rebuilds the sky pass bind groups from the bound sky atlas, the
+    /// weather `clouds_texture` layer and the cloud noise tile (`clouds.rs`):
+    /// binding 4 holds the `sky_oblaka` layer in `legacy` mode and the
+    /// procedural noise tile otherwise, binding 6 is the per-view
+    /// `CloudUniform`.
+    fn rebuild_sky_bind_groups(&mut self) -> Result<(), RhiError> {
+        let sky_ref = self
+            .sky_gpu
+            .sky_texture
+            .as_ref()
+            .unwrap_or(&self.sky_gpu.fallback);
+        let clouds_ref = if self.clouds_legacy {
+            self.sky_gpu
+                .clouds_texture
+                .as_ref()
+                .unwrap_or(&self.sky_gpu.fallback)
+        } else {
+            &self.clouds_gpu.noise
+        };
         let mut bind_groups = Vec::with_capacity(self.sky_gpu.uniforms.len());
-        for uniform in &self.sky_gpu.uniforms {
+        for (vi, uniform) in self.sky_gpu.uniforms.iter().enumerate() {
+            let cloud_uniform = self.clouds_gpu.uniforms.get(vi).unwrap_or(uniform);
             bind_groups.push(make_sky_bind_group(
                 &*self.device,
                 &self.sky_layout,
@@ -4378,15 +4511,11 @@ impl Renderer {
                 &self.world_sampler,
                 sky_ref,
                 clouds_ref,
+                cloud_uniform,
             )?);
         }
         self.sky_gpu.bind_groups = bind_groups;
-        self.sky_gpu.sky_texture = sky_tex;
-        self.sky_gpu.clouds_texture = clouds_tex;
-        self.sky_cube_bound = self.sky_gpu.sky_texture.is_some();
-        self.clouds_bound = self.sky_gpu.clouds_texture.is_some();
-        // The water reflection uses the same sky cube atlas: rebuild its group.
-        self.rebuild_water_bind_group()
+        Ok(())
     }
 
     /// `true` while a weather sky cube atlas is bound to the sky pass.
@@ -4397,6 +4526,35 @@ impl Renderer {
     /// `true` while a weather clouds texture is bound to the sky pass.
     pub fn clouds_bound(&self) -> bool {
         self.clouds_bound
+    }
+
+    // --- clouds (wave 21, `clouds.rs`) --------------------------------------
+
+    /// Applies the engine cloud settings (`plan §1.9`) and the effective
+    /// weather profile. Called once per weather / mode change, never per
+    /// frame: the per-frame time and wind values are packed into the
+    /// per-view `CloudUniform` in `encode_view`. Switching to `legacy` or
+    /// back re-binds the sky cloud texture (noise tile ↔ `sky_oblaka`).
+    pub fn set_clouds(&mut self, settings: CloudSettings, profile: CloudProfile) {
+        self.clouds = settings.sanitized();
+        self.cloud_profile = profile;
+        let legacy = self.clouds.enabled && matches!(self.clouds.mode, CloudMode::Legacy);
+        if legacy != self.clouds_legacy {
+            self.clouds_legacy = legacy;
+            if let Err(e) = self.rebuild_sky_bind_groups() {
+                log::warn!("set_clouds: sky bind group rebuild failed: {e}");
+            }
+        }
+    }
+
+    /// Cloud settings currently applied (sanitized).
+    pub fn clouds(&self) -> CloudSettings {
+        self.clouds
+    }
+
+    /// Cloud profile currently uploaded (empty profile = no clouds).
+    pub fn cloud_profile(&self) -> &CloudProfile {
+        &self.cloud_profile
     }
 
     /// Enables the water branch (`--no-water` disables it): `effects\water`
@@ -5528,6 +5686,22 @@ impl Renderer {
                         binding: 4,
                         resource: BindingResource::Texture(pick(3).clone()),
                     },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.clouds_gpu.uniforms[vi].clone(),
+                            offset: 0,
+                            size: CLOUD_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 6,
+                        resource: BindingResource::Texture(self.clouds_gpu.noise.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 7,
+                        resource: BindingResource::Sampler(self.world_sampler.clone()),
+                    },
                 ],
             })?;
             bgs.push(bg);
@@ -6311,10 +6485,26 @@ impl Renderer {
                     view.camera.position.to_array(),
                     self.anim_time,
                     self.sky_cube_bound,
-                    self.clouds_bound,
+                    self.clouds_bound && self.clouds_legacy,
                 );
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
+        }
+        // --- clouds: per-view `CloudUniform` (`clouds.rs`): the sky pass and
+        // the cloud shadow of the scene shaders read the same values (mode,
+        // layers, wind drift, time, shadow strength).
+        if let Some(buf) = self.clouds_gpu.uniforms.get(view_index) {
+            let weather = CloudWeather::from_weather(
+                self.rain.wind_velocity,
+                self.rain.wind_direction,
+            );
+            let packed = pack_cloud_uniform(
+                &self.clouds,
+                &self.cloud_profile,
+                weather,
+                self.anim_time,
+            );
+            self.device.write_buffer(buf, 0, &f32_bytes(&packed));
         }
         // --- rain: per-view `RainUniform` (view_proj + unused params) --------
         if self.rain_gpu.quads > 0 {
