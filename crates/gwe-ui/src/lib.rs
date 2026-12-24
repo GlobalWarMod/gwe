@@ -24,6 +24,7 @@ pub mod layout;
 pub mod style;
 pub mod text;
 pub mod console;
+pub mod stats_overlay;
 
 pub mod tree;
 pub mod units;
@@ -60,4 +61,11 @@ pub use console::{
     build_console, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleModel, ConsoleNodes,
     ConsoleOutcome, ConsoleUiState, CONSOLE_FONT_SIZE, CONSOLE_HISTORY_LIMIT, CONSOLE_MAX_COMPLETIONS,
     CONSOLE_PAGE_LINES, CONSOLE_ROW_HEIGHT,
+};
+pub use stats_overlay::{
+    build_stats_overlay, fps_color, window_stats, FrameSample, OverlayMode, StatsLineKind,
+    StatsOverlay, StatsOverlayNodes, WindowStats, HITCH_16_MS, HITCH_33_MS, MAX_GPU_PASSES,
+    STATS_EMA_TAU_SECS, STATS_OVERLAY_FONT_SIZE, STATS_OVERLAY_GAP, STATS_OVERLAY_MARGIN,
+    STATS_OVERLAY_PADDING, STATS_OVERLAY_ROW_HEIGHT, STATS_RING_LEN, STATS_SPARK_LEN,
+    STATS_TEXT_REFRESH_SECS,
 };
