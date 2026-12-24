@@ -8,6 +8,7 @@
 mod audio_app;
 mod controls_app;
 mod cull;
+mod details;
 mod free_cam;
 mod input_app;
 mod items_app;
@@ -161,6 +162,20 @@ struct Config {
     /// Deferred-lite pipeline (`--deferred`): GBuffer -> full-screen lighting
     /// -> sky -> transparent forward; off by default (forward scene pass).
     deferred: bool,
+    /// Detail objects (X-Ray `level.details`: grass / clutter; `--details
+    /// on|off` / `--no-details`): on by default when the level ships the file.
+    details: bool,
+    /// Detail radius / fade distance in metres (`--detail-radius`, 5..60,
+    /// default 30).
+    detail_radius: f32,
+    /// Detail decompression density (`--detail-density`, 0.1..0.99, default
+    /// 0.6 = X-Ray `r__detail_density`).
+    detail_density: f32,
+    /// Extra instance scale multiplier (`--detail-scale`, 0.2..4, default 1).
+    detail_scale: f32,
+    /// `r__detail_height` decompression height/scale (`--detail-height`,
+    /// 0.01..16, default 1).
+    detail_height: f32,
     /// Procedural sky pass (`--sky` default on, `--no-sky` disables it).
     sky: bool,
     /// Weather file name (`--weather <name>` → `weathers/<name>.ltx`) for the
@@ -274,6 +289,11 @@ impl Default for Config {
             exposure: 1.0,
             hdr: true,
             deferred: false,
+            details: true,
+            detail_radius: details::DEFAULT_RADIUS,
+            detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
+            detail_scale: details::DEFAULT_SCALE,
+            detail_height: details::DEFAULT_HEIGHT,
             sky: true,
             weather: None,
             weather_hour: 12,
@@ -353,6 +373,12 @@ fn print_help() {
     println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
     println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
     println!("  --no-deferred        forward scene pass (default)");
+    println!("  --details on|off     detail objects (level.details grass / clutter): on = draw when the level has the file (default), off = disabled");
+    println!("  --no-details         same as `--details off`");
+    println!("  --detail-radius M    detail radius / fade distance in meters, 5..60 (default 30)");
+    println!("  --detail-density F   detail decompression density r__detail_density, 0.1..0.99 (default 0.6)");
+    println!("  --detail-scale F     detail instance scale multiplier, 0.2..4 (default 1.0)");
+    println!("  --detail-height F    detail decompression height r__detail_height, 0.01..16 (default 1.0)");
     println!("  --sky                procedural sky pass (default)");
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
@@ -457,6 +483,47 @@ fn parse_cloud_number(flag: &str, text: &str) -> Result<f32, String> {
         .ok()
         .filter(|v| v.is_finite())
         .ok_or_else(|| format!("bad {flag}: {text} (expected a number)"))
+}
+
+/// Details tuning of the parsed CLI flags (`--detail-*`).
+fn details_options(cfg: &Config) -> details::DetailsOptions {
+    details::DetailsOptions {
+        radius: cfg.detail_radius,
+        density: cfg.detail_density,
+        scale: cfg.detail_scale,
+        height: cfg.detail_height,
+    }
+}
+
+/// Loads + uploads the detail objects of the loaded level (`level.details` +
+/// `build_details.dds`) when `--details` is on; `None` keeps the scene
+/// detail-free (`--details off`, `--test-scene`, no file).
+fn attach_details(
+    renderer: &mut Renderer,
+    cfg: &Config,
+    assets: Option<&level::LevelAssets>,
+) -> Option<details::DetailsSystem> {
+    if !cfg.details {
+        println!("details: disabled (--details off)");
+        log::info!("details: disabled (--details off)");
+        return None;
+    }
+    let Some(assets) = assets else {
+        return None;
+    };
+    match details::DetailsSystem::load(
+        &cfg.root,
+        &assets.level_name,
+        renderer,
+        details_options(cfg),
+    ) {
+        Ok(sys) => sys,
+        Err(e) => {
+            log::warn!("details disabled: {e}");
+            println!("details: disabled ({e})");
+            None
+        }
+    }
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -736,6 +803,60 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--no-hdr" => cfg.hdr = false,
             "--deferred" => cfg.deferred = true,
             "--no-deferred" => cfg.deferred = false,
+            "--details" => {
+                let value = next("--details")?;
+                cfg.details = match value.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    other => {
+                        return Err(format!("bad --details: {other} (expected on|off)"));
+                    }
+                };
+            }
+            "--no-details" => cfg.details = false,
+            "--detail-radius" => {
+                let value = next("--detail-radius")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --detail-radius: {e}"))?;
+                if !v.is_finite() {
+                    return Err(format!("bad --detail-radius: {value} (expected meters)"));
+                }
+                cfg.detail_radius = v.clamp(details::MIN_RADIUS, details::MAX_RADIUS);
+            }
+            "--detail-density" => {
+                let value = next("--detail-density")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --detail-density: {e}"))?;
+                if !v.is_finite() {
+                    return Err(format!("bad --detail-density: {value} (expected 0.1..0.99)"));
+                }
+                cfg.detail_density = v.clamp(
+                    gwe_assets_xray::details::MIN_DETAIL_DENSITY,
+                    gwe_assets_xray::details::MAX_DETAIL_DENSITY,
+                );
+            }
+            "--detail-scale" => {
+                let value = next("--detail-scale")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --detail-scale: {e}"))?;
+                if !v.is_finite() {
+                    return Err(format!("bad --detail-scale: {value} (expected 0.2..4)"));
+                }
+                cfg.detail_scale = v.clamp(details::MIN_SCALE, details::MAX_SCALE);
+            }
+            "--detail-height" => {
+                let value = next("--detail-height")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --detail-height: {e}"))?;
+                if !v.is_finite() {
+                    return Err(format!("bad --detail-height: {value} (expected 0.01..16)"));
+                }
+                cfg.detail_height = v.clamp(details::MIN_HEIGHT, details::MAX_HEIGHT);
+            }
             "--sky" => cfg.sky = true,
             "--no-sky" => cfg.sky = false,
             "--weather-hour" => {
@@ -1874,6 +1995,9 @@ fn run_headless(
         Some(a) => Some(upload_level(&mut renderer, a)?),
         None => None,
     };
+    // Detail objects (X-Ray `level.details`): loaded + uploaded while the
+    // level assets are still around (`--details off` keeps them disabled).
+    let mut details = attach_details(&mut renderer, &cfg, assets.as_deref());
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
     if let Some(screen) = ui.as_mut() {
@@ -1945,6 +2069,13 @@ fn run_headless(
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
         }
+        // 3c) detail objects (grass / clutter): instances within the detail
+        // radius of every view camera.
+        if let Some(d) = details.as_mut() {
+            if let Err(e) = d.update(&mut renderer, t) {
+                log::warn!("details update failed: {e}");
+            }
+        }
         // 4) NPCs: sim-driven agents, or the decorative ring.
         let now = Instant::now();
         let dt = (now - last_frame).as_secs_f32().clamp(1.0e-4, 0.25);
@@ -2009,6 +2140,11 @@ fn run_headless(
         gwe_profiler::frame_mark!();
         gwe_profiler::plot("frame/cpu_ms", report.cpu_ms);
         if verbose {
+            if let Some(d) = details.as_ref() {
+                log::debug!("{}", d.stats_line());
+            }
+        }
+        if verbose {
             log::debug!(
                 "frame {}: cpu {:.3} ms | views: {}",
                 report.frame_index,
@@ -2050,6 +2186,11 @@ fn run_headless(
         frames_done,
         wall_ms,
     );
+    if let Some(d) = details.as_ref() {
+        let line = d.summary_line();
+        println!("{line}");
+        log::info!("{line}");
+    }
     Ok(())
 }
 
@@ -2155,6 +2296,8 @@ struct WindowedState {
     /// Items gameplay state (registry, inventory, spawn items, hidden
     /// visuals for picked-up items); `None` when the root is missing.
     items: Option<items_app::ItemsApp>,
+    /// Detail objects (X-Ray `level.details`); `None` = off / no data.
+    details: Option<details::DetailsSystem>,
 }
 
 fn run_windowed(
@@ -2231,6 +2374,11 @@ fn run_windowed(
                         st.frames_done,
                         wall_ms,
                     );
+                    if let Some(d) = st.details.as_ref() {
+                        let line = d.summary_line();
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
                     if let Some(aud) = audio_for_handler.borrow().as_ref() {
                         for line in aud.report_lines() {
                             println!("{line}");
@@ -2286,6 +2434,7 @@ fn run_windowed(
                         attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
                         let mut sim_view = sim_view_for_handler.borrow_mut().take();
                         attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
+                        let details = attach_details(&mut renderer, &cfg, level_assets.as_deref());
                         let mut ui = ui_for_handler.borrow_mut().take();
                         if let Some(screen) = ui.as_mut() {
                             if let Err(e) = screen.attach(&mut renderer) {
@@ -2361,6 +2510,7 @@ fn run_windowed(
                             ui,
                             ui_lua,
                             cull,
+                            details,
                             items,
                         })
                     })();
@@ -2968,6 +3118,12 @@ fn run_windowed(
                     if let Some(c) = st.cull.as_mut() {
                         c.update(&mut st.renderer);
                     }
+                    // 2c) detail objects (grass / clutter) for every view.
+                    if let Some(d) = st.details.as_mut() {
+                        if let Err(e) = d.update(&mut st.renderer, t) {
+                            log::warn!("details update failed: {e}");
+                        }
+                    }
                     // 3) world simulation: fixed 60 Hz steps from the frame time.
                     if !paused {
                         if let Some(rt) = st.sim.as_mut() {
@@ -3056,6 +3212,11 @@ fn run_windowed(
                     match st.renderer.frame(Some(frame)) {
                         Ok(_report) => {
                             st.frames_done += 1;
+                            if let Some(d) = st.details.as_ref() {
+                                if st.frames_done <= 2 || st.frames_done % 60 == 0 {
+                                    log::debug!("{}", d.stats_line());
+                                }
+                            }
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
                                 return finish(&mut state, wref);
@@ -3778,6 +3939,87 @@ mod tests {
         let s = shadow_settings(&cfg);
         assert_eq!(s, ShadowSettings::default());
         assert_eq!(tonemap_settings(&cfg), TonemapSettings::default());
+    }
+
+    #[test]
+    fn details_flags_parse_and_clamp() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.details, "details are on by default");
+        assert_eq!(cfg.detail_radius, details::DEFAULT_RADIUS);
+        assert!((cfg.detail_density - 0.6).abs() < 1e-6);
+        assert_eq!(cfg.detail_scale, details::DEFAULT_SCALE);
+        assert_eq!(cfg.detail_height, details::DEFAULT_HEIGHT);
+        assert!(parse(&["--details", "off"]).expect("off").details == false);
+        assert!(!parse(&["--no-details"]).expect("no-details").details);
+        assert!(parse(&["--details", "ON"]).expect("on").details);
+        assert!(parse(&["--details", "maybe"]).is_err());
+        assert!(parse(&["--details"]).is_err());
+        assert!(parse(&["--no-details", "--details", "on"]).expect("on wins").details);
+        let cfg = parse(&[
+            "--detail-radius",
+            "45",
+            "--detail-density",
+            "0.8",
+            "--detail-scale",
+            "1.5",
+            "--detail-height",
+            "2",
+        ])
+        .expect("detail flags");
+        assert_eq!(cfg.detail_radius, 45.0);
+        assert!((cfg.detail_density - 0.8).abs() < 1e-6);
+        assert_eq!(cfg.detail_scale, 1.5);
+        assert_eq!(cfg.detail_height, 2.0);
+        let o = details_options(&cfg);
+        assert_eq!(
+            (o.radius, o.density, o.scale, o.height),
+            (45.0, cfg.detail_density, 1.5, 2.0)
+        );
+        // Out-of-range values clamp to the supported ranges.
+        let cfg = parse(&[
+            "--detail-radius",
+            "999",
+            "--detail-density",
+            "5",
+            "--detail-scale",
+            "0.0",
+            "--detail-height",
+            "99",
+        ])
+        .expect("clamped high");
+        assert_eq!(cfg.detail_radius, details::MAX_RADIUS);
+        assert!((cfg.detail_density - 0.99).abs() < 1e-6);
+        assert_eq!(cfg.detail_scale, details::MIN_SCALE);
+        assert_eq!(cfg.detail_height, details::MAX_HEIGHT);
+        let cfg = parse(&[
+            "--detail-radius",
+            "1",
+            "--detail-density",
+            "0",
+            "--detail-scale",
+            "9",
+            "--detail-height",
+            "0",
+        ])
+        .expect("clamped low");
+        assert_eq!(cfg.detail_radius, details::MIN_RADIUS);
+        assert!((cfg.detail_density - 0.1).abs() < 1e-6);
+        assert_eq!(cfg.detail_scale, details::MAX_SCALE);
+        assert_eq!(cfg.detail_height, details::MIN_HEIGHT);
+        for bad in [
+            vec!["--detail-radius", "nan"],
+            vec!["--detail-radius", "x"],
+            vec!["--detail-radius"],
+            vec!["--detail-density", "inf"],
+            vec!["--detail-scale", "nan"],
+            vec!["--detail-height", "abc"],
+            vec!["--no-detail-radius"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} must be rejected");
+        }
+        // The sanitized options agree with the parsed config.
+        let safe = details_options(&cfg).sanitized();
+        assert_eq!((safe.radius, safe.density, safe.scale, safe.height), (cfg.detail_radius, cfg.detail_density, cfg.detail_scale, cfg.detail_height));
     }
 
     #[test]

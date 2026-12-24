@@ -5,6 +5,7 @@
 pub mod environment;
 pub mod clouds;
 pub mod clouds_profile;
+pub mod details_render;
 pub mod clouds_wgsl;
 pub mod framegraph;
 pub mod shader_cache;
@@ -71,6 +72,11 @@ pub use water::{
     water_shoreline_fade, water_transmittance, water_wave_params, WaterMode, WaterWaveParams,
     WATER_ABSORPTION_RGB, WATER_DEPTH_UNIFORM_BYTES, WATER_F0, WATER_UNIFORM_BYTES,
     WATER_UNIFORM_FLOATS,
+};
+pub use details_render::{
+    DetailDraw, DetailInstanceGpu, DetailMesh, DetailModelRange, DetailsStats,
+    DETAIL_INSTANCE_FLOATS, DETAIL_INSTANCE_STRIDE, DETAIL_MAX_MODELS, DETAIL_VERTEX_FLOATS,
+    DETAIL_VERTEX_STRIDE,
 };
 pub use skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,

@@ -82,6 +82,28 @@ pub fn world_wgsl_for(hdr: bool) -> String {
     load_shader("world.wgsl", hdr, VARS_SHADOW_2)
 }
 
+/// Instanced detail objects shader (X-Ray `level.details`: grass / clutter,
+/// `gwe/shaders/gwe/details.wgsl`). One draw call per detail model with a
+/// static local vertex buffer (20 B/vertex: `pos(3f) uv(2f)`) and a per-view
+/// instance buffer (32 B/instance: `pos(3f) scale yaw hemi sun wave`). Group
+/// 0 = per-view `WorldUniform` (`cam_pos.w` = animation time, seconds) +
+/// environment, group 1 = the `build_details` atlas (texture + repeat
+/// sampler), group 2 = the shared shadow sampling block. The vertex normal is
+/// synthesised from the instance centre, wind sway ports the X-Ray
+/// `calc_cyclic` wave (amplitude 0.1 / 0.05 m), the albedo is alpha-tested at
+/// `def_aref` = 96/255 and lit by `hemi_color * hemi + sun_color * sun * N·L`
+/// scaled by 2 (`lmape.ps`).
+pub fn details_wgsl() -> String {
+    details_wgsl_for(false)
+}
+
+/// `hdr == true` builds the HDR variant (linear output, tone mapped in the
+/// renderer Composite pass).
+pub fn details_wgsl_for(hdr: bool) -> String {
+    load_shader("details.wgsl", hdr, VARS_SHADOW_2)
+}
+
+/// Legacy per-instance skinned pipeline (one bind group per instance):
 /// Legacy per-instance skinned pipeline (one bind group per instance):
 /// group 0 is the shared per-view scene binding (view_proj + albedo texture +
 /// sampler + environment); group 1 holds the per-instance transform/tint and
@@ -664,5 +686,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn details_shader_is_valid_wgsl_with_wind_and_alpha_test() {
+        for (name, src) in [
+            ("details_hdr", details_wgsl_for(true)),
+            ("details_legacy", details_wgsl()),
+        ] {
+            for needle in [
+                "@group(0) @binding(0) var<uniform> obj: WorldUniform;",
+                "@group(0) @binding(1) var<uniform> env: EnvironmentUniform;",
+                "@group(1) @binding(0) var atlas_tex: texture_2d<f32>;",
+                "@group(1) @binding(1) var atlas_sampler: sampler;",
+                "@group(2) @binding(0) var<uniform> shadow: ShadowUniform;",
+                "@location(0) pos: vec3<f32>,",
+                "@location(1) uv: vec2<f32>,",
+                "@location(7) wave: f32,",
+                "const DETAIL_ALPHA_CUTOFF: f32 = 0.3764706;",
+                "const DETAIL_LIGHT_FACTOR: f32 = 2.0;",
+                "fn calc_cyclic(x: f32) -> f32 {",
+                "2.8284271 * fract(x) - 1.4142136",
+                "let t = obj.cam_pos.w;",
+                "1.0 / 5.0, 1.0 / 7.0, 1.0 / 3.0, t * 2.0",
+                "1.0 / 3.0, 1.0 / 7.0, 1.0 / 5.0, t * 2.0",
+                "let dp = calc_cyclic(dot(vec4<f32>(wp, 1.0), wave));",
+                "safe_normalize(local + vec3<f32>(0.0, 0.75, 0.0))",
+                "if (base.a < DETAIL_ALPHA_CUTOFF) {",
+                "discard;",
+                "shadow_visibility(in.world_pos, in.normal, in.depth)",
+                "cloud_shadow_factor(in.world_pos, l)",
+                "base.rgb * light * DETAIL_LIGHT_FACTOR",
+                "finish_color(fogged, env)",
+            ] {
+                assert!(src.contains(needle), "{name}: details shader missing {needle}");
+            }
+            assert!(
+                !src.contains("__SHADOW__") && !src.contains("__ENV__") && !src.contains("__FINISH__"),
+                "{name}: placeholder left in details shader"
+            );
+            naga_validate(name, &src);
+        }
+        // Legacy variant tone maps inside the shader, HDR outputs linear colour.
+        assert!(details_wgsl_for(true)
+            .contains("fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}"));
+        assert!(details_wgsl().contains("return tonemap_color(c, env);"));
     }
 }

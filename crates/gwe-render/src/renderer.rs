@@ -50,6 +50,7 @@ use crate::world::{
     MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh, WorldStats,
     WorldTexture, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
+use crate::details_render::{DetailDraw, DetailInstanceGpu, DetailMesh, DetailsStats};
 /// Maximum number of rain streak quads per frame (`dxRainRender.cpp`
 /// `max_desired_items`).
 pub const RAIN_MAX_QUADS: usize = 2500;
@@ -1001,6 +1002,9 @@ pub struct Renderer {
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
     skinned: Option<SkinnedGpu>,
+    /// Instanced detail objects (X-Ray `level.details`: grass / clutter):
+    /// pipeline, atlas bind group and per-view instance buffers.
+    details: crate::details_render::DetailsRender,
     view_targets: Vec<ViewTargetGpu>,
     view_objects: Vec<Vec<ObjectGpu>>,
     object_models: Vec<Mat4>,
@@ -2480,6 +2484,7 @@ impl Renderer {
             address_w: rhi::AddressMode::Repeat,
         })?;
 
+
         // Lightmaps are baked atlases: clamp sampling so neighbouring pages do
         // not bleed in at the UV border.
         let world_lmap_sampler = device.create_sampler(&SamplerDesc {
@@ -2627,6 +2632,19 @@ impl Renderer {
 
         // --- views + targets ------------------------------------------------
         let views = default_views(primary_size);
+
+        // Instanced detail objects (`level.details`): the HDR / legacy
+        // variant of `details.wgsl` is compiled once here; models, the atlas
+        // and the per-view instances arrive later through `set_details` /
+        // `set_details_view`.
+        let details_init = crate::details_render::DetailsRender::new(
+            &*device,
+            hdr,
+            &world_layout,
+            &shadow_sample_layout,
+            &env_buffer,
+            views.len(),
+        )?;
         let mut view_targets = Vec::with_capacity(views.len());
         for (i, view) in views.iter().enumerate() {
             let (w, h) = if i == 0 {
@@ -3222,6 +3240,7 @@ impl Renderer {
             ui: UiGpu::new(),
             world: None,
             skinned: None,
+            details: details_init,
             view_targets,
             view_objects,
             object_models,
@@ -3297,6 +3316,39 @@ impl Renderer {
         let blob = me.device.pipeline_cache_data().map(|b| b.len()).unwrap_or(0);
         log::info!("renderer: {}", crate::shader_cache::stats_line(blob));
         Ok(me)
+    }
+
+    /// Uploads the detail model set (X-Ray `level.details`: grass / clutter)
+    /// and its `build_details` alpha-tested atlas. Details draw one instanced
+    /// call per model with the per-view instances of
+    /// [`Renderer::set_details_view`]; without instances nothing is drawn.
+    /// An empty / invalid mesh or atlas is reported as an error (never a
+    /// panic) and keeps the previous upload.
+    pub fn set_details(
+        &mut self,
+        mesh: &DetailMesh,
+        atlas: &WorldTexture,
+    ) -> Result<DetailsStats, RhiError> {
+        let _z = gwe_profiler::zone!("render/details_upload");
+        self.details.set(&*self.device, &self.world_sampler, mesh, atlas)
+    }
+
+    /// Uploads one view's detail draw list and instance stream (32 B per
+    /// instance, one `write_buffer` into a grow-as-needed per-view buffer).
+    /// Empty lists clear that view's details.
+    pub fn set_details_view(
+        &mut self,
+        view_index: usize,
+        draws: &[DetailDraw],
+        instances: &[DetailInstanceGpu],
+    ) -> Result<(), RhiError> {
+        self.details.set_view(&*self.device, view_index, draws, instances)
+    }
+
+    /// Drops the uploaded detail models / atlas and every view's draw list
+    /// (the detail pipelines and per-view buffers stay allocated).
+    pub fn clear_details(&mut self) {
+        self.details.clear();
     }
 
     /// Uploads static world geometry (a real level) with a single base
@@ -6938,6 +6990,15 @@ impl Renderer {
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
+        // Detail objects (X-Ray `level.details`): per-view `WorldUniform`
+        // with the wind time in `cam_pos.w`.
+        self.details.write_view_uniform(
+            &*self.device,
+            view_index,
+            &view_proj,
+            view.camera.position,
+            self.anim_time,
+        );
         // Skinned mesh: per-view view_proj (the instance model matrix lives in
         // the per-instance group 1 uniform).
         if let Some(skin) = &self.skinned {
@@ -7007,6 +7068,7 @@ impl Renderer {
                 n = n.saturating_add(draws);
             }
         }
+        n = n.saturating_add(self.details.draw_calls(view_index));
         if let Some(skin) = &self.skinned {
             if skin.view_bind_groups.get(view_index).is_some() {
                 n = n.saturating_add(skin.instance_bind_groups.len() as u32);
@@ -7535,6 +7597,9 @@ impl Renderer {
         // materials are recorded after the skinned objects below so water /
         // glass blend over them too.
         self.record_world_pass(pe, view_index, false);
+        // Detail objects (grass / clutter): opaque alpha-tested instances with
+        // depth test + write, drawn after the opaque world batches.
+        self.details.record(pe, view_index, shadow_bg);
         // Skinned instances: GPU vertex skinning, one bind group per instance
         // (group 0 = this view, group 1 = instance transform + bone palette).
         if let Some(skin) = &self.skinned {
@@ -7731,6 +7796,10 @@ impl Renderer {
     /// additive world materials over the lit HDR target (depth test against
     /// the G-buffer depth, no depth write).
     fn record_transparent(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        // Detail objects stay forward-shaded in deferred mode: drawn over the
+        // lit target before the transparent world materials.
+        self.details
+            .record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
         self.record_world_pass(pe, view_index, true);
         // Rain streaks over the lit HDR target (after sky, before Composite).
         self.record_rain(pe, view_index);
@@ -8040,6 +8109,7 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
     use crate::shadow::TonemapMode;
+    use crate::details_render::DetailModelRange;
     use crate::ui::UiVertex;
     use gwe_rhi::{DeviceDesc, RhiInstance};
     use gwe_rhi_wgpu::WgpuInstance;
@@ -8316,6 +8386,197 @@ mod tests {
         let full = r.count_view_draw_calls(1);
         r.set_world_view_ranges(1, &[]).expect("empty ranges");
         assert_eq!(r.count_view_draw_calls(1), full - 2);
+    }
+
+    /// One 1x1 m horizontal quad (`y = 0`, local `0..1` in x/z) with the
+    /// detail vertex layout (`pos(3f) uv(2f)`) and uv `0..1`.
+    fn test_detail_mesh() -> DetailMesh {
+        DetailMesh {
+            // 1x1 m vertical quad in the YZ plane (`x = 0`), local 0..1.
+            vertices: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, //
+                0.0, 1.0, 0.0, 1.0, 1.0, //
+                0.0, 1.0, 1.0, 1.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, 0.0,
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            models: vec![DetailModelRange {
+                index_start: 0,
+                index_count: 6,
+                base_vertex: 0,
+            }],
+        }
+    }
+
+    /// One 2 m quad 1.5 m in front of the default Primary camera
+    /// (`(7, 2.2, 0)` looking at `(0, 1, 0)`), opaque red atlas.
+    fn test_detail_instance() -> DetailInstanceGpu {
+        DetailInstanceGpu {
+            pos: [5.5, 0.8, -1.0],
+            scale: 2.0,
+            yaw: 0.0,
+            hemi: 1.0,
+            sun: 1.0,
+            wave: 0.0,
+        }
+    }
+    /// Draw calls of the next frame that renders all views (even frame
+    /// index: RearView is due every 2nd frame), deterministic parity.
+    fn even_frame_draws(r: &mut Renderer) -> u32 {
+        loop {
+            let rep = r.frame(None).expect("frame");
+            if (r.frame_index() - 1) % 2 == 0 {
+                return rep.draw_calls;
+            }
+        }
+    }
+
+
+    #[test]
+    fn details_draw_instances_change_the_frame_and_clearing_restores_it() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        // `--details off`: nothing uploaded → zero detail draws.
+        assert_eq!(r.details.draw_calls(0), 0);
+        assert_eq!(r.details.draw_calls(1), 0);
+        assert_eq!(r.details.draw_calls(2), 0);
+        // Without an uploaded mesh a per-view update is a clean error.
+        let draws = [DetailDraw {
+            model: 0,
+            first_instance: 0,
+            instance_count: 1,
+        }];
+        let inst = [test_detail_instance()];
+        assert!(r.set_details_view(0, &draws, &inst).is_err());
+
+        // Invalid meshes / atlases are rejected without touching the state.
+        let mut bad = test_detail_mesh();
+        bad.models[0].index_count = 4;
+        assert!(r.set_details(&bad, &solid_texture([255, 0, 0, 255])).is_err());
+        assert!(r
+            .set_details(&test_detail_mesh(), &WorldTexture::rgba8(2, 2, vec![0u8; 3]))
+            .is_err());
+        assert_eq!(r.details.draw_calls(0), 0);
+
+        // Upload the model set + opaque red atlas: no instances yet → no
+        // draw, image byte-identical to the baseline.
+        let atlas = solid_texture([255, 40, 40, 255]);
+        let stats = r.set_details(&test_detail_mesh(), &atlas).expect("set details");
+        assert_eq!((stats.models, stats.vertices, stats.indices), (1, 4, 6));
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "details without instances must not change the frame"
+        );
+
+        // Out-of-range view / draw lists are rejected, keep previous state.
+        assert!(r.set_details_view(9, &draws, &inst).is_err());
+        assert!(r
+            .set_details_view(
+                0,
+                &[DetailDraw {
+                    model: 3,
+                    first_instance: 0,
+                    instance_count: 1,
+                }],
+                &inst
+            )
+            .is_err());
+        assert!(r
+            .set_details_view(
+                0,
+                &[DetailDraw {
+                    model: 0,
+                    first_instance: 1,
+                    instance_count: 1,
+                }],
+                &inst
+            )
+            .is_err());
+
+        // One instance in front of the Primary camera: the frame changes in
+        // the lower (ground) half and the view records exactly one draw.
+        r.set_details_view(0, &draws, &inst).expect("view 0 details");
+        assert_eq!(r.details.draw_calls(0), 1);
+        assert_eq!(r.details.draw_calls(1), 0);
+        let on = render_bytes(&mut r, &device, 2);
+        let changed = changed_pixels(&base, &on);
+        assert!(changed > 0, "details instances must change the frame");
+        // Draw call count grows by one per frame (Primary only).
+        let on_draws = even_frame_draws(&mut r);
+        assert_eq!(
+            on_draws,
+            base_draws + 1,
+            "one detail draw per instance model and view"
+        );
+        // Red quad: red channel rises where the quad covers the ground.
+        let (w, h) = r.primary_size();
+        let mut lit_lower = 0usize;
+        let mut lit_upper = 0usize;
+        for (idx, (a, b)) in base
+            .chunks_exact(4)
+            .zip(on.chunks_exact(4))
+            .enumerate()
+        {
+            if a != b && b[0] > a[0] {
+                if idx / w as usize >= h as usize / 2 {
+                    lit_lower += 1;
+                } else {
+                    lit_upper += 1;
+                }
+            }
+        }
+        assert!(
+            lit_lower > 0,
+            "details must light ground pixels (lower {lit_lower}, upper {lit_upper})"
+        );
+
+        // Clearing the view's draws restores the baseline bit-for-bit.
+        r.set_details_view(0, &[], &[]).expect("clear view");
+        assert_eq!(r.details.draw_calls(0), 0);
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "cleared details must restore the baseline"
+        );
+        // `clear_details` drops the uploaded mesh as well.
+        r.set_details_view(0, &draws, &inst).expect("re-set view 0");
+        r.clear_details();
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn details_also_draw_in_the_deferred_transparent_pass() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_deferred(true).expect("deferred");
+        let base = render_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        r.set_details(&test_detail_mesh(), &solid_texture([255, 40, 40, 255]))
+            .expect("set details");
+        let draws = [DetailDraw {
+            model: 0,
+            first_instance: 0,
+            instance_count: 1,
+        }];
+        r.set_details_view(0, &draws, &[test_detail_instance()])
+            .expect("view 0");
+        let on = render_bytes(&mut r, &device, 2);
+        assert!(
+            changed_pixels(&base, &on) > 0,
+            "details must draw in the deferred Transparent pass"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws + 1);
+        r.set_details_view(0, &[], &[]).expect("clear view");
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
     }
 
     fn render_bytes(r: &mut Renderer, device: &Arc<dyn Device>, warm: u32) -> Vec<u8> {
