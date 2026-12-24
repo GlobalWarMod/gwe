@@ -147,6 +147,9 @@ struct Config {
     /// mapping): scene views render linear colour into `Rgba16Float` targets
     /// and exposure / tone mapping run in the Primary Composite pass.
     hdr: bool,
+    /// Deferred-lite pipeline (`--deferred`): GBuffer -> full-screen lighting
+    /// -> sky -> transparent forward; off by default (forward scene pass).
+    deferred: bool,
     /// Procedural sky pass (`--sky` default on, `--no-sky` disables it).
     sky: bool,
     /// Weather file name (`--weather <name>` → `weathers/<name>.ltx`) for the
@@ -238,6 +241,7 @@ impl Default for Config {
             tonemap: TonemapMode::None,
             exposure: 1.0,
             hdr: true,
+            deferred: false,
             sky: true,
             weather: None,
             dump_bindings: false,
@@ -306,6 +310,8 @@ fn print_help() {
     println!("  --exposure F         exposure multiplier before tone mapping (default 1.0)");
     println!("  --hdr                HDR pipeline: Rgba16Float scene targets + tone map in Composite (default)");
     println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
+    println!("  --deferred           deferred-lite: GBuffer (G0/G1/G2 + depth) -> full-screen lighting -> sky -> transparent forward");
+    println!("  --no-deferred        forward scene pass (default)");
     println!("  --sky                procedural sky pass (default)");
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
@@ -559,6 +565,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--hdr" => cfg.hdr = true,
             "--no-hdr" => cfg.hdr = false,
+            "--deferred" => cfg.deferred = true,
+            "--no-deferred" => cfg.deferred = false,
             "--sky" => cfg.sky = true,
             "--no-sky" => cfg.sky = false,
             "--weather" => {
@@ -835,6 +843,20 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
     apply_sky_options(renderer, cfg);
+    // Deferred-lite (`--deferred`): allocates the per-view G-buffers and the
+    // GBuffer / lighting pipelines once; the default stays the forward pass.
+    if cfg.deferred {
+        if let Err(e) = renderer.set_deferred(true) {
+            log::warn!("deferred-lite setup failed, keeping the forward pipeline: {e}");
+        }
+    }
+    if renderer.deferred() != cfg.deferred {
+        log::warn!(
+            "deferred-lite requested={} but renderer is {}",
+            cfg.deferred,
+            renderer.deferred()
+        );
+    }
     // Preset luminance scales (`r2_sun_lumscale`, `r2_sun_lumscale_amb`):
     // both are `1.0` without a preset, so the defaults stay unchanged.
     if cfg.sun_lumscale != 1.0 || cfg.amb_lumscale != 1.0 {
@@ -886,6 +908,14 @@ fn print_render_options(cfg: &Config) {
         },
         if cfg.sky { "on" } else { "off" },
         cfg.weather.as_deref().unwrap_or("none (default clear sky)")
+    );
+    println!(
+        "deferred: {} | G-buffer: G0 Rgba8UnormSrgb (albedo + gloss/256) + G1 Rgba16Float (normal + sun factor) + G2 Rgba16Float (static light + specular factor) + Depth32Float",
+        if cfg.deferred {
+            "on (GBuffer -> full-screen lighting -> sky -> transparent forward)"
+        } else {
+            "off (forward scene pass)"
+        }
     );
     if let Some(name) = &cfg.rpreset {
         println!(
@@ -1193,10 +1223,15 @@ fn print_summary(
         tm.mode,
         tm.exposure
     );
+    println!(
+        "deferred: {} | G-buffer {:.2} MB (G0 Rgba8UnormSrgb + G1/G2 Rgba16Float + Depth32Float, all views)",
+        if renderer.deferred() { "on" } else { "off" },
+        renderer.gbuffer_bytes() as f64 / (1024.0 * 1024.0)
+    );
     let gpu = renderer.gpu_stats();
     for g in &gpu {
         println!(
-            "gpu pass {:<9} / {:<10} {:>5} samples | avg {:.4} ms | p95 {:.4} ms | max {:.4} ms",
+            "gpu pass {:<9} / {:<11} {:>5} samples | avg {:.4} ms | p95 {:.4} ms | max {:.4} ms",
             g.view, g.pass, g.count, g.avg_ms, g.p95_ms, g.max_ms
         );
     }
@@ -3377,5 +3412,20 @@ mod tests {
         // No preset flags -> nothing loaded (defaults untouched).
         let cfg4 = parse(&[]).expect("defaults");
         assert!(load_preset(&cfg4).expect("load").is_none());
+    }
+
+    #[test]
+    fn deferred_flags_parse_and_default_is_forward() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.deferred, "forward must stay the default pipeline");
+        let cfg = parse(&["--deferred"]).expect("deferred");
+        assert!(cfg.deferred);
+        // `--no-deferred` (also after `--deferred`) returns to forward.
+        let cfg = parse(&["--deferred", "--no-deferred"]).expect("no-deferred");
+        assert!(!cfg.deferred);
+        // Flag does not disturb the other render switches.
+        let cfg = parse(&["--deferred", "--no-hdr", "--no-sky", "--shadows"])
+            .expect("combined flags");
+        assert!(cfg.deferred && !cfg.hdr && !cfg.sky && cfg.shadows);
     }
 }

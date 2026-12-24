@@ -47,6 +47,10 @@ pub struct PassAttachment {
 pub struct PassNode<P> {
     pub name: String,
     pub color: Option<PassAttachment>,
+    /// Additional color attachments of a multiple-render-target pass (MRT):
+    /// they follow `color` in the order listed (the GBuffer pass writes `G0`
+    /// as `color` plus `G1`/`G2` here). Empty for single-target passes.
+    pub extra_colors: Vec<PassAttachment>,
     pub depth: Option<PassAttachment>,
     /// Extra resources read (create RAW/WAR dependencies).
     pub reads: Vec<ResourceId>,
@@ -128,18 +132,26 @@ impl<P> FrameGraph<P> {
     fn pass_reads(&self, pass: &PassNode<P>, rid: ResourceId) -> bool {
         pass.reads.iter().any(|r| *r == rid)
             || pass.color.as_ref().is_some_and(|a| a.load == AttachmentLoad::Load && a.resource == rid)
+            || pass
+                .extra_colors
+                .iter()
+                .any(|a| a.load == AttachmentLoad::Load && a.resource == rid)
             || pass.depth.as_ref().is_some_and(|a| a.load == AttachmentLoad::Load && a.resource == rid)
     }
 
     fn pass_writes(&self, pass: &PassNode<P>, rid: ResourceId) -> bool {
         pass.writes.iter().any(|r| *r == rid)
             || pass.color.as_ref().is_some_and(|a| a.resource == rid)
+            || pass.extra_colors.iter().any(|a| a.resource == rid)
             || pass.depth.as_ref().is_some_and(|a| a.resource == rid)
     }
 
     fn pass_resources(&self, pass: &PassNode<P>) -> Vec<ResourceId> {
         let mut out = Vec::new();
         if let Some(a) = &pass.color {
+            out.push(a.resource);
+        }
+        for a in &pass.extra_colors {
             out.push(a.resource);
         }
         if let Some(a) = &pass.depth {
@@ -322,6 +334,7 @@ mod tests {
         fg.add_pass(PassNode {
             name: "scene".to_string(),
             color: Some(attachment(color, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
             depth: Some(attachment(depth, AttachmentLoad::ClearDepth(1.0))),
             reads: vec![],
             writes: vec![color, depth],
@@ -330,6 +343,7 @@ mod tests {
         fg.add_pass(PassNode {
             name: "composite".to_string(),
             color: Some(attachment(color, AttachmentLoad::Load)),
+            extra_colors: vec![],
             depth: None,
             reads: vec![],
             writes: vec![color],
@@ -351,6 +365,7 @@ mod tests {
         fg.add_pass(PassNode {
             name: "consumer".to_string(),
             color: None,
+            extra_colors: vec![],
             depth: None,
             reads: vec![tex],
             writes: vec![],
@@ -359,6 +374,7 @@ mod tests {
         fg.add_pass(PassNode {
             name: "producer".to_string(),
             color: Some(attachment(tex, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
             depth: None,
             reads: vec![],
             writes: vec![tex],

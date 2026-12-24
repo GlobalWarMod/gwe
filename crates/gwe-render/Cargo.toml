@@ -16,3 +16,6 @@ log = "0.4"
 [dev-dependencies]
 gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
 png = "0.18"
+# WGSL front-end/validator: validates every shader source (including the
+# deferred-lite GBuffer / lighting shaders) in `cargo test` without a GPU.
+naga = { version = "31.0.1", features = ["wgsl-in"] }

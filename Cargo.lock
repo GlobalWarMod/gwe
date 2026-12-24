@@ -1551,6 +1551,7 @@ dependencies = [
  "gwe-rhi",
  "gwe-rhi-wgpu",
  "log",
+ "naga",
  "png",
  "rayon",
 ]

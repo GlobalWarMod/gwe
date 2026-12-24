@@ -993,6 +993,502 @@ pub fn sky_wgsl(hdr: bool) -> String {
         .replace("__FINISH__", &finish)
 }
 
+// ---------------------------------------------------------------------------
+// Deferred-lite (wave 20A2): GBuffer write shaders + full-screen lighting
+// ---------------------------------------------------------------------------
+
+/// Size in bytes of the per-view lighting uniform (`LightUniform`: two
+/// `mat4x4<f32>` + three `vec4<f32>`).
+pub const LIGHT_UNIFORM_BYTES: u64 = 176;
+
+/// Assembles a GBuffer template: shared environment chunk + an identity
+/// `finish_color` (GBuffer shaders never tone map — the lighting pass does).
+fn assemble_gbuffer(template: &str) -> String {
+    let finish =
+        "fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}\n";
+    template
+        .replace("__ENV__", ENV_STRUCT)
+        .replace("__FINISH__", finish)
+}
+
+/// World geometry GBuffer shader (`deffer`): evaluates base texture, alpha
+/// test, detail and bump / normal map exactly like `world_wgsl_for` and
+/// writes the G-buffer instead of a lit colour:
+///
+/// * `G0` (`@location(0)`, `Rgba8UnormSrgb`): `albedo.rgb` + alpha = gloss /
+///   256 (linear 8-bit alpha, gloss in 1..=256);
+/// * `G1` (`@location(1)`, `Rgba16Float`): world-space shading normal
+///   (after bump) + `.w` = sun factor (`1` without a lightmap, `2*hm.g` with
+///   the static lightmap page 2);
+/// * `G2` (`@location(2)`, `Rgba16Float`): static light term
+///   (`env.ambient` without a lightmap, `2*(lm.rgb + amb*(0.6+0.4*hm.a))`
+///   with one) + `.a` = specular factor (`spec_weight*sun_mask`, `0` = no
+///   highlight).
+///
+/// No shadow PCF, no specular, no fog: those run once per pixel in the
+/// full-screen lighting pass.
+pub fn world_gbuffer_wgsl() -> String {
+    assemble_gbuffer(
+        r#"struct WorldUniform {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+};
+struct MaterialUniform {
+    params: vec4<f32>,
+    params2: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> obj: WorldUniform;
+@group(0) @binding(1) var<uniform> env: EnvironmentUniform;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var tex_sampler: sampler;
+@group(1) @binding(2) var lmap_tex: texture_2d<f32>;
+@group(1) @binding(3) var detail_tex: texture_2d<f32>;
+@group(1) @binding(4) var<uniform> material: MaterialUniform;
+@group(1) @binding(5) var lmap_sampler: sampler;
+@group(1) @binding(6) var hemi_tex: texture_2d<f32>;
+@group(1) @binding(7) var bump_tex: texture_2d<f32>;
+__ENV__
+__FINISH__
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) lm_uv: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) lm_uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) depth: f32,
+    @location(4) world_pos: vec3<f32>,
+};
+struct GbOut {
+    @location(0) g0: vec4<f32>,
+    @location(1) g1: vec4<f32>,
+    @location(2) g2: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let world = obj.model * vec4<f32>(in.pos, 1.0);
+    out.clip = obj.view_proj * world;
+    out.uv = in.uv;
+    out.lm_uv = in.lm_uv;
+    out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.depth = max(out.clip.w, 0.0);
+    out.world_pos = world.xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> GbOut {
+    let lmap_mode = material.params.x;
+    let detail_scale = material.params.y;
+    let blend_code = material.params.z;
+    let base = textureSample(tex, tex_sampler, in.uv);
+    // Alpha test (cutout): discard transparent texels of opaque candidates.
+    if (blend_code > 0.5 && blend_code < 1.5) {
+        if (base.a < 0.5) {
+            discard;
+        }
+    }
+    var albedo = base.rgb;
+    if (detail_scale > 0.0) {
+        let d = textureSample(detail_tex, tex_sampler, in.uv * detail_scale).rgb;
+        let dtl = min(pow(in.depth * 0.02, 2.0), 1.0);
+        let dt_mul = 1.0 - dtl;
+        let dt_add = 0.5 * dtl;
+        albedo = albedo * (2.0 * (d * dt_mul + vec3<f32>(dt_add, dt_add, dt_add)));
+    }
+    let spec_weight = material.params.w;
+    let bump_strength = material.params2.x;
+    let bump_encoding = material.params2.y;
+    let gloss = clamp(material.params2.z, 1.0, 256.0);
+    var n = safe_normalize(in.normal);
+    if (bump_strength > 0.0 && blend_code < 2.5) {
+        let bt = textureSample(bump_tex, tex_sampler, in.uv);
+        var nxy: vec2<f32>;
+        if (bump_encoding < 1.5) {
+            nxy = vec2<f32>(bt.r, bt.b) * 2.0 - vec2<f32>(1.0, 1.0);
+        } else if (bump_encoding < 2.5) {
+            nxy = vec2<f32>(bt.a, bt.b) * 2.0 - vec2<f32>(1.0, 1.0);
+        } else {
+            nxy = vec2<f32>(bt.r, bt.g) * 2.0 - vec2<f32>(1.0, 1.0);
+        }
+        nxy = nxy * bump_strength;
+        let lxy = length(nxy);
+        nxy = nxy * select(1.0, 0.98 / max(lxy, 1e-6), lxy > 0.98);
+        let dpw_x = dpdx(in.world_pos);
+        let dpw_y = dpdy(in.world_pos);
+        let duv_x = dpdx(in.uv);
+        let duv_y = dpdy(in.uv);
+        let det = duv_x.x * duv_y.y - duv_y.x * duv_x.y;
+        if (abs(det) > 1e-10) {
+            let inv = 1.0 / det;
+            let t_raw = (dpw_x * duv_y.y - dpw_y * duv_x.y) * inv;
+            let b_raw = (dpw_y * duv_x.x - dpw_x * duv_y.x) * inv;
+            let t_orth = t_raw - n * dot(n, t_raw);
+            let b_orth = b_raw - n * dot(n, b_raw);
+            let tl = length(t_orth);
+            let bl = length(b_orth);
+            if (tl > 1e-6 && bl > 1e-6) {
+                let tn = t_orth / tl;
+                let bn = b_orth / bl;
+                let nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+                n = safe_normalize(tn * nxy.x + bn * nxy.y + n * nz);
+            }
+        }
+    }
+    var static_light = env.ambient.rgb;
+    var sun_factor = 1.0;
+    var spec_factor = spec_weight;
+    if (lmap_mode > 0.5) {
+        let luv = select(in.lm_uv, in.uv, lmap_mode > 1.5);
+        let lm = textureSample(lmap_tex, lmap_sampler, luv);
+        let hm = textureSample(hemi_tex, lmap_sampler, luv);
+        static_light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a));
+        sun_factor = 2.0 * hm.g;
+        spec_factor = spec_weight * hm.g;
+    }
+    var o: GbOut;
+    o.g0 = vec4<f32>(albedo, gloss / 256.0);
+    o.g1 = vec4<f32>(safe_normalize(n), sun_factor);
+    o.g2 = vec4<f32>(static_light, spec_factor);
+    return o;
+}"#,
+    )
+}
+
+/// Test-scene object GBuffer shader: plain textured Lambert geometry, writes
+/// `albedo` (no gloss), the vertex normal, `env.ambient` as the static light
+/// term and no specular (`spec factor = 0`).
+pub fn scene_gbuffer_wgsl() -> String {
+    assemble_gbuffer(
+        r#"struct ObjectUniform {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> obj: ObjectUniform;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var tex_sampler: sampler;
+@group(0) @binding(3) var<uniform> env: EnvironmentUniform;
+__ENV__
+__FINISH__
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) depth: f32,
+    @location(3) world_pos: vec3<f32>,
+};
+struct GbOut {
+    @location(0) g0: vec4<f32>,
+    @location(1) g1: vec4<f32>,
+    @location(2) g2: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    let world = obj.model * vec4<f32>(in.pos, 1.0);
+    out.clip = obj.view_proj * world;
+    out.uv = in.uv;
+    out.normal = (obj.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.depth = max(out.clip.w, 0.0);
+    out.world_pos = world.xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> GbOut {
+    let albedo = textureSample(tex, tex_sampler, in.uv);
+    var o: GbOut;
+    o.g0 = vec4<f32>(albedo.rgb, 0.0);
+    o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);
+    o.g2 = vec4<f32>(env.ambient.rgb, 0.0);
+    return o;
+}"#,
+    )
+}
+
+/// Per-instance skinned GBuffer shader: `albedo * tint` (as
+/// `skinned_wgsl_for`), vertex normal, `env.ambient`, no specular.
+pub fn skinned_gbuffer_wgsl() -> String {
+    assemble_gbuffer(
+        r#"struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> scene: SceneUniform;
+@group(0) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2) var albedo_sampler: sampler;
+@group(0) @binding(3) var<uniform> env: EnvironmentUniform;
+
+struct InstanceUniform {
+    model: mat4x4<f32>,
+    tint: vec4<f32>,
+};
+@group(1) @binding(0) var<uniform> inst: InstanceUniform;
+@group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;
+__ENV__
+__FINISH__
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) bones: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) depth: f32,
+    @location(3) world_pos: vec3<f32>,
+};
+struct GbOut {
+    @location(0) g0: vec4<f32>,
+    @location(1) g1: vec4<f32>,
+    @location(2) g2: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn) -> VsOut {
+    var out: VsOut;
+    var w = in.weights;
+    let wsum = w.x + w.y + w.z + w.w;
+    if (wsum > 1e-6) {
+        w = w / wsum;
+    } else {
+        w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    }
+    let count = arrayLength(&skin);
+    let last = select(0u, count - 1u, count > 0u);
+    let b0 = min(in.bones.x, last);
+    let b1 = min(in.bones.y, last);
+    let b2 = min(in.bones.z, last);
+    let b3 = min(in.bones.w, last);
+    let p = vec4<f32>(in.pos, 1.0);
+    let n = vec4<f32>(in.normal, 0.0);
+    let skinned_p = skin[b0] * p * w.x + skin[b1] * p * w.y + skin[b2] * p * w.z + skin[b3] * p * w.w;
+    let skinned_n = skin[b0] * n * w.x + skin[b1] * n * w.y + skin[b2] * n * w.z + skin[b3] * n * w.w;
+    let world = inst.model * vec4<f32>(skinned_p.xyz, 1.0);
+    out.clip = scene.view_proj * world;
+    out.uv = in.uv;
+    out.normal = (inst.model * vec4<f32>(skinned_n.xyz, 0.0)).xyz;
+    out.depth = max(out.clip.w, 0.0);
+    out.world_pos = world.xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> GbOut {
+    let albedo = textureSample(albedo_tex, albedo_sampler, in.uv);
+    var o: GbOut;
+    o.g0 = vec4<f32>(albedo.rgb * inst.tint.rgb, 0.0);
+    o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);
+    o.g2 = vec4<f32>(env.ambient.rgb, 0.0);
+    return o;
+}"#,
+    )
+}
+
+/// Batched skinned GBuffer shader (one draw call for all instances of the
+/// mesh): same G-buffer layout as [`skinned_gbuffer_wgsl`].
+pub fn skinned_batch_gbuffer_wgsl() -> String {
+    assemble_gbuffer(
+        r#"struct BatchSceneUniform {
+    view_proj: mat4x4<f32>,
+    bones: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> scene: BatchSceneUniform;
+@group(0) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2) var albedo_sampler: sampler;
+@group(0) @binding(3) var<uniform> env: EnvironmentUniform;
+
+struct BatchInstance {
+    model: mat4x4<f32>,
+    tint: vec4<f32>,
+};
+@group(1) @binding(0) var<storage, read> instances: array<BatchInstance>;
+@group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;
+__ENV__
+__FINISH__
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) bones: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) depth: f32,
+    @location(3) tint: vec4<f32>,
+    @location(4) world_pos: vec3<f32>,
+};
+struct GbOut {
+    @location(0) g0: vec4<f32>,
+    @location(1) g1: vec4<f32>,
+    @location(2) g2: vec4<f32>,
+};
+
+@vertex
+fn vs_main(in: VsIn, @builtin(instance_index) instance_index: u32) -> VsOut {
+    var out: VsOut;
+    var w = in.weights;
+    let wsum = w.x + w.y + w.z + w.w;
+    if (wsum > 1e-6) {
+        w = w / wsum;
+    } else {
+        w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    }
+    let inst = instances[instance_index];
+    let bones = scene.bones.x;
+    let last = select(0u, bones - 1u, bones > 0u);
+    let base = instance_index * max(bones, 1u);
+    let b0 = min(in.bones.x, last);
+    let b1 = min(in.bones.y, last);
+    let b2 = min(in.bones.z, last);
+    let b3 = min(in.bones.w, last);
+    let p = vec4<f32>(in.pos, 1.0);
+    let n = vec4<f32>(in.normal, 0.0);
+    let skinned_p = skin[base + b0] * p * w.x + skin[base + b1] * p * w.y + skin[base + b2] * p * w.z + skin[base + b3] * p * w.w;
+    let skinned_n = skin[base + b0] * n * w.x + skin[base + b1] * n * w.y + skin[base + b2] * n * w.z + skin[base + b3] * n * w.w;
+    let world = inst.model * vec4<f32>(skinned_p.xyz, 1.0);
+    out.clip = scene.view_proj * world;
+    out.uv = in.uv;
+    out.normal = (inst.model * vec4<f32>(skinned_n.xyz, 0.0)).xyz;
+    out.depth = max(out.clip.w, 0.0);
+    out.tint = inst.tint;
+    out.world_pos = world.xyz;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> GbOut {
+    let albedo = textureSample(albedo_tex, albedo_sampler, in.uv);
+    var o: GbOut;
+    o.g0 = vec4<f32>(albedo.rgb * in.tint.rgb, 0.0);
+    o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);
+    o.g2 = vec4<f32>(env.ambient.rgb, 0.0);
+    return o;
+}"#,
+    )
+}
+
+/// Deferred lighting pass (`accum`): one full-screen triangle that reads the
+/// G-buffer + depth, reconstructs the world position from the inverse
+/// view-projection, applies CSM sun + PCF, the static lightmap/ambient term,
+/// the PBR-lite Blinn-Phong highlight and the exponential depth fog, and
+/// writes the HDR colour (or the tone mapped legacy colour when
+/// `hdr == false`). Pixels without geometry (`depth >= 1`) receive the clear
+/// colour so a disabled sky leaves the background identical to the forward
+/// renderer.
+///
+/// Group 0: `LightUniform` (binding 0), environment (1), G0 (2), G1 (3),
+/// G2 (4), depth (5). Group 1: the shared shadow sampling block (CSM
+/// matrices + 4 cascade depth maps).
+///
+/// `hdr == true` outputs linear colour (tone mapped in the Composite pass);
+/// `false` applies exposure + the tone map curve like the legacy forward
+/// shaders.
+pub fn lighting_wgsl(hdr: bool) -> String {
+    let template = r#"struct LightUniform {
+    inv_view_proj: mat4x4<f32>,
+    view: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    clear: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> light: LightUniform;
+@group(0) @binding(1) var<uniform> env: EnvironmentUniform;
+@group(0) @binding(2) var g0_tex: texture_2d<f32>;
+@group(0) @binding(3) var g1_tex: texture_2d<f32>;
+@group(0) @binding(4) var g2_tex: texture_2d<f32>;
+@group(0) @binding(5) var depth_tex: texture_depth_2d;
+__ENV__
+__FINISH__
+__SHADOW__
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pts[vi];
+    var out: VsOut;
+    out.clip = vec4<f32>(p, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.clip.xy);
+    let d = textureLoad(depth_tex, coord, 0);
+    if (d >= 1.0) {
+        // No geometry: keep the cleared background colour (the sky pass, if
+        // enabled, overwrites these pixels afterwards).
+        return vec4<f32>(light.clear.rgb, 1.0);
+    }
+    let size = max(light.params.xy, vec2<f32>(1.0, 1.0));
+    let ndc = vec2<f32>((in.clip.x / size.x) * 2.0 - 1.0, 1.0 - (in.clip.y / size.y) * 2.0);
+    let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);
+    let denom = select(1.0, wp.w, abs(wp.w) > 1e-9);
+    let world_pos = wp.xyz / denom;
+    let g0 = textureLoad(g0_tex, coord, 0);
+    let g1 = textureLoad(g1_tex, coord, 0);
+    let g2 = textureLoad(g2_tex, coord, 0);
+    let n = safe_normalize(g1.xyz);
+    let gloss = max(g0.a * 256.0, 1.0);
+    // View-space depth (projection `clip.w` of the forward shaders).
+    let depth = max(-(light.view * vec4<f32>(world_pos, 1.0)).z, 0.0);
+    let l = safe_normalize(env.sun_dir.xyz);
+    let ndl = max(dot(n, l), 0.0);
+    let vis = shadow_visibility(world_pos, n, depth);
+    let sun = env.sun_color.rgb * (env.sun_dir.w * ndl * vis);
+    var color = g0.rgb * (g2.rgb + sun * g1.w);
+    if (g2.a > 0.0) {
+        let view_dir = safe_normalize(light.cam_pos.xyz - world_pos);
+        let hv = safe_normalize(l + view_dir);
+        let ndh = max(dot(n, hv), 0.0);
+        let spec = pow(ndh, gloss) * g2.a * vis;
+        color = color + env.sun_color.rgb * (env.sun_dir.w * spec * 0.85);
+    }
+    let density = max(env.fog_color.w, 0.0);
+    let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
+    let fogged = mix(color, env.fog_color.rgb, fog);
+    return vec4<f32>(finish_color(fogged, env), 1.0);
+}"#;
+    let finish_body = if hdr {
+        "return c;"
+    } else {
+        "return tonemap_color(c, env);"
+    };
+    let finish = format!(
+        "fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {{\n    {finish_body}\n}}\n"
+    );
+    template
+        .replace("__ENV__", ENV_STRUCT)
+        .replace("__FINISH__", &finish)
+        .replace("__SHADOW__", &shadow_block(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,5 +1644,119 @@ mod tests {
         assert!(SHADOW_TEMPLATE.contains("depth_bias * (1.0 + 1.5 * slope)"));
         assert!(SHADOW_TEMPLATE.contains("let slope = min("));
         assert!(!SHADOW_TEMPLATE.contains("let cmp_depth = ndc.z - depth_bias;"));
+    }
+
+    /// Parses + validates one WGSL source with naga (the same front-end the
+    /// wgpu backend uses), panicking with the annotated source on error.
+    fn naga_validate(name: &str, src: &str) {
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{name}: WGSL parse error:\n{}", e.emit_to_string(src)));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        validator.validate(&module).unwrap_or_else(|e| {
+            panic!("{name}: WGSL validation error:\n{}", e.emit_to_string(src))
+        });
+    }
+
+    #[test]
+    fn deferred_shaders_are_valid_wgsl() {
+        let cases: [(&str, String); 8] = [
+            ("world_gbuffer", world_gbuffer_wgsl()),
+            ("scene_gbuffer", scene_gbuffer_wgsl()),
+            ("skinned_gbuffer", skinned_gbuffer_wgsl()),
+            ("skinned_batch_gbuffer", skinned_batch_gbuffer_wgsl()),
+            ("lighting_hdr", lighting_wgsl(true)),
+            ("lighting_legacy", lighting_wgsl(false)),
+            ("world_forward_hdr", world_wgsl_for(true)),
+            ("sky_forward_hdr", sky_wgsl(true)),
+        ];
+        for (name, src) in &cases {
+            assert!(
+                !src.contains("__ENV__") && !src.contains("__FINISH__") && !src.contains("__SHADOW__"),
+                "{name}: placeholder left in shader source"
+            );
+            naga_validate(name, src);
+        }
+    }
+
+    #[test]
+    fn gbuffer_shaders_write_the_documented_channels() {
+        let world = world_gbuffer_wgsl();
+        for needle in [
+            "@group(0) @binding(1) var<uniform> env: EnvironmentUniform;",
+            "@group(1) @binding(7) var bump_tex: texture_2d<f32>;",
+            "struct GbOut {",
+            "@location(0) g0: vec4<f32>,",
+            "@location(1) g1: vec4<f32>,",
+            "@location(2) g2: vec4<f32>,",
+            "if (blend_code > 0.5 && blend_code < 1.5) {",
+            "discard;",
+            "o.g0 = vec4<f32>(albedo, gloss / 256.0);",
+            "o.g1 = vec4<f32>(safe_normalize(n), sun_factor);",
+            "o.g2 = vec4<f32>(static_light, spec_factor);",
+            "static_light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a));",
+            "sun_factor = 2.0 * hm.g;",
+            "spec_factor = spec_weight * hm.g;",
+            "dpdx(in.world_pos)",
+            "dpdy(in.uv)",
+        ] {
+            assert!(world.contains(needle), "world GBuffer shader missing {needle}");
+        }
+        // The G-buffer pass never samples shadow maps (PCF moved to lighting).
+        assert!(!world.contains("shadow_visibility"));
+        assert!(!world.contains("ShadowUniform"));
+
+        for (name, src) in [
+            ("scene", scene_gbuffer_wgsl()),
+            ("skinned", skinned_gbuffer_wgsl()),
+            ("skinned_batch", skinned_batch_gbuffer_wgsl()),
+        ] {
+            assert!(src.contains("struct GbOut"), "{name} GBuffer missing GbOut");
+            assert!(src.contains("o.g2 = vec4<f32>(env.ambient.rgb, 0.0);"), "{name} must write ambient as static light with no specular");
+            assert!(src.contains("o.g1 = vec4<f32>(safe_normalize(in.normal), 1.0);"), "{name} must write the normal + sun factor 1");
+            assert!(!src.contains("shadow_visibility"), "{name} GBuffer must not sample shadows");
+        }
+        assert!(skinned_gbuffer_wgsl().contains("o.g0 = vec4<f32>(albedo.rgb * inst.tint.rgb, 0.0);"));
+        assert!(skinned_batch_gbuffer_wgsl().contains("o.g0 = vec4<f32>(albedo.rgb * in.tint.rgb, 0.0);"));
+    }
+
+    #[test]
+    fn lighting_shader_reconstructs_and_accumulates_all_terms() {
+        let hdr = lighting_wgsl(true);
+        let ldr = lighting_wgsl(false);
+        for src in [&hdr, &ldr] {
+            for needle in [
+                "struct LightUniform {",
+                "inv_view_proj: mat4x4<f32>,",
+                "view: mat4x4<f32>,",
+                "@group(0) @binding(2) var g0_tex: texture_2d<f32>;",
+                "@group(0) @binding(3) var g1_tex: texture_2d<f32>;",
+                "@group(0) @binding(4) var g2_tex: texture_2d<f32>;",
+                "@group(0) @binding(5) var depth_tex: texture_depth_2d;",
+                "@group(1) @binding(0) var<uniform> shadow: ShadowUniform;",
+                "let d = textureLoad(depth_tex, coord, 0);",
+                "if (d >= 1.0) {",
+                "return vec4<f32>(light.clear.rgb, 1.0);",
+                "let wp = light.inv_view_proj * vec4<f32>(ndc, d, 1.0);",
+                "let depth = max(-(light.view * vec4<f32>(world_pos, 1.0)).z, 0.0);",
+                "let vis = shadow_visibility(world_pos, n, depth);",
+                "let sun = env.sun_color.rgb * (env.sun_dir.w * ndl * vis);",
+                "var color = g0.rgb * (g2.rgb + sun * g1.w);",
+                "let spec = pow(ndh, gloss) * g2.a * vis;",
+                "color = color + env.sun_color.rgb * (env.sun_dir.w * spec * 0.85);",
+                "let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);",
+                "let fogged = mix(color, env.fog_color.rgb, fog);",
+                "return vec4<f32>(finish_color(fogged, env), 1.0);",
+            ] {
+                assert!(src.contains(needle), "lighting shader missing {needle}");
+            }
+        }
+        // HDR: linear output (tone map in Composite); legacy: in-shader curve.
+        assert!(hdr.contains("fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}"));
+        assert!(ldr.contains("return tonemap_color(c, env);"));
+        // LightUniform layout: 2 mat4x4 + 3 vec4 = 176 bytes.
+        assert_eq!(LIGHT_UNIFORM_BYTES, 2 * 64 + 3 * 16);
     }
 }

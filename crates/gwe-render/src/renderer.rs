@@ -33,8 +33,10 @@ use crate::shadow::{
     SHADOW_UNIFORM_BYTES,
 };
 use crate::shaders::{
-    scene_wgsl_for, shadow_skinned_batch_wgsl, shadow_skinned_wgsl, skinned_batch_wgsl_for,
-    skinned_wgsl_for, sky_wgsl, world_wgsl_for, QUAD_WGSL, SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL,
+    lighting_wgsl, scene_gbuffer_wgsl, scene_wgsl_for, shadow_skinned_batch_wgsl,
+    shadow_skinned_wgsl, skinned_batch_gbuffer_wgsl, skinned_batch_wgsl_for, skinned_gbuffer_wgsl,
+    skinned_wgsl_for, sky_wgsl, world_gbuffer_wgsl, world_wgsl_for, LIGHT_UNIFORM_BYTES, QUAD_WGSL,
+    SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL,
 };
 use crate::sky::{pack_sky_uniform, SkySettings, SKY_UNIFORM_BYTES};
 use crate::skinned::{
@@ -135,11 +137,24 @@ fn validate_world_ranges(
 }
 
 /// GPU timestamp marks reserved per view: start mark, up to
-/// `MAX_SHADOW_CASCADES` (4) shadow pass marks, Scene, Composite, Ui.
-/// With shadows on (`s` cascades) the marks are: `base` (start),
-/// `base+1..=base+s` (shadow cascade ends), `base+1+s` (Scene end),
-/// `base+2+s` (Composite end), `base+3+s` (Ui end) — at most 8 marks.
-const GPU_SLOTS_PER_VIEW: u32 = 8;
+/// `MAX_SHADOW_CASCADES` (4) shadow pass marks, then either the forward
+/// Scene / Composite / Ui marks or the deferred GBuffer / Lighting / Sky /
+/// Transparent / Composite / Ui marks — at most 12 marks.
+const GPU_SLOTS_PER_VIEW: u32 = 12;
+/// GBuffer albedo + packed gloss target (`Rgba8UnormSrgb`: colour channels
+/// are sRGB encoded so the albedo keeps 8 significant bits; alpha is linear
+/// gloss / 256).
+const GBUFFER_G0_FORMAT: Format = Format::Rgba8UnormSrgb;
+/// GBuffer world-space normal + sun factor target.
+const GBUFFER_G1_FORMAT: Format = Format::Rgba16Float;
+/// GBuffer static light term + specular factor target.
+const GBUFFER_G2_FORMAT: Format = Format::Rgba16Float;
+/// Bytes per pixel of the three deferred G-buffer colour targets
+/// (`G0` 4 + `G1` 8 + `G2` 8).
+const GBUFFER_COLOR_BYTES_PER_PIXEL: u64 = 16;
+/// Bytes added by the persistent deferred depth target (`Depth32Float`).
+const GBUFFER_DEPTH_BYTES_PER_PIXEL: u64 = 4;
+
 /// GPU timestamp slots reserved for the present blit pass.
 const GPU_PRESENT_SLOTS: u32 = 4;
 /// Mark spans at or below this (ms) are treated as "no GPU work" (an unwritten
@@ -154,6 +169,19 @@ pub enum ViewPass {
     /// Depth-only shadow pass of one cascade of one view (before Scene).
     Shadow { view_index: usize, cascade: u32 },
     Scene { view_index: usize },
+    /// Deferred-lite G-buffer write (`deffer`): opaque + alpha-test world
+    /// batches, test-scene objects and skinned instances write G0/G1/G2 and
+    /// the depth buffer (MRT). Transparent materials stay forward.
+    GBuffer { view_index: usize },
+    /// Deferred-lite full-screen lighting (`accum`): reads the G-buffer, the
+    /// depth buffer and the shadow maps and writes the HDR colour target.
+    Lighting { view_index: usize },
+    /// Deferred-lite procedural sky: drawn after lighting into the loaded
+    /// HDR target (`Load`, far-plane depth test).
+    Sky { view_index: usize },
+    /// Deferred-lite transparent forward world pass (alpha blend / additive)
+    /// over the lit HDR target, depth read-only against the G-buffer depth.
+    Transparent { view_index: usize },
     Composite { format: Format },
     Present { format: Format },
     /// UI overlay pass of the Primary view (after Composite, no depth).
@@ -552,6 +580,52 @@ struct ViewEncoded {
     draw_calls: u32,
 }
 
+/// Deferred-lite GBuffer pipelines (`deffer` shader variants + the full-screen
+/// `accum` lighting pass). Created lazily by [`Renderer::set_deferred`].
+struct GbPipelines {
+    /// World opaque / alpha-test batches -> G0/G1/G2.
+    world: Pipeline,
+    /// Test-scene objects -> G0/G1/G2.
+    scene: Pipeline,
+    /// Skinned instances (per-instance bind groups) -> G0/G1/G2.
+    skin: Pipeline,
+    /// Batched skinned instances (one draw call) -> G0/G1/G2.
+    skin_batch: Pipeline,
+    /// Full-screen lighting pass (G-buffer + depth + CSM -> HDR colour).
+    lighting: Pipeline,
+}
+
+/// Per-view G-buffer targets + the lighting pass group 0 resources. Allocated
+/// once (view size is fixed at renderer construction), reused every frame:
+/// no per-frame allocation.
+struct GbTargetGpu {
+    width: u32,
+    height: u32,
+    /// `G0`: albedo (sRGB) + gloss / 256.
+    g0: TextureResource,
+    /// `G1`: world-space normal + sun factor.
+    g1: TextureResource,
+    /// `G2`: static light term + specular factor.
+    g2: TextureResource,
+    /// Persistent `Depth32Float` depth buffer (render attachment in the
+    /// GBuffer pass, sampled in the lighting pass, read-only depth test in the
+    /// sky / transparent passes).
+    depth: TextureResource,
+    /// Per-view `LightUniform` (inverse view-projection, view matrix, camera
+    /// position, clear colour, target size).
+    light_uniform: Buffer,
+    /// Lighting pass group 0: uniform + environment + G0/G1/G2 + depth.
+    light_bind_group: BindGroup,
+}
+
+impl GbTargetGpu {
+    /// GPU bytes of the three colour targets + depth of this view.
+    fn bytes(&self) -> u64 {
+        let px = self.width as u64 * self.height as u64;
+        px * (GBUFFER_COLOR_BYTES_PER_PIXEL + GBUFFER_DEPTH_BYTES_PER_PIXEL)
+    }
+}
+
 /// Renderer configuration (primary output size, optional swapchain format and
 /// the HDR pipeline switch).
 #[derive(Clone, Debug)]
@@ -680,6 +754,17 @@ pub struct Renderer {
     sky_pipeline: Pipeline,
     sky_gpu: SkyGpu,
     sky: SkySettings,
+
+    // --- deferred-lite (wave 20A2) -----------------------------------------
+    /// Deferred-lite pipeline (`set_deferred`): `false` (default) keeps the
+    /// forward Scene pass; `true` runs GBuffer -> Lighting -> Sky ->
+    /// Transparent.
+    deferred: bool,
+    /// Deferred-lite pipelines (`None` while the forward path is active).
+    gbuffer_pipelines: Option<GbPipelines>,
+    /// Deferred-lite per-view G-buffer targets + lighting group 0
+    /// (empty while the forward path is active).
+    gbuffer: Vec<GbTargetGpu>,
 
     pool: TransientPool,
     frame_index: u64,
@@ -2241,6 +2326,9 @@ impl Renderer {
             sky_pipeline,
             sky_gpu,
             sky: SkySettings::default(),
+            deferred: false,
+            gbuffer_pipelines: None,
+            gbuffer: Vec::new(),
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
@@ -3427,6 +3515,430 @@ impl Renderer {
         self.sky
     }
 
+    /// Enables or disables the deferred-lite pipeline (`--deferred`).
+    ///
+    /// `false` (the default) keeps the forward Scene pass untouched. `true`
+    /// allocates (once) the per-view G-buffer targets (G0 albedo + gloss in
+    /// `Rgba8UnormSrgb`, G1 world normal + sun factor and G2 static light +
+    /// specular factor in `Rgba16Float`, persistent `Depth32Float` depth), the
+    /// GBuffer pipelines, the full-screen lighting pipeline and the per-view
+    /// lighting uniforms / bind groups. View targets have a fixed size, so
+    /// nothing is allocated per frame afterwards. Turning it off releases all
+    /// of it and restores the forward path pixel for pixel.
+    pub fn set_deferred(&mut self, enabled: bool) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/set_deferred");
+        if enabled == self.deferred {
+            return Ok(());
+        }
+        if !enabled {
+            self.deferred = false;
+            self.gbuffer_pipelines = None;
+            self.gbuffer.clear();
+            self.rebuild_gpu_slots();
+            log::info!("renderer: deferred-lite disabled (forward scene pass)");
+            return Ok(());
+        }
+        let device = self.device.clone();
+        // --- shaders -------------------------------------------------------
+        let world_shader = device.create_shader(&ShaderDesc {
+            label: "world-gbuffer.wgsl".to_string(),
+            source: ShaderSource::Wgsl(world_gbuffer_wgsl()),
+        })?;
+        let scene_shader = device.create_shader(&ShaderDesc {
+            label: "scene-gbuffer.wgsl".to_string(),
+            source: ShaderSource::Wgsl(scene_gbuffer_wgsl()),
+        })?;
+        let skin_shader = device.create_shader(&ShaderDesc {
+            label: "skinned-gbuffer.wgsl".to_string(),
+            source: ShaderSource::Wgsl(skinned_gbuffer_wgsl()),
+        })?;
+        let skin_batch_shader = device.create_shader(&ShaderDesc {
+            label: "skinned-batch-gbuffer.wgsl".to_string(),
+            source: ShaderSource::Wgsl(skinned_batch_gbuffer_wgsl()),
+        })?;
+        let lighting_shader = device.create_shader(&ShaderDesc {
+            label: "lighting.wgsl".to_string(),
+            source: ShaderSource::Wgsl(lighting_wgsl(self.hdr)),
+        })?;
+        // --- lighting group 0 layout ----------------------------------------
+        let light_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "gbuffer-lighting-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2DDepth,
+                },
+            ],
+        })?;
+        // --- GBuffer MRT targets + lighting pass pipeline --------------------
+        let scene_color_format = if self.hdr {
+            Format::Rgba16Float
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
+        let gb_targets = || {
+            vec![
+                ColorTargetState {
+                    format: GBUFFER_G0_FORMAT,
+                    blend: BlendMode::Replace,
+                },
+                ColorTargetState {
+                    format: GBUFFER_G1_FORMAT,
+                    blend: BlendMode::Replace,
+                },
+                ColorTargetState {
+                    format: GBUFFER_G2_FORMAT,
+                    blend: BlendMode::Replace,
+                },
+            ]
+        };
+        let world_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "world-gbuffer-pipeline".to_string(),
+            layout: vec![self.world_layout.clone(), self.world_texture_layout.clone()],
+            vertex: VertexState {
+                shader: world_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: world_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let scene_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "scene-gbuffer-pipeline".to_string(),
+            layout: vec![self.scene_layout.clone()],
+            vertex: VertexState {
+                shader: scene_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: scene_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::Back,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let skin_vertex_buffers = || {
+            vec![VertexBufferLayout {
+                stride: SKIN_VERTEX_STRIDE,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![
+                    VertexAttribute {
+                        location: 0,
+                        offset: 0,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        location: 1,
+                        offset: 12,
+                        format: VertexFormat::Float32x2,
+                    },
+                    VertexAttribute {
+                        location: 2,
+                        offset: 20,
+                        format: VertexFormat::Float32x3,
+                    },
+                    VertexAttribute {
+                        location: 3,
+                        offset: 32,
+                        format: VertexFormat::Uint32x4,
+                    },
+                    VertexAttribute {
+                        location: 4,
+                        offset: 48,
+                        format: VertexFormat::Float32x4,
+                    },
+                ],
+            }]
+        };
+        let skin_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "skin-gbuffer-pipeline".to_string(),
+            layout: vec![self.scene_layout.clone(), self.skin_layout.clone()],
+            vertex: VertexState {
+                shader: skin_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: skin_vertex_buffers(),
+            },
+            fragment: Some(FragmentState {
+                shader: skin_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let skin_batch_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "skin-batch-gbuffer-pipeline".to_string(),
+            layout: vec![
+                self.skin_batch_layout.clone(),
+                self.skin_batch_storage_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: skin_batch_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: skin_vertex_buffers(),
+            },
+            fragment: Some(FragmentState {
+                shader: skin_batch_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: gb_targets(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let lighting = device.create_pipeline(&PipelineDesc {
+            label: "lighting-pipeline".to_string(),
+            layout: vec![light_layout.clone(), self.shadow_sample_layout.clone()],
+            vertex: VertexState {
+                shader: lighting_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: lighting_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: None,
+        })?;
+        // --- per-view G-buffer targets + lighting group 0 --------------------
+        let mut gbuffer: Vec<GbTargetGpu> = Vec::with_capacity(self.view_targets.len());
+        let mut total_bytes = 0u64;
+        let gb_usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
+        for (vi, target) in self.view_targets.iter().enumerate() {
+            let (w, h) = (target.width.max(1), target.height.max(1));
+            let g0 = device.create_texture(&TextureDesc::new(
+                &format!("gbuffer-v{vi}-g0"),
+                w,
+                h,
+                GBUFFER_G0_FORMAT,
+                gb_usage,
+            ))?;
+            let g1 = device.create_texture(&TextureDesc::new(
+                &format!("gbuffer-v{vi}-g1"),
+                w,
+                h,
+                GBUFFER_G1_FORMAT,
+                gb_usage,
+            ))?;
+            let g2 = device.create_texture(&TextureDesc::new(
+                &format!("gbuffer-v{vi}-g2"),
+                w,
+                h,
+                GBUFFER_G2_FORMAT,
+                gb_usage,
+            ))?;
+            let depth = device.create_texture(&TextureDesc::new(
+                &format!("gbuffer-v{vi}-depth"),
+                w,
+                h,
+                DEPTH_FORMAT,
+                gb_usage,
+            ))?;
+            let light_uniform = device.create_buffer(&BufferDesc::new(
+                &format!("gbuffer-light-v{vi}"),
+                LIGHT_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&light_uniform, 0, &[0u8; LIGHT_UNIFORM_BYTES as usize]);
+            let light_bind_group = device.create_bind_group(&BindGroupDesc {
+                label: format!("gbuffer-light-bg-{vi}"),
+                layout: light_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: light_uniform.clone(),
+                            offset: 0,
+                            size: LIGHT_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Texture(g0.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::Texture(g1.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(g2.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: BindingResource::Texture(depth.clone()),
+                    },
+                ],
+            })?;
+            let entry = GbTargetGpu {
+                width: w,
+                height: h,
+                g0,
+                g1,
+                g2,
+                depth,
+                light_uniform,
+                light_bind_group,
+            };
+            total_bytes += entry.bytes();
+            gbuffer.push(entry);
+        }
+        let view_count = gbuffer.len();
+        self.deferred = true;
+        self.gbuffer_pipelines = Some(GbPipelines {
+            world: world_pipeline,
+            scene: scene_pipeline,
+            skin: skin_pipeline,
+            skin_batch: skin_batch_pipeline,
+            lighting,
+        });
+        self.gbuffer = gbuffer;
+        self.rebuild_gpu_slots();
+        log::info!(
+            "renderer: deferred-lite enabled ({} views, G-buffer {:.2} MB: G0 Rgba8UnormSrgb + G1/G2 Rgba16Float + Depth32Float)",
+            view_count,
+            total_bytes as f64 / (1024.0 * 1024.0)
+        );
+        Ok(())
+    }
+
+    /// `true` when the deferred-lite pipeline is active.
+    pub fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Total GPU bytes of the deferred G-buffer targets (G0/G1/G2 colour +
+    /// persistent depth) of all views; `0` in forward mode.
+    pub fn gbuffer_bytes(&self) -> u64 {
+        self.gbuffer.iter().map(|g| g.bytes()).sum()
+    }
+
     /// Shadow counters of the last encoded frame (see [`ShadowFrameStat`]).
     pub fn shadow_frame_stat(&self) -> ShadowFrameStat {
         self.shadow_last
@@ -3505,50 +4017,51 @@ impl Renderer {
         Ok(())
     }
 
-    /// Rebuilds the GPU timestamp slot table for the current shadow settings
-    /// (shadow passes add `cascades` marks per view before the Scene pass) and
-    /// drops the in-flight mask queue encoded for the previous layout.
+    /// Rebuilds the GPU timestamp slot table for the current settings
+    /// (shadow passes add `cascades` marks per view before the scene; the
+    /// deferred pipeline splits the scene into GBuffer / Lighting / Sky /
+    /// Transparent passes) and drops the in-flight mask queue encoded for the
+    /// previous layout.
     fn rebuild_gpu_slots(&mut self) {
         let s = if self.shadow_settings.enabled {
             self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES)
         } else {
             0
         };
-        let mut slots: Vec<GpuPassSlot> = Vec::with_capacity(self.views.len() * 4 + 1);
+        let deferred = self.deferred;
+        let mut slots: Vec<GpuPassSlot> = Vec::with_capacity(self.views.len() * 8 + 1);
         for (i, view) in self.views.iter().enumerate() {
             let base = i as u32 * GPU_SLOTS_PER_VIEW;
-            if s > 0 {
+            let mut mark = base;
+            let mut push = |slots: &mut Vec<GpuPassSlot>, pass: &'static str, marks: u32| {
+                if marks == 0 {
+                    return;
+                }
                 slots.push(GpuPassSlot {
                     view: view.name.clone(),
-                    pass: "Shadow",
-                    start_mark: base,
-                    end_mark: base + s,
+                    pass,
+                    start_mark: mark,
+                    end_mark: mark + marks,
                     mask_slot: i,
                 });
+                mark += marks;
+            };
+            // One mark per shadow cascade (all cascades form the Shadow span).
+            push(&mut slots, "Shadow", s);
+            if deferred {
+                // Every deferred pass emits exactly one timestamp mark.
+                push(&mut slots, "GBuffer", 1);
+                push(&mut slots, "Lighting", 1);
+                push(&mut slots, "Sky", 1);
+                push(&mut slots, "Transparent", 1);
+            } else {
+                push(&mut slots, "Scene", 1);
             }
-            slots.push(GpuPassSlot {
-                view: view.name.clone(),
-                pass: "Scene",
-                start_mark: base + s,
-                end_mark: base + 1 + s,
-                mask_slot: i,
-            });
             if i == 0 {
-                slots.push(GpuPassSlot {
-                    view: view.name.clone(),
-                    pass: "Composite",
-                    start_mark: base + 1 + s,
-                    end_mark: base + 2 + s,
-                    mask_slot: i,
-                });
-                slots.push(GpuPassSlot {
-                    view: view.name.clone(),
-                    pass: "Ui",
-                    start_mark: base + 2 + s,
-                    end_mark: base + 3 + s,
-                    mask_slot: i,
-                });
+                push(&mut slots, "Composite", 1);
+                push(&mut slots, "Ui", 1);
             }
+            debug_assert!(mark <= base + GPU_SLOTS_PER_VIEW);
         }
         slots.push(GpuPassSlot {
             view: "Present".to_string(),
@@ -3983,6 +4496,7 @@ impl Renderer {
                     load: AttachmentLoad::ClearColor([0.0, 0.0, 0.0, 1.0]),
                     store: PassStore::Store,
                 }),
+                extra_colors: Vec::new(),
                 depth: None,
                 reads: Vec::new(),
                 writes: vec![dst],
@@ -4252,11 +4766,48 @@ impl Renderer {
             }
         }
 
+        // --- deferred lighting: per-view LightUniform ------------------------
+        if self.deferred {
+            if let Some(gb) = self.gbuffer.get(view_index) {
+                let inv = view_proj.inverse().to_cols_array();
+                let view_mat = glam::camera::rh::view::look_at_mat4(
+                    view.camera.position,
+                    view.camera.target,
+                    view.camera.up,
+                )
+                .to_cols_array();
+                let cam = view.camera.position.to_array();
+                let mut data = [0u8; LIGHT_UNIFORM_BYTES as usize];
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&inv[i].to_le_bytes());
+                    data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&view_mat[i].to_le_bytes());
+                }
+                for k in 0..3 {
+                    data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
+                }
+                for k in 0..4 {
+                    data[144 + k * 4..144 + k * 4 + 4]
+                        .copy_from_slice(&(CLEAR_BG[k] as f32).to_le_bytes());
+                }
+                data[160..164].copy_from_slice(&(w as f32).to_le_bytes());
+                data[164..168].copy_from_slice(&(h as f32).to_le_bytes());
+                self.device.write_buffer(&gb.light_uniform, 0, &data);
+            }
+        }
+
         // --- FrameGraph for this view ---------------------------------------
         let mut fg: FrameGraph<ViewPass> = FrameGraph::new(view.name.clone());
-        let depth = fg.create_depth_target(w, h, DEPTH_FORMAT);
+        let depth = if self.deferred {
+            // Deferred-lite renders the depth into the persistent per-view
+            // G-buffer depth target: the lighting pass samples it and the sky
+            // / transparent passes depth-test against it (imported, not a
+            // transient of the pool).
+            fg.import_texture(self.gbuffer[view_index].depth.view().clone())
+        } else {
+            fg.create_depth_target(w, h, DEPTH_FORMAT)
+        };
         let color = fg.import_texture(target.texture.view().clone());
-        // Depth-only shadow passes first; the Scene pass reads their maps.
+        // Depth-only shadow passes first; the scene passes read their maps.
         let mut shadow_ids: Vec<crate::framegraph::ResourceId> =
             Vec::with_capacity(shadow_cascade_count as usize);
         if shadow_cascade_count > 0 {
@@ -4268,6 +4819,7 @@ impl Renderer {
                     fg.add_pass(PassNode {
                         name: format!("{}-shadow-{c}", view.name),
                         color: None,
+                        extra_colors: Vec::new(),
                         depth: Some(PassAttachment {
                             resource: id,
                             load: AttachmentLoad::ClearDepth(1.0),
@@ -4283,22 +4835,114 @@ impl Renderer {
                 }
             }
         }
-        fg.add_pass(PassNode {
-            name: format!("{}-scene", view.name),
-            color: Some(PassAttachment {
-                resource: color,
-                load: AttachmentLoad::ClearColor(CLEAR_BG),
-                store: PassStore::Store,
-            }),
-            depth: Some(PassAttachment {
-                resource: depth,
-                load: AttachmentLoad::ClearDepth(1.0),
-                store: PassStore::Discard,
-            }),
-            reads: shadow_ids,
-            writes: vec![color, depth],
-            payload: ViewPass::Scene { view_index },
-        });
+        if self.deferred {
+            let gb = &self.gbuffer[view_index];
+            let g0 = fg.import_texture(gb.g0.view().clone());
+            let g1 = fg.import_texture(gb.g1.view().clone());
+            let g2 = fg.import_texture(gb.g2.view().clone());
+            // 1. GBuffer (`deffer`): opaque + alpha-test world batches, test
+            //    objects and skinned instances write G0/G1/G2 + depth (MRT).
+            fg.add_pass(PassNode {
+                name: format!("{}-gbuffer", view.name),
+                color: Some(PassAttachment {
+                    resource: g0,
+                    load: AttachmentLoad::ClearColor([0.0; 4]),
+                    store: PassStore::Store,
+                }),
+                extra_colors: vec![
+                    PassAttachment {
+                        resource: g1,
+                        load: AttachmentLoad::ClearColor([0.0; 4]),
+                        store: PassStore::Store,
+                    },
+                    PassAttachment {
+                        resource: g2,
+                        load: AttachmentLoad::ClearColor([0.0; 4]),
+                        store: PassStore::Store,
+                    },
+                ],
+                depth: Some(PassAttachment {
+                    resource: depth,
+                    load: AttachmentLoad::ClearDepth(1.0),
+                    store: PassStore::Store,
+                }),
+                reads: Vec::new(),
+                writes: vec![g0, g1, g2, depth],
+                payload: ViewPass::GBuffer { view_index },
+            });
+            // 2. Lighting (`accum`): one full-screen triangle reads the
+            //    G-buffer + depth + shadow maps and writes the HDR colour.
+            let mut lighting_reads = vec![g0, g1, g2, depth];
+            lighting_reads.extend_from_slice(&shadow_ids);
+            fg.add_pass(PassNode {
+                name: format!("{}-lighting", view.name),
+                color: Some(PassAttachment {
+                    resource: color,
+                    load: AttachmentLoad::ClearColor(CLEAR_BG),
+                    store: PassStore::Store,
+                }),
+                extra_colors: Vec::new(),
+                depth: None,
+                reads: lighting_reads,
+                writes: vec![color],
+                payload: ViewPass::Lighting { view_index },
+            });
+            // 3. Sky: drawn over the lit HDR target (far-plane depth test).
+            fg.add_pass(PassNode {
+                name: format!("{}-sky", view.name),
+                color: Some(PassAttachment {
+                    resource: color,
+                    load: AttachmentLoad::Load,
+                    store: PassStore::Store,
+                }),
+                extra_colors: Vec::new(),
+                depth: Some(PassAttachment {
+                    resource: depth,
+                    load: AttachmentLoad::Load,
+                    store: PassStore::Store,
+                }),
+                reads: Vec::new(),
+                writes: vec![color, depth],
+                payload: ViewPass::Sky { view_index },
+            });
+            // 4. Transparent forward world (alpha blend / additive) over the
+            //    lit HDR target, depth read-only against the G-buffer depth.
+            fg.add_pass(PassNode {
+                name: format!("{}-transparent", view.name),
+                color: Some(PassAttachment {
+                    resource: color,
+                    load: AttachmentLoad::Load,
+                    store: PassStore::Store,
+                }),
+                extra_colors: Vec::new(),
+                depth: Some(PassAttachment {
+                    resource: depth,
+                    load: AttachmentLoad::Load,
+                    store: PassStore::Discard,
+                }),
+                reads: Vec::new(),
+                writes: vec![color, depth],
+                payload: ViewPass::Transparent { view_index },
+            });
+        } else {
+            fg.add_pass(PassNode {
+                name: format!("{}-scene", view.name),
+                color: Some(PassAttachment {
+                    resource: color,
+                    load: AttachmentLoad::ClearColor(CLEAR_BG),
+                    store: PassStore::Store,
+                }),
+                extra_colors: Vec::new(),
+                depth: Some(PassAttachment {
+                    resource: depth,
+                    load: AttachmentLoad::ClearDepth(1.0),
+                    store: PassStore::Discard,
+                }),
+                reads: shadow_ids,
+                writes: vec![color, depth],
+                payload: ViewPass::Scene { view_index },
+            });
+        }
         if view_index == 0 {
             // Primary: HDR tone map + composite of the secondary views into
             // the LDR output target (`ldr` == the Primary scene target in
@@ -4319,6 +4963,7 @@ impl Renderer {
                     },
                     store: PassStore::Store,
                 }),
+                extra_colors: Vec::new(),
                 depth: None,
                 reads: vec![color],
                 writes: vec![ldr],
@@ -4335,6 +4980,7 @@ impl Renderer {
                         load: AttachmentLoad::Load,
                         store: PassStore::Store,
                     }),
+                    extra_colors: Vec::new(),
                     depth: None,
                     reads: Vec::new(),
                     writes: vec![ldr],
@@ -4469,6 +5115,13 @@ impl Renderer {
         }
         if self.sky.enabled {
             // Procedural sky triangle at the end of the Scene pass.
+            n = n.saturating_add(1);
+        }
+        if self.deferred {
+            // Deferred-lite: the full-screen lighting pass is one extra draw
+            // call per view (the scene geometry / sky draw calls are the same
+            // as in forward mode: opaque and transparent batches are split
+            // across the GBuffer and Transparent passes).
             n = n.saturating_add(1);
         }
         if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
@@ -4665,11 +5318,42 @@ impl Renderer {
                 )?),
                 None => None,
             };
+            let extra_views: Vec<TextureView> = {
+                let mut views = Vec::with_capacity(pass.extra_colors.len());
+                for att in &pass.extra_colors {
+                    let view = self.resolve_view(fg, &transients, att.resource).ok_or_else(|| {
+                        RhiError::Backend(format!(
+                            "pass '{}': extra colour resource is not available",
+                            pass.name
+                        ))
+                    })?;
+                    views.push(view);
+                }
+                views
+            };
             let depth_view = match &pass.depth {
                 Some(att) => Some(self.resolve_view(fg, &transients, att.resource).ok_or_else(
                     || RhiError::Backend(format!("pass '{}': depth resource is not available", pass.name)),
                 )?),
                 None => None,
+            };
+            let color_load = |load: AttachmentLoad| -> LoadOpColor {
+                match load {
+                    AttachmentLoad::Load => LoadOpColor::Load,
+                    AttachmentLoad::ClearColor(c) => LoadOpColor::Clear(rhi::Color {
+                        r: c[0],
+                        g: c[1],
+                        b: c[2],
+                        a: c[3],
+                    }),
+                    AttachmentLoad::ClearDepth(_) => LoadOpColor::Load,
+                }
+            };
+            let to_store = |store: PassStore| -> StoreOp {
+                match store {
+                    PassStore::Store => StoreOp::Store,
+                    PassStore::Discard => StoreOp::Discard,
+                }
             };
 
             let mut desc = RenderPassDesc {
@@ -4680,20 +5364,16 @@ impl Renderer {
             if let (Some(att), Some(view)) = (&pass.color, &color_view) {
                 desc.colors.push(ColorAttachment {
                     view,
-                    load: match att.load {
-                        AttachmentLoad::Load => LoadOpColor::Load,
-                        AttachmentLoad::ClearColor(c) => LoadOpColor::Clear(rhi::Color {
-                            r: c[0],
-                            g: c[1],
-                            b: c[2],
-                            a: c[3],
-                        }),
-                        AttachmentLoad::ClearDepth(_) => LoadOpColor::Load,
-                    },
-                    store: match att.store {
-                        PassStore::Store => StoreOp::Store,
-                        PassStore::Discard => StoreOp::Discard,
-                    },
+                    load: color_load(att.load),
+                    store: to_store(att.store),
+                });
+            }
+            // MRT: extra colour attachments follow the primary one in order.
+            for (att, view) in pass.extra_colors.iter().zip(extra_views.iter()) {
+                desc.colors.push(ColorAttachment {
+                    view,
+                    load: color_load(att.load),
+                    store: to_store(att.store),
                 });
             }
             if let (Some(att), Some(view)) = (&pass.depth, &depth_view) {
@@ -4704,10 +5384,7 @@ impl Renderer {
                         AttachmentLoad::ClearDepth(d) => LoadOpDepth::Clear(d),
                         AttachmentLoad::ClearColor(_) => LoadOpDepth::Load,
                     },
-                    store: match att.store {
-                        PassStore::Store => StoreOp::Store,
-                        PassStore::Discard => StoreOp::Discard,
-                    },
+                    store: to_store(att.store),
                 });
             }
 
@@ -4724,6 +5401,22 @@ impl Renderer {
                 ViewPass::Scene { view_index: vi } => {
                     let vi = *vi;
                     encoder.begin_render_pass(&desc, &mut |pe| self.record_scene(pe, vi));
+                }
+                ViewPass::GBuffer { view_index: vi } => {
+                    let vi = *vi;
+                    encoder.begin_render_pass(&desc, &mut |pe| self.record_gbuffer(pe, vi));
+                }
+                ViewPass::Lighting { view_index: vi } => {
+                    let vi = *vi;
+                    encoder.begin_render_pass(&desc, &mut |pe| self.record_lighting(pe, vi));
+                }
+                ViewPass::Sky { view_index: vi } => {
+                    let vi = *vi;
+                    encoder.begin_render_pass(&desc, &mut |pe| self.record_sky(pe, vi));
+                }
+                ViewPass::Transparent { view_index: vi } => {
+                    let vi = *vi;
+                    encoder.begin_render_pass(&desc, &mut |pe| self.record_transparent(pe, vi));
                 }
                 ViewPass::Composite { format } => {
                     let format = *format;
@@ -4929,6 +5622,150 @@ impl Renderer {
                 pe.draw(0..3, 0..1);
             }
         }
+    }
+
+    /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
+    /// test-scene objects, opaque + alpha-test world batches and skinned
+    /// instances write G0/G1/G2 and the depth buffer. Transparent world
+    /// materials are not drawn here (they stay in the forward Transparent
+    /// pass).
+    fn record_gbuffer(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let Some(pipes) = &self.gbuffer_pipelines else {
+            return;
+        };
+        // Test-scene objects (no shadow bind group: the G-buffer has no
+        // shadow sampling).
+        pe.set_pipeline(&pipes.scene);
+        pe.set_vertex_buffer(0, &self.mesh_vb, 0);
+        pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
+        if let Some(objects) = self.view_objects.get(view_index) {
+            for obj in objects {
+                pe.set_bind_group(0, &obj.bind_group, &[]);
+                pe.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        }
+        // Opaque + alpha-test world batches (same range order as forward).
+        self.record_world_pass_gbuffer(pe, view_index);
+        // Skinned instances, same draw order as the forward scene pass.
+        if let Some(skin) = &self.skinned {
+            if let Some(bg0) = skin.view_bind_groups.get(view_index) {
+                if !skin.instance_bind_groups.is_empty() {
+                    pe.set_pipeline(&pipes.skin);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    for bg1 in &skin.instance_bind_groups {
+                        pe.set_bind_group(1, bg1, &[]);
+                        pe.draw_indexed(0..skin.index_count, 0, 0..1);
+                    }
+                }
+            }
+            if skin.batch_instances_count > 0 {
+                if let (Some(bg0), Some(bg1)) = (
+                    skin.batch_view_bind_groups.get(view_index),
+                    skin.batch_bind_group.as_ref(),
+                ) {
+                    pe.set_pipeline(&pipes.skin_batch);
+                    pe.set_vertex_buffer(0, &skin.vb, 0);
+                    pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
+                    pe.set_bind_group(0, bg0, &[]);
+                    pe.set_bind_group(1, bg1, &[]);
+                    pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
+                }
+            }
+        }
+    }
+
+    /// Draws the opaque + alpha-test world batches of `view_index` through the
+    /// GBuffer pipeline; transparent materials are skipped (they belong to the
+    /// forward Transparent pass).
+    fn record_world_pass_gbuffer(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let Some(world) = &self.world else {
+            return;
+        };
+        let Some(pipes) = &self.gbuffer_pipelines else {
+            return;
+        };
+        let Some(bg0) = world.view_bind_groups.get(view_index) else {
+            return;
+        };
+        pe.set_pipeline(&pipes.world);
+        pe.set_vertex_buffer(0, &world.vb, 0);
+        pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
+        pe.set_bind_group(0, bg0, &[]);
+        let mut bound_material = u32::MAX;
+        let ranges = world
+            .view_ranges
+            .get(view_index)
+            .and_then(|r| r.as_ref());
+        if let Some(ranges) = ranges {
+            for r in ranges {
+                let Some(m) = world.materials.get(r.material as usize) else {
+                    continue;
+                };
+                if m.blend.is_transparent() {
+                    continue;
+                }
+                if r.material != bound_material {
+                    pe.set_bind_group(1, &m.bind_group, &[]);
+                    bound_material = r.material;
+                }
+                pe.draw_indexed(r.index_start..r.index_start + r.index_count, 0, 0..1);
+            }
+        } else {
+            for b in &world.batches {
+                let Some(m) = world.materials.get(b.material as usize) else {
+                    continue;
+                };
+                if m.blend.is_transparent() {
+                    continue;
+                }
+                if b.material != bound_material {
+                    pe.set_bind_group(1, &m.bind_group, &[]);
+                    bound_material = b.material;
+                }
+                pe.draw_indexed(b.index_start..b.index_start + b.index_count, 0, 0..1);
+            }
+        }
+    }
+
+    /// Records the deferred-lite full-screen lighting pass (`accum`): one
+    /// triangle over the whole view, reading the G-buffer + depth (group 0)
+    /// and the per-view shadow maps (group 1).
+    fn record_lighting(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let Some(pipes) = &self.gbuffer_pipelines else {
+            return;
+        };
+        let Some(gb) = self.gbuffer.get(view_index) else {
+            return;
+        };
+        pe.set_pipeline(&pipes.lighting);
+        pe.set_bind_group(0, &gb.light_bind_group, &[]);
+        if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(view_index) {
+            pe.set_bind_group(1, sbg, &[]);
+        }
+        pe.draw(0..3, 0..1);
+    }
+
+    /// Records the deferred-lite sky pass: the procedural sky triangle at the
+    /// far plane over the loaded HDR target (only pixels keeping the cleared
+    /// depth pass the `LessEqual` test).
+    fn record_sky(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        if !self.sky.enabled {
+            return;
+        }
+        if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
+            pe.set_pipeline(&self.sky_pipeline);
+            pe.set_bind_group(0, bg, &[]);
+            pe.draw(0..3, 0..1);
+        }
+    }
+
+    /// Records the deferred-lite Transparent pass: forward alpha-blend /
+    /// additive world materials over the lit HDR target (depth test against
+    /// the G-buffer depth, no depth write).
+    fn record_transparent(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        self.record_world_pass(pe, view_index, true);
     }
 
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
@@ -6094,5 +6931,240 @@ mod tests {
             square[1] > 120 && square[2] < 20,
             "plain quad corner must stay filled: {square:?}"
         );
+    }
+
+    /// Mean absolute channel difference and the fraction of pixels whose
+    /// largest channel difference exceeds 2 / 4 / 8 of 255.
+    fn image_diff(a: &[u8], b: &[u8]) -> (f64, f64, f64, f64) {
+        assert_eq!(a.len(), b.len(), "image sizes must match");
+        let px = (a.len() / 4).max(1);
+        let mut sum = 0.0f64;
+        let (mut gt2, mut gt4, mut gt8) = (0u32, 0u32, 0u32);
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let mut maxd = 0i32;
+            for c in 0..3 {
+                let d = (pa[c] as i32 - pb[c] as i32).abs();
+                sum += d as f64;
+                maxd = maxd.max(d);
+            }
+            if maxd > 2 {
+                gt2 += 1;
+            }
+            if maxd > 4 {
+                gt4 += 1;
+            }
+            if maxd > 8 {
+                gt8 += 1;
+            }
+        }
+        (
+            sum / (px * 3) as f64,
+            100.0 * gt2 as f64 / px as f64,
+            100.0 * gt4 as f64 / px as f64,
+            100.0 * gt8 as f64 / px as f64,
+        )
+    }
+
+    fn skinned_test_quad() -> (SkinnedMesh, WorldTexture, [SkinnedInstance<'static>; 1]) {
+        let v = |x: f32, z: f32, u: f32, w: f32| crate::skinned::SkinnedVertex {
+            position: [x, 0.0, z],
+            uv: [u, w],
+            normal: [0.0, 1.0, 0.0],
+            bones: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let mesh = SkinnedMesh {
+            vertices: vec![
+                v(-3.0, -3.0, 0.0, 0.0),
+                v(3.0, -3.0, 1.0, 0.0),
+                v(3.0, 3.0, 1.0, 1.0),
+                v(-3.0, 3.0, 0.0, 1.0),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bone_count: 1,
+        };
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        let instances = [SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(0.0, 3.5, 0.0)),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            skin: &[Mat4::IDENTITY],
+        }];
+        (mesh, tex, instances)
+    }
+
+    /// Deferred-lite vs forward parity on the test scene (world batches,
+    /// test-scene objects, skinned instances, CSM shadows, sky): the image
+    /// must match within G-buffer rounding (fp16 normal / light, 8-bit albedo
+    /// and gloss) and disabling the pipeline must restore the forward image
+    /// pixel for pixel.
+    #[test]
+    fn deferred_matches_forward_and_toggle_restores_the_forward_image() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let (skin_mesh, skin_tex, instances) = skinned_test_quad();
+        r.set_skinned_mesh(&skin_mesh, &skin_tex)
+            .expect("skinned mesh");
+        r.set_skinned_batch(&instances).expect("skinned batch");
+
+        // Forward baseline (default): no G-buffer allocated.
+        assert!(!r.deferred());
+        assert_eq!(r.gbuffer_bytes(), 0);
+        let forward_dc = r.frame(None).expect("warm frame").draw_calls;
+        let forward = render_bytes(&mut r, &device, 3);
+        assert!(!r.deferred());
+        // Forward draw calls stable across frames (same due views).
+        let _ = forward_dc;
+
+        // Deferred-lite: G-buffers allocated once, one extra lighting draw.
+        r.set_deferred(true).expect("enable deferred");
+        assert!(r.deferred());
+        // 3 views: 128x72 + 320x320 + 320x180 px, 20 bytes per pixel
+        // (G0 4 + G1 8 + G2 8 + depth 4).
+        let expect_bytes = (128u64 * 72 + 320 * 320 + 320 * 180) * 20;
+        assert_eq!(r.gbuffer_bytes(), expect_bytes);
+        let deferred_dc = r.frame(None).expect("warm deferred frame").draw_calls;
+        let deferred = render_bytes(&mut r, &device, 3);
+        let (mean, gt2, gt4, gt8) = image_diff(&forward, &deferred);
+        eprintln!(
+            "deferred parity (test scene): mean abs diff {mean:.3} LSB, >2: {gt2:.3}%, >4: {gt4:.3}%, >8: {gt8:.3}%"
+        );
+        assert!(
+            mean < 1.5,
+            "deferred must match forward on average (mean abs diff {mean:.3} LSB)"
+        );
+        assert!(
+            gt4 < 1.0,
+            "at most 1% of pixels may differ by more than 4 LSB (got {gt4:.3}%)"
+        );
+        assert!(
+            gt8 < 0.2,
+            "at most 0.2% of pixels may differ by more than 8 LSB (got {gt8:.3}%)"
+        );
+        assert!(
+            deferred_dc >= forward_dc,
+            "deferred adds the lighting draw call ({deferred_dc} vs {forward_dc})"
+        );
+        // Deferred counters: shadows unchanged, +1 draw call per view for the
+        // lighting triangle.
+        assert!(r.shadow_frame_stat().enabled && r.shadow_frame_stat().passes > 0);
+
+        // Disabling releases the G-buffers and restores the forward image
+        // pixel for pixel.
+        r.set_deferred(false).expect("disable deferred");
+        assert!(!r.deferred());
+        assert_eq!(r.gbuffer_bytes(), 0);
+        let restored = render_bytes(&mut r, &device, 4);
+        let differing = forward
+            .chunks_exact(4)
+            .zip(restored.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "disabling deferred must restore the forward image ({differing} px differ)"
+        );
+    }
+
+    /// Legacy (LDR, `hdr = false`) deferred pipeline: the lighting pass tone
+    /// maps in-shader like the legacy forward shaders, so the same parity
+    /// holds without the HDR Composite pass.
+    #[test]
+    fn deferred_legacy_ldr_matches_forward() {
+        let Some((device, mut r)) = test_renderer_mode(false) else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        let forward = render_bytes(&mut r, &device, 2);
+        r.set_deferred(true).expect("enable deferred");
+        let deferred = render_bytes(&mut r, &device, 2);
+        let (mean, gt2, gt4, _gt8) = image_diff(&forward, &deferred);
+        eprintln!(
+            "deferred parity (legacy LDR): mean abs diff {mean:.3} LSB, >2: {gt2:.3}%, >4: {gt4:.3}%"
+        );
+        assert!(
+            mean < 1.5,
+            "legacy deferred must match legacy forward (mean abs diff {mean:.3} LSB)"
+        );
+        assert!(
+            gt4 < 1.5,
+            "legacy deferred: at most 1.5% of pixels may differ by more than 4 LSB (got {gt4:.3}%)"
+        );
+    }
+
+    /// GPU pass slot table: the deferred pipeline replaces the `Scene` slot by
+    /// the `GBuffer` / `Lighting` / `Sky` / `Transparent` slots and keeps the
+    /// shadow + Composite + Ui + Present slots; toggling back restores `Scene`.
+    #[test]
+    fn deferred_gpu_slot_layout_lists_the_new_passes() {
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        let names = |r: &Renderer, view: &str| -> Vec<&'static str> {
+            r.gpu_slots
+                .iter()
+                .filter(|s| s.view == view)
+                .map(|s| s.pass)
+                .collect()
+        };
+        for shadows in [false, true] {
+            r.set_shadows(ShadowSettings {
+                enabled: shadows,
+                resolution: 256,
+                cascades: 2,
+                ..ShadowSettings::default()
+            });
+            r.set_deferred(false).expect("forward");
+            let fwd = names(&r, "Primary");
+            assert!(fwd.contains(&"Scene"), "forward slots: {fwd:?}");
+            assert!(!fwd.contains(&"GBuffer"));
+            r.set_deferred(true).expect("deferred");
+            let def = names(&r, "Primary");
+            let mut expect_primary = Vec::new();
+            if shadows {
+                expect_primary.push("Shadow");
+            }
+            expect_primary.extend_from_slice(&[
+                "GBuffer",
+                "Lighting",
+                "Sky",
+                "Transparent",
+                "Composite",
+                "Ui",
+            ]);
+            assert_eq!(def, expect_primary, "deferred slots (shadows={shadows})");
+            let scope = names(&r, "ScopeLens");
+            let mut expect_scope = Vec::new();
+            if shadows {
+                expect_scope.push("Shadow");
+            }
+            expect_scope.extend_from_slice(&["GBuffer", "Lighting", "Sky", "Transparent"]);
+            assert_eq!(scope, expect_scope, "secondary view slots");
+            // Every slot lies inside the per-view mark window.
+            for slot in &r.gpu_slots {
+                if slot.view == "Present" {
+                    continue;
+                }
+                let base = slot.mask_slot as u32 * GPU_SLOTS_PER_VIEW;
+                assert!(
+                    slot.end_mark <= base + GPU_SLOTS_PER_VIEW,
+                    "slot {} overflows the per-view marks",
+                    slot.pass
+                );
+            }
+        }
+        r.set_deferred(false).expect("back to forward");
+        assert!(names(&r, "Primary").contains(&"Scene"));
     }
 }
