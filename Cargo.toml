@@ -21,6 +21,7 @@ members = [
     "crates/gwe-nav",
     "crates/gwe-alife",
     "crates/gwe-items",
+    "crates/gwe-dialogs",
     "crates/gwe-lua-api",
     "crates/gwe-physics",
     "crates/gwe-physics-rapier",

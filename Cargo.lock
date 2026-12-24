@@ -1400,6 +1400,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-dialogs"
+version = "0.1.0"
+
+[[package]]
 name = "gwe-goap"
 version = "0.1.0"
 dependencies = [
