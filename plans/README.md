@@ -55,6 +55,7 @@
 | [38-clouds-and-weather.md](38-clouds-and-weather.md) | План: система облаков слоями-деками (типы cirrus/altocumulus/cumulus/stratus/nimbus/cyclone, тени на земле, медленный дрейф) + настройки под другие игры/RTS (`CloudSettings`, `--clouds rts`) + погодные эффекты v2 (туман, дождь, молнии, флейры, часовой цикл) |
 | [39-cutaway-occlusion.md](39-cutaway-occlusion.md) | План: cutaway-окклюзия — cvar (`cutaway`), при выделении NPC/объекта лучи (вверх и к камере) через `cast_ray_world`, вырез (dither/hide) в перекрытии в точке попадания; forward/deferred, ≤0.03 мс GPU, 0 при выкл. |
 | [40-console-cvars.md](40-console-cvars.md) | План: CVars (реестр настроек движка/игр, типы/диапазоны/архив `gwe_settings.ltx`, перенос 91 CLI-флага, Lua `gwe.cvars.*`) + встроенная консоль на `gwe-ui` (ввод текста, команды `set/get/toggle/lua/stats`, история/автодополнение, `--console/--exec`) |
+| [42-external-shaders.md](42-external-shaders.md) | План: внешние шейдеры — WGSL в файлах ресурсов игры (`gamedata/shaders/gwe/`, канонические в репо `shaders/gwe/`, синк/оверрайды), минимальный препроцессор (`#include`, `#if hdr`), кэш компиляции (SPIR-V naga + Vulkan PipelineCache в `appdata/shaders_cache/gwe/`) |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
