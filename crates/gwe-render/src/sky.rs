@@ -268,6 +268,24 @@ fn parse_rgb(text: &str) -> Option<[f32; 3]> {
     Some([v[0], v[1], v[2]])
 }
 
+/// Parses `clouds_color = r, g, b, alpha[, multiplier]`: both the 5-value
+/// form and the 4-value form (`weather_surge.ltx`, multiplier defaults to
+/// `1.0`) are accepted; the rgb part, the clamped opacity and the
+/// non-negative colour multiplier are returned (`None` for fewer than 4
+/// numbers or unparsable values).
+fn parse_clouds(text: &str) -> Option<([f32; 3], f32, f32)> {
+    let v = parse_floats(text, 4)?;
+    let multiplier = match text.split(',').nth(4) {
+        Some(p) => parse_f32(p)?,
+        None => 1.0,
+    };
+    Some((
+        [v[0], v[1], v[2]],
+        v[3].clamp(0.0, 1.0),
+        multiplier.max(0.0),
+    ))
+}
+
 /// X-Ray `Fvector::setHP(heading, pitch)` (both in radians): `x = cos(p)*cos(h)`,
 /// `y = sin(p)`, `z = cos(p)*sin(h)`.
 pub fn dir_from_hp(heading_rad: f32, pitch_rad: f32) -> [f32; 3] {
@@ -349,16 +367,11 @@ impl Weather {
             .and_then(parse_rgb)
             .unwrap_or(default.sun_color);
         let ambient = get("ambient").and_then(parse_rgb).unwrap_or([0.0; 3]);
-        let clouds = get("clouds_color")
-            .and_then(|t| parse_floats(t, 5))
-            .unwrap_or_default();
-        let clouds_color = if clouds.len() >= 5 {
-            [clouds[0], clouds[1], clouds[2]]
-        } else {
-            [0.0; 3]
-        };
-        let clouds_alpha = clouds.get(3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let clouds_multiplier = clouds.get(4).copied().unwrap_or(0.0).max(0.0);
+        // `clouds_color = r, g, b, alpha[, multiplier]`: the 5-value form
+        // (rgb + opacity + colour multiplier) is used by most weathers, the
+        // 4-value form (`weather_surge.ltx`) has an implicit multiplier 1.0.
+        let (clouds_color, clouds_alpha, clouds_multiplier) =
+            get("clouds_color").and_then(parse_clouds).unwrap_or_default();
         let hemi = get("hemi_color").and_then(|t| parse_floats(t, 4));
         let hemi_color = match hemi {
             Some(v) if v.len() >= 4 => [v[0], v[1], v[2], v[3]],
@@ -708,5 +721,52 @@ rain_density = 3.0
         let d = Weather::parse("w", "[sect_1]\nfog_color = 0.2, 0.2, 0.2\n").expect("fog only");
         assert_eq!(d.sun_color, SkySettings::default().sun_color);
         assert_eq!(d.fog_density_per_meter(), 0.0, "no fog distance => no fog");
+    }
+
+    #[test]
+    fn clouds_color_accepts_four_and_five_values() {
+        // 5-value form (rgb, opacity, colour multiplier).
+        let five = Weather::parse(
+            "w5",
+            "[w5_12]\nfog_color = 0.4, 0.4, 0.4\nclouds_color = 0.675, 0.675, 0.620, 0.5, 1.7\n",
+        )
+        .expect("five-value clouds_color");
+        assert_eq!(five.clouds_color, [0.675, 0.675, 0.620]);
+        assert_eq!(five.clouds_alpha, 0.5);
+        assert_eq!(five.clouds_multiplier, 1.7);
+        assert!((five.clouds_color_effective()[0] - 0.675 * 0.5 * 1.7).abs() < 1e-6);
+
+        // 4-value form (`clouds_color = r, g, b, alpha`): the colour
+        // multiplier defaults to 1.0. The real `weather_surge.ltx` carries
+        // `clouds_color = 0.5, 0.5, 0.5, 0.0` (tabs) in all eight sections.
+        let four = Weather::parse(
+            "w4",
+            "[w4_12]\nfog_color = 0.4, 0.4, 0.4\nclouds_color = 0.25, 0.5, 0.75, 0.0\n",
+        )
+        .expect("four-value clouds_color");
+        assert_eq!(four.clouds_color, [0.25, 0.5, 0.75], "rgb kept for 4 values");
+        assert_eq!(four.clouds_alpha, 0.0);
+        assert_eq!(four.clouds_multiplier, 1.0, "multiplier defaults to 1.0");
+        assert!((four.clouds_color_effective()[0] - 0.25 * 0.5).abs() < 1e-6);
+        // A 4-value section with non-zero opacity is visible (the regression
+        // the 5-value-only parser silently dropped).
+        assert_eq!(four.sky_settings().clouds_alpha, 0.0);
+        let four_visible = Weather::parse(
+            "w4v",
+            "[w4v_12]\nfog_color = 0.4, 0.4, 0.4\nclouds_color = 0.5, 0.5, 0.5, 0.75\n",
+        )
+        .expect("visible four-value clouds_color");
+        assert_eq!(four_visible.clouds_alpha, 0.75);
+        assert!(four_visible.sky_settings().clouds_alpha > 0.0);
+        assert_ne!(four_visible.sky_settings().clouds_color, [0.0, 0.0, 0.0]);
+
+        // Real data when the install is present (`weather_surge.ltx`).
+        let surge = std::path::Path::new(r"D:\Games\GlobalWarRust\gamedata\configs\weathers\weather_surge.ltx");
+        if let Ok(text) = std::fs::read_to_string(surge) {
+            let w = Weather::parse_at_hour("weather_surge", &text, 12).expect("surge section");
+            assert_eq!(w.clouds_color, [0.5, 0.5, 0.5], "4-value rgb parsed");
+            assert_eq!(w.clouds_alpha, 0.0, "4-value alpha parsed");
+            assert_eq!(w.clouds_multiplier, 1.0);
+        }
     }
 }

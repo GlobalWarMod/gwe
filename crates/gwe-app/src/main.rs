@@ -8,6 +8,7 @@
 mod audio_app;
 mod controls_app;
 mod cull;
+mod free_cam;
 mod input_app;
 mod items_app;
 mod level;
@@ -72,6 +73,9 @@ struct Config {
     /// First-person play mode (`--play`): player physics on `level.cform`,
     /// mouse look, WASD movement and the player camera.
     play: bool,
+    /// Free inspection camera (`--free-cam`): WASD + mouse look, no player
+    /// physics and no orbit animation; mutually exclusive with `--play`.
+    free_cam: bool,
     /// World simulation (`--sim`): ticks `WorldSim` for the loaded level and
     /// renders its agents as skinned NPCs.
     sim: bool,
@@ -230,6 +234,7 @@ impl Default for Config {
             log_level: None,
             npcs: 6,
             play: false,
+            free_cam: false,
             sim: false,
             sim_agents: 200,
             sim_render: 64,
@@ -304,6 +309,7 @@ fn print_help() {
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             animated skinned NPC instances, 0 = none (default 6)");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --free-cam           inspection camera: WASD move, Space/Ctrl up/down, mouse look, Shift x4, wheel speed, Esc release (start pose: --camera or the default camera)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
     println!("  --sim-agents N       number of simulated agents (default 200)");
     println!("  --sim-render N       max simulated agents rendered as skinned NPCs (default 64)");
@@ -320,7 +326,7 @@ fn print_help() {
     println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
     println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
-    println!("  --fixed-time S       freeze the orbit camera clock at S seconds (reproducible screenshots)");
+    println!("  --fixed-time S       freeze the animation clock (orbit + play, weather/water/rain) at S seconds");
     println!("  --camera X,Y,Z,YAW,PITCH  free camera override in meters / degrees (all views, after orbit/player camera)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
@@ -500,6 +506,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
+            "--free-cam" => cfg.free_cam = true,
             "--sim" => cfg.sim = true,
             "--dump-bindings" => cfg.dump_bindings = true,
             "--reset-bindings" => cfg.reset_bindings = true,
@@ -779,6 +786,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.rpreset.is_some() && cfg.rspec.is_some() {
         return Err("--rpreset and --rspec are mutually exclusive".to_string());
+    }
+    if cfg.free_cam && cfg.play {
+        return Err("--play and --free-cam are mutually exclusive".to_string());
     }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
@@ -1952,6 +1962,11 @@ impl PlayInput {
         self.input.just_pressed(action)
     }
 
+    /// `true` while `action` is held down (free-cam up/down/boost).
+    fn held(&self, action: ActionId) -> bool {
+        self.input.held(action)
+    }
+
     /// `true` when any of `actions` was pressed this frame.
     fn just_pressed_any(&self, actions: &[ActionId]) -> bool {
         self.input.just_pressed_any(actions)
@@ -1983,6 +1998,8 @@ struct WindowedState {
     player: Option<player::PlayerSystem>,
     /// Play-mode input state (action state, capture, pause).
     input: PlayInput,
+    /// Free inspection camera (`--free-cam`): pose + speed, `None` = off.
+    free_cam: Option<free_cam::FreeCam>,
     /// UI screen overlay (`--ui`).
     ui: Option<ui_app::UiScreen>,
     /// Lua UI overlay (`--ui-lua`).
@@ -2165,6 +2182,23 @@ fn run_windowed(
                         if let Some(pl) = player.as_ref() {
                             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
                         }
+                        // `--free-cam`: inspection camera starting at the
+                        // `--camera` pose, else at the default Primary camera.
+                        // The view fov / near / far come from the same orbit
+                        // camera setup as the regular path (time-independent),
+                        // so `--free-cam --camera P` renders like `--camera P`.
+                        let free_cam = if cfg.free_cam {
+                            match focus {
+                                Some(f) => animate_views(renderer.views_mut(), f, 0.0),
+                                None => animate_default_views(renderer.views_mut(), 0.0),
+                            }
+                            Some(match cfg.camera {
+                                Some(pose) => free_cam::FreeCam::from_camera_pose(pose),
+                                None => free_cam::FreeCam::from_view(&renderer.views()[0]),
+                            })
+                        } else {
+                            None
+                        };
                         Ok(WindowedState {
                             surface,
                             device,
@@ -2178,6 +2212,7 @@ fn run_windowed(
                             sim_view,
                             player,
                             input: PlayInput::new(bindings.clone()),
+                            free_cam,
                             ui,
                             ui_lua,
                             cull,
@@ -2186,6 +2221,26 @@ fn run_windowed(
                     })();
                     match result {
                         Ok(mut st) => {
+                            if cfg.free_cam {
+                                // Capture the cursor for mouse look (Escape
+                                // toggles the release) and log the controls.
+                                window.set_cursor_capture(true);
+                                st.input.captured = window.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                if let Some(fc) = st.free_cam.as_ref() {
+                                    log::info!("{}", free_cam::CONTROLS_HELP);
+                                    log::info!(
+                                        "free-cam: cursor capture -> captured {} (pose {:.1},{:.1},{:.1} yaw {:.0} pitch {:.0}, speed {:.1} m/s)",
+                                        st.input.captured,
+                                        fc.position.x,
+                                        fc.position.y,
+                                        fc.position.z,
+                                        fc.yaw.to_degrees(),
+                                        fc.pitch.to_degrees(),
+                                        fc.speed,
+                                    );
+                                }
+                            }
                             if cfg.play && st.player.is_some() {
                                 if st.ui_lua.is_some() {
                                     // Lua UI menu: keep the cursor free so the
@@ -2247,6 +2302,34 @@ fn run_windowed(
                                 ui.poll_input_capture();
                             }
                             return Flow::Continue;
+                        }
+                    }
+                    // Free camera (`--free-cam`): the gameplay action state
+                    // drives WASD / Space / Ctrl / Shift; Escape releases and
+                    // re-captures the cursor (never exits the app).
+                    if cfg.free_cam {
+                        if let Some(st) = state.as_mut() {
+                            if st.free_cam.is_some() {
+                                if key == gwe_platform::Key::Escape && pressed && !repeat {
+                                    let captured = !wref.is_cursor_captured();
+                                    wref.set_cursor_capture(captured);
+                                    st.input.captured = wref.is_cursor_captured();
+                                    st.input.paused = !st.input.captured;
+                                    if !st.input.captured {
+                                        st.input.clear();
+                                    }
+                                    st.input.end_frame();
+                                    log::info!(
+                                        "free-cam: cursor capture -> captured {} (paused {})",
+                                        st.input.captured,
+                                        st.input.paused
+                                    );
+                                    return Flow::Continue;
+                                }
+                                st.input.set_context(Context::Gameplay);
+                                st.input.feed(&event);
+                                return Flow::Continue;
+                            }
                         }
                     }
                     // HUD overlay (`--ui-hud`): Tab / I toggle the inventory
@@ -2518,6 +2601,15 @@ fn run_windowed(
                     Flow::Continue
                 }
                 PlatformEvent::Input(InputEvent::MouseDelta { dx, dy }) => {
+                    if cfg.free_cam {
+                        if let Some(st) = state.as_mut() {
+                            if st.input.captured && !st.input.paused {
+                                if let Some(fc) = st.free_cam.as_mut() {
+                                    fc.look(dx as f32, dy as f32);
+                                }
+                            }
+                        }
+                    }
                     if cfg.play {
                         if let Some(st) = state.as_mut() {
                             if st.input.captured && !st.input.paused {
@@ -2550,11 +2642,22 @@ fn run_windowed(
                     if !focused {
                         if let Some(st) = state.as_mut() {
                             st.input.clear();
+                            if st.free_cam.is_some() {
+                                // Free camera: stop moving while unfocused.
+                                st.input.paused = true;
+                            }
                             let (w, h) = st.renderer.primary_size();
                             let viewport = [w.max(1) as f32, h.max(1) as f32];
                             if let Some(ui) = st.ui_lua.as_mut() {
                                 ui.send_event(viewport, UiEvent::FocusLost);
                             }
+                        }
+                    } else if cfg.free_cam {
+                        if let Some(st) = state.as_mut() {
+                            // Re-capture the cursor for mouse look.
+                            wref.set_cursor_capture(true);
+                            st.input.captured = wref.is_cursor_captured();
+                            st.input.paused = !st.input.captured;
                         }
                     }
                     Flow::Continue
@@ -2670,18 +2773,44 @@ fn run_windowed(
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     // 2) camera views.
-                    if let Some(pl) = st.player.as_ref() {
-                        pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
-                    } else {
-                        let t = cfg.fixed_time.unwrap_or_else(|| st.start.elapsed().as_secs_f32());
-                        // Wave 20B animation clock: cloud / water scroll, rain phase.
-                        st.renderer.set_time(t);
-                        match st.focus {
-                            Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
-                            None => animate_default_views(st.renderer.views_mut(), t),
+                    // Wave 20B animation clock: cloud / water scroll, rain
+                    // phase. Set for every windowed frame (play and orbit) so
+                    // `--play` animates the weather and `--fixed-time` freezes
+                    // it; the headless loop does the same before branching.
+                    let t = cfg.fixed_time.unwrap_or_else(|| st.start.elapsed().as_secs_f32());
+                    st.renderer.set_time(t);
+                    if st.free_cam.is_some() {
+                        // Free camera (`--free-cam`): its own pose drives every
+                        // view (no orbit animation, no player camera and no
+                        // `--camera` override — `--camera` was its start pose).
+                        if st.input.captured && !st.input.paused {
+                            let pin = st.input.input();
+                            let up = (if st.input.held(ActionId::Jump) { 1.0 } else { 0.0 })
+                                - (if st.input.held(ActionId::Crouch) { 1.0 } else { 0.0 });
+                            let cam_input = free_cam::FreeCamInput {
+                                forward: pin.forward,
+                                strafe: pin.strafe,
+                                up,
+                                boost: pin.run,
+                            };
+                            if let Some(fc) = st.free_cam.as_mut() {
+                                fc.step(dt, &cam_input);
+                            }
                         }
+                        if let Some(fc) = st.free_cam.as_ref() {
+                            fc.apply(st.renderer.views_mut());
+                        }
+                    } else {
+                        if let Some(pl) = st.player.as_ref() {
+                            pl.apply_views(st.renderer.views_mut(), st.focus.unwrap_or_default());
+                        } else {
+                            match st.focus {
+                                Some(focus) => animate_views(st.renderer.views_mut(), focus, t),
+                                None => animate_default_views(st.renderer.views_mut(), t),
+                            }
+                        }
+                        apply_camera_override(st.renderer.views_mut(), cfg.camera);
                     }
-                    apply_camera_override(st.renderer.views_mut(), cfg.camera);
                     if let Some(far) = cfg.view_far {
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
@@ -2830,6 +2959,12 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseWheel { delta_y }) => {
                     if let Some(st) = state.as_mut() {
+                        // Free camera: the wheel scales the flight speed
+                        // (`0.5..=100` m/s).
+                        if let Some(fc) = st.free_cam.as_mut() {
+                            fc.speed_step(delta_y as f32);
+                            log::debug!("free-cam: speed {:.2} m/s", fc.speed);
+                        }
                         // Wheel notches are bindable inputs (`WheelUp` /
                         // `WheelDown` in `gwe-input`); feed them before the
                         // Lua UI scroll handling below.
@@ -3476,6 +3611,58 @@ mod tests {
         assert_eq!(s, ShadowSettings::default());
         assert_eq!(tonemap_settings(&cfg), TonemapSettings::default());
     }
+
+    #[test]
+    fn free_cam_flag_parses_and_rejects_play() {
+        // Off by default; `--free-cam` turns it on.
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.free_cam, "free camera is off by default");
+        assert!(!cfg.play);
+        let cfg = parse(&["--free-cam"]).expect("free-cam");
+        assert!(cfg.free_cam && !cfg.play);
+        assert!(cfg.camera.is_none(), "no start pose without --camera");
+        // Start pose comes from `--camera`.
+        let cfg =
+            parse(&["--free-cam", "--camera", "185.8,18.9,5,30,-15"]).expect("free-cam+camera");
+        assert!(cfg.free_cam);
+        assert_eq!(cfg.camera, Some([185.8, 18.9, 5.0, 30.0, -15.0]));
+        // Free camera and first-person play are mutually exclusive.
+        let err = parse(&["--play", "--free-cam"]).expect_err("--play + --free-cam must fail");
+        assert!(
+            err.contains("mutually exclusive") && err.contains("--free-cam"),
+            "{err}"
+        );
+        assert!(parse(&["--free-cam", "--play"]).is_err());
+        // The default orbit path is unchanged.
+        let cfg = parse(&["--camera", "1,2,3,0,0"]).expect("camera only");
+        assert!(!cfg.free_cam && !cfg.play);
+        // `--free-cam` is compatible with the world simulation.
+        let cfg = parse(&["--free-cam", "--sim"]).expect("free-cam + sim");
+        assert!(cfg.free_cam && cfg.sim);
+    }
+    #[test]
+    fn free_cam_start_pose_matches_camera_override() {
+        // `--free-cam --camera P` must set the views exactly like the orbit
+        // path plus the `--camera` override (same position / direction / fov /
+        // near / far), so the rendered image matches.
+        let pose = [185.8f32, 18.9, 5.0, 30.0, -15.0];
+        let mut orbit_views = gwe_render::view::default_views((128, 72));
+        animate_default_views(&mut orbit_views, 0.0);
+        apply_camera_override(&mut orbit_views, Some(pose));
+        let mut fc_views = gwe_render::view::default_views((128, 72));
+        animate_default_views(&mut fc_views, 0.0);
+        let fc = free_cam::FreeCam::from_camera_pose(pose);
+        fc.apply(&mut fc_views);
+        for (a, b) in orbit_views.iter().zip(fc_views.iter()) {
+            assert_eq!(a.camera.position, b.camera.position, "{}", a.name);
+            assert_eq!(a.camera.target, b.camera.target, "{}", a.name);
+            assert_eq!(a.camera.up, b.camera.up, "{}", a.name);
+            assert_eq!(a.camera.fov_y_deg, b.camera.fov_y_deg, "{}", a.name);
+            assert_eq!(a.camera.near, b.camera.near, "{}", a.name);
+            assert_eq!(a.camera.far, b.camera.far, "{}", a.name);
+        }
+    }
+
 
     #[test]
     fn portal_shadow_and_tonemap_flags_parse() {

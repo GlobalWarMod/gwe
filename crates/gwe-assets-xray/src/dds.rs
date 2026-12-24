@@ -1080,7 +1080,8 @@ impl DdsFile {
 /// a 3x2 2D atlas (see [`DdsCubeAtlas`]).
 ///
 /// Fails for non-cube files, uncompressed formats, faces not aligned to the
-/// 4x4 block grid or a truncated payload.
+/// 4x4 block grid, mip-mapped cube maps (`mip_levels > 1`: the per-face mip
+/// chains would shift the face stride) or a truncated payload.
 pub fn dds_cube_atlas(bytes: &[u8]) -> XrayResult<DdsCubeAtlas> {
     let dds = DdsFile::parse_header(bytes)?;
     let info = dds.cube_info().ok_or_else(|| {
@@ -1092,6 +1093,19 @@ pub fn dds_cube_atlas(bytes: &[u8]) -> XrayResult<DdsCubeAtlas> {
             ),
         )
     })?;
+    if info.mip_levels != 1 {
+        // DDS stores a full mip chain per cube face, so the face stride would
+        // not be `face_bytes`: faces 1..5 would be read out of the mip tails
+        // of face 0. All shipped sky cubes are base-level only; refuse the
+        // rest (the caller keeps its procedural gradient fallback).
+        return Err(XrayError::invalid(
+            "dds cubemap",
+            format!(
+                "cube map has {} mip levels; only a base-level cube map can be packed into the 3x2 face atlas",
+                info.mip_levels
+            ),
+        ));
+    }
     let face = info.face_size;
     if face % 4 != 0 {
         return Err(XrayError::invalid(
@@ -1217,5 +1231,27 @@ mod cube_tests {
         truncated.truncate(truncated.len() - 8);
         assert!(dds_cube_atlas(&truncated).is_err());
         assert!(dds_cube_atlas(b"not a dds").is_err());
+    }
+
+    #[test]
+    fn cube_atlas_rejects_mip_mapped_cubes() {
+        // A cube map with a mip chain packs each face's chain back to back, so
+        // the face stride is not `face_bytes`: `dds_cube_atlas` must refuse it
+        // instead of reading faces 1..5 out of the mip tails.
+        let mut mipped = dxt1_cube(8);
+        // 8x8 face: full chain 8x8 -> 4x4 -> 2x2 -> 1x1 (4 levels) + the flag.
+        mipped[28..32].copy_from_slice(&4u32.to_le_bytes());
+        let flags = u32::from_le_bytes([mipped[8], mipped[9], mipped[10], mipped[11]]);
+        mipped[8..12].copy_from_slice(&(flags | 0x20000).to_le_bytes());
+        // Pad the payload so the failure is the mip check, not a truncated file.
+        mipped.extend(std::iter::repeat(0u8).take(4096));
+        let err = dds_cube_atlas(&mipped).expect_err("mip-mapped cube must be rejected");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("mip levels"),
+            "expected the mip-level diagnostic, got: {msg}"
+        );
+        // The base-level-only cube of the same size still packs.
+        assert!(dds_cube_atlas(&dxt1_cube(8)).is_ok());
     }
 }

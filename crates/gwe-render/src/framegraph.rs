@@ -52,6 +52,13 @@ pub struct PassNode<P> {
     /// as `color` plus `G1`/`G2` here). Empty for single-target passes.
     pub extra_colors: Vec<PassAttachment>,
     pub depth: Option<PassAttachment>,
+    /// `true` when the pass writes into its depth attachment (depth-test +
+    /// depth-write pipelines: shadow cascades, GBuffer, forward scene).
+    /// `false` marks a read-only depth attachment (depth test only: sky,
+    /// transparent world, water surface) — such a pass reads depth but does
+    /// not write it, so it creates no WAR edge against the pass that wrote
+    /// the depth. Ignored when `depth` is `None`.
+    pub depth_write: bool,
     /// Extra resources read (create RAW/WAR dependencies).
     pub reads: Vec<ResourceId>,
     /// Extra resources written (create RAW/WAW/WAR dependencies).
@@ -143,7 +150,10 @@ impl<P> FrameGraph<P> {
         pass.writes.iter().any(|r| *r == rid)
             || pass.color.as_ref().is_some_and(|a| a.resource == rid)
             || pass.extra_colors.iter().any(|a| a.resource == rid)
-            || pass.depth.as_ref().is_some_and(|a| a.resource == rid)
+            // A read-only depth attachment (depth test only) is a read, not a
+            // write: counting it as a write would add a WAR edge back to the
+            // pass that produced the depth (Lighting -> Sky / Transparent).
+            || (pass.depth_write && pass.depth.as_ref().is_some_and(|a| a.resource == rid))
     }
 
     fn pass_resources(&self, pass: &PassNode<P>) -> Vec<ResourceId> {
@@ -336,6 +346,7 @@ mod tests {
             color: Some(attachment(color, AttachmentLoad::ClearColor([0.0; 4]))),
             extra_colors: vec![],
             depth: Some(attachment(depth, AttachmentLoad::ClearDepth(1.0))),
+            depth_write: true,
             reads: vec![],
             writes: vec![color, depth],
             payload: 1,
@@ -345,6 +356,7 @@ mod tests {
             color: Some(attachment(color, AttachmentLoad::Load)),
             extra_colors: vec![],
             depth: None,
+            depth_write: false,
             reads: vec![],
             writes: vec![color],
             payload: 2,
@@ -367,6 +379,7 @@ mod tests {
             color: None,
             extra_colors: vec![],
             depth: None,
+            depth_write: false,
             reads: vec![tex],
             writes: vec![],
             payload: 2,
@@ -376,6 +389,7 @@ mod tests {
             color: Some(attachment(tex, AttachmentLoad::ClearColor([0.0; 4]))),
             extra_colors: vec![],
             depth: None,
+            depth_write: false,
             reads: vec![],
             writes: vec![tex],
             payload: 1,
@@ -383,6 +397,214 @@ mod tests {
         let sched = fg.schedule();
         assert_eq!(sched.order, vec![1, 0]);
         assert_eq!(sched.lifetimes[tex.0 as usize], Some((0, 1)));
+    }
+
+    struct DeferredIds {
+        depth: ResourceId,
+        color: ResourceId,
+        g0: ResourceId,
+        g1: ResourceId,
+        g2: ResourceId,
+        copy: ResourceId,
+        ldr: ResourceId,
+    }
+
+    fn deferred_ids(fg: &mut FrameGraph<&'static str>) -> DeferredIds {
+        DeferredIds {
+            depth: fg.create_depth_target(64, 64, Format::Depth32Float),
+            color: fg.import_texture(TextureView::new(0u32)),
+            g0: fg.import_texture(TextureView::new(1u32)),
+            g1: fg.import_texture(TextureView::new(2u32)),
+            g2: fg.import_texture(TextureView::new(3u32)),
+            copy: fg.import_texture(TextureView::new(4u32)),
+            ldr: fg.import_texture(TextureView::new(5u32)),
+        }
+    }
+
+    fn push_gbuffer(fg: &mut FrameGraph<&'static str>, ids: &DeferredIds) {
+        let att = |resource, load| PassAttachment {
+            resource,
+            load,
+            store: PassStore::Store,
+        };
+        fg.add_pass(PassNode {
+            name: "gbuffer".to_string(),
+            color: Some(att(ids.g0, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![
+                att(ids.g1, AttachmentLoad::ClearColor([0.0; 4])),
+                att(ids.g2, AttachmentLoad::ClearColor([0.0; 4])),
+            ],
+            depth: Some(att(ids.depth, AttachmentLoad::ClearDepth(1.0))),
+            depth_write: true,
+            reads: vec![],
+            writes: vec![ids.g0, ids.g1, ids.g2, ids.depth],
+            payload: "gbuffer",
+        });
+    }
+
+    fn push_lighting(fg: &mut FrameGraph<&'static str>, ids: &DeferredIds) {
+        fg.add_pass(PassNode {
+            name: "lighting".to_string(),
+            color: Some(attachment(ids.color, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![ids.g0, ids.g1, ids.g2, ids.depth],
+            writes: vec![ids.color],
+            payload: "lighting",
+        });
+    }
+
+    /// Deferred-lite view graph of `encode_view`: GBuffer (MRT + depth
+    /// write) -> Lighting (reads the G-buffer and the depth) -> Sky (colour
+    /// load + read-only depth test) -> WaterDepth -> Transparent (colour load
+    /// + read-only depth test) -> Composite. `lighting_first` declares the
+    /// lighting pass before the G-buffer pass to prove the order comes from
+    /// the graph and not from the declaration-order fallback.
+    fn deferred_view_graph(lighting_first: bool) -> FrameGraph<&'static str> {
+        let mut fg: FrameGraph<&'static str> = FrameGraph::new("deferred-view");
+        let ids = deferred_ids(&mut fg);
+        if lighting_first {
+            push_lighting(&mut fg, &ids);
+            push_gbuffer(&mut fg, &ids);
+        } else {
+            push_gbuffer(&mut fg, &ids);
+            push_lighting(&mut fg, &ids);
+        }
+        // Sky: colour load + depth test only (`depth_write: false`, depth not
+        // in `writes`), so it reads depth without a WAR edge back to Lighting.
+        fg.add_pass(PassNode {
+            name: "sky".to_string(),
+            color: Some(attachment(ids.color, AttachmentLoad::Load)),
+            extra_colors: vec![],
+            depth: Some(attachment(ids.depth, AttachmentLoad::Load)),
+            depth_write: false,
+            reads: vec![],
+            writes: vec![ids.color],
+            payload: "sky",
+        });
+        fg.add_pass(PassNode {
+            name: "water-depth".to_string(),
+            color: Some(attachment(ids.copy, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![],
+            writes: vec![ids.copy],
+            payload: "water-depth",
+        });
+        fg.add_pass(PassNode {
+            name: "transparent".to_string(),
+            color: Some(attachment(ids.color, AttachmentLoad::Load)),
+            extra_colors: vec![],
+            depth: Some(PassAttachment {
+                resource: ids.depth,
+                load: AttachmentLoad::Load,
+                store: PassStore::Discard,
+            }),
+            depth_write: false,
+            reads: vec![],
+            writes: vec![ids.color],
+            payload: "transparent",
+        });
+        fg.add_pass(PassNode {
+            name: "composite".to_string(),
+            color: Some(attachment(ids.ldr, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![ids.color],
+            writes: vec![ids.ldr],
+            payload: "composite",
+        });
+        fg
+    }
+
+    fn pass_names(fg: &FrameGraph<&'static str>, order: &[usize]) -> Vec<&'static str> {
+        order.iter().map(|&i| fg.passes()[i].payload).collect()
+    }
+
+    #[test]
+    fn deferred_graph_schedules_without_cycle() {
+        const ORDER: [&str; 6] = [
+            "gbuffer",
+            "lighting",
+            "sky",
+            "water-depth",
+            "transparent",
+            "composite",
+        ];
+        let fg = deferred_view_graph(false);
+        let sched = fg.schedule();
+        assert_eq!(sched.order.len(), ORDER.len(), "no fallback to declaration order");
+        assert_eq!(pass_names(&fg, &sched.order), ORDER);
+        // Swapped declaration: Lighting and GBuffer are declared the other way
+        // round, the RAW G-buffer / depth edges must flip them back.
+        let fg = deferred_view_graph(true);
+        let sched = fg.schedule();
+        assert_eq!(sched.order.len(), ORDER.len(), "deferred-lite cycle");
+        assert_eq!(pass_names(&fg, &sched.order), ORDER);
+    }
+
+    #[test]
+    fn forward_water_graph_schedules_without_cycle() {
+        let mut fg: FrameGraph<&'static str> = FrameGraph::new("forward");
+        let depth = fg.create_depth_target(64, 64, Format::Depth32Float);
+        let color = fg.import_texture(TextureView::new(0u32));
+        let copy = fg.import_texture(TextureView::new(1u32));
+        let ldr = fg.import_texture(TextureView::new(2u32));
+        // Scene: colour clear + depth write (`high` water keeps the depth).
+        fg.add_pass(PassNode {
+            name: "scene".to_string(),
+            color: Some(attachment(color, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: Some(attachment(depth, AttachmentLoad::ClearDepth(1.0))),
+            depth_write: true,
+            reads: vec![],
+            writes: vec![color, depth],
+            payload: "scene",
+        });
+        fg.add_pass(PassNode {
+            name: "water-depth".to_string(),
+            color: Some(attachment(copy, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![],
+            writes: vec![copy],
+            payload: "water-depth",
+        });
+        // Water surface: loads colour, depth test only (`depth_write: false`).
+        fg.add_pass(PassNode {
+            name: "water".to_string(),
+            color: Some(attachment(color, AttachmentLoad::Load)),
+            extra_colors: vec![],
+            depth: Some(PassAttachment {
+                resource: depth,
+                load: AttachmentLoad::Load,
+                store: PassStore::Discard,
+            }),
+            depth_write: false,
+            reads: vec![],
+            writes: vec![color],
+            payload: "water",
+        });
+        fg.add_pass(PassNode {
+            name: "composite".to_string(),
+            color: Some(attachment(ldr, AttachmentLoad::ClearColor([0.0; 4]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![color],
+            writes: vec![ldr],
+            payload: "composite",
+        });
+        let sched = fg.schedule();
+        assert_eq!(sched.order.len(), 4, "forward water cycle");
+        assert_eq!(
+            pass_names(&fg, &sched.order),
+            ["scene", "water-depth", "water", "composite"]
+        );
     }
 
     #[test]

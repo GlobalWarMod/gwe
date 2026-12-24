@@ -218,6 +218,12 @@ impl AppInput {
         self.actions.just_pressed_any(actions)
     }
 
+    /// `true` while `action` is held down (not an edge): the free camera
+    /// reads `Jump` / `Crouch` as up / down and `Sprint` as the boost.
+    pub fn held(&self, action: ActionId) -> bool {
+        self.actions.held(action)
+    }
+
     /// `gwe-ui` key press/release edges of the current frame, in action
     /// order (input events arrive in order, so sending them in sequence keeps
     /// the chronological order of presses before releases of the same key).

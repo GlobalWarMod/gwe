@@ -960,7 +960,19 @@ fn sky_cube_uv(dir: vec3<f32>) -> vec2<f32> {
             uv = vec2<f32>(-dir.x, -dir.y) / a.z;
         }
     }
-    let fuv = uv * 0.5 + vec2<f32>(0.5, 0.5);
+    let fuv_raw = uv * 0.5 + vec2<f32>(0.5, 0.5);
+    // The faces are packed back to back in a 3x2 atlas without a gutter, so
+    // the UV is inset by half a texel of the face cell: bilinear taps at the
+    // face border then stay inside the face instead of bleeding the
+    // neighbouring face (shimmering seams in the sky and in the water
+    // reflections). `sky_tex` is the 3x2 atlas: width / 3 = face texels.
+    let face_px = max(f32(textureDimensions(sky_tex).x) / 3.0, 1.0);
+    let half_texel = 0.5 / face_px;
+    let fuv = clamp(
+        fuv_raw,
+        vec2<f32>(half_texel, half_texel),
+        vec2<f32>(1.0 - half_texel, 1.0 - half_texel),
+    );
     let col = f32(face % 3);
     let row = f32(face / 3);
     return vec2<f32>((col + fuv.x) / 3.0, (row + fuv.y) / 2.0);
@@ -2230,5 +2242,47 @@ mod tests {
             assert!(src.contains(needle), "rain shader missing {needle}");
         }
         assert!(!src.contains("fog_color_rgb"));
+    }
+
+    #[test]
+    fn wave20b_sky_cube_uv_insets_face_borders() {
+        // The 3x2 face atlas is packed without a gutter: the face-local UV
+        // must be inset by half a texel, otherwise the bilinear taps at the
+        // face border blend the neighbouring face (visible seams).
+        for src in [sky_wgsl(true), sky_wgsl(false), water_wgsl(true), water_wgsl(false)] {
+            assert!(
+                !src.contains("let fuv = uv * 0.5 + vec2<f32>(0.5, 0.5);"),
+                "un-inset face UV left in the shader"
+            );
+            assert!(src.contains("let fuv_raw = uv * 0.5 + vec2<f32>(0.5, 0.5);"));
+            assert!(src.contains("let face_px = max(f32(textureDimensions(sky_tex).x) / 3.0, 1.0);"));
+            assert!(src.contains("let half_texel = 0.5 / face_px;"));
+            assert!(src.contains("vec2<f32>(half_texel, half_texel),"));
+            assert!(src.contains("vec2<f32>(1.0 - half_texel, 1.0 - half_texel),"));
+        }
+        // Boundary check of the formula for every face: face-local UV 0 and 1
+        // still map inside the face texel range (`0.5 .. face_px - 0.5`).
+        let face_px = 512.0f32;
+        let half_texel = 0.5 / face_px;
+        for face in 0..6u32 {
+            let (col, row) = ((face % 3) as f32, (face / 3) as f32);
+            for fuv in [0.0f32, 0.5, 1.0] {
+                let inset = fuv.clamp(half_texel, 1.0 - half_texel);
+                // Clamped border UVs stay at least half a texel inside the cell.
+                assert!(inset >= half_texel - 1e-6 && inset <= 1.0 - half_texel + 1e-6);
+                let atlas_u = (col + inset) / 3.0;
+                let atlas_v = (row + inset) / 2.0;
+                let px = atlas_u * face_px * 3.0;
+                let py = atlas_v * face_px * 2.0;
+                assert!(
+                    px >= col * face_px + 0.5 - 1e-3 && px <= (col + 1.0) * face_px - 0.5 + 1e-3,
+                    "face {face} fuv {fuv}: u {px} outside the cell"
+                );
+                assert!(
+                    py >= row * face_px + 0.5 - 1e-3 && py <= (row + 1.0) * face_px - 0.5 + 1e-3,
+                    "face {face} fuv {fuv}: v {py} outside the cell"
+                );
+            }
+        }
     }
 }

@@ -741,13 +741,22 @@ struct SkyGpu {
     clouds_texture: Option<TextureResource>,
 }
 
-/// GPU side of the rain layer (wave 20B): reusable vertex buffer of
-/// [`RAIN_MAX_QUADS`] quads, one index buffer, the streak texture and the
-/// per-view uniforms (`RainUniform`: view_proj + params).
+/// GPU side of the rain layer (wave 20B): one reusable vertex buffer of
+/// [`RAIN_MAX_QUADS`] quads per view (each view's streak cloud is built
+/// around that view's own camera), one index buffer, the streak texture plus
+/// the built-in procedural fallback, and the per-view uniforms
+/// (`RainUniform`: view_proj + params).
 struct RainGpu {
-    vb: Buffer,
+    /// Per-view vertex buffers (`views[vi]` owns `vbs[vi]`).
+    vbs: Vec<Buffer>,
     ib: Buffer,
+    /// Streak texture currently bound in `bind_groups`.
     texture: TextureResource,
+    /// Built-in procedural streak texture restored by
+    /// `set_rain_texture(None)`.
+    fallback: TextureResource,
+    /// `true` while `texture` is an app-supplied texture (not `fallback`).
+    custom_texture: bool,
     uniforms: Vec<Buffer>,
     bind_groups: Vec<BindGroup>,
     /// CPU staging reused every frame (no per-frame allocation).
@@ -2501,16 +2510,11 @@ impl Renderer {
         })?;
 
         // --- rain streak resources (wave 20B) --------------------------------
-        // One reusable vertex buffer of RAIN_MAX_QUADS quads (4 vertices, 36
-        // bytes each), a static index buffer (0,1,2, 2,1,3 per quad) and a
-        // procedural 8x32 streak texture used until the app supplies
-        // `fx\fx_rain`.
+        // One reusable vertex buffer per view of RAIN_MAX_QUADS quads (4
+        // vertices, 36 bytes each) — allocated in the per-view loop below —
+        // a static index buffer (0,1,2, 2,1,3 per quad) and a procedural 8x32
+        // streak texture used until the app supplies `fx\fx_rain`.
         let rain_vb_bytes = (RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize) as u64;
-        let rain_vb = device.create_buffer(&BufferDesc::new(
-            "rain-vb",
-            rain_vb_bytes,
-            BufferUsage::VERTEX | BufferUsage::COPY_DST,
-        ))?;
         let rain_ib_bytes = (RAIN_MAX_QUADS * 6 * 4) as u64;
         let rain_ib = device.create_buffer(&BufferDesc::new(
             "rain-ib",
@@ -2854,10 +2858,19 @@ impl Renderer {
             clouds_texture: None,
         };
 
-        // --- rain per-view uniforms + bind groups (wave 20B) -----------------
+        // --- rain per-view buffers, uniforms + bind groups (wave 20B) --------
+        let mut rain_vbs = Vec::with_capacity(views.len());
         let mut rain_uniforms = Vec::with_capacity(views.len());
         let mut rain_bind_groups = Vec::with_capacity(views.len());
         for vi in 0..views.len() {
+            // One vertex buffer per view: each view's streak cloud is spawned
+            // around that view's own camera (see `prepare_frame_weather`).
+            let rain_vb = device.create_buffer(&BufferDesc::new(
+                &format!("rain-vb-{vi}"),
+                rain_vb_bytes,
+                BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            ))?;
+            rain_vbs.push(rain_vb);
             let uniform = device.create_buffer(&BufferDesc::new(
                 &format!("rain-uniform-{vi}"),
                 RAIN_UNIFORM_BYTES,
@@ -2898,9 +2911,11 @@ impl Renderer {
             rain_bind_groups.push(bind_group);
         }
         let rain_gpu = RainGpu {
-            vb: rain_vb,
+            vbs: rain_vbs,
             ib: rain_ib,
-            texture: rain_streak_tex,
+            texture: rain_streak_tex.clone(),
+            fallback: rain_streak_tex,
+            custom_texture: false,
             uniforms: rain_uniforms,
             bind_groups: rain_bind_groups,
             staging: Vec::new(),
@@ -4856,48 +4871,66 @@ impl Renderer {
         self.rain
     }
 
-    /// Sets the rain streak texture (`fx\fx_rain`); `None` restores the
-    /// built-in procedural streak fallback.
+    /// Sets the rain streak texture (`fx\fx_rain`); `None` (or an invalid
+    /// texture) restores the built-in procedural streak fallback, rebuilding
+    /// the per-view bind groups like [`Renderer::set_water_normal`].
     pub fn set_rain_texture(&mut self, texture: Option<&WorldTexture>) -> Result<(), RhiError> {
-        if let Some(t) = texture.filter(|t| t.is_valid()) {
-            let tex = upload_world_texture(&*self.device, "rain-streak", t)?;
-            for (vi, uniform) in self.rain_gpu.uniforms.iter().enumerate() {
-                let bg = self.device.create_bind_group(&BindGroupDesc {
-                    label: format!("rain-bg-{vi}"),
-                    layout: self.rain_layout.clone(),
-                    entries: vec![
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: BindingResource::UniformBuffer {
-                                buffer: uniform.clone(),
-                                offset: 0,
-                                size: RAIN_UNIFORM_BYTES,
-                            },
+        let (tex, custom) = match texture {
+            Some(t) if t.is_valid() => (
+                upload_world_texture(&*self.device, "rain-streak", t)?,
+                true,
+            ),
+            _ => (self.rain_gpu.fallback.clone(), false),
+        };
+        self.rebuild_rain_bind_groups(tex)?;
+        self.rain_gpu.custom_texture = custom;
+        Ok(())
+    }
+
+    /// `true` while the rain layer draws the built-in procedural streak
+    /// texture (no `fx_rain` bound, or `set_rain_texture(None)` restored it).
+    pub fn rain_texture_is_fallback(&self) -> bool {
+        !self.rain_gpu.custom_texture
+    }
+
+    /// Rebinds the rain streak texture on the per-view rain bind groups.
+    fn rebuild_rain_bind_groups(&mut self, tex: TextureResource) -> Result<(), RhiError> {
+        for (vi, uniform) in self.rain_gpu.uniforms.iter().enumerate() {
+            let bg = self.device.create_bind_group(&BindGroupDesc {
+                label: format!("rain-bg-{vi}"),
+                layout: self.rain_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: RAIN_UNIFORM_BYTES,
                         },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Texture(tex.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Sampler(self.world_lmap_sampler.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
                         },
-                        BindGroupEntry {
-                            binding: 2,
-                            resource: BindingResource::Sampler(self.world_lmap_sampler.clone()),
-                        },
-                        BindGroupEntry {
-                            binding: 3,
-                            resource: BindingResource::UniformBuffer {
-                                buffer: self.env_buffer.clone(),
-                                offset: 0,
-                                size: ENV_UNIFORM_BYTES,
-                            },
-                        },
-                    ],
-                })?;
-                if let Some(slot) = self.rain_gpu.bind_groups.get_mut(vi) {
-                    *slot = bg;
-                }
+                    },
+                ],
+            })?;
+            if let Some(slot) = self.rain_gpu.bind_groups.get_mut(vi) {
+                *slot = bg;
             }
-            self.rain_gpu.texture = tex;
         }
+        self.rain_gpu.texture = tex;
         Ok(())
     }
 
@@ -4979,25 +5012,32 @@ impl Renderer {
         } else {
             0
         };
+        let max_bytes = RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
+        let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         let rg = &mut self.rain_gpu;
         rg.quads = quads;
         if quads == 0 {
             return;
         }
-        let cam = self
-            .views
-            .first()
-            .map(|v| v.camera.position.to_array())
-            .unwrap_or([0.0, 0.0, 0.0]);
-        build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
-        rg.staging_bytes.clear();
-        rg.staging_bytes.reserve(rg.staging.len() * 4);
-        for v in &rg.staging {
-            rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+        // One streak cloud per view: every view builds its own vertices
+        // around its own camera (`encode_view` draws `vbs[view_index]`), so
+        // ScopeLens / RearView get rain inside their frustum. For the single
+        // Primary view this is the same cloud as before.
+        for vi in 0..view_count {
+            let cam = self
+                .views
+                .get(vi)
+                .map(|v| v.camera.position.to_array())
+                .unwrap_or([0.0, 0.0, 0.0]);
+            build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
+            rg.staging_bytes.clear();
+            rg.staging_bytes.reserve(rg.staging.len() * 4);
+            for v in &rg.staging {
+                rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let len = rg.staging_bytes.len().min(max_bytes);
+            self.device.write_buffer(&rg.vbs[vi], 0, &rg.staging_bytes[..len]);
         }
-        let max_bytes = RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
-        let len = rg.staging_bytes.len().min(max_bytes);
-        self.device.write_buffer(&rg.vb, 0, &rg.staging_bytes[..len]);
     }
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
@@ -6003,6 +6043,7 @@ impl Renderer {
                 }),
                 extra_colors: Vec::new(),
                 depth: None,
+                depth_write: false,
                 reads: Vec::new(),
                 writes: vec![dst],
                 payload: ViewPass::Present { format },
@@ -6389,6 +6430,7 @@ impl Renderer {
                             load: AttachmentLoad::ClearDepth(1.0),
                             store: PassStore::Store,
                         }),
+                        depth_write: true,
                         reads: Vec::new(),
                         writes: vec![id],
                         payload: ViewPass::Shadow {
@@ -6430,6 +6472,7 @@ impl Renderer {
                     load: AttachmentLoad::ClearDepth(1.0),
                     store: PassStore::Store,
                 }),
+                depth_write: true,
                 reads: Vec::new(),
                 writes: vec![g0, g1, g2, depth],
                 payload: ViewPass::GBuffer { view_index },
@@ -6447,6 +6490,7 @@ impl Renderer {
                 }),
                 extra_colors: Vec::new(),
                 depth: None,
+                depth_write: false,
                 reads: lighting_reads,
                 writes: vec![color],
                 payload: ViewPass::Lighting { view_index },
@@ -6465,17 +6509,19 @@ impl Renderer {
                     load: AttachmentLoad::Load,
                     store: PassStore::Store,
                 }),
+                depth_write: false,
                 reads: Vec::new(),
-                writes: vec![color, depth],
+                writes: vec![color],
                 payload: ViewPass::Sky { view_index },
             });
             // 3b. `high` water: linear scene-depth copy (`R32Float`), the
             //     water shader reads it for the depth-based absorption /
             //     shoreline fade / foam (depth itself cannot be sampled
             //     while attached to the Transparent pass). No `reads` entry:
-            //     a depth read would create a WAR cycle with the Transparent
-            //     pass; the deterministic schedule (smallest declaration
-            //     index first) keeps it right before Transparent.
+            //     the full-screen copy is declared right after the passes that
+            //     produce its source depth, so the deterministic schedule
+            //     (smallest declaration index first) keeps it right before
+            //     Transparent, which consumes the copy texture.
             if let (true, Some(copy_id)) = (water_high, water_depth_copy) {
                 fg.add_pass(PassNode {
                     name: format!("{}-water-depth", view.name),
@@ -6486,6 +6532,7 @@ impl Renderer {
                     }),
                     extra_colors: Vec::new(),
                     depth: None,
+                    depth_write: false,
                     reads: Vec::new(),
                     writes: vec![copy_id],
                     payload: ViewPass::WaterDepth { view_index },
@@ -6507,8 +6554,9 @@ impl Renderer {
                     load: AttachmentLoad::Load,
                     store: PassStore::Discard,
                 }),
+                depth_write: false,
                 reads: Vec::new(),
-                writes: vec![color, depth],
+                writes: vec![color],
                 payload: ViewPass::Transparent { view_index },
             });
         } else {
@@ -6531,6 +6579,7 @@ impl Renderer {
                         PassStore::Discard
                     },
                 }),
+                depth_write: true,
                 reads: shadow_ids,
                 writes: vec![color, depth],
                 payload: ViewPass::Scene { view_index },
@@ -6546,6 +6595,7 @@ impl Renderer {
                     }),
                     extra_colors: Vec::new(),
                     depth: None,
+                    depth_write: false,
                     reads: Vec::new(),
                     writes: vec![copy_id],
                     payload: ViewPass::WaterDepth { view_index },
@@ -6565,8 +6615,9 @@ impl Renderer {
                         load: AttachmentLoad::Load,
                         store: PassStore::Discard,
                     }),
+                    depth_write: false,
                     reads: Vec::new(),
-                    writes: vec![color, depth],
+                    writes: vec![color],
                     payload: ViewPass::Water { view_index },
                 });
             }
@@ -6593,6 +6644,7 @@ impl Renderer {
                 }),
                 extra_colors: Vec::new(),
                 depth: None,
+                depth_write: false,
                 reads: vec![color],
                 writes: vec![ldr],
                 payload: ViewPass::Composite {
@@ -6610,6 +6662,7 @@ impl Renderer {
                     }),
                     extra_colors: Vec::new(),
                     depth: None,
+                    depth_write: false,
                     reads: Vec::new(),
                     writes: vec![ldr],
                     payload: ViewPass::Ui {
@@ -7535,9 +7588,14 @@ impl Renderer {
         let Some(bg) = self.rain_gpu.bind_groups.get(view_index) else {
             return;
         };
+        // Per-view vertex buffer: the streak cloud is built around this view's
+        // own camera, so ScopeLens / RearView draw rain where their rays are.
+        let Some(vb) = self.rain_gpu.vbs.get(view_index) else {
+            return;
+        };
         pe.set_pipeline(&self.rain_pipeline);
         pe.set_bind_group(0, bg, &[]);
-        pe.set_vertex_buffer(0, &self.rain_gpu.vb, 0);
+        pe.set_vertex_buffer(0, vb, 0);
         pe.set_index_buffer(&self.rain_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
     }
@@ -9290,6 +9348,98 @@ mod tests {
         let high_fwd_again = render_bytes(&mut r, &device, 2);
         assert!(changed_pixels(&high_def, &high_fwd_again) > 0);
         assert!(changed_pixels(&xray, &high_fwd_again) > 100);
+    }
+
+    #[test]
+    fn wave20b_rain_texture_none_restores_procedural_fallback() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        assert!(r.rain_texture_is_fallback(), "procedural streak texture by default");
+        let wet = RainSettings {
+            enabled: true,
+            density: 0.85,
+            color: [1.0, 1.0, 1.0],
+            wind_velocity: 20.0,
+            wind_direction: 0.0,
+        };
+        r.set_rain(wet);
+        r.set_time(1.5);
+        let fallback_img = render_bytes(&mut r, &device, 2);
+        // A real (opaque white) streak texture replaces the fallback.
+        let custom = WorldTexture::rgba8(8, 32, [255u8; 8 * 32 * 4].to_vec());
+        r.set_rain_texture(Some(&custom)).expect("custom rain texture");
+        assert!(!r.rain_texture_is_fallback(), "custom streak texture bound");
+        let custom_img = render_bytes(&mut r, &device, 2);
+        assert!(
+            changed_pixels(&fallback_img, &custom_img) > 0,
+            "a bound streak texture must change the rain layer"
+        );
+        // `None` restores the built-in procedural fallback (bind groups rebuilt).
+        r.set_rain_texture(None).expect("restore fallback");
+        assert!(r.rain_texture_is_fallback(), "None restores the procedural fallback");
+        let restored = render_bytes(&mut r, &device, 2);
+        assert_eq!(
+            restored, fallback_img,
+            "the restored fallback must render exactly like the default rain layer"
+        );
+        // An invalid texture is treated like `None` (fallback), never a no-op.
+        r.set_rain_texture(Some(&custom)).expect("custom again");
+        assert!(!r.rain_texture_is_fallback());
+        let broken = WorldTexture::rgba8(0, 0, Vec::new());
+        r.set_rain_texture(Some(&broken)).expect("invalid -> fallback");
+        assert!(r.rain_texture_is_fallback(), "invalid texture falls back");
+        assert_eq!(render_bytes(&mut r, &device, 2), fallback_img);
+    }
+
+    #[test]
+    fn wave20b_rain_is_built_for_every_view() {
+        let _gpu = gpu_test_lock();
+        let wet = RainSettings {
+            enabled: true,
+            density: 0.85,
+            color: [1.0, 1.0, 1.0],
+            wind_velocity: 20.0,
+            wind_direction: 0.0,
+        };
+        // Renders `frames` frames and reads the colour target of view `vi`.
+        fn read_view(r: &mut Renderer, device: &Arc<dyn Device>, vi: usize, frames: u32) -> Vec<u8> {
+            for _ in 0..frames {
+                r.frame(None).expect("frame");
+                device.poll(false);
+            }
+            device.poll(true);
+            let data = device
+                .read_texture(r.view_targets[vi].texture.texture())
+                .expect("read view target")
+                .data;
+            assert!(!data.is_empty(), "empty readback of view {vi}");
+            data
+        }
+        // ScopeLens and RearView look from their own cameras: each gets its
+        // own rain streak cloud, so rain is visible in both view images.
+        for vi in [1usize, 2usize] {
+            let Some((dev_dry, mut dry)) = test_renderer() else {
+                return;
+            };
+            assert_eq!(dry.rain_gpu.vbs.len(), dry.views().len(), "one rain VB per view");
+            dry.set_time(1.5);
+            let dry_img = read_view(&mut dry, &dev_dry, vi, 2);
+            let Some((dev_wet, mut wet_r)) = test_renderer() else {
+                return;
+            };
+            wet_r.set_rain(wet);
+            wet_r.set_time(1.5);
+            let wet_img = read_view(&mut wet_r, &dev_wet, vi, 2);
+            assert_eq!(wet_img.len(), dry_img.len());
+            let changed = wet_img.iter().zip(dry_img.iter()).filter(|(a, b)| a != b).count();
+            assert!(
+                changed > 0,
+                "rain must draw in view {vi} ({})",
+                wet_r.views()[vi].name
+            );
+        }
     }
 
 }

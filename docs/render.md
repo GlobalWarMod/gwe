@@ -37,6 +37,13 @@ GPU-таймеров на вид). Виды по умолчанию (`view.rs`):
   `r2_tonemap on`).
 * **Очистка**: `CLEAR_BG = (0.045, 0.06, 0.09)` (8-бит `(12, 15, 23)`), этот же цвет
   возвращает lighting-пасс для пикселей без геометрии.
+* **FrameGraph: read-only depth.** Пасс, который только тестирует по depth-attachment (Sky,
+  Transparent, Water; `PassNode::depth_write = false`), не считается писателем глубины: иначе
+  Lighting (читает G-буфер + depth) и Sky/Transparent (читают цвет + depth) давали бы RAW+WAR,
+  граф уходил бы в fallback на порядок объявления с `warn` на каждый вид каждый кадр. Depth в
+  `writes` у таких пассов не указывается; графы deferred и forward планируются по зависимостям
+  без цикла (тесты `framegraph.rs`: `deferred_graph_schedules_without_cycle`,
+  `forward_water_graph_schedules_without_cycle`).
 * Завершение кадра — Present-блит (`Present/BlitPass`).
 
 ## 2. Forward-пайплайн (по умолчанию, `--no-deferred`)
@@ -287,7 +294,8 @@ ambient 0.30, без тонмапа) решено **не менять**: он д
 `--weather <name>` читает `gamedata/configs/weathers/<name>.ltx`. Секция выбирается по часу:
 `--weather-hour HH` (0..=23, по умолчанию 12 → `*_12`), иначе первая секция с ключами
 погоды. Читаются ключи: `sky_color`, `sky_texture`, `sky_rotation`, `clouds_texture`,
-`clouds_color` (5 чисел: rgb, w = прозрачность слоя, 5-е = множитель; эффективный цвет
+`clouds_color` (4 или 5 чисел: rgb, w = прозрачность слоя, опциональный 5-й = множитель,
+по умолчанию 1.0 — у `weather_surge.ltx` 4 значения; эффективный цвет
 `rgb * 0.5 * multiplier`), `clouds_rotation` (по умолчанию = `sky_rotation`), `far_plane`
 (лог/информ.), `fog_color`, `fog_density`, `fog_distance` (→ плотность тумана
 `fog_density / fog_distance` в `Environment`), `sun_color`, `sun_dir` (`[высота, азимут]`,
@@ -308,6 +316,13 @@ ambient 0.30, без тонмапа) решено **не менять**: он д
   (`gwe_assets_xray::dds_cube_atlas`, BC1..BC5, порядок фейсов `+X -X +Y -Y +Z -Z`), в
   шейдере выбор фейса по направлению луча, `pow(cube, 2.2) * sky_color`, поворот
   `sky_rotation`, слияние с горизонтом/землёй.
+* Кубокарта — без мипов: `dds_cube_atlas` отклоняет `mip_levels != 1` (в DDS у
+  каждого фейса своя цепочка мипов, stride фейса был бы неверным → мусор вместо честной
+  ошибки), вызывающий код пишет одну строку и остаётся на градиенте; все 20 текущих
+  `sky_*_cube.dds` — 512² BC1 без мипов. Атлас 3×2 без gutter, поэтому `sky_cube_uv` вдвигает
+  UV на полтексела внутрь ячейки (`clamp(fuv, 0.5/face_px, 1 − 0.5/face_px)`,
+  `face_px = textureDimensions(sky_tex).x / 3`) — билинейные тапы не затекают в соседний фейс
+  (швы неба и отражений воды).
 * **11 из 27 имён `sky_texture` в контенте отсутствуют** (`sky_1_cube`, `sky_11_cube`,
   `sky_21_cube`, `sky_yantar_cube`, `sky_black`, `sky_{3,8,17,18,19,20,21}_dx9_cube`) — для
   них фолбэк на процедурный градиент и одна строка в логе
@@ -418,6 +433,10 @@ CPU-квады в стиле `dxRainRender.cpp`/`Rain.cpp`: до 2500 квадо
 alpha-blend пассом: в forward — в Scene после неба, в deferred — в Transparent; +1 draw call
 на вид при `quads > 0`. `rain_density < eps` или `--no-rain` → 0 вершин, кадр без изменений
 (`--no-rain` vs rain: mean 1.39 LSB, 25.3% пикселей >2 LSB — доля дождя).
+Дождь строится на каждый вид отдельно (свой VB `rain-vbs[view]`, облако капель вокруг камеры
+этого вида: `ScopeLens`/`RearView` получают дождь в своём фрусте; для `Primary` это прежнее
+облако). `set_rain_texture(None)` (или невалидная текстура) пересобирает bind groups на
+встроенный процедурный штрих — как `set_water_normal(None)`.
 
 Отложено: брызги, молнии/гром (`thunderbolt.ltx`), линзовые флэйры (`flares.ltx`),
 `env_ambient.particles`, `level.ps_static`/`env_mod`/`fog_vol`, парсер `particles.xr`, снег
@@ -435,7 +454,7 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--screenshot <png>` | сохранить последний Primary-кадр и напечатать статистику пикселей |
 | `--headless` | offscreen-рендер без окна (детерминированный шаг 1/60 с для `--play`/`--sim`) |
 | `--no-vsync` | отключить вертикальную синхронизацию (оконный режим) |
-| `--fixed-time S` | заморозить часы анимации (камера/вода/облака/дождь) |
+| `--fixed-time S` | заморозить часы анимации (орбита и `--play`: облака/вода/дождь, `set_time`) |
 | `--profile off\|metrics\|tracy\|all` | режим профилирования (env `GWE_PROFILE`); `metrics` включает GPU-таймеры пассов |
 | `--metrics-out <json>` | записать метрики CPU/GPU в JSON |
 | `--npcs N` | декоративные скиннинг-NPC (по умолчанию 6) |
@@ -460,7 +479,8 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--clouds` / `--no-clouds` | слой облаков погоды (по умолчанию on) |
 | `--water` / `--no-water` | шейдер воды для `effects\water` (по умолчанию on) |
 | `--water <xray\|high>` (`--water-quality`, `--water-mode`) | режим воды: `xray` (по умолчанию, порт Wave 20B) / `high` (GWE water v2); голый `--water` = включить в текущем режиме; `low` = `xray` |
-| `--camera X,Y,Z,YAW,PITCH` | свободная камера для всех видов (метры / градусы, yaw 0 = +Z; после орбиты/игрока, `--play`/`--sim` не ломает) |
+| `--camera X,Y,Z,YAW,PITCH` | свободная камера для всех видов (метры / градусы, yaw 0 = +Z; после орбиты/игрока, `--play`/`--sim` не ломает); стартовая поза для `--free-cam` |
+| `--free-cam` | камера-инспектор: WASD (по направлению взгляда), A/D (стрейф), Space/Ctrl (вверх/вниз), Shift ×4, мышь (yaw/pitch, clamp ±89°), колесо — скорость 0.5..100 м/с (8 по умолчанию), Esc — отпустить/захватить курсор; орбита и `--camera`-оверрайд отключаются, время рендера идёт; с `--play` несовместим (ошибка разбора аргументов), с `--sim`/UI работает; без ввода поза не меняется (детерминированные скриншоты) |
 | `--rain` / `--no-rain` | штрихи дождя по `rain_density` (по умолчанию on) |
 | `--rpreset <name>` | `minimum\|low\|default\|high\|extreme\|gw_competitive` |
 | `--rspec <file>` | явный файл пресета |

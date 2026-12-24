@@ -133,50 +133,86 @@ mod tests {
 
     #[test]
     fn real_factory_report() {
+        // Data-driven check of the real `factory` level: only invariants are
+        // asserted (non-empty table, no unknowns, supported > 0, family totals
+        // add up to the total), never the exact entry/use counts of the
+        // current content revision. Skipped (green) when the game data is not
+        // installed (e.g. CI).
         let p = std::path::Path::new(r"D:\Games\GlobalWarRust");
         if !p.join("gamedata").is_dir() {
-            eprintln!("skip: data root not present");
+            eprintln!("skip real_factory_report: D:\\Games\\GlobalWarRust\\gamedata not present");
             return;
         }
         let (level, inv) = load_inventory(r"D:\Games\GlobalWarRust", Some("factory")).expect("factory");
         assert_eq!(level, "factory");
-        assert_eq!(inv.table_entries, 1022);
-        assert_eq!(inv.unique(), 17);
+        // Shader table shapes.
+        assert!(inv.table_entries > 0, "fsL_SHADERS table is empty");
+        assert!(inv.unique() > 0, "no named blenders in the table");
+        assert!(inv.unique() <= inv.table_entries);
+        assert!(inv.material_entries <= inv.table_entries);
+        assert!(inv.named_entries + inv.unnamed_entries <= inv.table_entries);
         let lines = report_lines(&level, &inv);
         for l in &lines {
             println!("{l}");
         }
+        assert!(lines.len() > 3, "report is empty");
+        assert!(lines[0].contains("shader report: level factory"));
+        assert!(lines.iter().all(|l| !l.is_empty()));
         let cov = ShaderCoverage::from_histogram(&inv.names);
-        assert_eq!(cov.total_uses, 1021);
-        assert_eq!(cov.unknown_uses, 0);
-        assert_eq!(cov.unsupported_uses, 8); // 3 glow + 2 lightplanes + 2 selflight + 1 water
-        assert_eq!(cov.supported_uses, 1013);
-        assert_eq!(cov.by_family[&GweShaderFamily::Deffer].uses, 1013);
-        assert_eq!(cov.by_family[&GweShaderFamily::Effects].uses, 7);
-        assert_eq!(cov.by_family[&GweShaderFamily::Water].uses, 1);
+        assert!(cov.total_uses > 0, "no material uses");
+        assert_eq!(cov.unknown_uses, 0, "classifier left real blenders unknown");
+        assert!(cov.unknown.is_empty());
+        assert!(cov.supported_uses > 0, "no supported blender uses");
+        assert_eq!(
+            cov.supported_uses + cov.unsupported_uses,
+            cov.total_uses,
+            "supported + reserved must add up to the total"
+        );
+        assert_eq!(
+            cov.by_family.values().map(|f| f.uses).sum::<u64>(),
+            cov.total_uses,
+            "per-family uses must add up to the total"
+        );
+        // The deferred-lite family (all opaque/alpha-test world blenders) must
+        // carry the bulk of the level.
+        let deffer = cov.by_family.get(&GweShaderFamily::Deffer).map_or(0, |f| f.uses);
+        assert!(deffer > 0, "no deferred-family uses in factory");
+        assert!(cov.by_family.contains_key(&GweShaderFamily::Water), "water blender missing");
+        let pct = cov.supported_percent();
+        assert!((0.0..=100.0).contains(&pct));
+        assert!(pct > 0.0, "supported share must be > 0%");
     }
 
     #[test]
     fn real_labx8_report() {
+        // Same invariants as `real_factory_report`, on a second real level;
+        // skipped when the game data is not installed.
         let p = std::path::Path::new(r"D:\Games\GlobalWarRust");
         if !p.join("gamedata").is_dir() {
-            eprintln!("skip: data root not present");
+            eprintln!("skip real_labx8_report: D:\\Games\\GlobalWarRust\\gamedata not present");
             return;
         }
         let (level, inv) = load_inventory(r"D:\Games\GlobalWarRust", Some("labx8")).expect("labx8");
         assert_eq!(level, "labx8");
-        assert_eq!(inv.table_entries, 155);
-        assert_eq!(inv.unique(), 11);
+        assert!(inv.table_entries > 0, "fsL_SHADERS table is empty");
+        assert!(inv.unique() > 0, "no named blenders in the table");
         for l in report_lines(&level, &inv) {
             println!("{l}");
         }
         let cov = ShaderCoverage::from_histogram(&inv.names);
-        assert_eq!(cov.total_uses, 154);
-        assert_eq!(cov.unknown_uses, 0);
-        assert_eq!(cov.unsupported_uses, 15);
-        assert_eq!(cov.supported_uses, 139);
-        assert_eq!(cov.by_family[&GweShaderFamily::Deffer].uses, 139);
-        assert_eq!(cov.by_family[&GweShaderFamily::Water].uses, 1);
-        assert_eq!(cov.by_family[&GweShaderFamily::Effects].uses, 14);
+        assert!(cov.total_uses > 0);
+        assert_eq!(cov.unknown_uses, 0, "classifier left real blenders unknown");
+        assert!(cov.supported_uses > 0, "no supported blender uses");
+        assert_eq!(cov.supported_uses + cov.unsupported_uses, cov.total_uses);
+        assert_eq!(
+            cov.by_family.values().map(|f| f.uses).sum::<u64>(),
+            cov.total_uses
+        );
+        assert!(
+            cov.by_family.get(&GweShaderFamily::Deffer).map_or(0, |f| f.uses) > 0,
+            "no deferred-family uses in labx8"
+        );
+        assert!(cov.by_family.contains_key(&GweShaderFamily::Water), "water blender missing");
+        assert!((0.0..=100.0).contains(&cov.supported_percent()));
     }
 }

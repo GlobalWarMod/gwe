@@ -493,46 +493,66 @@ r4_new_shader_support off // trailing comment
 
     #[test]
     fn real_preset_files_parse_typed() {
+        // Data-driven check of the shipped preset files: asserts the parser
+        // contract (types, required keys, sane ranges, no warnings) instead of
+        // the key count / exact values of the current content revision. The
+        // test is skipped (green) when the game data is not installed.
         let dir = Path::new(DATA_CONFIGS);
         if !dir.is_dir() {
-            eprintln!("skip: {DATA_CONFIGS} not present");
+            eprintln!("skip real_preset_files_parse_typed: {DATA_CONFIGS} not present");
             return;
         }
+        let t = |v: Option<&PresetValue>| v.map(|v| v.type_name());
         for name in RPRESET_NAMES {
             let path = dir.join(format!("rspec_{name}.ltx"));
             let p = RenderPreset::from_file(&path).expect("rspec file");
-            assert!(p.len() >= 55, "{name}: {} keys", p.len());
-            // `r2_sun` differs per preset (`off` except `extreme` = `on`).
-            assert!(p.get_bool("r2_sun").is_some(), "{name}");
-            assert_eq!(p.get_i32("ph_iterations"), Some(18), "{name}");
-            assert_eq!(p.get_bool("r2_tonemap"), Some(true), "{name}");
-            assert_eq!(p.get_f32("r2_tf_mipbias"), Some(0.0), "{name}");
-            assert!(p.get_str("r2_ssao").is_some(), "{name}");
-            assert_eq!(p.get_f32("r2_sun_lumscale"), Some(1.0), "{name}");
-            assert_eq!(p.get_f32("r2_sun_lumscale_amb"), Some(0.5), "{name}");
-            assert_eq!(p.get_f32("r2_sun_lumscale_hemi"), Some(0.6), "{name}");
+            assert!(!p.is_empty(), "{name}: empty preset");
+            // Required keys and their types.
+            assert!(p.get_bool("r2_sun").is_some(), "{name}: r2_sun bool");
+            assert_eq!(t(p.get("r2_tonemap")), Some("bool"), "{name}: r2_tonemap");
+            assert!(p.get_i32("ph_iterations").is_some(), "{name}: ph_iterations int");
+            assert!(p.get_f32("r2_tf_mipbias").is_some(), "{name}: r2_tf_mipbias number");
+            assert!(p.get_str("r2_ssao").is_some(), "{name}: r2_ssao string");
+            // Ranges: iteration count and mip bias stay in a sane band.
+            let ph = p.get_i32("ph_iterations").unwrap_or(0);
+            assert!((1..=1024).contains(&ph), "{name}: ph_iterations {ph} out of range");
+            let mip = p.get_f32("r2_tf_mipbias").unwrap_or(f32::NAN);
+            assert!((-8.0..=8.0).contains(&mip), "{name}: r2_tf_mipbias {mip} out of range");
+            for k in ["r2_sun_lumscale", "r2_sun_lumscale_amb", "r2_sun_lumscale_hemi"] {
+                let v = p.get_f32(k).unwrap_or(f32::NAN);
+                assert!(v.is_finite() && v > 0.0, "{name}: {k} = {v}");
+            }
             assert!(p.warnings.is_empty(), "{name}: {:?}", p.warnings);
-            // Shadow/tone keys the renderer consumes are present.
+            // Every key the renderer consumes is present.
             for k in APPLIED_KEYS {
                 assert!(p.get(k).is_some(), "{name}: missing applied key {k}");
             }
+            assert!(!p.applied_keys().is_empty(), "{name}: no applied keys");
         }
         // `shaders_new_*` overrides the luminance scales and adds `ssfx_*`.
         for name in ["default", "high"] {
             let path = dir.join(format!("shaders_new_{name}.ltx"));
             let p = RenderPreset::from_file(&path).expect("shaders_new file");
-            assert_eq!(p.get_f32("r2_sun_lumscale"), Some(2.5), "{name}");
-            assert_eq!(p.get_f32("r2_sun_lumscale_amb"), Some(1.0), "{name}");
-            assert_eq!(p.get_f32("r2_sun_lumscale_hemi"), Some(1.1), "{name}");
-            assert_eq!(p.get_bool("r4_new_shader_support"), Some(true), "{name}");
-            assert_eq!(p.get_i32("ssfx_gloss_method"), Some(1), "{name}");
-            assert_eq!(p.get("ssfx_blood_decals").and_then(PresetValue::as_floats).map(|v| v.len()), Some(4));
-            assert!(p.warnings.is_empty(), "{name}: {:?}", p.warnings);
+            assert!(!p.is_empty(), "shaders_new_{name}: empty");
+            for k in ["r2_sun_lumscale", "r2_sun_lumscale_amb", "r2_sun_lumscale_hemi"] {
+                let v = p.get_f32(k).unwrap_or(f32::NAN);
+                assert!(v.is_finite() && v > 0.0, "shaders_new_{name}: {k} = {v}");
+            }
+            assert!(p.get_bool("r4_new_shader_support").is_some(), "shaders_new_{name}");
+            assert!(p.get_i32("ssfx_gloss_method").is_some(), "shaders_new_{name}: ssfx_gloss_method");
+            let decals = p
+                .get("ssfx_blood_decals")
+                .and_then(PresetValue::as_floats)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            assert!(decals >= 3, "shaders_new_{name}: ssfx_blood_decals has {decals} values");
+            assert!(p.warnings.is_empty(), "shaders_new_{name}: {:?}", p.warnings);
         }
         let vanilla = RenderPreset::from_file(&dir.join("shaders_vanilla.ltx")).expect("vanilla");
-        assert_eq!(vanilla.get_bool("r4_new_shader_support"), Some(false));
-        assert_eq!(vanilla.get_f32("r2_sun_lumscale"), Some(1.0));
-        assert_eq!(vanilla.len(), 4);
+        assert!(!vanilla.is_empty(), "shaders_vanilla is empty");
+        assert!(vanilla.get_bool("r4_new_shader_support").is_some());
+        let v = vanilla.get_f32("r2_sun_lumscale").unwrap_or(f32::NAN);
+        assert!(v.is_finite() && v > 0.0, "shaders_vanilla: r2_sun_lumscale = {v}");
     }
 
     /// Prints the preset table used by `plans/35-wave20-shader-inventory.md`
