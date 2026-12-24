@@ -133,6 +133,8 @@ pub struct LuaUiApp {
     uploaded_screen_count: usize,
     uploaded_once: bool,
     key: Option<FrameKey>,
+    /// Named-node rects already logged (`GWE_UI_RECTS` debug aid).
+    rects_logged: bool,
     stats: LuaUiStats,
     report: Vec<String>,
 }
@@ -141,11 +143,31 @@ impl LuaUiApp {
     /// Opens the Lua API on `root`, loads `scripts/<module>/main.lua` and
     /// selects `screen` (default: the module name). Layout/draw/textures are
     /// built lazily by the first [`LuaUiApp::frame`] call.
+    #[allow(dead_code)]
     pub fn load(
         root: &str,
         module: &str,
         screen: Option<&str>,
         lang: &str,
+    ) -> Result<Self, String> {
+        Self::load_with_input(
+            root,
+            module,
+            screen,
+            lang,
+            gwe_lua_api::SharedInput::default_map(),
+        )
+    }
+
+    /// Same as [`LuaUiApp::load`] but with the live binding layout shared
+    /// with the application: `gwe.input.rebind/unbind/reset` from Lua take
+    /// effect on the live input and key capture is polled by the host.
+    pub fn load_with_input(
+        root: &str,
+        module: &str,
+        screen: Option<&str>,
+        lang: &str,
+        input: gwe_lua_api::SharedInput,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("ui_lua/load");
         let root_path = Path::new(root);
@@ -169,7 +191,10 @@ impl LuaUiApp {
 
         // ---- Lua API + module ------------------------------------------
         let t_open = Instant::now();
-        let api = LuaApi::open(root_path, LuaApiConfig::new().with_lang(lang))
+        let api = LuaApi::open(
+            root_path,
+            LuaApiConfig::new().with_lang(lang).with_input(input),
+        )
             .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
         let vfs_path = format!("scripts/{module}/main.lua");
@@ -228,6 +253,7 @@ impl LuaUiApp {
             uploaded_screen_count: 0,
             uploaded_once: false,
             key: None,
+            rects_logged: false,
             stats,
             report,
         })
@@ -295,6 +321,7 @@ impl LuaUiApp {
             Cached,
             Built(FrameKey, CollectedDraw),
         }
+        let log_rects = std::env::var_os("GWE_UI_RECTS").is_some() && !self.rects_logged;
         let step = {
             let api = &self.api;
             let shaper = &mut self.shaper;
@@ -304,6 +331,21 @@ impl LuaUiApp {
                 .map_err(|e| format!("ui screen '{}': {e}", self.screen))?;
             let builds_before = screen.draw_counters().0;
             let stamp = screen.stamp();
+            if log_rects {
+                // Debug aid for automated UI tests (`GWE_UI_RECTS=1`): log
+                // the pixel rect of every named node once.
+                let _ = screen.layout(viewport, 1.0, shaper);
+                for (name, rect) in screen.named_rects() {
+                    log::info!(
+                        target: "ui_lua",
+                        "rect {name} {:.1} {:.1} {:.1} {:.1}",
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3]
+                    );
+                }
+            }
             let draw = screen.draw(viewport, 1.0, shaper);
             let rebuilt = draw.build_count != builds_before;
             let key = FrameKey {
@@ -324,6 +366,9 @@ impl LuaUiApp {
                 Step::Built(key, collected)
             }
         };
+        if log_rects {
+            self.rects_logged = true;
+        }
 
         let (key, collected) = match step {
             Step::Cached => {
@@ -480,6 +525,19 @@ impl LuaUiApp {
             .unwrap_or(false)
     }
 
+    /// Whether a key capture armed by `gwe.input.capture_key` is waiting for
+    /// the next key / mouse press (the host swallows input while armed).
+    pub fn is_capturing_input(&self) -> bool {
+        self.api.input().shared().is_capturing()
+    }
+
+    /// Takes a completed key capture (if any) and delivers its binding name
+    /// (`"KeyJ"`, `"Mouse0"`, ...) to the Lua callback registered by
+    /// `gwe.input.capture_key`; returns the captured name.
+    pub fn poll_input_capture(&self) -> Option<String> {
+        self.api.input().poll_capture()
+    }
+
     /// Pushes a `sim_tick` event to Lua and drains the VM (`--sim`).
     pub fn push_sim_tick(&self, tick: u64) {
         let _z = gwe_profiler::zone!("ui_lua/sim_tick");
@@ -622,6 +680,10 @@ fn collect_draw(
             pos: v.pos,
             uv: v.uv,
             color: v.color,
+            // SDF rounded rects (`MODE_SDF` = 3) carry their radius in
+            // physical pixels; all other modes keep the plain quad path.
+            radius: v.radius,
+            mode: v.mode,
         })
         .collect();
     let indices = draw.indices.clone();

@@ -36,6 +36,7 @@
 //! | `gwe.loc_lang()` | localization language loaded for `gwe.loc` ([`LuaApiConfig::lang`]) |
 //! | `gwe.loc_has(id)` | whether the string table has an entry for `id` |
 //! | `gwe.ui.*` | UI-4 bindings: declarative retained screens, callbacks, themes, hot reload ([`LuaUi`]) |
+//! | `gwe.input.*` | Input bindings: actions, current bindings, rebind/unbind/reset + `appdata/controls.ltx`, conflicts, live context, key capture ([`LuaInput`]) |
 //!
 //! Event handlers receive one table `{ name, subject, int, number, text }`
 //! (see [`GweEvent`] for the slot mapping). `class(parent)`, `Vector`,
@@ -95,6 +96,7 @@ mod api;
 mod command;
 mod error;
 mod event;
+mod input;
 mod ui;
 mod world;
 
@@ -104,6 +106,7 @@ pub use error::LuaApiError;
 pub use event::{
     GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
 };
+pub use input::{LuaInput, SharedInput};
 pub use ui::{
     LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,
 };

@@ -9,6 +9,7 @@ pub mod scene;
 pub mod shadow;
 pub mod shaders;
 pub mod skinned;
+pub mod sky;
 pub mod ui;
 pub mod view;
 pub mod world;
@@ -25,6 +26,7 @@ pub use renderer::{
     FrameReport, GpuPassStat, RenderStats, Renderer, RendererConfig, ShadowFrameStat, ViewFrameStat,
     ViewPass, ViewStats,
 };
+pub use sky::{pack_sky_uniform, SkySettings, Weather, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS};
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,
     ViewPriority, ViewTarget,
@@ -34,7 +36,7 @@ pub use world::{
     WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS, WORLD_VERTEX_STRIDE,
 };
 pub use ui::{
-    UiBatch, UiClip, UiDrawCmd, UiFrame, UiVertex, UI_VERTEX_FLOATS, UI_VERTEX_STRIDE,
+    UiBatch, UiClip, UiDrawCmd, UiFrame, UiVertex, UI_MODE_SDF, UI_VERTEX_FLOATS, UI_VERTEX_STRIDE,
 };
 pub use skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,

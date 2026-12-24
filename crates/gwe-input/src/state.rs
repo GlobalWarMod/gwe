@@ -114,6 +114,13 @@ impl ActionState {
         self.just_released.clear();
     }
 
+    /// Recomputes the held actions from the still-held raw inputs against
+    /// `map` without changing the context (runtime rebinding via the controls
+    /// screen). Current-frame edge flags are kept.
+    pub fn refresh_bindings(&mut self, map: &BindingMap) {
+        self.held = self.compute_held(map);
+    }
+
     /// `true` while `action` is held down.
     pub fn held(&self, action: ActionId) -> bool {
         self.held.contains(&action)
@@ -470,5 +477,26 @@ mod tests {
         state.update(&[key(Key::KeyW, false)], &map, Context::Gameplay);
         assert!(!state.held(ActionId::MoveForward));
         assert!(!state.just_released(ActionId::MoveForward));
+    }
+
+    #[test]
+    fn refresh_bindings_recomputes_held_for_new_map() {
+        let map = BindingMap::defaults();
+        let mut state = ActionState::new(Context::Gameplay);
+        state.update(&[key(Key::Space, true)], &map, Context::Gameplay);
+        assert!(state.held(ActionId::Jump));
+        let mut rebound = BindingMap::defaults();
+        rebound.rebind(
+            ActionId::Jump,
+            0,
+            Binding::parse("KeyJ").expect("KeyJ"),
+            Context::Gameplay,
+        );
+        state.refresh_bindings(&rebound);
+        assert!(!state.held(ActionId::Jump));
+        state.clear();
+        state.update(&[key(Key::KeyJ, true)], &rebound, Context::Gameplay);
+        assert!(state.held(ActionId::Jump));
+        assert!(state.held_actions().any(|a| a == ActionId::Jump));
     }
 }

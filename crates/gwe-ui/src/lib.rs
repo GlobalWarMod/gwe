@@ -36,8 +36,8 @@ pub use style::{
     TextWrap, Theme, Tokens,
 };
 pub use text::{
-    AtlasInfo, AtlasPage, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph, ShapedLine, ShapedText,
-    TextRun, TextShaper, ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
+    AtlasInfo, AtlasPage, AtlasPageUpdate, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph,
+    ShapedLine, ShapedText, TextRun, TextShaper, ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
 };
 pub use tree::{
     AlignItems, Anchor, AnchorH, AnchorV, Display, FlexDirection, FlexProps, ImageData,

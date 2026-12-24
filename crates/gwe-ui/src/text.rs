@@ -159,6 +159,23 @@ pub struct AtlasInfo {
     /// Total RGBA8 bytes across all pages.
     pub bytes: usize,
 }
+
+/// One changed atlas page with its pixels (see
+/// [`TextShaper::dirty_page_updates_since`]): a host uploads only these pages
+/// into its persistent GPU atlas textures instead of the whole atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtlasPageUpdate<'a> {
+    /// Page index (ascending across the returned list).
+    pub page: u32,
+    /// Page width in pixels.
+    pub width: u32,
+    /// Page height in pixels.
+    pub height: u32,
+    /// Last-mutation revision of the page.
+    pub revision: u64,
+    /// RGBA8 pixels (white RGB + coverage alpha), `width * height * 4` bytes.
+    pub pixels: &'a [u8],
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShapedLine {
     /// Inline advance of the line (without alignment offset).
@@ -547,6 +564,36 @@ impl TextShaper {
     /// RGBA8 pixels of one atlas page (white RGB + coverage alpha).
     pub fn page_pixels(&self, page: u32) -> Option<&[u8]> {
         self.atlas.pages.get(page as usize).map(|p| p.pixels.as_slice())
+    }
+
+    /// RGBA8 pixels of `page` only when the page changed after `rev`
+    /// (`page_revision > rev`); `None` for clean or missing pages.
+    pub fn page_pixels_since(&self, page: u32, rev: u64) -> Option<&[u8]> {
+        if self.atlas_page_revision(page) <= rev {
+            return None;
+        }
+        self.page_pixels(page)
+    }
+
+    /// Zero-copy list of every dirty page after `rev` (ascending page index)
+    /// with its pixels — one call for hosts that upload only changed atlas
+    /// pages. Clean pages are omitted; an unchanged atlas yields an empty
+    /// list.
+    pub fn dirty_page_updates_since(&self, rev: u64) -> Vec<AtlasPageUpdate<'_>> {
+        self.dirty_pages_since(rev)
+            .into_iter()
+            .filter_map(|page| {
+                let index = page as usize;
+                let info = self.atlas.pages.get(index)?;
+                Some(AtlasPageUpdate {
+                    page,
+                    width: info.width,
+                    height: info.height,
+                    revision: self.atlas_page_revision(page),
+                    pixels: info.pixels.as_slice(),
+                })
+            })
+            .collect()
     }
 
     /// Pixel dimensions `(width, height)` of one atlas page.

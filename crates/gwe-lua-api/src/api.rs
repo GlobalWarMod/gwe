@@ -52,6 +52,7 @@ use gwe_ui_xray::StringTable;
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
+use crate::input::{self, LuaInput, SharedInput};
 use crate::ui::{natives, prelude::UI_PRELUDE, LuaUi, UiInner};
 use crate::world::WorldView;
 /// Lua prelude that extends the `gwe` table registered by native functions.
@@ -105,6 +106,10 @@ pub struct LuaApiConfig {
     /// Localization language of `gwe.loc` (`gamedata/configs/text/<lang>`).
     /// Default: `"rus"`.
     pub lang: String,
+    /// Live input layout shared with the application (`AppInput`) so that
+    /// `gwe.input.rebind/unbind/reset` take effect immediately. Default: the
+    /// built-in default layout.
+    pub input: SharedInput,
 }
 
 impl Default for LuaApiConfig {
@@ -116,6 +121,7 @@ impl Default for LuaApiConfig {
             max_pending_commands: 65_536,
             sync_world_view_from_events: true,
             lang: "rus".to_owned(),
+            input: SharedInput::default_map(),
         }
     }
 }
@@ -162,6 +168,13 @@ impl LuaApiConfig {
         self
     }
 
+    /// Sets the live input layout shared with the application
+    /// ([`SharedInput`], `gwe.input.*`). Default: the built-in default layout.
+    pub fn with_input(mut self, input: SharedInput) -> Self {
+        self.input = input;
+        self
+    }
+
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -192,6 +205,7 @@ pub struct LuaApi {
     sync_world_view_from_events: bool,
     opened_at: Instant,
     ui: LuaUi,
+    input: LuaInput,
     strings: Arc<StringTable>,
     loc_missing: Arc<Mutex<HashSet<String>>>,
 }
@@ -223,6 +237,12 @@ impl LuaApi {
             strings.warnings.len()
         );
         let ui = LuaUi::new(host.clone(), assets.clone());
+        let input = LuaInput::new(
+            host.clone(),
+            config.input.clone(),
+            root.join("appdata").join("controls.ltx"),
+        );
+        input::natives::register(&host, input.inner())?;
         register_natives(
             &host,
             opened_at,
@@ -237,6 +257,7 @@ impl LuaApi {
         )?;
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
+        host.eval(input::prelude::INPUT_PRELUDE)?;
         Ok(Self {
             assets,
             host,
@@ -247,6 +268,7 @@ impl LuaApi {
             sync_world_view_from_events: config.sync_world_view_from_events,
             opened_at,
             ui,
+            input,
             strings,
             loc_missing,
         })
@@ -256,6 +278,13 @@ impl LuaApi {
     /// theme patches, hot reload and cached layout/draw access.
     pub fn ui(&self) -> &LuaUi {
         &self.ui
+    }
+
+    /// Input binding layer (`gwe.input.*`): live action layout shared with
+    /// the application, rebind/unbind/reset persisted to
+    /// `appdata/controls.ltx`, conflict queries and key capture delivery.
+    pub fn input(&self) -> &LuaInput {
+        &self.input
     }
 
     /// Localized string for `id` from the X-Ray string table loaded at

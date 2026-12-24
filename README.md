@@ -96,6 +96,7 @@
 | [plans/24-roadmap-waves17-20.md](plans/24-roadmap-waves17-20.md) | План волн 17–20: классы и конфиги (D23), поведение NPC — схемы/GOAP/эвалуаторы/анимации/торговля/диалоги (D24), шейдеры — WGSL-порт семейств GW (D25) |
 | [plans/25-network-mp.md](plans/25-network-mp.md) | ID объектов `ObjectId = u32` (D26) и клиент-серверный мультиплеер (D27): `gwe-net`/`gwe-net-udp`, хост-игрок `--host/--connect`, репликация/предсказание, выделенный сервер; волны 21–23 |
 | [plans/26-wave13.md](plans/26-wave13.md) | Волна 13: движение/коллизии игрока, `gwe-input` (действия/биндинги), материалы уровня (lmap/hemi, detail, blend, LOD-дедуп −58 % tris), ревью и стресс-тесты |
+| [plans/28-wave14.md](plans/28-wave14.md) | Волна 14: статические объекты спавна + `--draw-colliders`, `gwe.input.*`/экран управления, HDR + тонмап в Composite, небо/погода, SDF-UI |
 
 ## 5. Открытые вопросы
 

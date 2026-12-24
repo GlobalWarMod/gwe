@@ -832,6 +832,23 @@ impl<'a> UiScreenRef<'a> {
         self.screen().names.get(node).copied()
     }
 
+    /// Screen-space pixel rects `(name, [x, y, w, h])` of every named node in
+    /// the cached layout, sorted by name (diagnostics / automated UI tests;
+    /// call [`UiScreenRef::layout`] first after a tree change).
+    pub fn named_rects(&self) -> Vec<(String, [f32; 4])> {
+        let screen = self.screen();
+        let mut out: Vec<(String, [f32; 4])> = screen
+            .names
+            .iter()
+            .map(|(name, node)| {
+                let rect = screen.cached_layout.rect(*node);
+                (name.clone(), [rect.x, rect.y, rect.w, rect.h])
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Lay out (or reuse the cached layout), returning a reference into the
     /// cached [`UiLayout`]. Zero allocation on cache hit.
     pub fn layout(

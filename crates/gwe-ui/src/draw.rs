@@ -295,6 +295,10 @@ impl UiDrawList {
         self.free_textures
             .extend(self.texture_batches.drain(..).map(|b| b.texture));
         self.free_textures.reverse();
+        // Text batches hold index ranges into `indices`, so they must be
+        // rebuilt with it (otherwise stale ranges from a previous build
+        // accumulate and point past the new index buffer).
+        self.text_batches.clear();
     }
 
     /// Prepare the per-layer scratch buffers for another emission pass

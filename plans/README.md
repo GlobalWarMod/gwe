@@ -32,6 +32,8 @@
 | [24-roadmap-waves17-20.md](24-roadmap-waves17-20.md) | План волн 17–20 (автономно): классы/конфиги как в xray-16 (D23), поведение NPC — схемы/GOAP/эвалуаторы/анимации/реакции/отряды (D24), торговля/диалоги/предметы/HUD, шейдеры — WGSL-порт семейств GW (D25) |
 | [25-network-mp.md](25-network-mp.md) | Идентификаторы объектов `ObjectId = u32` (D26) и клиент-серверный мультиплеер (D27): `gwe-net`/`gwe-net-udp`, хост-игрок (`--host/--connect`), репликация/предсказание, выделенный сервер; волны 21–23 |
 | [26-wave13.md](26-wave13.md) | Волна 13: движение/коллизии игрока (импульс в прыжке, KCC), `gwe-input` (D20: действия/биндинги/`controls.ltx`), материалы уровня (lmap/hemi, detail, blend, LOD-окна и дедуп → −58 % треугольников factory); приёмка, ревью, стресс-тесты |
+| [27-wave14b-atlas-upload-note.md](27-wave14b-atlas-upload-note.md) | Заметка 14B: что нужно для инкрементального GPU-аплоада атласа UI (`Device::write_texture`, `Renderer::update_ui_atlas_pages`) |
+| [28-wave14.md](28-wave14.md) | Волна 14: статические объекты из `level.spawn` и `--draw-colliders`, `gwe.input.*` в Lua + экран `controls`, HDR `Rgba16Float` + тонмап в Composite, небо/погода, SDF-UI; приёмка/ревью/стресс |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.

@@ -227,12 +227,20 @@ fn demo_world() -> (WorldMesh, Vec<WorldTexture>, Vec<gwe_render::MaterialBatch>
 }
 
 fn new_renderer(device: Arc<dyn Device>) -> Renderer {
+    new_renderer_with(device, true)
+}
+
+/// Creates the demo renderer in HDR (`true`: `Rgba16Float` scene targets +
+/// tone mapping in the Composite pass) or legacy (`false`: tone mapping
+/// inside the scene shaders) mode.
+fn new_renderer_with(device: Arc<dyn Device>, hdr: bool) -> Renderer {
     let mut r = Renderer::new(
         device,
         RendererConfig {
             width: WIDTH,
             height: HEIGHT,
             surface_format: None,
+            hdr,
         },
     )
     .expect("renderer");
@@ -325,6 +333,37 @@ fn main() {
             }
         };
     }
+
+    // ---------------------------------------------------------------------
+    // 0. HDR pipeline (Rgba16Float scene targets + tone map in Composite) vs
+    //    legacy in-shader tone mapping: must agree within float16 rounding.
+    // ---------------------------------------------------------------------
+    let mut r_legacy = new_renderer_with(device.clone(), false);
+    let leg = capture(&mut r_legacy, &*device, 4);
+    let mut r_hdr = new_renderer_with(device.clone(), true);
+    let hdr_img = capture(&mut r_hdr, &*device, 4);
+    let mut max_diff = 0i32;
+    let mut diff_px = 0u32;
+    for (a, b) in hdr_img.chunks_exact(4).zip(leg.chunks_exact(4)) {
+        let mut any = false;
+        for c in 0..3 {
+            let d = (a[c] as i32 - b[c] as i32).abs();
+            max_diff = max_diff.max(d);
+            any |= d > 0;
+        }
+        if any {
+            diff_px += 1;
+        }
+    }
+    let hdr_stats = stats(&hdr_img);
+    println!(
+        "\n[hdr vs legacy] 1280x720: max channel diff {max_diff}, differing pixels {diff_px} | hdr mean lum {:.4} rgb [{:.4}, {:.4}, {:.4}]",
+        hdr_stats.mean_lum, hdr_stats.mean_rgb[0], hdr_stats.mean_rgb[1], hdr_stats.mean_rgb[2]
+    );
+    check!(
+        max_diff <= 1,
+        "HDR and legacy tone mapping must agree within float16 rounding (max diff {max_diff})"
+    );
 
     // ---------------------------------------------------------------------
     // 1. Shadows off vs on (2048, 2 cascades) + secondary view insets

@@ -22,6 +22,7 @@ gwe-rhi-wgpu = { path = "../gwe-rhi-wgpu" }
 gwe-render = { path = "../gwe-render" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-alife = { path = "../gwe-alife" }
 gwe-ui-xray = { path = "../gwe-ui-xray" }
 gwe-lua-api = { path = "../gwe-lua-api" }
 gwe-ui = { path = "../gwe-ui" }

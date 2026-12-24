@@ -867,3 +867,95 @@ fn incremental_atlas_dirty_pages_and_json_like_info() {
     assert!(shaper.page_pixels(1).is_some());
     assert!(label.0 < tree.len() as u32);
 }
+
+#[test]
+fn dirty_page_updates_and_page_pixels_since() {
+    let mut tree = UiTree::new(test_theme());
+    let root = tree.root();
+    let _label = tree.text(
+        root,
+        "Hello",
+        NodeProps::new()
+            .font_size(16.0)
+            .anchor(Anchor::top_left().with_offset(10.0, 10.0)),
+    );
+    let mut engine = LayoutEngine::new();
+    let mut shaper = test_shaper();
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    let mut draw = UiDrawList::new();
+    assert!(draw.build_cached(&tree, &layout, &mut shaper));
+    let rev0 = shaper.atlas_revision();
+    assert!(rev0 > 0);
+    // Against revision 0 the only page is dirty and its pixels are returned.
+    let updates = shaper.dirty_page_updates_since(0);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].page, 0);
+    assert_eq!(updates[0].revision, shaper.atlas_page_revision(0));
+    let (pw, ph) = shaper.page_size(0).unwrap();
+    assert_eq!((updates[0].width, updates[0].height), (pw, ph));
+    assert_eq!(updates[0].pixels.len(), (pw * ph * 4) as usize);
+    assert_eq!(Some(updates[0].pixels), shaper.page_pixels_since(0, 0));
+    // Clean pages yield no updates and no pixels since the current revision.
+    assert!(shaper.dirty_page_updates_since(rev0).is_empty());
+    assert_eq!(shaper.page_pixels_since(0, rev0), None);
+    assert_eq!(shaper.page_pixels_since(7, 0), None);
+    // New glyphs at a larger size allocate page 1 only.
+    let _big = tree.text(
+        root,
+        "Big",
+        NodeProps::new()
+            .font_size(48.0)
+            .anchor(Anchor::top_left().with_offset(10.0, 60.0)),
+    );
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    let _ = draw.build_cached(&tree, &layout, &mut shaper);
+    let updates = shaper.dirty_page_updates_since(rev0);
+    assert_eq!(updates.len(), 1, "only page 1 changed: {updates:?}");
+    assert_eq!(updates[0].page, 1);
+    assert!(updates[0].revision > rev0);
+    assert_eq!(shaper.page_pixels_since(0, rev0), None);
+    assert!(shaper.page_pixels_since(1, rev0).is_some());
+}
+
+#[test]
+fn rebuild_clears_stale_text_batches() {
+    let mut tree = UiTree::new(test_theme());
+    let root = tree.root();
+    let label = tree.text(
+        root,
+        "Hello",
+        NodeProps::new()
+            .font_size(16.0)
+            .anchor(Anchor::top_left().with_offset(10.0, 10.0)),
+    );
+    let mut engine = LayoutEngine::new();
+    let mut shaper = test_shaper();
+    let mut draw = UiDrawList::new();
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    assert!(draw.build_cached(&tree, &layout, &mut shaper));
+    let first = draw.text_batches.len();
+    assert!(first > 0);
+    for batch in &draw.text_batches {
+        assert!(batch.index_range.end as usize <= draw.indices.len());
+    }
+    // Runtime text update (`gwe.ui.set_text`) rebuilds the draw list: old
+    // text batches must be dropped, not appended to the new ones.
+    assert!(tree.set_text(label, "Updated label with more glyphs"));
+    let layout = lay(&mut engine, &tree, &mut shaper);
+    assert!(draw.build_cached(&tree, &layout, &mut shaper));
+    assert!(!draw.text_batches.is_empty());
+    assert!(
+        draw.text_batches.len() <= first + 4,
+        "stale text batches accumulated: {} (was {first})",
+        draw.text_batches.len()
+    );
+    for batch in &draw.text_batches {
+        assert!(
+            batch.index_range.end as usize <= draw.indices.len(),
+            "stale text batch range {:?} > {} indices",
+            batch.index_range,
+            draw.indices.len()
+        );
+    }
+    assert_eq!(draw.indices.len() % 3, 0);
+}

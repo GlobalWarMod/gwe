@@ -359,6 +359,10 @@ impl UiScreen {
                 pos: v.pos,
                 uv: v.uv,
                 color: v.color,
+                // Legacy XML UI (`gwe-ui-xray`) has no SDF metadata: plain
+                // textured quads only (`radius = 0`, `mode = 0`).
+                radius: 0.0,
+                mode: 0,
             })
             .collect();
         let frame = UiFrame {

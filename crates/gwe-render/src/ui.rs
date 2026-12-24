@@ -10,10 +10,17 @@
 
 use std::ops::Range;
 
-/// Size in bytes of one packed UI vertex: `pos(2 f32) uv(2 f32) color(4 f32)`.
-pub const UI_VERTEX_STRIDE: u32 = 32;
-/// Floats per UI vertex.
-pub const UI_VERTEX_FLOATS: usize = 8;
+/// Size in bytes of one packed UI vertex: `pos(2 f32) uv(2 f32) color(4 f32)
+/// radius(1 f32) mode(1 u32)`.
+pub const UI_VERTEX_STRIDE: u32 = 40;
+/// Floats per UI vertex (= 40 bytes).
+pub const UI_VERTEX_FLOATS: usize = 10;
+
+/// `UiVertex::mode` value of the SDF rounded-rectangle branch (matches
+/// `gwe_ui::draw::MODE_SDF`): the quad is drawn as an analytic rounded box
+/// with corner radius [`UiVertex::radius`] in pixels, antialiased over one
+/// pixel. All other modes sample the texture as a plain quad.
+pub const UI_MODE_SDF: u32 = 3;
 
 /// One UI vertex in target pixel coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -24,6 +31,18 @@ pub struct UiVertex {
     pub uv: [f32; 2],
     /// Straight RGBA color in `0..=1` multiplied with the sampled texel.
     pub color: [f32; 4],
+    /// Corner radius in physical pixels (`0` = square). Used when `mode` is
+    /// [`UI_MODE_SDF`].
+    pub radius: f32,
+    /// Draw mode (`0` quad, `1` solid, `2` text, `3` = SDF rounded rectangle).
+    pub mode: u32,
+}
+
+impl UiVertex {
+    /// `true` when this vertex is drawn by the SDF rounded-rectangle branch.
+    pub fn is_sdf(&self) -> bool {
+        self.mode == UI_MODE_SDF
+    }
 }
 
 /// A contiguous index range drawn with a single UI texture.
@@ -103,7 +122,8 @@ impl UiFrame {
         for (vi, v) in self.vertices.iter().enumerate() {
             if !(v.pos.iter().all(|c| c.is_finite())
                 && v.uv.iter().all(|c| c.is_finite())
-                && v.color.iter().all(|c| c.is_finite()))
+                && v.color.iter().all(|c| c.is_finite())
+                && v.radius.is_finite())
             {
                 return Err(format!("ui frame vertex {vi} has non-finite data"));
             }
@@ -260,21 +280,29 @@ mod tests {
                 pos: [0.0, 0.0],
                 uv: [0.0, 0.0],
                 color: [1.0, 0.0, 0.0, 1.0],
+                radius: 0.0,
+                mode: 0,
             },
             UiVertex {
                 pos: [10.0, 0.0],
                 uv: [1.0, 0.0],
                 color: [1.0, 0.0, 0.0, 1.0],
+                radius: 0.0,
+                mode: 0,
             },
             UiVertex {
                 pos: [10.0, 10.0],
                 uv: [1.0, 1.0],
                 color: [1.0, 0.0, 0.0, 1.0],
+                radius: 0.0,
+                mode: 0,
             },
             UiVertex {
                 pos: [0.0, 10.0],
                 uv: [0.0, 1.0],
                 color: [1.0, 0.0, 0.0, 1.0],
+                radius: 0.0,
+                mode: 0,
             },
         ]
     }
@@ -441,5 +469,31 @@ mod tests {
         assert_eq!(clip_scissor([10.0, 10.0, 0.0, 5.0], 1280, 720), None);
         assert_eq!(clip_scissor([-50.0, -50.0, 10.0, 10.0], 1280, 720), None);
         assert_eq!(clip_scissor([f32::NAN, 0.0, 10.0, 10.0], 1280, 720), None);
+    }
+
+    #[test]
+    fn sdf_vertices_carry_radius_and_mode() {
+        assert_eq!(UI_VERTEX_STRIDE, 40);
+        assert_eq!(UI_VERTEX_FLOATS, 10);
+        assert_eq!(UI_VERTEX_FLOATS as u32 * 4, UI_VERTEX_STRIDE);
+        let plain = UiVertex::default();
+        assert_eq!((plain.radius, plain.mode), (0.0, 0));
+        assert!(!plain.is_sdf(), "default vertex stays on the plain textured path");
+        let sdf = UiVertex {
+            pos: [0.0, 0.0],
+            uv: [0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            radius: 12.0,
+            mode: UI_MODE_SDF,
+        };
+        assert!(sdf.is_sdf());
+        assert_eq!(sdf.mode, 3, "matches gwe_ui::draw::MODE_SDF");
+        // Frame validation checks radius finiteness too.
+        let mut f = frame_two_batches();
+        f.vertices[0].radius = 4.0;
+        f.vertices[0].mode = UI_MODE_SDF;
+        assert!(f.validate(2).is_ok());
+        f.vertices[0].radius = f32::NAN;
+        assert!(f.validate(2).is_err());
     }
 }

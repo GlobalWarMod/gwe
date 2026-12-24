@@ -5,6 +5,7 @@
 //! a real DDS texture) through `gwe-assets` / `gwe-assets-xray` and renders it;
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
+mod controls_app;
 mod cull;
 mod input_app;
 mod level;
@@ -12,6 +13,7 @@ mod npc;
 mod player;
 mod sim_app;
 mod sim_view;
+mod statics;
 mod ui_app;
 mod ui_lua_app;
 use std::cell::RefCell;
@@ -26,8 +28,8 @@ use gwe_platform::{Flow, InputEvent, MouseButton, Platform, PlatformEvent, Share
 use gwe_platform_winit::WinitPlatform;
 use gwe_profiler::ProfileMode;
 use gwe_render::{
-    animate_default_views, animate_views, Renderer, RendererConfig, ShadowSettings, TonemapMode,
-    TonemapSettings, ViewFocus, ViewId,
+    animate_default_views, animate_views, Renderer, RendererConfig, ShadowSettings, SkySettings,
+    TonemapMode, TonemapSettings, ViewFocus, ViewId, Weather,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -98,6 +100,10 @@ struct Config {
     /// Disable portal (sector graph) culling on top of the frustum pass
     /// (`--no-portal-cull`; A/B baseline — portal culling is on by default).
     no_portal_cull: bool,
+    /// Skip the spawn static objects (`--no-statics`).
+    no_statics: bool,
+    /// Append the `level.cform` collider overlay (`--draw-colliders`).
+    draw_colliders: bool,
     /// Cascaded shadow maps (`--shadows`): off by default (pixel-identical to
     /// no shadows); the other `--shadow-*` flags tune the settings.
     shadows: bool,
@@ -113,6 +119,15 @@ struct Config {
     tonemap: TonemapMode,
     /// Exposure multiplier (`--exposure`, default 1.0).
     exposure: f32,
+    /// HDR pipeline (`--hdr` default on, `--no-hdr` = legacy in-shader tone
+    /// mapping): scene views render linear colour into `Rgba16Float` targets
+    /// and exposure / tone mapping run in the Primary Composite pass.
+    hdr: bool,
+    /// Procedural sky pass (`--sky` default on, `--no-sky` disables it).
+    sky: bool,
+    /// Weather file name (`--weather <name>` → `weathers/<name>.ltx`) for the
+    /// sky colours + fog; `None` = default clear sky.
+    weather: Option<String>,
     /// `--dump-bindings`: print the serialized binding layout and exit.
     dump_bindings: bool,
     /// `--bind <action>=<binding>` entries (applied in order, saved to
@@ -155,6 +170,8 @@ impl Default for Config {
             fixed_time: None,
             cull_budget: cull::DEFAULT_RANGE_BUDGET_FACTOR,
             no_portal_cull: false,
+            no_statics: false,
+            draw_colliders: false,
             shadows: false,
             shadow_res: ShadowSettings::default().resolution,
             shadow_cascades: ShadowSettings::default().cascades,
@@ -162,6 +179,9 @@ impl Default for Config {
             shadow_pcf: ShadowSettings::default().pcf_radius,
             tonemap: TonemapMode::None,
             exposure: 1.0,
+            hdr: true,
+            sky: true,
+            weather: None,
             dump_bindings: false,
             binds: Vec::new(),
             reset_bindings: false,
@@ -199,6 +219,8 @@ fn print_help() {
     println!("  --fixed-time S       freeze the orbit camera clock at S seconds (reproducible screenshots)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --no-portal-cull     disable portal (sector graph) culling: frustum + far only (A/B)");
+    println!("  --no-statics         skip the spawn static objects from level.spawn (default: drawn)");
+    println!("  --draw-colliders     draw the level.cform collider trimesh (green additive lines, debug)");
     println!("  --shadows            enable cascaded shadow maps (default: off)");
     println!("  --shadow-res N       shadow map resolution per cascade, 256..4096 (default 2048)");
     println!("  --shadow-cascades N  number of shadow cascades, 1..4 (default 2)");
@@ -206,6 +228,11 @@ fn print_help() {
     println!("  --shadow-pcf N       PCF kernel radius: 0 = 1x1, 1 = 3x3, 2 = 5x5 (default 1)");
     println!("  --tonemap MODE       tone mapping: none|reinhard|aces (default none)");
     println!("  --exposure F         exposure multiplier before tone mapping (default 1.0)");
+    println!("  --hdr                HDR pipeline: Rgba16Float scene targets + tone map in Composite (default)");
+    println!("  --no-hdr             legacy pipeline: exposure/tonemap inside the scene shaders");
+    println!("  --sky                procedural sky pass (default)");
+    println!("  --no-sky             disable the procedural sky pass");
+    println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -327,6 +354,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     .map_err(|e| format!("bad --cull-budget: {e}"))?;
             }
             "--no-portal-cull" => cfg.no_portal_cull = true,
+            "--no-statics" => cfg.no_statics = true,
+            "--draw-colliders" => cfg.draw_colliders = true,
             "--shadows" => cfg.shadows = true,
             "--shadow-res" => {
                 let value = next("--shadow-res")?;
@@ -402,6 +431,24 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 }
                 cfg.exposure = e;
             }
+            "--hdr" => cfg.hdr = true,
+            "--no-hdr" => cfg.hdr = false,
+            "--sky" => cfg.sky = true,
+            "--no-sky" => cfg.sky = false,
+            "--weather" => {
+                let value = next("--weather")?;
+                let name = value.trim();
+                if name.is_empty()
+                    || name.contains('/')
+                    || name.contains('\\')
+                    || name.chars().any(|c| c.is_whitespace())
+                {
+                    return Err(format!(
+                        "bad --weather: {value} (expected a weather file name, e.g. weather_default_clear)"
+                    ));
+                }
+                cfg.weather = Some(name.to_string());
+            }
             "--fixed-time" => {
                 let value = next("--fixed-time")?;
                 let t: f32 = value
@@ -475,12 +522,78 @@ fn tonemap_settings(cfg: &Config) -> TonemapSettings {
     }
 }
 
-/// Applies the shadow / tone mapping flags to a freshly created renderer
-/// (headless and windowed paths). Disabled shadows + default tonemap are the
-/// renderer's own defaults (pixel-identical to a run without the flags).
+/// Path of a weather file under `<root>/gamedata/configs/weathers`.
+fn weather_path(root: &str, name: &str) -> std::path::PathBuf {
+    let file = if name.to_ascii_lowercase().ends_with(".ltx") {
+        name.to_string()
+    } else {
+        format!("{name}.ltx")
+    };
+    Path::new(root)
+        .join("gamedata")
+        .join("configs")
+        .join("weathers")
+        .join(file)
+}
+
+/// Applies the sky / weather flags: `--no-sky` disables the procedural sky,
+/// `--weather <name>` loads `gamedata/configs/weathers/<name>.ltx` (noon
+/// section) for the sky colours + fog and falls back to the default clear
+/// sky with a warning when the file or a usable section is missing.
+fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
+    let mut sky = SkySettings {
+        enabled: cfg.sky,
+        ..SkySettings::default()
+    };
+    if let Some(name) = &cfg.weather {
+        let path = weather_path(&cfg.root, name);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                match Weather::parse(name, &text) {
+                    Some(w) => {
+                        sky = w.sky_settings();
+                        sky.enabled = cfg.sky;
+                        let mut env = renderer.environment();
+                        w.apply_to_environment(&mut env);
+                        renderer.set_environment(env);
+                        log::info!(
+                            "weather '{}': section '{}' -> sky zenith {:?}, horizon {:?}, sun {:?} (scale {:.2}), fog colour {:?}, fog density {:.5}/m",
+                            name,
+                            w.section,
+                            sky.zenith_color,
+                            sky.horizon_color,
+                            sky.sun_color,
+                            sky.sun_intensity,
+                            env.fog_color,
+                            env.fog_density
+                        );
+                    }
+                    None => log::warn!(
+                        "weather '{}': no usable weather section in {} — using the default clear sky",
+                        name,
+                        path.display()
+                    ),
+                }
+            }
+            Err(e) => log::warn!(
+                "weather '{}': cannot read {} ({e}) — using the default clear sky",
+                name,
+                path.display()
+            ),
+        }
+    }
+    renderer.set_sky(sky);
+}
+
+/// Applies the shadow / tone mapping / sky / weather flags to a freshly
+/// created renderer (headless and windowed paths). Disabled shadows + default
+/// tonemap are the renderer's own defaults (pixel-identical to a run without
+/// the flags); the sky is on by default.
 fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
     renderer.set_shadows(shadow_settings(cfg));
     renderer.set_tonemap(tonemap_settings(cfg));
+    apply_sky_options(renderer, cfg);
 }
 
 /// Prints the shadow / tone mapping configuration of this run.
@@ -505,6 +618,16 @@ fn print_render_options(cfg: &Config) {
             TonemapMode::Aces => "aces",
         },
         t.exposure
+    );
+    println!(
+        "hdr: {} | sky: {} | weather: {}",
+        if cfg.hdr {
+            "on (Rgba16Float scene targets + Composite tone map)"
+        } else {
+            "off (legacy in-shader tone mapping)"
+        },
+        if cfg.sky { "on" } else { "off" },
+        cfg.weather.as_deref().unwrap_or("none (default clear sky)")
     );
 }
 
@@ -965,6 +1088,7 @@ fn run_headless(
             width: cfg.width,
             height: cfg.height,
             surface_format: None,
+            hdr: cfg.hdr,
         },
     )
     .map_err(rerr)?;
@@ -1166,9 +1290,9 @@ struct PlayInput {
 }
 
 impl PlayInput {
-    fn new(bindings: gwe_input::BindingMap) -> Self {
+    fn new(bindings: controls_app::SharedBindings) -> Self {
         Self {
-            input: input_app::AppInput::new(bindings),
+            input: input_app::AppInput::from_shared(bindings),
             captured: false,
             paused: false,
         }
@@ -1253,7 +1377,7 @@ fn run_windowed(
     player: Option<player::PlayerSystem>,
     ui: Option<ui_app::UiScreen>,
     ui_lua: Option<ui_lua_app::LuaUiApp>,
-    bindings: gwe_input::BindingMap,
+    bindings: controls_app::SharedBindings,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -1265,7 +1389,7 @@ fn run_windowed(
     };
     let cfg = cfg.clone();
     // Binding-flag fallback used only until the window state exists.
-    let mut early_input = input_app::AppInput::new(bindings.clone());
+    let mut early_input = input_app::AppInput::from_shared(bindings.clone());
     let error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let error_out = error.clone();
     // Level CPU data is handed over to the renderer on window resume, then
@@ -1344,6 +1468,7 @@ fn run_windowed(
                                 width: cfg.width,
                                 height: cfg.height,
                                 surface_format: Some(format),
+                                hdr: cfg.hdr,
                             },
                         )
                         .map_err(rerr)?;
@@ -1456,6 +1581,23 @@ fn run_windowed(
                         pressed,
                         repeat,
                     };
+                    // Key capture (`gwe.input.capture_key`): while armed the
+                    // host swallows input; the next press completes the
+                    // capture and is delivered to the Lua callback.
+                    if let Some(st) = state.as_mut() {
+                        if st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.is_capturing_input())
+                        {
+                            st.input.feed(&event);
+                            st.input.end_frame();
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.poll_input_capture();
+                            }
+                            return Flow::Continue;
+                        }
+                    }
                     let (playing, captured) = state.as_ref().map_or((false, false), |st| {
                         (cfg.play && st.player.is_some(), st.input.captured)
                     });
@@ -1573,6 +1715,23 @@ fn run_windowed(
                         MouseButton::Middle => Some(UiPointerButton::Middle),
                         _ => None,
                     };
+                    // Key capture also captures mouse buttons (`Mouse0`..);
+                    // the click is not delivered to the Lua UI meanwhile.
+                    if let Some(st) = state.as_mut() {
+                        if st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.is_capturing_input())
+                        {
+                            let event = InputEvent::MouseButton { button, pressed };
+                            st.input.feed(&event);
+                            st.input.end_frame();
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.poll_input_capture();
+                            }
+                            return Flow::Continue;
+                        }
+                    }
                     let lua_menu = state
                         .as_ref()
                         .map_or(false, |st| st.ui_lua.is_some() && !st.input.captured);
@@ -1722,6 +1881,12 @@ fn run_windowed(
                         Context::Menu
                     };
                     st.input.set_context(action_context);
+                    // Deliver a key captured by `gwe.input.capture_key` even if
+                    // the capture completed outside the key/mouse handlers
+                    // (e.g. before `Resumed` or after a window recreate).
+                    if let Some(ui) = st.ui_lua.as_mut() {
+                        ui.poll_input_capture();
+                    }
                     // 1) player step (only while the cursor is captured).
                     if !paused && playing {
                         let input = st.input.input();
@@ -1849,7 +2014,11 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseMoved { x, y }) => {
                     if let Some(st) = state.as_mut() {
-                        if st.ui_lua.is_some() && !st.input.captured {
+                        let capturing = st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.is_capturing_input());
+                        if st.ui_lua.is_some() && !st.input.captured && !capturing {
                             let (w, h) = st.renderer.primary_size();
                             let viewport = [w.max(1) as f32, h.max(1) as f32];
                             if let Some(ui) = st.ui_lua.as_mut() {
@@ -1878,7 +2047,11 @@ fn run_windowed(
                             };
                         st.input.set_context(wheel_context);
                         st.input.feed(&InputEvent::MouseWheel { delta_y });
-                        if st.ui_lua.is_some() && !st.input.captured {
+                        let capturing = st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.is_capturing_input());
+                        if st.ui_lua.is_some() && !st.input.captured && !capturing {
                             // Platform wheel deltas are in notches; gwe-ui
                             // scrolls in dp (`Wheel.delta_y`).
                             let dy = (delta_y as f32) * WHEEL_DP_PER_NOTCH;
@@ -1956,6 +2129,9 @@ fn main() {
         print!("{}", bindings.serialize_ltx());
         return;
     }
+    // Live binding layout shared between the window input (`AppInput`) and
+    // the Lua `gwe.input.*` API (controls screen rebinds apply immediately).
+    let shared_bindings = controls_app::shared(bindings.clone());
 
     // Real game data: decoded once on CPU here, uploaded to the GPU when the
     // renderer is created. `--test-scene` (or any load failure) keeps the
@@ -1965,7 +2141,14 @@ fn main() {
         println!("level: --test-scene — rendering the procedural test scene");
     } else {
         let _z = gwe_profiler::zone!("assets/load_level");
-        match level::load(&cfg.root, cfg.level.as_deref()) {
+        match level::load_with_options(
+            &cfg.root,
+            cfg.level.as_deref(),
+            level::LoadOptions {
+                statics: !cfg.no_statics,
+                draw_colliders: cfg.draw_colliders,
+            },
+        ) {
             Ok(loaded) => {
                 for line in &loaded.report {
                     println!("  {line}");
@@ -2173,11 +2356,12 @@ fn main() {
         if !root_exists {
             println!("ui-lua: disabled (root '{}' does not exist)", cfg.root);
         } else {
-            match ui_lua_app::LuaUiApp::load(
+            match ui_lua_app::LuaUiApp::load_with_input(
                 &cfg.root,
                 module,
                 cfg.ui_screen.as_deref(),
                 &cfg.ui_lang,
+                shared_bindings.clone(),
             ) {
                 Ok(app) => {
                     println!(
@@ -2202,7 +2386,17 @@ fn main() {
     let result = if cfg.headless {
         run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     } else {
-        run_windowed(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua, bindings)
+        run_windowed(
+            &cfg,
+            assets,
+            npcs,
+            sim,
+            sim_view,
+            player_state,
+            ui,
+            ui_lua,
+            shared_bindings,
+        )
     };
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.
@@ -2242,6 +2436,24 @@ mod tests {
 
     fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn statics_and_collider_flags_parse() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.no_statics, "statics are drawn by default");
+        assert!(!cfg.draw_colliders, "collider overlay is off by default");
+        let cfg = parse(&["--no-statics", "--draw-colliders"]).expect("flags");
+        assert!(cfg.no_statics);
+        assert!(cfg.draw_colliders);
+        let opts = level::LoadOptions {
+            statics: !cfg.no_statics,
+            draw_colliders: cfg.draw_colliders,
+        };
+        assert!(!opts.statics && opts.draw_colliders);
+        let d = level::LoadOptions::default();
+        assert!(d.statics && !d.draw_colliders);
+        assert!(parse(&["--no-static"]).is_err());
     }
 
     #[test]
@@ -2386,5 +2598,23 @@ mod tests {
         assert!(parse(&["--bind", "jump=NoSuchKey"]).is_err());
         assert!(parse(&["--bind", "no_such_action=KeyJ"]).is_err());
         assert!(parse(&["--bind", "jump"]).is_err());
+    }
+    #[test]
+    fn wave14c_hdr_sky_weather_flags_parse() {
+        let c = parse(&[]).expect("defaults");
+        assert!(c.hdr, "HDR pipeline defaults on");
+        assert!(c.sky, "sky defaults on");
+        assert_eq!(c.weather, None);
+        let c = parse(&["--no-hdr", "--no-sky", "--weather", "weather_default_clear"])
+            .expect("flags");
+        assert!(!c.hdr);
+        assert!(!c.sky);
+        assert_eq!(c.weather.as_deref(), Some("weather_default_clear"));
+        let c = parse(&["--hdr", "--sky", "--weather", "weather_rain"]).expect("flags");
+        assert!(c.hdr && c.sky);
+        assert_eq!(c.weather.as_deref(), Some("weather_rain"));
+        assert!(parse(&["--weather"]).is_err(), "missing weather name rejected");
+        assert!(parse(&["--weather", ""]).is_err(), "empty weather name rejected");
+        assert!(parse(&["--weather", "a/b"]).is_err(), "path separators rejected");
     }
 }

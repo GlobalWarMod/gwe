@@ -119,6 +119,7 @@ fn main() {
             width: 1280,
             height: 720,
             surface_format: None,
+            hdr: true,
         },
     )
     .expect("renderer");

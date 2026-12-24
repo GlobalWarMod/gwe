@@ -52,7 +52,7 @@ fn shade_surface(albedo: vec3<f32>, normal: vec3<f32>, depth: f32, env: Environm
     let lit = albedo * light;
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(depth, 0.0)), 0.0, 1.0);
-    return tonemap_color(mix(lit, env.fog_color.rgb, fog), env);
+    return finish_color(mix(lit, env.fog_color.rgb, fog), env);
 }
 "#;
 
@@ -146,9 +146,23 @@ fn shadow_block(group: u32) -> String {
 }
 
 /// Substitutes the shared WGSL chunks into a shader template.
-fn assemble(template: &str, shadow_group: u32) -> String {
+///
+/// `hdr == true` builds the HDR scene variant: surfaces output linear colour
+/// (no exposure / tone mapping in the shader; the renderer tone maps the
+/// whole view in the Composite pass). `hdr == false` keeps the legacy path
+/// where every scene shader applies exposure + the tone map curve itself.
+fn assemble(template: &str, shadow_group: u32, hdr: bool) -> String {
+    let finish_body = if hdr {
+        "return c;"
+    } else {
+        "return tonemap_color(c, env);"
+    };
+    let finish = format!(
+        "fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {{\n    {finish_body}\n}}\n"
+    );
     template
         .replace("__ENV__", ENV_STRUCT)
+        .replace("__FINISH__", &finish)
         .replace("__SHADOW__", &shadow_block(shadow_group))
 }
 
@@ -156,6 +170,12 @@ fn assemble(template: &str, shadow_group: u32) -> String {
 /// (view_proj + model), the albedo texture, its sampler and the environment;
 /// group 1 holds the per-view shadow sampling resources.
 pub fn scene_wgsl() -> String {
+    scene_wgsl_for(false)
+}
+
+/// `hdr == true` builds the HDR variant (linear output, tone mapped in the
+/// renderer Composite pass).
+pub fn scene_wgsl_for(hdr: bool) -> String {
     assemble(
         r#"struct ObjectUniform {
     view_proj: mat4x4<f32>,
@@ -166,6 +186,7 @@ pub fn scene_wgsl() -> String {
 @group(0) @binding(2) var tex_sampler: sampler;
 @group(0) @binding(3) var<uniform> env: EnvironmentUniform;
 __ENV__
+__FINISH__
 __SHADOW__
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -199,6 +220,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(shade_surface(albedo.rgb, in.normal, in.depth, env, vis), 1.0);
 }"#,
         1,
+        hdr,
     )
 }
 
@@ -224,6 +246,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// `AlphaTest` discards base alpha below 0.5; `AlphaBlend` outputs base alpha;
 /// `Additive` (glow / light planes) is emitted unlit.
 pub fn world_wgsl() -> String {
+    world_wgsl_for(false)
+}
+
+/// `hdr == true` builds the HDR variant (linear output, tone mapped in the
+/// renderer Composite pass).
+pub fn world_wgsl_for(hdr: bool) -> String {
     assemble(
         r#"struct WorldUniform {
     view_proj: mat4x4<f32>,
@@ -242,6 +270,7 @@ struct MaterialUniform {
 @group(1) @binding(5) var lmap_sampler: sampler;
 @group(1) @binding(6) var hemi_tex: texture_2d<f32>;
 __ENV__
+__FINISH__
 __SHADOW__
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -325,9 +354,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
     let fogged = mix(color, env.fog_color.rgb, fog);
-    return vec4<f32>(tonemap_color(fogged, env), alpha);
+    return vec4<f32>(finish_color(fogged, env), alpha);
 }"#,
         2,
+        hdr,
     )
 }
 
@@ -373,6 +403,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// the skinning palette (`var<storage, read>` array of `global *
 /// inverse(bind)` matrices). Group 2 = shadows.
 pub fn skinned_wgsl() -> String {
+    skinned_wgsl_for(false)
+}
+
+/// `hdr == true` builds the HDR variant (linear output, tone mapped in the
+/// renderer Composite pass).
+pub fn skinned_wgsl_for(hdr: bool) -> String {
     assemble(
         r#"struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -390,6 +426,7 @@ struct InstanceUniform {
 @group(1) @binding(0) var<uniform> inst: InstanceUniform;
 @group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;
 __ENV__
+__FINISH__
 __SHADOW__
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -443,6 +480,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(shade_surface(albedo.rgb * inst.tint.rgb, in.normal, in.depth, env, vis), 1.0);
 }"#,
         2,
+        hdr,
     )
 }
 
@@ -453,6 +491,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// addressed by builtin `instance_index`) and `skin` (all palettes laid out
 /// contiguously, `bones` matrices per instance). Group 2 = shadows.
 pub fn skinned_batch_wgsl() -> String {
+    skinned_batch_wgsl_for(false)
+}
+
+/// `hdr == true` builds the HDR variant (linear output, tone mapped in the
+/// renderer Composite pass).
+pub fn skinned_batch_wgsl_for(hdr: bool) -> String {
     assemble(
         r#"struct BatchSceneUniform {
     view_proj: mat4x4<f32>,
@@ -470,6 +514,7 @@ struct BatchInstance {
 @group(1) @binding(0) var<storage, read> instances: array<BatchInstance>;
 @group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;
 __ENV__
+__FINISH__
 __SHADOW__
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -526,6 +571,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(shade_surface(albedo.rgb * in.tint.rgb, in.normal, in.depth, env, vis), 1.0);
 }"#,
         2,
+        hdr,
     )
 }
 
@@ -646,6 +692,14 @@ fn vs_main(in: VsIn, @builtin(instance_index) instance_index: u32) -> @builtin(p
 /// UI pass: pixel-space vertices (origin top-left, +Y down) mapped through
 /// the target size uniform; straight-alpha color multiplied with the texture
 /// and blended source-over by the pipeline (no depth test).
+///
+/// Vertex layout (`UI_VERTEX_STRIDE` = 40 bytes): `pos(2f) uv(2f) color(4f)
+/// radius(1f) mode(u32)`. `mode == 3` (`MODE_SDF` in `gwe-ui`) draws an
+/// analytic signed-distance rounded box instead of the plain textured quad:
+/// the quad's `uv` spans `0..1`, the pixel size is recovered from the screen
+/// derivatives of `uv`, `radius` is the corner radius in pixels and the box
+/// coverage is antialiased over one pixel (`clamp(0.5 - d, 0, 1)`). All other
+/// modes keep the plain `texture * color` path.
 pub const UI_WGSL: &str = r#"
 struct UiViewport {
     size: vec2<f32>,
@@ -659,11 +713,15 @@ struct VsIn {
     @location(0) pos: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) radius: f32,
+    @location(4) mode: u32,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) radius: f32,
+    @location(3) @interpolate(flat) mode: u32,
 };
 
 @vertex
@@ -676,15 +734,187 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
     out.uv = in.uv;
     out.color = in.color;
+    out.radius = in.radius;
+    out.mode = in.mode;
     return out;
+}
+
+// Signed distance (pixels) to a rounded box of half extents `half` and corner
+// radius `r`, evaluated at pixel offset `p` from the box centre.
+fn rounded_box_sdf(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - (half - vec2<f32>(r, r));
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let texel = textureSample(tex, tex_sampler, in.uv);
-    return vec4<f32>(texel.rgb * in.color.rgb, texel.a * in.color.a);
+    var out = texel * in.color;
+    if (in.mode >= 3u) {
+        // Quad size in pixels from the uv screen derivatives (uv spans 0..1).
+        let dx = abs(dpdx(in.uv.x));
+        let dy = abs(dpdy(in.uv.y));
+        let size = vec2<f32>(1.0 / max(dx, 1e-6), 1.0 / max(dy, 1e-6));
+        let half = size * 0.5;
+        let p = in.uv * size - half;
+        let r = clamp(in.radius, 0.0, min(half.x, half.y));
+        let d = rounded_box_sdf(p, half, r);
+        // One pixel of analytic antialiasing at the shape edge.
+        let coverage = clamp(0.5 - d, 0.0, 1.0);
+        out = vec4<f32>(out.rgb, out.a * coverage);
+    }
+    return out;
 }
 "#;
+
+/// Tone mapping quad: one textured quad (`rect` in clip space) whose sampled
+/// colour is exposure-scaled and tone mapped before being written to the LDR
+/// target. Used by the HDR Composite pass: once for the full-screen Primary
+/// scene target and once per secondary view inset, so every view goes through
+/// the same curve (and the UI pass stays untouched LDR on top).
+pub const TONEMAP_QUAD_WGSL: &str = r#"
+struct TonemapQuadUniform {
+    rect: vec4<f32>,
+    tonemap: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> quad: TonemapQuadUniform;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var tex_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    let p = corners[vi];
+    var out: VsOut;
+    out.clip = vec4<f32>(quad.rect.x + p.x * quad.rect.z, quad.rect.y - p.y * quad.rect.w, 0.0, 1.0);
+    out.uv = p;
+    return out;
+}
+
+// Same curves as `tonemap_color` in `ENV_STRUCT`: `mode` = 0 none, 1 Reinhard,
+// 2 ACES. `none` keeps `c * exposure` (clamped by the LDR target).
+fn tonemap_hdr(c: vec3<f32>, exposure: f32, mode: f32) -> vec3<f32> {
+    // Same rule as the legacy in-shader tonemap: a non-positive exposure
+    // falls back to 1.0 (the `--exposure 0` case).
+    let exp = select(1.0, exposure, exposure > 0.0);
+    if (mode < 0.5) {
+        return c * exp;
+    }
+    let x = max(c, vec3<f32>(0.0, 0.0, 0.0)) * exp;
+    if (mode < 1.5) {
+        return clamp(x / (vec3<f32>(1.0, 1.0, 1.0) + x), vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+    }
+    let a = 2.51;
+    let b = 0.03;
+    let cc = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    let mapped = (x * (a * x + vec3<f32>(b, b, b)))
+        / (x * (cc * x + vec3<f32>(d, d, d)) + vec3<f32>(e, e, e));
+    return clamp(mapped, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, tex_sampler, in.uv);
+    return vec4<f32>(tonemap_hdr(c.rgb, quad.tonemap.x, quad.tonemap.y), c.a);
+}
+"#;
+
+/// Procedural sky template (see `sky_wgsl`): full-screen triangle at the far
+/// plane (`z = 1.0`), analytic gradient + horizon haze + sun disc / glow.
+const SKY_TEMPLATE: &str = r#"
+struct SkyUniform {
+    inv_view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    zenith_color: vec4<f32>,
+    horizon_color: vec4<f32>,
+    ground_color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> sky: SkyUniform;
+@group(0) @binding(1) var<uniform> env: EnvironmentUniform;
+__ENV__
+__FINISH__
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var pts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pts[vi];
+    var out: VsOut;
+    // z = 1.0 with a LessEqual depth test: the sky only reaches pixels that
+    // no geometry has written depth to (drawn last in the scene pass).
+    out.clip = vec4<f32>(p, 1.0, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let far = sky.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let denom = select(1.0, far.w, abs(far.w) > 1e-6);
+    let point = far.xyz / denom;
+    let dir = safe_normalize(point - sky.cam_pos.xyz);
+    let y = dir.y;
+    let zenith = sky.zenith_color.rgb;
+    let horizon = sky.horizon_color.rgb;
+    let ground = sky.ground_color.rgb;
+    let exponent = max(sky.zenith_color.w, 0.05);
+    let t = pow(clamp(y, 0.0, 1.0), exponent);
+    var color = mix(horizon, zenith, t);
+    let haze = clamp(exp(-max(y, 0.0) * 8.0) * sky.horizon_color.w, 0.0, 1.0) * 0.35;
+    color = mix(color, horizon, haze);
+    if (y < 0.0) {
+        let below = clamp(-y * 6.0, 0.0, 1.0);
+        color = mix(horizon, ground, below);
+    }
+    let sun = safe_normalize(sky.sun_dir.xyz);
+    let s = max(dot(dir, sun), 0.0);
+    let disc = smoothstep(0.99953, 0.99983, s);
+    let glow = pow(s, 24.0) * 0.22 + pow(s, 3.0) * 0.06;
+    let visible = smoothstep(-0.10, 0.02, y);
+    color = color + sky.sun_color.rgb * (sky.sun_dir.w * (disc * 2.5 + glow) * visible);
+    return vec4<f32>(finish_color(color, env), 1.0);
+}
+"#;
+
+/// Procedural sky shader: `hdr == true` outputs linear HDR colour for the
+/// renderer tone mapping pass, `false` tone maps inside the shader (legacy
+/// LDR path).
+pub fn sky_wgsl(hdr: bool) -> String {
+    let finish_body = if hdr {
+        "return c;"
+    } else {
+        "return tonemap_color(c, env);"
+    };
+    let finish = format!(
+        "fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {{\n    {finish_body}\n}}\n"
+    );
+    SKY_TEMPLATE
+        .replace("__ENV__", ENV_STRUCT)
+        .replace("__FINISH__", &finish)
+}
 
 #[cfg(test)]
 mod tests {
@@ -710,13 +940,106 @@ mod tests {
         ] {
             assert!(src.contains(group), "{name} shader missing shadow group binding");
             assert!(src.contains("shadow_visibility("), "{name} does not sample shadows");
-            assert!(src.contains("tonemap_color("), "{name} missing tonemap");
-            assert!(!src.contains("__SHADOW__") && !src.contains("__ENV__"), "{name} placeholder left");
+            // Legacy (LDR) variant tone maps inside the shader.
+            assert!(src.contains("return tonemap_color(c, env);"), "{name} missing tonemap");
+            assert!(
+                !src.contains("__SHADOW__") && !src.contains("__ENV__") && !src.contains("__FINISH__"),
+                "{name} placeholder left"
+            );
         }
         assert!(scene_wgsl().contains("@location(3) world_pos"));
         assert!(skinned_batch_wgsl().contains("@location(4) world_pos"));
         assert!(SHADOW_WGSL.contains("light_pass.view_proj * light_pass.model"));
         assert!(shadow_skinned_wgsl().contains("@location(3) bones"));
         assert!(shadow_skinned_batch_wgsl().contains("@builtin(instance_index)"));
+    }
+
+    #[test]
+    fn hdr_scene_variants_output_linear_color_and_tone_map_lives_in_composite() {
+        for (name, src, group) in [
+            ("scene", scene_wgsl_for(true), "@group(1) @binding(0) var<uniform> shadow"),
+            ("world", world_wgsl_for(true), "@group(2) @binding(0) var<uniform> shadow"),
+            ("skinned", skinned_wgsl_for(true), "@group(2) @binding(0) var<uniform> shadow"),
+            ("skinned_batch", skinned_batch_wgsl_for(true), "@group(2) @binding(0) var<uniform> shadow"),
+        ] {
+            assert!(src.contains(group), "{name} HDR shader missing shadow group binding");
+            assert!(src.contains("finish_color("), "{name} HDR shader must route through finish_color");
+            assert!(
+                src.contains("fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}"),
+                "{name} HDR variant must output linear colour (no tonemap in shader)"
+            );
+            assert!(
+                !src.contains("__SHADOW__") && !src.contains("__ENV__") && !src.contains("__FINISH__"),
+                "{name} HDR placeholder left"
+            );
+            // The tone map helper itself stays defined (finish_color is a no-op).
+            assert!(src.contains("fn finish_color("));
+        }
+        // Composite (tone mapping) quad shader carries all three curves.
+        for needle in [
+            "TonemapQuadUniform",
+            "tonemap_hdr",
+            "mode < 0.5",
+            "mode < 1.5",
+            "2.51",
+            "textureSample(tex, tex_sampler, in.uv)",
+            "quad.tonemap.x",
+            "quad.tonemap.y",
+        ] {
+            assert!(TONEMAP_QUAD_WGSL.contains(needle), "tonemap quad shader missing {needle}");
+        }
+        assert!(!TONEMAP_QUAD_WGSL.contains("needs_tonemap"));
+    }
+
+    #[test]
+    fn sky_shader_has_gradient_sun_and_far_plane_depth() {
+        let hdr = sky_wgsl(true);
+        let ldr = sky_wgsl(false);
+        for (name, src) in [("hdr", &hdr), ("ldr", &ldr)] {
+            for needle in [
+                "struct SkyUniform",
+                "@group(0) @binding(0) var<uniform> sky: SkyUniform;",
+                "@group(0) @binding(1) var<uniform> env: EnvironmentUniform;",
+                "inv_view_proj",
+                "sky.sun_dir",
+                "sky.zenith_color",
+                "sky.horizon_color",
+                "sky.ground_color",
+                "smoothstep(0.99953, 0.99983, s)",
+                "out.clip = vec4<f32>(p, 1.0, 1.0)",
+                "finish_color(",
+            ] {
+                assert!(src.contains(needle), "{name} sky shader missing {needle}");
+            }
+            assert!(
+                !src.contains("__ENV__") && !src.contains("__FINISH__"),
+                "{name} sky placeholder left"
+            );
+        }
+        assert!(hdr.contains("return c;"), "HDR sky outputs linear colour");
+        assert!(
+            ldr.contains("return tonemap_color(c, env);"),
+            "LDR sky tone maps in the shader"
+        );
+        // 3-vertex full-screen triangle (no vertex buffer).
+        assert!(hdr.matches("vec2<f32>(-1.0, -1.0)").count() == 1);
+    }
+
+    #[test]
+    fn ui_shader_supports_plain_and_sdf_rounded_modes() {
+        for needle in [
+            "@location(3) radius: f32",
+            "@location(4) mode: u32",
+            "@interpolate(flat) mode: u32",
+            "rounded_box_sdf",
+            "in.mode >= 3u",
+            "dpdx(in.uv.x)",
+            "dpdy(in.uv.y)",
+            "clamp(0.5 - d, 0.0, 1.0)",
+            "texel * in.color",
+        ] {
+            assert!(UI_WGSL.contains(needle), "UI shader missing {needle}");
+        }
+        assert!(UI_WGSL.contains("abs(p) - (half - vec2<f32>(r, r))"));
     }
 }

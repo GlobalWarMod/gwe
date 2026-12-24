@@ -1318,6 +1318,7 @@ mod tests {
                 width: 320,
                 height: 180,
                 surface_format: None,
+                hdr: true,
             },
         )
         .unwrap();

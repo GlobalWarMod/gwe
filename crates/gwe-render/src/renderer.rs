@@ -33,9 +33,10 @@ use crate::shadow::{
     SHADOW_UNIFORM_BYTES,
 };
 use crate::shaders::{
-    scene_wgsl, shadow_skinned_batch_wgsl, shadow_skinned_wgsl, skinned_batch_wgsl, skinned_wgsl,
-    world_wgsl, QUAD_WGSL, SHADOW_WGSL, UI_WGSL,
+    scene_wgsl_for, shadow_skinned_batch_wgsl, shadow_skinned_wgsl, skinned_batch_wgsl_for,
+    skinned_wgsl_for, sky_wgsl, world_wgsl_for, QUAD_WGSL, SHADOW_WGSL, TONEMAP_QUAD_WGSL, UI_WGSL,
 };
+use crate::sky::{pack_sky_uniform, SkySettings, SKY_UNIFORM_BYTES};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };
@@ -53,6 +54,8 @@ const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
 const SKIN_INSTANCE_STRIDE: usize = 80;
 /// Size of the shared environment uniform (`EnvironmentUniform`).
 const ENV_UNIFORM_BYTES: u64 = 64;
+/// Size of the tone mapping quad uniform (`TonemapQuadUniform`: rect + tonemap).
+const TONEMAP_QUAD_UNIFORM_BYTES: u64 = 32;
 /// Size of the per-view batch skinned uniform (`view_proj` + `bones` vec4).
 const SKIN_BATCH_UNIFORM_BYTES: u64 = 80;
 /// Clear colour of every view (near-black blue).
@@ -464,6 +467,9 @@ struct UiGpuFrame {
     vertex_count: u32,
     #[allow(dead_code)]
     index_count: u32,
+    /// Vertices drawn through the SDF rounded-rectangle branch (`mode = 3`).
+    #[allow(dead_code)]
+    sdf_vertices: u32,
     cmds: Vec<UiDrawCmd>,
 }
 
@@ -481,6 +487,13 @@ impl UiGpu {
             frame: None,
         }
     }
+}
+
+/// GPU side of the procedural sky pass: per-view uniform buffer
+/// (`SkyUniform`, 160 bytes) and group 0 bind group (sky + environment).
+struct SkyGpu {
+    uniforms: Vec<Buffer>,
+    bind_groups: Vec<BindGroup>,
 }
 
 /// GPU side of the cascaded shadow maps (CSM): per-view sampling uniforms and
@@ -527,13 +540,19 @@ struct ViewEncoded {
     draw_calls: u32,
 }
 
-/// Renderer configuration (primary output size + optional swapchain format).
+/// Renderer configuration (primary output size, optional swapchain format and
+/// the HDR pipeline switch).
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
     pub width: u32,
     pub height: u32,
     /// Surface format when rendering to a window; `None` in headless mode.
     pub surface_format: Option<Format>,
+    /// HDR pipeline (default `true`): scene views render linear colour into
+    /// `Rgba16Float` targets, exposure + tone mapping happen once in the
+    /// Primary Composite pass into the `Rgba8` output (UI stays LDR on top).
+    /// `false` = legacy path with tone mapping inside the scene shaders.
+    pub hdr: bool,
 }
 
 impl Default for RendererConfig {
@@ -542,6 +561,7 @@ impl Default for RendererConfig {
             width: 1280,
             height: 720,
             surface_format: None,
+            hdr: true,
         }
     }
 }
@@ -611,6 +631,18 @@ pub struct Renderer {
     object_models: Vec<Mat4>,
     insert_quads: Vec<QuadGpu>,
     present_quad: Option<QuadGpu>,
+    /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
+    /// in the Primary Composite pass into `ldr_target`. `false` keeps the
+    /// legacy path (scene shaders tone map into `Rgba8` themselves).
+    hdr: bool,
+    /// LDR (`Rgba8`) output target: final Primary image (HDR composite /
+    /// tone map destination, UI target, present source, screenshot readback).
+    ldr_target: ViewTargetGpu,
+    /// HDR Composite tone mapping pipeline (`None` in legacy mode).
+    tonemap_pipeline: Option<Pipeline>,
+    /// Tone mapping quads of the HDR Composite pass: `[0]` = full-screen
+    /// Primary scene target, `[1..]` = secondary view insets.
+    tonemap_quads: Vec<QuadGpu>,
 
     // --- shadows (CSM) + tone mapping --------------------------------------
     shadow_settings: ShadowSettings,
@@ -630,6 +662,12 @@ pub struct Renderer {
     shadow_skin_batch_pipeline: Pipeline,
     shadow_gpu: ShadowGpu,
     shadow_last: ShadowFrameStat,
+    /// Procedural sky pass: bind group layout (sky uniform + environment),
+    /// pipeline, per-view uniforms / bind groups and the current settings.
+    sky_layout: BindGroupLayout,
+    sky_pipeline: Pipeline,
+    sky_gpu: SkyGpu,
+    sky: SkySettings,
 
     pool: TransientPool,
     frame_index: u64,
@@ -728,6 +766,12 @@ impl Renderer {
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
         let primary_size = (config.width.max(1), config.height.max(1));
+        let hdr = config.hdr;
+        let scene_color_format = if hdr {
+            Format::Rgba16Float
+        } else {
+            OFFSCREEN_COLOR_FORMAT
+        };
 
         // --- bind group layouts -------------------------------------------
         let make_layout = |label: &str| -> Result<BindGroupLayout, RhiError> {
@@ -954,6 +998,24 @@ impl Renderer {
             }],
         })?;
 
+        // Sky pass group 0: `SkyUniform` (binding 0, 160 bytes) + the shared
+        // environment uniform (binding 1, used by the legacy tone map path).
+        let sky_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "sky-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
+        })?;
+
         // Shared environment uniform (Lambert sun + ambient + fog), written
         // once with the default look and updated via `set_environment`.
         let env_buffer = device.create_buffer(&BufferDesc::new(
@@ -984,7 +1046,7 @@ impl Renderer {
         // --- shaders --------------------------------------------------------
         let scene_shader: Shader = device.create_shader(&ShaderDesc {
             label: "scene.wgsl".to_string(),
-            source: ShaderSource::Wgsl(scene_wgsl()),
+            source: ShaderSource::Wgsl(scene_wgsl_for(hdr)),
         })?;
         let quad_shader = device.create_shader(&ShaderDesc {
             label: "quad.wgsl".to_string(),
@@ -992,15 +1054,15 @@ impl Renderer {
         })?;
         let skin_shader = device.create_shader(&ShaderDesc {
             label: "skinned.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_wgsl()),
+            source: ShaderSource::Wgsl(skinned_wgsl_for(hdr)),
         })?;
         let world_shader = device.create_shader(&ShaderDesc {
             label: "world.wgsl".to_string(),
-            source: ShaderSource::Wgsl(world_wgsl()),
+            source: ShaderSource::Wgsl(world_wgsl_for(hdr)),
         })?;
         let skin_batch_shader = device.create_shader(&ShaderDesc {
             label: "skinned-batch.wgsl".to_string(),
-            source: ShaderSource::Wgsl(skinned_batch_wgsl()),
+            source: ShaderSource::Wgsl(skinned_batch_wgsl_for(hdr)),
         })?;
         let ui_shader = device.create_shader(&ShaderDesc {
             label: "ui.wgsl".to_string(),
@@ -1017,6 +1079,14 @@ impl Renderer {
         let shadow_skin_batch_shader = device.create_shader(&ShaderDesc {
             label: "shadow-skinned-batch.wgsl".to_string(),
             source: ShaderSource::Wgsl(shadow_skinned_batch_wgsl()),
+        })?;
+        let sky_shader = device.create_shader(&ShaderDesc {
+            label: "sky.wgsl".to_string(),
+            source: ShaderSource::Wgsl(sky_wgsl(hdr)),
+        })?;
+        let tonemap_quad_shader = device.create_shader(&ShaderDesc {
+            label: "tonemap-quad.wgsl".to_string(),
+            source: ShaderSource::Wgsl(TONEMAP_QUAD_WGSL.to_string()),
         })?;
 
         // --- scene pipeline -------------------------------------------------
@@ -1052,7 +1122,7 @@ impl Renderer {
                 shader: scene_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
-                    format: OFFSCREEN_COLOR_FORMAT,
+                    format: scene_color_format,
                     blend: BlendMode::Replace,
                 }],
             }),
@@ -1105,6 +1175,35 @@ impl Renderer {
             }
         }
 
+        // --- HDR Composite tone mapping pipeline (into the Rgba8 LDR target)
+        let tonemap_pipeline = if hdr {
+            Some(device.create_pipeline(&PipelineDesc {
+                label: "tonemap-quad-pipeline".to_string(),
+                layout: vec![quad_layout.clone()],
+                vertex: VertexState {
+                    shader: tonemap_quad_shader.clone(),
+                    entry_point: "vs_main".to_string(),
+                    buffers: Vec::new(),
+                },
+                fragment: Some(FragmentState {
+                    shader: tonemap_quad_shader.clone(),
+                    entry_point: "fs_main".to_string(),
+                    targets: vec![ColorTargetState {
+                        format: OFFSCREEN_COLOR_FORMAT,
+                        blend: BlendMode::Replace,
+                    }],
+                }),
+                primitive: PrimitiveDesc {
+                    topology: rhi::PrimitiveTopology::TriangleList,
+                    cull: CullMode::None,
+                    front_face: rhi::FrontFace::Ccw,
+                },
+                depth: None,
+            })?)
+        } else {
+            None
+        };
+
         // --- world pipelines (level geometry, double-sided, material batches)
         // Opaque + alpha-test share `world_pipeline` (alpha test = discard in
         // the shader); transparent materials draw after them without depth
@@ -1152,7 +1251,7 @@ impl Renderer {
                 shader: world_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
-                    format: OFFSCREEN_COLOR_FORMAT,
+                    format: scene_color_format,
                     blend,
                 }],
             }),
@@ -1227,7 +1326,7 @@ impl Renderer {
                 shader: skin_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
-                    format: OFFSCREEN_COLOR_FORMAT,
+                    format: scene_color_format,
                     blend: BlendMode::Replace,
                 }],
             }),
@@ -1290,7 +1389,7 @@ impl Renderer {
                 shader: skin_batch_shader.clone(),
                 entry_point: "fs_main".to_string(),
                 targets: vec![ColorTargetState {
-                    format: OFFSCREEN_COLOR_FORMAT,
+                    format: scene_color_format,
                     blend: BlendMode::Replace,
                 }],
             }),
@@ -1481,6 +1580,18 @@ impl Renderer {
                             offset: 16,
                             format: VertexFormat::Float32x4,
                         },
+                        // Corner radius in pixels (SDF rounded rects).
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Float32,
+                        },
+                        // Draw mode (`3` = MODE_SDF rounded rectangle).
+                        VertexAttribute {
+                            location: 4,
+                            offset: 36,
+                            format: VertexFormat::Uint32,
+                        },
                     ],
                 }],
             },
@@ -1498,6 +1609,37 @@ impl Renderer {
                 front_face: rhi::FrontFace::Ccw,
             },
             depth: None,
+        })?;
+
+        // --- sky pipeline (full-screen triangle at the far plane) -----------
+        // Drawn last in the Scene pass at z = 1.0 with a LessEqual depth test
+        // and no depth write: only pixels no geometry covered get sky.
+        let sky_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "sky-pipeline".to_string(),
+            layout: vec![sky_layout.clone()],
+            vertex: VertexState {
+                shader: sky_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: Vec::new(),
+            },
+            fragment: Some(FragmentState {
+                shader: sky_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Replace,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: false,
+                depth_compare: CompareFunction::LessEqual,
+            }),
         })?;
 
         // World textures tile across level surfaces: repeat addressing, linear
@@ -1581,7 +1723,7 @@ impl Renderer {
                 &format!("view-{}-target", view.name),
                 w,
                 h,
-                OFFSCREEN_COLOR_FORMAT,
+                scene_color_format,
                 TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_SRC,
             ))?;
             view_targets.push(ViewTargetGpu {
@@ -1590,6 +1732,29 @@ impl Renderer {
                 texture,
             });
         }
+        // LDR output target of the Primary view: separate Rgba8 texture in
+        // HDR mode (tone map + composite + UI destination); in legacy mode
+        // the Primary scene target itself.
+        let ldr_target = if hdr {
+            let texture = device.create_texture(&TextureDesc::new(
+                "primary-ldr",
+                primary_size.0,
+                primary_size.1,
+                OFFSCREEN_COLOR_FORMAT,
+                TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_SRC,
+            ))?;
+            ViewTargetGpu {
+                width: primary_size.0,
+                height: primary_size.1,
+                texture,
+            }
+        } else {
+            ViewTargetGpu {
+                width: view_targets[0].width,
+                height: view_targets[0].height,
+                texture: view_targets[0].texture.clone(),
+            }
+        };
 
         // --- per-view object uniforms + bind groups -------------------------
         let mut object_models = scene_objects();
@@ -1802,27 +1967,97 @@ impl Renderer {
             batch_pass_bgs,
         };
 
+        // --- sky pass GPU state: per-view uniforms + bind groups -----------
+        let mut sky_uniforms = Vec::with_capacity(views.len());
+        let mut sky_bind_groups = Vec::with_capacity(views.len());
+        for vi in 0..views.len() {
+            let uniform = device.create_buffer(&BufferDesc::new(
+                &format!("sky-uniform-{vi}"),
+                SKY_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&uniform, 0, &[0u8; SKY_UNIFORM_BYTES as usize]);
+            let bind_group = device.create_bind_group(&BindGroupDesc {
+                label: format!("sky-bg-{vi}"),
+                layout: sky_layout.clone(),
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: uniform.clone(),
+                            offset: 0,
+                            size: SKY_UNIFORM_BYTES,
+                        },
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: env_buffer.clone(),
+                            offset: 0,
+                            size: ENV_UNIFORM_BYTES,
+                        },
+                    },
+                ],
+            })?;
+            sky_uniforms.push(uniform);
+            sky_bind_groups.push(bind_group);
+        }
+        let sky_gpu = SkyGpu {
+            uniforms: sky_uniforms,
+            bind_groups: sky_bind_groups,
+        };
+
 
         // --- composite quads (secondary views drawn into Primary) -----------
+        // Legacy mode: plain textured quads copied over the Primary scene
+        // target. HDR mode: tone mapping quads sampling the HDR scene targets
+        // into the LDR output (first the full-screen Primary scene, then the
+        // secondary view insets).
         let (sw, sh) = (primary_size.0 as f32, primary_size.1 as f32);
         let mut insert_quads = Vec::new();
-        if let Some(quad) = Self::make_quad(
-            &*device,
-            &quad_layout,
-            &sampler,
-            &view_targets[1].texture,
-            px_rect_ndc(sw - 280.0 - 28.0, 28.0, 280.0, 280.0, sw, sh),
-        )? {
-            insert_quads.push(quad);
-        }
-        if let Some(quad) = Self::make_quad(
-            &*device,
-            &quad_layout,
-            &sampler,
-            &view_targets[2].texture,
-            px_rect_ndc(28.0, sh - 144.0 - 28.0, 256.0, 144.0, sw, sh),
-        )? {
-            insert_quads.push(quad);
+        let mut tonemap_quads = Vec::new();
+        if hdr {
+            let initial = TonemapSettings::default();
+            let quads = [
+                (0usize, [-1.0f32, 1.0, 2.0, 2.0]),
+                (
+                    1usize,
+                    px_rect_ndc(sw - 280.0 - 28.0, 28.0, 280.0, 280.0, sw, sh),
+                ),
+                (
+                    2usize,
+                    px_rect_ndc(28.0, sh - 144.0 - 28.0, 256.0, 144.0, sw, sh),
+                ),
+            ];
+            for (vi, rect) in quads {
+                tonemap_quads.push(Self::make_tonemap_quad(
+                    &*device,
+                    &quad_layout,
+                    &sampler,
+                    &view_targets[vi].texture,
+                    rect,
+                    &initial,
+                )?);
+            }
+        } else {
+            if let Some(quad) = Self::make_quad(
+                &*device,
+                &quad_layout,
+                &sampler,
+                &view_targets[1].texture,
+                px_rect_ndc(sw - 280.0 - 28.0, 28.0, 280.0, 280.0, sw, sh),
+            )? {
+                insert_quads.push(quad);
+            }
+            if let Some(quad) = Self::make_quad(
+                &*device,
+                &quad_layout,
+                &sampler,
+                &view_targets[2].texture,
+                px_rect_ndc(28.0, sh - 144.0 - 28.0, 256.0, 144.0, sw, sh),
+            )? {
+                insert_quads.push(quad);
+            }
         }
 
         // --- present quad (primary offscreen -> swapchain) ------------------
@@ -1831,7 +2066,7 @@ impl Renderer {
                 &*device,
                 &quad_layout,
                 &sampler,
-                &view_targets[0].texture,
+                &ldr_target.texture,
                 [-1.0, 1.0, 2.0, 2.0],
             )?,
             None => None,
@@ -1968,6 +2203,10 @@ impl Renderer {
             object_models,
             insert_quads,
             present_quad,
+            hdr,
+            ldr_target,
+            tonemap_pipeline,
+            tonemap_quads,
             shadow_settings: ShadowSettings::default(),
             tonemap: TonemapSettings::default(),
             shadow_sample_layout,
@@ -1978,6 +2217,10 @@ impl Renderer {
             shadow_skin_batch_pipeline,
             shadow_gpu,
             shadow_last: ShadowFrameStat::default(),
+            sky_layout,
+            sky_pipeline,
+            sky_gpu,
+            sky: SkySettings::default(),
             pool: TransientPool::new(),
             frame_index: 0,
             acc,
@@ -3059,16 +3302,53 @@ impl Renderer {
     /// Applies exposure / tone mapping to all scene shaders (world, test
     /// scene, skinned). Values are clamped by [`TonemapSettings::sanitized`];
     /// the default (`exposure: 1.0`, `mode: None`) is a pixel-exact no-op.
+    /// Applies exposure / tone mapping. In HDR mode the scene shaders write
+    /// linear colour into `Rgba16Float` targets and the Primary Composite pass
+    /// applies exposure + the curve into the LDR output; legacy mode applies
+    /// them inside every scene shader. Values are clamped by
+    /// [`TonemapSettings::sanitized`]; the default (`exposure: 1.0`,
+    /// `mode: None`) is a no-op.
     pub fn set_tonemap(&mut self, settings: TonemapSettings) {
         let _z = gwe_profiler::zone!("render/set_tonemap");
         self.tonemap = settings.sanitized();
         let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
         self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        // HDR Composite tone mapping quads carry their own `{ rect, tonemap }`
+        // uniform: rewrite the exposure / mode slots (the rect stays).
+        if !self.tonemap_quads.is_empty() {
+            let exposure = self.tonemap.exposure;
+            let mode = self.tonemap.mode.code();
+            for quad in &self.tonemap_quads {
+                let values = [
+                    quad.rect[0],
+                    quad.rect[1],
+                    quad.rect[2],
+                    quad.rect[3],
+                    exposure,
+                    mode,
+                    0.0,
+                    0.0,
+                ];
+                self.device.write_buffer(&quad.uniform, 0, &f32_bytes(&values));
+            }
+        }
     }
 
     /// Exposure / tone mapping currently applied.
     pub fn tonemap(&self) -> TonemapSettings {
         self.tonemap
+    }
+
+    /// Applies the procedural sky settings (`--sky` / `--no-sky`, weather).
+    /// Values are clamped by [`SkySettings::sanitized`]; the sky triangle is
+    /// drawn at the end of every Scene pass only while enabled.
+    pub fn set_sky(&mut self, settings: SkySettings) {
+        self.sky = settings.sanitized();
+    }
+
+    /// Sky settings currently applied (sanitized).
+    pub fn sky(&self) -> SkySettings {
+        self.sky
     }
 
     /// Shadow counters of the last encoded frame (see [`ShadowFrameStat`]).
@@ -3320,6 +3600,9 @@ impl Renderer {
             for c in v.color {
                 self.ui.vb_staging.extend_from_slice(&c.to_le_bytes());
             }
+            // SDF rounded rect: corner radius (pixels) + draw mode.
+            self.ui.vb_staging.extend_from_slice(&v.radius.to_le_bytes());
+            self.ui.vb_staging.extend_from_slice(&v.mode.to_le_bytes());
         }
         self.ui.ib_staging.clear();
         self.ui.ib_staging.reserve(frame.indices.len() * 4);
@@ -3357,9 +3640,15 @@ impl Renderer {
             0,
             &self.ui.ib_staging,
         );
+        let sdf_vertices = frame.vertices.iter().filter(|v| v.is_sdf()).count() as u32;
+        log::debug!(
+            "ui frame uploaded: {vertex_count} vertices ({sdf_vertices} SDF), {index_count} indices, {} draw cmds",
+            cmds.len()
+        );
         self.ui.frame = Some(UiGpuFrame {
             vertex_count,
             index_count,
+            sdf_vertices,
             cmds,
         });
         Ok(())
@@ -3412,6 +3701,65 @@ impl Renderer {
         }))
     }
 
+    /// Creates one tone mapping quad of the HDR Composite pass: a 32-byte
+    /// `TonemapQuadUniform` (`rect` + `{ exposure, mode, 0, 0 }`), the sampled
+    /// HDR view texture and the shared sampler. The returned [`QuadGpu`]
+    /// carries the 32-byte uniform (`set_tonemap` rewrites its exposure /
+    /// mode slots).
+    fn make_tonemap_quad(
+        device: &dyn Device,
+        layout: &BindGroupLayout,
+        sampler: &Sampler,
+        texture: &TextureResource,
+        rect: [f32; 4],
+        tonemap: &TonemapSettings,
+    ) -> Result<QuadGpu, RhiError> {
+        let uniform = device.create_buffer(&BufferDesc::new(
+            "tonemap-quad-uniform",
+            TONEMAP_QUAD_UNIFORM_BYTES,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        let t = tonemap.sanitized();
+        let values = [
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3],
+            t.exposure,
+            t.mode.code(),
+            0.0,
+            0.0,
+        ];
+        device.write_buffer(&uniform, 0, &f32_bytes(&values));
+        let bind_group = device.create_bind_group(&BindGroupDesc {
+            label: "tonemap-quad-bg".to_string(),
+            layout: layout.clone(),
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: uniform.clone(),
+                        offset: 0,
+                        size: TONEMAP_QUAD_UNIFORM_BYTES,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(texture.clone()),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(sampler.clone()),
+                },
+            ],
+        })?;
+        Ok(QuadGpu {
+            rect,
+            uniform,
+            bind_group,
+        })
+    }
+
     /// Mutable access to the view list (app animates cameras here).
     pub fn views_mut(&mut self) -> &mut [RenderView] {
         &mut self.views
@@ -3426,8 +3774,10 @@ impl Renderer {
     }
 
     /// Primary view color target (final composited image, RGBA8).
+    /// Primary view output (final composited LDR image, RGBA8): in HDR mode
+    /// the tone mapping pass destination, otherwise the Primary scene target.
     pub fn primary_texture(&self) -> &gwe_rhi::Texture {
-        self.view_targets[0].texture.texture()
+        self.ldr_target.texture.texture()
     }
     /// Renders one frame: builds FrameGraphs for all due views, encodes them
     /// in parallel (rayon) into separate command encoders, submits everything
@@ -3812,6 +4162,20 @@ impl Renderer {
             }
         }
 
+        // --- sky pass: per-view inverse view-projection + camera position --
+        if self.sky.enabled {
+            if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
+                let inv = view_proj.inverse().to_cols_array();
+                let packed = pack_sky_uniform(
+                    &self.sky,
+                    &self.environment,
+                    &inv,
+                    view.camera.position.to_array(),
+                );
+                self.device.write_buffer(buf, 0, &f32_bytes(&packed));
+            }
+        }
+
         // --- FrameGraph for this view ---------------------------------------
         let mut fg: FrameGraph<ViewPass> = FrameGraph::new(view.name.clone());
         let depth = fg.create_depth_target(w, h, DEPTH_FORMAT);
@@ -3860,33 +4224,44 @@ impl Renderer {
             payload: ViewPass::Scene { view_index },
         });
         if view_index == 0 {
-            // Primary: composite secondary view textures as quads on top.
+            // Primary: HDR tone map + composite of the secondary views into
+            // the LDR output target (`ldr` == the Primary scene target in
+            // legacy mode, where the quads are copied over it).
+            let ldr = if self.hdr {
+                fg.import_texture(self.ldr_target.texture.view().clone())
+            } else {
+                color
+            };
             fg.add_pass(PassNode {
                 name: "primary-composite".to_string(),
                 color: Some(PassAttachment {
-                    resource: color,
-                    load: AttachmentLoad::Load,
+                    resource: ldr,
+                    load: if self.hdr {
+                        AttachmentLoad::ClearColor([0.0, 0.0, 0.0, 1.0])
+                    } else {
+                        AttachmentLoad::Load
+                    },
                     store: PassStore::Store,
                 }),
                 depth: None,
-                reads: Vec::new(),
-                writes: vec![color],
+                reads: vec![color],
+                writes: vec![ldr],
                 payload: ViewPass::Composite {
                     format: OFFSCREEN_COLOR_FORMAT,
                 },
             });
-            // Primary: UI overlay drawn on top of the composited image.
+            // Primary: UI overlay drawn on top of the composited LDR image.
             if self.ui.frame.is_some() {
                 fg.add_pass(PassNode {
                     name: "primary-ui".to_string(),
                     color: Some(PassAttachment {
-                        resource: color,
+                        resource: ldr,
                         load: AttachmentLoad::Load,
                         store: PassStore::Store,
                     }),
                     depth: None,
                     reads: Vec::new(),
-                    writes: vec![color],
+                    writes: vec![ldr],
                     payload: ViewPass::Ui {
                         format: OFFSCREEN_COLOR_FORMAT,
                     },
@@ -4001,9 +4376,18 @@ impl Renderer {
         }
         if view_index == 0 {
             n = n.saturating_add(self.insert_quads.len() as u32);
+            if self.hdr {
+                // One tone mapping quad per insert quad of the HDR Primary
+                // scene (full screen + secondary view insets).
+                n = n.saturating_add(self.tonemap_quads.len() as u32);
+            }
             if let Some(ui) = &self.ui.frame {
                 n = n.saturating_add(ui.cmds.len() as u32);
             }
+        }
+        if self.sky.enabled {
+            // Procedural sky triangle at the end of the Scene pass.
+            n = n.saturating_add(1);
         }
         if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
             n = n.saturating_add(self.count_view_shadow_draw_calls(view_index));
@@ -4453,6 +4837,16 @@ impl Renderer {
         // Transparent world materials (alpha blend / additive, no depth
         // write) blend over the finished opaque world and skinned objects.
         self.record_world_pass(pe, view_index, true);
+        // Procedural sky last: z = 1.0 with a LessEqual depth test and no
+        // depth write reaches only pixels that keep the cleared far depth, so
+        // geometry always covers it and closed levels stay unaffected.
+        if self.sky.enabled {
+            if let Some(bg) = self.sky_gpu.bind_groups.get(view_index) {
+                pe.set_pipeline(&self.sky_pipeline);
+                pe.set_bind_group(0, bg, &[]);
+                pe.draw(0..3, 0..1);
+            }
+        }
     }
 
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
@@ -4609,7 +5003,23 @@ impl Renderer {
         }
     }
 
+    /// Records the Primary Composite pass: HDR mode runs the tone mapping
+    /// quads (full-screen Primary scene target first, then the secondary view
+    /// insets) through the shared tone mapping pipeline; legacy mode copies
+    /// the secondary view textures as plain quads over the Primary scene.
     fn record_insert_quads(&self, pe: &mut dyn RenderPassEncoder, format: Format) {
+        if self.hdr {
+            let Some(pipeline) = self.tonemap_pipeline.as_ref() else {
+                log::warn!("composite: HDR tone mapping pipeline missing");
+                return;
+            };
+            pe.set_pipeline(pipeline);
+            for quad in &self.tonemap_quads {
+                pe.set_bind_group(0, &quad.bind_group, &[]);
+                pe.draw(0..6, 0..1);
+            }
+            return;
+        }
         let Some(pipeline) = self.quad_pipelines.get(&format) else {
             log::warn!("no quad pipeline for format {format:?}");
             return;
@@ -4638,6 +5048,8 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shadow::TonemapMode;
+    use crate::ui::UiVertex;
     use gwe_rhi::{DeviceDesc, RhiInstance};
     use gwe_rhi_wgpu::WgpuInstance;
 
@@ -4707,6 +5119,7 @@ mod tests {
                 width: 128,
                 height: 72,
                 surface_format: None,
+                hdr: true,
             },
         )
         .ok()?;
@@ -5317,5 +5730,287 @@ mod tests {
         let restored = r.shadow_frame_stat();
         assert_eq!(restored.draw_calls, base_stat.draw_calls);
         assert_eq!(restored.triangles, base_stat.triangles);
+    }
+    fn test_renderer_mode(hdr: bool) -> Option<(Arc<dyn Device>, Renderer)> {
+        let device = test_device()?;
+        let renderer = Renderer::new(
+            device.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr,
+            },
+        )
+        .ok()?;
+        Some((device, renderer))
+    }
+
+    /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping runs in
+    /// the Primary Composite pass. With `tonemap none` / exposure 1 the LDR
+    /// output matches the legacy in-shader path within float16 rounding
+    /// (<= 1 LSB per channel); Reinhard / ACES / exposure still apply.
+    #[test]
+    fn hdr_pipeline_matches_legacy_within_rounding_and_tonemaps() {
+        let Some((device_h, mut h)) = test_renderer_mode(true) else {
+            return;
+        };
+        let Some((device_l, mut l)) = test_renderer_mode(false) else {
+            return;
+        };
+        assert!(h.hdr && !l.hdr);
+        let shadows = ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        };
+        h.set_shadows(shadows);
+        l.set_shadows(shadows);
+        let hdr_img = render_bytes(&mut h, &device_h, 4);
+        let ldr_img = render_bytes(&mut l, &device_l, 4);
+        assert_eq!(hdr_img.len(), ldr_img.len());
+        let mut max_diff = 0i32;
+        let mut diffs = 0u32;
+        for (a, b) in hdr_img.chunks_exact(4).zip(ldr_img.chunks_exact(4)) {
+            for c in 0..3 {
+                let d = (a[c] as i32 - b[c] as i32).abs();
+                if d > 0 {
+                    diffs += 1;
+                }
+                max_diff = max_diff.max(d);
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "HDR vs legacy LDR must stay within float16 rounding (max diff {max_diff}, {diffs} channel diffs)"
+        );
+        // Tone mapping runs in the HDR Composite pass.
+        let base_lum = mean_lum(&hdr_img);
+        h.set_tonemap(TonemapSettings {
+            exposure: 1.0,
+            mode: TonemapMode::Reinhard,
+        });
+        let rein = render_bytes(&mut h, &device_h, 2);
+        assert!(
+            mean_lum(&rein) < base_lum,
+            "HDR Reinhard must darken the image ({:.2} vs {:.2})",
+            mean_lum(&rein),
+            base_lum
+        );
+        h.set_tonemap(TonemapSettings {
+            exposure: 1.0,
+            mode: TonemapMode::Aces,
+        });
+        let aces = render_bytes(&mut h, &device_h, 2);
+        assert!(
+            (mean_lum(&aces) - base_lum).abs() > 0.5,
+            "HDR ACES must shift the mean luminance ({:.2} vs {:.2})",
+            mean_lum(&aces),
+            base_lum
+        );
+        h.set_tonemap(TonemapSettings {
+            exposure: 0.5,
+            mode: TonemapMode::None,
+        });
+        let half = render_bytes(&mut h, &device_h, 2);
+        assert!(
+            mean_lum(&half) < base_lum,
+            "HDR exposure 0.5 must darken the image"
+        );
+        h.set_tonemap(TonemapSettings::default());
+        assert_eq!(
+            render_bytes(&mut h, &device_h, 2),
+            hdr_img,
+            "restoring the default tonemap must restore the image"
+        );
+    }
+
+    /// Sky pass: the procedural sky is drawn last at the far plane, so in the
+    /// Primary view it only changes pixels no geometry covered (the clear
+    /// colour background) and toggles with `set_sky`. Inside the Secondary
+    /// view insets the composite quads rescale the 320x320 / 320x180 targets
+    /// with bilinear filtering, so a changed background texel may also bleed
+    /// into its immediate geometry neighbour (within one pixel of a
+    /// background pixel) — nothing further may change.
+    #[test]
+    fn sky_fills_only_uncovered_pixels_and_toggles() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        assert!(r.sky().enabled, "sky defaults to enabled");
+        let with_sky = render_bytes(&mut r, &device, 3);
+        r.set_sky(SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        });
+        assert!(!r.sky().enabled);
+        let without = render_bytes(&mut r, &device, 3);
+        let (w, h) = (128usize, 72usize);
+        let is_bg = |px: &[u8]| px[0] < 24 && px[1] < 24 && px[2] < 34;
+        fn pixel(img: &[u8], w: usize, x: usize, y: usize) -> &[u8] {
+            let i = (y * w + x) * 4;
+            &img[i..i + 4]
+        }
+        let mut changed = 0u32;
+        let mut primary_geometry_changed = 0u32;
+        let mut inset_geometry_changed = 0u32;
+        for y in 0..h {
+            for x in 0..w {
+                let a = pixel(&with_sky, w, x, y);
+                let b = pixel(&without, w, x, y);
+                if a == b {
+                    continue;
+                }
+                changed += 1;
+                if is_bg(b) {
+                    continue;
+                }
+                // ScopeLens inset covers x < 100, y >= 28; RearView covers
+                // x >= 28, y < 44 on this 128x72 primary target.
+                let in_scope = x < 100 && y >= 28;
+                let in_rear = x >= 28 && y < 44;
+                if !in_scope && !in_rear {
+                    primary_geometry_changed += 1;
+                    continue;
+                }
+                // Bilinear inset rescale: allowed only next to a background
+                // texel of the sky-less reference image.
+                let mut near_bg = false;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                            continue;
+                        }
+                        if is_bg(pixel(&without, w, nx as usize, ny as usize)) {
+                            near_bg = true;
+                        }
+                    }
+                }
+                if !near_bg {
+                    inset_geometry_changed += 1;
+                }
+            }
+        }
+        assert!(
+            changed > 200,
+            "sky must fill the uncovered background ({changed} px changed)"
+        );
+        assert_eq!(
+            primary_geometry_changed, 0,
+            "sky must not change geometry pixels of the Primary view ({primary_geometry_changed} px)"
+        );
+        assert_eq!(
+            inset_geometry_changed, 0,
+            "sky must not change inset geometry beyond 1-px filtering bleed ({inset_geometry_changed} px)"
+        );
+        // The sky is much brighter than the near-black clear colour.
+        let max_b = with_sky.chunks_exact(4).map(|p| p[2]).max().unwrap_or(0);
+        assert!(max_b > 90, "sky must be bright (max blue {max_b})");
+        // Re-enabling restores the image exactly.
+        r.set_sky(SkySettings::default());
+        assert_eq!(render_bytes(&mut r, &device, 2), with_sky);
+        // Disabling again restores the sky-less image exactly.
+        r.set_sky(SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        });
+        assert_eq!(render_bytes(&mut r, &device, 2), without);
+    }
+
+    /// UI SDF rounded rectangles: the corner of a `mode = 3` quad is cut away
+    /// (background at the bounding-box corner, antialiased pixels along the
+    /// arc) while the centre is fully covered; plain quads keep square corners.
+    #[test]
+    fn ui_sdf_rounded_quad_cuts_corners_with_antialiasing() {
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_sky(SkySettings {
+            enabled: false,
+            ..SkySettings::default()
+        });
+        let white = WorldTexture::rgba8(2, 2, vec![255u8; 16]);
+        r.set_ui_textures(vec![white]).expect("ui textures");
+        let (x0, y0, w, h, radius) = (4.0f32, 4.0f32, 60.0f32, 40.0f32, 12.0f32);
+        let quad = |radius: f32, mode: u32, color: [f32; 4]| -> Vec<UiVertex> {
+            let corners = [
+                (x0, y0, [0.0f32, 0.0]),
+                (x0 + w, y0, [1.0, 0.0]),
+                (x0 + w, y0 + h, [1.0, 1.0]),
+                (x0, y0 + h, [0.0, 1.0]),
+            ];
+            corners
+                .iter()
+                .map(|(x, y, uv)| UiVertex {
+                    pos: [*x, *y],
+                    uv: *uv,
+                    color,
+                    radius,
+                    mode,
+                })
+                .collect()
+        };
+        let frame = |verts: Vec<UiVertex>| UiFrame {
+            vertices: verts,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            batches: vec![crate::ui::UiBatch {
+                index_range: 0..6,
+                texture: 0,
+            }],
+            clips: Vec::new(),
+        };
+        r.set_ui_frame(Some(frame(quad(
+            radius,
+            crate::ui::UI_MODE_SDF,
+            [1.0, 0.0, 0.0, 1.0],
+        ))))
+        .expect("sdf ui frame");
+        let sdf = render_bytes(&mut r, &device, 3);
+        let px = |img: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 128 + x) * 4;
+            [img[i], img[i + 1], img[i + 2], img[i + 3]]
+        };
+        // Centre: fully red.
+        let centre = px(&sdf, 34, 24);
+        assert!(
+            centre[0] > 240 && centre[1] < 10,
+            "SDF quad centre must be red: {centre:?}"
+        );
+        // Bounding-box corner (5,5) lies outside the rounded corner: background.
+        let corner = px(&sdf, 5, 5);
+        assert!(
+            corner[0] < 40,
+            "SDF rounded corner must be cut away: {corner:?}"
+        );
+        // Inside the box along the straight edge: fully covered.
+        let edge = px(&sdf, 34, 6);
+        assert!(edge[0] > 200, "straight edge of the SDF quad must be covered: {edge:?}");
+        // Antialiasing: along the corner arc some pixels are partially covered
+        // (red strictly between the background and full coverage).
+        let mut partial = 0u32;
+        for y in 4..20 {
+            for x in 4..20 {
+                let p = px(&sdf, x, y);
+                if p[0] > 40 && p[0] < 230 {
+                    partial += 1;
+                }
+            }
+        }
+        assert!(
+            partial >= 4,
+            "SDF corner edge must be antialiased ({partial} partial pixels)"
+        );
+        // Plain quad (mode 0, radius ignored) keeps the square corner.
+        r.set_ui_frame(Some(frame(quad(radius, 0, [0.0, 0.6, 0.0, 1.0]))))
+            .expect("plain ui frame");
+        let plain = render_bytes(&mut r, &device, 3);
+        let square = px(&plain, 5, 5);
+        assert!(
+            square[1] > 120 && square[2] < 20,
+            "plain quad corner must stay filled: {square:?}"
+        );
     }
 }

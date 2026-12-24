@@ -77,7 +77,47 @@ fn push_quad(
         ([x, y + h], [uv[0][0], uv[1][1]]),
     ];
     for (pos, uv) in corners {
-        frame.vertices.push(UiVertex { pos, uv, color });
+        frame.vertices.push(UiVertex {
+            pos,
+            uv,
+            color,
+            radius: 0.0,
+            mode: 0,
+        });
+    }
+    frame
+        .indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    idx_start..frame.indices.len() as u32
+}
+/// Pushes an axis-aligned rounded quad drawn by the UI SDF branch
+/// (`mode = UI_MODE_SDF`, `radius` in pixels); returns its index range.
+fn push_rounded_quad(
+    frame: &mut UiFrame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv: [[f32; 2]; 2],
+    color: [f32; 4],
+    radius: f32,
+) -> Range<u32> {
+    let base = frame.vertices.len() as u32;
+    let idx_start = frame.indices.len() as u32;
+    let corners = [
+        ([x, y], [uv[0][0], uv[0][1]]),
+        ([x + w, y], [uv[1][0], uv[0][1]]),
+        ([x + w, y + h], [uv[1][0], uv[1][1]]),
+        ([x, y + h], [uv[0][0], uv[1][1]]),
+    ];
+    for (pos, uv) in corners {
+        frame.vertices.push(UiVertex {
+            pos,
+            uv,
+            color,
+            radius,
+            mode: gwe_render::UI_MODE_SDF,
+        });
     }
     frame
         .indices
@@ -122,6 +162,7 @@ fn main() {
             width,
             height,
             surface_format: None,
+            hdr: true,
         },
     )
     .expect("renderer");
@@ -145,6 +186,17 @@ fn main() {
     let _blue = push_quad(&mut frame, 180.0, 60.0, 100.0, 100.0, white, [0.0, 0.0, 1.0, 1.0]);
     let _solid_y = push_quad(&mut frame, 60.0, 300.0, 100.0, 80.0, white, [0.0, 0.0, 0.0, 1.0]);
     let _solid_y2 = push_quad(&mut frame, 220.0, 300.0, 100.0, 80.0, white, [0.0, 0.0, 0.0, 1.0]);
+    // Rounded solid quad: SDF path (mode = 3, radius in pixels).
+    let _rounded = push_rounded_quad(
+        &mut frame,
+        700.0,
+        40.0,
+        200.0,
+        120.0,
+        white,
+        [0.0, 0.85, 0.1, 1.0],
+        24.0,
+    );
     let t0_end = frame.indices.len() as u32;
 
     // Texture 1 checker quad.
@@ -283,7 +335,14 @@ fn main() {
     expect!("clip B right outside", 400, 380, |p| p[0] < 40 && p[1] < 40 && p[2] < 40);
     expect!("clip B left outside", 100, 380, |p| p[0] < 40 && p[1] < 40 && p[2] < 40);
     // Scene outside the UI panel is untouched (clear colour is (11, 15, 23)).
+    // Scene outside the UI panel is untouched by the UI pass (the clear
+    // colour is (11, 15, 23); with the default sky pass enabled the corner
+    // shows sky instead, never a UI colour).
     expect!("scene untouched corner", 1100, 620, |p| p[2] > 15 || p[0] > 15);
+    // SDF rounded quad (mode = 3, radius 24): centre is opaque green while the
+    // bounding-box corner is cut away (not green).
+    expect!("sdf rounded centre", 800, 100, |p| p[1] > 200 && p[0] < 40 && p[2] < 40);
+    expect!("sdf rounded corner cut", 701, 41, |p| !(p[1] > 180 && p[0] < 40 && p[2] < 40));
 
     if failures.is_empty() {
         println!("ui_pass: all pixel checks passed");

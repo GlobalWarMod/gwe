@@ -931,6 +931,13 @@ fn load_texture(root: &AssetRoot, path: &str) -> Result<ParsedTexture, String> {
     parse_dds_texture(&bytes)
 }
 
+/// Loads one DDS file of the asset root into a [`WorldTexture`] with the
+/// same block-compression / mip-chain handling as the level materials
+/// (shared with the spawn static objects).
+pub(crate) fn load_world_texture(root: &AssetRoot, path: &str) -> Result<WorldTexture, String> {
+    load_texture(root, path).map(|p| p.texture)
+}
+
 /// Parses one DDS buffer into a [`WorldTexture`] (see [`load_texture`]).
 fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
     const MAX_DIM: u32 = 4096;
@@ -1084,9 +1091,40 @@ fn parse_dds_texture(bytes: &[u8]) -> Result<ParsedTexture, String> {
     })
 }
 
+/// Load options of [`load_with_options`]: the spawn static objects and the
+/// debug `--draw-colliders` overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Load the `level.spawn` static objects (`--no-statics` turns them off).
+    pub statics: bool,
+    /// Append the `level.cform` debug overlay (`--draw-colliders`).
+    pub draw_colliders: bool,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            statics: true,
+            draw_colliders: false,
+        }
+    }
+}
+
 /// Loads a whole level (geometry, material textures + batches, camera focus)
 /// from an asset root.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, String> {
+    load_with_options(root_path, level_arg, LoadOptions::default())
+}
+
+/// Loads a whole level, optionally without the spawn static objects
+/// (`opts.statics = false`) or with the collider debug overlay
+/// (`opts.draw_colliders = true`).
+pub fn load_with_options(
+    root_path: &str,
+    level_arg: Option<&str>,
+    opts: LoadOptions,
+) -> Result<LevelAssets, String> {
     let t_all = Instant::now();
     let root = AssetRoot::open(root_path).map_err(|e| e.to_string())?;
     let mut report = Vec::new();
@@ -1171,7 +1209,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     let mut material_indices: HashMap<String, Vec<u32>> = HashMap::new();
     let mut material_specs: HashMap<String, MaterialSpec> = HashMap::new();
     let mut visual_spans: Vec<VisualSpan> = Vec::new();
-    let visual_draws: Vec<VisualDrawRef>;
+    let mut visual_draws: Vec<VisualDrawRef>;
     let mut visual_emitted: u64 = 0;
     if let Some(level) = &level_file {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
@@ -1672,7 +1710,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     }
     let texture = textures.get(primary).cloned().unwrap_or_else(stub_texture);
 
-    let mesh = WorldMesh { vertices, indices };
+    let mut mesh = WorldMesh { vertices, indices };
     if mesh.is_empty() {
         return Err(format!(
             "level '{level_name}': no drawable geometry decoded ({} vertices, {} indices)",
@@ -1696,7 +1734,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     drop(geom);
     drop(material_indices);
     // --- world bounds of the visual table (R-1 frustum culling) ----------
-    let bounds = match &level_file {
+    let mut bounds = match &level_file {
         Some(level) => {
             let t = Instant::now();
             let lb = {
@@ -1755,6 +1793,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     // --- level.cform (AABB for the camera) ---------------------------------
     let cform_path = format!("levels/{level_name}/level.cform");
     let mut cform_aabb: Option<[f32; 6]> = None;
+    let mut cform_mesh: Option<CformMesh> = None;
     if root.exists(&cform_path) {
         let t = Instant::now();
         match root.read(&cform_path) {
@@ -1784,6 +1823,9 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
                         } else {
                             report.push("  cform aabb is degenerate — using mesh bounds".to_string());
                         }
+                        if opts.draw_colliders {
+                            cform_mesh = Some(cf);
+                        }
                     }
                     Err(e) => report.push(format!("{cform_path}: parse failed: {e}")),
                 }
@@ -1803,6 +1845,30 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
         focus.center.x, focus.center.y, focus.center.z, focus.radius
     ));
 
+    // --- spawn static objects + debug collider overlay --------------------
+    let statics_stats = crate::statics::append_to_level(
+        &root,
+        &level_name,
+        crate::statics::StaticOptions {
+            statics: opts.statics,
+            draw_colliders: opts.draw_colliders,
+        },
+        cform_mesh.as_ref(),
+        [focus.center.x, focus.center.y, focus.center.z],
+        &mut mesh,
+        &mut textures,
+        &mut batches,
+        &mut bounds,
+        &mut visual_draws,
+        &mut report,
+    );
+    report.push(format!(
+        "static pass: {:.1} ms ({} placed objects, {} collider edges, {} new batches)",
+        statics_stats.load_ms,
+        statics_stats.objects_placed,
+        statics_stats.collider_edges,
+        statics_stats.batches
+    ));
     report.push(format!(
         "level load done: {:.1} ms total (CPU)",
         t_all.elapsed().as_secs_f64() * 1000.0
