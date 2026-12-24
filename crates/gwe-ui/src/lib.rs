@@ -23,6 +23,8 @@ pub mod hud;
 pub mod layout;
 pub mod style;
 pub mod text;
+pub mod console;
+
 pub mod tree;
 pub mod units;
 pub mod widgets;
@@ -53,4 +55,9 @@ pub use widgets::{
 pub use dialog::{
     build_dialog, DialogModel, DialogNav, DialogNodes, DialogReplyRow, DIALOG_PANEL_HEIGHT,
     DIALOG_PANEL_WIDTH, DIALOG_PHRASE_HEIGHT, DIALOG_ROW_HEIGHT, LOCKED_MARK,
+};
+pub use console::{
+    build_console, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleModel, ConsoleNodes,
+    ConsoleOutcome, ConsoleUiState, CONSOLE_FONT_SIZE, CONSOLE_HISTORY_LIMIT, CONSOLE_MAX_COMPLETIONS,
+    CONSOLE_PAGE_LINES, CONSOLE_ROW_HEIGHT,
 };

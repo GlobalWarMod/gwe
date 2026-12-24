@@ -217,6 +217,10 @@ fn main() {
                     println!("mouse wheel: delta_y={delta_y:.3}");
                     Flow::Continue
                 }
+                InputEvent::Text(text) => {
+                    println!("text: {text:?}");
+                    Flow::Continue
+                }
             },
             PlatformEvent::Suspended => {
                 println!("suspended");

@@ -62,6 +62,7 @@ use crate::classes::transform_class_syntax;
 use crate::logic::{self, LogicShared};
 use crate::dialogs::{self, SharedDialogs};
 use crate::command::{parse_command, GweCommand};
+use crate::cvars;
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
 use crate::input::{self, LuaInput, SharedInput};
@@ -164,6 +165,20 @@ pub struct LuaApiConfig {
     /// ([`LuaApiConfig::with_equipment`]): the host-supplied state is used as
     /// is, even when it holds no outfits yet.
     pub equipment: Option<SharedEquipment>,
+    /// Shared cvar registry (`gwe.cvars.*`, [`gwe_core::SharedCVars`]).
+    /// Default: a fresh registry with the built-in engine cvars
+    /// (`gwe_core::register_engine_cvars`). Pass the application's registry
+    /// with [`LuaApiConfig::with_cvars`] so mods see the console / renderer
+    /// values and mod changes reach the game.
+    pub cvars: gwe_core::SharedCVars,
+}
+
+/// Default registry handed to Lua when the host does not share its own: a
+/// fresh registry with the built-in engine cvars.
+fn default_cvars() -> gwe_core::SharedCVars {
+    let mut registry = gwe_core::CVars::new();
+    gwe_core::register_engine_cvars(&mut registry);
+    Arc::new(Mutex::new(registry))
 }
 
 impl Default for LuaApiConfig {
@@ -184,6 +199,7 @@ impl Default for LuaApiConfig {
             trade: None,
             equipment: None,
             dialogs: SharedDialogs::empty(),
+            cvars: default_cvars(),
         }
     }
 }
@@ -234,6 +250,15 @@ impl LuaApiConfig {
     /// ([`SharedInput`], `gwe.input.*`). Default: the built-in default layout.
     pub fn with_input(mut self, input: SharedInput) -> Self {
         self.input = input;
+        self
+    }
+
+    /// Sets the shared cvar registry (`gwe.cvars.*`, [`gwe_core::SharedCVars`]).
+    /// Default: a fresh registry with the built-in engine cvars. Pass the
+    /// application's registry so the console, the renderer and mods see the
+    /// same values.
+    pub fn with_cvars(mut self, cvars: gwe_core::SharedCVars) -> Self {
+        self.cvars = cvars;
         self
     }
 
@@ -335,6 +360,7 @@ pub struct LuaApi {
     trade: SharedTrade,
     equipment: SharedEquipment,
     dialogs: SharedDialogs,
+    cvars: gwe_core::SharedCVars,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -422,6 +448,8 @@ impl LuaApi {
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
         host.eval(input::prelude::INPUT_PRELUDE)?;
+        cvars::register_natives(&host, &config.cvars)?;
+        host.eval(cvars::CVARS_PRELUDE)?;
         gameplay::register_all(
             &host,
             &items,
@@ -458,6 +486,7 @@ impl LuaApi {
             trade,
             equipment,
             dialogs,
+            cvars: config.cvars.clone(),
             strings,
             loc_missing,
         })
@@ -507,6 +536,13 @@ impl LuaApi {
     /// `appdata/controls.ltx`, conflict queries and key capture delivery.
     pub fn input(&self) -> &LuaInput {
         &self.input
+    }
+
+    /// Shared cvar registry (`gwe.cvars.*`): the same handle the console,
+    /// the renderer and the archive file use when the host shared it through
+    /// [`LuaApiConfig::with_cvars`].
+    pub fn cvars(&self) -> &gwe_core::SharedCVars {
+        &self.cvars
     }
 
     /// Shared item registry backing `gwe.items.*`.

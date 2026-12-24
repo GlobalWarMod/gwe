@@ -26,11 +26,9 @@ use raw_window_handle::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{
-    DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent,
-};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, WindowAttributes, WindowId};
 
 /// Winit-backed platform. Construct and run on the main thread.
@@ -44,6 +42,7 @@ impl Platform for WinitPlatform {
             handler,
             window: None,
             focused: false,
+            modifiers: ModifiersState::empty(),
         };
         event_loop
             .run_app(&mut app)
@@ -446,6 +445,9 @@ struct WinitApp {
     window: Option<(Arc<WinitWindow>, WindowRef)>,
     /// Last reported keyboard focus state; gates `MouseDelta` delivery.
     focused: bool,
+    /// Last reported modifier state; suppresses `InputEvent::Text` while
+    /// Ctrl (or Alt/Super) is held so shortcuts never type characters.
+    modifiers: ModifiersState,
 }
 
 impl WinitApp {
@@ -568,6 +570,9 @@ impl ApplicationHandler for WinitApp {
                     );
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = translate_key(event.physical_key);
                 let pressed = event.state == ElementState::Pressed;
@@ -579,6 +584,14 @@ impl ApplicationHandler for WinitApp {
                         repeat: event.repeat,
                     }),
                 );
+                // Layout-dependent text: control characters are dropped and
+                // shortcuts (Ctrl / Alt / Super held) never type characters.
+                let shortcut = self.modifiers.control_key()
+                    || self.modifiers.alt_key()
+                    || self.modifiers.super_key();
+                if let Some(text) = translate_text(event.text.as_deref(), pressed, shortcut) {
+                    self.dispatch(event_loop, PlatformEvent::Input(InputEvent::Text(text)));
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = translate_mouse_button(button);
@@ -644,6 +657,20 @@ impl ApplicationHandler for WinitApp {
         self.focused = false;
         let _ = event_loop;
     }
+}
+
+/// Filters the text of a key event into an `InputEvent::Text` payload.
+///
+/// Returns `None` for key releases, when a shortcut modifier (Ctrl / Alt /
+/// Super) is held, when the platform reports no text, and when nothing but
+/// control characters is produced (`\r`, `\t`, `\u{8}` stay key events).
+pub fn translate_text(text: Option<&str>, pressed: bool, shortcut: bool) -> Option<String> {
+    if !pressed || shortcut {
+        return None;
+    }
+    let text = text?;
+    let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 #[cfg(test)]
@@ -781,5 +808,29 @@ mod tests {
         let c = InputEvent::CursorCaptureChanged { captured: false };
         assert_ne!(c, InputEvent::CursorCaptureChanged { captured: true });
         let _debug = format!("{a:?} {c:?}");
+    }
+
+    #[test]
+    fn text_events_filter_control_chars_and_shortcuts() {
+        assert_eq!(translate_text(Some("a"), true, false), Some("a".to_owned()));
+        assert_eq!(translate_text(Some("я"), true, false), Some("я".to_owned()));
+        assert_eq!(translate_text(Some(" "), true, false), Some(" ".to_owned()));
+        assert_eq!(translate_text(None, true, false), None);
+        assert_eq!(translate_text(Some("a"), false, false), None, "release");
+        assert_eq!(translate_text(Some("a"), true, true), None, "shortcut held");
+        assert_eq!(translate_text(Some("\r"), true, false), None, "Enter is a key");
+        assert_eq!(translate_text(Some("\t"), true, false), None, "Tab is a key");
+        assert_eq!(
+            translate_text(Some("\u{8}"), true, false),
+            None,
+            "Backspace is a key"
+        );
+        assert_eq!(
+            translate_text(Some("a\u{7}b"), true, false),
+            Some("ab".to_owned())
+        );
+        let text = InputEvent::Text("hi".to_owned());
+        assert_eq!(text.clone(), InputEvent::Text("hi".into()));
+        assert_ne!(text, InputEvent::Text("ho".into()));
     }
 }

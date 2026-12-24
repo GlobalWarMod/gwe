@@ -282,6 +282,15 @@ pub enum InputEvent {
     /// `repeat` is `true` for auto-repeat presses (`pressed == true`).
     Key { key: Key, pressed: bool, repeat: bool },
     MouseButton { button: MouseButton, pressed: bool },
+    /// Text produced by the key press, in the active keyboard layout
+    /// (layout-dependent characters, e.g. `"a"`, `"я"`, `" "`).
+    ///
+    /// Emitted after the corresponding [`InputEvent::Key`] press, only for
+    /// non-control characters and never while a modifier such as Ctrl is
+    /// held (Enter / Tab / Backspace stay key events). Text consoles and
+    /// future chat input consume this event instead of mapping physical
+    /// keys back to characters.
+    Text(String),
     /// Absolute cursor position in the window client area, in physical
     /// pixels (origin = client area top-left).
     ///

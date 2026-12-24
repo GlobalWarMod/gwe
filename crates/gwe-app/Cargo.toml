@@ -14,6 +14,7 @@ default = []
 tracy = ["gwe-profiler/tracy"]
 
 [dependencies]
+gwe-core = { path = "../gwe-core" }
 gwe-platform = { path = "../gwe-platform" }
 gwe-input = { path = "../gwe-input" }
 gwe-platform-winit = { path = "../gwe-platform-winit" }

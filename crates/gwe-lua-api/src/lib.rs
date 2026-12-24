@@ -98,6 +98,7 @@ mod api;
 mod classes;
 mod command;
 mod configs;
+mod cvars;
 mod dialogs;
 mod error;
 mod event;
@@ -146,3 +147,6 @@ pub use gwe_script::{
 /// Re-exported userdata types that appear in [`GweEvent`] / [`GweCommand`]
 /// payloads and in the Lua `Entity` / `Vector` API.
 pub use gwe_script_lua::{Entity, Vector};
+/// Shared cvar registry handle (`Arc<Mutex<CVars>>` from `gwe-core`) backing
+/// `gwe.cvars.*` (see [`LuaApiConfig::with_cvars`]).
+pub use gwe_core::SharedCVars;
