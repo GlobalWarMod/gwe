@@ -1,3 +1,4 @@
+//! | [`details`] | `level.details` detail objects, slot grid + slot decompression | `xrRender/DetailFormat.h`, `DetailModel.cpp`, `DetailManager*.cpp` |
 //! X-Ray / GlobalWar format readers built on the `gwe-assets` contract.
 //!
 //! Formats (see `gwe/plans/01-assets-compat.md`):
@@ -18,6 +19,7 @@
 pub mod bc_mips;
 pub mod bounds;
 pub mod chunk;
+pub mod details;
 pub mod dds;
 pub mod error;
 pub mod level;
@@ -38,6 +40,16 @@ pub use bounds::{
 pub use dds::{
     dds_cube_atlas, DdsCubeAtlas, DdsCubeInfo, DdsFile, DdsFormatClass, DdsHeader, DdsMip,
     DdsMipChain, DdsPixelFormat,
+};
+pub use details::{
+    decompress_slot, d_size_for_density, bwdither_map, cell_slots, dither_map, DetailInstance,
+    DetailModel, DetailSlot, DetailVertex, DetailsError, DetailsFile, DetailsHeader,
+    DetailsInstances, DetailsResult, DecompressOptions, SplitMix64, DETAIL_CELL_SIZE,
+    DETAIL_CELL_SLOTS, DETAIL_DITHER_LEVELS, DETAIL_HEADER_BYTES, DETAIL_OBJ_IN_SLOT,
+    DETAIL_SLOT_BYTES, DETAIL_SLOT_ID_EMPTY, DETAIL_SLOT_SIZE, DETAIL_SLOT_SIZE_2,
+    DETAIL_VERSION, DETAIL_VERTEX_BYTES, DEFAULT_DETAIL_DENSITY, DEFAULT_DETAIL_HEIGHT,
+    DO_NO_WAVING, MAX_DETAIL_DENSITY, MIN_DETAIL_DENSITY, SHADER_BLEND, SHADER_SET,
+    TEXTURE_ATLAS,
 };
 pub use error::{XrayError, XrayResult};
 pub use level::{
