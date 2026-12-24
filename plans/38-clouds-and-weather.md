@@ -117,6 +117,45 @@ Cumulus + высокие cirrus; `weather_default_pasmurno` → Stratus; `weathe
 - **Туман**: высотный туман (аналитический интеграл вдоль луча), sun in-scattering по фазе, клочья по
   `env_ambient.particles` (`fog_stormy`), использовать `far_plane`.
 - **Дождь**: мокрые поверхности (albedo×0.85, gloss/spec↑, лёгкая рябь), 2 слоя капель (ближние крупные +
+
+### 1.9. Настройки системы облаков (движковые, в т.ч. для других игр и жанров — RTS и др.)
+
+Движок GWE — общий (мод GlobalWar — первый потребитель, не единственный: на нём планируются и другие игры,
+включая RTS с камерой сверху). Поэтому облака — **настраиваемая подсистема**, а не жёстко «погода STALKER».
+
+Структура настроек (`CloudSettings` в `gwe-render`, сериализуется в `appdata/gwe_clouds.ltx` и/или задаётся
+кодом игры; CLI-флаги и Lua — тонкие обёртки поверх):
+
+| Параметр | Значение по умолчанию (STALKER-профиль) | Смысл |
+|---|---|---|
+| `enabled` | `auto` (по погоде) | `off` — облака не рисуются вообще (0 стоимости); `auto`/профиль |
+| `preset` | `stalker` | `stalker` / `cinematic` / `rts` / `clear-to-high` — набор профилей слоёв |
+| `density_scale` | 1.0 | множитель покрытия (0 — пусто, 0.2 — редкие, 1 — как в профиле) |
+| `opacity_scale` | 1.0 | множитель непрозрачности (0.3–0.5 — «полупрозрачные» облака, не мешают обзору) |
+| `shadow_strength_scale` | 1.0 | множитель силы теней от облаков; `0` — тени выключены (важно для RTS-обзора) |
+| `speed_scale` | 1.0 | скорость дрейфа/эволюции (0 — статично; 0.1–0.3 — еле заметно) |
+| `scale` | 1.0 | масштаб формы облаков (больше — крупнее/реже) |
+| `min_altitude` / `max_layers` | по профилю | какие слои разрешены (напр. только высокие cirrus) |
+| `types` | `auto` | список разрешённых типов: `cirrus, altocumulus, cumulus, stratus, nimbus, cyclone` |
+| `quality` | `high` (влияет на слои/октавы) | `low`/`high` |
+| `horizon_fade` | 1.0 | насколько растворяются в дымке у горизонта |
+
+**Пресеты**: `stalker` — всё как в профилях погоды (`weathers/*.ltx`); `cinematic` — максимальные слои/октавы,
+медленнее; **`rts`** — только разреженные высокие `cirrus` (coverage ≤ 10–15 %, `opacity_scale 0.35`,
+`shadow_strength 0`, `max_layers 1`, ниже `min_altitude` слои отключены), облака никогда не перекрывают
+обзор сверху, камера орбитальная/сверху — работает без привязки к «игроку у земли»; `off` — пусто.
+
+**Точки доступа**: `CloudSettings` в `gwe-render` (API для кода игры/движка), `appdata/gwe_clouds.ltx` (оверрайд
+без пересборки), CLI: `--clouds <auto|off|legacy|профиль|rts|cinematic>`, `--cloud-density`, `--cloud-opacity`,
+`--cloud-shadow <0..1>`, `--cloud-speed`, `--cloud-scale`, `--clouds-quality low|high`; в будущем Lua
+`gwe.weather.clouds(set)`/`gwe.weather.set_clouds{...}` (для модов/режимов). Погодная автоматика (`auto` из
+`weathers/*.ltx`) применяется только когда явный пресет/оверрайд не задан — игра вправе полностью отключить
+связь с погодой STALKER (RTS-режим: статичные/редкие облака, без Nimbus/Cyclone по расписанию).
+
+**Приёмка настроек**: юнит-тесты `CloudSettings` (парсинг LTX/CLI/пресетов, приоритеты: код игры > LTX >
+CLI > `auto`), RTS-пресет действительно рисует ≤1 слоя cirrus с opacity 0.35 и без теней (скриншоты + diff
+`frame-metrics` против `--clouds off`: облака есть, но тени на земле отсутствуют; сравнение с `stalker`),
+`--clouds off` — 0 мс облаков (GPU-пассы без них), FPS без падения.
   дальняя пелена), порывы (`wind_gust_factor`), дождь на все виды (ScopeLens/RearView), брызги.
 - **Молнии**: `thunderbolt.ltx` (`altitude`, `delta_longitude`, `tilt`, `min_dist_factor`,
   `second_probability`, множители `sky_color/sun_color/fog_color`) + `bolt_period`/`bolt_duration` погоды:
