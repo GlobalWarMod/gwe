@@ -298,9 +298,15 @@ fn light_up(sun: Vec3) -> Vec3 {
 /// Computes the cascade matrices of one view from its camera frustum and the
 /// sun direction. Pure stack math (no heap allocation).
 ///
-/// Each cascade crops the light-space bounding box of its frustum slice,
-/// pads it by one texel and snaps its centre to whole texels (reduces
-/// shimmer while the camera moves).
+/// Stable CSM: each cascade uses the bounding sphere of its frustum slice, so
+/// the light-space box size (`2 * radius`) and therefore the shadow texel size
+/// depend only on fov / aspect / split distances — never on camera rotation or
+/// position. The sphere centre is snapped to whole texels of the fixed light
+/// grid (the grid basis depends only on the sun direction), so texels stay
+/// static in world space while the camera moves: shadow edges no longer
+/// shimmer or slide. (The previous version fitted a tight light-space box to
+/// the slice corners every frame: its width/height changed continuously with
+/// camera rotation, rescaling the texel grid each frame.)
 pub fn compute_shadow_cascades(
     camera: &Camera,
     aspect: f32,
@@ -326,66 +332,51 @@ pub fn compute_shadow_cascades(
     } else {
         Vec3::new(0.45, 0.85, 0.35).normalize()
     };
-    let res = s.resolution as f32;
+    // Camera forward (same fallback as `frustum_slice_corners`).
+    let forward = (camera.target - camera.position).normalize_or_zero();
+    let forward = if forward.length_squared() < 0.5 {
+        Vec3::NEG_Z
+    } else {
+        forward
+    };
+    let tan_y = (camera.fov_y_deg.to_radians() * 0.5)
+        .tan()
+        .clamp(0.01, 10.0);
+    let tan_x = tan_y * aspect.max(0.01);
+    let hint = light_up(sun);
+    // Fixed light-space basis: depends only on the sun direction.
+    let light_rot = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sun, hint);
+    let inv_light = light_rot.inverse();
+    let res = s.resolution.max(1) as f32;
     let mut out = ShadowCascades::default();
     out.count = n;
     let mut prev = near;
     for (i, cascade) in out.cascades.iter_mut().enumerate().take(n as usize) {
         let end = ends[i].max(prev + 1e-3);
-        let corners = frustum_slice_corners(camera, aspect, prev, end);
-        let mut center = Vec3::ZERO;
-        for c in &corners {
-            center += *c;
-        }
-        center /= 8.0;
-        // Orthographic light camera looking from the sun towards the slice.
-        let light_view = glam::camera::rh::view::look_at_mat4(
-            center + sun * 100.0,
-            center,
-            light_up(sun),
+        // Bounding sphere of the frustum slice [prev, end] in camera space:
+        // the farthest corners (at `end`) set the radius; it is independent of
+        // the camera orientation.
+        let half_depth = (end - prev) * 0.5;
+        let radius = ((tan_x * end).powi(2) + (tan_y * end).powi(2) + half_depth * half_depth)
+            .sqrt();
+        let radius = if radius.is_finite() && radius > 1e-3 {
+            radius
+        } else {
+            1.0
+        };
+        let center = camera.position + forward * ((prev + end) * 0.5);
+        let c_l = light_rot.transform_point3(center);
+        let texel = (2.0 * radius) / res;
+        let sx = (c_l.x / texel).round() * texel;
+        let sy = (c_l.y / texel).round() * texel;
+        let snapped = inv_light.transform_point3(Vec3::new(sx, sy, c_l.z));
+        let eye_d = radius + 64.0;
+        let light_view = glam::camera::rh::view::look_at_mat4(snapped + sun * eye_d, snapped, hint);
+        let near_d = 64.0f32;
+        let far_d = 2.0 * radius + 64.0;
+        let proj = glam::camera::rh::proj::directx::orthographic(
+            -radius, radius, -radius, radius, near_d, far_d,
         );
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for c in &corners {
-            let p = light_view.transform_point3(*c);
-            min = min.min(p);
-            max = max.max(p);
-        }
-        if !(min.is_finite() && max.is_finite()) {
-            *cascade = ShadowCascade {
-                view_proj: Mat4::IDENTITY,
-                split_near: prev,
-                split_far: end,
-            };
-            prev = end;
-            continue;
-        }
-        let near_d = (-max.z).max(0.01);
-        let far_d = (-min.z).max(near_d + 0.01);
-        let mut l = min.x;
-        let mut r = max.x;
-        let mut b = min.y;
-        let mut t = max.y;
-        // Pad by one texel on each side so the slice corners are never on the
-        // texture border (also covers the half-texel snap shift below).
-        let pad_x = (r - l).max(1e-4) / res;
-        let pad_y = (t - b).max(1e-4) / res;
-        l -= pad_x;
-        r += pad_x;
-        b -= pad_y;
-        t += pad_y;
-        // Texel snap: quantize the box centre on the texel grid.
-        let texel_x = ((r - l).max(1e-4) / res).max(1e-6);
-        let texel_y = ((t - b).max(1e-4) / res).max(1e-6);
-        let cx = (l + r) * 0.5;
-        let cy = (b + t) * 0.5;
-        let dx = (cx / texel_x).round() * texel_x - cx;
-        let dy = (cy / texel_y).round() * texel_y - cy;
-        l += dx;
-        r += dx;
-        b += dy;
-        t += dy;
-        let proj = glam::camera::rh::proj::directx::orthographic(l, r, b, t, near_d, far_d);
         *cascade = ShadowCascade {
             view_proj: proj * light_view,
             split_near: prev,
@@ -704,5 +695,84 @@ mod tests {
         // Disabled settings clear only the enabled flag.
         let off = pack_shadow_uniform(&casc, &ShadowSettings { enabled: false, ..settings });
         assert_eq!(off[68], 0.0);
+    }
+
+    #[test]
+    fn shadow_cascades_keep_texel_scale_under_camera_motion() {
+        // Stable CSM: the light-space texel size must not change when the
+        // camera rotates or translates (otherwise shadow edges shimmer or
+        // slide every frame while running).
+        let camera = test_camera();
+        let aspect = 1280.0 / 720.0;
+        let sun = Vec3::new(0.45, 0.85, 0.35).normalize();
+        let settings = ShadowSettings {
+            enabled: true,
+            resolution: 2048,
+            cascades: 2,
+            max_distance: 120.0,
+            ..ShadowSettings::default()
+        }
+        .sanitized();
+        let base = compute_shadow_cascades(&camera, aspect, sun, settings);
+        // World-space step of 1 m -> NDC delta per cascade (ortho, w = 1).
+        let scale = |m: Mat4| -> (f32, f32, f32) {
+            let p0 = m.transform_point3(Vec3::ZERO);
+            let px = m.transform_point3(Vec3::X);
+            let py = m.transform_point3(Vec3::Y);
+            (px.x - p0.x, px.y - p0.y, py.x - p0.x)
+        };
+        let base_scale: Vec<_> = (0..2)
+            .map(|i| scale(base.cascades[i].view_proj))
+            .collect();
+        // Camera translates by several metres and rotates a fraction of a degree.
+        let mut poses = Vec::new();
+        let mut moved = camera;
+        moved.position += Vec3::new(3.7, 0.2, -1.1);
+        moved.target += Vec3::new(3.7, 0.3, -1.0);
+        poses.push(moved);
+        let d = camera.target - camera.position;
+        let mut yawed = camera;
+        let (s, c) = (1.5f32.to_radians().sin(), 1.5f32.to_radians().cos());
+        yawed.target = yawed.position + Vec3::new(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+        poses.push(yawed);
+        let mut pitched = camera;
+        pitched.target = pitched.position + Vec3::new(d.x, d.y + d.length() * 0.02, d.z);
+        poses.push(pitched);
+        for pose in poses {
+            let out = compute_shadow_cascades(&pose, aspect, sun, settings);
+            for i in 0..2 {
+                let m = out.cascades[i].view_proj;
+                assert!(m.is_finite());
+                let sc = scale(m);
+                let b = base_scale[i];
+                assert!(
+                    (sc.0 - b.0).abs() < 1e-4
+                        && (sc.1 - b.1).abs() < 1e-4
+                        && (sc.2 - b.2).abs() < 1e-4,
+                    "cascade {i}: texel scale changed with camera motion: {sc:?} vs {b:?}"
+                );
+                // The slice corners still stay inside the cascade clip box.
+                let corners = frustum_slice_corners(
+                    &pose,
+                    aspect,
+                    out.cascades[i].split_near,
+                    out.cascades[i].split_far,
+                );
+                for p in corners {
+                    let clip = m * p.extend(1.0);
+                    assert!(clip.w > 0.0);
+                    let ndc = clip.truncate() / clip.w;
+                    assert!(
+                        ndc.x.abs() <= 1.0 + 1e-3 && ndc.y.abs() <= 1.0 + 1e-3,
+                        "cascade {i} corner outside clip: {ndc:?}"
+                    );
+                    assert!(
+                        ndc.z >= -1e-3 && ndc.z <= 1.0 + 1e-3,
+                        "cascade {i} corner depth outside 0..1: {}",
+                        ndc.z
+                    );
+                }
+            }
+        }
     }
 }
