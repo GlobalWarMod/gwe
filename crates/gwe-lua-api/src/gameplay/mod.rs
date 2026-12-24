@@ -13,11 +13,13 @@
 //! Lua never blocks the frame path (all accessors lock a small mutex).
 
 pub(crate) mod actor;
+pub(crate) mod equipment;
 pub(crate) mod events;
 pub(crate) mod inventory;
 pub(crate) mod items;
 
 pub use actor::{ActorSnapshot, ActorState, SharedActor};
+pub use equipment::SharedEquipment;
 pub use events::EventValue;
 pub use inventory::SharedInventory;
 pub use items::SharedItems;
@@ -58,15 +60,17 @@ pub(crate) fn array(values: Vec<ScriptValue>) -> ScriptValue {
 }
 
 /// Registers every gameplay native (`gwe.items.*`, `gwe.inventory.*`,
-/// `gwe.actor.*`) on the VM.
+/// `gwe.actor.*`, including the equipment / upgrade bindings) on the VM.
 pub(crate) fn register_all(
     host: &Arc<dyn ScriptHost>,
     items: &SharedItems,
     inventory: &SharedInventory,
     actor: &SharedActor,
+    equipment: &SharedEquipment,
 ) -> Result<(), LuaApiError> {
     items::register(host, items)?;
     inventory::register(host, inventory, items)?;
     actor::register(host, actor)?;
+    equipment::register(host, equipment, inventory, items)?;
     Ok(())
 }

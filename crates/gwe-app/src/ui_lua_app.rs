@@ -46,7 +46,7 @@ use gwe_lua_api::{
     UiActionResult,
 };
 use gwe_render::{Renderer, UiBatch, UiClip, UiFrame, UiVertex, WorldTexture};
-use gwe_ui::{FontBook, TextShaper, UiDrawList, UiEvent};
+use gwe_ui::{FontBook, TextShaper, UiDrawList, UiEvent, UiKey};
 
 /// Key of the last converted+uploaded frame: screen build stamp, draw list
 /// build counter and primary target size. Equal key = nothing changed.
@@ -56,6 +56,10 @@ struct FrameKey {
     builds: u64,
     width: u32,
     height: u32,
+    /// HUD overlay revision (0 when no HUD overlay is attached).
+    hud_rev: u64,
+    /// Dialogue panel revision (0 when no dialog panel is attached).
+    dialog_rev: u64,
 }
 
 /// CPU-side counters of the Lua UI host layer.
@@ -140,6 +144,13 @@ pub struct LuaUiApp {
     rects_logged: bool,
     stats: LuaUiStats,
     report: Vec<String>,
+    /// Rust-side HUD + inventory overlay (`--ui-hud`): built from the live
+    /// shared gameplay state and appended after the Lua screen in the same
+    /// UI frame.
+    hud: Option<crate::hud_app::HudApp>,
+    /// Rust-side dialogue screen (`--dialog`): the X-Ray dialogue panel built
+    /// from the shared `gwe.dialogs` state and appended after the HUD.
+    dialog: Option<crate::dialog_app::DialogApp>,
 }
 
 impl LuaUiApp {
@@ -283,9 +294,216 @@ impl LuaUiApp {
             rects_logged: false,
             stats,
             report,
+            hud: None,
+            dialog: None,
         })
     }
 
+    /// Opens the UI pass without a Lua screen (overlay-only mode): the frame
+    /// consists of the attached overlays alone (`--dialog` without
+    /// `--ui-lua`). Fonts, the string table and the shared gameplay handles
+    /// come from the same places as [`LuaUiApp::load_with_gameplay`].
+    pub fn load_overlay_only(
+        root: &str,
+        lang: &str,
+        input: gwe_lua_api::SharedInput,
+        items: SharedItems,
+        inventory: SharedInventory,
+        actor: SharedActor,
+    ) -> Result<Self, String> {
+        let _z = gwe_profiler::zone!("ui_lua/load");
+        let root_path = Path::new(root);
+        let gamedata = gwe_ui_xray::normalize_gamedata_root(root_path);
+        let mut book = FontBook::new();
+        let fonts_dir = gamedata.join("fonts");
+        let _loaded = book.load_dir(&fonts_dir).unwrap_or_else(|e| {
+            log::warn!("ui_lua: fonts dir {}: {e}", fonts_dir.display());
+            0
+        });
+        let fonts = book.len();
+        if fonts == 0 {
+            log::warn!(
+                "ui_lua: no TTF/OTF fonts loaded from {} — text will not render",
+                fonts_dir.display()
+            );
+        }
+        let shaper = TextShaper::new(book);
+        let t_open = Instant::now();
+        let api = LuaApi::open(
+            root_path,
+            LuaApiConfig::new()
+                .with_lang(lang)
+                .with_input(input)
+                .with_items(items)
+                .with_inventory(inventory.clone())
+                .with_actor(actor),
+        )
+        .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let mut report = Vec::new();
+        report.push(format!(
+            "ui_lua: overlay-only pass (no Lua screen) opened in {open_ms:.1} ms"
+        ));
+        report.push(format!(
+            "ui_lua: fonts {} loaded from {}; loc '{}' ({} strings)",
+            fonts,
+            fonts_dir.display(),
+            api.loc_lang(),
+            api.loc_len()
+        ));
+        let stats = LuaUiStats {
+            module: String::new(),
+            screen: String::new(),
+            lang: api.loc_lang().to_owned(),
+            fonts,
+            loc_strings: api.loc_len(),
+            ..LuaUiStats::default()
+        };
+        Ok(Self {
+            api,
+            shaper,
+            screen: String::new(),
+            gamedata,
+            textures: Vec::new(),
+            texture_index: HashMap::new(),
+            atlas_textures: Vec::new(),
+            uploaded_atlas_rev: None,
+            uploaded_screen_count: 0,
+            uploaded_once: false,
+            key: None,
+            rects_logged: false,
+            stats,
+            report,
+            hud: None,
+            dialog: None,
+        })
+    }
+
+    /// Attaches the Rust-side HUD + inventory overlay (`--ui-hud`). The HUD
+    /// reads the live shared gameplay state (`gwe.actor.*` /
+    /// `gwe.inventory.*` / `gwe.items.*`) and is drawn after the Lua screen
+    /// in the same UI frame. Returns `false` when the Lua API exposes no
+    /// gameplay handles (never fails hard).
+    pub fn enable_hud(&mut self) -> bool {
+        if self.hud.is_some() {
+            return true;
+        }
+        let hud = crate::hud_app::HudApp::load(
+            self.api.items().clone(),
+            self.api.inventory().clone(),
+            self.api.actor().clone(),
+        )
+        // Equipped labels + `50 kg + outfit bonus` carry limit and localized
+        // item names come from the same shared state the Lua API uses.
+        .with_equipment(self.api.equipment().clone())
+        .with_strings(self.api.strings());
+        self.hud = Some(hud);
+        self.report
+            .push("ui_lua: HUD overlay attached (--ui-hud)".to_owned());
+        true
+    }
+
+    /// HUD overlay is attached.
+    pub fn has_hud(&self) -> bool {
+        self.hud.is_some()
+    }
+
+    /// HUD overlay accessor.
+    #[allow(dead_code)]
+    pub fn hud(&self) -> Option<&crate::hud_app::HudApp> {
+        self.hud.as_ref()
+    }
+
+    /// Mutable HUD overlay accessor.
+    pub fn hud_mut(&mut self) -> Option<&mut crate::hud_app::HudApp> {
+        self.hud.as_mut()
+    }
+
+    /// Forwards one key edge to the HUD overlay; `true` when consumed.
+    /// `repeat` is the OS auto-repeat flag (`InputEvent::Key`).
+    pub fn send_hud_key(
+        &mut self,
+        _viewport: [f32; 2],
+        key: UiKey,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
+        match self.hud.as_mut() {
+            Some(hud) => hud.handle_key(key, pressed, repeat),
+            None => false,
+        }
+    }
+
+    /// Forwards one pointer/wheel event to the HUD overlay; `true` when the
+    /// HUD consumed it (inventory open).
+    pub fn send_hud_event(&mut self, viewport: [f32; 2], event: UiEvent) -> bool {
+        match self.hud.as_mut() {
+            Some(hud) => hud.send_event(viewport, event),
+            None => false,
+        }
+    }
+
+    /// Attaches the Rust-side dialogue screen (`--dialog`). It reads the same
+    /// shared `gwe.dialogs` state the Lua API sees and is drawn after the HUD
+    /// in the same UI frame.
+    pub fn enable_dialog(&mut self, dialogs: gwe_lua_api::SharedDialogs) -> bool {
+        if self.dialog.is_some() {
+            return true;
+        }
+        let dialog = crate::dialog_app::DialogApp::new(dialogs, self.api.strings());
+        self.dialog = Some(dialog);
+        self.report
+            .push("ui_lua: dialogue panel attached (--dialog)".to_owned());
+        true
+    }
+
+    /// Dialogue panel accessor.
+    pub fn dialog(&self) -> Option<&crate::dialog_app::DialogApp> {
+        self.dialog.as_ref()
+    }
+
+    /// Mutable dialogue panel accessor.
+    #[allow(dead_code)]
+    pub fn dialog_mut(&mut self) -> Option<&mut crate::dialog_app::DialogApp> {
+        self.dialog.as_mut()
+    }
+
+    /// Shared dialogue state of the Lua API (`gwe.dialogs.*`, `SharedDialogs`):
+    /// the host attaches it to the dialogue panel and checks dialog
+    /// availability for an NPC profile.
+    pub fn lua_dialogs(&self) -> gwe_lua_api::SharedDialogs {
+        self.api.dialogs().clone()
+    }
+
+    /// Opens the dialogue panel on dialog `id` (`--dialog <id>`).
+    pub fn open_dialog(&mut self, id: &str) -> Result<(), String> {
+        match self.dialog.as_mut() {
+            Some(dialog) => dialog.open_dialog(id),
+            None => Err("no dialogue panel attached".to_owned()),
+        }
+    }
+    /// Forwards one key edge to the dialogue panel; `true` when consumed.
+    /// `repeat` is the OS auto-repeat flag (`InputEvent::Key`).
+    pub fn send_dialog_key(
+        &mut self,
+        _viewport: [f32; 2],
+        key: UiKey,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
+        match self.dialog.as_mut() {
+            Some(dialog) => dialog.handle_key(key, pressed, repeat),
+            None => false,
+        }
+    }
+    /// Forwards one pointer/wheel event to the dialogue panel; `true` when the
+    /// panel consumed it (it is open).
+    pub fn send_dialog_event(&mut self, viewport: [f32; 2], event: UiEvent) -> bool {
+        match self.dialog.as_mut() {
+            Some(dialog) => dialog.send_event(viewport, event),
+            None => false,
+        }
+    }
     /// Screen presented by this host (`--ui-screen` / module name).
     pub fn screen_name(&self) -> &str {
         &self.screen
@@ -329,27 +547,49 @@ impl LuaUiApp {
         };
         // Time-driven UI state (tooltip hover delay, modal fade); the draw
         // cache key picks up any visual change it causes.
-        match self.api.ui().advance(&self.screen, dt) {
-            Ok(_) => {}
-            Err(e) => log::warn!(target: "ui_lua", "advance failed: {e}"),
+        if !self.screen.is_empty() {
+            match self.api.ui().advance(&self.screen, dt) {
+                Ok(_) => {}
+                Err(e) => log::warn!(target: "ui_lua", "advance failed: {e}"),
+            }
         }
-        self.update(renderer)
+        let out = self.update(dt, renderer);
+        self.drain_lua_commands();
+        out
     }
 
-    fn update(&mut self, renderer: &mut Renderer) -> Result<FrameOutcome, String> {
+    fn update(&mut self, dt: f32, renderer: &mut Renderer) -> Result<FrameOutcome, String> {
         let _z = gwe_profiler::zone!("ui_lua/update");
         let t0 = Instant::now();
         let (w, h) = renderer.primary_size();
         let (width, height) = (w.max(1), h.max(1));
         let viewport = [width as f32, height as f32];
 
-        // ---- 1) cached layout + draw list (zero alloc on cache hit) -----
+        // ---- 0) overlays: live state -> retained UI ----------------------
+        let hud_rev = match self.hud.as_mut() {
+            Some(hud) => {
+                hud.sync(viewport, dt, &mut self.shaper);
+                hud.revision()
+            }
+            None => 0,
+        };
+        let dialog_rev = match self.dialog.as_mut() {
+            Some(dialog) => {
+                dialog.sync(viewport, dt, &mut self.shaper);
+                dialog.revision()
+            }
+            None => 0,
+        };
+
+        // ---- 1) cached layout + draw list (zero alloc on cache hit) ------
         enum Step {
             Cached,
             Built(FrameKey, CollectedDraw),
         }
-        let log_rects = std::env::var_os("GWE_UI_RECTS").is_some() && !self.rects_logged;
-        let step = {
+        let has_screen = !self.screen.is_empty();
+        let log_rects =
+            std::env::var_os("GWE_UI_RECTS").is_some() && !self.rects_logged && has_screen;
+        let step = if has_screen {
             let api = &self.api;
             let shaper = &mut self.shaper;
             let mut screen = api
@@ -380,16 +620,55 @@ impl LuaUiApp {
                 builds: draw.build_count,
                 width,
                 height,
+                hud_rev,
+                dialog_rev,
             };
             if !rebuilt && self.key == Some(key) && self.uploaded_once {
                 Step::Cached
             } else {
-                let collected = collect_draw(
+                let mut collected = collect_draw(
                     draw,
                     &mut self.textures,
                     &mut self.texture_index,
                     &self.gamedata,
                 )?;
+                // HUD (`--ui-hud`) and the dialogue panel (`--dialog`) are
+                // appended after the Lua screen: they share the frame, the
+                // screen textures and the glyph atlas (both shape text through
+                // the same `TextShaper`).
+                append_overlays(
+                    &self.hud,
+                    &self.dialog,
+                    &mut collected,
+                    &mut self.textures,
+                    &mut self.texture_index,
+                    &self.gamedata,
+                );
+                Step::Built(key, collected)
+            }
+        } else {
+            // Overlay-only pass (`--dialog` without `--ui-lua`): the frame is
+            // the attached overlays alone.
+            let key = FrameKey {
+                stamp: 0,
+                builds: 0,
+                width,
+                height,
+                hud_rev,
+                dialog_rev,
+            };
+            if self.key == Some(key) && self.uploaded_once {
+                Step::Cached
+            } else {
+                let mut collected = empty_collected();
+                append_overlays(
+                    &self.hud,
+                    &self.dialog,
+                    &mut collected,
+                    &mut self.textures,
+                    &mut self.texture_index,
+                    &self.gamedata,
+                );
                 Step::Built(key, collected)
             }
         };
@@ -614,6 +893,28 @@ impl LuaUiApp {
             }
             Err(e) => log::warn!(target: "ui_lua", "sim_tick dispatch failed: {e}"),
         }
+        self.drain_lua_commands();
+    }
+
+    /// Drains `gwe.command(...)` commands queued by the mod: `Log` messages go
+    /// to the host log (target `lua`), other commands belong to a gameplay
+    /// sim host (the UI host has no world to apply them to) and are dropped
+    /// with a warning so a mod author sees that `gwe.command` is a no-op here
+    /// instead of silently losing them.
+    fn drain_lua_commands(&self) {
+        for cmd in self.api.take_commands() {
+            match cmd {
+                gwe_lua_api::GweCommand::Log { msg } => {
+                    log::info!(target: "lua", "{msg}");
+                }
+                other => {
+                    log::warn!(
+                        target: "ui_lua",
+                        "gwe.command ignored by the UI host (no gameplay sim attached): {other:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Report lines printed by the app summary.
@@ -661,8 +962,139 @@ impl LuaUiApp {
             lua.reloads,
             s.rebuilds
         ));
+        if let Some(hud) = self.hud.as_ref() {
+            out.push(hud.report_line());
+        }
+        if let Some(dialog) = self.dialog.as_ref() {
+            out.push(dialog.report_line());
+        }
         out
     }
+}
+
+
+/// Empty collected draw (overlay-only frames with no overlay open yet).
+fn empty_collected() -> CollectedDraw {
+    CollectedDraw {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        texture_batches: Vec::new(),
+        text_batches: Vec::new(),
+        clips: Vec::new(),
+        glyph_quads: 0,
+        texture_batch_count: 0,
+        missing: 0,
+        screen_textures: 0,
+    }
+}
+
+/// Appends the Rust overlay draw lists (HUD, then the dialogue panel) after
+/// the collected Lua screen draw. An overlay with an empty draw list is
+/// skipped, so a closed dialogue panel costs nothing.
+fn append_overlays(
+    hud: &Option<crate::hud_app::HudApp>,
+    dialog: &Option<crate::dialog_app::DialogApp>,
+    collected: &mut CollectedDraw,
+    textures: &mut Vec<WorldTexture>,
+    texture_index: &mut HashMap<String, u32>,
+    gamedata: &Path,
+) {
+    if let Some(hud) = hud.as_ref() {
+        let hud_draw = hud.draw();
+        if !hud_draw.vertices.is_empty() && !hud_draw.indices.is_empty() {
+            append_draw(
+                collected,
+                hud_draw,
+                textures,
+                texture_index,
+                gamedata,
+                0,
+            );
+        }
+    }
+    if let Some(dialog) = dialog.as_ref() {
+        let dialog_draw = dialog.draw();
+        if !dialog_draw.vertices.is_empty() && !dialog_draw.indices.is_empty() {
+            append_draw(
+                collected,
+                dialog_draw,
+                textures,
+                texture_index,
+                gamedata,
+                0,
+            );
+        }
+    }
+}
+/// Appends one more draw list (the Rust HUD overlay) after the collected Lua
+/// draw: vertex indices and index ranges are shifted by the current buffer
+/// sizes, screen textures share the `texture_index` map (the overlay's solid
+/// quads reuse `__white`), and text batches reference the shared glyph atlas
+/// pages (shifted by `atlas_page_base`, `0` when the shaper is shared).
+fn append_draw(
+    collected: &mut CollectedDraw,
+    draw: &UiDrawList,
+    textures: &mut Vec<WorldTexture>,
+    texture_index: &mut HashMap<String, u32>,
+    gamedata: &Path,
+    atlas_page_base: u32,
+) {
+    let base_v = collected.vertices.len() as u32;
+    let base_i = collected.indices.len() as u32;
+    collected
+        .vertices
+        .extend(draw.vertices.iter().map(|v| UiVertex {
+            pos: v.pos,
+            uv: v.uv,
+            color: v.color,
+            radius: v.radius,
+            mode: v.mode,
+        }));
+    collected.indices.extend(draw.indices.iter().map(|i| i + base_v));
+    let mut missing = 0usize;
+    for batch in &draw.texture_batches {
+        let idx = match texture_index.get(&batch.texture) {
+            Some(&idx) => idx,
+            None => {
+                let index = textures.len() as u32;
+                match decode_lua_texture(gamedata, &batch.texture) {
+                    Ok(texture) => textures.push(texture),
+                    Err(err) => {
+                        missing += 1;
+                        log::warn!(
+                            target: "ui_lua",
+                            "HUD texture '{}' could not be decoded ({err}); using the white fallback",
+                            batch.texture
+                        );
+                        textures.push(crate::ui_app::white_texture());
+                    }
+                }
+                texture_index.insert(batch.texture.clone(), index);
+                index
+            }
+        };
+        collected.texture_batches.push((
+            idx,
+            (batch.index_range.start + base_i)..(batch.index_range.end + base_i),
+        ));
+    }
+    collected.missing += missing;
+    let _ = &mut missing;
+    for batch in &draw.text_batches {
+        collected.text_batches.push((
+            batch.atlas_page + atlas_page_base,
+            (batch.index_range.start + base_i)..(batch.index_range.end + base_i),
+        ));
+    }
+    for c in &draw.clips {
+        collected.clips.push(UiClip {
+            rect: [c.rect.x, c.rect.y, c.rect.w, c.rect.h],
+            index_range: (c.index_range.start + base_i)..(c.index_range.end + base_i),
+        });
+    }
+    collected.glyph_quads += draw.glyph_quads;
+    collected.texture_batch_count += draw.texture_batches.len();
+    collected.screen_textures = textures.len();
 }
 
 /// Copies one draw list into renderer-ready vertex/index/clip data, resolves

@@ -8,5 +8,6 @@ description = "GWE items: LTX item/weapon/ammo/outfit registry, inventory model 
 [dependencies]
 gwe-assets = { path = "../gwe-assets" }
 gwe-alife = { path = "../gwe-alife" }
+gwe-configs = { path = "../gwe-configs" }
 gwe-profiler = { path = "../gwe-profiler" }
 log = "0.4"

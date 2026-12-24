@@ -1,0 +1,1857 @@
+//! `gwe.dialogs.*` — X-Ray dialogue graphs in Lua (wave 19D).
+//!
+//! The layer bridges [`gwe_dialogs`] (the dialogue XML parser and the phrase
+//! graph engine) to Lua and to the application UI:
+//!
+//! * [`SharedDialogs`] — the shared state: the lazily loaded [`DialogDb`], the
+//!   actor dialogue state the engine reads and mutates (info flags, facts,
+//!   relation, faction) plus the live inventory / wallet ([`SharedInventory`]
+//!   gives money and item counts), the active session and the script hook
+//!   registries ([`SharedDialogs::register_predicate_owned`] /
+//!   [`SharedDialogs::register_action_owned`], owned by the registering module
+//!   and dropped on unload / hot-reload, like `gwe.ai` selectors);
+//! * the [`DialogHost`] implementation ([`gwe_dialogs::DialogHost`]) over that
+//!   state — money, items, info flags, facts and the pre-resolved script
+//!   predicates;
+//! * the Lua natives (`gwe.dialogs._*`) and the Lua prelude
+//!   ([`DIALOGS_PRELUDE`]) that turns them into the mod-facing API.
+//!
+//! # Lua surface
+//!
+//! | Lua | Meaning |
+//! |---|---|
+//! | `gwe.dialogs.list()` | 1-based array of every loaded dialog id (sorted) |
+//! | `gwe.dialogs.has(id)` | `true` when the dialog is in the database |
+//! | `gwe.dialogs.available(id[, profile])` | `true` or `false, reasons` (dialog-level `precondition` / `has_info` / `dont_has_info`; with `profile`: the dialog must also be linked from the NPC profile `start_dialog` / `actor_dialog` list) |
+//! | `gwe.dialogs.open(id)` | starts a session → state table, or `nil, err` |
+//! | `gwe.dialogs.current()` | state table of the open session, or `nil` |
+//! | `gwe.dialogs.select(index)` | chooses a reply (the `index` field of `replies`) → step table, or `nil, err` |
+//! | `gwe.dialogs.close()` | drops the open session (`true` when one was open) |
+//! | `gwe.dialogs.info()` | session flags / events log / database counters (see below) |
+//! | `gwe.dialogs.set_info(id, on)` / `has_info(id)` | set / read an actor info portion (game state for the next session) |
+//! | `gwe.dialogs.register_predicate(name, fn)` | script predicate callback for `<precondition>module.func` |
+//! | `gwe.dialogs.register_action(name, fn)` | script action callback for `<action>module.func` |
+//!
+//! State table (`open` / `current`) fields: `id`, `phrase` (current phrase
+//! id), `text` (`<text>` of the phrase: a localization key or literal text),
+//! `script_text`, `caption`, `finished`, `finish_reason`
+//! (`no_replies` / `no_available_replies` / `step_limit` / `jump:<dialog>`),
+//! `replies` = array of `{ index, phrase, text, script_text, to_dialog,
+//! available, is_dummy, is_final, reason, blocked_by }` where `index` is the
+//! 0-based engine reply index handed to `select`, `reason` is the first failed
+//! condition label (`has_info:x`, `predicate_false:m.f`, ...) and `blocked_by`
+//! is the array of every failed condition label.
+//!
+//! Step table (`select`) fields: `index`, `phrase`, `text`, `script_text`,
+//! `jump_to`, `finished`, `finish_reason`, `actions` (script actions invoked)
+//! and `events` (log lines of the call).
+//!
+//! `info()` table: `dialog`, `phrase`, `steps`, `finished`, `finish_reason`,
+//! `infos` / `facts` (arrays), `money`, `relation`, `predicates` / `actions`
+//! (registered hook names), `errors` (Lua hook errors, added by the prelude),
+//! `events` (formatted session log), `loaded`, `load_ms`, `dialogs`,
+//! `phrases`, `reports`, `errors_total`.
+//!
+//! # Error model
+//!
+//! * **Argument errors** (wrong Lua type, empty id, non-integer index) are
+//!   raised with `error(...)` from the Lua prelude.
+//! * **Domain failures** (unknown dialog, dialog without a static start
+//!   phrase, unavailable reply, out-of-range index, finished session) return
+//!   `nil, err` — the `gwe.trade.*` / `gwe.inventory.*` style; they never
+//!   panic and never change the dialog state.
+//! * A **Lua predicate** that raises an error is isolated with `pcall`: the
+//!   predicate counts as `false` and the message is recorded in
+//!   `gwe.dialogs.info().errors`. A **Lua action** error is isolated the same
+//!   way.
+//! * An unregistered script predicate fails its condition
+//!   (`predicate_unknown:<name>`), exactly as in `gwe-dialogs`; an
+//!   unregistered script action is logged with `ok = false`.
+//!
+//! # How script hooks are resolved
+//!
+//! Rust natives cannot call back into Lua (the VM thread is busy executing
+//! them), so the prelude resolves the script predicates of a dialog *before*
+//! each native call: `gwe.dialogs._predicts(id)` lists every
+//! `(name, args)` pair the dialog graph can ask for, the prelude calls the
+//! registered Lua predicate of each one with a context table
+//! (`{ name, args, dialog, phrase, money, relation, faction, infos, facts }`)
+//! and passes the results to the native as `env.preds`. Script actions that
+//! the engine executed during a call are returned in `actions` and invoked by
+//! the prelude right after the native returns.
+//!
+//! # Data source
+//!
+//! [`DialogDb::load_gamedata`] over the opened root
+//! (`configs/gameplay/dialogs*.xml`, `character_dialogs*.xml`,
+//! `character_desc*.xml`). The database is immutable and shared; loading is
+//! done once (see [`SharedDialogs::from_root`]). A missing or broken catalog
+//! yields an empty database with diagnostics, never a panic.
+//!
+//! # Threading
+//!
+//! All state lives in a `Mutex` inside [`SharedDialogs`] (`Arc`-shared between
+//! the VM natives and the host); every operation locks it for the duration of
+//! one engine call. No operation locks while calling Lua.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gwe_dialogs::{
+    ConditionFailure, DialogCondition, DialogDb, DialogError, DialogEvent, DialogHost,
+    DialogSession, FinishReason, ReplyOption,
+};
+use gwe_script::{ScriptError, ScriptHost, ScriptResult, ScriptValue};
+
+use crate::error::LuaApiError;
+use crate::gameplay::{array, native, table, SharedInventory};
+
+/// Maximum number of registered script predicates (`gwe.dialogs.register_predicate`).
+pub const MAX_DIALOG_PREDICATES: usize = 128;
+/// Maximum number of registered script actions (`gwe.dialogs.register_action`).
+pub const MAX_DIALOG_ACTIONS: usize = 128;
+
+// ---------------------------------------------------------------------------
+// Public snapshots (shared by Lua and the application UI)
+// ---------------------------------------------------------------------------
+
+/// One reply option of the current phrase (see [`ReplyOption`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogReplyInfo {
+    /// 0-based engine reply index (handed to [`SharedDialogs::select`]).
+    pub index: usize,
+    /// Target phrase id inside the dialog (`""` for a cross-dialog jump).
+    pub phrase: String,
+    /// Target dialog id for a `to` jump.
+    pub to_dialog: Option<String>,
+    /// Display text (`tdisp` override or the target phrase `<text>`: a
+    /// localization key or literal text).
+    pub text: String,
+    /// Script text callback of the target phrase (`<script_text>`), if any.
+    pub script_text: Option<String>,
+    /// Target phrase `is_final` flag.
+    pub is_final: bool,
+    /// Target phrase has no text and no script text (dummy line).
+    pub is_dummy: bool,
+    /// `true` when every condition passes and the reply can be selected.
+    pub available: bool,
+    /// Every failed condition label (`has_info:x`, `predicate_false:m.f`, ...).
+    pub blocked_by: Vec<String>,
+}
+
+impl DialogReplyInfo {
+    /// First failed condition label (the reason shown for a locked reply).
+    pub fn reason(&self) -> Option<&str> {
+        self.blocked_by.first().map(String::as_str)
+    }
+}
+
+/// State of the open dialog session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogSnapshot {
+    /// Dialog id.
+    pub id: String,
+    /// Current phrase id (`""` when none).
+    pub phrase: String,
+    /// `<text>` of the current phrase (localization key or literal text).
+    pub text: String,
+    /// `<script_text>` of the current phrase.
+    pub script_text: Option<String>,
+    /// `<caption>` of the dialog, if any.
+    pub caption: Option<String>,
+    /// Reply options of the current phrase in XML order.
+    pub replies: Vec<DialogReplyInfo>,
+    /// The session ended (`finish_reason` tells why).
+    pub finished: bool,
+    /// `no_replies` / `no_available_replies` / `step_limit` / `jump:<dialog>`.
+    pub finish_reason: Option<String>,
+}
+
+impl DialogSnapshot {
+    /// First available reply index, if any.
+    pub fn first_available(&self) -> Option<usize> {
+        self.replies.iter().find(|r| r.available).map(|r| r.index)
+    }
+}
+
+/// Result of [`SharedDialogs::select`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogStepInfo {
+    /// Selected reply index.
+    pub index: usize,
+    /// Phrase that was said.
+    pub phrase: String,
+    /// `<text>` of the said phrase.
+    pub text: String,
+    /// `<script_text>` of the said phrase.
+    pub script_text: Option<String>,
+    /// Target dialog id of a cross-dialog jump.
+    pub jump_to: Option<String>,
+    /// The session finished with this step.
+    pub finished: bool,
+    /// Why it finished.
+    pub finish_reason: Option<String>,
+    /// Script actions the engine invoked during this step (`(name, ok)`).
+    pub actions: Vec<(String, bool)>,
+    /// Formatted log lines appended by this step.
+    pub events: Vec<String>,
+    /// State after the step (absent for a cross-dialog jump).
+    pub snapshot: Option<DialogSnapshot>,
+}
+
+// ---------------------------------------------------------------------------
+// Host binding
+// ---------------------------------------------------------------------------
+
+/// [`DialogHost`] over the shared actor state + the pre-resolved script
+/// predicates of one call.
+struct HostState<'a> {
+    infos: &'a mut BTreeSet<String>,
+    facts: &'a mut BTreeSet<String>,
+    relation: &'a mut i32,
+    faction: &'a Option<String>,
+    inventory: &'a SharedInventory,
+    /// Pre-resolved predicate results (`name` / `name(a,b)` → value).
+    resolved: &'a BTreeMap<String, bool>,
+    /// Registered script actions (name → owner): a registered name has a Lua
+    /// action the prelude invokes right after the native returns, so the
+    /// engine log records `ok = true` for it.
+    actions: &'a BTreeMap<String, Option<String>>,
+    /// Script actions the engine invoked during this call.
+    calls: Vec<(String, Vec<String>, bool)>,
+}
+
+/// Predicate lookup key: bare name when called without arguments.
+fn predicate_key(name: &str, args: &[&str]) -> String {
+    if args.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}({})", args.join(","))
+    }
+}
+
+impl DialogHost for HostState<'_> {
+    fn has_info(&self, id: &str) -> bool {
+        self.infos.contains(id)
+    }
+
+    fn set_info(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.infos.insert(id.to_owned());
+        } else {
+            self.infos.remove(id);
+        }
+    }
+
+    fn money(&self) -> i64 {
+        self.inventory.money()
+    }
+
+    fn relation(&self) -> i32 {
+        *self.relation
+    }
+
+    fn faction(&self) -> Option<&str> {
+        self.faction.as_deref()
+    }
+
+    fn fact(&self, name: &str) -> bool {
+        self.facts.contains(name)
+    }
+
+    fn item_count(&self, section: &str) -> u32 {
+        self.inventory.count(section)
+    }
+
+    fn add_money(&mut self, delta: i64) -> bool {
+        if delta >= 0 {
+            self.inventory.add_money(delta);
+            true
+        } else {
+            // `i64::MIN` has no positive counterpart: refuse instead of
+            // panicking on `-delta`.
+            match delta.checked_neg() {
+                Some(amount) => self.inventory.spend_money(amount),
+                None => false,
+            }
+        }
+    }
+
+    fn give_item(&mut self, section: &str, count: u32) -> bool {
+        if section.trim().is_empty() {
+            return false;
+        }
+        self.inventory.add(section, count);
+        true
+    }
+
+    fn take_item(&mut self, section: &str, count: u32) -> bool {
+        self.inventory.remove(section, count)
+    }
+
+    fn set_fact(&mut self, name: &str, value: bool) {
+        if value {
+            self.facts.insert(name.to_owned());
+        } else {
+            self.facts.remove(name);
+        }
+    }
+
+    fn change_relation(&mut self, delta: i32) {
+        *self.relation = relation_add(*self.relation, delta);
+    }
+
+    fn predicate(&mut self, name: &str, args: &[&str]) -> Option<bool> {
+        let key = predicate_key(name, args);
+        self.resolved
+            .get(&key)
+            .or_else(|| self.resolved.get(name))
+            .copied()
+    }
+
+    fn action(&mut self, name: &str, args: &[&str]) -> bool {
+        // The Lua-side registry mirrors the Rust one: a registered name has a
+        // Lua action that the prelude invokes right after the native returns.
+        let ok = self.actions.contains_key(name);
+        self.calls.push((
+            name.to_owned(),
+            args.iter().map(|a| (*a).to_owned()).collect(),
+            ok,
+        ));
+        ok
+    }
+}
+
+fn relation_add(current: i32, delta: i32) -> i32 {
+    current.saturating_add(delta)
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+/// The active session: plain state, rebuilt into a [`DialogSession`] borrow on
+/// every call ([`DialogSession::resume`]).
+#[derive(Clone, Debug)]
+struct ActiveDialog {
+    id: String,
+    phrase: String,
+    steps: usize,
+    finished: bool,
+    finish_reason: Option<String>,
+    replies: Vec<DialogReplyInfo>,
+    script_text: Option<String>,
+}
+
+impl ActiveDialog {
+    fn snapshot(&self, db: &DialogDb) -> DialogSnapshot {
+        let dialog = db.dialog(&self.id);
+        DialogSnapshot {
+            id: self.id.clone(),
+            phrase: self.phrase.clone(),
+            text: dialog
+                .and_then(|d| d.phrase(&self.phrase))
+                .map(|p| p.text.clone())
+                .unwrap_or_default(),
+            script_text: self.script_text.clone(),
+            caption: dialog.and_then(|d| d.caption.clone()),
+            replies: self.replies.clone(),
+            finished: self.finished,
+            finish_reason: self.finish_reason.clone(),
+        }
+    }
+}
+
+/// Hot-reload bookkeeping of the script hook registries.
+#[derive(Clone, Debug)]
+struct HookReload {
+    module: String,
+    old_predicates: Vec<String>,
+    old_actions: Vec<String>,
+    kept_predicates: Vec<String>,
+    kept_actions: Vec<String>,
+}
+
+struct DialogInner {
+    root: Option<PathBuf>,
+    db: Option<Arc<DialogDb>>,
+    load_ms: f64,
+    inventory: SharedInventory,
+    active: Option<ActiveDialog>,
+    events: Vec<String>,
+    infos: BTreeSet<String>,
+    facts: BTreeSet<String>,
+    relation: i32,
+    faction: Option<String>,
+    /// Script predicates: name → owning module (`None` = host).
+    predicates: BTreeMap<String, Option<String>>,
+    /// Script actions: name → owning module (`None` = host).
+    actions: BTreeMap<String, Option<String>>,
+    reload: Option<HookReload>,
+}
+
+impl DialogInner {
+    fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
+        Self {
+            root,
+            db: None,
+            load_ms: 0.0,
+            inventory,
+            active: None,
+            events: Vec::new(),
+            infos: BTreeSet::new(),
+            facts: BTreeSet::new(),
+            relation: 0,
+            faction: None,
+            predicates: BTreeMap::new(),
+            actions: BTreeMap::new(),
+            reload: None,
+        }
+    }
+
+    /// Splits the mutable state into a [`HostState`] for one engine call.
+    fn host<'a>(&'a mut self, resolved: &'a BTreeMap<String, bool>) -> HostState<'a> {
+        HostState {
+            infos: &mut self.infos,
+            facts: &mut self.facts,
+            relation: &mut self.relation,
+            faction: &self.faction,
+            inventory: &self.inventory,
+            resolved,
+            actions: &self.actions,
+            calls: Vec::new(),
+        }
+    }
+}
+
+/// Shared dialogue state of the application: the dialogue database, the actor
+/// dialogue state (info flags, facts, relation, faction), the live
+/// wallet/inventory the engine reads ([`SharedInventory`]), the active session
+/// and the script hook registries.
+#[derive(Clone)]
+pub struct SharedDialogs {
+    inner: Arc<Mutex<DialogInner>>,
+}
+
+impl Default for SharedDialogs {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::fmt::Debug for SharedDialogs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("SharedDialogs")
+            .field("loaded", &inner.db.is_some())
+            .field("dialogs", &inner.db.as_ref().map(|db| db.len()).unwrap_or(0))
+            .field("active", &inner.active.as_ref().map(|a| a.id.as_str()))
+            .field("predicates", &inner.predicates.len())
+            .field("actions", &inner.actions.len())
+            .finish()
+    }
+}
+
+impl SharedDialogs {
+    /// Empty state: no game root, no database, empty inventory (used as the
+    /// [`crate::LuaApiConfig::dialogs`] default; [`crate::LuaApi::open`] fills
+    /// it from the opened root).
+    pub fn empty() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DialogInner::new(
+                None,
+                SharedInventory::empty(),
+            ))),
+        }
+    }
+
+    /// State bound to a game root and a live inventory; the dialogue database
+    /// is read on first use ([`Self::load_db`] logs the load time).
+    pub fn from_root(root: impl Into<PathBuf>, inventory: SharedInventory) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DialogInner::new(Some(root.into()), inventory))),
+        }
+    }
+
+    /// `true` when nothing is configured yet (no root, no database, no hooks):
+    /// [`crate::LuaApi::open`] replaces such a state with one built from the
+    /// opened root.
+    pub fn is_empty(&self) -> bool {
+        let inner = self.lock();
+        inner.root.is_none()
+            && inner.db.is_none()
+            && inner.predicates.is_empty()
+            && inner.actions.is_empty()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DialogInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the dialogue database has been loaded already.
+    pub fn is_loaded(&self) -> bool {
+        self.lock().db.is_some()
+    }
+
+    /// Time the database load took in milliseconds (`0` before the first use).
+    pub fn load_ms(&self) -> f64 {
+        self.lock().load_ms
+    }
+
+    /// Loads (once) and returns the dialogue database. A missing or broken
+    /// catalog yields an empty database with diagnostics, never a panic.
+    pub fn load_db(&self) -> Arc<DialogDb> {
+        let mut inner = self.lock();
+        load_locked(&mut inner)
+    }
+
+    /// Number of dialogs in the loaded database (loads it on demand).
+    pub fn dialog_count(&self) -> usize {
+        self.load_db().len()
+    }
+
+    // ---- actor dialogue state --------------------------------------------
+
+    /// Sets (`on = true`) or clears an actor info portion.
+    pub fn set_info(&self, id: &str, on: bool) {
+        let mut inner = self.lock();
+        set_info_locked(&mut inner.infos, id, on);
+    }
+
+    /// Whether the actor holds the info portion.
+    pub fn has_info(&self, id: &str) -> bool {
+        self.lock().infos.contains(id)
+    }
+
+    /// Info portions currently held by the actor, sorted.
+    pub fn infos(&self) -> Vec<String> {
+        self.lock().infos.iter().cloned().collect()
+    }
+
+    /// Actor facts (`{actor_set_fact(...)}`), sorted.
+    pub fn facts(&self) -> Vec<String> {
+        self.lock().facts.iter().cloned().collect()
+    }
+
+    /// NPC relation to the actor (`{actor_relation_ge(...)}`).
+    pub fn relation(&self) -> i32 {
+        self.lock().relation
+    }
+
+    /// Sets the NPC relation to the actor.
+    pub fn set_relation(&self, value: i32) {
+        self.lock().relation = value;
+    }
+
+    /// Faction id (`{actor_faction_is(...)}`), if set.
+    pub fn faction(&self) -> Option<String> {
+        self.lock().faction.clone()
+    }
+
+    /// Sets the faction id (`{actor_faction_is(...)}`).
+    pub fn set_faction(&self, faction: Option<&str>) {
+        self.lock().faction = faction.map(str::to_owned);
+    }
+
+    /// Formatted session log lines accumulated since the dialog was opened.
+    pub fn events(&self) -> Vec<String> {
+        self.lock().events.clone()
+    }
+
+    /// Id of the open dialog, if any.
+    pub fn active_dialog(&self) -> Option<String> {
+        self.lock().active.as_ref().map(|a| a.id.clone())
+    }
+
+    // ---- script hook registries ------------------------------------------
+
+    /// Registers a script predicate name owned by `owner` (the module that
+    /// registered it; `None` = host). Returns `false` on an empty name or a
+    /// full registry; re-registering an existing name returns `true` and marks
+    /// it as kept during a reload cycle.
+    pub fn register_predicate_owned(&self, name: &str, owner: Option<&str>) -> bool {
+        let mut inner = self.lock();
+        register_hook(&mut inner, name, owner, true)
+    }
+
+    /// Registers a script action name owned by `owner`. See
+    /// [`Self::register_predicate_owned`].
+    pub fn register_action_owned(&self, name: &str, owner: Option<&str>) -> bool {
+        let mut inner = self.lock();
+        register_hook(&mut inner, name, owner, false)
+    }
+
+    /// Registered script predicate names, sorted.
+    pub fn predicates(&self) -> Vec<String> {
+        self.lock().predicates.keys().cloned().collect()
+    }
+
+    /// Registered script action names, sorted.
+    pub fn actions(&self) -> Vec<String> {
+        self.lock().actions.keys().cloned().collect()
+    }
+
+    /// Drops every script predicate / action registered by `module` (module
+    /// unload). Returns tagged names (`predicate:<name>` / `action:<name>`) so
+    /// the Lua prelude can clear its tables.
+    pub fn drop_module(&self, module: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        let mut dropped = Vec::new();
+        drop_hooks(&mut inner, module, &mut dropped);
+        dropped
+    }
+
+    /// Starts a hot-reload cycle of `module`: records its registered hooks so
+    /// [`Self::finish_module_reload`] can drop what the new version did not
+    /// re-register (or roll back a failed attempt).
+    pub fn begin_module_reload(&self, module: &str) {
+        let mut inner = self.lock();
+        let old_predicates: Vec<String> = inner
+            .predicates
+            .iter()
+            .filter(|(_, owner)| owner.as_deref() == Some(module))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let old_actions: Vec<String> = inner
+            .actions
+            .iter()
+            .filter(|(_, owner)| owner.as_deref() == Some(module))
+            .map(|(name, _)| name.clone())
+            .collect();
+        inner.reload = Some(HookReload {
+            module: module.to_owned(),
+            old_predicates,
+            old_actions,
+            kept_predicates: Vec::new(),
+            kept_actions: Vec::new(),
+        });
+    }
+
+    /// Finishes the reload cycle started by [`Self::begin_module_reload`].
+    ///
+    /// * `commit = true` (reload succeeded): drops the module's pre-reload
+    ///   hooks that the new version did not re-register;
+    /// * `commit = false` (reload rolled back): drops what the failed attempt
+    ///   registered and keeps the pre-reload registry.
+    ///
+    /// Returns tagged names (`predicate:<name>` / `action:<name>`).
+    pub fn finish_module_reload(&self, module: &str, commit: bool) -> Vec<String> {
+        let mut inner = self.lock();
+        let Some(reload) = inner.reload.take() else {
+            return Vec::new();
+        };
+        if reload.module != module {
+            inner.reload = Some(reload);
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        if commit {
+            for name in &reload.old_predicates {
+                if !reload.kept_predicates.iter().any(|k| k == name) {
+                    inner.predicates.remove(name);
+                    dropped.push(format!("predicate:{name}"));
+                }
+            }
+            for name in &reload.old_actions {
+                if !reload.kept_actions.iter().any(|k| k == name) {
+                    inner.actions.remove(name);
+                    dropped.push(format!("action:{name}"));
+                }
+            }
+        } else {
+            let stale_predicates: Vec<String> = inner
+                .predicates
+                .iter()
+                .filter(|(name, owner)| {
+                    owner.as_deref() == Some(module) && !reload.old_predicates.iter().any(|o| o == *name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in stale_predicates {
+                inner.predicates.remove(&name);
+                dropped.push(format!("predicate:{name}"));
+            }
+            let stale_actions: Vec<String> = inner
+                .actions
+                .iter()
+                .filter(|(name, owner)| {
+                    owner.as_deref() == Some(module) && !reload.old_actions.iter().any(|o| o == *name)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in stale_actions {
+                inner.actions.remove(&name);
+                dropped.push(format!("action:{name}"));
+            }
+        }
+        dropped
+    }
+
+    // ---- dialog operations (Rust API, also used by the app UI) -----------
+
+    /// Dialog ids of the loaded database, sorted.
+    pub fn list(&self) -> Vec<String> {
+        self.load_db().dialog_ids().map(str::to_owned).collect()
+    }
+
+    /// Whether the dialog is in the loaded database.
+    pub fn has(&self, id: &str) -> bool {
+        self.load_db().contains(id)
+    }
+
+    /// Dialog-level availability: the dialog must exist and every dialog-level
+    /// condition (`precondition` / `has_info` / `dont_has_info`) must pass.
+    /// With `profile` the dialog must also be linked from that NPC profile
+    /// (`start_dialog` / `actor_dialog` list). Returns the failed labels: an
+    /// empty vector means available.
+    pub fn available(&self, id: &str, profile: Option<&str>) -> Vec<String> {
+        let mut guard = self.lock();
+        let db = load_locked(&mut guard);
+        let resolved = BTreeMap::new();
+        let mut host = guard.host(&resolved);
+        availability(&db, id, profile, &mut host)
+    }
+
+    /// [`Self::available`] with pre-resolved script predicate results (the
+    /// Lua prelude resolves the registered Lua predicates of the dialog).
+    pub fn available_with(
+        &self,
+        id: &str,
+        profile: Option<&str>,
+        resolved: &BTreeMap<String, bool>,
+    ) -> Vec<String> {
+        let mut guard = self.lock();
+        let db = load_locked(&mut guard);
+        let mut host = guard.host(resolved);
+        availability(&db, id, profile, &mut host)
+    }
+
+    /// Starts a dialog session (`open`): checks the dialog and its start
+    /// phrase, says phrase `"0"` (running its actions) and lists the replies.
+    /// Dialog-level preconditions are **not** checked (call
+    /// [`Self::available`] first); [`Self::open_with`] takes pre-resolved
+    /// script predicate results.
+    pub fn open(&self, id: &str) -> Result<DialogSnapshot, String> {
+        self.open_with(id, &BTreeMap::new())
+    }
+
+    /// [`Self::open`] with pre-resolved script predicate results
+    /// (`"module.func"` / `"module.func(a,b)"` → value). The Lua prelude
+    /// resolves them with the registered Lua predicates.
+    pub fn open_with(
+        &self,
+        id: &str,
+        resolved: &BTreeMap<String, bool>,
+    ) -> Result<DialogSnapshot, String> {
+        Ok(self.open_with_calls(id, resolved)?.0)
+    }
+
+    /// State of the open session, if any.
+    pub fn current(&self) -> Option<DialogSnapshot> {
+        let mut guard = self.lock();
+        let db = load_locked(&mut guard);
+        let active = guard.active.clone()?;
+        Some(active.snapshot(&db))
+    }
+
+    /// Chooses reply `index` of the current phrase, see
+    /// [`Self::select_with`].
+    pub fn select(&self, index: usize) -> Result<DialogStepInfo, String> {
+        self.select_with(index, &BTreeMap::new())
+    }
+
+    /// Chooses reply `index` of the current phrase: says the target phrase,
+    /// runs its actions, re-evaluates the next replies. Errors (no open
+    /// session, finished session, index out of range, reply unavailable) leave
+    /// the state untouched.
+    pub fn select_with(
+        &self,
+        index: usize,
+        resolved: &BTreeMap<String, bool>,
+    ) -> Result<DialogStepInfo, String> {
+        let mut guard = self.lock();
+        let db = load_locked(&mut guard);
+        let db_ref: &DialogDb = &db;
+        let active = guard
+            .active
+            .clone()
+            .ok_or_else(|| "no open dialog".to_owned())?;
+        if active.finished {
+            return Err("dialog session already finished".to_owned());
+        }
+        let outcome = {
+            let mut host = guard.host(resolved);
+            let mut session =
+                DialogSession::resume(db_ref, &mut host, &active.id, &active.phrase, active.steps)
+                    .map_err(error_text)?;
+            let step = session.select(&mut host, index).map_err(error_text)?;
+            let events = format_events(session.log().events());
+            let calls: Vec<(String, bool)> = host
+                .calls
+                .iter()
+                .map(|(name, _, ok)| (name.clone(), *ok))
+                .collect();
+            let next = ActiveDialog {
+                id: session.dialog_id().to_owned(),
+                phrase: session.current_phrase_id().unwrap_or("").to_owned(),
+                steps: session.steps(),
+                finished: session.is_finished(),
+                finish_reason: session.finish_reason().map(finish_reason_str),
+                replies: session.replies().iter().map(reply_info).collect(),
+                script_text: session.current_phrase().and_then(|p| p.script_text.clone()),
+            };
+            let snapshot = if step.jump_to.is_some() {
+                None
+            } else {
+                Some(next.snapshot(db_ref))
+            };
+            let info = DialogStepInfo {
+                index: step.index,
+                phrase: step.phrase_id.clone(),
+                text: step.text.clone(),
+                script_text: step.script_text.clone(),
+                jump_to: step.jump_to.clone(),
+                finished: step.finished,
+                finish_reason: step.finish_reason.as_ref().map(finish_reason_str),
+                actions: calls,
+                events,
+                snapshot,
+            };
+            (info, next)
+        };
+        let (info, next) = outcome;
+        guard.events.extend(info.events.iter().cloned());
+        guard.active = Some(next);
+        Ok(info)
+    }
+
+    /// Closes the open session (`true` when one was open).
+    pub fn close(&self) -> bool {
+        let mut guard = self.lock();
+        let had = guard.active.take().is_some();
+        guard.events.clear();
+        had
+    }
+
+    /// Script predicate calls of a dialog graph: every `<precondition>` /
+    /// `{=module.func}` of the dialog, its phrases and its replies, as
+    /// `(name, args)` pairs (deduplicated, XML order).
+    pub fn script_predicates(&self, id: &str) -> Vec<(String, Vec<String>)> {
+        let db = self.load_db();
+        let Some(dialog) = db.dialog(id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut push = |name: String, args: Vec<String>| {
+            if !out
+                .iter()
+                .any(|(n, a)| *n == name && a.len() == args.len() && a.iter().zip(&args).all(|(x, y)| x == y))
+            {
+                out.push((name, args));
+            }
+        };
+        for cond in &dialog.conditions {
+            collect_condition(cond, &mut push);
+        }
+        for phrase in &dialog.phrases {
+            for cond in &phrase.conditions {
+                collect_condition(cond, &mut push);
+            }
+            for reply in &phrase.replies {
+                if let Some(cond) = &reply.cond {
+                    collect_condition(cond, &mut push);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn collect_condition(cond: &DialogCondition, push: &mut impl FnMut(String, Vec<String>)) {
+    match cond {
+        DialogCondition::Script(call) => push(call.name.clone(), Vec::new()),
+        DialogCondition::Expr(expr) => {
+            if expr.is_script() {
+                let name = expr.name.trim_start_matches('=').to_owned();
+                push(name, expr.args.clone());
+            }
+        }
+        DialogCondition::HasInfo(_) | DialogCondition::DontHasInfo(_) => {}
+    }
+}
+
+fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) {
+    if on {
+        infos.insert(id.to_owned());
+    } else {
+        infos.remove(id);
+    }
+}
+
+fn load_locked(inner: &mut DialogInner) -> Arc<DialogDb> {
+    if let Some(db) = &inner.db {
+        return db.clone();
+    }
+    let started = std::time::Instant::now();
+    let db = match &inner.root {
+        Some(root) => DialogDb::load_gamedata(root),
+        None => DialogDb::new(),
+    };
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let stats = db.stats();
+    log::debug!(
+        target: "gwe_lua",
+        "dialogs: loaded {} dialog(s), {} phrase(s), {} condition(s), {} action(s), {} error(s) in {:.2} ms",
+        stats.dialogs,
+        stats.phrases,
+        stats.conditions,
+        stats.actions,
+        stats.errors,
+        ms
+    );
+    let db = Arc::new(db);
+    inner.db = Some(db.clone());
+    inner.load_ms = ms;
+    db
+}
+
+fn availability(
+    db: &DialogDb,
+    id: &str,
+    profile: Option<&str>,
+    host: &mut dyn DialogHost,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !db.contains(id) {
+        reasons.push(format!("unknown_dialog:{id}"));
+        return reasons;
+    }
+    if let Some(profile) = profile {
+        match db.profile(profile) {
+            None => reasons.push(format!("profile_unknown:{profile}")),
+            Some(p) => {
+                if !p.all_dialogs().any(|d| d == id) {
+                    reasons.push(format!("profile_no_dialog:{profile}"));
+                }
+            }
+        }
+    }
+    match db.check_dialog(id, host) {
+        Ok(failures) => reasons.extend(failures.iter().map(ConditionFailure::label)),
+        Err(e) => reasons.push(error_text(e)),
+    }
+    reasons
+}
+
+fn register_hook(inner: &mut DialogInner, name: &str, owner: Option<&str>, predicate: bool) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let owner = owner.filter(|o| !o.is_empty()).map(str::to_owned);
+    let (map, limit, kept_field) = if predicate {
+        (
+            &mut inner.predicates,
+            MAX_DIALOG_PREDICATES,
+            true, // kept_predicates
+        )
+    } else {
+        (&mut inner.actions, MAX_DIALOG_ACTIONS, false)
+    };
+    let exists = map.contains_key(name);
+    if exists {
+        if let Some(reload) = inner.reload.as_mut() {
+            if owner.as_deref() == Some(reload.module.as_str()) {
+                let kept = if kept_field {
+                    &mut reload.kept_predicates
+                } else {
+                    &mut reload.kept_actions
+                };
+                if !kept.iter().any(|k| k == name) {
+                    kept.push(name.to_owned());
+                }
+            }
+        }
+        return true;
+    }
+    if map.len() >= limit {
+        return false;
+    }
+    map.insert(name.to_owned(), owner);
+    true
+}
+
+fn drop_hooks(inner: &mut DialogInner, module: &str, dropped: &mut Vec<String>) {
+    let predicates: Vec<String> = inner
+        .predicates
+        .iter()
+        .filter(|(_, owner)| owner.as_deref() == Some(module))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in predicates {
+        inner.predicates.remove(&name);
+        dropped.push(format!("predicate:{name}"));
+    }
+    let actions: Vec<String> = inner
+        .actions
+        .iter()
+        .filter(|(_, owner)| owner.as_deref() == Some(module))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in actions {
+        inner.actions.remove(&name);
+        dropped.push(format!("action:{name}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine value formatting
+// ---------------------------------------------------------------------------
+
+/// Engine error text (`unknown dialog 'x'`, `reply 2 ('7') is not available:
+/// ...`).
+fn error_text(error: DialogError) -> String {
+    error.to_string()
+}
+
+fn finish_reason_str(reason: &FinishReason) -> String {
+    match reason {
+        FinishReason::NoReplies => "no_replies".to_owned(),
+        FinishReason::NoAvailableReplies => "no_available_replies".to_owned(),
+        FinishReason::JumpToDialog(to) => format!("jump:{to}"),
+        FinishReason::StepLimit => "step_limit".to_owned(),
+    }
+}
+
+fn reply_info(option: &ReplyOption) -> DialogReplyInfo {
+    DialogReplyInfo {
+        index: option.index,
+        phrase: option.phrase_id.clone(),
+        to_dialog: option.to_dialog.clone(),
+        text: option.text.clone(),
+        script_text: option.script_text.clone(),
+        is_final: option.is_final,
+        is_dummy: option.is_dummy(),
+        available: option.available,
+        blocked_by: option.blocked_by.iter().map(ConditionFailure::label).collect(),
+    }
+}
+
+/// Formats one session log event as a stable single line.
+fn format_event(event: &DialogEvent) -> String {
+    match event {
+        DialogEvent::DialogStarted { dialog } => format!("started:{dialog}"),
+        DialogEvent::PhraseSaid {
+            dialog,
+            phrase,
+            text,
+        } => format!("phrase:{dialog}:{phrase}:{text}"),
+        DialogEvent::InfoChanged {
+            dialog,
+            phrase,
+            info,
+            enabled,
+        } => format!("info:{dialog}:{phrase}:{info}={enabled}"),
+        DialogEvent::ScriptAction {
+            dialog,
+            phrase,
+            name,
+            ok,
+        } => format!("action:{dialog}:{phrase}:{name}:ok={ok}"),
+        DialogEvent::BuiltinAction {
+            dialog,
+            phrase,
+            action,
+            ok,
+        } => format!("builtin:{dialog}:{phrase}:{action}:ok={ok}"),
+        DialogEvent::ConditionFailed {
+            dialog,
+            phrase,
+            condition,
+            failure,
+        } => format!(
+            "condition:{dialog}:{phrase}:{condition}:{}",
+            failure.label()
+        ),
+        DialogEvent::JumpToDialog { from, to } => format!("jump:{from}->{to}"),
+        DialogEvent::DialogFinished { dialog, reason } => {
+            format!("finished:{dialog}:{}", finish_reason_str(reason))
+        }
+        DialogEvent::Diagnostic { dialog, message } => format!("diag:{dialog}:{message}"),
+    }
+}
+
+fn format_events(events: &[DialogEvent]) -> Vec<String> {
+    events.iter().map(format_event).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Lua natives
+// ---------------------------------------------------------------------------
+
+fn str_arg<'a>(args: &'a [ScriptValue], index: usize, what: &str) -> ScriptResult<&'a str> {
+    args.get(index)
+        .and_then(ScriptValue::as_str)
+        .ok_or_else(|| ScriptError::native(format!("gwe.dialogs: expected a string for `{what}`")))
+}
+
+fn index_arg(args: &[ScriptValue], index: usize) -> ScriptResult<usize> {
+    match args.get(index) {
+        Some(ScriptValue::Int(v)) if *v >= 0 => Ok(*v as usize),
+        Some(ScriptValue::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+            Ok(*n as usize)
+        }
+        _ => Err(ScriptError::native(
+            "gwe.dialogs: expected a non-negative integer reply index",
+        )),
+    }
+}
+
+fn str_array(values: &[String]) -> ScriptValue {
+    array(
+        values
+            .iter()
+            .map(|v| ScriptValue::Str(v.clone()))
+            .collect(),
+    )
+}
+
+/// Reads the pre-resolved predicate map from the `env` table argument
+/// (`{ preds = { ["module.func"] = true } }`).
+fn env_predicates(args: &[ScriptValue], index: usize) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Some(ScriptValue::Table(entries)) = args.get(index) else {
+        return out;
+    };
+    let preds = entries
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("preds"))
+        .map(|(_, value)| value);
+    let Some(ScriptValue::Table(preds)) = preds else {
+        return out;
+    };
+    for (key, value) in preds {
+        if let (Some(key), Some(value)) = (key.as_str(), value.as_bool()) {
+            out.insert(key.to_owned(), value);
+        }
+    }
+    out
+}
+
+fn reply_table(reply: &DialogReplyInfo) -> ScriptValue {
+    table(vec![
+        ("index", ScriptValue::Int(reply.index as i64)),
+        ("phrase", ScriptValue::Str(reply.phrase.clone())),
+        (
+            "to_dialog",
+            match &reply.to_dialog {
+                Some(to) => ScriptValue::Str(to.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        ("text", ScriptValue::Str(reply.text.clone())),
+        (
+            "script_text",
+            match &reply.script_text {
+                Some(text) => ScriptValue::Str(text.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        ("is_final", ScriptValue::Bool(reply.is_final)),
+        ("is_dummy", ScriptValue::Bool(reply.is_dummy)),
+        ("available", ScriptValue::Bool(reply.available)),
+        (
+            "reason",
+            match reply.reason() {
+                Some(reason) => ScriptValue::Str(reason.to_owned()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        ("blocked_by", str_array(&reply.blocked_by)),
+    ])
+}
+
+fn opt_str(value: &Option<String>) -> ScriptValue {
+    match value {
+        Some(text) => ScriptValue::Str(text.clone()),
+        None => ScriptValue::Nil,
+    }
+}
+
+fn snapshot_table(snapshot: &DialogSnapshot) -> ScriptValue {
+    table(vec![
+        ("id", ScriptValue::Str(snapshot.id.clone())),
+        ("phrase", ScriptValue::Str(snapshot.phrase.clone())),
+        ("text", ScriptValue::Str(snapshot.text.clone())),
+        ("script_text", opt_str(&snapshot.script_text)),
+        ("caption", opt_str(&snapshot.caption)),
+        ("finished", ScriptValue::Bool(snapshot.finished)),
+        ("finish_reason", opt_str(&snapshot.finish_reason)),
+        (
+            "replies",
+            array(snapshot.replies.iter().map(reply_table).collect()),
+        ),
+    ])
+}
+
+fn calls_table(calls: &[(String, Vec<String>, bool)]) -> ScriptValue {
+    array(
+        calls
+            .iter()
+            .map(|(name, args, ok)| {
+                table(vec![
+                    ("name", ScriptValue::Str(name.clone())),
+                    ("args", str_array(args)),
+                    ("ok", ScriptValue::Bool(*ok)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Script actions host state observed during a call (`open` / `select`).
+fn take_calls(host: &mut HostState<'_>) -> Vec<(String, Vec<String>, bool)> {
+    std::mem::take(&mut host.calls)
+}
+
+fn error_result(message: String) -> ScriptValue {
+    table(vec![
+        ("ok", ScriptValue::Bool(false)),
+        ("err", ScriptValue::Str(message)),
+    ])
+}
+
+fn list_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let ids = shared.list();
+    Ok(str_array(&ids))
+}
+
+fn has_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = str_arg(args, 0, "id")?;
+    Ok(ScriptValue::Bool(shared.has(id)))
+}
+
+fn available_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = str_arg(args, 0, "id")?;
+    let profile = args.get(1).and_then(ScriptValue::as_str);
+    let resolved = env_predicates(args, 2);
+    let reasons = shared.available_with(id, profile, &resolved);
+    Ok(table(vec![
+        ("ok", ScriptValue::Bool(reasons.is_empty())),
+        ("reasons", str_array(&reasons)),
+    ]))
+}
+
+fn predicts_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let Some(id) = args.first().and_then(ScriptValue::as_str) else {
+        return Ok(array(Vec::new()));
+    };
+    let calls = shared
+        .script_predicates(id)
+        .into_iter()
+        .map(|(name, call_args)| {
+            let key = if call_args.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}({})", call_args.join(","))
+            };
+            table(vec![
+                ("name", ScriptValue::Str(name.clone())),
+                ("key", ScriptValue::Str(key)),
+                ("args", str_array(&call_args)),
+                ("script", ScriptValue::Str(name)),
+            ])
+        })
+        .collect();
+    Ok(array(calls))
+}
+
+fn open_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = str_arg(args, 0, "id")?;
+    let resolved = env_predicates(args, 1);
+    // `open_with` needs the action calls too: re-open through the shared
+    // helper that returns both.
+    match shared.open_with_calls(id, &resolved) {
+        Ok((snapshot, calls)) => {
+            let entries = vec![
+                ("ok", ScriptValue::Bool(true)),
+                ("id", ScriptValue::Str(snapshot.id.clone())),
+                ("phrase", ScriptValue::Str(snapshot.phrase.clone())),
+                ("text", ScriptValue::Str(snapshot.text.clone())),
+                ("script_text", opt_str(&snapshot.script_text)),
+                ("caption", opt_str(&snapshot.caption)),
+                ("finished", ScriptValue::Bool(snapshot.finished)),
+                ("finish_reason", opt_str(&snapshot.finish_reason)),
+                (
+                    "replies",
+                    array(snapshot.replies.iter().map(reply_table).collect()),
+                ),
+                ("actions", calls_table(&calls)),
+                ("events", str_array(&shared.events())),
+            ];
+            Ok(table(entries))
+        }
+        Err(err) => Ok(error_result(err)),
+    }
+}
+
+fn select_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let index = index_arg(args, 0)?;
+    let resolved = env_predicates(args, 1);
+    match shared.select_with(index, &resolved) {
+        Ok(step) => {
+            let calls: Vec<(String, Vec<String>, bool)> = step
+                .actions
+                .iter()
+                .map(|(name, ok)| (name.clone(), Vec::new(), *ok))
+                .collect();
+            Ok(table(vec![
+                ("ok", ScriptValue::Bool(true)),
+                ("index", ScriptValue::Int(step.index as i64)),
+                ("phrase", ScriptValue::Str(step.phrase.clone())),
+                ("text", ScriptValue::Str(step.text.clone())),
+                ("script_text", opt_str(&step.script_text)),
+                ("jump_to", opt_str(&step.jump_to)),
+                ("finished", ScriptValue::Bool(step.finished)),
+                ("finish_reason", opt_str(&step.finish_reason)),
+                ("actions", calls_table(&calls)),
+                ("events", str_array(&step.events)),
+                (
+                    "snapshot",
+                    match &step.snapshot {
+                        Some(snapshot) => snapshot_table(snapshot),
+                        None => ScriptValue::Nil,
+                    },
+                ),
+            ]))
+        }
+        Err(err) => Ok(error_result(err)),
+    }
+}
+
+fn current_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    match shared.current() {
+        Some(snapshot) => Ok(snapshot_table(&snapshot)),
+        None => Ok(ScriptValue::Nil),
+    }
+}
+
+fn close_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    Ok(ScriptValue::Bool(shared.close()))
+}
+
+fn context_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let db = shared.load_db();
+    let guard = shared.lock();
+    let active = guard.active.clone();
+    Ok(table(vec![
+        ("money", ScriptValue::Int(guard.inventory.money())),
+        ("relation", ScriptValue::Int(i64::from(guard.relation))),
+        (
+            "faction",
+            match &guard.faction {
+                Some(faction) => ScriptValue::Str(faction.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        (
+            "infos",
+            str_array(&guard.infos.iter().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "facts",
+            str_array(&guard.facts.iter().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "dialog",
+            match &active {
+                Some(a) => ScriptValue::Str(a.id.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        (
+            "phrase",
+            match &active {
+                Some(a) => ScriptValue::Str(a.phrase.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        ("dialogs", ScriptValue::Int(db.len() as i64)),
+    ]))
+}
+
+fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let mut guard = shared.lock();
+    let db = load_locked(&mut guard);
+    let active = guard.active.clone();
+    let stats = db.stats();
+    Ok(table(vec![
+        ("loaded", ScriptValue::Bool(true)),
+        (
+            "load_ms",
+            ScriptValue::Number(guard.load_ms),
+        ),
+        ("dialogs", ScriptValue::Int(stats.dialogs as i64)),
+        ("phrases", ScriptValue::Int(stats.phrases as i64)),
+        ("replies", ScriptValue::Int(stats.replies as i64)),
+        ("errors_total", ScriptValue::Int(stats.errors as i64)),
+        ("money", ScriptValue::Int(guard.inventory.money())),
+        ("relation", ScriptValue::Int(i64::from(guard.relation))),
+        (
+            "infos",
+            str_array(&guard.infos.iter().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "facts",
+            str_array(&guard.facts.iter().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "predicates",
+            str_array(&guard.predicates.keys().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "actions",
+            str_array(&guard.actions.keys().cloned().collect::<Vec<_>>()),
+        ),
+        (
+            "events",
+            str_array(&guard.events.clone()),
+        ),
+        (
+            "dialog",
+            match &active {
+                Some(a) => ScriptValue::Str(a.id.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        (
+            "phrase",
+            match &active {
+                Some(a) => ScriptValue::Str(a.phrase.clone()),
+                None => ScriptValue::Nil,
+            },
+        ),
+        (
+            "steps",
+            ScriptValue::Int(active.as_ref().map(|a| a.steps as i64).unwrap_or(0)),
+        ),
+        (
+            "finished",
+            ScriptValue::Bool(active.as_ref().map(|a| a.finished).unwrap_or(false)),
+        ),
+        (
+            "finish_reason",
+            active
+                .as_ref()
+                .and_then(|a| a.finish_reason.clone())
+                .map(ScriptValue::Str)
+                .unwrap_or(ScriptValue::Nil),
+        ),
+    ]))
+}
+
+fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = str_arg(args, 0, "id")?;
+    let on = match args.get(1) {
+        Some(ScriptValue::Bool(v)) => *v,
+        Some(ScriptValue::Int(v)) => *v != 0,
+        Some(ScriptValue::Number(v)) => *v != 0.0,
+        None => true,
+        _ => {
+            return Err(ScriptError::native(
+                "gwe.dialogs.set_info: expected a boolean for `on`",
+            ))
+        }
+    };
+    shared.set_info(id, on);
+    Ok(ScriptValue::Bool(on))
+}
+
+fn has_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let id = str_arg(args, 0, "id")?;
+    Ok(ScriptValue::Bool(shared.has_info(id)))
+}
+
+fn register_predicate_native(
+    shared: &SharedDialogs,
+    args: &[ScriptValue],
+) -> ScriptResult<ScriptValue> {
+    let name = str_arg(args, 0, "name")?;
+    let owner = args.get(1).and_then(ScriptValue::as_str);
+    Ok(ScriptValue::Bool(shared.register_predicate_owned(name, owner)))
+}
+
+fn register_action_native(
+    shared: &SharedDialogs,
+    args: &[ScriptValue],
+) -> ScriptResult<ScriptValue> {
+    let name = str_arg(args, 0, "name")?;
+    let owner = args.get(1).and_then(ScriptValue::as_str);
+    Ok(ScriptValue::Bool(shared.register_action_owned(name, owner)))
+}
+
+/// Host hook: drops the hooks owned by `module` (module unload).
+fn release_module_native(
+    shared: &SharedDialogs,
+    args: &[ScriptValue],
+) -> ScriptResult<ScriptValue> {
+    let Some(module) = args.first().and_then(ScriptValue::as_str) else {
+        return Ok(array(Vec::new()));
+    };
+    let dropped = shared.drop_module(module);
+    Ok(str_array(&dropped))
+}
+
+/// Registers every `gwe.dialogs.*` native function on the VM.
+pub(crate) fn register_natives(
+    host: &Arc<dyn ScriptHost>,
+    shared: &SharedDialogs,
+) -> Result<(), LuaApiError> {
+    macro_rules! reg {
+        ($name:literal, $func:ident) => {{
+            let shared = shared.clone();
+            host.register_fn($name, native(move |args| $func(&shared, args)))?;
+        }};
+    }
+    reg!("gwe.dialogs._list", list_native);
+    reg!("gwe.dialogs._has", has_native);
+    reg!("gwe.dialogs._available", available_native);
+    reg!("gwe.dialogs._predicts", predicts_native);
+    reg!("gwe.dialogs._open", open_native);
+    reg!("gwe.dialogs._select", select_native);
+    reg!("gwe.dialogs._current", current_native);
+    reg!("gwe.dialogs._close", close_native);
+    reg!("gwe.dialogs._info", info_native);
+    reg!("gwe.dialogs._context", context_native);
+    reg!("gwe.dialogs._set_info", set_info_native);
+    reg!("gwe.dialogs._has_info", has_info_native);
+    reg!("gwe.dialogs._register_predicate", register_predicate_native);
+    reg!("gwe.dialogs._register_action", register_action_native);
+    reg!("gwe.dialogs._release_module", release_module_native);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Lua prelude
+// ---------------------------------------------------------------------------
+
+/// Lua prelude of `gwe.dialogs.*` (evaluated once when the VM opens).
+pub(crate) const DIALOGS_PRELUDE: &str = r#"
+gwe = gwe or {}
+gwe.dialogs = gwe.dialogs or {}
+gwe.dialogs._predicates = gwe.dialogs._predicates or {}
+gwe.dialogs._actions = gwe.dialogs._actions or {}
+gwe.dialogs._errors = gwe.dialogs._errors or {}
+
+local dl = gwe.dialogs
+
+local function dl_str(value, what, fname, level)
+    if type(value) ~= "string" or not value:match("%S") then
+        error(fname .. ": " .. what .. " must be a non-empty string", level or 3)
+    end
+    return value
+end
+
+-- Evaluates every registered Lua predicate the dialog graph may ask for and
+-- returns the `env` table handed to the natives (`env.preds[key] = value`).
+-- Predicate errors are isolated with `pcall` (the predicate counts as false).
+local function collect_env(id)
+    local env = { preds = {} }
+    if type(id) ~= "string" or id == "" then
+        return env
+    end
+    local calls = dl._predicts(id)
+    if type(calls) ~= "table" or #calls == 0 then
+        return env
+    end
+    local ctx = dl._context() or {}
+    ctx.dialog = id
+    for _, call in ipairs(calls) do
+        local fn = dl._predicates[call.name]
+        if type(fn) == "function" then
+            ctx.name = call.name
+            ctx.args = call.args or {}
+            local ok, result = pcall(fn, ctx)
+            if ok then
+                env.preds[call.key] = (result == true) or (result ~= nil and result ~= false)
+            else
+                env.preds[call.key] = false
+                dl._errors[#dl._errors + 1] = "predicate " .. call.name .. ": " .. tostring(result)
+            end
+        end
+    end
+    return env
+end
+
+-- Invokes the registered Lua actions executed by the engine during a call.
+local function run_actions(res)
+    if type(res) ~= "table" or type(res.actions) ~= "table" then
+        return
+    end
+    for _, call in ipairs(res.actions) do
+        local fn = dl._actions[call.name]
+        if type(fn) == "function" then
+            local ctx = dl._context() or {}
+            ctx.name = call.name
+            ctx.args = call.args or {}
+            ctx.dialog = res.id
+            ctx.phrase = res.phrase
+            local ok, err = pcall(fn, ctx)
+            if not ok then
+                dl._errors[#dl._errors + 1] = "action " .. call.name .. ": " .. tostring(err)
+            end
+        end
+    end
+end
+
+local function result(res, fname)
+    if type(res) == "table" then
+        if res.ok then
+            return res
+        end
+        return nil, res.err or (fname .. " failed")
+    end
+    return nil, fname .. " failed"
+end
+
+function dl.list()
+    return dl._list()
+end
+
+function dl.has(id)
+    dl_str(id, "dialog id", "gwe.dialogs.has")
+    return dl._has(id)
+end
+
+function dl.available(id, profile)
+    dl_str(id, "dialog id", "gwe.dialogs.available")
+    if profile ~= nil then
+        dl_str(profile, "profile", "gwe.dialogs.available")
+    end
+    local res = dl._available(id, profile, collect_env(id))
+    if type(res) ~= "table" then
+        return false, { "gwe.dialogs.available failed" }
+    end
+    if res.ok then
+        return true
+    end
+    return false, res.reasons or {}
+end
+
+function dl.open(id)
+    dl_str(id, "dialog id", "gwe.dialogs.open")
+    dl._errors = {}
+    local res, err = result(dl._open(id, collect_env(id)), "gwe.dialogs.open")
+    if not res then
+        return nil, err
+    end
+    run_actions(res)
+    return res
+end
+
+function dl.select(index)
+    if type(index) ~= "number" or index ~= math.floor(index) or index < 0 then
+        error("gwe.dialogs.select: index must be a non-negative integer", 2)
+    end
+    local ctx = dl._context() or {}
+    local res, err = result(dl._select(index, collect_env(ctx.dialog)), "gwe.dialogs.select")
+    if not res then
+        return nil, err
+    end
+    run_actions(res)
+    return res
+end
+
+function dl.current()
+    return dl._current()
+end
+
+function dl.close()
+    local closed = dl._close()
+    return closed == true
+end
+
+function dl.info()
+    local info = dl._info()
+    if type(info) ~= "table" then
+        return {}
+    end
+    info.errors = dl._errors
+    return info
+end
+
+function dl.set_info(id, on)
+    dl_str(id, "info id", "gwe.dialogs.set_info")
+    if on ~= nil and type(on) ~= "boolean" then
+        error("gwe.dialogs.set_info: on must be a boolean", 2)
+    end
+    return dl._set_info(id, on)
+end
+
+function dl.has_info(id)
+    dl_str(id, "info id", "gwe.dialogs.has_info")
+    return dl._has_info(id)
+end
+
+function dl.register_predicate(name, fn)
+    dl_str(name, "name", "gwe.dialogs.register_predicate")
+    if type(fn) ~= "function" then
+        error("gwe.dialogs.register_predicate: predicate must be a function", 2)
+    end
+    local ok = dl._register_predicate(name, rawget(_G, "__gwe_module"))
+    if ok then
+        dl._predicates[name] = fn
+    end
+    return ok
+end
+
+function dl.register_action(name, fn)
+    dl_str(name, "name", "gwe.dialogs.register_action")
+    if type(fn) ~= "function" then
+        error("gwe.dialogs.register_action: action must be a function", 2)
+    end
+    local ok = dl._register_action(name, rawget(_G, "__gwe_module"))
+    if ok then
+        dl._actions[name] = fn
+    end
+    return ok
+end
+
+-- Host hook: drops the hooks owned by `module` (unload / failed reload).
+function dl._drop_module(module)
+    if type(module) ~= "string" or module == "" then
+        return 0
+    end
+    local dropped = dl._release_module(module)
+    if type(dropped) ~= "table" then
+        return 0
+    end
+    local count = 0
+    for _, tagged in ipairs(dropped) do
+        local kind, name = tostring(tagged):match("^(%a+):(.*)$")
+        if kind == "predicate" then
+            dl._predicates[name] = nil
+            count = count + 1
+        elseif kind == "action" then
+            dl._actions[name] = nil
+            count = count + 1
+        end
+    end
+    return count
+end
+"#;
+
+// ---------------------------------------------------------------------------
+// Internals used by the natives / the application
+// ---------------------------------------------------------------------------
+
+impl SharedDialogs {
+    /// [`Self::open_with`] plus the script action calls the engine performed
+    /// during the call (`(name, ok)`), used by the Lua native.
+    pub(crate) fn open_with_calls(
+        &self,
+        id: &str,
+        resolved: &BTreeMap<String, bool>,
+    ) -> Result<(DialogSnapshot, Vec<(String, Vec<String>, bool)>), String> {
+        let mut guard = self.lock();
+        let db = load_locked(&mut guard);
+        let db_ref: &DialogDb = &db;
+        let (snapshot, events, active, calls) = {
+            let mut host = guard.host(resolved);
+            let session = DialogSession::start(db_ref, &mut host, id).map_err(error_text)?;
+            let events = format_events(session.log().events());
+            let active = ActiveDialog {
+                id: session.dialog_id().to_owned(),
+                phrase: session.current_phrase_id().unwrap_or("").to_owned(),
+                steps: session.steps(),
+                finished: session.is_finished(),
+                finish_reason: session.finish_reason().map(finish_reason_str),
+                replies: session.replies().iter().map(reply_info).collect(),
+                script_text: session.current_phrase().and_then(|p| p.script_text.clone()),
+            };
+            let snapshot = active.snapshot(db_ref);
+            let calls = take_calls(&mut host);
+            (snapshot, events, active, calls)
+        };
+        guard.active = Some(active);
+        guard.events = events;
+        Ok((snapshot, calls))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_shared_state_is_safe() {
+        let shared = SharedDialogs::empty();
+        assert!(shared.is_empty());
+        assert!(shared.list().is_empty());
+        assert!(!shared.has("nope"));
+        assert!(shared.current().is_none());
+        assert!(shared.open("nope").is_err());
+        assert!(shared.select(0).is_err());
+        assert!(!shared.close());
+        assert!(shared.available("nope", None).iter().any(|r| r == "unknown_dialog:nope"));
+        assert!(format!("{shared:?}").contains("SharedDialogs"));
+    }
+
+    #[test]
+    fn hook_registries_are_module_owned_and_clean_up() {
+        let shared = SharedDialogs::empty();
+        assert!(shared.register_predicate_owned("m.pred", Some("mod_a")));
+        assert!(shared.register_action_owned("m.act", Some("mod_a")));
+        assert!(shared.register_predicate_owned("host.pred", None));
+        assert_eq!(shared.predicates(), vec!["host.pred", "m.pred"]);
+        assert_eq!(shared.actions(), vec!["m.act"]);
+        // Re-register is idempotent; empty names are rejected.
+        assert!(shared.register_predicate_owned("m.pred", Some("mod_a")));
+        assert!(!shared.register_predicate_owned("  ", Some("mod_a")));
+        // Dropping mod_a keeps the host-owned hook.
+        let dropped = shared.drop_module("mod_a");
+        assert_eq!(dropped, vec!["predicate:m.pred", "action:m.act"]);
+        assert_eq!(shared.predicates(), vec!["host.pred"]);
+        assert!(shared.actions().is_empty());
+    }
+
+    #[test]
+    fn reload_cycle_drops_unregistered_hooks_and_rolls_back() {
+        let shared = SharedDialogs::empty();
+        shared.register_predicate_owned("m.kept", Some("mod_a"));
+        shared.register_predicate_owned("m.gone", Some("mod_a"));
+        shared.register_predicate_owned("other.pred", Some("mod_b"));
+        shared.begin_module_reload("mod_a");
+        // The new version re-registers one predicate only.
+        assert!(shared.register_predicate_owned("m.kept", Some("mod_a")));
+        assert!(shared.register_predicate_owned("m.new", Some("mod_a")));
+        let dropped = shared.finish_module_reload("mod_a", true);
+        assert_eq!(dropped, vec!["predicate:m.gone"]);
+        assert_eq!(
+            shared.predicates(),
+            vec!["m.kept", "m.new", "other.pred"]
+        );
+        // Failed reload: what the failed attempt added is dropped, the
+        // pre-reload registry stays.
+        shared.begin_module_reload("mod_a");
+        assert!(shared.register_predicate_owned("m.bad", Some("mod_a")));
+        let dropped = shared.finish_module_reload("mod_a", false);
+        assert_eq!(dropped, vec!["predicate:m.bad"]);
+        assert_eq!(shared.predicates(), vec!["m.kept", "m.new", "other.pred"]);
+    }
+
+    #[test]
+    fn predicate_keys_and_hook_limits() {
+        assert_eq!(predicate_key("m.f", &[]), "m.f");
+        assert_eq!(predicate_key("m.f", &["a", "b"]), "m.f(a,b)");
+        let shared = SharedDialogs::empty();
+        for i in 0..MAX_DIALOG_PREDICATES {
+            assert!(shared.register_predicate_owned(&format!("m.p{i}"), None));
+        }
+        assert!(!shared.register_predicate_owned("m.overflow", None));
+        assert_eq!(shared.predicates().len(), MAX_DIALOG_PREDICATES);
+    }
+}

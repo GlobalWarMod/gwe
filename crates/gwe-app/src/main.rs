@@ -18,6 +18,8 @@ mod sim_view;
 mod statics;
 mod ui_app;
 mod ui_lua_app;
+mod hud_app;
+mod dialog_app;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -87,6 +89,20 @@ struct Config {
     ui_lua: Option<String>,
     /// Lua UI screen to present (`--ui-screen <name>`; default: module name).
     ui_screen: Option<String>,
+    /// Attach the Rust-side HUD + inventory overlay (`--ui-hud`): built from
+    /// the live shared gameplay state and drawn in the same UI frame as the
+    /// Lua screen (requires `--ui-lua`).
+    ui_hud: bool,
+    /// Start with the HUD inventory panel open (`--hud-inventory`).
+    hud_inventory: bool,
+    /// Dialogue panel (`--dialog <id>`): the X-Ray dialogue graph of the
+    /// opened root (`gwe-dialogs`) shown in a panel built on `gwe-ui`. Without
+    /// `--ui-lua` the UI pass runs in overlay-only mode; with it the panel is
+    /// appended after the Lua screen / HUD.
+    dialog: Option<String>,
+    /// NPC profile checked for `--dialog <id>` (`--dialog-profile <id>`):
+    /// logs whether the profile offers the dialog (`character_desc*.xml`).
+    dialog_profile: Option<String>,
     /// Disable per-view world frustum/far culling (`--no-cull`): every view
     /// draws all material batches (A/B baseline).
     no_cull: bool,
@@ -181,6 +197,10 @@ impl Default for Config {
             ui_screen: None,
             no_cull: false,
             cull_stats: false,
+            ui_hud: false,
+            hud_inventory: false,
+            dialog: None,
+            dialog_profile: None,
             view_far: None,
             fixed_time: None,
             cull_budget: cull::DEFAULT_RANGE_BUDGET_FACTOR,
@@ -233,6 +253,10 @@ fn print_help() {
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
+    println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
+    println!("  --hud-inventory     start with the HUD inventory panel open");
+    println!("  --dialog <id>        open the X-Ray dialogue <id> in the dialogue panel (gwe-dialogs)");
+    println!("  --dialog-profile N   also check that dialog <id> is offered to NPC profile N");
     println!("  --no-cull            disable world frustum/far culling (draw all material batches)");
     println!("  --cull-stats         per-view visible visuals/batches/ranges + portal/frustum/far cull split");
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
@@ -371,6 +395,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
+            "--ui-hud" => cfg.ui_hud = true,
+            "--hud-inventory" => cfg.hud_inventory = true,
+            "--dialog" => cfg.dialog = Some(next("--dialog")?),
+            "--dialog-profile" => cfg.dialog_profile = Some(next("--dialog-profile")?),
             "--no-cull" => cfg.no_cull = true,
             "--cull-stats" => cfg.cull_stats = true,
             "--view-far" => {
@@ -532,6 +560,15 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
         return Err("--ui-screen requires --ui-lua".to_string());
+    }
+    if cfg.ui_hud && cfg.ui_lua.is_none() {
+        return Err("--ui-hud requires --ui-lua".to_string());
+    }
+    if cfg.hud_inventory && !cfg.ui_hud {
+        return Err("--hud-inventory requires --ui-hud".to_string());
+    }
+    if cfg.dialog_profile.is_some() && cfg.dialog.is_none() {
+        return Err("--dialog-profile requires --dialog".to_string());
     }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
@@ -1666,6 +1703,45 @@ fn run_windowed(
                             return Flow::Continue;
                         }
                     }
+                    // HUD overlay (`--ui-hud`): Tab / I toggle the inventory
+                    // panel, arrows / Enter / Space / Escape drive the open
+                    // panel. Consumed keys never reach the Lua screen or the
+                    // gameplay input.
+                    if let Some(st) = state.as_mut() {
+                        let dialog_active = st
+                            .ui_lua
+                            .as_ref()
+                            .map_or(false, |ui| ui.dialog().map_or(false, |d| d.is_open()));
+                        let hud_active = st.ui_lua.as_ref().map_or(false, |ui| ui.has_hud());
+                        if hud_active || dialog_active {
+                            let overlay_key = match key {
+                                gwe_platform::Key::Tab | gwe_platform::Key::KeyI => {
+                                    Some(UiKey::Tab)
+                                }
+                                gwe_platform::Key::ArrowUp => Some(UiKey::Up),
+                                gwe_platform::Key::ArrowDown => Some(UiKey::Down),
+                                gwe_platform::Key::Enter => Some(UiKey::Enter),
+                                gwe_platform::Key::Space => Some(UiKey::Space),
+                                gwe_platform::Key::Escape => Some(UiKey::Escape),
+                                _ => None,
+                            };
+                            if let Some(k) = overlay_key {
+                                let (w, h) = st.renderer.primary_size();
+                                let viewport = [w.max(1) as f32, h.max(1) as f32];
+                                let consumed = match st.ui_lua.as_mut() {
+                                    Some(ui) => {
+                                        ui.send_dialog_key(viewport, k, pressed, repeat)
+                                            || ui.send_hud_key(viewport, k, pressed, repeat)
+                                    }
+                                    None => false,
+                                };
+                                if consumed {
+                                    st.input.end_frame();
+                                    return Flow::Continue;
+                                }
+                            }
+                        }
+                    }
                     let (playing, captured) = state.as_ref().map_or((false, false), |st| {
                         (cfg.play && st.player.is_some(), st.input.captured)
                     });
@@ -1817,6 +1893,24 @@ fn run_windowed(
                         if let (Some(st), Some(ui_button)) = (state.as_mut(), ui_button) {
                             let (w, h) = st.renderer.primary_size();
                             let viewport = [w.max(1) as f32, h.max(1) as f32];
+                            // HUD overlay (`--ui-hud`): an open inventory panel
+                            // consumes clicks (rows, buttons, outside close)
+                            // before the Lua screen or cursor capture.
+                            let overlay_consumed = match st.ui_lua.as_mut() {
+                                Some(ui) => {
+                                    let event = if pressed {
+                                        UiEvent::PointerDown { button: ui_button }
+                                    } else {
+                                        UiEvent::PointerUp { button: ui_button }
+                                    };
+                                    ui.send_dialog_event(viewport, event)
+                                        || ui.send_hud_event(viewport, event)
+                                }
+                                None => false,
+                            };
+                            if overlay_consumed {
+                                return Flow::Continue;
+                            }
                             let result = match st.ui_lua.as_mut() {
                                 Some(ui) => {
                                     let event = if pressed {
@@ -2159,14 +2253,27 @@ fn run_windowed(
                         if st.ui_lua.is_some() && !st.input.captured && !capturing {
                             let (w, h) = st.renderer.primary_size();
                             let viewport = [w.max(1) as f32, h.max(1) as f32];
-                            if let Some(ui) = st.ui_lua.as_mut() {
-                                ui.send_event(
-                                    viewport,
-                                    UiEvent::PointerMove {
+                            let overlay_consumed = match st.ui_lua.as_mut() {
+                                Some(ui) => {
+                                    let event = UiEvent::PointerMove {
                                         x: x as f32,
                                         y: y as f32,
-                                    },
-                                );
+                                    };
+                                    ui.send_dialog_event(viewport, event)
+                                        || ui.send_hud_event(viewport, event)
+                                }
+                                None => false,
+                            };
+                            if !overlay_consumed {
+                                if let Some(ui) = st.ui_lua.as_mut() {
+                                    ui.send_event(
+                                        viewport,
+                                        UiEvent::PointerMove {
+                                            x: x as f32,
+                                            y: y as f32,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -2196,8 +2303,18 @@ fn run_windowed(
                             if dy.is_finite() && dy != 0.0 {
                                 let (w, h) = st.renderer.primary_size();
                                 let viewport = [w.max(1) as f32, h.max(1) as f32];
-                                if let Some(ui) = st.ui_lua.as_mut() {
-                                    ui.send_event(viewport, UiEvent::Wheel { delta_y: dy });
+                                let overlay_consumed = match st.ui_lua.as_mut() {
+                                    Some(ui) => {
+                                        let event = UiEvent::Wheel { delta_y: dy };
+                                        ui.send_dialog_event(viewport, event)
+                                            || ui.send_hud_event(viewport, event)
+                                    }
+                                    None => false,
+                                };
+                                if !overlay_consumed {
+                                    if let Some(ui) = st.ui_lua.as_mut() {
+                                        ui.send_event(viewport, UiEvent::Wheel { delta_y: dy });
+                                    }
                                 }
                             }
                         }
@@ -2558,6 +2675,17 @@ fn main() {
                         app.screen_name(),
                         t.elapsed().as_secs_f64() * 1000.0
                     );
+                    let mut app = app;
+                    // `--ui-hud`: attach the Rust HUD + inventory overlay
+                    // (reads the live shared gameplay state, same UI frame).
+                    if cfg.ui_hud {
+                        app.enable_hud();
+                        if cfg.hud_inventory {
+                            if let Some(hud) = app.hud_mut() {
+                                hud.set_inventory_open(true);
+                            }
+                        }
+                    }
                     for line in app.load_report_lines() {
                         println!("  {line}");
                         log::info!("{line}");
@@ -2567,6 +2695,86 @@ fn main() {
                 Err(e) => {
                     log::warn!("ui-lua requested ({module}), not loaded: {e}");
                     println!("ui-lua: disabled ({e})");
+                }
+            }
+        }
+    }
+    // `--dialog <id>`: attach the X-Ray dialogue panel (the `gwe-dialogs`
+    // engine over the shared inventory) and open the dialog. Without
+    // `--ui-lua` the UI pass runs in overlay-only mode (the panel is the whole
+    // frame).
+    if let Some(dialog_id) = cfg.dialog.clone() {
+        if !root_exists {
+            println!("dialog: disabled (root '{}' does not exist)", cfg.root);
+        } else {
+            if ui_lua.is_none() {
+                let (shared_items, shared_inventory, shared_actor) = match items_app.as_ref() {
+                    Some(app) => (
+                        app.shared_items(),
+                        app.shared_inventory(),
+                        app.shared_actor(),
+                    ),
+                    None => {
+                        let inventory = gwe_lua_api::SharedInventory::empty();
+                        let actor =
+                            gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+                        (gwe_lua_api::SharedItems::empty(), inventory, actor)
+                    }
+                };
+                match ui_lua_app::LuaUiApp::load_overlay_only(
+                    &cfg.root,
+                    &cfg.ui_lang,
+                    shared_bindings.clone(),
+                    shared_items,
+                    shared_inventory,
+                    shared_actor,
+                ) {
+                    Ok(app) => {
+                        for line in app.load_report_lines() {
+                            println!("  {line}");
+                            log::info!("{line}");
+                        }
+                        ui_lua = Some(app);
+                    }
+                    Err(e) => {
+                        log::warn!("dialog: UI pass not started: {e}");
+                        println!("dialog: disabled ({e})");
+                    }
+                }
+            }
+            if let Some(app) = ui_lua.as_mut() {
+                let dialogs = app.lua_dialogs();
+                app.enable_dialog(dialogs.clone());
+                if let Some(profile) = cfg.dialog_profile.as_deref() {
+                    let reasons = dialogs.available(&dialog_id, Some(profile));
+                    let line = if reasons.is_empty() {
+                        format!("dialog: '{dialog_id}' is offered to profile '{profile}'")
+                    } else {
+                        format!(
+                            "dialog: '{dialog_id}' is NOT offered to profile '{profile}': {}",
+                            reasons.join(", ")
+                        )
+                    };
+                    println!("{line}");
+                    log::info!("{line}");
+                }
+                match app.open_dialog(&dialog_id) {
+                    Ok(()) => {
+                        let line = format!(
+                            "dialog: opened '{dialog_id}' (--dialog); panel shown in the UI pass",
+                        );
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
+                    Err(e) => {
+                        let line = format!("dialog: cannot open '{dialog_id}': {e}");
+                        println!("{line}");
+                        log::warn!("{line}");
+                    }
+                }
+                for line in app.load_report_lines() {
+                    println!("  {line}");
+                    log::info!("{line}");
                 }
             }
         }
@@ -2824,5 +3032,19 @@ mod tests {
         assert!(parse(&["--weather"]).is_err(), "missing weather name rejected");
         assert!(parse(&["--weather", ""]).is_err(), "empty weather name rejected");
         assert!(parse(&["--weather", "a/b"]).is_err(), "path separators rejected");
+    }
+
+    #[test]
+    fn wave19_hud_overlay_flags_parse() {
+        let c = parse(&[]).expect("defaults");
+        assert!(!c.ui_hud, "HUD overlay is opt-in");
+        assert!(!c.hud_inventory);
+        let c = parse(&["--ui-lua", "inventory_demo", "--ui-hud", "--hud-inventory"])
+            .expect("hud flags");
+        assert!(c.ui_hud && c.hud_inventory);
+        assert_eq!(c.ui_lua.as_deref(), Some("inventory_demo"));
+        // The overlay rides the Lua UI pass: no `--ui-lua` is an error.
+        assert!(parse(&["--ui-hud"]).is_err());
+        assert!(parse(&["--ui-lua", "inventory_demo", "--hud-inventory"]).is_err());
     }
 }

@@ -1402,6 +1402,9 @@ dependencies = [
 [[package]]
 name = "gwe-dialogs"
 version = "0.1.0"
+dependencies = [
+ "quick-xml",
+]
 
 [[package]]
 name = "gwe-goap"
@@ -1445,6 +1448,7 @@ version = "0.1.0"
 dependencies = [
  "gwe-alife",
  "gwe-assets",
+ "gwe-configs",
  "gwe-profiler",
  "log",
 ]
@@ -1467,6 +1471,7 @@ dependencies = [
  "gwe-assets",
  "gwe-classes",
  "gwe-configs",
+ "gwe-dialogs",
  "gwe-input",
  "gwe-items",
  "gwe-profiler",

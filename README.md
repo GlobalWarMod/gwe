@@ -102,6 +102,7 @@
 | [plans/30-wave16.md](plans/30-wave16.md) | Волна 16: PBR-lite/тени, возврат NPC на пол (99.8 % grounded), симуляция 10k tick 6.5 мс / 143 FPS, палитры скиннинга ×3, вики Lua API |
 | [plans/32-wave17.md](plans/32-wave17.md) | Волна 17: `gwe-classes` (69 `CSE_*`, CLSID/алиасы), `gwe-configs` (17 133 секции), Lua-классы/`cse_*`/`se_*`, `spawn_all` (8036/22081); 824 теста |
 | [plans/33-wave18.md](plans/33-wave18.md) | Волна 18: схемы X-Ray/селекторы/`gwe.logic`, автомат анимаций NPC (10 клипов OMF), события/реакции/отряды/`gwe.alife`; tick 1000 NPC 1.20 мс / 10k 5.66 мс, grounded 99.7 %; 880 тестов |
+| [plans/34-wave19.md](plans/34-wave19.md) | Волна 19: торговля (`gwe-items/src/trade.rs`, `gwe.trade.*`, 70 торговцев/6596 позиций), экипировка/апгрейды (`gwe.actor.*`, 362 аутфита/1522 апгрейда), HUD+инвентарь (`gwe-ui/src/hud.rs`, `--ui-hud`), диалоги (`gwe-dialogs`, `gwe.dialogs.*`, экран `--dialog`, ветка `bar_arena_man_job`); 999 тестов |
 
 ## 5. Открытые вопросы
 

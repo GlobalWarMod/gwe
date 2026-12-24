@@ -17,6 +17,13 @@
 //! * [`items_from_spawn`] turns the spawn objects of a `level.spawn` file
 //!   (sections that resolve to an [`ItemDef`]) into [`WorldItem`]s that the
 //!   application can draw, pick up and hide.
+//! * [`TradeDb`] / [`TradeMarket`] — trader definitions from
+//!   `configs/misc/trade/**` (assortment, price whitelists, discounts) and
+//!   transactional `buy` / `sell` against an [`Inventory`].
+//! * [`EquipmentDb`] / [`EquipmentState`] — outfit stats, engine slots,
+//!   equip / unequip, upgrade installation and derived [`EquipmentStats`].
+//! * [`UpgradeCatalog`] — upgrade nodes, groups, effect stat deltas and
+//!   technician availability tables (`configs/misc/upgrade_infos/**`).
 //!
 //! All data types are plain-old-data (no GPU / engine references) so the
 //! crate is reusable by `gwe-app`, `gwe-lua-api` and headless tests.
@@ -24,12 +31,25 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod equipment;
 mod inventory;
 mod registry;
 mod spawn_items;
+mod trade;
+mod upgrades;
 
+pub use equipment::{
+    slot_from_config, slot_name, EquipError, EquipOutcome, EquippedItem, EquipmentDb,
+    EquipmentDbStats, EquipmentState, EquipmentStats, OutfitInfo, Protection, UpgradeReceipt,
+    BACKPACK_SLOT, BASE_MAX_WEIGHT, OUTFIT_SLOT, SLOT_COUNT,
+};
 pub use inventory::{Inventory, InvEntry};
 pub use registry::{
     ItemDef, ItemKind, ItemRegistry, OutfitStats, RegistryStats, WeaponStats,
 };
 pub use spawn_items::{items_from_spawn, WorldItem};
+pub use trade::{
+    TradeDb, TradeDbStats, TradeError, TradeGood, TradeMarket, TradeReceipt, TradeSide, TraderDef,
+    DEFAULT_MAX_WEIGHT, MAX_PRICE,
+};
+pub use upgrades::{UpgradeCatalog, UpgradeCatalogStats, UpgradeSpec};

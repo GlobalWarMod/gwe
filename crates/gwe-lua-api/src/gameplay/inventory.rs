@@ -14,6 +14,7 @@
 //! natives run on the VM thread and must not call back into Lua: the prelude
 //! dispatches `money_changed` synchronously after a successful native call.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use gwe_items::Inventory;
@@ -29,6 +30,9 @@ use super::{array, native, table};
 #[derive(Clone, Debug)]
 pub struct SharedInventory {
     inner: Arc<Mutex<Inventory>>,
+    /// Change counter bumped on every mutation: the HUD compares it once per
+    /// frame instead of copying the stack list (`revision`).
+    revision: Arc<AtomicU64>,
 }
 
 impl Default for SharedInventory {
@@ -42,6 +46,7 @@ impl SharedInventory {
     pub fn new(inventory: Inventory) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inventory)),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -56,20 +61,54 @@ impl SharedInventory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Change counter of the live inventory: bumped on every mutation
+    /// (`add`, `remove`, `add_money`, `spend_money`, `set_money`,
+    /// `with_lock`). Read it once per frame to detect changes without
+    /// copying the stack list.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    fn bump(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Adds `count` items (`0` = ignored); returns the resulting stack size.
     pub fn add(&self, section: &str, count: u32) -> u32 {
-        self.lock().add(section, count)
+        let total = self.lock().add(section, count);
+        self.bump();
+        total
     }
 
     /// Removes `count` items; `false` when fewer are held.
     pub fn remove(&self, section: &str, count: u32) -> bool {
-        self.lock().remove(section, count)
+        let removed = self.lock().remove(section, count);
+        if removed {
+            self.bump();
+        }
+        removed
     }
 
     /// Stack size of `section`.
     pub fn count(&self, section: &str) -> u32 {
         self.lock().count(section)
     }
+
+    /// Runs `f` with exclusive access to the live inventory (used by the
+    /// transactional `gwe.trade.*` / `gwe.actor.*` wrappers that need
+    /// `&mut Inventory` under one lock). The change counter is bumped after
+    /// `f` returns.
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut Inventory) -> R) -> R {
+        let result = {
+            let mut guard = self.lock();
+            f(&mut guard)
+        };
+        self.bump();
+        result
+    }
+
+
+
 
     /// `(section, count)` pairs in insertion order.
     pub fn list(&self) -> Vec<(String, u32)> {
@@ -88,17 +127,25 @@ impl SharedInventory {
 
     /// Adds money; returns the new balance (never negative).
     pub fn add_money(&self, amount: i64) -> i64 {
-        self.lock().add_money(amount)
+        let balance = self.lock().add_money(amount);
+        self.bump();
+        balance
     }
 
     /// Spends money; `false` when the wallet holds less.
     pub fn spend_money(&self, amount: i64) -> bool {
-        self.lock().spend_money(amount)
+        let spent = self.lock().spend_money(amount);
+        if spent {
+            self.bump();
+        }
+        spent
     }
 
     /// Sets the balance directly; returns the new balance.
     pub fn set_money(&self, amount: i64) -> i64 {
-        self.lock().set_money(amount)
+        let balance = self.lock().set_money(amount);
+        self.bump();
+        balance
     }
 }
 

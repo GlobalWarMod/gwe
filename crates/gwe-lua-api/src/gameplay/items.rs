@@ -38,6 +38,16 @@ impl SharedItems {
     pub fn registry(&self) -> &ItemRegistry {
         &self.registry
     }
+
+    /// Whether the registry holds no definitions.
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty()
+    }
+
+    /// Number of registered definitions.
+    pub fn len(&self) -> usize {
+        self.registry.len()
+    }
 }
 
 fn opt_f32(value: Option<f32>) -> ScriptValue {

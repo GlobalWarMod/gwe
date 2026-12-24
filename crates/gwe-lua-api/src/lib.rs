@@ -35,6 +35,8 @@
 //! | `gwe.loc(id[, fallback])` | localized string from the X-Ray string table (`gamedata/configs/text/<lang>`); unknown id → `fallback` or the id itself (logged once) |
 //! | `gwe.loc_lang()` | localization language loaded for `gwe.loc` ([`LuaApiConfig::lang`]) |
 //! | `gwe.loc_has(id)` | whether the string table has an entry for `id` |
+//! | `gwe.items.*` / `gwe.inventory.*` / `gwe.actor.*` | item registry, live inventory + wallet, actor vitals, equipment (`equip`, `unequip`, `equipped`, `equipment_stats`, `apply_upgrade`) and `gwe.events.*` (`item_picked`, `money_changed`, `player_damaged`) |
+//! | `gwe.trade.*` | traders from the configs (`list_traders`, `trader`), `price`, transactional `buy` / `sell`, `register_trader` |
 //! | `gwe.ui.*` | UI-4 bindings: declarative retained screens, callbacks, themes, hot reload ([`LuaUi`]) |
 //! | `gwe.input.*` | Input bindings: actions, current bindings, rebind/unbind/reset + `appdata/controls.ltx`, conflicts, live context, key capture ([`LuaInput`]) |
 //!
@@ -95,11 +97,14 @@
 mod api;
 mod classes;
 mod command;
+mod configs;
+mod dialogs;
 mod error;
 mod event;
 mod gameplay;
 mod input;
 mod logic;
+mod trade;
 mod ui;
 mod world;
 
@@ -108,6 +113,9 @@ pub use api::{LuaApi, LuaApiConfig, TickReport};
 /// (see [`classes::transform`]).
 pub use classes::transform_class_syntax;
 pub use command::GweCommand;
+/// Lazily parsed, shared typed config database used by the equipment and
+/// trade layers (`gwe.actor.equip*`, `gwe.trade.*`).
+pub use configs::LazyConfigs;
 pub use error::LuaApiError;
 pub use event::{
     GweEvent, EVENT_DAMAGE, EVENT_ENTITY_MOVED, EVENT_GOAL_REACHED, EVENT_SIM_TICK,
@@ -116,8 +124,14 @@ pub use input::{LuaInput, SharedInput};
 pub use logic::{
     AgentLogicView, LogicCommand, LogicRule, LogicShared, LogicSnapshot,
 };
+pub use dialogs::{
+    DialogReplyInfo, DialogSnapshot, DialogStepInfo, SharedDialogs, MAX_DIALOG_ACTIONS,
+    MAX_DIALOG_PREDICATES,
+};
+pub use trade::SharedTrade;
 pub use gameplay::{
-    ActorSnapshot, ActorState, EventValue, SharedActor, SharedInventory, SharedItems,
+    ActorSnapshot, ActorState, EventValue, SharedActor, SharedEquipment, SharedInventory,
+    SharedItems,
 };
 pub use ui::{
     LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,

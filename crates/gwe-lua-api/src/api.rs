@@ -9,6 +9,15 @@
 //!   `gwe.on` / `gwe.off` (subscriptions attributed to the calling module, so
 //!   hot-reload/unload drops them), `gwe.command`, `gwe.entity`,
 //!   `gwe.entity_pos`, `gwe.vector`.
+//! * Gameplay bindings: `gwe.items.*` (item registry), `gwe.inventory.*` (live
+//!   inventory + wallet), `gwe.actor.*` (vitals, equipment:
+//!   `equip` / `unequip` / `equipped` / `equipment_stats` / `apply_upgrade`),
+//!   `gwe.events.*` (`item_picked`, `money_changed`, `player_damaged`) and
+//!   `gwe.trade.*` (traders, prices, transactional `buy` / `sell`). The
+//!   item registry, the equipment database and the trade market are taken
+//!   from the host when it hands them in; otherwise the item definitions are
+//!   loaded from the configs of the opened root and the equipment/trade
+//!   configs are parsed lazily on their first use (one shared `ConfigDb`).
 //! * Loads / hot-reloads / unloads Lua modules from VFS paths via
 //!   [`LuaApi::load_module_vfs`] / [`LuaApi::reload_module_vfs`] /
 //!   [`LuaApi::unload_module`].
@@ -51,14 +60,18 @@ use gwe_ui_xray::StringTable;
 
 use crate::classes::transform_class_syntax;
 use crate::logic::{self, LogicShared};
+use crate::dialogs::{self, SharedDialogs};
 use crate::command::{parse_command, GweCommand};
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
 use crate::input::{self, LuaInput, SharedInput};
+use crate::trade::{self, SharedTrade};
 use crate::gameplay::events::{payload_table, EVENTS_PRELUDE};
 use crate::gameplay::inventory::INVENTORY_PRELUDE;
 use crate::gameplay::actor::ACTOR_PRELUDE;
-use crate::gameplay::{self, EventValue, SharedActor, SharedInventory, SharedItems};
+use crate::gameplay::{
+    self, EventValue, SharedActor, SharedEquipment, SharedInventory, SharedItems,
+};
 use crate::ui::{natives, prelude::UI_PRELUDE, LuaUi, UiInner};
 use crate::world::WorldView;
 /// Lua prelude that extends the `gwe` table registered by native functions.
@@ -116,8 +129,9 @@ pub struct LuaApiConfig {
     /// `gwe.input.rebind/unbind/reset` take effect immediately. Default: the
     /// built-in default layout.
     pub input: SharedInput,
-    /// Shared item registry (`gwe.items.*`, `gwe.inventory.weight`).
-    /// Default: empty registry.
+    /// Shared item registry (`gwe.items.*`, `gwe.inventory.weight`, trade
+    /// prices). Default: empty registry, which [`LuaApi::open`] fills from the
+    /// configs of the opened root when they exist.
     pub items: SharedItems,
     /// Live inventory + wallet (`gwe.inventory.*`, `gwe.actor.state().money`).
     /// Default: empty inventory.
@@ -128,6 +142,28 @@ pub struct LuaApiConfig {
     /// Shared scheme/selector layer state (`gwe.logic.*`, `gwe.ai.*`).
     /// Default: fresh empty state.
     pub logic: LogicShared,
+    /// Shared trade market (`gwe.trade.*`). `None` (default): [`LuaApi::open`]
+    /// binds the market to a lazily parsed config database of the opened root
+    /// (the traders of `configs/misc/trade/**` are read on the first
+    /// `gwe.trade.*` call, so a session that never trades parses nothing).
+    /// `Some` ([`LuaApiConfig::with_trade`]): the host-supplied market is used
+    /// as is, even when it holds no traders yet.
+    pub trade: Option<SharedTrade>,
+    /// Shared dialogue state (`gwe.dialogs.*`): the dialogue database of the
+    /// opened root, the actor dialogue state (info flags, facts, relation),
+    /// the active session and the script hook registries. Default: empty —
+    /// [`LuaApi::open`] builds one from the opened root and the shared
+    /// inventory (the catalogue is read lazily on the first `gwe.dialogs.*`
+    /// call).
+    pub dialogs: SharedDialogs,
+    /// Shared equipment database + equipped state (`gwe.actor.equip`,
+    /// `gwe.actor.unequip`, `gwe.actor.equipped`, `gwe.actor.apply_upgrade`).
+    /// `None` (default): [`LuaApi::open`] binds the equipment layer to a
+    /// lazily parsed config database of the opened root
+    /// (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`). `Some`
+    /// ([`LuaApiConfig::with_equipment`]): the host-supplied state is used as
+    /// is, even when it holds no outfits yet.
+    pub equipment: Option<SharedEquipment>,
 }
 
 impl Default for LuaApiConfig {
@@ -145,6 +181,9 @@ impl Default for LuaApiConfig {
             actor: SharedActor::new(Default::default(), inventory.clone()),
             inventory,
             logic: LogicShared::new(),
+            trade: None,
+            equipment: None,
+            dialogs: SharedDialogs::empty(),
         }
     }
 }
@@ -199,7 +238,8 @@ impl LuaApiConfig {
     }
 
     /// Sets the shared item registry (`gwe.items.*`,
-    /// `gwe.inventory.weight`). Default: empty registry.
+    /// `gwe.inventory.weight`). Without it [`LuaApi::open`] loads the item
+    /// definitions of the opened root's configs.
     pub fn with_items(mut self, items: SharedItems) -> Self {
         self.items = items;
         self
@@ -225,6 +265,33 @@ impl LuaApiConfig {
     /// Sets the shared scheme/selector logic state (`gwe.logic.*`, `gwe.ai.*`).
     pub fn with_logic(mut self, logic: LogicShared) -> Self {
         self.logic = logic;
+        self
+    }
+
+    /// Sets the shared equipment database (`gwe.actor.equip`,
+    /// `gwe.actor.apply_upgrade`). Without it [`LuaApi::open`] binds the
+    /// equipment layer to a lazily parsed config database of the opened root.
+    /// A handle passed here is used as is, even when it holds no outfits yet
+    /// (the host can fill it later through [`SharedEquipment`] methods).
+    pub fn with_equipment(mut self, equipment: SharedEquipment) -> Self {
+        self.equipment = Some(equipment);
+        self
+    }
+
+    /// Sets the shared trade market (`gwe.trade.*`). Without it
+    /// [`LuaApi::open`] binds the market to a lazily parsed config database of
+    /// the opened root. A handle passed here is used as is, even when it holds
+    /// no traders yet (the host can register traders later through
+    /// [`SharedTrade`] methods and Lua sees the same object).
+    pub fn with_trade(mut self, trade: SharedTrade) -> Self {
+        self.trade = Some(trade);
+        self
+    }
+
+    /// Sets the shared dialogue state (`gwe.dialogs.*`). Without it
+    /// [`LuaApi::open`] reads the dialogue catalog of the opened root.
+    pub fn with_dialogs(mut self, dialogs: SharedDialogs) -> Self {
+        self.dialogs = dialogs;
         self
     }
 
@@ -265,6 +332,9 @@ pub struct LuaApi {
     strings: Arc<StringTable>,
     loc_missing: Arc<Mutex<HashSet<String>>>,
     logic: LogicShared,
+    trade: SharedTrade,
+    equipment: SharedEquipment,
+    dialogs: SharedDialogs,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -294,6 +364,42 @@ impl LuaApi {
             strings.warnings.len()
         );
         let logic = config.logic.clone();
+        // Dialogs: the host may hand a shared dialogue state in; otherwise
+        // the dialogue catalog of the opened root is bound to the shared
+        // inventory (the database itself is read lazily on the first
+        // `gwe.dialogs.*` call: parsing 87 XML files takes longer than the
+        // whole API open).
+        let dialogs = if config.dialogs.is_empty() {
+            SharedDialogs::from_root(root, config.inventory.clone())
+        } else {
+            config.dialogs.clone()
+        };
+        // Items: the host normally hands its item registry in; without one the
+        // configs of the opened root are parsed (gwe.items.*,
+        // gwe.inventory.weight(), trade prices and weights).
+        let items = if config.items.is_empty() {
+            SharedItems::new(gwe_items::ItemRegistry::load(root))
+        } else {
+            config.items.clone()
+        };
+        // Equipment + trade: a handle handed in by the host is used as is
+        // (`Some`, even when it is still empty). Otherwise both layers share
+        // one *lazy* `ConfigDb` of the opened root: it is parsed on the first
+        // equipment / trade call, so a UI-only session pays nothing, and the
+        // traders / outfits are read at most once per session (previously
+        // `open` parsed the config tree up to three times eagerly).
+        let configs = crate::configs::LazyConfigs::new(root);
+        let equipment = match config.equipment.clone() {
+            Some(equipment) => equipment,
+            None => SharedEquipment::lazy(configs.clone()),
+        };
+        let trade = match config.trade.clone() {
+            Some(trade) => trade,
+            None => trade::SharedTrade::lazy(configs, items.clone()),
+        };
+        // The trade weight limit follows the equipped set (`50 kg + outfit
+        // bonus`) unless the host overrides it with `set_max_weight`.
+        trade.attach_equipment(equipment.clone());
         let ui = LuaUi::new(host.clone(), assets.clone());
         let input = LuaInput::new(
             host.clone(),
@@ -316,12 +422,23 @@ impl LuaApi {
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
         host.eval(input::prelude::INPUT_PRELUDE)?;
-        gameplay::register_all(&host, &config.items, &config.inventory, &config.actor)?;
+        gameplay::register_all(
+            &host,
+            &items,
+            &config.inventory,
+            &config.actor,
+            &equipment,
+        )?;
         host.eval(EVENTS_PRELUDE)?;
         host.eval(INVENTORY_PRELUDE)?;
         host.eval(ACTOR_PRELUDE)?;
+        host.eval(gameplay::equipment::EQUIPMENT_PRELUDE)?;
         logic::register_natives(&host, &logic)?;
         host.eval(logic::LOGIC_PRELUDE)?;
+        trade::register_natives(&host, &trade, &config.inventory)?;
+        host.eval(trade::TRADE_PRELUDE)?;
+        dialogs::register_natives(&host, &dialogs)?;
+        host.eval(dialogs::DIALOGS_PRELUDE)?;
         crate::classes::register_all(&host, root)?;
         Ok(Self {
             assets,
@@ -334,10 +451,13 @@ impl LuaApi {
             opened_at,
             ui,
             input,
-            items: config.items,
+            items,
             inventory: config.inventory,
             actor: config.actor,
             logic,
+            trade,
+            equipment,
+            dialogs,
             strings,
             loc_missing,
         })
@@ -347,6 +467,33 @@ impl LuaApi {
     /// the host publishes logic snapshots and drains queued logic commands.
     pub fn logic(&self) -> &LogicShared {
         &self.logic
+    }
+
+    /// Shared dialogue state (`gwe.dialogs.*`): the dialogue database of the
+    /// opened root, the actor dialogue state (info flags, facts, relation), the
+    /// active session and the script hook registries. The application UI reads
+    /// and drives the same state.
+    pub fn dialogs(&self) -> &SharedDialogs {
+        &self.dialogs
+    }
+
+    /// Localization string table backing `gwe.loc` (`gamedata/configs/text`
+    /// of [`LuaApiConfig::lang`]); the application uses it to translate the
+    /// dialogue texts it shows.
+    pub fn strings(&self) -> Arc<StringTable> {
+        self.strings.clone()
+    }
+
+    /// Equipment database + equipped state backing `gwe.actor.equip` /
+    /// `gwe.actor.unequip` / `gwe.actor.apply_upgrade`.
+    pub fn equipment(&self) -> &SharedEquipment {
+        &self.equipment
+    }
+
+    /// Trade market backing `gwe.trade.*` (traders, stock, prices). The host
+    /// can inspect or replace it; Lua calls it through the natives.
+    pub fn trade(&self) -> &SharedTrade {
+        &self.trade
     }
 
     /// UI binding layer (`gwe.ui.*`): declarative screens, runtime setters,
@@ -487,18 +634,23 @@ impl LuaApi {
         // reload cycle drops what the new version did not keep (or rolls back
         // the failed attempt).
         self.logic.begin_module_reload(module_name);
+        self.dialogs.begin_module_reload(module_name);
         let result = self.host.reload_module(module_name, &source);
         self.ui.set_loading_script(None);
         match result {
             Ok(report) => {
                 let dropped = self.logic.finish_module_reload(module_name, true);
                 self.clear_lua_selector_names(&dropped);
+                let dropped_dialogs = self.dialogs.finish_module_reload(module_name, true);
+                self.clear_lua_dialog_hooks(&dropped_dialogs);
                 Ok(report)
             }
             Err(error) => {
                 self.ui.restore(snapshot);
                 let dropped = self.logic.finish_module_reload(module_name, false);
                 self.clear_lua_selector_names(&dropped);
+                let dropped_dialogs = self.dialogs.finish_module_reload(module_name, false);
+                self.clear_lua_dialog_hooks(&dropped_dialogs);
                 Err(error.into())
             }
         }
@@ -513,6 +665,8 @@ impl LuaApi {
         self.host.unload_module(module_name)?;
         let dropped = self.logic.drop_module(module_name);
         self.clear_lua_selector_names(&dropped);
+        let dropped_dialogs = self.dialogs.drop_module(module_name);
+        self.clear_lua_dialog_hooks(&dropped_dialogs);
         Ok(())
     }
 
@@ -528,6 +682,34 @@ impl LuaApi {
             let _ = writeln!(
                 source,
                 "if gwe and gwe.ai and gwe.ai._selectors then gwe.ai._selectors[\"{escaped}\"] = nil end"
+            );
+        }
+        let _ = self.host.eval(&source);
+    }
+
+    /// Clears dropped `gwe.dialogs` script hooks (`predicate:<name>` /
+    /// `action:<name>`) from the Lua-side tables after a module unload or
+    /// hot-reload.
+    fn clear_lua_dialog_hooks(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        use std::fmt::Write;
+        let mut source = String::new();
+        for tagged in names {
+            let (kind, name) = match tagged.split_once(':') {
+                Some(parts) => parts,
+                None => ("predicate", tagged.as_str()),
+            };
+            let field = if kind == "action" {
+                "_actions"
+            } else {
+                "_predicates"
+            };
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(
+                source,
+                "if gwe and gwe.dialogs and gwe.dialogs.{field} then gwe.dialogs.{field}[\"{escaped}\"] = nil end"
             );
         }
         let _ = self.host.eval(&source);

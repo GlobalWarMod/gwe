@@ -1,0 +1,698 @@
+//! Integration tests for the dialogue Lua layer (`gwe.dialogs.*`, wave 19D)
+//! over a real VM (`LuaApi`), plus the guarded real GW dialogue catalog.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gwe_lua_api::{LuaApi, LuaApiConfig, SharedDialogs, SharedInventory};
+
+const REAL_GAME: &str = r"D:\Games\GlobalWarRust";
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_root(tag: &str) -> PathBuf {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gwe-lua-dialogs-{tag}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("gamedata").join("scripts")).expect("mkdir");
+    dir
+}
+
+fn write_mod(root: &Path, name: &str, source: &str) {
+    let dir = root.join("gamedata").join("scripts").join(name);
+    std::fs::create_dir_all(&dir).expect("mkdir mod");
+    std::fs::write(dir.join("main.lua"), source).expect("write mod");
+}
+
+/// Writes a synthetic dialogue catalog into `<root>/gamedata/configs/gameplay`.
+fn write_dialogs(root: &Path, xml: &str) {
+    let dir = root.join("gamedata").join("configs").join("gameplay");
+    std::fs::create_dir_all(&dir).expect("mkdir gameplay");
+    std::fs::write(dir.join("dialogs_test.xml"), xml).expect("write dialogs");
+}
+
+fn eval_str(api: &LuaApi, source: &str) -> String {
+    api.eval(source)
+        .unwrap_or_else(|e| panic!("eval `{source}`: {e}"))
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn eval_int(api: &LuaApi, source: &str) -> i64 {
+    api.eval(source)
+        .unwrap_or_else(|e| panic!("eval `{source}`: {e}"))
+        .as_i64()
+        .unwrap_or_else(|| panic!("eval `{source}` did not return an integer"))
+}
+
+const BRANCH_XML: &str = r#"<game_dialogs>
+    <dialog id="trader">
+        <precondition>xr_conditions.same_faction</precondition>
+        <phrase_list>
+            <phrase id="0">
+                <text>trader_0</text>
+                <action>dialogs.on_open</action>
+                <next>1</next>
+                <next>2</next>
+                <next>3</next>
+            </phrase>
+            <phrase id="1">
+                <text>trader_trade</text>
+                <give_info>asked_trade</give_info>
+                <action>dialogs.open_trade</action>
+            </phrase>
+            <phrase id="2">
+                <has_info>met_trader</has_info>
+                <dont_has_info>already_asked</dont_has_info>
+                <text>trader_quest</text>
+                <give_info>quest_taken</give_info>
+                <next>4</next>
+            </phrase>
+            <phrase id="3">
+                <precondition>dialogs.has_special_task</precondition>
+                <text>trader_special</text>
+            </phrase>
+            <phrase id="4">
+                <text>trader_bye</text>
+            </phrase>
+        </phrase_list>
+    </dialog>
+    <dialog id="dynamic_only">
+        <init_func>dialog_manager.build_dynamic</init_func>
+    </dialog>
+    <dialog id="expr_dialog">
+        <phrase_list>
+            <phrase id="0"><text>0</text><next>1</next><next>2</next></phrase>
+            <phrase id="1">
+                <cond>{actor_has_money(100)}</cond>
+                <text>1</text>
+                <action>{actor_add_money(50)}</action>
+            </phrase>
+            <phrase id="2">
+                <cond>{actor_has_item(bread, 1)}</cond>
+                <text>2</text>
+            </phrase>
+        </phrase_list>
+    </dialog>
+</game_dialogs>"#;
+
+fn api_with_branch(tag: &str) -> (LuaApi, PathBuf) {
+    let root = temp_root(tag);
+    write_dialogs(&root, BRANCH_XML);
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+    (api, root)
+}
+
+#[test]
+fn list_has_and_available_report_the_catalog() {
+    let (api, root) = api_with_branch("catalog");
+    assert_eq!(eval_int(&api, "return #gwe.dialogs.list()"), 3);
+    assert_eq!(
+        eval_str(&api, "local l = gwe.dialogs.list() return l[1] .. ',' .. l[3]"),
+        "dynamic_only,trader"
+    );
+    assert_eq!(eval_int(&api, "if gwe.dialogs.has('trader') then return 1 else return 0 end"), 1);
+    assert_eq!(eval_int(&api, "if gwe.dialogs.has('nope') then return 1 else return 0 end"), 0);
+
+    // The dialog-level precondition is a script predicate: unregistered -> not
+    // available with the predicate_unknown reason.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local ok, reasons = gwe.dialogs.available('trader') \
+             return tostring(ok) .. ':' .. tostring(reasons[1])"
+        ),
+        "false:predicate_unknown:xr_conditions.same_faction"
+    );
+    assert_eq!(
+        eval_int(
+            &api,
+            "gwe.dialogs.register_predicate('xr_conditions.same_faction', function() return true end) \
+             local ok = gwe.dialogs.available('trader') return ok and 1 or 0"
+        ),
+        1
+    );
+    // Unknown dialog: false + unknown_dialog reason (no error, no panic).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local ok, reasons = gwe.dialogs.available('ghost') \
+             return tostring(ok) .. ':' .. tostring(reasons[1])"
+        ),
+        "false:unknown_dialog:ghost"
+    );
+    // Profile check: an unknown profile is reported.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local ok, reasons = gwe.dialogs.available('trader', 'no_such_profile') \
+             return tostring(ok) .. ':' .. tostring(reasons[1])"
+        ),
+        "false:profile_unknown:no_such_profile"
+    );
+    // Argument errors are raised from the prelude.
+    assert_eq!(
+        eval_int(&api, "local ok = pcall(gwe.dialogs.has, '') return ok and 1 or 0"),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_walks_replies_selects_and_finishes() {
+    let (api, root) = api_with_branch("walk");
+    // A Lua action hook records calls and errors; the predicate answers true.
+    let result = api
+        .eval(
+            r#"
+            local mod = { actions = {}, errors = 0 }
+            gwe.dialogs.register_predicate('xr_conditions.same_faction', function(ctx)
+                return ctx.dialog == 'trader'
+            end)
+            gwe.dialogs.register_predicate('dialogs.has_special_task', function() return false end)
+            gwe.dialogs.register_action('dialogs.on_open', function(ctx)
+                mod.actions[#mod.actions + 1] = ctx.name .. '@' .. tostring(ctx.phrase)
+            end)
+            gwe.dialogs.register_action('dialogs.open_trade', function(ctx)
+                mod.actions[#mod.actions + 1] = ctx.name .. '@' .. tostring(ctx.phrase)
+            end)
+            gwe.dialogs.set_info('met_trader', true)
+
+            local state, err = gwe.dialogs.open('trader')
+            assert(state, 'open failed: ' .. tostring(err))
+            assert(state.id == 'trader', 'id')
+            assert(state.phrase == '0', 'phrase 0')
+            assert(state.text == 'trader_0', 'text 0')
+            assert(#state.replies == 3, '3 replies, got ' .. #state.replies)
+            assert(state.replies[1].index == 0, 'reply index 0')
+            assert(state.replies[1].available == true, 'reply 0 available')
+            assert(state.replies[1].text == 'trader_trade', 'reply 0 text')
+            assert(state.replies[2].available == true, 'reply 1 available')
+            assert(state.replies[3].available == false, 'reply 2 blocked')
+            assert(state.replies[3].reason == 'predicate_false:dialogs.has_special_task',
+                   'reason: ' .. tostring(state.replies[3].reason))
+            assert(#state.replies[3].blocked_by == 1, 'blocked_by')
+
+            -- Unavailable reply: nil, err; the state does not change.
+            local bad, bad_err = gwe.dialogs.select(2)
+            assert(bad == nil, 'blocked reply must fail')
+            assert(type(bad_err) == 'string' and bad_err:find('not available'), 'err text: ' .. tostring(bad_err))
+            local same = gwe.dialogs.current()
+            assert(same.phrase == '0', 'state unchanged')
+
+            -- Out of range index.
+            local oor, oor_err = gwe.dialogs.select(9)
+            assert(oor == nil and type(oor_err) == 'string', 'out of range')
+
+            -- Select reply 1 ('trader_quest'): gives info + has a follow-up.
+            local step = assert(gwe.dialogs.select(1))
+            assert(step.phrase == '2', 'step phrase')
+            assert(step.text == 'trader_quest', 'step text')
+            assert(step.finished == false, 'not finished')
+            assert(#step.actions == 0, 'no script actions on phrase 2')
+            assert(gwe.dialogs.has_info('quest_taken') == true, 'give_info ran')
+
+            local cur = gwe.dialogs.current()
+            assert(cur.phrase == '2' and #cur.replies == 1, 'phrase 2 replies')
+            assert(cur.replies[1].available == true, 'follow-up available')
+
+            -- Say the final phrase: the dialog ends.
+            local last = assert(gwe.dialogs.select(0))
+            assert(last.phrase == '4', 'last phrase')
+            assert(last.finished == true, 'finished')
+            assert(last.finish_reason == 'no_replies', 'reason: ' .. tostring(last.finish_reason))
+            assert(gwe.dialogs.current().finished == true, 'current finished')
+
+            -- Selecting after the end fails.
+            local done, done_err = gwe.dialogs.select(0)
+            assert(done == nil and done_err:find('finished'), 'finished err: ' .. tostring(done_err))
+
+            local info = gwe.dialogs.info()
+            assert(info.dialog == 'trader', 'info dialog')
+            assert(info.phrase == '4', 'info phrase')
+            assert(info.finished == true, 'info finished')
+            assert(info.finish_reason == 'no_replies', 'info reason')
+            assert(info.steps == 3, 'steps: ' .. tostring(info.steps))
+            assert(tostring(info.infos[1]):find('quest_taken') or info.infos[2] == 'quest_taken', 'infos list')
+            assert(#info.predicates == 2, 'registered predicates')
+            assert(#info.actions == 2, 'registered actions')
+            assert(#info.events > 0, 'events log')
+            assert(#mod.actions >= 1, 'action hook ran')
+            assert(mod.actions[1] == 'dialogs.on_open@0', 'action ctx: ' .. tostring(mod.actions[1]))
+            assert(gwe.dialogs.close() == true, 'close')
+            assert(gwe.dialogs.close() == false, 'second close')
+            assert(gwe.dialogs.current() == nil, 'closed')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("walk failed: {e}"));
+    assert_eq!(result.as_str(), Some("ok"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dialog_actions_run_and_unknown_ones_are_logged() {
+    let (api, root) = api_with_branch("actions");
+    let out = api
+        .eval(
+            r#"
+            local opened = 0
+            gwe.dialogs.register_action('dialogs.on_open', function() opened = opened + 1 end)
+            -- dialogs.open_trade stays unregistered: the engine log records ok=false
+            local state = assert(gwe.dialogs.open('trader'))
+            assert(opened == 1, 'registered action ran')
+            local step = assert(gwe.dialogs.select(0))
+            assert(step.phrase == '1', 'phrase 1')
+            assert(step.finished == true, 'phrase 1 has no next links')
+            assert(gwe.dialogs.has_info('asked_trade') == true, 'give_info')
+            local info = gwe.dialogs.info()
+            local unknown = 0
+            for _, line in ipairs(info.events) do
+                if line:find('dialogs.open_trade', 1, true) and line:find('ok=false', 1, true) then
+                    unknown = unknown + 1
+                end
+            end
+            assert(unknown >= 1, 'unregistered action logged as ok=false')
+            assert(#info.errors == 0, 'no hook errors')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("actions failed: {e}"));
+    assert_eq!(out.as_str(), Some("ok"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_dialog_and_dynamic_dialog_errors_do_not_panic() {
+    let (api, root) = api_with_branch("errors");
+    let out = api
+        .eval(
+            r#"
+            local state, err = gwe.dialogs.open('no_such_dialog')
+            assert(state == nil and type(err) == 'string' and err:find("unknown dialog"), 'unknown: ' .. tostring(err))
+            -- A dynamic `init_func` dialog has no static phrase "0".
+            local dyn, dyn_err = gwe.dialogs.open('dynamic_only')
+            assert(dyn == nil and type(dyn_err) == 'string', 'dynamic must fail cleanly')
+            assert(dyn_err:find('start phrase'), 'dynamic err: ' .. tostring(dyn_err))
+            assert(gwe.dialogs.current() == nil, 'nothing opened')
+            -- Argument errors from the prelude.
+            local ok1 = pcall(gwe.dialogs.open, '')
+            local ok2 = pcall(gwe.dialogs.select, -1)
+            local ok3 = pcall(gwe.dialogs.select, 1.5)
+            assert(not ok1 and not ok2 and not ok3, 'argument errors')
+            -- Events that never ran a dialog leave the VM alive.
+            assert(gwe.dialogs.info().dialog == nil, 'no active dialog')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("errors failed: {e}"));
+    assert_eq!(out.as_str(), Some("ok"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn broken_predicate_and_action_functions_are_isolated() {
+    let (api, root) = api_with_branch("hook-errors");
+    let out = api
+        .eval(
+            r#"
+            gwe.dialogs.register_predicate('xr_conditions.same_faction', function() error('boom') end)
+            gwe.dialogs.register_predicate('dialogs.has_special_task', function() return true end)
+            gwe.dialogs.register_action('dialogs.on_open', function() error('action boom') end)
+            -- The open call must not fail because the predicate raised: it
+            -- counts as false and the error is recorded.
+            local state, err = gwe.dialogs.open('trader')
+            assert(state, 'open failed: ' .. tostring(err))
+            local info = gwe.dialogs.info()
+            assert(#info.errors >= 2, 'hook errors recorded: ' .. tostring(#info.errors))
+            local found_pred = false
+            for _, e in ipairs(info.errors) do
+                if e:find('boom', 1, true) then found_pred = true end
+            end
+            assert(found_pred, 'predicate error message recorded')
+            assert(state.replies[3].available == true, 'healthy predicate still works')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("hook errors failed: {e}"));
+    assert_eq!(out.as_str(), Some("ok"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn builtin_expressions_use_the_shared_inventory() {
+    let root = temp_root("expr");
+    write_dialogs(&root, BRANCH_XML);
+    let inventory = SharedInventory::empty();
+    inventory.set_money(120);
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_inventory(inventory.clone()),
+    )
+    .expect("open LuaApi");
+    let out = api
+        .eval(
+            r#"
+            local state = assert(gwe.dialogs.open('expr_dialog'))
+            assert(#state.replies == 2, 'two replies')
+            assert(state.replies[1].available == true, 'money 120 >= 100')
+            assert(state.replies[2].available == false, 'no bread yet')
+            assert(state.replies[2].reason == 'expr_false:actor_has_item(bread, 1)',
+                   'reason: ' .. tostring(state.replies[2].reason))
+            -- Selecting the money branch adds 50 RUB through the shared wallet.
+            local step = assert(gwe.dialogs.select(0))
+            assert(step.finished == true, 'expr phrase has no next links')
+            return gwe.inventory.money()
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("expr failed: {e}"));
+    assert_eq!(out.as_i64(), Some(170), "money 120 + 50 via the dialog action");
+    assert_eq!(inventory.money(), 170);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn module_unload_and_reload_drop_registered_hooks() {
+    let root = temp_root("hooks");
+    write_dialogs(&root, BRANCH_XML);
+    let mod_source = |tag: &str| {
+        format!(
+            r#"
+            local mod = {{}}
+            function mod.on_load()
+                gwe.dialogs.register_predicate('mod.only_pred', function() return true end)
+                gwe.dialogs.register_action('mod.only_act', function() end)
+                gwe.log('{tag}')
+            end
+            return mod
+            "#
+        )
+    };
+    write_mod(&root, "dlg_mod", &mod_source("v1"));
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+    api.load_module_vfs("dlg_mod", "scripts/dlg_mod/main.lua")
+        .expect("load module");
+    assert_eq!(
+        api.dialogs().predicates(),
+        vec!["mod.only_pred".to_string()],
+        "predicate registered by the module"
+    );
+    assert_eq!(
+        api.dialogs().actions(),
+        vec!["mod.only_act".to_string()]
+    );
+    assert_eq!(
+        eval_int(
+            &api,
+            "local n = 0 for _ in pairs(gwe.dialogs._predicates) do n = n + 1 end return n"
+        ),
+        1
+    );
+
+    // Unload: registry and Lua-side tables are cleaned.
+    api.unload_module("dlg_mod").expect("unload");
+    assert!(api.dialogs().predicates().is_empty(), "predicates dropped");
+    assert!(api.dialogs().actions().is_empty(), "actions dropped");
+    assert_eq!(
+        eval_int(
+            &api,
+            "local n = 0 for _ in pairs(gwe.dialogs._predicates) do n = n + 1 end \
+             for _ in pairs(gwe.dialogs._actions) do n = n + 1 end return n"
+        ),
+        0
+    );
+
+    // Reload with a version that registers nothing: the old hook is dropped.
+    api.load_module_vfs("dlg_mod", "scripts/dlg_mod/main.lua")
+        .expect("load module again");
+    write_mod(
+        &root,
+        "dlg_mod",
+        "local mod = {}\nfunction mod.on_load() gwe.log('v2') end\nreturn mod\n",
+    );
+    api.reload_module_vfs("dlg_mod", "scripts/dlg_mod/main.lua")
+        .expect("reload");
+    assert!(api.dialogs().predicates().is_empty(), "reload dropped the old hook");
+    assert_eq!(
+        eval_int(
+            &api,
+            "local n = 0 for _ in pairs(gwe.dialogs._predicates) do n = n + 1 end return n"
+        ),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn missing_catalog_is_an_empty_database() {
+    let root = temp_root("missing");
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+    assert_eq!(eval_int(&api, "return #gwe.dialogs.list()"), 0);
+    assert_eq!(
+        eval_int(&api, "if gwe.dialogs.has('anything') then return 1 else return 0 end"),
+        0
+    );
+    let out = api
+        .eval(
+            r#"
+            local state, err = gwe.dialogs.open('anything')
+            assert(state == nil and type(err) == 'string', 'empty db must not panic')
+            local info = gwe.dialogs.info()
+            assert(info.loaded == true, 'info reports the load attempt')
+            assert(info.dialogs == 0, 'no dialogs')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("missing catalog failed: {e}"));
+    assert_eq!(out.as_str(), Some("ok"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_dialogs_rust_api_matches_the_lua_layer() {
+    // The application UI drives the same state through the Rust API.
+    let root = temp_root("rust-api");
+    write_dialogs(&root, BRANCH_XML);
+    let inventory = SharedInventory::empty();
+    let dialogs = SharedDialogs::from_root(&root, inventory);
+    assert!(!dialogs.is_loaded(), "lazy: nothing read yet");
+    assert_eq!(dialogs.dialog_count(), 3);
+    assert!(dialogs.is_loaded());
+    let reasons = dialogs.available("trader", None);
+    assert_eq!(
+        reasons,
+        vec!["predicate_unknown:xr_conditions.same_faction".to_string()]
+    );
+    let snapshot = dialogs.open("trader").expect("open");
+    assert_eq!(snapshot.phrase, "0");
+    assert_eq!(snapshot.replies.len(), 3);
+    assert!(snapshot.replies[0].available);
+    assert!(!snapshot.replies[2].available);
+    assert_eq!(
+        snapshot.replies[2].reason(),
+        Some("predicate_unknown:dialogs.has_special_task")
+    );
+    // Reply 0 leads to phrase 1, which finishes the dialog and gives an info.
+    let step = dialogs.select(0).expect("select");
+    assert_eq!(step.phrase, "1");
+    assert!(step.finished);
+    assert!(dialogs.has_info("asked_trade"));
+    assert!(dialogs.events().iter().any(|e| e.contains("info:trader:1:asked_trade=true")));
+    assert!(dialogs.close());
+    assert!(dialogs.current().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// Real GW dialogue catalog (guarded by the game directory presence)
+// ---------------------------------------------------------------------------
+
+fn real_game() -> Option<PathBuf> {
+    let p = Path::new(REAL_GAME);
+    if p.join("gamedata").join("configs").join("gameplay").is_dir() {
+        Some(p.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[test]
+fn real_catalog_loads_and_the_arena_branch_walks() {
+    let Some(game) = real_game() else {
+        eprintln!("skipping: {REAL_GAME} is not available");
+        return;
+    };
+    let api = LuaApi::open(&game, LuaApiConfig::new()).expect("open LuaApi on the real root");
+    let out = api
+        .eval(
+            r#"
+            local ids = gwe.dialogs.list()
+            assert(#ids >= 800, 'dialogs: ' .. #ids)
+            assert(gwe.dialogs.has('bar_arena_man_job'), 'arena dialog present')
+
+            -- bar_arena_man_job: phrase 0 with 8 replies; only the first one is
+            -- available without info flags.
+            local ok, reasons = gwe.dialogs.available('bar_arena_man_job')
+            assert(ok == true, 'arena dialog available: ' .. tostring(reasons and reasons[1]))
+            local state = assert(gwe.dialogs.open('bar_arena_man_job'))
+            assert(state.text == 'bar_arena_man_job_0', 'phrase text: ' .. tostring(state.text))
+            assert(#state.replies == 8, '8 replies: ' .. #state.replies)
+            assert(state.replies[1].available == true, 'first reply available')
+            assert(state.replies[1].text == 'bar_arena_man_job_11', 'reply text')
+            local blocked = 0
+            for i = 2, #state.replies do
+                if not state.replies[i].available then
+                    blocked = blocked + 1
+                    assert(state.replies[i].reason:find('has_info:', 1, true), 'blocked reason')
+                end
+            end
+            assert(blocked == 7, 'blocked replies: ' .. blocked)
+
+            -- Reply 0 says phrase 11, which offers "Я готов." / "Я не готов.".
+            local step = assert(gwe.dialogs.select(0))
+            assert(step.phrase == '11', 'phrase 11: ' .. tostring(step.phrase))
+            local cur = gwe.dialogs.current()
+            assert(#cur.replies == 2, 'two fight replies')
+            assert(cur.replies[1].text == 'bar_arena_man_job_111', 'ready text')
+            assert(cur.replies[2].text == 'bar_arena_man_job_112', 'not ready text')
+
+            -- Taking the fight gives the arena info portions and ends the dialog.
+            local last = assert(gwe.dialogs.select(0))
+            assert(last.finished == true, 'finished')
+            assert(gwe.dialogs.has_info('bar_arena_fight_1') == true, 'info given')
+            assert(gwe.dialogs.has_info('bar_arena_fight') == true, 'info given 2')
+            local info = gwe.dialogs.info()
+            assert(info.load_ms >= 0, 'load_ms')
+            assert(info.dialogs >= 800, 'db dialogs: ' .. tostring(info.dialogs))
+            assert(info.phrases >= 4300, 'db phrases: ' .. tostring(info.phrases))
+            assert(info.errors_total == 0, 'no parser errors: ' .. tostring(info.errors_total))
+            return info.dialogs .. '/' .. info.phrases .. '/' .. info.replies
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("real catalog failed: {e}"));
+    let text = out.as_str().unwrap_or_default().to_owned();
+    eprintln!("real GW dialog catalog: dialogs/phrases/replies = {text}");
+    let parts: Vec<i64> = text
+        .split('/')
+        .filter_map(|p| p.parse::<i64>().ok())
+        .collect();
+    assert_eq!(parts.len(), 3, "counter summary: {text}");
+    assert!(parts[0] >= 800);
+    assert!(parts[1] >= 4300);
+    assert!(parts[2] >= 4700);
+}
+
+#[test]
+fn real_spawn_trader_branch_uses_lua_predicates_and_actions() {
+    let Some(game) = real_game() else {
+        eprintln!("skipping: {REAL_GAME} is not available");
+        return;
+    };
+    let api = LuaApi::open(&game, LuaApiConfig::new()).expect("open LuaApi on the real root");
+    let out = api
+        .eval(
+            r#"
+            local names = {
+                'xr_conditions.sameFaction',
+                'dialogs_axr_companion.is_non_story',
+                'dialogs_axr_companion.is_not_actor_companion',
+                'dialogs_axr_companion.is_actor_friend',
+                'dialogs_axr_companion.is_room_in_actor_squad',
+                'dialogs_axr_companion.is_not_hostage_task_giver',
+                'dialogs_spawn_trader_on_smart.is_squad_camping',
+                'dialogs_spawn_trader_on_smart.is_non_unique_smart',
+                'dialogs_spawn_trader_on_smart.is_not_lair',
+                'xr_conditions.is_squad_commander',
+                'dialogs_spawn_trader_on_smart.has_money_for_trader',
+                'dialogs_spawn_trader_on_smart.smart_has_not_trader',
+                'dialogs_spawn_trader_on_smart.smart_has_not_mechanic',
+            }
+            local asked = {}
+            for _, name in ipairs(names) do
+            gwe.dialogs.register_predicate(name, function(ctx)
+                    asked[#asked + 1] = ctx.name
+                    return true
+                end)
+            end
+            local spawned = 0
+            gwe.dialogs.register_action('dialogs_spawn_trader_on_smart.allow_spawn_tarder_for_smart',
+                function(ctx) spawned = spawned + 1 end)
+
+            -- Every dialog-level precondition is a registered Lua predicate now.
+            local ok, reasons = gwe.dialogs.available('dialogs_spawn_trader')
+            assert(ok == true, 'available with predicates: ' .. tostring(reasons and reasons[1]))
+
+            local state = assert(gwe.dialogs.open('dialogs_spawn_trader'))
+            assert(state.replies[1].phrase == '1', 'phrase 1')
+            assert(#asked >= 10, 'predicates evaluated: ' .. #asked)
+            assert(gwe.dialogs.select(state.replies[1].index).phrase == '1', 'said phrase 1')
+            local cur = gwe.dialogs.current()
+            assert(#cur.replies == 2, 'two offers: ' .. #cur.replies)
+            assert(cur.replies[1].phrase == '11' and cur.replies[2].phrase == '12', 'offer ids')
+            assert(cur.replies[1].available and cur.replies[2].available, 'both offers')
+            -- Trader offer -> price -> accept: the Lua action fires.
+            assert(gwe.dialogs.select(cur.replies[1].index).phrase == '11', 'trade offer')
+            local answer = gwe.dialogs.current()
+            assert(answer.replies[1].phrase == '21', 'answer 21')
+            assert(gwe.dialogs.select(answer.replies[1].index).phrase == '21', 'npc price')
+            local decision = gwe.dialogs.current()
+            assert(decision.replies[1].phrase == '31', 'accept 31')
+            assert(decision.replies[2].phrase == '44', 'reject 44')
+            local step = assert(gwe.dialogs.select(decision.replies[1].index))
+            assert(step.phrase == '31', 'phrase 31')
+            assert(step.text == 'dialogs_spawn_trader_accept', 'accept text')
+            assert(step.finished == true, 'finished')
+            assert(spawned == 1, 'action fired: ' .. spawned)
+            assert(#asked >= 10, 'predicates still evaluated')
+            return 'ok'
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("spawn trader branch failed: {e}"));
+    assert_eq!(out.as_str(), Some("ok"));
+}
+
+#[test]
+fn extreme_money_actions_are_refused_without_panicking() {
+    let root = temp_root("extreme-money");
+    write_dialogs(
+        &root,
+        r#"<game_dialogs>
+        <dialog id="extreme">
+            <phrase_list>
+                <phrase id="0">
+                    <text>0</text>
+                    <action>{actor_add_money(-9223372036854775808)}</action>
+                    <action>{actor_take_money(-9223372036854775808)}</action>
+                    <action>{actor_add_money(9223372036854775807)}</action>
+                </phrase>
+            </phrase_list>
+        </dialog>
+    </game_dialogs>"#,
+    );
+    let inventory = SharedInventory::empty();
+    inventory.set_money(100);
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_inventory(inventory.clone()),
+    )
+    .expect("open LuaApi");
+    let out = api
+        .eval(
+            r#"
+            local state = assert(gwe.dialogs.open('extreme'))
+            assert(state.phrase == '0', 'opened')
+            return gwe.inventory.money()
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("extreme money actions panicked/failed: {e}"));
+    // The two impossible negative deltas are refused (no panic from negating
+    // `i64::MIN`); the huge positive one saturates the wallet at `i64::MAX`
+    // instead of overflowing.
+    assert_eq!(out.as_i64(), Some(i64::MAX));
+    assert_eq!(inventory.money(), i64::MAX);
+    let _ = std::fs::remove_dir_all(&root);
+}

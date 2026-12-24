@@ -17,7 +17,9 @@
 //! Legacy GW XML import (`quick-xml`/`ab_glyph`/`fonts.ltx`) lives in the
 //! separate `gwe-ui-xray` crate.
 
+pub mod dialog;
 pub mod draw;
+pub mod hud;
 pub mod layout;
 pub mod style;
 pub mod text;
@@ -47,4 +49,8 @@ pub use units::{Dimension, Rect, UiScale};
 pub use widgets::{
     CheckboxData, ModalData, PointerButton, ScrollData, SliderData, TabsData, TooltipData,
     UiAction, UiEvent, UiKey, VirtualListData, VirtualListMetrics,
+};
+pub use dialog::{
+    build_dialog, DialogModel, DialogNav, DialogNodes, DialogReplyRow, DIALOG_PANEL_HEIGHT,
+    DIALOG_PANEL_WIDTH, DIALOG_PHRASE_HEIGHT, DIALOG_ROW_HEIGHT, LOCKED_MARK,
 };
