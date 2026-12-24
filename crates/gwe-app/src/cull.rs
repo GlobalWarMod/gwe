@@ -83,9 +83,10 @@ struct CullWorld {
     /// counts duplicate-range visuals too, so it matches the per-visual
     /// sector-pass statistics).
     bounds_triangles: u64,
-    /// Mapped visuals whose geometry is local space (trees): kept always
-    /// visible because their world header box does not describe the rendered
-    /// (untransformed) geometry.
+    /// Mapped visuals with geometry baked in local space that the app draws
+    /// without a placement transform. Always `0` now: tree instances
+    /// (`MT_TREE_ST` / `MT_TREE_PM`) are baked into world space with their
+    /// `OGF_TREEDEF2` transform and culled by their real world bounds.
     local_space_visuals: u32,
     /// Hidden visuals (`hidden[visual] == true`): excluded from every view
     /// and shadow pass (picked-up world items). Empty = nothing hidden.
@@ -121,37 +122,21 @@ impl CullWorld {
             .filter(|b| b.index_count >= 3)
             .map(|b| b.triangles() as u64)
             .sum();
-        // Tree visuals (`MT_TREE_ST`/`MT_TREE_PM`) keep their vertices in
-        // local space and are placed by the `OGF_TREEDEF2` transform, which
-        // the app does not apply yet (the raw level.geom vertices are drawn):
-        // the world-space OGF header box does not describe what is actually
-        // rendered for them, so culling by it would drop visible geometry.
-        // They are kept always visible (huge box) to match the unculled image.
-        let mut bounds = assets.bounds.visuals.clone();
-        let mut local_space_visuals = 0u32;
-        for d in &assets.visuals {
-            let Some(b) = bounds.get_mut(d.visual as usize) else {
-                continue;
-            };
-            if b.vtype == gwe_assets_xray::ogf::mt_type::MT_TREE_ST
-                || b.vtype == gwe_assets_xray::ogf::mt_type::MT_TREE_PM
-            {
-                b.min = [-1.0e9; 3];
-                b.max = [1.0e9; 3];
-                b.center = [0.0; 3];
-                b.radius = 1.0e9;
-                local_space_visuals += 1;
-            }
-        }
+        // Tree visuals (`MT_TREE_ST`/`MT_TREE_PM`) are baked into world space
+        // with their `OGF_TREEDEF2` transform (level.rs), so their world
+        // bounds — the `OGF_HEADER` box X-Ray's `vis.box` uses — describe the
+        // drawn geometry exactly and need no always-visible inflation: they
+        // go through the same sector / frustum / far culling as everything
+        // else.
         Some(Self {
-            bounds,
+            bounds: assets.bounds.visuals.clone(),
             draw_by_visual,
             batch_texture,
             batch_order,
             total_triangles,
             bounds_triangles,
+            local_space_visuals: 0,
             hidden: Vec::new(),
-            local_space_visuals,
             graph: if assets.sectors.sectors.is_empty() {
                 None
             } else {
@@ -350,9 +335,9 @@ impl CullContext {
         self.world.batch_count()
     }
 
-    /// Mapped local-space visuals (trees) kept always visible because their
-    /// OGF header box does not describe the untransformed geometry the app
-    /// currently draws for them.
+    /// Mapped local-space visuals kept always visible (see
+    /// `CullWorld::local_space_visuals`). Always `0`: tree instances are
+    /// baked into world space and culled by their real bounds.
     pub fn uncullable_visuals(&self) -> u32 {
         self.world.local_space_visuals
     }

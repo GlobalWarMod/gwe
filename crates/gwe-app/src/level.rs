@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use gwe_assets::AssetRoot;
+use gwe_assets_xray::ogf::{mt_type, OgfTreeDef};
 use gwe_assets_xray::{
     generate_bc_mips, is_lightmap_name, CformMesh, DdsFile, DdsFormatClass, GeomVertexBuffer,
     LevelBounds, LevelFile, LevelGeom, LevelVisual, MaterialResolver, ResolvedMaterial, SectorGraph,
@@ -22,6 +23,10 @@ use gwe_render::{
     WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
 };
 use rayon::prelude::*;
+
+/// World-space baking of instanced tree visuals (`level_tree.rs`).
+#[path = "level_tree.rs"]
+mod level_tree;
 
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
@@ -496,6 +501,21 @@ struct VisualStats {
     /// Exact duplicate triangles (same three merged world vertex ids in the
     /// same material bucket) dropped while emitting indices.
     duplicate_triangles: u64,
+    /// `MT_TREE_ST` / `MT_TREE_PM` instances baked into world space (own
+    /// transformed copy of the shared VB slice) and the copied vertices.
+    tree_visuals: u64,
+    tree_vertices: u64,
+    /// Tree visuals without a usable `OGF_TREEDEF2` transform (identity).
+    tree_without_treedef: u64,
+    /// Tree visuals whose transformed vertex bbox differs from the
+    /// world-space `OGF_HEADER` box by more than `TREE_BBOX_TOLERANCE` (m),
+    /// and the largest per-axis difference seen.
+    tree_bbox_mismatch: u64,
+    tree_bbox_max_diff: f32,
+    /// `MT_TREE_PM` instances trimmed to their nearest (`sw[0]`) slide window
+    /// of `level.geom`'s SWI table and the skipped (other LOD) indices.
+    tree_lod_trimmed: u64,
+    tree_lod_skipped_indices: u64,
 }
 
 /// Indices one `level` visual emitted into its material bucket: `[offset,
@@ -657,17 +677,94 @@ fn visual_material_key(level: &LevelFile, visual: &LevelVisual) -> Option<String
     visual_material_spec(level, visual).map(|s| s.base)
 }
 
+/// UV multiplier of the terrain detail map. X-Ray samples the detail map
+/// with `tcdbump = uv * dt_params.xy`, where `dt_params` carries the THM
+/// `detail_scale` (standard GW materials store `8`; the terrain THMs in
+/// `textures/terrain/*.thm` store `64..170`, because a terrain base UV spans
+/// the whole level). The level terrain base UV is `0..1` over the whole
+/// level (2048 px / ~600 m = 3.4 texel/m), so `16` tiles the 512 px detail
+/// map 16x across the level: 13.6 texel/m = ~4x the base density
+/// (0.073 m/texel vs 0.293 m/texel).
+const TERRAIN_DETAIL_SCALE: f32 = 16.0;
+
+/// Candidate terrain detail maps, first existing wins. The SoC terrain
+/// texture of the original level has no `.thm` (and `levels/<level>/terrain/`
+/// ships only the base + `_lm`), so the `detail_name` X-Ray would read is
+/// missing; the `textures/detail/detail_*_det1` maps are the neutral grey
+/// (~0.5 mean) tiling maps designed for the `base * 2 * detail` formula.
+const TERRAIN_DETAIL_CANDIDATES: &[&str] = &[
+    "detail\\detail_asfalt_det1",
+    "detail\\detail_earth_det1",
+    "detail\\detail_dirt_det1",
+    "detail\\detail_beton_det1",
+];
+
+/// Resolves the first existing terrain detail texture of
+/// [`TERRAIN_DETAIL_CANDIDATES`] to its virtual DDS path.
+fn terrain_detail_fallback(resolver: &MaterialResolver, level_name: &str) -> Option<String> {
+    for &name in TERRAIN_DETAIL_CANDIDATES {
+        let r = resolver.resolve(name, level_name);
+        if r.exists {
+            if let Some(p) = &r.texture_path {
+                return Some(p.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Identity suffix of a material whose base texture is missing from the
+/// asset root: the shared stub texture is drawn instead of the base, but the
+/// lightmap / hemi page, blend mode and water flag of its spec are kept
+/// (`<base>|stub|lm=...|bl=...`; distinct from the key of the resolved
+/// material and from the empty identity of shader-less visuals).
+fn stub_identity_suffix(spec: &MaterialSpec, lightmap: &str, hemi: &str) -> String {
+    let mut id = String::from("|stub");
+    if !lightmap.is_empty() {
+        id.push('|');
+        id.push_str(lightmap);
+        if !hemi.is_empty() {
+            id.push('|');
+            id.push_str(hemi);
+        }
+        if spec.lightmap_base_uv {
+            id.push_str("|lmuv");
+        }
+    }
+    if spec.blend != WorldBlendMode::Opaque {
+        id.push_str("|bl=");
+        id.push_str(spec.blend.name());
+    }
+    if spec.water {
+        id.push_str("|water");
+    }
+    id
+}
+
+/// Tolerance (metres) of the tree-instance sanity check: the bbox of the
+/// `OGF_TREEDEF2`-transformed `level.geom` vertices must reproduce the
+/// world-space `OGF_HEADER` box of the visual.
+const TREE_BBOX_TOLERANCE: f32 = 0.05;
+
 /// Builds the merged world index buffers grouped by material: every `level`
 /// visual contributes its index range, re-based onto the VB slot it
 /// references, into the bucket of its base texture (the empty key holds
 /// visuals without a usable shader, drawn with the shared stub texture).
 ///
 /// Visuals may reference overlapping index ranges of the same VB/IB pair
-/// (duplicated/instanced visuals); every (vb, ib) index range is emitted only
-/// once so no triangle is drawn repeatedly — the emitted piece belongs to the
+/// (duplicated visuals); every (vb, ib) index range is emitted only once so
+/// no triangle is drawn repeatedly — the emitted piece belongs to the
 /// material of the first visual that covers it. Visuals are visited in table
 /// order, so the emitted triangles (and their order inside one material) are
 /// exactly those of the former single-material path.
+///
+/// Instanced tree visuals (`MT_TREE_ST`, `MT_TREE_PM`) are the exception:
+/// their shared VB/IB ranges are reused on purpose (one range per tree
+/// model, one visual per instance placed by `OGF_TREEDEF2`), so they are
+/// never deduplicated; instead every instance gets its own world-space copy
+/// of its vertex slice ([`level_tree::bake_tree_vertices`]) and its indices
+/// are re-based onto that copy. `MT_TREE_PM` instances draw only their
+/// nearest (`sw[0]`) slide window from `level.geom`'s SWI table.
 ///
 /// Every emitted piece of a visual is appended to its material bucket in
 /// visual order, so all indices one visual contributes form a single
@@ -678,6 +775,7 @@ fn build_indices_by_material(
     geom: &LevelGeom,
     level: &LevelFile,
     slots: &[Option<VbSlot>],
+    vertices: &mut Vec<f32>,
     report: &mut Vec<String>,
 ) -> MaterialBuild {
     let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
@@ -694,6 +792,26 @@ fn build_indices_by_material(
     // identical triangles inside one visual / material, which only adds
     // overdraw and z-fighting).
     let mut tri_seen: HashMap<String, HashSet<(u32, u32, u32)>> = HashMap::new();
+    // Tree instances are baked as world-space copies of their shared VB
+    // slice: reserve the vertex storage up front (one copy per instance).
+    {
+        let mut est = 0u64;
+        for visual in &level.visuals {
+            if visual.vtype != mt_type::MT_TREE_ST && visual.vtype != mt_type::MT_TREE_PM {
+                continue;
+            }
+            let Some(c) = visual.container else { continue };
+            let Some(Some(slot)) = slots.get(c.vertex.id as usize) else {
+                continue;
+            };
+            let want = visual
+                .tree_swi_window(geom)
+                .map(|w| w.num_verts as u32)
+                .unwrap_or(c.vertex.count);
+            est += want.min(slot.count.saturating_sub(c.vertex.base)) as u64;
+        }
+        vertices.reserve(est as usize * WORLD_VERTEX_FLOATS);
+    }
     for (vi, visual) in level.visuals.iter().enumerate() {
         let Some(c) = visual.container else {
             st.no_container += 1;
@@ -711,16 +829,24 @@ fn build_indices_by_material(
             continue;
         };
         let ib_count = ib.index_count as usize;
-        // Active index range of the visual: for `MT_PROGRESSIVE` visuals the
-        // container range holds every LOD window stacked; only the nearest
-        // (highest-detail) slide window is drawn (X-Ray `FProgressive`).
-        let Some((range_base, range_count)) = visual.active_index_range() else {
+        let is_tree = visual.vtype == mt_type::MT_TREE_ST || visual.vtype == mt_type::MT_TREE_PM;
+        // Active index range of the visual: for `MT_PROGRESSIVE` visuals and
+        // `MT_TREE_PM` instances the container range holds every LOD window
+        // stacked; only the nearest (highest-detail) slide window is drawn
+        // (X-Ray `FProgressive` / `FTreeVisual_PM`).
+        let Some((range_base, range_count)) = visual.active_index_range_in(geom) else {
             st.invalid += 1;
             continue;
         };
         if (range_count as usize) < c.index.count as usize {
-            st.lod_trimmed += 1;
-            st.lod_skipped_indices += (c.index.count - range_count) as u64;
+            let skipped = (c.index.count - range_count) as u64;
+            if is_tree {
+                st.tree_lod_trimmed += 1;
+                st.tree_lod_skipped_indices += skipped;
+            } else {
+                st.lod_trimmed += 1;
+                st.lod_skipped_indices += skipped;
+            }
         }
         let start = range_base as usize;
         if start >= ib_count {
@@ -744,12 +870,73 @@ fn build_indices_by_material(
         }
         st.requested_indices += count as u64;
 
-        let covered = coverage.entry((vb_id, ib_id)).or_default();
-        let pieces = subtract_intervals(covered, start, end);
-        if pieces.is_empty() {
-            st.duplicate_ranges += 1;
-        }
-        insert_interval(covered, start, end);
+        // Vertex source of the emitted indices: tree instances draw a
+        // world-space copy of their shared VB slice (one per instance, the
+        // `OGF_TREEDEF2` transform applied to positions and normals);
+        // everything else draws the decoded VB vertices directly.
+        let (vsrc, rebase) = if is_tree {
+            let want = visual
+                .tree_swi_window(geom)
+                .map(|w| w.num_verts as u32)
+                .unwrap_or(c.vertex.count);
+            let vcount = want.min(slot.count.saturating_sub(vbase));
+            if vcount == 0 {
+                st.invalid += 1;
+                continue;
+            }
+            let def = match &visual.ogf.treedef {
+                Some(t) if t.is_finite() => *t,
+                _ => {
+                    st.tree_without_treedef += 1;
+                    OgfTreeDef::default()
+                }
+            };
+            let baked = level_tree::bake_tree_vertices(vertices, slot.base + vbase, vcount, &def);
+            st.tree_visuals += 1;
+            st.tree_vertices += baked.count as u64;
+            if visual.ogf.treedef.is_some() {
+                let h = &visual.ogf.header;
+                let header = [
+                    h.bbox_min[0], h.bbox_min[1], h.bbox_min[2], h.bbox_max[0], h.bbox_max[1],
+                    h.bbox_max[2],
+                ];
+                match level_tree::bbox_max_diff(baked.bbox, header) {
+                    Some(d) => {
+                        if d.is_finite() && d > st.tree_bbox_max_diff {
+                            st.tree_bbox_max_diff = d;
+                        }
+                        if !(d <= TREE_BBOX_TOLERANCE) {
+                            st.tree_bbox_mismatch += 1;
+                        }
+                    }
+                    None => st.tree_bbox_mismatch += 1,
+                }
+            }
+            (
+                VbSlot {
+                    base: baked.base,
+                    count: baked.count,
+                },
+                0u32,
+            )
+        } else {
+            (*slot, vbase)
+        };
+
+        let pieces = if is_tree {
+            // Tree instances share VB/IB ranges by design (one range per
+            // model): every instance draws its own transformed copy and is
+            // never treated as a duplicate range.
+            vec![(start, end)]
+        } else {
+            let covered = coverage.entry((vb_id, ib_id)).or_default();
+            let pieces = subtract_intervals(covered, start, end);
+            if pieces.is_empty() {
+                st.duplicate_ranges += 1;
+            }
+            insert_interval(covered, start, end);
+            pieces
+        };
         if !pieces.is_empty() {
             let spec = material_of
                 .entry(visual.shader_id)
@@ -773,26 +960,36 @@ fn build_indices_by_material(
                 }
                 let raw = &ib.raw[ps * 2..pe * 2];
                 for tri in raw.chunks_exact(6) {
-                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32 + vbase;
-                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32 + vbase;
-                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32 + vbase;
-                    if a < slot.count && b < slot.count && cc < slot.count {
-                        let ga = slot.base + a;
-                        let gb = slot.base + b;
-                        let gc = slot.base + cc;
-                        let mut sort = [ga, gb, gc];
-                        sort.sort_unstable();
-                        if tri_seen
-                            .entry(key.clone())
-                            .or_default()
-                            .insert((sort[0], sort[1], sort[2]))
-                        {
+                    let a = u16::from_le_bytes([tri[0], tri[1]]) as u32 + rebase;
+                    let b = u16::from_le_bytes([tri[2], tri[3]]) as u32 + rebase;
+                    let cc = u16::from_le_bytes([tri[4], tri[5]]) as u32 + rebase;
+                    if a < vsrc.count && b < vsrc.count && cc < vsrc.count {
+                        let ga = vsrc.base + a;
+                        let gb = vsrc.base + b;
+                        let gc = vsrc.base + cc;
+                        if is_tree {
+                            // Each instance owns its vertex copy: duplicate
+                            // triangles across instances are distinct vertex
+                            // ids, so the dedup set would only waste memory.
                             bucket.push(ga);
                             bucket.push(gb);
                             bucket.push(gc);
                             st.emitted_indices += 3;
                         } else {
-                            st.duplicate_triangles += 1;
+                            let mut sort = [ga, gb, gc];
+                            sort.sort_unstable();
+                            if tri_seen
+                                .entry(key.clone())
+                                .or_default()
+                                .insert((sort[0], sort[1], sort[2]))
+                            {
+                                bucket.push(ga);
+                                bucket.push(gb);
+                                bucket.push(gc);
+                                st.emitted_indices += 3;
+                            } else {
+                                st.duplicate_triangles += 1;
+                            }
                         }
                     } else {
                         st.dropped_triangles += 1;
@@ -819,14 +1016,24 @@ fn build_indices_by_material(
         st.invalid
     ));
     report.push(format!(
-        "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {}, duplicate triangles deduplicated: {}, progressive LOD visuals trimmed to nearest window: {} / {} indices skipped)",
+        "  visual index ranges: requested {}, emitted {} (overlapping/duplicate ranges skipped: {}, dropped triangles: {}, duplicate triangles deduplicated: {}, progressive LOD visuals trimmed to nearest window: {} / {} indices skipped, TREE_PM instances trimmed to nearest SWI window: {} / {} indices skipped)",
         st.requested_indices,
         st.emitted_indices,
         st.duplicate_ranges,
         st.dropped_triangles,
         st.duplicate_triangles,
         st.lod_trimmed,
-        st.lod_skipped_indices
+        st.lod_skipped_indices,
+        st.tree_lod_trimmed,
+        st.tree_lod_skipped_indices
+    ));
+    report.push(format!(
+        "  tree instances: {} baked in world space ({} vertices transformed with OGF_TREEDEF2, {} without usable transform, {} bbox mismatches vs OGF_HEADER, max per-axis diff {:.3} m)",
+        st.tree_visuals,
+        st.tree_vertices,
+        st.tree_without_treedef,
+        st.tree_bbox_mismatch,
+        st.tree_bbox_max_diff
     ));
     MaterialBuild {
         buckets,
@@ -911,13 +1118,41 @@ fn stub_texture() -> WorldTexture {
     WorldTexture::rgba8(N, N, rgba8)
 }
 
-/// Index of the shared stub texture, created on first use.
-fn stub_texture_index(textures: &mut Vec<WorldTexture>, stub: &mut Option<u32>) -> u32 {
+/// Virtual path of the X-Ray "texture not found" placeholder
+/// (`CRender::texture_load`, `xray-16/src/Layers/xrRender/Texture.cpp` loads
+/// `ed\ed_not_existing_texture` for every missing texture).
+const XRAY_MISSING_TEXTURE: &str = "textures/ed/ed_not_existing_texture.dds";
+
+/// Loads the X-Ray missing-texture placeholder when the asset root ships it
+/// (`textures/ed/ed_not_existing_texture.dds`); `None` = keep the 8x8 grey
+/// [`stub_texture`].
+fn load_stub_texture(root: &AssetRoot) -> Option<WorldTexture> {
+    if !root.exists(XRAY_MISSING_TEXTURE) {
+        return None;
+    }
+    match load_world_texture(root, XRAY_MISSING_TEXTURE) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log::warn!(
+                "stub texture {XRAY_MISSING_TEXTURE}: {e} — using the 8x8 grey stub instead"
+            );
+            None
+        }
+    }
+}
+
+/// Index of the shared stub texture, created on first use: the placeholder
+/// file when [`load_stub_texture`] found it, else the 8x8 grey image.
+fn stub_texture_index(
+    textures: &mut Vec<WorldTexture>,
+    stub: &mut Option<u32>,
+    from_file: Option<&WorldTexture>,
+) -> u32 {
     if let Some(i) = *stub {
         return i;
     }
     let i = textures.len() as u32;
-    textures.push(stub_texture());
+    textures.push(from_file.cloned().unwrap_or_else(stub_texture));
     *stub = Some(i);
     i
 }
@@ -1239,7 +1474,7 @@ pub fn load_with_options(
     let mut visual_emitted: u64 = 0;
     if let Some(level) = &level_file {
         let _z = gwe_profiler::zone!("assets/load_level/convert/indices");
-        let build = build_indices_by_material(&geom, level, &slots, &mut report);
+        let build = build_indices_by_material(&geom, level, &slots, &mut vertices, &mut report);
         material_indices = build.buckets;
         material_specs = build.specs;
         visual_spans = build.spans;
@@ -1258,9 +1493,11 @@ pub fn load_with_options(
 
     // --- material batches ---------------------------------------------------
     // One batch per material identity: base texture + optional static
-    // lightmap (`lmap#<sector>_1`) + optional THM detail texture + blend
-    // mode. Materials whose base texture is not installed (and entries
-    // without a shader) merge into the shared neutral stub batch.
+    // lightmap (`lmap#<sector>_1`) + optional detail texture + blend mode.
+    // Materials whose base texture is not installed keep their spec
+    // (lightmap / hemi / blend / water) on the shared stub texture
+    // (`<base>|stub|...`); entries without any shader use the plain `""`
+    // stub batch.
     let t5 = Instant::now();
     let mut indices: Vec<u32> = Vec::new();
     let mut textures: Vec<WorldTexture> = Vec::new();
@@ -1274,7 +1511,18 @@ pub fn load_with_options(
     {
         let _z = gwe_profiler::zone!("assets/load_level/textures");
         let resolver = MaterialResolver::new(&root);
+        // X-Ray's missing-texture placeholder when the root ships it
+        // (`textures/ed/ed_not_existing_texture.dds`), else the 8x8 grey stub.
+        let stub_file = load_stub_texture(&root);
+        if stub_file.is_some() {
+            report.push(format!(
+                "  stub texture: {XRAY_MISSING_TEXTURE} (X-Ray missing-texture placeholder)"
+            ));
+        }
         let mut stub: Option<u32> = None;
+        // Base names of the material keys whose texture is not installed
+        // (logged as a bounded list below).
+        let mut missing_bases: Vec<String> = Vec::new();
         // Deterministic material order (the hash map iteration is not).
         let mut keys: Vec<&String> = material_indices
             .iter()
@@ -1361,17 +1609,18 @@ pub fn load_with_options(
             if key.is_empty() {
                 no_material += 1;
                 missing_here = true;
-            } else {
-                match resolved[ki].as_ref() {
-                    Some(r) if r.exists => match &r.texture_path {
-                        Some(path) => {
-                            found += 1;
-                            let base = register_path(path);
+            } else if let Some(path) = resolved[ki]
+                .as_ref()
+                .filter(|r| r.exists)
+                .and_then(|r| r.texture_path.as_deref())
+            {
+                found += 1;
+                let base = register_path(path);
                             // THM detail parameters of the base texture
                             // (`detail_name` + `detail_scale`; THM chunk 0x0815).
                             let mut detail = String::new();
                             let mut detail_scale = 0.0f32;
-                            if let Some(thm) = &r.thm {
+                            if let Some(thm) = resolved[ki].as_ref().and_then(|r| r.thm.as_ref()) {
                                 let dn = thm.detail_name.as_deref().map(str::trim).unwrap_or("");
                                 let ds = thm.detail_scale.unwrap_or(1.0);
                                 if !dn.is_empty() && ds.is_finite() && ds > 0.0 {
@@ -1382,6 +1631,21 @@ pub fn load_with_options(
                                             detail_scale = ds;
                                         }
                                     }
+                                }
+                            }
+                            // Terrain blenders (`levels\*`, `lightmap_base_uv`):
+                            // the original SoC level ships no `.thm` for its
+                            // single blended terrain texture, so no detail
+                            // name comes from the file. Attach a neutral
+                            // tiling detail map so the near ground gets
+                            // sub-texel structure (X-Ray `tcdbump = uv *
+                            // detail_scale`, `base * 2 * detail` fading out
+                            // with distance in the world shader).
+                            if detail.is_empty() && spec.lightmap_base_uv {
+                                if let Some(dp) = terrain_detail_fallback(&resolver, &level_name)
+                                {
+                                    detail = register_path(&dp);
+                                    detail_scale = TERRAIN_DETAIL_SCALE;
                                 }
                             }
                             // PBR-lite from the base texture THM: the bump /
@@ -1397,7 +1661,7 @@ pub fn load_with_options(
                             let mut specular = 0.0f32;
                             let mut gloss = 8.0f32;
                             if opts.pbr {
-                                if let Some(thm) = &r.thm {
+                                if let Some(thm) = resolved[ki].as_ref().and_then(|r| r.thm.as_ref()) {
                                     let w = thm.material_weight.unwrap_or(0.0);
                                     if w.is_finite() && w > 0.01 {
                                         specular = w.clamp(0.0, 1.0);
@@ -1521,16 +1785,82 @@ pub fn load_with_options(
                                     gloss,
                                     water: spec.water,
                                 });
+            } else {
+                // Base texture not installed: draw the shared stub texture
+                // but keep the spec's lightmap / hemi / blend / water, under
+                // its own identity (`<base>|stub|lm=...|bl=...`).
+                missing_here = true;
+                let mut lightmap = String::new();
+                let mut hemi = String::new();
+                if !spec.lightmap.is_empty() {
+                    let lr = resolver.resolve(&spec.lightmap, &level_name);
+                    if lr.exists {
+                        if let Some(lp) = &lr.texture_path {
+                            lightmap = register_path(lp);
                         }
-                        None => missing_here = true,
-                    },
-                    _ => missing_here = true,
+                    }
                 }
+                if !spec.hemi.is_empty() && !lightmap.is_empty() {
+                    let hr = resolver.resolve(&spec.hemi, &level_name);
+                    if hr.exists {
+                        if let Some(hp) = &hr.texture_path {
+                            hemi = register_path(hp);
+                        }
+                    }
+                }
+                identity.push_str(&spec.base);
+                identity.push_str(&stub_identity_suffix(&spec, &lightmap, &hemi));
+                missing_bases.push(spec.base.clone());
+                identity_material
+                    .entry(identity.clone())
+                    .or_insert_with(|| BatchMaterial {
+                        // Empty base key: `resolve_tex` maps it to the shared
+                        // stub texture (file placeholder or 8x8 grey).
+                        base: String::new(),
+                        lightmap,
+                        hemi,
+                        detail: String::new(),
+                        detail_scale: 0.0,
+                        blend: spec.blend,
+                        lightmap_base_uv: spec.lightmap_base_uv,
+                        bump: String::new(),
+                        bump_strength: 0.0,
+                        bump_encoding: WorldBumpEncoding::Rgb,
+                        specular: 0.0,
+                        gloss: 8.0,
+                        water: spec.water,
+                    });
             }
             if missing_here {
                 missing += 1;
             }
             key_identity.push(identity);
+        }
+        // Missing base textures: a bounded list of the missing base names
+        // (the full counters follow below).
+        if missing > 0 {
+            const MAX_MISSING_NAMES: usize = 12;
+            let mut seen: HashSet<&str> = HashSet::new();
+            let names: Vec<&str> = missing_bases
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| seen.insert(*s))
+                .collect();
+            let shown: Vec<&str> = names.iter().copied().take(MAX_MISSING_NAMES).collect();
+            let more = names.len().saturating_sub(shown.len());
+            let msg = format!(
+                "missing material textures: {} material keys / {} base names not in gamedata: {}{} — drawn with the shared stub texture, material lightmap/blend kept",
+                missing,
+                names.len(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                }
+            );
+            log::warn!("level '{level_name}': {msg}");
+            report.push(format!("  {msg}"));
         }
 
         // --- load the unique DDS files in parallel: BC files are copied as
@@ -1592,11 +1922,11 @@ pub fn load_with_options(
         let resolve_tex =
             |key: &str, stub: &mut Option<u32>, textures: &mut Vec<WorldTexture>| -> u32 {
                 if key.is_empty() {
-                    return stub_texture_index(textures, stub);
+                    return stub_texture_index(textures, stub, stub_file.as_ref());
                 }
                 match unique_pos.get(key).copied().and_then(|p| unique_texture[p]) {
                     Some(ti) => ti,
-                    None => stub_texture_index(textures, stub),
+                    None => stub_texture_index(textures, stub, stub_file.as_ref()),
                 }
             };
         // Largest batches first (early Z), then by material identity.
@@ -1633,7 +1963,7 @@ pub fn load_with_options(
                 water,
             ) = if identity.is_empty() {
                 (
-                    stub_texture_index(&mut textures, &mut stub),
+                    stub_texture_index(&mut textures, &mut stub, stub_file.as_ref()),
                     WORLD_NO_TEXTURE,
                     WORLD_NO_TEXTURE,
                     WORLD_NO_TEXTURE,
@@ -1837,8 +2167,13 @@ pub fn load_with_options(
         );
         report.push(pbr_line.clone());
         log::info!("{pbr_line}");
+        let stub_desc = if stub_file.is_some() {
+            XRAY_MISSING_TEXTURE
+        } else {
+            "8x8 grey"
+        };
         report.push(format!(
-            "textures: {} uploaded ({} DDS files, {:.1} MB payload, {} compressed, {} mips) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub | formats [{}] | resolve {:.1} ms (par), load {:.1} ms (par), resolve+load+upload {:.1} ms",
+            "textures: {} uploaded ({} DDS files, {:.1} MB payload, {} compressed, {} mips) for {} material keys — {} found, {} missing, {} decode failed, {} without shader/texture -> shared stub ({stub_desc}; missing-base materials keep their lightmap/blend in own batches) | formats [{}] | resolve {:.1} ms (par), load {:.1} ms (par), resolve+load+upload {:.1} ms",
             textures.len(),
             decoded_files,
             decoded_bytes as f64 / (1024.0 * 1024.0),
@@ -1880,7 +2215,7 @@ pub fn load_with_options(
         let unresolved = missing + decode_failed + no_material;
         if unresolved > 0 {
             log::warn!(
-                "level '{level_name}': {} of {} material textures unresolved ({} found/decoded, {} missing, {} decode failed, {} without shader) — the shared neutral stub is drawn for them",
+                "level '{level_name}': {} of {} material textures unresolved ({} found/decoded, {} missing, {} decode failed, {} without shader) — missing-base materials draw the shared stub with their lightmap/blend kept, shader-less ones the plain stub",
                 unresolved,
                 keys.len(),
                 found,
@@ -2384,7 +2719,8 @@ mod tests {
             ..Default::default()
         };
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut report);
+        let mut vertices: Vec<f32> = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
         let buckets = &build.buckets;
         let stats = &build.stats;
         assert_eq!(stats.emitted_indices, 9, "three triangles emitted");
@@ -2609,7 +2945,8 @@ mod tests {
             ..Default::default()
         };
         let mut report = Vec::new();
-        let build = build_indices_by_material(&geom, &level, &slots, &mut report);
+        let mut vertices: Vec<f32> = Vec::new();
+        let build = build_indices_by_material(&geom, &level, &slots, &mut vertices, &mut report);
         assert_eq!(build.stats.emitted_indices, 3, "one triangle emitted");
         assert_eq!(build.stats.duplicate_triangles, 1);
         assert_eq!(build.buckets[&"mtl\\tile_b".to_string()], vec![10, 11, 12]);
@@ -2888,5 +3225,257 @@ mod tests {
             );
             eprintln!("{name}: water batch indices {} + {}", b.index_start, b.index_count);
         }
+    }
+
+    // --- wave 22: stub materials keep their spec, terrain detail, trees ---
+
+    #[test]
+    fn missing_base_keeps_material_spec_on_the_stub() {
+        // Alpha-blended, lightmapped material whose base texture is missing:
+        // the stub identity keeps lightmap + hemi + blend and differs from
+        // the key of a resolved material and from other specs.
+        let ab = MaterialSpec {
+            base: "mtl\\mtl_grid".to_string(),
+            lightmap: "lmap#1_1".to_string(),
+            hemi: "lmap#1_2".to_string(),
+            lightmap_base_uv: false,
+            blend: WorldBlendMode::AlphaBlend,
+            water: false,
+        };
+        let suffix = stub_identity_suffix(&ab, "lmap#1_1", "lmap#1_2");
+        assert_eq!(suffix, "|stub|lmap#1_1|lmap#1_2|bl=blend");
+        let full = format!("{}{}", ab.base, suffix);
+        assert_ne!(full, ab.key(), "stub identity differs from the resolved key");
+        // Opaque without lightmap: plain suffix; different specs differ.
+        let opaque = MaterialSpec {
+            base: "mtl\\mtl_grid".to_string(),
+            blend: WorldBlendMode::Opaque,
+            ..ab.clone()
+        };
+        assert_eq!(stub_identity_suffix(&opaque, "", ""), "|stub");
+        let at = MaterialSpec {
+            blend: WorldBlendMode::AlphaTest,
+            ..opaque.clone()
+        };
+        assert_ne!(
+            stub_identity_suffix(&opaque, "", ""),
+            stub_identity_suffix(&at, "", "")
+        );
+        let water = MaterialSpec {
+            water: true,
+            ..opaque.clone()
+        };
+        assert_eq!(stub_identity_suffix(&water, "", ""), "|stub|water");
+        let terrain = MaterialSpec {
+            lightmap_base_uv: true,
+            ..ab.clone()
+        };
+        assert!(stub_identity_suffix(&terrain, "terrain\\x_lm", "").contains("|lmuv"));
+        // A lightmap that is missing from disk is not kept (empty key).
+        assert_eq!(stub_identity_suffix(&ab, "", "lmap#1_2"), "|stub|bl=blend");
+    }
+
+    #[test]
+    fn stub_texture_prefers_the_placeholder_file_when_present() {
+        let file = WorldTexture::rgba8(4, 4, vec![10, 20, 30, 255].repeat(16));
+        let mut textures = Vec::new();
+        let mut stub = None;
+        let i = stub_texture_index(&mut textures, &mut stub, Some(&file));
+        assert_eq!((i, textures.len()), (0, 1));
+        assert_eq!((textures[0].width, textures[0].height), (4, 4));
+        // Cached on second use, even without the file.
+        let j = stub_texture_index(&mut textures, &mut stub, None);
+        assert_eq!((i, j, textures.len()), (0, 0, 1));
+        // Without the file the neutral 8x8 grey image is used.
+        let mut t2 = Vec::new();
+        let mut s2 = None;
+        let k = stub_texture_index(&mut t2, &mut s2, None);
+        assert_eq!((t2[k as usize].width, t2[k as usize].height), (8, 8));
+    }
+
+    /// Real-level check of the missing-base materials: the report lists the
+    /// missing base names (bounded) and the stub batches keep their blend
+    /// mode / lightmap instead of collapsing into the empty opaque identity.
+    fn check_real_level_missing_materials(name: &str) {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join(name)
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: level '{name}' is not present");
+            return;
+        }
+        let a = load(ROOT, Some(name)).unwrap_or_else(|e| panic!("load {name}: {e}"));
+        let Some(missing_line) = a
+            .report
+            .iter()
+            .find(|l| l.contains("missing material textures:"))
+        else {
+            assert_ne!(
+                name, "factory",
+                "factory has missing material textures (33 base names), none reported"
+            );
+            eprintln!("{name}: no missing material textures");
+            return;
+        };
+        assert!(
+            missing_line.contains("base names not in gamedata: "),
+            "{name}: {missing_line}"
+        );
+        // Bounded list: at most 12 names plus the "(+N more)" marker.
+        assert!(missing_line.contains("more)") || missing_line.matches(", ").count() < 12);
+        let stub_set: HashSet<u32> = a
+            .textures
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.width == 8 && t.height == 8 && !t.format.is_compressed())
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert!(!stub_set.is_empty(), "{name}: no 8x8 grey stub uploaded");
+        let stub_batches: Vec<&MaterialBatch> = a
+            .batches
+            .iter()
+            .filter(|b| stub_set.contains(&b.texture))
+            .collect();
+        let blend_kept = stub_batches
+            .iter()
+            .filter(|b| b.blend != WorldBlendMode::Opaque)
+            .count();
+        let lm_kept = stub_batches
+            .iter()
+            .filter(|b| b.lightmap != WORLD_NO_TEXTURE)
+            .count();
+        eprintln!(
+            "{name}: {} batches, {} stub batches ({} non-opaque blend, {} lightmapped) | {missing_line}",
+            a.batches.len(),
+            stub_batches.len(),
+            blend_kept,
+            lm_kept
+        );
+        assert!(blend_kept > 0, "{name}: missing-base materials lost their blend mode");
+        assert!(lm_kept > 0, "{name}: missing-base materials lost their lightmap");
+        assert!(
+            a.batches.len() < 1200,
+            "{name}: batch count grew past the budget: {}",
+            a.batches.len()
+        );
+    }
+
+    #[test]
+    fn real_level_missing_materials_keep_blend_and_lightmap() {
+        check_real_level_missing_materials("factory");
+        check_real_level_missing_materials("labx8");
+    }
+
+    /// Real-level terrain detail check: terrain batches (`levels\\*`,
+    /// `lightmap_base_uv`) carry a tiling detail map with the terrain scale,
+    /// even though the original level ships no THM for its terrain texture.
+    fn check_real_level_terrain_detail(name: &str) {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join(name)
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: level '{name}' is not present");
+            return;
+        }
+        let a = load(ROOT, Some(name)).unwrap_or_else(|e| panic!("load {name}: {e}"));
+        let terrain: Vec<&MaterialBatch> = a.batches.iter().filter(|b| b.lightmap_base_uv).collect();
+        if terrain.is_empty() {
+            assert_ne!(name, "factory", "factory has terrain (levels\\\\*) batches");
+            eprintln!("{name}: no terrain batches");
+            return;
+        }
+        let detailed: Vec<&&MaterialBatch> = terrain
+            .iter()
+            .filter(|b| b.detail != WORLD_NO_TEXTURE)
+            .collect();
+        for b in &detailed {
+            assert_eq!(b.detail_scale, TERRAIN_DETAIL_SCALE, "{name}: terrain detail scale");
+            let t = &a.textures[b.detail as usize];
+            assert_eq!((t.width, t.height), (512, 512), "{name}: terrain detail texture size");
+        }
+        eprintln!(
+            "{name}: {} terrain batches, {} with detail (scale {})",
+            terrain.len(),
+            detailed.len(),
+            TERRAIN_DETAIL_SCALE
+        );
+        assert!(!detailed.is_empty(), "{name}: terrain has no detail map");
+    }
+
+    #[test]
+    fn real_level_terrain_gets_detail() {
+        check_real_level_terrain_detail("factory");
+        check_real_level_terrain_detail("labx8");
+    }
+
+    /// Real-level check of the instanced trees: every `MT_TREE_ST` /
+    /// `MT_TREE_PM` visual of the level table has its own draw record in
+    /// world space (baked with its `OGF_TREEDEF2` transform), none is
+    /// deduplicated away, and the baked bbox reproduces the `OGF_HEADER`
+    /// world box (`cull.rs` no longer needs always-visible boxes).
+    #[test]
+    fn real_level_tree_instances_are_baked_and_mapped() {
+        use gwe_assets_xray::ogf::mt_type;
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: level 'factory' is not present");
+            return;
+        }
+        let a = load(ROOT, Some("factory")).unwrap_or_else(|e| panic!("load factory: {e}"));
+        let is_tree = |b: &gwe_assets_xray::VisualBounds| {
+            b.vtype == mt_type::MT_TREE_ST || b.vtype == mt_type::MT_TREE_PM
+        };
+        let trees = a.bounds.visuals.iter().filter(|b| is_tree(b)).count();
+        assert!(trees > 3000, "factory: expected >3000 tree visuals, got {trees}");
+        let mapped: HashSet<u32> = a.visuals.iter().map(|v| v.visual).collect();
+        let missing: Vec<u32> = a
+            .bounds
+            .visuals
+            .iter()
+            .filter(|b| is_tree(b) && !mapped.contains(&b.visual))
+            .map(|b| b.visual)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "factory: {} tree visuals without a draw record (first {:?})",
+            missing.len(),
+            &missing[..missing.len().min(8)]
+        );
+        // Every mapped tree visual draws geometry and sits in a real batch.
+        let tree_draws = a
+            .visuals
+            .iter()
+            .filter(|v| is_tree(&a.bounds.visuals[v.visual as usize]));
+        let mut count = 0u32;
+        for d in tree_draws {
+            assert!(d.index_count > 0 && d.index_count % 3 == 0, "tree visual {} count {}", d.visual, d.index_count);
+            assert!((d.batch as usize) < a.batches.len());
+            count += 1;
+        }
+        assert_eq!(count as usize, trees, "every tree visual has exactly one draw");
+        // The report states the baked instances and that the baked bboxes
+        // match the world OGF_HEADER boxes.
+        let line = a
+            .report
+            .iter()
+            .find(|l| l.contains("tree instances:"))
+            .unwrap_or_else(|| panic!("factory: no tree instance report line"));
+        eprintln!("factory: {trees} tree visuals | {line}");
+        assert!(line.contains(" 0 without usable transform"), "{line}");
+        assert!(line.contains(" 0 bbox mismatches"), "{line}");
     }
 }

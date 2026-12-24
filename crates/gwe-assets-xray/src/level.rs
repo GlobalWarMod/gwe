@@ -484,6 +484,41 @@ impl LevelVisual {
         }
         Some((c.index.base, c.index.count))
     }
+
+    /// Slide window of a `MT_TREE_PM` visual: the SWI item its
+    /// `OGF_SWICONTAINER` chunk references in `level.geom`'s `fsL_SWIS`
+    /// table (`FTreeVisual_PM::Load` → `getSWI(id)`, `Render` →
+    /// `sw[lod]`). Returns the nearest (highest-detail) window `sw[0]` when
+    /// it fits the container's index/vertex range.
+    pub fn tree_swi_window(&self, geom: &LevelGeom) -> Option<crate::ogf::FSlideWindow> {
+        if self.vtype != mt_type::MT_TREE_PM {
+            return None;
+        }
+        let c = self.container?;
+        let swi = geom.swis.get(self.ogf.swicontainer? as usize)?;
+        let sw = *swi.sw.first()?;
+        let count = sw.num_tris as u64 * 3;
+        if sw.num_tris == 0
+            || sw.offset as u64 + count > c.index.count as u64
+            || sw.num_verts as u32 > c.vertex.count
+        {
+            return None;
+        }
+        Some(sw)
+    }
+
+    /// Active index range inside `geom`'s index buffers: like
+    /// [`LevelVisual::active_index_range`], and additionally trims
+    /// `MT_TREE_PM` visuals to their nearest slide window from `level.geom`
+    /// (`OGF_SWICONTAINER` → `swis[id].sw[0]`). Without usable SWI data the
+    /// full container range is returned.
+    pub fn active_index_range_in(&self, geom: &LevelGeom) -> Option<(u32, u32)> {
+        if let Some(sw) = self.tree_swi_window(geom) {
+            let base = self.container?.index.base.checked_add(sw.offset)?;
+            return Some((base, sw.num_tris as u32 * 3));
+        }
+        self.active_index_range()
+    }
 }
 
 /// Whether a texture name from a shader texture list is a lightmap entry
@@ -1251,6 +1286,81 @@ mod active_range_tests {
         let mut v = visual(mt_type::MT_PROGRESSIVE, None);
         v.container = None;
         assert_eq!(v.active_index_range(), None);
+    }
+
+    #[test]
+    fn tree_pm_uses_the_geom_swi_window() {
+        // `MT_TREE_PM` keeps its slide windows in `level.geom`'s `fsL_SWIS`
+        // table: `OGF_SWICONTAINER` selects the item, `sw[0]` is the nearest
+        // (highest-detail) window.
+        let mut v = visual(mt_type::MT_TREE_PM, None);
+        v.ogf.swicontainer = Some(1);
+        let geom = LevelGeom {
+            swis: vec![
+                FSlideWindowItem {
+                    reserved: [0; 4],
+                    sw: vec![FSlideWindow {
+                        offset: 0,
+                        num_tris: 10,
+                        num_verts: 12,
+                    }],
+                },
+                FSlideWindowItem {
+                    reserved: [0; 4],
+                    sw: vec![
+                        FSlideWindow {
+                            offset: 60,
+                            num_tris: 20,
+                            num_verts: 30,
+                        },
+                        FSlideWindow {
+                            offset: 0,
+                            num_tris: 40,
+                            num_verts: 40,
+                        },
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            v.tree_swi_window(&geom),
+            Some(FSlideWindow {
+                offset: 60,
+                num_tris: 20,
+                num_verts: 30,
+            })
+        );
+        assert_eq!(v.active_index_range_in(&geom), Some((1000 + 60, 60)));
+        // Another SWI item (id 0) selects its own window.
+        v.ogf.swicontainer = Some(0);
+        assert_eq!(v.active_index_range_in(&geom), Some((1000, 30)));
+        // Non-TREE_PM visuals never use the geom SWI.
+        let mut st = visual(mt_type::MT_TREE_ST, None);
+        st.ogf.swicontainer = Some(1);
+        assert_eq!(st.tree_swi_window(&geom), None);
+        assert_eq!(st.active_index_range_in(&geom), Some((1000, 400)));
+        // Out-of-range SWI id or a window that does not fit the container
+        // falls back to the full container range.
+        v.ogf.swicontainer = Some(9);
+        assert_eq!(v.tree_swi_window(&geom), None);
+        assert_eq!(v.active_index_range_in(&geom), Some((1000, 400)));
+        v.ogf.swicontainer = None;
+        assert_eq!(v.active_index_range_in(&geom), Some((1000, 400)));
+        let bad = LevelGeom {
+            swis: vec![FSlideWindowItem {
+                reserved: [0; 4],
+                sw: vec![FSlideWindow {
+                    offset: 390,
+                    num_tris: 30,
+                    num_verts: 40,
+                }],
+            }],
+            ..Default::default()
+        };
+        v.ogf.swicontainer = Some(0);
+        assert_eq!(v.tree_swi_window(&bad), None);
+        assert_eq!(v.active_index_range_in(&bad), Some((1000, 400)));
     }
 }
 

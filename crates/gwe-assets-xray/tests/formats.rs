@@ -840,3 +840,203 @@ fn ogf_real_ikdata_matches_bone_count() {
     assert_eq!(ogf.bones[1].name, "bip01");
     assert!((ogf.ikdata[1].rest_translate[1] - 0.984).abs() < 0.01);
 }
+
+// ---------------------------------------------------------------------------
+// Tree visuals: OGF_TREEDEF2 / OGF_SWICONTAINER (wave 22)
+// ---------------------------------------------------------------------------
+
+/// `OGF_TREEDEF2` payload: 16 matrix floats (row-major, row 3 = translation),
+/// 5 `c_scale` + 5 `c_bias` floats.
+fn treedef2_payload(xform: [[f32; 4]; 4], c_scale: [f32; 5], c_bias: [f32; 5]) -> Vec<u8> {
+    let mut td = Vec::with_capacity(104);
+    for row in xform {
+        for v in row {
+            td.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for v in c_scale {
+        td.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in c_bias {
+        td.extend_from_slice(&v.to_le_bytes());
+    }
+    td
+}
+
+#[test]
+fn ogf_treedef2_and_swicontainer_are_parsed() {
+    use gwe_assets_xray::ogf::OgfTreeDef;
+    let xform = [
+        [0.0f32, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [224.871, 6.31, -260.492, 1.0],
+    ];
+    let td = treedef2_payload(
+        xform,
+        [0.9, 0.8, 0.7, 0.6, 0.5],
+        [0.1, 0.2, 0.3, 0.4, 0.5],
+    );
+    assert_eq!(td.len(), OgfTreeDef::PAYLOAD_LEN);
+    let mut gc = Vec::new();
+    for v in [1u32, 2, 4, 5, 6, 9] {
+        // vb id/base/count, ib id/base/count
+        gc.extend_from_slice(&v.to_le_bytes());
+    }
+    let data = cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_TREE_PM, 3)),
+        chunk(chunk_id::OGF_GCONTAINER, &gc),
+        chunk(chunk_id::OGF_SWICONTAINER, &7u32.to_le_bytes()),
+        chunk(chunk_id::OGF_TREEDEF2, &td),
+    ]);
+    let ogf = OgfFile::parse(&data).unwrap();
+    assert_eq!(ogf.header.vtype, mt_type::MT_TREE_PM);
+    assert_eq!(ogf.container.unwrap().vertex.id, 1);
+    assert_eq!(ogf.container.unwrap().index.count, 9);
+    assert_eq!(ogf.swicontainer_len, Some(4));
+    assert_eq!(ogf.swicontainer, Some(7));
+    assert_eq!(ogf.treedef2_len, Some(104));
+    let t = ogf.treedef.expect("OGF_TREEDEF2 parsed");
+    assert_eq!(t.xform, xform);
+    assert_eq!(t.c_scale, [0.9, 0.8, 0.7, 0.6, 0.5]);
+    assert_eq!(t.c_bias, [0.1, 0.2, 0.3, 0.4, 0.5]);
+    assert!(t.is_finite());
+    // Row-vector convention (`Fmatrix::transform_tiny`): translation in row 3.
+    assert_eq!(t.transform_point([0.0, 0.0, 0.0]), [224.871, 6.31, -260.492]);
+    assert_eq!(t.transform_point([0.0, 0.0, 1.0]), [225.871, 6.31, -260.492]);
+    assert_eq!(t.transform_point([1.0, 0.0, 0.0]), [224.871, 6.31, -261.492]);
+    // Truncated payload: length kept, no parsed transform, a warning.
+    let short = cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_TREE_ST, 0)),
+        chunk(chunk_id::OGF_TREEDEF2, &[0u8; 64]),
+    ]);
+    let ogf2 = OgfFile::parse(&short).unwrap();
+    assert_eq!(ogf2.treedef2_len, Some(64));
+    assert!(ogf2.treedef.is_none());
+    assert!(
+        ogf2.warnings.iter().any(|w| w.contains("OGF_TREEDEF2")),
+        "warnings: {:?}",
+        ogf2.warnings
+    );
+    // Truncated SWICONTAINER: no id, a warning.
+    let short_swi = cfg(&[
+        chunk(chunk_id::OGF_HEADER, &ogf_header_bytes(mt_type::MT_TREE_PM, 0)),
+        chunk(chunk_id::OGF_SWICONTAINER, &[1u8, 2]),
+    ]);
+    let ogf3 = OgfFile::parse(&short_swi).unwrap();
+    assert_eq!(ogf3.swicontainer, None);
+    assert_eq!(ogf3.swicontainer_len, Some(2));
+    assert!(ogf3.warnings.iter().any(|w| w.contains("OGF_SWICONTAINER")));
+}
+
+#[test]
+fn real_factory_trees_carry_treedef2_swiconcontainer_and_world_bbox() {
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    let level = LevelFile::parse(&root.read("levels/factory/level").unwrap()).unwrap();
+    let geom = LevelGeom::parse(&root.read("levels/factory/level.geom").unwrap()).unwrap();
+    let mut st = 0u32;
+    let mut pm = 0u32;
+    let mut checked_st = 0u32;
+    let mut checked_pm = 0u32;
+    for v in &level.visuals {
+        if v.vtype != mt_type::MT_TREE_ST && v.vtype != mt_type::MT_TREE_PM {
+            continue;
+        }
+        assert_eq!(v.ogf.treedef2_len, Some(104), "tree visual TREEDEF2 payload");
+        let t = v.ogf.treedef.expect("tree visual has a parsed OGF_TREEDEF2");
+        assert!(t.is_finite());
+        let sw = v.tree_swi_window(&geom);
+        if v.vtype == mt_type::MT_TREE_PM {
+            pm += 1;
+            let id = v.ogf.swicontainer.expect("TREE_PM has OGF_SWICONTAINER");
+            assert!(
+                (id as usize) < geom.swis.len(),
+                "swicontainer id {id} out of {} SWI items",
+                geom.swis.len()
+            );
+            assert!(sw.is_some(), "TREE_PM SWI window fits its container");
+            // Full container is the stacked LOD set: the nearest window is
+            // strictly smaller for the sampled visuals.
+            let c = v.container.unwrap();
+            let w = sw.unwrap();
+            assert!(w.num_tris as u32 * 3 <= c.index.count);
+            if checked_pm < 8 {
+                check_tree_world_bbox(v, &geom, &t);
+                checked_pm += 1;
+            }
+        } else {
+            st += 1;
+            assert!(v.ogf.swicontainer.is_none(), "TREE_ST has no SWICONTAINER");
+            assert!(sw.is_none());
+            if checked_st < 8 {
+                check_tree_world_bbox(v, &geom, &t);
+                checked_st += 1;
+            }
+        }
+    }
+    assert_eq!(st, 2044, "MT_TREE_ST visuals in factory");
+    assert_eq!(pm, 1068, "MT_TREE_PM visuals in factory");
+    assert!(!geom.swis.is_empty(), "factory level.geom has fsL_SWIS items");
+    eprintln!(
+        "factory: {st} TREE_ST + {pm} TREE_PM visuals, {} SWI items, {} bbox spot checks",
+        geom.swis.len(),
+        checked_st + checked_pm
+    );
+}
+
+/// Applies the visual's `OGF_TREEDEF2` transform to the `level.geom` vertices
+/// its active index range references and checks the world bbox against the
+/// `OGF_HEADER` box (the level compiler placed the instance exactly there).
+fn check_tree_world_bbox(
+    visual: &gwe_assets_xray::LevelVisual,
+    geom: &LevelGeom,
+    t: &gwe_assets_xray::ogf::OgfTreeDef,
+) {
+    let c = visual.container.expect("tree container");
+    let vb = &geom.vertex_buffers[c.vertex.id as usize];
+    let ib = &geom.index_buffers[c.index.id as usize];
+    let stride = vb.vertex_size as usize;
+    assert_eq!(stride, 32, "factory tree VB stride");
+    let (base, count) = visual.active_index_range_in(geom).expect("active range");
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    let mut read = 0u32;
+    for k in base as usize..(base + count) as usize {
+        let idx = u16::from_le_bytes([ib.raw[k * 2], ib.raw[k * 2 + 1]]) as u32;
+        if idx >= c.vertex.count {
+            continue;
+        }
+        let vi = (c.vertex.base + idx) as usize;
+        let o = vi * stride;
+        let p = [
+            f32::from_le_bytes(vb.raw[o..o + 4].try_into().unwrap()),
+            f32::from_le_bytes(vb.raw[o + 4..o + 8].try_into().unwrap()),
+            f32::from_le_bytes(vb.raw[o + 8..o + 12].try_into().unwrap()),
+        ];
+        let p = t.transform_point(p);
+        for j in 0..3 {
+            mn[j] = mn[j].min(p[j]);
+            mx[j] = mx[j].max(p[j]);
+        }
+        read += 1;
+    }
+    assert!(read > 0, "tree visual references no vertices");
+    let h = &visual.ogf.header;
+    for j in 0..3 {
+        assert!(
+            (mn[j] - h.bbox_min[j]).abs() < 0.05,
+            "transformed min[{j}] {:?} vs OGF_HEADER min {:?}",
+            mn,
+            h.bbox_min
+        );
+        assert!(
+            (mx[j] - h.bbox_max[j]).abs() < 0.05,
+            "transformed max[{j}] {:?} vs OGF_HEADER max {:?}",
+            mx,
+            h.bbox_max
+        );
+    }
+}

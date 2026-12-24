@@ -234,6 +234,155 @@ impl FSlideWindowItem {
         }
         Ok(Self { reserved, sw })
     }
+
+}
+
+/// `OGF_TREEDEF2` (104-byte payload): per-instance placement of a tree visual
+/// (`FTreeVisual::Load`, `Layers/xrRender/FTreeVisual.cpp`): `Fmatrix xform`
+/// (16 floats, row-major, row 3 = translation), `c_scale[5]` (rgb + hemi +
+/// sun) and `c_bias[5]` (rgb + hemi + sun). The `MT_TREE_ST` / `MT_TREE_PM`
+/// container vertices are stored in local space; every instance shares the
+/// container and is placed by its own `xform`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OgfTreeDef {
+    /// Instance transform (`Fmatrix`, 16 floats row-major; row-vector
+    /// convention `p'_j = sum_i p_i * m[i][j] + m[3][j]`).
+    pub xform: [[f32; 4]; 4],
+    /// Colour scale (rgb + hemi + sun).
+    pub c_scale: [f32; 5],
+    /// Colour bias (rgb + hemi + sun).
+    pub c_bias: [f32; 5],
+}
+
+impl Default for OgfTreeDef {
+    fn default() -> Self {
+        Self {
+            xform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            c_scale: [1.0; 5],
+            c_bias: [0.0; 5],
+        }
+    }
+}
+
+impl OgfTreeDef {
+    /// Size of the `OGF_TREEDEF2` payload (`sizeof(Fmatrix) + 10 floats`).
+    pub const PAYLOAD_LEN: usize = 104;
+
+    pub fn parse(data: &[u8]) -> XrayResult<Self> {
+        if data.len() < Self::PAYLOAD_LEN {
+            return Err(XrayError::truncated(
+                "OGF_TREEDEF2",
+                Self::PAYLOAD_LEN,
+                data.len(),
+            ));
+        }
+        let mut cur = Cursor::new(data);
+        let mut xform = [[0.0f32; 4]; 4];
+        for row in &mut xform {
+            for v in row.iter_mut() {
+                *v = cur.f32()?;
+            }
+        }
+        let mut c_scale = [0.0f32; 5];
+        for v in &mut c_scale {
+            *v = cur.f32()?;
+        }
+        let mut c_bias = [0.0f32; 5];
+        for v in &mut c_bias {
+            *v = cur.f32()?;
+        }
+        Ok(Self {
+            xform,
+            c_scale,
+            c_bias,
+        })
+    }
+
+    /// Whether the stored matrix is finite (usable for transforms).
+    pub fn is_finite(&self) -> bool {
+        self.xform.iter().all(|row| row.iter().all(|v| v.is_finite()))
+    }
+
+    /// Transforms a point (`Fmatrix::transform_tiny`: row-vector form,
+    /// translation in row 3).
+    pub fn transform_point(&self, p: [f32; 3]) -> [f32; 3] {
+        let m = &self.xform;
+        [
+            p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0],
+            p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1],
+            p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2],
+        ]
+    }
+
+    /// Transforms a direction (`Fmatrix::transform_dir`, no translation).
+    pub fn transform_dir(&self, d: [f32; 3]) -> [f32; 3] {
+        let m = &self.xform;
+        [
+            d[0] * m[0][0] + d[1] * m[1][0] + d[2] * m[2][0],
+            d[0] * m[0][1] + d[1] * m[1][1] + d[2] * m[2][1],
+            d[0] * m[0][2] + d[1] * m[1][2] + d[2] * m[2][2],
+        ]
+    }
+
+    /// Transforms a normal: the upper 3x3 inverse-transpose (normals of a
+    /// non-uniformly scaled/rotated instance stay perpendicular to the
+    /// surface). Falls back to [`OgfTreeDef::transform_dir`] for singular or
+    /// non-finite matrices. The result is normalised (`[0, 1, 0]` for a
+    /// degenerate input).
+    pub fn transform_normal(&self, n: [f32; 3]) -> [f32; 3] {
+        let m = &self.xform;
+        // Linear map on column vectors is `A = M3^T` (M3 = upper 3x3 rows
+        // as stored); normals need `A^-T = M3^-1`.
+        let a = [
+            [m[0][0], m[0][1], m[0][2]],
+            [m[1][0], m[1][1], m[1][2]],
+            [m[2][0], m[2][1], m[2][2]],
+        ];
+        let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+        let c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2];
+        let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+        let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+        let out = if det.is_finite() && det.abs() > 1e-12 {
+            let inv_det = 1.0 / det;
+            // Inverse of `a` (rows), then multiply by `n` as a column.
+            let inv = [
+                [
+                    c00 * inv_det,
+                    (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * inv_det,
+                    (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv_det,
+                ],
+                [
+                    c01 * inv_det,
+                    (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv_det,
+                    (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * inv_det,
+                ],
+                [
+                    c02 * inv_det,
+                    (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * inv_det,
+                    (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv_det,
+                ],
+            ];
+            [
+                inv[0][0] * n[0] + inv[0][1] * n[1] + inv[0][2] * n[2],
+                inv[1][0] * n[0] + inv[1][1] * n[1] + inv[1][2] * n[2],
+                inv[2][0] * n[0] + inv[2][1] * n[1] + inv[2][2] * n[2],
+            ]
+        } else {
+            self.transform_dir(n)
+        };
+        let len2 = out[0] * out[0] + out[1] * out[1] + out[2] * out[2];
+        if len2.is_finite() && len2 > 1e-20 {
+            let inv = 1.0 / len2.sqrt();
+            [out[0] * inv, out[1] * inv, out[2] * inv]
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    }
 }
 
 /// `OGF_FASTPATH` (alternate fast geometry: container + SWI).
@@ -393,9 +542,17 @@ pub struct OgfFile {
     pub ikdata_len: Option<usize>,
     /// `OGF_S_IKDATA` records, one per bone (`OGF_S_BONE_NAMES` order).
     pub ikdata: Vec<OgfBoneIk>,
+    /// `OGF_SWICONTAINER` payload length (`4` when the id is present) and the
+    /// id of the `fsL_SWIS` slide-window item in `level.geom` (`FTreeVisual_PM`).
     pub swicontainer_len: Option<usize>,
+    /// `OGF_SWICONTAINER` slide-window item id (`level.geom` `fsL_SWIS` index).
+    pub swicontainer: Option<u32>,
     pub loddef2_len: Option<usize>,
+    /// `OGF_TREEDEF2` payload length (`104` when parsed) and the parsed
+    /// per-instance placement of a tree visual (`None` when absent/invalid).
     pub treedef2_len: Option<usize>,
+    /// Parsed `OGF_TREEDEF2` instancing transform + colour scale/bias.
+    pub treedef: Option<OgfTreeDef>,
     pub collision_vertices: Option<Vec<u8>>,
     pub collision_indices: Option<Vec<u8>>,
     /// Chunks with ids not known to this reader (id, size).
@@ -527,9 +684,26 @@ impl OgfFile {
                     Ok(fp) => out.fastpath = Some(fp),
                     Err(e) => out.warnings.push(format!("OGF_FASTPATH: {e}")),
                 },
-                chunk_id::OGF_SWICONTAINER => out.swicontainer_len = Some(payload.len()),
+                chunk_id::OGF_SWICONTAINER => {
+                    out.swicontainer_len = Some(payload.len());
+                    match payload.get(..4) {
+                        Some(b) => {
+                            out.swicontainer = Some(u32::from_le_bytes(b.try_into().unwrap()));
+                        }
+                        None => out.warnings.push(format!(
+                            "OGF_SWICONTAINER: payload {} bytes, expected 4",
+                            payload.len()
+                        )),
+                    }
+                }
                 chunk_id::OGF_LODDEF2 => out.loddef2_len = Some(payload.len()),
-                chunk_id::OGF_TREEDEF2 => out.treedef2_len = Some(payload.len()),
+                chunk_id::OGF_TREEDEF2 => {
+                    out.treedef2_len = Some(payload.len());
+                    match OgfTreeDef::parse(payload) {
+                        Ok(t) => out.treedef = Some(t),
+                        Err(e) => out.warnings.push(format!("OGF_TREEDEF2: {e}")),
+                    }
+                }
                 chunk_id::OGF_COLLISION_VERTICES => out.collision_vertices = Some(payload.to_vec()),
                 chunk_id::OGF_COLLISION_INDICES => out.collision_indices = Some(payload.to_vec()),
                 chunk_id::OGF_P_MAP => {
