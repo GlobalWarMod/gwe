@@ -1492,6 +1492,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-net"
+version = "0.1.0"
+
+[[package]]
 name = "gwe-physics"
 version = "0.1.0"
 

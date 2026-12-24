@@ -10,6 +10,7 @@
 
 pub mod components;
 pub mod demo;
+pub mod object_table;
 pub mod snapshot;
 pub mod systems;
 
@@ -23,6 +24,7 @@ pub use components::{
     Agent, AgentState, FixedDelta, Goal, HealthRegen, Position, Target, Velocity, AiConfig,
 };
 pub use systems::{ai_step, integrate_movement, regenerate_health};
+pub use object_table::{LegacyAssignment, ObjectTable, ObjectTableError};
 
 /// Schedule label used internally by [`GameWorld`].
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +94,7 @@ impl GameWorld {
         world.insert_resource(FixedDelta(clock.step()));
         world.insert_resource(AiConfig::default());
         world.insert_resource(HealthRegen::default());
+        world.insert_resource(ObjectTable::new());
         Self {
             world,
             schedule,
@@ -108,6 +111,18 @@ impl GameWorld {
     /// Mutable access to the underlying ECS world (spawning, resources, queries).
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
+    }
+
+    /// Shared access to the gameplay object registry (`ObjectId <-> EntityId`, decision D26).
+    pub fn object_registry(&self) -> &ObjectTable {
+        self.world.resource::<ObjectTable>()
+    }
+
+    /// Mutable access to the gameplay object registry.
+    ///
+    /// Returns Bevy's change-detection guard (`Mut`, derefs to `&mut ObjectTable`).
+    pub fn object_registry_mut(&mut self) -> Mut<'_, ObjectTable> {
+        self.world.resource_mut::<ObjectTable>()
     }
 
     /// Registers a system (or system config, e.g. `.in_set(SimSet::Movement).before(...)`) in the
@@ -259,5 +274,30 @@ mod tests {
         assert_eq!(first, second, "simulation must be deterministic");
         // Agents actually moved away from their spawn points.
         assert!(first.iter().any(|row| row.position.length() > 1.0));
+    }
+
+    #[test]
+    fn object_registry_is_a_world_resource() {
+        let mut gw = GameWorld::new();
+        assert!(gw.object_registry().is_empty());
+        let first = gw
+            .object_registry_mut()
+            .assign_legacy(gwe_core::EntityId::new(1), 77)
+            .unwrap();
+        assert_eq!(first.object_id, gwe_core::ObjectId::new(77));
+        let collided = gw
+            .object_registry_mut()
+            .assign_legacy(gwe_core::EntityId::new(2), 77)
+            .unwrap();
+        assert!(collided.remapped);
+        assert_eq!(
+            gw.object_registry().entity(first.object_id),
+            Some(gwe_core::EntityId::new(1))
+        );
+        assert_eq!(gw.object_registry().len(), 2);
+        assert_eq!(
+            gw.object_registry().resolve_legacy(gwe_core::ObjectId::new(77)),
+            Some(collided.object_id)
+        );
     }
 }

@@ -8,12 +8,14 @@ pub mod event;
 pub mod id;
 pub mod logging;
 pub mod math;
+pub mod object;
 pub mod profile;
 pub mod time;
 
 pub use event::{channel, Channel, Receiver, Sender, TryIter};
 pub use id::{EntityId, GenerationalIndex, Handle, SlotMap};
 pub use logging::{debug, error, info, trace, warn};
+pub use object::{ObjectId, ObjectIdError};
 pub use math::{Mat4, Quat, Transform, Vec3};
 pub use profile::{Profiler, ScopeTimer, Stat};
 pub use time::{SimClock, Ticks, DEFAULT_TICK_HZ};

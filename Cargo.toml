@@ -36,7 +36,8 @@ members = [
     "crates/gwe-ui-xray",
     "crates/gwe-app",
     "crates/gwe-profiler",
-    "crates/gwe-contract-tests"
+    "crates/gwe-contract-tests",
+    "crates/gwe-net"
 ]
 
 [workspace.package]
