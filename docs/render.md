@@ -54,8 +54,13 @@ GPU-таймеров на вид). Виды по умолчанию (`view.rs`):
    выключены и пассов нет). Кастеры — world opaque + alpha-test (aref), скиннинг NPC и
    тест-сцена. CSM: `ShadowSettings` по умолчанию 2 каскада × 2048², `max_distance` 120 м,
    `split_lambda` 0.8, `depth_bias` 0.0015, `normal_bias` 0.04, PCF 3×3 (`--shadow-*`
-   переопределяют). Каскады считаются на CPU (`compute_shadow_cascades`), выбор каскада по
-   глубине вида, PCF вручную в WGSL (`shadow_visibility`, `textureLoad` без sampler-compare).
+  переопределяют). Каскады считаются на CPU (`compute_shadow_cascades`), выбор каскада по
+  глубине вида, PCF вручную в WGSL (`shadow_visibility`, `textureLoad` без sampler-compare).
+  Схема стабильная (без shimmer при движении): границы светового ортобокса задаются
+  bounding-сферой среза фрустума (`radius = sqrt((tan_x*end)² + (tan_y*end)² + (half_depth)²)`,
+  зависит только от fov/aspect/сплитов, не от поворота камеры), световая база фиксирована
+  направлением солнца, центр сферы привязывается к целому текселу этой сетки — тексели стоят
+  в мире, пока камера бежит; глубина `near = 64`, `far = 2R + 64`.
 2. **Scene** — один MRT-проход в HDR-цель вида (в legacy — LDR):
    * тест-сцена (`--test-scene` / без ассетов);
    * world opaque + alpha-test: material batches, `world_pipeline` (замена цвета) —
