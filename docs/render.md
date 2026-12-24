@@ -596,6 +596,9 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--rpreset <name>` | `minimum\|low\|default\|high\|extreme\|gw_competitive` |
 | `--rspec <file>` | явный файл пресета |
 | `--report-shaders` | отчёт покрытия шейдеров уровня без GPU и выход |
+| `--shader-dir <dir>` | дополнительный каталог WGSL-шейдеров (ищется первым; по умолчанию `<root>/gamedata/shaders/gwe/`) |
+| `--shader-cache on\|off`, `--shader-cache-clear` | кэш компиляции шейдеров в `<root>/appdata/shaders_cache/gwe/` (SPIR-V + Vulkan pipeline cache, по умолчанию on); `clear` очищает кэш при старте |
+| `--sync-shaders` / `--no-sync-shaders` | копировать недостающие канонические `.wgsl` в `<root>/gamedata/shaders/gwe/` (по умолчанию вкл., существующие файлы не перезаписываются) |
 | `--dump-bindings`, `--bind A=B`, `--reset-bindings` | привязки ввода (`appdata/controls.ltx`) |
 | `--ui`, `--ui-lang`, `--ui-lua`, `--ui-screen`, `--ui-hud`, `--hud-inventory`, `--dialog`, `--dialog-profile` | UI-оверлеи |
 | `--no-audio`, `--audio-volume F`, `--items-selftest` | звук/предметы |
@@ -828,3 +831,42 @@ NPC), PSNR 53.2 dB.
 
 Скриншоты: `w22_level_trees_{before,after}.png`, `w22_level_terrain_{before,after}.png`,
 `w22_level_nearstub_{before,after}.png` (scratch волны).
+
+## 12. Шейдеры: внешние файлы WGSL, препроцессор, кэш компиляции (план 42)
+
+* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (29 файлов: `world`, `world_gbuffer`,
+  `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_common`, `shadow_block`,
+  `shadow_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
+  `rain`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
+  `cloud_sky`, `cloud_shadow`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`
+  (у нас `D:\Games\GlobalWarRust\gamedata\shaders\gwe\`). Порядок поиска: `--shader-dir` →
+  `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/` → `gwe/shaders/gwe` репозитория (тесты/разработка)
+  → ошибка с именем файла. При старте недостающие канонические файлы копируются в
+  `<root>/gamedata/shaders/gwe/` (существующие не перезаписываются; `--sync-shaders`/`--no-sync-shaders`).
+  HLSL X-Ray (`gamedata/shaders/r3|gl|shared`) движок не читает.
+* **Препроцессор** (`gwe-render/src/shader_files.rs`, 548 строк): `#include "env.wgsl"` (рекурсивно, лимит
+  глубины 16, цикл — ошибка с файлом/строкой), `#if hdr` / `#if !hdr` / `#else` / `#endif` с вложенностью,
+  подстановка `{{var}}` (`group`, `cloud_binding`, …); ошибки с `файл:строка`. Публичные Rust-функции
+  (`world_wgsl()`, `water_high_wgsl(hdr)`, `cloud_sky_wgsl(n)` …) остались тонкими обёртками над загрузчиком:
+  `shaders.rs` 2317 → 668 строк, `water.rs` 670 → 341, `clouds_wgsl.rs` 810 → 686.
+* **Кэш компиляции** (`gwe-render/src/shader_cache.rs`, 331 строка; каталог `<root>/appdata/shaders_cache/gwe/`,
+  ключ = FNV-1a64 от версий naga/wgpu, имени файла, `hdr`, vars, adapter/driver и препроцессированного текста):
+  * **SPIR-V**: при промахе naga parse+validate → `naga::back::spv` → `<stem>-<hash>.spv` + `.json`; при
+    совпадении — `ShaderSource::SpirV` / `create_shader_module_passthrough` (wgpu `Features::PASSTHROUGH_SHADERS`,
+    Vulkan, naga не участвует);
+  * **Vulkan `PipelineCache`** (`Features::PIPELINE_CACHE`): `pipeline_cache.bin` (≈560 КБ) читается при
+    создании устройства (`create_pipeline_cache` с прежним блобом), передаётся во все пайплайны, сохраняется
+    при `Drop(Renderer)` и раз в 30 с;
+  * битый/устаревший элемент удаляется и пересобирается; в лог — строка `renderer: shaders … hits/misses`.
+* **Замер** (GPU-тест `renderer::tests::shader_cache_cold_populates_and_warm_run_hits`, профиль test): холодный
+  `Renderer::new` **362.0 мс** (13 misses, 163 348 Б SPIR-V), тёплый **19.2 мс** (13 hits, 0 misses) — ~19×.
+  `pipeline_cache.bin` после `Drop` — 560 014 Б, читается следующим запуском.
+* **Флаги:** `--shader-dir <dir>`, `--shader-cache on|off` (on), `--shader-cache-clear`,
+  `--sync-shaders`/`--no-sync-shaders` (on).
+* **RHI (аддитивно):** `gwe_rhi::ShaderSource::SpirV { words, entry_points }`,
+  `Device::set_pipeline_cache(&[u8]) -> bool`, `Device::pipeline_cache_data() -> Option<Vec<u8>>`;
+  `gwe-render` — зависимость `naga 31.0.1` (`wgsl-in`, `spv-out`), `gwe-rhi-wgpu` — фича `spirv` и запрос
+  `PASSTHROUGH_SHADERS`/`PIPELINE_CACHE` при наличии.
+* **Тесты:** `gwe-render/tests/shader_files_tests.rs` (8: поиск, include, if/else, цикл, синк, ошибки),
+  `shader_cache_tests.rs` (5: SPIR-V для всех 26 вариантов шейдеров, ключи, битый кэш), GPU-тест холодный/тёплый;
+  `gwe-render` lib 106, `gwe-rhi` 3, `gwe-rhi-wgpu` 3.
