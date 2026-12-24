@@ -840,3 +840,22 @@ return mod
 - Ошибки аргументов поднимает прелюдия (`gwe.dialogs.has: dialog id must be a non-empty string`, `gwe.dialogs.select: index must be a non-negative integer`, `gwe.dialogs.register_predicate: predicate must be a function`, `gwe.dialogs.set_info: on must be a boolean`); доменные отказы — `nil, err` (`unknown dialog '<id>'`, `dialog '<id>' has no start phrase '0'`, `dialog '<id>' has no phrase '<id>'`, `reply <N> ('<фраза>') is not available: ...`, `dialog session already finished`).
 - Список `events` — диагностический формат строк (`started:`, `phrase:`, `info:`, `action:`, `builtin:`, `condition:`, `jump:`, `finished:`, `diag:`), публичным контрактом он не является.
 - Окно диалога в приложении: `gwe.exe --root <папка игры> --level factory --play --dialog bar_arena_man_job` (панель диалога в UI-проходе; с `--ui-lua` UI-проход идёт в режиме наложения) и `--dialog-profile <профиль>` — дополнительно проверить, что диалог предложен профилю NPC (требует `--dialog`); у чужого профиля причина `profile_no_dialog:<id>`, у неизвестного — `profile_unknown:<id>`. Строки самой панели (`Choose`, `Close`, `[locked]`, `(final)`) английские: локализации `gwe-ui` в проекте нет. Запуск демо в headless: `gwe-headless --root <папка игры> --level factory --lua dialogs_demo --lua-events 200 --ticks 120 --agents 20`.
+
+## `gwe.cvars` — настройки движка (CVars)
+
+Реестр cvar'ов движка (`gwe-core::cvars`): типизированные значения с диапазонами и флагами (`archive` — пишется в `appdata/gwe_settings.ltx`, `cheat`, `runtime`, `hidden`). Моды могут читать и менять настройки в рантайме; подсистемы применяют изменения по `revision()`.
+
+* `gwe.cvars.get(name)` → строка значения | `nil, err` (`unknown cvar '<name>'`).
+* `gwe.cvars.set(name, value)` → `true` | `nil, err`; `value` — строка или число/boolean (приводится к строке), проверяются тип, диапазон и enum-значения; ошибка: `bad value for <name> (expected <тип/диапазон>): '<value>'`.
+* `gwe.cvars.list([filter])` → массив таблиц `{ name, value, default, kind, help, archive, cheat, runtime, hidden }`; `filter` — подстрока имени без учёта регистра; скрытые (`hidden`) видны только при заданном фильтре.
+* `gwe.cvars.reset(name)` / `gwe.cvars.reset("all")` → `true` | `nil, err`; сбрасывает значение к умолчанию и снимает CLI-лок; без аргумента — все cvar'ы.
+
+Встроенные cvar'ы (`register_engine_cvars`, 33): рендер — `r_deferred`, `r_shadows`, `r_shadow_res`, `r_tonemap` (`none|reinhard|aces|xray`), `r_exposure`, `r_vsync`, `r_water`, `r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_pbr`, `r_hdr`, `r_view_far`, `r_cull`, `r_portal_cull`, `r_statics`, `r_fixed_time`, `r_weather`, `r_weather_hour`, `r_shader_cache`, `r_shader_dir`, `r_sync_shaders`; игра/сим — `g_sim_agents`, `g_fixed_time`; ввод — `in_sensitivity`; звук — `snd_enabled`, `snd_volume`; сеть — `net_port`, `net_max_clients`; консоль — `con_open`, `con_height`, `con_font_scale`.
+
+Значения из командной строки (`--cvar name=value` и маппинг остальных флагов) «залочены» на сеанс: архив `appdata/gwe_settings.ltx` их не перезаписывает (приоритет CLI > файл > умолчание), `gwe.cvars.reset` лок снимает.
+
+### Ограничения `gwe.cvars`
+
+- Секция доступна, когда движок создан с реестром (`LuaApiConfig::with_cvars`); в `gwe-headless` создаётся собственный реестр по умолчанию.
+- `set` меняет значение в реестре сразу; применение к подсистемам (рендерер, симуляция, звук) выполняет приложение по `revision()` — часть cvar'ов пока только хранится и будет подключена по мере переноса подсистем.
+- Изменения `cheat`-cvar'ов по сети не синхронизируются (локальные настройки клиента/хоста).

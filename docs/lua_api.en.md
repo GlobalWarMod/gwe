@@ -839,3 +839,22 @@ return mod
 - Argument errors are raised by the prelude (`gwe.dialogs.has: dialog id must be a non-empty string`, `gwe.dialogs.select: index must be a non-negative integer`, `gwe.dialogs.register_predicate: predicate must be a function`, `gwe.dialogs.set_info: on must be a boolean`); domain failures return `nil, err` (`unknown dialog '<id>'`, `dialog '<id>' has no start phrase '0'`, `dialog '<id>' has no phrase '<id>'`, `reply <N> ('<phrase>') is not available: ...`, `dialog session already finished`).
 - The `events` list is a diagnostic line format (`started:`, `phrase:`, `info:`, `action:`, `builtin:`, `condition:`, `jump:`, `finished:`, `diag:`) and is not a public contract.
 - The dialog window in the application: `gwe.exe --root <game folder> --level factory --play --dialog bar_arena_man_job` (the dialog panel in the UI pass; with `--ui-lua` the UI pass runs in overlay mode) and `--dialog-profile <profile>` — additionally check that the dialog is offered to the NPC profile (requires `--dialog`); a foreign profile gives `profile_no_dialog:<id>`, an unknown one `profile_unknown:<id>`. The panel's own strings (`Choose`, `Close`, `[locked]`, `(final)`) are English: there is no localization for `gwe-ui` in the project. The headless demo run: `gwe-headless --root <game folder> --level factory --lua dialogs_demo --lua-events 200 --ticks 120 --agents 20`.
+
+## `gwe.cvars` — engine settings (CVars)
+
+Engine cvar registry (`gwe-core::cvars`): typed values with ranges and flags (`archive` — saved to `appdata/gwe_settings.ltx`, `cheat`, `runtime`, `hidden`). Mods can read and change settings at runtime; subsystems apply changes by `revision()`.
+
+* `gwe.cvars.get(name)` → value string | `nil, err` (`unknown cvar '<name>'`).
+* `gwe.cvars.set(name, value)` → `true` | `nil, err`; `value` is a string or a number/boolean (converted to string); type, range and enum names are validated; error: `bad value for <name> (expected <type/range>): '<value>'`.
+* `gwe.cvars.list([filter])` → array of tables `{ name, value, default, kind, help, archive, cheat, runtime, hidden }`; `filter` is a case-insensitive name substring; `hidden` cvars are listed only when a filter is given.
+* `gwe.cvars.reset(name)` / `gwe.cvars.reset("all")` → `true` | `nil, err`; resets to the default and clears the CLI lock; without an argument resets everything.
+
+Built-in cvars (`register_engine_cvars`, 33): render — `r_deferred`, `r_shadows`, `r_shadow_res`, `r_tonemap` (`none|reinhard|aces|xray`), `r_exposure`, `r_vsync`, `r_water`, `r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_pbr`, `r_hdr`, `r_view_far`, `r_cull`, `r_portal_cull`, `r_statics`, `r_fixed_time`, `r_weather`, `r_weather_hour`, `r_shader_cache`, `r_shader_dir`, `r_sync_shaders`; game/sim — `g_sim_agents`, `g_fixed_time`; input — `in_sensitivity`; sound — `snd_enabled`, `snd_volume`; network — `net_port`, `net_max_clients`; console — `con_open`, `con_height`, `con_font_scale`.
+
+Values coming from the command line (`--cvar name=value` and the mapping of the other flags) are locked for the session: the `appdata/gwe_settings.ltx` archive never overrides them (priority CLI > file > default); `gwe.cvars.reset` clears the lock.
+
+### `gwe.cvars` limitations
+
+- The section is available when the engine is created with a registry (`LuaApiConfig::with_cvars`); `gwe-headless` creates its own default registry.
+- `set` updates the registry immediately; applying it to subsystems (renderer, simulation, sound) is done by the application via `revision()` — some cvars are stored only and will be wired as subsystems are ported.
+- Changes to `cheat` cvars are not replicated over the network (local client/host settings).
