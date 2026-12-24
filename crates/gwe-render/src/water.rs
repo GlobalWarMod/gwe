@@ -341,17 +341,26 @@ fn water_sky(dir: vec3<f32>) -> vec3<f32> {
 // Analytic capillary waves: gradient (d/dx, d/dz) of three sinusoidal
 // surface height waves travelling with the wind. Deep-water dispersion
 // w = sqrt(g * k) fixes the angular speeds (deterministic in `time`).
-fn capillary_gradient(p: vec2<f32>, t: f32, wd: vec2<f32>, amp: f32) -> vec2<f32> {
+// Each coefficient is the wave steepness (height * wavenumber): real
+// capillary ripples stay around 0.03..0.15. The earlier values (0.62/0.30/0.12
+// multiplied by k) were slopes of 3..4, i.e. 70-degree normal tilt, which
+// turned the coherent sky reflection into a periodic bright/dark mosaic.
+// `footprint` (world metres per pixel from `fwidth(p)`) band-limits every
+// wave: a wave fades out before its wavelength drops under ~2 pixels.
+fn capillary_gradient(p: vec2<f32>, t: f32, wd: vec2<f32>, amp: f32, footprint: f32) -> vec2<f32> {
     var g = vec2<f32>(0.0, 0.0);
     // Dominant wind ripple: wavelength 1.30 m, rotated +15 deg from the wind.
     let d0 = vec2<f32>(wd.x * 0.966 - wd.y * 0.259, wd.x * 0.259 + wd.y * 0.966);
-    g = g + d0 * (0.62 * 4.833 * cos(dot(d0, p) * 4.833 + t * 6.88));
+    let aa0 = 1.0 - smoothstep(0.32, 0.65, footprint);
+    g = g + d0 * (0.15 * aa0 * cos(dot(d0, p) * 4.833 + t * 6.88));
     // Cross chop: wavelength 0.57 m, rotated -55 deg.
     let d1 = vec2<f32>(wd.x * 0.574 + wd.y * 0.819, -wd.x * 0.819 + wd.y * 0.574);
-    g = g + d1 * (0.30 * 11.02 * cos(dot(d1, p) * 11.02 + t * 10.40 + 1.7));
+    let aa1 = 1.0 - smoothstep(0.14, 0.29, footprint);
+    g = g + d1 * (0.10 * aa1 * cos(dot(d1, p) * 11.02 + t * 10.40 + 1.7));
     // Fine capillary detail: wavelength 0.21 m, rotated +100 deg.
     let d2 = vec2<f32>(-wd.x * 0.174 - wd.y * 0.985, wd.x * 0.985 - wd.y * 0.174);
-    g = g + d2 * (0.12 * 29.90 * cos(dot(d2, p) * 29.90 + t * 17.13 + 4.1));
+    let aa2 = 1.0 - smoothstep(0.05, 0.11, footprint);
+    g = g + d2 * (0.055 * aa2 * cos(dot(d2, p) * 29.90 + t * 17.13 + 4.1));
     return g * amp;
 }
 
@@ -410,10 +419,13 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
         }
     }
     // Analytic capillary waves + rain stipple on top of the normal maps.
+    // The world-space pixel footprint band-limits the high-frequency waves
+    // (no distant shimmer / aliasing of the periodic ripple).
+    let footprint = max(length(fwidth(p)), 1e-5);
     var wd = vec2<f32>(water.misc.z, water.misc.w);
     let wl = length(wd);
     wd = select(vec2<f32>(1.0, 0.0), wd / max(wl, 1e-5), wl > 1e-5);
-    var grad = capillary_gradient(p, time, wd, amp);
+    var grad = capillary_gradient(p, time, wd, amp, footprint);
     if (rain > 0.0) {
         grad = grad + vec2<f32>(
             sin(p.x * 23.0 + time * 13.0 + p.y * 7.0),
@@ -640,3 +652,19 @@ mod tests {
         assert_eq!(water_depth_opacity(f32::NAN), 0.0);
     }
 }
+
+    #[test]
+    fn capillary_waves_stay_gentle_and_band_limited() {
+        // Regression for the "reflective mosaic": capillary steepness
+        // (height * wavenumber) must stay at ripple scale, not slope 3..4.
+        for src in [water_high_wgsl(true), water_high_wgsl(false)] {
+            assert!(!src.contains("0.62 * 4.833"), "steepness 3.0 came back");
+            assert!(!src.contains("0.30 * 11.02"), "steepness 3.3 came back");
+            assert!(!src.contains("0.12 * 29.90"), "steepness 3.6 came back");
+            assert!(src.contains("0.15 * aa0 * cos(dot(d0, p) * 4.833"));
+            assert!(src.contains("0.10 * aa1 * cos(dot(d1, p) * 11.02"));
+            assert!(src.contains("0.055 * aa2 * cos(dot(d2, p) * 29.90"));
+            assert!(src.contains("let footprint = max(length(fwidth(p)), 1e-5);"));
+            assert!(src.contains("capillary_gradient(p, time, wd, amp, footprint)"));
+        }
+    }
