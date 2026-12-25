@@ -214,18 +214,26 @@ fn pct(sorted: &[f32], p: f32) -> f32 {
     sorted[idx.clamp(1, sorted.len()) - 1]
 }
 
-/// Fills `sorted` from `ring[..len]`, returns the average; keeps `sorted`
-/// ascending.
-fn sort_ring(ring: &[f32], len: usize, sorted: &mut Vec<f32>) -> f32 {
-    if len == 0 {
-        sorted.clear();
+/// Fills `sorted` from the last `take` samples of the ring ending before
+/// `next` (chronological order, wrapping), returns their average; keeps
+/// `sorted` ascending. Used by the distribution report so it describes the
+/// last reporting window (`FRAME_STATS_EVERY` frames), not the whole ring.
+fn sort_last(ring: &[f32], next: usize, take: usize, sorted: &mut Vec<f32>) -> f32 {
+    sorted.clear();
+    let cap = ring.len();
+    if cap == 0 || take == 0 {
         return 0.0;
     }
-    sorted.clear();
-    sorted.extend_from_slice(&ring[..len]);
-    let sum: f64 = ring[..len].iter().map(|v| *v as f64).sum();
+    let take = take.min(cap);
+    let start = (next + cap - take) % cap;
+    let mut sum = 0.0f64;
+    for k in 0..take {
+        let v = ring[(start + k) % cap];
+        sorted.push(v);
+        sum += v as f64;
+    }
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    (sum / len as f64) as f32
+    (sum / take as f64) as f32
 }
 
 impl FrameStats {
@@ -291,12 +299,12 @@ impl FrameStats {
         } else {
             0.0
         };
-        let len = self.len;
-        let avg = sort_ring(&self.ring, len, &mut self.sorted);
+        let take = (frames as usize).min(self.len);
+        let avg = sort_last(&self.ring, self.next, take, &mut self.sorted);
         let p95 = pct(&self.sorted, 0.95);
         let p99 = pct(&self.sorted, 0.99);
         let max = self.sorted.last().copied().unwrap_or(0.0);
-        let avg_cpu = sort_ring(&self.cpu_ring, len, &mut self.sorted);
+        let avg_cpu = sort_last(&self.cpu_ring, self.next, take, &mut self.sorted);
         let cpu_p95 = pct(&self.sorted, 0.95);
         let cpu_p99 = pct(&self.sorted, 0.99);
         let cpu_max = self.sorted.last().copied().unwrap_or(0.0);
@@ -491,14 +499,26 @@ mod tests {
         assert_eq!(stats.sample_count(), FRAME_RING);
         stats.frames = FRAME_STATS_EVERY;
         let r = stats.report(t0 + Duration::from_secs(5)).expect("report");
-        // Window = 905..=5000: avg in the middle, max 5000, p99 the top.
-        let first = 5000.0 - FRAME_RING as f32 + 1.0;
+        // The report describes the last window (last 300 samples of the ring,
+        // 4701..=5000), not the whole 4096-sample ring.
+        let first = 5000.0 - FRAME_STATS_EVERY as f32 + 1.0;
         let expected_avg = (first + 5000.0) / 2.0;
         assert!((r.avg_ms - expected_avg).abs() < 0.05, "avg {}", r.avg_ms);
         assert!((r.max_ms - 5000.0).abs() < 1e-3);
-        let idx99 = ((FRAME_RING as f32) * 0.99).ceil() as usize;
+        let idx99 = ((FRAME_STATS_EVERY as f32) * 0.99).ceil() as usize;
         let p99_expected = first + idx99 as f32 - 1.0;
         assert!((r.p99_ms - p99_expected).abs() < 1e-3, "p99 {}", r.p99_ms);
+        // A second report sees only the newest window even though the ring
+        // still holds samples of the previous window.
+        for _ in 0..FRAME_STATS_EVERY {
+            stats.push(20.0, 2.0);
+        }
+        let r2 = stats
+            .report(t0 + Duration::from_secs(10))
+            .expect("second window");
+        assert!((r2.avg_ms - 20.0).abs() < 1e-4, "second avg {}", r2.avg_ms);
+        assert!((r2.max_ms - 20.0).abs() < 1e-4, "second max {}", r2.max_ms);
+        assert!((r2.avg_cpu_ms - 2.0).abs() < 1e-4, "second cpu {}", r2.avg_cpu_ms);
         // Non-finite frame times are ignored (recorded as 0, no NaN poison).
         let mut nan_stats = FrameStats::new();
         nan_stats.push(f32::NAN, f32::NAN);

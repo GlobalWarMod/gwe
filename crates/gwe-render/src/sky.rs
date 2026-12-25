@@ -223,8 +223,10 @@ pub struct Weather {
     pub fog_distance: f32,
     /// RGB sun colour (`sun_color`).
     pub sun_color: [f32; 3],
-    /// `sun_dir` as written: `[elevation, azimuth]` in degrees (X-Ray calls
-    /// `setHP(azimuth, elevation)`; a negative elevation is below the horizon).
+    /// `sun_dir` as written: `[altitude, azimuth]` in degrees (X-Ray calls
+    /// `setHP(azimuth, altitude)`); it is the light direction pointing down,
+    /// so the daytime altitude is negative (noon `-47, 10` = 47 deg above the
+    /// horizon, light travelling down); see [`Weather::sun_dir_vector`].
     pub sun_dir: [f32; 2],
     /// `hemi_color` rgba (informational).
     pub hemi_color: [f32; 4],
@@ -464,12 +466,17 @@ impl Weather {
     }
 
     /// Unit direction *towards* the sun from `sun_dir`
-    /// (`setHP(azimuth, elevation)`, both degrees).
+    /// (`setHP(azimuth, elevation)`, both degrees, in X-Ray's convention where
+    /// the stored altitude is negative above the horizon because `sun_dir` is
+    /// the *light* direction pointing down; the visible sun sits opposite it).
     pub fn sun_dir_vector(&self) -> [f32; 3] {
-        dir_from_hp(
-            self.sun_dir[1].to_radians(),
-            self.sun_dir[0].to_radians(),
-        )
+        if self.sun_dir == [0.0, 0.0] {
+            // Missing key: let the sky fall back to the environment sun.
+            return [0.0, 0.0, 0.0];
+        }
+        let light =
+            dir_from_hp(self.sun_dir[1].to_radians(), self.sun_dir[0].to_radians());
+        [-light[0], -light[1], -light[2]]
     }
 
     /// Sky parameters derived from this weather: zenith = base blue tinted by
@@ -787,8 +794,20 @@ rain_density = 3.0
         assert_eq!(w.hemi_color, [0.625, 0.65, 0.675, 1.0]);
         assert_eq!(w.sun_dir, [-47.0, 10.0]);
         let sv = w.sun_dir_vector();
-        assert!(sv[1] < 0.0, "sun below the horizon (elevation -47 deg)");
+        assert!(
+            sv[1] > 0.0,
+            "towards the sun is above the horizon (light altitude -47 deg -> +47)"
+        );
         assert!((sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2] - 1.0).abs() < 1e-5);
+        // Missing sun_dir falls back to the environment direction.
+        assert_eq!(
+            Weather {
+                sun_dir: [0.0, 0.0],
+                ..w.clone()
+            }
+            .sun_dir_vector(),
+            [0.0, 0.0, 0.0]
+        );
         assert!((sky.sky_rotation - 0.0).abs() < 1e-7);
         assert_eq!(sky.sky_color, [1.0, 1.0, 1.0]);
         assert_eq!(sky.clouds_alpha, 0.5);

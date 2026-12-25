@@ -343,6 +343,27 @@ impl Default for WeatherFxSettings {
     }
 }
 
+/// Updates the weather-derived FX keys of `fx` from a sampled hour without
+/// touching the mode or the enable switches: `bolt_period`, `bolt_duration`,
+/// `far_plane` and — when `flares_ltx` is given and the hour names a `flares`
+/// section — the parsed flare settings. Used by the hourly weather cycle.
+pub fn apply_weather_fx_keys(
+    fx: &mut WeatherFxSettings,
+    weather: &Weather,
+    flares_ltx: Option<&str>,
+) {
+    fx.bolt_period = weather.bolt_period.max(0.0);
+    fx.bolt_duration = weather.bolt_duration.max(0.0);
+    if weather.far_plane > 0.0 {
+        fx.far_plane = weather.far_plane;
+    }
+    if let Some(ltx) = flares_ltx {
+        if !weather.flares.is_empty() {
+            fx.flare = parse_flare_section(ltx, &weather.flares);
+        }
+    }
+}
+
 impl WeatherFxSettings {
     /// `true` when the `high` mode is active (cheap early-out for the frame
     /// path: `low` builds no geometry).
@@ -1222,5 +1243,44 @@ gradient_radius = 0.7
         let mut only = Vec::new();
         let q2 = build_fx_vertices(&mut only, &cam, None, normalize([0.0, 0.28, 0.96]), [1.0; 3], 1.0, &s);
         assert_eq!(q2, flare);
+    }
+
+    #[test]
+    fn weather_fx_keys_follow_the_sampled_hour() {
+        let ltx = "[flares_sun_rise]\nsource_blend = 1\ngradient = flares_gradient1\n[flares_moon_amk]\nsource_blend = 1\ngradient = flares_gradient2\n";
+        let w = Weather::parse(
+            "weather_h",
+            "[h_09]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 4.0\nbolt_duration = 0.25\nfar_plane = 450\nflares = flares_sun_rise\n",
+        )
+        .expect("weather");
+        let mut fx = WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            ..WeatherFxSettings::default()
+        };
+        apply_weather_fx_keys(&mut fx, &w, Some(ltx));
+        // Day hour: lightning keys, far plane and the flare section change.
+        assert_eq!(fx.bolt_period, 4.0);
+        assert_eq!(fx.bolt_duration, 0.25);
+        assert_eq!(fx.far_plane, 450.0);
+        assert_eq!(fx.flare.as_ref().map(|f| f.section.as_str()), Some("flares_sun_rise"));
+        // Night hour: no bolts, zero far plane keeps the previous value.
+        let night = Weather::parse(
+            "weather_h",
+            "[h_02]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 0\nbolt_duration = 0\nfar_plane = 0\nflares = flares_moon_amk\n",
+        )
+        .expect("night");
+        apply_weather_fx_keys(&mut fx, &night, Some(ltx));
+        assert_eq!(fx.bolt_period, 0.0);
+        assert!(!fx.lightning_enabled());
+        assert_eq!(fx.far_plane, 450.0, "zero far_plane keeps the previous value");
+        assert_eq!(fx.flare.as_ref().map(|f| f.section.as_str()), Some("flares_moon_amk"));
+        // Mode / enable switches are never touched.
+        assert_eq!(fx.mode, WeatherFxMode::High);
+        assert!(fx.flares);
+        // Without flares.ltx the current flare section is kept.
+        let mut keep = fx.clone();
+        apply_weather_fx_keys(&mut keep, &w, None);
+        assert_eq!(keep.flare.as_ref().map(|f| f.section.as_str()), Some("flares_moon_amk"));
+        assert_eq!(keep.bolt_period, 4.0);
     }
 }

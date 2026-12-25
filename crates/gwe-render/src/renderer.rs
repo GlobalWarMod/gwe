@@ -47,8 +47,8 @@ use crate::skinned::{
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
 use crate::weather_fx::{
-    build_fx_vertices, flash_at, FxCamera, FlashState, WeatherFxSettings, BOLT_COLOR,
-    FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_STRIDE,
+    apply_weather_fx_keys, build_fx_vertices, flash_at, FxCamera, FlashState, WeatherFxSettings,
+    BOLT_COLOR, FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_STRIDE,
 };
 use crate::water::{
     water_wave_params, WaterMode, WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
@@ -825,6 +825,10 @@ struct WeatherCycleGpu {
     clouds_enabled: bool,
     /// Rain layer enabled (flag `--rain` / `--no-rain`).
     rain_enabled: bool,
+    /// Raw `flares.ltx` text used to re-resolve the hourly `flares` section
+    /// name when the cycle crosses to another hour (`None` = keep the startup
+    /// flare section).
+    flares_ltx: Option<String>,
 }
 
 /// GPU side of the cascaded shadow maps (CSM): per-view sampling uniforms and
@@ -5499,8 +5503,18 @@ impl Renderer {
                 sky_enabled,
                 clouds_enabled,
                 rain_enabled,
+                flares_ltx: None,
             })
         });
+    }
+
+    /// Gives the hourly weather cycle the raw `flares.ltx` text so crossing an
+    /// hour with a different `flares` key re-resolves the flare section (the
+    /// bolt period/duration and far plane follow the hour regardless).
+    pub fn set_weather_cycle_flares(&mut self, flares_ltx: Option<String>) {
+        if let Some(cycle) = self.weather_cycle.as_mut() {
+            cycle.flares_ltx = flares_ltx;
+        }
     }
 
     /// Resamples the hourly weather cycle at the animation clock (`set_time`)
@@ -5532,6 +5546,10 @@ impl Renderer {
         let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
         self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
         self.water_intensity = w.water_intensity;
+        // Weather-derived FX keys follow the sampled hour (bolt period /
+        // duration, flare section, far plane); the FX mode and the enable
+        // switches stay as configured by `--weather-fx`/cvar'ы.
+        apply_weather_fx_keys(&mut self.fx, &w, cycle.flares_ltx.as_deref());
     }
 
     /// Adds the lightning flash of this frame to the packed sky uniform
@@ -5603,16 +5621,17 @@ impl Renderer {
     /// uniform, the hourly weather cycle, the CPU rain streak vertices and
     /// the weather-effects v2 quads (lightning + flares; `low` = none).
     fn prepare_frame_weather(&mut self) {
+        // `--weather-cycle`: resample the hourly weather before packing the
+        // water / rain / FX state so every pass sees the same hour.
+        if self.weather_cycle.is_some() {
+            self.apply_weather_cycle();
+        }
         if self.water_enabled {
             let packed = self.water_uniform_floats();
             let device = self.device.clone();
             // Stack scratch: no per-frame allocation in the water path.
             let mut scratch = [0u8; WATER_UNIFORM_BYTES as usize];
             write_uniform_f32(&*device, &self.water_uniform, &packed, &mut scratch);
-        }
-        // `--weather-cycle`: resample the hourly weather before packing.
-        if self.weather_cycle.is_some() {
-            self.apply_weather_cycle();
         }
         let quads = if self.rain.enabled {
             rain_quad_count(self.rain.density)
@@ -5674,15 +5693,16 @@ impl Renderer {
         }
         if self.fx.active() {
             // The flare follows the weather sky sun (direction, colour and
-            // the weather `sun_color` luminance scale).
-            // Weather `sun_dir` is the light direction (pointing down, as in
-            // X-Ray `n.y < 0`); the visible sun / moon sits opposite it.
+            // the weather `sun_color` luminance scale). Both `SkySettings` and
+            // the flare use the direction *towards* the sun (`y > 0` daytime);
+            // `Weather::sun_dir_vector` already negates X-Ray's downward
+            // `sun_dir` light direction.
             let sky_sun = self.sky.sun_dir;
             let sun_dir = if sky_sun == [0.0, 0.0, 0.0] {
                 let ep = self.environment.pack();
                 [ep[0], ep[1], ep[2]]
             } else {
-                [-sky_sun[0], -sky_sun[1], -sky_sun[2]]
+                sky_sun
             };
             let sun_color = self.sky.sun_color;
             let sun_intensity = self.sky.sun_intensity;
