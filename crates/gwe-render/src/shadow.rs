@@ -19,6 +19,13 @@ use crate::view::Camera;
 /// Maximum number of cascades supported (uniform + bind group layout are
 /// fixed to this many slots).
 pub const MAX_SHADOW_CASCADES: u32 = 4;
+
+/// Depth margin (metres) of the light-space ortho box **toward the sun**:
+/// casters (trees, poles, buildings) stand above the receiver slice and cast
+/// into it; without the margin their upper geometry is clipped by the cascade
+/// depth range and shadows lose parts / change shape as the cascade box moves
+/// with the camera.
+pub const SHADOW_CASTER_DEPTH_MARGIN_M: f32 = 120.0;
 /// Size in bytes of the shadow sampling uniform (`ShadowUniform` in WGSL):
 /// 4 cascade matrices (256) + splits (16) + params (16) + params2 (16) + pad (16).
 pub const SHADOW_UNIFORM_BYTES: u64 = 320;
@@ -370,10 +377,10 @@ pub fn compute_shadow_cascades(
         let sx = (c_l.x / texel).round() * texel;
         let sy = (c_l.y / texel).round() * texel;
         let snapped = inv_light.transform_point3(Vec3::new(sx, sy, c_l.z));
-        let eye_d = radius + 64.0;
+        let eye_d = radius + 64.0 + SHADOW_CASTER_DEPTH_MARGIN_M;
         let light_view = glam::camera::rh::view::look_at_mat4(snapped + sun * eye_d, snapped, hint);
         let near_d = 64.0f32;
-        let far_d = 2.0 * radius + 64.0;
+        let far_d = 2.0 * radius + 64.0 + SHADOW_CASTER_DEPTH_MARGIN_M;
         let proj = glam::camera::rh::proj::directx::orthographic(
             -radius, radius, -radius, radius, near_d, far_d,
         );
@@ -772,6 +779,48 @@ mod tests {
                         ndc.z
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn tall_casters_above_the_slice_stay_inside_the_cascade_depth_range() {
+        // Foliage trees / poles / buildings stand up to ~100 m above the
+        // receiver slice toward the sun; the light-space depth range must
+        // include them, otherwise their upper geometry is clipped and the
+        // shadow loses parts (or the whole caster) as the cascade moves.
+        let camera = test_camera();
+        let aspect = 1280.0 / 720.0;
+        let sun = Vec3::new(0.45, 0.85, 0.35).normalize();
+        let settings = ShadowSettings {
+            enabled: true,
+            resolution: 2048,
+            cascades: 2,
+            max_distance: 120.0,
+            ..ShadowSettings::default()
+        }
+        .sanitized();
+        let out = compute_shadow_cascades(&camera, aspect, sun, settings);
+        for i in 0..out.count as usize {
+            let m = out.cascades[i].view_proj;
+            let c = &out.cascades[i];
+            let mid = (c.split_near + c.split_far) * 0.5;
+            let forward = (camera.target - camera.position).normalize();
+            let receiver = camera.position + forward * mid;
+            for height in [5.0f32, 20.0, 60.0, SHADOW_CASTER_DEPTH_MARGIN_M - 1.0] {
+                let caster = receiver + sun * height;
+                let clip = m * caster.extend(1.0);
+                assert!(clip.w > 0.0);
+                let ndc = clip.truncate() / clip.w;
+                assert!(
+                    ndc.z >= -1e-3 && ndc.z <= 1.0 + 1e-3,
+                    "cascade {i}: caster {height} m toward the sun falls outside the depth range (z {}): it would be clipped from the shadow map",
+                    ndc.z
+                );
+                assert!(
+                    ndc.x.abs() <= 1.0 + 1e-3 && ndc.y.abs() <= 1.0 + 1e-3,
+                    "cascade {i}: caster {height} m toward the sun falls outside the light box x/y"
+                );
             }
         }
     }
