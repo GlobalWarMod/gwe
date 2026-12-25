@@ -15,7 +15,7 @@
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
 В репозитории **45 крейтов**, 36 канонических WGSL-шейдеров, 101 cvar, 69 классов `CSE_*`;
-`#[test]`-функций в исходниках — 2136; полный `cargo test --workspace` зелёный (**2147 passed,
+`#[test]`-функций в исходниках — 2144; полный `cargo test --workspace` зелёный (**2155 passed,
 0 failed, 7 ignored**; см. `docs/changelog.md`).
 
 ## 1. Цель и рамочные решения

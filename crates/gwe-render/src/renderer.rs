@@ -42,6 +42,7 @@ use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
 use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
+use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext};
 use crate::skinned::{
     SkinnedInstance, SkinnedMaterial, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES,
     SKIN_VERTEX_STRIDE,
@@ -282,7 +283,7 @@ const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 
 /// Uploads one [`WorldTexture`] (RGBA8 or block-compressed, with its whole
 /// mip chain) to the device in its native format — no CPU decode/copy.
-fn upload_world_texture(
+pub(crate) fn upload_world_texture(
     device: &dyn Device,
     label: &str,
     t: &WorldTexture,
@@ -1115,6 +1116,10 @@ pub struct Renderer {
     world: Option<WorldGpu>,
     /// Optional skinned mesh + instances drawn in the scene pass of every view.
     skinned: Option<SkinnedGpu>,
+    /// HUD-skinned layers (weapon viewmodel / player body, `hud_skinned.rs`):
+    /// two independent slots drawn only in the Primary view. Empty slots cost
+    /// nothing (no draw call, no uniform write, frame unchanged).
+    hud_skinned: HudSkinnedGpu,
     /// Instanced detail objects (X-Ray `level.details`: grass / clutter):
     /// pipeline, atlas bind group and per-view instance buffers.
     details: crate::details_render::DetailsRender,
@@ -3858,6 +3863,7 @@ impl Renderer {
             ui: UiGpu::new(),
             world: None,
             skinned: None,
+            hud_skinned: HudSkinnedGpu::new(),
             details: details_init,
             view_targets,
             view_objects,
@@ -4970,6 +4976,103 @@ impl Renderer {
             texture_width: s.texture_width,
             texture_height: s.texture_height,
         })
+    }
+
+    // --- HUD-skinned layers (plan 48, wave 2A; `hud_skinned.rs`) -------------
+    //
+    // Two independent slots ([`HudLayer::Weapon`] / [`HudLayer::Body`]) drawn
+    // through the existing skinned pipeline (`skin_pipeline` / `skinned.wgsl`),
+    // in the Primary view only (`view_index == 0`), after the regular skinned
+    // objects and before the transparent world materials. They reuse the same
+    // material bindings, CSM sample bind group (group 2) and environment /
+    // weather uniform, with the ordinary depth test and depth write, so the
+    // HUD gets the world's lighting, shadows and fog without a second shader,
+    // shadow map or shadow pass.
+
+    /// Uploads the skinned mesh + albedo texture of a HUD layer and resets its
+    /// instance: nothing is drawn until [`Renderer::set_hud_skinned_instance`]
+    /// supplies the transform and the bone palette.
+    ///
+    /// The layer owns its own vertex / index buffers, texture, bind groups and
+    /// single instance, independent of the other layer and of the regular
+    /// skinned mesh ([`Renderer::set_skinned_mesh`]). Validation matches
+    /// `set_skinned_mesh`: an invalid mesh or texture is an [`RhiError`] (never
+    /// a panic) and leaves the previous slot untouched.
+    pub fn set_hud_skinned_mesh(
+        &mut self,
+        layer: HudLayer,
+        mesh: &SkinnedMesh,
+        texture: &WorldTexture,
+    ) -> Result<HudSkinnedStats, RhiError> {
+        let _z = gwe_profiler::zone!("render/hud_skinned_upload");
+        let ctx = HudUploadContext {
+            device: &*self.device,
+            scene_layout: &self.scene_layout,
+            skin_layout: &self.skin_layout,
+            skin_alpha_layout: &self.skin_alpha_layout,
+            sampler: &self.world_sampler,
+            env_buffer: &self.env_buffer,
+        };
+        self.hud_skinned.set_mesh(layer, mesh, texture, &ctx)
+    }
+
+    /// Uploads the single instance (world transform, albedo tint and bone
+    /// palette) of a HUD layer uploaded by
+    /// [`Renderer::set_hud_skinned_mesh`]. Call once per frame before
+    /// [`Renderer::frame`]; the layer is then drawn in the Primary view.
+    ///
+    /// The palette is padded with identity / truncated to the mesh's
+    /// `bone_count` exactly like [`Renderer::set_skinned_instances`]. Errors
+    /// when the layer has no mesh, when the palette exceeds
+    /// [`crate::skinned::SKIN_MAX_BONES`] or when the transform / tint /
+    /// palette contain non-finite values; a rejected update keeps the previous
+    /// instance.
+    pub fn set_hud_skinned_instance(
+        &mut self,
+        layer: HudLayer,
+        instance: &SkinnedInstance<'_>,
+    ) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/hud_skinned_update");
+        self.hud_skinned
+            .set_instance(layer, instance, &*self.device)
+    }
+
+    /// Stops drawing a HUD layer while keeping its mesh and texture uploaded
+    /// (the next [`Renderer::set_hud_skinned_instance`] resumes without a new
+    /// mesh upload). Zero cost: no draw call, no uniform write.
+    pub fn clear_hud_skinned_instance(&mut self, layer: HudLayer) {
+        self.hud_skinned.clear_instance(layer);
+    }
+
+    /// Drops the mesh, texture, buffers and bind groups of a HUD layer: the
+    /// slot becomes empty and costs nothing (no draw call, no uniform write,
+    /// frame identical to a frame without the feature).
+    pub fn clear_hud_skinned(&mut self, layer: HudLayer) {
+        self.hud_skinned.clear(layer);
+    }
+
+    /// Summary of a HUD layer (`None` while the slot is empty).
+    pub fn hud_skinned_stats(&self, layer: HudLayer) -> Option<HudSkinnedStats> {
+        self.hud_skinned.stats(layer)
+    }
+
+    /// Enables / disables shadow casting of a HUD layer through the existing
+    /// per-instance skinned shadow pipeline (Primary cascades only, no extra
+    /// pass or shadow map). Default `false`: HUD layers are receiver-only.
+    /// Intended for [`HudLayer::Body`]; a viewmodel in the
+    /// [`HudLayer::Weapon`] slot should normally stay receiver-only. Errors
+    /// when the slot is empty.
+    pub fn set_hud_skinned_cast_shadow(
+        &mut self,
+        layer: HudLayer,
+        cast: bool,
+    ) -> Result<(), RhiError> {
+        self.hud_skinned.set_cast_shadow(layer, cast)
+    }
+
+    /// Shadow-caster flag of a HUD layer (`false` for an empty slot).
+    pub fn hud_skinned_casts_shadow(&self, layer: HudLayer) -> bool {
+        self.hud_skinned.casts_shadow(layer)
     }
 
     /// Uploads the per-instance data for the batched skinned path: all
@@ -7689,6 +7792,7 @@ impl Renderer {
             geometry += s.vertices as u64 * crate::skinned::SKIN_VERTEX_STRIDE as u64
                 + s.indices as u64 * std::mem::size_of::<u32>() as u64;
         }
+        geometry += self.hud_skinned.geometry_bytes();
         ((textures / MB) as f32, (geometry as f64 / MB) as f32)
     }
 
@@ -8276,6 +8380,13 @@ impl Renderer {
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
+        // HUD-skinned layers (weapon / body): drawn in the Primary view only,
+        // so only its scene uniform is refreshed — and only for slots that
+        // have an uploaded instance (an empty layer writes nothing).
+        if view_index == 0 && self.hud_skinned.scene_draw_calls() > 0 {
+            self.hud_skinned
+                .write_primary_scene_uniform(&*self.device, &view_proj, cam_pos);
+        }
 
         // --- Record commands for this view ----------------------------------
         // The build zone covers the FrameGraph construction and the uniform
@@ -8336,6 +8447,8 @@ impl Renderer {
         }
         if view_index == 0 {
             n = n.saturating_add(self.insert_quads.len() as u32);
+            // HUD-skinned layers: one draw call per layer with an instance.
+            n = n.saturating_add(self.hud_skinned.scene_draw_calls());
             if self.hdr {
                 // One tone mapping quad per insert quad of the HDR Primary
                 // scene (full screen + secondary view insets).
@@ -8404,6 +8517,12 @@ impl Renderer {
             skin.instance_bind_groups.len() as u32
                 + if skin.batch_instances_count > 0 { 1 } else { 0 }
         });
+        // HUD-skinned shadow casters: opt-in per layer, Primary cascades only.
+        let hud_casters = if view_index == 0 {
+            self.hud_skinned.shadow_draw_calls()
+        } else {
+            0
+        };
         let mut total = 0u32;
         for c in 0..cascades {
             let world_draws = self
@@ -8437,7 +8556,7 @@ impl Renderer {
                         },
                     }
                 });
-            total = total.saturating_add(objects + world_draws + skin_draws);
+            total = total.saturating_add(objects + world_draws + skin_draws + hud_casters);
         }
         total
     }
@@ -8505,6 +8624,10 @@ impl Renderer {
                 let instances =
                     skin.instance_bind_groups.len() as u64 + skin.batch_instances_count as u64;
                 tris += mesh_tris * instances;
+            }
+            // HUD-skinned shadow casters: opt-in, Primary cascades only.
+            if view_index == 0 {
+                tris += self.hud_skinned.shadow_triangles();
             }
         }
         tris
@@ -8908,6 +9031,14 @@ impl Renderer {
             }
             }
         }
+        // HUD-skinned layers (weapon viewmodel / player body): Primary view
+        // only, after the regular skinned objects and before the transparent
+        // world materials, through the same `skin_pipeline` / `skinned.wgsl`
+        // (group 0 = layer albedo + env, group 1 = instance, group 2 = CSM).
+        if view_index == 0 {
+            self.hud_skinned
+                .record_scene(pe, &self.skin_pipeline, shadow_bg);
+        }
         // Transparent world materials (alpha blend / additive, no depth
         // write) blend over the finished opaque world and skinned objects.
         self.record_world_pass(pe, view_index, true);
@@ -8980,6 +9111,13 @@ impl Renderer {
                     pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
                 }
             }
+        }
+        // HUD-skinned layers: Primary only, after the regular skinned objects.
+        // The G-buffer pipeline has no CSM group (group 2); the deferred
+        // lighting pass shades the written G-buffer with the world's
+        // environment, weather and shadows like any other opaque object.
+        if view_index == 0 {
+            self.hud_skinned.record_scene(pe, &pipes.skin, None);
         }
     }
 
@@ -9416,6 +9554,22 @@ impl Renderer {
                     }
                     pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
                 }
+            }
+        }
+        // HUD-skinned shadow casters (opt-in per layer, receiver-only by
+        // default): Primary cascades only, through the existing per-instance
+        // skinned shadow pipeline — group 0 = this cascade's light uniform,
+        // group 1 = the layer instance (world transform + palette). No extra
+        // shadow map or shadow pass.
+        if view_index == 0 && self.hud_skinned.shadow_draw_calls() > 0 {
+            if let Some(bg0) = self
+                .shadow_gpu
+                .skin_pass_bgs
+                .get(view_index)
+                .and_then(|c| c.get(cascade))
+            {
+                self.hud_skinned
+                    .record_shadow(pe, &self.shadow_skin_pipeline, bg0);
             }
         }
     }
@@ -12576,5 +12730,539 @@ pub(crate) mod tests {
                 wet.views()[vi].name
             );
         }
+    }
+
+    // --- HUD-skinned layers (plan 48, wave 2A) -----------------------------
+
+    /// Vertical quad in the YZ plane (x = 0), normal +X: `half_y` tall and
+    /// `half_z` wide, one bone, full weight on bone 0.
+    fn hud_test_quad(half_y: f32, half_z: f32) -> SkinnedMesh {
+        let v = |y: f32, z: f32, u: f32, w: f32| crate::skinned::SkinnedVertex {
+            position: [0.0, y, z],
+            uv: [u, w],
+            normal: [1.0, 0.0, 0.0],
+            bones: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        SkinnedMesh {
+            vertices: vec![
+                v(-half_y, -half_z, 0.0, 1.0),
+                v(-half_y, half_z, 1.0, 1.0),
+                v(half_y, half_z, 1.0, 0.0),
+                v(half_y, -half_z, 0.0, 0.0),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bone_count: 1,
+        }
+    }
+
+    /// Raw bytes of view `vi`'s colour target after `frames` frames (format
+    /// agnostic: used only for equality comparisons of the same view).
+    fn hud_read_view_raw(
+        r: &mut Renderer,
+        device: &Arc<dyn Device>,
+        vi: usize,
+        frames: u32,
+    ) -> Vec<u8> {
+        for _ in 0..frames {
+            r.frame(None).expect("frame");
+            device.poll(false);
+        }
+        device.poll(true);
+        let data = device
+            .read_texture(r.view_targets[vi].texture.texture())
+            .expect("read view target")
+            .data;
+        assert!(!data.is_empty(), "empty readback of view {vi}");
+        data
+    }
+
+    /// Luminance of one RGBA8 pixel.
+    fn hud_lum(px: &[u8]) -> f32 {
+        0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32
+    }
+
+    /// Counts pixels that got darker / brighter by more than `eps` LSB.
+    fn hud_lum_diff(a: &[u8], b: &[u8], eps: f32) -> (usize, usize) {
+        let (mut darker, mut brighter) = (0usize, 0usize);
+        for i in 0..(a.len() / 4) {
+            let la = hud_lum(&a[i * 4..i * 4 + 4]);
+            let lb = hud_lum(&b[i * 4..i * 4 + 4]);
+            if la - lb > eps {
+                darker += 1;
+            } else if lb - la > eps {
+                brighter += 1;
+            }
+        }
+        (darker, brighter)
+    }
+
+    /// Empty HUD slots cost nothing: rejected uploads / instances leave the
+    /// frame and the draw-call count bit-identical, a mesh without an instance
+    /// draws nothing, and clearing restores the baseline.
+    #[test]
+    fn hud_skinned_empty_slots_keep_the_frame_and_draw_calls_unchanged() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        let base_scene = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        // Both slots are empty by default.
+        for layer in HudLayer::ALL {
+            assert!(r.hud_skinned_stats(layer).is_none());
+            assert!(!r.hud_skinned_casts_shadow(layer));
+        }
+        // An instance / shadow flag without an uploaded mesh is a clean error.
+        let unit = SkinnedInstance {
+            model: Mat4::IDENTITY,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            skin: &[Mat4::IDENTITY],
+        };
+        assert!(r.set_hud_skinned_instance(HudLayer::Weapon, &unit).is_err());
+        assert!(r.set_hud_skinned_instance(HudLayer::Body, &unit).is_err());
+        assert!(r.set_hud_skinned_cast_shadow(HudLayer::Body, true).is_err());
+        // Invalid meshes / textures are rejected without touching the slots.
+        let (mesh, tex, _instances) = skinned_test_quad();
+        let mut bad_mesh = mesh.clone();
+        bad_mesh.indices[0] = 99;
+        assert!(r
+            .set_hud_skinned_mesh(HudLayer::Weapon, &bad_mesh, &tex)
+            .is_err());
+        let mut no_bones = mesh.clone();
+        no_bones.bone_count = 0;
+        assert!(r
+            .set_hud_skinned_mesh(HudLayer::Weapon, &no_bones, &tex)
+            .is_err());
+        let bad_tex = WorldTexture::rgba8(2, 2, vec![0u8; 3]);
+        assert!(r
+            .set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &bad_tex)
+            .is_err());
+        for layer in HudLayer::ALL {
+            assert!(r.hud_skinned_stats(layer).is_none());
+        }
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+
+        // A mesh without an instance draws nothing: zero cost, frame identical.
+        let stats = r
+            .set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &tex)
+            .expect("hud mesh");
+        assert_eq!(
+            (
+                stats.vertices,
+                stats.indices,
+                stats.triangles,
+                stats.bones,
+                stats.instances
+            ),
+            (4, 6, 2, 1, 0)
+        );
+        assert_eq!((stats.texture_width, stats.texture_height), (2, 2));
+        assert!(!stats.casts_shadow);
+        assert_eq!(r.hud_skinned_stats(HudLayer::Weapon), Some(stats));
+        assert!(r.hud_skinned_stats(HudLayer::Body).is_none());
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+
+        // Invalid instances are rejected and keep the slot without an instance.
+        let too_many: Vec<Mat4> = vec![Mat4::IDENTITY; SKIN_MAX_BONES + 1];
+        assert!(r
+            .set_hud_skinned_instance(
+                HudLayer::Weapon,
+                &SkinnedInstance {
+                    model: Mat4::IDENTITY,
+                    tint: [1.0; 4],
+                    skin: &too_many,
+                }
+            )
+            .is_err());
+        let nan_mat = Mat4::from_cols_array(&[f32::NAN; 16]);
+        assert!(r
+            .set_hud_skinned_instance(
+                HudLayer::Weapon,
+                &SkinnedInstance {
+                    model: nan_mat,
+                    tint: [1.0; 4],
+                    skin: &[Mat4::IDENTITY],
+                }
+            )
+            .is_err());
+        assert!(r
+            .set_hud_skinned_instance(
+                HudLayer::Weapon,
+                &SkinnedInstance {
+                    model: Mat4::IDENTITY,
+                    tint: [f32::INFINITY, 1.0, 1.0, 1.0],
+                    skin: &[Mat4::IDENTITY],
+                }
+            )
+            .is_err());
+        assert!(r
+            .set_hud_skinned_instance(
+                HudLayer::Weapon,
+                &SkinnedInstance {
+                    model: Mat4::IDENTITY,
+                    tint: [1.0; 4],
+                    skin: &[nan_mat],
+                }
+            )
+            .is_err());
+        assert_eq!(
+            r.hud_skinned_stats(HudLayer::Weapon).map(|s| s.instances),
+            Some(0)
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+
+        // Clearing an already empty slot is a no-op.
+        r.clear_hud_skinned(HudLayer::Body);
+        r.clear_hud_skinned_instance(HudLayer::Body);
+        assert!(r.hud_skinned_stats(HudLayer::Body).is_none());
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+        // Clearing the uploaded mesh slot restores the baseline as well.
+        r.clear_hud_skinned(HudLayer::Weapon);
+        assert!(r.hud_skinned_stats(HudLayer::Weapon).is_none());
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+    }
+
+    /// One HUD layer draws in the Primary view only (one extra draw call),
+    /// respects the scene depth buffer, and clearing it restores the frame.
+    #[test]
+    fn hud_skinned_layer_draws_in_the_primary_view_only_and_respects_depth() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base_scene = render_scene_bytes(&mut r, &device, 2);
+        let base_bytes = render_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        // Secondary views (ScopeLens, RearView) with no HUD layer.
+        let base_scope = hud_read_view_raw(&mut r, &device, 1, 2);
+        let base_rear = hud_read_view_raw(&mut r, &device, 2, 2);
+
+        let mesh = hud_test_quad(0.35, 0.5);
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        let stats = r
+            .set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &tex)
+            .expect("hud mesh");
+        assert_eq!((stats.vertices, stats.triangles, stats.bones), (4, 2, 1));
+        // Vertical quad 1.5 m in front of the Primary camera (7, 2.2, 0).
+        let visible = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(5.5, 2.0, 0.0)),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            skin: &[Mat4::IDENTITY],
+        };
+        r.set_hud_skinned_instance(HudLayer::Weapon, &visible)
+            .expect("hud instance");
+        assert_eq!(
+            r.hud_skinned_stats(HudLayer::Weapon).map(|s| s.instances),
+            Some(1)
+        );
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let changed = changed_pixels(&base_scene, &on);
+        eprintln!("hud weapon layer in front of the camera: {changed} px changed");
+        assert!(
+            changed > 200,
+            "the HUD layer must draw visible pixels ({changed})"
+        );
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 1,
+            "one HUD layer adds exactly one draw call (Primary only, not per view)"
+        );
+        // Primary only: neither secondary view draws the layer.
+        assert_eq!(
+            hud_read_view_raw(&mut r, &device, 1, 2),
+            base_scope,
+            "ScopeLens must not draw the HUD layer"
+        );
+        assert_eq!(
+            hud_read_view_raw(&mut r, &device, 2, 2),
+            base_rear,
+            "RearView must not draw the HUD layer"
+        );
+
+        // Depth test: the same layer behind the central pillar (pillar spans
+        // x/z +-0.6, y 0..3) is depth-rejected — still one draw call, frame
+        // bit-identical to the baseline.
+        let hidden = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            skin: &[Mat4::IDENTITY],
+        };
+        r.set_hud_skinned_instance(HudLayer::Weapon, &hidden)
+            .expect("hidden instance");
+        let occluded = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(
+            occluded, base_scene,
+            "geometry in front of the HUD layer must occlude it (depth test)"
+        );
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 1,
+            "the occluded layer is still drawn (depth-rejected, not skipped)"
+        );
+
+        // Control: the visible placement draws again, and clearing the
+        // instance / the slot restores the baseline frame and draw count.
+        r.set_hud_skinned_instance(HudLayer::Weapon, &visible)
+            .expect("visible again");
+        let visible_again = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(visible_again, on, "the same instance must draw the same frame");
+        r.clear_hud_skinned_instance(HudLayer::Weapon);
+        assert_eq!(
+            r.hud_skinned_stats(HudLayer::Weapon).map(|s| s.instances),
+            Some(0)
+        );
+        assert_eq!(
+            render_scene_bytes(&mut r, &device, 2),
+            base_scene,
+            "clearing the HUD instance must restore the baseline frame"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        r.set_hud_skinned_instance(HudLayer::Weapon, &visible)
+            .expect("visible again");
+        let _ = render_scene_bytes(&mut r, &device, 2);
+        r.clear_hud_skinned(HudLayer::Weapon);
+        assert!(r.hud_skinned_stats(HudLayer::Weapon).is_none());
+        assert_eq!(
+            render_scene_bytes(&mut r, &device, 2),
+            base_scene,
+            "clearing the HUD slot must restore the baseline frame"
+        );
+        assert_eq!(render_bytes(&mut r, &device, 2), base_bytes);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+    /// The HUD layer is shaded by the world: CSM shadows darken it and the
+    /// shared environment uniform tints it. `HudLayer::Body` is receiver-only
+    /// by default and casts a shadow only through the opt-in flag (existing
+    /// per-instance skinned shadow pipeline, Primary cascades only).
+    #[test]
+    fn hud_skinned_layer_receives_csm_and_environment() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let shadows_on = ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        };
+        r.set_shadows(shadows_on);
+        let base_draws = even_frame_draws(&mut r);
+        let base_scene = render_scene_bytes(&mut r, &device, 4);
+        let base_stat = r.shadow_frame_stat();
+
+        // Body layer: the 6x6 horizontal quad lifted to y = 3.5 above
+        // (2, 0, 0); its shadow covers the ground around (2, 0, -1.4).
+        let (mesh, tex, _instances) = skinned_test_quad();
+        let body_model = Mat4::from_translation(Vec3::new(2.0, 3.5, 0.0));
+        r.set_hud_skinned_mesh(HudLayer::Body, &mesh, &tex)
+            .expect("body mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Body,
+            &SkinnedInstance {
+                model: body_model,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("body instance");
+
+        // Default: receiver only — no shadow draw call, no shadow triangles.
+        let receiver_only = render_scene_bytes(&mut r, &device, 4);
+        let stat_receiver = r.shadow_frame_stat();
+        assert_eq!(
+            stat_receiver.draw_calls, base_stat.draw_calls,
+            "HUD layers are receiver-only by default (no shadow draw calls)"
+        );
+        assert_eq!(stat_receiver.triangles, base_stat.triangles);
+
+        // Opt-in caster: one extra shadow draw call per Primary cascade
+        // (2 cascades) and 2 triangles per cascade — no extra pass or map.
+        r.set_hud_skinned_cast_shadow(HudLayer::Body, true)
+            .expect("body caster");
+        assert!(r.hud_skinned_casts_shadow(HudLayer::Body));
+        assert_eq!(
+            r.hud_skinned_stats(HudLayer::Body).map(|s| s.casts_shadow),
+            Some(true)
+        );
+        assert!(!r.hud_skinned_casts_shadow(HudLayer::Weapon));
+        let body_only = render_scene_bytes(&mut r, &device, 4);
+        let stat_cast = r.shadow_frame_stat();
+        assert_eq!(
+            stat_cast.draw_calls,
+            base_stat.draw_calls + 2,
+            "one HUD caster adds one shadow draw call per Primary cascade"
+        );
+        assert_eq!(
+            stat_cast.triangles,
+            base_stat.triangles + 2 * 2,
+            "2 triangles per Primary cascade"
+        );
+        let (cast_darkened, cast_brightened) = hud_lum_diff(&receiver_only, &body_only, 4.0);
+        eprintln!(
+            "hud body caster: {cast_darkened} px darkened, {cast_brightened} px brightened"
+        );
+        assert!(
+            cast_darkened > 30,
+            "the HUD Body caster must cast a visible shadow ({cast_darkened} px darkened)"
+        );
+
+        // Weapon layer: a 0.9x0.9 m ground quad sitting in the Body shadow.
+        let weapon_model = Mat4::from_translation(Vec3::new(2.0, 0.03, -1.4))
+            * Mat4::from_scale(Vec3::new(0.15, 1.0, 0.15));
+        r.set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &tex)
+            .expect("weapon mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Weapon,
+            &SkinnedInstance {
+                model: weapon_model,
+                tint: [1.0, 1.0, 1.0, 1.0],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("weapon instance");
+        let both = render_scene_bytes(&mut r, &device, 4);
+        // 1 scene draw per layer (2) + 1 shadow draw per Primary cascade for
+        // the casting Body layer (2 cascades) = 4 extra draw calls.
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 2 + 2,
+            "one draw call per HUD layer in the Primary view + one shadow draw per Primary cascade"
+        );
+        let quad_px: Vec<usize> = (0..both.len() / 4)
+            .filter(|&i| both[i * 4..i * 4 + 4] != body_only[i * 4..i * 4 + 4])
+            .collect();
+        eprintln!("hud weapon ground quad: {} px", quad_px.len());
+        assert!(
+            quad_px.len() > 20,
+            "the Weapon HUD layer must draw visible pixels ({})",
+            quad_px.len()
+        );
+
+        // CSM receiver: with shadows disabled the very same quad pixels are
+        // brighter (the shadow visibility term of `skinned.wgsl` drops).
+        r.set_shadows(ShadowSettings::default());
+        let no_shadow = render_scene_bytes(&mut r, &device, 4);
+        r.set_shadows(shadows_on);
+        let (mut darker, mut brighter) = (0usize, 0usize);
+        for &i in &quad_px {
+            let lb = hud_lum(&both[i * 4..i * 4 + 4]);
+            let ln = hud_lum(&no_shadow[i * 4..i * 4 + 4]);
+            if ln - lb > 4.0 {
+                darker += 1;
+            } else if lb - ln > 4.0 {
+                brighter += 1;
+            }
+        }
+        eprintln!(
+            "hud layer CSM: {darker} px darker with shadows on, {brighter} px brighter (of {})",
+            quad_px.len()
+        );
+        assert!(
+            darker > 10,
+            "the HUD layer must receive CSM shadows ({darker} px darker)"
+        );
+        assert_eq!(brighter, 0, "shadows must only darken the HUD layer");
+
+        // Environment: the layer reads the shared environment uniform — a red
+        // ambient tints its pixels red.
+        let env = r.environment();
+        r.set_environment(Environment {
+            ambient: [0.9, 0.1, 0.1],
+            ..env
+        });
+        let warm = render_scene_bytes(&mut r, &device, 4);
+        r.set_environment(env);
+        let mut changed_env = 0usize;
+        let (mut rg_both, mut rg_warm) = (0.0f64, 0.0f64);
+        for &i in &quad_px {
+            if both[i * 4..i * 4 + 4] != warm[i * 4..i * 4 + 4] {
+                changed_env += 1;
+            }
+            rg_both += both[i * 4] as f64 - both[i * 4 + 1] as f64;
+            rg_warm += warm[i * 4] as f64 - warm[i * 4 + 1] as f64;
+        }
+        let n = quad_px.len() as f64;
+        eprintln!(
+            "hud layer environment: {changed_env} px changed, R-G {:.2} -> {:.2}",
+            rg_both / n,
+            rg_warm / n
+        );
+        assert!(
+            changed_env > 0,
+            "the HUD layer must read the shared environment uniform"
+        );
+        assert!(
+            rg_warm / n > rg_both / n + 5.0,
+            "a red ambient must tint the HUD layer red"
+        );
+
+        // Clearing both layers restores the baseline frame, draw calls and
+        // shadow statistics.
+        r.clear_hud_skinned(HudLayer::Weapon);
+        r.clear_hud_skinned(HudLayer::Body);
+        assert!(r.hud_skinned_stats(HudLayer::Weapon).is_none());
+        assert!(r.hud_skinned_stats(HudLayer::Body).is_none());
+        let after = render_scene_bytes(&mut r, &device, 4);
+        assert_eq!(after, base_scene, "clearing the HUD layers must restore the baseline frame");
+        assert_eq!(r.shadow_frame_stat().draw_calls, base_stat.draw_calls);
+        assert_eq!(r.shadow_frame_stat().triangles, base_stat.triangles);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+    /// The HUD layers are drawn in the deferred-lite G-buffer pass as well
+    /// (one draw call, shaded by the deferred lighting pass) and clearing
+    /// restores the frame.
+    #[test]
+    fn hud_skinned_layer_draws_in_deferred_like_forward() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_deferred(true).expect("enable deferred");
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        let mesh = hud_test_quad(0.35, 0.5);
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        r.set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &tex)
+            .expect("hud mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Weapon,
+            &SkinnedInstance {
+                model: Mat4::from_translation(Vec3::new(5.5, 2.0, 0.0)),
+                tint: [1.0, 1.0, 1.0, 1.0],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("hud instance");
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let changed = changed_pixels(&base, &on);
+        eprintln!("hud layer in deferred mode: {changed} px changed");
+        assert!(
+            changed > 200,
+            "the HUD layer must draw in the deferred G-buffer pass ({changed} px)"
+        );
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 1,
+            "one HUD layer = one draw call in the deferred G-buffer pass"
+        );
+        r.clear_hud_skinned(HudLayer::Weapon);
+        assert_eq!(
+            render_scene_bytes(&mut r, &device, 2),
+            base,
+            "clearing the HUD slot must restore the deferred baseline frame"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws);
     }
 }

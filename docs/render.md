@@ -1525,3 +1525,117 @@ draw) и канонический шейдер `shaders/gwe/bullet_fx.wgsl`. П�
   (legacy); на реальном размере окна вставки малы и эффект виден в центре.
 * Проверка только на встроенной тест-сцене `gwe-render`; на реальном уровне/в `gwe-app`
   не запускалось (нет точек вызова).
+
+## 16. HUD-слои сканированной сетки: вьюмодель оружия и тело игрока (план 48, волна 2A)
+
+Два независимых HUD-слота в `Renderer` рисуются **существующим** skinned-пайплайном
+(`skin_pipeline` / `shaders/gwe/skinned.wgsl` в forward Scene-пассе,
+`skin_pipeline` / `skinned_gbuffer.wgsl` в deferred-lite G-буфере). Новых шейдеров,
+второй карты теней, второго shadow-прохода и второй модели освещения нет.
+Код — `crates/gwe-render/src/hud_skinned.rs` (≤ 800 строк), правки `renderer.rs` — только
+проводка (поле `hud_skinned`, обновление uniform'а, вызовы draw, счётчики DC/треугольников).
+
+**Слоты.** `pub enum HudLayer { Weapon, Body }` (реэкспорт из `gwe-render`):
+`Weapon` — вьюмодель оружия/рук, `Body` — тело/ноги игрока. Слоты полностью независимы:
+у каждого своя mesh-текстура (albedo), vertex/index-буферы, bind groups и **один** инстанс
+(transform + палитра костей, формат как у `SkinnedInstance`).
+`HudLayer::index()` (`0`/`1`), `HudLayer::name()` (`"weapon"`/`"body"`),
+`HudLayer::from_index(usize)`, `HudLayer::ALL`, `HUD_LAYER_COUNT = 2`.
+
+**Публичный API `Renderer` (стабильные сигнатуры):**
+
+* `set_hud_skinned_mesh(&mut self, layer: HudLayer, mesh: &SkinnedMesh, texture: &WorldTexture) -> Result<HudSkinnedStats, RhiError>` —
+  загружает меш и albedo-текстуру слота и сбрасывает инстанс (до `set_hud_skinned_instance`
+  слот ничего не рисует). Валидация как у `set_skinned_mesh`: `SkinnedMesh::validate()`
+  (пустой меш, индексы не кратны 3 / вне диапазона, `bone_count` 0 или > `SKIN_MAX_BONES`,
+  non-finite позиции/нормали/uv/веса, ссылка на несуществующую кость) и `WorldTexture::is_valid()`
+  (нулевые размеры, `mips`, неверная длина данных). Ошибка — `RhiError::Backend`, прежнее
+  состояние слота не меняется, паники нет.
+* `set_hud_skinned_instance(&mut self, layer: HudLayer, instance: &SkinnedInstance<'_>) -> Result<(), RhiError>` —
+  transform (model), tint и палитра костей (короче `bone_count` — добивается identity, длиннее —
+  обрезается, как в `set_skinned_instances`). Вызывать раз в кадр до `frame()`.
+  Ошибки: слот без меша, палитра длиннее `SKIN_MAX_BONES`, non-finite значения в model/tint/палитре;
+  отклонённое обновление оставляет прежний инстанс.
+* `clear_hud_skinned_instance(&mut self, layer: HudLayer)` — перестать рисовать слой, оставив
+  меш/текстуру загруженными (следующий `set_hud_skinned_instance` рисует без перезагрузки меша).
+* `clear_hud_skinned(&mut self, layer: HudLayer)` — выбросить слот целиком (меш, текстура,
+  буферы, bind groups); слот снова пустой.
+* `hud_skinned_stats(&self, layer: HudLayer) -> Option<HudSkinnedStats>` — `None` для пустого слота;
+  поля `HudSkinnedStats`: `vertices, indices, triangles, bones, instances` (`0`/`1`),
+  `texture_width, texture_height, casts_shadow`.
+* `set_hud_skinned_cast_shadow(&mut self, layer: HudLayer, cast: bool) -> Result<(), RhiError>` /
+  `hud_skinned_casts_shadow(&self, layer: HudLayer) -> bool` — опциональный кастинг теней
+  (по умолчанию `false`, receiver-only); ошибка при пустом слоте.
+
+Константы модуля (реэкспортированы): `HUD_SCENE_UNIFORM_BYTES = 144` (`SceneUniform` из
+`skinned.wgsl`: `view_proj` + `model` + `cam_pos`), `HUD_INSTANCE_UNIFORM_BYTES = 80`
+(`InstanceUniform`: `model` + `tint`).
+
+**Что переиспользуется (никаких дублей):**
+
+* группа 0 — общий `scene_layout`: uniform вида (144 Б, один на слот — слот рисуется только
+  в Primary), albedo-текстура слота, общий `world_sampler` и **общий** `env_buffer`
+  (`EnvironmentUniform`, 144 Б: солнце/ambient/туман/погода);
+* группа 1 — общий `skin_layout`: uniform инстанса (80 Б) + storage-буфер палитры
+  (`bones * 64` Б, read-only);
+* группа 2 — общий CSM `sample_bind_groups[view]` (тот же `shadow_sample_layout`, что и у
+  обычных skinned-объектов; при выключенных тенях там dummy-карты, поэтому группа всегда валидна);
+* пайплайн — `skin_pipeline` (forward) и `pipes.skin` (deferred G-буфер), depth-тест `Less`
+  и depth-write как у обычной геометрии; материал — `Replace`, без блендинга;
+* `upload_world_texture` — тот же путь загрузки текстуры (RGBA8 / BCn с mip-цепочкой).
+
+**Порядок отрисовки.** Только вид `Primary` (`view_index == 0`): в forward Scene-пассе —
+после обычных skinned-объектов (`skinned` per-instance и batch) и **до** прозрачных
+материалов мира (`record_world_pass(pe, view_index, true)`); в deferred — в пассе `GBuffer`
+после обычных skinned-объектов (дальше G-буфер освещается общим Lighting-пассом).
+Оружие/руки и тело — world-space у камеры, отдельный depth-диапазон/слой не используется:
+обычный depth-тест сцены (геометрия перед HUD-объектом его перекрывает).
+
+**Тени.** По умолчанию оба слота — **receiver-only**: в shadow-пасс они не попадают
+(0 draw call, 0 записей uniform'ов). Флаг `set_hud_skinned_cast_shadow(layer, true)` добавляет
+слот в **существующий** shadow-пасс: рисуется `shadow_skin_pipeline` (per-instance skinned
+пайплайн, depth-only), группа 0 — `shadow_gpu.skin_pass_bgs[0][cascade]` (light `view_proj`
++ identity), группа 1 — bind group инстанса слота. Только каскады Primary-вида; новых карт
+теней и проходов нет. Предназначено для `Body`; `Weapon` (вьюмодель) обычно остаётся
+receiver-only.
+
+**Нулевая цена.** Пустой слот (`None`) и слот без инстанса: 0 draw call, 0 записей uniform'ов
+(`write_primary_scene_uniform` пропускает слоты без инстанса), кадр бит-в-бит совпадает с
+кадром без фичи; `count_view_draw_calls` не меняется. Активный слот добавляет ровно **+1 draw
+call** в Primary (в deferred — тоже +1, в G-буфер), при включённом кастинге — ещё +1 на каждый
+каскад Primary (2 треугольника на каскад). Треугольники кастеров учитываются в
+`view_shadow_triangles`, геометрия слотов — в `tracked_memory_mb`.
+
+**Порядок вызовов в приложении:** `set_hud_skinned_mesh(layer, mesh, texture)` (один раз на
+смену оружия/костюма) → каждый кадр `set_hud_skinned_instance(layer, &SkinnedInstance { model,
+tint, skin })` до `frame()` → при выключении вьюмодели `clear_hud_skinned_instance(layer)`
+(или `clear_hud_skinned(layer)` при выгрузке).
+
+**Тесты (`cargo test --offline -p gwe-render`, GPU/CPU, 0 failed):**
+
+* `hud_skinned::tests` (4 CPU): слоты/имена/индексы, пустые слоты бесплатны, `HudSkinnedStats::default`,
+  размеры uniform'ов совпадают со структурами `skinned.wgsl`;
+* `renderer::tests::hud_skinned_empty_slots_keep_the_frame_and_draw_calls_unchanged` — пустые слоты,
+  отклонённые меши/текстуры/инстансы, меш без инстанса: кадр и счётчик draw call бит-в-бит;
+* `hud_skinned_layer_draws_in_the_primary_view_only_and_respects_depth` — слой рисуется
+  (**1154 px** изменено, **+1 draw call**), в `ScopeLens`/`RearView` кадры не меняются;
+  слой за центральной колонной полностью отсечён depth-тестом (кадр бит-в-бит, draw call остаётся);
+  `clear_hud_skinned_instance` / `clear_hud_skinned` возвращают прежний кадр и DC;
+* `hud_skinned_layer_receives_csm_and_environment` — `Body` по умолчанию receiver-only (shadow DC не
+  растут), с `set_hud_skinned_cast_shadow(true)` — **+2 shadow draw call** (2 каскада Primary) и
+  **+4 треугольника**, тень видна (**1267 px** затемнено, 0 светлее); ground-квад `Weapon`
+  (**50 px**) в тени: с включёнными тенями **50/50 px** темнее (0 светлее) — CSM доходит до слоя;
+  красный ambient меняет все **50 px**, R−G **0.00 → 184.00** — читается общий env-uniform;
+  очистка возвращает базовый кадр, DC и статистику теней;
+* `hud_skinned_layer_draws_in_deferred_like_forward` — в deferred-lite слой рисуется
+  (**1154 px**, +1 draw call), очистка возвращает кадр.
+
+Итого `gwe-render`: lib **203 passed**, `shader_cache_tests` **5 passed**, `shader_files_tests`
+**8 passed**, 0 failed.
+
+**Ограничения:** отдельного depth-диапазона/слоя для вьюмодели нет (world-space у камеры,
+обычный depth-тест — геометрия вплотную к камере может пересекать вьюмодель); один инстанс на
+слот (второй пистолет/offhand — отдельная задача волны 2C); материал слота только непрозрачный
+(`Replace`, без alpha-test/блендинга; bind group под cutout-shadow пайплайны создаётся, но не
+используется); тени слота считаются только в каскадах Primary-вида; подключения в `gwe-app`
+(вьюмодель, `BodyRig`, cvar'ы, CLI) в этой волне нет — только ядро рендера и API.

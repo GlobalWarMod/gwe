@@ -11,6 +11,7 @@ pub mod details_render;
 pub mod clouds_wgsl;
 pub mod frame_bits;
 pub mod framegraph;
+pub mod hud_skinned;
 pub mod shader_cache;
 pub mod shader_files;
 pub mod preset;
@@ -71,6 +72,9 @@ pub use shadow::{
     SHADOW_UNIFORM_BYTES,
 };
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
+pub use hud_skinned::{
+    HudLayer, HudSkinnedStats, HUD_INSTANCE_UNIFORM_BYTES, HUD_LAYER_COUNT, HUD_SCENE_UNIFORM_BYTES,
+};
 pub use renderer::{
     build_rain_vertices, rain_quad_count, FrameReport, GpuPassStat, RainSettings, RenderStats,
     Renderer, RendererConfig, ShadowFrameStat, SkyTextures, ViewFrameStat, ViewPass, ViewStats,
