@@ -1,0 +1,491 @@
+//! HUD weapon viewmodel and aim auto-centring for the app (plan 48, wave 2B;
+//! requirements plan 46 §3.5 / plan 47).
+//!
+//! The viewmodel is a regular skinned HUD weapon OGF drawn through the
+//! renderer's `HudLayer::Weapon` slot ([`gwe_render::Renderer::set_hud_skinned_mesh`]
+//! / [`set_hud_skinned_instance`](gwe_render::Renderer::set_hud_skinned_instance)):
+//! the existing `skinned.wgsl` pipeline with the world's lighting, CSM
+//! shadows, ambient/weather uniforms and fog — no second shader, shadow map or
+//! pass. The weapon is placed in **world space at the player camera** (a
+//! camera-local rig transform `camera_world * rig_local`), so it moves with
+//! the camera like a first-person weapon.
+//!
+//! # Aim auto-centring
+//!
+//! In aim mode (`--viewmodel-aim`, or the `Aim` action / RMB in `--play`) the
+//! rest-pose bone `wpn_scope` of the model is moved exactly to the screen
+//! centre (NDC `(0, 0)`) with [`gwe_viewmodel::aim_offset_to_center`]:
+//!
+//! * `ViewModelRig` (item root + optional corrective pose), `ScopeMount`
+//!   (`wpn_scope`, identity addon transform — monolithic HUD model) and
+//!   `HudCamera` (built from the Primary render camera: view, FOV, aspect);
+//! * the solver always works from the **current pose** bone matrices
+//!   ([`ViewModelModel::bones`], rebuilt by [`ViewModelApp::set_pose`] /
+//!   [`ViewModelApp::reset_pose`] from the live skeleton pose — no hidden
+//!   duplicate HUD models and no stored idle/rest offset constant): a pose
+//!   update bumps the pose revision, which is part of the cache key, so the
+//!   offset is re-solved automatically when the pose (or camera) changes;
+//! * the solved cam-base offset is applied to the HUD layer's model transform
+//!   through [`gwe_viewmodel::applied_item_root`] (`offset_world_delta` in
+//!   world space);
+//! * the result is memoised in [`gwe_viewmodel::AimCache`] keyed by
+//!   [`gwe_viewmodel::AimKey`] (pose revision, mount revision, camera pose,
+//!   FOV, aspect, solver parameters, blend);
+//! * without aim (and after the hip↔aim blend reached zero) the solver, the
+//!   camera inverse and the cache key are skipped completely: the frame costs
+//!   one matrix multiply (hip transform) — no allocations, no calculations.
+//!
+//! A model without a `wpn_scope` bone (or any other unsolved status) stays at
+//! the hip transform and logs the fallback once.
+//!
+//! # Zero cost when disabled
+//!
+//! Without `--viewmodel` [`ViewModelApp::from_cli`] returns `None` before any
+//! asset access; `main.rs` then never calls `set_hud_skinned_mesh` /
+//! `set_hud_skinned_instance`, the `HudLayer::Weapon` slot stays empty and the
+//! frame is bit-identical to a build without the feature (0 draw calls, no
+//! uniform writes — see `hud_skinned.rs`).
+//!
+//! # Limits
+//!
+//! One instance (the single `HudLayer::Weapon` slot), no hand/reload
+//! animations yet (the pose is the rest pose until [`ViewModelApp::set_pose`]
+//! is fed an animated pose), no alpha-tested skins (opaque skinned pipeline),
+//! no per-weapon HUD profile / `hud_transform` configs yet.
+
+pub mod cli;
+pub mod model;
+#[cfg(test)]
+mod tests;
+
+pub use cli::validate_model_path;
+pub use model::ViewModelModel;
+#[cfg(test)]
+pub use model::SCOPE_BONE;
+
+use glam::{Mat4, Vec2, Vec3};
+use gwe_anim::LocalPose;
+use gwe_render::{
+    Camera, HudLayer, Renderer, RenderView, SkinnedInstance, ViewId,
+};
+use gwe_viewmodel::{
+    aim_offset_to_center, applied_item_root, hpb_to_quat, AimBlend, AimCache, AimKey, AimOffset,
+    AimParams, AimStatus, EmptyBones, HudCamera, ScopeMount, ViewModelRig,
+};
+
+/// Camera-local translation of the HUD weapon rig in metres (camera frame:
+/// `+X` right, `+Y` up, `-Z` forward): right of and below the eye, in front of
+/// it. Tuned for `wpn_ak74u_isg_aimpoint_hud.ogf` / `wpn_9a91.ogf` on 16:9 so
+/// the weapon sits in the lower-right corner and never covers the screen.
+pub const RIG_OFFSET: Vec3 = Vec3::new(0.14, -0.14, -0.42);
+
+/// Camera-local rig rotation in HPB degrees (see [`gwe_viewmodel::hpb_to_quat`]:
+/// `x` = heading about `Y`, `y` = pitch about `X`, `z` = bank about `Z`):
+/// a half turn of heading turns the model's forward axis (`+Z`) onto the camera
+/// forward axis (`-Z`) while keeping `+Y` up, so the weapon points down the
+/// view.
+pub const RIG_ROTATION_HPB_DEG: Vec3 = Vec3::new(180.0, 0.0, 0.0);
+
+/// Linear albedo tint of the viewmodel instance (neutral: the model's own
+/// texture colours show unchanged).
+pub const VIEWMODEL_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Camera-local placement of the HUD weapon rig (`item_root` relative to the
+/// camera world transform).
+pub fn hud_rig_local() -> Mat4 {
+    let rot = hpb_to_quat(RIG_ROTATION_HPB_DEG.map(f32::to_radians));
+    Mat4::from_rotation_translation(rot, RIG_OFFSET)
+}
+
+/// World transform of a render camera (`camera-local → world`, camera-local
+/// `+X` right / `+Y` up / `-Z` forward), the inverse of
+/// `glam::camera::rh::view::look_at_mat4(cam.position, cam.target, cam.up)`.
+///
+/// Degenerate cameras (target == position or `up` parallel to the view
+/// direction) fall back to a translation-only transform — never `NaN`.
+pub fn camera_world(cam: &Camera) -> Mat4 {
+    let f = cam.target - cam.position;
+    let flen = f.length();
+    let up = if cam.up.length_squared() > 1e-12 && cam.up.is_finite() {
+        cam.up.normalize()
+    } else {
+        Vec3::Y
+    };
+    if !(flen.is_finite() && flen > 1e-6) {
+        return Mat4::from_translation(cam.position);
+    }
+    let f = f / flen;
+    let right = f.cross(up);
+    let rlen = right.length();
+    if !(rlen.is_finite() && rlen > 1e-6) {
+        return Mat4::from_translation(cam.position);
+    }
+    let right = right / rlen;
+    let up2 = right.cross(f);
+    Mat4::from_cols(
+        right.extend(0.0),
+        up2.extend(0.0),
+        (-f).extend(0.0),
+        cam.position.extend(1.0),
+    )
+}
+
+/// Primary render camera of the view list (`ViewId::PRIMARY`, else the first
+/// view); `None` when there are no views.
+pub fn primary_camera(views: &[RenderView]) -> Option<Camera> {
+    views
+        .iter()
+        .find(|v| v.id == ViewId::PRIMARY)
+        .or_else(|| views.first())
+        .map(|v| v.camera)
+}
+
+/// Snapshot of the viewmodel state (tests, logs and the statistics overlay).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewModelStats {
+    /// The model is drawn (`false` after `set_visible(false)` / `hide`).
+    pub visible: bool,
+    /// `--viewmodel-aim`: aiming is forced regardless of the input action.
+    pub forced_aim: bool,
+    /// The model has the `wpn_scope` aim bone.
+    pub has_scope_bone: bool,
+    /// Palette size (skeleton bones).
+    pub bones: usize,
+    /// `true` while the hip↔aim blend is active (aiming or blending out).
+    pub aiming: bool,
+    /// Solver runs (cache misses).
+    pub aim_solves: u64,
+    /// Cached solver results returned.
+    pub aim_hits: u64,
+    /// Current pose revision (bumped by every [`ViewModelApp::set_pose`] /
+    /// [`ViewModelApp::reset_pose`]; part of the aim cache key).
+    pub pose_rev: u64,
+    /// Status of the last solve (`Inactive` before the first aim frame).
+    pub last_status: AimStatus,
+    /// NDC of the aim bone after the last offset (≈ `(0, 0)` when solved).
+    pub last_applied_ndc: Vec2,
+    /// Cam-base offset of the last solve, metres.
+    pub last_offset: Vec3,
+    /// Frames rendered with the viewmodel enabled.
+    pub frames: u64,
+    /// Frames that ran the aim solve / blend.
+    pub aim_frames: u64,
+}
+
+/// The HUD weapon viewmodel: loaded model, rig, aim solver cache and the
+/// per-frame upload into `HudLayer::Weapon`.
+pub struct ViewModelApp {
+    model: ViewModelModel,
+    /// Rig without the per-frame `item_root` (corrective pose / parent bone).
+    rig: ViewModelRig,
+    mount: ScopeMount,
+    forced_aim: bool,
+    visible: bool,
+    aim_blend: AimBlend,
+    aim_cache: AimCache,
+    last_aim: AimOffset,
+    last_status: Option<AimStatus>,
+    /// Revision of the current pose (bone matrices / palette); every
+    /// [`ViewModelApp::set_pose`] bumps it so the aim cache key changes.
+    pose_rev: u64,
+    mount_rev: u64,
+    frames: u64,
+    aim_frames: u64,
+    upload_error_logged: bool,
+}
+
+impl ViewModelApp {
+    /// `--viewmodel` / `--viewmodel-aim` entry point: `None` (zero work, no
+    /// asset access) when the flag is absent, otherwise the loaded viewmodel.
+    /// A load failure is a plain `Err` message (the caller logs it and keeps
+    /// running without the viewmodel — never a panic).
+    pub fn from_cli(
+        root_path: &str,
+        model: Option<&str>,
+        forced_aim: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some(rel) = model else {
+            return Ok(None);
+        };
+        Self::load(root_path, rel, forced_aim).map(Some)
+    }
+
+    /// Loads the HUD model from `root_path` (`rel_path` is validated, relative
+    /// to `gamedata/meshes`) and builds the rig + aim mount.
+    pub fn load(root_path: &str, rel_path: &str, forced_aim: bool) -> Result<Self, String> {
+        let model = ViewModelModel::load(root_path, rel_path)?;
+        Ok(Self::from_model(model, forced_aim))
+    }
+
+    /// Builds the app around an already loaded model (no GPU needed; the mesh
+    /// is uploaded later by [`ViewModelApp::attach`]).
+    pub fn from_model(model: ViewModelModel, forced_aim: bool) -> Self {
+        // `--viewmodel-aim` snaps to the full aim pose (deterministic
+        // screenshots); the interactive aim blends hip↔aim smoothly.
+        let aim_blend = if forced_aim {
+            AimBlend::new(0.0)
+        } else {
+            AimBlend::new(AimBlend::DEFAULT_AIM_SPEED)
+        };
+        Self {
+            model,
+            rig: ViewModelRig::new(Mat4::IDENTITY),
+            // Monolithic HUD model: the `wpn_scope` bone lives on the weapon
+            // model itself (no separate addon model, no parent bone).
+            mount: ScopeMount::new(),
+            forced_aim,
+            visible: true,
+            aim_blend,
+            aim_cache: AimCache::new(),
+            last_aim: AimOffset::inactive(),
+            last_status: None,
+            pose_rev: 1,
+            mount_rev: 1,
+            frames: 0,
+            aim_frames: 0,
+            upload_error_logged: false,
+        }
+    }
+
+    /// Load report lines (printed once at start-up).
+    pub fn report_lines(&self) -> &[String] {
+        &self.model.report
+    }
+
+    /// Normalised model path (relative to `gamedata/meshes`).
+    pub fn model_path(&self) -> &str {
+        &self.model.path
+    }
+
+    /// Uploads the skinned mesh + texture into `HudLayer::Weapon` (once per
+    /// renderer / model change). Nothing is drawn until the first
+    /// [`ViewModelApp::update`] supplies the instance transform and palette.
+    pub fn attach(&mut self, renderer: &mut Renderer) -> Result<(), String> {
+        let _z = gwe_profiler::zone!("viewmodel/attach");
+        let stats = renderer
+            .set_hud_skinned_mesh(HudLayer::Weapon, &self.model.mesh, &self.model.texture)
+            .map_err(|e| format!("hud weapon mesh upload: {e}"))?;
+        log::info!(
+            "viewmodel: '{}' uploaded to HudLayer::Weapon: {} vertices, {} triangles, {} bones, texture {}x{} ({})",
+            self.model.path,
+            stats.vertices,
+            stats.triangles,
+            stats.bones,
+            stats.texture_width,
+            stats.texture_height,
+            self.model.texture_note
+        );
+        Ok(())
+    }
+
+    /// Shows / hides the viewmodel. Hidden: the next [`ViewModelApp::update`]
+    /// clears the instance (`clear_hud_skinned_instance`, the mesh stays
+    /// uploaded) — 0 draw calls, no uniform writes.
+    #[allow(dead_code)]
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    /// `true` while the viewmodel is drawn.
+    #[allow(dead_code)]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Hides the viewmodel and clears its instance right away.
+    #[allow(dead_code)]
+    pub fn hide(&mut self, renderer: &mut Renderer) {
+        self.visible = false;
+        renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+    }
+
+    /// Drops the uploaded mesh/texture of the slot (the app keeps its CPU data
+    /// and can [`ViewModelApp::attach`] again).
+    #[allow(dead_code)]
+    pub fn detach(&mut self, renderer: &mut Renderer) {
+        renderer.clear_hud_skinned(HudLayer::Weapon);
+    }
+
+    /// State snapshot (tests, logs, statistics).
+    pub fn stats(&self) -> ViewModelStats {
+        let cache = self.aim_cache.stats();
+        ViewModelStats {
+            visible: self.visible,
+            forced_aim: self.forced_aim,
+            has_scope_bone: self.model.has_scope_bone,
+            bones: self.model.palette.len(),
+            aiming: self.aim_blend.is_active(),
+            aim_solves: cache.solves,
+            aim_hits: cache.hits,
+            pose_rev: self.pose_rev,
+            last_status: self.last_aim.status,
+            last_applied_ndc: self.last_aim.applied_ndc,
+            last_offset: self.last_aim.offset,
+            frames: self.frames,
+            aim_frames: self.aim_frames,
+        }
+    }
+
+    /// Updates the current pose of the viewmodel skeleton (rest pose, idle,
+    /// reload, ... — any `gwe-anim` `LocalPose`).
+    ///
+    /// Recomputes the model-space bone matrices ([`ViewModelModel::bones`])
+    /// and the skinning palette ([`ViewModelModel::palette`]) from the pose
+    /// and bumps the pose revision, which invalidates the aim cache key: the
+    /// next aim frame re-solves the offset from the new pose's bone matrices
+    /// (the logic is pose-agnostic — no hidden duplicate models, no stored
+    /// idle offset). The uploaded `HudLayer::Weapon` instance uses the new
+    /// palette on the next [`ViewModelApp::update`].
+    pub fn set_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
+        self.model.apply_pose(pose)?;
+        self.pose_rev = self.pose_rev.wrapping_add(1);
+        self.aim_cache.invalidate();
+        Ok(())
+    }
+
+    /// Restores the skeleton rest pose (bind pose of the model).
+    pub fn reset_pose(&mut self) {
+        let pose = LocalPose::bind(&self.model.skeleton);
+        if let Err(e) = self.set_pose(&pose) {
+            log::warn!("viewmodel: reset_pose failed: {e}");
+        }
+    }
+
+    /// Rest-pose pose of the model skeleton (starting point for animations).
+    pub fn bind_pose(&self) -> LocalPose {
+        LocalPose::bind(&self.model.skeleton)
+    }
+
+    /// Model skeleton (bone names / hierarchy for building poses).
+    pub fn skeleton(&self) -> &gwe_anim::Skeleton {
+        &self.model.skeleton
+    }
+
+    /// Solves the aim offset for the HUD rig at `item_root` (world transform)
+    /// with the given hip↔aim blend weight; returns `(aim, applied item_root)`.
+    ///
+    /// Uses the [`AimCache`]: a hit skips the solver completely. On an unsolved
+    /// status (missing bone / behind camera / invalid camera) the model keeps
+    /// the un-offset `item_root`.
+    fn solve_aim(&mut self, cam: &HudCamera, item_root: Mat4, blend: f32) -> (AimOffset, Mat4) {
+        self.rig.item_root = item_root;
+        let params = AimParams {
+            blend,
+            ..AimParams::for_mount(&self.mount)
+        };
+        let key = AimKey::new(self.pose_rev, self.mount_rev, 0, cam, &params);
+        let Self {
+            aim_cache,
+            rig,
+            mount,
+            model,
+            ..
+        } = self;
+        let aim = *aim_cache.get_or_solve(key, || {
+            aim_offset_to_center(cam, rig, mount, &EmptyBones, &model.bones, &params)
+        });
+        let applied = if aim.is_solved() {
+            applied_item_root(cam, rig, mount, params.rotation_mode, aim.offset)
+        } else {
+            item_root
+        };
+        self.last_aim = aim;
+        (aim, applied)
+    }
+
+    /// Logs aim status transitions once (solved: info with the NDC residual;
+    /// fallback: warning that the model stays at the hip transform).
+    fn log_aim_status(&mut self, aim: AimOffset) {
+        if self.last_status == Some(aim.status) {
+            return;
+        }
+        self.last_status = Some(aim.status);
+        match aim.status {
+            AimStatus::Solved | AimStatus::Manual => log::info!(
+                "viewmodel aim: {} — ndc ({:+.4}, {:+.4}) -> ({:+.1e}, {:+.1e}), offset ({:+.4}, {:+.4}, {:+.4}) m, target depth {:.3} m, parent bone found {}",
+                aim.status.as_str(),
+                aim.ndc.x,
+                aim.ndc.y,
+                aim.applied_ndc.x,
+                aim.applied_ndc.y,
+                aim.offset.x,
+                aim.offset.y,
+                aim.offset.z,
+                aim.target_depth,
+                aim.parent_bone_found
+            ),
+            other => log::warn!(
+                "viewmodel aim: {} — model stays at the hip transform (no aim offset)",
+                other.as_str()
+            ),
+        }
+    }
+
+    /// Per-frame update: uploads the single `HudLayer::Weapon` instance
+    /// (world transform + neutral tint + rest-pose bone palette) before
+    /// `Renderer::frame`.
+    ///
+    /// Call strictly **after** the camera views were updated and before
+    /// `Renderer::frame`. `aiming` is the `Aim` action (or `--viewmodel-aim`);
+    /// `dt` drives the hip↔aim blend (ignored by the forced aim mode, which
+    /// snaps).
+    pub fn update(&mut self, renderer: &mut Renderer, aiming: bool, dt: f32) {
+        let _z = gwe_profiler::zone!("viewmodel/update");
+        if !self.visible {
+            renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+            return;
+        }
+        let Some(cam) = primary_camera(renderer.views()) else {
+            renderer.clear_hud_skinned_instance(HudLayer::Weapon);
+            return;
+        };
+        let (width, height) = renderer.primary_size();
+        let aiming = self.forced_aim || aiming;
+        let weight = self.aim_blend.update(dt, aiming);
+        let cam_world = camera_world(&cam);
+        let local_root = hud_rig_local();
+        let model = if self.aim_blend.is_active() {
+            self.aim_frames += 1;
+            let aspect = width as f32 / height.max(1) as f32;
+            let hud_cam = HudCamera::new(cam_world, cam.fov_y_deg.to_radians(), aspect);
+            let (aim, applied) = self.solve_aim(&hud_cam, cam_world * local_root, weight);
+            self.log_aim_status(aim);
+            applied
+        } else {
+            // Zero-cost hip path: no camera inverse, no solver, no cache key —
+            // one matrix multiply (the weapon simply follows the camera).
+            cam_world * local_root
+        };
+        self.frames += 1;
+        let instance = SkinnedInstance {
+            model,
+            tint: VIEWMODEL_TINT,
+            skin: &self.model.palette,
+        };
+        if let Err(e) = renderer.set_hud_skinned_instance(HudLayer::Weapon, &instance) {
+            if !self.upload_error_logged {
+                self.upload_error_logged = true;
+                log::warn!("viewmodel: set_hud_skinned_instance failed: {e}");
+            }
+        }
+    }
+}
+
+/// Short stable name of an [`AimStatus`] for logs.
+trait AimStatusName {
+    fn as_str(self) -> &'static str;
+}
+
+impl AimStatusName for AimStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            AimStatus::Inactive => "inactive",
+            AimStatus::Solved => "solved",
+            AimStatus::Manual => "manual",
+            AimStatus::MissingBone => "missing bone",
+            AimStatus::BehindCamera => "behind camera",
+            AimStatus::InvalidCamera => "invalid camera",
+            AimStatus::NonFinite => "non-finite",
+        }
+    }
+}

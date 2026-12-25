@@ -213,7 +213,7 @@ pub fn decode_skinned_vertices(
 
 /// Appends the geometry of `ogf` and (recursively) its children to the
 /// combined skinned mesh; collects texture names and a report line per part.
-fn collect_visual(
+pub(crate) fn collect_visual(
     ogf: &OgfFile,
     bone_count: usize,
     vertices: &mut Vec<SkinnedVertex>,
@@ -273,7 +273,7 @@ fn collect_visual(
 
 /// Tries to resolve an X-Ray texture name (`act\act_sviterok`) to a DDS in the
 /// asset root; returns `None` when the texture is not installed.
-fn load_ogf_texture(
+pub(crate) fn load_ogf_texture(
     root: &AssetRoot,
     names: &[String],
     report: &mut Vec<String>,

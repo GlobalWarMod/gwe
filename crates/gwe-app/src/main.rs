@@ -27,6 +27,7 @@ mod statics;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
+mod viewmodel_app;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -307,6 +308,12 @@ struct Config {
     load: Option<String>,
     /// `--save-menu` (44D): open the save / load menu panel at start (windowed).
     save_menu: bool,
+    /// HUD weapon viewmodel OGF (`--viewmodel <ogf>`, relative to
+    /// `gamedata/meshes`); `None` = disabled (zero cost, default).
+    viewmodel: Option<String>,
+    /// Force aim mode of the viewmodel (`--viewmodel-aim`, deterministic
+    /// screenshots; otherwise the `Aim` action / RMB drives it).
+    viewmodel_aim: bool,
 }
 
 impl Default for Config {
@@ -407,6 +414,8 @@ impl Default for Config {
             save: None,
             load: None,
             save_menu: false,
+            viewmodel: None,
+            viewmodel_aim: false,
         }
     }
 }
@@ -441,6 +450,8 @@ fn print_help() {
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
+    println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); off by default (zero cost)");
+    println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --free-cam           inspection camera: WASD move, Space/Ctrl up/down, mouse look, Shift x4, wheel speed, Esc release (start pose: --camera or the default camera)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
     println!("  --sim-agents N       number of simulated agents (default 200)");
@@ -863,6 +874,14 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--combat" => cfg.sim_combat = true,
             "--play" => cfg.play = true,
+            "--viewmodel" => {
+                let value = next("--viewmodel")?;
+                cfg.viewmodel = Some(
+                    viewmodel_app::validate_model_path(&value)
+                        .map_err(|e| format!("bad --viewmodel: {e}"))?,
+                );
+            }
+            "--viewmodel-aim" => cfg.viewmodel_aim = true,
             "--free-cam" => cfg.free_cam = true,
             "--sim" => cfg.sim = true,
             "--dump-bindings" => cfg.dump_bindings = true,
@@ -1547,6 +1566,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.hud_inventory && !cfg.ui_hud {
         return Err("--hud-inventory requires --ui-hud".to_string());
+    }
+    if cfg.viewmodel_aim && cfg.viewmodel.is_none() {
+        return Err("--viewmodel-aim requires --viewmodel".to_string());
     }
     if cfg.dialog_profile.is_some() && cfg.dialog.is_none() {
         return Err("--dialog-profile requires --dialog".to_string());
@@ -2592,6 +2614,23 @@ fn attach_sim_view(
     }
 }
 
+/// Uploads the HUD weapon viewmodel mesh + texture into `HudLayer::Weapon`
+/// (plan 48, wave 2B); disables the viewmodel (keeping the rest intact) when
+/// the upload fails. No-op without `--viewmodel`.
+fn attach_viewmodel(
+    renderer: &mut Renderer,
+    viewmodel: &mut Option<viewmodel_app::ViewModelApp>,
+) {
+    let Some(vm) = viewmodel.as_mut() else {
+        return;
+    };
+    if let Err(e) = vm.attach(renderer) {
+        log::warn!("viewmodel attach failed: {e}");
+        println!("viewmodel: disabled ({e})");
+        *viewmodel = None;
+    }
+}
+
 /// First-person camera position for the sim-driven NPC selection: the player
 /// eye when play mode is active, otherwise the level focus centre.
 #[allow(dead_code)]
@@ -2619,6 +2658,7 @@ fn run_headless(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
     mut npcs: Option<npc::NpcSystem>,
+    mut viewmodel: Option<viewmodel_app::ViewModelApp>,
     mut sim: Option<sim_app::SimRuntime>,
     mut sim_view: Option<sim_view::SimNpcView>,
     mut player: Option<player::PlayerSystem>,
@@ -2665,6 +2705,7 @@ fn run_headless(
     let mut details = attach_details(&mut renderer, &cfg, assets.as_deref());
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
+    attach_viewmodel(&mut renderer, &mut viewmodel);
     if let Some(screen) = ui.as_mut() {
         if let Err(e) = screen.attach(&mut renderer) {
             log::warn!("ui attach failed: {e}");
@@ -2931,6 +2972,11 @@ fn run_headless(
                 log::warn!("ui_lua frame failed: {e}");
             }
         }
+        // HUD weapon viewmodel (plan 48, wave 2B): after the camera views are
+        // final, before `renderer.frame`; `None` (flag absent) = no calls.
+        if let Some(vm) = viewmodel.as_mut() {
+            vm.update(&mut renderer, false, fixed_dt);
+        }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
@@ -3122,6 +3168,8 @@ struct WindowedState {
     focus: Option<gwe_render::ViewFocus>,
     /// Animated skinned NPCs (attached in `Resumed`), updated every redraw.
     npcs: Option<npc::NpcSystem>,
+    /// HUD weapon viewmodel (plan 48, wave 2B; attached in `Resumed`).
+    viewmodel: Option<viewmodel_app::ViewModelApp>,
     /// Timestamp of the previous redraw (real frame delta for clip clocks).
     last_frame: Instant,
     /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
@@ -3185,6 +3233,7 @@ fn run_windowed(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
+    viewmodel: Option<viewmodel_app::ViewModelApp>,
     sim: Option<sim_app::SimRuntime>,
     sim_view: Option<sim_view::SimNpcView>,
     player: Option<player::PlayerSystem>,
@@ -3218,6 +3267,9 @@ fn run_windowed(
     let level_for_handler = level_slot.clone();
     let npc_slot: Rc<RefCell<Option<npc::NpcSystem>>> = Rc::new(RefCell::new(npcs));
     let npc_for_handler = npc_slot.clone();
+    let viewmodel_slot: Rc<RefCell<Option<viewmodel_app::ViewModelApp>>> =
+        Rc::new(RefCell::new(viewmodel));
+    let viewmodel_for_handler = viewmodel_slot.clone();
     let sim_slot: Rc<RefCell<Option<sim_app::SimRuntime>>> = Rc::new(RefCell::new(sim));
     let sim_for_handler = sim_slot.clone();
     let sim_view_slot: Rc<RefCell<Option<sim_view::SimNpcView>>> =
@@ -3495,6 +3547,8 @@ fn run_windowed(
                         attach_npcs(&mut renderer, &mut npcs, focus, level_assets.as_deref());
                         let mut sim_view = sim_view_for_handler.borrow_mut().take();
                         attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
+                        let mut viewmodel = viewmodel_for_handler.borrow_mut().take();
+                        attach_viewmodel(&mut renderer, &mut viewmodel);
                         let details = attach_details(&mut renderer, &cfg, level_assets.as_deref());
                         let mut ui = ui_for_handler.borrow_mut().take();
                         if let Some(screen) = ui.as_mut() {
@@ -3562,6 +3616,7 @@ fn run_windowed(
                             frames_done: 0,
                             focus,
                             npcs,
+                            viewmodel,
                             last_frame: Instant::now(),
                             sim,
                             sim_view,
@@ -4625,6 +4680,13 @@ fn run_windowed(
                             }
                         }
                     }
+                    // HUD weapon viewmodel (plan 48, wave 2B): after the camera
+                    // views are final and before `renderer.frame`. Disabled
+                    // (`--viewmodel` absent) = `None`, no HUD API calls at all.
+                    if let Some(vm) = st.viewmodel.as_mut() {
+                        let aiming = !paused && st.input.held(ActionId::Aim);
+                        vm.update(&mut st.renderer, aiming, dt);
+                    }
                     let frame = {
                     // Autosave (44D): tick-interval driven (`save_autosave` cvar
                     // via the runtime cvar layer; 0 = off — one float compare).
@@ -5239,6 +5301,32 @@ fn main() {
             }
         }
     }
+    // HUD weapon viewmodel (`--viewmodel`, plan 48 wave 2B): the model is
+    // decoded once on the CPU here and uploaded to `HudLayer::Weapon` when the
+    // renderer exists (`attach_viewmodel` in both render loops). Without the
+    // flag `from_cli` returns `None` before any asset access (zero cost, no
+    // HUD API calls); a load failure is logged and keeps the app running.
+    let viewmodel: Option<viewmodel_app::ViewModelApp> =
+        match viewmodel_app::ViewModelApp::from_cli(&cfg.root, cfg.viewmodel.as_deref(), cfg.viewmodel_aim) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("viewmodel disabled: {e}");
+                println!("viewmodel: disabled ({e})");
+                None
+            }
+        };
+    if let Some(vm) = viewmodel.as_ref() {
+        for line in vm.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        println!(
+            "viewmodel: '{}' configured ({} bones, forced aim {})",
+            vm.model_path(),
+            vm.stats().bones,
+            if cfg.viewmodel_aim { "on" } else { "off" }
+        );
+    }
     // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
     // CPU here and uploaded to the renderer on attach. With an active world
     // simulation the rendered NPCs are the simulation agents (`--sim-render`),
@@ -5763,6 +5851,7 @@ fn main() {
             &cfg,
             assets,
             npcs,
+            viewmodel,
             sim,
             sim_view,
             player_state,
@@ -5778,6 +5867,7 @@ fn main() {
             &cfg,
             assets,
             npcs,
+            viewmodel,
             sim,
             sim_view,
             player_state,
@@ -5838,6 +5928,34 @@ mod tests {
 
     fn parse_env(args: &[&str], env: Option<&str>) -> Result<Config, String> {
         parse_args_from(args.iter().map(|s| s.to_string()), env.map(str::to_string))
+    }
+
+    #[test]
+    fn viewmodel_flags_parse_and_validate_paths() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.viewmodel.is_none(), "viewmodel is off by default");
+        assert!(!cfg.viewmodel_aim);
+        let cfg = parse(&[
+            "--viewmodel",
+            r"dynamics\weapons\wpn_9a91\wpn_9a91.ogf",
+            "--viewmodel-aim",
+        ])
+        .expect("viewmodel flags");
+        assert_eq!(
+            cfg.viewmodel.as_deref(),
+            Some("dynamics/weapons/wpn_9a91/wpn_9a91.ogf")
+        );
+        assert!(cfg.viewmodel_aim);
+        // Negative paths: missing value, bad path, aim without a model.
+        assert!(parse(&["--viewmodel"]).is_err());
+        assert!(parse(&["--viewmodel", ""]).is_err());
+        assert!(parse(&["--viewmodel", "../evil.ogf"]).is_err());
+        assert!(parse(&["--viewmodel", "/abs/wpn.ogf"]).is_err());
+        assert!(parse(&["--viewmodel", r"C:\wpn.ogf"]).is_err());
+        assert!(parse(&["--viewmodel", "dynamics/weapons/wpn.txt"]).is_err());
+        assert!(parse(&["--viewmodel-aim"]).is_err());
+        let err = parse(&["--viewmodel-aim"]).unwrap_err();
+        assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
     }
 
     #[test]

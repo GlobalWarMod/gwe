@@ -25,6 +25,8 @@ gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-alife = { path = "../gwe-alife" }
 gwe-items = { path = "../gwe-items" }
+# Plan 48 wave 2B: HUD weapon viewmodel rig + aim auto-centring solver.
+gwe-viewmodel = { path = "../gwe-viewmodel" }
 gwe-ui-xray = { path = "../gwe-ui-xray" }
 gwe-lua-api = { path = "../gwe-lua-api" }
 gwe-ui = { path = "../gwe-ui" }

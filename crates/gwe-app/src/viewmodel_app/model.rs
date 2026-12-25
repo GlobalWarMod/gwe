@@ -1,0 +1,230 @@
+//! Loading of a HUD weapon OGF into the data the renderer and the aim solver
+//! need (plan 48, wave 2B).
+//!
+//! The parser and the skinned-vertex decoder are the ones the NPC system
+//! already uses (`crate::npc`): `OgfFile::parse`, [`npc::collect_visual`],
+//! [`npc::decode_skinned_vertices`] and [`npc::load_ogf_texture`] — no second
+//! OGF parser. On top of the shared decoding this module builds:
+//!
+//! * the rest-pose skeleton (`gwe-anim`: `Skeleton::from_ogf` +
+//!   `LocalPose::bind`), the global bone matrices (the `BoneTable` the
+//!   `gwe-viewmodel` aim solver looks bones up in) and the skinning palette
+//!   (`compute_skin_matrices`, `global * inverse(bind)` — identical to the NPC
+//!   palettes; in the rest pose it is the identity);
+//! * the `SkinnedMesh` for `HudLayer::Weapon`;
+//! * the albedo texture: the model's own DDS when installed in the asset root,
+//!   else the procedural checker fallback (never fails the load).
+
+use std::time::Instant;
+
+use glam::Mat4;
+use gwe_anim::{compute_global_matrices, compute_skin_matrices, LocalPose, Skeleton};
+use gwe_assets::AssetRoot;
+use gwe_assets_xray::ogf::OgfFile;
+use gwe_render::scene::checker_texture_rgba8;
+use gwe_render::{SkinnedMesh, WorldTexture};
+use gwe_viewmodel::BoneTable;
+
+use super::cli::{model_virtual_path, validate_model_path};
+use crate::npc;
+
+/// Primary aim bone of a HUD weapon / scope model (`wpn_scope` in X-Ray).
+pub const SCOPE_BONE: &str = "wpn_scope";
+
+/// Fallback texture edge length when the model's own DDS is not installed.
+const FALLBACK_TEXTURE_SIZE: u32 = 64;
+
+/// Loaded HUD weapon model: skinned mesh + texture + rest-pose skeleton.
+pub struct ViewModelModel {
+    /// Normalised path relative to `gamedata/meshes`.
+    pub path: String,
+    /// Virtual asset-root path (`meshes/...`).
+    #[allow(dead_code)]
+    pub virtual_path: String,
+    /// Mesh uploaded to `HudLayer::Weapon`.
+    pub mesh: SkinnedMesh,
+    /// Rest-pose skeleton (bones + bind pose).
+    pub skeleton: Skeleton,
+    /// Rest-pose global (model-space) bone matrices for the aim solver.
+    pub bones: BoneTable,
+    /// Rest-pose skinning palette (`global * inverse(bind)`, identity in rest).
+    pub palette: Vec<Mat4>,
+    /// Scratch buffer of the current-pose global bone matrices (reused by
+    /// [`ViewModelModel::apply_pose`], no per-update allocation).
+    globals: Vec<Mat4>,
+    /// Albedo texture (model DDS or procedural checker fallback).
+    pub texture: WorldTexture,
+    /// Human-readable note about the texture source.
+    pub texture_note: String,
+    /// `true` when the model has the [`SCOPE_BONE`] bone.
+    pub has_scope_bone: bool,
+    /// Load report lines (printed once by the app at start-up).
+    pub report: Vec<String>,
+}
+
+impl ViewModelModel {
+    /// Loads `rel_path` (validated, relative to `gamedata/meshes`) from the
+    /// asset root at `root_path`.
+    ///
+    /// Errors are plain messages (missing root, missing file, parse / skeleton
+    /// failure, empty geometry) — the caller logs them and disables the
+    /// viewmodel; nothing panics.
+    pub fn load(root_path: &str, rel_path: &str) -> Result<Self, String> {
+        let rel = validate_model_path(rel_path)?;
+        let vpath = model_virtual_path(&rel);
+        let root = AssetRoot::open(root_path).map_err(|e| format!("asset root '{root_path}': {e}"))?;
+        let t_all = Instant::now();
+        let mut report = Vec::new();
+
+        // --- read + parse ---------------------------------------------------
+        let t = Instant::now();
+        let bytes = root
+            .read(&vpath)
+            .map_err(|e| format!("read {vpath}: {e}"))?;
+        let ogf = OgfFile::parse(&bytes).map_err(|e| format!("parse {vpath}: {e}"))?;
+        let parse_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // --- skeleton + rest pose ------------------------------------------
+        let t = Instant::now();
+        let skeleton =
+            Skeleton::from_ogf(&ogf).map_err(|e| format!("{vpath}: skeleton: {e}"))?;
+        let bone_count = skeleton.bone_count();
+        let pose = LocalPose::bind(&skeleton);
+        let mut globals = vec![Mat4::IDENTITY; bone_count];
+        compute_global_matrices(&skeleton, &pose, &mut globals);
+        let mut palette = vec![Mat4::IDENTITY; bone_count];
+        compute_skin_matrices(&skeleton, &pose, &mut palette);
+        let mut bones = BoneTable::new();
+        for (i, bone) in skeleton.bones().iter().enumerate() {
+            bones.push(bone.name.clone(), globals[i]);
+        }
+        let skeleton_ms = t.elapsed().as_secs_f64() * 1000.0;
+        report.push(format!(
+            "viewmodel model: {vpath} ({}) | {bone_count} bones ({:?}), bind pose rest | parse {parse_ms:.1} ms, skeleton {skeleton_ms:.1} ms",
+            ogf.header.type_name(),
+            skeleton.bind_source()
+        ));
+        for w in skeleton.warnings() {
+            report.push(format!("  skeleton warning: {w}"));
+        }
+
+        // --- geometry (root + children, shared NPC decoder) -----------------
+        let t = Instant::now();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut texture_names = Vec::new();
+        npc::collect_visual(
+            &ogf,
+            bone_count,
+            &mut vertices,
+            &mut indices,
+            &mut texture_names,
+            &mut report,
+        )?;
+        if vertices.is_empty() || indices.is_empty() {
+            return Err(format!("{vpath}: no skeleton geometry decoded"));
+        }
+        let mesh = SkinnedMesh {
+            vertices,
+            indices,
+            bone_count: bone_count as u32,
+        };
+        mesh.validate()
+            .map_err(|e| format!("{vpath}: decoded mesh: {e}"))?;
+        report.push(format!(
+            "viewmodel mesh: {} vertices, {} indices ({} triangles), {bone_count} bones | decode {:.1} ms",
+            mesh.vertices.len(),
+            mesh.indices.len(),
+            mesh.triangle_count(),
+            t.elapsed().as_secs_f64() * 1000.0
+        ));
+        if let Some(aabb) = mesh.aabb() {
+            report.push(format!(
+                "  mesh aabb: [{:.2}, {:.2}, {:.2}] .. [{:.2}, {:.2}, {:.2}]",
+                aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5]
+            ));
+        }
+        let has_scope_bone = skeleton.find_bone(SCOPE_BONE).is_some();
+        if has_scope_bone {
+            let scope = skeleton
+                .find_bone(SCOPE_BONE)
+                .map(|i| skeleton.bind_global(i).transform_point3(glam::Vec3::ZERO));
+            if let Some(p) = scope {
+                report.push(format!(
+                    "  aim bone '{SCOPE_BONE}': bind_global ({:.4}, {:.4}, {:.4})",
+                    p.x, p.y, p.z
+                ));
+            }
+        } else {
+            report.push(format!(
+                "  no '{SCOPE_BONE}' bone: aim mode keeps the hip transform (fallback)"
+            ));
+        }
+
+        // --- texture (own DDS else procedural checker) ----------------------
+        let (texture, texture_note) = match npc::load_ogf_texture(&root, &texture_names, &mut report)
+        {
+            Some((path, tex)) => (tex, format!("model texture {path}")),
+            None => {
+                let note = format!(
+                    "fallback: procedural checker {FALLBACK_TEXTURE_SIZE}x{FALLBACK_TEXTURE_SIZE} (model textures not installed: {})",
+                    texture_names.join(", ")
+                );
+                let tex = WorldTexture::rgba8(
+                    FALLBACK_TEXTURE_SIZE,
+                    FALLBACK_TEXTURE_SIZE,
+                    checker_texture_rgba8(FALLBACK_TEXTURE_SIZE),
+                );
+                (tex, note)
+            }
+        };
+        report.push(format!("  texture: {texture_note}"));
+        report.push(format!(
+            "viewmodel load done: {:.1} ms total (CPU)",
+            t_all.elapsed().as_secs_f64() * 1000.0
+        ));
+        Ok(Self {
+            path: rel,
+            virtual_path: vpath,
+            mesh,
+            skeleton,
+            bones,
+            palette,
+            globals,
+            texture,
+            texture_note,
+            has_scope_bone,
+            report,
+        })
+    }
+
+    /// Recomputes the **current-pose** bone table (`bones`) and skinning
+    /// palette (`palette`) from `pose` (the local transforms of the skeleton
+    /// in this frame).
+    ///
+    /// This is the pose-update hook the aim solver and the HUD instance read:
+    /// the aim offset is always solved from the bone matrices of the current
+    /// pose (`model.bones`), never from a stored idle/rest constant, and the
+    /// uploaded palette is the current-pose skinning (`global * inverse(bind)`).
+    /// Callers bump the pose revision so the [`gwe_viewmodel::AimCache`] key
+    /// changes and the offset is re-solved for the new pose.
+    ///
+    /// Reuses the scratch buffers: steady-state pose updates allocate nothing.
+    pub fn apply_pose(&mut self, pose: &LocalPose) -> Result<(), String> {
+        let n = self.skeleton.bone_count();
+        if pose.bones.len() != n {
+            return Err(format!(
+                "pose has {} bones, the skeleton has {n}",
+                pose.bones.len()
+            ));
+        }
+        self.globals.resize(n, Mat4::IDENTITY);
+        compute_global_matrices(&self.skeleton, pose, &mut self.globals);
+        self.palette.resize(n, Mat4::IDENTITY);
+        compute_skin_matrices(&self.skeleton, pose, &mut self.palette);
+        for (i, bone) in self.skeleton.bones().iter().enumerate() {
+            self.bones.push(bone.name.clone(), self.globals[i]);
+        }
+        Ok(())
+    }
+}

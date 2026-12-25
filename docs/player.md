@@ -344,6 +344,140 @@ jump .. eye .. capsule ...` (`PlayerController::summary_line`), плюс пер�
   замедления нет; глубина — по высоте треугольника-поверхности, поэтому у берега
   фактор ступенчатый по клеткам (скорость сглаживается ускорением); плавания,
   ныряния и урона от воды нет.
-- В `--play` нет оружия/боя игрока, нет лок-анимации вида от первого лица (HUD и
-  диалоги — только при `--ui-hud` / `--dialog`, см. [gameplay.md](gameplay.md)).
+- В `--play` нет боя/оружия как игровой механики (урона, патронов, перезарядки):
+  HUD-вьюмодель оружия рисуется только по флагу `--viewmodel` (см. §12), рук и
+  анимаций вьюмодели пока нет; HUD и диалоги — только при `--ui-hud` / `--dialog`,
+  см. [gameplay.md](gameplay.md).
 - Шаг физики идёт только в окне с захваченным курсором; в `--headless` игрока нет.
+
+## 12. Вьюмодель оружия (`--viewmodel`, план 48 волна 2B)
+
+HUD-вьюмодель оружия в первом лице и автоцентрирование прицела. **По умолчанию
+выключено** — без флага приложение не открывает ассеты, не создаёт
+`ViewModelApp` и ни разу не вызывает HUD-API рендера (`HudLayer::Weapon` пуст:
+0 draw call, 0 записей uniform, кадр бит-в-бит как раньше).
+
+**Файлы:** `crates/gwe-app/src/viewmodel_app/mod.rs` (риг, прицел, апдейт кадра,
+кэш), `model.rs` (загрузка OGF → `SkinnedMesh` + скелет rest-позы + палитра +
+текстура), `cli.rs` (валидация пути `--viewmodel`), `tests.rs`; проводка —
+`crates/gwe-app/src/main.rs` (`Config::viewmodel`, `--viewmodel`,
+`--viewmodel-aim`, `attach_viewmodel`, вызов `ViewModelApp::update` в обоих
+циклах рендера — окно и `--headless` — после обновления камер и до
+`renderer.frame`), `crates/gwe-app/src/npc.rs` (`collect_visual` /
+`load_ogf_texture` стали `pub(crate)` — парсер OGF не дублируется),
+зависимость `gwe-viewmodel` в `crates/gwe-app/Cargo.toml`.
+
+### Флаги
+
+| Флаг | Что делает |
+|---|---|
+| `--viewmodel <ogf>` | путь к HUD-модели **относительно `gamedata/meshes`** (например `dynamics/weapons/wpn_9a91/wpn_9a91.ogf` или `dynamics/weapons/wpn_bas/wpn_ak74u_isg/wpn_ak74u_isg_aimpoint_hud.ogf`). Валидация до открытия ассетов: только относительный путь, без `..`/`.`/скрытых компонент, без диска/ведущего слэша/пробелов, расширение `.ogf` (регистр не важен), `\` нормализуется в `/`. Ошибка загрузки (нет корня/файла, битый OGF, нет геометрии) — строка в лог/stdout `viewmodel: disabled (...)` и приложение работает дальше без вьюмодели, без паники. |
+| `--viewmodel-aim` | принудительный режим прицеливания (детерминированные скриншоты): бленд сразу `1.0` (снап). Требует `--viewmodel`. Без флага прицел включается действием `Aim` (RMB, `gwe-input`) в `--play` с плавным переходом hip↔aim (`AimBlend`, 8/с). В `--headless` ввода нет — прицел только через `--viewmodel-aim`. |
+
+### Что и как рисуется
+
+- Модель грузится существующим декодером NPC (`OgfFile::parse` +
+  `collect_visual` + `decode_skinned_vertices` + `load_ogf_texture`), скелет —
+  `gwe-anim::Skeleton::from_ogf`, rest-поза `LocalPose::bind`; палитра костей —
+  `compute_skin_matrices` (`global * inverse(bind)`, как у NPC; в rest-позе —
+  единичная). Своя DDS-текстура модели берётся из корня, если установлена, иначе
+  процедурный чекер 64×64 (загрузка не падает).
+- Один раз на рендерер/смену модели: `Renderer::set_hud_skinned_mesh(HudLayer::Weapon,
+  &mesh, &tex)`; каждый кадр при включённой вьюмодели —
+  `Renderer::set_hud_skinned_instance(HudLayer::Weapon, &SkinnedInstance { model,
+  tint: [1,1,1,1], skin: palette })` до `renderer.frame(...)`. Скрытая модель
+  (`ViewModelApp::set_visible(false)` / `hide`) вызывает
+  `clear_hud_skinned_instance` (меш остаётся загруженным).
+- Рисуется **существующим пайплайном** `HudLayer::Weapon` (`skinned.wgsl` /
+  `skin_pipeline`, `hud_skinned.rs`): те же material-биндинги, CSM-атлас
+  (receiver), ambient/погода/туман; только вид `Primary`, после обычных
+  skinned-объектов и до прозрачных материалов, обычный depth-тест/запись. Вторых
+  шейдеров, карт теней и shadow-проходов нет (вьюмодель по умолчанию
+  receiver-only).
+- Размещение — **world-space у камеры игрока**: `model = camera_world * rig_local`
+  (`RIG_OFFSET = (0.14, -0.14, -0.42)` м в кадре камеры `+X` вправо/`+Y` вверх/
+  `-Z` вперёд; `RIG_ROTATION_HPB_DEG = (180, 0, 0)` — половина оборота heading
+  переводит `+Z` модели вперёд по взгляду). На 16:9 оружие занимает нижний правый
+  угол (~6 % пикселей кадра), экран не перекрывает. `HudCamera` строится из
+  реальной камеры вида `Primary` (`Camera`: позиция/target/up, `fov_y`, аспект
+  `primary_size()`); `camera_world` — обратная к `look_at` (совпадение NDC с
+  `Camera::view_proj` проверено тестом).
+
+### Прицеливание и центр экрана (NDC 0,0)
+
+- Оффсет **всегда считается от текущей позы** через
+  `gwe_viewmodel::aim_offset_to_center`: на вход идут `ViewModelRig` (item_root +
+  коррекция), `ScopeMount` (кость `wpn_scope`, `addon_item_pos` = identity —
+  монолитная HUD-модель) и **реальные матрицы костей этой позы**
+  (`ViewModelModel::bones`, модель-пространство). Никаких скрытых дублей
+  HUD-моделей (`model_2`/`model_3`) и никакой «idle-константы» оффсета: поза
+  обновляется `ViewModelApp::set_pose(&LocalPose)` (пересчёт `bones` + палитры
+  скиннинга), которая поднимает ревизию позы; ревизия входит в ключ
+  `AimKey`/`AimCache`, поэтому при обновлении позы или анимации в будущем оффсет
+  автоматически пересчитывается (кэш инвалидируется). Сейчас поза — rest, но
+  логика уже pose-agnostic (тест `aim_offset_is_solved_from_the_current_pose`
+  двигает кость `wpn_scope`, проверяет смену оффсета, NDC ≤ 1e-4 и возврат к rest
+  через `reset_pose`).
+- Решённый cam-base оффсет применяется к model-матрице HUD-слоя:
+  `applied_item_root` = `T(camera_rot * R * offset) * item_root`
+  (`offset_world_delta` в мире). При `--viewmodel-aim` / удержании `Aim` кость
+  `wpn_scope` проецируется ровно в NDC `(0, 0)` на глубине `target_depth = 0.5` м
+  (`AimParams::for_mount`: `RotationMode::Exact`, `aim_z_rot = 0`); остаток
+  ≤ 1e-4 (на реальной `wpn_ak74u_isg_aimpoint_hud.ogf`: до прицела NDC
+  `(+0.2938, -0.1736)` → после `(0, 0)`, лог `viewmodel aim: solved`).
+- Фолбэк: у модели нет кости `wpn_scope` (или камера/цепочка невалидны) —
+  статус `MissingBone`/`BehindCamera`/…, модель остаётся на hip-трансформе без
+  смещения, один `warn` в лог; паники и `NaN` нет.
+- Кэш: `AimCache::get_or_solve` по `AimKey` (ревизия позы, ревизия маунта,
+  мировая матрица камеры, FOV, аспект, `target_depth`/`depth_scale`/`blend`/
+  `rotation_mode`/`laser_trim`). При **не-прицеливании** (и когда бленд вернулся
+  в 0) солвер, обратная матрица камеры и ключ кэша не считаются вообще — только
+  одно матричное умножение `camera_world * rig_local`; аллокаций в кадре нет
+  (палитра и буферы подготовлены заранее, поза обновляется событийно).
+
+### Замеры (окно 1280×720, factory, `--play`, `--no-vsync --no-audio --fixed-time 0`, 3600 кадров, debug-сборка `gwe.exe` с `[profile.dev] opt-level=1/2`)
+
+| Конфигурация | FPS (wall) | frame CPU avg | GPU Primary Scene avg | draw calls | WS steady avg | private steady avg |
+|---|---|---|---|---|---|---|
+| без `--viewmodel` (2 прогона) | 498.0 / 495.7 | 1.046 / 1.052 мс | 0.2984 / 0.2985 мс | 1812 | 759.4 / 765.1 МБ | 1513.8 / 1523.2 МБ |
+| `--viewmodel wpn_ak74u_isg_aimpoint_hud.ogf` (2 прогона) | 494.9 / 494.3 | 1.056 / 1.061 мс | 0.3088 / 0.3079 мс | 1813 (+1) | 767.0 / 766.6 МБ | 1736.7 / 1723.8 МБ |
+| `--viewmodel ... --viewmodel-aim` (1 прогон, 1200 кадров) | 482.6 (окна 475–509) | 1.04–1.07 мс | 0.2980 мс | 1813 (+1) | ~759 МБ | ~2643 МБ peak |
+
+- **Цена включённой вьюмодели**: ровно +1 draw call в `Primary Scene` (47 754
+  треугольника, 46 466 вершин), +~0.01 мс GPU на кадр (+3.5 %) и +~0.01 мс CPU
+  кадра (обновление одного инстанса: 80 Б uniform + 14 матриц палитры = 896 Б
+  `write_buffer`), FPS в пределах шума ±1 %. Просадки нет; разница FPS между
+  прогонами (498 vs 494) — обычный разброс uncapped-кадра без vsync.
+- **Память**: рабочее множество практически не меняется (в пределах ±8 МБ шума);
+  private commit +~210 МБ стабильно — это новые GPU-ресурсы слоя (vertex 3.0 МБ,
+  index 0.57 МБ, палитра, RGBA8-текстура 1024² после декода DDS ~4 МБ) и
+  крупные блоки-хепы аллокатора D3D12/wgpu под них (resident-страницы не растут).
+  CPU-данные модели (меш 3 МБ + индексы + OGF 3 МБ + текстура) ~10–15 МБ,
+  загружаются один раз (load ~10–12 мс CPU на `wpn_ak74u_isg_aimpoint_hud.ogf`).
+- **Нулевая цена без флага**: подтверждена кодом (`from_cli` возвращает `None`
+  до открытия `AssetRoot`, в циклах `if let Some(vm)` не выполняет ни одного
+  вызова HUD-API) и замерами: draw calls 1812 без слота, GPU/CPU идентичны в
+  пределах шума, `hud_skinned_stats(HudLayer::Weapon) == None`.
+
+### Скриншоты и ограничения
+
+Реальные прогоны (скриншоты сохраняются через `--screenshot`): factory hip/aim,
+labx8 hip/aim, labx8 с `wpn_9a91.ogf` (aim) — оружие видно в нижнем правом углу
+в hip и с центрированным `wpn_scope` в aim; центрирование подтверждено логом
+`viewmodel aim: solved — ndc (...) -> (0,0)` и независимой проверкой проекции в
+тестах.
+
+Ограничения волны 2B:
+
+- один инстанс (единственный слот `HudLayer::Weapon`), одна модель; смена
+  модели — перезагрузка приложения (API `attach`/`detach` готов к смене);
+- нет анимаций рук/перезарядки/idle: поза — rest; хук `set_pose` и палитра
+  готовы к подаче `LocalPose` из `gwe-anim` без изменения логики прицела;
+- нет alpha-test/скинов (непрозрачный skinned-пайплайн, `cast_shadow = false`,
+  только receiver);
+- нет чтения HUD-профилей (`hud_transform`, `ancor_*`, `hands_offset`) и
+  отдельных моделей рук/аддонов: параметры рига — константы `RIG_OFFSET` /
+  `RIG_ROTATION_HPB_DEG`, `addon_item_pos` — identity;
+- в `--play` прицеливание — только удержание `Aim` (RMB); прицела/зума/ЛЦУ
+  (`wpn_scope_2`, `dot`, `LaserTrim`) в приложении пока нет — солвер их
+  поддерживает, но `AimSlot` фиксирован на `Primary`.

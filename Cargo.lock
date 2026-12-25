@@ -1352,6 +1352,7 @@ dependencies = [
  "gwe-sound",
  "gwe-ui",
  "gwe-ui-xray",
+ "gwe-viewmodel",
  "gwe-world",
  "log",
  "png",
