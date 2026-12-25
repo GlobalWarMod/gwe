@@ -19,7 +19,7 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 | `gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events` | предметы, инвентарь и кошелёк, состояние игрока, экипировка, именованные события | `gameplay/{items,inventory,actor,equipment,events}.rs` | «`gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events`» |
 | `gwe.classes` | классы X-Ray, диспетчер, фабрика объектов | `classes/{prelude,natives,mod}.rs` | «`gwe.classes`» |
 | `gwe.logic`, `gwe.ai` | схемы поведения, селекторы и правила | `logic/mod.rs` | «`gwe.logic`, `gwe.ai`» |
-| `gwe.alife` | сводка офлайн-мира | `crates/gwe-headless/src/lua_bridge.rs` | «`gwe.alife`» |
+| `gwe.alife` | сводка офлайн-мира | `crates/gwe-sim/src/lua_bridge.rs` | «`gwe.alife`» |
 | `gwe.trade` | торговцы, цены, сделки | `trade/mod.rs` | «`gwe.trade`» |
 | `gwe.dialogs` | диалоги, info-флаги, хуки | `dialogs/mod.rs` | «`gwe.dialogs`» |
 | `gwe.cvars` | настройки движка (CVars) | `cvars.rs` | «`gwe.cvars`» |

@@ -18,7 +18,7 @@ Cross-check against the sources: which tables and globals are actually registere
 | `gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events` | items, inventory and wallet, player state, equipment, named events | `gameplay/{items,inventory,actor,equipment,events}.rs` | "`gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events`" |
 | `gwe.classes` | X-Ray classes, dispatcher, object factory | `classes/{prelude,natives,mod}.rs` | "`gwe.classes`" |
 | `gwe.logic`, `gwe.ai` | NPC schemes, selectors and rules | `logic/mod.rs` | "`gwe.logic`, `gwe.ai`" |
-| `gwe.alife` | offline world summary | `crates/gwe-headless/src/lua_bridge.rs` | "`gwe.alife`" |
+| `gwe.alife` | offline world summary | `crates/gwe-sim/src/lua_bridge.rs` | "`gwe.alife`" |
 | `gwe.trade` | traders, prices, deals | `trade/mod.rs` | "`gwe.trade`" |
 | `gwe.dialogs` | dialogs, info flags, hooks | `dialogs/mod.rs` | "`gwe.dialogs`" |
 | `gwe.cvars` | engine settings (CVars) | `cvars.rs` | "`gwe.cvars`" |
