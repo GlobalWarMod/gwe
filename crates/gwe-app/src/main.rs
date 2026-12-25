@@ -49,9 +49,9 @@ use gwe_assets_xray::{dds_cube_atlas, DdsCubeAtlas};
 use gwe_render::{
     animate_default_views, animate_views, effective_profile, resolve_clouds, CloudMode,
     CloudOverrides, CloudPreset, CloudProfileKind, CloudProfiles, CloudQuality, CloudSettings,
-    RainSettings, RenderPreset, Renderer, RendererConfig, ShadowSettings, SkySettings,
-    SkyTextures, TonemapMode, TonemapSettings, ViewFocus, ViewId, WaterMode, Weather,
-    WorldTexture, WorldTextureFormat,
+    RainSettings, RenderPreset, Renderer, RendererConfig, ShadowSettings, SkySettings, SkyTextures,
+    ThunderboltSettings, TonemapMode, TonemapSettings, ViewFocus, ViewId, WaterMode, Weather,
+    WeatherDay, WeatherFxMode, WeatherFxSettings, WorldTexture, WorldTextureFormat,
 };
 use gwe_rhi as rhi;
 use gwe_rhi::{Capabilities, Device, DeviceDesc, RhiError, RhiInstance, TextureData};
@@ -198,6 +198,16 @@ struct Config {
     /// Hour section of the weather file (`--weather-hour HH`, 0..=23; default
     /// 12 = the noon `*_12` section).
     weather_hour: u8,
+    /// Weather effects v2 mode (`--weather-fx low|high` / `r_weather_fx`):
+    /// `low` (default) = off, `high` = lightning + lens flares.
+    weather_fx: WeatherFxMode,
+    /// Lightning bolts + flash (`--no-lightning` / `r_lightning`).
+    lightning: bool,
+    /// Sun / moon lens flares (`--no-flares` / `r_flares`).
+    flares: bool,
+    /// Hourly weather cycle (`--weather-cycle <seconds per game day>`,
+    /// 0 = off: frozen at `--weather-hour`).
+    weather_cycle: f32,
     /// Cloud layer of the weather (`--no-clouds` disables it; A/B).
     clouds: bool,
     /// Cloud system overrides (`--clouds <mode>`, `--cloud-density`,
@@ -318,6 +328,10 @@ impl Default for Config {
             sky: true,
             weather: None,
             weather_hour: 12,
+            weather_fx: WeatherFxMode::Low,
+            lightning: true,
+            flares: true,
+            weather_cycle: 0.0,
             clouds: true,
             cloud_overrides: CloudOverrides::default(),
             water: true,
@@ -365,7 +379,7 @@ fn print_help() {
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
-    println!("  --npcs N             animated skinned NPC instances, 0 = none (default 6)");
+    println!("  --npcs N             decorative animated skinned NPCs in front of the player (default 6, 0 = none); no physics/collisions — simulated NPCs are --sim --sim-agents N");
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --free-cam           inspection camera: WASD move, Space/Ctrl up/down, mouse look, Shift x4, wheel speed, Esc release (start pose: --camera or the default camera)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
@@ -412,6 +426,10 @@ fn print_help() {
     println!("  --no-sky             disable the procedural sky pass");
     println!("  --weather <name>     weather file gamedata/configs/weathers/<name>.ltx (e.g. weather_default_clear)");
     println!("  --weather-hour HH    hour section of the weather file (0..=23, default 12 = noon `*_12`)");
+    println!("  --weather-fx <low|high>  weather effects v2: low = off (default), high = lightning bolts + sky/fog flash + sun/moon lens flares");
+    println!("  --no-lightning       disable the lightning in --weather-fx high (`r_lightning 0`)");
+    println!("  --no-flares          disable the lens flares in --weather-fx high (`r_flares 0`)");
+    println!("  --weather-cycle S    resample the weather file's 24 hour sections at S seconds per game day (0 = frozen at --weather-hour)");
     println!("  --no-clouds          no cloud layer at all (same as `--clouds off`; default on)");
     println!("  --clouds <mode>      cloud system: auto = follow the weather profile (default), off = no clouds (zero cost),");
     println!("                       legacy = the previous `sky_oblaka` two-layer look, cirrus|altocumulus|cumulus|stratus|nimbus|storm =");
@@ -941,6 +959,27 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 }
                 cfg.weather_hour = h as u8;
             }
+            "--weather-fx" => {
+                let value = next("--weather-fx")?;
+                cfg.weather_fx = WeatherFxMode::parse(&value)
+                    .ok_or_else(|| format!("bad --weather-fx: {value} (expected low|high)"))?;
+            }
+            "--lightning" => cfg.lightning = true,
+            "--no-lightning" => cfg.lightning = false,
+            "--flares" => cfg.flares = true,
+            "--no-flares" => cfg.flares = false,
+            "--weather-cycle" => {
+                let value = next("--weather-cycle")?;
+                let s: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --weather-cycle: {e}"))?;
+                if !s.is_finite() || s < 0.0 {
+                    return Err(format!(
+                        "bad --weather-cycle: {value} (expected seconds per game day >= 0)"
+                    ));
+                }
+                cfg.weather_cycle = s;
+            }
             "--clouds" => cfg.clouds = true,
             "--no-clouds" => cfg.clouds = false,
             "--clouds-mode" => {
@@ -1381,6 +1420,8 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         ..RainSettings::default()
     };
     let mut weather: Option<Weather> = None;
+    let mut base_env = renderer.environment();
+    let mut cycle_day: Option<WeatherDay> = None;
     if let Some(name) = &cfg.weather {
         let path = weather_path(&cfg.root, name);
         match std::fs::read(&path) {
@@ -1400,7 +1441,9 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
                             wind_velocity: w.wind_velocity,
                             wind_direction: w.wind_direction,
                         };
-                        let mut env = renderer.environment();
+                        let base = renderer.environment();
+                        base_env = base;
+                        let mut env = base;
                         w.apply_to_environment(&mut env);
                         renderer.set_water_intensity(w.water_intensity);
                         renderer.set_environment(env);
@@ -1426,6 +1469,9 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
                             env.fog_color,
                             env.fog_density
                         );
+                        if cfg.weather_cycle > 0.0 {
+                            cycle_day = WeatherDay::parse(name, &text);
+                        }
                         weather = Some(w);
                     }
                     None => log::warn!(
@@ -1444,8 +1490,55 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
     }
     renderer.set_sky(sky);
     renderer.set_rain(rain);
-    renderer.set_sky(sky);
-    renderer.set_rain(rain);
+    // Weather effects v2 (`--weather-fx low|high`): the `thunderbolt.ltx`
+    // parameters + the weather `bolt_period` / `bolt_duration` / `flares`
+    // keys + the named `flares.ltx` section. `low` (default) = no FX at all.
+    let fx_dir = Path::new(&cfg.root)
+        .join("gamedata")
+        .join("configs")
+        .join("weathers");
+    let thunderbolt = std::fs::read_to_string(fx_dir.join("thunderbolt.ltx"))
+        .map(|t| ThunderboltSettings::parse_ltx(&t))
+        .unwrap_or_default();
+    let flares_ltx = std::fs::read_to_string(fx_dir.join("flares.ltx")).ok();
+    let fx = WeatherFxSettings {
+        mode: cfg.weather_fx,
+        lightning: cfg.lightning,
+        flares: cfg.flares,
+        thunderbolt,
+        ..WeatherFxSettings::default()
+    }
+    .with_weather(weather.as_ref(), flares_ltx.as_deref());
+    log::info!(
+        "weather fx: mode {}, lightning {}, flares {}, bolt period {:.2} s / duration {:.2} s, far_plane {:.0} m, flare '{}'",
+        fx.mode.as_str(),
+        if fx.lightning_enabled() { "on" } else { "off" },
+        if fx.flares_enabled() { "on" } else { "off" },
+        fx.bolt_period,
+        fx.bolt_duration,
+        fx.far_plane,
+        fx.flare.as_ref().map_or("-", |f| f.section.as_str())
+    );
+    renderer.set_weather_fx(fx);
+    // Hourly weather cycle (`--weather-cycle <seconds per game day>`): the
+    // renderer resamples `WeatherDay` at the animation clock every frame.
+    if let (Some(day), true) = (cycle_day, cfg.weather_cycle > 0.0) {
+        log::info!(
+            "weather cycle: '{}' sampled at {:.1} s per game day",
+            day.name,
+            cfg.weather_cycle
+        );
+        renderer.set_weather_cycle(
+            Some(day),
+            cfg.weather_cycle,
+            base_env,
+            cfg.sky,
+            cfg.clouds,
+            cfg.rain,
+        );
+    } else {
+        renderer.set_weather_cycle(None, 0.0, base_env, cfg.sky, cfg.clouds, cfg.rain);
+    }
     match AssetRoot::open(&cfg.root) {
         Ok(root) => apply_weather_textures(renderer, &root, weather.as_ref(), cfg),
         Err(e) => log::warn!(
@@ -4861,6 +4954,72 @@ mod tests {
         assert!(parse(&["--weather-hour", "-1"]).is_err(), "negative hour rejected");
         assert!(parse(&["--weather-hour", "noon"]).is_err(), "non-numeric hour rejected");
         assert!(parse(&["--weather-hour"]).is_err(), "missing hour rejected");
+    }
+
+    #[test]
+    fn wave23_weather_fx_flags_and_cvars_parse() {
+        let c = parse(&[]).expect("defaults");
+        assert_eq!(c.weather_fx, WeatherFxMode::Low, "low = off by default");
+        assert!(c.lightning && c.flares);
+        assert_eq!(c.weather_cycle, 0.0, "weather cycle off by default");
+        let c = parse(&["--weather-fx", "high"]).expect("high");
+        assert_eq!(c.weather_fx, WeatherFxMode::High);
+        let c = parse(&["--weather-fx", "high", "--no-lightning", "--no-flares"]).expect("toggles");
+        assert_eq!(c.weather_fx, WeatherFxMode::High);
+        assert!(!c.lightning && !c.flares);
+        let c = parse(&["--weather-cycle", "600"]).expect("cycle");
+        assert_eq!(c.weather_cycle, 600.0);
+        assert_eq!(
+            parse(&["--weather-cycle", "0"]).expect("cycle 0").weather_cycle,
+            0.0
+        );
+        assert!(parse(&["--weather-fx", "ultra"]).is_err(), "bad mode rejected");
+        assert!(parse(&["--weather-fx"]).is_err(), "missing mode rejected");
+        assert!(parse(&["--weather-cycle", "-5"]).is_err(), "negative period rejected");
+        assert!(parse(&["--weather-cycle", "fast"]).is_err(), "junk period rejected");
+        // CLI → cvar mapping (`--weather-fx high --no-lightning --no-flares`).
+        let normalized = normalize_args(
+            [
+                "--weather-fx",
+                "high",
+                "--no-lightning",
+                "--no-flares",
+                "--weather-cycle",
+                "600",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        );
+        let cli = cvars_app::cli_cvars_from_args(&normalized).expect("map cli");
+        let cvars = cvars_app::new_registry();
+        cvars_app::apply_cli(&mut cvars_app::lock(&cvars), &cli, &[]).expect("apply cli");
+        {
+            let reg = cvars_app::lock(&cvars);
+            assert_eq!(reg.get_enum("r_weather_fx"), Some("high"));
+            assert_eq!(reg.get_bool("r_lightning"), Some(false));
+            assert_eq!(reg.get_bool("r_flares"), Some(false));
+        }
+        let mut cfg = parse(&[
+            "--weather-fx",
+            "high",
+            "--no-lightning",
+            "--no-flares",
+            "--weather-cycle",
+            "600",
+        ])
+        .expect("flags");
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+        assert_eq!(cfg.weather_fx, WeatherFxMode::High);
+        assert!(!cfg.lightning && !cfg.flares);
+        assert_eq!(cfg.weather_cycle, 600.0, "non-cvar flag survives the cvar sync");
+        // Runtime change of an archived weather-FX cvar is persisted.
+        let fresh = cvars_app::new_registry();
+        cvars_app::lock(&fresh)
+            .set("r_lightning", "0")
+            .expect("runtime set");
+        let text = cvars_app::runtime_archive_text(&cvars_app::lock(&fresh)).unwrap_or_default();
+        assert!(text.contains("r_lightning = 0"), "{text}");
     }
 
     #[test]

@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (71)
+## 2. Таблица cvar'ов (74)
 
 ### Рендер (`r_*`)
 
@@ -73,6 +73,9 @@
 | `r_clouds_quality` | high | enum low\|high | `--clouds-quality` | рантайм |
 | `r_weather` | "" | string 64 | `--weather` | рантайм: перезагрузка `weathers/<name>.ltx` (небо/туман/текстуры) |
 | `r_weather_hour` | 12 | int 0..23 | `--weather-hour` | рантайм |
+| `r_weather_fx` | low | enum low\|high | `--weather-fx <low\|high>` | рантайм: `apply_sky_options` → `Renderer::set_weather_fx` (погодные эффекты v2: молнии + флейры; `low` = выкл, 0 стоимости) |
+| `r_lightning` | 1 | bool | `--lightning` / `--no-lightning` | рантайм (молнии и вспышка неба/тумана в `--weather-fx high`) |
+| `r_flares` | 1 | bool | `--flares` / `--no-flares` | рантайм (солнечные/лунные флейры в `--weather-fx high`) |
 | `r_fixed_time` | -1 | float -1..100000 | `--fixed-time` | рантайм: заморозка часов анимации (−1 = выкл) |
 | `r_view_far` | 250 | float 10..5000 | `--view-far` | рантайм: дальняя плоскость камер (дефолт не навязывается: у `--play` свои 700 м) |
 | `r_cull` | 1 | bool | `--no-cull` | только старт (режим куллинга) |
@@ -134,6 +137,7 @@
 `--root`, `--level`, `--frames`, `--width`, `--height`, `--screenshot`,
 `--headless`, `--free-cam`, `--camera`, `--dialog`, `--dialog-profile`,
 `--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
+`--weather-cycle`,
 `--report-shaders`, `--metrics-out`, `--log-level`, `--shader-cache-clear`,
 `--exec`, `--cvar`, `--help`.
 
@@ -150,10 +154,11 @@
 - `--resolution <WxH>` — разрешение окна/рендера (алиас `r_resolution`, 320..7680 × 240..4320); `--width`/`--height` побеждают его.
 - `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
 - `--sync-shaders-force` / `--force-sync-shaders` — разработка: перезаписать устаревшие `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (по умолчанию существующие копии не перезаписываются, чтобы не терять правки мода); без cvar'а.
+- `--weather-fx <low|high>`, `--lightning`/`--no-lightning`, `--flares`/`--no-flares` — погодные эффекты v2 (cvar'ы `r_weather_fx`, `r_lightning`, `r_flares`: молнии + вспышка неба/тумана, солнечные/лунные флейры; `low` — выключено).
 
 Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
 `--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,
-`--weather-hour`, `--clouds <mode>` (→ `r_clouds_mode`, включает `r_clouds=1`
+`--weather-hour`, `--weather-fx <low|high>`, `--clouds <mode>` (→ `r_clouds_mode`, включает `r_clouds=1`
 кроме `off`), `--cloud-density`, `--cloud-opacity`, `--cloud-shadow`
 (→ `r_cloud_shadow` + `r_cloud_shadow_strength`), `--cloud-speed`,
 `--cloud-scale`, `--clouds-quality`, `--water <mode>` / `--water-quality`
@@ -167,6 +172,7 @@
 Маппинг переключателя: `--no-vsync`, `--shadows`, `--hdr`/`--no-hdr`,
 `--deferred`/`--no-deferred`, `--no-pbr`, `--sky`/`--no-sky`,
 `--clouds`/`--no-clouds`, `--water`/`--no-water`, `--rain`/`--no-rain`,
+`--lightning`/`--no-lightning`, `--flares`/`--no-flares`,
 `--no-details`, `--no-cull`, `--no-portal-cull`, `--cull-stats`,
 `--no-statics`, `--draw-colliders`, `--sync-shaders`/`--no-sync-shaders`,
 `--play`, `--sim`, `--combat`, `--test-scene`, `--no-audio`, `--ui-hud`,
@@ -182,8 +188,9 @@
 - рендер: `set_tonemap` (`r_exposure`, `r_tonemap`), `set_shadows`
   (`r_shadow*`), `set_deferred`, `set_water`, `set_water_mode`,
   `apply_sky_options` (`r_sky`, `r_rain`, `r_weather`, `r_weather_hour`,
-  `r_cloud*`, `r_clouds_quality`) — перезагрузка файла погоды, текстуры
-  неба/облаков/воды/дождя и настройки облаков;
+  `r_cloud*`, `r_clouds_quality`, `r_weather_fx`, `r_lightning`, `r_flares`) — перезагрузка
+  файла погоды, текстур неба/облаков/воды/дождя, настроек облаков и погодных эффектов v2
+  (`--weather-fx`: молнии/флейры; `--weather-cycle` — флаг без cvar'а, только старт);
 - детали: радиус/масштаб (`DetailsSystem::apply_live_options`);
 - портальный куллинг: `CullContext::set_portal_culling`;
 - профилировщик: `gwe_profiler::set_mode`;

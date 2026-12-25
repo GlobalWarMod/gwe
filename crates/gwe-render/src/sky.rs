@@ -240,9 +240,18 @@ pub struct Weather {
     pub wind_direction: f32,
     /// `water_intensity` (default `1.0`): absorption scale of the `high`
     /// water shader (missing key keeps the default).
+    /// `water_intensity` (default `1.0`): absorption scale of the `high`
+    /// water shader (missing key keeps the default).
     pub water_intensity: f32,
+    /// `flares` key: `flares.ltx` section (`flares_default`, `flares_moon`,
+    /// `flares_sun_rise`, ...); empty when the weather has no flare.
+    pub flares: String,
+    /// `bolt_period` in seconds (mean interval between lightning flashes;
+    /// `0` = the weather has no lightning).
+    pub bolt_period: f32,
+    /// `bolt_duration` in seconds (how long a lightning flash lasts).
+    pub bolt_duration: f32,
 }
-
 /// Parses an X-Ray float (`1`, `0.5`, `5.f`) and returns `None` for junk.
 fn parse_f32(text: &str) -> Option<f32> {
     let t = text.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -426,6 +435,9 @@ impl Weather {
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(0.0, 4.0))
                 .unwrap_or(1.0),
+            flares: get("flares").map(str::trim).unwrap_or("").to_string(),
+            bolt_period: clean(get("bolt_period").and_then(parse_f32)),
+            bolt_duration: clean(get("bolt_duration").and_then(parse_f32)),
         })
     }
 
@@ -516,6 +528,135 @@ impl Weather {
         }
     }
 }
+/// Linear interpolation of two scalars.
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Linear interpolation of two RGB colours.
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], t),
+        lerp_f32(a[1], b[1], t),
+        lerp_f32(a[2], b[2], t),
+    ]
+}
+
+/// Shortest-arc interpolation of two angles in degrees (azimuth wrap).
+fn lerp_deg(a: f32, b: f32, t: f32) -> f32 {
+    let d = (b - a + 180.0).rem_euclid(360.0) - 180.0;
+    let r = (a + d * t).rem_euclid(360.0);
+    if r > 180.0 {
+        r - 360.0
+    } else {
+        r
+    }
+}
+
+/// Per-hour weather of one `weathers/<name>.ltx`: the 24 sections
+/// `_00.._23` sampled at a fractional hour (`--weather-cycle`). The numeric
+/// keys are interpolated linearly, the texture / name keys follow the lower
+/// hour (`t < 0.5`) or the upper one.
+#[derive(Clone, Debug)]
+pub struct WeatherDay {
+    /// Weather file name (without `.ltx`).
+    pub name: String,
+    /// The 24 hourly samples (`None` when the file has no weather keys).
+    pub hours: [Option<Weather>; 24],
+}
+
+impl WeatherDay {
+    /// Parses every hour section (`_00.._23`) of `text`; `None` when no hour
+    /// yields a usable weather section.
+    pub fn parse(name: &str, text: &str) -> Option<Self> {
+        let hours: [Option<Weather>; 24] =
+            std::array::from_fn(|h| Weather::parse_at_hour(name, text, h as u8));
+        let any = hours.iter().any(Option::is_some);
+        any.then(|| Self {
+            name: name.to_string(),
+            hours,
+        })
+    }
+
+    /// Weather at `hour` (`0..24`, fractional; wraps at midnight): linear
+    /// interpolation between the two adjacent hour samples.
+    pub fn at(&self, hour: f32) -> Option<Weather> {
+        let h = if hour.is_finite() {
+            hour.rem_euclid(24.0)
+        } else {
+            0.0
+        };
+        let i = (h.floor() as usize) % 24;
+        let j = (i + 1) % 24;
+        let t = h - h.floor();
+        match (self.hours[i].as_ref(), self.hours[j].as_ref()) {
+            (Some(a), Some(b)) => Some(Weather::lerp(a, b, t)),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+impl Weather {
+    /// Linear interpolation of two hourly weather samples (`t` in `0..=1`):
+    /// colours / densities / wind / `sun_dir` (azimuth shortest arc) blend
+    /// smoothly; the sky / clouds textures and `section` follow the nearer
+    /// hour.
+    pub fn lerp(a: &Weather, b: &Weather, t: f32) -> Weather {
+        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let from_b = t >= 0.5;
+        let hemi = |k: usize| lerp_f32(a.hemi_color[k], b.hemi_color[k], t);
+        Weather {
+            name: a.name.clone(),
+            section: if from_b {
+                b.section.clone()
+            } else {
+                a.section.clone()
+            },
+            sky_color: lerp_rgb(a.sky_color, b.sky_color, t),
+            sky_texture: if from_b {
+                b.sky_texture.clone()
+            } else {
+                a.sky_texture.clone()
+            },
+            sky_rotation: lerp_f32(a.sky_rotation, b.sky_rotation, t),
+            clouds_texture: if from_b {
+                b.clouds_texture.clone()
+            } else {
+                a.clouds_texture.clone()
+            },
+            clouds_color: lerp_rgb(a.clouds_color, b.clouds_color, t),
+            clouds_alpha: lerp_f32(a.clouds_alpha, b.clouds_alpha, t),
+            clouds_multiplier: lerp_f32(a.clouds_multiplier, b.clouds_multiplier, t),
+            clouds_rotation: lerp_f32(a.clouds_rotation, b.clouds_rotation, t),
+            far_plane: lerp_f32(a.far_plane, b.far_plane, t),
+            fog_color: lerp_rgb(a.fog_color, b.fog_color, t),
+            fog_density: lerp_f32(a.fog_density, b.fog_density, t),
+            fog_distance: lerp_f32(a.fog_distance, b.fog_distance, t),
+            sun_color: lerp_rgb(a.sun_color, b.sun_color, t),
+            sun_dir: [
+                lerp_f32(a.sun_dir[0], b.sun_dir[0], t),
+                lerp_deg(a.sun_dir[1], b.sun_dir[1], t),
+            ],
+            hemi_color: [hemi(0), hemi(1), hemi(2), hemi(3)],
+            ambient: lerp_rgb(a.ambient, b.ambient, t),
+            rain_density: lerp_f32(a.rain_density, b.rain_density, t).clamp(0.0, 1.0),
+            rain_color: lerp_rgb(a.rain_color, b.rain_color, t),
+            wind_velocity: lerp_f32(a.wind_velocity, b.wind_velocity, t),
+            wind_direction: lerp_deg(a.wind_direction, b.wind_direction, t),
+            water_intensity: lerp_f32(a.water_intensity, b.water_intensity, t),
+            flares: if from_b {
+                b.flares.clone()
+            } else {
+                a.flares.clone()
+            },
+            bolt_period: lerp_f32(a.bolt_period, b.bolt_period, t),
+            bolt_duration: lerp_f32(a.bolt_duration, b.bolt_duration, t),
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -767,6 +908,86 @@ rain_density = 3.0
             assert_eq!(w.clouds_color, [0.5, 0.5, 0.5], "4-value rgb parsed");
             assert_eq!(w.clouds_alpha, 0.0, "4-value alpha parsed");
             assert_eq!(w.clouds_multiplier, 1.0);
+        }
+    }
+    #[test]
+    fn wave23_weather_parses_bolt_and_flare_keys() {
+        let w = Weather::parse(
+            "weather_default_groza",
+            "[default_weather_groza_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nflares = flares_moon_amk\nbolt_period = 4.5\nbolt_duration = 0.35\n",
+        )
+        .expect("groza section");
+        assert_eq!(w.flares, "flares_moon_amk");
+        assert!((w.bolt_period - 4.5).abs() < 1e-6);
+        assert!((w.bolt_duration - 0.35).abs() < 1e-6);
+        // Missing keys -> empty flare and zero bolt period.
+        let bare = Weather::parse("w", "[w_12]\nfog_color = 0.1, 0.2, 0.3\n").expect("bare");
+        assert_eq!(bare.flares, "");
+        assert_eq!(bare.bolt_period, 0.0);
+        assert_eq!(bare.bolt_duration, 0.0);
+        // Real weather files when the test root is present.
+        let path = std::path::Path::new(
+            r"D:\Games\GlobalWarRust\gamedata\configs\weathers\weather_default_groza.ltx",
+        );
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let g = Weather::parse_at_hour("weather_default_groza", &text, 12).expect("groza");
+            assert!(g.bolt_period > 0.0 && g.bolt_duration > 0.0);
+            assert!(!g.flares.is_empty());
+        }
+    }
+
+    #[test]
+    fn wave23_weather_day_interpolates_hours() {
+        let text = "\
+[default_h_08]
+sky_color = 0.4, 0.4, 0.4
+fog_color = 0.2, 0.2, 0.2
+sun_color = 0.2, 0.2, 0.2
+rain_density = 0.0
+bolt_period = 0.0
+sun_dir = -10, 350
+flares = flares_moon_amk
+[default_h_09]
+sky_color = 0.6, 0.6, 0.6
+fog_color = 0.4, 0.4, 0.4
+sun_color = 0.4, 0.4, 0.4
+rain_density = 1.0
+bolt_period = 4.0
+sun_dir = -20, 10
+flares = flares_sun_rise
+";
+        let day = WeatherDay::parse("weather_h", text).expect("day");
+        let a = day.at(8.0).expect("hour 8");
+        assert_eq!(a.section, "default_h_08");
+        assert!((a.sky_color[0] - 0.4).abs() < 1e-6);
+        assert!((a.bolt_period - 0.0).abs() < 1e-6);
+        let b = day.at(9.0).expect("hour 9");
+        assert!((b.rain_density - 1.0).abs() < 1e-6);
+        let mid = day.at(8.5).expect("hour 8.5");
+        assert!((mid.sky_color[0] - 0.5).abs() < 1e-5, "sky lerp: {:?}", mid.sky_color);
+        assert!((mid.fog_color[0] - 0.3).abs() < 1e-5);
+        assert!((mid.rain_density - 0.5).abs() < 1e-5);
+        assert!((mid.bolt_period - 2.0).abs() < 1e-5);
+        assert!((mid.sun_dir[0] - -15.0).abs() < 1e-4, "elevation lerp");
+        // Azimuth 350 -> 10 crosses 0: the shortest arc passes 0 (not 180).
+        assert!((mid.sun_dir[1] - 0.0).abs() < 1e-4, "azimuth wrap: {}", mid.sun_dir[1]);
+        assert_eq!(mid.flares, "flares_sun_rise", "t >= 0.5 follows the upper hour");
+        assert_eq!(day.at(8.4).expect("hour 8.4").flares, "flares_moon_amk");
+        assert_eq!(day.at(8.75).expect("hour 8.75").flares, "flares_sun_rise");
+        // Hour wraps at midnight.
+        assert!(day.at(24.0).is_some());
+        assert!(day.at(-1.0).is_some());
+        assert!(WeatherDay::parse("x", "no sections here").is_none());
+        // Real 24-section weather file: interpolated noon is usable.
+        let path = std::path::Path::new(
+            r"D:\Games\GlobalWarRust\gamedata\configs\weathers\weather_default_clear.ltx",
+        );
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let day = WeatherDay::parse("weather_default_clear", &text).expect("day");
+            let w = day.at(12.0).expect("noon");
+            assert!(w.sky_color[0] > 0.0);
+            assert!(day.at(12.5).is_some());
+            assert_eq!(w.name, "weather_default_clear");
         }
     }
 }

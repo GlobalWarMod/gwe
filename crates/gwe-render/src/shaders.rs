@@ -231,6 +231,19 @@ pub fn rain_wgsl() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Weather effects v2 (plan 38 §2): additive bolt ribbons + flare glows
+// ---------------------------------------------------------------------------
+
+/// Weather-effects shader (`lightning.wgsl`): CPU-built additive quads, both
+/// the procedural lightning bolt ribbons (`misc.x < 0.5`: bright core + soft
+/// glow across `uv.x`) and the radial lens-flare glows (`misc.x >= 0.5`:
+/// `pow(1 - length(uv), misc.y)`). Group 0: `FxUniform` (`view_proj` +
+/// reserved params, 80 bytes).
+pub fn lightning_wgsl() -> String {
+    load_shader("lightning.wgsl", false, VARS_NONE)
+}
+
+// ---------------------------------------------------------------------------
 // Deferred-lite (wave 20A2): GBuffer write shaders + full-screen lighting
 // ---------------------------------------------------------------------------
 
@@ -588,12 +601,13 @@ mod tests {
 
     #[test]
     fn wave20b_sky_water_rain_shaders_are_valid_wgsl() {
-        let cases: [(&str, String); 5] = [
+        let cases: [(&str, String); 6] = [
             ("sky_hdr", sky_wgsl(true)),
             ("sky_legacy", sky_wgsl(false)),
             ("water_hdr", water_wgsl(true)),
             ("water_legacy", water_wgsl(false)),
             ("rain", rain_wgsl()),
+            ("lightning", lightning_wgsl()),
         ];
         for (name, src) in &cases {
             assert!(
@@ -757,5 +771,27 @@ mod tests {
         assert!(details_wgsl_for(true)
             .contains("fn finish_color(c: vec3<f32>, env: EnvironmentUniform) -> vec3<f32> {\n    return c;\n}"));
         assert!(details_wgsl().contains("return tonemap_color(c, env);"));
+    }
+
+    #[test]
+    fn wave23_lightning_shader_draws_bolt_ribbons_and_radial_flares() {
+        let src = lightning_wgsl();
+        for needle in [
+            "struct FxUniform {",
+            "@group(0) @binding(0) var<uniform> fx: FxUniform;",
+            "@location(0) pos: vec3<f32>,",
+            "@location(1) uv: vec2<f32>,",
+            "@location(2) color: vec4<f32>,",
+            "@location(3) misc: vec2<f32>,",
+            "out.clip = fx.view_proj * vec4<f32>(in.pos, 1.0);",
+            "if (in.misc.x < 0.5) {",
+            "let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);",
+            "let r = clamp(1.0 - length(in.uv), 0.0, 1.0);",
+            "return vec4<f32>(in.color.rgb * a, a);",
+        ] {
+            assert!(src.contains(needle), "lightning shader missing {needle}");
+        }
+        assert!(!src.contains("{{"), "lightning shader has unresolved template vars");
+        naga_validate("lightning", &src);
     }
 }

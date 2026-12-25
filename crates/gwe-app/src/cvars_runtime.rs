@@ -70,7 +70,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_sky" | "r_rain" | "r_weather" | "r_weather_hour" | "r_clouds" | "r_clouds_mode"
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
-        | "r_clouds_quality" => ChangeKind::Weather,
+        | "r_clouds_quality" | "r_weather_fx" | "r_lightning" | "r_flares" => ChangeKind::Weather,
         "r_water" => ChangeKind::Water,
         "r_water_mode" => ChangeKind::WaterMode,
         "r_fixed_time" => ChangeKind::FixedTime,
@@ -312,6 +312,12 @@ impl RuntimeCvars {
                 tmp.weather = Some(reg.get("r_weather").unwrap_or("").to_owned())
                     .filter(|s| !s.is_empty());
                 tmp.weather_hour = reg.get_i32("r_weather_hour").unwrap_or(12).clamp(0, 23) as u8;
+                tmp.weather_fx = match reg.get_enum("r_weather_fx").unwrap_or("low") {
+                    "high" => gwe_render::WeatherFxMode::High,
+                    _ => gwe_render::WeatherFxMode::Low,
+                };
+                tmp.lightning = reg.get_bool("r_lightning").unwrap_or(true);
+                tmp.flares = reg.get_bool("r_flares").unwrap_or(true);
                 let mode = reg.get_enum("r_clouds_mode").unwrap_or("auto").to_owned();
                 drop(reg);
                 crate::apply_sky_options(renderer, &tmp);
@@ -372,6 +378,9 @@ mod tests {
         assert_eq!(classify_change("r_deferred"), ChangeKind::Deferred);
         assert_eq!(classify_change("r_cloud_density"), ChangeKind::Weather);
         assert_eq!(classify_change("r_weather"), ChangeKind::Weather);
+        assert_eq!(classify_change("r_weather_fx"), ChangeKind::Weather);
+        assert_eq!(classify_change("r_lightning"), ChangeKind::Weather);
+        assert_eq!(classify_change("r_flares"), ChangeKind::Weather);
         assert_eq!(classify_change("r_water"), ChangeKind::Water);
         assert_eq!(classify_change("r_water_mode"), ChangeKind::WaterMode);
         assert_eq!(classify_change("r_fixed_time"), ChangeKind::FixedTime);

@@ -158,6 +158,7 @@ fn every_canonical_shader_compiles_to_spirv() {
         ("water_xray.wgsl", true, VARS_NONE),
         ("water_xray.wgsl", false, VARS_NONE),
         ("rain.wgsl", false, VARS_NONE),
+        ("lightning.wgsl", false, VARS_NONE),
         ("quad.wgsl", false, VARS_NONE),
         ("ui.wgsl", false, VARS_NONE),
         ("tonemap_quad.wgsl", false, VARS_NONE),

@@ -38,12 +38,18 @@ use crate::shadow::{
 };
 use crate::shader_files::{shader_source, VARS_NONE, VARS_SHADOW_1, VARS_SHADOW_2, VARS_SKY};
 use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
-use crate::sky::{pack_sky_uniform_ex, SkySettings, SKY_UNIFORM_BYTES};
+use crate::sky::{
+    pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
+};
 use crate::skinned::{
     SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
 };
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
+use crate::weather_fx::{
+    build_fx_vertices, flash_at, FxCamera, FlashState, WeatherFxSettings, BOLT_COLOR,
+    FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_STRIDE,
+};
 use crate::water::{
     water_wave_params, WaterMode, WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
 };
@@ -782,6 +788,45 @@ struct RainGpu {
     quads: u32,
 }
 
+/// GPU side of the weather effects v2 (plan 38 §2): one additive vertex
+/// buffer per view (bolt + flare quads built on the CPU in
+/// `prepare_weather_fx`), one `FxUniform` (`view_proj` + reserved params)
+/// per view and its bind group; the index buffer is the rain one.
+struct FxGpu {
+    /// Per-view vertex buffers (`views[vi]` owns `vbs[vi]`).
+    vbs: Vec<Buffer>,
+    /// Shared quad index buffer (`0,1,2, 2,1,3` per quad).
+    ib: Buffer,
+    /// Per-view `FxUniform` (80 bytes).
+    uniforms: Vec<Buffer>,
+    /// Per-view group 0 bind groups.
+    bind_groups: Vec<BindGroup>,
+    /// CPU staging reused every frame (no per-frame allocation).
+    staging: Vec<f32>,
+    /// Little-endian byte form of `staging` (reused upload buffer).
+    staging_bytes: Vec<u8>,
+    /// Quads built for the current frame, per view (`0` = no FX draw).
+    view_quads: Vec<u32>,
+}
+
+/// Hourly weather cycle state (`--weather-cycle`): the 24-hour weather file
+/// resampled at the animation clock (`Renderer::set_time`).
+struct WeatherCycleGpu {
+    /// Per-hour samples (`crate::sky::WeatherDay`).
+    day: WeatherDay,
+    /// Seconds of animation time per full game day (`> 0`).
+    seconds_per_day: f32,
+    /// Environment before the weather drove the fog (the cycle re-applies the
+    /// fog colour / density on top of this base every frame).
+    base_env: Environment,
+    /// Sky pass enabled (flag `--sky`), preserved across hours.
+    sky_enabled: bool,
+    /// Cloud layer enabled (flag `--clouds` / `--no-clouds`).
+    clouds_enabled: bool,
+    /// Rain layer enabled (flag `--rain` / `--no-rain`).
+    rain_enabled: bool,
+}
+
 /// GPU side of the cascaded shadow maps (CSM): per-view sampling uniforms and
 /// bind groups, cached cascade depth textures (reallocated only when the
 /// resolution / cascade count changes) and the per-(view, cascade) depth-pass
@@ -1121,6 +1166,24 @@ pub struct Renderer {
     /// Animation clock in seconds (`set_time`): cloud scroll, water scroll
     /// and the rain fall phase. `0` (default) keeps every frame static.
     anim_time: f32,
+    // --- weather effects v2 (plan 38 §2: lightning, flares, hour cycle) -----
+    /// Additive FX pipeline (`lightning.wgsl`): bolt ribbons + flare glows.
+    fx_pipeline: Pipeline,
+    /// Bind group layout of the FX group (per-view `FxUniform`).
+    fx_layout: BindGroupLayout,
+    /// Per-view FX vertex buffers / uniforms / bind groups.
+    fx_gpu: FxGpu,
+    /// Effective weather-effects settings (`set_weather_fx`).
+    fx: WeatherFxSettings,
+    /// Lightning flash state of the frame being prepared (`None` = no flash).
+    fx_flash: Option<FlashState>,
+    /// Flash envelope of the frame (`0..=1`), drives the sky / fog flash.
+    fx_flash_intensity: f32,
+    /// `true` while the environment uniform carries a flash tint (restored
+    /// to the plain environment once the flash fades).
+    fx_env_flashed: bool,
+    /// Hourly weather cycle (`--weather-cycle`); `None` = frozen hour.
+    weather_cycle: Option<WeatherCycleGpu>,
 
     // --- deferred-lite (wave 20A2) -----------------------------------------
     /// Deferred-lite pipeline (`set_deferred`): `false` (default) keeps the
@@ -1748,6 +1811,16 @@ impl Renderer {
                 },
             ],
         })?;
+        // Weather effects v2 group (group 0 of the `lightning.wgsl` pipeline):
+        // per-view `FxUniform` (`view_proj` + reserved params).
+        let fx_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "fx-layout".to_string(),
+            entries: vec![BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::UniformBuffer,
+            }],
+        })?;
 
         // Shared environment uniform (Lambert sun + ambient + fog), written
         // once with the default look and updated via `set_environment`.
@@ -1828,6 +1901,10 @@ impl Renderer {
         let rain_shader = device.create_shader(&ShaderDesc {
             label: "rain.wgsl".to_string(),
             source: shader_source(device.as_ref(), "rain.wgsl", false, VARS_NONE)?,
+        })?;
+        let lightning_shader = device.create_shader(&ShaderDesc {
+            label: "lightning.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "lightning.wgsl", false, VARS_NONE)?,
         })?;
         let tonemap_quad_shader = device.create_shader(&ShaderDesc {
             label: "tonemap-quad.wgsl".to_string(),
@@ -2545,6 +2622,62 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
+        // --- weather effects v2 pipeline (plan 38 §2) ------------------------
+        // Bolt ribbons + flare glows from the CPU-built quads: additive blending
+        // (`One/One`), depth tested against the scene (occluded by geometry, no
+        // depth write), no culling. Drawn after the sky / inside Transparent.
+        let fx_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "weather-fx-pipeline".to_string(),
+            layout: vec![fx_layout.clone()],
+            vertex: VertexState {
+                shader: lightning_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: FX_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x4,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 36,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: lightning_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Additive,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: false,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
 
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
@@ -3112,6 +3245,50 @@ impl Renderer {
             rain_uniforms.push(uniform);
             rain_bind_groups.push(bind_group);
         }
+        // --- weather effects v2 GPU state (plan 38 §2) -----------------------
+        // One additive vertex buffer per view (the quads are built around that
+        // view's camera), one `FxUniform` per view, shared quad index buffer.
+        let fx_vb_bytes = (FX_MAX_QUADS * 4 * FX_VERTEX_STRIDE as usize) as u64;
+        let mut fx_vbs = Vec::with_capacity(views.len());
+        let mut fx_uniforms = Vec::with_capacity(views.len());
+        let mut fx_bind_groups = Vec::with_capacity(views.len());
+        for vi in 0..views.len() {
+            let vb = device.create_buffer(&BufferDesc::new(
+                &format!("fx-vb-{vi}"),
+                fx_vb_bytes,
+                BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            ))?;
+            fx_vbs.push(vb);
+            let uniform = device.create_buffer(&BufferDesc::new(
+                &format!("fx-uniform-{vi}"),
+                FX_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&uniform, 0, &[0u8; FX_UNIFORM_BYTES as usize]);
+            let bg = device.create_bind_group(&BindGroupDesc {
+                label: format!("fx-bg-{vi}"),
+                layout: fx_layout.clone(),
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: uniform.clone(),
+                        offset: 0,
+                        size: FX_UNIFORM_BYTES,
+                    },
+                }],
+            })?;
+            fx_uniforms.push(uniform);
+            fx_bind_groups.push(bg);
+        }
+        let fx_gpu = FxGpu {
+            vbs: fx_vbs,
+            ib: rain_ib.clone(),
+            uniforms: fx_uniforms,
+            bind_groups: fx_bind_groups,
+            staging: Vec::new(),
+            staging_bytes: Vec::new(),
+            view_quads: vec![0; views.len()],
+        };
         let rain_gpu = RainGpu {
             vbs: rain_vbs,
             ib: rain_ib,
@@ -3372,6 +3549,14 @@ impl Renderer {
         rain_layout,
         rain: RainSettings::default(),
         rain_gpu,
+        fx_pipeline,
+        fx_layout,
+        fx_gpu,
+        fx: WeatherFxSettings::default(),
+        fx_flash: None,
+        fx_flash_intensity: 0.0,
+        fx_env_flashed: false,
+        weather_cycle: None,
         anim_time: 0.0,
             frame_index: 0,
             acc,
@@ -5266,6 +5451,112 @@ impl Renderer {
         self.anim_time
     }
 
+    /// Applies the weather-effects v2 settings (`--weather-fx low|high`,
+    /// `r_lightning`, `r_flares`, the weather `bolt_period` / `bolt_duration`
+    /// / `flares` keys, `thunderbolt.ltx` / `flares.ltx`). `low` (the default
+    /// [`WeatherFxSettings::default`]) builds no geometry and costs nothing.
+    pub fn set_weather_fx(&mut self, settings: WeatherFxSettings) {
+        self.fx = settings;
+    }
+
+    /// Weather-effects settings currently applied.
+    pub fn weather_fx(&self) -> WeatherFxSettings {
+        self.fx.clone()
+    }
+
+    /// Lightning flash intensity of the last prepared frame (`0..=1`).
+    pub fn flash_intensity(&self) -> f32 {
+        self.fx_flash_intensity
+    }
+
+    /// Number of weather-effect quads built for the last prepared frame (the
+    /// maximum over the views; `0` = no FX draw call).
+    pub fn fx_quads(&self) -> u32 {
+        self.fx_gpu.view_quads.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Installs the hourly weather cycle (`--weather-cycle <seconds per game
+    /// day>`, [`WeatherDay`]): every frame the renderer resamples the weather
+    /// file at `hour = anim_time / seconds_per_day * 24` (wrapped to `0..24`,
+    /// linearly interpolated between the hour sections) and re-applies the
+    /// sky / rain / fog it drives. `None` (or a non-positive period) keeps the
+    /// startup hour frozen (`--weather-hour`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_weather_cycle(
+        &mut self,
+        day: Option<WeatherDay>,
+        seconds_per_day: f32,
+        base_env: Environment,
+        sky_enabled: bool,
+        clouds_enabled: bool,
+        rain_enabled: bool,
+    ) {
+        self.weather_cycle = day.and_then(|d| {
+            (seconds_per_day.is_finite() && seconds_per_day > 0.0).then(|| WeatherCycleGpu {
+                day: d,
+                seconds_per_day,
+                base_env,
+                sky_enabled,
+                clouds_enabled,
+                rain_enabled,
+            })
+        });
+    }
+
+    /// Resamples the hourly weather cycle at the animation clock (`set_time`)
+    /// and applies it to the sky, rain and fog (one lookup + lerp per frame).
+    fn apply_weather_cycle(&mut self) {
+        let Some(cycle) = self.weather_cycle.as_ref() else {
+            return;
+        };
+        let hour = (self.anim_time / cycle.seconds_per_day * 24.0).rem_euclid(24.0);
+        let Some(w) = cycle.day.at(hour) else {
+            return;
+        };
+        let mut sky = w.sky_settings();
+        sky.enabled = cycle.sky_enabled;
+        if !cycle.clouds_enabled {
+            sky.clouds_alpha = 0.0;
+        }
+        self.sky = sky;
+        self.rain.enabled = cycle.rain_enabled;
+        self.rain.density = w.rain_density;
+        self.rain.color = w.rain_color;
+        self.rain.wind_velocity = w.wind_velocity;
+        self.rain.wind_direction = w.wind_direction;
+        let mut env = cycle.base_env;
+        w.apply_to_environment(&mut env);
+        self.environment = env;
+        // Keep the shared environment uniform in sync with the sampled hour
+        // (the flash write in `prepare_weather_fx` builds on this value).
+        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
+        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        self.water_intensity = w.water_intensity;
+    }
+
+    /// Adds the lightning flash of this frame to the packed sky uniform
+    /// (`SkyUniform` floats): the zenith / horizon / sun colour, the cloud
+    /// tint and the sky cube tint brighten by the `thunderbolt.ltx`
+    /// `sky_color` / `sun_color` / `fog_color` multipliers. No-op without a
+    /// flash (between flashes the sky uniform is unchanged).
+    fn apply_sky_flash(&self, p: &mut [f32; SKY_UNIFORM_FLOATS]) {
+        let f = self.fx_flash_intensity;
+        if f <= 0.0 {
+            return;
+        }
+        let tb = &self.fx.thunderbolt;
+        let sky = f * tb.sky_color * 1.5;
+        let fog = f * tb.fog_color * 1.5;
+        let sun = f * tb.sun_color * 1.0;
+        for k in 0..3 {
+            p[24 + k] += sun * BOLT_COLOR[k];
+            p[28 + k] += sky * BOLT_COLOR[k];
+            p[32 + k] += fog * BOLT_COLOR[k];
+            p[44 + k] += sky * 0.9 * BOLT_COLOR[k];
+            p[48 + k] += sky * 0.9 * BOLT_COLOR[k];
+        }
+    }
+
     /// Packs the per-frame `WaterUniform` (8 `vec4` = 32 floats = 128 bytes):
     /// `params` (time, rain density, sky atlas flag, water intensity),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
@@ -5309,7 +5600,8 @@ impl Renderer {
     }
 
     /// Per-frame weather work before the views are encoded: the water
-    /// uniform and the CPU rain streak vertices.
+    /// uniform, the hourly weather cycle, the CPU rain streak vertices and
+    /// the weather-effects v2 quads (lightning + flares; `low` = none).
     fn prepare_frame_weather(&mut self) {
         if self.water_enabled {
             let packed = self.water_uniform_floats();
@@ -5318,6 +5610,10 @@ impl Renderer {
             let mut scratch = [0u8; WATER_UNIFORM_BYTES as usize];
             write_uniform_f32(&*device, &self.water_uniform, &packed, &mut scratch);
         }
+        // `--weather-cycle`: resample the hourly weather before packing.
+        if self.weather_cycle.is_some() {
+            self.apply_weather_cycle();
+        }
         let quads = if self.rain.enabled {
             rain_quad_count(self.rain.density)
         } else {
@@ -5325,30 +5621,130 @@ impl Renderer {
         };
         let max_bytes = RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
-        let rg = &mut self.rain_gpu;
-        rg.quads = quads;
-        if quads == 0 {
-            return;
-        }
-        // One streak cloud per view: every view builds its own vertices
-        // around its own camera (`encode_view` draws `vbs[view_index]`), so
-        // ScopeLens / RearView get rain inside their frustum. For the single
-        // Primary view this is the same cloud as before.
-        for vi in 0..view_count {
-            let cam = self
-                .views
-                .get(vi)
-                .map(|v| v.camera.position.to_array())
-                .unwrap_or([0.0, 0.0, 0.0]);
-            build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
-            rg.staging_bytes.clear();
-            rg.staging_bytes.reserve(rg.staging.len() * 4);
-            for v in &rg.staging {
-                rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+        {
+            let rg = &mut self.rain_gpu;
+            rg.quads = quads;
+            if quads > 0 {
+                // One streak cloud per view: every view builds its own vertices
+                // around its own camera (`encode_view` draws `vbs[view_index]`),
+                // so ScopeLens / RearView get rain inside their frustum. For the
+                // single Primary view this is the same cloud as before.
+                for vi in 0..view_count {
+                    let cam = self
+                        .views
+                        .get(vi)
+                        .map(|v| v.camera.position.to_array())
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
+                    rg.staging_bytes.clear();
+                    rg.staging_bytes.reserve(rg.staging.len() * 4);
+                    for v in &rg.staging {
+                        rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let len = rg.staging_bytes.len().min(max_bytes);
+                    self.device.write_buffer(&rg.vbs[vi], 0, &rg.staging_bytes[..len]);
+                }
             }
-            let len = rg.staging_bytes.len().min(max_bytes);
-            self.device.write_buffer(&rg.vbs[vi], 0, &rg.staging_bytes[..len]);
         }
+        self.prepare_weather_fx();
+    }
+
+    /// Weather effects v2 (`--weather-fx high`): the deterministic lightning
+    /// flash of this frame (schedule from the weather `bolt_period` /
+    /// `bolt_duration` + the `thunderbolt.ltx` `second_probability`), one
+    /// bolt + flare quad list per view uploaded into that view's FX vertex
+    /// buffer, and the short environment flash (fog / ambient / sun tint
+    /// written to the shared environment uniform and restored when it fades).
+    /// `low` mode only clears the per-view quad counts: the frame is identical.
+    fn prepare_weather_fx(&mut self) {
+        let flash = if self.fx.lightning_enabled() {
+            flash_at(
+                self.anim_time,
+                self.fx.bolt_period,
+                self.fx.bolt_duration,
+                self.fx.thunderbolt.second_probability,
+            )
+        } else {
+            None
+        };
+        self.fx_flash = flash;
+        self.fx_flash_intensity = flash.map_or(0.0, |f| f.intensity.clamp(0.0, 1.0));
+        for q in self.fx_gpu.view_quads.iter_mut() {
+            *q = 0;
+        }
+        if self.fx.active() {
+            // The flare follows the weather sky sun (direction, colour and
+            // the weather `sun_color` luminance scale).
+            // Weather `sun_dir` is the light direction (pointing down, as in
+            // X-Ray `n.y < 0`); the visible sun / moon sits opposite it.
+            let sky_sun = self.sky.sun_dir;
+            let sun_dir = if sky_sun == [0.0, 0.0, 0.0] {
+                let ep = self.environment.pack();
+                [ep[0], ep[1], ep[2]]
+            } else {
+                [-sky_sun[0], -sky_sun[1], -sky_sun[2]]
+            };
+            let sun_color = self.sky.sun_color;
+            let sun_intensity = self.sky.sun_intensity;
+            let mut staging = std::mem::take(&mut self.fx_gpu.staging);
+            let view_count = self.views.len().min(self.fx_gpu.vbs.len());
+            for vi in 0..view_count {
+                let view = &self.views[vi];
+                let (vw, vh) = view.render_size(self.primary_size);
+                let aspect = vw as f32 / vh.max(1) as f32;
+                let vp = view.camera.view_proj(aspect);
+                let cam = FxCamera::new(
+                    view.camera.position.to_array(),
+                    view.camera.target.to_array(),
+                    view.camera.up.to_array(),
+                    view.camera.fov_y_deg,
+                    aspect,
+                    vp,
+                );
+                let quads = build_fx_vertices(
+                    &mut staging,
+                    &cam,
+                    flash.as_ref(),
+                    sun_dir,
+                    sun_color,
+                    sun_intensity,
+                    &self.fx,
+                );
+                self.fx_gpu.view_quads[vi] = quads;
+                if quads == 0 {
+                    continue;
+                }
+                let mut bytes = std::mem::take(&mut self.fx_gpu.staging_bytes);
+                bytes.clear();
+                bytes.reserve(staging.len() * 4);
+                for v in &staging {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let max_bytes = FX_MAX_QUADS * 4 * FX_VERTEX_STRIDE as usize;
+                let len = bytes.len().min(max_bytes);
+                self.device.write_buffer(&self.fx_gpu.vbs[vi], 0, &bytes[..len]);
+                self.fx_gpu.staging_bytes = bytes;
+            }
+            self.fx_gpu.staging = staging;
+        }
+        // Environment flash (fog / ambient / sun tint): write the flashed
+        // uniform while a flash is active and restore the plain one after.
+        let flashed = self.fx_flash_intensity > 0.0;
+        if flashed || self.fx_env_flashed {
+            let mut env = self.environment;
+            if flashed {
+                let tb = &self.fx.thunderbolt;
+                let f = self.fx_flash_intensity;
+                for k in 0..3 {
+                    env.fog_color[k] += f * tb.fog_color * 0.8 * BOLT_COLOR[k];
+                    env.ambient[k] += f * tb.sky_color * 0.8 * BOLT_COLOR[k];
+                    env.sun_color[k] += f * tb.sun_color * 0.35 * BOLT_COLOR[k];
+                }
+            }
+            let packed = pack_environment_with_tonemap(&env, &self.tonemap);
+            self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        }
+        self.fx_env_flashed = flashed;
     }
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
@@ -6741,7 +7137,7 @@ impl Renderer {
         if self.sky.enabled {
             if let Some(buf) = self.sky_gpu.uniforms.get(view_index) {
                 let inv = view_proj.inverse().to_cols_array();
-                let packed = pack_sky_uniform_ex(
+                let mut packed = pack_sky_uniform_ex(
                     &self.sky,
                     &self.environment,
                     &inv,
@@ -6750,6 +7146,8 @@ impl Renderer {
                     self.sky_cube_bound,
                     self.clouds_bound && self.clouds_legacy,
                 );
+                // Lightning flash: brighten the sky / sun / clouds briefly.
+                self.apply_sky_flash(&mut packed);
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
         }
@@ -6781,6 +7179,15 @@ impl Renderer {
             }
         }
 
+        // --- weather effects v2: per-view FX uniform (view_proj + params) ----
+        if let Some(buf) = self.fx_gpu.uniforms.get(view_index) {
+            let vp = view_proj.to_cols_array();
+            let mut data = [0u8; FX_UNIFORM_BYTES as usize];
+            for i in 0..16 {
+                data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+            }
+            self.device.write_buffer(buf, 0, &data);
+        }
         // --- deferred lighting: per-view LightUniform ------------------------
         if self.deferred {
             if let Some(gb) = self.gbuffer.get(view_index) {
@@ -7262,6 +7669,10 @@ impl Renderer {
         }
         if self.rain_gpu.quads > 0 && self.rain_gpu.bind_groups.get(view_index).is_some() {
             // Rain streaks: one indexed draw call in the transparent pass.
+            n = n.saturating_add(1);
+        }
+        if self.fx_gpu.view_quads.get(view_index).copied().unwrap_or(0) > 0 {
+            // Weather effects (bolt / flares): one additive indexed draw call.
             n = n.saturating_add(1);
         }
         if self.deferred {
@@ -7816,9 +8227,11 @@ impl Renderer {
                 pe.draw(0..3, 0..1);
             }
         }
-        // Rain last: drawn after the sky so the far-plane sky triangle does
-        // not overwrite the streaks blended over it.
+        // Rain + weather effects last: drawn after the sky so the far-plane
+        // sky triangle does not overwrite the streaks blended over it; the
+        // lightning bolt / flares blend additively on top.
         self.record_rain(pe, view_index);
+        self.record_weather_fx(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -7967,8 +8380,10 @@ impl Renderer {
         self.details
             .record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
         self.record_world_pass(pe, view_index, true);
-        // Rain streaks over the lit HDR target (after sky, before Composite).
+        // Rain streaks + weather effects over the lit HDR target (after sky,
+        // before Composite).
         self.record_rain(pe, view_index);
+        self.record_weather_fx(pe, view_index);
     }
 
     /// Records the full-screen linear depth copy pass of the `high` water:
@@ -8066,6 +8481,27 @@ impl Renderer {
         pe.set_bind_group(0, bg, &[]);
         pe.set_vertex_buffer(0, vb, 0);
         pe.set_index_buffer(&self.rain_gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(0..quads * 6, 0, 0..1);
+    }
+    /// Draws the frame's weather-effect quads (plan 38 §2): the procedural
+    /// lightning bolt and the sun / moon lens flare of this view as additive
+    /// world-space quads (`lightning.wgsl`), one indexed draw call. A view
+    /// that built no quads (`0`) records nothing.
+    fn record_weather_fx(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let quads = self.fx_gpu.view_quads.get(view_index).copied().unwrap_or(0);
+        if quads == 0 {
+            return;
+        }
+        let (Some(bg), Some(vb)) = (
+            self.fx_gpu.bind_groups.get(view_index),
+            self.fx_gpu.vbs.get(view_index),
+        ) else {
+            return;
+        };
+        pe.set_pipeline(&self.fx_pipeline);
+        pe.set_bind_group(0, bg, &[]);
+        pe.set_vertex_buffer(0, vb, 0);
+        pe.set_index_buffer(&self.fx_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
     }
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the

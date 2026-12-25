@@ -22,6 +22,7 @@ pub mod sky;
 pub mod ui;
 pub mod view;
 pub mod water;
+pub mod weather_fx;
 pub mod world;
 
 pub use clouds::{
@@ -53,8 +54,13 @@ pub use renderer::{
     RAIN_DROP_LENGTH, RAIN_DROP_WIDTH, RAIN_MAX_QUADS, RAIN_SOURCE_OFFSET, RAIN_SOURCE_RADIUS,
 };
 pub use sky::{
-    dir_from_hp, pack_sky_uniform, pack_sky_uniform_ex, SkySettings, Weather, SKY_UNIFORM_BYTES,
-    SKY_UNIFORM_FLOATS,
+    dir_from_hp, pack_sky_uniform, pack_sky_uniform_ex, SkySettings, Weather, WeatherDay,
+    SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
+};
+pub use weather_fx::{
+    build_fx_vertices, flash_at, parse_flare_section, push_flares, push_lightning, FlareSettings,
+    FlashState, FxCamera, ThunderboltSettings, WeatherFxMode, WeatherFxSettings, BOLT_COLOR,
+    FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_FLOATS, FX_VERTEX_STRIDE,
 };
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,

@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 
 use gwe_core::{register_engine_cvars, CVarKind, CVars, SharedCVars};
-use gwe_render::{CloudOverrides, CloudQuality, TonemapMode, WaterMode};
+use gwe_render::{CloudOverrides, CloudQuality, TonemapMode, WaterMode, WeatherFxMode};
 use gwe_ui::OverlayMode;
 
 use super::Config;
@@ -295,6 +295,12 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
         (!w.is_empty()).then_some(w)
     };
     cfg.weather_hour = i("r_weather_hour").clamp(0, 23) as u8;
+    cfg.weather_fx = match registry.get_enum("r_weather_fx").unwrap_or("low") {
+        "high" => WeatherFxMode::High,
+        _ => WeatherFxMode::Low,
+    };
+    cfg.lightning = b("r_lightning");
+    cfg.flares = b("r_flares");
     // ---- details -----------------------------------------------------------
     cfg.details = b("r_details");
     cfg.detail_radius = f("r_detail_radius");
@@ -456,6 +462,22 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
                 let v = take(&mut i, arg)?;
                 set("r_weather_hour", clamp_i32(&v, 0, 23));
             }
+            "--weather-fx" => {
+                let v = take(&mut i, arg)?;
+                let lower = v.trim().to_ascii_lowercase();
+                set(
+                    "r_weather_fx",
+                    if WeatherFxMode::parse(&lower) == Some(WeatherFxMode::High) {
+                        "high".into()
+                    } else {
+                        "low".into()
+                    },
+                );
+            }
+            "--lightning" => set("r_lightning", "1".into()),
+            "--no-lightning" => set("r_lightning", "0".into()),
+            "--flares" => set("r_flares", "1".into()),
+            "--no-flares" => set("r_flares", "0".into()),
             "--clouds" => set("r_clouds", "1".into()),
             "--no-clouds" => set("r_clouds", "0".into()),
             "--clouds-mode" => {
@@ -623,7 +645,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             // is never mistaken for a flag).
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
-            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" => {
+            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle" => {
                 let _ = take(&mut i, arg)?;
             }
             // Value-less action flags (no cvar).

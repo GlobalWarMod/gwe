@@ -552,9 +552,83 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 облако). `set_rain_texture(None)` (или невалидная текстура) пересобирает bind groups на
 встроенный процедурный штрих — как `set_water_normal(None)`.
 
-Отложено: брызги, молнии/гром (`thunderbolt.ltx`), линзовые флэйры (`flares.ltx`),
-`env_ambient.particles`, `level.ps_static`/`env_mod`/`fog_vol`, парсер `particles.xr`, снег
-(данных `snow` в ltx нет), интерполяция по часам/маршруты `environment.ltx`.
+Отложено: брызги, `env_ambient.particles`, `level.ps_static`/`env_mod`/`fog_vol`, парсер
+`particles.xr`, снег (данных `snow` в ltx нет), маршруты/переходы `environment.ltx` и
+`dynamic_weather_sections.ltx`. Молнии/флейры и часовой цикл — §6.5 (режим `--weather-fx high`).
+
+### 6.5 Погодные эффекты v2 (`--weather-fx high`: молнии, флейры, часовой цикл)
+
+Отдельный модуль движка `crates/gwe-render/src/weather_fx.rs` + канонический шейдер
+`shaders/gwe/lightning.wgsl` (копия в `<root>/gamedata/shaders/gwe/`). Всё — чистые функции
+часов анимации (`Renderer::set_time`): SplitMix64 выбирает цикл вспышки, форму ломаной и
+смещения флейров, поэтому `--fixed-time` воспроизводит кадр бит-в-бит (два прогона цикла на
+08:30 — 0.0000 LSB). Режим по умолчанию `low` (`r_weather_fx low`): геометрия не строится,
+0 вызовов, 0 памяти, 0 времени — `--weather-fx high --no-lightning` на кадре вспышки совпадает
+с `low` 1:1 (0.0000 LSB по всем пикселям), как и `--no-flares` на кадре флейра (0.0000 LSB).
+
+**Молнии** (`thunderbolt.ltx` `[thunderbolt_common]` + ключи погоды `bolt_period`,
+`bolt_duration`, `far_plane`). Парсятся `altitude = 10,20` (градусы над горизонтом),
+`delta_longitude = 30`, `min_dist_factor = 0.94`, `tilt = 17`, `second_probability = 0.5`
+(в файле опечатка `second_propability` — принимаются оба), множители вспышки `sky_color = 0.1`,
+`sun_color = 0.9`, `fog_color = 0.1`; значения зажимаются в разумные диапазоны, битые ключи —
+дефолт. Расписание `flash_at`: раз в `bolt_period` секунд стартует окно `bolt_duration` со
+случайным сдвигом внутри цикла; огибающая — основной импульс (атака 12 % окна, спад степень
+1.6) + второй импульс 0.75× с вероятностью `second_probability`. Ломаная: 9 сегментов от
+облачного угла (`altitude + 0.30..0.44 рад`) вниз к горизонту, боковой затухающий случайный
+дрейф в пределах `tilt`, 2 ветви по 3 сегмента; ширина 0.55–0.9° на дистанции
+`far_plane * min_dist_factor` (≈329 м), азимут — курс камеры вида ± `delta_longitude/2`
+(у каждого вида свой болт: `Primary`, `ScopeLens`, `RearView`). Квады — камера-фейсинг
+ленты (`lightning.wgsl`: яркое ядро `pow(across, 1.0)` + мягкое голубое свечение), один
+аддитивный индексный draw call на вид (≤ 512 квадов, обычно 15). Вспышка: sky-uniform
+(`zenith`/`horizon`/`sun_color`/`clouds`/`sky_color` × множители `thunderbolt.ltx`) и
+короткий флэш окружения (fog / ambient / sun_color в общем env-uniform; после спада
+восстанавливается). Погода без `bolt_period` (> 0) или `--no-lightning` молний не рисует.
+Замер (`factory`, `weather_default_groza`, час 12: `bolt_period 5.0` / `bolt_duration 0.25`,
+пик `--fixed-time 2.062`): `low` mean RGB (48.7, 48.4, 46.7); `high` в пике (57.5, 57.7, 56.6),
+max 255 (ядро болта); diff 9.30 LSB mean, max 233, >8 LSB 47.4 %, >16 LSB 19.4 %;
+`weather_default_rain` — 9.51 LSB mean. GPU-пасс `Primary Scene` (`--profile metrics`, 60
+кадров, 1280×720): `low` 0.7074 мс, `high` в пике 0.7114 мс (+0.004 мс, в шуме ±0.01 мс),
+`high` без вспышки 0.7181 мс — бюджет +0.08 мс соблюдён; CPU — сборка ~15 квадов на вид
+(микросекунды), аллокаций в кадре нет (staging/буферы переиспользуются).
+
+**Флейры** (`flares.ltx`, ключ погоды `flares = <секция>`): `flares`, `source`, `gradient`,
+`source_radius`, `gradient_opacity`, `gradient_radius`, `flare_opacity/position/radius`
+(первые 3 из 6); `fx_flare*.dds` не загружаются — свечение процедурное в `lightning.wgsl`
+(радиальное `pow(1 − length(uv), p)`), аддитивные билборды на дистанции фонаря: диск
+источника, широкий градиент-ореол и до 3 «призраков» вдоль линии солнце→центр экрана
+(`flare_position`: отрицательные — на стороне солнца, положительные — зеркально). Направление
+— видимое солнце = `−sun_dir` погоды (в `weathers/*.ltx` `sun_dir` — направление света вниз,
+как `n.y < 0` в X-Ray), яркость = `sun_color` × `sun_intensity`, затухание при уходе солнца
+из вида/под горизонт. Замер (`weather_default_clear`, камера `120,12,62,-100,47` — взгляд на
+солнце): `high` против `low` — 1.09 LSB mean, max 144, 14.96 % пикселей отличаются (>8 LSB
+4.98 %, >16 LSB 1.45 %); `high --no-flares` = `low` 1:1 (0.0000 LSB). Секции с
+`sun_color = 0,0,0` (ночь/гроза) флейр не рисуют.
+
+**Часовой цикл** (`WeatherDay` в `sky.rs`, `--weather-cycle <секунд на игровые сутки>`):
+файл погоды читается целиком (24 секции `_00.._23`), `Weather::lerp` линейно интерполирует
+числовые ключи (цвета, плотности, ветер, `sun_dir`/`wind_direction` по кратчайшей дуге,
+`bolt_period`/`bolt_duration`, `water_intensity`), а текстуры/секция/`flares` следуют
+ближнему часу (`t < 0.5` — нижний). В каждом кадре `hour = (time / seconds_per_day * 24) mod 24`
+(0 — часы заморожены на `--weather-hour`); `Renderer::apply_weather_cycle` обновляет
+sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_default_clear`,
+`--weather-cycle 60`): `--fixed-time 30` (12:00) против замороженного часа 12 при том же
+времени — 1:1 (0.0000 LSB, одинаковый размер PNG); `--fixed-time 5` (02:00) против
+`--weather-hour 2` — 3.36 LSB mean (расходится только кубокарта неба: при цикле остаётся
+стартовая `sky_*_cube`, на лету она не перегружается); 02:00 против 12:00 — 57.93 LSB mean
+(цикл реально меняет кадр); повторный прогон 08:30 — 0.0000 LSB. Ограничения цикла: профиль
+облаков и кубокарта неба фиксируются на стартовом часе; переходы
+`environment.ltx`/`dynamic_weather_sections.ltx` (5–15 с blend), высотный туман/`env_ambient.particles`,
+мокрые поверхности, 2-й слой дождя и брызги — не сделаны.
+
+**Флаги/API**: `--weather-fx low|high` (`r_weather_fx`), `--lightning`/`--no-lightning`
+(`r_lightning`), `--flares`/`--no-flares` (`r_flares`), `--weather-cycle S` (флаг без cvar'а);
+все три cvar'а архивные и применяются на лету (`ChangeKind::Weather` →
+`apply_sky_options`). API: `Renderer::set_weather_fx` / `weather_fx()` / `flash_intensity()`
+/ `fx_quads()` / `set_weather_cycle(day, seconds_per_day, base_env, sky, clouds, rain)`;
+`ThunderboltSettings::parse_ltx`, `parse_flare_section`, `flash_at`, `push_lightning`,
+`push_flares`, `build_fx_vertices`. Тесты: `weather_fx::tests::*` (10),
+`sky::tests::wave23_*` (2), `shaders::tests::wave23_lightning_*`, `naga`-валидация,
+`shader_cache_tests` (`lightning.wgsl`), `wave23_weather_fx_flags_and_cvars_parse` (gwe-app).
 
 ## 7. Флаги рендера CLI (`gwe-app/src/main.rs`)
 
@@ -593,6 +667,8 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--sky` / `--no-sky` | пасс неба (по умолчанию on) |
 | `--weather <name>` | файл `gamedata/configs/weathers/<name>.ltx` |
 | `--weather-hour HH` | час секции погоды 0..=23 (12) |
+| `--weather-fx low\|high` | погодные эффекты v2 (`r_weather_fx`): `low` (по умолчанию) — выключено (0 стоимости), `high` — молнии (`thunderbolt.ltx` + `bolt_period`/`bolt_duration`), флейры (`flares.ltx`); `--no-lightning`/`--no-flares` отключают по отдельности |
+| `--weather-cycle S` | часовой цикл погоды: пересэмплировать 24 секции `_00.._23` файла погоды раз в S секунд игровых суток (0 = заморожено на `--weather-hour`); `WeatherDay` + линейная интерполяция |
 | `--clouds <mode>` | система облаков: `auto` (по погоде, по умолчанию), `off` (нет облаков, нулевая цена), `legacy` (прежний 2-слойный `sky_oblaka`), `cirrus\|altocumulus\|cumulus\|stratus\|nimbus\|storm` (фиксированный профиль), `rts` (редкие высокие перистые без теней), `cinematic` (максимум слоёв/октав, медленнее) |
 | `--no-clouds` / `--clouds` | синоним `--clouds off` / включить облака (голый `--clouds` без значения — прежний тумблер) |
 | `--cloud-density F`, `--cloud-opacity F` | множители покрытия и непрозрачности облаков (1.0) |
@@ -788,8 +864,8 @@ NPC), PSNR 53.2 dB.
   параметры тонмапа и т.д.) зарезервированы.
 * Из r3 не перенесены SSAO, volumetric, min/max-SM, GI, динамические мокрые поверхности,
   MSAA, bloom/luminance, DOF/distortion/gasmask/nightvision, TSM, 3D-флюид, мягкая вода и
-  distort-копия, пена, `.seq`-анимации, молнии/флэйры/частицы, снег, интерполяция погоды по
-  часам и маршруты `environment.ltx`.
+  distort-копия, пена, `.seq`-анимации, частицы, снег; молнии/флейры и часовой цикл сделаны в
+  режиме `--weather-fx high` (§6.5), переходы `environment.ltx` — нет.
   Мягкая вода (глубина/кромка/пена) есть только в собственной воде `--water high`
   (§6.3), в `xray`-порту её по-прежнему нет.
 * Deferred-lite не быстрее forward на текущих тестовых сценах (см. §9) — выигрыш ожидается

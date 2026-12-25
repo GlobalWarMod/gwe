@@ -270,7 +270,7 @@ fn canonical_shaders_load_without_a_game_root() {
         "scene.wgsl", "world.wgsl", "skinned.wgsl", "skinned_batch.wgsl",
         "world_gbuffer.wgsl", "scene_gbuffer.wgsl", "skinned_gbuffer.wgsl",
         "skinned_batch_gbuffer.wgsl", "lighting.wgsl", "sky.wgsl", "water_xray.wgsl",
-        "water_high.wgsl", "rain.wgsl", "quad.wgsl", "tonemap_quad.wgsl", "ui.wgsl",
+        "water_high.wgsl", "rain.wgsl", "lightning.wgsl", "quad.wgsl", "tonemap_quad.wgsl", "ui.wgsl",
         "shadow.wgsl", "shadow_skinned.wgsl", "shadow_skinned_batch.wgsl",
         "water_depth_copy.wgsl",
     ] {
