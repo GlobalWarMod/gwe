@@ -1154,6 +1154,9 @@ pub struct Renderer {
     /// Draw calls recorded in the previous frame; used by the adaptive
     /// parallel-encoding heuristic (parallel pays off only for heavy scenes).
     last_draw_hint: u32,
+    /// Per-pass GPU durations (ms) of the last harvested timestamped frame
+    /// (`Renderer::last_gpu_passes`), empty while GPU timings are off.
+    last_gpu_passes: Vec<(&'static str, f32)>,
 }
 
 fn px_rect_ndc(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32) -> [f32; 4] {
@@ -3301,6 +3304,7 @@ impl Renderer {
             parallel_encode,
             encode_pool,
             last_draw_hint: 0,
+            last_gpu_passes: Vec::new(),
             gpu_timers,
             gpu_slots: Vec::new(),
             gpu_acc,
@@ -6477,12 +6481,52 @@ impl Renderer {
         self.gpu_timers.is_some()
     }
 
+    /// Per-pass GPU durations (pass name, ms) of the last harvested
+    /// timestamped frame; empty while GPU timings are off (the statistics
+    /// overlay fills its pass table from this).
+    pub fn last_gpu_passes(&self) -> &[(&'static str, f32)] {
+        &self.last_gpu_passes
+    }
+
+    /// Tracked GPU payload of the uploaded meshes and textures in MB
+    /// `(textures_mb, geometry_mb)` for the statistics overlay: world material
+    /// textures + `high` water targets, world / skinned vertex + index buffers
+    /// (by their uploaded counts and vertex strides).
+    pub fn tracked_memory_mb(&self) -> (f32, f32) {
+        const MB: f64 = 1024.0 * 1024.0;
+        let mut textures = self.water_high_bytes() as f64;
+        let mut geometry = 0u64;
+        if let Some(w) = self.world_stats() {
+            textures += w.texture_bytes as f64;
+            geometry += w.vertices as u64 * WORLD_VERTEX_STRIDE as u64
+                + w.indices as u64 * std::mem::size_of::<u32>() as u64;
+        }
+        if let Some(s) = self.skinned_stats() {
+            geometry += s.vertices as u64 * crate::skinned::SKIN_VERTEX_STRIDE as u64
+                + s.indices as u64 * std::mem::size_of::<u32>() as u64;
+        }
+        ((textures / MB) as f32, (geometry as f64 / MB) as f32)
+    }
+
+    /// GPU allocator usage of the device (`Device::allocator_report`): `None`
+    /// when the backend cannot report it. Polled by the statistics overlay at
+    /// its own throttle (a few times a second).
+    pub fn allocator_report(&self) -> Option<gwe_rhi::MemoryReport> {
+        self.device.allocator_report()
+    }
+
+    /// Device adapter description (overlay / diagnostics).
+    pub fn adapter_info(&self) -> gwe_rhi::AdapterInfo {
+        self.device.adapter_info()
+    }
+
     /// Aggregates the harvested GPU marks: one sample per pass that was active
     /// in the frame the marks belong to (`mask`) and whose two marks span a
     /// non-zero duration. Returns the sum of the pass durations of that frame
     /// (ms).
     fn collect_gpu_timings(&mut self, frame: &GpuTimingFrame, mask: &[bool]) -> f64 {
         let mut frame_ms = 0.0f64;
+        self.last_gpu_passes.clear();
         for (slot, acc) in self.gpu_slots.iter().zip(self.gpu_acc.iter_mut()) {
             if !mask.get(slot.mask_slot).copied().unwrap_or(false) {
                 continue;
@@ -6501,6 +6545,7 @@ impl Renderer {
                 acc.samples.push(ms);
             }
             gwe_profiler::gpu_plot(&slot.view, slot.pass, ms);
+            self.last_gpu_passes.push((slot.pass, ms as f32));
             frame_ms += ms;
         }
         if frame_ms > 0.0 {

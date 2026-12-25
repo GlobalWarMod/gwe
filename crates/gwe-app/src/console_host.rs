@@ -1,0 +1,431 @@
+//! Console host of the application (plan 40 §2): implements the
+//! [`ConsoleHost`] callbacks the console cannot provide itself
+//! (`console_app::ConsoleHost`).
+//!
+//! * `lua <code>` — evaluated in the Lua VM of the UI pass (`--ui-lua` / the
+//!   overlay-only pass created for `--console`, `--exec`, F3). The command
+//!   shows the value the snippet evaluates to; `print(...)` output is not
+//!   captured (the VM has no print sink), `gwe.log(...)` goes to the engine
+//!   log (target `gwe_lua`).
+//! * `stats` — prints the last [`crate::stats_app::StatsSummary`] /
+//!   `stats <mode>` sets `r_showfps` (`off|compact|detailed|full` / `0..3`).
+//! * `profile` — prints / sets the profiler mode (`r_profile`, applied at
+//!   once through `gwe_profiler::set_mode`).
+//! * `cam x y z yaw pitch` — camera override of every view (same pose format
+//!   as `--camera`); `cam` prints it, `cam off` clears it.
+//! * `weather <name>` / `time <hour>` / `clouds ...` / `water ...` — write
+//!   the matching cvars (`r_weather`, `r_weather_hour`, `r_cloud*`,
+//!   `r_water`, `r_water_mode`); the runtime cvar layer applies them on the
+//!   next frame.
+//! * `cutaway` — not implemented yet (the cutaway system does not exist).
+//! * `log` — every console output line is written to the engine log
+//!   (target `gwe_console`); with `echo` set (start-up `--exec`) it is also
+//!   printed to stdout.
+//!
+//! The clipboard methods keep the trait defaults (the console pastes its own
+//! internal buffer; there is no OS clipboard integration yet).
+
+use gwe_ui::ConsoleLineKind;
+
+use super::console_app::{ConsoleApp, ConsoleHost};
+use super::cvars_app;
+use super::stats_app::{self, SharedStatsSummary};
+use super::ui_lua_app::LuaUiApp;
+
+/// Console host over the live application state.
+pub struct AppConsoleHost<'a> {
+    /// Lua VM of the UI pass (`lua <code>`); `None` when no VM is loaded.
+    pub lua: Option<&'a mut LuaUiApp>,
+    /// Camera override applied by the frame loop (`cam ...`).
+    pub camera: &'a mut Option<[f32; 5]>,
+    /// Shared cvar registry (all subsystem commands write cvars here).
+    pub cvars: gwe_core::SharedCVars,
+    /// Last statistics summary filled by the frame loop.
+    pub stats: SharedStatsSummary,
+    /// Also print every console line to stdout (start-up `--exec`).
+    pub echo: bool,
+}
+
+impl AppConsoleHost<'_> {
+    fn set_cvar(&self, name: &str, value: &str) -> Result<String, String> {
+        let mut reg = cvars_app::lock(&self.cvars);
+        match reg.set(name, value) {
+            Ok(outcome) => {
+                let now = reg.get(name).unwrap_or("").to_owned();
+                Ok(if outcome.changed {
+                    format!("{name} = {now}")
+                } else {
+                    format!("{name} = {now} (unchanged)")
+                })
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn get_cvar(&self, name: &str) -> String {
+        cvars_app::lock(&self.cvars)
+            .get(name)
+            .unwrap_or("?")
+            .to_owned()
+    }
+
+    fn external_stats(&mut self, args: &[String]) -> Result<String, String> {
+        if let Some(mode) = args.first() {
+            let value = cvars_app::showfps_value(mode)?;
+            return self.set_cvar("r_showfps", &value);
+        }
+        let mode = {
+            let reg = cvars_app::lock(&self.cvars);
+            cvars_app::overlay_mode_from_cvars(&reg).as_str().to_owned()
+        };
+        let summary = self.stats.get();
+        Ok(stats_app::report_lines(&summary, &mode).join("\n"))
+    }
+
+    fn external_profile(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(mode) = args.first() else {
+            return Ok(format!("profile mode {}", gwe_profiler::mode().as_str()));
+        };
+        let parsed = gwe_profiler::ProfileMode::parse(mode).ok_or_else(|| {
+            format!("bad profile mode '{mode}' (expected off|metrics|tracy|all)")
+        })?;
+        let out = self.set_cvar("r_profile", parsed.as_str())?;
+        gwe_profiler::set_mode(parsed);
+        Ok(out)
+    }
+
+    fn external_cam(&mut self, args: &[String]) -> Result<String, String> {
+        if args.is_empty() {
+            return Ok(match *self.camera {
+                Some([x, y, z, yaw, pitch]) => {
+                    format!("cam {x:.2} {y:.2} {z:.2} {yaw:.1} {pitch:.1}")
+                }
+                None => "cam: default camera (no override)".to_owned(),
+            });
+        }
+        if args.len() == 1 && matches!(args[0].as_str(), "off" | "reset" | "default" | "none") {
+            *self.camera = None;
+            return Ok("cam: override cleared (default camera)".to_owned());
+        }
+        let pose = super::parse_camera(&args.join(","))?;
+        *self.camera = Some(pose);
+        Ok(format!(
+            "cam {:.2} {:.2} {:.2} {:.1} {:.1}",
+            pose[0], pose[1], pose[2], pose[3], pose[4]
+        ))
+    }
+
+    fn external_weather(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(name) = args.first() else {
+            let w = self.get_cvar("r_weather");
+            return Ok(if w.is_empty() {
+                "weather: default clear sky".to_owned()
+            } else {
+                format!("weather: {w}")
+            });
+        };
+        if name.eq_ignore_ascii_case("off") || name.eq_ignore_ascii_case("default") {
+            return self.set_cvar("r_weather", "");
+        }
+        if name.contains(['/', '\\']) || name.chars().any(|c| c.is_whitespace()) {
+            return Err(format!("bad weather '{name}' (expected a weather file name)"));
+        }
+        self.set_cvar("r_weather", name)
+    }
+
+    fn external_time(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(first) = args.first() else {
+            return Ok(format!(
+                "time: hour {} (fixed time {})",
+                self.get_cvar("r_weather_hour"),
+                self.get_cvar("r_fixed_time")
+            ));
+        };
+        if first.eq_ignore_ascii_case("fixed") {
+            let Some(value) = args.get(1) else {
+                return Err("usage: time fixed <seconds|off>".to_owned());
+            };
+            if value.eq_ignore_ascii_case("off") {
+                return self.set_cvar("r_fixed_time", "-1");
+            }
+            let secs: f32 = value
+                .parse()
+                .map_err(|_| format!("bad time fixed '{value}' (expected seconds)"))?;
+            return self.set_cvar("r_fixed_time", &format!("{secs}"));
+        }
+        let hour: u32 = first
+            .parse()
+            .map_err(|_| format!("bad time '{first}' (expected an hour 0..23)"))?;
+        if hour > 23 {
+            return Err(format!("bad time '{first}' (expected 0..23)"));
+        }
+        self.set_cvar("r_weather_hour", &hour.to_string())
+    }
+
+    fn external_clouds(&mut self, args: &[String]) -> Result<String, String> {
+        let list = |host: &Self| {
+            let reg = cvars_app::lock(&host.cvars);
+            format!(
+                "clouds: on={} mode={} density={} opacity={} shadow={} (strength {}) speed={} scale={} quality={}",
+                reg.get("r_clouds").unwrap_or("?"),
+                reg.get("r_clouds_mode").unwrap_or("?"),
+                reg.get("r_cloud_density").unwrap_or("?"),
+                reg.get("r_cloud_opacity").unwrap_or("?"),
+                reg.get("r_cloud_shadow").unwrap_or("?"),
+                reg.get("r_cloud_shadow_strength").unwrap_or("?"),
+                reg.get("r_cloud_speed").unwrap_or("?"),
+                reg.get("r_cloud_scale").unwrap_or("?"),
+                reg.get("r_clouds_quality").unwrap_or("?"),
+            )
+        };
+        let Some(first) = args.first() else {
+            return Ok(list(self));
+        };
+        match first.to_ascii_lowercase().as_str() {
+            "on" => self.set_cvar("r_clouds", "1"),
+            "off" => self.set_cvar("r_clouds", "0"),
+            "mode" => {
+                let Some(mode) = args.get(1) else {
+                    return Err(
+                        "usage: clouds mode <auto|off|legacy|cirrus|altocumulus|cumulus|stratus|nimbus|storm|rts|cinematic>"
+                            .to_owned(),
+                    );
+                };
+                self.set_cvar("r_clouds_mode", mode)
+            }
+            "density" => self.cloud_value(args, "r_cloud_density"),
+            "opacity" => self.cloud_value(args, "r_cloud_opacity"),
+            "shadow" => self.cloud_value(args, "r_cloud_shadow_strength"),
+            "speed" => self.cloud_value(args, "r_cloud_speed"),
+            "scale" => self.cloud_value(args, "r_cloud_scale"),
+            "quality" => {
+                let Some(q) = args.get(1) else {
+                    return Err("usage: clouds quality <low|high>".to_owned());
+                };
+                self.set_cvar("r_clouds_quality", q)
+            }
+            other => Err(format!("unknown clouds option '{other}' (type `clouds` for values)")),
+        }
+    }
+
+    fn cloud_value(&self, args: &[String], cvar: &str) -> Result<String, String> {
+        let Some(value) = args.get(1) else {
+            return Err(format!("usage: clouds {} <value>", args[0]));
+        };
+        self.set_cvar(cvar, value)
+    }
+
+    fn external_water(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(first) = args.first() else {
+            return Ok(format!(
+                "water: on={} mode={}",
+                self.get_cvar("r_water"),
+                self.get_cvar("r_water_mode")
+            ));
+        };
+        match first.to_ascii_lowercase().as_str() {
+            "on" => self.set_cvar("r_water", "1"),
+            "off" => self.set_cvar("r_water", "0"),
+            "xray" => {
+                let a = self.set_cvar("r_water_mode", "xray")?;
+                let _ = self.set_cvar("r_water", "1")?;
+                Ok(a)
+            }
+            "high" => {
+                let a = self.set_cvar("r_water_mode", "high")?;
+                let _ = self.set_cvar("r_water", "1")?;
+                Ok(a)
+            }
+            other => Err(format!(
+                "unknown water option '{other}' (expected on|off|xray|high)"
+            )),
+        }
+    }
+}
+
+impl ConsoleHost for AppConsoleHost<'_> {
+    fn lua(&mut self, code: &str) -> Result<String, String> {
+        match self.lua.as_deref_mut() {
+            Some(ui) => ui.eval_lua_output(code),
+            None => Err(
+                "lua: no Lua VM is loaded (start with --ui-lua / --console, or the VM failed to load)"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    fn execute_external(&mut self, name: &str, args: &[String]) -> Option<Result<String, String>> {
+        Some(match name {
+            "stats" => self.external_stats(args),
+            "profile" => self.external_profile(args),
+            "cam" => self.external_cam(args),
+            "weather" => self.external_weather(args),
+            "time" => self.external_time(args),
+            "clouds" => self.external_clouds(args),
+            "water" => self.external_water(args),
+            "cutaway" => Err("cutaway: not implemented yet (no cutaway system in the engine)".to_owned()),
+            other => Err(format!("unknown command `{other}`")),
+        })
+    }
+
+    fn log(&mut self, line: &str, kind: ConsoleLineKind) {
+        if self.echo {
+            println!("{line}");
+        }
+        match kind {
+            ConsoleLineKind::Error => log::warn!(target: "gwe_console", "{line}"),
+            _ => log::info!(target: "gwe_console", "{line}"),
+        }
+    }
+}
+
+/// Runs one `--exec` value: an existing file path (`<root>/<spec>` or an
+/// absolute path) is read line by line, anything else is an inline command
+/// line (`cmd; cmd`). Returns `Err(message)` when a file cannot be read and
+/// `Ok(quit)` otherwise (`quit` = the line ran `quit` / `exit`).
+pub fn run_exec(
+    console: &mut ConsoleApp,
+    host: &mut dyn ConsoleHost,
+    root: &str,
+    spec: &str,
+) -> Result<bool, String> {
+    let raw = std::path::Path::new(spec);
+    let path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::path::Path::new(root).join(raw)
+    };
+    if path.is_file() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("exec {}: {error}", path.display()))?;
+        for line in text.lines() {
+            if console.execute_line(line, host) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    Ok(console.execute_line(spec, host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn external_commands_write_cvars() {
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let stats = stats_app::shared_summary();
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats.clone(),
+            echo: false,
+        };
+        let last = |console: &ConsoleApp| -> String {
+            console
+                .log()
+                .last()
+                .map(|l| l.text.clone())
+                .unwrap_or_default()
+        };
+        // `stats <mode>` writes r_showfps; `stats` prints the summary.
+        assert!(!console.execute_line("stats detailed", &mut host));
+        assert_eq!(cvars_app::lock(&cvars).get_i32("r_showfps"), Some(2));
+        console.execute_line("stats", &mut host);
+        let report = console.log().iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(report.contains("stats: overlay mode detailed"), "{report}");
+        // `profile <mode>` writes r_profile and switches the profiler.
+        console.execute_line("profile off", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_enum("r_profile"), Some("off"));
+        console.execute_line("profile", &mut host);
+        assert!(last(&console).contains("profile mode off"), "{}", last(&console));
+        assert!(console.execute_line("profile loud", &mut host) == false);
+        assert!(last(&console).contains("bad profile mode"), "{}", last(&console));
+        // `cam` pose / print / clear.
+        console.execute_line("cam", &mut host);
+        assert!(last(&console).contains("default camera"), "{}", last(&console));
+        console.execute_line("cam 1 2 3 45 10", &mut host);
+        assert!(last(&console).contains("cam 1.00 2.00 3.00 45.0 10.0"), "{}", last(&console));
+        console.execute_line("cam", &mut host);
+        assert!(last(&console).contains("cam 1.00 2.00 3.00 45.0 10.0"), "{}", last(&console));
+        console.execute_line("cam off", &mut host);
+        console.execute_line("cam", &mut host);
+        assert!(last(&console).contains("default camera"), "{}", last(&console));
+        // Weather / time / clouds / water write their cvars.
+        console.execute_line("weather weather_default_clear", &mut host);
+        assert_eq!(
+            cvars_app::lock(&cvars).get("r_weather"),
+            Some("weather_default_clear")
+        );
+        console.execute_line("weather", &mut host);
+        assert!(last(&console).contains("weather: weather_default_clear"), "{}", last(&console));
+        console.execute_line("time 20", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_i32("r_weather_hour"), Some(20));
+        console.execute_line("time fixed 12.5", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_fixed_time"), Some(12.5));
+        console.execute_line("time fixed off", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_fixed_time"), Some(-1.0));
+        console.execute_line("clouds density 0.5", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_cloud_density"), Some(0.5));
+        console.execute_line("clouds mode cirrus", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_enum("r_clouds_mode"), Some("cirrus"));
+        console.execute_line("clouds", &mut host);
+        assert!(last(&console).contains("clouds: on=1 mode=cirrus density=0.5"), "{}", last(&console));
+        console.execute_line("water high", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_enum("r_water_mode"), Some("high"));
+        assert_eq!(cvars_app::lock(&cvars).get_bool("r_water"), Some(true));
+        console.execute_line("water off", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_bool("r_water"), Some(false));
+        console.execute_line("water", &mut host);
+        assert!(last(&console).contains("water: on=0 mode=high"), "{}", last(&console));
+        // `cutaway` is recognised but not implemented yet.
+        console.execute_line("cutaway", &mut host);
+        assert!(last(&console).contains("cutaway: not implemented yet"), "{}", last(&console));
+        // `lua` without a VM reports it.
+        console.execute_line("lua 1+1", &mut host);
+        assert!(last(&console).contains("no Lua VM is loaded"), "{}", last(&console));
+    }
+
+    #[test]
+    fn exec_runs_inline_lines_and_files() {
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let stats = stats_app::shared_summary();
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats,
+            echo: false,
+        };
+        // Inline: `cmd; cmd` with a quoted argument and `//` comment.
+        let quit = run_exec(
+            &mut console,
+            &mut host,
+            ".",
+            "set r_exposure 1.5; set r_sky 0 // comment",
+        )
+        .expect("inline exec");
+        assert!(!quit);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(1.5));
+        assert_eq!(cvars_app::lock(&cvars).get_bool("r_sky"), Some(false));
+        // File: lines executed in order until `quit`.
+        let dir = std::env::temp_dir().join(format!("gwe-exec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cmds.cfg");
+        std::fs::write(&file, "set r_exposure 2\necho hello world\nquit\nset r_sky 1\n").unwrap();
+        let quit = run_exec(&mut console, &mut host, ".", &file.to_string_lossy()).expect("file exec");
+        assert!(quit, "quit stops the file");
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(2.0));
+        assert_eq!(
+            cvars_app::lock(&cvars).get_bool("r_sky"),
+            Some(false),
+            "lines after quit are not run"
+        );
+        assert!(console.log().iter().any(|l| l.text == "hello world"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

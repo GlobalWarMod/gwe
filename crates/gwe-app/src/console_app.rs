@@ -24,6 +24,9 @@
 //!    [`ConsoleApp::build_ui`]; `None` when closed (nothing built).
 //! 6. `--console` → `console.open()`; `--exec "<cmd; cmd>"` →
 //!    `console.execute_line(line, &mut host)`.
+// The module is shared with `tests/console_app_tests.rs`; part of its API is
+#![allow(dead_code)]
+
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -282,6 +285,9 @@ pub struct ConsoleApp {
     exec_root: Option<PathBuf>,
     ctrl_down: bool,
     swallow_text: bool,
+    /// Increments on every visible change of the console (log line, open /
+    /// close, input edit): the UI panel rebuilds only when it changed.
+    revision: u64,
 }
 
 impl ConsoleApp {
@@ -299,6 +305,7 @@ impl ConsoleApp {
             exec_root: None,
             ctrl_down: false,
             swallow_text: false,
+            revision: 0,
         }
     }
 
@@ -365,12 +372,18 @@ impl ConsoleApp {
 
     /// Opens the console panel.
     pub fn open(&mut self) {
-        self.ui.open();
+        if !self.ui.is_visible() {
+            self.ui.open();
+            self.revision += 1;
+        }
     }
 
     /// Closes the console panel.
     pub fn close(&mut self) {
-        self.ui.close();
+        if self.ui.is_visible() {
+            self.ui.close();
+            self.revision += 1;
+        }
     }
 
     fn lock_cvars(&self) -> MutexGuard<'_, CVars> {
@@ -387,6 +400,13 @@ impl ConsoleApp {
             let drop = self.log.len() - self.max_log;
             self.log.drain(..drop);
         }
+        self.revision += 1;
+    }
+
+    /// Revision of the visible console state: bumps on every log line, open /
+    /// close and input edit (the UI panel rebuilds only when it changed).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn push_output(&mut self, text: &str, kind: ConsoleLineKind, host: &mut dyn ConsoleHost) {
@@ -673,6 +693,18 @@ impl ConsoleApp {
     /// everything else returns [`ConsoleAction::None`] so the game keeps the
     /// event.
     pub fn handle_input(&mut self, event: &InputEvent, host: &mut dyn ConsoleHost) -> ConsoleAction {
+        let action = self.handle_input_inner(event, host);
+        if action != ConsoleAction::None {
+            self.revision += 1;
+        }
+        action
+    }
+
+    fn handle_input_inner(
+        &mut self,
+        event: &InputEvent,
+        host: &mut dyn ConsoleHost,
+    ) -> ConsoleAction {
         match event {
             InputEvent::Text(text) => {
                 // Swallow only the toggle key's own character (` or ~) — never
@@ -911,7 +943,14 @@ impl ConsoleApp {
             + gwe_ui::console::CONSOLE_INPUT_HEIGHT
             + gwe_ui::console::CONSOLE_HINT_HEIGHT
             + 3.0 * gwe_ui::console::CONSOLE_GAP;
-        let avail = viewport[1].max(1.0) * CONSOLE_HEIGHT_FRACTION / scale;
+        // Panel height: the `con_height` cvar (fraction of the viewport
+        // height, default 0.4); read on every call so `set con_height 0.6`
+        // applies live.
+        let height = self
+            .lock_cvars()
+            .get_f32("con_height")
+            .unwrap_or(CONSOLE_HEIGHT_FRACTION);
+        let avail = viewport[1].max(1.0) * height / scale;
         let rows = ((avail - chrome) / gwe_ui::console::CONSOLE_ROW_HEIGHT).floor();
         if rows.is_finite() {
             (rows as i64).clamp(3, 40) as usize

@@ -993,6 +993,19 @@ pub trait CommandEncoder: Send {
     }
 }
 
+/// Snapshot of the device allocator's GPU memory usage (`Device::allocator_report`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryReport {
+    /// Sum of the bytes used by all live allocations.
+    pub allocated_bytes: u64,
+    /// Number of live allocations.
+    pub allocation_count: u32,
+    /// Number of reserved memory blocks (allocations are sub-allocated from them).
+    pub block_count: u32,
+    /// Driver / OS memory budget when the backend reports one.
+    pub budget_bytes: Option<u64>,
+}
+
 /// The GPU device / queue pair. `Send + Sync`: resources may be created from
 /// any thread and buffer uploads (`write_buffer`) are thread-safe.
 pub trait Device: Send + Sync {
@@ -1049,6 +1062,13 @@ pub trait Device: Send + Sync {
     fn submit(&self, commands: Vec<FinishedCommands>) -> Result<(), RhiError>;
     /// Advances GPU work; `wait = true` blocks until submitted work completes.
     fn poll(&self, wait: bool);
+
+    /// GPU allocator usage snapshot; `None` when the backend cannot report it
+    /// (the default). Cheap enough to poll from the statistics overlay a few
+    /// times per second.
+    fn allocator_report(&self) -> Option<MemoryReport> {
+        None
+    }
 
     /// Copies the whole texture to a staging buffer and returns tightly packed
     /// pixels. Requires `COPY_SRC` usage on the texture. Blocks until done.
@@ -1217,5 +1237,26 @@ mod tests {
         assert_eq!(d.mipmap_filter, FilterMode::Nearest);
         assert_eq!(d.anisotropy, None);
         assert_eq!(d.address_u, AddressMode::ClampToEdge);
+    }
+
+    #[test]
+    fn memory_report_defaults_and_fields() {
+        // `Device::allocator_report` default returns `None` (no report) and a
+        // report carries the allocator totals; the budget is optional.
+        let empty = MemoryReport::default();
+        assert_eq!(empty.allocated_bytes, 0);
+        assert_eq!(empty.allocation_count, 0);
+        assert_eq!(empty.block_count, 0);
+        assert_eq!(empty.budget_bytes, None);
+        let r = MemoryReport {
+            allocated_bytes: 64 * 1024 * 1024,
+            allocation_count: 42,
+            block_count: 3,
+            budget_bytes: Some(8 * 1024 * 1024 * 1024),
+        };
+        assert_eq!(r.allocated_bytes, 67_108_864);
+        assert_eq!(r.allocation_count, 42);
+        assert_eq!(r.block_count, 3);
+        assert_eq!(r.budget_bytes, Some(8_589_934_592));
     }
 }

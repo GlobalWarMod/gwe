@@ -419,6 +419,11 @@ impl SimNpcView {
         self.model.report()
     }
 
+    /// Agents rendered by the last [`SimNpcView::update`] (`0` before it).
+    pub fn rendered_last(&self) -> u32 {
+        self.last_select.visible as u32
+    }
+
     pub fn idle_clip_name(&self) -> &str {
         self.model.library.clip_name(AnimState::Idle)
     }

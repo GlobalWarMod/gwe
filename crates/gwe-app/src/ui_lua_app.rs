@@ -47,6 +47,8 @@ use gwe_lua_api::{
 };
 use gwe_render::{Renderer, UiBatch, UiClip, UiFrame, UiVertex, WorldTexture};
 use gwe_ui::{FontBook, TextShaper, UiDrawList, UiEvent, UiKey};
+use gwe_core::SharedCVars;
+use gwe_ui::FrameSample;
 
 /// Key of the last converted+uploaded frame: screen build stamp, draw list
 /// build counter and primary target size. Equal key = nothing changed.
@@ -60,6 +62,8 @@ struct FrameKey {
     hud_rev: u64,
     /// Dialogue panel revision (0 when no dialog panel is attached).
     dialog_rev: u64,
+    /// Console / statistics overlay panels revision (0 = no overlay drawn).
+    overlay_rev: u64,
 }
 
 /// CPU-side counters of the Lua UI host layer.
@@ -149,6 +153,9 @@ pub struct LuaUiApp {
     /// UI frame.
     hud: Option<crate::hud_app::HudApp>,
     /// Rust-side dialogue screen (`--dialog`): the X-Ray dialogue panel built
+    /// Console + statistics overlay panels (`overlays_ui.rs`), appended after
+    /// the HUD / dialogue panel in the same UI frame.
+    overlays: crate::overlays_ui::OverlayPanels,
     /// from the shared `gwe.dialogs` state and appended after the HUD.
     dialog: Option<crate::dialog_app::DialogApp>,
 }
@@ -186,7 +193,17 @@ impl LuaUiApp {
         let items = SharedItems::empty();
         let inventory = SharedInventory::empty();
         let actor = SharedActor::new(Default::default(), inventory.clone());
-        Self::load_with_gameplay(root, module, screen, lang, input, items, inventory, actor)
+        Self::load_with_gameplay(
+            root,
+            module,
+            screen,
+            lang,
+            input,
+            items,
+            inventory,
+            actor,
+            crate::cvars_app::new_registry(),
+        )
     }
 
     /// Same as [`LuaUiApp::load_with_input`] plus the live gameplay handles
@@ -201,6 +218,7 @@ impl LuaUiApp {
         items: SharedItems,
         inventory: SharedInventory,
         actor: SharedActor,
+        cvars: SharedCVars,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("ui_lua/load");
         let root_path = Path::new(root);
@@ -231,7 +249,8 @@ impl LuaUiApp {
                 .with_input(input)
                 .with_items(items)
                 .with_inventory(inventory.clone())
-                .with_actor(actor),
+                .with_actor(actor)
+                .with_cvars(cvars),
         )
             .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
@@ -296,6 +315,7 @@ impl LuaUiApp {
             report,
             hud: None,
             dialog: None,
+            overlays: crate::overlays_ui::OverlayPanels::new(),
         })
     }
 
@@ -310,6 +330,7 @@ impl LuaUiApp {
         items: SharedItems,
         inventory: SharedInventory,
         actor: SharedActor,
+        cvars: SharedCVars,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("ui_lua/load");
         let root_path = Path::new(root);
@@ -336,7 +357,8 @@ impl LuaUiApp {
                 .with_input(input)
                 .with_items(items)
                 .with_inventory(inventory.clone())
-                .with_actor(actor),
+                .with_actor(actor)
+                .with_cvars(cvars),
         )
         .map_err(|e| format!("open Lua API on '{}': {e}", root_path.display()))?;
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
@@ -375,6 +397,7 @@ impl LuaUiApp {
             stats,
             report,
             hud: None,
+            overlays: crate::overlays_ui::OverlayPanels::new(),
             dialog: None,
         })
     }
@@ -622,6 +645,7 @@ impl LuaUiApp {
                 height,
                 hud_rev,
                 dialog_rev,
+                overlay_rev: self.overlays.revision(),
             };
             if !rebuilt && self.key == Some(key) && self.uploaded_once {
                 Step::Cached
@@ -639,6 +663,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    &self.overlays,
                     &mut collected,
                     &mut self.textures,
                     &mut self.texture_index,
@@ -656,6 +681,7 @@ impl LuaUiApp {
                 height,
                 hud_rev,
                 dialog_rev,
+                overlay_rev: self.overlays.revision(),
             };
             if self.key == Some(key) && self.uploaded_once {
                 Step::Cached
@@ -664,6 +690,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    &self.overlays,
                     &mut collected,
                     &mut self.textures,
                     &mut self.texture_index,
@@ -866,6 +893,83 @@ impl LuaUiApp {
             .map_err(|e| format!("eval failed: {e}"))
     }
 
+    /// Evaluates `source` and returns the value it evaluates to as text (the
+    /// console `lua <code>` command). `nil` → `"nil"`; numeric results use the
+    /// integer form when integral (`1+1` -> `2`). `print(...)` output is not
+    /// captured (the VM has no print sink) — use `gwe.log(...)` for the log.
+    pub fn eval_lua_output(&mut self, source: &str) -> Result<String, String> {
+        let value = self.api.eval(source).map_err(|e| format!("{e}"))?;
+        Ok(match value {
+            gwe_lua_api::ScriptValue::Nil => "nil".to_owned(),
+            gwe_lua_api::ScriptValue::Bool(b) => b.to_string(),
+            gwe_lua_api::ScriptValue::Int(i) => i.to_string(),
+            gwe_lua_api::ScriptValue::Number(n) => {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    format!("{}", n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            gwe_lua_api::ScriptValue::Str(s) => s,
+            gwe_lua_api::ScriptValue::Object(_) => "<object>".to_owned(),
+            gwe_lua_api::ScriptValue::Table(_) => "<table>".to_owned(),
+        })
+    }
+
+    /// Console / statistics overlay panels.
+    #[allow(dead_code)]
+    pub fn overlays(&self) -> &crate::overlays_ui::OverlayPanels {
+        &self.overlays
+    }
+
+    /// Feeds one frame sample into the statistics overlay.
+    pub fn feed_stats(&mut self, sample: &FrameSample, now_secs: f64) {
+        self.overlays.feed_stats(sample, now_secs);
+    }
+
+    /// Applies the `r_showfps` cvar to the overlay and syncs the console and
+    /// statistics panels of the host UI pass with `console` (the console is
+    /// optional: headless / overlay-only setups pass `None`). Call once per
+    /// frame before [`LuaUiApp::frame`].
+    pub fn sync_panels(
+        &mut self,
+        console: Option<&crate::console_app::ConsoleApp>,
+        viewport: [f32; 2],
+    ) -> bool {
+        let mode = {
+            let cvars = self.api.cvars();
+            let reg = crate::cvars_app::lock(cvars);
+            crate::cvars_app::overlay_mode_from_cvars(&reg)
+        };
+        if self.overlays.stats().mode() != mode {
+            self.overlays.set_stats_mode(mode);
+        }
+        let mut changed = self.overlays.sync_stats(viewport, &mut self.shaper);
+        if let Some(console) = console {
+            changed |= self.overlays.sync_console(console, viewport, &mut self.shaper);
+        } else {
+            changed |= self.overlays.sync_console_closed(&mut self.shaper);
+        }
+        changed
+    }
+
+    /// F3: cycles the statistics overlay Off → Compact → Detailed → Full →
+    /// Off (`r_showfps`), returns the new mode.
+    pub fn toggle_stats_mode(&mut self) -> gwe_ui::OverlayMode {
+        let next = self.overlays.stats().mode().next();
+        let value = crate::cvars_app::overlay_mode_value(next);
+        {
+            let cvars = self.api.cvars();
+            let mut reg = crate::cvars_app::lock(cvars);
+            if let Err(error) = reg.set("r_showfps", &value.to_string()) {
+                log::warn!("r_showfps: {error}");
+            }
+        }
+        self.overlays.set_stats_mode(next);
+        log::info!("stats overlay: {}", next.as_str());
+        next
+    }
+
     /// Current actor vitals + wallet snapshot (`gwe.actor.state()` from Rust).
     pub fn actor_snapshot(&self) -> ActorSnapshot {
         self.api.actor().snapshot()
@@ -994,6 +1098,7 @@ fn empty_collected() -> CollectedDraw {
 fn append_overlays(
     hud: &Option<crate::hud_app::HudApp>,
     dialog: &Option<crate::dialog_app::DialogApp>,
+    overlays: &crate::overlays_ui::OverlayPanels,
     collected: &mut CollectedDraw,
     textures: &mut Vec<WorldTexture>,
     texture_index: &mut HashMap<String, u32>,
@@ -1018,6 +1123,20 @@ fn append_overlays(
             append_draw(
                 collected,
                 dialog_draw,
+                textures,
+                texture_index,
+                gamedata,
+                0,
+            );
+        }
+    }
+    // Console panel and statistics overlay (plan 40): both are empty draw
+    // lists while the console is closed / the overlay is off.
+    for panel_draw in [overlays.console_draw(), overlays.stats_draw()] {
+        if !panel_draw.vertices.is_empty() && !panel_draw.indices.is_empty() {
+            append_draw(
+                collected,
+                panel_draw,
                 textures,
                 texture_index,
                 gamedata,
@@ -1510,5 +1629,60 @@ mod tests {
             .expect("missing screen must error");
         assert!(err.contains("__no_such_screen__"), "{err}");
         assert!(err.contains("ui_demo"), "{err}");
+    }
+
+    #[test]
+    fn f3_overlay_cycle_and_panels_are_wired_to_the_lua_pass() {
+        use gwe_ui::OverlayMode;
+        let mut app = LuaUiApp::load(ROOT, "ui_demo", None, "rus").expect("load ui_demo");
+        let cvars = app.api.cvars().clone();
+        // F3 cycle: Off → Compact → Detailed → Full → Off.
+        assert_eq!(app.overlays().stats().mode(), OverlayMode::Off);
+        for (expect, value) in [
+            (OverlayMode::Compact, "1"),
+            (OverlayMode::Detailed, "2"),
+            (OverlayMode::Full, "3"),
+            (OverlayMode::Off, "0"),
+        ] {
+            let mode = app.toggle_stats_mode();
+            assert_eq!(mode, expect);
+            assert_eq!(
+                app.api.cvars().lock().unwrap().get("r_showfps"),
+                Some(value),
+                "toggle writes r_showfps"
+            );
+            assert_eq!(app.overlays().stats().mode(), mode);
+        }
+        // Off: syncing the panels does nothing (zero nodes).
+        assert!(!app.sync_panels(None, [1280.0, 720.0]));
+        assert!(app.overlays().stats_draw().vertices.is_empty());
+        // A sample + `r_showfps=1`: the compact panel is built and drawn.
+        app.api
+            .cvars()
+            .lock()
+            .unwrap()
+            .set("r_showfps", "1")
+            .unwrap();
+        let sample = gwe_ui::FrameSample {
+            frame_index: 1,
+            frame_ms: 16.0,
+            cpu_ms: 1.0,
+            ..gwe_ui::FrameSample::default()
+        };
+        app.feed_stats(&sample, 1.0);
+        assert!(app.sync_panels(None, [1280.0, 720.0]));
+        assert_eq!(app.overlays().stats().mode(), OverlayMode::Compact);
+        assert!(!app.overlays().stats_draw().vertices.is_empty());
+        // Back to off: cleared again.
+        app.api
+            .cvars()
+            .lock()
+            .unwrap()
+            .set("r_showfps", "0")
+            .unwrap();
+        app.feed_stats(&sample, 1.5);
+        assert!(app.sync_panels(None, [1280.0, 720.0]));
+        assert!(app.overlays().stats_draw().vertices.is_empty());
+        let _ = cvars;
     }
 }

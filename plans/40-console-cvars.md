@@ -105,3 +105,5 @@
 
 **Правило по размеру файлов** (владелец): `cvars.rs`, `console_app.rs`, `gwe-ui/src/console.rs` — отдельными
 небольшими модулями; `main.rs`/`renderer.rs` не раздувать.
+
+**Статус (2026-12-25):** реализовано — CVars (69 cvar'ов, архив `appdata/gwe_settings.ltx`, `--cvar`), консоль в окне (Backquote/F10, `--console`, `--exec`, команды подсистем), применение cvar'ов в рантайме, оверлей ФПС (`r_showfps`/F3, `--showfps`), headless `--cvar`/`--exec`; описание — `docs/console.md`, `docs/render.md` §7.1.

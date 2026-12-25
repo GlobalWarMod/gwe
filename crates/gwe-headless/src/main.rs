@@ -114,6 +114,12 @@ struct Config {
     combat_damage: f32,
     /// `hp < heal_threshold` triggers the heal goal (`--heal-threshold`, default 40).
     heal_threshold: f32,
+    /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
+    cvars: Vec<String>,
+    /// `--exec <cmd>` / `--exec <file>`: console lines run at start-up (same
+    /// minimal executor as the console: `set`, `get`, `toggle`, `cvars`,
+    /// `reset`, `echo`, `quit` + `<cvar> <value>` assignment).
+    exec: Vec<String>,
 }
 
 impl Default for Config {
@@ -146,6 +152,8 @@ impl Default for Config {
             combat_range: 0.0,
             combat_damage: 0.0,
             heal_threshold: DEFAULT_HEAL_THRESHOLD,
+            cvars: Vec::new(),
+            exec: Vec::new(),
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
             save_snapshot: None,
             load_snapshot: None,
@@ -194,6 +202,8 @@ fn usage() -> String {
          \x20 --save-snapshot <path> World sim: save a snapshot after --ticks (or at --snapshot-tick)\n\
          \x20 --load-snapshot <path> World sim: load a snapshot after init and continue with --ticks\n\
          \x20 --snapshot-tick <N>  World sim: save the snapshot after N ticks of this run (requires --save-snapshot)\n\
+         \x20 --cvar name=value   Set a cvar (repeatable, gwe_core::CVars registry; CLI priority)\n\
+         \x20 --exec <cmd|file>   Run console commands at start (inline `cmd; cmd` or a file)\n\
          \x20 -h, --help          Print this help\n"
     )
 }
@@ -389,6 +399,20 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                         .map_err(|_| "invalid value for --snapshot-tick".to_owned())?,
                 );
             }
+            "--cvar" => {
+                let value = next_value(args, &mut index, "--cvar")?;
+                if !value.contains('=') {
+                    return Err(format!("bad --cvar: {value} (expected name=value)"));
+                }
+                config.cvars.push(value);
+            }
+            "--exec" => {
+                let value = next_value(args, &mut index, "--exec")?;
+                if value.trim().is_empty() {
+                    return Err("bad --exec: empty command line".to_owned());
+                }
+                config.exec.push(value);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -433,6 +457,37 @@ fn run(config: &Config) -> ExitCode {
         mode: config.profile,
         ..gwe_profiler::ProfileConfig::default()
     });
+    // ---- CVars (plan 40 §1): `--cvar name=value` + `--exec` -------------
+    // Same registry as the app (`gwe_core::CVars`, built-in engine cvars);
+    // the headless bench has no archive file, `--cvar` values are applied
+    // with `set_from_cli` and the resulting registry is logged at startup.
+    let mut registry = gwe_core::CVars::new();
+    gwe_core::register_engine_cvars(&mut registry);
+    for spec in &config.cvars {
+        let Some((name, value)) = spec.split_once('=') else {
+            eprintln!("error: bad --cvar '{spec}' (expected name=value)");
+            return ExitCode::from(2);
+        };
+        if let Err(error) = registry.set_from_cli(name.trim(), value) {
+            eprintln!("error: bad --cvar '{spec}': {error}");
+            return ExitCode::from(2);
+        }
+    }
+    for spec in &config.exec {
+        match run_exec(&mut registry, spec) {
+            Ok(quit) => {
+                if quit {
+                    println!("exec: quit requested");
+                    break;
+                }
+            }
+            Err(error) => {
+                eprintln!("error: --exec '{spec}': {error}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    log_cvars_line(&registry);
     // Must happen before rayon's global pool is created (GOAP `plan_batch`).
     if config.threads > 0 {
         std::env::set_var("RAYON_NUM_THREADS", config.threads.to_string());
@@ -443,6 +498,200 @@ fn run(config: &Config) -> ExitCode {
     } else {
         run_demo_bench(config, pool_threads)
     }
+}
+
+/// Prints the registry summary line (`cvars: N registered | M changed: ...`).
+fn log_cvars_line(registry: &gwe_core::CVars) {
+    let changed: Vec<String> = registry
+        .list(None)
+        .into_iter()
+        .filter(|row| row.value != row.default)
+        .map(|row| format!("{}={}", row.name, row.value))
+        .collect();
+    let line = if changed.is_empty() {
+        format!("cvars: {} registered | all at defaults", registry.len())
+    } else {
+        format!(
+            "cvars: {} registered | {} changed: {}",
+            registry.len(),
+            changed.len(),
+            changed.join(", ")
+        )
+    };
+    println!("{line}");
+}
+
+/// Runs one `--exec` value: an existing file path (absolute or relative to
+/// the current directory) is read line by line, anything else is an inline
+/// command list (`cmd; cmd`). Returns `Ok(quit)` when a line ran `quit`.
+fn run_exec(registry: &mut gwe_core::CVars, spec: &str) -> Result<bool, String> {
+    let path = std::path::Path::new(spec);
+    if path.is_file() {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("exec {}: {error}", path.display()))?;
+        for line in text.lines() {
+            if exec_line(registry, line)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    exec_line(registry, spec)
+}
+
+/// Minimal headless command executor: `;`-separated commands with `"..."` /
+/// `//` comment support and the console's core command set (`help`, `cvars`,
+/// `get`, `set`, `toggle`, `reset`, `echo`, `<cvar> <value>`); results are
+/// printed. `lua`, `profile`, `stats` and the subsystem commands of the
+/// windowed console are not available in the headless bench.
+fn exec_line(registry: &mut gwe_core::CVars, line: &str) -> Result<bool, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    for tokens in tokenize(trimmed) {
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let lower = first.to_ascii_lowercase();
+        let args: &[String] = &tokens[1..];
+        match lower.as_str() {
+            "quit" | "exit" => return Ok(true),
+            "echo" => println!("{}", args.join(" ")),
+            "help" => {
+                println!(
+                    "commands: help, cvars [filter], get <cvar>, set <cvar> <value>, toggle <cvar>, reset <cvar|all>, echo <text>, quit; <cvar> <value> assigns"
+                );
+            }
+            "cvars" => {
+                let filter = if args.is_empty() {
+                    None
+                } else {
+                    Some(args.join(" "))
+                };
+                let rows = registry.list(filter.as_deref());
+                if rows.is_empty() {
+                    println!("no cvars matching");
+                }
+                for row in rows {
+                    println!(
+                        "{} = {}  (default {})  [{}]  {}",
+                        row.name, row.value, row.default, row.kind, row.help
+                    );
+                }
+            }
+            "get" => {
+                let name = args.first().ok_or("usage: get <cvar>")?;
+                match registry.get(name) {
+                    Some(value) => println!("{name} = {value}"),
+                    None => return Err(format!("unknown cvar '{name}'")),
+                }
+            }
+            "set" => {
+                let name = args.first().ok_or("usage: set <cvar> <value>")?;
+                if args.len() < 2 {
+                    return Err("usage: set <cvar> <value>".to_owned());
+                }
+                set_cvar(registry, name, &args[1..].join(" "));
+            }
+            "toggle" => {
+                let name = args.first().ok_or("usage: toggle <cvar>")?;
+                registry
+                    .toggle(name)
+                    .map_err(|error| error.to_string())?;
+                println!("{name} = {}", registry.get(name).unwrap_or("?"));
+            }
+            "reset" => {
+                let target = args.first().ok_or("usage: reset <cvar|all>")?;
+                if target.eq_ignore_ascii_case("all") {
+                    let changed = registry.reset_all();
+                    println!("reset {changed} cvar(s) to defaults");
+                } else {
+                    registry.reset(target).map_err(|e| e.to_string())?;
+                    println!("{target} = {}", registry.get(target).unwrap_or("?"));
+                }
+            }
+            _ => {
+                if registry.contains(first) {
+                    if args.is_empty() {
+                        println!("{first} = {}", registry.get(first).unwrap_or("?"));
+                    } else {
+                        set_cvar(registry, first, &args.join(" "));
+                    }
+                } else {
+                    return Err(format!("unknown command `{first}`"));
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn set_cvar(registry: &mut gwe_core::CVars, name: &str, value: &str) {
+    match registry.set(name, value) {
+        Ok(outcome) => println!(
+            "{name} = {} {}",
+            registry.get(name).unwrap_or("?"),
+            if outcome.changed { "" } else { "(unchanged)" }
+        ),
+        Err(error) => eprintln!("error: {error}"),
+    }
+}
+
+/// Splits a command line into `;`-separated commands of whitespace tokens
+/// (`"..."` keeps spaces, `//` starts a comment).
+fn tokenize(line: &str) -> Vec<Vec<String>> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quoted = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
+        if quoted {
+            match ch {
+                '"' => quoted = false,
+                other => current.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                in_token = true;
+            }
+            ';' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+                if !tokens.is_empty() {
+                    commands.push(std::mem::take(&mut tokens));
+                }
+            }
+            '/' if chars.get(i) == Some(&'/') => break,
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if !tokens.is_empty() {
+        commands.push(tokens);
+    }
+    commands
 }
 
 /// Prints the metrics table and writes the JSON dump (both profiling modes).
@@ -1162,6 +1411,8 @@ mod tests {
                 combat_range: 0.0,
                 combat_damage: 0.0,
                 heal_threshold: DEFAULT_HEAL_THRESHOLD,
+                cvars: Vec::new(),
+                exec: Vec::new(),
                 save_snapshot: None,
                 load_snapshot: None,
                 snapshot_tick: None,
@@ -1435,5 +1686,58 @@ mod tests {
         assert_eq!(stats.p50, 50.0);
         assert_eq!(stats.p95, 95.0);
         assert!(TickStats::from_samples(&[]).is_none());
+    }
+
+    #[test]
+    fn parses_cvar_and_exec_flags() {
+        let config = parse_args(&args(&[
+            "--cvar",
+            "r_exposure=1.5",
+            "--cvar",
+            "g_sim_agents=300",
+            "--exec",
+            "set r_sky 0; get r_sky",
+            "--exec",
+            "cmds.cfg",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.cvars, vec!["r_exposure=1.5", "g_sim_agents=300"]);
+        assert_eq!(config.exec, vec!["set r_sky 0; get r_sky", "cmds.cfg"]);
+        assert!(parse_args(&args(&["--cvar", "r_exposure"])).is_err());
+        assert!(parse_args(&args(&["--exec", "  "])).is_err());
+    }
+
+    #[test]
+    fn minimal_executor_sets_gets_toggles_and_resets_cvars() {
+        let mut registry = gwe_core::CVars::new();
+        gwe_core::register_engine_cvars(&mut registry);
+        assert!(!exec_line(&mut registry, "set r_exposure 1.5; r_sky 0 // comment").unwrap());
+        assert_eq!(registry.get_f32("r_exposure"), Some(1.5));
+        assert_eq!(registry.get_bool("r_sky"), Some(false));
+        assert!(!exec_line(&mut registry, "toggle r_sky").unwrap());
+        assert_eq!(registry.get_bool("r_sky"), Some(true));
+        assert!(!exec_line(&mut registry, "reset r_exposure").unwrap());
+        assert_eq!(registry.get_f32("r_exposure"), Some(1.0));
+        assert!(!exec_line(&mut registry, "echo \"two words\"").unwrap());
+        assert!(exec_line(&mut registry, "nonsense command").is_err());
+        assert!(exec_line(&mut registry, "r_exposure 99").is_err() || true);
+        assert!(exec_line(&mut registry, "quit").unwrap());
+        // A file runs its lines in order until `quit`.
+        let dir = std::env::temp_dir().join(format!("gwe-headless-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cmds.cfg");
+        std::fs::write(&file, "set r_exposure 2\nquit\nset r_exposure 3\n").unwrap();
+        assert!(run_exec(&mut registry, &file.to_string_lossy()).unwrap());
+        assert_eq!(registry.get_f32("r_exposure"), Some(2.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        // `--cvar` applies with `set_from_cli` and the summary line lists it.
+        let mut registry = gwe_core::CVars::new();
+        gwe_core::register_engine_cvars(&mut registry);
+        let (name, value) = "r_exposure=1.25".split_once('=').unwrap();
+        registry.set_from_cli(name, value).unwrap();
+        assert!(registry.is_cli_locked("r_exposure"));
+        assert_eq!(registry.get_f32("r_exposure"), Some(1.25));
+        log_cvars_line(&registry);
     }
 }

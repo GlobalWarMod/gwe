@@ -41,3 +41,14 @@ glam = "0.34"
 log = "0.4"
 env_logger = "0.11"
 png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# OS process statistics of the statistics overlay (`os_stats.rs`): process
+# memory counters, CPU time and the thread count. Already in the workspace
+# dependency graph (winit / polling), pinned to the locked 0.59 release.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }

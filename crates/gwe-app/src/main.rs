@@ -25,6 +25,13 @@ mod ui_app;
 mod ui_lua_app;
 mod hud_app;
 mod dialog_app;
+mod console_app;
+mod console_host;
+mod cvars_app;
+mod cvars_runtime;
+mod overlays_ui;
+mod os_stats;
+mod stats_app;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -238,6 +245,11 @@ struct Config {
     /// preset keeps the renderer defaults unchanged.
     sun_lumscale: f32,
     amb_lumscale: f32,
+    /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
+    cvars: Vec<String>,
+    /// `--exec <cmd; cmd>` / `--exec <file>`: console lines run at start-up
+    /// after init (windowed and headless; results logged).
+    exec: Vec<String>,
 }
 
 impl Default for Config {
@@ -318,6 +330,8 @@ impl Default for Config {
             cli_tonemap: false,
             sun_lumscale: 1.0,
             amb_lumscale: 1.0,
+            cvars: Vec::new(),
+            exec: Vec::new(),
         }
     }
 }
@@ -410,6 +424,10 @@ fn print_help() {
     println!("  --no-audio           disable sound (audio is on by default)");
     println!("  --items-selftest     scripted pickup + player_damaged event at startup (logs results)");
     println!("  --audio-volume F     master sound volume 0..=2 (default 1.0)");
+    println!("  --cvar name=value    set any cvar (repeatable; CLI wins over the settings archive)");
+    println!("  --console            open the in-game console at start (Backquote / F10 toggle it, Escape closes)");
+    println!("  --exec <cmd; cmd>    run console commands at start (windowed and headless; a file path runs its lines)");
+    println!("  --showfps <mode>     statistics overlay: off|compact|detailed|full or 0..3 (alias of r_showfps; F3 cycles)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
 }
@@ -530,18 +548,16 @@ fn parse_args() -> Result<Config, String> {
     parse_args_from(std::env::args().skip(1), std::env::var("GWE_PROFILE").ok())
 }
 
-/// Parses the command line arguments (without the program name). `gwe_profile`
-/// is the `GWE_PROFILE` environment value (`--profile` wins over it).
-fn parse_args_from<I: Iterator<Item = String>>(
-    args: I,
-    gwe_profile: Option<String>,
-) -> Result<Config, String> {
-    let mut cfg = Config::default();
-    let mut profile_given = false;
-    // `--water <mode>` shares the flag name with the bare `--water` toggle:
-    // rewrite it to the value-taking `--water-mode` before the main loop so
-    // a bare `--water` (followed by another flag or nothing) keeps working.
-    let raw: Vec<String> = args.collect();
+/// Normalizes the raw argument list before parsing (and before the CLI → cvar
+/// mapping `cvars_app::cli_cvars_from_args`):
+///
+/// * `--water <mode>` (when the next argument is a water mode) and
+///   `--water-quality` → `--water-mode <mode>`: `--water` doubles as the bare
+///   on/off toggle, so a bare `--water` (followed by another flag or nothing)
+///   keeps working;
+/// * `--clouds <mode>` (when the next argument is a cloud mode name) →
+///   `--clouds-mode <mode>`: `--clouds` doubles as the bare toggle.
+fn normalize_args(raw: Vec<String>) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::with_capacity(raw.len());
     let mut k = 0;
     while k < raw.len() {
@@ -558,9 +574,6 @@ fn parse_args_from<I: Iterator<Item = String>>(
             k += 1;
             continue;
         }
-        // `--clouds <mode>` shares the flag name with the bare `--clouds`
-        // toggle: rewrite it to `--clouds-mode` when the next argument is a
-        // cloud mode name (`off`, `legacy`, `cirrus`, `rts`, ...).
         if raw[k] == "--clouds" {
             if let Some(v) = raw.get(k + 1) {
                 let mut probe = CloudOverrides::default();
@@ -574,6 +587,18 @@ fn parse_args_from<I: Iterator<Item = String>>(
         normalized.push(raw[k].clone());
         k += 1;
     }
+    normalized
+}
+
+/// Parses the command line arguments (without the program name). `gwe_profile`
+/// is the `GWE_PROFILE` environment value (`--profile` wins over it).
+fn parse_args_from<I: Iterator<Item = String>>(
+    args: I,
+    gwe_profile: Option<String>,
+) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let mut profile_given = false;
+    let normalized = normalize_args(args.collect());
     let mut args = normalized.into_iter();
     while let Some(arg) = args.next() {
         let mut next = |name: &str| -> Result<String, String> {
@@ -950,6 +975,36 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     return Err(format!("bad --fixed-time: {value} (expected seconds >= 0)"));
                 }
                 cfg.fixed_time = Some(t);
+            }
+            // ---- CVars / console (plan 40) ---------------------------------
+            // `--cvar name=value` (repeatable): generic cvar set with CLI
+            // priority (validated when applied to the registry in `main`).
+            "--cvar" => {
+                let value = next("--cvar")?;
+                if !value.contains('=') {
+                    return Err(format!("bad --cvar: {value} (expected name=value)"));
+                }
+                cfg.cvars.push(value);
+            }
+            // `--console`: open the in-game console at start (`con_open`).
+            "--console" => {
+                cfg.cvars.push("con_open=1".to_string());
+            }
+            // `--exec "<cmd; cmd>"` / `--exec <file>`: console lines run after
+            // init (windowed and headless); repeatable, in order.
+            "--exec" => {
+                let value = next("--exec")?;
+                if value.trim().is_empty() {
+                    return Err("bad --exec: empty command line".to_string());
+                }
+                cfg.exec.push(value);
+            }
+            // `--showfps <0|1|2|3|off|compact|detailed|full>`: alias of
+            // `r_showfps` (statistics overlay mode).
+            "--showfps" => {
+                let value = next("--showfps")?;
+                let mode = cvars_app::showfps_value(&value)?;
+                cfg.cvars.push(format!("r_showfps={mode}"));
             }
             "--log-level" => {
                 let value = next("--log-level")?;
@@ -2298,6 +2353,15 @@ struct WindowedState {
     items: Option<items_app::ItemsApp>,
     /// Detail objects (X-Ray `level.details`); `None` = off / no data.
     details: Option<details::DetailsSystem>,
+    /// In-game console (plan 40 §2): log, history, input routing.
+    console: console_app::ConsoleApp,
+    /// Runtime cvar layer (`cvars_runtime`): polled every frame.
+    runtime: cvars_runtime::RuntimeCvars,
+    /// Camera override pose (`--camera` / console `cam`), applied to every view.
+    camera_override: Option<[f32; 5]>,
+    /// Statistics overlay sampler + the summary shared with the console.
+    stats_sampler: stats_app::StatsSampler,
+    stats_summary: stats_app::SharedStatsSummary,
 }
 
 fn run_windowed(
@@ -2311,6 +2375,9 @@ fn run_windowed(
     ui_lua: Option<ui_lua_app::LuaUiApp>,
     bindings: controls_app::SharedBindings,
     items: Option<items_app::ItemsApp>,
+    console: console_app::ConsoleApp,
+    cvars: gwe_core::SharedCVars,
+    stats_summary: stats_app::SharedStatsSummary,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -2343,9 +2410,28 @@ fn run_windowed(
     let ui_lua_slot: Rc<RefCell<Option<ui_lua_app::LuaUiApp>>> =
         Rc::new(RefCell::new(ui_lua));
     let ui_lua_for_handler = ui_lua_slot.clone();
+    // Shared gameplay handles for the lazily created overlay-only UI pass
+    // (Backquote / F3 in a run started without `--console` / `--showfps`),
+    // captured before the items app moves into its handler slot.
+    let (lazy_items, lazy_inventory, lazy_actor) = match items.as_ref() {
+        Some(app) => (
+            app.shared_items(),
+            app.shared_inventory(),
+            app.shared_actor(),
+        ),
+        None => {
+            let inventory = gwe_lua_api::SharedInventory::empty();
+            let actor = gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+            (gwe_lua_api::SharedItems::empty(), inventory, actor)
+        }
+    };
     let items_slot: Rc<RefCell<Option<items_app::ItemsApp>>> = Rc::new(RefCell::new(items));
     let items_for_handler = items_slot.clone();
-    // Sound (`--no-audio` disables it): engine + sound bank + per-frame director.
+    let console_slot: Rc<RefCell<Option<console_app::ConsoleApp>>> =
+        Rc::new(RefCell::new(Some(console)));
+    let console_for_handler = console_slot.clone();
+    let cvars_for_handler = cvars.clone();
+    let stats_for_handler = stats_summary.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
         audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
     ));
@@ -2379,6 +2465,23 @@ fn run_windowed(
                         println!("{line}");
                         log::info!("{line}");
                     }
+                    // Statistics overlay + console report on exit: the last
+                    // `stats` summary (FPS / GPU passes / sim ratio / memory)
+                    // goes to the log so headless test runs can read it.
+                    if let Some(ui) = st.ui_lua.as_ref() {
+                        let overlay = ui.overlays().stats();
+                        if overlay.is_on() {
+                            let summary = st.stats_summary.get();
+                            for line in crate::stats_app::report_lines(&summary, overlay.mode().as_str())
+                            {
+                                println!("{line}");
+                                log::info!("{line}");
+                            }
+                        }
+                    }
+                    if st.console.visible() {
+                        log::info!("console: {} log line(s) at exit", st.console.log().len());
+                    }
                     if let Some(aud) = audio_for_handler.borrow().as_ref() {
                         for line in aud.report_lines() {
                             println!("{line}");
@@ -2391,6 +2494,61 @@ fn run_windowed(
                 Flow::Exit
             };
 
+            // ---- in-game console input routing (plan 40 §2) -----------------
+            // While open the console consumes every input event (typing, wheel
+            // scroll, clicks) so the game / Lua UI / HUD never see it; while
+            // closed only Backquote / F10 (open) and the toggle keys return a
+            // non-`None` action. `Escape` / the same key close it.
+            if let PlatformEvent::Input(ev) = &event {
+                if let Some(st) = state.as_mut() {
+                    let was_closed = !st.console.visible();
+                    let action = {
+                        let WindowedState {
+                            console,
+                            ui_lua,
+                            camera_override,
+                            stats_summary,
+                            ..
+                        } = st;
+                        let mut host = console_host::AppConsoleHost {
+                            lua: ui_lua.as_mut(),
+                            camera: camera_override,
+                            cvars: cvars_for_handler.clone(),
+                            stats: stats_summary.clone(),
+                            echo: false,
+                        };
+                        console.handle_input(ev, &mut host)
+                    };
+                    if action != console_app::ConsoleAction::None {
+                        // Backquote / F10 opened the console in a run without a
+                        // UI pass: create the overlay-only pass lazily so the
+                        // panel is drawn from the next frame on.
+                        if st.console.visible() && was_closed && st.ui_lua.is_none() {
+                            match ui_lua_app::LuaUiApp::load_overlay_only(
+                                &cfg.root,
+                                &cfg.ui_lang,
+                                bindings.clone(),
+                                lazy_items.clone(),
+                                lazy_inventory.clone(),
+                                lazy_actor.clone(),
+                                cvars_for_handler.clone(),
+                            ) {
+                                Ok(app) => st.ui_lua = Some(app),
+                                Err(e) => log::warn!("console: UI pass not started: {e}"),
+                            }
+                        }
+                        return match action {
+                            console_app::ConsoleAction::QuitRequested => {
+                                finish(&mut state, wref)
+                            }
+                            _ => {
+                                wref.request_redraw();
+                                Flow::Continue
+                            }
+                        };
+                    }
+                }
+            }
             match event {
                 PlatformEvent::Resumed(window) => {
                     let result: Result<WindowedState, String> = (|| {
@@ -2512,6 +2670,14 @@ fn run_windowed(
                             cull,
                             details,
                             items,
+                            console: console_for_handler
+                                .borrow_mut()
+                                .take()
+                                .unwrap_or_else(|| console_app::ConsoleApp::new(cvars_for_handler.clone())),
+                            runtime: cvars_runtime::RuntimeCvars::new(&cvars_for_handler),
+                            camera_override: cfg.camera,
+                            stats_sampler: stats_app::StatsSampler::new(),
+                            stats_summary: stats_for_handler.clone(),
                         })
                     })();
                     match result {
@@ -2582,6 +2748,33 @@ fn run_windowed(
                         pressed,
                         repeat,
                     };
+                    // F3 (console closed, handled above: the console swallows
+                    // every key while open): cycle the statistics overlay
+                    // Off → Compact → Detailed → Full → Off (`r_showfps`).
+                    if key == gwe_platform::Key::F3 && pressed && !repeat {
+                        if let Some(st) = state.as_mut() {
+                            if st.ui_lua.is_none() {
+                                match ui_lua_app::LuaUiApp::load_overlay_only(
+                                    &cfg.root,
+                                    &cfg.ui_lang,
+                                    bindings.clone(),
+                                    lazy_items.clone(),
+                                    lazy_inventory.clone(),
+                                    lazy_actor.clone(),
+                                    cvars_for_handler.clone(),
+                                ) {
+                                    Ok(app) => st.ui_lua = Some(app),
+                                    Err(e) => log::warn!("F3: UI pass not started: {e}"),
+                                }
+                            }
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                let mode = ui.toggle_stats_mode();
+                                log::info!("F3: stats overlay {}", mode.as_str());
+                                wref.request_redraw();
+                            }
+                        }
+                        return Flow::Continue;
+                    }
                     // Key capture (`gwe.input.capture_key`): while armed the
                     // host swallows input; the next press completes the
                     // capture and is delivered to the Lua callback.
@@ -2974,10 +3167,37 @@ fn run_windowed(
                     };
                     // Real frame delta, clamped so hitches do not jump the clips.
                     let now = Instant::now();
-                    let dt = (now - st.last_frame).as_secs_f32().clamp(1.0e-4, 0.25);
+                    let dt_raw = (now - st.last_frame).as_secs_f32();
+                    let dt = dt_raw.clamp(1.0e-4, 0.25);
+                    let frame_ms = if dt_raw.is_finite() {
+                        (dt_raw * 1000.0).max(0.0)
+                    } else {
+                        0.0
+                    };
                     st.last_frame = now;
                     let playing = st.player.is_some();
                     let paused = playing && (st.input.paused || !st.input.captured);
+
+                    // Runtime cvar layer (plan 40 §3): one lock + revision
+                    // compare when nothing changed; on a change the renderer /
+                    // details / culler / profiler are re-configured through
+                    // their setters (the rest warns "requires restart" once).
+                    {
+                        let WindowedState {
+                            runtime,
+                            renderer,
+                            details,
+                            cull,
+                            ..
+                        } = st;
+                        runtime.apply(
+                            &cvars_for_handler,
+                            renderer,
+                            details.as_mut(),
+                            cull.as_mut(),
+                            &cfg,
+                        );
+                    }
 
                     // Action context of this frame: Gameplay while the cursor is
                     // captured in game, Menu otherwise (menus / paused / UI).
@@ -3075,7 +3295,11 @@ fn run_windowed(
                     // phase. Set for every windowed frame (play and orbit) so
                     // `--play` animates the weather and `--fixed-time` freezes
                     // it; the headless loop does the same before branching.
-                    let t = cfg.fixed_time.unwrap_or_else(|| st.start.elapsed().as_secs_f32());
+                    let t = st
+                        .runtime
+                        .fixed_time
+                        .or(cfg.fixed_time)
+                        .unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                     st.renderer.set_time(t);
                     if st.free_cam.is_some() {
                         // Free camera (`--free-cam`): its own pose drives every
@@ -3107,9 +3331,9 @@ fn run_windowed(
                                 None => animate_default_views(st.renderer.views_mut(), t),
                             }
                         }
-                        apply_camera_override(st.renderer.views_mut(), cfg.camera);
+                        apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
-                    if let Some(far) = cfg.view_far {
+                    if let Some(far) = st.runtime.view_far.or(cfg.view_far) {
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
                         }
@@ -3142,7 +3366,7 @@ fn run_windowed(
                                     s.total_agents,
                                     s.in_cone,
                                     s.culled_distance,
-                                    s.culled_frustum,
+                                    s.in_cone,
                                     s.draw_calls,
                                     s.sample_ms,
                                     s.upload_ms,
@@ -3173,14 +3397,29 @@ fn run_windowed(
                             log::warn!("ui resize rebuild failed: {e}");
                         }
                     }
-                    if let Some(lua_ui) = st.ui_lua.as_mut() {
+                    // Host UI pass: the Lua screen / HUD / dialogue plus the
+                    // console panel and the statistics overlay (`sync_panels`
+                    // applies `r_showfps` and rebuilds the panels only when
+                    // they changed — closed console / overlay off cost zero).
+                    if st.ui_lua.is_some() {
                         let tick = match st.sim.as_ref() {
                             Some(rt) => rt.ticks(),
                             None => st.frames_done + 1,
                         };
-                        lua_ui.push_sim_tick(tick);
-                        if let Err(e) = lua_ui.frame(dt, &mut st.renderer) {
-                            log::warn!("ui_lua frame failed: {e}");
+                        let (w, h) = st.renderer.primary_size();
+                        let viewport = [w.max(1) as f32, h.max(1) as f32];
+                        let WindowedState {
+                            ui_lua: lua_slot,
+                            console,
+                            renderer,
+                            ..
+                        } = st;
+                        if let Some(lua_ui) = lua_slot.as_mut() {
+                            lua_ui.push_sim_tick(tick);
+                            lua_ui.sync_panels(Some(console), viewport);
+                            if let Err(e) = lua_ui.frame(dt, renderer) {
+                                log::warn!("ui_lua frame failed: {e}");
+                            }
                         }
                     }
                     let frame = {
@@ -3210,8 +3449,54 @@ fn run_windowed(
                         }
                     };
                     match st.renderer.frame(Some(frame)) {
-                        Ok(_report) => {
+                        Ok(report) => {
                             st.frames_done += 1;
+                            // Statistics sample (plan 40 §4): one Copy struct,
+                            // no allocation; the overlay re-formats its text
+                            // at most 4 Hz while on and does nothing while off.
+                            let now_secs = st.start.elapsed().as_secs_f64();
+                            let sim_snap = st.sim.as_ref().map(|rt| stats_app::SimSnapshot {
+                                ticks: rt.ticks(),
+                                last_tick_ms: rt.last_tick_ms() as f32,
+                                dt: rt.dt,
+                                agents: rt.sim.agent_count() as u32,
+                            });
+                            let (visible_visuals, batches) = st
+                                .cull
+                                .as_ref()
+                                .map(|c| c.last_frame_stats())
+                                .unwrap_or((0, 0));
+                            let total_visuals = st
+                                .cull
+                                .as_ref()
+                                .map(|c| c.total_visuals() as u32)
+                                .unwrap_or(0);
+                            let npcs_rendered = match (st.sim_view.as_ref(), st.npcs.as_ref()) {
+                                (Some(sv), _) => sv.rendered_last(),
+                                (_, Some(sys)) => sys.count() as u32,
+                                _ => 0,
+                            };
+                            let details_instances =
+                                st.details.as_ref().map(|d| d.frame_instances()).unwrap_or(0);
+                            let scene = stats_app::SceneSnapshot {
+                                npcs_rendered,
+                                visible_visuals,
+                                total_visuals,
+                                batches,
+                                details_instances,
+                            };
+                            let sample = st.stats_sampler.sample(
+                                now_secs,
+                                frame_ms,
+                                &report,
+                                &st.renderer,
+                                sim_snap,
+                                scene,
+                                &st.stats_summary,
+                            );
+                            if let Some(ui) = st.ui_lua.as_mut() {
+                                ui.feed_stats(&sample, now_secs);
+                            }
                             if let Some(d) = st.details.as_ref() {
                                 if st.frames_done <= 2 || st.frames_done % 60 == 0 {
                                     log::debug!("{}", d.stats_line());
@@ -3343,6 +3628,57 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // ---- CVars (plan 40 §1): one shared registry, archive < CLI ----------
+    // Precedence: CLI (`--flag` mappings + `--cvar`) > archive file
+    // (`<root>/appdata/gwe_settings.ltx`) > default. The effective values are
+    // synced back into `cfg` so every start-up path uses them.
+    let cvars = cvars_app::new_registry();
+    let cvar_warnings: Vec<String>;
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        cvar_warnings = cvars_app::load_archive(&mut reg, &cfg.root);
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let normalized = normalize_args(raw_args);
+        let cli_cvars = match cvars_app::cli_cvars_from_args(&normalized) {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(e) = cvars_app::apply_cli(&mut reg, &cli_cvars, &cfg.cvars) {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+    let mut cfg = cfg;
+    cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    init_logging(cfg.log_level.as_deref());
+    for warning in &cvar_warnings {
+        log::warn!("cvars: {warning}");
+    }
+    {
+        let reg = cvars_app::lock(&cvars);
+        let changed: Vec<String> = reg
+            .list(None)
+            .into_iter()
+            .filter(|row| row.value != row.default)
+            .map(|row| format!("{}={}", row.name, row.value))
+            .collect();
+        let line = format!(
+            "cvars: {} registered | {} changed from default{} | archive {}",
+            reg.len(),
+            changed.len(),
+            if changed.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", changed.join(", "))
+            },
+            cvars_app::settings_path(&cfg.root).display()
+        );
+        println!("{line}");
+        log::info!("{line}");
+    }
     init_logging(cfg.log_level.as_deref());
     // External WGSL shaders (game resources `gamedata/shaders/gwe/`) and the
     // compilation cache; must run before the first `Renderer::new`.
@@ -3410,9 +3746,14 @@ fn main() {
             log::info!("{line}");
         }
     }
-    let mut cfg = cfg;
     if let Some(p) = &preset {
         apply_preset_to_config(&mut cfg, p);
+        // The preset keys the renderer consumes win over the archive for the
+        // settings not given on the CLI; write them back so the cvar runtime
+        // and the start-up configuration agree.
+        for warning in cvars_app::write_preset_to_cvars(&cfg, &mut cvars_app::lock(&cvars)) {
+            log::warn!("cvars: {warning}");
+        }
     }
     let root_exists = Path::new(&cfg.root).exists();
     println!(
@@ -3717,6 +4058,7 @@ fn main() {
                 shared_items,
                 shared_inventory,
                 shared_actor,
+                cvars.clone(),
             ) {
                 Ok(app) => {
                     println!(
@@ -3778,6 +4120,7 @@ fn main() {
                     shared_items,
                     shared_inventory,
                     shared_actor,
+                    cvars.clone(),
                 ) {
                     Ok(app) => {
                         for line in app.load_report_lines() {
@@ -3836,8 +4179,92 @@ fn main() {
         println!("{line}");
         log::info!("{line}");
     }
-    let result = if cfg.headless {
+    // ---- in-game console + statistics overlay (plan 40 §2/§4) ------------
+    let mut console = console_app::ConsoleApp::new(cvars.clone())
+        .with_settings_path(cvars_app::settings_path(&cfg.root))
+        .with_history_file(cvars_app::history_path(&cfg.root))
+        .with_exec_root(&cfg.root)
+        .with_max_log(cvars_app::CONSOLE_LOG_LINES);
+    if cvars_app::lock(&cvars).get_bool("con_open").unwrap_or(false) {
+        console.open();
+    }
+    let stats_summary = stats_app::shared_summary();
+    // The console / overlay are drawn in the UI pass: windowed runs create
+    // the overlay-only pass when they are requested without `--ui-lua` /
+    // `--dialog` (interactive Backquote / F3 do the same lazily).
+    let overlay_wanted = console.visible()
+        || cvars_app::overlay_mode_from_cvars(&cvars_app::lock(&cvars)).is_on();
+    if !cfg.headless && overlay_wanted && ui_lua.is_none() {
+        if !root_exists {
+            println!("console: disabled (root '{}' does not exist)", cfg.root);
+        } else {
+            let (shared_items, shared_inventory, shared_actor) = match items_app.as_ref() {
+                Some(app) => (app.shared_items(), app.shared_inventory(), app.shared_actor()),
+                None => {
+                    let inventory = gwe_lua_api::SharedInventory::empty();
+                    let actor =
+                        gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+                    (gwe_lua_api::SharedItems::empty(), inventory, actor)
+                }
+            };
+            match ui_lua_app::LuaUiApp::load_overlay_only(
+                &cfg.root,
+                &cfg.ui_lang,
+                shared_bindings.clone(),
+                shared_items,
+                shared_inventory,
+                shared_actor,
+                cvars.clone(),
+            ) {
+                Ok(app) => {
+                    for line in app.load_report_lines() {
+                        println!("  {line}");
+                        log::info!("{line}");
+                    }
+                    ui_lua = Some(app);
+                }
+                Err(e) => {
+                    log::warn!("console/overlay: UI pass not started: {e}");
+                    println!("console/overlay: UI pass not started ({e})");
+                }
+            }
+        }
+    }
+    // `--exec`: run the console lines now (after init, before the first
+    // frame) and re-sync `cfg` so the effective cvar values reach the
+    // renderer / game created by the run functions below.
+    let mut exec_quit = false;
+    if !cfg.exec.is_empty() {
+        let mut camera_dummy = cfg.camera;
+        for spec in &cfg.exec {
+            let mut host = console_host::AppConsoleHost {
+                lua: ui_lua.as_mut(),
+                camera: &mut camera_dummy,
+                cvars: cvars.clone(),
+                stats: stats_summary.clone(),
+                echo: true,
+            };
+            let line = format!("exec: {spec}");
+            log::info!("{line}");
+            match console_host::run_exec(&mut console, &mut host, &cfg.root, spec) {
+                Ok(true) => {
+                    exec_quit = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    println!("error: --exec: {e}");
+                    log::error!("--exec: {e}");
+                }
+            }
+        }
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    }
+    let result = if exec_quit {
+        Ok(())
+    } else if cfg.headless {
         drop(items_app);
+        drop(console);
         run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
     } else {
         run_windowed(
@@ -3851,8 +4278,19 @@ fn main() {
             ui_lua,
             shared_bindings,
             items_app,
+            console,
+            cvars.clone(),
+            stats_summary,
         )
     };
+    // Clean exit: persist the cvars changed at runtime (`save` command values
+    // also land here; CLI-pinned values alone never write the archive).
+    if !cfg.headless {
+        if let Some(line) = cvars_app::save_on_exit(&cvars, &cfg.root) {
+            println!("{line}");
+            log::info!("{line}");
+        }
+    }
     // Profiling report: only when metrics are collected (`--profile
     // metrics|all`); `off`/`tracy` print nothing and write no JSON.
     if cfg.profile.collects_metrics() {
@@ -4528,5 +4966,151 @@ mod tests {
         let c = parse(&["--no-clouds", "--clouds", "--cloud-shadow", "0.5"]).expect("toggle");
         assert!(c.clouds);
         assert_eq!(c.cloud_overrides.shadow_strength_scale, Some(0.5));
+    }
+
+    /// End-to-end cvar start-up flow (no GPU): registry + archive file +
+    /// CLI mapping + `--cvar` + `sync_cfg_from_cvars`.
+    fn cvar_setup(root: &str, args: &[&str]) -> (Config, gwe_core::SharedCVars) {
+        let mut cfg = parse(args).expect("cli parse");
+        let cvars = cvars_app::new_registry();
+        {
+            let mut reg = cvars_app::lock(&cvars);
+            let warnings = cvars_app::load_archive(&mut reg, root);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let normalized = normalize_args(args.iter().map(|s| (*s).to_string()).collect());
+            let cli = cvars_app::cli_cvars_from_args(&normalized).expect("cli map");
+            cvars_app::apply_cli(&mut reg, &cli, &cfg.cvars).expect("cli apply");
+        }
+        cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+        (cfg, cvars)
+    }
+
+    #[test]
+    fn cvar_console_exec_showfps_flags_parse() {
+        let empty = parse(&[]).expect("defaults");
+        assert!(empty.cvars.is_empty() && empty.exec.is_empty());
+        let cfg = parse(&[
+            "--cvar",
+            "r_exposure=1.5",
+            "--cvar",
+            "r_sky=0",
+            "--console",
+            "--exec",
+            "set r_cloud_density 0.5; cvars r_",
+            "--exec",
+            "cmds.cfg",
+            "--showfps",
+            "detailed",
+        ])
+        .expect("new flags");
+        assert_eq!(cfg.cvars[0], "r_exposure=1.5");
+        assert_eq!(cfg.cvars[1], "r_sky=0");
+        assert!(cfg.cvars.contains(&"con_open=1".to_owned()));
+        assert!(cfg.cvars.contains(&"r_showfps=2".to_owned()));
+        assert_eq!(cfg.exec.len(), 2);
+        assert_eq!(cfg.exec[0], "set r_cloud_density 0.5; cvars r_");
+        assert_eq!(cfg.exec[1], "cmds.cfg");
+        // Errors.
+        assert!(parse(&["--cvar", "r_exposure"]).is_err(), "missing '='");
+        assert!(parse(&["--cvar"]).is_err(), "missing value");
+        assert!(parse(&["--showfps", "loud"]).is_err());
+        assert!(parse(&["--exec", "  "]).is_err());
+        assert!(parse(&["--showfps", "full", "--showfps", "off"]).is_ok());
+    }
+
+    #[test]
+    fn cvar_precedence_cli_over_archive_over_default() {
+        let root = std::env::temp_dir().join(format!("gwe-cvar-prec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("appdata")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        // The archive file sets r_exposure 1.25 and r_sky 0.
+        std::fs::write(
+            cvars_app::settings_path(&root_str),
+            "[cvars]\nr_exposure = 1.25\nr_sky = 0\n",
+        )
+        .unwrap();
+        // 1) No CLI flags: archive values reach `cfg` (and the renderer).
+        let (cfg, cvars) = cvar_setup(&root_str, &["--root", root_str.as_str()]);
+        assert_eq!(cfg.exposure, 1.25);
+        assert!(!cfg.sky);
+        assert_eq!(cfg.tonemap, TonemapMode::None, "default kept");
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(1.25));
+        // 2) CLI wins: `--cvar r_exposure=1.0` + `--sky` beat the archive.
+        let (cfg, cvars) = cvar_setup(
+            &root_str,
+            &[
+                "--root",
+                root_str.as_str(),
+                "--cvar",
+                "r_exposure=1.0",
+                "--sky",
+            ],
+        );
+        assert_eq!(cfg.exposure, 1.0, "CLI --cvar wins over the archive");
+        assert!(cfg.sky, "CLI --sky wins over the archive");
+        assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(1.0));
+        // 3) A flag given with its default value still wins (explicit CLI).
+        let (cfg, _) = cvar_setup(
+            &root_str,
+            &["--root", root_str.as_str(), "--exposure", "1.0"],
+        );
+        assert_eq!(cfg.exposure, 1.0, "explicit --exposure 1.0 beats archive 1.25");
+        // 4) Unknown / bad `--cvar` is rejected at apply time.
+        let cvars = cvars_app::new_registry();
+        let mut reg = cvars_app::lock(&cvars);
+        let err = cvars_app::apply_cli(&mut reg, &[], &["r_exposure=99".to_owned()]).unwrap_err();
+        assert!(err.contains("bad --cvar"), "{err}");
+        assert!(cvars_app::apply_cli(&mut reg, &[], &["nope=1".to_owned()]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_archive_roundtrip_only_persists_runtime_changes() {
+        let root = std::env::temp_dir().join(format!("gwe-cvar-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let (_, cvars) = cvar_setup(&root_str, &[]);
+        // A CLI value alone never writes the archive.
+        cvars_app::lock(&cvars)
+            .set_from_cli("r_exposure", "2.0")
+            .unwrap();
+        assert!(cvars_app::save_on_exit(&cvars, &root_str).is_none());
+        assert!(!cvars_app::settings_path(&root_str).exists());
+        // A runtime change (console `set`) is saved on exit and reloaded.
+        cvars_app::lock(&cvars)
+            .set("r_cloud_density", "0.5")
+            .unwrap();
+        let line = cvars_app::save_on_exit(&cvars, &root_str).expect("saved");
+        assert!(line.contains("gwe_settings.ltx"), "{line}");
+        let text = std::fs::read_to_string(cvars_app::settings_path(&root_str)).unwrap();
+        assert!(text.contains("r_cloud_density = 0.5"), "{text}");
+        assert!(!text.contains("r_exposure"), "CLI value not persisted: {text}");
+        let (cfg, cvars2) = cvar_setup(&root_str, &[]);
+        assert_eq!(cfg.cloud_overrides.density_scale, Some(0.5));
+        assert_eq!(
+            cvars_app::lock(&cvars2).get_f32("r_cloud_density"),
+            Some(0.5)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exec_console_open_and_showfps_reach_cfg() {
+        // `--showfps detailed` → r_showfps 2 → overlay mode Detailed.
+        let (_, cvars) = cvar_setup("", &["--showfps", "detailed"]);
+        let reg = cvars_app::lock(&cvars);
+        assert_eq!(
+            cvars_app::overlay_mode_from_cvars(&reg),
+            gwe_ui::OverlayMode::Detailed
+        );
+        drop(reg);
+        // `--console` → con_open 1.
+        let (_, cvars) = cvar_setup("", &["--console"]);
+        assert_eq!(cvars_app::lock(&cvars).get_bool("con_open"), Some(true));
+        // `--exec` lines are stored verbatim, in order.
+        let cfg = parse(&["--exec", "set r_exposure 1.5", "--exec", "stats"]).unwrap();
+        assert_eq!(cfg.exec, vec!["set r_exposure 1.5", "stats"]);
     }
 }

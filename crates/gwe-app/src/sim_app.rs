@@ -28,8 +28,9 @@ pub struct SimRuntime {
     /// Windowed accumulator (seconds not yet simulated).
     acc: f64,
     ticks: u64,
+    /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
+    last_tick_ms: f64,
 }
-
 impl SimRuntime {
     /// Builds the world sim for `level` (`level.cform` trimesh, `level.ai` nav
     /// graph, `agents` NPCs) with the default 60 Hz fixed step.
@@ -64,6 +65,7 @@ impl SimRuntime {
             samples_ms: Vec::with_capacity(1024),
             acc: 0.0,
             ticks: 0,
+            last_tick_ms: 0.0,
         })
     }
 
@@ -74,6 +76,7 @@ impl SimRuntime {
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.samples_ms.push(ms);
         self.ticks += 1;
+        self.last_tick_ms = ms;
         ms
     }
 
@@ -108,6 +111,12 @@ impl SimRuntime {
         self.ticks
     }
 
+
+    /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`
+    /// before the first tick) — the statistics overlay's `sim tick` line.
+    pub fn last_tick_ms(&self) -> f64 {
+        self.last_tick_ms
+    }
     pub fn avg_ms(&self) -> f64 {
         if self.samples_ms.is_empty() {
             0.0

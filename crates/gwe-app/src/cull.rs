@@ -270,6 +270,10 @@ pub struct CullContext {
     views: Vec<ViewCache>,
     acc: Vec<ViewAcc>,
     names: Vec<String>,
+    /// Visible visuals / batches of the most recent [`CullContext::update`]
+    /// (max over the views processed that frame; statistics overlay).
+    last_visible_visuals: u32,
+    last_visible_batches: u32,
 }
 
 impl CullContext {
@@ -299,6 +303,8 @@ impl CullContext {
                 .collect(),
             acc: (0..views.len()).map(|_| ViewAcc::default()).collect(),
             names: views.iter().map(|v| v.name.clone()).collect(),
+            last_visible_visuals: 0,
+            last_visible_batches: 0,
         })
     }
 
@@ -308,6 +314,22 @@ impl CullContext {
     pub fn with_portal_culling(mut self, enabled: bool) -> Self {
         self.portal = enabled;
         self
+    }
+    /// Switches portal (sector graph) culling at runtime (`r_portal_cull`):
+    /// cancels the cached draw lists so the next update re-culls.
+    pub fn set_portal_culling(&mut self, enabled: bool) {
+        if self.portal != enabled {
+            self.portal = enabled;
+            for cache in self.views.iter_mut() {
+                cache.valid = false;
+            }
+        }
+    }
+
+    /// Visible visuals / batches of the most recent [`CullContext::update`]
+    /// (max over the views processed that frame).
+    pub fn last_frame_stats(&self) -> (u32, u32) {
+        (self.last_visible_visuals, self.last_visible_batches)
     }
 
     /// `true` when a sector graph is loaded and portal culling is on.
@@ -420,6 +442,10 @@ impl CullContext {
         // own cascade matrices).
         let shadow_cfg = renderer.shadows();
         let sun_dir = renderer.environment().sun_dir;
+        // Cached frames (no view re-culled) keep the last counted values: the
+        // statistics overlay reads them every frame.
+        let mut frame_visible = 0u32;
+        let mut frame_batches = 0u32;
         for vi in 0..n {
             // Snapshot what we need from the view (ends the immutable borrow
             // of the renderer before the draw list is handed over).
@@ -520,6 +546,12 @@ impl CullContext {
             acc.visible_batches_sum += outcome.visible_batches as u64;
             acc.ranges_sum += outcome.ranges as u64;
             acc.last_cached = false;
+            frame_visible = frame_visible.max(outcome.visible_visuals);
+            frame_batches = frame_batches.max(outcome.visible_batches);
+        }
+        if frame_visible > 0 {
+            self.last_visible_visuals = frame_visible;
+            self.last_visible_batches = frame_batches;
         }
     }
 

@@ -1,0 +1,309 @@
+# CVars и встроенная консоль GWE (план 40)
+
+Настройки движка в рантайме: общий реестр **CVars** (`gwe-core/src/cvars.rs`),
+консоль в окне (`gwe-app/src/console_app.rs` + виджет `gwe-ui/src/console.rs`)
+и оверлей статистики/ФПС (`gwe-ui/src/stats_overlay.rs`). Все существующие
+флаги CLI продолжают работать и сводятся к cvar'ам; в рантайме значения
+меняются через консоль, `gwe.cvars.*` из Lua или `--cvar`.
+
+## 1. Реестр CVars
+
+- Один экземпляр на приложение: `SharedCVars = Arc<Mutex<CVars>>`
+  (`gwe-app/src/cvars_app.rs::new_registry`), тот же handle получает
+  Lua-API (`LuaApiConfig::with_cvars` → `gwe.cvars.*`) и консоль.
+- Типы (`CVarKind`): `Bool` (`1/0`, `true/false`, `on/off`, `yes/no`),
+  `Int { min, max }`, `Float { min, max }` (конечные, NaN/∞ отклоняются),
+  `Str { max_len }` (trim), `Enum(&[...])` (без учёта регистра, хранится
+  каноническое имя).
+- Флаги (`CVarFlags`): `archive` — пишется в `appdata/gwe_settings.ltx`;
+  `cheat` (задел для сети); `runtime` — можно менять на лету; `hidden` —
+  не показывается в `cvars` без фильтра.
+- Ошибки: `unknown cvar 'x'`, `bad value for r_exposure (expected float 0.05..8): '99'`,
+  `cvar 'r_sky' is not a bool (expected bool)`.
+- `set` возвращает `changed`; `revision()` растёт только при реальном
+  изменении значения — подсистемы раз в кадр сравнивают `revision()` (один
+  lock + сравнение, без аллокаций).
+- Архив: `<root>/appdata/gwe_settings.ltx`, секция `[cvars]`, строки
+  `name = value` (пишутся только `archive`-cvar'ы, отличающиеся от дефолта).
+  Загрузка на старте; предупреждения (неизвестное имя/битое значение в файле)
+  идут в лог (`cvars: ...`).
+- **Приоритет: CLI (`--флаг` и `--cvar name=value`) > файл архива > дефолт.**
+  Значения с CLI ставятся через `set_from_cli` (блокировка от файла).
+  Пресет (`--rpreset`/`--rspec`) заполняет только не заданные на CLI
+  настройки; значения пресета (`r2_sun`, `r2_sun_far`, `r2_sun_quality`,
+  `r2_tonemap`) записываются в cvar'ы (`r_shadows`, `r_shadow_distance`,
+  `r_shadow_pcf`, `r_tonemap`), если они не заблокированы CLI.
+- Сохранение: команда `save` (все отличающиеся от дефолта `archive`-cvar'ы) и
+  чистый выход — в файл попадают только cvar'ы, изменённые **в рантайме**
+  (не CLI): значения, заданные флагами/`--cvar`, не сохраняются.
+- Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
+  (`--exposure 0..100` → `r_exposure 0.05..8`).
+
+## 2. Таблица cvar'ов (69)
+
+### Рендер (`r_*`)
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `r_deferred` | 0 | bool | `--deferred` / `--no-deferred` | рантайм: `Renderer::set_deferred` (пересборка пайплайнов) |
+| `r_shadows` | 0 | bool | `--shadows` | рантайм: `Renderer::set_shadows` (вкл/выкл пассы теней) |
+| `r_shadow_res` | 2048 | int 256..8192 | `--shadow-res` | рантайм (переаллокация карт теней) |
+| `r_shadow_cascades` | 2 | int 1..4 | `--shadow-cascades` | рантайм |
+| `r_shadow_distance` | 120 | float 1..5000 | `--shadow-distance` | рантайм |
+| `r_shadow_pcf` | 1 | int 0..2 | `--shadow-pcf` | рантайм |
+| `r_tonemap` | none | enum none\|reinhard\|aces\|xray | `--tonemap` | рантайм: `set_tonemap` |
+| `r_exposure` | 1 | float 0.05..8 | `--exposure` | рантайм: `set_tonemap` |
+| `r_hdr` | 1 | bool | `--hdr` / `--no-hdr` | только старт (пайплайны HDR) |
+| `r_pbr` | 1 | bool | `--no-pbr` | только старт (загрузка материалов) |
+| `r_sky` | 1 | bool | `--sky` / `--no-sky` | рантайм (небо/погода/облака) |
+| `r_rain` | 1 | bool | `--rain` / `--no-rain` | рантайм |
+| `r_water` | 1 | bool | `--water` / `--no-water` | рантайм: `set_water` |
+| `r_water_mode` | xray | enum xray\|high | `--water <xray\|high>`, `--water-quality` | рантайм: `set_water_mode` |
+| `r_clouds` | 1 | bool | `--clouds` / `--no-clouds` | рантайм |
+| `r_clouds_mode` | auto | enum auto\|off\|legacy\|cirrus\|altocumulus\|cumulus\|stratus\|nimbus\|storm\|rts\|cinematic | `--clouds <mode>` | рантайм |
+| `r_cloud_density` | 1 | float 0..4 | `--cloud-density` | рантайм |
+| `r_cloud_opacity` | 1 | float 0..1 | `--cloud-opacity` | рантайм |
+| `r_cloud_shadow` | 1 | bool | `--cloud-shadow 0` → 0 | рантайм (сила тени ниже) |
+| `r_cloud_shadow_strength` | 1 | float 0..1 | `--cloud-shadow F` | рантайм |
+| `r_cloud_speed` | 1 | float 0..8 | `--cloud-speed` | рантайм |
+| `r_cloud_scale` | 1 | float 0.05..20 | `--cloud-scale` | рантайм |
+| `r_clouds_quality` | high | enum low\|high | `--clouds-quality` | рантайм |
+| `r_weather` | "" | string 64 | `--weather` | рантайм: перезагрузка `weathers/<name>.ltx` (небо/туман/текстуры) |
+| `r_weather_hour` | 12 | int 0..23 | `--weather-hour` | рантайм |
+| `r_fixed_time` | -1 | float -1..100000 | `--fixed-time` | рантайм: заморозка часов анимации (−1 = выкл) |
+| `r_view_far` | 250 | float 10..5000 | `--view-far` | рантайм: дальняя плоскость камер (дефолт не навязывается: у `--play` свои 700 м) |
+| `r_cull` | 1 | bool | `--no-cull` | только старт (режим куллинга) |
+| `r_portal_cull` | 1 | bool | `--no-portal-cull` | рантайм: `CullContext::set_portal_culling` |
+| `r_cull_budget` | 2 | int 0..1000 | `--cull-budget` | только старт |
+| `r_cull_stats` | 0 | bool | `--cull-stats` | только старт (подробный отчёт) |
+| `r_statics` | 1 | bool | `--no-statics` | только старт (спавн статики) |
+| `r_draw_colliders` | 0 | bool | `--draw-colliders` | только старт (отладка) |
+| `r_details` | 1 | bool | `--details on\|off`, `--no-details` | только старт (геометрия деталей) |
+| `r_detail_radius` | 30 | float 5..60 | `--detail-radius` | рантайм (`DetailsSystem::apply_live_options`) |
+| `r_detail_scale` | 1 | float 0.2..4 | `--detail-scale` | рантайм |
+| `r_detail_density` | 0.6 | float 0.1..0.99 | `--detail-density` | только старт (сетка декомпрессии) |
+| `r_detail_height` | 1 | float 0.01..16 | `--detail-height` | только старт |
+| `r_shader_cache` | 1 | bool | `--shader-cache on\|off` | только старт (кэш шейдеров читают не только cvar'ы, но и `ShaderFileOptions`) |
+| `r_shader_dir` | "" | string 260 | `--shader-dir` | только старт |
+| `r_sync_shaders` | 0 | bool | `--sync-shaders` / `--no-sync-shaders` | только старт |
+| `r_showfps` | 0 | int 0..3 | `--showfps <off\|compact\|detailed\|full\|0..3>` | рантайм: режим оверлея статистики (0 off, 1 compact, 2 detailed, 3 full) |
+| `r_profile` | off | enum off\|metrics\|tracy\|all | `--profile` | рантайм: `gwe_profiler::set_mode` |
+| `r_preset` | "" | string 64 | `--rpreset` | только старт |
+| `r_rspec` | "" | string 260 | `--rspec` | только старт |
+
+### Игра / симуляция (`g_*`), ввод, звук, сеть
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `g_sim_agents` | 200 | int 0..100000 | `--sim-agents` | только старт (размер симуляции) |
+| `g_fixed_time` | 0 | bool | — | задел (симуляция идёт фикс. шагом 60 Гц) |
+| `g_play` | 0 | bool | `--play` | только старт |
+| `g_sim` | 0 | bool | `--sim` | только старт |
+| `g_sim_render` | 64 | int 0..100000 | `--sim-render` | только старт |
+| `g_sim_distance` | 100 | float 0..5000 | `--sim-distance` | только старт |
+| `g_sim_combat` | 0 | bool | `--combat` | только старт |
+| `g_npcs` | 6 | int 0..100000 | `--npcs` | только старт |
+| `g_test_scene` | 0 | bool | `--test-scene` | только старт |
+| `in_sensitivity` | 1 | float 0.05..20 | — | хранится (требует рестарта) |
+| `snd_enabled` | 1 | bool | `--no-audio` | только старт (устройство звука) |
+| `snd_volume` | 1 | float 0..2 | `--audio-volume` | только старт |
+| `net_port` | 27015 | int 1..65535 | — | хранится (сеть) |
+| `net_max_clients` | 8 | int 1..64 | — | хранится (сеть) |
+
+### UI и консоль
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `ui_xray` | "" | string 64 | `--ui` | только старт |
+| `ui_lua` | "" | string 64 | `--ui-lua` | только старт |
+| `ui_lua_screen` | "" | string 64 | `--ui-screen` | только старт |
+| `ui_lang` | rus | enum rus\|eng | `--ui-lang` | только старт |
+| `ui_hud` | 0 | bool | `--ui-hud` | только старт |
+| `ui_hud_inventory` | 0 | bool | `--hud-inventory` | только старт |
+| `con_open` | 0 | bool | `--console` | открыть консоль при старте |
+| `con_height` | 0.4 | float 0.15..0.9 | — | рантайм: высота панели (доля экрана) |
+| `con_font_scale` | 1 | float 0.5..3 | — | хранится (размер шрифта панели фиксирован 14 dp) |
+
+## 3. Флаги CLI → cvar'ы
+
+Все прежние флаги работают как раньше и записывают cvar через `set_from_cli`
+(побеждают архив). Не-настройки (позиционные/действия) остаются только в CLI:
+`--root`, `--level`, `--frames`, `--width`, `--height`, `--screenshot`,
+`--headless`, `--free-cam`, `--camera`, `--dialog`, `--dialog-profile`,
+`--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
+`--report-shaders`, `--metrics-out`, `--log-level`, `--shader-cache-clear`,
+`--exec`, `--cvar`, `--help`.
+
+Новые флаги:
+
+- `--cvar name=value` (повторяемый) — универсальная установка cvar'а с
+  приоритетом CLI (ошибка имени/значения → код выхода 2).
+- `--console` — открыть консоль при старте (`con_open=1`).
+- `--exec "<cmd; cmd>"` / `--exec <file>` (повторяемый) — выполнить строки
+  консоли после инициализации, до первого кадра; результаты печатаются
+  (`echo`) и пишутся в лог (`gwe_console`). Работает в окне и в `--headless`.
+- `--showfps <0|1|2|3|off|compact|detailed|full>` — алиас `r_showfps`.
+
+Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
+`--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,
+`--weather-hour`, `--clouds <mode>` (→ `r_clouds_mode`, включает `r_clouds=1`
+кроме `off`), `--cloud-density`, `--cloud-opacity`, `--cloud-shadow`
+(→ `r_cloud_shadow` + `r_cloud_shadow_strength`), `--cloud-speed`,
+`--cloud-scale`, `--clouds-quality`, `--water <mode>` / `--water-quality`
+(→ `r_water_mode` + `r_water=1`), `--details on|off`, `--detail-radius`,
+`--detail-density`, `--detail-scale`, `--detail-height`, `--view-far`,
+`--fixed-time`, `--cull-budget`, `--rpreset`, `--rspec`, `--shader-dir`,
+`--shader-cache`, `--profile`, `--sim-agents`, `--sim-render`,
+`--sim-distance`, `--npcs`, `--audio-volume`, `--ui`, `--ui-lang`, `--ui-lua`,
+`--ui-screen`, `--showfps`.
+
+Маппинг переключателя: `--no-vsync`, `--shadows`, `--hdr`/`--no-hdr`,
+`--deferred`/`--no-deferred`, `--no-pbr`, `--sky`/`--no-sky`,
+`--clouds`/`--no-clouds`, `--water`/`--no-water`, `--rain`/`--no-rain`,
+`--no-details`, `--no-cull`, `--no-portal-cull`, `--cull-stats`,
+`--no-statics`, `--draw-colliders`, `--sync-shaders`/`--no-sync-shaders`,
+`--play`, `--sim`, `--combat`, `--test-scene`, `--no-audio`, `--ui-hud`,
+`--hud-inventory`, `--console`.
+
+## 4. Применение в рантайме
+
+`gwe-app/src/cvars_runtime.rs::RuntimeCvars::apply` вызывается каждый кадр:
+один `lock` + сравнение `revision()` (при отсутствии изменений — ничего).
+При росте ревизии изменённые имена классифицируются и применяются через
+существующие сеттеры:
+
+- рендер: `set_tonemap` (`r_exposure`, `r_tonemap`), `set_shadows`
+  (`r_shadow*`), `set_deferred`, `set_water`, `set_water_mode`,
+  `apply_sky_options` (`r_sky`, `r_rain`, `r_weather`, `r_weather_hour`,
+  `r_cloud*`, `r_clouds_quality`) — перезагрузка файла погоды, текстуры
+  неба/облаков/воды/дождя и настройки облаков;
+- детали: радиус/масштаб (`DetailsSystem::apply_live_options`);
+- портальный куллинг: `CullContext::set_portal_culling`;
+- профилировщик: `gwe_profiler::set_mode`;
+- состояние приложения: `r_fixed_time` (часы анимации), `r_view_far`
+  (дальняя плоскость всех видов);
+- консоль/оверлей читают `con_height` и `r_showfps` сами.
+
+Настройки, которые нельзя менять на лету, сохраняют новое значение и один раз
+пишут предупреждение `"<cvar> requires restart (stored value <v>)"`:
+`r_vsync`, `r_hdr`, `r_pbr`, `r_statics`, `r_cull`, `r_cull_stats`,
+`r_cull_budget`, `r_draw_colliders`, `r_shader_cache`, `r_shader_dir`,
+`r_sync_shaders`, `r_preset`, `r_rspec`, `r_details`, `r_detail_density`,
+`r_detail_height`, `in_sensitivity`, `snd_enabled`, `snd_volume`, `g_play`,
+`g_sim`, `g_sim_agents`, `g_sim_render`, `g_sim_distance`, `g_sim_combat`,
+`g_npcs`, `g_test_scene`, `ui_*`.
+
+## 5. Консоль в окне
+
+- Клавиши: `` ` ``/`~` (Backquote, не зависит от раскладки) или `F10` —
+  открыть/закрыть; `Escape` — закрыть; `F3` (при закрытой консоли) — цикл
+  оверлея статистики; `Tab` — автодополнение (команды и имена cvar'ов),
+  `Up`/`Down` — история, `PgUp`/`PgDn` и колесо мыши — прокрутка лога,
+  `Enter` — выполнить, `Ctrl+C`/`Ctrl+V` — копирование/вставка буфера консоли
+  (системный буфер обмена не используется).
+- Открытая консоль потребляет **все** события ввода (клавиши, `Text`,
+  колесо, клики) — они не доходят до игры, Lua-UI и HUD. Закрытая консоль
+  не делает ничего (0 узлов UI, кадр бит-в-бит как без консоли).
+- UI: нижняя панель (40 % высоты, `con_height`), лог последних 512 строк
+  (`--exec`/результаты/ошибки — цвет по типу), строка ввода с курсором,
+  подсказка. Панель строится в общем UI-пассе (`gwe-ui`, тот же
+  `TextShaper`/атлас глифов, что HUD/диалог/`--ui-lua`), через
+  `overlays_ui::OverlayPanels`; при `--console` / `--showfps` без
+  `--ui-lua`/`--dialog` создаётся overlay-only Lua-пас, при нажатии
+  `` ` ``/`F3` без UI-паса он создаётся лениво.
+- История: `<root>/appdata/gwe_console_history.txt` (последние 100 строк).
+- `save` пишет `<root>/appdata/gwe_settings.ltx`; чистый выход дописывает
+  cvar'ы, изменённые в рантайме (не CLI).
+
+Команды: `help [cmd|cvar]`, `cvars [фильтр]`, `get <cvar>`,
+`set <cvar> <значение>` (и просто `<cvar> <значение>`), `toggle <cvar>`,
+`reset <cvar>|all`, `save`, `exec <file>` (относительно `--root`),
+`echo <текст>`, `clear`, `quit`/`exit`, `lua <код>`.
+Несколько команд в строке — через `;`, комментарий — `//`.
+
+Команды подсистем (`ConsoleHost` — `gwe-app/src/console_host.rs`):
+
+- `stats` — сводка последнего кадра (FPS, кадр, CPU/encode/submit, GPU,
+  пассы GPU, draw calls, sim, сцена, процесс, VRAM); `stats <mode>` —
+  режим оверлея (`r_showfps`).
+- `profile [off|metrics|tracy|all]` — показать/сменить режим профилировщика.
+- `cam x y z yaw pitch` — поза-оверрайд камеры всех видов (как `--camera`);
+  `cam` — показать, `cam off|reset` — сбросить.
+- `weather <name>` — сменить файл погоды (`r_weather`); `weather off` —
+  дефолтное небо; `weather` — показать.
+- `time <hour>` — час секции погоды (`r_weather_hour`);
+  `time fixed <sec|off>` — заморозка часов (`r_fixed_time`).
+- `clouds` — показать настройки; `clouds on|off|mode <m>|density F|opacity F|shadow F|speed F|scale F|quality low|high`.
+- `water [on|off|xray|high]`.
+- `cutaway` — распознаётся, но системы cutaway в движке нет:
+  `"not implemented yet"`.
+- `lua <код>` — выполнить в Lua-VM UI-паса (нужен загруженный VM:
+  `--ui-lua`, `--console`, `--showfps` или лениво созданный по `` ` ``/`F3`);
+  возвращается значение выражения (`1+1` → `2`). Вывод `print(...)` не
+  перехватывается (у VM нет print-приёмника) — для лога используйте
+  `gwe.log(...)` (пишет в лог движка, target `gwe_lua`).
+- Каждая строка вывода консоли пишется в лог движка (target `gwe_console`);
+  при `--exec` дополнительно печатается в stdout.
+
+## 6. Оверлей статистики (ФПС)
+
+- Режим: `r_showfps` `0 off | 1 compact | 2 detailed | 3 full` (флаг
+  `--showfps`, команда `stats <mode>`, клавиша `F3` при закрытой консоли:
+  Off → Compact → Detailed → Full → Off). `Off` — ноль узлов и нулевая работа
+  (кадр бит-в-бит как без оверлея, проверено: `--showfps off` == без флага,
+  0 отличающихся пикселей).
+- Виджет `gwe-ui::build_stats_overlay` (верхний левый угол, полупрозрачная
+  панель), тексты переформатируются не чаще 4 Гц (`STATS_TEXT_REFRESH_SECS`).
+- Compact: `FPS | frame ms (p99, max) | GPU ms (%) | draws`.
+- Detailed (доп. строки): `CPU` (encode/submit/other), `proc RAM` (rss/priv/peak),
+  `proc CPU % / N thr`, `VRAM` (alloc/blocks/budget, tex/geom), `sim`
+  (tick ms, Hz, agents, sim/real), `scene` (vis X/Y, batches, draws, tris,
+  details, views), `hitches` 16.7/33 мс.
+- Full: Detailed + таблица GPU-пассов (по последнему снятому кадру с
+  метками времени GPU, `Renderer::last_gpu_passes`) + спарклайн frame ms.
+- Откуда числа (`gwe-app/src/stats_app.rs`, `os_stats.rs`):
+  - кадр: `FrameReport` (`frame_index`, `cpu_ms`, `encode_cpu_ms`,
+    `submit_ms`, `gpu_frame_ms`, `draw_calls`, `ui_draw_calls`, `views`);
+    `frame_ms` — реальный wall-интервал между кадрами;
+  - GPU-пассы: `Renderer::last_gpu_passes` (только при `--profile metrics|all`
+    и поддержке timestamp'ов адаптером; иначе строка `gpu passes n/a`);
+  - GPU-память: `Device::allocator_report` (wgpu 31 `generate_allocator_report`)
+    — `allocated_bytes` / число аллокаций / блоков; бюджет **недоступен** в
+    wgpu 31 (`budget_bytes: None`, строка `VRAM <used> MB`);
+  - текстуры/геометрия: `Renderer::tracked_memory_mb` (текстуры мира + вода
+    `high`; VB/IB мира и скинов по их счётчикам и страйдам);
+  - ОС: Windows — `GetProcessMemoryInfo` (working set / page file / peak),
+    `GetProcessTimes`, снимок потоков Toolhelp; Linux — `/proc/self/status`,
+    `/proc/self/stat`. `process_cpu_pct` — процент **одного ядра** (delta
+    CPU-времени процесса / wall; на многопоточном процессе может быть >100 %,
+    наблюдалось 280–600 %). Опрос ОС не чаще 4 раз в секунду;
+  - sim: `SimRuntime` — `last_tick_ms`, тики/с и `sim/real` = сим-секунды /
+    реальные секунды за окно 1 с (`sim/real 1.00` при `--sim --sim-agents 200`);
+  - сцена: `CullContext::last_frame_stats` / `total_visuals`, `DetailsSystem::frame_instances`,
+    `SimNpcView::rendered_last` / `NpcSystem::count`.
+- В конце окна при включённом оверлее сводка `stats` печатается в лог/вывод
+  (удобно для замеров без OCR скриншота).
+
+## 7. Headless (`gwe-headless`)
+
+- `--cvar name=value` (повторяемый) — тот же реестр `gwe_core::CVars` с
+  `register_engine_cvars`, применение через `set_from_cli`; при старте
+  печатается строка `cvars: N registered | M changed: ...`.
+- `--exec "<cmd; cmd>"` / `--exec <file>` — минимальный исполнитель:
+  `set/get/toggle/cvars/reset/echo/quit` + `<cvar> <value>`, `;`-разделитель,
+  `"..."`, `//`-комментарий. `lua`/`profile`/`stats` и подсистемные команды
+  окна в headless недоступны.
+
+## 8. Ограничения
+
+- Часть настроек стартовая (см. таблицу колонку «применение»): их смена в
+  рантайме сохраняется и пишет `requires restart`.
+- `r_vsync` не переконфигурирует surface на лету; шрифт панели консоли
+  фиксирован 14 dp (`con_font_scale` хранится, но не применяется).
+- `r_detail_density`/`r_detail_height` требуют перезагрузки сетки деталей;
+  `r_details` вкл/выкл — только старт.
+- GPU-бюджет памяти (`VRAM ... / budget`) недоступен в wgpu 31.
+- Вывод Lua `print` не перехватывается; `gwe.log` — в лог движка.
+- Системный буфер обмена консоли не подключён (внутренний буфер).
+- Команда `cutaway` — заглушка (системы cutaway нет).
+- Сетевая синхронизация cvar'ов не реализована (консоль локальная).

@@ -396,6 +396,12 @@ impl CVars {
         }
     }
 
+    /// Whether `name` was locked by [`CVars::set_from_cli`] (an archive file
+    /// does not override it, and the app knows the value came from the CLI).
+    pub fn is_cli_locked(&self, name: &str) -> bool {
+        self.entry(name).map_or(false, |entry| entry.cli_locked)
+    }
+
     /// Sets `name` to `value` (validated and canonicalized).
     pub fn set(&mut self, name: &str, value: &str) -> Result<SetOutcome, CVarError> {
         let key = name.trim();
@@ -670,6 +676,44 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("con_open", "0", Bool, "Open the console on start", arch),
         ("con_height", "0.4", Float { min: 0.15, max: 0.9 }, "Console panel height (fraction of the screen)", arch),
         ("con_font_scale", "1.0", Float { min: 0.5, max: 3.0 }, "Console font scale", arch),
+        // ---- render: shadows / water / clouds (wave 26 wiring) ----------
+        ("r_shadow_cascades", "2", Int { min: 1, max: 4 }, "Shadow cascades", arch),
+        ("r_shadow_distance", "120.0", Float { min: 1.0, max: 5000.0 }, "Furthest shadow distance (m)", arch),
+        ("r_shadow_pcf", "1", Int { min: 0, max: 2 }, "Shadow PCF kernel radius (0 = 1x1, 1 = 3x3, 2 = 5x5)", arch),
+        ("r_water_mode", "xray", Enum(&["xray", "high"]), "Water shader branch", arch),
+        ("r_clouds_mode", "auto", Enum(&["auto", "off", "legacy", "cirrus", "altocumulus", "cumulus", "stratus", "nimbus", "storm", "rts", "cinematic"]), "Cloud system mode", arch),
+        ("r_cloud_speed", "1.0", Float { min: 0.0, max: 8.0 }, "Cloud drift / evolution speed multiplier", arch),
+        ("r_cloud_scale", "1.0", Float { min: 0.05, max: 20.0 }, "Cloud form scale multiplier", arch),
+        ("r_cloud_shadow_strength", "1.0", Float { min: 0.0, max: 1.0 }, "Ground cloud shadow strength", arch),
+        ("r_clouds_quality", "high", Enum(&["low", "high"]), "Cloud sampling quality", arch),
+        ("r_details", "1", Bool, "Detail objects (X-Ray level.details grass / clutter)", arch),
+        ("r_detail_radius", "30.0", Float { min: 5.0, max: 60.0 }, "Detail radius / fade distance (m)", arch),
+        ("r_detail_density", "0.6", Float { min: 0.1, max: 0.99 }, "Detail decompression density (r__detail_density)", arch),
+        ("r_detail_scale", "1.0", Float { min: 0.2, max: 4.0 }, "Detail instance scale multiplier", arch),
+        ("r_detail_height", "1.0", Float { min: 0.01, max: 16.0 }, "Detail decompression height (r__detail_height)", arch),
+        ("r_cull_budget", "2", Int { min: 0, max: 1000 }, "Draw-range budget factor of the culler (0 = exact)", arch),
+        ("r_cull_stats", "0", Bool, "Per-view cull split statistics", CVarFlags::new()),
+        ("r_draw_colliders", "0", Bool, "Append the level.cform collider trimesh (debug)", CVarFlags::new()),
+        // ---- render: diagnostics / startup modes -----------------------
+        ("r_showfps", "0", Int { min: 0, max: 3 }, "Statistics overlay: 0 off, 1 compact, 2 detailed, 3 full", arch),
+        ("r_profile", "off", Enum(&["off", "metrics", "tracy", "all"]), "Profiler mode", CVarFlags::new().no_runtime()),
+        ("r_preset", "", Str { max_len: 64 }, "X-Ray render preset name (rspec_<name>.ltx); startup only", CVarFlags::new().no_runtime()),
+        ("r_rspec", "", Str { max_len: 260 }, "Explicit render spec / preset file; startup only", CVarFlags::new().no_runtime()),
+        // ---- sim / game -------------------------------------------------
+        ("g_play", "0", Bool, "First-person play mode (--play); startup only", CVarFlags::new().no_runtime()),
+        ("g_sim", "0", Bool, "World simulation (--sim); startup only", arch.no_runtime()),
+        ("g_sim_render", "64", Int { min: 0, max: 100000 }, "Max simulated agents rendered as skinned NPCs", arch.no_runtime()),
+        ("g_sim_distance", "100.0", Float { min: 0.0, max: 5000.0 }, "Culling distance of simulated agents (m)", arch.no_runtime()),
+        ("g_sim_combat", "0", Bool, "Real combat in the world simulation", arch.no_runtime()),
+        ("g_npcs", "6", Int { min: 0, max: 100000 }, "Decorative skinned NPC ring size (0 = none)", arch.no_runtime()),
+        ("g_test_scene", "0", Bool, "Render the procedural cube test scene (no assets); startup only", CVarFlags::new().no_runtime()),
+        // ---- UI / dialog --------------------------------------------------
+        ("ui_xray", "", Str { max_len: 64 }, "Legacy XML UI screen (--ui); startup only", CVarFlags::new().no_runtime()),
+        ("ui_lua", "", Str { max_len: 64 }, "Lua UI module (--ui-lua); startup only", CVarFlags::new().no_runtime()),
+        ("ui_lua_screen", "", Str { max_len: 64 }, "Lua UI screen to present (--ui-screen)", CVarFlags::new().no_runtime()),
+        ("ui_lang", "rus", Enum(&["rus", "eng"]), "UI localization language", arch.no_runtime()),
+        ("ui_hud", "0", Bool, "Attach the Rust HUD + inventory overlay (--ui-hud)", CVarFlags::new().no_runtime()),
+        ("ui_hud_inventory", "0", Bool, "Start with the HUD inventory panel open", CVarFlags::new().no_runtime()),
     ];
     for (name, default, kind, help, flags) in defs {
         cvars.register(CVarDef::new(name, default, *kind, help).flags(*flags));

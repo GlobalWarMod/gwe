@@ -603,6 +603,52 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--ui`, `--ui-lang`, `--ui-lua`, `--ui-screen`, `--ui-hud`, `--hud-inventory`, `--dialog`, `--dialog-profile` | UI-оверлеи |
 | `--no-audio`, `--audio-volume F`, `--items-selftest` | звук/предметы |
 | `--log-level <level>` | фильтр лога (env `RUST_LOG` приоритетнее) |
+| `--cvar name=value` | установить любой cvar (повторяемый; приоритет CLI > `appdata/gwe_settings.ltx` > дефолт) — см. [console.md](console.md) |
+| `--console` | открыть встроенную консоль при старте (`` ` ``/`F10` — открыть/закрыть, `Esc` — закрыть) |
+| `--exec "<cmd; cmd>"` / `--exec <file>` | выполнить команды консоли после инициализации (окно и `--headless`) |
+| `--showfps <0\|1\|2\|3\|off\|compact\|detailed\|full>` | оверлей статистики (`r_showfps`), `F3` переключает режимы |
+
+**Все флаги-настройки выше сводятся к cvar'ам** (`set_from_cli`, приоритет CLI
+> архив `appdata/gwe_settings.ltx` > дефолт): те же значения можно менять в
+рантайме из консоли (`set r_exposure 1.5`), `--cvar` или `gwe.cvars.*` из Lua.
+Полная таблица cvar'ов, маппинг флагов, команды консоли и ограничения
+(что требует рестарта) — [console.md](console.md).
+
+### 7.1. Оверлей статистики (ФПС) и консоль в UI-пассе
+
+Оверлей (`r_showfps`: `0 off | 1 compact | 2 detailed | 3 full`, `F3`,
+`--showfps`, команда `stats <mode>`) — виджет `gwe-ui::build_stats_overlay` в
+левом верхнем углу, тексты переформатируются не чаще 4 Гц:
+
+- **Compact** — `FPS | frame ms (p99, max) | GPU ms (%) | draws`;
+- **Detailed** — плюс строки `CPU` (encode/submit/other), `proc RAM`
+  (rss/priv/peak), `proc CPU % / N thr`, `VRAM` (alloc/blocks/budget,
+  tex/geom), `sim` (tick ms, Hz, agents, sim/real за 1 с), `scene`
+  (vis X/Y, batches, draws, tris, details, views), `hitches` 16.7/33 мс;
+- **Full** — Detailed + таблица GPU-пассов последнего снятого кадра с
+  метками (`Renderer::last_gpu_passes`, только при `--profile metrics|all`)
+  и спарклайн frame ms.
+
+Источники чисел: `FrameReport` (кадр/CPU/GPU/draw calls/виды),
+`Renderer::tracked_memory_mb` (tex/geom MB), `Device::allocator_report`
+(wgpu 31 `generate_allocator_report`: alloc/blocks; **бюджет памяти `None`**),
+`SimRuntime` (тик/агенты/`sim/real`), `CullContext::last_frame_stats`,
+`DetailsSystem::frame_instances`, `SimNpcView::rendered_last`, ОС-счётчики
+процесса (`GetProcessMemoryInfo`/`GetProcessTimes`/Toolhelp на Windows,
+`/proc/self` на Linux; CPU % — доля одного ядра, может быть >100 %; опрос не
+чаще 4 Гц). В конце прогона при включённом оверлее сводка `stats` печатается
+в лог.
+
+Консоль и оверлей рисуются в том же UI-пассе (`overlays_ui::OverlayPanels`),
+что HUD/диалог/`--ui-lua` (общий `TextShaper`), и добавляют draw-вызовы только
+когда видны. Проверено (1280×720, `factory`, `--fixed-time 0`):
+`--showfps off` — 0 отличающихся пикселей от прогона без флага; `--console` —
+панель в нижних 40 % экрана (358 400 пикселей, вне панели 0); `--showfps
+detailed` — 11 544 пикселя в левом верхнем углу, `full` — 19 968;
+`--cvar r_exposure=1.5` — меняет 100 % пикселей кадра; `r_shadows=1` поверх
+`--deferred` — 139 713 пикселей. FPS `--play --frames 240 --no-vsync`:
+351–370 без оверлея и 369–390 с `detailed` (в пределах разброса, регресса
+нет).
 
 ## 8. Метрики и регрессионные прогоны
 

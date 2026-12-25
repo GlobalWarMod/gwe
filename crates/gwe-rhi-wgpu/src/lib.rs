@@ -998,6 +998,18 @@ impl Device for WgpuDevice {
         poll_device(&self.device, wait);
     }
 
+    fn allocator_report(&self) -> Option<rhi::MemoryReport> {
+        let report = self.device.generate_allocator_report()?;
+        Some(rhi::MemoryReport {
+            allocated_bytes: report.total_allocated_bytes,
+            allocation_count: report.allocations.len() as u32,
+            block_count: report.blocks.len() as u32,
+            // wgpu 31 has no device memory budget query (adapter limits only
+            // cap buffer / texture sizes); keep `None`.
+            budget_bytes: None,
+        })
+    }
+
     fn read_texture(&self, texture: &Texture) -> Result<TextureData, RhiError> {
         let _z = gwe_profiler::zone!("rhi/readback");
         let wt = texture

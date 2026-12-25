@@ -550,6 +550,27 @@ impl DetailsSystem {
         Ok(())
     }
 
+    /// Applies the tunables that can change without a reload (radius /
+    /// scale) to the live gather state. Returns `true` when `density` or
+    /// `height` changed — those reshape the decompressed instance grid and
+    /// need a restart (`load`).
+    pub fn apply_live_options(&mut self, opts: DetailsOptions) -> bool {
+        let opts = opts.sanitized();
+        let reload = (opts.density - self.opts.density).abs() > 1e-4
+            || (opts.height - self.opts.height).abs() > 1e-4;
+        self.opts.radius = opts.radius;
+        self.opts.scale = opts.scale;
+        self.gather.radius = opts.radius;
+        self.gather.scale = opts.scale;
+        reload
+    }
+
+    /// Instances uploaded for the views of the last [`DetailsSystem::update`]
+    /// (sum over the due views; `0` before the first update).
+    pub fn frame_instances(&self) -> u32 {
+        self.view_stats.iter().map(|v| v.instances).sum()
+    }
+
     /// Per-frame debug line (instances / draws / cells per view + update ms).
     pub fn stats_line(&self) -> String {
         let views = self

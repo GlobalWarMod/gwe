@@ -1,0 +1,930 @@
+//! CVars wiring of the application (plan 40): the one shared registry, the
+//! CLI → cvar mapping recorded by `parse_args_from` (`Config::cli_cvars`) and
+//! `--cvar name=value` entries, the archive file
+//! (`<root>/appdata/gwe_settings.ltx`), syncing the parsed [`Config`] from the
+//! effective cvar values, and the cloud overrides derived from the cloud
+//! cvars (shared by the start-up configuration and the runtime apply).
+//!
+//! Precedence: **CLI (`--flag`, `--cvar`) > archive file > default** (a
+//! preset file fills only the settings not given on the CLI; an archive
+//! value overrides the preset unless the flag was passed, see
+//! `docs/console.md`).
+
+use std::path::PathBuf;
+
+use gwe_core::{register_engine_cvars, CVarKind, CVars, SharedCVars};
+use gwe_render::{CloudOverrides, CloudQuality, TonemapMode, WaterMode};
+use gwe_ui::OverlayMode;
+
+use super::Config;
+
+/// Archive path relative to `--root`.
+pub const SETTINGS_FILE: &str = "appdata/gwe_settings.ltx";
+/// Console history path relative to `--root`.
+pub const HISTORY_FILE: &str = "appdata/gwe_console_history.txt";
+/// Console log ring buffer size (lines).
+pub const CONSOLE_LOG_LINES: usize = 512;
+
+/// `<root>/appdata/gwe_settings.ltx`.
+pub fn settings_path(root: &str) -> PathBuf {
+    PathBuf::from(root).join(SETTINGS_FILE)
+}
+
+/// `<root>/appdata/gwe_console_history.txt`.
+pub fn history_path(root: &str) -> PathBuf {
+    PathBuf::from(root).join(HISTORY_FILE)
+}
+
+/// Fresh shared registry with the built-in engine cvars (`register_engine_cvars`).
+pub fn new_registry() -> SharedCVars {
+    let mut registry = CVars::new();
+    register_engine_cvars(&mut registry);
+    std::sync::Arc::new(std::sync::Mutex::new(registry))
+}
+
+/// Locks the registry (a poisoned mutex is recovered).
+pub fn lock(registry: &SharedCVars) -> std::sync::MutexGuard<'_, CVars> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Loads the archive file into `registry` (a missing file is fine); returns
+/// the warnings to log.
+pub fn load_archive(registry: &mut CVars, root: &str) -> Vec<String> {
+    registry.load_archive(&settings_path(root))
+}
+
+/// Applies the CLI cvar values (`--flag` mappings recorded in
+/// `Config::cli_cvars` first, then the raw `--cvar name=value` arguments):
+/// every one of them is `set_from_cli`-locked, so the archive never overrides
+/// it.
+pub fn apply_cli(
+    registry: &mut CVars,
+    cli: &[(String, String)],
+    cvar_args: &[String],
+) -> Result<usize, String> {
+    let mut applied = 0usize;
+    for (name, value) in cli {
+        registry
+            .set_from_cli(name, value)
+            .map_err(|error| format!("{error} (from the --{} flag)", flag_of(name)))?;
+        applied += 1;
+    }
+    for spec in cvar_args {
+        let Some((name, value)) = spec.split_once('=') else {
+            return Err(format!("bad --cvar '{spec}' (expected name=value)"));
+        };
+        registry
+            .set_from_cli(name.trim(), value)
+            .map_err(|error| format!("bad --cvar '{spec}': {error}"))?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// Approximate inverse of [`cvar_name_for_flag`] for error messages: the cvar
+/// name with `_` → `-` (`r_exposure` → `r-exposure`).
+fn flag_of(cvar: &str) -> String {
+    cvar.replace('_', "-")
+}
+
+/// Archived cvars that differ from the default and were **not** pinned by the
+/// CLI: the runtime-modified settings a clean exit persists.
+pub fn runtime_modified(registry: &CVars) -> Vec<(String, String)> {
+    registry
+        .list(None)
+        .into_iter()
+        .filter(|row| {
+            row.flags.archive && row.value != row.default && !registry.is_cli_locked(&row.name)
+        })
+        .map(|row| (row.name, row.value))
+        .collect()
+}
+
+/// LTX archive text of the runtime-modified archived cvars (CLI-pinned values
+/// are never persisted). `None` when nothing changed at runtime.
+pub fn runtime_archive_text(registry: &CVars) -> Option<String> {
+    let rows = runtime_modified(registry);
+    if rows.is_empty() {
+        return None;
+    }
+    let mut rows = rows;
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("; GWE settings (written by the console `save` command)\n[cvars]\n");
+    for (name, value) in rows {
+        out.push_str(&format!("{name} = {value}\n"));
+    }
+    Some(out)
+}
+
+/// Clean-exit persistence: writes the archive file when some archived cvar
+/// was changed at runtime (CLI-pinned values alone never touch the file).
+/// Returns a log line when the file was written.
+pub fn save_on_exit(registry: &SharedCVars, root: &str) -> Option<String> {
+    let text = runtime_archive_text(&lock(registry))?;
+    let path = settings_path(root);
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            log::warn!("cvars: save {}: {error}", path.display());
+            return None;
+        }
+    }
+    match std::fs::write(&path, text) {
+        Ok(()) => Some(format!("cvars: saved runtime changes to {}", path.display())),
+        Err(error) => {
+            log::warn!("cvars: save {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// `--showfps` / `stats <mode>` text (`0|1|2|3|off|compact|detailed|full`) →
+/// the canonical `r_showfps` value (`"0"`..`"3"`).
+pub fn showfps_value(text: &str) -> Result<String, String> {
+    let mode = OverlayMode::parse(text).ok_or_else(|| {
+        format!("bad --showfps: {text} (expected off|compact|detailed|full or 0..3)")
+    })?;
+    Ok(overlay_mode_value(mode).to_string())
+}
+
+/// `r_showfps` value of `mode` (`0` = off .. `3` = full).
+pub fn overlay_mode_value(mode: OverlayMode) -> i32 {
+    match mode {
+        OverlayMode::Off => 0,
+        OverlayMode::Compact => 1,
+        OverlayMode::Detailed => 2,
+        OverlayMode::Full => 3,
+    }
+}
+
+/// Overlay mode stored in `r_showfps` (`Off` when unknown).
+pub fn overlay_mode_from_cvars(registry: &CVars) -> OverlayMode {
+    match registry.get_i32("r_showfps").unwrap_or(0) {
+        1 => OverlayMode::Compact,
+        2 => OverlayMode::Detailed,
+        3 => OverlayMode::Full,
+        _ => OverlayMode::Off,
+    }
+}
+
+/// Cloud overrides (`--clouds` / `--cloud-*` / `--clouds-quality`) derived
+/// from the cvars `r_clouds`, `r_clouds_mode`, `r_cloud_density`,
+/// `r_cloud_opacity`, `r_cloud_shadow`, `r_cloud_shadow_strength`,
+/// `r_cloud_speed`, `r_cloud_scale`, `r_clouds_quality`.
+pub fn cloud_overrides_from_cvars(registry: &CVars) -> CloudOverrides {
+    let mut ov = CloudOverrides::default();
+    let enabled = registry.get_bool("r_clouds").unwrap_or(true);
+    let mode = registry.get_enum("r_clouds_mode").unwrap_or("auto");
+    if !enabled {
+        let _ = ov.set_mode("off");
+    } else if !mode.eq_ignore_ascii_case("auto") {
+        let _ = ov.set_mode(mode);
+    }
+    ov.density_scale = Some(registry.get_f32("r_cloud_density").unwrap_or(1.0));
+    ov.opacity_scale = Some(registry.get_f32("r_cloud_opacity").unwrap_or(1.0));
+    let shadow = registry.get_bool("r_cloud_shadow").unwrap_or(true);
+    let strength = registry.get_f32("r_cloud_shadow_strength").unwrap_or(1.0);
+    ov.shadow_strength_scale = Some(if shadow { strength } else { 0.0 });
+    ov.speed_scale = Some(registry.get_f32("r_cloud_speed").unwrap_or(1.0));
+    ov.scale = Some(registry.get_f32("r_cloud_scale").unwrap_or(1.0));
+    ov.quality = CloudQuality::parse(registry.get_enum("r_clouds_quality").unwrap_or("high"));
+    ov
+}
+
+/// Tone mapping curve of the `r_tonemap` enum value.
+pub fn tonemap_from_cvar(value: &str) -> TonemapMode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "reinhard" => TonemapMode::Reinhard,
+        "aces" => TonemapMode::Aces,
+        "xray" => TonemapMode::Xray,
+        _ => TonemapMode::None,
+    }
+}
+
+/// `r_water_mode` enum value → [`WaterMode`].
+pub fn water_mode_from_cvar(value: &str) -> WaterMode {
+    WaterMode::parse(value).unwrap_or(WaterMode::Xray)
+}
+
+/// Frozen time from `r_fixed_time` (`< 0` = off).
+pub fn fixed_time_from_cvars(registry: &CVars) -> Option<f32> {
+    let v = registry.get_f32("r_fixed_time").unwrap_or(-1.0);
+    (v >= 0.0).then_some(v)
+}
+
+/// Far plane override from `r_view_far`: `Some` only when the cvar was changed
+/// from its default (`250 m`, the orbit camera's own far plane) or pinned by
+/// the CLI — so the play camera keeps its own 700 m default.
+pub fn view_far_from_cvars(registry: &CVars) -> Option<f32> {
+    if registry.is_modified("r_view_far") || registry.is_cli_locked("r_view_far") {
+        Some(registry.get_f32("r_view_far").unwrap_or(250.0))
+    } else {
+        None
+    }
+}
+
+/// Copies the effective cvar values into `cfg`: the parsed CLI structure
+/// becomes the renderer/game configuration actually used at start-up.
+pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
+    let b = |n: &str| registry.get_bool(n).unwrap_or(false);
+    let i = |n: &str| registry.get_i32(n).unwrap_or(0);
+    let f = |n: &str| registry.get_f32(n).unwrap_or(0.0);
+    let text = |n: &str| registry.get(n).unwrap_or("").to_owned();
+
+    // ---- render ----------------------------------------------------------
+    cfg.vsync = b("r_vsync");
+    cfg.deferred = b("r_deferred");
+    cfg.shadows = b("r_shadows");
+    cfg.shadow_res = i("r_shadow_res").clamp(256, 8192) as u32;
+    cfg.shadow_cascades =
+        i("r_shadow_cascades").clamp(1, gwe_render::MAX_SHADOW_CASCADES as i32) as u32;
+    cfg.shadow_distance = f("r_shadow_distance");
+    cfg.shadow_pcf = i("r_shadow_pcf").clamp(0, 2) as u32;
+    cfg.cli_shadows = registry.is_cli_locked("r_shadows");
+    cfg.cli_shadow_distance = registry.is_cli_locked("r_shadow_distance");
+    cfg.cli_shadow_pcf = registry.is_cli_locked("r_shadow_pcf");
+    cfg.cli_tonemap = registry.is_cli_locked("r_tonemap");
+    cfg.tonemap = tonemap_from_cvar(registry.get_enum("r_tonemap").unwrap_or("none"));
+    cfg.exposure = f("r_exposure");
+    cfg.hdr = b("r_hdr");
+    cfg.pbr = b("r_pbr");
+    cfg.no_statics = !b("r_statics");
+    cfg.draw_colliders = b("r_draw_colliders");
+    cfg.no_cull = !b("r_cull");
+    cfg.no_portal_cull = !b("r_portal_cull");
+    cfg.cull_budget = i("r_cull_budget").max(0) as u32;
+    cfg.cull_stats = b("r_cull_stats");
+    cfg.view_far = view_far_from_cvars(registry);
+    cfg.fixed_time = fixed_time_from_cvars(registry);
+    cfg.sky = b("r_sky");
+    cfg.rain = b("r_rain");
+    cfg.water = b("r_water");
+    cfg.water_mode = water_mode_from_cvar(registry.get_enum("r_water_mode").unwrap_or("xray"));
+    cfg.clouds = b("r_clouds");
+    cfg.cloud_overrides = cloud_overrides_from_cvars(registry);
+    cfg.weather = {
+        let w = text("r_weather");
+        (!w.is_empty()).then_some(w)
+    };
+    cfg.weather_hour = i("r_weather_hour").clamp(0, 23) as u8;
+    // ---- details -----------------------------------------------------------
+    cfg.details = b("r_details");
+    cfg.detail_radius = f("r_detail_radius");
+    cfg.detail_density = f("r_detail_density");
+    cfg.detail_scale = f("r_detail_scale");
+    cfg.detail_height = f("r_detail_height");
+    // ---- sim / game --------------------------------------------------------
+    cfg.play = b("g_play");
+    cfg.sim = b("g_sim");
+    cfg.sim_agents = i("g_sim_agents").max(0) as usize;
+    cfg.sim_render = i("g_sim_render").max(0) as usize;
+    cfg.sim_distance = f("g_sim_distance");
+    cfg.sim_combat = b("g_sim_combat");
+    cfg.npcs = i("g_npcs").max(0) as u32;
+    cfg.test_scene = b("g_test_scene");
+    // ---- sound ---------------------------------------------------------------
+    cfg.no_audio = !b("snd_enabled");
+    cfg.audio_volume = f("snd_volume");
+    // ---- UI --------------------------------------------------------------------
+    cfg.ui = Some(text("ui_xray")).filter(|s| !s.is_empty());
+    cfg.ui_lua = Some(text("ui_lua")).filter(|s| !s.is_empty());
+    cfg.ui_screen = Some(text("ui_lua_screen")).filter(|s| !s.is_empty());
+    cfg.ui_lang = registry.get_enum("ui_lang").unwrap_or("rus").to_owned();
+    cfg.ui_hud = b("ui_hud");
+    cfg.hud_inventory = b("ui_hud_inventory");
+    // ---- profiler / preset: only the CLI-provided values ------------------
+    if registry.is_cli_locked("r_profile") {
+        if let Some(mode) =
+            gwe_profiler::ProfileMode::parse(registry.get_enum("r_profile").unwrap_or("off"))
+        {
+            cfg.profile = mode;
+        }
+    }
+    let preset = text("r_preset");
+    if !preset.is_empty() {
+        cfg.rpreset = Some(preset.to_ascii_lowercase());
+    }
+    let rspec = text("r_rspec");
+    if !rspec.is_empty() {
+        cfg.rspec = Some(rspec);
+    }
+}
+
+/// Writes the settings a loaded render preset derived (`apply_preset_to_config`)
+/// back into the registry, skipping CLI-locked cvars (CLI > preset), so the
+/// start-up configuration and the runtime apply agree. Returns the warnings.
+pub fn write_preset_to_cvars(cfg: &Config, registry: &mut CVars) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut put = |registry: &mut CVars, name: &str, value: String| {
+        if registry.is_cli_locked(name) {
+            return;
+        }
+        if let Err(error) = registry.set(name, &value) {
+            warnings.push(format!("preset {name}: {error}"));
+        }
+    };
+    put(registry, "r_shadows", if cfg.shadows { "1" } else { "0" }.to_owned());
+    put(registry, "r_shadow_distance", format!("{}", cfg.shadow_distance));
+    put(registry, "r_shadow_pcf", cfg.shadow_pcf.to_string());
+    put(
+        registry,
+        "r_tonemap",
+        match cfg.tonemap {
+            TonemapMode::None => "none",
+            TonemapMode::Reinhard => "reinhard",
+            TonemapMode::Aces => "aces",
+            TonemapMode::Xray => "xray",
+        }
+        .to_owned(),
+    );
+    warnings
+}
+
+/// Normalized CLI flag → cvar entries of one argument list (the CLI wins over
+/// the archive file: every entry is applied with `set_from_cli`).
+///
+/// `args` must already be normalized the way `parse_args_from` normalizes
+/// them (`main::normalize_args`: `--water <mode>` / `--water-quality` →
+/// `--water-mode <mode>`, `--clouds <mode>` → `--clouds-mode <mode>`).
+/// Value-less flags (`--shadows`, `--no-pbr`, ...) map to their constant;
+/// action / positional flags (`--root`, `--level`, `--frames`, `--screenshot`,
+/// `--camera`, `--free-cam`, `--dialog`, `--exec`, `--bind`, `--cvar`, ...)
+/// produce no cvar. Numbers are clamped into the cvar domain (the parser
+/// accepts a wider range than the cvar, e.g. `--exposure 0..100` vs
+/// `r_exposure 0.05..8`).
+pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        // Value-taking flags consume the next argument.
+        let take = |i: &mut usize, flag: &str| -> Result<String, String> {
+            let v = args
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            *i += 1;
+            Ok(v)
+        };
+        let mut set = |name: &str, value: String| out.push((name.to_owned(), value));
+        match arg {
+            // ---- render: toggles -------------------------------------------
+            "--no-vsync" => set("r_vsync", "0".into()),
+            "--shadows" => set("r_shadows", "1".into()),
+            "--shadow-res" => {
+                let v = take(&mut i, arg)?;
+                set("r_shadow_res", clamp_i32(&v, 256, 8192));
+            }
+            "--shadow-cascades" => {
+                let v = take(&mut i, arg)?;
+                set("r_shadow_cascades", clamp_i32(&v, 1, 4));
+            }
+            "--shadow-distance" => {
+                let v = take(&mut i, arg)?;
+                set("r_shadow_distance", clamp_f32(&v, 1.0, 5000.0));
+            }
+            "--shadow-pcf" => {
+                let v = take(&mut i, arg)?;
+                set("r_shadow_pcf", clamp_i32(&v, 0, 2));
+            }
+            "--tonemap" => {
+                let v = take(&mut i, arg)?;
+                set("r_tonemap", v.trim().to_ascii_lowercase());
+            }
+            "--exposure" => {
+                let v = take(&mut i, arg)?;
+                set("r_exposure", clamp_f32(&v, 0.05, 8.0));
+            }
+            "--hdr" => set("r_hdr", "1".into()),
+            "--no-hdr" => set("r_hdr", "0".into()),
+            "--deferred" => set("r_deferred", "1".into()),
+            "--no-deferred" => set("r_deferred", "0".into()),
+            "--no-pbr" => set("r_pbr", "0".into()),
+            "--sky" => set("r_sky", "1".into()),
+            "--no-sky" => set("r_sky", "0".into()),
+            "--weather" => {
+                let v = take(&mut i, arg)?;
+                set("r_weather", v.trim().to_owned());
+            }
+            "--weather-hour" => {
+                let v = take(&mut i, arg)?;
+                set("r_weather_hour", clamp_i32(&v, 0, 23));
+            }
+            "--clouds" => set("r_clouds", "1".into()),
+            "--no-clouds" => set("r_clouds", "0".into()),
+            "--clouds-mode" => {
+                let v = take(&mut i, arg)?;
+                let lower = v.trim().to_ascii_lowercase();
+                if lower != "off" {
+                    set("r_clouds", "1".into());
+                }
+                set("r_clouds_mode", lower);
+            }
+            "--cloud-density" => {
+                let v = take(&mut i, arg)?;
+                set("r_cloud_density", clamp_f32(&v, 0.0, 4.0));
+            }
+            "--cloud-opacity" => {
+                let v = take(&mut i, arg)?;
+                set("r_cloud_opacity", clamp_f32(&v, 0.0, 1.0));
+            }
+            "--cloud-shadow" => {
+                let v = take(&mut i, arg)?;
+                let strength = clamp_f32(&v, 0.0, 1.0);
+                let off = strength.parse::<f32>().map(|s| s <= 0.0).unwrap_or(false);
+                set("r_cloud_shadow", if off { "0".into() } else { "1".into() });
+                set("r_cloud_shadow_strength", strength);
+            }
+            "--cloud-speed" => {
+                let v = take(&mut i, arg)?;
+                set("r_cloud_speed", clamp_f32(&v, 0.0, 8.0));
+            }
+            "--cloud-scale" => {
+                let v = take(&mut i, arg)?;
+                set("r_cloud_scale", clamp_f32(&v, 0.05, 20.0));
+            }
+            "--clouds-quality" => {
+                let v = take(&mut i, arg)?;
+                set("r_clouds_quality", v.trim().to_ascii_lowercase());
+            }
+            "--water" => set("r_water", "1".into()),
+            "--no-water" => set("r_water", "0".into()),
+            "--water-mode" => {
+                let v = take(&mut i, arg)?;
+                let lower = v.trim().to_ascii_lowercase();
+                set("r_water_mode", if lower == "high" { "high".into() } else { "xray".into() });
+                set("r_water", "1".into());
+            }
+            "--rain" => set("r_rain", "1".into()),
+            "--no-rain" => set("r_rain", "0".into()),
+            "--details" => {
+                let v = take(&mut i, arg)?;
+                let lower = v.trim().to_ascii_lowercase();
+                let on = matches!(lower.as_str(), "on" | "true" | "1" | "yes");
+                set("r_details", if on { "1".into() } else { "0".into() });
+            }
+            "--no-details" => set("r_details", "0".into()),
+            "--detail-radius" => {
+                let v = take(&mut i, arg)?;
+                set("r_detail_radius", clamp_f32(&v, 5.0, 60.0));
+            }
+            "--detail-density" => {
+                let v = take(&mut i, arg)?;
+                set("r_detail_density", clamp_f32(&v, 0.1, 0.99));
+            }
+            "--detail-scale" => {
+                let v = take(&mut i, arg)?;
+                set("r_detail_scale", clamp_f32(&v, 0.2, 4.0));
+            }
+            "--detail-height" => {
+                let v = take(&mut i, arg)?;
+                set("r_detail_height", clamp_f32(&v, 0.01, 16.0));
+            }
+            "--view-far" => {
+                let v = take(&mut i, arg)?;
+                set("r_view_far", clamp_f32(&v, 10.0, 5000.0));
+            }
+            "--fixed-time" => {
+                let v = take(&mut i, arg)?;
+                set("r_fixed_time", clamp_f32(&v, 0.0, 100000.0));
+            }
+            "--cull-budget" => {
+                let v = take(&mut i, arg)?;
+                set("r_cull_budget", clamp_i32(&v, 0, 1000));
+            }
+            "--no-cull" => set("r_cull", "0".into()),
+            "--no-portal-cull" => set("r_portal_cull", "0".into()),
+            "--cull-stats" => set("r_cull_stats", "1".into()),
+            "--no-statics" => set("r_statics", "0".into()),
+            "--draw-colliders" => set("r_draw_colliders", "1".into()),
+            "--rpreset" => {
+                let v = take(&mut i, arg)?;
+                set("r_preset", v.trim().to_ascii_lowercase());
+            }
+            "--rspec" => {
+                let v = take(&mut i, arg)?;
+                set("r_rspec", v.trim().to_owned());
+            }
+            "--shader-dir" => {
+                let v = take(&mut i, arg)?;
+                set("r_shader_dir", v.trim().to_owned());
+            }
+            "--shader-cache" => {
+                let v = take(&mut i, arg)?;
+                if let Some(canonical) = CVarKind::Bool.parse(&v) {
+                    set("r_shader_cache", canonical);
+                }
+            }
+            "--sync-shaders" => set("r_sync_shaders", "1".into()),
+            "--no-sync-shaders" => set("r_sync_shaders", "0".into()),
+            "--profile" => {
+                let v = take(&mut i, arg)?;
+                set("r_profile", v.trim().to_ascii_lowercase());
+            }
+            // ---- game / sim -------------------------------------------------
+            "--play" => set("g_play", "1".into()),
+            "--sim" => set("g_sim", "1".into()),
+            "--sim-agents" => {
+                let v = take(&mut i, arg)?;
+                set("g_sim_agents", clamp_i32(&v, 0, 100000));
+            }
+            "--sim-render" => {
+                let v = take(&mut i, arg)?;
+                set("g_sim_render", clamp_i32(&v, 0, 100000));
+            }
+            "--sim-distance" => {
+                let v = take(&mut i, arg)?;
+                set("g_sim_distance", clamp_f32(&v, 0.0, 5000.0));
+            }
+            "--combat" => set("g_sim_combat", "1".into()),
+            "--npcs" => {
+                let v = take(&mut i, arg)?;
+                set("g_npcs", clamp_i32(&v, 0, 100000));
+            }
+            "--test-scene" => set("g_test_scene", "1".into()),
+            // ---- sound --------------------------------------------------------
+            "--no-audio" => set("snd_enabled", "0".into()),
+            "--audio-volume" => {
+                let v = take(&mut i, arg)?;
+                set("snd_volume", clamp_f32(&v, 0.0, 2.0));
+            }
+            // ---- UI -------------------------------------------------------------
+            "--ui" => {
+                let v = take(&mut i, arg)?;
+                set("ui_xray", v.trim().to_owned());
+            }
+            "--ui-lang" => {
+                let v = take(&mut i, arg)?;
+                set("ui_lang", v.trim().to_ascii_lowercase());
+            }
+            "--ui-lua" => {
+                let v = take(&mut i, arg)?;
+                set("ui_lua", v.trim().to_owned());
+            }
+            "--ui-screen" => {
+                let v = take(&mut i, arg)?;
+                set("ui_lua_screen", v.trim().to_owned());
+            }
+            "--ui-hud" => set("ui_hud", "1".into()),
+            "--hud-inventory" => set("ui_hud_inventory", "1".into()),
+            // ---- console / overlay ------------------------------------------------
+            "--console" => set("con_open", "1".into()),
+            "--showfps" => {
+                let v = take(&mut i, arg)?;
+                set("r_showfps", showfps_value(&v)?);
+            }
+            // Value-taking flags without a cvar (the value is consumed so it
+            // is never mistaken for a flag).
+            "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
+            | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
+            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" => {
+                let _ = take(&mut i, arg)?;
+            }
+            // Value-less action flags (no cvar).
+            "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
+            | "--items-selftest" | "--report-shaders" | "--help" | "-h" => {}
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Clamps a numeric CLI value into the cvar's integer domain (`text` kept
+/// when it does not parse, so `set_from_cli` reports the error).
+fn clamp_i32(text: &str, lo: i32, hi: i32) -> String {
+    match text.trim().parse::<i32>() {
+        Ok(v) => v.clamp(lo, hi).to_string(),
+        Err(_) => text.trim().to_owned(),
+    }
+}
+
+/// Clamps a numeric CLI value into the cvar's float domain.
+fn clamp_f32(text: &str, lo: f32, hi: f32) -> String {
+    match text.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() => format!("{}", v.clamp(lo, hi)),
+        _ => text.trim().to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_core::CVarFlags;
+
+    #[test]
+    fn cli_apply_locks_and_reports_errors() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        let n = apply_cli(
+            &mut reg,
+            &[
+                ("r_exposure".to_owned(), "1.5".to_owned()),
+                ("r_showfps".to_owned(), "2".to_owned()),
+            ],
+            &["r_weather=weather_default_clear".to_owned()],
+        )
+        .expect("valid cli cvars");
+        assert_eq!(n, 3);
+        assert_eq!(reg.get_f32("r_exposure"), Some(1.5));
+        assert_eq!(reg.get_i32("r_showfps"), Some(2));
+        assert_eq!(reg.get("r_weather"), Some("weather_default_clear"));
+        assert!(reg.is_cli_locked("r_exposure"));
+        assert!(!reg.is_cli_locked("r_sky"));
+        // The archive does not override a CLI-locked value.
+        reg.apply_archive("[cvars]\nr_exposure = 2.5\nr_sky = 0\n");
+        assert_eq!(reg.get_f32("r_exposure"), Some(1.5));
+        assert_eq!(reg.get_bool("r_sky"), Some(false));
+        // Errors: bad name / bad value / missing '='.
+        assert!(apply_cli(&mut reg, &[], &["nope=1".to_owned()]).is_err());
+        assert!(apply_cli(&mut reg, &[], &["r_exposure=99".to_owned()]).is_err());
+        assert!(apply_cli(&mut reg, &[], &["r_exposure".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn showfps_value_maps_names_and_numbers() {
+        assert_eq!(showfps_value("off").unwrap(), "0");
+        assert_eq!(showfps_value("compact").unwrap(), "1");
+        assert_eq!(showfps_value("detailed").unwrap(), "2");
+        assert_eq!(showfps_value("full").unwrap(), "3");
+        assert_eq!(showfps_value("2").unwrap(), "2");
+        assert!(showfps_value("loud").is_err());
+    }
+
+    #[test]
+    fn runtime_modified_ignores_cli_pinned_values() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        assert!(runtime_archive_text(&reg).is_none());
+        reg.set_from_cli("r_exposure", "1.5").unwrap();
+        assert!(
+            runtime_archive_text(&reg).is_none(),
+            "a CLI value alone is never persisted"
+        );
+        reg.set("r_cloud_density", "0.5").unwrap();
+        let text = runtime_archive_text(&reg).expect("runtime change");
+        assert!(text.contains("r_cloud_density = 0.5"), "{text}");
+        assert!(!text.contains("r_exposure"), "{text}");
+        // Non-archived cvars are never written.
+        reg.set("r_showfps", "2").unwrap();
+        let text = runtime_archive_text(&reg).unwrap();
+        assert!(text.contains("r_showfps = 2"), "r_showfps is archived: {text}");
+        let mut reg2 = CVars::new();
+        register_engine_cvars(&mut reg2);
+        reg2.register(
+            gwe_core::CVarDef::new("x_session", "0", CVarKind::Int { min: 0, max: 9 }, "session")
+                .flags(CVarFlags::new()),
+        );
+        reg2.set("x_session", "3").unwrap();
+        assert!(runtime_archive_text(&reg2).is_none());
+    }
+
+    #[test]
+    fn cloud_overrides_follow_cloud_cvars() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        let ov = cloud_overrides_from_cvars(&reg);
+        assert!(ov.enabled.is_none(), "defaults leave the mode to the weather");
+        assert_eq!(ov.density_scale, Some(1.0));
+        assert_eq!(ov.shadow_strength_scale, Some(1.0));
+        reg.set("r_clouds", "0").unwrap();
+        let ov = cloud_overrides_from_cvars(&reg);
+        assert_eq!(ov.enabled, Some(false));
+        reg.set("r_clouds", "1").unwrap();
+        reg.set("r_clouds_mode", "cirrus").unwrap();
+        reg.set("r_cloud_density", "0.4").unwrap();
+        reg.set("r_cloud_shadow", "0").unwrap();
+        let ov = cloud_overrides_from_cvars(&reg);
+        assert!(ov.mode.is_some());
+        assert_eq!(ov.density_scale, Some(0.4));
+        assert_eq!(ov.shadow_strength_scale, Some(0.0));
+    }
+
+    #[test]
+    fn view_far_and_fixed_time_helpers() {
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        assert_eq!(view_far_from_cvars(&reg), None, "default keeps the camera far");
+        assert_eq!(fixed_time_from_cvars(&reg), None, "-1 = off");
+        reg.set("r_view_far", "300").unwrap();
+        assert_eq!(view_far_from_cvars(&reg), Some(300.0));
+        reg.set("r_fixed_time", "0").unwrap();
+        assert_eq!(fixed_time_from_cvars(&reg), Some(0.0));
+        reg.reset("r_view_far").unwrap();
+        reg.set_from_cli("r_view_far", "250").unwrap();
+        assert_eq!(view_far_from_cvars(&reg), Some(250.0), "CLI equal to default still applies");
+    }
+
+    #[test]
+    fn tonemap_and_water_parse_helpers() {
+        assert_eq!(tonemap_from_cvar("aces"), TonemapMode::Aces);
+        assert_eq!(tonemap_from_cvar("xray"), TonemapMode::Xray);
+        assert_eq!(tonemap_from_cvar("none"), TonemapMode::None);
+        assert_eq!(tonemap_from_cvar("bogus"), TonemapMode::None);
+        assert_eq!(water_mode_from_cvar("high"), WaterMode::High);
+        assert_eq!(water_mode_from_cvar("xray"), WaterMode::Xray);
+        assert_eq!(water_mode_from_cvar("???"), WaterMode::Xray);
+    }
+
+    /// Maps `args` the way `main` does (normalize + CLI → cvar) and applies
+    /// the result to a fresh engine registry with `set_from_cli`.
+    fn mapped(args: &[&str]) -> Vec<(String, String)> {
+        let raw: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let normalized = crate::normalize_args(raw);
+        let list = cli_cvars_from_args(&normalized).expect("map cli");
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        apply_cli(&mut reg, &list, &[]).expect("apply cli");
+        list
+    }
+
+    fn mapped_one(args: &[&str]) -> (String, String) {
+        let list = mapped(args);
+        assert_eq!(list.len(), 1, "{args:?} -> {list:?}");
+        list.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn every_switch_flag_maps_to_its_cvar() {
+        // Value-less switches: every one maps to exactly one cvar = value and
+        // the registry accepts it with `set_from_cli`.
+        let switches: &[(&str, &str, &str)] = &[
+            ("--no-vsync", "r_vsync", "0"),
+            ("--shadows", "r_shadows", "1"),
+            ("--hdr", "r_hdr", "1"),
+            ("--no-hdr", "r_hdr", "0"),
+            ("--deferred", "r_deferred", "1"),
+            ("--no-deferred", "r_deferred", "0"),
+            ("--no-pbr", "r_pbr", "0"),
+            ("--sky", "r_sky", "1"),
+            ("--no-sky", "r_sky", "0"),
+            ("--clouds", "r_clouds", "1"),
+            ("--no-clouds", "r_clouds", "0"),
+            ("--water", "r_water", "1"),
+            ("--no-water", "r_water", "0"),
+            ("--rain", "r_rain", "1"),
+            ("--no-rain", "r_rain", "0"),
+            ("--no-details", "r_details", "0"),
+            ("--no-cull", "r_cull", "0"),
+            ("--no-portal-cull", "r_portal_cull", "0"),
+            ("--cull-stats", "r_cull_stats", "1"),
+            ("--no-statics", "r_statics", "0"),
+            ("--draw-colliders", "r_draw_colliders", "1"),
+            ("--sync-shaders", "r_sync_shaders", "1"),
+            ("--no-sync-shaders", "r_sync_shaders", "0"),
+            ("--play", "g_play", "1"),
+            ("--sim", "g_sim", "1"),
+            ("--combat", "g_sim_combat", "1"),
+            ("--test-scene", "g_test_scene", "1"),
+            ("--no-audio", "snd_enabled", "0"),
+            ("--ui-hud", "ui_hud", "1"),
+            ("--hud-inventory", "ui_hud_inventory", "1"),
+            ("--console", "con_open", "1"),
+        ];
+        for (flag, cvar, value) in switches {
+            assert_eq!(
+                mapped_one(&[flag]),
+                ((*cvar).to_owned(), (*value).to_owned()),
+                "switch {flag}"
+            );
+        }
+        // Action / positional flags never produce a cvar.
+        for flag in [
+            "--root",
+            "--level",
+            "--frames",
+            "--width",
+            "--height",
+            "--screenshot",
+            "--headless",
+            "--free-cam",
+            "--dump-bindings",
+            "--reset-bindings",
+            "--items-selftest",
+            "--report-shaders",
+        ] {
+            let extra: &[&str] = match flag {
+                "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot" => {
+                    &["1"]
+                }
+                _ => &[],
+            };
+            let mut args = vec![flag];
+            args.extend_from_slice(extra);
+            assert!(mapped(&args).is_empty(), "{flag} must stay CLI-only");
+        }
+    }
+
+    #[test]
+    fn value_flags_map_to_their_cvars() {
+        let cases: &[(&[&str], &str, &str)] = &[
+            (&["--shadow-res", "4096"], "r_shadow_res", "4096"),
+            (&["--shadow-cascades", "3"], "r_shadow_cascades", "3"),
+            (&["--shadow-distance", "200"], "r_shadow_distance", "200"),
+            (&["--shadow-pcf", "2"], "r_shadow_pcf", "2"),
+            (&["--tonemap", "ACES"], "r_tonemap", "aces"),
+            (&["--exposure", "1.5"], "r_exposure", "1.5"),
+            (&["--exposure", "99"], "r_exposure", "8"),
+            (&["--weather", "weather_default_clear"], "r_weather", "weather_default_clear"),
+            (&["--weather-hour", "20"], "r_weather_hour", "20"),
+            (&["--cloud-density", "0.5"], "r_cloud_density", "0.5"),
+            (&["--cloud-opacity", "0.7"], "r_cloud_opacity", "0.7"),
+            (&["--cloud-speed", "2"], "r_cloud_speed", "2"),
+            (&["--cloud-scale", "1.5"], "r_cloud_scale", "1.5"),
+            (&["--clouds-quality", "LOW"], "r_clouds_quality", "low"),
+            (&["--details", "off"], "r_details", "0"),
+            (&["--detail-radius", "40"], "r_detail_radius", "40"),
+            (&["--detail-density", "0.7"], "r_detail_density", "0.7"),
+            (&["--detail-scale", "2"], "r_detail_scale", "2"),
+            (&["--detail-height", "1.5"], "r_detail_height", "1.5"),
+            (&["--view-far", "400"], "r_view_far", "400"),
+            (&["--fixed-time", "12"], "r_fixed_time", "12"),
+            (&["--cull-budget", "3"], "r_cull_budget", "3"),
+            (&["--rpreset", "High"], "r_preset", "high"),
+            (&["--rspec", "rspec_high.ltx"], "r_rspec", "rspec_high.ltx"),
+            (&["--shader-dir", "shaders"], "r_shader_dir", "shaders"),
+            (&["--shader-cache", "off"], "r_shader_cache", "0"),
+            (&["--profile", "metrics"], "r_profile", "metrics"),
+        ];
+        for (args, cvar, value) in cases {
+            assert_eq!(
+                mapped_one(args),
+                ((*cvar).to_owned(), (*value).to_owned()),
+                "{args:?}"
+            );
+        }
+        assert_eq!(mapped_one(&["--sim-agents", "300"]), ("g_sim_agents".into(), "300".into()));
+        assert_eq!(mapped_one(&["--sim-render", "10"]), ("g_sim_render".into(), "10".into()));
+        assert_eq!(mapped_one(&["--sim-distance", "50"]), ("g_sim_distance".into(), "50".into()));
+        assert_eq!(mapped_one(&["--npcs", "4"]), ("g_npcs".into(), "4".into()));
+        assert_eq!(mapped_one(&["--audio-volume", "0.5"]), ("snd_volume".into(), "0.5".into()));
+        assert_eq!(mapped_one(&["--ui", "maingame_16"]), ("ui_xray".into(), "maingame_16".into()));
+        assert_eq!(mapped_one(&["--ui-lang", "ENG"]), ("ui_lang".into(), "eng".into()));
+        assert_eq!(mapped_one(&["--ui-lua", "ui_demo"]), ("ui_lua".into(), "ui_demo".into()));
+        assert_eq!(mapped_one(&["--ui-screen", "scr"]), ("ui_lua_screen".into(), "scr".into()));
+        // `--showfps` and its `stats <mode>` alias.
+        assert_eq!(mapped_one(&["--showfps", "detailed"]), ("r_showfps".into(), "2".into()));
+        assert_eq!(mapped_one(&["--showfps", "3"]), ("r_showfps".into(), "3".into()));
+        assert_eq!(mapped_one(&["--showfps", "off"]), ("r_showfps".into(), "0".into()));
+        // Normalized aliases: `--water <mode>` / `--water-quality` and `--clouds <mode>`.
+        assert_eq!(
+            mapped(&["--water", "high"]),
+            vec![
+                ("r_water_mode".to_owned(), "high".to_owned()),
+                ("r_water".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(
+            mapped(&["--water-quality", "high"]),
+            vec![
+                ("r_water_mode".to_owned(), "high".to_owned()),
+                ("r_water".to_owned(), "1".to_owned())
+            ],
+            "--water-quality is rewritten to --water-mode (plus r_water)"
+        );
+        assert_eq!(
+            mapped(&["--clouds", "cirrus"]),
+            vec![
+                ("r_clouds".to_owned(), "1".to_owned()),
+                ("r_clouds_mode".to_owned(), "cirrus".to_owned())
+            ]
+        );
+        assert_eq!(
+            mapped(&["--cloud-shadow", "0"]),
+            vec![
+                ("r_cloud_shadow".to_owned(), "0".to_owned()),
+                ("r_cloud_shadow_strength".to_owned(), "0".to_owned())
+            ]
+        );
+        assert_eq!(
+            mapped(&["--cloud-shadow", "0.4"]),
+            vec![
+                ("r_cloud_shadow".to_owned(), "1".to_owned()),
+                ("r_cloud_shadow_strength".to_owned(), "0.4".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_wins_over_the_archive_file() {
+        // Archive first, then the CLI values: `set_from_cli` wins and locks.
+        let raw: Vec<String> = vec![
+            "--exposure".to_owned(),
+            "1.5".to_owned(),
+            "--no-vsync".to_owned(),
+            "--weather".to_owned(),
+            "weather_default_clear".to_owned(),
+        ];
+        let normalized = crate::normalize_args(raw);
+        let cli = cli_cvars_from_args(&normalized).unwrap();
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        reg.apply_archive("[cvars]\nr_exposure = 0.5\nr_vsync = 1\nr_weather = other\nr_sky = 0\n");
+        apply_cli(&mut reg, &cli, &[]).unwrap();
+        assert_eq!(reg.get_f32("r_exposure"), Some(1.5), "CLI --exposure beats archive");
+        assert_eq!(reg.get_bool("r_vsync"), Some(false), "CLI --no-vsync beats archive");
+        assert_eq!(reg.get("r_weather"), Some("weather_default_clear"));
+        assert_eq!(reg.get_bool("r_sky"), Some(false), "archive value kept when not on CLI");
+    }
+}
