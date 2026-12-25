@@ -980,11 +980,11 @@ NPC), PSNR 53.2 dB.
 
 ## 12. Шейдеры: внешние файлы WGSL, препроцессор, кэш компиляции (план 42)
 
-* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (31 файл: `world`, `world_gbuffer`,
+* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (32 файла: `world`, `world_gbuffer`,
   `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_alpha`, `shadow_common`, `shadow_block`,
   `shadow_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
-  `rain`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
-  `cloud_sky`, `cloud_shadow`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`
+  `rain`, `lightning`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
+  `cloud_sky`, `cloud_shadow`, `details`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`
   (у нас `D:\Games\GlobalWarRust\gamedata\shaders\gwe\`). Порядок поиска: `--shader-dir` →
   `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/` → `gwe/shaders/gwe` репозитория (тесты/разработка)
   → ошибка с именем файла. При старте недостающие канонические файлы копируются в

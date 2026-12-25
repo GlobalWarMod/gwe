@@ -1,132 +1,262 @@
-# GWE — GlobalWar Engine: ресерч и планы
+# GWE — GlobalWar Engine
 
-**Статус:** проектирование/ресерч, 2026-12-24. Код не писался. Репозиторий: `gwe` (эта папка),
-документы: `gwe/plans/`. Принятые решения и оставшиеся вопросы — [plans/07-decisions.md](plans/07-decisions.md);
-открыт выбор варианта ALife (D10a) и старт фазы 0.
+**Статус (ревизия `5c76a31`, 2026-12-25): движок работает на реальных ресурсах X-Ray/GlobalWar.**
+`gwe` загружает уровень (например `factory`: `level.geom` + `level.cform` + таблица материалов
+`level`), рендерит его мультикамерно (forward/deferred-lite, CSM-тени, погода/небо/облака/вода/
+дождь/молнии), гоняет физику игрока от первого лица (Rapier KCC + шаг по ступеням),
+симуляцию мира (ECS + Rapier + GOAP, фиксированные 60 Гц), UI/консоль/оверлей, Lua-API для
+модов, звук и сетевую сессию (хост/клиент). Репозиторий: `gwe` (эта папка), документация —
+[`docs/`](docs/README.md), планы/спеки — [`plans/`](plans/README.md).
 
-## 1. Цель
+Проверенные числа: `--headless --sim --sim-agents 1000` — **1.162 мс/тик**; окно
+`--play --shadows --npcs 50 --frames 60000 --no-vsync` — **381.6 FPS**, CPU кадра avg
+**1.554 мс** (`--profile metrics`, 12 000 кадров: avg 1.246 / p95 1.679 / p99 2.188 / max
+9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
+NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
+1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
+В репозитории **38 крейтов**, 32 канонических WGSL-шейдера, 75 cvar'ов, 69 классов `CSE_*`;
+`#[test]`-функций в исходниках — 1454 (статический подсчёт; полный прогон на момент ревизии не
+выполнялся — на диске `D:` не было места под новый target-каталог).
 
-`xray-16` (OpenXRay) — форк старого однопоточного X-Ray. Наши MT-работы
-([`plans/optimization_mt`](../plans/optimization_mt/00-SUMMARY.md) в воркспейсе) упёрлись в
-архитектурный потолок: последовательные «хребты» ODE/путей, тело Game-потока, серийный рендер,
-общие мутабельные структуры. Дальше — проценты, а не кратное ускорение.
+## 1. Цель и рамочные решения
 
-**GWE (GlobalWar Engine)** — новый движок с нуля, с упором в мультипоточность, который **читает те же
-ресурсы**, что и X-Ray/GlobalWar (модели, текстуры, звуки, анимации, LTX/XML, уровни, спавны), но не
-тащит код и ограничения X-Ray. `xray-16` не трогаем — это отдельный проект.
+`xray-16` (OpenXRay) — форк старого однопоточного X-Ray; наши MT-работы упёрлись в
+архитектурный потолок. **GWE** — новый движок с нуля на Rust, с упором в мультипоточность,
+который **читает те же ресурсы** (модели, текстуры, звуки, анимации, LTX/XML, уровни, спавны),
+но не тащит код и ограничения X-Ray. `xray-16` — отдельный проект, его не трогаем.
 
-**D7 (цель совместимости):** движок делается для того, чтобы на нём можно было запускать моды STALKER
-(в частности GlobalWar) — с адаптацией скриптов, шейдеров/материалов и, при необходимости, другого;
-игровая логика — нативная (Rust/GOAP/ALife), гибкость моддинга — через данные LTX и Lua-расширения
-без Lua в горячем пути ([plans/04](plans/04-goap-ai.md) §11). `smart_terrain`, отряды, ALife-переходы —
-нужны ([plans/04](plans/04-goap-ai.md) §12).
-
-## 2. Требования и принятые решения
-
-| # | Требование | Решение (2026-12-23) |
+| # | Требование | Решение |
 |---|---|---|
-| R1 | Язык — Rust | Rust, cargo workspace; C++-зависимости только через FFI (Jolt, опц. NVRHI/ozz) |
-| R2 | Мультипоточность, упор в производительность | Модель кадра/задач — [plans/03](plans/03-architecture.md) |
-| R3 | Физика — не ODE | Спайк Jolt (JoltC/биндинги) vs Rapier 0.36 ([plans/02](plans/02-tech-research.md) §3) |
-| R4 | Звук — MT | `cpal` + `symphonia` + свой микшер на выделенном потоке |
-| R5 | Анимации — MT | Свой data-oriented сэмплер `.ogf`/`.omf` (опц. ozz позже) |
-| R6 | ИИ на GOAP с MT | Свой планировщик (A*, time-slice, по агентам) — [plans/04](plans/04-goap-ai.md) |
-| R7 | Совместимость ресурсов X-Ray/GlobalWar | Только форматы (L0) + семантика данных (L1); L2 (скрипты/шейдеры/UI X-Ray) — нет ([plans/01](plans/01-assets-compat.md) §3) |
-| R8 | Кроссплатформенность: Windows, Linux, macOS | `wgpu`/`winit`/`cpal`; CI на 3 ОС — [plans/03](plans/03-architecture.md) §10 |
-| R9 | Рендер: полный MT, **мультикамера** (основной вид+HUD, 3D-прицел, вид назад, камеры наблюдения), GPU-нагрузка допустима, CPU — минимально | Контракт `gwe-rhi` + адаптер `wgpu` + свой FrameGraph; `RenderView` — [plans/05](plans/05-render-editions.md) §2.5 |
-| R9b | Вторая редакция — слабые ПК | После MVP: wgpu GL/ANGLE + облегчённый forward; `xray-16` не трогаем ([plans/05](plans/05-render-editions.md) §3) |
-| R10 | Контрактная архитектура: никаких привязок к реализациям, реализации заменяемы, главное — согласованность контрактов | Контракты + адаптеры + спецификации + конформные тест-киты ([plans/03](plans/03-architecture.md) §2) |
-| — | ECS/задачи | `bevy_ecs` 0.20 + собственный DAG/пул (D3) |
-| — | Скрипты | **Подтверждено: LuaJIT 2.1 через `mlua`**; Lua-совместимость X-Ray не нужна, скрипты переписываются; LuaBind не используем; классы — через userdata ([plans/08](plans/08-scripting.md)) |
-| — | Масштаб | **1000 NPC онлайн** без просадки ниже **120 FPS**; мощнее железо — больше NPC; «слишком старое» железо не поддерживаем |
-| — | Имя/репозиторий/планы | **GWE (GlobalWar Engine)**, репозиторий `gwe`, планы `gwe/plans` |
-| — | Лицензия | **PolyForm Noncommercial 1.0.0** (подтверждено; [`LICENSE`](LICENSE)); коммерческое использование запрещено, некоммерческое/исходники — можно |
-| — | Фичи рендера MVP (D11) | CSM-тени, sky/погода с туманом/ветром, PBR/конвертер материалов X-Ray, tonemap/bloom/SSAO, мультикамера `Primary`+`ScopeLens`+`RearView`; RT — позже |
-| — | Железо/платформы (D12) | Основное тестирование — текущий ПК (Windows); Linux позже на Acer Swift 5 (i7, iGPU, Arch); Mac нет; код кроссплатформенный |
-| — | Тик (D13) | Симуляция/физика — фикс 60 Гц; рендер ≥120 FPS с интерполяцией |
-| — | ALife (D10) | Старые сейвы X-Ray не поддерживаем. Вариант ALife — **открыт** ([plans/04](plans/04-goap-ai.md) §12, рекомендация A) |
-| — | Remote/CI (D15) | Позже GitHub + CI с матрицей как в `xray-16` |
+| R1 | Язык — Rust | Rust, cargo workspace; C++ только через FFI (Jolt) |
+| R2 | Мультипоточность | Контрактная модель задач/кадра, пулы `gwe-jobs`/rayon |
+| R3 | Физика — не ODE | Контракт `gwe-physics`; адаптеры Rapier 0.36 (рабочий) и Jolt 5.7 (спайк, частично) |
+| R4 | Звук MT | `gwe-audio` (контракт + чистый микшер) + `cpal`/`symphonia` |
+| R5 | Анимации MT | Свой data-oriented сэмплер `.ogf`/`.omf` (`gwe-anim`) |
+| R6 | ИИ на GOAP | Свой планировщик (`gwe-goap`), мозги/LOD (`gwe-ai`), навигация (`gwe-nav`), ALife (`gwe-alife`) |
+| R7 | Совместимость ресурсов | L0 (форматы) + L1 (семантика данных); L2 (скрипты/шейдеры/UI X-Ray) — нет |
+| R8 | Кроссплатформенность | Windows/Linux/macOS: `wgpu`, `winit`, `cpal` (проверено на Windows) |
+| R9 | Рендер MT, мультикамера | Контракт `gwe-rhi` + адаптер `wgpu` + свой FrameGraph; `RenderView`: `Primary`, `ScopeLens`, `RearView` |
+| R10 | Контрактная архитектура | Контрактные крейты + сменные адаптеры, без привязок к реализациям |
+| D13 | Тик | Симуляция/физика — фиксированные 60 Гц; рендер с интерполяцией |
+| — | Масштаб | 1000 NPC онлайн без просадки ниже 120 FPS |
+| — | Скрипты | LuaJIT 2.1 через `mlua`, без LuaBind; классы — через userdata |
+| — | Лицензия | **PolyForm Noncommercial 1.0.0** ([`LICENSE`](LICENSE)): коммерческое использование запрещено |
+| — | Сейвы X-Ray | Не поддерживаем (формат свой, `gwe_world::snapshot`) |
 
-## 3. Главные выводы ресерча (проверено 2026-12-23)
+Полный список решений и открытые вопросы — [`plans/07-decisions.md`](plans/07-decisions.md),
+[`plans/03-architecture.md`](plans/03-architecture.md); архитектура кода —
+[`docs/architecture.md`](docs/architecture.md).
 
-1. **RHI — контракт, а не технология.** NVRHI (main) даёт единый API, но только для D3D12+Vulkan
-   (D3D11 удалён, Metal-бэкенда нет; FrameGraph — в C++ Donut). Поэтому единый API — свой контракт
-   `gwe-rhi`; первый адаптер — `wgpu` 31 (DX12/Vulkan/**Metal**/GL/ANGLE, experimental RT на Vulkan,
-   mesh shaders), NVRHI — опциональный адаптер позже (DX12+Vulkan). AI-апскейл/FrameGen — будущие
-   отдельные контракты/адаптеры.
-2. **Ассеты GW читаемы** (L0/L1): 7 097 `.ogf` + 1 527 на уровнях, 493 `.omf`, 37 уровней (6.7 ГБ),
-   19 993 `.dds` + 9 864 `.thm`, 35 759 `.ogg` (7.5 ГБ), 3 030 `.ltx`, 1 089 `.xml`; эталонные
-   загрузчики — в `xray-16/src`. Инвентаризация — [plans/01](plans/01-assets-compat.md).
-3. **Не совместимы:** шейдеры (r1–r5/gl, `.s`), Lua-скрипты X-Ray (569 файлов, ~248 тыс. строк),
-   UI-разметка X-Ray — заменяются новыми (скрипты — [plans/08](plans/08-scripting.md)).
-4. **Физика:** Jolt (MIT, C++, MT job system, character controller/рэгдоллы) vs Rapier (Rust) — спайк.
-5. **Звук/анимации MT** достижимы: свой микшер (cpal+symphonia) и свой сэмплер скелетов; общего
-   мутабельного состояния — нет.
-6. **GOAP:** зрелых Rust-библиотек нет → свой планировщик; естественно параллелится по агентам.
-7. **Среда:** Rust 1.90 stable (+1.97.1/1.98.1), crates.io/GitHub доступны, `cmake`/`git` есть,
-   MSVC `cl` вне Developer Prompt не в PATH.
+## 2. Что реализовано (по подсистемам)
 
-## 4. Документы
+| Подсистема | Состояние | Где смотреть |
+|---|---|---|
+| Ресурсы X-Ray/GlobalWar | LTX, `level*`, `level.details`, OGF/OMF, DDS (BC1–BC5 + мипы), THM, OGG/WAV, UI XML/строки/шрифты, конфиги, диалоги, классы | [docs/assets.md](docs/assets.md) |
+| Рендер | Виды `Primary`/`ScopeLens`/`RearView`, FrameGraph, forward и deferred-lite, HDR+тонмап (в т.ч. кривая X-Ray), CSM-тени (alpha-test кастеры), PBR-lite, погода из `weathers/*.ltx`, небо/кубокарта, облака, вода (`xray`/`high`), дождь, молнии/флейры (`--weather-fx high`), детали-трава, инстансы деревьев, пресеты `--rpreset`/`--rspec`, внешние WGSL + кэш компиляции | [docs/render.md](docs/render.md) |
+| CVars и консоль | Реестр из 75 cvar'ов (типы, `archive`/`runtime`), архив `appdata/gwe_settings.ltx`, приоритет CLI > файл > дефолт, консоль в окне, окно лога, оверлей ФПС (F3) | [docs/console.md](docs/console.md) |
+| Игрок | `--play`: Rapier KCC, математика движения, предиктивный шаг/спуск (`player_step`), фиксированные 60 Гц (`player_clock`), захват курсора, подбор по `E` | [`crates/gwe-app/src/player*.rs`](crates/gwe-app/src/player.rs) |
+| Симуляция мира | `WorldSim`: ECS + Rapier + бюджетный GOAP, 60 Гц, навигация `level.ai`, ALife-офлайн, Lua-модули, бой (`--combat`), снапшоты с CRC32 | [docs/tools.md](docs/tools.md) §4, [`crates/gwe-headless/src/sim.rs`](crates/gwe-headless/src/sim.rs) |
+| Геймплей | Предметы/инвентарь/экипировка/апгрейды, торговля, диалоги X-Ray, HUD, схемы поведения/селекторы, классы `CSE_*` | [`docs/lua_api.md`](docs/lua_api.md), `crates/gwe-items`, `gwe-dialogs`, `gwe-ai`, `gwe-configs` |
+| UI | Своё retained-ядро `gwe-ui` (taffy + parley/swash), legacy-импорт GW-экранов `gwe-ui-xray`, UI-пас рендера, HUD/инвентарь/диалог/консоль/оверлей, Lua-UI (`--ui-lua`, `gwe.ui.*`) | [`crates/gwe-ui`](crates/gwe-ui/src/lib.rs), [`crates/gwe-ui-xray`](crates/gwe-ui-xray/src/lib.rs) |
+| Lua API | `gwe.input`, `gwe.items`/`inventory`/`actor`/`events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, `gwe.dialogs`, `gwe.cvars`, `gwe.ui` | [docs/lua_api.md](docs/lua_api.md) / [en](docs/lua_api.en.md) |
+| Звук | Контракт + чистый микшер, `cpal` + `symphonia`, банк звуков и `SoundDirector` (шаги, выстрелы, эмбиент), null-фолбэк без устройства | [`crates/gwe-audio`](crates/gwe-audio/src/lib.rs), [`crates/gwe-audio-cpal`](crates/gwe-audio-cpal/src/lib.rs) |
+| Ввод | Действия/контексты/привязки, `appdata/controls.ltx`, `--bind`/`--dump-bindings`/`--reset-bindings`, `gwe.input.*` | [`crates/gwe-input`](crates/gwe-input/src/lib.rs) |
+| Сеть | Контракт `gwe-net` + UDP-транспорт `gwe-net-udp` + сессия в приложении (`--host`/`--connect`): handshake, отпечаток уровня, ping/pong, статус `net`; репликация мира — ещё нет (волна 22) | [docs/net.md](docs/net.md), [`plans/25-network-mp.md`](plans/25-network-mp.md) |
+| Инструменты | `gwe-headless`, `frame-metrics`, `gwe-asset-dump`, `--report-shaders`, `--screenshot`, `gwe-profiler`/Tracy, `tools/w20_baseline.py`, бенчмарки крейтов | [docs/tools.md](docs/tools.md) |
 
-| Файл | Что внутри |
+**Чего ещё нет** (честно): репликации мира в мультиплеере; SSAO/bloom/GI/MSAA/DOF/частиц/
+снега/`.seq`-анимаций (не перенесено из X-Ray r3); `environment.ltx`-переходов; звуковых
+тем/sound classes X-Ray; контрактных тест-китов (`gwe-contract-tests` — placeholder); SDK/редакторов
+(`gwe-sdk` — только план); CI; полной поддержки L2-контента X-Ray (Lua-скрипты, шейдеры `.s`,
+UI-разметка) — принципиально нет.
+
+## 3. Раскладка репозитория
+
+```text
+gwe/
+├─ crates/        38 крейтов (workspace)
+├─ docs/          документация движка (индекс — docs/README.md)
+├─ plans/         планы, спеки, отчёты волн (plans/README.md)
+├─ shaders/gwe/   32 канонических WGSL-шейдера (копируются в <root>/gamedata/shaders/gwe/)
+├─ samples/mods/  демо Lua-моды (classes_demo, dialogs_demo, hud_demo, inventory_demo, …)
+├─ tools/         w20_baseline.py — раннер сценариев/скриншотов/диффов
+└─ Cargo.toml, rust-toolchain.toml (1.97.1), LICENSE, README.md
+```
+
+Крейты (все 38):
+
+| Крейт | Зачем |
 |---|---|
-| [plans/01-assets-compat.md](plans/01-assets-compat.md) | Инвентаризация `GlobalWar/gamedata`, форматы X-Ray + эталонные загрузчики, уровни совместимости L0–L2, политика ассет-пайплайна |
-| [plans/02-tech-research.md](plans/02-tech-research.md) | Ресерч стека: NVRHI vs wgpu (факты/версии/лицензии), физика, звук, анимации, ECS/задачи, скрипты, текст, GOAP |
-| [plans/03-architecture.md](plans/03-architecture.md) | Контрактная архитектура (порты/адаптеры, тест-киты), структура workspace, кадр/тик, MT-модель, подсистемы, стриминг, моды, сейвы |
-| [plans/04-goap-ai.md](plans/04-goap-ai.md) | GOAP: модель данных/WS, A*-планировщик (time-slice/параллельно), восприятие, исполнение, отряды, LOD/оффлайн 1000 NPC, PoC |
-| [plans/05-render-editions.md](plans/05-render-editions.md) | Редакция A: FrameGraph/мультикамера (`RenderView`), NVRHI как опц. адаптер, апскейл/FrameGen; редакция B (GL/ANGLE); план спайков |
-| [plans/06-roadmap.md](plans/06-roadmap.md) | Фазы/спайки S1–S10, критерии выхода, риски, ближайшие шаги |
-| [plans/07-decisions.md](plans/07-decisions.md) | Принятые решения; оставшиеся вопросы с вариантами и рекомендациями |
-| [plans/08-scripting.md](plans/08-scripting.md) | Скрипты/моды: LuaJIT vs Luau vs WASM vs QuickJS vs Rhai, API без LuaBind, MT-модель, спайк S10 |
-| [plans/09-profiling.md](plans/09-profiling.md) | Профилирование/метрики/Tracy/GPU-тайминги (D18): `gwe-profiler`, CLI `--profile`, GPU-таймеры RHI, покрытие зон |
-| [plans/10-phase0-results.md](plans/10-phase0-results.md) | Итоги фазы 0: результаты всех спайков (цифры), физика персонажей, выводы |
-| [plans/11-phase1-wave4.md](plans/11-phase1-wave4.md) | Волна 4 фазы 1: навигация, анимации, симуляция 1000 NPC, зоны физики |
-| [plans/12-phase1-wave5.md](plans/12-phase1-wave5.md) | Волна 5: навигация в симуляции, GPU-скиннинг NPC, ALife, материалы/лайтмапы, Lua API v0 |
-| [plans/13-phase1-wave6.md](plans/13-phase1-wave6.md) | Волна 6: материальные батчи в рендере, единый мир WorldSim+ALife+Lua, `gwe-ui` v0, ввод платформы |
-| [plans/14-ui-architecture.md](plans/14-ui-architecture.md) | Архитектура UI (D19): свой retained-движок (taffy + parley/swash + UI-пасс), адаптивность, темы, Lua-билдер, этапы UI-1…UI-5 |
-| [plans/15-render-optimization.md](plans/15-render-optimization.md) | Оптимизации рендера/сборки кадра: zero-alloc кадр, параллельная запись видов, батчи/инстансинг, куллинг/LOD/GPU-driven/BC, бюджеты и этапы R-0…R-6 |
-| [plans/16-phase1-wave7.md](plans/16-phase1-wave7.md) | Волна 7: играбельный каркас в `gwe-app`, UI-пасс/свет/инстансный скиннинг, адаптивная параллельная запись, nav-фильтры |
-| [plans/17-ui-1-core.md](plans/17-ui-1-core.md) | UI-1: ядро `gwe-ui` (taffy + parley/swash) и перенос legacy в `gwe-ui-xray` |
-| [plans/18-wave8b.md](plans/18-wave8b.md) | Волна 8b: UI-2 (GW-экраны в `gwe-app`, реальные DDS), инстансный батч NPC + отсев, nav-фильтры в симуляции, bbox/секторы/порталы, DDS-мипы/BC |
-| [plans/19-wave9.md](plans/19-wave9.md) | Волна 9: нативные BC-текстуры с мипами (R-4), UI-3 (виджеты/скролл/clip/ввод/рантайм), снапшоты мира |
-| [plans/20-wave10.md](plans/20-wave10.md) | Волна 10: R-1 куллинг уровня (фрустум/far, видимые диапазоны, фикс `vertex.base`), точный снапшот v2 (физика+ALife), UI-4 (Lua-биндинги `gwe.ui.*`) |
-| [plans/21-wave11.md](plans/21-wave11.md) | Волна 11: UI-интеграция Lua в `gwe-app`, CSM-тени + тонмаппинг (`gwe-render`), портальный куллинг + BC-мипы (`gwe-assets-xray`) |
-| [plans/22-wave12.md](plans/22-wave12.md) | Волна 12: портальный куллинг/тени/BC-мипы в приложении, бой в симуляции, полировка UI, Tracy-графики GPU |
-| [plans/23-roadmap-waves13-16.md](plans/23-roadmap-waves13-16.md) | План волн 13–16 (автономная работа): действия/биндинги (D20), движение/коллизии, материалы уровня, объекты, UI/HDR, звук/предметы, PBR/LOD |
-| [plans/24-roadmap-waves17-20.md](plans/24-roadmap-waves17-20.md) | План волн 17–20: классы и конфиги (D23), поведение NPC — схемы/GOAP/эвалуаторы/анимации/торговля/диалоги (D24), шейдеры — WGSL-порт семейств GW (D25) |
-| [plans/25-network-mp.md](plans/25-network-mp.md) | ID объектов `ObjectId = u32` (D26) и клиент-серверный мультиплеер (D27): `gwe-net`/`gwe-net-udp`, хост-игрок `--host/--connect`, репликация/предсказание, выделенный сервер; волны 21–23 |
-| [plans/26-wave13.md](plans/26-wave13.md) | Волна 13: движение/коллизии игрока, `gwe-input` (действия/биндинги), материалы уровня (lmap/hemi, detail, blend, LOD-дедуп −58 % tris), ревью и стресс-тесты |
-| [plans/28-wave14.md](plans/28-wave14.md) | Волна 14: статические объекты спавна + `--draw-colliders`, `gwe.input.*`/экран управления, HDR + тонмап в Composite, небо/погода, SDF-UI |
-| [plans/29-wave15.md](plans/29-wave15.md) | Волна 15: звук (`gwe-sound`, Cpal), предметы/инвентарь (`gwe-items`, подбор по E), `gwe.items/inventory/actor/events`, HUD `hud_demo`; 759 тестов |
-| [plans/31-sdk-editors.md](plans/31-sdk-editors.md) | План SDK / in-game редакторов (D28): отдельный `gwe-sdk` на общем рантайме `gwe-game`, ImGui-оверлей, свои проекты/кэш, Level Editor, SDK-0…SDK-6 |
-| [plans/30-wave16.md](plans/30-wave16.md) | Волна 16: PBR-lite/тени, возврат NPC на пол (99.8 % grounded), симуляция 10k tick 6.5 мс / 143 FPS, палитры скиннинга ×3, вики Lua API |
-| [plans/32-wave17.md](plans/32-wave17.md) | Волна 17: `gwe-classes` (69 `CSE_*`, CLSID/алиасы), `gwe-configs` (17 133 секции), Lua-классы/`cse_*`/`se_*`, `spawn_all` (8036/22081); 824 теста |
-| [plans/33-wave18.md](plans/33-wave18.md) | Волна 18: схемы X-Ray/селекторы/`gwe.logic`, автомат анимаций NPC (10 клипов OMF), события/реакции/отряды/`gwe.alife`; tick 1000 NPC 1.20 мс / 10k 5.66 мс, grounded 99.7 %; 880 тестов |
-| [plans/34-wave19.md](plans/34-wave19.md) | Волна 19: торговля (`gwe-items/src/trade.rs`, `gwe.trade.*`, 70 торговцев/6596 позиций), экипировка/апгрейды (`gwe.actor.*`, 362 аутфита/1522 апгрейда), HUD+инвентарь (`gwe-ui/src/hud.rs`, `--ui-hud`), диалоги (`gwe-dialogs`, `gwe.dialogs.*`, экран `--dialog`, ветка `bar_arena_man_job`); 999 тестов |
-| [docs/lua_api.md](docs/lua_api.md) | **GWE Lua API** (движок): `gwe.input`, `gwe.items`/`gwe.inventory`/`gwe.actor`/`gwe.events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, экипировка/апгрейды, `gwe.dialogs`; английская версия — `docs/lua_api.en.md` |
-| [docs/render.md](docs/render.md) | **Рендер GWE**: forward и deferred-lite (G0/G1/G2 + depth, пассы, память, отличия от r3 X-Ray), классификатор шейдеров GW (`--report-shaders`), пресеты `--rpreset`/`--rspec` и сверка с ориентирами X-Ray, погода/небо/облака/вода/дождь, флаги рендера CLI, метрики (`frame-metrics`, `tools/w20_baseline.py`) и финальные замеры волны 20 |
-| [docs/console.md](docs/console.md) | **CVars и встроенная консоль GWE**: реестр CVars (типы, флаги, архив `appdata/gwe_settings.ltx`, приоритет CLI > файл > дефолт), таблица cvar'ов по подсистемам, маппинг всех флагов CLI → cvar'ы, `--cvar`/`--console`/`--exec`/`--showfps`, клавиши и команды консоли (`stats`/`profile`/`cam`/`weather`/`time`/`clouds`/`water`), история/автодополнение, оверлей статистики (F3, `r_showfps`, строки FPS/GPU-пассы/ОЗУ/VRAM/сим), ограничения |
-| [docs/changelog.md](docs/changelog.md) | Changelog движка GWE (волны 13–19 и далее) |
+| `gwe-core` | Ядро: математика, часы, ID, события, логирование, реестр CVars |
+| `gwe-jobs` | Свой пул rayon + `TaskGraph` (DAG задач) |
+| `gwe-world` | ECS-слой (`bevy_ecs`), `SimClock`, снапшоты, демо-слайс |
+| `gwe-headless` | Headless-симуляция `WorldSim` + бинарь-бенчмарк `gwe-headless` |
+| `gwe-platform` | Контракт окна/ввода/цикла событий |
+| `gwe-platform-winit` | Адаптер платформы на `winit` 0.30 |
+| `gwe-input` | Действия, контексты, привязки, `controls.ltx` |
+| `gwe-classes` | 69 классов `CSE_*` (CLSID, иерархия, Lua-имена) |
+| `gwe-configs` | Типизированная read-only база LTX-конфигов игры |
+| `gwe-assets` | VFS над `gamedata` + парсер `.ltx` |
+| `gwe-assets-xray` | Читатели форматов X-Ray: DDS, OGF, OMF, THM, `level*`, details, порталы |
+| `gwe-rhi` | Контракт рендер-API (без типов бэкендов) |
+| `gwe-rhi-wgpu` | Адаптер RHI на `wgpu` 31 |
+| `gwe-render` | FrameGraph, виды, мультикамерный рендерер, пассы, погода/небо/облака/вода/тени |
+| `gwe-tools` | Бинари `gwe-asset-dump` и `frame-metrics` |
+| `gwe-goap` | GOAP: `WorldState`, `Domain`, A*-планировщик, пакетное планирование |
+| `gwe-ai` | `AgentBrain`, LOD-тиры, схемы поведения NPC, селекторы |
+| `gwe-nav` | Навигация по `level.ai`: A*, фильтры, бюджеты |
+| `gwe-alife` | Офлайн ALife: game graph, spawn, smart terrain, отряды |
+| `gwe-items` | Предметы/оружие/экипировка/апгрейды/торговля, `level.spawn`-предметы |
+| `gwe-dialogs` | XML-диалоги X-Ray и движок сессии |
+| `gwe-lua-api` | Lua API для модов (`gwe.*`, классы, UI, диалоги, торговля) |
+| `gwe-physics` | Контракт физики (тела, коллайдеры, character controller, запросы) |
+| `gwe-physics-rapier` | Адаптер Rapier 0.36 (рабочий бэкенд приложения) |
+| `gwe-physics-jolt` | Адаптер Jolt (`oxijolt`), спайк: подмножество контракта |
+| `gwe-audio` | Контракт аудио, чистый микшер, `NullAudioEngine` |
+| `gwe-audio-cpal` | Адаптер `cpal` + декод `symphonia` (OGG/WAV) |
+| `gwe-sound` | Банк звуков и `SoundDirector` (шаги, выстрелы, эмбиент) |
+| `gwe-script` | Контракт скриптов (VM на своём потоке, батчи событий) |
+| `gwe-script-lua` | Адаптер LuaJIT 2.1 через `mlua` |
+| `gwe-anim` | Скелетная анимация OGF/OMF: сэмплер, IK, батч-скиннинг |
+| `gwe-ui` | Ядро retained-UI: tree → taffy → parley/swash → draw-list; HUD, диалог, консоль, оверлей |
+| `gwe-ui-xray` | Legacy X-Ray UI: XML, строки, шрифты, текстуры, layout |
+| `gwe-app` | Приложение `gwe` (CLI, окно/headless, рендер, игрок, симуляция, UI, консоль) |
+| `gwe-profiler` | Зоны CPU, GPU-пассы, метрики JSON/CSV, опционально Tracy |
+| `gwe-contract-tests` | Placeholder под контрактные тест-киты (R10) |
+| `gwe-net` | Контракт сети: протокол, сообщения, кодек, дельта-репликация, память-транспорт |
+| `gwe-net-udp` | UDP-транспорт (неблокирующий, без потоков) |
 
-## 5. Открытые вопросы
+Граф зависимостей — [`docs/architecture.md`](docs/architecture.md) §3.
 
-Нет: D10 (ALife) — **вариант A**, D17 — старт фазы 0 подтверждён (2026-12-24). Ход работ — [plans/06-roadmap.md](plans/06-roadmap.md); решения — [plans/07-decisions.md](plans/07-decisions.md).
+## 4. Сборка
 
-## 6. Связанные документы (в воркспейсе)
+Нужны Rust 1.97.1 (`rust-toolchain.toml`), MSVC Build Tools (Windows), `cmake`/`git`.
+Toolchain и окружение — `cargo --version` (на машине разработки — `cargo 1.97.1`). У лицензии нет
+ограничений на сборку, но коммерческое использование запрещено (см. LICENSE).
 
-- [`plans/optimization_mt/00-SUMMARY.md`](../plans/optimization_mt/00-SUMMARY.md) — почему X-Ray упёрся в потолок.
-- [`plans/oxr_nvrhi_review/README.md`](../plans/oxr_nvrhi_review/README.md) — ревью NVRHI-рендера OpenXRay PR #2187: грабли (FATAL на ассетах, палитра костей, VRAM, DDS-форматы).
-- [`plans/opengl/OPENGL_THREADING_XRAY16.md`](../plans/opengl/OPENGL_THREADING_XRAY16.md) — один GL-контекст и воркеры.
-- [`plans/world_simulation/28-research/s6b-owner-stalkers.md`](../plans/world_simulation/28-research/s6b-owner-stalkers.md) — стоимость ИИ/владельцев в X-Ray.
-- [`AGENTS.md`](../AGENTS.md) / [`GlobalWar/CLAUDE.md`](../GlobalWar/CLAUDE.md) / [`xray-16/CLAUDE.md`](../xray-16/CLAUDE.md) — правила проекта (в GWE сохраняем «текст через локализацию» и т.п.).
+Диск `C:` ограничен — **сборки вести на диск `D:`** (переменная `CARGO_TARGET_DIR`
+необязательна: без неё всё уходит в `gwe/target/`, что на `C:` не рекомендуется):
 
-## 7. Сборки и место на диске
+```powershell
+# PowerShell: release-сборка приложения, target на D:
+$env:CARGO_TARGET_DIR = 'D:\Games\gwe-targets\main'
+cargo build --release -p gwe-app
+# exe: D:\Games\gwe-targets\main\release\gwe.exe
+```
 
-- Диск `C:` ограничен — **все сборки вести на диск `D:`**: `CARGO_TARGET_DIR=D:\Games\gwe-targets\<имя>`
-  (общий каталог для ручных сборок — `D:\Games\gwe-targets\main`; агенты — `...\agent-<имя>`).
-- Не дублировать target-каталоги: один каталог на задачу; после завершения задачи агент удаляет свой
-  `D:\Games\gwe-targets\agent-<имя>` (и не оставляет копий в `gwe\target`).
-- `gwe/target` на `C:` не использовать; старые `C:\Games\stalker\GW\gwe\target\agent-*` при обнаружении
-  удалять (на 2026-12-24 так освобождено ~65 ГБ на C:).
-- Тестовые ресурсы — `D:\Games\GlobalWarRust` (включая `gamedata\textures\ui`, 1.37 ГБ); исходники в
-  `C:\Games\stalker\GW\GlobalWar` не изменять.
+```bash
+# Git Bash: то же самое
+export CARGO_TARGET_DIR=/d/Games/gwe-targets/main
+cargo build --release -p gwe-app          # -> $CARGO_TARGET_DIR/release/gwe.exe
+cargo build --release                     # все бинари (gwe, gwe-headless, gwe-asset-dump, frame-metrics, бенчмарки)
+```
+
+* Без `CARGO_TARGET_DIR` exe'шники лежат в `gwe/target/release/` (`gwe.exe`, `gwe-headless.exe`,
+  `frame-metrics.exe`, `gwe-asset-dump.exe`). Отдельные инструменты: `cargo build --release -p gwe-headless -p gwe-tools`.
+* Tracy-профилировщик компилируется только с feature: `cargo build --release -p gwe-app --features tracy` (`gwe-profiler/tracy`).
+* Профиль `dev` — `opt-level = 1`, зависимости `opt-level = 2` (`Cargo.toml`), но замеры — только на `--release`.
+
+## 5. Запуск
+
+Корень ресурсов по умолчанию — `D:\Games\GlobalWarRust` (тестовый корень: 3 уровня `factory`,
+`labx8`, `fake_start`; полный контент мода — `GlobalWar/gamedata`, 37 уровней). Примеры — для
+Git Bash; в PowerShell аргументы те же.
+
+```bash
+# игра от первого лица на factory
+gwe --root D:/Games/GlobalWarRust --level factory --play
+
+# только коридор/уровень, свободная камера-инспектор (WASD + мышь)
+gwe --root D:/Games/GlobalWarRust --level factory --free-cam
+
+# симуляция мира: 1000 агентов, 64 из них рисуются скиннинг-NPC
+gwe --root D:/Games/GlobalWarRust --level factory --sim --sim-agents 1000 --sim-render 64
+
+# мультиплеер-сессия: хост и клиент (пока только handshake/статус, мир не репликуется)
+gwe --root D:/Games/GlobalWarRust --level factory --host --port 27015 --name Host
+gwe --root D:/Games/GlobalWarRust --level factory --connect 127.0.0.1:27015 --name Client
+
+# headless-прогон без окна со скриншотом
+gwe --root D:/Games/GlobalWarRust --level factory --play --headless --frames 120 --screenshot shot.png
+
+# headless-симуляция (без GPU): тик, фазы, бюджеты
+gwe-headless --root D:/Games/GlobalWarRust --level factory --agents 1000 --ticks 300
+```
+
+Все флаги — `gwe --help` (справка в `crates/gwe-app/src/main.rs:378-488`), разбор по
+подсистемам — [docs/render.md](docs/render.md) §7 и [docs/console.md](docs/console.md).
+Полезные: `--weather weather_default_clear|rain|groza`, `--shadows`, `--deferred`,
+`--rpreset low|default|high|extreme`, `--weather-fx high`, `--details on|off`,
+`--npcs N`, `--ui <screen>`, `--ui-lua <module>`, `--dialog <id>`, `--console`,
+`--showfps <off|compact|detailed|full>`, `--profile metrics --metrics-out <json>`,
+`--report-shaders`, `--cvar name=value`, `--exec "<cmd; cmd>"`.
+
+## 6. Управление (кратко)
+
+Привязки — `gwe-input` (`crates/gwe-input/src/map.rs:92-144`), сохраняются в
+`<root>/appdata/controls.ltx`; `--dump-bindings` печатает раскладку, `--bind A=B` меняет,
+`--reset-bindings` сбрасывает.
+
+| Режим | Клавиши |
+|---|---|
+| `--play` (Gameplay) | `W/A/S/D` (или стрелки) — движение, мышь (курсор захвачен) — обзор, `Space` — прыжок, `Shift` — бег, `Ctrl`/`C` — присед, `E` — взаимодействие/подбор, `ЛКМ`/`ПКМ` — огонь/прицел, `R` — перезарядка, `I`/`Tab` — инвентарь, `Esc` — снять захват курсора (пауза; клик или `Enter` — вернуть) |
+| `--free-cam` | `W/A/S/D` — полёт, `Space`/`Ctrl` — вверх/вниз, мышь — обзор, `Shift` ×4 скорость, колесо — скорость 0.5..100 м/с, `Esc` — отпустить/захватить курсор |
+| Меню/UI (контекст `Menu`) | `Enter`/`NumpadEnter` — принять, `Esc` — отмена, стрелки или `W/A/S/D` — навигация, `Tab`/`Shift+Tab` — фокус |
+| Диалог (`--dialog`) | стрелки — выбор реплики, `Enter`/`Space` — сказать, `Esc` — закрыть |
+| Консоль | `` ` ``/`~` (Backquote) или `F10` — открыть/закрыть, `Esc` — закрыть, `Enter` — выполнить, `Tab` — автодополнение, `Up`/`Down` — история, `PgUp`/`PgDn`/колесо — прокрутка лога, `Ctrl+C`/`Ctrl+V` — буфер консоли |
+| Лог-окно | `Shift+Backquote` — окно лога (кольцевой буфер перехваченных записей, включая панику) |
+| Оверлей ФПС | `F3` (при закрытой консоли) — цикл `Off → Compact → Detailed → Full`; также `--showfps <mode>` / `r_showfps` |
+
+## 7. Конфигурация, консоль, инструменты
+
+* **CVars** — 75 записей в реестре (`crates/gwe-core/src/cvars.rs:637-722`), таблица по подсистемам и
+  маппинг флагов CLI — [docs/console.md](docs/console.md). Приоритет: CLI > `<root>/appdata/gwe_settings.ltx`
+  > дефолт; в рантайме — консоль, `--cvar`, `gwe.cvars.*`.
+* **Логи** — `env_logger` (`--log-level`, `RUST_LOG` перекрывает) + кольцевой буфер для окна лога;
+  своего лог-файла `gwe` не пишет.
+* **Инструменты** — [docs/tools.md](docs/tools.md): `frame-metrics`, `gwe-asset-dump`, `gwe-headless`,
+  `--report-shaders`, `--screenshot`, `gwe-profiler`, `tools/w20_baseline.py`, бенчмарки крейтов.
+
+## 8. Документация
+
+| Документ | Что внутри |
+|---|---|
+| [docs/README.md](docs/README.md) | Индекс всей документации GWE, как читать, правила ведения |
+| [docs/architecture.md](docs/architecture.md) | Архитектура: контракты/адаптеры, граф крейтов, кадр, симуляция, `gwe-app`, потоки, конфигурация, тесты, техдолг |
+| [docs/assets.md](docs/assets.md) | Форматы ресурсов и парсеры, раскладка `gamedata`/`appdata`, что не поддерживается |
+| [docs/render.md](docs/render.md) | Рендер: виды, forward/deferred-lite, шейдеры, погода/небо/облака/вода, пресеты, флаги, замеры |
+| [docs/console.md](docs/console.md) | CVars, консоль, окно лога, оверлей ФПС, headless-конфиг |
+| [docs/tools.md](docs/tools.md) | Инструменты, профилировщик, отчёты, A/B-скриншоты, бенчмарки, автотесты |
+| [docs/lua_api.md](docs/lua_api.md) / [docs/lua_api.en.md](docs/lua_api.en.md) | Lua API движка для модов (ru/en) |
+| [docs/net.md](docs/net.md) | Сеть: сессия хост/клиент волны 21C |
+| [docs/changelog.md](docs/changelog.md) | Хронология изменений движка с проверочными числами |
+| [plans/README.md](plans/README.md) | Планы и отчёты волн (`plans/01`…`plans/43`) — история решений и замеров |
+| [gameplay.md](docs/gameplay.md), [player.md](docs/player.md), [input.md](docs/input.md), [audio.md](docs/audio.md), [ui.md](docs/ui.md), [saves.md](docs/saves.md) | Подсистемы: мир/ИИ/ALife/предметы/диалоги/физика, игрок, ввод, звук, UI, снапшоты и сейвы |
+
+## 9. Тесты и проверки
+
+```bash
+cargo test --workspace              # unit + интеграционные (24 крейта с tests/)
+cargo test -p gwe-app --bin gwe     # CLI-тесты приложения
+```
+
+Зафиксированные результаты в `docs/changelog.md` (2026-12-25): `gwe-app --bin gwe` — 211,
+`gwe-render` — 134 + 5 + 8, `gwe-core` — 44 + 2. Графических «золотых» тестов нет — рендер
+проверяется численно (`--screenshot`, `frame-metrics`, `tools/w20_baseline.py`), симуляция —
+headless-прогонами и детерминированными снапшотами. Подробно —
+[docs/architecture.md](docs/architecture.md) §11, [docs/tools.md](docs/tools.md) §10.
+
+## 10. Связанные документы (в воркспейсе)
+
+* [`docs/README.md`](docs/README.md) — вся документация GWE; планы и отчёты волн —
+  [`plans/README.md`](plans/README.md) (`plans/01` … `plans/43`).
+* [`plans/07-decisions.md`](plans/07-decisions.md) — решения и вопросы;
+  [`plans/06-roadmap.md`](plans/06-roadmap.md) — фазы/волны; [`plans/25-network-mp.md`](plans/25-network-mp.md) —
+  мультиплеер (D26/D27); [`plans/31-sdk-editors.md`](plans/31-sdk-editors.md) — SDK/редакторы (план).
+* [`AGENTS.md`](../AGENTS.md) / [`GlobalWar/CLAUDE.md`](../GlobalWar/CLAUDE.md) /
+  [`xray-16/CLAUDE.md`](../xray-16/CLAUDE.md) — правила воркспейса (в GWE сохраняем «текст через локализацию» и т.п.).
+
+## 11. Лицензия
+
+[PolyForm Noncommercial License 1.0.0](LICENSE) (`license = "PolyForm-Noncommercial-1.0.0"` в
+`Cargo.toml`): некоммерческое использование и исходники — можно, коммерческое — запрещено.
