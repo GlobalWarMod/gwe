@@ -58,6 +58,7 @@
 | [40-console-cvars.md](40-console-cvars.md) | План: CVars (реестр настроек движка/игр, типы/диапазоны/архив `gwe_settings.ltx`, перенос 91 CLI-флага, Lua `gwe.cvars.*`) + встроенная консоль на `gwe-ui` (ввод текста, команды `set/get/toggle/lua/stats`, история/автодополнение, `--console/--exec`) |
 | [41-level-details.md](41-level-details.md) | План: `level.details` — формат (49 моделей, 90 601 слот, `build_details.dds`), дизеринг/инстансинг, рендер травы (новый WGSL-модуль, `--details/--detail-radius/--detail-density`), бюджет и приёмка |
 | [42-external-shaders.md](42-external-shaders.md) | План: внешние шейдеры — WGSL в файлах ресурсов игры (`gamedata/shaders/gwe/`, канонические в репо `shaders/gwe/`, синк/оверрайды), минимальный препроцессор (`#include`, `#if hdr`), кэш компиляции (SPIR-V naga + Vulkan PipelineCache в `appdata/shaders_cache/gwe/`) |
+| [43-perf-churn.md](43-perf-churn.md) | План: перф-чистка — per-frame аллокации `Renderer::frame`, кэш `TextureView`, кольцо `samples_ms`, seq-скиннинг ≤128 NPC, reuse `PortalCuller`, `TransientPool` eviction, Rapier log, `--fps-cap`/`Fifo`, эталонные замеры и приёмка |
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
