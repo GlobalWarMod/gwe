@@ -149,6 +149,7 @@
 - `--fps-cap <0..1000>` — лимит FPS оконного цикла (0 = без лимита), алиас `r_fps_cap`; применяется на лету (сон + короткий спин остатка бюджета кадра).
 - `--resolution <WxH>` — разрешение окна/рендера (алиас `r_resolution`, 320..7680 × 240..4320); `--width`/`--height` побеждают его.
 - `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
+- `--sync-shaders-force` / `--force-sync-shaders` — разработка: перезаписать устаревшие `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (по умолчанию существующие копии не перезаписываются, чтобы не терять правки мода); без cvar'а.
 
 Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
 `--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,

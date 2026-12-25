@@ -628,7 +628,8 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             }
             // Value-less action flags (no cvar).
             "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
-            | "--items-selftest" | "--report-shaders" | "--help" | "-h" => {}
+            | "--items-selftest" | "--report-shaders" | "--sync-shaders-force"
+            | "--force-sync-shaders" | "--help" | "-h" => {}
             _ => {}
         }
     }

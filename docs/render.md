@@ -611,6 +611,7 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 | `--shader-dir <dir>` | дополнительный каталог WGSL-шейдеров (ищется первым; по умолчанию `<root>/gamedata/shaders/gwe/`) |
 | `--shader-cache on\|off`, `--shader-cache-clear` | кэш компиляции шейдеров в `<root>/appdata/shaders_cache/gwe/` (SPIR-V + Vulkan pipeline cache, по умолчанию on); `clear` очищает кэш при старте |
 | `--sync-shaders` / `--no-sync-shaders` | копировать недостающие канонические `.wgsl` в `<root>/gamedata/shaders/gwe/` (по умолчанию вкл., существующие файлы не перезаписываются) |
+| `--sync-shaders-force` / `--force-sync-shaders` | разработка: перезаписать отличающиеся `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (без флага существующие копии не трогаются) |
 | `--dump-bindings`, `--bind A=B`, `--reset-bindings` | привязки ввода (`appdata/controls.ltx`) |
 | `--ui`, `--ui-lang`, `--ui-lua`, `--ui-screen`, `--ui-hud`, `--hud-inventory`, `--dialog`, `--dialog-profile` | UI-оверлеи |
 | `--no-audio`, `--audio-volume F`, `--items-selftest` | звук/предметы |

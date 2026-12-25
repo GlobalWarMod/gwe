@@ -433,6 +433,7 @@ fn print_help() {
     println!("  --shader-dir <dir>   extra WGSL shader directory (searched first; default <root>/gamedata/shaders/gwe/)");
     println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache-clear wipes it at start");
     println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into <root>/gamedata/shaders/gwe/ (default on)");
+    println!("  --sync-shaders-force  development: overwrite stale .wgsl copies in <root>/gamedata/shaders/gwe/ with the canonical files (default off)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
@@ -668,7 +669,8 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--shader-cache" => {
                 let _ = next("--shader-cache")?;
             }
-            "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders" => {}
+            "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders"
+            | "--sync-shaders-force" | "--force-sync-shaders" => {}
             "--no-vsync" => cfg.vsync = false,
             "--fps-cap" => {
                 let value = next("--fps-cap")?;
@@ -5255,6 +5257,25 @@ mod tests {
         assert!(parse(&["--resolution", "abc"]).is_err());
         assert!(parse(&["--resolution", "100x100"]).is_err(), "below minimum");
         assert!(cvars_app::cli_cvars_from_args(&["--resolution".into(), "abc".into()]).is_err());
+    }
+
+    #[test]
+    fn sync_shaders_force_flag_is_accepted_without_a_value() {
+        for flag in ["--sync-shaders-force", "--force-sync-shaders"] {
+            let cfg = parse(&[flag, "--frames", "1"]).expect("force sync flag");
+            assert_eq!(cfg.frames, 1, "{flag}");
+            let normalized = normalize_args(vec![flag.to_string()]);
+            let cli = cvars_app::cli_cvars_from_args(&normalized).expect("cli map");
+            assert!(cli.is_empty(), "{flag}: no cvar mapping, got {cli:?}");
+        }
+        let opts =
+            gwe_render::shader_files::ShaderFileOptions::from_args(&["gwe".into(), "--sync-shaders-force".into()])
+                .expect("shader options");
+        assert!(opts.force_sync);
+        assert!(opts.sync);
+        let plain = gwe_render::shader_files::ShaderFileOptions::from_args(&["gwe".into()])
+            .expect("default shader options");
+        assert!(!plain.force_sync);
     }
 
     #[test]
