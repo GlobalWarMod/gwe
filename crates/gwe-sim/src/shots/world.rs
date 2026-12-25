@@ -73,6 +73,30 @@ impl WorldSim {
         self.queue_shot(ShotCommand::reload(shooter))
     }
 
+    /// Queues a reload-cancel command (weapon switch/holster): aborts a running
+    /// reload; rounds already fed by a tri-state reload stay in the magazine.
+    pub fn queue_cancel_reload(&mut self, shooter: u32) -> bool {
+        self.queue_shot(ShotCommand::cancel_reload(shooter))
+    }
+
+    /// Sets the weapon condition of a shooter (xray `SetCondition`), clamped to
+    /// `0..=1` and to the repair cap of `ShotRepairType::Limited`; returns the
+    /// stored condition.
+    pub fn set_weapon_condition(
+        &mut self,
+        shooter: u32,
+        condition: f32,
+    ) -> Result<f32, ShotRepairError> {
+        self.shots.set_condition(shooter, condition, self.tick)
+    }
+
+    /// Repairs the weapon of a shooter to its repair ceiling
+    /// (`ShotRepairType::Full` -> `1.0`, `Limited` -> `condition_repair_cap`);
+    /// returns the new condition.
+    pub fn repair_weapon(&mut self, shooter: u32) -> Result<f32, ShotRepairError> {
+        self.shots.repair(shooter, self.tick)
+    }
+
     /// Undrained shot events (in emission order).
     #[inline]
     pub fn shot_events(&self) -> &[ShotEvent] {
@@ -110,6 +134,9 @@ impl WorldSim {
                 match cmd.kind {
                     ShotCommandKind::Reload => {
                         self.shots.resolve_reload(cmd.shooter, tick);
+                    }
+                    ShotCommandKind::CancelReload => {
+                        self.shots.resolve_cancel_reload(cmd.shooter, tick);
                     }
                     ShotCommandKind::Fire => self.process_fire_command(cmd, tick, counters),
                 }
@@ -278,14 +305,15 @@ impl WorldSim {
 
     // ---- snapshot section (`Shots`, id 8) -----------------------------------
 
-    /// Encodes the shot state into the optional `Shots` section; `None` while
-    /// the manager was never used (worlds without shots keep 7 sections).
+    /// Encodes the shot state into the optional `Shots` section (payload
+    /// version 2); `None` while the manager was never used (worlds without
+    /// shots keep 7 sections).
     pub(crate) fn encode_shots_section(&self) -> Option<Vec<u8>> {
         if !self.shots.dirty {
             return None;
         }
         let n = self.shots.shooters.len();
-        let mut w = Writer::with_capacity(64 + n * 104);
+        let mut w = Writer::with_capacity(96 + n * 192);
         w.u32(SHOTS_SECTION_VERSION);
         w.u32(self.hz);
         w.u32(n as u32);
@@ -311,6 +339,29 @@ impl WorldSim {
             w.u64(s.last_shot_tick);
             w.u32(s.shots);
             w.u32(s.hits);
+            // Version 2 extension: wear, misfire, reload stages and their config.
+            w.f32(s.condition);
+            w.bool(s.misfire);
+            w.u32(s.misfires);
+            w.u8(s.reload_stage.to_u8());
+            w.u64(s.reload_stage_end_tick);
+            w.u32(s.reload_rounds_left);
+            w.bool(s.reload_clear_jam);
+            w.f32(s.config.condition_shot_dec);
+            w.f32(s.config.condition_queue_shot_dec);
+            w.f32(s.config.fire_dispersion_condition_factor);
+            w.f32(s.config.damage_condition_factor);
+            w.f32(s.config.misfire_start_condition);
+            w.f32(s.config.misfire_start_prob);
+            w.f32(s.config.misfire_end_condition);
+            w.f32(s.config.misfire_end_prob);
+            w.bool(s.config.use_condition);
+            w.u8(s.config.repair_type.to_u8());
+            w.f32(s.config.condition_repair_cap);
+            w.bool(s.config.tri_state_reload);
+            w.u64(s.config.reload_start_ticks);
+            w.u64(s.config.reload_mid_ticks);
+            w.u64(s.config.reload_end_ticks);
         }
         w.u64(self.shots.next_bullet_id);
         let st = &self.shots.stats;
@@ -332,11 +383,21 @@ impl WorldSim {
         w.u64(st.queue_dropped);
         w.u64(st.phase_ticks);
         w.u64(st.phase_ns_sum);
+        // Version 2 extension: wear/misfire/repair counters.
+        w.u64(st.misfires);
+        w.u64(st.jam_clicks);
+        w.u64(st.jams_cleared);
+        w.u64(st.reloads_cancelled);
+        w.u64(st.reload_stages);
+        w.u64(st.repairs);
+        w.f32(st.condition_restored);
         Some(w.finish())
     }
 
     /// Restores the `Shots` section. A snapshot without the section resets the
-    /// manager to the fresh empty state (old `GWESNAP` v2 snapshots still load).
+    /// manager to the fresh empty state (old `GWESNAP` v2 snapshots still
+    /// load); a version 1 payload (before wear/misfire/reload stages) loads
+    /// with default condition/misfire/repair/reload settings.
     pub(crate) fn restore_shots_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
         let Some(data) = data else {
             self.shots = ShotManager::new(self.hz);
@@ -345,11 +406,13 @@ impl WorldSim {
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore shot state: {e}");
         let version = r.u32().map_err(err)?;
-        if version != SHOTS_SECTION_VERSION {
+        if version != 1 && version != SHOTS_SECTION_VERSION {
             return Err(format!(
-                "cannot restore shot state: unsupported Shots section version {version} (expected {SHOTS_SECTION_VERSION})"
+                "cannot restore shot state: unsupported Shots section version {version} (expected 1 or {SHOTS_SECTION_VERSION})"
             ));
         }
+        let legacy = version == 1;
+        let defaults = ShotWeaponConfig::new(self.hz);
         let hz = r.u32().map_err(err)?;
         if hz != self.hz {
             return Err(format!(
@@ -403,7 +466,90 @@ impl WorldSim {
             let last_shot_tick = r.u64().map_err(err)?;
             let shots = r.u32().map_err(err)?;
             let hits = r.u32().map_err(err)?;
-            if reload_end_tick != NO_TICK {
+            // Version 2 extension (version 1 payloads get the defaults).
+            let mut condition = 1.0f32;
+            let mut misfire = false;
+            let mut misfires = 0u32;
+            let mut reload_stage = if reload_end_tick != NO_TICK {
+                ShotReloadStage::Mid
+            } else {
+                ShotReloadStage::None
+            };
+            let mut reload_stage_end_tick = if reload_end_tick != NO_TICK {
+                reload_end_tick
+            } else {
+                0
+            };
+            let mut reload_rounds_left = 0u32;
+            let mut reload_clear_jam = false;
+            let mut condition_shot_dec = defaults.condition_shot_dec;
+            let mut condition_queue_shot_dec = defaults.condition_queue_shot_dec;
+            let mut fire_dispersion_condition_factor = defaults.fire_dispersion_condition_factor;
+            let mut damage_condition_factor = defaults.damage_condition_factor;
+            let mut misfire_start_condition = defaults.misfire_start_condition;
+            let mut misfire_start_prob = defaults.misfire_start_prob;
+            let mut misfire_end_condition = defaults.misfire_end_condition;
+            let mut misfire_end_prob = defaults.misfire_end_prob;
+            let mut use_condition = defaults.use_condition;
+            let mut repair_type = defaults.repair_type;
+            let mut condition_repair_cap = defaults.condition_repair_cap;
+            let mut tri_state_reload = defaults.tri_state_reload;
+            let mut reload_start_ticks = defaults.reload_start_ticks;
+            let mut reload_mid_ticks = defaults.reload_mid_ticks;
+            let mut reload_end_ticks = defaults.reload_end_ticks;
+            if !legacy {
+                condition = r.f32().map_err(err)?;
+                if !condition.is_finite() || !(0.0..=1.0).contains(&condition) {
+                    return Err(format!(
+                        "Shots section shooter {i} condition {condition} is out of range 0..=1"
+                    ));
+                }
+                misfire = r.bool().map_err(err)?;
+                misfires = r.u32().map_err(err)?;
+                let stage_raw = r.u8().map_err(err)?;
+                reload_stage = ShotReloadStage::from_u8(stage_raw).ok_or_else(|| {
+                    format!("Shots section shooter {i} has unknown reload stage {stage_raw}")
+                })?;
+                reload_stage_end_tick = r.u64().map_err(err)?;
+                reload_rounds_left = r.u32().map_err(err)?;
+                reload_clear_jam = r.bool().map_err(err)?;
+                condition_shot_dec = r.f32().map_err(err)?;
+                condition_queue_shot_dec = r.f32().map_err(err)?;
+                fire_dispersion_condition_factor = r.f32().map_err(err)?;
+                damage_condition_factor = r.f32().map_err(err)?;
+                misfire_start_condition = r.f32().map_err(err)?;
+                misfire_start_prob = r.f32().map_err(err)?;
+                misfire_end_condition = r.f32().map_err(err)?;
+                misfire_end_prob = r.f32().map_err(err)?;
+                use_condition = r.bool().map_err(err)?;
+                let repair_raw = r.u8().map_err(err)?;
+                repair_type = ShotRepairType::from_u8(repair_raw).ok_or_else(|| {
+                    format!("Shots section shooter {i} has unknown repair type {repair_raw}")
+                })?;
+                condition_repair_cap = r.f32().map_err(err)?;
+                tri_state_reload = r.bool().map_err(err)?;
+                reload_start_ticks = r.u64().map_err(err)?;
+                reload_mid_ticks = r.u64().map_err(err)?;
+                reload_end_ticks = r.u64().map_err(err)?;
+                if reload_rounds_left > magazine_cap {
+                    return Err(format!(
+                        "Shots section shooter {i} reloads {reload_rounds_left} rounds (magazine {magazine_cap})"
+                    ));
+                }
+            }
+            let reloading_now = reload_end_tick != NO_TICK;
+            if reloading_now != (reload_stage != ShotReloadStage::None) {
+                return Err(format!(
+                    "Shots section shooter {i} reload state is inconsistent (end tick {reload_end_tick}, stage {reload_stage:?})"
+                ));
+            }
+            if reloading_now && reload_stage_end_tick > reload_end_tick {
+                return Err(format!(
+                    "Shots section shooter {i} reload stage ends at {} after the reload end {reload_end_tick}",
+                    reload_stage_end_tick
+                ));
+            }
+            if reloading_now {
                 reloading += 1;
             }
             shooters.push(Shooter {
@@ -422,10 +568,32 @@ impl WorldSim {
                     spread_deg,
                     recoil_step_deg,
                     recoil_max_deg,
+                    condition_shot_dec,
+                    condition_queue_shot_dec,
+                    fire_dispersion_condition_factor,
+                    damage_condition_factor,
+                    misfire_start_condition,
+                    misfire_start_prob,
+                    misfire_end_condition,
+                    misfire_end_prob,
+                    use_condition,
+                    repair_type,
+                    condition_repair_cap,
+                    tri_state_reload,
+                    reload_start_ticks,
+                    reload_mid_ticks,
+                    reload_end_ticks,
                 },
                 rng,
                 next_fire_tick,
                 reload_end_tick,
+                condition,
+                misfire,
+                misfires,
+                reload_stage,
+                reload_stage_end_tick,
+                reload_rounds_left,
+                reload_clear_jam,
                 recoil_deg,
                 last_shot_tick,
                 shots,
@@ -452,6 +620,20 @@ impl WorldSim {
         stats.queue_dropped = r.u64().map_err(err)?;
         stats.phase_ticks = r.u64().map_err(err)?;
         stats.phase_ns_sum = r.u64().map_err(err)?;
+        if !legacy {
+            stats.misfires = r.u64().map_err(err)?;
+            stats.jam_clicks = r.u64().map_err(err)?;
+            stats.jams_cleared = r.u64().map_err(err)?;
+            stats.reloads_cancelled = r.u64().map_err(err)?;
+            stats.reload_stages = r.u64().map_err(err)?;
+            stats.repairs = r.u64().map_err(err)?;
+            stats.condition_restored = r.f32().map_err(err)?;
+            if !stats.condition_restored.is_finite() {
+                return Err(
+                    "cannot restore shot state: condition_restored is not finite".to_owned(),
+                );
+            }
+        }
         if !r.is_empty() {
             return Err(format!(
                 "cannot restore shot state: Shots section has {} trailing bytes",

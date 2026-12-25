@@ -2,6 +2,97 @@
 
 use super::*;
 
+/// Repair policy of a weapon (`repair_type` in GW item configs, e.g.
+/// `repair_type = scope`; xray `CUIActorMenu::TryRepairItem` /
+/// `RepairEffect_CurItem` / `allow_repair`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotRepairType {
+    /// Repair raises the condition up to `1.0` (xray `SetCondition(1.0)`; the
+    /// default).
+    Full,
+    /// Repair raises the condition only up to `condition_repair_cap`
+    /// (field/partial repair).
+    Limited,
+    /// Repair is forbidden (`repair_type = none` or `use_condition = false`;
+    /// xray `allow_repair = false`).
+    None,
+}
+
+impl ShotRepairType {
+    /// Snapshot tag of the repair policy.
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Limited => 1,
+            Self::None => 2,
+        }
+    }
+
+    /// Parses a snapshot tag; `None` for an unknown value.
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Full),
+            1 => Some(Self::Limited),
+            2 => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// Stage of a reload (`EWeaponSubStates` in xray: `eSubstateReloadBegin`,
+/// `eSubstateReloadInProcess`, `eSubstateReloadEnd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotReloadStage {
+    /// Not reloading.
+    None,
+    /// Opening the weapon / starting the reload (`eSubstateReloadBegin`).
+    Start,
+    /// Reload in progress (`eSubstateReloadInProcess`): feeds one round per
+    /// stage in tri-state mode; a single-stage reload (`tri_state_reload =
+    /// false`) stays here for the whole duration.
+    Mid,
+    /// Closing the weapon / finishing the reload (`eSubstateReloadEnd`).
+    End,
+}
+
+impl ShotReloadStage {
+    /// Snapshot tag of the reload stage.
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Start => 1,
+            Self::Mid => 2,
+            Self::End => 3,
+        }
+    }
+
+    /// Parses a snapshot tag; `None` for an unknown value.
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Start),
+            2 => Some(Self::Mid),
+            3 => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// Why a repair or condition change was refused (no state was modified).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotRepairError {
+    /// The shooter slot does not exist.
+    UnknownShooter,
+    /// Non-finite condition value.
+    BadCondition,
+    /// The weapon does not use condition (`use_condition = false`) or its
+    /// `repair_type` forbids repair ([`ShotRepairType::None`]).
+    NotRepairable,
+    /// The condition is already at the repair ceiling (`repair` is a no-op,
+    /// xray `TryRepairItem` returns at condition > 0.99).
+    NothingToRepair,
+}
+
 /// Weapon parameters of one shooter (copied into [`Shooter`] on registration).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotWeaponConfig {
@@ -23,6 +114,53 @@ pub struct ShotWeaponConfig {
     pub recoil_step_deg: f32,
     /// Recoil cap (degrees).
     pub recoil_max_deg: f32,
+    /// Condition lost per single shot (`condition_shot_dec` in GW/xray weapon
+    /// ltx, e.g. `0.0008`; `0.0` = no wear, the default).
+    pub condition_shot_dec: f32,
+    /// Condition lost per follow-up shot of a burst/queue
+    /// (`condition_queue_shot_dec` in xray; GW configs set it equal to
+    /// `condition_shot_dec`). Stored for the future burst/auto mode: the
+    /// current core fires single shots and always applies `condition_shot_dec`.
+    pub condition_queue_shot_dec: f32,
+    /// Spread growth per lost condition point
+    /// (`fire_dispersion_condition_factor` in xray: `spread * (1 + factor *
+    /// (1 - condition))`; `0.0` = off, the default).
+    pub fire_dispersion_condition_factor: f32,
+    /// Damage loss per lost condition point (GWE extension, no xray key:
+    /// `damage * (1 - factor * (1 - condition))`; `0.0` = off, the default).
+    pub damage_condition_factor: f32,
+    /// Condition above which a misfire is impossible
+    /// (`misfire_start_condition` in GW/xray, e.g. `0.7`; `0.0` = off).
+    pub misfire_start_condition: f32,
+    /// Misfire probability at `misfire_start_condition`
+    /// (`misfire_start_prob`, e.g. `0.007`).
+    pub misfire_start_prob: f32,
+    /// Condition at which the misfire probability reaches `misfire_end_prob`
+    /// (`misfire_end_condition`, e.g. `0.05`–`0.15`).
+    pub misfire_end_condition: f32,
+    /// Misfire probability at and below `misfire_end_condition`
+    /// (`misfire_end_prob`, e.g. `0.11`).
+    pub misfire_end_prob: f32,
+    /// Whether wear, misfire and condition effects apply at all
+    /// (`use_condition` in xray; default `true`). When `false` the weapon is
+    /// always treated as condition `1.0`.
+    pub use_condition: bool,
+    /// Repair policy (`repair_type` in GW configs; default
+    /// [`ShotRepairType::Full`]).
+    pub repair_type: ShotRepairType,
+    /// Highest condition a repair can reach with [`ShotRepairType::Limited`]
+    /// (clamped `0..=1`; ignored by the other repair types; default `1.0`).
+    pub condition_repair_cap: f32,
+    /// Three-stage reload (`tri_state_reload` in GW/xray shotgun and launcher
+    /// configs: `Start` → `Mid` per round → `End`). `false` (default) keeps the
+    /// legacy single-timer reload of `reload_ticks`.
+    pub tri_state_reload: bool,
+    /// Ticks of the `Start` stage (open weapon) of a tri-state reload.
+    pub reload_start_ticks: u64,
+    /// Ticks of one `Mid` stage (one round inserted) of a tri-state reload.
+    pub reload_mid_ticks: u64,
+    /// Ticks of the `End` stage (close weapon) of a tri-state reload.
+    pub reload_end_ticks: u64,
 }
 
 impl ShotWeaponConfig {
@@ -39,7 +177,92 @@ impl ShotWeaponConfig {
             spread_deg: SHOT_SPREAD_DEG,
             recoil_step_deg: SHOT_RECOIL_STEP_DEG,
             recoil_max_deg: SHOT_RECOIL_MAX_DEG,
+            condition_shot_dec: 0.0,
+            condition_queue_shot_dec: 0.0,
+            fire_dispersion_condition_factor: 0.0,
+            damage_condition_factor: 0.0,
+            misfire_start_condition: 0.0,
+            misfire_start_prob: 0.0,
+            misfire_end_condition: 0.0,
+            misfire_end_prob: 0.0,
+            use_condition: true,
+            repair_type: ShotRepairType::Full,
+            condition_repair_cap: 1.0,
+            tri_state_reload: false,
+            reload_start_ticks: ((SHOT_RELOAD_START_SECS * hz).round() as u64).max(1),
+            reload_mid_ticks: ((SHOT_RELOAD_MID_SECS * hz).round() as u64).max(1),
+            reload_end_ticks: ((SHOT_RELOAD_END_SECS * hz).round() as u64).max(1),
         }
+    }
+
+    /// Misfire probability for a weapon in the given `condition` (xray
+    /// `CWeapon::GetConditionMisfireProbability`, the Peacemaker 4-key linear
+    /// formula `misfire_start_condition`/`misfire_start_prob`/
+    /// `misfire_end_condition`/`misfire_end_prob`; the legacy
+    /// `misfire_probability`/`misfire_condition_k` formula is not modelled
+    /// because every GW weapon config defines the 4 keys). The result is
+    /// clamped to `0..=SHOT_MISFIRE_MAX_PROB` and is `0` when `use_condition`
+    /// is off or the condition is above `misfire_start_condition`.
+    pub fn misfire_probability(&self, condition: f32) -> f32 {
+        if !self.use_condition {
+            return 0.0;
+        }
+        let condition = condition.clamp(0.0, 1.0);
+        if condition > self.misfire_start_condition {
+            return 0.0;
+        }
+        if condition < self.misfire_end_condition {
+            return self.misfire_end_prob.clamp(0.0, SHOT_MISFIRE_MAX_PROB);
+        }
+        let span = self.misfire_start_condition - self.misfire_end_condition;
+        let mis = if span > 0.0 {
+            self.misfire_start_prob
+                + (self.misfire_start_condition - condition)
+                    * (self.misfire_end_prob - self.misfire_start_prob)
+                    / span
+        } else if self.misfire_start_condition > 0.0 {
+            // xray divides by `misfireStartCondition` when start == end.
+            self.misfire_start_prob
+                + (self.misfire_start_condition - condition)
+                    * (self.misfire_end_prob - self.misfire_start_prob)
+                    / self.misfire_start_condition
+        } else {
+            // xray would divide 0 by 0 here; an all-zero config never jams.
+            self.misfire_start_prob
+        };
+        mis.clamp(0.0, SHOT_MISFIRE_MAX_PROB)
+    }
+
+    /// Spread multiplier from wear (xray
+    /// `CWeapon::GetConditionDispersionFactor`: `1 + factor * (1 - condition)`),
+    /// clamped `>= 0`; `1.0` when `use_condition` is off.
+    pub fn condition_dispersion_factor(&self, condition: f32) -> f32 {
+        if !self.use_condition {
+            return 1.0;
+        }
+        (1.0 + self.fire_dispersion_condition_factor * (1.0 - condition.clamp(0.0, 1.0))).max(0.0)
+    }
+
+    /// Damage multiplier from wear (GWE extension, `damage_condition_factor`:
+    /// `1 - factor * (1 - condition)`), clamped `>= 0`; `1.0` when the factor
+    /// is `0` or `use_condition` is off.
+    pub fn condition_damage_factor(&self, condition: f32) -> f32 {
+        if !self.use_condition {
+            return 1.0;
+        }
+        (1.0 - self.damage_condition_factor * (1.0 - condition.clamp(0.0, 1.0))).max(0.0)
+    }
+
+    /// Tick a running tri-state reload ends when its current `Start`/`Mid`
+    /// stage ends at `stage_end` and `rounds_left` rounds are still to feed
+    /// (the current `Mid` feeds one of them).
+    pub(crate) fn tri_state_end_tick(&self, stage_end: u64, rounds_left: u32) -> u64 {
+        let mid = self.reload_mid_ticks.max(1);
+        let end_ticks = self.reload_end_ticks.max(1);
+        let remaining = u64::from(rounds_left.saturating_sub(1));
+        stage_end
+            .saturating_add(mid.saturating_mul(remaining))
+            .saturating_add(end_ticks)
     }
 }
 
@@ -64,6 +287,22 @@ pub struct Shooter {
     pub next_fire_tick: u64,
     /// Tick the running reload ends (`NO_TICK` = not reloading).
     pub reload_end_tick: u64,
+    /// Weapon condition (`0..=1`, xray `CInventoryItem::m_fCondition`: 1 = new,
+    /// 0 = worn out; clamped by wear and repair).
+    pub condition: f32,
+    /// Jammed weapon flag (xray `CWeapon::bMisfire`): blocks fire until a
+    /// reload clears it (`JamCleared` / `Reloaded`).
+    pub misfire: bool,
+    /// Misfires (jams) that happened to this shooter.
+    pub misfires: u32,
+    /// Current reload stage (`ShotReloadStage::None` = not reloading).
+    pub reload_stage: ShotReloadStage,
+    /// Tick the current reload stage ends.
+    pub reload_stage_end_tick: u64,
+    /// Rounds still to feed in a tri-state reload (0 in single-stage mode).
+    pub reload_rounds_left: u32,
+    /// The running reload only clears a jam (xray `eUnMisfire`): no ammo moves.
+    pub reload_clear_jam: bool,
     /// Current recoil angle (degrees).
     pub recoil_deg: f32,
     /// Tick of the last fired shot.
@@ -81,6 +320,8 @@ pub enum ShotCommandKind {
     Fire,
     /// Start a reload.
     Reload,
+    /// Cancel a running reload (weapon switch/holster).
+    CancelReload,
 }
 
 /// One queued shot command (processed FIFO by the next tick).
@@ -131,6 +372,17 @@ impl ShotCommand {
             target: None,
         }
     }
+
+    /// Cancel-reload command (weapon switch/holster).
+    pub fn cancel_reload(shooter: u32) -> Self {
+        Self {
+            kind: ShotCommandKind::CancelReload,
+            shooter,
+            origin: [0.0; 3],
+            direction: [0.0; 3],
+            target: None,
+        }
+    }
 }
 
 /// Why a command was rejected (no round consumed, no RNG draw).
@@ -148,6 +400,8 @@ pub enum ShotReject {
     BadDirection,
     /// The command queue was full.
     QueueFull,
+    /// A reload-cancel command while no reload is running.
+    NotReloading,
 }
 
 /// What a bullet ended on.
@@ -257,6 +511,50 @@ pub enum ShotEvent {
         shooter: u32,
         reason: ShotReject,
     },
+    /// The weapon misfired (jammed): no round, no bullet, cooldown consumed.
+    Misfire {
+        tick: u64,
+        shooter: u32,
+        actor: Option<u32>,
+        condition: f32,
+        probability: f32,
+    },
+    /// A fire command on a jammed weapon (empty click, no round, no cooldown).
+    Jammed {
+        tick: u64,
+        shooter: u32,
+        actor: Option<u32>,
+    },
+    /// A reload entered a new stage (tri-state reload only).
+    ReloadStage {
+        tick: u64,
+        shooter: u32,
+        stage: ShotReloadStage,
+        reload_end_tick: u64,
+    },
+    /// A reload was cancelled (weapon switch/holster); rounds already fed in a
+    /// tri-state reload stay in the magazine.
+    ReloadCancelled {
+        tick: u64,
+        shooter: u32,
+        stage: ShotReloadStage,
+        magazine: u32,
+        reserve: u32,
+    },
+    /// A jam was cleared by a reload that moves no ammo (xray `eUnMisfire`).
+    JamCleared {
+        tick: u64,
+        shooter: u32,
+        magazine: u32,
+        reserve: u32,
+    },
+    /// The weapon condition changed (repair / `set_condition`).
+    ConditionChanged {
+        tick: u64,
+        shooter: u32,
+        condition_before: f32,
+        condition_after: f32,
+    },
 }
 
 /// Explicit statistics of the shot manager.
@@ -298,6 +596,20 @@ pub struct ShotStats {
     pub phase_ticks: u64,
     /// Accumulated wall time of the shot phase (nanoseconds).
     pub phase_ns_sum: u64,
+    /// Misfires (jams) that happened.
+    pub misfires: u64,
+    /// Fire commands on a jammed weapon (blocked clicks).
+    pub jam_clicks: u64,
+    /// Jams cleared by a reload (`JamCleared`).
+    pub jams_cleared: u64,
+    /// Reloads cancelled by a command (weapon switch/holster).
+    pub reloads_cancelled: u64,
+    /// Reload stage transitions (tri-state reload `Start`/`Mid`/`End`).
+    pub reload_stages: u64,
+    /// Condition increases (repairs / `set_condition` upward).
+    pub repairs: u64,
+    /// Sum of condition restored by repairs.
+    pub condition_restored: f32,
 }
 
 /// Public shot-manager diagnostics snapshot.
@@ -331,6 +643,13 @@ pub(crate) enum FireDecision {
     },
     /// Empty magazine: no round, no RNG draw.
     DryFire,
+    /// The weapon misfired (jammed): no round, no bullet, cooldown consumed.
+    Misfire,
+    /// Fire on an already jammed weapon: click, no round, no RNG, no cooldown.
+    Jammed,
+    /// Fire press during the `Mid` stage of a tri-state reload closed the
+    /// weapon: no shot, no rejection.
+    Interrupted,
     /// Command rejected, nothing consumed.
     Rejected,
 }

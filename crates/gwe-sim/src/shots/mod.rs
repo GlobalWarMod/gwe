@@ -60,11 +60,46 @@
 //! * **Zero per-tick churn** — the command/event buffers keep their capacity
 //!   between ticks and the bullet pool is preallocated; a shot allocates
 //!   nothing.
+//!
+//! # Wear, misfire, repair and reload stages (xray parity)
+//!
+//! * **Condition** — `Shooter::condition` (`0..=1`, xray `m_fCondition`: 1 =
+//!   new): each shot loses `condition_shot_dec` (xray `ChangeCondition`,
+//!   clamped), spread is multiplied by `1 + fire_dispersion_condition_factor *
+//!   (1 - condition)` (xray `GetConditionDispersionFactor`) and damage by
+//!   `1 - damage_condition_factor * (1 - condition)` (GWE extension, default
+//!   off). `use_condition = false` disables wear, misfire and both factors;
+//!   the default config has zero wear and zero factors, so the weapon behaves
+//!   exactly as before.
+//! * **Misfire** — xray `GetConditionMisfireProbability` (Peacemaker 4-key
+//!   linear formula) + `CheckForMisfire`: one SplitMix64 draw per shot (only
+//!   when the probability is > 0, so default weapons keep the RNG stream). A
+//!   misfire jams the weapon (`Shooter::misfire`, xray `bMisfire`), consumes
+//!   the cooldown but no round and no bullet (`ShotEvent::Misfire`); a fire on
+//!   a jammed weapon is a click (`ShotEvent::Jammed`, no cooldown). A reload
+//!   clears the jam: with rounds left it only clears the jam (xray
+//!   `eUnMisfire` → `JamCleared`), with an empty magazine it reloads and
+//!   clears the jam (`Reloaded`).
+//! * **Repair** — `ShotManager::set_condition` / `repair` (xray
+//!   `SetCondition`/`ChangeCondition`, `RepairEffect_CurItem`), clamped to
+//!   `0..=1` and to `condition_repair_cap` for `ShotRepairType::Limited`;
+//!   `ShotRepairType::None` or `use_condition = false` refuse with
+//!   `ShotRepairError::NotRepairable`. Events: `ConditionChanged`.
+//! * **Reload stages** — `tri_state_reload = true` runs the xray three-stage
+//!   reload (`ShotReloadStage::Start` → `Mid` per round → `End`, events
+//!   `ReloadStarted`/`ReloadStage`/`Reloaded`); a fire press during `Mid`
+//!   closes the weapon (`FireDecision::Interrupted`) and
+//!   `ShotCommand::cancel_reload` aborts a reload (weapon switch/holster →
+//!   `ReloadCancelled`). The default `tri_state_reload = false` keeps the
+//!   legacy single-timer reload of `reload_ticks` (stage `Mid`,
+//!   `ReloadStarted` → `Reloaded`).
 
 use super::*;
 
 mod types;
 pub use types::*;
+mod reload;
+mod wear;
 mod world;
 
 /// Magazine size of the default weapon (rounds).
@@ -99,10 +134,23 @@ pub const SHOT_MAX_SHOOTERS: usize = 64;
 pub const NO_ACTOR: u32 = u32::MAX;
 /// Sentinel of `Shooter::reload_end_tick` (not reloading).
 pub const NO_TICK: u64 = u64::MAX;
+/// Default duration of the `Start` stage (open weapon) of a tri-state reload
+/// (seconds, 0.5 s = 30 ticks at 60 Hz).
+pub const SHOT_RELOAD_START_SECS: f32 = 0.5;
+/// Default duration of one `Mid` stage (one round inserted) of a tri-state
+/// reload (seconds, 0.5 s = 30 ticks at 60 Hz).
+pub const SHOT_RELOAD_MID_SECS: f32 = 0.5;
+/// Default duration of the `End` stage (close weapon) of a tri-state reload
+/// (seconds, 1.0 s = 60 ticks at 60 Hz).
+pub const SHOT_RELOAD_END_SECS: f32 = 1.0;
+/// Upper clamp of the misfire probability (xray
+/// `GetConditionMisfireProbability`).
+pub const SHOT_MISFIRE_MAX_PROB: f32 = 0.99;
 /// Snapshot section id of the optional `Shots` section.
 pub const SECTION_SHOTS: u32 = 8;
-/// Version of the `Shots` section payload.
-pub(crate) const SHOTS_SECTION_VERSION: u32 = 1;
+/// Version of the `Shots` section payload (2 = condition/misfire/reload
+/// stages and the wear counters; version 1 payloads still load with defaults).
+pub(crate) const SHOTS_SECTION_VERSION: u32 = 2;
 
 /// Shot manager state: shooters, queues, bullet pool and statistics.
 pub struct ShotManager {
@@ -206,6 +254,13 @@ impl ShotManager {
             rng,
             next_fire_tick: 0,
             reload_end_tick: NO_TICK,
+            condition: 1.0,
+            misfire: false,
+            misfires: 0,
+            reload_stage: ShotReloadStage::None,
+            reload_stage_end_tick: 0,
+            reload_rounds_left: 0,
+            reload_clear_jam: false,
             recoil_deg: 0.0,
             last_shot_tick: 0,
             shots: 0,
@@ -308,9 +363,12 @@ impl ShotManager {
         });
     }
 
-    /// Validates a fire command against ammo/cooldown/reload, consumes one
-    /// round, draws the deterministic spread and queues `ShotFired` (or
-    /// `DryFire` / `Rejected`). The hitscan itself is resolved by the caller.
+    /// Validates a fire command against reload/cooldown/ammo, rolls the
+    /// deterministic misfire (xray `CheckForMisfire`), consumes one round,
+    /// wears the weapon, draws the deterministic spread and queues `ShotFired`
+    /// (or `DryFire` / `Jammed` / `Misfire` / `Rejected`). A fire press during
+    /// the `Mid` stage of a tri-state reload closes the weapon instead of
+    /// firing (`Interrupted`). The hitscan itself is resolved by the caller.
     pub(crate) fn resolve_fire(
         &mut self,
         shooter_idx: u32,
@@ -324,6 +382,17 @@ impl ShotManager {
             return FireDecision::Rejected;
         }
         if self.shooters[idx].reload_end_tick != NO_TICK {
+            // xray `CWeaponShotgun::Action`: a fire press during the `InProcess`
+            // stage of a tri-state reload adds the current cartridge and closes
+            // the weapon instead of firing.
+            let s = &self.shooters[idx];
+            if s.config.tri_state_reload
+                && s.reload_stage == ShotReloadStage::Mid
+                && !s.reload_clear_jam
+            {
+                self.interrupt_reload_mid(shooter_idx, tick);
+                return FireDecision::Interrupted;
+            }
             self.reject(shooter_idx, ShotReject::Reloading, tick);
             return FireDecision::Rejected;
         }
@@ -339,6 +408,19 @@ impl ShotManager {
             self.reject(shooter_idx, ShotReject::BadDirection, tick);
             return FireDecision::Rejected;
         }
+        // Jammed weapon: empty click, no round, no RNG, no cooldown
+        // (xray `CWeaponMagazined::FireStart` -> `OnEmptyClick`).
+        if self.shooters[idx].misfire {
+            let actor = (self.shooters[idx].actor != NO_ACTOR)
+                .then_some(self.shooters[idx].actor);
+            self.stats.jam_clicks += 1;
+            self.push_event(ShotEvent::Jammed {
+                tick,
+                shooter: shooter_idx,
+                actor,
+            });
+            return FireDecision::Jammed;
+        }
         if self.shooters[idx].magazine == 0 {
             let actor = (self.shooters[idx].actor != NO_ACTOR)
                 .then_some(self.shooters[idx].actor);
@@ -350,13 +432,66 @@ impl ShotManager {
             });
             return FireDecision::DryFire;
         }
+        // Deterministic misfire roll (xray `CWeapon::CheckForMisfire`): one
+        // SplitMix64 draw, and only when the probability is > 0, so the default
+        // (misfire-free) weapon keeps the exact pre-wear RNG stream.
+        let misfire = {
+            let s = &mut self.shooters[idx];
+            let condition = if s.config.use_condition {
+                s.condition
+            } else {
+                1.0
+            };
+            let p = s.config.misfire_probability(condition);
+            if p > 0.0 {
+                let roll = next_unit_f32(&mut s.rng);
+                if roll < p {
+                    s.misfire = true;
+                    s.misfires = s.misfires.saturating_add(1);
+                    s.last_shot_tick = tick;
+                    s.next_fire_tick = tick.saturating_add(s.config.interval_ticks.max(1));
+                    Some((s.actor, s.condition, p))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((actor_raw, condition, probability)) = misfire {
+            let actor = (actor_raw != NO_ACTOR).then_some(actor_raw);
+            self.stats.misfires += 1;
+            self.push_event(ShotEvent::Misfire {
+                tick,
+                shooter: shooter_idx,
+                actor,
+                condition,
+                probability,
+            });
+            return FireDecision::Misfire;
+        }
         // State transition (scoped borrow of the shooter).
         let (jittered, seed, damage, range, ammo, actor_raw) = {
             let s = &mut self.shooters[idx];
             if tick.saturating_sub(s.last_shot_tick) >= SHOT_RECOIL_RESET_TICKS {
                 s.recoil_deg = 0.0;
             }
-            let cone_deg = (s.config.spread_deg + s.recoil_deg).max(0.0);
+            // Wear first, then spread and damage from the worn condition (xray
+            // `CWeapon::FireTrace` calls `ChangeCondition` before
+            // `GetFireDispersion`).
+            if s.config.use_condition {
+                let wear = s.config.condition_shot_dec.max(0.0);
+                if wear > 0.0 {
+                    s.condition = (s.condition - wear).clamp(0.0, 1.0);
+                }
+            }
+            let condition = if s.config.use_condition {
+                s.condition
+            } else {
+                1.0
+            };
+            let spread = s.config.spread_deg * s.config.condition_dispersion_factor(condition);
+            let cone_deg = (spread + s.recoil_deg).max(0.0);
             let (jittered, seed) = spread_direction(dir, cone_deg.to_radians(), &mut s.rng);
             s.recoil_deg = (s.recoil_deg + s.config.recoil_step_deg).min(s.config.recoil_max_deg);
             s.magazine -= 1;
@@ -366,7 +501,7 @@ impl ShotManager {
             (
                 jittered,
                 seed,
-                s.config.damage,
+                s.config.damage * s.config.condition_damage_factor(condition),
                 s.config.range,
                 s.magazine,
                 s.actor,
@@ -389,69 +524,6 @@ impl ShotManager {
             damage,
             range,
             shooter_actor: actor.map(|a| a as usize),
-        }
-    }
-
-    /// Validates a reload command and starts the reload timer.
-    pub(crate) fn resolve_reload(&mut self, shooter_idx: u32, tick: u64) -> bool {
-        let idx = shooter_idx as usize;
-        if idx >= self.shooters.len() {
-            self.reject(shooter_idx, ShotReject::UnknownShooter, tick);
-            return false;
-        }
-        let s = &self.shooters[idx];
-        if s.reload_end_tick != NO_TICK {
-            self.reject(shooter_idx, ShotReject::Reloading, tick);
-            return false;
-        }
-        if s.magazine >= s.config.magazine_cap || s.reserve == 0 {
-            self.reject(shooter_idx, ShotReject::NothingToReload, tick);
-            return false;
-        }
-        let end = tick.saturating_add(s.config.reload_ticks.max(1));
-        self.shooters[idx].reload_end_tick = end;
-        self.reloading += 1;
-        self.stats.reloads_started += 1;
-        self.push_event(ShotEvent::ReloadStarted {
-            tick,
-            shooter: shooter_idx,
-            reload_end_tick: end,
-        });
-        true
-    }
-
-    /// Completes every reload whose timer elapsed at `tick` (shooter order).
-    pub(crate) fn advance_reloads(&mut self, tick: u64) {
-        if self.reloading == 0 {
-            return;
-        }
-        for i in 0..self.shooters.len() {
-            let done = {
-                let s = &mut self.shooters[i];
-                if s.reload_end_tick == NO_TICK || tick < s.reload_end_tick {
-                    None
-                } else {
-                    let need = s
-                        .config
-                        .magazine_cap
-                        .saturating_sub(s.magazine)
-                        .min(s.reserve);
-                    s.magazine += need;
-                    s.reserve -= need;
-                    s.reload_end_tick = NO_TICK;
-                    Some((s.magazine, s.reserve))
-                }
-            };
-            if let Some((magazine, reserve)) = done {
-                self.reloading -= 1;
-                self.stats.reloads_done += 1;
-                self.push_event(ShotEvent::Reloaded {
-                    tick,
-                    shooter: i as u32,
-                    magazine,
-                    reserve,
-                });
-            }
         }
     }
 
@@ -510,5 +582,16 @@ pub(crate) fn spread_direction(dir: Vec3, cone_rad: f32, rng: &mut u64) -> (Vec3
     }
 }
 
+/// One SplitMix64 draw mapped to `[0, 1)` (top 24 bits, the same convention
+/// as the spread draws).
+#[inline]
+fn next_unit_f32(rng: &mut u64) -> f32 {
+    ((next_u64(rng) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_weapon;
+#[cfg(test)]
+mod tests_reload;

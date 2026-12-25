@@ -3977,11 +3977,13 @@ pub use combat::CombatSummary;
 mod shots;
 /// Public Shot/Bullet Manager types (see [`WorldSim::shots`] and [`WorldSim::queue_shot`]).
 pub use shots::{
-    BulletKind, BulletRecord, ShotCommand, ShotCommandKind, ShotEvent, ShotManager, ShotReject,
-    ShotStats, ShotSummary, ShotWeaponConfig, Shooter, NO_ACTOR, NO_TICK, SECTION_SHOTS,
-    SHOT_BULLET_POOL, SHOT_COMMAND_CAP, SHOT_DAMAGE, SHOT_EVENT_CAP, SHOT_MAGAZINE,
-    SHOT_MAX_SHOOTERS, SHOT_RANGE, SHOT_RECOIL_MAX_DEG, SHOT_RECOIL_RESET_TICKS,
-    SHOT_RECOIL_STEP_DEG, SHOT_RELOAD_SECS, SHOT_RESERVE, SHOT_SPREAD_DEG, SHOT_INTERVAL_SECS,
+    BulletKind, BulletRecord, ShotCommand, ShotCommandKind, ShotEvent, ShotManager,
+    ShotReloadStage, ShotRepairError, ShotRepairType, ShotReject, ShotStats, ShotSummary,
+    ShotWeaponConfig, Shooter, NO_ACTOR, NO_TICK, SECTION_SHOTS, SHOT_BULLET_POOL,
+    SHOT_COMMAND_CAP, SHOT_DAMAGE, SHOT_EVENT_CAP, SHOT_MAGAZINE, SHOT_MAX_SHOOTERS,
+    SHOT_MISFIRE_MAX_PROB, SHOT_RANGE, SHOT_RECOIL_MAX_DEG, SHOT_RECOIL_RESET_TICKS,
+    SHOT_RECOIL_STEP_DEG, SHOT_RELOAD_END_SECS, SHOT_RELOAD_MID_SECS, SHOT_RELOAD_SECS,
+    SHOT_RELOAD_START_SECS, SHOT_RESERVE, SHOT_SPREAD_DEG, SHOT_INTERVAL_SECS,
 };
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
