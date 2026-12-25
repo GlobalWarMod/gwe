@@ -4444,6 +4444,7 @@ mod tests {
         assert!((cam.target - glam::Vec3::new(0.0, 2.0, 10.0)).length() < 1e-4);
         apply_camera_override(&mut views, None);
         assert_eq!(views[0].camera.position, glam::Vec3::new(0.0, 2.0, 0.0));
+    }
 
     #[test]
     fn cloud_flags_parse_and_fill_the_overrides() {
@@ -4528,6 +4529,4 @@ mod tests {
         assert!(c.clouds);
         assert_eq!(c.cloud_overrides.shadow_strength_scale, Some(0.5));
     }
-    }
-
 }
