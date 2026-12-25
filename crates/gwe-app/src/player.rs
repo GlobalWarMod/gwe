@@ -53,9 +53,12 @@ pub const XRAY_JUMP_SPEED: f32 = 6.0;
 /// Jump input buffer / coyote window (s): a jump pressed shortly before landing
 /// fires on the first grounded tick instead of being swallowed.
 pub const JUMP_BUFFER_SECS: f32 = 0.15;
-/// Default vertical speed cap while climbing a step (m/s): keeps the step-up
-/// smooth at 60 Hz instead of popping the capsule up in one tick.
-pub const DEFAULT_STEP_RISE_SPEED: f32 = 2.0;
+/// Default vertical speed cap of the step assist (m/s): climbing and stepping
+/// down keep the capsule's vertical motion within this rate (`3.4 / 60` =
+/// 0.057 m per 60 Hz tick), so the eye rises/descends smoothly instead of
+/// popping onto a curb in one frame — and the horizontal speed is never held
+/// back for the rise (see `crate::player_step`).
+pub const DEFAULT_STEP_RISE_SPEED: f32 = 3.4;
 /// Height of the eyes above the feet (m).
 pub const EYE_HEIGHT: f32 = 1.7;
 /// Capsule half height (cylinder half length, without caps), m.
@@ -112,8 +115,9 @@ pub struct PlayerConfig {
     pub max_slope_deg: f32,
     /// Maximum ledge height stepped over automatically (m).
     pub max_step_height: f32,
-    /// Maximum vertical speed while climbing a step (m/s): caps the per-tick
-    /// lift of the step assist so the capsule rises smoothly onto curbs and
+    /// Vertical speed cap of the step assist (m/s): climbing lifts the capsule
+    /// by at most `step_rise_speed * dt` per tick and stepping down descends
+    /// at the same rate, so the eye rises/descends smoothly onto curbs and
     /// stairs instead of popping up in one frame.
     pub step_rise_speed: f32,
     /// Ground-snap distance of the controller (m).
@@ -551,9 +555,12 @@ impl PlayerController {
     ///
     /// A jump pressed slightly before landing is buffered for
     /// [`JUMP_BUFFER_SECS`] instead of being swallowed by an airborne tick.
-    /// When the controller is blocked (or strongly slowed) while walking on
-    /// the ground, the step assist ([`crate::player_step`]) carries the capsule
-    /// over a low curb / up a staircase smoothly.
+    /// While walking on the ground, the step assist ([`crate::player_step`])
+    /// pre-lifts the capsule ahead of a low curb or stair within the per-tick
+    /// vertical budget (`step_rise_speed * dt`), so the controller move is not
+    /// blocked and the horizontal speed is kept; a blocked move still gets the
+    /// corner-arc fallback, and a step-down (the controller's single-tick
+    /// ground snap) is rate-limited to the same budget.
     pub fn apply(
         &mut self,
         input: &PlayerInput,
@@ -596,30 +603,75 @@ impl PlayerController {
         let offset = self.cfg.capsule_center_offset();
         self.prev_position = self.player.position;
         let before_center = self.player.position + Vec3::new(0.0, offset, 0.0);
-        let mut outcome = physics.move_character(hv, dt)?;
-        // ---- step assist over curbs and stairs --------------------------------
         let adv = hv.length() * dt;
+        let dir = hv.normalize_or_zero();
+        let rise_budget = (self.cfg.step_rise_speed * dt).max(0.0);
+        let assist_on = was_grounded
+            && !jumped
+            && self.cfg.max_step_height > 0.0
+            && adv > 1.0e-4
+            && rise_budget > 0.0;
+        // ---- step assist: latest-start lift ahead of a curb / stair ----------
+        // The capsule is raised *before* the controller move so the controller
+        // never meets the riser: the horizontal advance is kept while the
+        // capsule rises onto the step. The same probe reports how far the
+        // capsule may descend this tick without cutting into a step edge
+        // behind it (rolling off the curb on the bottom-sphere arc).
+        let mut start_center = before_center;
+        let mut pre_lift = 0.0f32;
+        let mut max_drop = f32::INFINITY;
+        let mut supported = false;
+        let mut step_ahead = false;
+        if assist_on {
+            let query = StepQuery {
+                center: before_center,
+                dir,
+                advance: adv,
+                plan_advance: adv.max(wish.length() * dt),
+                half_height: self.cfg.capsule_half_height,
+                radius: self.cfg.capsule_radius,
+                feet_y: self.player.position.y,
+                max_step_height: self.cfg.max_step_height,
+                max_rise: rise_budget,
+                clearance: PLAYER_CONTROLLER_OFFSET,
+            };
+            if let Some(a) = player_step::step_assist(physics, &query) {
+                max_drop = a.max_drop;
+                supported = a.supported;
+                step_ahead = a.step;
+                if a.lift > 1.0e-4 {
+                    let lifted = before_center + Vec3::new(0.0, a.lift, 0.0);
+                    if physics.place_center(lifted, true).is_ok() {
+                        pre_lift = a.lift;
+                        start_center = lifted;
+                    }
+                }
+            }
+        }
+        let mut outcome = physics.move_character(hv, dt)?;
+        // ---- step assist over curbs and stairs (controller was blocked) ------
         let mut stepped = false;
-        if was_grounded && !jumped && adv > 1.0e-4 && self.cfg.max_step_height > 0.0 {
-            let dir = hv.normalize_or_zero();
-            let applied_along = horizontal_part(outcome.position - before_center).dot(dir);
+        if assist_on {
+            let applied_along = horizontal_part(outcome.position - start_center).dot(dir);
             if applied_along < 0.8 * adv {
                 let center_after = outcome.position;
                 let remaining = adv - applied_along.clamp(0.0, adv);
                 // The smoothness budget is the *total* rise of this tick: the
                 // capsule controller may already have lifted the capsule along
                 // a climbable corner arc before the assist adds its part.
-                let kcc_rise = (center_after.y - before_center.y).max(0.0);
-                let max_rise = (self.cfg.step_rise_speed * dt - kcc_rise).max(0.0);
+                let kcc_rise = (center_after.y - start_center.y).max(0.0);
+                let max_rise = (rise_budget - pre_lift - kcc_rise).max(0.0);
                 let query = StepQuery {
                     center: center_after,
                     dir,
-                    remaining,
+                    advance: remaining,
+                    plan_advance: remaining,
                     half_height: self.cfg.capsule_half_height,
                     radius: self.cfg.capsule_radius,
                     feet_y: center_after.y - offset,
                     max_step_height: self.cfg.max_step_height,
                     max_rise,
+                    clearance: PLAYER_CONTROLLER_OFFSET,
                 };
                 if let Some(move_vec) = player_step::step_translation(physics, &query) {
                     let center_new = center_after + move_vec;
@@ -633,6 +685,73 @@ impl PlayerController {
                     }
                 }
             }
+        }
+        // ---- keep the rise within the per-tick vertical budget ----------------
+        // The controller may add its own corner slide on top of the pre-lift.
+        if assist_on
+            && (pre_lift > 0.0 || step_ahead)
+            && outcome.position.y - before_center.y > rise_budget
+        {
+            let mut c = outcome.position;
+            c.y = before_center.y + rise_budget;
+            if physics.place_center(c, true).is_ok() {
+                outcome = MoveOutcome {
+                    position: c,
+                    velocity: (c - before_center) / dt,
+                    grounded: outcome.grounded,
+                };
+            }
+        }
+        // ---- smooth step-down ------------------------------------------------
+        // The controller snaps the capsule down in a single tick off a curb or
+        // stair (up to `snap_to_ground`); limit that drop to the same per-tick
+        // vertical budget as the climb and keep rolling down the bottom-sphere
+        // arc behind a step edge, so stepping off is as smooth as stepping up.
+        if assist_on && pre_lift <= 0.0 && !stepped {
+            let down = start_center.y - outcome.position.y;
+            let limit = rise_budget.min(max_drop).max(0.0);
+            let mut center = outcome.position;
+            let mut moved = false;
+            let used_down;
+            if down > limit + 1.0e-5 {
+                center.y = start_center.y - limit;
+                moved = true;
+                used_down = limit;
+            } else {
+                used_down = down.max(0.0);
+            }
+            let left = (limit - used_down).max(0.0);
+            if left > 1.0e-4 {
+                // Floating above the ground (the controller did not snap):
+                // follow the ground down at the remaining descent budget.
+                let feet = center.y - offset;
+                let follow = self.cfg.max_step_height + self.cfg.snap_to_ground;
+                if let Some(ground) = physics.surface_below(center, offset + follow + 0.05) {
+                    let gap = feet - (ground + offset);
+                    if gap > 1.0e-3 && gap <= follow {
+                        let drop = gap.min(left);
+                        if drop > 1.0e-4 {
+                            center.y -= drop;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+            if moved {
+                if physics.place_center(center, true).is_ok() {
+                    outcome = MoveOutcome {
+                        position: center,
+                        velocity: (center - before_center) / dt,
+                        grounded: true,
+                    };
+                }
+            }
+        }
+        if pre_lift > 0.0 || (assist_on && supported && !stepped) {
+            // The assist holds the capsule at the step height (or on the edge
+            // arc): keep treating it as grounded while the controller has no
+            // contact yet.
+            outcome.grounded = true;
         }
         self.player.position =
             Vec3::new(outcome.position.x, outcome.position.y - offset, outcome.position.z);
@@ -1092,8 +1211,9 @@ impl PlayerSystem {
 /// * `offset = 0.02` m skin gap: the capsule rests/stopped `radius + offset`
 ///   away from walls and floors without sticking to trimesh seams;
 /// * `snap_to_ground` from `cfg` (0.25 m): keeps the capsule glued to stairs
-///   and slopes while walking down (a 0.25 m riser at run speed drops ~0.2 m
-///   per 60 Hz tick), disabled while rising (jump);
+///   and slopes while walking down (a 0.25 m riser at run speed would drop
+///   ~0.2 m in one 60 Hz tick; [`PlayerController::apply`] rate-limits that
+///   drop to the step vertical budget), disabled while rising (jump);
 /// * Rapier's autostep is **disabled** (`max_step_height = 0`, autostep off):
 ///   it lifts the capsule in one move and advances it horizontally by at most
 ///   one tick's movement (0.06 m) while the landing probe needs `min_width`
