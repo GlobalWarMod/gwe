@@ -1,10 +1,30 @@
 # GWE Lua API (GlobalWar Engine)
 
 Documentation of the **GWE (GlobalWar Engine, Rust)** engine Lua API. Maintained in this repository only;
-the xray-16 mod wiki (gw-site, ddons.*) is separate and is not mirrored here.
+the xray-16 mod wiki (gw-site, `addons.*`) is separate and is not mirrored here.
 Moved from gw-site (waves 13–19).
 
 Russian version: [lua_api.md](lua_api.md).
+
+## API surface and coverage
+
+Cross-check against the sources: which tables and globals are actually registered in the GWE Lua machine and where they are declared. Everything below is verified against the code (`register_fn` and the Lua preludes), not against the plans.
+
+| Table / global | What it gives | Source | Section |
+|---|---|---|---|
+| `gwe` (core) | `version`, `log`, `tick`, `time`, `command`, `loc*`, `entity*`, `vector`, `on` / `off` | `crates/gwe-lua-api/src/api.rs`, `command.rs`, `world.rs` | "Core: the `gwe` table, globals and userdata" |
+| `on`, `off`, `Vector`, `vector`, `Entity`, `class` | adapter globals: subscriptions, userdata, classes | `crates/gwe-script-lua/src/{vm,init,types}.rs` | same section and "`gwe.classes`" |
+| `gwe.input` | actions, bindings, key capture | `input/{prelude,natives}.rs` | "`gwe.input`" |
+| `gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events` | items, inventory and wallet, player state, equipment, named events | `gameplay/{items,inventory,actor,equipment,events}.rs` | "`gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events`" |
+| `gwe.classes` | X-Ray classes, dispatcher, object factory | `classes/{prelude,natives,mod}.rs` | "`gwe.classes`" |
+| `gwe.logic`, `gwe.ai` | NPC schemes, selectors and rules | `logic/mod.rs` | "`gwe.logic`, `gwe.ai`" |
+| `gwe.alife` | offline world summary | `crates/gwe-headless/src/lua_bridge.rs` | "`gwe.alife`" |
+| `gwe.trade` | traders, prices, deals | `trade/mod.rs` | "`gwe.trade`" |
+| `gwe.dialogs` | dialogs, info flags, hooks | `dialogs/mod.rs` | "`gwe.dialogs`" |
+| `gwe.cvars` | engine settings (CVars) | `cvars.rs` | "`gwe.cvars`" |
+| `gwe.ui` | declarative screens, callbacks, themes | `ui/{prelude,natives,props,mod}.rs` | "`gwe.ui`" |
+| none | `gwe.net`, `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray callbacks | — | "What the Lua API does not have yet" |
+
 ## `gwe.input` — actions and bindings
 
 `gwe` is the Lua API table of the GWE engine (GlobalWar Engine, Rust; the LuaJIT virtual machine `gwe-lua-api`). `gwe.input.*` reads and changes the **live** action layout: a rebind from Lua takes effect in the application immediately, and the layout itself is saved to `<root>/appdata/controls.ltx`.
@@ -124,7 +144,7 @@ A non-numeric argument of `apply_damage`, `heal`, `set_hp`, `set_stamina` and a 
 
 ### Equipment, upgrades and stats (`gwe.actor.*`)
 
-The equipment layer (`gwe-items::EquipmentState`) keeps slots, equipped items, upgrades and derived stats: item slots and the upgrade catalog are built from the configs (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`, `misc/upgrade_infos/**`) when the Lua API opens. Equipped items leave the shared inventory: `equip` takes one item out, `unequip` puts it back.
+The equipment layer (`gwe-items::EquipmentState`) keeps slots, equipped items, upgrades and derived stats: item slots and the upgrade catalog are built from the configs (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`, `misc/upgrade_infos/**`) on the first `gwe.actor.equip*` call (lazily, once per session, sharing one parse with `gwe.trade.*`). Equipped items leave the shared inventory: `equip` takes one item out, `unequip` puts it back.
 
 | Function | Arguments | Returns | Notes |
 |---|---|---|---|
@@ -261,6 +281,8 @@ Limitations:
 - `hit`, `actor_damaged`, `death`, `hear` and `squad_alert` are emitted by the combat part of the simulation (`--combat`); `scheme_switched` comes from the logic layer and also works without `--combat`.
 - The per-tick event budget is shared — `--lua-events` (200 by default): excess named events are dropped and counted as throttled. Additionally `scheme_switched` is capped at 16 events per tick, and `hear` / `squad_alert` at 8 processed per tick each.
 - In `actor_damaged` the `entity` field is always `0`; other agents are visible in `hit` and `death`.
+
+`gwe.events.on` covers the engine's named events only (an arbitrary payload table). Adapter events (`sim_tick`, `goal_reached`, `entity_moved`, `damage`, `timer` with the fields `{name, subject, int, number, text}`) arrive through `gwe.on` and the global `on` — see "Core: the `gwe` table, globals and userdata".
 
 ### Example: HUD driven by events
 
@@ -603,7 +625,7 @@ return mod
 
 ## `gwe.trade` — trade
 
-`gwe.trade.*` — trading between the actor and traders: the trader list, prices, buying and selling, trader stock and the carry limit. Traders are read from the configs when the Lua API opens (`configs/misc/trade/**`: `trader.ltx`, `trade_*.ltx`, the `[buy_*]` / `[sell_*]` profiles, `discounts.ltx`); without a `configs/` folder the market is empty and can be filled from Lua through `register_trader`. The inventory, wallet and item registry are the same as in `gwe.inventory.*` and `gwe.items.*`. The semantics follow the engine (`xray-16/src/xrGame/trade2.cpp`): `buy` is the actor buying from a trader, `sell` is the actor selling to a trader.
+`gwe.trade.*` — trading between the actor and traders: the trader list, prices, buying and selling, trader stock and the carry limit. Traders are read from the configs on the first `gwe.trade.*` call (lazily, once per session; `configs/misc/trade/**`: `trader.ltx`, `trade_*.ltx`, the `[buy_*]` / `[sell_*]` profiles, `discounts.ltx`); without a `configs/` folder the market is empty and can be filled from Lua through `register_trader`. The inventory, wallet and item registry are the same as in `gwe.inventory.*` and `gwe.items.*`. The semantics follow the engine (`xray-16/src/xrGame/trade2.cpp`): `buy` is the actor buying from a trader, `sell` is the actor selling to a trader.
 
 | Function | Arguments | Returns | Notes |
 |---|---|---|---|
@@ -704,7 +726,7 @@ return mod
 - The `probability` of `[supplies_*]` is informational: the market stocks the full `count` at once (deterministically, without rolls).
 - Selling from Lua always counts at condition `1.0` (the engine `sell_with_condition` is not exposed to Lua), while the trader's `condition_factor` is still checked: an item with a worse condition cannot be sold through Lua.
 - The `gwe.trade.max_weight()` limit is separate from `actor.state().max_weight` (equipment): `buy` compares the inventory weight (`gwe.inventory.weight()`) with `gwe.trade.max_weight()`.
-- The configs are read when the Lua API opens (not lazily); without a `configs/` folder the market is empty and `list_traders()` returns an empty array.
+- The configs are parsed lazily, on the first `gwe.trade.*` call (one parse shared with the equipment layer, once per session); without a `configs/` folder the market is empty and `list_traders()` returns an empty array.
 - There is no direct stock API (`set_stock` / `restock`) in Lua: the stock is changed by purchases, sales and `register_trader`; registering the same id again replaces the trader and re-seeds the stock from `goods`.
 - The market state lives in run memory: items bought and sold change the stock until the run ends and it never returns to the configs.
 - The `trade_started` event is not dispatched yet (see "Engine named events").
@@ -858,3 +880,433 @@ Values coming from the command line (`--cvar name=value` and the mapping of the 
 - The section is available when the engine is created with a registry (`LuaApiConfig::with_cvars`); `gwe-headless` creates its own default registry.
 - `set` updates the registry immediately; applying it to subsystems (renderer, simulation, sound) is done by the application via `revision()` — some cvars are stored only and will be wired as subsystems are ported.
 - Changes to `cheat` cvars are not replicated over the network (local client/host settings).
+
+## Core: the `gwe` table, globals and userdata
+
+The base part of the Lua API (`crates/gwe-lua-api/src/api.rs`, prelude `PRELUDE`; globals and userdata — `crates/gwe-script-lua/src/{init,types,vm}.rs`). `gwe` is a plain Lua table: the engine registers the natives when the VM opens, the remaining fields are added by the module preludes.
+
+| Function / field | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.version` | — | `"v0"` | Lua API version; a string field, not a function |
+| `gwe.log(...)` | any values | `nil` | writes a line to the engine log (target `gwe_lua`, info level); arguments are joined with a space; a table prints as `<table>`, `nil` as `nil`, userdata through its own `tostring` (for example `Vector(1, 2, 3)`) |
+| `gwe.time()` | — | number | seconds since the Lua API was opened (host monotonic clock) |
+| `gwe.tick()` | — | integer | the tick number the host set before draining: in headless this is the current simulation tick; the application (`--ui-lua`) never calls `set_tick`, so the value stays `0` there |
+| `gwe.command(name, ...)` | command name, its arguments | `true` or `false` | queues a command for the host; `false` — the queue is full (65 536 commands by default) and the command was dropped. Command kinds are listed below |
+| `gwe.loc(id[, fallback])` | localization string id, fallback value of any type | string or `fallback` | looks the id up in the X-Ray string table (`gamedata/configs/text/<lang>/*.xml`); an unknown id gives `fallback`, and without it the id itself (the X-Ray `translate` rule); a miss is logged once per id (at most 4096 different ids per session). A non-string id raises a Lua error `gwe.loc: expected a string id` |
+| `gwe.loc_lang()` | — | string | language of the loaded string table: `rus` by default (`--ui-lang eng` in the application, `LuaApiConfig::lang` in Rust) |
+| `gwe.loc_has(id)` | id | `bool` | whether the string table has an entry; a non-string argument gives `false` without an error |
+| `gwe.entity(id)` | numeric id (`0..4294967295`) | `Entity` | snapshot of an entity from the host world view (`id`, `name`, `position`); an unknown id gives an `Entity` with an empty name and a zero position. A non-numeric, negative or fractional id raises a Lua error `gwe.entity: expected a numeric entity id`; an id above `4294967295` gives `Entity id must be an integer in 0..=4294967295` |
+| `gwe.entity_pos(id)` | numeric id | `Vector` or `nil` | last known position of the entity; `nil` — the entity is not in the snapshot |
+| `gwe.vector(x, y, z)` | three numbers (any may be omitted — it becomes `0`) | `Vector` | short form of `Vector.new(x, y, z)` |
+| `gwe.on(event, fn)` | event name, function | `nil` | same as the global `on`: subscribe to adapter events (below) |
+| `gwe.off(event[, fn])` | event name, function or `nil` | `nil` | same as the global `off` |
+| `gwe._entity_info(id)` | numeric id | `{name, x, y, z}` or `nil` | internal: used by `gwe.entity` and `gwe.entity_pos`, not needed directly |
+
+### `gwe.command` — commands to the world
+
+Lua never writes the simulation directly: a command is queued and the host applies it on its own tick (`LuaApi::take_commands` / `LuaApi::tick`). In the UI host (`--ui-lua`) only `log` is applied, the other commands are dropped with a warning in the log (`gwe.command ignored by the UI host (no gameplay sim attached): ...`).
+
+| Call | Arguments | What it does |
+|---|---|---|
+| `gwe.command("move_to", entity, x, y, z[, speed])` | entity, three coordinates, speed in m/s | walk to the point |
+| `gwe.command("move_to", entity, vector[, speed])` | entity, `Vector` or a `{x, y, z}` table, speed | the same |
+| `gwe.command("set_goal", entity, goal)` | entity, non-empty string | set the agent goal (a goal name from the mod/GOAP domain) |
+| `gwe.command("log", message)` | string | a line in the host log (headless prints at most 2 lines per tick and 20 per run) |
+| `gwe.command("set_timer", name, delay[, repeat])` | non-empty name, delay in seconds (`>= 0`), `repeat` — `bool` (`false` by default) | host timer; firing arrives as the `timer` event (see "Adapter events") |
+
+`entity` is a numeric id or an `Entity` (its `id` field is used); `vector` is a `Vector` or a `{x, y, z}` table. Return value: `true` — the command was queued, `false` — the queue is full (the command is dropped).
+
+Argument errors are Lua errors (catchable with `pcall`), not `false`:
+
+```
+gwe.command: expected a command name string
+gwe.command: unknown command `bogus` (expected move_to, set_goal, log, set_timer)
+gwe.command: expected an entity (Entity userdata or numeric id), got nil
+gwe.command: expected a number for `move_to: y`
+gwe.command: `move_to: speed` must be a finite number
+move_to expects (entity, x, y, z [, speed]) or (entity, vector [, speed])
+gwe.command: expected a string for `log: message`
+set_goal: goal must not be empty
+set_timer: name must not be empty
+set_timer: delay must be >= 0 (seconds)
+set_timer: repeat must be a boolean, got string
+gwe.command: expected a Vector {x, y, z}
+```
+
+### `Vector` and `Entity` — userdata objects
+
+`Vector` and `Entity` are adapter userdata types (`gwe-script-lua`), not tables: their fields and methods are fixed, new fields cannot be added.
+
+`Vector` is a three-dimensional vector. Creation: `gwe.vector(x, y, z)`, the global `vector(...)` or `Vector.new(...)`:
+
+| Call | Result |
+|---|---|
+| `Vector.new()` / `vector()` | zero vector |
+| `Vector.new(v)` / `vector(v)` | a copy of a `Vector` or of a `{x, y, z}` table; otherwise the error `expected a Vector or a table {x, y, z}, got <type>` |
+| `Vector.new(x, y, z)` / `vector(x, y, z)` | a vector from the components (numbers); any other argument count gives `Vector.new expects (), (vector) or (x, y, z), got <N> arguments` |
+
+| `Vector` member | What it is |
+|---|---|
+| `x`, `y`, `z` | components, readable and writable (numbers) |
+| `v:length()` | length |
+| `v:squared_length()` | squared length |
+| `v:normalize()` | unit vector (a zero vector stays zero) |
+| `v:scale(k)` | multiply by a number |
+| `v:dot(other)` | dot product |
+| `v:cross(other)` | cross product |
+| `v:distance(other)` | distance to a point |
+| `v + w`, `v - w`, `v * k`, `-v`, `v == w` | operators; `tostring(v)` gives `Vector(1, 2, 3)` |
+
+`Entity` is an entity snapshot (`gwe.entity(id)`) or a standalone entity (`Entity.new`):
+
+| Call | Result |
+|---|---|
+| `Entity.new(id, name)` | zero position; `id` is an integer `0..4294967295`, `name` a string |
+| `Entity.new(id, name, position)` | `position` is a `Vector` or a `{x, y, z}` table |
+| `Entity.new(id, name, x, y, z)` | position from three numbers; any other argument count gives `Entity.new expects (id, name [, position or x, y, z])` (and `Entity.new expects 2, 3 or 5 arguments, got <N>`) |
+
+| `Entity` member | What it is |
+|---|---|
+| `id` | numeric id (read-only) |
+| `name` | name, readable and writable |
+| `position` | `Vector`, readable and writable |
+| `e:get_id()`, `e:get_name()`, `e:set_name(name)` | the same through methods |
+| `e:get_position()`, `e:set_position(v)` | position through methods |
+| `e:translate(dx, dy, dz)` | shift the position by a vector, return the new position (`Vector`) |
+| `e:distance_to(other)` | distance to another `Entity` (by positions) |
+| `tostring(e)` | `Entity#7 (stalker @ Vector(1, 2, 3))` |
+
+An `Entity` from `gwe.entity(id)` is a **copy** of the world snapshot and is not bound to the simulation: `e.name = "x"` and `e:translate(...)` change the Lua object only. To make the engine act, issue a `gwe.command`.
+
+### Adapter events (`gwe.on`, `on`, `gwe.off`, `off`)
+
+Lua has two independent subscription mechanisms: `gwe.on` / the global `on` for adapter events (`gwe-script-lua`, one table with fixed fields), and `gwe.events.on` for the engine's named events with an arbitrary payload table (see "`gwe.events` — events"). `gwe.on` and `on` are the same function, and so are `gwe.off` and `off`.
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `on(name, fn)` / `gwe.on(name, fn)` | event name (non-empty string), function | `nil` | subscribes; `fn(ev)` runs for every event. An empty name raises the Lua error `on(): event name must not be empty` |
+| `off(name[, fn])` / `gwe.off(name[, fn])` | name, function or `nil` | `nil` | without `fn` it drops the calling module's subscriptions to this event, with `fn` it drops one subscription to that function. Errors: `off(name[, fn]): name must be a string`, `off(name[, fn]): fn must be a function, got <type>` |
+
+A handler receives one table: `name` — the event name as a string, `subject` — entity id (agent index, `0` when there is none), `int` — integer field (tick number), `number` — float field (damage), `text` — string field (goal name, timer name). Unused fields are `0`, `0.0`, `""`.
+
+| Event | When it arrives | Fields |
+|---|---|---|
+| `sim_tick` | every N-th tick (`--lua-tick-interval` in headless, 60 by default; in the UI pass with `--sim`) | `int` — tick number |
+| `goal_reached` | an agent reached its goal (simulation) | `subject` — entity id, `text` — goal name; the position goes into the world snapshot |
+| `entity_moved` | an entity moved | `subject` — id; the new position is in the world snapshot |
+| `damage` | an agent took damage (`--combat`) | `subject` — the victim, `number` — damage |
+| `timer` | a timer armed by `gwe.command("set_timer", ...)` fired (headless host) | `int` — firing tick, `text` — timer name |
+
+Limitations:
+
+- A handler error does not abort the dispatch: it is isolated, counted in the drain statistics (`DrainStats::failed`) and kept as the VM's last error; the remaining handlers and the following events continue.
+- A subscription belongs to the module whose code (chunk, `on_load`, `on_unload`) runs at subscription time (the preludes read the `__gwe_module` global); unloading or reloading the module drops its subscriptions and leaves other modules' alone.
+- The per-tick event budget is shared (in headless `--lua-events`, 200 by default): excess events are dropped and counted as throttled.
+- Positions are not part of the payload (the table has 5 fields only): read the fresh position with `gwe.entity_pos(ev.subject)`. The world snapshot is updated from `entity_moved` and `goal_reached` automatically unless the host disables `sync_world_view_from_events`.
+
+### Example: adapter events, commands and entities
+
+```lua
+local mod = { ticks = 0 }
+
+function mod.on_load()
+  -- Adapter events: ev = { name, subject, int, number, text }
+  gwe.on("sim_tick", function(ev)
+    mod.ticks = mod.ticks + 1
+    if mod.ticks == 1 then
+      gwe.command("log", "core_demo: first sim_tick " .. tostring(ev.int))
+      gwe.command("set_timer", "core_demo_beat", 5.0, true)   -- fires as the timer event
+    end
+    local pos = gwe.entity_pos(0)
+    if pos then
+      -- Vector math in Lua: offset by (3, 0, 3) and speed 3.5 m/s
+      local target = gwe.vector(pos.x + 3, pos.y, pos.z + 3)
+      gwe.command("move_to", 0, target, 3.5)
+    end
+  end)
+
+  gwe.on("timer", function(ev)
+    gwe.log("timer", ev.text, "tick", ev.int, "t=", string.format("%.2f", gwe.time()))
+  end)
+
+  gwe.on("damage", function(ev)
+    gwe.log(string.format("damage: entity %d -%0.1f", ev.subject, ev.number))
+  end)
+
+  -- Entity snapshot and localization
+  local ent = gwe.entity(0)
+  gwe.log("entity", ent.id, ent.name, "pos_len=" .. ent:get_position():length(),
+    "api=" .. gwe.version, "tick=" .. gwe.tick())
+  gwe.log("loc:", gwe.loc("st_bread", "Bread"), "lang=" .. gwe.loc_lang(),
+    "has=" .. tostring(gwe.loc_has("st_bread")))
+end
+
+function mod.on_unload()
+  -- the engine would drop these on module unload anyway; explicit so we do not depend on it
+  gwe.off("sim_tick")
+  gwe.off("timer")
+  gwe.off("damage")
+end
+
+return mod
+```
+
+Headless run: `gwe-headless --root <game folder> --level factory --lua core_demo --lua-events 200 --ticks 600 --agents 20`.
+
+## `gwe.ui` — declarative screens
+
+`gwe.ui.*` is the GWE UI binding (UI-4): a screen is a named **retained** tree built declaratively from Lua; layout and drawing are done by Rust (`gwe-ui`), and Lua never runs in the frame path. The tree is rebuilt only when the screen script runs (module load, hot reload, an explicit `gwe.ui.screen(name, build)` call); between rebuilds Lua changes the live tree through point setters (`gwe.ui.set_text(screen, id, ...)`). Source: `crates/gwe-lua-api/src/ui/{prelude,natives,props,mod}.rs`; demo — `samples/mods/ui_demo/main.lua`.
+
+### Building a screen
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.ui.screen(name, build)` | screen name (non-empty string), build function `build(v)` | screen handle | builds the screen at once; if `build` fails the build is rolled back and the error is raised in Lua |
+| `gwe.ui.screen(name, options)` | name, table `{layer = ...}` | screen handle | the `layer` field is just written into `handle.layer`; screen layers are not wired up yet |
+| `gwe.ui.screen(name)` | name | screen handle | an empty handle, the screen is built later by `screen:build(fn)` |
+| `screen:build(fn)` | build function | the same handle | rebuilds the whole screen; a non-function gives the error `gwe.ui: screen:build expects a function` |
+| `screen:view([props, ]fn)` | props and/or function | the same handle | `screen:build(function(v) v:view(props, fn) end)` |
+| `screen.name` | — | string | the screen name stored in the handle |
+| `screen:unload()` | — | `bool` | same as `gwe.ui.unload(name)` |
+| `gwe.ui.unload(name)` | screen name | `bool` | removes the screen and its callbacks; `true` — the screen existed; a non-string name gives the error `gwe.ui.unload: name must be a string` |
+| `gwe.ui.advance(dt)` | seconds (number) | `bool` | advances the animations of every screen; `true` — something changed. In the application the host does this once per frame, from Lua it is available for tests |
+
+Building is transactional: the call opens a transaction (`_screen_begin`), an error in the build function aborts it (`_screen_abort`) and is re-raised in Lua, a successful build is committed (`_screen_commit`). A second build on top of an open one gives the error `gwe.ui.screen: a screen build is already in progress`. There is no need to compare or serialize the handle — it only lives inside Lua.
+
+### Nodes: the `v` builder
+
+The build function receives the builder `v` (the tree root). Its node methods return the numeric node id; children are built only through the function argument of `view`, `scroll` and `modal`. Functions in props are intercepted by the prelude and never cross into the native layer.
+
+| Method | What it builds | Notes |
+|---|---|---|
+| `v:view([props, ]fn)` | a container (flex/grid) | `fn(child)` receives the child builder |
+| `v:text(a, b)` | text | a string `a` is the `text`, `b` is the props table; otherwise `a` is the props table (`text` and/or `runs`) |
+| `v:button(a, b)` | button | a string `a` is the label (`text`) |
+| `v:image(a, b)` | image | a string `a` is the `texture`; without `texture` the error ``gwe.ui.image: `texture` string prop is required`` |
+| `v:spacer(props)` | spacer | — |
+| `v:scroll([props, ]fn)` | scrollable area | `fn(child)` is the content |
+| `v:modal([props, ]fn)` | modal overlay | `fn(child)` is the content |
+| `v:virtual_list(props)` | virtualised list | only the visible rows are laid out and drawn |
+| `v:slider(props)` | slider | — |
+| `v:checkbox(props)` | checkbox | — |
+| `v:tabs(props)` | tabs | — |
+| `v:tooltip(props)` | tooltip | the `visible` prop drives the tooltip itself, the node itself stays visible |
+
+Props are one table; a non-table gives the Lua error `gwe.ui: props must be a table, got <type>`. Colours: the string `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or a table `{r, g, b[, a]}` (components `0..1`), including the positional array `{r, g, b [, a]}`. Dimensions: a number (`dp`) or the string `"50%"`, `"100vw"`, `"50vh"`, `"12dp"`, `"auto"`.
+
+Common node props (the same for every node type):
+
+| Prop | What it is |
+|---|---|
+| `id` / `name` | stable node name (string); setters, getters and callbacks work by it. `name` wins |
+| `width`, `height`, `min_width`, `max_width`, `min_height`, `max_height` | sizes (a number or a size string) |
+| `direction` | `"row"` or `"column"` (alias `col`); `row = true` is the same as `direction = "row"` |
+| `wrap`, `gap`, `grow`, `shrink`, `aspect_ratio` | line wrapping, gap, grow/shrink, aspect ratio |
+| `align` / `align_items` | `start`, `center`, `end`, `stretch` |
+| `justify` / `justify_content` | `start`, `center`, `end`, `space_between` |
+| `display` | `flex` or `grid` |
+| `grid_columns` / `columns`, `grid_rows` / `rows` | arrays of grid column and row sizes |
+| `background` | background colour |
+| `border`, `border_color` | `border` is a width, a colour or `{width, color}`; a width without a colour is an error |
+| `radius` / `border_radius`, `padding` | corner radius; `padding` is a number or `{all}` / `{x, y}` / `{left, top, right, bottom}` |
+| `font`, `font_family`, `font_size`, `font_weight` / `weight` | the font and its parameters |
+| `color` / `text_color`, `text_align`, `text_wrap`, `ellipsis`, `max_lines` | text colour (`left`/`center`/`right`), wrapping (`wrap`/`nowrap`), ellipsis, line limit |
+| `anchor`, `anchor_offset`, `offset_x`, `offset_y` | anchor: a name (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, `top`, `bottom`, `left`, `right`) or a `{h, v, x, y}` table, plus an offset |
+| `when`, `when_style` | responsive variant and style: `when` is a table with one of `min_width`, `max_width`, `min_height`, `max_height`; `when_style` is a style table |
+| `clip_children`, `visible`, `pointer_events`, `focusable` | child clipping, visibility, mouse input, focus |
+| `texture_size`, `nine_slice`, `tint` | texture size (`w` or `width`, `h` or `height`); nine-slice is a number or a table with `left`, `top`, `right`, `bottom` (short `l`, `t`, `r`, `b`); `tint` is a tint colour |
+| `states` | state table: keys `normal`, `hover`, `pressed`, `focus`, `disabled`, values are style tables (the same style keys: `background`, `border`, `padding`, `font_size`, `color`, etc.) |
+
+Props of specific nodes:
+
+| Node | Props |
+|---|---|
+| `text` | `text` (string), `runs` — an array of fragments: a string or a table with `text` (or `label`), `color` (or `text_color`), `size_scale` (or `scale`), `weight` (or `font_weight`); the node `text` is the concatenation of the fragment texts. `size_scale` must be above zero (clamped to `0.05..16`) |
+| `image` | `texture` (required) |
+| `button` | `text` or `label` (the caption) |
+| `scroll` | `offset` (0), `offset_x` (0), `scrollbar` (`true`), `horizontal` (`false`) |
+| `virtual_list` | `items` (string array), `row_height` (20), `offset`, `selected` (non-negative row index), `overscan`, `font_size` |
+| `slider` | `min` (0), `max` (1), `value` (`min`), `step` (0) |
+| `checkbox` | `label` or `text`, `checked` (`false`) |
+| `tabs` | `tabs` (string array), `active` (0), `tab_height` |
+| `modal` | `open` (`false`), `backdrop` (colour), `animated` (`bool`), `close_on_backdrop` (`bool`) |
+| `tooltip` | `text` or `lines` (string array joined with `\n`), `visible` (`bool`), `delay` (number) |
+
+### Callbacks
+
+A callback is a function prop on a node that has an `id`/`name`:
+
+| Prop | Signature | When |
+|---|---|---|
+| `on_click` | `fn(screen, id)` | a button was clicked |
+| `on_change` | `fn(screen, id, value)` | the slider value changed |
+| `on_checked` | `fn(screen, id, checked)` | the checkbox was toggled; when there is no `on_checked` of its own, `on_change` is called |
+| `on_tab` | `fn(screen, id, index)` | the tab changed |
+| `on_select` | `fn(screen, id, row)` | a list row was selected |
+| `on_dismiss` | `fn(screen, id)` | the modal was dismissed (Escape or a backdrop click) |
+
+`screen` is the screen name as a string, `id` is the node name. A callback prop without an `id`/`name` raises the Lua error ``gwe.ui: callback `<key>` requires a node `id` or `name` ``; a function in an unknown prop raises ``gwe.ui: unknown callback prop `<key>` ``.
+
+- Manual registration: `gwe.ui.on(screen, id, kind, fn)` → `true`; `kind` is `"click"`, `"change"`, `"checked"`, `"tab"`, `"select"`, `"dismiss"` (the `on_` prefix is accepted). Errors: `gwe.ui.on: expected (screen, node_id, kind, fn)`, ``gwe.ui.on: unknown callback kind `<kind>` ``.
+- On the handle: `screen:on(kind, id, fn)` and the shorthands `screen:on_click(id, fn)`, `screen:on_change(id, fn)`, `screen:on_checked(id, fn)`, `screen:on_tab(id, fn)`, `screen:on_select(id, fn)`, `screen:on_dismiss(id, fn)`.
+- The host invokes callbacks when the screen tree emits an action (`LuaUi::send_event`) — that is, from the application input handling, not from Lua. A callback error is caught by the host, logged as ``gwe.ui callback `on_click` failed: ...`` and counted in the statistics; the remaining actions continue.
+- One node holds one callback per kind: registering again replaces the function.
+
+### Live tree setters and getters
+
+`screen` is the screen name, `id` is the node name. Setters return `true` when the value changed (a missing screen or node gives `false` without an error); getters return the value or `nil`.
+
+| Function | Arguments | Returns |
+|---|---|---|
+| `gwe.ui.set_text(screen, id, text)` | string | `bool` |
+| `gwe.ui.set_runs(screen, id, runs)` | fragment array (like the `runs` prop) | `bool` |
+| `gwe.ui.set_value(screen, id, value)` | number (slider) | `bool` |
+| `gwe.ui.set_checked(screen, id, checked)` | `bool` (checkbox) | `bool` |
+| `gwe.ui.set_enabled(screen, id, enabled)` | `bool` | `bool` |
+| `gwe.ui.set_visible(screen, id, visible)` | `bool` | `bool` |
+| `gwe.ui.set_list_items(screen, id, items)` | string array (`virtual_list`) | `bool` |
+| `gwe.ui.set_list_len(screen, id, len)` | non-negative integer (number of list rows) | `bool` |
+| `gwe.ui.set_offset(screen, id, offset)` | number (scroll) | `bool` |
+| `gwe.ui.set_offset_x(screen, id, offset)` | number (horizontal scroll) | `bool` |
+| `gwe.ui.set_tabs_active(screen, id, active)` | non-negative integer (`tabs`) | `bool` |
+| `gwe.ui.set_modal_open(screen, id, open)` | `bool` (`modal`) | `bool` |
+| `gwe.ui.set_tooltip_visible(screen, id, visible)` | `bool` (`tooltip`) | `bool` |
+| `gwe.ui.get_text(screen, id)` | — | string or `nil` |
+| `gwe.ui.get_value(screen, id)` | — | number or `nil` |
+| `gwe.ui.get_checked(screen, id)` | — | `bool` or `nil` |
+| `gwe.ui.get_enabled(screen, id)` | — | `bool` or `nil` (`false` — the `disabled` state) |
+| `gwe.ui.get_visible(screen, id)` | — | `bool` or `nil` |
+| `gwe.ui.get_offset(screen, id)` | — | number or `nil` |
+| `gwe.ui.get_offset_x(screen, id)` | — | number or `nil` |
+| `gwe.ui.get_tabs_active(screen, id)` | — | integer or `nil` |
+| `gwe.ui.get_modal_open(screen, id)` | — | `bool` or `nil` |
+| `gwe.ui.get_tooltip_visible(screen, id)` | — | `bool` or `nil` |
+
+The same operations exist as handle methods (the screen name is filled in automatically): `screen:set_text(id, text)`, `screen:set_runs(id, runs)`, `screen:set_value(id, value)`, `screen:set_checked(id, checked)`, `screen:set_enabled(id, enabled)`, `screen:set_visible(id, visible)`, `screen:set_list_items(id, items)`, `screen:set_list_len(id, len)`, `screen:set_offset(id, offset)`, `screen:set_offset_x(id, offset)`, `screen:set_tabs_active(id, active)`, `screen:set_modal_open(id, open)`, `screen:set_tooltip_visible(id, visible)`, `screen:get_text(id)`, `screen:get_value(id)`, `screen:get_checked(id)`, `screen:get_enabled(id)`, `screen:get_visible(id)`, `screen:get_offset(id)`, `screen:get_offset_x(id)`, `screen:get_tabs_active(id)`, `screen:get_modal_open(id)`, `screen:get_tooltip_visible(id)`.
+
+Type errors are raised by the native layer:
+
+```
+gwe.ui: expected a string for `screen name`
+gwe.ui: expected a string for `node id`
+gwe.ui: expected a number for `offset`
+gwe.ui: expected a boolean for `open`
+gwe.ui: expected an integer for `active`
+gwe.ui.set_tabs_active: `active` must be non-negative
+gwe.ui.set_list_len: `len` must be non-negative
+gwe.ui.set_runs: expected a runs array
+gwe.ui.set_list_items: expected an items array
+```
+
+### Themes
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.ui.theme(tokens)` | tokens table | `true` | merges the tokens into the current theme; applied at once to every live screen and to the build in progress |
+| `gwe.ui.theme(name, tokens)` | theme name, tokens table | `true` | the same plus stores the set under the name (for `gwe.ui.set_theme(name)`) |
+| `gwe.ui.set_theme(name)` | name | `true` | applies a stored set; error ``gwe.ui.set_theme: unknown theme `<name>` `` |
+| `gwe.ui.set_theme(tokens)` | tokens table | `true` | applies the set |
+
+Tokens (all optional): colours — `background`, `surface`, `surface_alt`, `primary`, `primary_hover`, `primary_pressed`, `text`, `text_muted`, `border`, `accent`, `focus_ring`, `disabled_bg`, `disabled_text`; font — `font_family` (string), `font_size_small`, `font_size_body`, `font_size_title`; spacing — `spacing_xs`, `spacing_sm`, `spacing_md`, `spacing_lg`; radii — `radius_small`, `radius_medium`, `radius_large`. A nested `tokens = {...}` table is expanded. A non-table gives the error `gwe.ui.theme: expected a tokens table`.
+
+### Hot reload and rollback
+
+Screen hot reload is host-driven (Rust): `LuaUi::load_screen(name, "scripts/ui_demo/main.lua")` re-reads the script from the VFS and runs it; `LuaUi::reload_screen(name)` re-reads the script the screen was last built from; `LuaUi::unload_screen(name)` removes the screen. On a compile or runtime error the tree, node names and Lua callbacks are rolled back (`reload_errors` in the statistics). `LuaApi::reload_module_vfs` also snapshots the screens, so a failed module reload keeps the previous UI. There is no hot reload from Lua — only `gwe.ui.unload(name)`.
+
+### Example: a screen with a button, a slider and a HUD
+
+```lua
+local mod = { clicks = 0 }
+
+-- Theme tokens: applied at once and to future builds.
+gwe.ui.theme({ primary = "#c6983e", font_size_body = 16, spacing_md = 12 })
+
+gwe.ui.screen("ui_demo_example", function(v)
+  v:view({
+    direction = "column",
+    gap = 8,
+    padding = 16,
+    width = "100%",
+    height = "100%",
+    background = "#0e1016b3",
+  }, function(root)
+    root:text({ id = "status_text", text = gwe.loc("ui_demo_title", "GWE UI demo"), font_size = 20 })
+
+    root:button("Start", {
+      id = "start_button",
+      width = 120,
+      height = 36,
+      on_click = function(screen, id)
+        mod.clicks = mod.clicks + 1
+        gwe.ui.set_text(screen, "status_text", "Started x" .. mod.clicks)
+      end,
+    })
+
+    root:slider({
+      id = "volume_slider",
+      min = 0, max = 100, value = 50, step = 5,
+      width = 240, height = 24,
+      on_change = function(screen, id, value)
+        gwe.ui.set_text(screen, "status_text", "Volume " .. tostring(value))
+      end,
+    })
+
+    root:checkbox({
+      id = "hardcore_check",
+      text = "Hardcore",
+      checked = false,
+      height = 24,
+      on_change = function(screen, id, checked)
+        gwe.ui.set_text(screen, "status_text", "Hardcore " .. tostring(checked))
+      end,
+    })
+  end)
+end)
+
+-- A separate light screen: its text is updated from an event, the tree is never rebuilt.
+gwe.ui.screen("hud", function(v)
+  v:view({ direction = "column", padding = 16, width = "100%", height = "100%" }, function(root)
+    root:text({ id = "hud_tick", text = "sim tick 0", font_size = 14, color = "#9ca3af" })
+  end)
+end)
+
+function mod.on_load()
+  gwe.on("sim_tick", function(ev)
+    gwe.ui.set_text("hud", "hud_tick", "sim tick " .. tostring(ev.int))
+  end)
+end
+
+return mod
+```
+
+Application run: `gwe.exe --root <game folder> --level factory --ui-lua ui_demo --ui-screen ui_demo_example` (`--ui-screen` is optional: without it the screen named after the module is drawn; `--ui-hud` adds the application HUD, `--ui-lang eng` selects the English string table for `gwe.loc`).
+
+### `gwe.ui` limitations
+
+- A screen comes only from a module script: `scripts/<module>/main.lua` calls `gwe.ui.screen(...)` on load; the application (`--ui-lua <module>`) requires the requested screen to exist, otherwise it reports an error listing the registered screens.
+- `gwe.ui` only builds the tree: textures and fonts are supplied by the host from the application assets (`gamedata/textures`, `gamedata/fonts`), file paths are never read from Lua. Screen layers (`handle.layer`) and moving screens between layers are not wired up yet.
+- Building is synchronous and runs on the VM thread at call time (module load, reload, an explicit `gwe.ui.screen`), never per frame; a build cannot be spread over frames — one transaction is open during a build, and a nested `gwe.ui.screen` from a callback or a build raises `a screen build is already in progress`.
+- A node outside a build gives the error `gwe.ui: no screen build in progress (call gwe.ui.screen)`; a duplicate `id` in one screen gives ``gwe.ui: duplicate node id `<name>` in screen `<screen>` ``; an empty `id`/`name` gives ``gwe.ui: node `id`/`name` must not be empty``.
+- A node's parent is the current position in the build (the root is `NodeId 0`); a node cannot be moved into another parent — the tree is rebuilt from scratch.
+- Node texts are not localized automatically — pass `gwe.loc("id", "fallback")`; fonts come from `gamedata/fonts` (the set is chosen by the application).
+- The application HUD, inventory overlay and dialog panel are drawn by Rust code, not through `gwe.ui`: they are not reachable from Lua, but they read the same `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*` state. The `gwe-ui` strings themselves (`Choose`, `Close`, `[locked]`, `(final)`) are English — it has no localization.
+- For debugging, the application console has the `lua <code>` command (it runs in the UI pass VM); the VM has no `print` — use `gwe.log(...)`, the command prints the return value itself.
+
+## What the Lua API does not have yet
+
+This section lists what is **not registered** in the GWE Lua machine: those tables and functions do not exist, calling them gives `attempt to index a nil value`. The list keeps the plans apart from the real API.
+
+| Missing | What exists instead | Status |
+|---|---|---|
+| `gwe.net.*` (`is_server`, `is_client`, `local_peer`, `peers`, `rpc`, `on_rpc`) | `plans/25-network-mp.md` — wave 22C "intents, events, damage/items and the network Lua API" | planned; `gwe-lua-api` has no `net` module. The crates `gwe-net` / `gwe-net-udp` and the cvars `net_port`, `net_max_clients` (`gwe.cvars`) exist |
+| `gwe.weather.*` (`clouds`, `set_clouds`) | `plans/38-clouds-and-weather.md` — a proposal only | planned; weather is configured through `gwe.cvars` (`r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_weather`, `r_weather_hour`) |
+| `gwe.configs.*` | `crates/gwe-lua-api/src/configs.rs` is the internal Rust handle `LazyConfigs` (one lazy `ConfigDb` parse for equipment and trade), not a Lua module | none: raw configs are not readable from Lua. Exposed instead: `gwe.items.*` (item registry), `gwe.actor.*` (equipment and upgrades), `gwe.trade.trader(id)` |
+| `gwe.world.*` | `crates/gwe-lua-api/src/world.rs` — `WorldView` (the snapshot behind `gwe.entity` / `gwe.entity_pos`) | none: the world is reachable only through those two functions and the `entity_moved` / `goal_reached` events |
+| `gwe.hud.*`, `gwe.app.*`, `gwe.console.*` | the HUD, inventory overlay, dialog panel and console are application Rust code | none; the HUD only reads the same `gwe.actor.*` / `gwe.inventory.*` state |
+| `gwe.timer.*`, `timer_bus` | `gwe.command("set_timer", ...)` + the `timer` event | none: one timer, through a command |
+| `RegisterScriptCallback`, X-Ray callbacks (`actor_binder:update`, `on_game_load`, `on_actor_first_update`, etc.), `addons.*`, `data_bus` | the xray-16 mod API (the `gw-site` wiki) | none: GWE has its own Lua layer. The subscription equivalent is `gwe.on` (adapter events) and `gwe.events.on` (engine named events) |
+| `xr_logic`, `xr_effects`, `xr_conditions` (the X-Ray-compatible script tables) | the `gwe.logic` / `gwe.ai` layer | none; see "`gwe.logic`, `gwe.ai` — NPC schemes and selectors" |
+| `gwe.command` in the UI host (`--ui-lua`) | `crates/gwe-app/src/ui_lua_app.rs` | only `log` works; `move_to`, `set_goal`, `set_timer` are dropped with a warning (the UI pass has no simulation) |
+| screen hot reload from Lua | `crates/gwe-lua-api/src/ui/mod.rs` | none from Lua: `load_screen` / `reload_screen` / `unload_screen` are Rust API methods (`LuaUi`), Lua only has `gwe.ui.unload(name)` |
+
+Internal (underscore) names are not a contract: they are called by the engine and the preludes and are not needed by mods — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.

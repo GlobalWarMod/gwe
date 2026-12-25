@@ -1,11 +1,31 @@
 # GWE Lua API (движок GlobalWar Engine)
 
 Документация Lua API движка **GWE (GlobalWar Engine, Rust)**. Ведётся только в этом репозитории;
-вики мода на xray-16 (gw-site) сюда не входит и её разделам (ddons.*) соответствия нет.
+вики мода на xray-16 (gw-site) сюда не входит и её разделам (`addons.*`) соответствия нет.
 Материал перенесён из gw-site (волны 13–19: gwe.input, gwe.items/gwe.inventory/gwe.actor/gwe.events,
 gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апгрейды, gwe.dialogs).
 
 Английская версия: [lua_api.en.md](lua_api.en.md).
+
+## Состав API и покрытие
+
+Сверка с исходниками: какие таблицы и глобалы реально зарегистрированы в Lua-машине GWE и где они объявлены. Всё, что ниже, проверено по коду (`register_fn` и Lua-прелюдии), а не по планам.
+
+| Таблица / глобал | Что даёт | Исходник | Раздел |
+|---|---|---|---|
+| `gwe` (ядро) | `version`, `log`, `tick`, `time`, `command`, `loc*`, `entity*`, `vector`, `on` / `off` | `crates/gwe-lua-api/src/api.rs`, `command.rs`, `world.rs` | «Ядро: таблица `gwe`, глобалы и юзердата» |
+| `on`, `off`, `Vector`, `vector`, `Entity`, `class` | глобалы адаптера: подписки, юзердата, классы | `crates/gwe-script-lua/src/{vm,init,types}.rs` | там же и «`gwe.classes`» |
+| `gwe.input` | действия, привязки, захват клавиш | `input/{prelude,natives}.rs` | «`gwe.input`» |
+| `gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events` | предметы, инвентарь и кошелёк, состояние игрока, экипировка, именованные события | `gameplay/{items,inventory,actor,equipment,events}.rs` | «`gwe.items`, `gwe.inventory`, `gwe.actor`, `gwe.events`» |
+| `gwe.classes` | классы X-Ray, диспетчер, фабрика объектов | `classes/{prelude,natives,mod}.rs` | «`gwe.classes`» |
+| `gwe.logic`, `gwe.ai` | схемы поведения, селекторы и правила | `logic/mod.rs` | «`gwe.logic`, `gwe.ai`» |
+| `gwe.alife` | сводка офлайн-мира | `crates/gwe-headless/src/lua_bridge.rs` | «`gwe.alife`» |
+| `gwe.trade` | торговцы, цены, сделки | `trade/mod.rs` | «`gwe.trade`» |
+| `gwe.dialogs` | диалоги, info-флаги, хуки | `dialogs/mod.rs` | «`gwe.dialogs`» |
+| `gwe.cvars` | настройки движка (CVars) | `cvars.rs` | «`gwe.cvars`» |
+| `gwe.ui` | декларативные экраны, колбэки, темы | `ui/{prelude,natives,props,mod}.rs` | «`gwe.ui`» |
+| нет | `gwe.net`, `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray-callbacks | — | «Чего в Lua API ещё нет» |
+
 ## `gwe.input` — действия и привязки
 
 `gwe` — таблица Lua API движка GWE (GlobalWar Engine, Rust; LuaJIT-виртуальная машина `gwe-lua-api`). `gwe.input.*` читает и меняет **живую** раскладку действий: переназначение из Lua сразу действует в приложении, а сама раскладка сохраняется в `<root>/appdata/controls.ltx`.
@@ -125,7 +145,7 @@ return mod
 
 ### Экипировка, апгрейды и статы (`gwe.actor.*`)
 
-Слоты, надетые предметы, апгрейды и производные характеристики ведёт слой экипировки (`gwe-items::EquipmentState`): слоты предметов и каталог апгрейдов строятся из конфигов (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`, `misc/upgrade_infos/**`) при открытии Lua API. Надетые предметы уходят из общего инвентаря: `equip` вынимает один предмет, `unequip` возвращает его обратно.
+Слоты, надетые предметы, апгрейды и производные характеристики ведёт слой экипировки (`gwe-items::EquipmentState`): слоты предметов и каталог апгрейдов строятся из конфигов (`configs/misc/outfit/**`, `misc/outfit_upgrades/**`, `misc/upgrade_infos/**`) при первом обращении к `gwe.actor.equip*` (лениво, один раз на сеанс, общий разбор с `gwe.trade.*`). Надетые предметы уходят из общего инвентаря: `equip` вынимает один предмет, `unequip` возвращает его обратно.
 
 | Функция | Аргументы | Возвращает | Примечания |
 |---|---|---|---|
@@ -262,6 +282,8 @@ return mod
 - `hit`, `actor_damaged`, `death`, `hear` и `squad_alert` эмитятся боевой частью симуляции (`--combat`); `scheme_switched` приходит из слоя логики и без `--combat`.
 - Бюджет событий на тик общий — `--lua-events` (по умолчанию 200): лишние именованные события отбрасываются и считаются в троттлинге. Дополнительно `scheme_switched` — не более 16 событий на тик; `hear` и `squad_alert` — не более 8 обработанных за тик каждый.
 - В `actor_damaged` поле `entity` всегда `0`; остальные агенты видны в `hit` и `death`.
+
+`gwe.events.on` — это только именованные события игры (произвольная таблица полей). События адаптера (`sim_tick`, `goal_reached`, `entity_moved`, `damage`, `timer` с полями `{name, subject, int, number, text}`) приходят через `gwe.on` и глобал `on` — см. «Ядро: таблица `gwe`, глобалы и юзердата».
 
 ### Пример: HUD на событиях
 
@@ -604,7 +626,7 @@ return mod
 
 ## `gwe.trade` — торговля
 
-`gwe.trade.*` — торговля актора с торговцами: список торговцев, цены, покупка и продажа, склад торговца и лимит переносимого веса. Торговцы читаются из конфигов при открытии Lua API (`configs/misc/trade/**`: `trader.ltx`, `trade_*.ltx`, профили `[buy_*]` / `[sell_*]`, `discounts.ltx`); без каталога `configs/` рынок пуст, и его можно наполнить из Lua через `register_trader`. Инвентарь, кошелёк и реестр предметов — те же, что у `gwe.inventory.*` и `gwe.items.*`. Семантика повторяет движковую (`xray-16/src/xrGame/trade2.cpp`): `buy` — актор покупает у торговца, `sell` — актор продаёт торговцу.
+`gwe.trade.*` — торговля актора с торговцами: список торговцев, цены, покупка и продажа, склад торговца и лимит переносимого веса. Торговцы читаются из конфигов при первом обращении к `gwe.trade.*` (лениво, один раз на сеанс; `configs/misc/trade/**`: `trader.ltx`, `trade_*.ltx`, профили `[buy_*]` / `[sell_*]`, `discounts.ltx`); без каталога `configs/` рынок пуст, и его можно наполнить из Lua через `register_trader`. Инвентарь, кошелёк и реестр предметов — те же, что у `gwe.inventory.*` и `gwe.items.*`. Семантика повторяет движковую (`xray-16/src/xrGame/trade2.cpp`): `buy` — актор покупает у торговца, `sell` — актор продаёт торговцу.
 
 | Функция | Аргументы | Возвращает | Примечания |
 |---|---|---|---|
@@ -705,7 +727,7 @@ return mod
 - `probability` из `[supplies_*]` справочная: рынок сразу ставит весь `count` (детерминированно, без бросков).
 - Продажа из Lua всегда считается по состоянию `1.0` (движковый `sell_with_condition` в Lua не открыт), при этом `condition_factor` торговца проверяется: продать предмет с худшим состоянием через Lua нельзя.
 - Лимит веса `gwe.trade.max_weight()` — отдельный от `actor.state().max_weight` (экипировка): `buy` сравнивает массу инвентаря (`gwe.inventory.weight()`) с `gwe.trade.max_weight()`.
-- Конфиги читаются при открытии Lua API (не лениво); без каталога `configs/` рынок пуст и `list_traders()` возвращает пустой массив.
+- Конфиги разбираются лениво, при первом вызове `gwe.trade.*` (общий разбор с экипировкой, один раз на сеанс); без каталога `configs/` рынок пуст и `list_traders()` возвращает пустой массив.
 - Прямого API склада (`set_stock` / `restock`) из Lua нет: склад меняют покупки, продажи и `register_trader`; повторная регистрация того же id заменяет торговца и заново сеет склад из `goods`.
 - Состояние рынка живёт в памяти запуска: проданные и купленные предметы меняют склад до конца запуска, к конфигам он не возвращается.
 - Событие `trade_started` пока не рассылается (см. «Именованные события движка»).
@@ -859,3 +881,433 @@ return mod
 - Секция доступна, когда движок создан с реестром (`LuaApiConfig::with_cvars`); в `gwe-headless` создаётся собственный реестр по умолчанию.
 - `set` меняет значение в реестре сразу; применение к подсистемам (рендерер, симуляция, звук) выполняет приложение по `revision()` — часть cvar'ов пока только хранится и будет подключена по мере переноса подсистем.
 - Изменения `cheat`-cvar'ов по сети не синхронизируются (локальные настройки клиента/хоста).
+
+## Ядро: таблица `gwe`, глобалы и юзердата
+
+Базовая часть Lua API (`crates/gwe-lua-api/src/api.rs`, прелюдия `PRELUDE`; глобалы и юзердата — `crates/gwe-script-lua/src/{init,types,vm}.rs`). `gwe` — обычная таблица Lua: нативы регистрирует движок при открытии VM, остальные поля добавляют прелюдии модулей.
+
+| Функция / поле | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `gwe.version` | — | `"v0"` | версия Lua API; это поле-строка, а не функция |
+| `gwe.log(...)` | любые значения | `nil` | пишет строку в лог движка (цель `gwe_lua`, уровень info); аргументы склеиваются через пробел; таблица печатается как `<table>`, `nil` — как `nil`, юзердата — своим `tostring` (например `Vector(1, 2, 3)`) |
+| `gwe.time()` | — | число | секунды с момента открытия Lua API (монотонные часы хоста) |
+| `gwe.tick()` | — | целое | номер тика, который хост выставил перед дренингом: в headless — текущий тик симуляции; приложение (`--ui-lua`) `set_tick` не зовёт, поэтому там значение остаётся `0` |
+| `gwe.command(name, ...)` | имя команды, её аргументы | `true` или `false` | ставит команду в очередь хосту; `false` — очередь переполнена (по умолчанию 65 536 команд) и команда отброшена. Виды команд — ниже |
+| `gwe.loc(id[, fallback])` | id строки локализации, запасное значение любого типа | строка или `fallback` | ищет id в таблице строк X-Ray (`gamedata/configs/text/<язык>/*.xml`); неизвестный id — `fallback`, а без него сам id (правило `translate` X-Ray); промах пишется в лог один раз на id (не больше 4096 разных id за сеанс). Нестроковый id — ошибка Lua `gwe.loc: expected a string id` |
+| `gwe.loc_lang()` | — | строка | язык загруженной таблицы строк: `rus` по умолчанию (`--ui-lang eng` в приложении, `LuaApiConfig::lang` в Rust) |
+| `gwe.loc_has(id)` | id | `bool` | есть ли запись в таблице строк; нестроковый аргумент — `false` без ошибки |
+| `gwe.entity(id)` | числовой id (`0..4294967295`) | `Entity` | снимок сущности из мирового снимка хоста (`id`, `name`, `position`); неизвестный id даёт `Entity` с пустым именем и нулевой позицией. Нечисловой, отрицательный или дробный id — ошибка Lua `gwe.entity: expected a numeric entity id`; id больше `4294967295` — `Entity id must be an integer in 0..=4294967295` |
+| `gwe.entity_pos(id)` | числовой id | `Vector` или `nil` | последняя известная позиция сущности; `nil` — сущности нет в снимке |
+| `gwe.vector(x, y, z)` | три числа (любое можно не задавать — будет `0`) | `Vector` | краткая форма `Vector.new(x, y, z)` |
+| `gwe.on(event, fn)` | имя события, функция | `nil` | то же, что глобал `on`: подписка на события адаптера (ниже) |
+| `gwe.off(event[, fn])` | имя события, функция или `nil` | `nil` | то же, что глобал `off` |
+| `gwe._entity_info(id)` | числовой id | `{name, x, y, z}` или `nil` | внутренняя: её зовут `gwe.entity` и `gwe.entity_pos`, напрямую не нужна |
+
+### `gwe.command` — команды миру
+
+Lua не пишет в симуляцию напрямую: команда кладётся в очередь, и хост применяет её на своём тике (`LuaApi::take_commands` / `LuaApi::tick`). В UI-хосте (`--ui-lua`) применяется только `log`, остальные команды отбрасываются с предупреждением в лог (`gwe.command ignored by the UI host (no gameplay sim attached): ...`).
+
+| Вызов | Аргументы | Что делает |
+|---|---|---|
+| `gwe.command("move_to", entity, x, y, z[, speed])` | сущность, три координаты, скорость м/с | идти в точку |
+| `gwe.command("move_to", entity, vector[, speed])` | сущность, `Vector` или таблица `{x, y, z}`, скорость | то же самое |
+| `gwe.command("set_goal", entity, goal)` | сущность, непустая строка | поставить агенту цель (имя цели из домена мода/GOAP) |
+| `gwe.command("log", message)` | строка | строка в лог хоста (headless печатает не больше 2 строк в тик и 20 за запуск) |
+| `gwe.command("set_timer", name, delay[, repeat])` | непустое имя, задержка в секундах (`>= 0`), `repeat` — `bool` (по умолчанию `false`) | таймер хоста; срабатывание приходит событием `timer` (см. «События адаптера») |
+
+`entity` — числовой id или `Entity` (берётся его поле `id`); `vector` — `Vector` или таблица `{x, y, z}`. Возврат: `true` — команда принята в очередь, `false` — очередь полна (команда отброшена).
+
+Ошибки аргументов — ошибка Lua (ловится `pcall`), а не `false`:
+
+```
+gwe.command: expected a command name string
+gwe.command: unknown command `bogus` (expected move_to, set_goal, log, set_timer)
+gwe.command: expected an entity (Entity userdata or numeric id), got nil
+gwe.command: expected a number for `move_to: y`
+gwe.command: `move_to: speed` must be a finite number
+move_to expects (entity, x, y, z [, speed]) or (entity, vector [, speed])
+gwe.command: expected a string for `log: message`
+set_goal: goal must not be empty
+set_timer: name must not be empty
+set_timer: delay must be >= 0 (seconds)
+set_timer: repeat must be a boolean, got string
+gwe.command: expected a Vector {x, y, z}
+```
+
+### `Vector` и `Entity` — юзердата-объекты
+
+`Vector` и `Entity` — юзердата-типы адаптера (`gwe-script-lua`), а не таблицы: набор полей и методов фиксирован, новых полей им не добавить.
+
+`Vector` — трёхмерный вектор. Создание: `gwe.vector(x, y, z)`, глобал `vector(...)` или `Vector.new(...)`:
+
+| Вызов | Результат |
+|---|---|
+| `Vector.new()` / `vector()` | нулевой вектор |
+| `Vector.new(v)` / `vector(v)` | копия `Vector` или таблицы `{x, y, z}`; иначе ошибка `expected a Vector or a table {x, y, z}, got <тип>` |
+| `Vector.new(x, y, z)` / `vector(x, y, z)` | вектор из компонент (числа); другое число аргументов — ошибка `Vector.new expects (), (vector) or (x, y, z), got <N> arguments` |
+
+| Член `Vector` | Что это |
+|---|---|
+| `x`, `y`, `z` | компоненты, чтение и запись (числа) |
+| `v:length()` | длина |
+| `v:squared_length()` | квадрат длины |
+| `v:normalize()` | единичный вектор (нулевой остаётся нулевым) |
+| `v:scale(k)` | умножение на число |
+| `v:dot(other)` | скалярное произведение |
+| `v:cross(other)` | векторное произведение |
+| `v:distance(other)` | расстояние до точки |
+| `v + w`, `v - w`, `v * k`, `-v`, `v == w` | операторы; `tostring(v)` даёт `Vector(1, 2, 3)` |
+
+`Entity` — снимок сущности (`gwe.entity(id)`) или своя сущность (`Entity.new`):
+
+| Вызов | Результат |
+|---|---|
+| `Entity.new(id, name)` | нулевая позиция; `id` — целое `0..4294967295`, `name` — строка |
+| `Entity.new(id, name, position)` | `position` — `Vector` или таблица `{x, y, z}` |
+| `Entity.new(id, name, x, y, z)` | позиция из трёх чисел; другое число аргументов — ошибка `Entity.new expects (id, name [, position or x, y, z])` (и `Entity.new expects 2, 3 or 5 arguments, got <N>`) |
+
+| Член `Entity` | Что это |
+|---|---|
+| `id` | числовой id (только чтение) |
+| `name` | имя, чтение и запись |
+| `position` | `Vector`, чтение и запись |
+| `e:get_id()`, `e:get_name()`, `e:set_name(name)` | то же через методы |
+| `e:get_position()`, `e:set_position(v)` | позиция через методы |
+| `e:translate(dx, dy, dz)` | сдвинуть позицию на вектор, вернуть новую позицию (`Vector`) |
+| `e:distance_to(other)` | расстояние до другой `Entity` (по позициям) |
+| `tostring(e)` | `Entity#7 (stalker @ Vector(1, 2, 3))` |
+
+`Entity` из `gwe.entity(id)` — **копия** из мирового снимка, с симуляцией она не связана: `e.name = "x"` и `e:translate(...)` меняют только сам Lua-объект. Чтобы движок что-то сделал, нужна команда `gwe.command`.
+
+### События адаптера (`gwe.on`, `on`, `gwe.off`, `off`)
+
+В Lua два независимых механизма подписок: `gwe.on` / глобал `on` — события адаптера (`gwe-script-lua`, одна таблица с фиксированными полями), `gwe.events.on` — именованные события игры с произвольной таблицей полей (см. «`gwe.events` — события»). `gwe.on` и `on` — одна и та же функция, `gwe.off` и `off` — тоже.
+
+| Функция | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `on(name, fn)` / `gwe.on(name, fn)` | имя события (непустая строка), функция | `nil` | подписка; `fn(ev)` зовётся на каждое событие. Пустое имя — ошибка Lua `on(): event name must not be empty` |
+| `off(name[, fn])` / `gwe.off(name[, fn])` | имя, функция или `nil` | `nil` | без `fn` снимает подписки вызывающего модуля на это событие, с `fn` — одну подписку на эту функцию. Ошибки: `off(name[, fn]): name must be a string`, `off(name[, fn]): fn must be a function, got <тип>` |
+
+Обработчику приходит одна таблица: `name` — имя события строкой, `subject` — id сущности (индекс агента, `0` если её нет), `int` — целое поле (номер тика), `number` — дробное поле (урон), `text` — строковое поле (имя цели, имя таймера). Незанятые поля — `0`, `0.0`, `""`.
+
+| Событие | Когда приходит | Поля |
+|---|---|---|
+| `sim_tick` | каждый N-й тик (`--lua-tick-interval` в headless, по умолчанию 60; в UI-проходе — с `--sim`) | `int` — номер тика |
+| `goal_reached` | агент дошёл до цели (симуляция) | `subject` — id сущности, `text` — имя цели; позиция попадает в мировой снимок |
+| `entity_moved` | сущность сдвинулась | `subject` — id; новая позиция — в мировом снимке |
+| `damage` | агент получил урон (`--combat`) | `subject` — пострадавший, `number` — урон |
+| `timer` | сработал таймер из `gwe.command("set_timer", ...)` (headless-хост) | `int` — тик срабатывания, `text` — имя таймера |
+
+Ограничения:
+
+- Ошибка в обработчике не роняет рассылку: она изолируется, попадает в статистику дренинга (`DrainStats::failed`) и в последнюю ошибку VM; остальные обработчики и следующие события продолжаются.
+- Подписка принадлежит модулю, чей код (чанк, `on_load`, `on_unload`) выполняется в момент подписки (прелюдии читают глобал `__gwe_module`); при выгрузке или перезагрузке модуля его подписки снимаются, чужие не трогаются.
+- Бюджет событий на тик общий (в headless — `--lua-events`, по умолчанию 200): лишние события отбрасываются и считаются в троттлинге.
+- Позиции в полезную нагрузку не входят (в таблице всего 5 полей): свежую позицию берите через `gwe.entity_pos(ev.subject)`. Мировой снимок обновляется из `entity_moved` и `goal_reached` автоматически, если хост не выключил `sync_world_view_from_events`.
+
+### Пример: события адаптера, команды и сущности
+
+```lua
+local mod = { ticks = 0 }
+
+function mod.on_load()
+  -- События адаптера: ev = { name, subject, int, number, text }
+  gwe.on("sim_tick", function(ev)
+    mod.ticks = mod.ticks + 1
+    if mod.ticks == 1 then
+      gwe.command("log", "core_demo: first sim_tick " .. tostring(ev.int))
+      gwe.command("set_timer", "core_demo_beat", 5.0, true)   -- сработает событием timer
+    end
+    local pos = gwe.entity_pos(0)
+    if pos then
+      -- Vector считается в Lua: сдвиг на (3, 0, 3) и скорость 3.5 м/с
+      local target = gwe.vector(pos.x + 3, pos.y, pos.z + 3)
+      gwe.command("move_to", 0, target, 3.5)
+    end
+  end)
+
+  gwe.on("timer", function(ev)
+    gwe.log("timer", ev.text, "tick", ev.int, "t=", string.format("%.2f", gwe.time()))
+  end)
+
+  gwe.on("damage", function(ev)
+    gwe.log(string.format("damage: entity %d -%0.1f", ev.subject, ev.number))
+  end)
+
+  -- Снимок сущности и локализация
+  local ent = gwe.entity(0)
+  gwe.log("entity", ent.id, ent.name, "pos_len=" .. ent:get_position():length(),
+    "api=" .. gwe.version, "tick=" .. gwe.tick())
+  gwe.log("loc:", gwe.loc("st_bread", "Bread"), "lang=" .. gwe.loc_lang(),
+    "has=" .. tostring(gwe.loc_has("st_bread")))
+end
+
+function mod.on_unload()
+  -- то же снимет движок при выгрузке модуля; явно — чтобы не зависеть от него
+  gwe.off("sim_tick")
+  gwe.off("timer")
+  gwe.off("damage")
+end
+
+return mod
+```
+
+Запуск в headless: `gwe-headless --root <папка игры> --level factory --lua core_demo --lua-events 200 --ticks 600 --agents 20`.
+
+## `gwe.ui` — декларативные экраны
+
+`gwe.ui.*` — UI-биндинг GWE (UI-4): экран — это именованное **retained**-дерево, собранное из Lua декларативно; раскладку и отрисовку делает Rust (`gwe-ui`), а Lua в кадровом пути не выполняется. Дерево перестраивается только тогда, когда выполняется скрипт экрана (загрузка модуля, hot-reload, явный вызов `gwe.ui.screen(name, build)`); между перестройками Lua меняет живое дерево точечными сеттерами (`gwe.ui.set_text(screen, id, ...)`). Источник: `crates/gwe-lua-api/src/ui/{prelude,natives,props,mod}.rs`; демо — `samples/mods/ui_demo/main.lua`.
+
+### Сборка экрана
+
+| Функция | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `gwe.ui.screen(name, build)` | имя экрана (непустая строка), функция сборки `build(v)` | хэндл экрана | собирает экран сразу; при ошибке в `build` сборка откатывается, а ошибка уходит в Lua |
+| `gwe.ui.screen(name, options)` | имя, таблица `{layer = ...}` | хэндл экрана | поле `layer` просто пишется в `handle.layer`; слои экранов пока не подключены |
+| `gwe.ui.screen(name)` | имя | хэндл экрана | пустой хэндл, экран собирается позже `screen:build(fn)` |
+| `screen:build(fn)` | функция сборки | тот же хэндл | пересобирает экран целиком; не функция — ошибка `gwe.ui: screen:build expects a function` |
+| `screen:view([props, ]fn)` | пропсы и/или функция | тот же хэндл | `screen:build(function(v) v:view(props, fn) end)` |
+| `screen.name` | — | строка | имя экрана, записанное в хэндле |
+| `screen:unload()` | — | `bool` | то же, что `gwe.ui.unload(name)` |
+| `gwe.ui.unload(name)` | имя экрана | `bool` | убирает экран и его колбэки; `true` — экран был; нестроковое имя — ошибка `gwe.ui.unload: name must be a string` |
+| `gwe.ui.advance(dt)` | секунды (число) | `bool` | продвигает анимации всех экранов; `true` — что-то изменилось. В приложении это делает хост раз в кадр, из Lua доступно для тестов |
+
+Сборка транзакционная: вызов открывает транзакцию (`_screen_begin`), ошибка в функции сборки её откатывает (`_screen_abort`) и пробрасывается в Lua, успешная сборка коммитится (`_screen_commit`). Вторая сборка поверх незакрытой — ошибка `gwe.ui.screen: a screen build is already in progress`. Хэндл сравнивать и сериализовать не нужно — он живёт только внутри Lua.
+
+### Узлы: построитель `v`
+
+В функцию сборки приходит построитель `v` (корень дерева). Его методы-узлы возвращают числовой id узла; дети строятся только через функцию-аргумент у `view`, `scroll` и `modal`. Функции в пропсах перехватываются прелюдией и в натив не уходят.
+
+| Метод | Что строит | Особенности |
+|---|---|---|
+| `v:view([props, ]fn)` | контейнер (flex/grid) | `fn(child)` получает построитель детей |
+| `v:text(a, b)` | текст | `a` строкой — это `text`, `b` — пропсы; иначе `a` — таблица пропсов (`text` и/или `runs`) |
+| `v:button(a, b)` | кнопка | `a` строкой — подпись (`text`) |
+| `v:image(a, b)` | картинка | `a` строкой — `texture`; без `texture` ошибка ``gwe.ui.image: `texture` string prop is required`` |
+| `v:spacer(props)` | распорка | — |
+| `v:scroll([props, ]fn)` | прокручиваемая область | `fn(child)` — содержимое |
+| `v:modal([props, ]fn)` | модальное окно | `fn(child)` — содержимое |
+| `v:virtual_list(props)` | виртуализированный список | раскладываются и рисуются только видимые строки |
+| `v:slider(props)` | ползунок | — |
+| `v:checkbox(props)` | флажок | — |
+| `v:tabs(props)` | вкладки | — |
+| `v:tooltip(props)` | всплывающая подсказка | пропс `visible` управляет самой подсказкой, узел остаётся видимым |
+
+Пропсы — одна таблица; не таблица — ошибка Lua `gwe.ui: props must be a table, got <тип>`. Цвета: строка `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` или таблица `{r, g, b[, a]}` (компоненты `0..1`), в том числе позиционным массивом `{r, g, b [, a]}`. Размеры: число (`dp`) или строка `"50%"`, `"100vw"`, `"50vh"`, `"12dp"`, `"auto"`.
+
+Общие пропсы узла (одинаковы для всех типов):
+
+| Пропс | Что это |
+|---|---|
+| `id` / `name` | стабильное имя узла (строка); по нему работают сеттеры, геттеры и колбэки. Приоритет у `name` |
+| `width`, `height`, `min_width`, `max_width`, `min_height`, `max_height` | размеры (число или строка-размер) |
+| `direction` | `"row"` или `"column"` (синоним `col`); `row = true` — то же, что `direction = "row"` |
+| `wrap`, `gap`, `grow`, `shrink`, `aspect_ratio` | перенос строк, зазор, растяжение/сжатие, соотношение сторон |
+| `align` / `align_items` | `start`, `center`, `end`, `stretch` |
+| `justify` / `justify_content` | `start`, `center`, `end`, `space_between` |
+| `display` | `flex` или `grid` |
+| `grid_columns` / `columns`, `grid_rows` / `rows` | массивы размеров колонок и строк сетки |
+| `background` | цвет фона |
+| `border`, `border_color` | `border` — толщина, цвет или `{width, color}`; толщина без цвета — ошибка |
+| `radius` / `border_radius`, `padding` | скругление; `padding` — число или `{all}` / `{x, y}` / `{left, top, right, bottom}` |
+| `font`, `font_family`, `font_size`, `font_weight` / `weight` | шрифт и его параметры |
+| `color` / `text_color`, `text_align`, `text_wrap`, `ellipsis`, `max_lines` | цвет текста (`left`/`center`/`right`), перенос (`wrap`/`nowrap`), многоточие, предел строк |
+| `anchor`, `anchor_offset`, `offset_x`, `offset_y` | якорь: имя (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, `top`, `bottom`, `left`, `right`) или таблица `{h, v, x, y}`, плюс смещение |
+| `when`, `when_style` | адаптивный вариант и стиль: `when` — таблица с одним из полей `min_width`, `max_width`, `min_height`, `max_height`; `when_style` — таблица стиля |
+| `clip_children`, `visible`, `pointer_events`, `focusable` | обрезка детей, видимость, приём событий мыши, фокус |
+| `texture_size`, `nine_slice`, `tint` | размер текстуры (`w` или `width`, `h` или `height`); nine-slice — число или таблица с полями `left`, `top`, `right`, `bottom` (кратко `l`, `t`, `r`, `b`); `tint` — цвет подкраски |
+| `states` | таблица состояний: ключи `normal`, `hover`, `pressed`, `focus`, `disabled`, значения — таблицы стиля (те же ключи стиля: `background`, `border`, `padding`, `font_size`, `color` и т. д.) |
+
+Пропсы конкретных узлов:
+
+| Узел | Пропсы |
+|---|---|
+| `text` | `text` (строка), `runs` — массив фрагментов: строка или таблица с полями `text` (или `label`), `color` (или `text_color`), `size_scale` (или `scale`), `weight` (или `font_weight`); `text` узла — склейка текстов фрагментов. `size_scale` больше нуля (зажимается в `0.05..16`) |
+| `image` | `texture` (обязателен) |
+| `button` | `text` или `label` (подпись) |
+| `scroll` | `offset` (0), `offset_x` (0), `scrollbar` (`true`), `horizontal` (`false`) |
+| `virtual_list` | `items` (массив строк), `row_height` (20), `offset`, `selected` (неотрицательный индекс строки), `overscan`, `font_size` |
+| `slider` | `min` (0), `max` (1), `value` (`min`), `step` (0) |
+| `checkbox` | `label` или `text`, `checked` (`false`) |
+| `tabs` | `tabs` (массив строк), `active` (0), `tab_height` |
+| `modal` | `open` (`false`), `backdrop` (цвет), `animated` (`bool`), `close_on_backdrop` (`bool`) |
+| `tooltip` | `text` или `lines` (массив строк, склеивается через `\n`), `visible` (`bool`), `delay` (число) |
+
+### Колбэки
+
+Колбэк — это пропс-функция у узла с `id`/`name`:
+
+| Пропс | Сигнатура | Когда |
+|---|---|---|
+| `on_click` | `fn(screen, id)` | клик по кнопке |
+| `on_change` | `fn(screen, id, value)` | изменилось значение ползунка |
+| `on_checked` | `fn(screen, id, checked)` | переключился флажок; если своего `on_checked` нет, вызывается `on_change` |
+| `on_tab` | `fn(screen, id, index)` | сменилась вкладка |
+| `on_select` | `fn(screen, id, row)` | выбрана строка списка |
+| `on_dismiss` | `fn(screen, id)` | закрытие модального окна (Escape или клик по фону) |
+
+`screen` — имя экрана строкой, `id` — имя узла. Колбэк-пропс без `id`/`name` — ошибка Lua ``gwe.ui: callback `<ключ>` requires a node `id` or `name` ``; функция в неизвестном пропсе — ``gwe.ui: unknown callback prop `<ключ>` ``.
+
+- Ручная регистрация: `gwe.ui.on(screen, id, kind, fn)` → `true`; `kind` — `"click"`, `"change"`, `"checked"`, `"tab"`, `"select"`, `"dismiss"` (можно с префиксом `on_`). Ошибки: `gwe.ui.on: expected (screen, node_id, kind, fn)`, ``gwe.ui.on: unknown callback kind `<kind>` ``.
+- На хэндле: `screen:on(kind, id, fn)` и сокращения `screen:on_click(id, fn)`, `screen:on_change(id, fn)`, `screen:on_checked(id, fn)`, `screen:on_tab(id, fn)`, `screen:on_select(id, fn)`, `screen:on_dismiss(id, fn)`.
+- Колбэки зовёт хост, когда дерево экрана выдаёт действие (`LuaUi::send_event`), — то есть из обработки ввода приложения, а не из Lua. Ошибка в колбэке ловится хостом, пишется в лог сообщением ``gwe.ui callback `on_click` failed: ...`` и считается в статистике; остальные действия продолжаются.
+- Один узел — один колбэк на вид: повторная регистрация заменяет функцию.
+
+### Сеттеры и геттеры живого дерева
+
+`screen` — имя экрана, `id` — имя узла. Сеттеры возвращают `true`, если значение изменилось (экрана или узла нет — `false`, без ошибки); геттеры возвращают значение или `nil`.
+
+| Функция | Аргументы | Возвращает |
+|---|---|---|
+| `gwe.ui.set_text(screen, id, text)` | строка | `bool` |
+| `gwe.ui.set_runs(screen, id, runs)` | массив фрагментов (как пропс `runs`) | `bool` |
+| `gwe.ui.set_value(screen, id, value)` | число (ползунок) | `bool` |
+| `gwe.ui.set_checked(screen, id, checked)` | `bool` (флажок) | `bool` |
+| `gwe.ui.set_enabled(screen, id, enabled)` | `bool` | `bool` |
+| `gwe.ui.set_visible(screen, id, visible)` | `bool` | `bool` |
+| `gwe.ui.set_list_items(screen, id, items)` | массив строк (`virtual_list`) | `bool` |
+| `gwe.ui.set_list_len(screen, id, len)` | неотрицательное целое (число строк списка) | `bool` |
+| `gwe.ui.set_offset(screen, id, offset)` | число (прокрутка) | `bool` |
+| `gwe.ui.set_offset_x(screen, id, offset)` | число (горизонтальная прокрутка) | `bool` |
+| `gwe.ui.set_tabs_active(screen, id, active)` | неотрицательное целое (`tabs`) | `bool` |
+| `gwe.ui.set_modal_open(screen, id, open)` | `bool` (`modal`) | `bool` |
+| `gwe.ui.set_tooltip_visible(screen, id, visible)` | `bool` (`tooltip`) | `bool` |
+| `gwe.ui.get_text(screen, id)` | — | строка или `nil` |
+| `gwe.ui.get_value(screen, id)` | — | число или `nil` |
+| `gwe.ui.get_checked(screen, id)` | — | `bool` или `nil` |
+| `gwe.ui.get_enabled(screen, id)` | — | `bool` или `nil` (`false` — состояние `disabled`) |
+| `gwe.ui.get_visible(screen, id)` | — | `bool` или `nil` |
+| `gwe.ui.get_offset(screen, id)` | — | число или `nil` |
+| `gwe.ui.get_offset_x(screen, id)` | — | число или `nil` |
+| `gwe.ui.get_tabs_active(screen, id)` | — | целое или `nil` |
+| `gwe.ui.get_modal_open(screen, id)` | — | `bool` или `nil` |
+| `gwe.ui.get_tooltip_visible(screen, id)` | — | `bool` или `nil` |
+
+Те же операции есть методами хэндла (имя экрана подставляется само): `screen:set_text(id, text)`, `screen:set_runs(id, runs)`, `screen:set_value(id, value)`, `screen:set_checked(id, checked)`, `screen:set_enabled(id, enabled)`, `screen:set_visible(id, visible)`, `screen:set_list_items(id, items)`, `screen:set_list_len(id, len)`, `screen:set_offset(id, offset)`, `screen:set_offset_x(id, offset)`, `screen:set_tabs_active(id, active)`, `screen:set_modal_open(id, open)`, `screen:set_tooltip_visible(id, visible)`, `screen:get_text(id)`, `screen:get_value(id)`, `screen:get_checked(id)`, `screen:get_enabled(id)`, `screen:get_visible(id)`, `screen:get_offset(id)`, `screen:get_offset_x(id)`, `screen:get_tabs_active(id)`, `screen:get_modal_open(id)`, `screen:get_tooltip_visible(id)`.
+
+Ошибки типов поднимает натив:
+
+```
+gwe.ui: expected a string for `screen name`
+gwe.ui: expected a string for `node id`
+gwe.ui: expected a number for `offset`
+gwe.ui: expected a boolean for `open`
+gwe.ui: expected an integer for `active`
+gwe.ui.set_tabs_active: `active` must be non-negative
+gwe.ui.set_list_len: `len` must be non-negative
+gwe.ui.set_runs: expected a runs array
+gwe.ui.set_list_items: expected an items array
+```
+
+### Темы
+
+| Функция | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `gwe.ui.theme(tokens)` | таблица токенов | `true` | накладывает токены на текущую тему; сразу применяется ко всем живым экранам и к идущей сборке |
+| `gwe.ui.theme(name, tokens)` | имя темы, таблица токенов | `true` | то же плюс запоминает набор под именем (для `gwe.ui.set_theme(name)`) |
+| `gwe.ui.set_theme(name)` | имя | `true` | применяет запомненный набор; ошибка ``gwe.ui.set_theme: unknown theme `<имя>` `` |
+| `gwe.ui.set_theme(tokens)` | таблица токенов | `true` | применяет набор |
+
+Токены (все необязательные): цвета — `background`, `surface`, `surface_alt`, `primary`, `primary_hover`, `primary_pressed`, `text`, `text_muted`, `border`, `accent`, `focus_ring`, `disabled_bg`, `disabled_text`; шрифт — `font_family` (строка), `font_size_small`, `font_size_body`, `font_size_title`; отступы — `spacing_xs`, `spacing_sm`, `spacing_md`, `spacing_lg`; радиусы — `radius_small`, `radius_medium`, `radius_large`. Вложенная таблица `tokens = {...}` разворачивается. Не таблица — ошибка `gwe.ui.theme: expected a tokens table`.
+
+### Hot reload и откат
+
+Hot-reload экрана идёт со стороны хоста (Rust): `LuaUi::load_screen(name, "scripts/ui_demo/main.lua")` перечитывает скрипт из VFS и выполняет его; `LuaUi::reload_screen(name)` перечитывает скрипт, из которого экран последний раз собирался; `LuaUi::unload_screen(name)` убирает экран. При ошибке компиляции или выполнения скрипта откатываются дерево, имена узлов и Lua-колбэки (`reload_errors` в статистике). `LuaApi::reload_module_vfs` тоже снимает снимок экранов, поэтому неудачная перезагрузка модуля оставляет прежний UI. Из Lua hot-reload не запускается — только `gwe.ui.unload(name)`.
+
+### Пример: экран с кнопкой, ползунком и HUD
+
+```lua
+local mod = { clicks = 0 }
+
+-- Токены темы: применяются сразу и к будущим сборкам.
+gwe.ui.theme({ primary = "#c6983e", font_size_body = 16, spacing_md = 12 })
+
+gwe.ui.screen("ui_demo_example", function(v)
+  v:view({
+    direction = "column",
+    gap = 8,
+    padding = 16,
+    width = "100%",
+    height = "100%",
+    background = "#0e1016b3",
+  }, function(root)
+    root:text({ id = "status_text", text = gwe.loc("ui_demo_title", "GWE UI demo"), font_size = 20 })
+
+    root:button("Start", {
+      id = "start_button",
+      width = 120,
+      height = 36,
+      on_click = function(screen, id)
+        mod.clicks = mod.clicks + 1
+        gwe.ui.set_text(screen, "status_text", "Started x" .. mod.clicks)
+      end,
+    })
+
+    root:slider({
+      id = "volume_slider",
+      min = 0, max = 100, value = 50, step = 5,
+      width = 240, height = 24,
+      on_change = function(screen, id, value)
+        gwe.ui.set_text(screen, "status_text", "Volume " .. tostring(value))
+      end,
+    })
+
+    root:checkbox({
+      id = "hardcore_check",
+      text = "Hardcore",
+      checked = false,
+      height = 24,
+      on_change = function(screen, id, checked)
+        gwe.ui.set_text(screen, "status_text", "Hardcore " .. tostring(checked))
+      end,
+    })
+  end)
+end)
+
+-- Отдельный лёгкий экран: текст обновляется из события, дерево не пересобирается.
+gwe.ui.screen("hud", function(v)
+  v:view({ direction = "column", padding = 16, width = "100%", height = "100%" }, function(root)
+    root:text({ id = "hud_tick", text = "sim tick 0", font_size = 14, color = "#9ca3af" })
+  end)
+end)
+
+function mod.on_load()
+  gwe.on("sim_tick", function(ev)
+    gwe.ui.set_text("hud", "hud_tick", "sim tick " .. tostring(ev.int))
+  end)
+end
+
+return mod
+```
+
+Запуск в приложении: `gwe.exe --root <папка игры> --level factory --ui-lua ui_demo --ui-screen ui_demo_example` (`--ui-screen` необязателен: без него рисуется экран с именем модуля; `--ui-hud` добавляет HUD приложения, `--ui-lang eng` — английскую таблицу строк для `gwe.loc`).
+
+### Ограничения `gwe.ui`
+
+- Экран — только из скрипта модуля: `scripts/<module>/main.lua` вызывает `gwe.ui.screen(...)` при загрузке; приложение (`--ui-lua <module>`) требует, чтобы нужный экран существовал, иначе пишет ошибку со списком зарегистрированных экранов.
+- `gwe.ui` только строит дерево: текстуры и шрифты подставляет хост из ассетов приложения (`gamedata/textures`, `gamedata/fonts`), из Lua пути к файлам не читаются. Слои (`handle.layer`) и перевод экранов между слоями пока не подключены.
+- Сборка синхронная и выполняется на потоке VM в момент вызова (загрузка модуля, перезагрузка, ручной `gwe.ui.screen`), а не в кадре; дробить сборку на кадры нельзя — на время сборки действует одна транзакция, вложенный `gwe.ui.screen` из колбэка или сборки даёт ошибку `a screen build is already in progress`.
+- Узел вне сборки — ошибка `gwe.ui: no screen build in progress (call gwe.ui.screen)`; дублирующийся `id` в экране — ``gwe.ui: duplicate node id `<имя>` in screen `<экран>` ``; пустой `id`/`name` — ``gwe.ui: node `id`/`name` must not be empty``.
+- Родитель узла берётся из текущей позиции в сборке (корень — `NodeId 0`), вернуть узел в другого родителя нельзя: дерево строится заново целиком.
+- Тексты узлов не локализуются автоматически — передавайте `gwe.loc("id", "fallback")`; шрифты берутся из `gamedata/fonts` (их набор задаёт приложение).
+- HUD, инвентарный оверлей и панель диалога приложения рисуются Rust-кодом, а не через `gwe.ui`: из Lua они недоступны, но читают то же состояние `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*`. Строки самого `gwe-ui` (`Choose`, `Close`, `[locked]`, `(final)`) английские — локализации у него нет.
+- Для отладки из консоли приложения доступна команда `lua <код>` (работает в VM UI-прохода); `print` в VM нет — используйте `gwe.log(...)`, возвращаемое значение команда выводит сама.
+
+## Чего в Lua API ещё нет
+
+Раздел перечисляет то, чего в Lua-машине GWE **не зарегистрировано**: таких таблиц и функций нет, вызов даст `attempt to index a nil value`. Список нужен, чтобы не путать планы с реальным API.
+
+| Чего нет | Что есть вместо | Статус |
+|---|---|---|
+| `gwe.net.*` (`is_server`, `is_client`, `local_peer`, `peers`, `rpc`, `on_rpc`) | `plans/25-network-mp.md` — волна 22C «Интенты, события, урон/предметы и Lua-API сети» | запланировано; в `gwe-lua-api` модуля `net` нет. Есть крейты `gwe-net` / `gwe-net-udp` и cvar'ы `net_port`, `net_max_clients` (`gwe.cvars`) |
+| `gwe.weather.*` (`clouds`, `set_clouds`) | `plans/38-clouds-and-weather.md` — только предложение | запланировано; погода настраивается через `gwe.cvars` (`r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_weather`, `r_weather_hour`) |
+| `gwe.configs.*` | `crates/gwe-lua-api/src/configs.rs` — это внутренний Rust-хендл `LazyConfigs` (один ленивый разбор `ConfigDb` для экипировки и торговли), а не Lua-модуль | нет: сырые конфиги из Lua не читаются. Открыто: `gwe.items.*` (реестр предметов), `gwe.actor.*` (экипировка и апгрейды), `gwe.trade.trader(id)` |
+| `gwe.world.*` | `crates/gwe-lua-api/src/world.rs` — `WorldView` (снимок для `gwe.entity` / `gwe.entity_pos`) | нет: мир доступен только этими двумя функциями и событиями `entity_moved` / `goal_reached` |
+| `gwe.hud.*`, `gwe.app.*`, `gwe.console.*` | HUD, инвентарный оверлей, панель диалога и консоль — Rust-код приложения | нет; HUD только читает то же состояние `gwe.actor.*` / `gwe.inventory.*` |
+| `gwe.timer.*`, `timer_bus` | `gwe.command("set_timer", ...)` + событие `timer` | нет: таймер один, через команду |
+| `RegisterScriptCallback`, X-Ray-callbacks (`actor_binder:update`, `on_game_load`, `on_actor_first_update` и т. п.), `addons.*`, `data_bus` | API мода на xray-16 (вики `gw-site`) | нет: у GWE свой Lua-слой. Аналог подписки — `gwe.on` (события адаптера) и `gwe.events.on` (именованные события игры) |
+| `xr_logic`, `xr_effects`, `xr_conditions` (X-Ray-совместимые таблицы скриптов) | слой `gwe.logic` / `gwe.ai` | нет; см. «`gwe.logic`, `gwe.ai` — схемы поведения и селекторы» |
+| `gwe.command` в UI-хосте (`--ui-lua`) | `crates/gwe-app/src/ui_lua_app.rs` | работает только `log`; `move_to`, `set_goal`, `set_timer` отбрасываются с предупреждением (в UI-проходе нет симуляции) |
+| hot-reload экрана из Lua | `crates/gwe-lua-api/src/ui/mod.rs` | из Lua нет: `load_screen` / `reload_screen` / `unload_screen` — методы Rust-API (`LuaUi`), из Lua доступен только `gwe.ui.unload(name)` |
+
+Внутренние имена (с подчёркиванием) контрактом не являются: их зовут движок и прелюдии, модулям они не нужны — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.
