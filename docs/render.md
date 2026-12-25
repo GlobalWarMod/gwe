@@ -61,6 +61,14 @@ GPU-таймеров на вид). Виды по умолчанию (`view.rs`):
   зависит только от fov/aspect/сплитов, не от поворота камеры), световая база фиксирована
   направлением солнца, центр сферы привязывается к целому текселу этой сетки — тексели стоят
   в мире, пока камера бежит; глубина `near = 64`, `far = 2R + 64`.
+   Кастеры мира с `AlphaTest` (`flora\leaf_wave`, `def_aref[_v]`, `models\model_aref`)
+   рисуются отдельным пайплайном `shadow_world_alpha_pipeline` (`shaders/gwe/shadow_alpha.wgsl`:
+   тот же VS, FS сэмплит базовую текстуру материала из group 1 = `world_texture_layout` и
+   делает `discard` при `base.a < 0.5`, как `world.wgsl`), поэтому листва даёт тень по
+   силуэту листьев, а не сплошные угловатые блобы. Opaque-батчи идут прежним
+   `shadow_world_pipeline` без FS (лишней выборки текстуры нет), прозрачные
+   (AlphaBlend/Additive) кастеры не рисуются; скиннинг-кастеры NPC пока depth-only
+   (у `SkinnedGpu` нет флага blend/alpha-test).
 2. **Scene** — один MRT-проход в HDR-цель вида (в legacy — LDR):
    * тест-сцена (`--test-scene` / без ассетов);
    * world opaque + alpha-test: material batches, `world_pipeline` (замена цвета) —
@@ -895,8 +903,8 @@ NPC), PSNR 53.2 dB.
 
 ## 12. Шейдеры: внешние файлы WGSL, препроцессор, кэш компиляции (план 42)
 
-* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (29 файлов: `world`, `world_gbuffer`,
-  `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_common`, `shadow_block`,
+* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (31 файл: `world`, `world_gbuffer`,
+  `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_alpha`, `shadow_common`, `shadow_block`,
   `shadow_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
   `rain`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
   `cloud_sky`, `cloud_shadow`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`

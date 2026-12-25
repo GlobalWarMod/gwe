@@ -141,6 +141,17 @@ pub fn skinned_batch_wgsl_for(hdr: bool) -> String {
 pub static SHADOW_WGSL: LazyLock<String> =
     LazyLock::new(|| load_shader("shadow.wgsl", false, VARS_NONE));
 
+/// Alpha-tested shadow caster for world alpha-test batches
+/// (`flora\leaf_wave`, `def_aref[_v]`): same vertex transform as
+/// [`SHADOW_WGSL`], fragment samples the material base texture (group 1 =
+/// `world_texture_layout`) and discards below the alpha-test cutoff (`0.5`,
+/// matching `world.wgsl`'s `AlphaTest` branch) so cut-out foliage casts the
+/// leaf silhouette instead of solid cross-card blobs.
+pub fn shadow_alpha_wgsl() -> String {
+    load_shader("shadow_alpha.wgsl", false, VARS_NONE)
+}
+
+
 /// Depth-only shadow pass shader for the per-instance skinned pipeline:
 /// group 0 = `{ light view_proj, identity model }`, group 1 = the existing
 /// per-instance skinning bind group (instance uniform + palette storage).
@@ -323,6 +334,21 @@ mod tests {
         assert!(scene_wgsl().contains("@location(3) world_pos"));
         assert!(skinned_batch_wgsl().contains("@location(4) world_pos"));
         assert!(SHADOW_WGSL.contains("light_pass.view_proj * light_pass.model"));
+        // Alpha-tested shadow caster: shared pass uniform, base UV in, base
+        // texture in group 1, discard below the forward world alpha cutoff.
+        let alpha = shadow_alpha_wgsl();
+        for needle in [
+            "@group(0) @binding(0) var<uniform> light_pass: ShadowPassUniform;",
+            "@group(1) @binding(0) var tex: texture_2d<f32>;",
+            "@group(1) @binding(1) var tex_sampler: sampler;",
+            "@location(1) uv: vec2<f32>,",
+            "const SHADOW_ALPHA_CUTOFF: f32 = 0.5;",
+            "textureSample(tex, tex_sampler, in.uv).a < SHADOW_ALPHA_CUTOFF",
+            "discard;",
+        ] {
+            assert!(alpha.contains(needle), "shadow_alpha shader missing {needle}");
+        }
+        naga_validate("shadow_alpha", &alpha);
         assert!(shadow_skinned_wgsl().contains("@location(3) bones"));
         assert!(shadow_skinned_batch_wgsl().contains("@builtin(instance_index)"));
     }

@@ -148,6 +148,7 @@ fn every_canonical_shader_compiles_to_spirv() {
         ("skinned_batch.wgsl", true, VARS_SHADOW_2),
         ("skinned_batch.wgsl", false, VARS_SHADOW_2),
         ("shadow.wgsl", false, VARS_NONE),
+        ("shadow_alpha.wgsl", false, VARS_NONE),
         ("details.wgsl", true, VARS_SHADOW_2),
         ("details.wgsl", false, VARS_SHADOW_2),
         ("shadow_skinned.wgsl", false, VARS_NONE),

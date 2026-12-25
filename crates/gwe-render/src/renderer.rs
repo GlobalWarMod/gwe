@@ -1035,9 +1035,12 @@ pub struct Renderer {
     shadow_sample_layout: BindGroupLayout,
     /// Bind group layout of the shadow pass uniforms.
     shadow_pass_layout: BindGroupLayout,
-    /// Depth-only pipeline for world batches and test-scene objects.
     /// Depth-only pipeline for world batches (world vertex stride).
     shadow_world_pipeline: Pipeline,
+    /// Alpha-tested world shadow pipeline (`flora\leaf_wave`, `def_aref[_v]`):
+    /// same light transform, fragment samples the material base texture
+    /// (group 1 = `world_texture_layout`) and discards cut-out texels.
+    shadow_world_alpha_pipeline: Pipeline,
     /// Depth-only pipeline for test-scene objects (scene vertex stride).
     shadow_pipeline: Pipeline,
     /// Depth-only pipeline for per-instance skinned meshes.
@@ -1802,6 +1805,10 @@ impl Renderer {
             label: "shadow.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow.wgsl", false, VARS_NONE)?,
         })?;
+        let shadow_alpha_shader = device.create_shader(&ShaderDesc {
+            label: "shadow-alpha.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "shadow_alpha.wgsl", false, VARS_NONE)?,
+        })?;
         let shadow_skin_shader = device.create_shader(&ShaderDesc {
             label: "shadow-skinned.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_skinned.wgsl", false, VARS_NONE)?,
@@ -2193,6 +2200,51 @@ impl Renderer {
                 }],
             },
             fragment: None,
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        // Alpha-tested world shadow pass: same light transform and world
+        // vertex stride, but the fragment stage samples the material base
+        // texture (group 1 = the existing per-material bind group; only
+        // bindings 0/1 are statically used) and discards cut-out texels
+        // (`flora\leaf_wave` and other `AlphaTest` batches) so foliage casts
+        // the leaf silhouette instead of solid angular blobs.
+        let shadow_world_alpha_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-world-alpha-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone(), world_texture_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_alpha_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: shadow_alpha_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Vec::new(),
+            }),
             primitive: PrimitiveDesc {
                 topology: rhi::PrimitiveTopology::TriangleList,
                 cull: CullMode::None,
@@ -3280,6 +3332,7 @@ impl Renderer {
             shadow_pass_layout,
             shadow_pipeline,
             shadow_world_pipeline,
+            shadow_world_alpha_pipeline,
             shadow_skin_pipeline,
             shadow_skin_batch_pipeline,
             shadow_gpu,
@@ -8018,6 +8071,57 @@ impl Renderer {
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
     /// test-scene cubes, the world mesh ranges visible in this view, skinned
     /// instances and the batched skinned mesh. No fragment stage, no color.
+    /// Shadow-caster classification of a world material blend mode:
+    /// `Some(true)` = alpha-tested caster (`WorldBlendMode::AlphaTest`,
+    /// `shadow_world_alpha_pipeline`), `Some(false)` = plain opaque caster
+    /// (`shadow_world_pipeline`), `None` = not a shadow caster at all
+    /// (transparent modes: `AlphaBlend` / `Additive`).
+    fn shadow_caster_alpha_test(blend: WorldBlendMode) -> Option<bool> {
+        if blend.is_transparent() {
+            None
+        } else {
+            Some(blend == WorldBlendMode::AlphaTest)
+        }
+    }
+
+    /// Draws one world shadow-caster range of `world` with the pipeline
+    /// matching its material blend mode: transparent materials are skipped,
+    /// alpha-test materials bind their material group (base texture +
+    /// sampler) at group 1 and use the alpha-tested pipeline, everything
+    /// else uses the depth-only pipeline.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_world_shadow_range(
+        &self,
+        pe: &mut dyn RenderPassEncoder,
+        world: &WorldGpu,
+        index_start: u32,
+        index_count: u32,
+        material: u32,
+        alpha_bound: &mut Option<bool>,
+        material_bound: &mut u32,
+    ) {
+        let Some(m) = world.materials.get(material as usize) else {
+            return;
+        };
+        let Some(alpha) = Self::shadow_caster_alpha_test(m.blend) else {
+            return;
+        };
+        if *alpha_bound != Some(alpha) {
+            let pipeline = if alpha {
+                &self.shadow_world_alpha_pipeline
+            } else {
+                &self.shadow_world_pipeline
+            };
+            pe.set_pipeline(pipeline);
+            *alpha_bound = Some(alpha);
+        }
+        if alpha && material != *material_bound {
+            pe.set_bind_group(1, &m.bind_group, &[]);
+            *material_bound = material;
+        }
+        pe.draw_indexed(index_start..index_start + index_count, 0, 0..1);
+    }
+
     fn record_shadow(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, cascade: usize) {
         // Test-scene objects (cube mesh) with per-object light*model uniforms.
         if let Some(obj_bgs) = self
@@ -8045,48 +8149,47 @@ impl Renderer {
                     .get(view_index)
                     .and_then(|c| c.get(cascade))
                 {
-                    pe.set_pipeline(&self.shadow_world_pipeline);
                     pe.set_vertex_buffer(0, &world.vb, 0);
                     pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, pass_bg, &[]);
                     // Per-cascade culled caster ranges (`set_world_shadow_ranges`);
                     // without them the cascade draws the view's scene ranges.
                     // Transparent materials (alpha blend / additive) do not
-                    // cast shadows: only opaque + alpha-test geometry is drawn.
+                    // cast shadows: only opaque + alpha-test geometry is drawn;
+                    // alpha-test batches switch to the alpha-tested pipeline
+                    // with their material bind group in group 1.
                     let cascade_ranges = world
                         .shadow_ranges
                         .get(view_index)
                         .and_then(|per_view| per_view.get(cascade))
                         .and_then(|slot| slot.as_ref())
                         .or_else(|| world.view_ranges.get(view_index).and_then(|r| r.as_ref()));
-                    let opaque = |material: u32| -> bool {
-                        world
-                            .materials
-                            .get(material as usize)
-                            .is_some_and(|m| !m.blend.is_transparent())
-                    };
+                    let mut alpha_bound = None;
+                    let mut material_bound = u32::MAX;
                     match cascade_ranges {
                         Some(ranges) => {
                             for r in ranges {
-                                if !opaque(r.material) {
-                                    continue;
-                                }
-                                pe.draw_indexed(
-                                    r.index_start..r.index_start + r.index_count,
-                                    0,
-                                    0..1,
+                                self.draw_world_shadow_range(
+                                    pe,
+                                    world,
+                                    r.index_start,
+                                    r.index_count,
+                                    r.material,
+                                    &mut alpha_bound,
+                                    &mut material_bound,
                                 );
                             }
                         }
                         None => {
                             for batch in &world.batches {
-                                if !opaque(batch.material) {
-                                    continue;
-                                }
-                                pe.draw_indexed(
-                                    batch.index_start..batch.index_start + batch.index_count,
-                                    0,
-                                    0..1,
+                                self.draw_world_shadow_range(
+                                    pe,
+                                    world,
+                                    batch.index_start,
+                                    batch.index_count,
+                                    batch.material,
+                                    &mut alpha_bound,
+                                    &mut material_bound,
                                 );
                             }
                         }
@@ -8872,6 +8975,131 @@ mod tests {
         });
         assert_eq!(r.tonemap().exposure, 1.0);
         assert_eq!(render_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn shadow_caster_alpha_test_classification() {
+        use WorldBlendMode::*;
+        // Transparent modes never enter the shadow pass; opaque batches use
+        // the depth-only pipeline; only AlphaTest takes the textured path.
+        assert_eq!(Renderer::shadow_caster_alpha_test(Opaque), Some(false));
+        assert_eq!(Renderer::shadow_caster_alpha_test(AlphaTest), Some(true));
+        assert_eq!(Renderer::shadow_caster_alpha_test(AlphaBlend), None);
+        assert_eq!(Renderer::shadow_caster_alpha_test(Additive), None);
+    }
+
+    /// Horizontal quad above the test scene with two 2x2 base textures:
+    /// index 0 = opaque (`a = 255`), index 1 = fully cut out (`a = 0`).
+    fn flat_world_quad(
+        y: f32,
+        texture: u32,
+        blend: WorldBlendMode,
+    ) -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
+        let mut vertices: Vec<f32> = Vec::new();
+        for (x, z, u, v) in [
+            (-3.0f32, -3.0f32, 0.0f32, 0.0f32),
+            (3.0, -3.0, 1.0, 0.0),
+            (3.0, 3.0, 1.0, 1.0),
+            (-3.0, 3.0, 0.0, 1.0),
+        ] {
+            vertices.extend_from_slice(&[x, y, z, u, v, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        }
+        let indices = vec![0, 1, 2, 0, 2, 3];
+        let textures = vec![
+            solid_texture([230, 230, 230, 255]),
+            solid_texture([230, 230, 230, 0]),
+        ];
+        let batches = vec![MaterialBatch {
+            index_start: 0,
+            index_count: 6,
+            texture,
+            blend,
+            ..Default::default()
+        }];
+        (WorldMesh { vertices, indices }, textures, batches)
+    }
+
+    /// Alpha-test world batches (`flora\leaf_wave` etc.) must cast cut-out
+    /// shadows: the alpha-tested shadow pipeline samples the material base
+    /// texture and discards below the alpha-test cutoff. With an opaque
+    /// texture it casts the same shadow as an opaque batch; with an
+    /// all-transparent texture it casts no shadow at all.
+    #[test]
+    fn alpha_test_world_batches_cast_cutout_shadows() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let empty = render_bytes(&mut r, &device, 4);
+        let empty_stat = r.shadow_frame_stat();
+
+        // Opaque quad above the test scene: visible and casting a shadow.
+        let (mesh, textures, batches) = flat_world_quad(3.5, 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("opaque world");
+        let opaque = render_bytes(&mut r, &device, 4);
+        let opaque_stat = r.shadow_frame_stat();
+        assert_ne!(opaque, empty, "opaque quad must appear in the frame");
+        let mut darkened = 0u32;
+        for i in 0..(empty.len() / 4) {
+            let a = &empty[i * 4..i * 4 + 4];
+            let b = &opaque[i * 4..i * 4 + 4];
+            let la = 0.2126 * a[0] as f32 + 0.7152 * a[1] as f32 + 0.0722 * a[2] as f32;
+            let lb = 0.2126 * b[0] as f32 + 0.7152 * b[1] as f32 + 0.0722 * b[2] as f32;
+            if la - lb > 4.0 {
+                darkened += 1;
+            }
+        }
+        assert!(
+            darkened > 30,
+            "the opaque quad must cast a visible shadow (darkened {darkened})"
+        );
+
+        // Same quad/material as AlphaTest with a fully opaque texture: the
+        // alpha-tested shadow pipeline must cast the identical depth and the
+        // main pass must draw the identical cutout.
+        let (mesh, textures, batches) = flat_world_quad(3.5, 0, WorldBlendMode::AlphaTest);
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("alpha-test world");
+        let alpha_opaque = render_bytes(&mut r, &device, 4);
+        assert_eq!(
+            alpha_opaque, opaque,
+            "alpha-test with alpha = 1 must match the opaque quad pixel for pixel"
+        );
+        let alpha_opaque_stat = r.shadow_frame_stat();
+        assert_eq!(
+            alpha_opaque_stat.triangles, opaque_stat.triangles,
+            "alpha-test caster must process the same triangles"
+        );
+
+        // AlphaTest with an all-transparent texture: every shadow fragment is
+        // discarded (`base.a < 0.5`), so the frame equals the world-less
+        // baseline exactly (the caster is drawn but contributes no depth).
+        let (mesh, textures, batches) = flat_world_quad(3.5, 1, WorldBlendMode::AlphaTest);
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("cutout world");
+        let cutout = render_bytes(&mut r, &device, 4);
+        assert_eq!(
+            cutout, empty,
+            "all-transparent alpha-test foliage must not cast a shadow or draw"
+        );
+        let cutout_stat = r.shadow_frame_stat();
+        assert_eq!(
+            cutout_stat.triangles, opaque_stat.triangles,
+            "the cutout caster is still submitted to the alpha-tested shadow pipeline"
+        );
+        assert!(
+            empty_stat.draw_calls < cutout_stat.draw_calls,
+            "world shadow ranges add draw calls ({} vs {})",
+            empty_stat.draw_calls,
+            cutout_stat.draw_calls
+        );
     }
 
     /// Skinned meshes (legacy per-instance and batched paths) must cast
