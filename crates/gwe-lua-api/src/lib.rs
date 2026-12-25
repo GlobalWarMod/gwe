@@ -39,6 +39,7 @@
 //! | `gwe.trade.*` | traders from the configs (`list_traders`, `trader`), `price`, transactional `buy` / `sell`, `register_trader` |
 //! | `gwe.ui.*` | UI-4 bindings: declarative retained screens, callbacks, themes, hot reload ([`LuaUi`]) |
 //! | `gwe.input.*` | Input bindings: actions, current bindings, rebind/unbind/reset + `appdata/controls.ltx`, conflicts, live context, key capture ([`LuaInput`]) |
+//! | `gwe.save.*` | Save hooks + binary IO (plan 44, 44C): `on_save(writer)` / `on_load(reader)`, `slot()`, `is_loading()`, `write(name, fn)`, `read(name)`, writer/reader primitives, pure-table `table` codec ([`LuaSave`]) |
 //!
 //! Event handlers receive one table `{ name, subject, int, number, text }`
 //! (see [`GweEvent`] for the slot mapping). `class(parent)`, `Vector`,
@@ -105,6 +106,7 @@ mod event;
 mod gameplay;
 mod input;
 mod logic;
+mod save;
 mod trade;
 mod ui;
 mod world;
@@ -125,6 +127,9 @@ pub use input::{LuaInput, SharedInput};
 pub use logic::{
     AgentLogicView, LogicCommand, LogicRule, LogicShared, LogicSnapshot,
 };
+/// Save hooks + binary IO layer (`gwe.save.*`, plan 44): hook registry,
+/// writer/reader and the `Lua` section blocks ([`LuaSave`]).
+pub use save::{LoadReport, LuaSave, SaveCollection, SaveHookFailure, UnconsumedBlock};
 pub use dialogs::{
     DialogReplyInfo, DialogSnapshot, DialogStepInfo, SharedDialogs, MAX_DIALOG_ACTIONS,
     MAX_DIALOG_PREDICATES,

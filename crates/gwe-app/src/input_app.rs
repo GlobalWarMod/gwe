@@ -246,12 +246,16 @@ impl AppInput {
     }
 
     /// First-person player input of this frame, built from actions
-    /// (`MoveForward/Back/Left/Right`, `Sprint`, edge-triggered `Jump`).
+    /// (`MoveForward/Back/Left/Right`, `Sprint` run, `Sprint` + `Crouch`
+    /// sprint tier, edge-triggered `Jump`). Bindings: Shift = run (7.2 m/s),
+    /// Shift + Ctrl/C = sprint (8.5 m/s).
     pub fn player_input(&self) -> player::PlayerInput {
+        let run = self.actions.held(ActionId::Sprint);
         player::PlayerInput {
             forward: self.actions.axis(ActionId::MoveBack, ActionId::MoveForward),
             strafe: self.actions.axis(ActionId::MoveLeft, ActionId::MoveRight),
-            run: self.actions.held(ActionId::Sprint),
+            run,
+            sprint: run && self.actions.held(ActionId::Crouch),
             jump: self.actions.just_pressed(ActionId::Jump),
         }
     }
@@ -290,7 +294,15 @@ mod tests {
         assert_eq!(frame.forward, 1.0);
         assert_eq!(frame.strafe, 0.0);
         assert!(frame.run);
+        assert!(!frame.sprint);
         assert!(frame.jump);
+        // Shift + Ctrl (Crouch) adds the sprint tier.
+        input.feed(&key_event(Key::ControlLeft, true));
+        let sprint = input.player_input();
+        assert!(sprint.run && sprint.sprint);
+        input.feed(&key_event(Key::ControlLeft, false));
+        let back_to_run = input.player_input();
+        assert!(back_to_run.run && !back_to_run.sprint);
         // Jump is edge-triggered: next frame it is no longer set while the
         // key is still held.
         input.end_frame();

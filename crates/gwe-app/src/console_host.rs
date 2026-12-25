@@ -17,7 +17,8 @@
 //!   the matching cvars (`r_weather`, `r_weather_hour`, `r_cloud*`,
 //!   `r_water`, `r_water_mode`); the runtime cvar layer applies them on the
 //!   next frame.
-//! * `cutaway` — not implemented yet (the cutaway system does not exist).
+//! * `cutaway ...` — cutaway occlusion status / cvars (`cutaway*`: on/off,
+//!   mode, rays, alpha, radius, recast, budgets, all-npcs).
 //! * `net` — network session status (`NetSession::status_line`: role, peers,
 //!   RTT, packets/s, drops); without `--host` / `--connect` it reports no session.
 //! * `log` — every console output line is written to the engine log
@@ -253,6 +254,73 @@ impl AppConsoleHost<'_> {
             )),
         }
     }
+
+    fn external_cutaway(&mut self, args: &[String]) -> Result<String, String> {
+        let list = |host: &Self| {
+            format!(
+                "cutaway: on={} mode={} rays={} alpha={} radius={} recast_ms={} max_height={} targets={} points={} all_npcs={}",
+                host.get_cvar("cutaway"),
+                host.get_cvar("cutaway_mode"),
+                host.get_cvar("cutaway_rays"),
+                host.get_cvar("cutaway_alpha"),
+                host.get_cvar("cutaway_radius"),
+                host.get_cvar("cutaway_recast_ms"),
+                host.get_cvar("cutaway_max_height"),
+                host.get_cvar("cutaway_max_targets"),
+                host.get_cvar("cutaway_max_points"),
+                host.get_cvar("cutaway_all_npcs"),
+            )
+        };
+        let Some(first) = args.first() else {
+            return Ok(list(self));
+        };
+        let value_cvar = |option: &str| -> Result<&'static str, String> {
+            match option {
+                "mode" => Ok("cutaway_mode"),
+                "alpha" => Ok("cutaway_alpha"),
+                "radius" => Ok("cutaway_radius"),
+                "rays" => Ok("cutaway_rays"),
+                "recast" | "recast-ms" => Ok("cutaway_recast_ms"),
+                "max-height" => Ok("cutaway_max_height"),
+                "max-targets" => Ok("cutaway_max_targets"),
+                "max-points" => Ok("cutaway_max_points"),
+                other => Err(other.to_owned()),
+            }
+        };
+        match first.to_ascii_lowercase().as_str() {
+            "on" => self.set_cvar("cutaway", "1"),
+            "off" => self.set_cvar("cutaway", "0"),
+            "all-npcs" => {
+                let Some(flag) = args.get(1) else {
+                    return Err("usage: cutaway all-npcs <on|off>".to_owned());
+                };
+                let value = match flag.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" | "yes" => "1",
+                    "off" | "0" | "false" | "no" => "0",
+                    other => {
+                        return Err(format!(
+                            "bad cutaway all-npcs '{other}' (expected on|off)"
+                        ))
+                    }
+                };
+                self.set_cvar("cutaway_all_npcs", value)
+            }
+            option => {
+                let cvar = value_cvar(option).map_err(|_| {
+                    format!(
+                        "unknown cutaway option '{option}' (expected on|off|mode|alpha|radius|rays|recast|max-height|max-targets|max-points|all-npcs)"
+                    )
+                })?;
+                let Some(value) = args.get(1) else {
+                    return Err(format!(
+                        "usage: cutaway {} <value>",
+                        first.to_ascii_lowercase()
+                    ));
+                };
+                self.set_cvar(cvar, value)
+            }
+        }
+    }
 }
 
 impl ConsoleHost for AppConsoleHost<'_> {
@@ -276,7 +344,7 @@ impl ConsoleHost for AppConsoleHost<'_> {
             "clouds" => self.external_clouds(args),
             "water" => self.external_water(args),
             "net" => self.external_net(args),
-            "cutaway" => Err("cutaway: not implemented yet (no cutaway system in the engine)".to_owned()),
+            "cutaway" => self.external_cutaway(args),
             other => Err(format!("unknown command `{other}`")),
         })
     }
@@ -324,6 +392,8 @@ pub fn run_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
     fn external_commands_write_cvars() {
         let cvars = cvars_app::new_registry();
         let mut console = ConsoleApp::new(cvars.clone());
@@ -394,9 +464,45 @@ mod tests {
         assert_eq!(cvars_app::lock(&cvars).get_bool("r_water"), Some(false));
         console.execute_line("water", &mut host);
         assert!(last(&console).contains("water: on=0 mode=high"), "{}", last(&console));
-        // `cutaway` is recognised but not implemented yet.
+        // `cutaway`: status and cvar toggles (plan 39 phase 2).
         console.execute_line("cutaway", &mut host);
-        assert!(last(&console).contains("cutaway: not implemented yet"), "{}", last(&console));
+        assert!(
+            last(&console).contains("cutaway: on=0 mode=dither rays=both alpha=0.75 radius=1.5"),
+            "{}",
+            last(&console)
+        );
+        assert!(
+            last(&console).contains("targets=8 points=32 all_npcs=0"),
+            "{}",
+            last(&console)
+        );
+        console.execute_line("cutaway on", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_bool("cutaway"), Some(true));
+        console.execute_line("cutaway mode hide", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_enum("cutaway_mode"), Some("hide"));
+        console.execute_line("cutaway rays camera", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_enum("cutaway_rays"), Some("camera"));
+        console.execute_line("cutaway alpha 0.5", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("cutaway_alpha"), Some(0.5));
+        console.execute_line("cutaway radius 2.5", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_f32("cutaway_radius"), Some(2.5));
+        console.execute_line("cutaway recast 100", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_i32("cutaway_recast_ms"), Some(100));
+        console.execute_line("cutaway max-targets 4", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_i32("cutaway_max_targets"), Some(4));
+        console.execute_line("cutaway all-npcs on", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_bool("cutaway_all_npcs"), Some(true));
+        console.execute_line("cutaway", &mut host);
+        assert!(
+            last(&console).contains("cutaway: on=1 mode=hide rays=camera alpha=0.5 radius=2.5"),
+            "{}",
+            last(&console)
+        );
+        assert!(last(&console).contains("targets=4 points=32 all_npcs=1"), "{}", last(&console));
+        console.execute_line("cutaway bogon", &mut host);
+        assert!(last(&console).contains("unknown cutaway option"), "{}", last(&console));
+        console.execute_line("cutaway off", &mut host);
+        assert_eq!(cvars_app::lock(&cvars).get_bool("cutaway"), Some(false));
         // `lua` without a VM reports it.
         console.execute_line("lua 1+1", &mut host);
         assert!(last(&console).contains("no Lua VM is loaded"), "{}", last(&console));

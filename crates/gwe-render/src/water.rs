@@ -6,9 +6,10 @@
 //!
 //! * [`water_high_wgsl`] — the `high` water surface shader: three normal-map
 //!   scroll taps, three analytic capillary waves driven by weather wind +
-//!   rain, Schlick Fresnel (`F0 = 0.02`), roughness-damped sky reflection,
-//!   normalised Blinn-Phong sun glint, depth-based absorption / shoreline
-//!   fade / foam from the linear depth copy, distance fog;
+//!   rain, Schlick Fresnel (`F0 = 0.02`) with a faint roughness-damped sky
+//!   reflection, subtle Blinn-Phong sun glint, turbid depth absorption /
+//!   opaque murky body / shoreline fade from the linear depth copy, wind/rain
+//!   foam (no shoreline foam ring), distance fog;
 //! * [`water_depth_copy_wgsl`] — the cheap full-screen pass that converts
 //!   the scene `Depth32Float` into linear view depth in an `R32Float` copy
 //!   (depth cannot be sampled while it is a pass attachment).
@@ -136,8 +137,9 @@ pub fn fresnel_schlick(cos_theta: f32, f0: f32) -> f32 {
 }
 
 /// RGB absorption per metre of the water column (red is absorbed fastest:
-/// shallow water looks turquoise, deep water dark blue-green).
-pub const WATER_ABSORPTION_RGB: [f32; 3] = [0.55, 0.16, 0.11];
+/// shallow water looks turquoise, deep water dark blue-green). Matches the
+/// `absorb` vector of `water_high.wgsl` (strong turbid absorption).
+pub const WATER_ABSORPTION_RGB: [f32; 3] = [1.35, 0.55, 0.40];
 
 /// Exponential transmittance `exp(-thickness * absorption * scale)`.
 pub fn water_transmittance(thickness_m: f32, absorb_scale: f32) -> [f32; 3] {
@@ -151,17 +153,18 @@ pub fn water_transmittance(thickness_m: f32, absorb_scale: f32) -> [f32; 3] {
 }
 
 /// Body opacity from the water column thickness: transparent at the shore,
-/// opaque from a few metres of depth (`1 - exp(-0.55 * thickness)`).
+/// opaque from a few metres of depth (`1 - exp(-1.15 * thickness)`), matching
+/// `depth_t` of `water_high.wgsl`.
 pub fn water_depth_opacity(thickness_m: f32) -> f32 {
     let t = finite_or(thickness_m, 0.0).max(0.0);
-    (1.0 - (-t * 0.55).exp()).clamp(0.0, 1.0)
+    (1.0 - (-t * 1.15).exp()).clamp(0.0, 1.0)
 }
 
-/// Shoreline alpha fade: `0` where the water meets geometry, `1` from 9 cm
-/// of thickness on.
+/// Shoreline alpha fade: `0` where the water meets geometry, `1` from 8 cm
+/// of thickness on (`smoothstep(0, 0.08, thickness)` in `water_high.wgsl`).
 pub fn water_shoreline_fade(thickness_m: f32) -> f32 {
     let t = finite_or(thickness_m, 0.0).max(0.0);
-    let x = (t / 0.09).clamp(0.0, 1.0);
+    let x = (t / 0.08).clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
 /// Water v2 `high` surface shader (`water_high.wgsl`): three normal-map
@@ -241,18 +244,29 @@ mod tests {
                 "fn capillary_gradient(",
                 "cos(dot(d0, p) * 4.833 + t * 6.88)",
                 "let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);",
-                "let refl_weight = clamp(fresnel * (1.0 - 0.55 * roughness), 0.0, 1.0);",
-                "let shininess = mix(900.0, 40.0, roughness);",
+                "let refl_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);",
+                "let refl = water_sky(rs) * 0.72;",
+                "let shininess = mix(1400.0, 70.0, roughness);",
                 "let sun_spec = env.sun_color.rgb",
-                "let depth_t = clamp(1.0 - exp(-thickness * 0.55 * absorb_scale), 0.0, 1.0);",
+                "let depth_t = clamp(1.0 - exp(-thickness * 1.15 * absorb_scale), 0.0, 1.0);",
+                "let absorb = vec3<f32>(1.35, 0.55, 0.40) * absorb_scale;",
                 "let trans = exp(-thickness * absorb);",
-                "let shore = smoothstep(0.0, 0.09, thickness);",
-                "let shore_foam =",
-                "let crest_foam =",
+                "let murk = surf_light * vec3<f32>(0.11, 0.135, 0.085) * (0.35 + 0.65 * depth_t);",
+                "let shore = smoothstep(0.0, 0.08, thickness);",
+                "let crest_foam = smoothstep(0.78, 0.97, foam_noise) * (0.45 + 0.55 * foam_detail);",
+                "let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);",
                 "return vec4<f32>(finish_color(color, env), clamp(alpha * clear * clear, 0.0, 1.0));",
             ] {
                 assert!(src.contains(needle), "water high shader missing {needle}");
             }
+        }
+        // No thin bright shoreline foam band (`shore_foam`) — it read as a
+        // line artifact along the bank while wading.
+        for src in [water_high_wgsl(true), water_high_wgsl(false)] {
+            assert!(
+                !src.contains("shore_foam"),
+                "shoreline foam ring came back (line artifact while wading)"
+            );
         }
         // Legacy mode tone maps in the shader, HDR mode leaves it to Composite.
         assert!(water_high_wgsl(false).contains("return tonemap_color(c, env);"));
@@ -302,18 +316,18 @@ mod tests {
 
     #[test]
     fn depth_absorption_and_shore_fade() {
-        // Shallow: nearly transparent, deep: opaque.
+        // Shallow: mostly transparent, deep: opaque (matches shader 1.15/m).
         assert!(water_depth_opacity(0.0) == 0.0);
-        assert!(water_depth_opacity(0.2) < 0.2);
-        assert!(water_depth_opacity(5.0) > 0.9);
+        assert!(water_depth_opacity(0.2) < 0.3);
+        assert!(water_depth_opacity(5.0) > 0.99);
         assert!((water_depth_opacity(100.0) - 1.0).abs() < 1e-6);
         assert_eq!(water_shoreline_fade(0.0), 0.0);
-        assert!((water_shoreline_fade(0.09) - 1.0).abs() < 1e-6);
-        assert!(water_shoreline_fade(0.045) > 0.0 && water_shoreline_fade(0.045) < 1.0);
+        assert!((water_shoreline_fade(0.08) - 1.0).abs() < 1e-6);
+        assert!(water_shoreline_fade(0.04) > 0.0 && water_shoreline_fade(0.04) < 1.0);
         // Red is absorbed fastest: turquoise shallow water, blue-green deep.
         let t = water_transmittance(3.0, 1.0);
         assert!(t[0] < t[1] && t[1] < t[2], "transmittance {t:?}");
-        assert!(t[0] < 0.2 && t[2] > 0.7);
+        assert!(t[0] < 0.05 && t[2] > 0.25, "turbid water: {t:?}");
         // water_intensity scales the absorption.
         let weak = water_transmittance(1.0, 0.1);
         let strong = water_transmittance(1.0, 1.0);

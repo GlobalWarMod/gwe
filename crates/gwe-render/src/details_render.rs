@@ -3,8 +3,8 @@
 //! One draw call per detail model: the model's static local geometry lives in
 //! one combined vertex/index buffer ([`DetailMesh`], 20 B/vertex: `pos(3f)
 //! uv(2f)`), the per-view instance stream in a grow-as-needed buffer of
-//! 32-byte instances ([`DetailInstanceGpu`]: world base position, scale, yaw,
-//! slot hemi / sun light, wind wave flags). The shader is
+//! 40-byte instances ([`DetailInstanceGpu`]: world base position, scale, yaw,
+//! slot hemi / sun light, wind wave flags, CPU trample bend `(x, z)`). The shader is
 //! `gwe/shaders/gwe/details.wgsl` (see [`crate::shaders::details_wgsl_for`]).
 //!
 //! Bind groups: 0 = per-view `WorldUniform` (`view_proj`, identity `model`,
@@ -34,10 +34,11 @@ use crate::world::WorldTexture;
 pub const DETAIL_VERTEX_STRIDE: u32 = 20;
 /// Floats per detail model vertex.
 pub const DETAIL_VERTEX_FLOATS: usize = 5;
-/// Stride of one detail instance (`pos(3f) scale yaw hemi sun wave`), bytes.
-pub const DETAIL_INSTANCE_STRIDE: u32 = 32;
+/// Stride of one detail instance (`pos(3f) scale yaw hemi sun wave bend(2f)`),
+/// bytes.
+pub const DETAIL_INSTANCE_STRIDE: u32 = 40;
 /// Floats per detail instance.
-pub const DETAIL_INSTANCE_FLOATS: usize = 8;
+pub const DETAIL_INSTANCE_FLOATS: usize = 10;
 /// Maximum number of detail models in one uploaded [`DetailMesh`] (X-Ray
 /// stores 6-bit model ids, 0x3F = empty).
 pub const DETAIL_MAX_MODELS: usize = 63;
@@ -150,7 +151,7 @@ impl DetailMesh {
     }
 }
 
-/// One detail instance as uploaded to the vertex shader (32 bytes).
+/// One detail instance as uploaded to the vertex shader (40 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DetailInstanceGpu {
@@ -166,6 +167,10 @@ pub struct DetailInstanceGpu {
     pub sun: f32,
     /// Wind flags: `0` = still (`DO_NO_WAVING`), `1` = wave 1, `2` = wave 2.
     pub wave: f32,
+    /// CPU trample bend (XZ direction × press amount, `[0, 0]` = upright):
+    /// the detail vertex shader bends the stalk away from the footprint by
+    /// `length(bend) * 1.15` rad (see `crates/gwe-app/src/trample.rs`).
+    pub bend: [f32; 2],
 }
 
 /// One indexed instanced draw of a view: `instance_count` instances starting
@@ -368,6 +373,11 @@ impl DetailsRender {
                                 location: 7,
                                 offset: 28,
                                 format: VertexFormat::Float32,
+                            },
+                            VertexAttribute {
+                                location: 8,
+                                offset: 32,
+                                format: VertexFormat::Float32x2,
                             },
                         ],
                     },
@@ -702,8 +712,8 @@ mod tests {
     }
 
     #[test]
-    fn instance_layout_is_32_bytes() {
-        assert_eq!(std::mem::size_of::<DetailInstanceGpu>(), 32);
+    fn instance_layout_is_40_bytes() {
+        assert_eq!(std::mem::size_of::<DetailInstanceGpu>(), 40);
         assert_eq!(std::mem::size_of::<DetailInstanceGpu>(), DETAIL_INSTANCE_STRIDE as usize);
         assert_eq!(DETAIL_INSTANCE_FLOATS * 4, DETAIL_INSTANCE_STRIDE as usize);
         assert_eq!(DETAIL_VERTEX_FLOATS * 4, DETAIL_VERTEX_STRIDE as usize);
@@ -714,13 +724,19 @@ mod tests {
             hemi: 0.5,
             sun: 1.0,
             wave: 2.0,
+            bend: [0.25, -0.5],
         };
         let bytes = bytemuck::bytes_of(&inst);
-        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes.len(), 40);
+        // The 32-byte prefix is unchanged; `bend` sits at offset 32.
         assert_eq!(&bytes[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[12..16], &0.5f32.to_le_bytes());
         assert_eq!(&bytes[16..20], &0.25f32.to_le_bytes());
         assert_eq!(&bytes[28..32], &2.0f32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[36..40], &(-0.5f32).to_le_bytes());
+        // Default bend is zero (no trample).
+        assert_eq!(DetailInstanceGpu::default().bend, [0.0, 0.0]);
     }
 
     #[test]

@@ -668,6 +668,12 @@ impl NpcSystem {
         self.actors.len()
     }
 
+    /// World positions (feet) of the decorative actors, for the grass
+    /// trample field (`crate::details::DetailsSystem::add_actor_trampler`).
+    pub fn actor_positions(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.actors.iter().map(|a| a.pos)
+    }
+
     pub fn idle_clip_name(&self) -> &str {
         self.library().clip_name(AnimState::Idle)
     }

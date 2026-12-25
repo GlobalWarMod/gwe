@@ -1,4 +1,4 @@
-# Сеть GWE: сессия хост/клиент (волна 21C, D27)
+# Сеть GWE: сессия хост/клиент (волна 21C, D27) и репликация объектов (волна 22A)
 
 Документ описывает сетевой слой приложения `gwe-app` волны 21C: `crates/gwe-app/src/net_app.rs`
 (`NetSession`, `NetConfig`, `LevelIdentity`, `level_fingerprint`), флаги CLI `--host` /
@@ -18,9 +18,11 @@
   `level.geom` / `level.cform` / конфигов, имя игрока), ждёт `ServerWelcome` или `ServerReject`
   (повтор `ClientHello` каждые 500 мс до 10 с), при отказе/таймауте/потере хоста завершает работу
   с понятной ошибкой и ненулевым кодом выхода.
-- Мир пока **не репликуется** (это волна 22): сессия = handshake + join/leave + heartbeat +
-  статус. `--host`/`--connect` не меняют симуляцию, рендер и бюджеты кадра; без этих флагов
-  сессия не создаётся вовсе.
+- С волны 22A (раздел 9) хост репликует объекты мира (NPC/сущности) клиентам: `SnapshotDelta`
+  с масштабируемыми полями, спавн/деспавн, interest-set и подтверждениями базового тика;
+  рукопожатие/пинг/консольная команда `net`/флаги 21C не изменились (`PROTOCOL_VERSION` = 2).
+- Без флагов `--host`/`--connect` сессия не создаётся; без подключённых клиентов хост не
+  собирает и не рассылает снапшоты (нулевые накладные расходы в одиночной игре).
 
 ## 2. Флаги CLI
 
@@ -104,8 +106,8 @@ net: client 'Client' joined (peer 1)
 net: connected (host 'Host', peer 1, RTT 0.08 ms, max clients 4, level 'factory', server tick 42)
 net: client 'Client' left (peer 1, client quit)
 net: rejected client 'Client' (peer 1): level mismatch: client 'labx8', server 'factory' [LevelMismatch]
-net: status host (listening) | peers 1/4 | rtt 0.07 ms | pps tx 2.0 rx 2.0 | drops 0 | bytes tx ... rx ... | level 'factory'
-net: status client (connected) | peers 1/1 | rtt 0.07 ms | pps tx 2.0 rx 2.0 | drops 0 | bytes tx ... rx ... | level 'factory'
+net: status host (listening) | peers 1/4 | rtt 0.07 ms | pps tx 2.0 rx 2.0 | drops 0 | bytes tx ... rx ... | level 'factory' | objs 200
+net: status client (connected) | peers 1/1 | rtt 0.07 ms | pps tx 2.0 rx 2.0 | drops 0 | bytes tx ... rx ... | level 'factory' | objs 200
 net: listening stopped
 net: disconnected
 ```
@@ -126,7 +128,8 @@ net: disconnected by host: host shutting down
   пакеты/с (tx/rx по дельте счётчиков транспорта), `drops` и байты.
 - Консольная команда `net` (`net.status` не отдельная команда: `net` выводит ту же строку
   статуса; без сессии — `net: no session (start with --host or --connect)`). Работает в окне
-  и в `--exec "net"`.
+  и в `--exec "net"`. Поле `objs N` — число реплицируемых объектов (на хосте — объектов в
+  последнем опубликованном снапшоте, на клиенте — объектов в реплике).
 - Клиент без хоста: транспорт 21B ретраит `Connect` и через 5 с (`timeout_ms`) сообщает
   `connect failed: no response from <addr> (timeout)`. Автоматического переподключения после
   отказа/разрыва нет (сессия завершается; перезапуск — новой сессией).
@@ -198,3 +201,206 @@ net: disconnected by host: host shutting down
 - Отпечаток читает `level.geom` + `level.cform` + `level.ltx` + `configs/system.ltx` при старте
   сессии: на `factory` это ~190 МБ чтения (~0.2–0.4 с в release); без `--test-scene`.
 - Смена `net_port`/`net_max_clients` в рантайме не перезапускает сессию (только старт/рестарт).
+
+## 9. Репликация объектов (волна 22A, D26/D27)
+
+Репликация построена поверх сессии 21C и транспорта 21B; рукопожатие, ping/pong, консольная
+команда `net` и флаги `--host`/`--connect`/`--port`/`--max-clients`/`--name` не изменились.
+`PROTOCOL_VERSION` поднят с 1 до 2: клиент 21C (protocol 1) получает `ServerReject`
+`ProtocolVersion` от нового хоста, как и раньше при несовпадении версий.
+
+### 9.1. Слои и файлы
+
+| слой | файл | содержимое |
+|---|---|---|
+| контракт | `crates/gwe-net/src/replication.rs` | `SpawnRecord`, `SnapshotAck`, `diff_mask`, `InterestSet`/`InterestConfig`/`InterestDiff` |
+| контракт | `crates/gwe-net/src/delta.rs` | `SnapshotDelta::{spawns, despawns}`, применение жизненного цикла в `DeltaReplica::apply` |
+| контракт | `crates/gwe-net/src/messages.rs` | `NetMessage::SnapshotAck` (tag 11), `NetMessage::Delta` (tag 7) с жизненным циклом |
+| реестр | `crates/gwe-world/src/replication.rs` | `ReplicationRegistry` — `ObjectId ↔ EntityId`, вид (`kind`), спавн/деспавн, детерминированный порядок |
+| приложение | `crates/gwe-app/src/net_app/replication.rs` | `HostReplication`, `ClientReplication`, `ReplicationConfig`, `ReplicatedObject`, `objects_from_sim` |
+| приложение | `crates/gwe-app/src/net_app.rs` | интеграция в `NetSession`: `replicate_tick`, `replicate_world_sim`, `replicated_*`, `SnapshotAck`/`SnapshotRequest` |
+| приложение | `crates/gwe-app/src/main.rs` | вызов `replicate_world_sim` после тика симуляции (headless — каждый кадр, окно — после `sim.advance`) |
+
+### 9.2. Реестр объектов и идентификаторы
+
+- `ObjectId` — `u32` из `gwe-core` (`0`/`0xFFFF`/`0xFFFF_FFFF` недопустимы; `1..=0xFFFE` —
+  legacy X-Ray; `0x1_0000..=0xFFFF_FFFE` — динамические).
+- `ReplicationRegistry` (обёртка `ObjectTable`) хранит `ObjectId ↔ EntityId`, `kind` (вид
+  сущности для клиента) и очереди `pending_spawns`/`pending_despawns`; ids назначает только
+  хост (`register_dynamic` — монотонный счётчик без переиспользования; `register_legacy` — для
+  объектов из `all.spawn`/`level.spawn` с ремапом коллизий). Клиент ids не придумывает.
+- Детерминизм: `HostReplication::replicate` сортирует объекты по `key` (на симуляции —
+  индекс агента), поэтому новые объекты регистрируются в порядке возрастания ключа, а все
+  списки (`spawns`, `despawns`, `objects`, `object_ids`) идут по возрастанию `ObjectId`.
+  Точка наблюдения (тик) на идентификаторы не влияет: первый же опубликованный снапшот
+  нумерует агентов `0x1_0000, 0x1_0001, ...` в порядке индексов. Точка `tick = 0`
+  зарезервирована как признак полного снапшота (`base_tick == 0`), тик публикации всегда
+  `>= 1` (`replicate` поднимает нулевой тик до 1).
+
+### 9.3. Сообщения и снапшоты
+
+| tag | сообщение | направление | канал | назначение |
+|---|---|---|---|---|
+| 7 | `Delta(SnapshotDelta)` | хост → клиент | `ReliableUnordered` для полного, `Unreliable` для дельты | состояние объектов |
+| 8 | `SnapshotRequest { tick }` | клиент → хост | `ReliableUnordered` | «потерял базу, пришли полный снапшот» |
+| 11 | `SnapshotAck { tick }` | клиент → хост | `Unreliable` | применённый тик снапшота (база следующей дельты) |
+
+`SnapshotDelta` расширен записями жизненного цикла (в том же пакете, поэтому пакет атомарен
+относительно базового тика):
+
+- `spawns: Vec<SpawnRecord>` — `object_id` (varint), `kind` (`u16` LE), полное состояние
+  объекта (маска `NetFieldMask::ALL` + поля). При `header.base_tick == 0` это **полный
+  снапшот**: реплика клиента заменяется целиком (все объекты interest-set клиента).
+- `despawns: Vec<u32>` — id, исчезнувшие с базового тика (вышли из interest-set или удалены
+  на хосте).
+- `objects: Vec<ObjectDelta>` — маски полей для объектов, присутствующих и в базе, и сейчас.
+
+Порядок кодирования: `tick`, `header` (`base_tick`, `acked_tick`, `ack_bits`), `objects`,
+`spawns`, `despawns`. Лимиты декодера: 4096 записей `objects`/`spawns`/`despawns` на дельту,
+512 Б на запись объекта; зарезервированные id отвергаются (`InvalidObjectId`).
+
+Маски полей (`NetFieldMask`, байт-маска, порядок записи фиксирован):
+`POSITION` (бит 0), `ROTATION` (1), `VELOCITY` (2), `ANIMATION` (3), `HP` (4), `FLAGS` (5).
+`diff_mask(base, next)` вычисляется в точности кодека: позиция сравнивается в fixed-point
+`1/128 м`, углы — в шагах `u16` на оборот, фаза анимации — в `u16` на `0..=1`, HP — в
+`0.1 HP`; скорость сравнивается побитово (`f32`), `anim_clip`/`flags` — точно. Поэтому объект
+без изменений и шум меньше шага квантования не отправляются вовсе (пустой снапшот не шлётся),
+а повторное кодирование принятой дельты даёт те же байты.
+
+Точность квантования (битовые ширины):
+
+| поле | представление | байт | макс. ошибка |
+|---|---|---|---|
+| позиция (3 оси) | zigzag varint, fixed-point 1/128 м, ±1024 м | 1–9 | 3.9 мм (полшага) |
+| yaw / pitch | `u16` LE, полный оборот = 65 536 шагов | 2 + 2 | 4.79e-5 рад (~0.0027°) |
+| скорость (3 оси) | сырой `f32` LE (бит-в-бит) | 12 | 0 |
+| `anim_clip` + фаза | `u16` LE + `u16` LE (0..=1, 65 535 шагов) | 2 + 2 | фаза ≤ 1.5e-5 |
+| `hp` | varint `u32` в 0.1 HP, насыщение 6553.5 | 1–3 | 0.05 HP |
+| `flags` | varint `u32` | 1–5 | 0 |
+
+Запись полного объекта (`ALL`) ≤ 38 Б; типичная дельта движущегося NPC (`POSITION |
+ANIMATION`) ≈ 17–19 Б с учётом id/маски/длины.
+
+### 9.4. Базовый тик, подтверждения и ресинк
+
+- Хост хранит кольцо последних `history` (по умолчанию 64 ≈ 3.2 с при 20 Гц) опубликованных
+  снапшотов и для каждого клиента: `acked_tick`, множество известных ему id (`acked_ids`),
+  историю отправленных (неподтверждённых) снапшотов (до 32).
+- Дельта для клиента всегда строится от **подтверждённой** им базы (`acked_tick`), а не от
+  предыдущего отправленного пакета:
+  - потеря пакета: клиент остаётся на старом тике, следующий снапшот считается от той же базы
+    и несёт накопленные изменения (без ресинка);
+  - переупорядочивание/дубликат: клиент отбрасывает пакеты с `tick <= replica.tick`, а при
+    несовпадении `base_tick` с его тиком повторяет `SnapshotAck` своего тика (хост
+    перебазируется) — ресинк не требуется;
+  - потерянный `SnapshotAck`: клиент повторяет ack при каждом несовпадении базы; хост
+    сдвигает базу, когда ack придёт (или при получении `SnapshotAck` на свой тик);
+  - полный снапшот (`base_tick == 0`) отправляется при join, по `SnapshotRequest`
+    (`HasFull=false`), а также автоматически, если подтверждённый тик клиента выпал из
+    кольца истории;
+  - полный снапшот идёт по `ReliableUnordered` (повторяется транспортом, пока не доставлен),
+    дельты — по `Unreliable`; клиент игнорирует устаревшие полные снапшоты (`tick <= tick
+    реплики`), поэтому порядок каналов не важен.
+- `SnapshotRequest` имеет rate-limit: один запрос на попытку ресинка до применения полного
+  снапшота.
+
+### 9.5. Interest-set и фильтр секторов
+
+- У каждого клиента свой `InterestSet` (`gwe_net::InterestSet`): центр — позиция наблюдателя
+  (`NetSession::set_client_viewer(peer, [x, y, z])`, по умолчанию `[0, 0, 0]`), радиус входа
+  250 м и гистерезис 25 м (`InterestConfig::default()`): объект входит при расстоянии
+  `<= radius` и выходит только при `> radius + hysteresis`; расстояние трёхмерное.
+- Опционально включается фильтр секторов (`ReplicationConfig::with_sectors(true)` +
+  `NetSession::set_client_visible_sectors(peer, Some(vec![...]))`): объект проходит, если его
+  `ReplicatedObject::sector` (`Option<u32>`, заполняется из
+  `SectorGraph::sector_at(position)`) входит в видимые сектора клиента; объекты без сектора
+  (как и в портальном куллинге) сохраняются консервативно. `None` или `use_sectors = false`
+  отключают фильтр (только радиус).
+- Объекты, вышедшие из interest-set, получают `despawn`; повторный вход — `spawn` с полным
+  состоянием. Если видимых объектов больше 4096 (`MAX_SPAWNS`), список обрезается по
+  возрастанию id (ограничение протокола).
+
+### 9.6. Интеграция в `NetSession` и главный цикл
+
+- Хост: `replicate_world_sim(&WorldSim)` вызывается из `main.rs` после тика симуляции
+  (headless — после `rt.tick_once()`, окно — после `rt.advance(dt)`), публикует не чаще 20 Гц
+  (`ReplicationConfig::snapshot_hz`, по умолчанию 20; между публикациями — мгновенный выход,
+  при 0 клиентов — выход без сбора объектов). `replicate_tick(tick, &[ReplicatedObject])` —
+  ручная публикация без таймера (тесты/бенчмарки).
+- `objects_from_sim(&WorldSim)`: один объект `KIND_NPC = 1` на агента (`key` = индекс агента);
+  позиция/скорость — из ECS-компонентов, `yaw` — направление горизонтальной скорости, `pitch=0`,
+  `anim_clip`: 0 — стоит, 1 — идёт (< 4 м/с), 2 — бежит, `anim_phase =
+  fract((x + z) * 0.125)`, `hp` — `agent_hp`, `flags`: бит 0 `FLAG_ALIVE`, бит 1 `FLAG_MOVING`,
+  биты 8+ — команда (`agent_team`).
+- Клиент: `handle_client_data` применяет `NetMessage::Delta` к `ClientReplication`
+  (`DeltaReplica` + виды объектов), отправляет `SnapshotAck` (Unreliable) после каждого
+  применённого снапшота и `SnapshotRequest` (ReliableUnordered) при отсутствии базы.
+  Доступ к реплике: `NetSession::replicated_count()`, `replicated_object(id)`,
+  `replicated_objects()`, `replicated_tick()`, `client_replication_stats()`,
+  `host_replication_stats()`.
+- Хост: `handle_host_data` обрабатывает `SnapshotAck` (сдвиг базы) и `SnapshotRequest`
+  (принудительный полный снапшот); join/leave клиента создают/удаляют его состояние.
+- Строка статуса `net: status ...` дополнена `| objs N` (хост — объектов в последнем
+  снапшоте, клиент — объектов в реплике).
+
+### 9.7. Флаги, cvar'ы и конфигурация
+
+Новых CLI-флагов и cvar'ов нет (флаги 21C не менялись). Настройки репликации —
+`ReplicationConfig` (константы по умолчанию): `snapshot_hz = 20`,
+`history = 64` снапшота, `interest = InterestConfig { radius: 250 м, hysteresis: 25 м,
+use_sectors: false }`; в коде доступны `NetSession::start_with_replication`,
+`NetSession::host_with_replication`, `NetSession::client_with_replication`,
+`NetSession::replication_config()`. Протокол несовместим с 21C (version 2).
+
+### 9.8. Тесты и замеры
+
+- `cargo test -p gwe-net --lib`: 69 тестов (в т.ч. `replication::tests`: roundtrip
+  `SpawnRecord`/`SnapshotAck` через конверт, отклонение зарезервированных id/масок,
+  `diff_mask` на квантованных состояниях и по полям, интерес с гистерезисом, независимость от
+  порядка кандидатов/NaN, фильтр секторов и его выключение), doctest 1.
+- `cargo test -p gwe-net-udp`: 39 юнит-тестов + 35 интеграционных + doctest 1 — зелёные
+  (транспорт 21B не менялся).
+- `cargo test -p gwe-world --lib`: 50 тестов (в т.ч. `replication::tests`: детерминизм ids и
+  независимость от тика, неубывание/непереиспользование ids, legacy-коллизии, сортировка
+  lifecycle-очередей и отмена необъявленного spawn, очистка/счётчик).
+- `cargo test -p gwe-app --bin gwe`: 264 passed, 2 ignored (включая `net_app::tests` 21C —
+  handshake/join/leave/ping/отказы/таймауты — и `net_app::replication::tests`: полный
+  снапшот + ack-база + пропуск пустых, потеря дельты и потерянный ack, ресинк по
+  `SnapshotRequest` и вытеснение базы из кольца, interest-set с гистерезисом и секторами,
+  точность квантования и бит-в-бит перекодирование, детерминированные host-id и despawn при
+  удалении, 200 агентов, два loopback-теста на реальном UDP-транспорте).
+- Замер (`loopback_two_clients_200_npcs_bandwidth_and_cpu`, 2 клиента на 127.0.0.1, 200 NPC
+  движутся, 30 публикаций с шагом 50 мс = 20 Гц за 1.50 с, test-профиль opt-level 1/2):
+  - трафик на клиента: **43.6 КБ/с** (67 023 Б за 1.50 с; 99 датаграмм на клиента ≈ 66
+    датаграмм/с; полный снапшот 1 на клиента + 29 дельт; всего tx 134 046 Б на двоих);
+  - CPU хоста на репликацию: **~290–330 мкс на публикацию** (≈ 97–111 мкс на тик симуляции
+    60 Гц) — сбор 200 объектов, interest, diff_mask, кодирование и постановка в транспорт;
+  - записи: 400 spawn-записей (2×200 полный снапшот), 11 600 изменённых записей (58 дельт ×
+    200 объектов), 60 отправленных снапшотов (full 2, дельт 58).
+  - Сходимость: оба клиента получили все 200 объектов, ошибка позиции ≤ 3.9 мм + 0.01 м
+    (проверено по всем объектам).
+
+### 9.9. Ограничения волны 22A
+
+- Позиция наблюдателя для interest-set на хосте пока задаётся только через
+  `set_client_viewer` (по умолчанию `[0, 0, 0]`); серверных позиций игроков ещё нет — их
+  подключит волна 22B (ввод/предсказание игрока).
+- Фильтр секторов реализован и покрыт тестами, но в главном цикле `sector`/видимые сектора
+  пока не заполняются из `SectorGraph`/портального куллера (объекты идут с `sector = None`,
+  `use_sectors = false`).
+- Клиентская реплика доступна через API `NetSession::replicated_*`, но рендер/`sim_view` её
+  ещё не рисуют (отображение чужих NPC/игроков — волна 22B).
+- Полный снапшот повторяется каждую публикацию, пока клиент не подтвердит тик (при RTT
+  > 50 мс возможны 2–3 полных снапшота подряд); на 200 объектах это ~7–8 КБ на снапшот.
+- Дельта шлёт `POSITION | ANIMATION` на каждый движущийся объект (без прореживания и
+  приоритизации); приоритизация/бюджеты — волна 23B. Лимит 4096 объектов на клиента
+  (`MAX_SPAWNS`), больше — детерминированная обрезка по возрастанию id.
+- `SnapshotAck`/дельты идут по `Unreliable`: при экстремальных потерях (близких к 100 %)
+  клиент не получит состояние до восстановления канала; полный снапшот (ReliableUnordered)
+  доставляется, пока жив пир.
+- Замеры сняты в test-профиле; release-прогон `gwe.exe` (2 процесса на localhost) в этой
+  волне не выполнялся (параллельные правки других агентов в `player.rs` временно ломали
+  сборку `gwe-app`); в 21C release-прогоны уже проверяли нулевые накладные расходы без сети.
+- Хост не хранит per-client состояние между реконнектами: переподключившийся пир получает
+  новый `PeerId` и полный снапшот с теми же `ObjectId` (ids не переиспользуются в рамках
+  сессии хоста).

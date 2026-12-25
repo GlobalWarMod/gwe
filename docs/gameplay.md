@@ -20,8 +20,14 @@ CVar'ы и флаги консоли — [console.md](console.md), рендер 
 **Фиксированный шаг 60 Гц.** `SimConfig { hz: 60 }` (умолчание `SimConfig::default`,
 `sim.rs:380-410`), `dt = 1/hz`. В `WorldSim::new` (`sim.rs:1018`) строится:
 
-1. чтение/парсинг `levels/<level>/level.cform` → статический trimesh-коллайдер
-   (`BodyDesc::static_body(ColliderShape::trimesh(..))`, `sim.rs:1144`);
+1. чтение/парсинг `levels/<level>/level.cform` → классификация листвы
+   (`gwe_assets_xray::classify_cform`: материалы `materials\bush` / `materials\bush_sux`
+   из `gamemtl.xr`, при его отсутствии fallback-id 37/95 с геометрической проверкой) →
+   статический trimesh-коллайдер только из solid-граней
+   (`BodyDesc::static_body(ColliderShape::trimesh(..))`, `sim.rs:1144`), а карточки
+  кустов/листвы остаются в `FoliageField` (`sim.rs:836-839`, `WorldSim::foliage`) для
+  замедления игрока (см. [player.md](player.md), §6) без блокировки движения; вода
+  уровня — в `LevelAssets.water` (`WaterField`) для замедления при броде (§7);
 2. выборка проходимых точек и спавн `agents` капсул
    (`CharacterControllerDesc::human(pos)`, `max_step_height = 0.35`,
    `snap_to_ground = 0.25`, `mode = ControllerMode::Fast`, `sim.rs:1295-1298`;
@@ -391,9 +397,14 @@ MIT, prebuilt `Jolt.lib`). Реализованы тела/формы (вклю�
 `lock_rotations`/`lock_translations`.
 
 **Уровень и гравитация в `--sim`.** `level.cform` → trimesh-коллайдер статического
-тела; ECS-мир — источник правды, физика только двигает капсулы. Гравитация мира
+тела из solid-граней (кусты/листва по `gamemtl.xr` исключены и лежат в
+`WorldSim::foliage`; на factory это 28 223 грани, solid — 2 746 316 треугольников);
+ECS-мир — источник правды, физика только двигает капсулы. Гравитация мира
 симуляции 9.81 м/с²; игрок в общем мире (`--play --sim`) масштабирует её до
-X-Ray-значения 19.62 м/с² через `gravity_scale` (см. [player.md](player.md)).
+X-Ray-значения 19.62 м/с² через `gravity_scale` и получает клон `foliage` и воды
+(`LevelAssets.water` → `WaterField`, water-батчи `effects\water`): проходит сквозь
+кусты с замедлением до 80 %, в воде замедляется до 72 % (глубже 0.9 м, см.
+[player.md](player.md), §6–§7), стволы (`tree_trunk`) остаются твёрдыми.
 
 ## 12. Ограничения (сводно)
 

@@ -28,6 +28,7 @@ use crate::scene::{
     OFFSCREEN_COLOR_FORMAT, VERTEX_STRIDE,
 };
 use crate::environment::Environment;
+use crate::cutaway::{CutawaySettings, CutPoint, CUTAWAY_UNIFORM_BYTES};
 use crate::clouds::{
     pack_cloud_uniform, CloudMode, CloudProfile, CloudSettings, CloudWeather, CLOUD_UNIFORM_BYTES,
 };
@@ -1044,6 +1045,12 @@ pub struct Renderer {
     quad_pipelines: HashMap<Format, Pipeline>,
     /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
     env_buffer: Buffer,
+    /// Cutaway occlusion (plan 39, `cutaway.rs`): CPU settings (default
+    /// disabled), the cut spheres and the shared 544-byte `CutawayUniform`
+    /// buffer bound as group 1 binding 8 of every world material.
+    cutaway: CutawaySettings,
+    cutaway_points: Vec<CutPoint>,
+    cutaway_uniform: Buffer,
     environment: Environment,
     /// Base environment (level / default) the weather fog is layered on; kept
     /// separately so re-applying the weather never inherits its previous fog.
@@ -1583,6 +1590,15 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2D,
                 },
+                // Cutaway occlusion uniform (plan 39): shared by every world
+                // material (`cutaway.wgsl`, group 1 binding 8) so the cut
+                // needs no per-draw bind group; the depth-only shadow shaders
+                // never declare it.
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -1844,6 +1860,14 @@ impl Renderer {
                 &TonemapSettings::default(),
             )),
         );
+        // Cutaway occlusion uniform (plan 39, `cutaway.rs`): 544 bytes,
+        // zeroed = disabled (count 0); rewritten per frame in `prepare_cutaway`.
+        let cutaway_uniform = device.create_buffer(&BufferDesc::new(
+            "cutaway-uniform",
+            CUTAWAY_UNIFORM_BYTES,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(&cutaway_uniform, 0, &[0u8; CUTAWAY_UNIFORM_BYTES as usize]);
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -3494,6 +3518,9 @@ impl Renderer {
             world_lmap_sampler,
             quad_pipelines,
             env_buffer,
+            cutaway: CutawaySettings::default(),
+            cutaway_points: Vec::new(),
+            cutaway_uniform,
             environment: Environment::default(),
             weather_base_env: None,
             ui_pipeline,
@@ -3926,6 +3953,14 @@ impl Renderer {
                                         tex_gpus[b.bump as usize].texture.clone()
                                     },
                                 ),
+                            },
+                            BindGroupEntry {
+                                binding: 8,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: self.cutaway_uniform.clone(),
+                                    offset: 0,
+                                    size: CUTAWAY_UNIFORM_BYTES,
+                                },
                             },
                         ],
                     })?;
@@ -4693,6 +4728,40 @@ impl Renderer {
     /// Environment currently applied to the scene shaders.
     pub fn environment(&self) -> Environment {
         self.environment
+    }
+
+    /// Sets the cutaway occlusion options (plan 39). Stored CPU-side and
+    /// uploaded per frame; [`CutawaySettings::default`] is disabled and leaves
+    /// every frame bit-identical. See [`crate::cutaway`].
+    pub fn set_cutaway_settings(&mut self, settings: CutawaySettings) {
+        self.cutaway = settings.sanitized();
+    }
+
+    /// Cutaway occlusion options currently stored.
+    pub fn cutaway_settings(&self) -> CutawaySettings {
+        self.cutaway
+    }
+
+    /// Replaces the cut sphere list uploaded to the world / G-buffer shaders
+    /// (`cutaway.wgsl`). The stored buffer is reused (no per-frame
+    /// allocation); points with non-finite centres are ignored and at most
+    /// [`crate::cutaway::CUTAWAY_MAX_POINTS`] points are kept (the effective
+    /// count is further capped by `CutawaySettings::max_points`).
+    pub fn set_cutaway_points(&mut self, points: &[CutPoint]) {
+        self.cutaway_points.clear();
+        for p in points {
+            if self.cutaway_points.len() >= crate::cutaway::CUTAWAY_MAX_POINTS {
+                break;
+            }
+            if p.center.is_finite() {
+                self.cutaway_points.push(*p);
+            }
+        }
+    }
+
+    /// Cut spheres currently stored for upload.
+    pub fn cutaway_points(&self) -> &[CutPoint] {
+        &self.cutaway_points
     }
 
     /// Base environment for the weather layer: the environment captured the
@@ -5683,6 +5752,15 @@ impl Renderer {
             }
         }
         self.prepare_weather_fx();
+    }
+
+    /// Packs and uploads the cutaway uniform (`CutawayUniform`, 544 bytes)
+    /// with a stack scratch buffer: no per-frame heap allocation. With no
+    /// effective points the packed count is `0` (disabled shader branch).
+    fn prepare_cutaway(&mut self) {
+        let packed = crate::cutaway::pack_cutaway_uniform(&self.cutaway_points, &self.cutaway);
+        let mut scratch = [0u8; CUTAWAY_UNIFORM_BYTES as usize];
+        write_uniform_f32(&*self.device, &self.cutaway_uniform, &packed, &mut scratch);
     }
 
     /// Weather effects v2 (`--weather-fx high`): the deterministic lightning
@@ -6710,6 +6788,7 @@ impl Renderer {
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
         self.prepare_frame_weather();
+        self.prepare_cutaway();
         // `high` water: rebuild its bind groups (mode / deferred / sky
         // changes) before any view is encoded; no-op on steady frames.
         self.ensure_water_high_ready()?;
@@ -8795,7 +8874,7 @@ impl Drop for Renderer {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::shadow::TonemapMode;
     use crate::details_render::DetailModelRange;
@@ -8809,7 +8888,7 @@ mod tests {
     /// runner has been observed to deadlock on this machine (24 test
     /// threads against one GPU), so every GPU test holds this lock for its
     /// whole body.
-    fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -9107,6 +9186,7 @@ mod tests {
             hemi: 1.0,
             sun: 1.0,
             wave: 0.0,
+            bend: [0.0, 0.0],
         }
     }
     /// Draw calls of the next frame that renders all views (even frame

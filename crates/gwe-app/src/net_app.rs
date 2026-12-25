@@ -48,8 +48,10 @@
 //! server 'factory'`, `level.geom hash mismatch: ...`, ...). [`level_fingerprint`] is the pure
 //! `(name, combined_hash)` helper; `--test-scene` sessions use the constant
 //! [`LevelIdentity::test_scene`] identity so networking can be tested without level assets.
-
 use std::collections::HashMap;
+
+pub mod replication;
+
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -57,7 +59,8 @@ use std::time::{Duration, Instant};
 
 use gwe_net::{
     Channel, ClientHello, Disconnect, NetEvent, NetMessage, PeerId, Ping, Pong, RejectCode,
-    ServerReject, ServerWelcome, Tick, Transport, PROTOCOL_VERSION,
+    ServerReject, ServerWelcome, SnapshotAck, SnapshotDelta, SnapshotRequest, Tick, Transport,
+    PROTOCOL_VERSION,
 };
 use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
 
@@ -404,6 +407,11 @@ pub struct NetSession {
     last_status: Instant,
     last_stats: TransportStats,
     last_stats_at: Instant,
+    // ---- replication (wave 22A) -------------------------------------------
+    /// Host-side snapshot producer (unused on a client).
+    host_rep: replication::HostReplication,
+    /// Client-side replicated world view (unused on a host).
+    client_rep: replication::ClientReplication,
 }
 
 #[allow(dead_code)] // session accessors are used by the console, tests and the next network waves
@@ -411,6 +419,14 @@ impl NetSession {
     /// Starts a session from a [`NetConfig`]: binds the host socket or starts the client
     /// transport handshake. Logs the `net: listening ...` / `net: connecting ...` line.
     pub fn start(cfg: NetConfig) -> Result<Self, String> {
+        Self::start_with_replication(cfg, replication::ReplicationConfig::default())
+    }
+
+    /// Like [`NetSession::start`] with an explicit replication configuration (wave 22A).
+    pub fn start_with_replication(
+        cfg: NetConfig,
+        rep_config: replication::ReplicationConfig,
+    ) -> Result<Self, String> {
         let name = validate_name(&cfg.name).map_err(|error| format!("bad name: {error}"))?;
         let now = Instant::now();
         match cfg.role {
@@ -445,6 +461,8 @@ impl NetSession {
                     last_status: now,
                     last_stats: stats,
                     last_stats_at: now,
+                    host_rep: replication::HostReplication::new(rep_config),
+                    client_rep: replication::ClientReplication::new(),
                 };
                 let addr = session
                     .transport
@@ -490,6 +508,8 @@ impl NetSession {
                     last_status: now,
                     last_stats: stats,
                     last_stats_at: now,
+                    host_rep: replication::HostReplication::new(rep_config),
+                    client_rep: replication::ClientReplication::new(),
                 };
                 session.emit_info(&format!(
                     "net: connecting to {addr} (name '{name}', {})",
@@ -527,6 +547,47 @@ impl NetSession {
             name: name.to_owned(),
             identity,
         })
+    }
+
+    /// Starts a host session with a custom [`replication::ReplicationConfig`] (tests, tuning).
+    pub fn host_with_replication(
+        port: u16,
+        max_clients: usize,
+        name: &str,
+        identity: LevelIdentity,
+        rep_config: replication::ReplicationConfig,
+    ) -> Result<Self, String> {
+        Self::start_with_replication(
+            NetConfig {
+                role: NetRole::Host,
+                connect: None,
+                port,
+                max_clients,
+                name: name.to_owned(),
+                identity,
+            },
+            rep_config,
+        )
+    }
+
+    /// Starts a client session with a custom [`replication::ReplicationConfig`].
+    pub fn client_with_replication(
+        addr: &str,
+        name: &str,
+        identity: LevelIdentity,
+        rep_config: replication::ReplicationConfig,
+    ) -> Result<Self, String> {
+        Self::start_with_replication(
+            NetConfig {
+                role: NetRole::Client,
+                connect: Some(addr.to_owned()),
+                port: DEFAULT_PORT,
+                max_clients: DEFAULT_MAX_CLIENTS,
+                name: name.to_owned(),
+                identity,
+            },
+            rep_config,
+        )
     }
 
     // ---- accessors ------------------------------------------------------------------
@@ -676,8 +737,12 @@ impl NetSession {
                 ("client", connected, 1usize)
             }
         };
+        let objects = match self.role {
+            NetRole::Host => self.host_rep.current_objects(),
+            NetRole::Client => self.client_rep.len(),
+        };
         format!(
-            "net: status {role} ({phase}) | peers {peers}/{max_clients} | rtt {rtt:.2} ms | pps tx {tx_pps:.1} rx {rx_pps:.1} | drops {drops} | bytes tx {tx_bytes} rx {rx_bytes} | level '{level}'",
+            "net: status {role} ({phase}) | peers {peers}/{max_clients} | rtt {rtt:.2} ms | pps tx {tx_pps:.1} rx {rx_pps:.1} | drops {drops} | bytes tx {tx_bytes} rx {rx_bytes} | level '{level}' | objs {objects}",
             phase = self.phase_label(),
             rtt = self.rtt_sample_ms(),
             drops = stats.dropped,
@@ -808,6 +873,7 @@ impl NetSession {
             NetEvent::Disconnected { peer, reason } => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.host_rep.client_left(peer);
                     self.rtt_ms.remove(&peer);
                     self.emit_info(&format!(
                         "net: client '{}' left (peer {}, {})",
@@ -876,6 +942,7 @@ impl NetSession {
                         self.pending.remove(&peer);
                         self.clients
                             .push(JoinedClient { peer, name: client_name.clone() });
+                        self.host_rep.client_joined(peer);
                         self.rtt_ms.entry(peer).or_insert(0.0);
                         self.send_welcome(peer);
                         self.emit_info(&format!(
@@ -899,6 +966,7 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.host_rep.client_left(peer);
                     self.rtt_ms.remove(&peer);
                     self.emit_info(&format!(
                         "net: client '{}' left (peer {}, {})",
@@ -919,6 +987,17 @@ impl NetSession {
                 }
             }
             NetMessage::Pong(pong) => self.note_pong(peer, pong.tick, now),
+            NetMessage::SnapshotAck(ack) => {
+                self.host_rep.ack_client(peer, ack.tick);
+            }
+            NetMessage::SnapshotRequest(request) => {
+                log::debug!(
+                    "net: peer {} requested a full snapshot (replica tick {})",
+                    peer.raw(),
+                    request.tick.raw()
+                );
+                self.host_rep.request_full(peer);
+            }
             other => log::debug!(
                 "net: host ignoring message tag {} from peer {}",
                 other.tag(),
@@ -1129,6 +1208,7 @@ impl NetSession {
                 }
             }
             NetMessage::Pong(pong) => self.note_pong(PeerId::SERVER, pong.tick, now),
+            NetMessage::Delta(delta) => self.handle_client_delta(delta),
             NetMessage::Disconnect(disconnect) => {
                 if matches!(self.phase, Some(ClientPhase::Connected)) {
                     self.phase = Some(ClientPhase::Failed);
@@ -1139,6 +1219,40 @@ impl NetSession {
         }
     }
 
+
+    /// Applies a snapshot delta to the client replica and answers with `SnapshotAck` (and
+    /// `SnapshotRequest` when the replica has no usable baseline).
+    fn handle_client_delta(&mut self, delta: SnapshotDelta) {
+        let outcome = self.client_rep.apply(&delta);
+        if outcome.applied {
+            log::debug!(
+                "net: snapshot applied (tick {}, full {}, spawns {}, despawns {}, objects {})",
+                self.client_rep.tick().raw(),
+                outcome.full,
+                outcome.spawns,
+                outcome.despawns,
+                outcome.updated_objects
+            );
+        }
+        if let Some(tick) = outcome.ack {
+            let ack = NetMessage::SnapshotAck(SnapshotAck { tick });
+            if let Err(error) = self.send(PeerId::SERVER, Channel::Unreliable, &ack) {
+                log::debug!("net: snapshot ack to host failed: {error}");
+            }
+        }
+        if outcome.request_snapshot {
+            let request = NetMessage::SnapshotRequest(SnapshotRequest {
+                tick: self.client_rep.tick(),
+            });
+            log::info!(
+                "net: snapshot baseline lost, requesting a full snapshot (tick {})",
+                self.client_rep.tick().raw()
+            );
+            if let Err(error) = self.send(PeerId::SERVER, Channel::ReliableUnordered, &request) {
+                log::warn!("net: snapshot request to host failed: {error}");
+            }
+        }
+    }
     fn send_hello(&mut self, now: Instant) {
         let hello = NetMessage::ClientHello(ClientHello {
             protocol: PROTOCOL_VERSION,
@@ -1241,6 +1355,86 @@ impl NetSession {
                 }
             }
         }
+    }
+
+    // ---- replication (wave 22A) -----------------------------------------------------
+
+    /// Effective replication tuning.
+    pub fn replication_config(&self) -> replication::ReplicationConfig {
+        self.host_rep.config()
+    }
+
+    /// Host: publishes `objects` at `tick` to every joined client now (no wall-clock gate) and
+    /// sends the resulting snapshot deltas. No-op on a client or closed session.
+    pub fn replicate_tick(&mut self, tick: Tick, objects: &[replication::ReplicatedObject]) {
+        if self.closed || self.role != NetRole::Host {
+            return;
+        }
+        let outgoing = self.host_rep.replicate(tick, objects);
+        for message in outgoing {
+            if let Err(error) = self.send(message.peer, message.channel, &message.message) {
+                log::debug!(
+                    "net: replication send to peer {} failed: {error}",
+                    message.peer.raw()
+                );
+            }
+        }
+    }
+
+    /// Host: wall-clock paced replication of the simulation world (20 Hz by default). Cheap
+    /// no-op between publishes, on a client and when no client is joined.
+    pub fn replicate_world_sim(&mut self, sim: &gwe_headless::sim::WorldSim) {
+        if self.closed || self.role != NetRole::Host || self.host_rep.client_count() == 0 {
+            return;
+        }
+        if !self.host_rep.publish_due(Instant::now()) {
+            return;
+        }
+        let objects = replication::objects_from_sim(sim);
+        self.replicate_tick(Tick::new(sim.tick), &objects);
+    }
+
+    /// Host: viewer position of `peer` (interest set centre).
+    pub fn set_client_viewer(&mut self, peer: PeerId, position: [f32; 3]) -> bool {
+        self.host_rep.set_client_viewer(peer, position)
+    }
+
+    /// Host: visible sectors of `peer` for the optional sector filter.
+    pub fn set_client_visible_sectors(&mut self, peer: PeerId, sectors: Option<Vec<u32>>) -> bool {
+        self.host_rep.set_client_visible_sectors(peer, sectors)
+    }
+
+    /// Host: replication counters.
+    pub fn host_replication_stats(&self) -> replication::HostReplicationStats {
+        self.host_rep.stats()
+    }
+
+    /// Client: replication counters.
+    pub fn client_replication_stats(&self) -> replication::ClientReplicationStats {
+        self.client_rep.stats()
+    }
+
+    /// Client: number of replicated objects (`0` on a host).
+    pub fn replicated_count(&self) -> usize {
+        self.client_rep.len()
+    }
+
+    /// Client: replicated state of `object_id`.
+    pub fn replicated_object(&self, object_id: u32) -> Option<gwe_net::ObjectState> {
+        self.client_rep.object(object_id).copied()
+    }
+
+    /// Client: `(object_id, kind, state)` of every replicated object in ascending id order.
+    pub fn replicated_objects(&self) -> Vec<(u32, u16, gwe_net::ObjectState)> {
+        self.client_rep
+            .objects()
+            .map(|(id, kind, state)| (id, kind, *state))
+            .collect()
+    }
+
+    /// Tick of the client replica (`0` before the first full snapshot).
+    pub fn replicated_tick(&self) -> Tick {
+        self.client_rep.tick()
     }
 }
 

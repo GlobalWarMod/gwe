@@ -63,6 +63,7 @@ use crate::logic::{self, LogicShared};
 use crate::dialogs::{self, SharedDialogs};
 use crate::command::{parse_command, GweCommand};
 use crate::cvars;
+use crate::save;
 use crate::error::LuaApiError;
 use crate::event::{build_batch, GweEvent};
 use crate::input::{self, LuaInput, SharedInput};
@@ -361,6 +362,7 @@ pub struct LuaApi {
     equipment: SharedEquipment,
     dialogs: SharedDialogs,
     cvars: gwe_core::SharedCVars,
+    save: save::LuaSave,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -467,6 +469,7 @@ impl LuaApi {
         host.eval(trade::TRADE_PRELUDE)?;
         dialogs::register_natives(&host, &dialogs)?;
         host.eval(dialogs::DIALOGS_PRELUDE)?;
+        let save = save::register(&host)?;
         crate::classes::register_all(&host, root)?;
         Ok(Self {
             assets,
@@ -487,6 +490,7 @@ impl LuaApi {
             equipment,
             dialogs,
             cvars: config.cvars.clone(),
+            save,
             strings,
             loc_missing,
         })
@@ -543,6 +547,15 @@ impl LuaApi {
     /// [`LuaApiConfig::with_cvars`].
     pub fn cvars(&self) -> &gwe_core::SharedCVars {
         &self.cvars
+    }
+
+    /// Save hooks + binary IO layer (`gwe.save.*`, plan 44, stage 44C): hook
+    /// registry (`on_save`/`on_load`), the limit-aware Lua writer/reader and
+    /// table codec, `Lua` section block collection and load invocation
+    /// ([`LuaSave`]). The application save loader drives it; the VM itself
+    /// never saves on its own.
+    pub fn save(&self) -> &save::LuaSave {
+        &self.save
     }
 
     /// Shared item registry backing `gwe.items.*`.
@@ -671,6 +684,12 @@ impl LuaApi {
         // the failed attempt).
         self.logic.begin_module_reload(module_name);
         self.dialogs.begin_module_reload(module_name);
+        if let Err(error) = self.save.begin_module_reload(module_name) {
+            log::warn!(
+                target: "gwe_lua",
+                "gwe.save: starting reload hooks of `{module_name}` failed: {error}"
+            );
+        }
         let result = self.host.reload_module(module_name, &source);
         self.ui.set_loading_script(None);
         match result {
@@ -678,6 +697,12 @@ impl LuaApi {
                 let dropped = self.logic.finish_module_reload(module_name, true);
                 self.clear_lua_selector_names(&dropped);
                 let dropped_dialogs = self.dialogs.finish_module_reload(module_name, true);
+                if let Err(error) = self.save.finish_module_reload(module_name, true) {
+                    log::warn!(
+                        target: "gwe_lua",
+                        "gwe.save: committing reload hooks of `{module_name}` failed: {error}"
+                    );
+                }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
                 Ok(report)
             }
@@ -686,6 +711,12 @@ impl LuaApi {
                 let dropped = self.logic.finish_module_reload(module_name, false);
                 self.clear_lua_selector_names(&dropped);
                 let dropped_dialogs = self.dialogs.finish_module_reload(module_name, false);
+                if let Err(error) = self.save.finish_module_reload(module_name, false) {
+                    log::warn!(
+                        target: "gwe_lua",
+                        "gwe.save: rolling back reload hooks of `{module_name}` failed: {error}"
+                    );
+                }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
                 Err(error.into())
             }
@@ -699,6 +730,12 @@ impl LuaApi {
     /// host-registered ones stay untouched.
     pub fn unload_module(&self, module_name: &str) -> Result<(), LuaApiError> {
         self.host.unload_module(module_name)?;
+        if let Err(error) = self.save.drop_module(module_name) {
+            log::warn!(
+                target: "gwe_lua",
+                "gwe.save: dropping hooks of module `{module_name}` failed: {error}"
+            );
+        }
         let dropped = self.logic.drop_module(module_name);
         self.clear_lua_selector_names(&dropped);
         let dropped_dialogs = self.dialogs.drop_module(module_name);

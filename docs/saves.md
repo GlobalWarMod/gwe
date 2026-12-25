@@ -4,6 +4,13 @@
 пользовательские сейвы игры в окне (`gwe.exe --play`). Старые сейвы X-Ray не
 поддерживаются (решение D10) — у GWE собственный бинарный формат.
 
+С 44B/44C добавлено **ядро сейвов** (`crates/gwe-save`: контейнер `GWESAVE\0`, слоты,
+writer/reader, формат чистых таблиц, секция `Lua`) и **Lua-слой** `gwe.save.*`
+(`crates/gwe-lua-api/src/save/`): хуки `on_save`/`on_load`, бинарный writer/reader,
+сериализация таблиц, вызов хуков из Rust-хелперов `collect_save_sections` /
+`invoke_load_hooks`. Это библиотека: в `gwe-app` (команды `save`/`load`/`saves`,
+меню, автосейв), `gwe-headless` и сеть она **ещё не подключена** — см. разделы 6–8.
+
 ## 1. Что есть сейчас
 
 - **Снапшот мира** (`WorldSim::save_snapshot` / `load_snapshot`, `crates/gwe-headless/src/sim_snapshot.rs`):
@@ -86,3 +93,282 @@ ALife/Lua загрузка — ошибка; секции `Combat` v1 читаю
 - Dedicated-сервер (волна 23, plans/25-network-mp.md) планирует `--save`/`--load` для
   серверного снапшота; формат снапшота версионируется (`FORMAT_VERSION`, версии секций).
 - Старые сейвы X-Ray (`.scoc`/`.scop`) не читаются и не пишутся (D10).
+
+## 6. Ядро сейвов (план 44, этапы 44B + хранилище 44C): `crates/gwe-save`
+
+Отдельный крейт без внешних зависимостей (`gwe-save`), общий для приложения и
+Lua-слоя. Формат — **`GWESAVE\0` v1** (наследник `GWESNAP\0`; старые снапшоты
+`gwe-headless` читаются отдельным путём и не смешиваются с сейвами). Все
+целые — little-endian; `string` = `u32` длина + UTF-8; `bytes` = `u32` длина +
+сырые байты; `f32`/`f64` пишутся/читаются сырыми битами IEEE-754 (NaN-пейлоад,
+±inf, `-0.0` сохраняются бит-точно).
+
+### 6.1. Контейнер (`gwe_save::container`)
+
+| поле | размер | примечание |
+|---|---|---|
+| magic | 8 | `GWESAVE\0` (`gwe_save::MAGIC`) |
+| version | u32 | `FORMAT_VERSION = 1` |
+| flags | u32 | зарезервировано, `KNOWN_FLAGS = 0` (ненулевые биты → ошибка) |
+| metadata | переменно | `SaveMetadata`: `slot`, `display_name`, `level`, `fingerprint: [u8; 16]`, `tick: u64`, `game_time_ms: u64`, `hours: f64`, `saved_at_ms: u64`, `engine_version` |
+| section count | u32 | ≤ `MAX_SECTIONS = 64` |
+| section table | `count` записей | `name: string` (≤ 64 Б, без управляющих символов), `version: u32` (версия формата секции), `flags: u32` (`SECTION_FLAG_REQUIRED = 1`), `len: u32`, `offset: u64` (от начала payload) |
+| payload | переменно | байты секций подряд в порядке таблицы |
+| crc32 | u32 | CRC32 (IEEE, `0xEDB88320`) по всем предыдущим байтам; вектор `"123456789"` → `0xCBF43926` |
+
+Детерминизм: `SaveFile::encode` **сортирует секции по имени** (байтово) и кладёт
+payload в этом порядке — один и тот же `SaveFile` всегда даёт одни и те же байты;
+`SaveFile::parse` принимает любой порядок таблицы и сортирует секции после
+разбора, поэтому `encode(parse(x)) == x` для канонического файла. API:
+`SaveFile::new(metadata)`, `set_section` (замена по имени) / `add_section`
+(ошибка на дубликат), `section`, `section_bytes`, `section_mut`,
+`remove_section`, `sections()` (отсортированы), `encode()`, `parse(bytes)`,
+`Section::new(name, version, bytes)` / `.required()`.
+
+Строгий разбор: неверный magic → `BadMagic`, чужая версия → `UnsupportedVersion`,
+неизвестные флаги → `UnknownFlags` / `UnknownSectionFlags`, дубликат секции →
+`DuplicateSection`, диапазон секции вне payload → `SectionOutOfBounds`, секция
+> `MAX_SECTION_BYTES` (64 МиБ) → `SectionTooLarge`, файл > `MAX_FILE_BYTES`
+(256 МиБ) → `FileTooLarge`, несовпадение CRC → `ChecksumMismatch { expected,
+actual }`, любое усечение → `Truncated { what, needed, available }`; паник нет
+(проверено перебором всех префиксов и всех одиночных битовых ошибок в тестах).
+
+### 6.2. Слоты (`gwe_save::slot`)
+
+Слоты лежат в каталоге сейвов (`SlotManager::new(dir)`; приложение обычно берёт
+`SlotManager::for_appdata(root)` = `<root>/appdata/saves`): файл
+`<slot>.gwesave` (`SLOT_EXTENSION = "gwesave"`).
+
+- **Имя слота** (`validate_slot_name`): 1..64 символа `a-z`, `A-Z`, `0-9`, `_`,
+  `-`; точки, пробелы, `/`, `\`, управляющие символы и зарезервированные имена
+  устройств Windows (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`, `LPT1..9`, без учёта
+  регистра) отклоняются — обход каталога невозможен (`../evil`, `a/b` и т.п.).
+- **Запись** (`SlotManager::save(slot, &SaveFile)`): сначала кодирование (ошибка
+  кодирования каталог не трогает), затем временный файл `.<slot>.<pid>.<n>.part`
+  в том же каталоге, `write_all`, `fsync` (`sync_all`), `rename` поверх цели
+  (на Windows атомарная замена существующего файла; на Unix дополнительно
+  best-effort `fsync` каталога). При любой ошибке временный файл удаляется,
+  прежний слот остаётся нетронутым. Пустое `metadata.slot` заполняется именем
+  слота.
+- **Чтение** (`load`): `NotFound { slot }`, если файла нет; ошибки формата —
+  `SlotError::Save(SaveError)` (в т.ч. `ChecksumMismatch` для битого CRC).
+  `load_bytes` отдаёт сырые байты без разбора.
+- **Список** (`list`): все `*.gwesave` каталога, отсортированы по имени слота;
+  отсутствующий каталог = пустой список; `.part` игнорируются; битый/усечённый
+  слот всё равно попадает в список с `metadata = None`, `error = Some(текст)`
+  (`SlotInfo::is_valid() == false`) и не ломает листинг. `delete`, `exists`,
+  `ensure_dir`, `path_for`, `dir`.
+- Временные файлы — `*.part`, они не считаются слотами.
+
+Замер (2026-12-25, тест `slot::tests::synthetic_two_megabyte_payload_encode_decode_budget`,
+2,17 МБ синтетического payload из трёх секций): `encode` ~3,5–4,4 мс, `parse` ~3,0 мс;
+`SlotManager::save` (encode + запись + fsync + rename) ~6,6–6,9 мс, `load` (чтение +
+разбор) ~3,6 мс. Бюджет плана 44 §1.8 (encode ≤ 20 мс, load ≤ 50 мс на 1000
+агентов) ядро контейнера укладывает с запасом; реальные данные мира (44A) ещё не
+замерялись.
+
+### 6.3. Байтовый writer/reader (`gwe_save::codec`)
+
+`Writer` — LE-примитивы: `u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 bool string
+bytes vec2 vec3`, `len()`, `is_empty()`, `as_slice()`, `raw(&[u8])` (сырые байты
+без префикса), `into_vec()`, `from_vec()` (для инкрементальной дописки).
+`Reader` — симметричные чтения, все с проверкой границ: `u8 i8 u16 i16 u32 i32
+u64 i64 f32 f64 bool bytes bytes_limited str str_limited vec2 vec3`, плюс
+`remaining()`, `is_empty()`, `position()`, `at(data, pos)`, `read_exact(n, what)`.
+Ошибки: `Truncated { what, needed, available }`, `InvalidBool`, `InvalidUtf8`,
+`LimitExceeded { what, value, limit }`. `f32`/`f64` — сырые биты.
+
+### 6.4. Формат чистых таблиц (`gwe_save::value`) — бинарный `w:table`/`r:table`
+
+Модель: чистое значение — `bool`, число, строка или таблица с ключами
+`число`/`строка`/`bool` и значениями тех же типов (`nil` в таблице Lua не
+хранится — отдельного тега нет, `0x00` зарезервирован и отвергается).
+Таблицы — арена `TableGraph` (id `u32`), поэтому общие ссылки и циклы
+представляются явно: таблицы нумеруются в порядке первого обхода (0, 1, 2, ...),
+повторная встреча уже записанной таблицы (общая или цикл) даёт `REF` с этим
+номером.
+
+Теги (байт тега + payload, little-endian):
+
+| тег | имя | payload |
+|---|---|---|
+| `0x01` | `FALSE` | — |
+| `0x02` | `TRUE` | — |
+| `0x03` | `INT` | `i64` (8 байт) |
+| `0x04` | `FLOAT` | `f64`, сырые биты IEEE-754 (NaN-пейлоад/`-0.0` сохраняются) |
+| `0x05` | `STRING` | `u32` длина + UTF-8 |
+| `0x06` | `TABLE` | `u32` число записей, затем пары «ключ, значение» |
+| `0x07` | `REF` | `u32` индекс таблицы (порядок `TABLE` в потоке, с 0) |
+
+Ключи используют те же теги (`FALSE`/`TRUE`/`INT`/`FLOAT`/`STRING` только) и
+пишутся в **каноническом порядке**: сначала числа по возрастанию (точное
+числовое сравнение, без потери точности на границах `i64`), затем строки
+(побайтово лексикографически), затем `bool` (`false`, `true`). Константы тегов —
+`gwe_save::value::TAG_*`; тот же формат реализован в Lua-преноде (`w:table`/
+`r:table`), совпадение байтов проверяется тестом
+`tests/save_lua.rs::table_codec_matches_rust_value_format_and_roundtrips`.
+
+Различение int/float: `Value::Int` всегда пишется как `INT`, `Value::Float` — как
+`FLOAT` (модель Rust различает подтипы и roundtrip-ится бит-в-бит). LuaJIT хранит
+все числа как double, поэтому Lua-слой нормализует: целое число в диапазоне `i64`
+(включая `-0.0` как ключ) пишется `INT`, остальное (дробные, `±inf`, вне `i64`,
+значение `-0.0`) — `FLOAT` битами; `NumKey::float` нормализует числовые ключи так
+же, поэтому ключ детерминированно `INT` или `FLOAT`.
+
+Декодер Rust (`TableGraph::decode`) строгий: ровно одно значение, без хвостов
+(`TrailingBytes`), ключи строго по возрастанию (`KeysNotAscending` /
+`DuplicateKey`), `REF` только на уже открытую таблицу (`DanglingRef`),
+неизвестный тег → `UnknownTag`. Лимиты (`gwe_save::Limits`, по умолчанию):
+`max_block_bytes` 16 МиБ (размер блока/значения), `max_section_bytes` 64 МиБ,
+`max_string_bytes` 1 МиБ, `max_table_depth` 64 (корень — глубина 0),
+`max_table_entries` 1 000 000 (суммарно по всем таблицам значения), `max_tables`
+100 000, `allow_cycles` true. Превышение → `LimitExceeded { what, value, limit }`;
+подделанный огромный счётчик записей даёт `Truncated` (проверка по остатку
+входа до любых аллокаций).
+
+### 6.5. Секция `Lua` (`gwe_save::lua`)
+
+Payload секции `Lua` (версия секции `LUA_SECTION_VERSION = 1`): два списка
+(`hook count` + блоки, `raw count` + блоки), каждый блок = `name: string`
+(1..256 Б, без управляющих), `version: u32` (`BLOCK_FORMAT_VERSION = 1` —
+версия обёртки записи, резерв на будущее), `data: bytes`. Списки: `hooks` —
+блоки хуков `on_save` (по одному на отработавший хук, в порядке хуков) и `raw`
+— блоки `gwe.save.write(name, fn)`. В каждом списке ≤ `MAX_BLOCKS = 1024`
+блока, имя уникально внутри списка (одно и то же имя допустимо в обоих списках;
+`find(name)` ищет сначала в `hooks`, затем в `raw`). Размер блока ≤
+`max_block_bytes`, сумма ≤ `max_section_bytes`. **Версия данных модуля**
+пишется самим модулем первым полем внутри `data` (например `w:u32(2)` в
+`on_save` и `r:u32()` в `on_load`) — так требует план 44 §1.1/§1.6.
+
+## 7. Lua API `gwe.save.*` (этап 44C)
+
+Реализовано в `crates/gwe-lua-api/src/save/` (`LuaSave`, `mod io`), доступно
+через `LuaApi::save()`.
+
+### 7.1. Хуки и утилиты
+
+| Lua | Значение |
+|---|---|
+| `gwe.save.on_save(fn)` | регистрирует `on_save(writer)`; вне модуля — `global`, `global#2`, ...; в модуле — `mod_a`, `mod_a#2`, ... (имя = имя блока в секции `Lua`) |
+| `gwe.save.on_load(fn)` | регистрирует `on_load(reader)`; k-й хук модуля получает reader над k-м блоком этого модуля |
+| `gwe.save.slot()` | имя текущего слота (`nil`, если хост не задал; `LuaSave::set_slot`) |
+| `gwe.save.is_loading()` | `true` внутри `on_load` |
+| `gwe.save.write(name, fn)` | внутри `on_save`: пишет именованный сырой блок `fn(writer)` |
+| `gwe.save.read(name)` | внутри `on_load`: бинарная строка блока (хука или сырого) по имени, иначе `nil` (в т.ч. вне загрузки) |
+
+Хуки хранятся на VM в порядке регистрации, привязаны к модулю (`__gwe_module` на
+момент регистрации, в т.ч. если хук зарегистрирован из `mod.on_load()`). Хуки
+одного модуля нумеруются внутри поколения (`#2`, `#3`, ...). Совпадение числа
+`on_save`/`on_load` хуков в модуле — обязанность модуля: `on_load` без блока
+пропускается и попадает в `LoadReport::missing_blocks`, блок без `on_load` — в
+`LoadReport::orphan_blocks` (оба WARN в лог).
+
+Ошибки хуков не ломают сейв (правило плана §1.3): каждый хук вызывается под
+`pcall`, ошибка логируется `WARN` (target `gwe_lua`) и попадает в
+`SaveCollection::failures` / `LoadReport::failures`; остальные хуки выполняются.
+Упавший `on_save`-хук **ничего не сохраняет**: его частичные байты и сырые
+блоки, записанные им через `gwe.save.write`, отбрасываются (сейв продолжается
+без данных этого хука). Упавший `on_load`-хук оставляет состояние модуля как
+было. Не дочитанные до конца байты блока при успешном `on_load` — предупреждение
+в лог и `LoadReport::unconsumed`.
+
+### 7.2. Writer (`w`, в `on_save` / `gwe.save.write`)
+
+`w:u8(v) w:i8(v) w:u16(v) w:i16(v) w:u32(v) w:i32(v) w:u64(v) w:i64(v) w:f32(v)
+w:f64(v) w:bool(v) w:string(s) w:bytes(b) w:vec2(x, y) w:vec3(x, y, z)
+w:table(t[, opts]) w:len() w:raw()`.
+
+- целые проверяются по диапазону (`u8` 0..255, `i16` -32768..32767 и т.д.);
+  нарушение — Lua-ошибка с именем метода, например
+  `gwe.save: writer:u8: value 300 out of range 0..255`;
+- `u64`/`i64` принимают целое число или десятичную строку (числа LuaJIT — double:
+  для точных 64-битных значений передавать строку `"18446744073709551615"`);
+- `f32`/`f64` пишут сырые биты IEEE-754 (NaN/Inf/`-0.0` сохраняются);
+- `string` — `u32` длина + UTF-8 (невалидный UTF-8 → ошибка конвертации, для
+  бинарных данных `bytes`); `bytes` — `u32` длина + байты (допускает `\0` и
+  любые байты; через границу Lua↔Rust бинарная строка идёт latin-1 отображением
+  байт в кодовые точки U+0000..U+00FF, см. `save/io.rs`);
+- `vec2`/`vec3` — 2/3 значения `f64`;
+- `table(t[, opts])` — чистые данные в формате §6.4; `opts = { cycles = false }`
+  запрещает циклы (общие ссылки по-прежнему пишутся через `REF`), ошибки:
+  `cannot serialize <type> at <путь>`, `cannot serialize table key of type ...`,
+  `cycle detected at <путь>`, `nesting depth limit N exceeded`, `entry limit N
+  exceeded`, `table count limit N exceeded`;
+- `len()` — сколько байт записано; `raw()` — бинарная копия буфера;
+- лимит блока (`Limits::max_block_bytes`) проверяется на каждой записи:
+  превышение — Lua-ошибка `gwe.save: writer:<метод>: block size limit N bytes
+  exceeded (...)`, неудачная запись откатывается; лимит строки
+  (`max_string_bytes`) — `string is N bytes (limit M)`.
+
+### 7.3. Reader (`r`, в `on_load`)
+
+`r:u8() r:i8() r:u16() r:i16() r:u32() r:i32() r:u64() r:i64() r:u64str()
+r:i64str() r:f32() r:f64() r:bool() r:string() r:bytes() r:vec2() r:vec3()
+r:table() r:remaining() r:eof()`.
+
+Все чтения с проверкой границ: чтение за концом — Lua-ошибка
+`gwe.save: reader:<метод>: truncated save data while reading ...`, не паника.
+`r:u64()`/`r:i64()` возвращают Lua number (double; точно до 2^53, для больших
+значений — округление), `r:u64str()`/`r:i64str()` — точную десятичную строку.
+`r:string()` требует валидный UTF-8, `r:bytes()` возвращает произвольные байты
+(включая `\0`), `r:vec2()`/`r:vec3()` возвращают несколько значений
+(`x, y` / `x, y, z`), `r:table()` — таблицу из формата §6.4 (циклы/общие ссылки
+восстанавливаются как те же таблицы; лимиты глубины/записей/таблиц — из
+`Limits`).
+
+### 7.4. Rust API для интеграции (пока не подключён в `gwe-app`)
+
+`LuaApi::save() -> &LuaSave` (клоняемая ручка):
+
+- `slot() / set_slot(Some("quick") | None)` — текущий слот для `gwe.save.slot()`;
+- `is_loading() -> bool`, `limits() -> Limits`, `set_limits(Limits)` — лимиты
+  writer/reader/таблиц (понижение удобно для тестов);
+- `hook_counts() -> Result<(usize, usize)>` — число `(on_save, on_load)` хуков;
+- `collect_save_sections() -> Result<SaveCollection>` — вызывает `on_save`-хуки по
+  порядку, собирает `LuaSection` (`hooks` + `raw`), `hooks_called`, `failures`;
+  `SaveCollection::to_section(&limits) -> Result<gwe_save::Section>` кодирует её
+  как секцию `Lua` для `SaveFile::set_section`;
+- `invoke_load_hooks(&LuaSection) -> Result<LoadReport>` — вызывает `on_load`-хуки
+  с reader'ами на соответствующие блоки; `LoadReport { hooks_called, failures,
+  missing_blocks, unconsumed, orphan_blocks }`;
+- `drop_module(name) -> Result<usize>`, `begin_module_reload(name)`,
+  `finish_module_reload(name, commit) -> Result<usize>` — жизненный цикл хуков
+  модуля; `LuaApi::unload_module` и `LuaApi::reload_module_vfs` уже вызывают их
+  (снятие/замена хуков при выгрузке и горячей перезагрузке с откатом).
+
+**Что ещё не подключено (следующие этапы/интеграция):**
+
+- `gwe-app` / `gwe-headless`: команды `save <slot>`, `load <slot>`, `saves`,
+  CLI `--save/--load`, меню и горячие клавиши; вызовы `collect_save_sections` /
+  `invoke_load_hooks` при сохранении/загрузке — не сделаны (это 44B-интеграция
+  и 44D);
+- 44A: единая модель `SaveState` мира/игрока (секции `World/Sim`, `Player`,
+  `Inventory`, `Equipment`, `Trade`, `Dialogs`, `Items`, `Alife`, `Nav`,
+  `Combat`, `Logic`, `Weather/Time`, `Anim`) — подсистемы пока не отдают
+  `to_snapshot/from_snapshot` в `GWESAVE`;
+- 44D: UI слотов, превью-скриншот, автосейв, F5/F9;
+- 44E: `ObjectId` в сейвах, сеть/dedicated `--save/--load`, миграции формата;
+- документация Lua API (`docs/lua_api*.md`) — раздел `gwe.save.*` ещё не описан,
+  это отдельная задача (вики-писатель).
+
+## 8. Ограничения и отличия от снапшота `GWESNAP\0`
+
+- `GWESAVE\0` — новый формат: секции именованные (`Section { name, version,
+  flags, bytes }`, до 64 шт.), есть метаданные слота/уровня/отпечатка; старый
+  `GWESNAP\0` (`docs` раздел 1–2) остаётся для `gwe-headless --save-snapshot`.
+- Отпечаток уровня (`fingerprint: [u8; 16]`) и метаданные — это данные; их
+  **сверка при загрузке** (уровень/отпечаток/версия формата/обязательные секции
+  `SECTION_FLAG_REQUIRED`) — задача загрузчика приложения, в ядре только
+  хранение/валидация структуры.
+- Lua-секция хранит только байты, записанные хуками (и `gwe.save.write`); никакой
+  автоматической сериализации глобалов Lua-VM нет (см. раздел 3).
+- Ядро ничего не знает о GPU/ресурсах и мире; сейв самодостаточен только вместе
+  с секциями подсистем (44A).
+- Лимиты по умолчанию: 16 МиБ на блок/значение `table`, 64 МиБ на секцию/`Lua`-
+  секцию, 1 МиБ на строку, глубина таблиц 64, 1 000 000 записей, 100 000 таблиц,
+  файл ≤ 256 МиБ, ≤ 64 секций, ≤ 1024 блоков в каждом списке `Lua`; слот —
+  ≤ 64 символов.
+- Проверки: `cargo test -p gwe-save` (20 тестов) и `cargo test -p gwe-lua-api`
+  (128 тестов, включая `tests/save_lua.rs` — 11 тестов Lua-слоя); замер Lua-таблицы
+  из 2000 записей: ~160 КБ, encode (hook) ~28–34 мс, decode ~24 мс на машине
+  разработки (обмен идёт по одной записи через границу Lua→Rust).

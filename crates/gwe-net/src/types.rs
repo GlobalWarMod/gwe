@@ -7,7 +7,11 @@ use std::fmt;
 /// It is exchanged in the [`crate::messages::ClientHello`] handshake and prefixed to every packet
 /// envelope ([`crate::messages::NetMessage::encode_envelope`]). Bump it on any incompatible change
 /// of the message encoding or semantics.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// * `1` — wave 21A: handshake, ping/pong, input, field-mask snapshot deltas, RPC, disconnect.
+/// * `2` — wave 22A: snapshot deltas carry spawn/despawn lifecycle records (`spawns`,
+///   `despawns`) and `SnapshotAck` (tag 11) acknowledges the applied snapshot baseline.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

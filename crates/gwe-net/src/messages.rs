@@ -19,12 +19,17 @@
 //! | 8 | [`SnapshotRequest`] | client -> server | "I lost the base, send a full snapshot" |
 //! | 9 | [`RpcCall`] | both | named call with opaque argument bytes (Lua) |
 //! | 10 | [`Disconnect`] | both | clean disconnect with a reason |
+//! | 11 | [`SnapshotAck`](crate::replication::SnapshotAck) | client -> server | last applied snapshot tick (delta baseline acknowledgement) |
+//!
+//! Snapshot lifecycle records (`spawns`/`despawns`) travel inside [`SnapshotDelta`] (see
+//! [`crate::replication`]), so a delta packet is atomic relative to its base tick.
 
 use crate::codec::{
     dequantize_angle_u16, dequantize_axis, quantize_angle_u16, quantize_axis, NetReader, NetWriter,
 };
 use crate::delta::SnapshotDelta;
 use crate::error::NetError;
+use crate::replication::SnapshotAck;
 use crate::types::{PeerId, Tick, PROTOCOL_VERSION};
 
 /// Maximum byte length of a string field (level name, player name, RPC name, reject reason).
@@ -44,6 +49,7 @@ const TAG_DELTA: u8 = 7;
 const TAG_SNAPSHOT_REQUEST: u8 = 8;
 const TAG_RPC: u8 = 9;
 const TAG_DISCONNECT: u8 = 10;
+const TAG_SNAPSHOT_ACK: u8 = 11;
 
 // ---------------------------------------------------------------------------------------------
 // Handshake
@@ -457,6 +463,8 @@ pub enum NetMessage {
     Delta(SnapshotDelta),
     /// Full snapshot request (client -> server).
     SnapshotRequest(SnapshotRequest),
+    /// Snapshot acknowledgement: last snapshot tick applied by the client (client -> server).
+    SnapshotAck(SnapshotAck),
     /// Remote procedure call (both directions).
     Rpc(RpcCall),
     /// Clean disconnect.
@@ -475,6 +483,7 @@ impl NetMessage {
             NetMessage::Input(_) => TAG_INPUT,
             NetMessage::Delta(_) => TAG_DELTA,
             NetMessage::SnapshotRequest(_) => TAG_SNAPSHOT_REQUEST,
+            NetMessage::SnapshotAck(_) => TAG_SNAPSHOT_ACK,
             NetMessage::Rpc(_) => TAG_RPC,
             NetMessage::Disconnect(_) => TAG_DISCONNECT,
         }
@@ -492,6 +501,7 @@ impl NetMessage {
             NetMessage::Input(message) => message.encode(w),
             NetMessage::Delta(message) => message.encode(w),
             NetMessage::SnapshotRequest(message) => w.write_varint_u64(message.tick.raw()),
+            NetMessage::SnapshotAck(message) => w.write_varint_u64(message.tick.raw()),
             NetMessage::Rpc(message) => {
                 w.write_str(&message.name);
                 w.write_bytes(&message.args);
@@ -516,6 +526,9 @@ impl NetMessage {
             TAG_INPUT => Ok(NetMessage::Input(InputPacket::decode(r)?)),
             TAG_DELTA => Ok(NetMessage::Delta(SnapshotDelta::decode(r)?)),
             TAG_SNAPSHOT_REQUEST => Ok(NetMessage::SnapshotRequest(SnapshotRequest {
+                tick: Tick::new(r.read_varint_u64()?),
+            })),
+            TAG_SNAPSHOT_ACK => Ok(NetMessage::SnapshotAck(SnapshotAck {
                 tick: Tick::new(r.read_varint_u64()?),
             })),
             TAG_RPC => Ok(NetMessage::Rpc(RpcCall {
@@ -621,6 +634,8 @@ mod tests {
                 ack_bits: 0x0F0F_0F0F,
             },
             objects: vec![ObjectDelta::new(42, writer.into_bytes())],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         }
     }
 
@@ -659,6 +674,9 @@ mod tests {
             NetMessage::Disconnect(Disconnect {
                 reason: "host closed the session".to_owned(),
             }),
+            NetMessage::SnapshotAck(SnapshotAck {
+                tick: Tick::new(500),
+            }),
         ]
     }
 
@@ -673,7 +691,7 @@ mod tests {
         }
         // Every tag in the table is covered by the sample list.
         let tags: Vec<u8> = messages.iter().map(|m| m.tag()).collect();
-        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]

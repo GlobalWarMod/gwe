@@ -20,6 +20,7 @@ struct MaterialUniform {
 #include "env.wgsl"
 #include "tonemap_finish.wgsl"
 #include "shadow_block.wgsl"
+#include "cutaway.wgsl"
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -50,6 +51,9 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (cutaway_discard(in.world_pos, in.clip.xy)) {
+        discard;
+    }
     let lmap_mode = material.params.x;
     let detail_scale = material.params.y;
     let blend_code = material.params.z;

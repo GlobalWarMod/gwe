@@ -1,0 +1,78 @@
+// Cutaway occlusion (plan 39): world-space "cut" spheres hide what the rays
+// from the selected entity hit (roofs / ceilings above the marker).
+//
+// Included by `world.wgsl` (forward Scene pass) and `world_gbuffer.wgsl`
+// (deferred-lite G-buffer pass). The uniform lives in the per-material group 1
+// (`world_texture_layout`, binding 8) shared by every world material, so no
+// per-draw bind group switch is needed and the depth-only shadow pass stays
+// untouched (it never includes this file).
+//
+// `CutawayUniform` layout (544 bytes, vec4 aligned, packed by
+// `gwe_render::cutaway::CutawayUniform`):
+//   params.x = active cut point count (0 = disabled: no discard at all)
+//   params.y = default radius in metres (informational; points carry w)
+//   params.z = mode: 0 = dither (screen-door), 1 = hide (discard in radius)
+//   params.w = dither alpha (0..1, share of discarded pixels inside a cut)
+//   height.x = maximum ray height in metres (app scheduler; reserved here)
+//   points[i].xyz = world-space cut sphere centre
+//   points[i].w   = cut sphere radius in metres
+const CUTAWAY_MAX_POINTS: i32 = 32;
+const CUTAWAY_FALLOFF_INNER: f32 = 0.65;
+
+struct CutawayUniform {
+    params: vec4<f32>,
+    height: vec4<f32>,
+    points: array<vec4<f32>, 32>,
+};
+@group(1) @binding(8) var<uniform> cutaway: CutawayUniform;
+
+// Ordered 4x4 Bayer matrix threshold in (0, 1), mid-cell sampled.
+fn cutaway_bayer4x4(x: u32, y: u32) -> f32 {
+    var m = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    return (m[(y & 3u) * 4u + (x & 3u)] + 0.5) / 16.0;
+}
+
+// Cut strength at `world_pos`: maximum over the active cut spheres of
+// `1 - smoothstep(0.65 r, r, d)` (0 outside every sphere, 1 inside 0.65 r).
+fn cutaway_fade(world_pos: vec3<f32>) -> f32 {
+    let count = i32(cutaway.params.x);
+    if (count <= 0) {
+        return 0.0;
+    }
+    let n = min(count, CUTAWAY_MAX_POINTS);
+    var fade: f32 = 0.0;
+    for (var i: i32 = 0; i < n; i = i + 1) {
+        let p = cutaway.points[i];
+        let r = max(p.w, 1e-4);
+        let d = distance(world_pos, p.xyz);
+        if (d < r) {
+            fade = max(fade, 1.0 - smoothstep(r * CUTAWAY_FALLOFF_INNER, r, d));
+        }
+    }
+    return clamp(fade, 0.0, 1.0);
+}
+
+// `true` when the fragment is discarded: direct discard in `hide` mode,
+// Bayer screen-door (`threshold < fade * alpha`) in `dither` mode. With zero
+// cut points (`params.x < 0.5`) the uniform branch returns immediately, so a
+// frame without cuts is bit-identical to the pre-cutaway shader.
+fn cutaway_discard(world_pos: vec3<f32>, frag_xy: vec2<f32>) -> bool {
+    if (cutaway.params.x < 0.5) {
+        return false;
+    }
+    let fade = cutaway_fade(world_pos);
+    if (fade <= 0.0) {
+        return false;
+    }
+    if (cutaway.params.z > 0.5) {
+        return true;
+    }
+    let px = vec2<u32>(max(frag_xy, vec2<f32>(0.0)));
+    let threshold = cutaway_bayer4x4(px.x, px.y);
+    return threshold < fade * clamp(cutaway.params.w, 0.0, 1.0);
+}

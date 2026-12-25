@@ -5,6 +5,7 @@
 pub mod environment;
 pub mod clouds;
 pub mod clouds_profile;
+pub mod cutaway;
 pub mod details_render;
 pub mod clouds_wgsl;
 pub mod frame_bits;
@@ -23,6 +24,7 @@ pub mod ui;
 pub mod view;
 pub mod water;
 pub mod weather_fx;
+pub mod weather_dynamic;
 pub mod world;
 
 pub use clouds::{
@@ -32,6 +34,13 @@ pub use clouds::{
     CloudProfile, CloudProfileKind, CloudProfiles, CloudQuality, CloudSettings, CloudType,
     CloudWeather, CLOUD_LAYERS_MAX, CLOUD_MODE_LEGACY, CLOUD_NOISE_SIZE, CLOUD_UNIFORM_BYTES,
     CLOUD_UNIFORM_FLOATS,
+};
+pub use cutaway::{
+    cutaway_bayer_threshold, cutout_fade, cutout_should_discard, pack_cutaway_uniform,
+    CutawayCasts, CutawayMode, CutawaySettings, CutawayUniform, CutPoint, CUTAWAY_BAYER4X4,
+    CUTAWAY_FALLOFF_INNER, CUTAWAY_MAX_POINTS, CUTAWAY_MAX_POINTS_CAP, CUTAWAY_MAX_RADIUS,
+    CUTAWAY_MAX_RECAST_MS, CUTAWAY_MAX_TARGETS, CUTAWAY_MIN_RADIUS, CUTAWAY_UNIFORM_BYTES,
+    CUTAWAY_UNIFORM_FLOATS,
 };
 pub use environment::Environment;
 pub use preset::{
@@ -61,6 +70,13 @@ pub use weather_fx::{
     build_fx_vertices, flash_at, parse_flare_section, push_flares, push_lightning, FlareSettings,
     FlashState, FxCamera, ThunderboltSettings, WeatherFxMode, WeatherFxSettings, BOLT_COLOR,
     FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_FLOATS, FX_VERTEX_STRIDE,
+};
+pub use weather_dynamic::{
+    blend_weather, clamp_blend_secs, clamp_hold_secs, DynamicWeather, DynamicWeatherHour,
+    DynamicWeatherSection, DynamicWeatherSections, EnvironmentDynamics, WeatherDynamicConfig,
+    WeatherGraph, WeatherRegistry, WeatherWeight, DEFAULT_BLEND_SECS, DEFAULT_GRAPH_WEIGHTS,
+    DEFAULT_HOLD_SECS, MAX_BLEND_SECS, MAX_HOLD_SECS, MAX_UPDATE_DT, MIN_BLEND_SECS,
+    MIN_HOLD_SECS,
 };
 pub use view::{
     animate_default_views, animate_views, default_views, Camera, RenderView, ViewId, ViewParams,

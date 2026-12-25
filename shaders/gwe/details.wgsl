@@ -4,9 +4,11 @@
 // per-instance data in vertex buffer 1 (step mode `Instance`):
 // * VB0 (20 B/vertex): `pos: vec3<f32>` local metres, `uv: vec2<f32>` atlas UV
 //   (`fvfVertexIn` of the file, there are no normals in the format);
-// * VB1 (32 B/instance): `pos: vec3<f32>` world base (the slot `y_base`),
+// * VB1 (40 B/instance): `pos: vec3<f32>` world base (the slot `y_base`),
 //   `scale`, `yaw` (radians), `hemi` / `sun` (slot light 0..1), `wave` flags
-//   (`0` = still / `DO_NO_WAVING`, `1` = wind wave 1, `2` = wind wave 2).
+//   (`0` = still / `DO_NO_WAVING`, `1` = wind wave 1, `2` = wind wave 2),
+//   `bend: vec2<f32>` (CPU trample field: XZ bend direction × press amount,
+//   `(0, 0)` = upright).
 //
 // Lighting / deformation follow the X-Ray R2 detail shaders
 // (`deffer_detail_w_flat.vs`, `deffer_detail_s_flat.vs`, `deffer_grass.vs`,
@@ -18,6 +20,12 @@
 //   speed 2): `pos.xz += dir * (H * calc_cyclic(dot(pos, wave))) * frac`,
 //   `H` = vertex height above the instance base, `frac = clamp(H * 0.75, 0, 1)`
 //   (approximates X-Ray's per-vertex `t = y / model height`);
+// * trample bend (`|inst.bend| > 1e-4`, CPU field from `trample.rs`): the
+//   stalk above the base (`h = max(local.y, 0)`) bends away from the footprint
+//   by `ang = clamp(|inst.bend|, 0, 1) * TRAMPLE_BEND_MAX` rad:
+//   `local = (x + dir.x·h·sin(ang), h·cos(ang), z + dir.y·h·sin(ang))` — the
+//   base stays at `inst.pos`, the height drops by `cos` and the wind sway
+//   below uses the bent stalk height;
 // * albedo is the `build_details` atlas, alpha-tested at `def_aref = 96/255`
 //   (the file stores no mips: the renderer generates a BC mip chain);
 // * `light = hemi_color * clamp(hemi, 0.05, 1) + sun_color * sun * max(N·L, 0)`
@@ -46,6 +54,8 @@ struct WorldUniform {
 const DETAIL_ALPHA_CUTOFF: f32 = 0.3764706;
 // X-Ray `lmape.ps`: `final = light * base * 2`.
 const DETAIL_LIGHT_FACTOR: f32 = 2.0;
+// Trample bend: maximum bend angle (rad, ~66°) at a full press (|bend| = 1).
+const TRAMPLE_BEND_MAX: f32 = 1.15;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -58,6 +68,7 @@ struct InstIn {
     @location(5) hemi: f32,
     @location(6) sun: f32,
     @location(7) wave: f32,
+    @location(8) bend: vec2<f32>,
 };
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -81,11 +92,29 @@ fn vs_main(v: VsIn, inst: InstIn) -> VsOut {
     let c = cos(inst.yaw);
     let s = sin(inst.yaw);
     // Rotate the local vertex around +Y and scale it to world metres.
-    let local = vec3<f32>(
+    var local = vec3<f32>(
         c * v.pos.x + s * v.pos.z,
         v.pos.y,
         -s * v.pos.x + c * v.pos.z,
     ) * inst.scale;
+    // Trample (CPU field): bend the stalk away from the footprint. `bend` is
+    // the XZ direction × press amount (length clamped to 1 = full press); the
+    // base stays at `inst.pos`, the tip rotates by up to ~66° and the height
+    // drops by `cos`.
+    let bend_len = length(inst.bend);
+    if (bend_len > 1e-4 && local.y > 0.0) {
+        let bend_dir = inst.bend / bend_len;
+        let amt = clamp(bend_len, 0.0, 1.0);
+        let ang = amt * TRAMPLE_BEND_MAX;
+        let sa = sin(ang);
+        let ca = cos(ang);
+        let h = max(local.y, 0.0);
+        local = vec3<f32>(
+            local.x + bend_dir.x * h * sa,
+            h * ca,
+            local.z + bend_dir.y * h * sa,
+        );
+    }
     var wp = inst.pos + local;
     if (inst.wave > 0.5) {
         // `[details]` swing_normal: rot1 = 30 s, rot2 = 1 s, speed = 2.

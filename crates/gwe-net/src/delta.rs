@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 use crate::codec::{dequantize_unit_u16, quantize_unit_u16, NetReader, NetWriter};
 use crate::error::NetError;
+use crate::replication::{SpawnRecord, MAX_DESPOWNS, MAX_SPAWNS};
 use crate::types::Tick;
 
 /// Raw value of `gwe_core::ObjectId::INVALID` — never a valid wire object id.
@@ -401,15 +402,21 @@ impl ObjectDelta {
 }
 
 /// A snapshot delta packet: `tick` is the snapshot tick it produces, `header` carries the base
-/// tick and the acknowledged input, `objects` the changed object records.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// tick and the acknowledged input, and the payload lists lifecycle records (`spawns`,
+/// `despawns`, see [`crate::replication`]) plus the field-mask `objects` deltas.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotDelta {
     /// Tick of the snapshot this delta produces.
     pub tick: Tick,
     /// Base snapshot, acknowledged input tick and ack bitfield.
     pub header: DeltaHeader,
-    /// Object records included in this delta.
+    /// Field-mask deltas of objects present in the base snapshot.
     pub objects: Vec<ObjectDelta>,
+    /// Objects the client has to create, with their full state (a full snapshot when
+    /// `header.is_full()`).
+    pub spawns: Vec<SpawnRecord>,
+    /// Object ids removed since the base snapshot.
+    pub despawns: Vec<u32>,
 }
 
 impl SnapshotDelta {
@@ -419,6 +426,8 @@ impl SnapshotDelta {
             tick,
             header,
             objects: Vec::new(),
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         }
     }
 
@@ -427,7 +436,7 @@ impl SnapshotDelta {
         self.header.is_full()
     }
 
-    /// Writes `tick`, the header and the object records.
+    /// Writes `tick`, the header, the object records and the spawn/despawn records.
     pub fn encode(&self, w: &mut NetWriter) {
         w.write_varint_u64(self.tick.raw());
         self.header.encode(w);
@@ -436,10 +445,19 @@ impl SnapshotDelta {
             w.write_varint_u32(object.object_id);
             w.write_bytes(&object.payload);
         }
+        w.write_varint_u32(self.spawns.len() as u32);
+        for spawn in &self.spawns {
+            spawn.encode(w);
+        }
+        w.write_varint_u32(self.despawns.len() as u32);
+        for &object_id in &self.despawns {
+            w.write_varint_u32(object_id);
+        }
     }
 
     /// Reads a delta written by [`SnapshotDelta::encode`], enforcing [`MAX_DELTA_OBJECTS`],
-    /// [`MAX_OBJECT_RECORD_BYTES`] and the reserved object id rules.
+    /// [`MAX_SPAWNS`], [`MAX_DESPOWNS`], [`MAX_OBJECT_RECORD_BYTES`] and the reserved object id
+    /// rules.
     pub fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
         let tick = Tick::new(r.read_varint_u64()?);
         let header = DeltaHeader::decode(r)?;
@@ -460,10 +478,38 @@ impl SnapshotDelta {
                 .to_vec();
             objects.push(ObjectDelta { object_id, payload });
         }
+        let spawn_count = r.read_varint_u32()? as usize;
+        if spawn_count > MAX_SPAWNS {
+            return Err(NetError::CountLimit {
+                what: "delta spawns",
+                count: spawn_count,
+                max: MAX_SPAWNS,
+            });
+        }
+        let mut spawns = Vec::with_capacity(spawn_count);
+        for _ in 0..spawn_count {
+            spawns.push(SpawnRecord::decode(r)?);
+        }
+        let despawn_count = r.read_varint_u32()? as usize;
+        if despawn_count > MAX_DESPOWNS {
+            return Err(NetError::CountLimit {
+                what: "delta despawns",
+                count: despawn_count,
+                max: MAX_DESPOWNS,
+            });
+        }
+        let mut despawns = Vec::with_capacity(despawn_count);
+        for _ in 0..despawn_count {
+            let object_id = r.read_varint_u32()?;
+            ObjectDelta::validate_id(object_id)?;
+            despawns.push(object_id);
+        }
         Ok(Self {
             tick,
             header,
             objects,
+            spawns,
+            despawns,
         })
     }
 }
@@ -529,10 +575,16 @@ impl DeltaReplica {
 
     /// Applies `delta` atomically (on error the replica is unchanged).
     ///
-    /// * `header.base_tick == 0` — full snapshot: the replica contents are replaced;
-    /// * `header.base_tick == self.tick` — merged on top of the stored state;
+    /// * `header.base_tick == 0` — full snapshot: the replica contents are replaced by the
+    ///   `spawns`/`despawns`/`objects` of the delta;
+    /// * `header.base_tick == self.tick` — lifecycle records and field deltas are merged on top of
+    ///   the stored state;
     /// * anything else — [`NetError::MissingBase`]: the caller should send a
     ///   [`SnapshotRequest`](crate::messages::SnapshotRequest) and wait for a full snapshot.
+    ///
+    /// `spawns` insert the full state of new objects, `despawns` remove object ids, and
+    /// `objects` merge their [`NetFieldMask`] fields into the existing state. Every id is
+    /// validated before anything is committed.
     pub fn apply(&mut self, delta: &SnapshotDelta) -> Result<ApplyOutcome, NetError> {
         let full = delta.header.is_full();
         if !full && delta.header.base_tick != self.tick {
@@ -541,7 +593,16 @@ impl DeltaReplica {
                 expected: self.tick.raw(),
             });
         }
+        let mut removals: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for &object_id in &delta.despawns {
+            ObjectDelta::validate_id(object_id)?;
+            removals.insert(object_id);
+        }
         let mut updates: BTreeMap<u32, ObjectState> = BTreeMap::new();
+        for spawn in &delta.spawns {
+            ObjectDelta::validate_id(spawn.object_id)?;
+            updates.insert(spawn.object_id, spawn.state);
+        }
         for object in &delta.objects {
             ObjectDelta::validate_id(object.object_id)?;
             let mut state = updates
@@ -555,6 +616,10 @@ impl DeltaReplica {
         let applied = updates.len();
         if full {
             self.objects.clear();
+        } else {
+            for object_id in &removals {
+                self.objects.remove(object_id);
+            }
         }
         self.objects.extend(updates);
         self.tick = delta.tick;
@@ -688,6 +753,8 @@ mod tests {
                 ack_bits: 0,
             },
             objects: vec![ObjectDelta::new(42, encode_record(&base, NetFieldMask::ALL))],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
 
         let mut replica = DeltaReplica::new();
@@ -712,6 +779,8 @@ mod tests {
                 42,
                 encode_record(&moved, NetFieldMask::POSITION),
             )],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let outcome = replica.apply(&delta_11).unwrap();
         assert!(!outcome.full);
@@ -744,6 +813,8 @@ mod tests {
                     encode_record(&fresh, NetFieldMask::POSITION.union(NetFieldMask::ALL)),
                 ),
             ],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let outcome = replica.apply(&delta_12).unwrap();
         assert_eq!(outcome.applied, 2);
@@ -769,6 +840,8 @@ mod tests {
                 42,
                 encode_record(&state, NetFieldMask::POSITION),
             )],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let mut replica = DeltaReplica::new();
         assert_eq!(
@@ -786,6 +859,8 @@ mod tests {
             tick: Tick::new(10),
             header: DeltaHeader::default(),
             objects: vec![ObjectDelta::new(42, encode_record(&state, NetFieldMask::ALL))],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         assert!(replica.apply(&full).unwrap().full);
         assert_eq!(replica.tick(), Tick::new(10));
@@ -798,6 +873,8 @@ mod tests {
                 ..DeltaHeader::default()
             },
             objects: Vec::new(),
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         assert_eq!(
             replica.apply(&stale),
@@ -864,6 +941,8 @@ mod tests {
                 ObjectDelta::new(1, encode_record(&state, NetFieldMask::ALL)),
                 ObjectDelta::new(0x1_0000, encode_record(&state, NetFieldMask::POSITION)),
             ],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let mut w = NetWriter::new();
         delta.encode(&mut w);
@@ -980,5 +1059,132 @@ mod tests {
         assert_eq!(dequantize_hp(65_535), HP_MAX);
         assert_eq!(quantize_hp(f32::INFINITY), 65_535);
         assert_eq!(dequantize_hp(1_000_000), HP_MAX);
+    }
+
+    #[test]
+    fn lifecycle_records_apply_atomically_to_the_replica() {
+        let base = full_state();
+        let mut replica = DeltaReplica::new();
+        // Full snapshot (base_tick 0) with two spawns.
+        let mut full = SnapshotDelta::new(Tick::new(10), DeltaHeader::default());
+        full.spawns.push(SpawnRecord::new(1, 1, base));
+        full.spawns.push(SpawnRecord::new(2, 1, full_state()));
+        let outcome = replica.apply(&full).unwrap();
+        assert!(outcome.full);
+        assert_eq!(outcome.applied, 2);
+        assert_eq!(replica.len(), 2);
+        assert_eq!(replica.tick(), Tick::new(10));
+
+        // Delta on top of tick 10: object 2 removed, object 3 spawned, object 1 field-updated.
+        let mut next = base;
+        next.position = [0.0, 0.0, 0.0];
+        let mut delta = SnapshotDelta::new(
+            Tick::new(11),
+            DeltaHeader {
+                base_tick: Tick::new(10),
+                acked_tick: Tick::ZERO,
+                ack_bits: 0,
+            },
+        );
+        delta.despawns.push(2);
+        delta.spawns.push(SpawnRecord::new(3, 2, ObjectState { flags: 9, ..base }));
+        let mut writer = DeltaWriter::new();
+        writer.write(&next, NetFieldMask::POSITION);
+        delta.objects.push(ObjectDelta::new(1, writer.into_bytes()));
+        let outcome = replica.apply(&delta).unwrap();
+        assert!(!outcome.full);
+        assert_eq!(replica.len(), 2);
+        assert_eq!(replica.object_ids().collect::<Vec<_>>(), vec![1, 3]);
+        assert!(replica.object(2).is_none());
+        assert_eq!(replica.object(3).unwrap().flags, 9);
+        assert!(replica.object(1).unwrap().position[0].abs() <= POS_MAX_ERROR_METERS + 1e-6);
+
+        // An invalid id anywhere leaves the replica untouched (atomic apply).
+        let mut bad = SnapshotDelta::new(
+            Tick::new(12),
+            DeltaHeader {
+                base_tick: Tick::new(11),
+                acked_tick: Tick::ZERO,
+                ack_bits: 0,
+            },
+        );
+        bad.despawns.push(1);
+        bad.spawns.push(SpawnRecord::new(4, 1, base));
+        bad.despawns.push(0);
+        assert_eq!(
+            replica.apply(&bad),
+            Err(NetError::InvalidObjectId(0))
+        );
+        assert_eq!(replica.tick(), Tick::new(11));
+        assert_eq!(replica.object_ids().collect::<Vec<_>>(), vec![1, 3]);
+    }
+
+    #[test]
+    fn snapshot_delta_wire_roundtrip_with_lifecycle_and_limits() {
+        let mut delta = SnapshotDelta::new(
+            Tick::new(20),
+            DeltaHeader {
+                base_tick: Tick::new(19),
+                acked_tick: Tick::new(20),
+                ack_bits: 7,
+            },
+        );
+        delta.spawns.push(SpawnRecord::new(5, 3, full_state()));
+        delta.despawns.push(6);
+        let mut w = NetWriter::new();
+        delta.encode(&mut w);
+        let bytes = w.into_vec();
+        let mut r = NetReader::new(&bytes);
+        let decoded = SnapshotDelta::decode(&mut r).unwrap();
+        let mut reencoded = NetWriter::new();
+        decoded.encode(&mut reencoded);
+        assert_eq!(reencoded.into_vec(), bytes);
+        assert_eq!(decoded.spawns[0].kind, 3);
+        assert_eq!(decoded.despawns, vec![6]);
+        assert_eq!(r.remaining(), 0);
+
+        // Spawn limit enforced.
+        let mut w = NetWriter::new();
+        w.write_varint_u64(20);
+        DeltaHeader::default().encode(&mut w);
+        w.write_varint_u32(0);
+        w.write_varint_u32(MAX_SPAWNS as u32 + 1);
+        let bytes = w.into_vec();
+        assert_eq!(
+            SnapshotDelta::decode(&mut NetReader::new(&bytes)),
+            Err(NetError::CountLimit {
+                what: "delta spawns",
+                count: MAX_SPAWNS + 1,
+                max: MAX_SPAWNS,
+            })
+        );
+        // Despawn limit and reserved ids enforced.
+        let mut w = NetWriter::new();
+        w.write_varint_u64(20);
+        DeltaHeader::default().encode(&mut w);
+        w.write_varint_u32(0);
+        w.write_varint_u32(0);
+        w.write_varint_u32(MAX_DESPOWNS as u32 + 1);
+        let bytes = w.into_vec();
+        assert_eq!(
+            SnapshotDelta::decode(&mut NetReader::new(&bytes)),
+            Err(NetError::CountLimit {
+                what: "delta despawns",
+                count: MAX_DESPOWNS + 1,
+                max: MAX_DESPOWNS,
+            })
+        );
+        let mut w = NetWriter::new();
+        w.write_varint_u64(20);
+        DeltaHeader::default().encode(&mut w);
+        w.write_varint_u32(0);
+        w.write_varint_u32(0);
+        w.write_varint_u32(1);
+        w.write_varint_u32(OBJECT_ID_NONE);
+        let bytes = w.into_vec();
+        assert_eq!(
+            SnapshotDelta::decode(&mut NetReader::new(&bytes)),
+            Err(NetError::InvalidObjectId(OBJECT_ID_NONE))
+        );
     }
 }

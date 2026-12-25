@@ -11,6 +11,7 @@
 pub mod components;
 pub mod demo;
 pub mod object_table;
+pub mod replication;
 pub mod snapshot;
 pub mod systems;
 
@@ -25,6 +26,9 @@ pub use components::{
 };
 pub use systems::{ai_step, integrate_movement, regenerate_health};
 pub use object_table::{LegacyAssignment, ObjectTable, ObjectTableError};
+pub use replication::{
+    LifecycleBatch, RegistryEntry, ReplicationError, ReplicationRegistry,
+};
 
 /// Schedule label used internally by [`GameWorld`].
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]

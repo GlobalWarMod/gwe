@@ -10,6 +10,13 @@
 //! culls tiny / SSA-far instances (`ssa = scale² R² / d² < ps_r__ssaDISCARD² /
 //! (W·H)`), buckets them by model and uploads one instance stream + draw list
 //! per view ([`Renderer::set_details_view`]) — one draw call per model.
+//! Every instance also carries the CPU grass trample bend
+//! ([`crate::trample::TrampleField::bend_at`]) as `DetailInstanceGpu::bend`
+//! (`[0, 0]` when nobody is trampling the grass).
+//! Detail grass rooted under the water surface is culled before upload
+//! ([`WaterField::is_below_surface`] on the level's `effects\water` batches
+//! rasterized into a 1 m grid by [`crate::water_field`]): blades no longer
+//! poke through the water as dark line artifacts.
 //!
 //! Positions come from the slot grid only (`y = slot.y_base()`): no static
 //! geometry raycast is performed (deviation of up to ~0.3 m on slopes).
@@ -24,6 +31,8 @@ use gwe_assets_xray::details::{
 use gwe_render::{
     DetailDraw, DetailInstanceGpu, DetailMesh, DetailModelRange, Renderer,
 };
+use crate::trample::{TrampleField, TRAMPLE_RADIUS_ACTOR, TRAMPLE_RADIUS_PLAYER};
+use crate::water_field::{WaterField, WATER_DETAIL_MARGIN};
 
 /// Default detail radius in metres (`--detail-radius`, 30 m).
 pub const DEFAULT_RADIUS: f32 = 30.0;
@@ -179,6 +188,9 @@ pub struct DetailsGather {
     pub radius: f32,
     /// Extra instance scale multiplier.
     pub scale: f32,
+    /// Level water surface field: instances whose base lies under it are
+    /// culled in [`Self::gather`] (empty field = no water culling).
+    pub water: WaterField,
     /// Per-model draw buckets (reused, no per-frame allocation).
     buckets: Vec<Vec<DetailInstanceGpu>>,
     /// Flattened instance stream of the last gather (model order).
@@ -189,13 +201,16 @@ pub struct DetailsGather {
 
 impl DetailsGather {
     /// Decompresses every slot of `file` into the per-cell buckets
-    /// (`DecompressOptions` density / height). Returns the gather state and
-    /// the total instance count.
+    /// (`DecompressOptions` density / height). `water` is the level water
+    /// field: detail bases rooted under the water surface are skipped in
+    /// [`Self::gather`] (pass `WaterField::default()` to disable). Returns
+    /// the gather state and the total instance count.
     pub fn from_file(
         file: &DetailsFile,
         opts: DecompressOptions,
         radius: f32,
         scale: f32,
+        water: WaterField,
     ) -> (Self, usize) {
         let header = file.header;
         let cells_x = header.cell_count_x().max(1);
@@ -225,6 +240,7 @@ impl DetailsGather {
         let buckets = vec![Vec::new(); model_radius.len()];
         (
             Self {
+                water,
                 header,
                 cells,
                 model_radius,
@@ -245,9 +261,16 @@ impl DetailsGather {
 
     /// Gathers the instances visible from `cam` (world position) for a view
     /// target of `width` × `height` pixels into [`Self::instances`] /
-    /// [`Self::draws`]. Reuses the internal buffers (no allocation after
-    /// warm-up).
-    pub fn gather(&mut self, cam: [f32; 3], width: u32, height: u32) -> ViewGatherStats {
+    /// [`Self::draws`], applying the grass trample `bend` of every instance
+    /// from `trample` (`[0, 0]` when the field is empty). Reuses the internal
+    /// buffers (no allocation after warm-up).
+    pub fn gather(
+        &mut self,
+        cam: [f32; 3],
+        width: u32,
+        height: u32,
+        trample: &TrampleField,
+    ) -> ViewGatherStats {
         for b in &mut self.buckets {
             b.clear();
         }
@@ -263,6 +286,9 @@ impl DetailsGather {
         let fade = self.radius;
         let fade2 = fade * fade;
         let ssa_discard = detail_ssa_discard(width, height);
+        // Underwater detail culling: no lookups for an empty water field.
+        let water = &self.water;
+        let cull_water = !water.is_empty();
         let cell_size = gwe_assets_xray::details::DETAIL_CELL_SIZE;
         let origin_x = header.origin_x();
         let origin_z = header.origin_z();
@@ -298,6 +324,16 @@ impl DetailsGather {
                 stats.cells += 1;
                 stats.candidates += cell.len() as u32;
                 for inst in cell {
+                    // Underwater detail bases (grass blades poking through
+                    // the water surface as dark lines).
+                    if cull_water
+                        && water.is_below_surface(
+                            [inst.pos_x, inst.pos_y, inst.pos_z],
+                            WATER_DETAIL_MARGIN,
+                        )
+                    {
+                        continue;
+                    }
                     let Some(&model_radius) = self.model_radius.get(inst.model as usize) else {
                         continue;
                     };
@@ -324,6 +360,7 @@ impl DetailsGather {
                         hemi: inst.hemi,
                         sun: inst.sun,
                         wave: inst.wave as f32,
+                        bend: trample.bend_at(inst.pos_x, inst.pos_z),
                     });
                 }
             }
@@ -370,19 +407,25 @@ pub struct DetailsSystem {
     view_stats: Vec<ViewDetailStat>,
     /// Reused scratch of the due views (`index, camera, width, height`).
     view_infos: Vec<(usize, [f32; 3], u32, u32)>,
+    /// CPU grass trample field: footprints of the player / NPCs / agents,
+    /// applied as the per-instance `bend` of the gathered instances.
+    trample: TrampleField,
 }
 
 impl DetailsSystem {
     /// Loads `levels/<level>/level.details` + `build_details.dds` from `root`
     /// (a game root containing `gamedata/` or the `gamedata` directory
     /// itself), uploads the detail models and atlas to `renderer` and
-    /// decompresses the instance grid. Returns `Ok(None)` (one info line)
-    /// when the level has no `level.details` file.
+    /// decompresses the instance grid. `water` is the level's water field:
+    /// detail bases rooted under its surface are culled in
+    /// [`DetailsGather::gather`]. Returns `Ok(None)` (one info line) when
+    /// the level has no `level.details` file.
     pub fn load(
         root: &str,
         level: &str,
         renderer: &mut Renderer,
         opts: DetailsOptions,
+        water: &WaterField,
     ) -> Result<Option<Self>, String> {
         let opts = opts.sanitized();
         let t_all = Instant::now();
@@ -463,8 +506,13 @@ impl DetailsSystem {
         // --- instance decompression into per-cell buckets ---------------------
         let t_decomp = Instant::now();
         let d_opts = DecompressOptions::new(opts.density, opts.height);
-        let (gather, instance_total) =
-            DetailsGather::from_file(&file, d_opts, opts.radius, opts.scale);
+        let (gather, instance_total) = DetailsGather::from_file(
+            &file,
+            d_opts,
+            opts.radius,
+            opts.scale,
+            water.clone(),
+        );
         let decompress_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
         let model_count = file.models.len();
         let slot_count = file.slots.len();
@@ -500,7 +548,34 @@ impl DetailsSystem {
             peak_draws: 0,
             view_stats: Vec::new(),
             view_infos: Vec::new(),
+            trample: TrampleField::new(),
         }))
+    }
+
+    /// Advances the trample field clock to `time` seconds: decays every
+    /// footprint by the frame delta (clamped) and drops the recovered ones.
+    /// Call once per frame before [`Self::add_trampler`] /
+    /// [`Self::add_actor_trampler`] and [`Self::update`].
+    pub fn begin_tramplers(&mut self, time: f32) {
+        self.trample.begin(time);
+    }
+
+    /// Records one trampler of the player (footprint radius
+    /// [`TRAMPLE_RADIUS_PLAYER`]) at its feet position; `cam` is the camera
+    /// position used for the XZ distance cull.
+    pub fn add_trampler(&mut self, feet: [f32; 3], cam: [f32; 3]) {
+        self.trample.add(feet, cam, TRAMPLE_RADIUS_PLAYER);
+    }
+
+    /// Records one trampler of a decorative NPC / simulated agent (footprint
+    /// radius [`TRAMPLE_RADIUS_ACTOR`]) at its feet position.
+    pub fn add_actor_trampler(&mut self, feet: [f32; 3], cam: [f32; 3]) {
+        self.trample.add(feet, cam, TRAMPLE_RADIUS_ACTOR);
+    }
+
+    /// Number of live trample footprints (stats / tests).
+    pub fn trample_footprints(&self) -> usize {
+        self.trample.len()
     }
 
     /// Re-gathers and uploads the instances of every view for the current
@@ -529,7 +604,7 @@ impl DetailsSystem {
         let mut peak_d = 0u32;
         for vi in 0..self.view_infos.len() {
             let (index, cam, w, h) = self.view_infos[vi];
-            let st = self.gather.gather(cam, w, h);
+            let st = self.gather.gather(cam, w, h, &self.trample);
             renderer
                 .set_details_view(index, &self.gather.draws, &self.gather.instances)
                 .map_err(|e| format!("details view {index}: {e}"))?;
@@ -572,6 +647,8 @@ impl DetailsSystem {
     }
 
     /// Per-frame debug line (instances / draws / cells per view + update ms).
+    /// Per-frame debug line (instances / draws / cells per view, update ms
+    /// and live trample footprints).
     pub fn stats_line(&self) -> String {
         let views = self
             .view_stats
@@ -580,12 +657,13 @@ impl DetailsSystem {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "details: {views} | update {:.3} ms",
+            "details: {views} | update {:.3} ms | {} footprints",
             if self.frames > 0 {
                 self.update_ms_sum / self.frames as f64
             } else {
                 0.0
-            }
+            },
+            self.trample.len()
         )
     }
 
@@ -615,6 +693,11 @@ mod tests {
     use gwe_assets_xray::details::{
         DetailModel, DetailSlot, DETAIL_SLOT_ID_EMPTY, DO_NO_WAVING, SHADER_BLEND, TEXTURE_ATLAS,
     };
+    /// Empty trample field (no footprints: every gather bend stays `[0, 0]`).
+    fn empty_field() -> TrampleField {
+        TrampleField::default()
+    }
+
     #[test]
     fn fade_formula_matches_xray() {
         let fade = 30.0f32;
@@ -739,7 +822,8 @@ mod tests {
         let file = synthetic_file();
         let opts = DecompressOptions::new(0.6, 1.0);
         // Density 0.6 → d_size 4 → (4+1)² = 25 points in the one used slot.
-        let (mut gather, total) = DetailsGather::from_file(&file, opts, 30.0, 1.0);
+        let (mut gather, total) =
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
         assert_eq!(total, 25);
         assert_eq!(gather.instance_total(), 25);
         assert_eq!(gather.header.cell_count_x(), 1);
@@ -747,7 +831,7 @@ mod tests {
         assert_eq!(gather.model_radius, vec![0.6]);
 
         // Camera above the slot: all 25 points are within 3 m.
-        let st = gather.gather([1.0, 0.5, 1.0], 1920, 1080);
+        let st = gather.gather([1.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert_eq!(st.instances, 25);
         assert_eq!(st.draws, 1);
         assert_eq!(st.cells, 1);
@@ -767,7 +851,7 @@ mod tests {
         // Deterministic: a second gather yields the same instance stream.
         let first: Vec<DetailInstanceGpu> = gather.instances.clone();
         let first_draws: Vec<DetailDraw> = gather.draws.clone();
-        let st2 = gather.gather([1.0, 0.5, 1.0], 1920, 1080);
+        let st2 = gather.gather([1.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert_eq!(st2, st);
         assert_eq!(gather.instances, first);
         assert_eq!(gather.draws, first_draws);
@@ -775,7 +859,7 @@ mod tests {
         // Fade: at 25 m the scale shrinks well below the base scale while the
         // bright corner points stay visible; the SSA / tiny culls drop the
         // rest. Compare against the same gather at 25 m: fewer or faded.
-        let far = gather.gather([1.0 + 25.0, 0.5, 1.0], 1920, 1080);
+        let far = gather.gather([1.0 + 25.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert!(far.instances > 0 && far.instances <= 25);
         assert!(far.instances > 0, "instances at 25 m must stay visible");
         for gpu in &gather.instances {
@@ -783,13 +867,13 @@ mod tests {
         }
 
         // Camera far outside the grid / radius: nothing to draw.
-        let empty = gather.gather([100.0, 0.0, 100.0], 1920, 1080);
+        let empty = gather.gather([100.0, 0.0, 100.0], 1920, 1080, &empty_field());
         assert_eq!((empty.instances, empty.draws, empty.cells), (0, 0, 0));
         assert!(gather.instances.is_empty() && gather.draws.is_empty());
 
         // A tiny radius (5 m) with the camera 30 m away culls everything.
         gather.radius = 5.0;
-        let out = gather.gather([31.0, 0.5, 1.0], 1920, 1080);
+        let out = gather.gather([31.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert_eq!((out.instances, out.draws, out.cells), (0, 0, 0));
 
         // Two models bucket into two draws in model order; `scale` multiplies.
@@ -803,9 +887,10 @@ mod tests {
         slot.alpha[1] = [15, 15, 15, 15];
         slot.palette[1] = 0xFFFF;
         two.slots[0] = slot;
-        let (mut g2, total2) = DetailsGather::from_file(&two, opts, 30.0, 2.0);
+        let (mut g2, total2) =
+            DetailsGather::from_file(&two, opts, 30.0, 2.0, WaterField::default());
         assert_eq!(total2, 25, "one detail per sample point (selected sub-id)");
-        let st3 = g2.gather([1.0, 0.5, 1.0], 1920, 1080);
+        let st3 = g2.gather([1.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert_eq!(st3.draws, 2, "one draw per model");
         assert_eq!(g2.draws[0].model, 0);
         assert_eq!(g2.draws[1].model, 1);
@@ -822,6 +907,52 @@ mod tests {
         // `scale = 2.0` doubles the faded scale of the same instance.
         let s0 = g2.instances.iter().map(|i| i.scale).fold(0.0f32, f32::max);
         assert!(s0 > 1.0 && s0 <= 2.0, "scaled instance {s0}");
+    }
+
+    #[test]
+    fn gather_applies_trample_bend_inside_a_footprint_only() {
+        let file = synthetic_file();
+        let opts = DecompressOptions::new(0.6, 1.0);
+        let (mut gather, _) =
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
+        let empty = TrampleField::default();
+        gather.gather([1.0, 0.5, 1.0], 1920, 1080, &empty);
+        assert_eq!(gather.instances.len(), 25);
+        assert!(
+            gather.instances.iter().all(|i| i.bend == [0.0, 0.0]),
+            "no tramplers: every bend stays zero"
+        );
+        // A footprint right under the first visible instance: its bend is
+        // full along +X (on-footprint fallback direction), while instances
+        // farther than the radius stay upright.
+        let target = gather.instances[0];
+        let mut field = TrampleField::new();
+        field.begin(0.0);
+        field.add([target.pos[0], 0.0, target.pos[2]], [0.0, 1.7, 0.0], 0.3);
+        gather.gather([1.0, 0.5, 1.0], 1920, 1080, &field);
+        assert_eq!(gather.instances.len(), 25);
+        let near = &gather.instances[0];
+        assert_eq!(near.pos, target.pos, "same instance order");
+        assert_eq!(near.bend, [1.0, 0.0], "full press under the footprint");
+        let upright = gather
+            .instances
+            .iter()
+            .filter(|i| i.bend == [0.0, 0.0])
+            .count();
+        assert!(upright > 0, "instances outside the footprint stay upright");
+        assert!(
+            gather
+                .instances
+                .iter()
+                .all(|i| i.bend.iter().all(|c| c.is_finite())),
+            "bend finite"
+        );
+        // A footprint outside the camera cull distance is ignored by `add`.
+        let mut far = TrampleField::new();
+        far.begin(0.0);
+        far.add([target.pos[0], 0.0, target.pos[2]], [100.0, 0.0, 0.0], 0.3);
+        gather.gather([1.0, 0.5, 1.0], 1920, 1080, &far);
+        assert!(gather.instances.iter().all(|i| i.bend == [0.0, 0.0]));
     }
 
     #[test]
@@ -895,5 +1026,85 @@ mod tests {
         assert_eq!(tex.mip(0).map(|(w, h, r)| (w, h, r.len())), Some((1024, 1024, 1_048_576)));
         assert!(tex.mip(1).is_some() && tex.mip(tex.mips - 1).is_some());
         assert!(tex.data.len() > 1_300_000, "mip chain adds ~33% payload");
+    }
+
+    /// Synthetic water quad `[x0, x1] x [z0, z1]` at height `y` as an
+    /// alpha-blended `effects\water` batch (two triangles, 6 indices).
+    fn synthetic_water(y: f32, x0: f32, x1: f32, z0: f32, z1: f32) -> WaterField {
+        use gwe_render::{MaterialBatch, WorldBlendMode, WorldMesh, WORLD_VERTEX_FLOATS};
+        let mut vertices: Vec<f32> = Vec::new();
+        for p in [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]] {
+            vertices.extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        }
+        assert_eq!(vertices.len(), 4 * WORLD_VERTEX_FLOATS);
+        let mesh = WorldMesh {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let mut batch = MaterialBatch::default();
+        batch.water = true;
+        batch.blend = WorldBlendMode::AlphaBlend;
+        batch.index_start = 0;
+        batch.index_count = 6;
+        let water = WaterField::from_level(&mesh, std::slice::from_ref(&batch));
+        assert!(!water.is_empty(), "synthetic water quad must rasterize");
+        water
+    }
+
+    #[test]
+    fn gather_culls_detail_bases_under_the_water_surface() {
+        let file = synthetic_file();
+        let opts = DecompressOptions::new(0.6, 1.0);
+        let no_trample = TrampleField::default();
+        // Empty water field: every decompressed instance is kept.
+        let (mut gather, _) =
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
+        gather.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
+        assert_eq!(gather.instances.len(), 25, "no water: all instances kept");
+        let plain: Vec<[f32; 3]> = gather.instances.iter().map(|i| i.pos).collect();
+        assert!(plain.iter().all(|p| p[1] == 0.0), "detail base y = 0");
+
+        // Pond surface 1 m above the grass base over x in [1, 3],
+        // z in [-1, 3]: instances rooted under the pond go, land stays.
+        let water = synthetic_water(1.0, 1.0, 3.0, -1.0, 3.0);
+        let dropped = plain
+            .iter()
+            .filter(|p| water.is_below_surface(**p, WATER_DETAIL_MARGIN))
+            .count();
+        assert!(dropped > 0, "some instances are under the pond");
+        assert!(dropped < plain.len(), "some instances stay on land");
+        let (mut wg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, water.clone());
+        let st = wg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
+        assert_eq!(wg.instances.len(), plain.len() - dropped);
+        assert_eq!(st.instances as usize, wg.instances.len());
+        for inst in &wg.instances {
+            assert!(plain.contains(&inst.pos), "only existing instances kept");
+            assert!(
+                !water.is_below_surface(inst.pos, WATER_DETAIL_MARGIN),
+                "kept instance {} is under water",
+                inst.pos[0]
+            );
+        }
+        for p in &plain {
+            if !wg.instances.iter().any(|i| i.pos == *p) {
+                assert!(
+                    water.is_below_surface(*p, WATER_DETAIL_MARGIN),
+                    "dropped base {p:?} must be under the water surface"
+                );
+            }
+        }
+
+        // Water below the grass base (surface -1 m, base 0 m): nothing is
+        // below it, all 25 instances stay.
+        let below = synthetic_water(-1.0, -1.0, 4.0, -1.0, 4.0);
+        let (mut bg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, below);
+        bg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
+        assert_eq!(bg.instances.len(), 25, "base above the surface is kept");
+
+        // Water elsewhere (no detail instance above its XZ): nothing culled.
+        let elsewhere = synthetic_water(1.0, 20.0, 24.0, 20.0, 24.0);
+        let (mut eg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, elsewhere);
+        eg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
+        assert_eq!(eg.instances.len(), 25, "dry area keeps every instance");
     }
 }

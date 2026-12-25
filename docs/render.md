@@ -492,21 +492,36 @@ base-текстура (alpha = прозрачность), `water\water_normal` (
   по-прежнему из производных. Рябь от дождя (`0.25*rain`) и мелкая «дождевая
   сыпь» (0.04*rain) добавляются к нормали.
 * **Френель по Шлику:** `F = F0 + (1−F0)*(1−cosθ)^5`, `F0 = 0.02`; отражение неба
-  (атлас/градиент) умножается на `refl_weight = F*(1 − 0.55*roughness)` — сильная
-  рябь гасит зеркальность.
+  (атлас/градиент) умножается на `0.72`, вес `refl_weight = clamp(F*(1 − 0.85*roughness)*0.16,
+  0..0.20)` — рябь гасит зеркальность, на скользящих углах остаётся лишь слабый отблеск
+  (прежние 0.40 и `sky*1.1` превращали пруд в молочно-светлое полотно; правка только `high`).
 * **Солнечный блик:** нормированный Blinn-Phong `pow(N·H, shininess)*(shininess+8)/8π`,
-  `shininess = mix(900, 40, roughness)`, цвет `sun_color * sun_intensity`, гаснет при
+  `shininess = mix(1400, 70, roughness)`, `lobe` ограничен `0..3`, множитель 0.10 (было
+  mix(900,40) / 8 / 0.30 — сильный блик), цвет `sun_color * sun_intensity`, гаснет при
   заходе (`smoothstep(-0.02, 0.06, sun_dir.y)`) и ночью (по `sun_intensity`).
 * **Глубина/кромка (soft water).** Сэмплируется линейная глубина сцены →
   `thickness = clamp(scene_depth − frag_depth, 0..60 м)`; поглощение
-  `absorb = vec3(0.55, 0.16, 0.11) * absorb_scale` (красный быстрее — мелко
-  бирюзово, глубоко тёмно-сине-зелёно), непрозрачность тела
-  `depth_t = 1 − exp(−0.55*thickness*absorb_scale)`, shore-fade
-  `smoothstep(0, 0.09 м, thickness)` в альфе; пена — тонкая полоса мелководья
-  (`smoothstep(0.015..0.06) * (1 − smoothstep(0.20..0.55))`), «барашки» от ветра
-  (`foam`) и дождевые пятна (`rain`). Туман `1 − exp(−density*depth)`, альфа
-  `(1−fog)^2`. При `water_intensity` из погоды (ключ `water_intensity`, дефолт
-  1.0; есть в `weather_arena`) масштабируется поглощение (clamp 0.05..4).
+  `absorb = vec3(1.35, 0.55, 0.40) * absorb_scale` (сильное красное — мутная тёмная
+  зелёно-бурая толща), `depth_t = 1 − exp(−1.15*thickness*absorb_scale)`; тело:
+  `shallow = body*(0.62,0.74,0.54)`, `deep = body*((0.16,0.24,0.17) + (0.09,0.06,0.025)*(1−trans.r))`,
+  взвесь `murk = surf_light*(0.11,0.135,0.085)*(0.35+0.65*depth_t)`, shore-fade
+  `smoothstep(0, 0.08 м, thickness)`. Непрозрачность тела
+  `(0.80 + 0.20*depth_t)*(0.84 + 0.16*base.a)` (пол ~0.67): дно и подводная трава не
+  просвечивают. Пены у берега нет (тонкая пенная полоса `shore_foam` давала линию-
+  артефакт при ходьбе по кромке); остались «барашки» от ветра
+  (`smoothstep(0.78..0.97)`, вес 0.45) и дождевые пятна (`rain`, вес 0.20), цвет
+  `(0.62,0.68,0.70)`. Туман `1 − exp(−density*depth)`, альфа `(1−fog)^2`. При
+  `water_intensity` из погоды (ключ `water_intensity`, дефолт 1.0; есть в
+  `weather_arena`) масштабируется поглощение (clamp 0.05..4).
+* **Поле поверхности воды (`water_field.rs`).** Из водных батчей уровня
+  (`effects\water`, `AlphaBlend`) берутся почти горизонтальные треугольники
+  (`|ny| ≥ 0.7`) и растеризуются в сетку высот 1 м (`WATER_CELL_SIZE`); на `factory`
+  1 853 треугольника, 477×246 ячеек (0.45 МБ), 24 988 влажных ячеек, растр 0.42–0.46 мс.
+  `WaterField::surface_y/submergence/wade_speed_scale/is_below_surface`: брод замедляет
+  игрока (1.0 сухо/до 0.12 м → 0.72 от 0.90 м, умножается на замедление листвой 0.80),
+  а detail-трава с основанием под водой отсекается в `DetailsGather::gather` (запас
+  `WATER_DETAIL_MARGIN = 0.02` м; на `factory` это 6 816 из 471 827 баз, 1.44 %; у пруда
+  видимых инстансов 1 442 → 1 051).
 * **Depth-copy (почему нужен пасс).** Глубину нельзя сэмплировать, пока она
   attachment; в deferred это persistent G-buffer depth, но в forward Scene-пасс
   один. Решение: один полноэкранный пасс `WaterDepth` (`water_depth_copy_wgsl`)
@@ -617,7 +632,8 @@ sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_d
 стартовая `sky_*_cube`, на лету она не перегружается); 02:00 против 12:00 — 57.93 LSB mean
 (цикл реально меняет кадр); повторный прогон 08:30 — 0.0000 LSB. Ограничения цикла: профиль
 облаков и кубокарта неба фиксируются на стартовом часе; переходы
-`environment.ltx`/`dynamic_weather_sections.ltx` (5–15 с blend), высотный туман/`env_ambient.particles`,
+`environment.ltx`/`dynamic_weather_sections.ltx` (5–15 с blend) — модель разобрана в §6.6, но в
+рендер/приложение ещё не подключена; высотный туман/`env_ambient.particles`,
 мокрые поверхности, 2-й слой дождя и брызги — не сделаны.
 
 **Флаги/API**: `--weather-fx low|high` (`r_weather_fx`), `--lightning`/`--no-lightning`
@@ -629,6 +645,22 @@ sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_d
 `push_flares`, `build_fx_vertices`. Тесты: `weather_fx::tests::*` (10),
 `sky::tests::wave23_*` (2), `shaders::tests::wave23_lightning_*`, `naga`-валидация,
 `shader_cache_tests` (`lightning.wgsl`), `wave23_weather_fx_flags_and_cvars_parse` (gwe-app).
+
+### 6.6 Динамические переходы погоды (модель, не подключена)
+
+Отдельный модуль `crates/gwe-render/src/weather_dynamic.rs` (план 38 §2): разбор реальных
+`weathers/dynamic_weather_sections.ltx` (384 секции `dw_<from>_<to>_<N>` = 4×4×24: классы
+`clear`, `pasmurno`, `rain`, `groza`, в секции 4 часовых строки `HH:MM:SS = weather_section`),
+`weather_dynamic_graphs.ltx` (граф `dynamic_default`: `clear 0.5`, `pasmurno 0.3`, `rain 0.1`,
+`groza 0.1`) и `weathers/environment.ltx` (16 базовых имён, 384 `dw_*`); парсеры толерантны к
+мусору (warnings, не паника). Детерминированная машина `DynamicWeather` на SplitMix64: выбор
+следующего класса по весам графа, выдержка `hold_secs` 240 с (1..=3600) и бленд `blend_secs`
+10 с (0.5..=120) через smoothstep (`blend_factor`) и `Weather::lerp` (`blend_weather`);
+состояние PRNG — один `u64` (`rng_state()/set_rng_state`), `update(dt)` без аллокаций.
+11 unit-тестов (реальные файлы, детерминизм по seed, непрерывность бленда, fallback слота).
+**Не подключено**: вызов `update(dt)` и применение `sample()` к env/sky/fog/rain в
+`Renderer`/приложении, флаг/cvar/консоль, сохранение состояния в сейвы, документация
+`docs/console.md` — фаза интеграции.
 
 ## 7. Флаги рендера CLI (`gwe-app/src/main.rs`)
 
@@ -1016,3 +1048,97 @@ NPC), PSNR 53.2 dB.
 * **Тесты:** `gwe-render/tests/shader_files_tests.rs` (8: поиск, include, if/else, цикл, синк, ошибки),
   `shader_cache_tests.rs` (5: SPIR-V для всех 26 вариантов шейдеров, ключи, битый кэш), GPU-тест холодный/тёплый;
   `gwe-render` lib 106, `gwe-rhi` 3, `gwe-rhi-wgpu` 3.
+
+## 13. Примятие травы (trample)
+
+Простая визуальная физика примятия травы (`level.details`) при контакте с игроком, декоративными NPC и
+агентами симуляции: **на каждый инстанс травы считается CPU-изгиб** (`bend: vec2<f32>` в потоке
+инстансов), без GPU-цикла по массиву трамплеров и без uniform-массива.
+
+* **Модуль и поле следов** (`crates/gwe-app/src/trample.rs`): `TrampleField` — до
+  `MAX_FOOTPRINTS = 96` круглых следов `Footprint { x, z, radius, strength }` (переиспользуемый `Vec`,
+  аллокаций в кадре нет).
+  * `begin(time)`: `dt = clamp(time - last_time, 0, 0.1)`; прочность каждого следа убывает на
+    `dt / RECOVERY_SECS` (`RECOVERY_SECS = 2.5` с — свежий след полностью исчезает за ~2.5 с);
+    обнулившиеся следы удаляются.
+  * `add(feet, cam, radius)`: нечисловые значения и `radius <= 0` игнорируются; след дальше
+    `TRAMPLE_CULL_DIST = 45` м по XZ от камеры (больше максимального радиуса деталей 60 м) не
+    добавляется. Если существующий след ближе `STEP_MERGE = 0.18` м к точке стопы — он
+    обновляется (переносится в точку стопы, `strength = 1`, новый радиус); иначе добавляется новый
+    след. При переполнении (96) вытесняется самый слабый след (при равенстве — самый старый).
+    Идущая сущность оставляет за собой затухающий шлейф следов, который восстанавливается.
+  * `bend_at(x, z)`: сумма по следам в радиусе: `infl = strength * (1 - d/radius)^2`, направление —
+    нормализованное `(инстанс - след)` в XZ (при `d < 1e-3` берётся `(1, 0)`), накопление
+    `dir * infl`, длина результата ограничена `1.0` (`1.0` = полное примятие). Пустое поле сразу
+    возвращает `[0, 0]`.
+* **Радиусы:** игрок — `TRAMPLE_RADIUS_PLAYER = 0.55` м, декоративные NPC и агенты симуляции —
+  `TRAMPLE_RADIUS_ACTOR = 0.45` м.
+* **Источники трамплеров** (`crates/gwe-app/src/main.rs`, оба цикла — оконный и headless): перед
+  `DetailsSystem::update` вызываются `begin_tramplers(t)`, затем `add_trampler` для игрока (позиция
+  `player.controller.player.position`) и `add_actor_trampler` для каждого агента `sim.agent_count()` /
+  `agent_position(i)` (когда активен `sim_view`) либо для каждого декоративного NPC
+  (`NpcSystem::actor_positions()`). Камера для отсечения по расстоянию — первая вью рендерера.
+  Если детали выключены (`--details off` / нет `level.details`), всё это — no-op.
+* **Применение к инстансам** (`crates/gwe-app/src/details.rs`): `DetailsGather::gather(..., &trample)`
+  при загрузке видимых инстансов в бакеты моделей пишет
+  `DetailInstanceGpu::bend = trample.bend_at(inst.pos_x, inst.pos_z)` (по одному `bend_at` на видимый
+  инстанс, без выделений памяти; без трамплеров все `bend == [0, 0]` и геометрия идентична прежней).
+  Инстанс в `gwe-render` (`details_render.rs`) вырос до **40 Б**: `pos(3f) scale yaw hemi sun wave
+  bend(2f)`, stride `DETAIL_INSTANCE_STRIDE = 40`, `DETAIL_INSTANCE_FLOATS = 10`, атрибут вершины
+  `@location(8)` `Float32x2` со смещением 32 (шаг `Instance`); первые 32 байта не изменились.
+  В `stats_line` добавлено число живых следов (`| N footprints`).
+* **Шейдер** (`shaders/gwe/details.wgsl`, `InstIn.@location(8) bend: vec2<f32>`): после поворота и
+  масштаба, **до** ветрового колыхания, если `length(bend) > 1e-4` и `local.y > 0`:
+  `dir = normalize(bend)`, `amt = clamp(length(bend), 0, 1)`, `ang = amt * 1.15` рад (≈66° при полном
+  примятии), `h = max(local.y, 0)`;
+  `local = (local.x + dir.x·h·sin(ang), h·cos(ang), local.z + dir.y·h·sin(ang))`. Основание остаётся
+  в `inst.pos`, стебель наклоняется от следа, высота уменьшается на `cos`. Ветровое колыхание
+  считается по уже изогнутому `local` (меньшая `h` — меньше амплитуда), нормаль — тоже по изогнутому
+  `local`. Копия канонического файла синхронизирована с `D:\Games\GlobalWarRust\gamedata\shaders\gwe\details.wgsl`
+  (побайтно, остальные шейдеры не трогались).
+* **Стоимость (замер на `factory/level.details`, test-профиль, 1920×1080):** всего 471 827 инстансов,
+  плотная ячейка 189, камера над ней — 3 936 видимых инстансов на вью. `gather` без следов —
+  **0.023 мс**, с 96 живыми следами (максимум) — **0.370 мс** (+0.346 мс на вью; примято 112 из 3 936
+  инстансов). В обычной игре следов единицы (игрок + NPC/агенты): рост стоимости — доли сотых мс.
+  Без следов (`TrampleField` пуст) `bend_at` выходит сразу и стоимость равна прежней.
+* **Отсечение под водой** (`crates/gwe-app/src/details.rs`, `water_field.rs`): инстансы травы, чьё
+  основание (`[pos_x, pos_y, pos_z]`, `y = slot.y_base()`) лежит ниже поверхности воды
+  (`WaterField::is_below_surface` с запасом `WATER_DETAIL_MARGIN = 0.02` м), отбрасываются в
+  `DetailsGather::gather` до загрузки в бакеты — стебли больше не пробивают поверхность воды тёмными
+  линиями. Поле воды строится из батчей `effects\water` уровня (горизонтальные треугольники,
+  альфа-блендинг, сетка 1 м) и передаётся в `DetailsSystem::load(..., &assets.water)`; пустое поле
+  отключает отсечение (ранний выход, ни одной выборки). Замер на `factory`: 6 816 из 471 827 баз
+  (1.44 %) под водой; камера у пруда — 1 442 видимых инстанса без отсечения / 1 051 с ним (−391),
+  камера на суше — 3 936 / 3 936 (0).
+
+* **Ограничения:** примятие — чисто визуальный изгиб (без физики и без влияния на коллизии);
+  работает только для инстансов `level.details` (трава/мелкая растительность) и только для
+  одномешевых detail-моделей; `y` стопы не учитывается (следы чисто в XZ, рельеф не семплится);
+  шлейф остаётся только если шаг сущности за кадр больше `STEP_MERGE = 0.18` м (при ходьбе быстрее
+  ~11 м/с или при телепортах).
+
+## 14. Cutaway-окклюзия (план 39)
+
+Скрытие геометрии, закрывающей выбранную сущность от камеры (крыши/потолки над NPC, игроком или агентом симуляции): приложение кастует лучи от цели по миру физики, рендерер вырезает фрагменты мира в сферах вокруг точек попадания. По умолчанию выключено (`cutaway = 0`).
+
+**Слои:**
+* **Рендер-ядро** (`crates/gwe-render/src/cutaway.rs`, `shaders/gwe/cutaway.wgsl`): `CutawaySettings { enabled, mode, alpha, radius, casts, recast_ms, max_targets, max_points, max_height }` (дефолт: выкл, `Dither`, `alpha 0.75`, `radius 1.5` м, `Both`, `recast_ms 50`, `max_targets 8`, `max_points 32`, `max_height 60` м); `CutPoint { center, radius }`; `CutawayUniform` (544 Б: `params`, `height`, `points[32]`) на `@group(1) @binding(8)` (`world_texture_layout`) — общий для всех мировых материалов, без переключения bind group на draw. `Renderer::set_cutaway_settings` / `set_cutaway_points` копируют значения в переиспользуемые буферы и загружают на GPU только при изменении. `cutaway.wgsl` включается в `world.wgsl` (forward Scene) и `world_gbuffer.wgsl` (deferred-lite G-буфер): в начале `fs_main` вызывается `cutaway_discard(world_pos, frag_xy)`; при `params.x < 0.5` (0 точек) ранний `return false` — кадр бит-в-бит как без cutaway. `fade = max_i (1 − smoothstep(0.65 r, r, d))`; режим `hide` — `discard` при `fade > 0`; `dither` — экранная сетка Байера 4×4 (`threshold < fade * alpha`). Тени (depth-only shadow pass) `cutaway.wgsl` не включают — не вырезаются.
+* **Приложение** (`crates/gwe-app/src/cutaway_app.rs`): `CutawayApp::frame(...)` вызывается каждый кадр окна и headless сразу после установки камер (до куллинга и деталей):
+  * читает cvar'ы `cutaway*` (`options_from_cvars`; не через `RuntimeCvars` — смена значения применяется со следующего кадра);
+  * мир физики: при `--sim` — общий мир `WorldSim` (`sim.sim.physics`), иначе собственный мир игрока (`PlayerSystem::physics_world`, `--play`); без мира целей/сфер нет;
+  * цели: `--cutaway-entity` (повторяемый список; `player`, `npc:<i>` — индекс в `NpcSystem::actor_positions()`, `agent:<i>` / `sim:<i>` — индекс агента `WorldSim`, голый `<i>` — агент при `--sim`, иначе NPC; дубликаты отбрасываются, порядок сохраняется) и `cutaway_all_npcs = 1` — добавляет живых NPC/агентов, ближайших к камере, в оставшиеся слоты; всего ≤ `cutaway_max_targets` (≤ 8); позиция агента симуляции переводится из центра капсулы в ступни (`− CAPSULE_CENTER`);
+  * перекаст: первый кадр после включения, затем по таймеру `cutaway_recast_ms` (0 — каждый кадр), при сдвиге любой цели > `TARGET_MOVE_EPS = 0.25` м или смене настроек (`RecastKey`: enabled, all_npcs, radius, casts, max_height, max_targets, max_points). При `cutaway = 0` лучи не кастуются, рендереру один раз отправляются выключенные настройки и пустой список;
+  * лучи (`PhysicsWorld::cast_ray_world` по геометрии уровня) из точки на `TARGET_ORIGIN_HEIGHT = 1.0` м выше ступней цели: `up` — вертикально вверх на `cutaway_max_height`; `camera` — к позиции Primary-камеры на длину `dist − CAMERA_RAY_MARGIN (0.1)` м; `both` (по умолчанию) — оба; попадание даёт `CutPoint { center: hit, radius: cutaway_radius }`, совпадающие ближе `POINT_DUPLICATE_EPS = 0.05` м схлопываются, точек не больше `cutaway_max_points` (≤ 32);
+  * загрузка в рендерер только при изменении (`upload`), буферы переиспользуются — аллокаций в кадре нет;
+  * счётчики (`CutawayStats`): перекасты, лучи, точки, длительность последнего перекаста (мкс); строка `cutaway: on — ...` в лог при включении и сводка `cutaway: N recast(s), M cast(s), P point(s), last recast X us` в конце прогона (при `recasts > 0`).
+* **CVar'ы / CLI / консоль:** см. [console.md](console.md) §2 «Cutaway-окклюзия», §3 и §5: `cutaway`, `cutaway_mode`, `cutaway_alpha`, `cutaway_radius`, `cutaway_rays`, `cutaway_recast_ms`, `cutaway_max_height`, `cutaway_max_targets`, `cutaway_max_points`, `cutaway_all_npcs`; флаги `--cutaway`, `--no-cutaway`, `--cutaway-*`, `--cutaway-entity`; консоль `cutaway [on|off|mode|alpha|radius|rays|recast|max-height|max-targets|max-points|all-npcs] [value]`.
+* **Шейдеры в корне игры:** `cutaway.wgsl`, `world.wgsl`, `world_gbuffer.wgsl` — канонические копии из `shaders/gwe/` синхронизированы в `D:\Games\GlobalWarRust\gamedata\shaders\gwe\` вручную (SHA-256 совпадают).
+* **Тесты:** `gwe-render` — `cutaway::tests` (11 CPU/naga + 3 GPU 1280×720: `hide`/`dither`, 0 точек = 0 отличий пикселей), lib 160 + `shader_files_tests` 8 + `shader_cache_tests` 5; `gwe-app` — `cutaway_app::tests` (7), `cvars_app::tests::cutaway_flags_map_to_cvars`, `console_host` (`cutaway`: статус/тумблеры/режим), `main::tests::cutaway_flags_parse_and_entities_dedupe`; `cargo test -p gwe-app --bin gwe` — 274 passed (3 ignored).
+* **Замер на реальном уровне `factory` (1280×720, 2026-12-25, debug-бинарь `gwe-app`, RTX 5070/Vulkan):**
+  * реальная сцена: `--level factory --sim --sim-agents 200 --fixed-time 0 --camera 222.49,4.91,95.72,0,-20.5` (камера внутри здания у потолка), `--cutaway 1 --cutaway-all-npcs --cutaway-rays up`: 8 целей → 2 точки выреза (лучи вверх), 8 лучей, **34.4 мкс** за перекаст; при `--cutaway-rays both` — 5–8 точек, 16 лучей, 49–83 мкс;
+  * пиксельная разница before/after (скриншоты окна `--screenshot`): **7.140 %** отличающихся пикселей (`>2` — 6.893 %, `>8` — 5.568 %, `>16` — 4.125 %), mean abs 1.556 LSB, max 145, PSNR 29.96 dB; в режиме `hide` (headless, 3 кадра): 10.722 % отличающихся, `>16` — 7.827 %, mean abs 2.932, max 151, PSNR 26.83 dB — вырез локализован в области сфер (потолок вокруг цели);
+  * `cutaway = 0` бит-в-бит: два headless-прогона (`--fixed-time 0`, 3 кадра) дают одинаковый SHA-256 скриншота (`2535C410…`), а `--cutaway 1` без целей совпадает с `--cutaway 0` (`02BA7A64…`, 0 отличий);
+  * FPS (600 кадров, тот же сценарий, без профилировщика): off 687–704 FPS / on 710–751 FPS, frame CPU off 0.575–0.581 мс / on 0.570–0.579 мс — падения нет (в пределах шума), draw calls 559.5 без изменений;
+  * GPU-пассы (`--profile metrics`, 180 кадров, 2 пары замеров): Primary/Scene **0.1842–0.1858 → 0.2149–0.2150 мс** (+0.029…+0.031 мс), Composite 0.0088→0.0092, ScopeLens 0.0213→0.0250, RearView 0.0427→0.0448, Present 0.0189→0.0188 мс;
+  * шейдеры в корне игры: `cutaway.wgsl` (`CBC4B4DC…2C14`), `world.wgsl` (`270C43B3…2125`), `world_gbuffer.wgsl` (`B58BF11D…20BA`) — SHA-256 копий в `D:\Games\GlobalWarRust\gamedata\shaders\gwe\` совпадают с каноническими `gwe/shaders/gwe/`.
+* **Ограничения:** выбор целей — только `--cutaway-entity` / `cutaway_all_npcs` (прицельного выбора и Lua-привязок `gwe.cutaway` пока нет); сферы мировые, без учёта нормалей и прозрачности — в зону выреза попадает любая геометрия мира (включая стёкла/листву в радиусе); `discard` не влияет на физику/коллизии и на тени; без мира физики (`--sim` отсутствует и у игрока нет собственного мира) сфер не бывает.

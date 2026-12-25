@@ -14,6 +14,7 @@
 //! | [`rng`] | [`SplitMix64`] deterministic PRNG |
 //! | [`messages`] | [`NetMessage`] and the message structs (handshake, ping, input, RPC, ...) |
 //! | [`delta`] | [`DeltaHeader`], [`NetFieldMask`], [`ObjectState`], [`DeltaWriter`]/[`DeltaReader`], [`SnapshotDelta`], [`DeltaReplica`] |
+//! | [`replication`] | [`SpawnRecord`], [`SnapshotAck`], [`diff_mask`], [`InterestSet`] (wave 22A) |
 //!
 //! # Protocol version
 //!
@@ -75,6 +76,7 @@ pub mod delta;
 pub mod error;
 pub mod memory;
 pub mod messages;
+pub mod replication;
 pub mod rng;
 pub mod transport;
 pub mod types;
@@ -102,6 +104,10 @@ pub use messages::{
     RejectCode, RpcCall, ServerReject, ServerWelcome, SnapshotRequest, MAX_INPUT_COMMANDS,
     MAX_RPC_ARGS, MAX_STRING_BYTES,
 };
+pub use replication::{
+    diff_mask, InterestConfig, InterestDiff, InterestObject, InterestSet, SnapshotAck, SpawnRecord,
+    MAX_DESPOWNS, MAX_SPAWNS,
+};
 pub use rng::SplitMix64;
 pub use transport::{NetEvent, Transport, DEFAULT_MAX_PAYLOAD};
 pub use types::{Channel, PeerId, Tick, MAX_CLIENTS, PROTOCOL_VERSION};
@@ -121,7 +127,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session
@@ -171,6 +177,8 @@ mod tests {
             tick: Tick::new(10),
             header: DeltaHeader::default(),
             objects: vec![ObjectDelta::new(42, writer.into_bytes())],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let mut replica = DeltaReplica::new();
         let outcome = replica.apply(&full).unwrap();
@@ -187,6 +195,8 @@ mod tests {
                 ack_bits: 0,
             },
             objects: vec![ObjectDelta::new(42, writer.into_bytes())],
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         let outcome = replica.apply(&delta).unwrap();
         assert!(!outcome.full);
@@ -205,6 +215,8 @@ mod tests {
                 ack_bits: 0,
             },
             objects: Vec::new(),
+            spawns: Vec::new(),
+            despawns: Vec::new(),
         };
         assert_eq!(
             replica.apply(&stale),

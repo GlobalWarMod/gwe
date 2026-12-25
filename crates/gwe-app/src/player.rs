@@ -26,7 +26,10 @@ use std::path::Path;
 
 use glam::Vec3;
 use gwe_assets::AssetRoot;
-use gwe_assets_xray::CformMesh;
+use gwe_assets_xray::{
+    build_solid_trimesh, classify_cform, parse_gamemtl_lenient, CformMesh, FoliageField,
+    FOLIAGE_MARGIN,
+};
 use gwe_physics::{
     BodyDesc, CharacterControllerDesc, CharacterId, CharacterState, ColliderShape, ControllerMode,
     PhysicsWorld, Vec3 as PVec3,
@@ -35,13 +38,35 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::{RenderView, ViewFocus, ViewId};
 
 use crate::player_clock::FixedClock;
+use crate::water_field::WaterField;
 use crate::player_step::{self, StepQuery};
 
 /// Baseline walking speed of the actor (m/s). `actor.ltx` stores only the
 /// relative multipliers (`run_coef`, `sprint_koef`, ...) and the acceleration
-/// (`walk_accel`), not absolute speeds, so the walk speed is GWE's constant and
-/// the run/sprint speeds are derived from it with the `actor.ltx` coefficients.
-pub const ACTOR_BASE_WALK_SPEED: f32 = 3.5;
+/// (`walk_accel`), not absolute speeds. GWE's walking speed is 4.4 m/s (the
+/// previous 3.5 m/s felt sluggish); the run/sprint tiers are anchored to
+/// [`DEFAULT_RUN_SPEED`] / [`DEFAULT_SPRINT_SPEED`] at the stock X-Ray `actor.ltx`
+/// coefficients.
+pub const ACTOR_BASE_WALK_SPEED: f32 = 4.4;
+/// Stock X-Ray `actor.ltx` relative coefficients the run/sprint tiers are
+/// anchored to.
+pub const XRAY_RUN_COEF: f32 = 1.9;
+/// Stock X-Ray `actor.ltx` sprint coefficient.
+pub const XRAY_SPRINT_KOEF: f32 = 2.2;
+/// Running speed (Shift held, m/s) at the stock `run_coef` (7.2 m/s).
+pub const DEFAULT_RUN_SPEED: f32 = 7.2;
+/// Sprint speed (Shift + Crouch/Ctrl held, m/s) at the stock `sprint_koef`
+/// (8.5 m/s).
+pub const DEFAULT_SPRINT_SPEED: f32 = 8.5;
+/// Foliage / bush movement slowdown factor; `0.80` (a slight 20% slowdown
+/// while the capsule pushes through bush and leaf cards, normal outside).
+pub const FOLIAGE_SPEED_SCALE: f32 = 0.80;
+/// Capsule height (m) sampled at knee/waist/chest inside the foliage volume.
+pub const FOLIAGE_CAPSULE_HEIGHT: f32 = 1.82;
+/// Ground friction / deceleration after releasing movement keys (m/s^2):
+/// 30 m/s^2 gives a slight controllable glide (about 0.32 m when released
+/// from walk, 0.86 m from run over ~0.24 s) and stops promptly without drift.
+pub const DEFAULT_GROUND_FRICTION: f32 = 30.0;
 /// X-Ray world gravity magnitude (m/s^2): `xrPhysics/Physics.cpp`
 /// `default_world_gravity = 2 * 9.81`. Used for the player in both the
 /// standalone player world and the shared `--sim` world (whose own gravity is
@@ -85,17 +110,19 @@ pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
 pub struct PlayerConfig {
     /// Walking speed (m/s).
     pub walk_speed: f32,
-    /// Running speed while the run modifier is held (m/s): X-Ray
-    /// `walk_speed * run_coef` (`actor.ltx` `run_coef = 1.9`).
+    /// Running speed (m/s) while the run modifier is held (Shift):
+    /// [`DEFAULT_RUN_SPEED`] (7.2 m/s) at the stock `actor.ltx` `run_coef = 1.9`,
+    /// scaled proportionally when a mod changes the coefficient.
     pub run_speed: f32,
-    /// Sprint speed (m/s): X-Ray `walk_speed * sprint_koef`
-    /// (`actor.ltx` `sprint_koef = 2.2`). Parsed and stored for the sprint
-    /// modifier; the input map currently binds Shift to the run speed.
+    /// Sprint speed (m/s) while Shift + `Crouch` (Ctrl/C) is held:
+    /// [`DEFAULT_SPRINT_SPEED`] (8.5 m/s) at the stock `actor.ltx`
+    /// `sprint_koef = 2.2`, scaled proportionally with the coefficient.
     pub sprint_speed: f32,
     /// Ground acceleration toward the wish velocity (m/s^2): `actor.ltx`
     /// `walk_accel = 18` / default 45.
     pub ground_accel: f32,
-    /// Ground friction (deceleration without input, m/s^2).
+    /// Ground friction (deceleration without input, m/s^2): 30 m/s^2 gives a
+    /// slight glide after releasing the keys and stops promptly.
     pub ground_friction: f32,
     /// Air control as a fraction of [`Self::ground_accel`]: how much the
     /// horizontal velocity can still be steered while airborne
@@ -139,10 +166,10 @@ impl Default for PlayerConfig {
             // movement tuning plus the X-Ray engine constants (gravity 19.62,
             // jump speed 6); `from_actor_ltx` overrides the actor values.
             walk_speed: ACTOR_BASE_WALK_SPEED,
-            run_speed: 5.5,
-            sprint_speed: 5.5,
+            run_speed: DEFAULT_RUN_SPEED,
+            sprint_speed: DEFAULT_SPRINT_SPEED,
             ground_accel: 45.0,
-            ground_friction: 35.0,
+            ground_friction: DEFAULT_GROUND_FRICTION,
             air_control: 0.2,
             gravity: -XRAY_GRAVITY,
             jump_speed: XRAY_JUMP_SPEED,
@@ -188,8 +215,10 @@ impl PlayerConfig {
     /// * `jump_speed` -> [`Self::jump_speed`] (6 m/s);
     /// * `walk_accel` -> [`Self::ground_accel`] (18 m/s^2);
     /// * `air_control_param` -> [`Self::air_control`] (0.02);
-    /// * `run_coef` -> [`Self::run_speed`] = `walk_speed * run_coef` (1.9);
-    /// * `sprint_koef` -> [`Self::sprint_speed`] = `walk_speed * sprint_koef` (2.2).
+    /// * `run_coef` -> [`Self::run_speed`] scaled around the stock coefficient
+    ///   (1.9): `DEFAULT_RUN_SPEED * run_coef / 1.9` (7.2 m/s stock);
+    /// * `sprint_koef` -> [`Self::sprint_speed`] = `DEFAULT_SPRINT_SPEED *
+    ///   sprint_koef / 2.2` (8.5 m/s stock).
     ///
     /// Gravity is not in `actor.ltx`: it is the X-Ray engine constant
     /// [`XRAY_GRAVITY`] (19.62 m/s^2) kept by [`Self::default`]. Keys that are
@@ -238,10 +267,10 @@ impl PlayerConfig {
             }
         }
         if let Some(k) = run_coef {
-            cfg.run_speed = cfg.walk_speed * k;
+            cfg.run_speed = DEFAULT_RUN_SPEED * (k / XRAY_RUN_COEF);
         }
         if let Some(k) = sprint_koef {
-            cfg.sprint_speed = cfg.walk_speed * k;
+            cfg.sprint_speed = DEFAULT_SPRINT_SPEED * (k / XRAY_SPRINT_KOEF);
         }
         cfg
     }
@@ -255,9 +284,11 @@ pub struct PlayerInput {
     pub forward: f32,
     /// `+1` = right (D), `-1` = left (A).
     pub strafe: f32,
-    /// Shift held: run speed.
+    /// Shift held: run speed (`run_speed`, 7.2 m/s).
     pub run: bool,
-    /// Space pressed this frame.
+    /// Shift + Crouch (Ctrl/C) held: sprint tier (`sprint_speed`, 8.5 m/s).
+    pub sprint: bool,
+    /// Space pressed this frame (edge).
     pub jump: bool,
 }
 
@@ -271,10 +302,13 @@ impl PlayerInput {
         let axis = |positive: Key, negative: Key| -> f32 {
             (if held(positive) { 1.0 } else { 0.0 }) - (if held(negative) { 1.0 } else { 0.0 })
         };
+        let shift = held(Key::ShiftLeft) || held(Key::ShiftRight);
+        let ctrl = held(Key::ControlLeft) || held(Key::ControlRight);
         Self {
             forward: axis(Key::KeyW, Key::KeyS),
             strafe: axis(Key::KeyD, Key::KeyA),
-            run: held(Key::ShiftLeft) || held(Key::ShiftRight),
+            run: shift,
+            sprint: shift && ctrl,
             jump,
         }
     }
@@ -410,7 +444,13 @@ pub fn wish_velocity(yaw: f32, input: &PlayerInput, cfg: &PlayerConfig) -> Vec3 
     let f = input.forward.clamp(-1.0, 1.0);
     let s = input.strafe.clamp(-1.0, 1.0);
     let dir = forward_xz(yaw) * f + right_xz(yaw) * s;
-    let speed = if input.run { cfg.run_speed } else { cfg.walk_speed };
+    let speed = if input.sprint {
+        cfg.sprint_speed
+    } else if input.run {
+        cfg.run_speed
+    } else {
+        cfg.walk_speed
+    };
     let len_sq = dir.length_squared();
     if len_sq > 1.0 {
         dir * (speed / len_sq.sqrt())
@@ -649,6 +689,22 @@ impl PlayerController {
             }
         }
         let mut outcome = physics.move_character(hv, dt)?;
+        // The pre-lift raised the capsule ahead of a step edge, but the
+        // controller's ground snap pulls it straight back down onto the floor
+        // below when it is still floating above the tread: keep at least the
+        // pre-lifted height so climbing is a monotonic rise instead of a
+        // per-step up/down bob (a 0.5-1 cm dip per stair, felt as a stumble).
+        if pre_lift > 0.0 && outcome.position.y < start_center.y {
+            let mut kept = outcome.position;
+            kept.y = start_center.y;
+            if physics.place_center(kept, outcome.grounded).is_ok() {
+                outcome = MoveOutcome {
+                    position: kept,
+                    velocity: (kept - before_center) / dt,
+                    grounded: outcome.grounded,
+                };
+            }
+        }
         // ---- step assist over curbs and stairs (controller was blocked) ------
         let mut stepped = false;
         if assist_on {
@@ -912,13 +968,17 @@ impl PlayerPhysics for RapierPlayerPhysics<'_> {
     }
 }
 
-/// Builds the level physics world for the player: reads/parses `level.cform`,
-/// creates the static trimesh body and steps once so the broad phase sees it.
-pub fn load_level_physics(
+/// Builds the level physics world plus the soft foliage field: reads/parses
+/// `level.cform`, classifies bush / leaf cards out of the solid trimesh
+/// (`gamemtl.xr` materials `materials\bush` / `materials\bush_sux`; fallback
+/// ids 37/95 with geometric validation when the table is missing), creates
+/// the static trimesh body of the solid faces and steps once so the broad
+/// phase sees it.
+pub fn load_level_physics_with_foliage(
     root_path: &str,
     level: &str,
     cfg: &PlayerConfig,
-) -> Result<RapierPhysicsWorld, String> {
+) -> Result<(RapierPhysicsWorld, FoliageField), String> {
     let _z = gwe_profiler::zone!("player/load_level");
     let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
     let vpath = format!("levels/{level}/level.cform");
@@ -929,35 +989,19 @@ pub fn load_level_physics(
     if mesh.vertices.is_empty() || mesh.faces.is_empty() {
         return Err(format!("cform '{vpath}' has no geometry"));
     }
-    let mut remap = vec![u32::MAX; mesh.vertices.len()];
-    let mut verts: Vec<PVec3> = Vec::with_capacity(mesh.vertices.len());
-    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(mesh.faces.len());
-    for face in &mesh.faces {
-        let mut tri = [0u32; 3];
-        let mut ok = true;
-        for (k, &vi) in face.v.iter().enumerate() {
-            let Some(src) = mesh.vertices.get(vi as usize) else {
-                ok = false;
-                break;
-            };
-            if !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite()) {
-                ok = false;
-                break;
-            }
-            let slot = &mut remap[vi as usize];
-            if *slot == u32::MAX {
-                *slot = verts.len() as u32;
-                verts.push(PVec3::new(src[0], src[1], src[2]));
-            }
-            tri[k] = *slot;
-        }
-        if ok {
-            indices.push(tri);
-        }
-    }
+    let materials = root
+        .read("gamemtl.xr")
+        .ok()
+        .and_then(|b| parse_gamemtl_lenient(&b));
+    let veg = classify_cform(&mesh, materials.as_ref());
+    let (solid_verts, indices) = build_solid_trimesh(&mesh, &veg.solid_faces);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));
     }
+    let verts: Vec<PVec3> = solid_verts
+        .iter()
+        .map(|v| PVec3::new(v[0], v[1], v[2]))
+        .collect();
     let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
     world
         .add_body(
@@ -966,7 +1010,20 @@ pub fn load_level_physics(
         )
         .map_err(|e| format!("trimesh body rejected: {e}"))?;
     world.step(1.0 / 60.0);
-    Ok(world)
+    let foliage = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
+    Ok((world, foliage))
+}
+
+/// Builds the level physics world for the player (solid faces only): reads /
+/// parses `level.cform`, creates the static trimesh body and steps once so
+/// the broad phase sees it.
+#[allow(dead_code)]
+pub fn load_level_physics(
+    root_path: &str,
+    level: &str,
+    cfg: &PlayerConfig,
+) -> Result<RapierPhysicsWorld, String> {
+    load_level_physics_with_foliage(root_path, level, cfg).map(|(world, _)| world)
 }
 
 /// Free horizontal room around a candidate capsule (like the sim's spawn
@@ -1061,11 +1118,20 @@ pub struct PlayerSystem {
     pub character: CharacterId,
     /// Backend of the standalone player world (when no shared sim world is used).
     own_world: Option<RapierPhysicsWorld>,
+    /// Soft foliage volume (bush / leaf cards, non-solid): the capsule is
+    /// slowed to [`FOLIAGE_SPEED_SCALE`] while it overlaps this field.
+    foliage: FoliageField,
+    /// Water surface height grid of the level: the capsule is slowed while
+    /// its feet are under water (`WaterField::wade_speed_scale`, 0.72 deep).
+    water: WaterField,
     /// Fixed 60 Hz accumulator of the player step.
     clock: FixedClock,
     /// Render interpolation factor (`0..=1`) between the previous and the
     /// current physics position.
     alpha: f32,
+    /// Jump press latched across render frames that ran zero physics steps
+    /// (high FPS): the edge is consumed by the first 60 Hz step that runs.
+    pending_jump: bool,
 }
 
 impl PlayerSystem {
@@ -1077,20 +1143,52 @@ impl PlayerSystem {
         cfg: PlayerConfig,
         focus: ViewFocus,
     ) -> Result<Self, String> {
-        let mut world = load_level_physics(root_path, level, &cfg)?;
+        Self::new_standalone_with_water(root_path, level, cfg, focus, WaterField::default())
+    }
+
+    /// Like [`Self::new_standalone`] with the level water field supplied by
+    /// the app (wading slowdown); an empty field keeps the old behaviour.
+    pub fn new_standalone_with_water(
+        root_path: &str,
+        level: &str,
+        cfg: PlayerConfig,
+        focus: ViewFocus,
+        water: WaterField,
+    ) -> Result<Self, String> {
+        let (mut world, foliage) = load_level_physics_with_foliage(root_path, level, &cfg)?;
         let mut sys = spawn_player(&mut world, &cfg, focus)?;
         sys.own_world = Some(world);
+        sys.foliage = foliage;
+        sys.water = water;
         Ok(sys)
     }
 
     /// Creates the player inside an existing physics world (the `WorldSim`
-    /// physics world, so player and NPC capsules share one level trimesh).
+    /// physics world, so player and NPC capsules share one level trimesh),
+    /// its soft foliage field and the level water field (both cloned from
+    /// the app/simulation).
     pub fn new_shared(
         world: &mut RapierPhysicsWorld,
         cfg: PlayerConfig,
         focus: ViewFocus,
+        foliage: FoliageField,
+        water: WaterField,
     ) -> Result<Self, String> {
-        spawn_player(world, &cfg, focus)
+        let mut sys = spawn_player(world, &cfg, focus)?;
+        sys.foliage = foliage;
+        sys.water = water;
+        Ok(sys)
+    }
+
+    /// Physics world the player steps against: the shared `--sim` world when
+    /// given, otherwise the standalone level world owned by the player (when
+    /// created with `new_standalone*`). `None` when a shared-only player has
+    /// no world passed.
+    pub fn physics_world<'a>(
+        &'a self,
+        shared: Option<&'a RapierPhysicsWorld>,
+    ) -> Option<&'a RapierPhysicsWorld> {
+        shared.or(self.own_world.as_ref())
     }
 
     /// Advances the player by exactly one physics step; `shared` is the
@@ -1105,6 +1203,7 @@ impl PlayerSystem {
         let out = self.apply_once(input, dt, shared)?;
         self.clock.reset();
         self.alpha = 1.0;
+        self.pending_jump = false;
         Ok(out)
     }
 
@@ -1115,8 +1214,13 @@ impl PlayerSystem {
     /// [`Self::apply_views`].
     ///
     /// The edge-triggered jump flag belongs to the frame, so only the first
-    /// step of the frame sees it. While `paused` nothing is stepped and the
-    /// interpolation factor stays frozen. Returns the number of steps run.
+    /// step of the frame sees it. A press on a frame that runs zero physics
+    /// steps (above 60 FPS) is latched in [`Self::pending_jump`] and consumed
+    /// by the next frame that does step, so every press jumps exactly once
+    /// regardless of the render rate; holding does not repeat (the input edge
+    /// is only set on the press frame). While `paused` nothing is stepped, a
+    /// pending press is dropped and the interpolation factor stays frozen.
+    /// Returns the number of steps run.
     pub fn apply_frame(
         &mut self,
         input: &PlayerInput,
@@ -1124,17 +1228,23 @@ impl PlayerSystem {
         paused: bool,
         mut shared: Option<&mut RapierPhysicsWorld>,
     ) -> Result<usize, String> {
+        if paused {
+            self.pending_jump = false;
+        } else if input.jump {
+            self.pending_jump = true;
+        }
         let steps = self.clock.advance(frame_dt, paused);
         for i in 0..steps {
-            let step_input = if i == 0 {
-                *input
-            } else {
-                PlayerInput {
-                    jump: false,
-                    ..*input
-                }
-            };
-            self.apply_once(&step_input, crate::player_clock::FIXED_DT, shared.as_deref_mut())?;
+            let mut step_input = *input;
+            step_input.jump = i == 0 && self.pending_jump;
+            if i == 0 {
+                self.pending_jump = false;
+            }
+            self.apply_once(
+                &step_input,
+                crate::player_clock::FIXED_DT,
+                shared.as_deref_mut(),
+            )?;
         }
         if !paused {
             self.alpha = self.clock.alpha();
@@ -1163,6 +1273,27 @@ impl PlayerSystem {
         shared: Option<&mut RapierPhysicsWorld>,
     ) -> Result<MoveOutcome, String> {
         let character = self.character;
+        // Bushes / foliage cards are non-solid but slow the capsule to
+        // `FOLIAGE_SPEED_SCALE`; water slows it by `wade_speed_scale` (0.72
+        // when deep, 1.0 dry / ankle-deep). Both are O(1) lookups per physics
+        // tick, allocation-free, and multiply when the player is in both.
+        let feet = self.controller.player.position;
+        let mut scaled = *input;
+        let mut scale = 1.0f32;
+        if self
+            .foliage
+            .capsule_hits([feet.x, feet.y, feet.z], FOLIAGE_CAPSULE_HEIGHT)
+        {
+            scale *= FOLIAGE_SPEED_SCALE;
+        }
+        if !self.water.is_empty() {
+            scale *= self.water.wade_speed_scale([feet.x, feet.y, feet.z]);
+        }
+        if (scale - 1.0).abs() > 1.0e-6 {
+            scaled.forward *= scale;
+            scaled.strafe *= scale;
+        }
+        let input = &scaled;
         match shared {
             Some(world) => {
                 let mut back = RapierPlayerPhysics { world, character };
@@ -1273,8 +1404,11 @@ pub fn spawn_player(
         controller: PlayerController::new(feet, *cfg),
         character,
         own_world: None,
+        foliage: FoliageField::empty(),
+        water: WaterField::default(),
         clock: FixedClock::new(),
         alpha: 1.0,
+        pending_jump: false,
     })
 }
 
@@ -1370,6 +1504,18 @@ mod tests {
             &cfg,
         );
         assert!(approx(v.z, -cfg.run_speed, 1e-5));
+        // Sprint tier (Shift + Ctrl) uses sprint_speed.
+        let v = wish_velocity(
+            0.0,
+            &PlayerInput {
+                forward: 1.0,
+                run: true,
+                sprint: true,
+                ..Default::default()
+            },
+            &cfg,
+        );
+        assert!(approx(v.z, -cfg.sprint_speed, 1e-5));
         // Diagonal input is normalized to the speed, not sqrt(2) times it.
         let v = wish_velocity(
             0.0,
@@ -1434,7 +1580,15 @@ mod tests {
         assert_eq!(input.forward, 1.0);
         assert_eq!(input.strafe, -1.0);
         assert!(input.run);
+        assert!(!input.sprint);
         assert!(input.jump);
+        // Shift + Ctrl held: sprint tier; Shift alone does not sprint.
+        let held_sprint = |k: Key| matches!(k, Key::ShiftLeft | Key::ControlLeft | Key::KeyW);
+        let sprint = PlayerInput::from_state(held_sprint, false);
+        assert!(sprint.run && sprint.sprint && !sprint.jump);
+        let held_run = |k: Key| matches!(k, Key::ShiftLeft | Key::KeyW);
+        assert!(PlayerInput::from_state(held_run, false).run);
+        assert!(!PlayerInput::from_state(held_run, false).sprint);
         let none = PlayerInput::from_state(|_| false, false);
         assert_eq!(none, PlayerInput::default());
     }
@@ -2471,15 +2625,25 @@ jump_speed = 1\n";
         let cfg = PlayerConfig::from_actor_ltx(text);
         assert!(approx(cfg.walk_speed, ACTOR_BASE_WALK_SPEED, 1e-6));
         assert!(
-            approx(cfg.run_speed, ACTOR_BASE_WALK_SPEED * 1.9, 1e-4),
-            "run speed {} (expected walk * 1.9)",
-            cfg.run_speed
+            approx(cfg.run_speed, DEFAULT_RUN_SPEED, 1e-4),
+            "run speed {} (expected {} at stock run_coef 1.9)",
+            cfg.run_speed,
+            DEFAULT_RUN_SPEED
         );
         assert!(
-            approx(cfg.sprint_speed, ACTOR_BASE_WALK_SPEED * 2.2, 1e-4),
-            "sprint speed {}",
-            cfg.sprint_speed
+            approx(cfg.sprint_speed, DEFAULT_SPRINT_SPEED, 1e-4),
+            "sprint speed {} (expected {} at stock sprint_koef 2.2)",
+            cfg.sprint_speed,
+            DEFAULT_SPRINT_SPEED
         );
+        // Target tiers: walk 4.2-4.5, run 7.0-7.4, sprint 8.3-8.8 m/s.
+        assert!((4.2..=4.5).contains(&cfg.walk_speed));
+        assert!((7.0..=7.4).contains(&cfg.run_speed));
+        assert!((8.3..=8.8).contains(&cfg.sprint_speed));
+        // Non-stock coefficients scale the tiers proportionally.
+        let custom = PlayerConfig::from_actor_ltx("[actor]\nrun_coef = 2.375\nsprint_koef = 1.65\n");
+        assert!(approx(custom.run_speed, DEFAULT_RUN_SPEED * 1.25, 1e-4), "custom run {}", custom.run_speed);
+        assert!(approx(custom.sprint_speed, DEFAULT_SPRINT_SPEED * 0.75, 1e-4), "custom sprint {}", custom.sprint_speed);
         assert!(approx(cfg.ground_accel, 18.0, 1e-6), "accel {}", cfg.ground_accel);
         assert!(approx(cfg.jump_speed, 6.0, 1e-6), "jump {}", cfg.jump_speed);
         assert!(approx(cfg.air_control, 0.02, 1e-6), "air {}", cfg.air_control);
@@ -2500,8 +2664,8 @@ jump_speed = 1\n";
             let real = PlayerConfig::from_root(ROOT);
             assert!(approx(real.jump_speed, 6.0, 1e-4), "real jump {}", real.jump_speed);
             assert!(approx(real.ground_accel, 18.0, 1e-4), "real accel {}", real.ground_accel);
-            assert!(approx(real.run_speed, 3.5 * 1.9, 0.01), "real run {}", real.run_speed);
-            assert!(approx(real.sprint_speed, 3.5 * 2.2, 0.01), "real sprint {}", real.sprint_speed);
+            assert!(approx(real.run_speed, DEFAULT_RUN_SPEED, 0.01), "real run {}", real.run_speed);
+            assert!(approx(real.sprint_speed, DEFAULT_SPRINT_SPEED, 0.01), "real sprint {}", real.sprint_speed);
             assert!(approx(real.air_control, 0.02, 1e-4), "real air {}", real.air_control);
             assert!(approx(real.gravity, -19.62, 1e-4));
             println!(
@@ -2772,5 +2936,978 @@ jump_speed = 1\n";
         let airtime = air_ticks as f32 * FIXED_DT;
         assert!(approx(airtime, 0.612, 0.08), "shared-world airtime {airtime:.3} s");
         println!("shared world (g=9.81): apex={apex:.3} m airtime={airtime:.3} s");
+    }
+
+    #[test]
+    fn releasing_run_glides_slightly_and_settles_without_drift() {
+        let cfg = PlayerConfig::default();
+        for (label, run, min_d, max_d) in [("walk", false, 0.20f32, 0.45f32), ("run", true, 0.55, 1.0)] {
+            let mut world = test_world();
+            let (mut ctrl, ch) = test_player(&mut world, Vec3::new(0.0, 0.95, 0.0));
+            stand(&mut ctrl, &mut world, ch);
+            let drive = PlayerInput {
+                forward: 1.0,
+                run,
+                ..Default::default()
+            };
+            for _ in 0..90 {
+                tick(&mut ctrl, &mut world, ch, &drive);
+            }
+            let speed = ctrl.player.horizontal_velocity.length();
+            let expected_speed = if run { cfg.run_speed } else { cfg.walk_speed };
+            assert!(approx(speed, expected_speed, 0.05), "{label}: cruise {speed}");
+            let release = ctrl.player.position;
+            let idle = PlayerInput::default();
+            let mut stop_ticks = None;
+            for i in 1..=60 {
+                tick(&mut ctrl, &mut world, ch, &idle);
+                if ctrl.player.horizontal_velocity.length() < 0.02 {
+                    stop_ticks = Some(i);
+                    break;
+                }
+            }
+            let stop_ticks = stop_ticks.unwrap_or_else(|| panic!("{label}: did not stop"));
+            let glide = xz_dist(release, ctrl.player.position);
+            let expected_glide = expected_speed * expected_speed / (2.0 * cfg.ground_friction);
+            println!(
+                "glide {label}: speed {speed:.2} m/s -> {glide:.3} m (expected {expected_glide:.3} m) in {stop_ticks} ticks ({:.3} s)",
+                stop_ticks as f32 * FIXED_DT
+            );
+            assert!(
+                glide >= min_d && glide <= max_d,
+                "{label}: glide {glide:.3} m outside [{min_d}, {max_d}]"
+            );
+            assert!(
+                approx(glide, expected_glide, 0.06),
+                "{label}: glide {glide:.3} m vs linear friction {expected_glide:.3} m"
+            );
+            // Noticeable inertia but promptly stopped (walk ~0.15 s, run ~0.24 s).
+            assert!(stop_ticks >= 7 && stop_ticks <= 20, "{label}: stopped after {stop_ticks} ticks");
+            // No residual drift or slide after stopping.
+            let rest = ctrl.player.position;
+            for _ in 0..30 {
+                tick(&mut ctrl, &mut world, ch, &idle);
+            }
+            assert!(xz_dist(rest, ctrl.player.position) < 1.0e-3, "{label}: drifts after stopping");
+            assert!(ctrl.player.horizontal_velocity.length() < 0.02);
+            assert!(ctrl.player.grounded);
+        }
+    }
+
+    #[test]
+    fn jump_press_is_latched_across_frames_without_steps() {
+        let cfg = PlayerConfig::default();
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, 0.5, 0.0),
+            radius: 4.0,
+        };
+        let mut world = test_world();
+        let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+        for _ in 0..60 {
+            sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world)).unwrap();
+        }
+        assert!(sys.controller.player.grounded, "player must settle on the floor");
+
+        // (1) Deterministic zero-step frame: a jump press on a 1/600 s frame
+        // (no physics step runs) must be consumed by the next 1/60 s step.
+        sys.clock.reset();
+        let press = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+        let steps0 = sys
+            .apply_frame(&press, 1.0 / 600.0, false, Some(&mut world))
+            .unwrap();
+        assert_eq!(steps0, 0, "1/600 s frame must run zero physics steps");
+        assert!(sys.pending_jump, "jump press must be latched while no step ran");
+        let steps1 = sys
+            .apply_frame(&PlayerInput::default(), FIXED_DT, false, Some(&mut world))
+            .unwrap();
+        assert_eq!(steps1, 1);
+        assert!(!sys.controller.player.grounded, "latched jump must fire on the next physics step");
+
+        // Let it land before the multi-press test.
+        for _ in 0..240 {
+            sys.apply_frame(&PlayerInput::default(), 1.0 / 300.0, false, Some(&mut world))
+                .unwrap();
+            if sys.controller.player.grounded {
+                break;
+            }
+        }
+        assert!(sys.controller.player.grounded);
+
+        // (2) 300 FPS render loop (most frames run 0 physics steps): 10 press
+        // edges must produce exactly 10 jumps, none dropped and none repeated.
+        let fps_dt = 1.0 / 300.0;
+        let idle = PlayerInput::default();
+        let mut presses = 0usize;
+        let mut jumps = 0usize;
+        let mut zero_step_presses = 0usize;
+        while presses < 10 {
+            // Wait until standing on the floor.
+            let mut guard = 0;
+            while !sys.controller.player.grounded && guard < 400 {
+                sys.apply_frame(&idle, fps_dt, false, Some(&mut world)).unwrap();
+                guard += 1;
+            }
+            assert!(sys.controller.player.grounded, "player never landed before press {}", presses + 1);
+            let steps = sys
+                .apply_frame(&press, fps_dt, false, Some(&mut world))
+                .unwrap();
+            if steps == 0 {
+                zero_step_presses += 1;
+            }
+            presses += 1;
+            let mut fired = !sys.controller.player.grounded;
+            if fired {
+                jumps += 1;
+            }
+            let mut guard = 0;
+            while !(fired && sys.controller.player.grounded) && guard < 500 {
+                sys.apply_frame(&idle, fps_dt, false, Some(&mut world)).unwrap();
+                if !fired && !sys.controller.player.grounded {
+                    fired = true;
+                    jumps += 1;
+                }
+                guard += 1;
+            }
+            assert!(fired, "press {} was dropped at 300 FPS", presses);
+        }
+        println!(
+            "jump latch 300 FPS: {presses} presses -> {jumps} jumps ({zero_step_presses} presses on 0-step frames)"
+        );
+        assert_eq!(jumps, 10, "every jump press must fire exactly once");
+        assert!(
+            zero_step_presses > 0,
+            "the 300 FPS loop must exercise presses on frames without physics steps"
+        );
+        // Holding Space afterwards (no new press edge) must not auto-repeat.
+        let mut guard = 0;
+        while !sys.controller.player.grounded && guard < 400 {
+            sys.apply_frame(&idle, fps_dt, false, Some(&mut world)).unwrap();
+            guard += 1;
+        }
+        for _ in 0..120 {
+            sys.apply_frame(&idle, fps_dt, false, Some(&mut world)).unwrap();
+            assert!(sys.controller.player.grounded, "no jump may fire without a new press edge");
+        }
+        // (3) A press while paused is dropped instead of firing after resume.
+        sys.apply_frame(&press, 1.0 / 600.0, true, Some(&mut world)).unwrap();
+        assert!(!sys.pending_jump, "paused press must not be latched");
+        sys.apply_frame(&idle, FIXED_DT, false, Some(&mut world)).unwrap();
+        assert!(sys.controller.player.grounded, "paused press fired after resume");
+    }
+
+    #[test]
+    fn foliage_slows_walk_but_does_not_block() {
+        let cfg = PlayerConfig::default();
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, 0.5, 0.0),
+            radius: 4.0,
+        };
+        let mut world = test_world();
+        let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+        for _ in 0..30 {
+            sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world))
+                .unwrap();
+        }
+        assert!(sys.controller.player.grounded);
+        let start = sys.controller.player.position;
+        // Bush cards 4 m ahead along -Z: two crossed vertical quads 2 m wide
+        // and 1.8 m tall (the same shape level.cform bush cards have).
+        let zb = start.z - 4.0;
+        let card = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| -> Vec<[[f32; 3]; 3]> {
+            vec![
+                [a.to_array(), b.to_array(), c.to_array()],
+                [a.to_array(), c.to_array(), d.to_array()],
+            ]
+        };
+        let mut tris = card(
+            Vec3::new(-1.0, start.y, zb),
+            Vec3::new(1.0, start.y, zb),
+            Vec3::new(1.0, start.y + 1.8, zb),
+            Vec3::new(-1.0, start.y + 1.8, zb),
+        );
+        tris.extend(card(
+            Vec3::new(0.0, start.y, zb - 1.0),
+            Vec3::new(0.0, start.y, zb + 1.0),
+            Vec3::new(0.0, start.y + 1.8, zb + 1.0),
+            Vec3::new(0.0, start.y + 1.8, zb - 1.0),
+        ));
+        sys.foliage = FoliageField::from_triangles(&tris, FOLIAGE_MARGIN);
+        assert!(!sys.foliage.is_empty());
+        let input = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let mut inside_speeds: Vec<f32> = Vec::new();
+        let mut deep_inside = 0usize;
+        let mut outside_after: Vec<f32> = Vec::new();
+        for _ in 0..150 {
+            sys.apply(&input, FIXED_DT, Some(&mut world)).unwrap();
+            let p = sys.controller.player.position;
+            let v = sys.controller.player.horizontal_velocity.length();
+            let inside = sys.foliage.capsule_hits([p.x, p.y, p.z], FOLIAGE_CAPSULE_HEIGHT);
+            if inside {
+                inside_speeds.push(v);
+                if (p.z - zb).abs() < 0.30 {
+                    deep_inside += 1;
+                    let ratio = v / cfg.walk_speed;
+                    assert!(
+                        (0.78..=0.85).contains(&ratio),
+                        "inside bush speed {v:.2} m/s is {ratio:.3}x walk, expected ~{FOLIAGE_SPEED_SCALE}"
+                    );
+                }
+            } else if p.z < zb - 2.0 {
+                outside_after.push(v);
+            }
+        }
+        let end = sys.controller.player.position;
+        let traveled = start.z - end.z;
+        let fast_outside = outside_after.iter().copied().fold(0.0f32, f32::max);
+        println!(
+            "foliage: traveled {traveled:.2} m through the cards; {} ticks inside, {deep_inside} deep; outside speed {fast_outside:.2} m/s, inside avg {:.2} m/s",
+            inside_speeds.len(),
+            inside_speeds.iter().sum::<f32>() / inside_speeds.len().max(1) as f32
+        );
+        assert!(
+            traveled > 4.0,
+            "bush cards blocked the player: only {traveled:.2} m traveled"
+        );
+        assert!(end.z < zb - 0.5, "player did not cross the bush card plane");
+        assert!(deep_inside > 0, "player never got deep inside the foliage volume");
+        assert!(
+            approx(fast_outside, cfg.walk_speed, 0.05),
+            "outside foliage the walk speed must stay full: {fast_outside} vs {}",
+            cfg.walk_speed
+        );
+        assert!(sys.controller.player.grounded);
+
+        // A solid trunk (box in the physics world) in the same place still blocks.
+        let mut world2 = test_world();
+        add_static_box(
+            &mut world2,
+            Vec3::new(0.0, 1.5, start.z - 4.0),
+            Vec3::new(0.40, 1.5, 0.20),
+        );
+        let mut sys2 = spawn_player(&mut world2, &cfg, focus).unwrap();
+        for _ in 0..30 {
+            sys2.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world2))
+                .unwrap();
+        }
+        for _ in 0..150 {
+            sys2.apply(&input, FIXED_DT, Some(&mut world2)).unwrap();
+        }
+        let p2 = sys2.controller.player.position;
+        let block_face_z = start.z - 4.0 + 0.20;
+        println!(
+            "solid trunk: player stopped at z={:.2}, trunk face z={:.2} (gap {:.2} m)",
+            p2.z,
+            block_face_z,
+            p2.z - block_face_z
+        );
+        assert!(
+            p2.z > block_face_z + cfg.capsule_radius,
+            "solid trunk did not block the player (z {:.2} vs face {:.2})",
+            p2.z,
+            block_face_z
+        );
+    }
+
+
+    /// Real-level foliage check on `factory/level.cform`: a bush card face
+    /// (foliage material from `gamemtl.xr`, or fallback 37/95) is non-solid
+    /// now — the player walks through it (and is slowed to ~80 % inside) —
+    /// while a `tree_trunk` face (mat 39) still blocks. Ignored by default.
+    #[test]
+    #[ignore = "real level foliage scan: run with --ignored --nocapture"]
+    fn real_level_factory_foliage_cards_passable_and_trunks_block() {
+        let root = std::env::var("GWE_TEST_ROOT")
+            .unwrap_or_else(|_| r"D:\Games\GlobalWarRust".to_string());
+        let cform_path = Path::new(&root)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level.cform");
+        if !cform_path.exists() {
+            eprintln!("skip: {} is not present", cform_path.display());
+            return;
+        }
+        let cfg = PlayerConfig::from_root(&root);
+        let assets = AssetRoot::open(&root).expect("asset root");
+        let data = assets
+            .read("levels/factory/level.cform")
+            .expect("read factory level.cform");
+        let mesh = CformMesh::parse(&data).expect("parse factory level.cform");
+        let materials = assets
+            .read("gamemtl.xr")
+            .ok()
+            .and_then(|b| parse_gamemtl_lenient(&b));
+        let veg = classify_cform(&mesh, materials.as_ref());
+        println!(
+            "factory classify: solid={} foliage={} ids={:?} fallback={}",
+            veg.solid_faces.len(),
+            veg.foliage_faces.len(),
+            veg.foliage_ids,
+            veg.used_fallback
+        );
+        assert!(!veg.foliage_faces.is_empty(), "no foliage faces classified");
+        let (mut world, foliage) =
+            load_level_physics_with_foliage(&root, "factory", &cfg).expect("load level world");
+        assert!(!foliage.is_empty(), "foliage field must not be empty");
+
+        let offset = cfg.capsule_center_offset();
+        let cast_floor = |w: &RapierPhysicsWorld, x: f32, y0: f32, z: f32, max_d: f32| {
+            let hit = w.cast_ray_world(
+                PVec3::new(x, y0, z),
+                PVec3::new(0.0, -1.0, 0.0),
+                max_d,
+            );
+            hit.hit.then_some((hit.point.y, hit.normal.y))
+        };
+
+        // ---- (1) pick a reachable bush card face --------------------------
+        let mut bush: Option<(Vec3, f32, Vec3, Vec3)> = None; // feet, yaw, face, dir
+        for (k, &fi) in veg.foliage_faces.iter().enumerate() {
+            if k % 17 != 0 {
+                continue;
+            }
+            let Some(face) = mesh.faces.get(fi as usize) else { continue };
+            let (Some(a), Some(b), Some(c)) = (
+                mesh.vertices.get(face.v[0] as usize),
+                mesh.vertices.get(face.v[1] as usize),
+                mesh.vertices.get(face.v[2] as usize),
+            ) else {
+                continue;
+            };
+            let ymin = a[1].min(b[1]).min(c[1]);
+            let ymax = a[1].max(b[1]).max(c[1]);
+            if ymax - ymin < 0.5 || !(0.2..=1.2).contains(&(ymin - 0.0)) {
+                // cards usually start near local ground; keep height sane
+            }
+            if ymax - ymin < 0.5 {
+                continue;
+            }
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+            if nl < 1e-9 || (ny / nl).abs() > 0.5 {
+                continue;
+            }
+            let hl = (nx * nx + nz * nz).sqrt();
+            if hl < 1e-6 {
+                continue;
+            }
+            let (hx, hz) = (nx / hl, nz / hl);
+            let (cx, cy, cz) = (
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            );
+            for sign in [1.0f32, -1.0] {
+                let dir = Vec3::new(hx * sign, 0.0, hz * sign);
+                let sx = cx - dir.x * 2.5;
+                let sz = cz - dir.z * 2.5;
+                let Some((floor, ny0)) = cast_floor(&world, sx, cy + 0.5, sz, 4.0) else {
+                    continue;
+                };
+                if ny0 < 0.65 || (floor - ymin).abs() > 1.2 {
+                    continue;
+                }
+                let Some((floor_b, nyb)) =
+                    cast_floor(&world, cx + dir.x * 1.6, cy + 0.5, cz + dir.z * 1.6, 4.0)
+                else {
+                    continue;
+                };
+                if nyb < 0.65 || (floor_b - floor).abs() > 0.3 {
+                    continue;
+                }
+                if !spawn_clearance_ok(
+                    &world,
+                    PVec3::new(sx, floor + offset + 0.05, sz),
+                    &cfg,
+                ) {
+                    continue;
+                }
+                // Corridor over the card and 1.7 m beyond: same floor, no
+                // solid wall/trunk and no lateral obstruction.
+                let mut clear = true;
+                let side = Vec3::new(-dir.z, 0.0, dir.x);
+                'corridor: for s in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0] {
+                    for l in [-0.35f32, 0.0, 0.35] {
+                        let px = sx + dir.x * s + side.x * l;
+                        let pz = sz + dir.z * s + side.z * l;
+                        match cast_floor(&world, px, floor + 1.6, pz, 2.2) {
+                            Some((y, ny)) => {
+                                if ny < 0.6 || (y - floor).abs() > 0.35 {
+                                    clear = false;
+                                    break 'corridor;
+                                }
+                            }
+                            None => {
+                                clear = false;
+                                break 'corridor;
+                            }
+                        }
+                    }
+                }
+                if !clear {
+                    continue;
+                }
+                let hray = world.cast_ray_world(
+                    PVec3::new(sx, floor + 0.9, sz),
+                    PVec3::new(dir.x, 0.0, dir.z),
+                    4.2,
+                );
+                if hray.hit {
+                    continue;
+                }
+                bush = Some((
+                    Vec3::new(sx, floor, sz),
+                    (-dir.x).atan2(-dir.z),
+                    Vec3::new(cx, cy, cz),
+                    dir,
+                ));
+                break;
+            }
+            if bush.is_some() {
+                break;
+            }
+        }
+        let (bush_feet, bush_yaw, bush_face, bush_dir) =
+            bush.expect("no reachable foliage card found in factory");
+        println!(
+            "bush card: face=({:.2},{:.2},{:.2}) mat={} spawn=({:.2},{:.2},{:.2}) dir=({:.2},{:.2})",
+            bush_face.x,
+            bush_face.y,
+            bush_face.z,
+            mesh.faces[veg.foliage_faces[0] as usize].material,
+            bush_feet.x,
+            bush_feet.y,
+            bush_feet.z,
+            bush_dir.x,
+            bush_dir.z
+        );
+
+        // Run one straight pass with the player system over a world/foliage.
+        let run_pass = |w: &mut RapierPhysicsWorld,
+                        field: FoliageField,
+                        feet: Vec3,
+                        yaw: f32,
+                        dir: Vec3,
+                        ticks: usize|
+         -> (f32, f32, f32, f32, f32, f32, usize) {
+            let spawn_feet = feet + Vec3::new(0.0, 0.03, 0.0);
+            let center = spawn_feet + Vec3::new(0.0, offset, 0.0);
+            let desc = player_character_desc(&cfg, PVec3::new(center.x, center.y, center.z));
+            let ch = w.create_character(&desc).unwrap();
+            w.step(FIXED_DT);
+            let mut sys = PlayerSystem {
+                controller: PlayerController::new(spawn_feet, cfg),
+                character: ch,
+                own_world: None,
+                foliage: field,
+                water: WaterField::default(),
+                clock: FixedClock::new(),
+                alpha: 1.0,
+                pending_jump: false,
+            };
+            sys.controller.player.yaw = yaw;
+            for _ in 0..30 {
+                sys.apply(&PlayerInput::default(), FIXED_DT, Some(w)).unwrap();
+            }
+            let start = sys.controller.player.position;
+            let input = PlayerInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let mut inside_v = (0.0f32, 0usize, 0.0f32);
+            let mut outside_v = (0.0f32, 0usize, 0.0f32);
+            for _ in 0..ticks {
+                sys.apply(&input, FIXED_DT, Some(w)).unwrap();
+                let p = sys.controller.player.position;
+                let v = sys.controller.player.horizontal_velocity.length();
+                if sys
+                    .foliage
+                    .capsule_hits([p.x, p.y, p.z], FOLIAGE_CAPSULE_HEIGHT)
+                {
+                    inside_v.0 += v;
+                    inside_v.1 += 1;
+                    inside_v.2 = inside_v.2.max(v);
+                } else {
+                    outside_v.0 += v;
+                    outside_v.1 += 1;
+                    outside_v.2 = outside_v.2.max(v);
+                }
+            }
+            let end = sys.controller.player.position;
+            let traveled = (end.x - start.x) * dir.x + (end.z - start.z) * dir.z;
+            let _ = w.remove_character(ch);
+            (
+                traveled,
+                inside_v.0 / inside_v.1.max(1) as f32,
+                inside_v.1 as f32 / ticks as f32,
+                outside_v.0 / outside_v.1.max(1) as f32,
+                inside_v.2,
+                outside_v.2,
+                inside_v.1,
+            )
+        };
+
+        // (1a) Old behaviour: full cform trimesh (foliage cards solid) blocks.
+        let mut raw_world = {
+            let mut remap = vec![u32::MAX; mesh.vertices.len()];
+            let mut verts: Vec<PVec3> = Vec::with_capacity(mesh.vertices.len());
+            let mut idx: Vec<[u32; 3]> = Vec::with_capacity(mesh.faces.len());
+            for face in &mesh.faces {
+                let mut tri = [0u32; 3];
+                let mut ok = true;
+                for (k, &vi) in face.v.iter().enumerate() {
+                    let Some(src) = mesh.vertices.get(vi as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    if !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite()) {
+                        ok = false;
+                        break;
+                    }
+                    let slot = &mut remap[vi as usize];
+                    if *slot == u32::MAX {
+                        *slot = verts.len() as u32;
+                        verts.push(PVec3::new(src[0], src[1], src[2]));
+                    }
+                    tri[k] = *slot;
+                }
+                if ok {
+                    idx.push(tri);
+                }
+            }
+            let mut w = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
+            w.add_body(
+                &BodyDesc::static_body(ColliderShape::trimesh(verts, idx))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+            w.step(FIXED_DT);
+            w
+        };
+        let (old_travel, _, _, _, _, _, _) = run_pass(
+            &mut raw_world,
+            FoliageField::empty(),
+            bush_feet,
+            bush_yaw,
+            bush_dir,
+            180,
+        );
+        println!(
+            "before fix (foliage solid in trimesh): traveled {old_travel:.2} m toward the card (blocked before 2.5 m plane)"
+        );
+        assert!(
+            old_travel < 2.45,
+            "old all-solid trimesh should block at the bush card, traveled {old_travel:.2} m"
+        );
+
+        // (1b) New behaviour: foliage cards are non-solid, player crosses the
+        // card plane (2.5 m ahead) and continues > 4 m, slowed while inside.
+        let (new_travel, inside_speed, inside_frac, outside_speed, inside_max, outside_max, inside_ticks) = run_pass(
+            &mut world,
+            foliage.clone(),
+            bush_feet,
+            bush_yaw,
+            bush_dir,
+            180,
+        );
+        let ratio = inside_max / cfg.walk_speed;
+        let ratio_vs_out = inside_max / outside_max.max(1.0e-3);
+        println!(
+            "after fix: traveled {new_travel:.2} m; inside bush max speed {inside_max:.2} m/s ({ratio:.3}x walk, {ratio_vs_out:.3}x outside max {outside_max:.2}), avg {inside_speed:.2} m/s on {inside_ticks} ticks ({:.0} %), outside avg {outside_speed:.2} m/s",
+            100.0 * inside_frac
+        );
+        assert!(
+            new_travel > 4.0,
+            "bush card still blocks the player: only {new_travel:.2} m traveled"
+        );
+        assert!(
+            inside_ticks > 0 && (0.76..=0.85).contains(&ratio),
+            "inside foliage max speed {inside_max:.2} m/s ({ratio:.3}x walk) not ~{FOLIAGE_SPEED_SCALE}x"
+        );
+        if outside_max > 2.5 {
+            assert!(
+                approx(outside_max, cfg.walk_speed, 0.15),
+                "outside foliage speed {outside_max:.2} m/s should stay ~{} m/s",
+                cfg.walk_speed
+            );
+        }
+
+        // ---- (2) a tree trunk face (mat 39) still blocks -------------------
+        let trunk_name_id = materials.as_ref().and_then(|m| {
+            m.materials
+                .iter()
+                .find(|x| x.name.to_ascii_lowercase().contains("tree_trunk"))
+                .map(|x| x.id as u16)
+        });
+        let trunk_mat = trunk_name_id.unwrap_or(39);
+        let mut trunk: Option<(Vec3, f32, Vec3, Vec3, f32)> = None;
+        for (k, &fi) in veg.solid_faces.iter().enumerate() {
+            if k % 29 != 0 {
+                continue;
+            }
+            let Some(face) = mesh.faces.get(fi as usize) else { continue };
+            if face.material != trunk_mat {
+                continue;
+            }
+            let (Some(a), Some(b), Some(c)) = (
+                mesh.vertices.get(face.v[0] as usize),
+                mesh.vertices.get(face.v[1] as usize),
+                mesh.vertices.get(face.v[2] as usize),
+            ) else {
+                continue;
+            };
+            let ymin = a[1].min(b[1]).min(c[1]);
+            let ymax = a[1].max(b[1]).max(c[1]);
+            if ymax - ymin < 0.6 {
+                continue;
+            }
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt();
+            if nl < 1e-9 || (ny / nl).abs() > 0.35 {
+                continue;
+            }
+            let hl = (nx * nx + nz * nz).sqrt();
+            if hl < 1e-6 {
+                continue;
+            }
+            let (hx, hz) = (nx / hl, nz / hl);
+            let (cx, cy, cz) = (
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            );
+            for sign in [1.0f32, -1.0] {
+                let dir = Vec3::new(hx * sign, 0.0, hz * sign);
+                let dist = 1.5f32;
+                let sx = cx - dir.x * dist;
+                let sz = cz - dir.z * dist;
+                let Some((floor, ny0)) = cast_floor(&world, sx, cy + 0.5, sz, 4.0) else {
+                    continue;
+                };
+                if ny0 < 0.65 {
+                    continue;
+                }
+                if !spawn_clearance_ok(
+                    &world,
+                    PVec3::new(sx, floor + offset + 0.05, sz),
+                    &cfg,
+                ) {
+                    continue;
+                }
+                // Ground between the spawn and the trunk face must be flat.
+                let mut clear = true;
+                for s in [0.4f32, 0.8] {
+                    let px = sx + dir.x * s;
+                    let pz = sz + dir.z * s;
+                    match cast_floor(&world, px, floor + 1.6, pz, 2.2) {
+                        Some((y, ny)) if ny > 0.6 && (y - floor).abs() < 0.35 => {}
+                        _ => {
+                            clear = false;
+                            break;
+                        }
+                    }
+                }
+                if !clear {
+                    continue;
+                }
+                let hray = world.cast_ray_world(
+                    PVec3::new(sx, floor + 0.5, sz),
+                    PVec3::new(dir.x, 0.0, dir.z),
+                    2.2,
+                );
+                if !hray.hit || !(1.0..=1.8).contains(&hray.distance) {
+                    continue;
+                }
+                trunk = Some((
+                    Vec3::new(sx, floor, sz),
+                    (-dir.x).atan2(-dir.z),
+                    Vec3::new(cx, cy, cz),
+                    dir,
+                    dist,
+                ));
+                break;
+            }
+            if trunk.is_some() {
+                break;
+            }
+        }
+        let (trunk_feet, trunk_yaw, trunk_face, trunk_dir, trunk_dist) =
+            trunk.expect("no reachable tree_trunk face found in factory");
+        let (trunk_travel, _, _, _, _, _, _) = run_pass(
+            &mut world,
+            foliage.clone(),
+            trunk_feet,
+            trunk_yaw,
+            trunk_dir,
+            120,
+        );
+        println!(
+            "tree trunk (mat {trunk_mat}): face=({:.2},{:.2},{:.2}), spawn {trunk_dist:.1} m before it; traveled {trunk_travel:.2} m before blocking (stops at radius + offset)",
+            trunk_face.x, trunk_face.y, trunk_face.z
+        );
+        assert!(
+            trunk_travel < trunk_dist - 0.25,
+            "tree trunk must block the player: traveled {trunk_travel:.2} m of {trunk_dist:.2} m to the face"
+        );
+        assert!(
+            trunk_travel > 0.4,
+            "player did not approach the tree trunk at all ({trunk_travel:.2} m)"
+        );
+    }
+
+
+    /// Builds a unit horizontal-ish water quad field from four corner points
+    /// (positions only; the water rasterizer uses triangle positions).
+    fn synthetic_water(corners: [[f32; 3]; 4]) -> WaterField {
+        use gwe_render::{MaterialBatch, WorldBlendMode, WorldMesh};
+        let mut vertices: Vec<f32> = Vec::with_capacity(4 * 10);
+        for p in corners {
+            // pos(3) uv(2) normal(3) lm_uv(2)
+            vertices.extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        }
+        let indices = vec![0, 1, 2, 0, 2, 3];
+        let mut batch = MaterialBatch::default();
+        batch.water = true;
+        batch.blend = WorldBlendMode::AlphaBlend;
+        batch.index_start = 0;
+        batch.index_count = 6;
+        WaterField::from_level(&WorldMesh { vertices, indices }, &[batch])
+    }
+
+    #[test]
+    fn water_wading_slows_and_composes_with_foliage() {
+        let cfg = PlayerConfig::default();
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, 0.5, 0.0),
+            radius: 4.0,
+        };
+        let walk_input = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        // Runs `ticks` of forward walk through `field` and returns
+        // (start, end, steady horizontal speed, min/max per-tick speed step).
+        let run = |field: WaterField,
+                   foliage: FoliageField,
+                   ticks: usize,
+                   mut on_tick: Box<dyn FnMut(&PlayerSystem)>|
+         -> (Vec3, Vec3, f32, f32) {
+            let mut world = test_world();
+            let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+            sys.water = field;
+            sys.foliage = foliage;
+            for _ in 0..30 {
+                sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world))
+                    .unwrap();
+            }
+            let start = sys.controller.player.position;
+            let mut prev_v = 0.0f32;
+            let mut max_step = 0.0f32;
+            for _ in 0..ticks {
+                sys.apply(&walk_input, FIXED_DT, Some(&mut world)).unwrap();
+                let v = sys.controller.player.horizontal_velocity.length();
+                max_step = max_step.max((v - prev_v).abs());
+                prev_v = v;
+                on_tick(&sys);
+            }
+            let end = sys.controller.player.position;
+            (start, end, prev_v, max_step)
+        };
+        let flat = |y: f32| {
+            synthetic_water([
+                [-20.0, y, -20.0],
+                [-20.0, y, 20.0],
+                [20.0, y, 20.0],
+                [20.0, y, -20.0],
+            ])
+        };
+
+        // (1) Dry and ankle-deep (<= 0.12 m) water: walk speed unchanged.
+        for (label, field) in [
+            ("dry", WaterField::default()),
+            ("ankle", flat(0.07)),
+        ] {
+            let (start, end, speed, _) =
+                run(field, FoliageField::empty(), 90, Box::new(|_| {}));
+            println!("water {label}: speed {speed:.2} m/s (walk {:.2})", cfg.walk_speed);
+            assert!(
+                approx(speed, cfg.walk_speed, 0.03),
+                "water {label}: speed {speed:.2} should stay walk {:.2}",
+                cfg.walk_speed
+            );
+            assert!(start.z - end.z > 4.0, "water {label}: did not walk ({:.2} m)", start.z - end.z);
+        }
+
+        // (2) Deep water (feet 1.5 m under the surface): steady speed = 0.72x.
+        let (_, _, deep_speed, _) = run(
+            flat(0.02 + 1.5),
+            FoliageField::empty(),
+            120,
+            Box::new(|_| {}),
+        );
+        let ratio = deep_speed / cfg.walk_speed;
+        println!(
+            "water deep: speed {deep_speed:.2} m/s = {ratio:.3}x walk (expected 0.72)"
+        );
+        assert!(
+            approx(ratio, 0.72, 0.01),
+            "deep water speed ratio {ratio:.3}, expected 0.72"
+        );
+
+        // (3) Gradual shoreline: water plane slopes from ankle-deep at the
+        // spawn to 1.5 m deep ~12 m ahead; the wade factor passes through
+        // intermediate values and the speed follows without a jump.
+        let scales: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(Vec::new());
+        let slope_field = synthetic_water([
+            [-20.0, 0.02 + 0.05, 0.0],
+            [-20.0, 0.02 + 1.5, -12.0],
+            [20.0, 0.02 + 1.5, -12.0],
+            [20.0, 0.02 + 0.05, 0.0],
+        ]);
+        let (_, _, shore_speed, max_step) = run(
+            slope_field.clone(),
+            FoliageField::empty(),
+            150,
+            Box::new(|sys| {
+                let p = sys.controller.player.position;
+                scales
+                    .borrow_mut()
+                    .push(slope_field.wade_speed_scale([p.x, p.y, p.z]));
+            }),
+        );
+        let scales = scales.borrow().clone();
+        let min_scale = scales.iter().copied().fold(1.0f32, f32::min);
+        let intermediate = scales.iter().any(|&s| s > 0.74 && s < 0.95);
+        println!(
+            "water shoreline: min scale {min_scale:.3}, intermediate={intermediate}, speed {shore_speed:.2} m/s, max per-tick speed step {max_step:.3}"
+        );
+        assert!(intermediate, "shoreline never passed through intermediate wade scales");
+        assert!(approx(min_scale, 0.72, 0.02), "shoreline didn't reach deep water: {min_scale:.3}");
+        assert!(
+            approx(shore_speed / cfg.walk_speed, 0.72, 0.02),
+            "shoreline end speed ratio {:.3}",
+            shore_speed / cfg.walk_speed
+        );
+        assert!(max_step <= cfg.ground_accel * FIXED_DT + 0.02, "shoreline speed jumped {max_step:.3} m/s in one tick");
+
+        // (4) Foliage and water compose: deep water + bush cards => 0.72*0.80.
+        let mut tris = Vec::new();
+        let card = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| -> Vec<[[f32; 3]; 3]> {
+            vec![
+                [a.to_array(), b.to_array(), c.to_array()],
+                [a.to_array(), c.to_array(), d.to_array()],
+            ]
+        };
+        let zb = -4.0f32;
+        tris.extend(card(
+            Vec3::new(-1.0, 0.0, zb),
+            Vec3::new(1.0, 0.0, zb),
+            Vec3::new(1.0, 1.8, zb),
+            Vec3::new(-1.0, 1.8, zb),
+        ));
+        tris.extend(card(
+            Vec3::new(0.0, 0.0, zb - 1.0),
+            Vec3::new(0.0, 0.0, zb + 1.0),
+            Vec3::new(0.0, 1.8, zb + 1.0),
+            Vec3::new(0.0, 1.8, zb - 1.0),
+        ));
+        let bush = FoliageField::from_triangles(&tris, FOLIAGE_MARGIN);
+        let mut inside_min = f32::MAX;
+        let mut inside_ticks = 0usize;
+        run(
+            flat(0.02 + 1.5),
+            bush,
+            180,
+            Box::new(|sys| {
+                let p = sys.controller.player.position;
+                if sys.foliage.capsule_hits([p.x, p.y, p.z], FOLIAGE_CAPSULE_HEIGHT) {
+                    inside_ticks += 1;
+                    inside_min = inside_min.min(sys.controller.player.horizontal_velocity.length());
+                }
+            }),
+        );
+        let expected = cfg.walk_speed * 0.72 * FOLIAGE_SPEED_SCALE;
+        println!(
+            "foliage+water: min speed inside bush {inside_min:.2} m/s (expected {expected:.2} = 0.72*0.80*walk) on {inside_ticks} ticks"
+        );
+        assert!(inside_ticks >= 5, "player never entered the bush in water");
+        assert!(
+            (inside_min - expected).abs() <= 0.12,
+            "foliage + water speed {inside_min:.2} vs expected {expected:.2}"
+        );
+    }
+
+    /// Real-level wading sanity on `factory`: the level water field
+    /// (`LevelAssets.water`, `effects\water` batches) gives full wading
+    /// slowdown (`0.72`) when the feet are 1.5 m under a water surface, no
+    /// slowdown above / ankle-deep, partial in between. Ignored by default.
+    #[test]
+    #[ignore = "real level water field: run with --ignored --nocapture"]
+    fn real_level_factory_water_wade_scale() {
+        let root = std::env::var("GWE_TEST_ROOT")
+            .unwrap_or_else(|_| r"D:\Games\GlobalWarRust".to_string());
+        let cform_path = Path::new(&root)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level.cform");
+        if !cform_path.exists() {
+            eprintln!("skip: {} is not present", cform_path.display());
+            return;
+        }
+        let assets = crate::level::load(&root, Some("factory")).expect("load factory level");
+        let f = &assets.water;
+        assert!(!f.is_empty(), "factory: no water field");
+        let bounds = f.bounds().expect("water bounds");
+        let (cx, cz, _) = f.grid_dims();
+        let cell = crate::water_field::WATER_CELL_SIZE;
+        // Grid origin = floor(bounds min) - one cell margin.
+        let (ox, oz) = (bounds[0].floor() - cell, bounds[2].floor() - cell);
+        let mut pond: Option<(f32, f32, f32)> = None; // x, surface, z
+        let mut wet = 0u32;
+        for iz in 0..cz {
+            let z = oz + (iz as f32 + 0.5) * cell;
+            for ix in 0..cx {
+                let x = ox + (ix as f32 + 0.5) * cell;
+                if let Some(y) = f.surface_y(x, z) {
+                    wet += 1;
+                    if y < -1.0 && pond.map_or(true, |(_, py, _)| y < py) {
+                        pond = Some((x, y, z));
+                    }
+                }
+            }
+        }
+        assert!(wet > 0, "no wet cells in factory");
+        let (px, py, pz) = pond.expect("no pond below y=-1 in factory");
+        assert!(
+            (py - (-3.1)).abs() < 0.2,
+            "pond surface y {py:.2} (expected ~ -3.1)"
+        );
+        let above = f.wade_speed_scale([px, py + 0.5, pz]);
+        let ankle = f.wade_speed_scale([px, py - 0.05, pz]);
+        let mid = f.wade_speed_scale([px, py - 0.5, pz]);
+        let deep = f.wade_speed_scale([px, py - 1.5, pz]);
+        println!(
+            "factory water: {} | pond at ({px:.1}, {pz:.1}) surface {py:.2}; scale above={above:.3} ankle={ankle:.3} 0.5m={mid:.3} 1.5m={deep:.3}",
+            f.stats_line()
+        );
+        assert_eq!(above, 1.0);
+        assert_eq!(ankle, 1.0);
+        assert!(mid > 0.72 && mid < 1.0, "mid wade {mid}");
+        assert!((deep - 0.72).abs() < 1e-4, "deep wade {deep}");
     }
 }

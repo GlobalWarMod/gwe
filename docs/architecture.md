@@ -69,9 +69,9 @@ winit, rapier, mlua) наружу не выходят: контракт опер
   метрики, `gwe-tools` — утилиты (`gwe-asset-dump`, `frame-metrics`), `gwe-contract-tests` —
   placeholder (см. §10), `gwe-app` — приложение (`gwe`).
 
-## 3. Граф workspace (38 крейтов)
+## 3. Граф workspace (39 крейтов)
 
-Workspace — 38 членов (`Cargo.toml:3-42`), edition 2021, `rust-version = "1.97"`,
+Workspace — 39 членов (`Cargo.toml:3-43`), edition 2021, `rust-version = "1.97"`,
 `rust-toolchain.toml` → `1.97.1`. Внутренние зависимости (path-крейты, по `Cargo.toml`):
 
 ```text

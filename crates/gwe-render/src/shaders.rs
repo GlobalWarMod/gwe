@@ -85,7 +85,7 @@ pub fn world_wgsl_for(hdr: bool) -> String {
 /// Instanced detail objects shader (X-Ray `level.details`: grass / clutter,
 /// `gwe/shaders/gwe/details.wgsl`). One draw call per detail model with a
 /// static local vertex buffer (20 B/vertex: `pos(3f) uv(2f)`) and a per-view
-/// instance buffer (32 B/instance: `pos(3f) scale yaw hemi sun wave`). Group
+/// instance buffer (40 B/instance: `pos(3f) scale yaw hemi sun wave bend(2f)`). Group
 /// 0 = per-view `WorldUniform` (`cam_pos.w` = animation time, seconds) +
 /// environment, group 1 = the `build_details` atlas (texture + repeat
 /// sampler), group 2 = the shared shadow sampling block. The vertex normal is

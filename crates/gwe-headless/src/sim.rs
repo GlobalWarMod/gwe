@@ -31,7 +31,10 @@ use bevy_ecs::prelude::*;
 use gwe_ai::scheme::{LogicDb, Scheme, SchemeRuntime, SelectorInput, NEVER_TICK};
 use gwe_ai::{AgentBrain, BrainSet, PlanBudget, StepOutcome, Tier};
 use gwe_assets::{AssetRoot, LtxDocument};
-use gwe_assets_xray::CformMesh;
+use gwe_assets_xray::{
+    build_solid_trimesh, classify_cform, parse_gamemtl_lenient, CformMesh, FoliageField,
+    FOLIAGE_MARGIN,
+};
 use gwe_core::{EntityId, Vec3 as CVec3};
 use gwe_goap::sim::npc;
 use gwe_goap::{Context, PlanLimits};
@@ -830,6 +833,10 @@ pub struct WorldSim {
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
     pub physics: RapierPhysicsWorld,
+    /// Soft foliage volume built from the bush / leaf cards kept out of the
+    /// physics trimesh: agents walk through bushes and the app's player uses it
+    /// to slow movement slightly.
+    pub foliage: FoliageField,
     /// GOAP brains (index == agent index == ECS agent id).
     pub brains: BrainSet,
     /// GOAP domain.
@@ -1097,38 +1104,27 @@ impl WorldSim {
             return Err(format!("cform '{vpath}' has no geometry"));
         }
 
-        // --- 2) trimesh index buffer ----------------------------------------------------
-        let (verts, indices) = {
+        // --- 2) solid trimesh + soft foliage field --------------------------------------
+        // Bush / leaf cards (game materials `materials\bush`, `materials\bush_sux`
+        // in `gamemtl.xr`) are kept out of the physics trimesh so agents and the
+        // player walk through bushes; a voxel field of those cards stays for the
+        // "walking through foliage" slowdown.
+        let (verts, indices, foliage) = {
             let _z = gwe_profiler::zone!("sim/load_trimesh");
             let t = Instant::now();
-            let mut remap = vec![u32::MAX; mesh.vertices.len()];
-            let mut verts: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());
-            let mut indices: Vec<[u32; 3]> = Vec::with_capacity(mesh.faces.len());
-            for face in &mesh.faces {
-                let mut tri = [0u32; 3];
-                let mut ok = true;
-                for (k, &vi) in face.v.iter().enumerate() {
-                    let Some(src) = mesh.vertices.get(vi as usize) else {
-                        ok = false;
-                        break;
-                    };
-                    if !src[0].is_finite() || !src[1].is_finite() || !src[2].is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    let slot = &mut remap[vi as usize];
-                    if *slot == u32::MAX {
-                        *slot = verts.len() as u32;
-                        verts.push(Vec3::new(src[0], src[1], src[2]));
-                    }
-                    tri[k] = *slot;
-                }
-                if ok {
-                    indices.push(tri);
-                }
-            }
+            let materials = root
+                .read("gamemtl.xr")
+                .ok()
+                .and_then(|b| parse_gamemtl_lenient(&b));
+            let veg = classify_cform(&mesh, materials.as_ref());
+            let (solid_verts, tris) = build_solid_trimesh(&mesh, &veg.solid_faces);
+            let verts: Vec<Vec3> = solid_verts
+                .iter()
+                .map(|v| Vec3::new(v[0], v[1], v[2]))
+                .collect();
+            let field = FoliageField::from_cform(&mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
             build.trimesh_prep_ms = ms(t);
-            (verts, indices)
+            (verts, tris, field)
         };
         build.tris_used = indices.len();
         build.verts_used = verts.len();
@@ -1375,6 +1371,7 @@ impl WorldSim {
         let mut sim = Self {
             world,
             physics,
+            foliage,
             brains,
             domain: npc::domain(),
             limits: PlanLimits {

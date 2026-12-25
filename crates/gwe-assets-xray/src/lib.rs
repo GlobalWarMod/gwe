@@ -30,6 +30,7 @@ pub mod shader_inventory;
 pub mod skeleton;
 pub mod portal;
 pub mod thm;
+pub mod vegetation;
 
 pub use chunk::{ChunkInfo, Cursor};
 pub use bounds::{
@@ -69,6 +70,13 @@ pub use omf::OmfFile;
 pub use shader_inventory::{ShaderInventory, ShaderName};
 pub use skeleton::{MotionChannel, MotionChunk, MotionDef, MotionMark, MotionSet, SmBone, SmParams};
 pub use thm::ThmFile;
+pub use vegetation::{
+    build_solid_trimesh, classify_cform, foliage_triangles, is_foliage_material_name,
+    parse_gamemtl_lenient, point_triangle_dist2, CformVegetation, FoliageField, GameMaterial,
+    GameMaterials, FALLBACK_FOLIAGE_IDS, FALLBACK_MIN_AVG_AREA, FALLBACK_MIN_FACES,
+    FALLBACK_MIN_VERTICAL_FRAC, FOLIAGE_CELL_SIZE, FOLIAGE_MARGIN, GAMEMTL_CHUNK_FLAGS,
+    GAMEMTL_CHUNK_MAIN, GAMEMTLS_CHUNK_MTLS,
+};
 
 pub use bc_mips::{decode_bc_level, encode_bc, generate_bc_mips, BcMipLevel};
 pub use portal::{

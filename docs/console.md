@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (75)
+## 2. Таблица cvar'ов (85)
 
 ### Рендер (`r_*`)
 
@@ -131,6 +131,23 @@
 | `con_height` | 0.4 | float 0.15..0.9 | — | рантайм: высота панели (доля экрана) |
 | `con_font_scale` | 1 | float 0.5..3 | — | хранится (размер шрифта панели фиксирован 14 dp) |
 
+### Cutaway-окклюзия (план 39)
+
+Читаются каждый кадр приложением (`gwe-app/src/cutaway_app.rs::options_from_cvars`), а не через `RuntimeCvars`: смена значения в консоли / по CLI применяется со следующего кадра. Все — `archive` (пишутся в `appdata/gwe_settings.ltx`; значения, заданные CLI, не сохраняются).
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `cutaway` | 0 | bool | `--cutaway` / `--no-cutaway` | вкл/выкл окклюзию; `0` — ни одного луча, рендерер получает выключенные настройки (кадр бит-в-бит как без cutaway) |
+| `cutaway_mode` | dither | enum dither\|hide | `--cutaway-mode` | `dither` — экранная сетка (Bayer 4×4) с `cutaway_alpha`; `hide` — полный discard |
+| `cutaway_alpha` | 0.75 | float 0..1 | `--cutaway-alpha` | доля пропускаемых пикселей в зоне выреза (`dither`) |
+| `cutaway_radius` | 1.5 | float 0.05..256 | `--cutaway-radius` | радиус сферы выреза (м) |
+| `cutaway_rays` | both | enum up\|camera\|both | `--cutaway-rays` | какие лучи кастовать на цель: вверх до `cutaway_max_height` / к камере Primary / оба |
+| `cutaway_recast_ms` | 50 | int 0..10000 | `--cutaway-recast-ms` | период перекаста лучей (мс; 0 — каждый кадр); перекаст также при сдвиге цели > 0.25 м или смене настроек |
+| `cutaway_max_height` | 60 | float 0.1..1000 | `--cutaway-max-height` | длина луча вверх от цели (м) |
+| `cutaway_max_targets` | 8 | int 0..8 | `--cutaway-max-targets` | предел числа целей за перекаст |
+| `cutaway_max_points` | 32 | int 0..32 | `--cutaway-max-points` | предел числа сфер выреза (точек попадания) |
+| `cutaway_all_npcs` | 0 | bool | `--cutaway-all-npcs` / `--no-cutaway-all-npcs` | добавить живых NPC/агентов (ближайших к камере) в оставшиеся слоты целей |
+
 ## 3. Флаги CLI → cvar'ы
 
 Все прежние флаги работают как раньше и записывают cvar через `set_from_cli`
@@ -139,7 +156,8 @@
 `--headless`, `--free-cam`, `--camera`, `--dialog`, `--dialog-profile`,
 `--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
 `--weather-cycle`, `--host`, `--connect`, `--name`, `--report-shaders`,
-`--metrics-out`, `--log-level`, `--shader-cache-clear`, `--exec`, `--cvar`, `--help`.
+`--metrics-out`, `--log-level`, `--shader-cache-clear`, `--exec`, `--cvar`, `--help`,
+`--cutaway-entity` (см. ниже).
 
 Новые флаги:
 
@@ -156,6 +174,8 @@
 - `--sync-shaders-force` / `--force-sync-shaders` — разработка: перезаписать устаревшие `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (по умолчанию существующие копии не перезаписываются, чтобы не терять правки мода); без cvar'а.
 - `--weather-fx <low|high>`, `--lightning`/`--no-lightning`, `--flares`/`--no-flares` — погодные эффекты v2 (cvar'ы `r_weather_fx`, `r_lightning`, `r_flares`: молнии + вспышка неба/тумана, солнечные/лунные флейры; `low` — выключено).
 - `--host`, `--connect <ip:port>` — сетевая сессия хост/клиент (волна 21C, `gwe-app/src/net_app.rs`, `docs/net.md`): `--host` слушает UDP-порт, `--connect` подключается к хосту; взаимоисключающие (exit 2). Работают в окне, в `--headless` и с `--test-scene`. Остальные сетевые флаги: `--port N` (алиас `net_port`), `--max-clients N` (алиас `net_max_clients`), `--name <string>` (имя игрока/хоста, 1..32 печатных символа, только CLI).
+- `--cutaway`, `--no-cutaway`, `--cutaway-mode`, `--cutaway-alpha`, `--cutaway-radius`, `--cutaway-rays`, `--cutaway-recast-ms`, `--cutaway-max-height`, `--cutaway-max-targets`, `--cutaway-max-points`, `--cutaway-all-npcs` / `--no-cutaway-all-npcs` — cutaway-окклюзия (cvar'ы `cutaway*`, см. §2 «Cutaway-окклюзия»); значения валидируются при разборе (диапазоны те же, что у cvar'ов). Голый `--cutaway` = `1`; `--cutaway 0|1|on|off` тоже принимается.
+- `--cutaway-entity <list>` (повторяемый, через запятую; только CLI, cvar'а нет) — цели cutaway: `player`, `npc:<i>` (индекс декоративного NPC в `NpcSystem::actor_positions()`), `agent:<i>` (индекс агента симуляции `WorldSim`, `sim:<i>` — алиас) или голый `<i>`: агент симуляции при `--sim`, иначе декоративный NPC. Порядок сохраняется, дубликаты отбрасываются, не более `cutaway_max_targets`.
 
 Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
 `--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,
@@ -171,6 +191,10 @@
 `--ui-screen`, `--showfps`, `--fps-cap <N>` (алиас `r_fps_cap`, лимит FPS оконного цикла),
 `--port <N>` (алиас `net_port`), `--max-clients <N>` (алиас `net_max_clients`).
 
+`--cutaway-mode <dither|hide>`, `--cutaway-alpha <0..1>`, `--cutaway-radius <0.05..256>`,
+`--cutaway-rays <up|camera|both>`, `--cutaway-recast-ms <0..10000>`,
+`--cutaway-max-height <0.1..1000>`, `--cutaway-max-targets <0..8>`,
+`--cutaway-max-points <0..32>`.
 Маппинг переключателя: `--no-vsync`, `--shadows`, `--hdr`/`--no-hdr`,
 `--deferred`/`--no-deferred`, `--no-pbr`, `--sky`/`--no-sky`,
 `--clouds`/`--no-clouds`, `--water`/`--no-water`, `--rain`/`--no-rain`,
@@ -178,7 +202,8 @@
 `--no-details`, `--no-cull`, `--no-portal-cull`, `--cull-stats`,
 `--no-statics`, `--draw-colliders`, `--sync-shaders`/`--no-sync-shaders`,
 `--play`, `--sim`, `--combat`, `--test-scene`, `--no-audio`, `--ui-hud`,
-`--hud-inventory`, `--console`.
+`--hud-inventory`, `--console`, `--cutaway` / `--no-cutaway`,
+`--cutaway-all-npcs` / `--no-cutaway-all-npcs`.
 
 ## 4. Применение в рантайме
 
@@ -201,6 +226,7 @@
 - темп кадра: `r_fps_cap` читается каждый кадр оконного цикла (0 = без лимита) — при `r_vsync 0`/`--no-vsync` лимит применяется на лету (`FramePacer`: сон + короткий спин до дедлайна, 1 мс разрешение таймера Windows, `gwe-app/src/frame_pace.rs`); при `r_vsync 1` поверхность в `PresentMode::Fifo` (кадр ограничен герцовкой монитора) и pacer не вызывается — иначе 60 Гц + cap 60 дало бы ~30 FPS; смена `r_vsync` на лету по-прежнему требует перезапуска;
 - окно: `r_window_mode` и `r_resolution` читаются каждый кадр (`set_window_mode` / `set_inner_size` платформенного `Window`; winit `set_fullscreen` + `request_inner_size`); при возврате в `windowed` клиентский размер восстанавливается из `r_resolution`;
 - консоль/оверлей читают `con_height` и `r_showfps` сами.
+- cutaway-окклюзия: `cutaway*` читаются каждый кадр `CutawayApp` (`gwe-app/src/cutaway_app.rs`, см. §2 «Cutaway-окклюзия»); по таймеру `cutaway_recast_ms`, сдвигу цели > 0.25 м или смене настроек — лучи `PhysicsWorld::cast_ray_world` и загрузка сфер в `Renderer::set_cutaway_settings` / `set_cutaway_points`.
 
 Настройки, которые нельзя менять на лету, сохраняют новое значение и один раз
 пишут предупреждение `"<cvar> requires restart (stored value <v>)"`:
@@ -255,8 +281,10 @@
 - `water [on|off|xray|high]`.
 - `net` — статус сетевой сессии (`--host`/`--connect`, волна 21C): роль/фаза, пиры joined/max,
   RTT мс, пакеты/с tx/rx, drops, байты, уровень; без сессии — `net: no session ...`.
-- `cutaway` — распознаётся, но системы cutaway в движке нет:
-  `"not implemented yet"`.
+- `cutaway` — показать состояние (`cutaway: on=.. mode=.. rays=.. alpha=.. radius=.. recast_ms=.. max_height=.. targets=.. points=.. all_npcs=..`);
+  `cutaway on|off`, `cutaway mode dither|hide`, `cutaway alpha F`, `cutaway radius F`,
+  `cutaway rays up|camera|both`, `cutaway recast|recast-ms N`, `cutaway max-height F`,
+  `cutaway max-targets N`, `cutaway max-points N`, `cutaway all-npcs on|off` — меняют соответствующие cvar'ы (`cutaway*`, план 39).
 - `lua <код>` — выполнить в Lua-VM UI-паса (нужен загруженный VM:
   `--ui-lua`, `--console`, `--showfps` или лениво созданный по `` ` ``/`F3`);
   возвращается значение выражения (`1+1` → `2`). Вывод `print(...)` не
@@ -332,7 +360,7 @@
 - GPU-бюджет памяти (`VRAM ... / budget`) недоступен в wgpu 31.
 - Вывод Lua `print` не перехватывается; `gwe.log` — в лог движка.
 - Системный буфер обмена консоли не подключён (внутренний буфер).
-- Команда `cutaway` — заглушка (системы cutaway нет).
+- Cutaway-окклюзия: `discard` фрагментов в `world.wgsl` и `world_gbuffer.wgsl` (тени и depth-пасс не затрагиваются); выбор целей — только `--cutaway-entity` / `cutaway_all_npcs` (прицельного выбора и Lua-привязок `gwe.cutaway` пока нет); при `--sim` и отсутствии у игрока собственного мира лучи идут по общему миру симуляции, без мира целей нет (сфер нет).
 - Сетевая синхронизация cvar'ов не реализована (консоль локальная).
 - Сетевая сессия (`--host`/`--connect`, `docs/net.md`) в 21C — только handshake, join/leave,
   ping/pong и статус `net`; мир не репликуется (волна 22). `net_port`/`net_max_clients`

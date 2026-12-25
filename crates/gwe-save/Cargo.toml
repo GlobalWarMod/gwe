@@ -1,0 +1,8 @@
+[package]
+name = "gwe-save"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE save core: GWESAVE\\0 container, atomic slots, byte writer/reader and pure-table serialization"
+
+[dependencies]

@@ -692,6 +692,18 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_cloud_scale", "1.0", Float { min: 0.05, max: 20.0 }, "Cloud form scale multiplier", arch),
         ("r_cloud_shadow_strength", "1.0", Float { min: 0.0, max: 1.0 }, "Ground cloud shadow strength", arch),
         ("r_clouds_quality", "high", Enum(&["low", "high"]), "Cloud sampling quality", arch),
+        // ---- cutaway occlusion (plan 39) --------------------------------
+        ("cutaway", "0", Bool, "Cutaway occlusion: hide / dither roofs above selected entities (plan 39)", arch),
+        ("cutaway_mode", "dither", Enum(&["dither", "hide"]), "Cutaway display mode: dither (screen-door) | hide", arch),
+        ("cutaway_alpha", "0.75", Float { min: 0.0, max: 1.0 }, "Cutaway dither share of discarded pixels inside a cut", arch),
+        ("cutaway_radius", "1.5", Float { min: 0.05, max: 256.0 }, "Cutaway cut sphere radius (m)", arch),
+        ("cutaway_rays", "both", Enum(&["up", "camera", "both"]), "Cutaway rays: up (roof above) | camera | both", arch),
+        ("cutaway_recast_ms", "50", Int { min: 0, max: 10000 }, "Cutaway recast interval (ms; 0 = every frame)", arch),
+        ("cutaway_max_height", "60.0", Float { min: 0.1, max: 1000.0 }, "Cutaway upward ray length (m)", arch),
+        ("cutaway_max_targets", "8", Int { min: 0, max: 8 }, "Cutaway max selected targets (ray-cast targets)", arch),
+        ("cutaway_max_points", "32", Int { min: 0, max: 32 }, "Cutaway max cut points per frame", arch),
+        ("cutaway_all_npcs", "0", Bool, "Cutaway targets: also all live NPCs / sim agents nearest to the camera", arch),
+        // ---- render: details --------------------------------------------
         ("r_details", "1", Bool, "Detail objects (X-Ray level.details grass / clutter)", arch),
         ("r_detail_radius", "30.0", Float { min: 5.0, max: 60.0 }, "Detail radius / fade distance (m)", arch),
         ("r_detail_density", "0.6", Float { min: 0.1, max: 0.99 }, "Detail decompression density (r__detail_density)", arch),
@@ -909,5 +921,27 @@ mod tests {
         );
         assert!(c.list(None).iter().all(|r| r.name != "r_secret"));
         assert_eq!(c.list(Some("secret")).len(), 1);
+    }
+
+    #[test]
+    fn cutaway_cvars_are_registered_with_documented_defaults() {
+        let mut c = registry();
+        assert_eq!(c.get_bool("cutaway"), Some(false));
+        assert_eq!(c.get_enum("cutaway_mode"), Some("dither"));
+        assert_eq!(c.get_f32("cutaway_alpha"), Some(0.75));
+        assert_eq!(c.get_f32("cutaway_radius"), Some(1.5));
+        assert_eq!(c.get_enum("cutaway_rays"), Some("both"));
+        assert_eq!(c.get_i32("cutaway_recast_ms"), Some(50));
+        assert_eq!(c.get_f32("cutaway_max_height"), Some(60.0));
+        assert_eq!(c.get_i32("cutaway_max_targets"), Some(8));
+        assert_eq!(c.get_i32("cutaway_max_points"), Some(32));
+        assert_eq!(c.get_bool("cutaway_all_npcs"), Some(false));
+        assert!(c.set("cutaway_mode", "hide").is_ok());
+        assert!(c.set("cutaway_mode", "blend").is_err());
+        assert!(c.set("cutaway_rays", "camera").is_ok());
+        assert!(c.set("cutaway_max_points", "33").is_err());
+        assert!(c.set("cutaway_max_targets", "9").is_err());
+        assert!(c.set("cutaway_alpha", "1.5").is_err());
+        assert!(c.set("cutaway_recast_ms", "-1").is_err());
     }
 }

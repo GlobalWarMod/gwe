@@ -44,7 +44,7 @@ const ALONG_SPACING: f32 = 0.03;
 const LOOKAHEAD_SPACING: f32 = 0.08;
 /// Lateral sample lines across the movement direction (m): the capsule bottom
 /// sphere is `radius` (0.35 m) wide on each side.
-const LATERAL: [f32; 5] = [-0.30, -0.15, 0.0, 0.15, 0.30];
+const LATERAL: [f32; 7] = [-0.33, -0.22, -0.11, 0.0, 0.11, 0.22, 0.33];
 /// Bisection steps used to refine a riser edge (0.03 m / 2^4 ~ 2 mm).
 const RISER_REFINE: u32 = 4;
 /// Smallest obstacle top above the feet that counts as something to step over (m).
@@ -124,10 +124,20 @@ impl Probe<'_> {
 }
 
 /// Steepness above which the height step between two samples counts as a
-/// riser (step face) and not as a walkable slope: tan(54.5 deg).
-const RISER_SLOPE: f32 = 1.4;
-/// Steepness below which a step top (tread) counts as flat: tan(17 deg).
-const PLATEAU_SLOPE: f32 = 0.3;
+/// riser (step face) and not as a walkable slope: tan(38.7 deg). Lower than
+/// the capsule controller's 48 deg walkable slope limit so a chamfered or
+/// gently beveled riser (45-52 deg) is still recognised as a step edge (a
+/// continued flat tread behind it is required to become a step top, so a
+/// plain walkable ramp is left to the controller).
+const RISER_SLOPE: f32 = 0.8;
+/// Steepness below which a step top (tread) counts as flat: tan(24 deg):
+/// wooden plank treads and slightly sloped landings still read as a step
+/// top, while a continuing incline does not.
+const PLATEAU_SLOPE: f32 = 0.45;
+/// Rise (m) a tread front edge may still rise over the first sample after a
+/// riser and be counted as a rounded/nosing step top (wooden treads, spalled
+/// concrete step edges) instead of a continuing incline.
+const NOSE_RISE: f32 = 0.025;
 /// Extra clearance above the controller skin gap that the lift targets, so
 /// the capsule controller does not touch the step edge while the assist
 /// carries the capsule over it (keeps its own corner slide out of the rise).
@@ -138,10 +148,15 @@ struct Profile {
     /// Every sampled surface point `(u, v, h)` (riser/drop edges refined).
     all: Vec<(f32, f32, f32)>,
     /// Points on step tops: flat treads (`PLATEAU_SLOPE`) reached through a
-    /// riser (`RISER_SLOPE`). Smooth slopes and walls contribute none.
+    /// riser (`RISER_SLOPE`) and within `max_step_height`.
     tops: Vec<(f32, f32, f32)>,
-    /// Terrain within the capsule's own footprint rises above the step limit:
-    /// an incline or a wall, not a step to climb.
+    /// Every flat tread reached through a riser regardless of its height
+    /// (including a second riser on a shallow staircase): those points are
+    /// steps, not a blocking wall/incline, and are exempt from [`Self::too_high`].
+    stepped: Vec<(f32, f32, f32)>,
+    /// Terrain within the capsule's own footprint rises above the step limit
+    /// without being a step tread: an incline or wall to leave to the capsule
+    /// controller, not a step to climb.
     too_high: bool,
 }
 
@@ -163,6 +178,7 @@ fn sample_profile(
     let mut prof = Profile {
         all: Vec::with_capacity(256),
         tops: Vec::with_capacity(64),
+        stepped: Vec::with_capacity(64),
         too_high: false,
     };
     // Refined riser corners per lateral line: `(v, [(u, h)])`.
@@ -222,7 +238,13 @@ fn sample_profile(
                 while j + 1 < line.len() {
                     let (ua, ha) = line[j];
                     let (ub, hb) = line[j + 1];
-                    if (hb - ha).abs() <= (ub - ua).max(1.0e-4) * PLATEAU_SLOPE {
+                    let du_j = (ub - ua).max(1.0e-4);
+                    // A flat tread, or a short rounded/spalled nosing at the
+                    // tread's front edge (a few millimetres of rise over the
+                    // first sample): the rest of the tread still qualifies.
+                    let flat = (hb - ha).abs() <= du_j * PLATEAU_SLOPE
+                        || (hb - h1).abs() <= NOSE_RISE;
+                    if flat {
                         j += 1;
                     } else {
                         break;
@@ -231,12 +253,18 @@ fn sample_profile(
                 if j > i + 1 {
                     edges.push((lo, h1));
                     for &(uk, hk) in &line[(i + 1)..=j] {
-                        if hk > step_lo && hk <= step_hi {
-                            prof.tops.push((uk, v, hk));
+                        if hk > step_lo {
+                            prof.stepped.push((uk, v, hk));
+                            if hk <= step_hi {
+                                prof.tops.push((uk, v, hk));
+                            }
                         }
                     }
-                    if h1 > step_lo && h1 <= step_hi {
-                        prof.tops.push((lo, v, h1));
+                    if h1 > step_lo {
+                        prof.stepped.push((lo, v, h1));
+                        if h1 <= step_hi {
+                            prof.tops.push((lo, v, h1));
+                        }
                     }
                     i = j;
                     continue;
@@ -281,10 +309,23 @@ fn sample_profile(
             }
         }
     }
-    prof.too_high = prof
-        .all
-        .iter()
-        .any(|&(u, _, h)| u <= q.radius + 0.02 && h > step_hi);
+    // A tall surface inside the capsule footprint only aborts the assist when
+    // it is not a step tread: a second riser on a shallow staircase (or a
+    // higher storey seen over it) must not kill the lift onto the first step,
+    // while a wall or steep incline that is no step top stays with the
+    // controller (the probe rays only reach `max_step_height + 0.05`, so
+    // ceilings/upper slabs above that are invisible to the profile anyway).
+    prof.too_high = prof.all.iter().any(|&(u, v, h)| {
+        u >= -0.02
+            && u <= q.radius + 0.02
+            && h > step_hi
+            && !prof
+                .stepped
+                .iter()
+                .any(|&(su, sv, sh)| {
+                    (su - u).abs() < 1.0e-4 && (sv - v).abs() < 1.0e-4 && (sh - h).abs() < 1.0e-4
+                })
+    });
     prof
 }
 
@@ -332,9 +373,13 @@ pub fn step_assist(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Option<Ste
     let look = ticks as f32 * plan;
     let reach = look + r;
     let contact = r + q.advance;
-    let origin_y = q.center.y + q.half_height + q.max_step_height + 0.05;
+    // Probe from just above the maximum step height instead of from the
+    // capsule top: ceilings, porch roofs and upper stair flights over the
+    // capsule must not hide the terrain tread, while every reachable step top
+    // (`<= max_step_height`) is still below the ray origin.
+    let origin_y = q.feet_y + q.max_step_height + 0.05;
     // Probe well below the feet: mid-climb the capsule floats above the floor.
-    let drop = (origin_y - q.feet_y).max(0.1) + 1.0;
+    let drop = q.max_step_height + 0.45;
     let side = Vec3::new(-q.dir.z, 0.0, q.dir.x);
     let mut probe = Probe {
         physics,
@@ -413,8 +458,9 @@ pub fn step_translation(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Optio
     }
     let remaining = q.advance;
     let contact = r + remaining;
-    let origin_y = q.center.y + q.half_height + q.max_step_height + 0.05;
-    let drop = (origin_y - q.feet_y).max(0.1) + 1.0;
+    // Same low probe origin as `step_assist`: reachable treads only.
+    let origin_y = q.feet_y + q.max_step_height + 0.05;
+    let drop = q.max_step_height + 0.45;
     let side = Vec3::new(-q.dir.z, 0.0, q.dir.x);
     let mut probe = Probe {
         physics,
@@ -482,8 +528,8 @@ pub fn step_translation(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Optio
 mod tests {
     use super::*;
     use crate::player::{
-        player_character_desc, MoveOutcome, PlayerConfig, PlayerController, PlayerInput,
-        RapierPlayerPhysics, PLAYER_CONTROLLER_OFFSET,
+        horizontal_part, player_character_desc, wish_velocity, MoveOutcome, PlayerConfig,
+        PlayerController, PlayerInput, RapierPlayerPhysics, PLAYER_CONTROLLER_OFFSET,
     };
     use gwe_physics::{BodyDesc, CharacterId, ColliderShape, PhysicsWorld, Vec3 as PVec3};
     use gwe_physics_rapier::RapierPhysicsWorld;
@@ -739,7 +785,7 @@ mod tests {
     #[test]
     fn curbs_up_to_step_height_are_climbed_without_speed_loss_or_bob() {
         for run in [false, true] {
-            let speed = if run { 5.5 } else { 3.5 };
+            let speed = if run { 7.2 } else { 4.4 };
             let ticks = 150; // 2.5 s
             let base = run_straight(None, 0.0, right(run), ticks);
             for h in [0.10f32, 0.15, 0.20, 0.25, 0.30, 0.35] {
@@ -990,9 +1036,9 @@ mod tests {
         const FACE: f32 = 3.0;
         let offset = PLAYER_CONTROLLER_OFFSET;
         let gaits = [
-            ("walk", 3.5f32, false),
-            ("run", 6.65, true),
-            ("sprint", 7.7, true),
+            ("walk", 4.4f32, false),
+            ("run", 7.2, true),
+            ("sprint", 8.5, true),
         ];
         // Degrees off the curb normal: straight, and 30/45/60 deg oblique.
         let angles = [0.0f32, 30.0, 45.0, 60.0];
@@ -1074,7 +1120,7 @@ mod tests {
         let (w, h) = (0.20f32, 0.18f32);
         // Strip: riser at x = 0, flat top x in [0, w] at height h.
         let profile = [(0.0f32, 0.0f32), (0.0, h), (w, h), (w, 0.0)];
-        for (gait, speed, run) in [("walk", 3.5f32, false), ("run", 6.65, true)] {
+        for (gait, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
             for (label, wobble_deg) in [("straight", 0.0f32), ("turn +/-2 deg", 2.0f32)] {
                 let cfg = gait_cfg(speed);
                 let mut world = world_with_ground();
@@ -1212,7 +1258,7 @@ mod tests {
         const FACE: f32 = 3.0;
         let offset = PLAYER_CONTROLLER_OFFSET;
         // (1) Standing 0.45 m before the curb: walk / sprint from rest.
-        for (gait, speed, run) in [("walk", 3.5f32, false), ("sprint", 7.7, true)] {
+        for (gait, speed, run) in [("walk", 4.4f32, false), ("sprint", 8.5, true)] {
             let cfg = gait_cfg(speed);
             let input = PlayerInput {
                 strafe: 1.0,
@@ -1253,7 +1299,7 @@ mod tests {
         // capsule mounts the curb smoothly while travelling diagonally along
         // the edge, without catching, bouncing or entering the curb solid.
         let h = 0.20f32;
-        let cfg = gait_cfg(3.5);
+        let cfg = gait_cfg(4.4);
         let ang = 20.0f32.to_radians();
         let yaw = -ang;
         let input = PlayerInput {
@@ -1314,7 +1360,7 @@ mod tests {
         // (3) Steps taller than `max_step_height` still block: no lift, the
         // capsule stops at its radius + offset from the face.
         for h in [0.40f32, 0.60] {
-            for (gait, speed, run) in [("walk", 3.5f32, false), ("run", 6.65, true)] {
+            for (gait, speed, run) in [("walk", 4.4f32, false), ("run", 7.2, true)] {
                 let cfg = gait_cfg(speed);
                 let input = PlayerInput {
                     strafe: 1.0,
@@ -1349,5 +1395,1245 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step pathologies diagnosed on real level geometry
+    // -----------------------------------------------------------------------
+
+    /// Axis-aligned static box in the step test worlds (ceilings, side walls).
+    fn add_box(world: &mut RapierPhysicsWorld, center: Vec3, half: Vec3) {
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(half.x, half.y, half.z))
+                    .at(PVec3::new(center.x, center.y, center.z))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+        world.step(DT);
+    }
+
+    #[test]
+    fn beveled_and_rounded_risers_are_climbed_smoothly() {
+        // A chamfered / beveled riser at 45..52 deg (above or right at the
+        // controller's 48 deg walkable slope limit) must still read as a step
+        // edge with the flat landing behind it as the step top.
+        let h = 0.16f32;
+        for angle in [45.0f32, 50.0, 52.0] {
+            let run_x = h / angle.to_radians().tan();
+            let profile = vec![(4.0f32, 0.0f32), (4.0 + run_x, h), (24.0, h)];
+            for run in [false, true] {
+                let base = run_straight(None, 0.0, right(run), 150);
+                let r = run_straight(Some(&profile), 0.0, right(run), 150);
+                let ratio = r.dx / base.dx.max(1.0e-6);
+                println!(
+                    "bevel {angle:.0} deg run={run}: {} m vs {} m ({:.1} %) max_up={:.3} max_down={:.3} rev={} feet={:.3}",
+                    r.dx, base.dx, 100.0 * ratio, r.max_up, r.max_down, r.reversals, r.end.y
+                );
+                assert!(ratio >= 0.97, "bevel {angle}: lost {:.1} % distance", 100.0 * (1.0 - ratio));
+                assert!(r.end.x > 4.5, "bevel {angle}: did not climb past the riser (x {:.2})", r.end.x);
+                assert!(approx(r.end.y, h + PLAYER_CONTROLLER_OFFSET, 0.04), "bevel {angle} run={run}: feet {:.3}", r.end.y);
+                assert!(r.max_up <= 0.06 && r.max_down <= 0.04, "bevel {angle} run={run}: up {:.3} down {:.3}", r.max_up, r.max_down);
+                assert!(r.reversals <= 1, "bevel {angle} run={run}: reversals {}", r.reversals);
+            }
+        }
+        // Rounded (multi-facet) wooden/stone nosing at the riser top.
+        let rounded = vec![
+            (4.0f32, 0.0f32),
+            (4.02, 0.03),
+            (4.05, 0.07),
+            (4.09, 0.11),
+            (4.13, 0.14),
+            (4.18, 0.16),
+            (24.0, 0.16),
+        ];
+        for run in [false, true] {
+            let base = run_straight(None, 0.0, right(run), 150);
+            let r = run_straight(Some(&rounded), 0.0, right(run), 150);
+            let ratio = r.dx / base.dx.max(1.0e-6);
+            println!(
+                "rounded nosing run={run}: {:.2}/{:.2} m ({:.1} %) max_up={:.3} rev={} feet={:.3}",
+                r.dx, base.dx, 100.0 * ratio, r.max_up, r.reversals, r.end.y
+            );
+            assert!(ratio >= 0.97, "rounded: lost {:.1} %", 100.0 * (1.0 - ratio));
+            assert!(approx(r.end.y, 0.16 + PLAYER_CONTROLLER_OFFSET, 0.04), "rounded run={run}: feet {:.3}", r.end.y);
+            assert!(r.max_up <= 0.06 && r.reversals <= 1, "rounded run={run}: up {:.3} rev {}", r.max_up, r.reversals);
+        }
+    }
+
+    #[test]
+    fn warped_treads_still_count_as_step_tops() {
+        // Curb with a 15 cm riser followed by a wooden tread warped ~20 deg
+        // upwards, then the landing at the top of the warp.
+        let h = 0.15f32;
+        let warp = 0.6f32;
+        let top = h + warp * 20.0f32.to_radians().tan();
+        let profile = vec![
+            (4.0f32, 0.0f32),
+            (4.0, h),
+            (4.0 + warp, top),
+            (24.0, top),
+        ];
+        for run in [false, true] {
+            let mut world = world_with_ground();
+            add_profile(&mut world, &profile);
+            let (mut ctrl, ch) = player_at(&mut world, 0.0);
+            settle(&mut ctrl, &mut world, ch);
+            let mut v = Vertical::new(ctrl.player.position.y);
+            let input = right(run);
+            let ticks = 150;
+            for _ in 0..ticks {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+            }
+            let end = ctrl.player.position;
+            println!(
+                "warped tread run={run}: end=({:.2},{:.3}) max_up={:.3} max_down={:.3} rev={} grounded={}",
+                end.x, end.y, v.max_up, v.max_down, v.reversals, ctrl.player.grounded
+            );
+            assert!(end.x > 6.0, "warped tread run={run}: stalled at x {:.2}", end.x);
+            assert!(approx(end.y, top + PLAYER_CONTROLLER_OFFSET, 0.05), "warped tread run={run}: feet {:.3} vs {:.3}", end.y, top + PLAYER_CONTROLLER_OFFSET);
+            assert!(v.max_up <= 0.06, "warped tread run={run}: per-tick lift {:.3}", v.max_up);
+            assert!(v.reversals <= 1, "warped tread run={run}: reversals {}", v.reversals);
+        }
+    }
+
+    #[test]
+    fn wall_behind_the_step_face_does_not_abort_the_lift() {
+        // 18 cm step at x=4 whose tread is only 0.30 m deep before a 1 m wall
+        // (door frame / foundation behind the porch step). Old high probe saw
+        // the wall top as `too_high` inside the footprint and killed the lift.
+        let profile = vec![
+            (4.0f32, 0.0f32),
+            (4.0, 0.18),
+            (4.3, 0.18),
+            (4.3, 1.0),
+            (10.0, 1.0),
+        ];
+        for run in [false, true] {
+            let mut world = world_with_ground();
+            add_profile(&mut world, &profile);
+            let (mut ctrl, ch) = player_at(&mut world, 0.0);
+            settle(&mut ctrl, &mut world, ch);
+            let mut v = Vertical::new(ctrl.player.position.y);
+            let input = right(run);
+            for _ in 0..120 {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+            }
+            let end = ctrl.player.position;
+            println!(
+                "wall-behind run={run}: end=({:.2},{:.3}) max_up={:.3} max_down={:.3} rev={} grounded={}",
+                end.x, end.y, v.max_up, v.max_down, v.reversals, ctrl.player.grounded
+            );
+            assert!(approx(end.y, 0.18 + PLAYER_CONTROLLER_OFFSET, 0.05), "wall-behind run={run}: feet {:.3}, expected on the step top", end.y);
+            assert!(end.x > 3.5 && end.x < 4.1, "wall-behind run={run}: stopped at x {:.2}", end.x);
+            assert!(v.max_up <= 0.06 && v.max_down <= 0.04, "wall-behind run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
+            assert!(v.reversals <= 1, "wall-behind run={run}: reversals {}", v.reversals);
+            assert!(ctrl.player.grounded);
+        }
+    }
+
+    #[test]
+    fn shallow_second_riser_stair_is_climbed() {
+        // 0.18 m risers with only 0.18 m treads: the second riser sits inside
+        // the capsule footprint right behind the first one (old `too_high`
+        // aborted the whole lift).
+        let (h, tread, steps) = (0.18f32, 0.18f32, 6usize);
+        let profile = stairs_profile(h, tread, steps);
+        let top_h = steps as f32 * h;
+        let top_x = steps as f32 * tread;
+        for run in [false, true] {
+            let mut world = world_with_ground();
+            add_profile(&mut world, &profile);
+            let (mut ctrl, ch) = player_at(&mut world, -1.5);
+            settle(&mut ctrl, &mut world, ch);
+            let mut v = Vertical::new(ctrl.player.position.y);
+            let input = right(run);
+            let mut reached = false;
+            for _ in 0..360 {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+                if ctrl.player.grounded
+                    && approx(ctrl.player.position.y, top_h + PLAYER_CONTROLLER_OFFSET, 0.05)
+                    && ctrl.player.position.x > top_x + 0.2
+                {
+                    reached = true;
+                    break;
+                }
+            }
+            let end = ctrl.player.position;
+            println!(
+                "shallow stairs run={run}: reached={reached} end=({:.2},{:.3}) max_up={:.3} max_down={:.3} rev={}",
+                end.x, end.y, v.max_up, v.max_down, v.reversals
+            );
+            assert!(reached, "shallow stairs run={run}: did not reach the top (end {end:?})");
+            assert!(v.max_up <= 0.06 && v.max_down <= 0.06, "shallow stairs run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
+            assert!(v.reversals <= 1, "shallow stairs run={run}: reversals {}", v.reversals);
+        }
+    }
+
+    #[test]
+    fn low_porch_ceiling_does_not_hide_the_step_tread() {
+        // 2.2 m ceiling over a 0.20 m step: the old profile probe ran from the
+        // capsule top (+1.85 m) and could hit the roof/upper slab instead of
+        // the tread; the lower probe sees the step and keeps its speed.
+        let cfg = PlayerConfig::default();
+        let h = 0.20f32;
+        let profile = curb_profile(4.0, h);
+        for run in [false, true] {
+            let mut world = world_with_ground();
+            add_profile(&mut world, &profile);
+            // Ceiling slab: bottom at y = 2.2 over x in [1.0, 9.0], z [-4, 4].
+            add_box(&mut world, Vec3::new(5.0, 2.3, 0.0), Vec3::new(4.0, 0.1, 4.0));
+            let (mut ctrl, ch) = player_at(&mut world, 0.0);
+            settle(&mut ctrl, &mut world, ch);
+            let start = ctrl.player.position;
+            let mut v = Vertical::new(start.y);
+            let input = right(run);
+            for _ in 0..150 {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+            }
+            let end = ctrl.player.position;
+            let expected_free = if run {
+                cfg.run_speed * 150.0 * DT - cfg.run_speed * cfg.run_speed / (2.0 * cfg.ground_accel)
+            } else {
+                cfg.walk_speed * 150.0 * DT - cfg.walk_speed * cfg.walk_speed / (2.0 * cfg.ground_accel)
+            };
+            let ratio = (end.x - start.x) / expected_free;
+            println!(
+                "low ceiling run={run}: dx={:.2} m ({:.1} % of free) feet={:.3} max_up={:.3} rev={} grounded={}",
+                end.x - start.x, 100.0 * ratio, end.y, v.max_up, v.reversals, ctrl.player.grounded
+            );
+            assert!(ratio >= 0.96, "low ceiling run={run}: lost {:.1} % speed", 100.0 * (1.0 - ratio));
+            assert!(approx(end.y, h + PLAYER_CONTROLLER_OFFSET, 0.04), "low ceiling run={run}: feet {:.3}", end.y);
+            assert!(v.max_up <= 0.06 && v.max_down <= 0.04, "low ceiling run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
+            assert!(v.reversals <= 1, "low ceiling run={run}: reversals {}", v.reversals);
+        }
+    }
+
+    #[test]
+    fn narrow_ledge_and_side_wall_are_handled() {
+        // (a) 0.15 m step onto a narrow 0.25 m deep ledge and back down: the
+        // short tread must be a valid step top and the descent smooth.
+        let ledge = vec![
+            (4.0f32, 0.0f32),
+            (4.0, 0.15),
+            (4.25, 0.15),
+            (4.25, 0.0),
+            (10.0, 0.0),
+        ];
+        for run in [false, true] {
+            let r = run_straight(Some(&ledge), 0.0, right(run), 120);
+            println!(
+                "narrow ledge run={run}: x={:.2} feet={:.3} max_up={:.3} max_down={:.3} rev={} grounded={}",
+                r.end.x, r.end.y, r.max_up, r.max_down, r.reversals, r.grounded
+            );
+            assert!(r.end.x > 4.8, "narrow ledge run={run}: stuck at x {:.2}", r.end.x);
+            assert!(approx(r.end.y, PLAYER_CONTROLLER_OFFSET, 0.04), "narrow ledge run={run}: feet {:.3}", r.end.y);
+            assert!(r.max_up <= 0.06 && r.max_down <= 0.06, "narrow ledge run={run}: up {:.3} down {:.3}", r.max_up, r.max_down);
+            assert!(r.reversals <= 2, "narrow ledge run={run}: reversals {}", r.reversals);
+            assert!(r.grounded);
+        }
+        // (b) Side wall whose face is at lateral 0.33 m from the movement
+        // line: the raised step next to it is still climbed without the wall
+        // being mistaken for a step or blocking the lift.
+        let h = 0.18f32;
+        let profile = curb_profile(4.0, h);
+        for run in [false, true] {
+            let mut world = world_with_ground();
+            add_profile(&mut world, &profile);
+            // Wall at z >= 0.33, x in [4.0, 10.0], y in [0, 3].
+            add_box(&mut world, Vec3::new(7.0, 1.5, 0.38), Vec3::new(3.0, 1.5, 0.05));
+            let (mut ctrl, ch) = player_at_pos(
+                &mut world,
+                &gait_cfg(if run { 7.2 } else { 4.4 }),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+            );
+            settle(&mut ctrl, &mut world, ch);
+            let start = ctrl.player.position;
+            let mut v = Vertical::new(start.y);
+            let input = right(run);
+            for _ in 0..150 {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+            }
+            let end = ctrl.player.position;
+            println!(
+                "side wall 0.33 run={run}: end=({:.2},{:.3},{:.2}) max_up={:.3} max_down={:.3} rev={} grounded={}",
+                end.x, end.y, end.z, v.max_up, v.max_down, v.reversals, ctrl.player.grounded
+            );
+            assert!(end.x > 4.8, "side wall run={run}: stuck at x {:.2}", end.x);
+            assert!(approx(end.y, h + PLAYER_CONTROLLER_OFFSET, 0.05), "side wall run={run}: feet {:.3}", end.y);
+            assert!(v.max_up <= 0.06 && v.max_down <= 0.04, "side wall run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
+            assert!(v.reversals <= 1, "side wall run={run}: reversals {}", v.reversals);
+            assert!(end.z < 0.33, "side wall run={run}: penetrated the wall (z {:.2})", end.z);
+        }
+    }
+
+    #[test]
+    fn oblique_stairs_are_climbed_smoothly() {
+        // 30 deg oblique approach to an 0.18 m riser / 0.30 m tread staircase.
+        let (h, tread, steps) = (0.18f32, 0.30f32, 4usize);
+        let profile = stairs_profile(h, tread, steps);
+        let top_h = steps as f32 * h;
+        for run in [false, true] {
+            let cfg = gait_cfg(if run { 7.2 } else { 4.4 });
+            let ang = 30.0f32.to_radians();
+            let yaw = -std::f32::consts::FRAC_PI_2 + ang;
+            let input = PlayerInput {
+                forward: 1.0,
+                run,
+                ..Default::default()
+            };
+            let mut world = world_with_ground();
+            add_profile_ex(&mut world, &profile, 8.0);
+            let spawn = Vec3::new(-1.5, 0.0, 1.5);
+            let (mut ctrl, ch) = player_at_pos(&mut world, &cfg, spawn, yaw);
+            settle(&mut ctrl, &mut world, ch);
+            let mut v = Vertical::new(ctrl.player.position.y);
+            let mut grounded_ticks = 0usize;
+            let mut reached = false;
+            for _ in 0..240 {
+                tick(&mut ctrl, &mut world, ch, &input);
+                v.push(ctrl.player.position.y);
+                if ctrl.player.grounded {
+                    grounded_ticks += 1;
+                }
+                let pos = ctrl.player.position;
+                if ctrl.player.grounded
+                    && pos.x > steps as f32 * tread + 0.3
+                    && approx(pos.y, top_h + PLAYER_CONTROLLER_OFFSET, 0.06)
+                {
+                    reached = true;
+                    break;
+                }
+            }
+            let end = ctrl.player.position;
+            let grounded_frac = grounded_ticks as f32 / 240.0;
+            println!(
+                "oblique stairs run={run}: reached={reached} end=({:.2},{:.3},{:.2}) max_up={:.3} max_down={:.3} rev={}",
+                end.x, end.y, end.z, v.max_up, v.max_down, v.reversals
+            );
+            assert!(reached, "oblique stairs run={run}: did not reach the top (end {end:?})");
+            assert!(v.max_up <= 0.06 && v.max_down <= 0.06, "oblique stairs run={run}: up {:.3} down {:.3}", v.max_up, v.max_down);
+            assert!(v.reversals <= 1, "oblique stairs run={run}: reversals {}", v.reversals);
+            let _ = grounded_frac;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Real-level geometry reproduction (factory `level.cform`)
+    // -----------------------------------------------------------------------
+
+    use gwe_assets_xray::CformMesh;
+    use std::collections::HashMap;
+
+    /// Root of the game data install for the real-level probes
+    /// (`GWE_TEST_ROOT` overrides the default).
+    fn real_root() -> String {
+        std::env::var("GWE_TEST_ROOT").unwrap_or_else(|_| r"D:\Games\GlobalWarRust".to_string())
+    }
+
+    fn real_level_path(root: &str, level: &str) -> std::path::PathBuf {
+        std::path::Path::new(root)
+            .join("gamedata")
+            .join("levels")
+            .join(level)
+            .join("level.cform")
+    }
+
+    fn real_load_root(root: &str, level: &str) -> Result<(CformMesh, RapierPhysicsWorld), String> {
+        let path = real_level_path(root, level);
+        let data = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let mesh = CformMesh::parse(&data).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        if mesh.vertices.is_empty() || mesh.faces.is_empty() {
+            return Err(format!("{}: no geometry", path.display()));
+        }
+        let mut remap = vec![u32::MAX; mesh.vertices.len()];
+        let mut verts: Vec<PVec3> = Vec::with_capacity(mesh.vertices.len());
+        let mut indices: Vec<[u32; 3]> = Vec::with_capacity(mesh.faces.len());
+        for face in &mesh.faces {
+            let mut tri = [0u32; 3];
+            let mut ok = true;
+            for (k, &vi) in face.v.iter().enumerate() {
+                let Some(src) = mesh.vertices.get(vi as usize) else {
+                    ok = false;
+                    break;
+                };
+                if !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite()) {
+                    ok = false;
+                    break;
+                }
+                let slot = &mut remap[vi as usize];
+                if *slot == u32::MAX {
+                    *slot = verts.len() as u32;
+                    verts.push(PVec3::new(src[0], src[1], src[2]));
+                }
+                tri[k] = *slot;
+            }
+            if ok {
+                indices.push(tri);
+            }
+        }
+        let cfg = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::trimesh(verts, indices))
+                    .with_material(0.9, 0.0),
+            )
+            .map_err(|e| format!("trimesh body rejected: {e}"))?;
+        world.step(DT);
+        Ok((mesh, world))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct RealRiser {
+        x: f32,
+        ymin: f32,
+        z: f32,
+        h: f32,
+        dx: f32,
+        dz: f32,
+        ymax: f32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct RealCandidate {
+        /// "stair" (multi-riser flight) or "edge" (single long step).
+        kind: &'static str,
+        cluster_n: usize,
+        levels: usize,
+        span_lat: f32,
+        span_along: f32,
+        /// First (lowest) riser face centre `(x, z)` and its bottom/top heights.
+        x: f32,
+        z: f32,
+        ymin: f32,
+        top: f32,
+        riser_h: f32,
+        /// Estimated tread depth of the first step (0 for `edge`).
+        tread: f32,
+        /// Horizontal climbing direction (unit, xz).
+        dir: (f32, f32),
+    }
+
+    /// Scans the cform triangles for stair-like clusters: near-vertical riser
+    /// faces 0.06..0.42 m tall with an upward tread triangle at their top
+    /// within 0.6 m on the outward side, clustered within 1.5 m. Returns
+    /// multi-level stair flights (all) plus a spread sample of long single
+    /// step edges.
+    fn real_scan_candidates(mesh: &CformMesh) -> Vec<RealCandidate> {
+        const CELL: f32 = 1.0;
+        let verts = &mesh.vertices;
+        let mut treads: Vec<(f32, f32, f32)> = Vec::new();
+        let mut risers: Vec<RealRiser> = Vec::new();
+        for face in &mesh.faces {
+            let (Some(a), Some(b), Some(c)) = (
+                verts.get(face.v[0] as usize),
+                verts.get(face.v[1] as usize),
+                verts.get(face.v[2] as usize),
+            ) else {
+                continue;
+            };
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len < 1.0e-12 {
+                continue;
+            }
+            let ny_n = ny / len;
+            let cx = (a[0] + b[0] + c[0]) / 3.0;
+            let cy = (a[1] + b[1] + c[1]) / 3.0;
+            let cz = (a[2] + b[2] + c[2]) / 3.0;
+            if ny_n > 0.75 {
+                treads.push((cx, cy, cz));
+                continue;
+            }
+            let ymin = a[1].min(b[1]).min(c[1]);
+            let ymax = a[1].max(b[1]).max(c[1]);
+            let yext = ymax - ymin;
+            let hdiag = ((a[0].max(b[0]).max(c[0]) - a[0].min(b[0]).min(c[0])).powi(2)
+                + (a[2].max(b[2]).max(c[2]) - a[2].min(b[2]).min(c[2])).powi(2))
+            .sqrt();
+            if ny_n.abs() < 0.3 && (0.06..=0.42).contains(&yext) && hdiag >= 0.15 {
+                let hl = (nx * nx + nz * nz).sqrt();
+                if hl > 1.0e-6 {
+                    risers.push(RealRiser {
+                        x: cx,
+                        ymin,
+                        z: cz,
+                        h: yext,
+                        dx: nx / hl,
+                        dz: nz / hl,
+                        ymax,
+                    });
+                }
+            }
+        }
+        // Spatial grid of upward tread triangles by centroid cell.
+        let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (i, &(cx, _, cz)) in treads.iter().enumerate() {
+            grid.entry(((cx / CELL).floor() as i32, (cz / CELL).floor() as i32))
+                .or_default()
+                .push(i as u32);
+        }
+        // Keep risers whose outward side has an upward tread at their top.
+        let mut kept: Vec<RealRiser> = Vec::new();
+        for r in &risers {
+            let top = r.ymax;
+            let ix = (r.x / CELL).floor() as i32;
+            let iz = (r.z / CELL).floor() as i32;
+            let mut best: Option<f32> = None;
+            for a in (ix - 1)..=(ix + 1) {
+                for b in (iz - 1)..=(iz + 1) {
+                    let Some(cell) = grid.get(&(a, b)) else {
+                        continue;
+                    };
+                    for &ti in cell {
+                        let (tx, ty, tz) = treads[ti as usize];
+                        if (ty - top).abs() > 0.12 {
+                            continue;
+                        }
+                        let dx = tx - r.x;
+                        let dz = tz - r.z;
+                        if dx * dx + dz * dz > 0.36 {
+                            continue;
+                        }
+                        let sd = dx * r.dx + dz * r.dz;
+                        // Outward normal points to the lower side: the tread
+                        // at the top sits behind it (`sd` <= ~0).
+                        if !(-0.55..=0.08).contains(&sd) {
+                            continue;
+                        }
+                        let score = (dx * dx + dz * dz).sqrt() + (ty - top).abs();
+                        if best.map_or(true, |b0| score < b0) {
+                            best = Some(score);
+                        }
+                    }
+                }
+            }
+            if best.is_some() {
+                kept.push(RealRiser {
+                    dx: -r.dx,
+                    dz: -r.dz,
+                    ..*r
+                });
+            }
+        }
+        // Cluster kept risers within 1.5 m (grid union-find).
+        const LINK: f32 = 1.5;
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, r) in kept.iter().enumerate() {
+            cells
+                .entry(((r.x / LINK).floor() as i32, (r.z / LINK).floor() as i32))
+                .or_default()
+                .push(i);
+        }
+        let mut parent: Vec<usize> = (0..kept.len()).collect();
+        fn find(parent: &mut [usize], mut a: usize) -> usize {
+            while parent[a] != a {
+                parent[a] = parent[parent[a]];
+                a = parent[a];
+            }
+            a
+        }
+        let keys: Vec<(i32, i32)> = cells.keys().copied().collect();
+        for &(ix, iz) in &keys {
+            let la = cells.get(&(ix, iz)).unwrap().clone();
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(lb) = cells.get(&(ix + dx, iz + dz)) else {
+                        continue;
+                    };
+                    for &a in &la {
+                        for &b in lb {
+                            if b <= a {
+                                continue;
+                            }
+                            let ra = &kept[a];
+                            let rb = &kept[b];
+                            let d2 = (ra.x - rb.x).powi(2)
+                                + (ra.ymin - rb.ymin).powi(2)
+                                + (ra.z - rb.z).powi(2);
+                            if d2 <= LINK * LINK {
+                                let (pa, pb) = (find(&mut parent, a), find(&mut parent, b));
+                                if pa != pb {
+                                    parent[pb] = pa;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..kept.len() {
+            let r = find(&mut parent, i);
+            groups.entry(r).or_default().push(i);
+        }
+        let mut stairs: Vec<RealCandidate> = Vec::new();
+        let mut edges: Vec<RealCandidate> = Vec::new();
+        for pts in groups.values() {
+            let n = pts.len();
+            if !(2..=120).contains(&n) {
+                continue;
+            }
+            let (mut mx, mut my, mut mz, mut mdx, mut mdz) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+            for &i in pts {
+                let r = &kept[i];
+                mx += r.x;
+                my += r.ymin;
+                mz += r.z;
+                mdx += r.dx;
+                mdz += r.dz;
+            }
+            let inv = 1.0 / n as f32;
+            let (cx, _cy, cz) = (mx * inv, my * inv, mz * inv);
+            let dl = (mdx * mdx + mdz * mdz).sqrt();
+            if dl < 0.5 {
+                continue;
+            }
+            let (dmean_x, dmean_z) = (mdx / dl, mdz / dl);
+            let aligned = pts
+                .iter()
+                .filter(|&&i| kept[i].dx * dmean_x + kept[i].dz * dmean_z > 0.85)
+                .count();
+            if (aligned as f32) < 0.85 * n as f32 {
+                continue;
+            }
+            let (mut al_min, mut al_max) = (f32::MAX, f32::MIN);
+            let (mut la_min, mut la_max) = (f32::MAX, f32::MIN);
+            let (mut top_min, mut top_max) = (f32::MAX, f32::MIN);
+            let (mut h_min, mut h_max) = (f32::MAX, f32::MIN);
+            let mut tops: Vec<i32> = Vec::with_capacity(n);
+            for &i in pts {
+                let r = &kept[i];
+                let rx = r.x - cx;
+                let rz = r.z - cz;
+                let al = rx * dmean_x + rz * dmean_z;
+                let la = -rx * dmean_z + rz * dmean_x;
+                al_min = al_min.min(al);
+                al_max = al_max.max(al);
+                la_min = la_min.min(la);
+                la_max = la_max.max(la);
+                top_min = top_min.min(r.ymax);
+                top_max = top_max.max(r.ymax);
+                h_min = h_min.min(r.h);
+                h_max = h_max.max(r.h);
+                tops.push((r.ymax / 0.05).round() as i32);
+            }
+            tops.sort_unstable();
+            tops.dedup();
+            let levels = tops.len();
+            let span_along = al_max - al_min;
+            let span_lat = la_max - la_min;
+            let is_stair = n >= 3
+                && (0.3..=6.0).contains(&span_along)
+                && span_lat <= 4.0
+                && top_max - top_min >= 0.12
+                && h_min >= 0.06
+                && h_max <= 0.43;
+            let is_edge = !is_stair
+                && n >= 4
+                && span_along <= 0.6
+                && span_lat <= 6.0
+                && h_min >= 0.08
+                && h_max <= 0.40
+                && top_max - top_min <= 1.8;
+            if !is_stair && !is_edge {
+                continue;
+            }
+            // First (lowest) riser: average the bottom-level riser triangles.
+            let (mut fx, mut fz, mut fy0, mut fymax) = (0.0f32, 0.0, 0.0, 0.0);
+            let (mut fdx, mut fdz, mut cnt) = (0.0f32, 0.0, 0usize);
+            let mut al1 = 0.0f32;
+            for &i in pts {
+                let r = &kept[i];
+                if r.ymax <= top_min + 0.06 {
+                    fx += r.x;
+                    fz += r.z;
+                    fy0 += r.ymin;
+                    fymax += r.ymax;
+                    fdx += r.dx;
+                    fdz += r.dz;
+                    let al = (r.x - cx) * dmean_x + (r.z - cz) * dmean_z;
+                    al1 += al;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let ic = 1.0 / cnt as f32;
+            let (fx, fz, fy0, fymax) = (fx * ic, fz * ic, fy0 * ic, fymax * ic);
+            let fdl = (fdx * fdx + fdz * fdz).sqrt();
+            let (dir_x, dir_z) = if fdl > 1.0e-3 {
+                (fdx / fdl, fdz / fdl)
+            } else {
+                (dmean_x, dmean_z)
+            };
+            // Tread depth: distance to the next higher riser level.
+            let mut next_top = f32::MAX;
+            for &i in pts {
+                let t = kept[i].ymax;
+                if t > top_min + 0.05 && t < next_top {
+                    next_top = t;
+                }
+            }
+            let mut tread = 0.0f32;
+            if next_top.is_finite() {
+                let (mut al2, mut c2) = (0.0f32, 0usize);
+                for &i in pts {
+                    let r = &kept[i];
+                    if r.ymax > top_min + 0.05 && r.ymax <= next_top + 0.06 {
+                        al2 += (r.x - cx) * dmean_x + (r.z - cz) * dmean_z;
+                        c2 += 1;
+                    }
+                }
+                if c2 > 0 {
+                    tread = (al2 / c2 as f32 - al1 * ic).max(0.0);
+                }
+            }
+            let cand = RealCandidate {
+                kind: if is_stair { "stair" } else { "edge" },
+                cluster_n: n,
+                levels,
+                span_lat,
+                span_along,
+                x: fx,
+                z: fz,
+                ymin: fy0,
+                top: fymax,
+                riser_h: (fymax - fy0).max(0.0),
+                tread,
+                dir: (dir_x, dir_z),
+            };
+            if is_stair {
+                stairs.push(cand);
+            } else {
+                edges.push(cand);
+            }
+        }
+        stairs.sort_by(|a, b| {
+            (a.z / 50.0)
+                .floor()
+                .partial_cmp(&(b.z / 50.0).floor())
+                .unwrap()
+                .then(a.x.partial_cmp(&b.x).unwrap())
+                .then(a.z.partial_cmp(&b.z).unwrap())
+        });
+        edges.sort_by(|a, b| {
+            ((a.x / 40.0).floor(), (a.z / 40.0).floor())
+                .partial_cmp(&((b.x / 40.0).floor(), (b.z / 40.0).floor()))
+                .unwrap()
+                .then(a.x.partial_cmp(&b.x).unwrap())
+                .then(a.z.partial_cmp(&b.z).unwrap())
+        });
+        // Spread sample of up to 36 edges over the map.
+        let mut out = stairs;
+        let stride = ((edges.len() + 35) / 36).max(1);
+        for (i, e) in edges.into_iter().enumerate() {
+            if i % stride == 0 {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    fn real_cast_down(
+        world: &RapierPhysicsWorld,
+        x: f32,
+        y0: f32,
+        z: f32,
+        max_d: f32,
+    ) -> Option<(f32, f32, PVec3)> {
+        let hit = world.cast_ray_world(
+            PVec3::new(x, y0, z),
+            PVec3::new(0.0, -1.0, 0.0),
+            max_d,
+        );
+        hit.hit
+            .then_some((hit.point.y, hit.normal.y, hit.point))
+    }
+
+    /// Validates a candidate against the physics world and returns the feet
+    /// position 1.2 m before the first riser on the lower floor.
+    fn real_prepare(
+        world: &RapierPhysicsWorld,
+        c: &RealCandidate,
+    ) -> Option<(Vec3, f32, f32)> {
+        let dir = Vec3::new(c.dir.0, 0.0, c.dir.1);
+        let spawn_x = c.x - dir.x * 1.2;
+        let spawn_z = c.z - dir.z * 1.2;
+        // Floor before the step.
+        let mut floor_y = None;
+        for (y0, max_d) in [(c.ymin + 0.6, 1.6), (c.ymin + 2.0, 4.0)] {
+            if let Some((y, ny, _)) = real_cast_down(world, spawn_x, y0, spawn_z, max_d) {
+                if ny > 0.65 && (y - c.ymin).abs() <= 0.3 {
+                    floor_y = Some(y);
+                    break;
+                }
+            }
+        }
+        let floor_y = floor_y?;
+        // The 1.2 m approach must be free of obstacles above the feet.
+        for u in [-0.95f32, -0.65, -0.35, -0.1] {
+            let px = c.x + dir.x * u;
+            let pz = c.z + dir.z * u;
+            let (y, ny, _) = real_cast_down(world, px, floor_y + 0.42, pz, 0.9)?;
+            if ny < 0.6 || y > floor_y + 0.38 || y < floor_y - 0.25 {
+                return None;
+            }
+        }
+        // A walkable tread must exist just behind the step face at the top.
+        for u in [0.10f32, 0.20] {
+            let px = c.x + dir.x * u;
+            let pz = c.z + dir.z * u;
+            let (y, ny, _) = real_cast_down(world, px, c.top + 0.20, pz, 0.7)?;
+            if ny < 0.55 || (y - c.top).abs() > 0.14 {
+                return None;
+            }
+        }
+        // The capsule corridor (radius 0.35) must be clear of posts, railings
+        // and walls at the face and first tread: otherwise the straight
+        // approach is blocked by side geometry, not by the step, and the test
+        // would measure a railing collision instead of the step assist.
+        let side = Vec3::new(-dir.z, 0.0, dir.x);
+        for u in [-0.8f32, -0.4, 0.0, 0.15, 0.30] {
+            for v in [-0.30f32, -0.15, 0.0, 0.15, 0.30] {
+                let px = c.x + dir.x * u + side.x * v;
+                let pz = c.z + dir.z * u + side.z * v;
+                if let Some((y, _, _)) = real_cast_down(world, px, floor_y + 1.5, pz, 1.7) {
+                    if y > floor_y + 0.75 {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some((Vec3::new(spawn_x, floor_y, spawn_z), c.dir.0, c.dir.1))
+    }
+
+    /// If a blocked capsule faces a climbable step (top within
+    /// `max_step_height`), returns the step top height relative to the feet.
+    fn real_climbable_step_top(
+        world: &RapierPhysicsWorld,
+        feet: Vec3,
+        dir: Vec3,
+        cfg: &PlayerConfig,
+    ) -> Option<f32> {
+        let origin = PVec3::new(feet.x, feet.y + 0.02, feet.z);
+        // Only a step face the capsule is actually pressed against counts as
+        // a block: a step still ~1 m ahead while accelerating from rest is not.
+        let reach = cfg.capsule_radius + 0.12;
+        let hit = world.cast_ray_world(origin, PVec3::new(dir.x, 0.0, dir.z), reach);
+        if !hit.hit || hit.distance > cfg.capsule_radius + 0.10 {
+            return None;
+        }
+        let fx = hit.point.x + dir.x * 0.06;
+        let fz = hit.point.z + dir.z * 0.06;
+        // Upward probe just behind the face: the first surface is the top.
+        let up = world.cast_ray_world(
+            PVec3::new(fx, feet.y + 0.01, fz),
+            PVec3::new(0.0, 1.0, 0.0),
+            cfg.max_step_height + 0.25,
+        );
+        if !up.hit {
+            return None;
+        }
+        let rel = up.point.y - feet.y;
+        if rel > 0.03 && rel <= cfg.max_step_height + 0.035 {
+            Some(rel)
+        } else {
+            None
+        }
+    }
+
+    /// Human-readable diagnostics of the step assist at one blocked tick.
+    fn real_diagnose(
+        world: &mut RapierPhysicsWorld,
+        ch: CharacterId,
+        cfg: &PlayerConfig,
+        feet: Vec3,
+        hv: Vec3,
+        speed: f32,
+    ) -> String {
+        let offset = cfg.capsule_center_offset();
+        let center = Vec3::new(feet.x, feet.y + offset, feet.z);
+        let h = horizontal_part(hv);
+        let dir = if h.length_squared() > 1.0e-8 {
+            h.normalize()
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let adv = h.length() * DT;
+        let q = StepQuery {
+            center,
+            dir,
+            advance: adv,
+            plan_advance: adv.max(speed * DT),
+            half_height: cfg.capsule_half_height,
+            radius: cfg.capsule_radius,
+            feet_y: feet.y,
+            max_step_height: cfg.max_step_height,
+            max_rise: cfg.step_rise_speed * DT,
+            clearance: PLAYER_CONTROLLER_OFFSET,
+        };
+        // Profile diagnostics mirror `step_assist`.
+        let origin_y = feet.y + cfg.max_step_height + 0.05;
+        let drop = cfg.max_step_height + 0.45;
+        let side = Vec3::new(-dir.z, 0.0, dir.x);
+        let plan = q.plan_advance.max(q.advance);
+        let ticks = ((q.max_step_height / q.max_rise).ceil() as usize + 1)
+            .clamp(2, MAX_LOOKAHEAD_TICKS);
+        let reach = ticks as f32 * plan + cfg.capsule_radius;
+        let contact = cfg.capsule_radius + adv;
+        let (prof, assist, above) = {
+            let mut back = RapierPlayerPhysics {
+                world: &mut *world,
+                character: ch,
+            };
+            let mut probe = Probe {
+                physics: &mut back,
+                center,
+                dir,
+                side,
+                origin_y,
+                drop,
+            };
+            let prof = sample_profile(&mut probe, &q, -cfg.capsule_radius, reach, contact);
+            let assist = step_assist(&mut back, &q);
+            let head = center + Vec3::new(0.0, cfg.capsule_half_height + cfg.capsule_radius, 0.0);
+            let above = back.obstacle_above(head, cfg.max_step_height + 0.1);
+            (prof, assist, above)
+        };
+        let step_hi = feet.y + cfg.max_step_height + STEP_HEIGHT_EPS;
+        let mut too_high: Vec<(f32, f32, f32)> = prof
+            .all
+            .iter()
+            .filter(|&&(u, _, hh)| u <= cfg.capsule_radius + 0.02 && hh > step_hi)
+            .map(|&(u, v, hh)| (u, v, hh - feet.y))
+            .collect();
+        too_high.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut tops_rel: Vec<(f32, f32, f32)> = prof
+            .tops
+            .iter()
+            .map(|&(u, v, hh)| (u, v, hh - feet.y))
+            .collect();
+        tops_rel.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut lane0: Vec<(f32, f32)> = prof
+            .all
+            .iter()
+            .filter(|&&(u, v, _)| v.abs() < 0.005 && u >= -0.05)
+            .map(|&(u, _, hh)| (u, hh - feet.y))
+            .collect();
+        lane0.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        lane0.truncate(40);
+        let mut s = String::new();
+        s.push_str(&format!(
+            "assist={assist:?} adv={adv:.4} plan={:.4} dir=({:.2},{:.2}) prof_all={} tops={} too_high={} above={above:?}\n      lane0(u,h-feet)={:?}\n      too_high_pts(u,v,h-feet)={:?}\n      tops(u,v,h-feet)={:?}",
+            q.plan_advance,
+            dir.x,
+            dir.z,
+            prof.all.len(),
+            prof.tops.len(),
+            prof.too_high,
+            &lane0[..],
+            &too_high[..too_high.len().min(4)],
+            &tops_rel[..tops_rel.len().min(6)]
+        ));
+        // Local heights ahead on the five lanes (from feet + max_step + 0.08).
+        s.push_str("\n      lanes (h-feet at u=-0.30..1.14 step 0.12):");
+        for &v in &[-0.30f32, -0.15, 0.0, 0.15, 0.30] {
+            s.push_str(&format!("\n        v={v:+.2}:"));
+            for k in 0..=12 {
+                let u = -0.30 + k as f32 * 0.12;
+                let p = center + dir * u + side * v;
+                let hit = world.cast_ray_world(
+                    PVec3::new(p.x, feet.y + cfg.max_step_height + 0.08, p.z),
+                    PVec3::new(0.0, -1.0, 0.0),
+                    0.9,
+                );
+                if hit.hit {
+                    s.push_str(&format!(" {:+.2}", hit.point.y - feet.y));
+                } else {
+                    s.push_str("  --");
+                }
+            }
+        }
+        s
+    }
+
+    struct RealPassResult {
+        blocked: bool,
+        blocked_tick: usize,
+        blocked_advance: f32,
+        blocked_step_rel: f32,
+        max_up: f32,
+        max_down: f32,
+        max_abs_dy: f32,
+        reversals: u32,
+        grounded_end: bool,
+        end_feet: Vec3,
+        diag: Option<String>,
+        dip_diag: Option<String>,
+        dips: Vec<(usize, f32)>,
+    }
+
+    fn real_sim_pass(
+        world: &mut RapierPhysicsWorld,
+        cfg: &PlayerConfig,
+        feet: Vec3,
+        yaw: f32,
+        dir: Vec3,
+        run: bool,
+        ticks: usize,
+        travel_limit: f32,
+        verbose: bool,
+    ) -> Option<RealPassResult> {
+        let offset = cfg.capsule_center_offset();
+        let spawn_feet = feet + Vec3::new(0.0, 0.03, 0.0);
+        let center = spawn_feet + Vec3::new(0.0, offset, 0.0);
+        let desc = player_character_desc(cfg, PVec3::new(center.x, center.y, center.z));
+        let ch = world.create_character(&desc).ok()?;
+        world.step(DT);
+        let mut ctrl = PlayerController::new(spawn_feet, *cfg);
+        ctrl.player.yaw = yaw;
+        for _ in 0..30 {
+            tick(&mut ctrl, world, ch, &PlayerInput::default());
+        }
+        if !ctrl.player.grounded || (ctrl.player.position.y - feet.y).abs() > 0.4 {
+            let _ = world.remove_character(ch);
+            return None;
+        }
+        let input = PlayerInput {
+            forward: 1.0,
+            run,
+            ..Default::default()
+        };
+        let speed = wish_velocity(yaw, &input, cfg).length();
+        let start = ctrl.player.position;
+        let mut vertical = Vertical::new(start.y);
+        let mut max_abs_dy = 0.0f32;
+        let mut blocked = false;
+        let mut blocked_tick = 0usize;
+        let mut blocked_advance = 0.0f32;
+        let mut blocked_step_rel = 0.0f32;
+        let mut streak = 0usize;
+        let mut diag = None;
+        let mut dip_diag: Option<String> = None;
+        let mut dips: Vec<(usize, f32)> = Vec::new();
+        let mut traveled = 0.0f32;
+        for i in 0..ticks {
+            let before = ctrl.player.position;
+            let before_hv = ctrl.player.horizontal_velocity;
+            tick(&mut ctrl, world, ch, &input);
+            let after = ctrl.player.position;
+            vertical.push(after.y);
+            let dy_i = after.y - before.y;
+            if dy_i < -0.005 && dips.len() < 12 {
+                if verbose && dip_diag.is_none() {
+                    dip_diag = Some(real_diagnose(world, ch, cfg, before, before_hv, speed));
+                }
+                dips.push((i, dy_i));
+            }
+            max_abs_dy = max_abs_dy.max(dy_i.abs());
+            let al = (after.x - before.x) * dir.x + (after.z - before.z) * dir.z;
+            traveled += al;
+            // A steep staircase that is slower than the wish speed because the
+            // smooth vertical-rise budget (`step_rise_speed`, ~3.4 m/s) caps
+            // the climb is rate-limited, not blocked: only count a blocked
+            // tick when the capsule is not rising at that cap.
+            let rising_at_cap = dy_i >= 0.9 * (cfg.step_rise_speed * DT);
+            if al < 0.8 * speed * DT && !rising_at_cap {
+                streak += 1;
+                if streak >= 2 && !blocked {
+                    if let Some(rel) = real_climbable_step_top(world, after, dir, cfg) {
+                        blocked = true;
+                        blocked_tick = i;
+                        blocked_advance = al;
+                        blocked_step_rel = rel;
+                        if verbose {
+                            diag = Some(real_diagnose(
+                                world, ch, cfg, before, before_hv, speed,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                streak = 0;
+            }
+            // Stop once the candidate stairs/ledge has been crossed: geometry
+            // further along the straight line is unrelated to the step under
+            // test (and often a wall or different terrain).
+            if traveled > travel_limit {
+                break;
+            }
+        }
+        let out = RealPassResult {
+            blocked,
+            blocked_tick,
+            blocked_advance,
+            blocked_step_rel,
+            max_up: vertical.max_up,
+            max_down: vertical.max_down,
+            max_abs_dy,
+            reversals: vertical.reversals,
+            grounded_end: ctrl.player.grounded,
+            end_feet: ctrl.player.position,
+            diag,
+            dip_diag,
+            dips,
+        };
+        let _ = world.remove_character(ch);
+        Some(out)
+    }
+
+    /// Real-level repro over `factory/level.cform`: scans stair-like clusters,
+    /// places the player 1.2 m before the first riser and walks/runs 3 s at
+    /// 60 Hz. Prints every stumble (blocked at a climbable step, per-tick
+    /// |dy| > 0.065 m, or > 1 vertical reversal) with its local profile and
+    /// the step-assist state; ignored by default.
+    #[test]
+    #[ignore = "real level scan: run with --ignored --nocapture"]
+    fn real_level_factory_step_candidates() {
+        let root = real_root();
+        let path = real_level_path(&root, "factory");
+        if !path.exists() {
+            eprintln!("skip: {} is not present", path.display());
+            return;
+        }
+        let (mesh, mut world) = real_load_root(&root, "factory").expect("load factory cform");
+        let t0 = std::time::Instant::now();
+        let cands = real_scan_candidates(&mesh);
+        let stairs = cands.iter().filter(|c| c.kind == "stair").count();
+        println!(
+            "scanned {} faces: {} candidates ({} stair clusters, {} edge clusters) in {:.2} s",
+            mesh.faces.len(),
+            cands.len(),
+            stairs,
+            cands.len() - stairs,
+            t0.elapsed().as_secs_f32()
+        );
+        let cfg = PlayerConfig::default();
+        let mut prepared = 0usize;
+        let mut skipped = 0usize;
+        let mut failures = 0usize;
+        let mut fail_walk = 0usize;
+        let mut fail_run = 0usize;
+        let mut blocked_fail = 0usize;
+        let mut dy_fail = 0usize;
+        let mut rev_fail = 0usize;
+        for (idx, c) in cands.iter().enumerate() {
+            let Some((feet, dx, dz)) = real_prepare(&world, c) else {
+                skipped += 1;
+                continue;
+            };
+            prepared += 1;
+            let dir = Vec3::new(dx, 0.0, dz);
+            let yaw = (-dir.x).atan2(-dir.z);
+            let travel_limit = 1.2 + c.span_along.max(0.4) + 1.0;
+            for (label, run) in [("walk", false), ("run", true)] {
+                let Some(r) = real_sim_pass(
+                    &mut world,
+                    &cfg,
+                    feet,
+                    yaw,
+                    dir,
+                    run,
+                    180,
+                    travel_limit,
+                    true,
+                ) else {
+                    println!(
+                        "  #{idx} {} {}: unstable spawn at ({:.2}, {:.2}, {:.2}), skipped",
+                        c.kind, label, feet.x, feet.y, feet.z
+                    );
+                    continue;
+                };
+                let dy_bad = r.max_abs_dy > 0.065;
+                let rev_bad = r.reversals > 1;
+                if !(r.blocked || dy_bad || rev_bad) {
+                    continue;
+                }
+                failures += 1;
+                if run {
+                    fail_run += 1;
+                } else {
+                    fail_walk += 1;
+                }
+                if r.blocked {
+                    blocked_fail += 1;
+                }
+                if dy_bad {
+                    dy_fail += 1;
+                }
+                if rev_bad {
+                    rev_fail += 1;
+                }
+                println!(
+                    "FAIL #{idx} {} {} n={} lv={} at ({:.2},{:.2},{:.2}) y0={:.2} top={:.2} h={:.3} tread={:.2} dir=({:.2},{:.2}) lat={:.2} along={:.2}:\n  blocked={} tick={} advance={:.4} (wish*dt={:.4}) step_top_rel={:.3} max_up={:.3} max_down={:.3} max|dy|={:.3} reversals={} grounded={} end=({:.2},{:.2},{:.2})",
+                    c.kind,
+                    label,
+                    c.cluster_n,
+                    c.levels,
+                    c.x,
+                    c.ymin,
+                    c.z,
+                    c.ymin,
+                    c.top,
+                    c.riser_h,
+                    c.tread,
+                    c.dir.0,
+                    c.dir.1,
+                    c.span_lat,
+                    c.span_along,
+                    r.blocked,
+                    r.blocked_tick,
+                    r.blocked_advance,
+                    wish_velocity(yaw, &PlayerInput { forward: 1.0, run, ..Default::default() }, &cfg).length() * DT,
+                    r.blocked_step_rel,
+                    r.max_up,
+                    r.max_down,
+                    r.max_abs_dy,
+                    r.reversals,
+                    r.grounded_end,
+                    r.end_feet.x,
+                    r.end_feet.y,
+                    r.end_feet.z,
+                );
+                if let Some(d) = &r.diag {
+                    println!("  {d}");
+                }
+                if !r.dips.is_empty() {
+                    println!("  dips(tick,dy)={:?}", r.dips);
+                    if let Some(d) = &r.dip_diag {
+                        println!("  dip_diag: {d}");
+                    }
+                }
+            }
+        }
+        println!(
+            "SUMMARY factory: candidates={} prepared={} skipped={} pass_failures={} (walk={} run={}; blocked_at_step={} |dy|>0.065={} reversals>1={})",
+            cands.len(),
+            prepared,
+            skipped,
+            failures,
+            fail_walk,
+            fail_run,
+            blocked_fail,
+            dy_fail,
+            rev_fail
+        );
+        assert_eq!(
+            failures, 0,
+            "{failures} real-level step pass(es) stumbled (see FAIL lines above)"
+        );
     }
 }

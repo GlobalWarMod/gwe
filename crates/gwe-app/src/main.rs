@@ -8,7 +8,9 @@
 mod audio_app;
 mod controls_app;
 mod cull;
+mod cutaway_app;
 mod details;
+mod water_field;
 mod free_cam;
 mod input_app;
 mod items_app;
@@ -22,6 +24,7 @@ mod shader_report;
 mod sim_app;
 mod sim_view;
 mod statics;
+mod trample;
 mod ui_app;
 mod ui_lua_app;
 mod hud_app;
@@ -226,6 +229,10 @@ struct Config {
     camera: Option<[f32; 5]>,
     /// Rain streaks from `rain_density` (`--no-rain` = A/B).
     rain: bool,
+    /// Cutaway targets (`--cutaway-entity`, repeatable / comma list):
+    /// `player`, `npc:<i>`, `agent:<i>` or bare `<i>` (agent under `--sim`,
+    /// otherwise a decorative NPC).
+    cutaway_entities: Vec<cutaway_app::CutawayEntity>,
     /// `--dump-bindings`: print the serialized binding layout and exit.
     dump_bindings: bool,
     /// `--bind <action>=<binding>` entries (applied in order, saved to
@@ -349,6 +356,7 @@ impl Default for Config {
             water_mode: WaterMode::Xray,
             camera: None,
             rain: true,
+            cutaway_entities: Vec::new(),
             dump_bindings: false,
             binds: Vec::new(),
             reset_bindings: false,
@@ -465,6 +473,18 @@ fn print_help() {
     println!("  --water <xray|high>  water shader: xray = Wave 20B port (default), high = GWE water v2 (waves, Fresnel, sun glint, soft depth)");
     println!("  --water-quality <xray|high>  alias of --water <mode> (low = xray)");
     println!("  --no-rain            no rain streaks (`rain_density`; default on)");
+    println!("  --cutaway [0|1|on|off]  enable cutaway occlusion (default off; bare flag = 1; roofs / occluders above selected entities)");
+    println!("  --no-cutaway         same as `--cutaway 0`");
+    println!("  --cutaway-entity <id[,id]>  targets: player, npc:<i>, agent:<i> (bare <i>: agent with --sim, else NPC); repeatable");
+    println!("  --cutaway-mode dither|hide  cutout mode: dither = Bayer screen-door (default), hide = discard the roof");
+    println!("  --cutaway-rays up|camera|both  rays from each target: up = roof above, camera = occluder towards the camera (default both)");
+    println!("  --cutaway-alpha F    dither discard share inside a cut, 0..=1 (default 0.75)");
+    println!("  --cutaway-radius M   cut sphere radius in meters, 0.05..=256 (default 1.5)");
+    println!("  --cutaway-recast-ms N  recast interval in ms, 0..=10000 (default 50; 0 = every frame)");
+    println!("  --cutaway-max-height M  upward ray length in meters, 0.1..=1000 (default 60)");
+    println!("  --cutaway-max-targets N  max targets per recast, 0..=8 (default 8)");
+    println!("  --cutaway-max-points N   max cut points per frame, 0..=32 (default 32)");
+    println!("  --cutaway-all-npcs   also target all live NPCs / sim agents nearest to the camera");
     println!("  --rpreset <name>     X-Ray render preset gamedata/configs/rspec_<name>.ltx (+ shaders_new_<name>.ltx if present)");
     println!("                       names: minimum|low|default|high|extreme|gw_competitive");
     println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
@@ -589,6 +609,7 @@ fn attach_details(
         &assets.level_name,
         renderer,
         details_options(cfg),
+        &assets.water,
     ) {
         Ok(sys) => sys,
         Err(e) => {
@@ -616,6 +637,25 @@ fn normalize_args(raw: Vec<String>) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::with_capacity(raw.len());
     let mut k = 0;
     while k < raw.len() {
+        if raw[k] == "--cutaway" {
+            normalized.push("--cutaway".to_string());
+            if let Some(v) = raw.get(k + 1) {
+                if gwe_core::CVarKind::Bool.parse(v).is_some() {
+                    normalized.push(v.clone());
+                    k += 2;
+                    continue;
+                }
+            }
+            normalized.push("1".to_string());
+            k += 1;
+            continue;
+        }
+        if raw[k] == "--no-cutaway" {
+            normalized.push("--cutaway".to_string());
+            normalized.push("0".to_string());
+            k += 1;
+            continue;
+        }
         if raw[k] == "--water" {
             if let Some(mode) = raw.get(k + 1).and_then(|v| WaterMode::parse(v)) {
                 normalized.push("--water-mode".to_string());
@@ -1051,6 +1091,86 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 // `--water <mode>` also enables the water branch (`--no-water`
                 // given later still wins).
                 cfg.water = true;
+            }
+            // ---- cutaway occlusion (plan 39) ---------------------------------
+            "--cutaway" => {
+                let value = next("--cutaway")?;
+                if gwe_core::CVarKind::Bool.parse(&value).is_none() {
+                    return Err(format!("bad --cutaway: {value} (expected 0|1|on|off)"));
+                }
+            }
+            "--cutaway-mode" => {
+                let value = next("--cutaway-mode")?;
+                gwe_render::CutawayMode::parse(&value)
+                    .ok_or_else(|| format!("bad --cutaway-mode: {value} (expected dither|hide)"))?;
+            }
+            "--cutaway-alpha" => {
+                let value = next("--cutaway-alpha")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-alpha: {e}"))?;
+                if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                    return Err(format!("bad --cutaway-alpha: {value} (expected 0..=1)"));
+                }
+            }
+            "--cutaway-radius" => {
+                let value = next("--cutaway-radius")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-radius: {e}"))?;
+                if !(v.is_finite() && (0.05..=256.0).contains(&v)) {
+                    return Err(format!("bad --cutaway-radius: {value} (expected 0.05..=256)"));
+                }
+            }
+            "--cutaway-rays" => {
+                let value = next("--cutaway-rays")?;
+                gwe_render::CutawayCasts::parse(&value)
+                    .ok_or_else(|| format!("bad --cutaway-rays: {value} (expected up|camera|both)"))?;
+            }
+            "--cutaway-recast-ms" => {
+                let value = next("--cutaway-recast-ms")?;
+                let v: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-recast-ms: {e}"))?;
+                if v > 10_000 {
+                    return Err(format!("bad --cutaway-recast-ms: {value} (expected 0..=10000)"));
+                }
+            }
+            "--cutaway-max-height" => {
+                let value = next("--cutaway-max-height")?;
+                let v: f32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-max-height: {e}"))?;
+                if !(v.is_finite() && (0.1..=1000.0).contains(&v)) {
+                    return Err(format!("bad --cutaway-max-height: {value} (expected 0.1..=1000)"));
+                }
+            }
+            "--cutaway-max-targets" => {
+                let value = next("--cutaway-max-targets")?;
+                let v: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-max-targets: {e}"))?;
+                if v > 8 {
+                    return Err(format!("bad --cutaway-max-targets: {value} (expected 0..=8)"));
+                }
+            }
+            "--cutaway-max-points" => {
+                let value = next("--cutaway-max-points")?;
+                let v: u32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --cutaway-max-points: {e}"))?;
+                if v > 32 {
+                    return Err(format!("bad --cutaway-max-points: {value} (expected 0..=32)"));
+                }
+            }
+            "--cutaway-all-npcs" | "--no-cutaway-all-npcs" => {}
+            "--cutaway-entity" => {
+                let value = next("--cutaway-entity")?;
+                for id in cutaway_app::parse_entity_ids(&value)? {
+                    if !cfg.cutaway_entities.contains(&id) {
+                        cfg.cutaway_entities.push(id);
+                    }
+                }
             }
             "--camera" => {
                 let value = next("--camera")?;
@@ -2258,7 +2378,9 @@ fn run_headless(
     mut ui: Option<ui_app::UiScreen>,
     mut ui_lua: Option<ui_lua_app::LuaUiApp>,
     mut net: Option<net_app::NetSession>,
+    cvars: gwe_core::SharedCVars,
 ) -> Result<(), String> {
+    let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
         instance
@@ -2338,6 +2460,10 @@ fn run_headless(
         if let Some(rt) = sim.as_mut() {
             rt.tick_once();
             sim_ticks += 1;
+            // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
+            if let Some(session) = net.as_mut() {
+                session.replicate_world_sim(&rt.sim);
+            }
         }
         // 2) player physics step (no input in headless mode: gravity settles the capsule).
         if let Some(pl) = player.as_mut() {
@@ -2364,13 +2490,55 @@ fn run_headless(
                 v.camera.far = far;
             }
         }
+        // 2d) cutaway occlusion (plan 39): ray casts from the selected targets
+        // and upload of the cut spheres (disabled/no-op while `cutaway = 0`).
+        {
+            let camera_pos = renderer
+                .views()
+                .first()
+                .map(|v| v.camera.position)
+                .unwrap_or(glam::Vec3::ZERO);
+            cutaway.frame(
+                &mut renderer,
+                &cvars,
+                sim.as_ref(),
+                npcs.as_ref(),
+                player.as_ref(),
+                camera_pos,
+                t * 1000.0,
+            );
+        }
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
         }
         // 3c) detail objects (grass / clutter): instances within the detail
-        // radius of every view camera.
+        // radius of every view camera, with the grass trample footprints of
+        // the player / simulated agents / decorative NPCs.
         if let Some(d) = details.as_mut() {
+            d.begin_tramplers(t);
+            let cam = renderer
+                .views()
+                .first()
+                .map(|v| v.camera.position.to_array())
+                .unwrap_or([0.0; 3]);
+            if let Some(pl) = player.as_ref() {
+                let p = pl.controller.player.position;
+                d.add_trampler([p.x, p.y, p.z], cam);
+            }
+            if sim_view.is_some() {
+                if let Some(rt) = sim.as_ref() {
+                    for i in 0..rt.sim.agent_count() {
+                        if let Some(p) = rt.sim.agent_position(i) {
+                            d.add_actor_trampler([p.x, p.y, p.z], cam);
+                        }
+                    }
+                }
+            } else if let Some(sys) = npcs.as_ref() {
+                for p in sys.actor_positions() {
+                    d.add_actor_trampler([p.x, p.y, p.z], cam);
+                }
+            }
             if let Err(e) = d.update(&mut renderer, t) {
                 log::warn!("details update failed: {e}");
             }
@@ -2490,6 +2658,15 @@ fn run_headless(
     );
     if let Some(d) = details.as_ref() {
         let line = d.summary_line();
+        println!("{line}");
+        log::info!("{line}");
+    }
+    let cs = cutaway.stats();
+    if cs.recasts > 0 {
+        let line = format!(
+            "cutaway: {} recast(s), {} cast(s), {} point(s), last recast {:.1} us",
+            cs.recasts, cs.casts, cs.points, cs.last_recast_us
+        );
         println!("{line}");
         log::info!("{line}");
     }
@@ -2631,6 +2808,9 @@ struct WindowedState {
     applied_window_resolution: (u32, u32),
     /// Network session (`--host` / `--connect`, wave 21C); `None` = offline run.
     net: Option<net_app::NetSession>,
+    /// Cutaway occlusion application layer (plan 39): cvar-driven target
+    /// selection, throttled world ray-casts and the renderer upload.
+    cutaway: cutaway_app::CutawayApp,
 }
 
 fn run_windowed(
@@ -2737,6 +2917,17 @@ fn run_windowed(
                         let line = d.summary_line();
                         println!("{line}");
                         log::info!("{line}");
+                    }
+                    {
+                        let cs = st.cutaway.stats();
+                        if cs.recasts > 0 {
+                            let line = format!(
+                                "cutaway: {} recast(s), {} cast(s), {} point(s), last recast {:.1} us",
+                                cs.recasts, cs.casts, cs.points, cs.last_recast_us
+                            );
+                            println!("{line}");
+                            log::info!("{line}");
+                        }
                     }
                     // Statistics overlay + console report on exit: the last
                     // `stats` summary (FPS / GPU passes / sim ratio / memory)
@@ -2996,6 +3187,7 @@ fn run_windowed(
                             applied_window_mode: cfg.window_mode,
                             applied_window_resolution: (cfg.width, cfg.height),
                             net: net_for_handler.borrow_mut().take(),
+                            cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                         })
                     })();
                     match result {
@@ -3701,12 +3893,64 @@ fn run_windowed(
                             v.camera.far = far;
                         }
                     }
+                    // 2d) cutaway occlusion (plan 39): ray casts from the selected
+                    // targets and upload of the cut spheres (disabled/no-op
+                    // while `cutaway = 0`).
+                    {
+                        let WindowedState {
+                            cutaway,
+                            renderer,
+                            sim,
+                            npcs,
+                            player,
+                            ..
+                        } = st;
+                        let camera_pos = renderer
+                            .views()
+                            .first()
+                            .map(|v| v.camera.position)
+                            .unwrap_or(glam::Vec3::ZERO);
+                        cutaway.frame(
+                            renderer,
+                            &cvars_for_handler,
+                            sim.as_ref(),
+                            npcs.as_ref(),
+                            player.as_ref(),
+                            camera_pos,
+                            t * 1000.0,
+                        );
+                    }
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
                         c.update(&mut st.renderer);
                     }
-                    // 2c) detail objects (grass / clutter) for every view.
+                    // 2c) detail objects (grass / clutter) for every view, with
+                    // the trample footprints of the player / NPCs / agents.
                     if let Some(d) = st.details.as_mut() {
+                        d.begin_tramplers(t);
+                        let cam = st
+                            .renderer
+                            .views()
+                            .first()
+                            .map(|v| v.camera.position.to_array())
+                            .unwrap_or([0.0; 3]);
+                        if let Some(pl) = st.player.as_ref() {
+                            let p = pl.controller.player.position;
+                            d.add_trampler([p.x, p.y, p.z], cam);
+                        }
+                        if st.sim_view.is_some() {
+                            if let Some(rt) = st.sim.as_ref() {
+                                for i in 0..rt.sim.agent_count() {
+                                    if let Some(p) = rt.sim.agent_position(i) {
+                                        d.add_actor_trampler([p.x, p.y, p.z], cam);
+                                    }
+                                }
+                            }
+                        } else if let Some(sys) = st.npcs.as_ref() {
+                            for p in sys.actor_positions() {
+                                d.add_actor_trampler([p.x, p.y, p.z], cam);
+                            }
+                        }
                         if let Err(e) = d.update(&mut st.renderer, t) {
                             log::warn!("details update failed: {e}");
                         }
@@ -3715,6 +3959,10 @@ fn run_windowed(
                     if !paused {
                         if let Some(rt) = st.sim.as_mut() {
                             rt.advance(dt);
+                            // Wave 22A: host replication of the simulation world (20 Hz).
+                            if let Some(session) = st.net.as_mut() {
+                                session.replicate_world_sim(&rt.sim);
+                            }
                         }
                     }
                     // 4) NPCs: sim-driven agents, or the decorative ring.
@@ -4274,10 +4522,23 @@ fn main() {
                     let res = match sim.as_mut() {
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {
-                            player::PlayerSystem::new_shared(&mut rt.sim.physics, pcfg, focus)
+                            let foliage = rt.sim.foliage.clone();
+                            player::PlayerSystem::new_shared(
+                                &mut rt.sim.physics,
+                                pcfg,
+                                focus,
+                                foliage,
+                                a.water.clone(),
+                            )
                         }
                         None => {
-                            player::PlayerSystem::new_standalone(&cfg.root, &level, pcfg, focus)
+                            player::PlayerSystem::new_standalone_with_water(
+                                &cfg.root,
+                                &level,
+                                pcfg,
+                                focus,
+                                a.water.clone(),
+                            )
                         }
                     };
                     match res {
@@ -4709,7 +4970,18 @@ fn main() {
     } else if cfg.headless {
         drop(items_app);
         drop(console);
-        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua, net_session)
+        run_headless(
+            &cfg,
+            assets,
+            npcs,
+            sim,
+            sim_view,
+            player_state,
+            ui,
+            ui_lua,
+            net_session,
+            cvars.clone(),
+        )
     } else {
         run_windowed(
             &cfg,
@@ -5893,5 +6165,69 @@ mod tests {
         };
         assert!(err.contains("level 'nope'"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cutaway_flags_parse_and_entities_dedupe() {
+        use cutaway_app::CutawayEntity as E;
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.cutaway_entities.is_empty());
+        parse(&["--cutaway"]).expect("bare --cutaway means on");
+        parse(&["--no-cutaway"]).expect("--no-cutaway");
+        parse(&["--cutaway", "off"]).expect("--cutaway off");
+        parse(&[
+            "--cutaway",
+            "1",
+            "--cutaway-mode",
+            "hide",
+            "--cutaway-alpha",
+            "0.5",
+            "--cutaway-radius",
+            "2",
+            "--cutaway-rays",
+            "up",
+            "--cutaway-recast-ms",
+            "0",
+            "--cutaway-max-height",
+            "12",
+            "--cutaway-max-targets",
+            "4",
+            "--cutaway-max-points",
+            "16",
+            "--cutaway-all-npcs",
+            "--no-cutaway-all-npcs",
+        ])
+        .expect("valid cutaway flags");
+        let bad_cases: &[&[&str]] = &[
+            &["--cutaway", "maybe"],
+            &["--cutaway-mode", "fade"],
+            &["--cutaway-alpha", "2"],
+            &["--cutaway-alpha", "nan"],
+            &["--cutaway-radius", "0"],
+            &["--cutaway-rays", "down"],
+            &["--cutaway-recast-ms", "10001"],
+            &["--cutaway-max-height", "0"],
+            &["--cutaway-max-targets", "9"],
+            &["--cutaway-max-points", "33"],
+            &["--cutaway-entity", "npc:"],
+            &["--cutaway-entity", "agent:abc"],
+            &["--cutaway-entity", "foo"],
+        ];
+        for bad in bad_cases {
+            assert!(parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+        // Repeatable `--cutaway-entity`: comma lists, order kept, duplicates
+        // dropped; a bare index stays runtime-resolved (`Index`).
+        let cfg = parse(&[
+            "--cutaway-entity",
+            "player,npc:2",
+            "--cutaway-entity",
+            "npc:2,agent:1,player,3",
+        ])
+        .expect("entities");
+        assert_eq!(
+            cfg.cutaway_entities,
+            vec![E::Player, E::Npc(2), E::Agent(1), E::Index(3)]
+        );
     }
 }

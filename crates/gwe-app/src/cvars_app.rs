@@ -526,6 +526,49 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
                 set("r_water_mode", if lower == "high" { "high".into() } else { "xray".into() });
                 set("r_water", "1".into());
             }
+            // ---- cutaway occlusion (plan 39) ---------------------------------
+            "--cutaway" => {
+                let v = take(&mut i, arg)?;
+                let canonical = CVarKind::Bool
+                    .parse(&v)
+                    .unwrap_or_else(|| v.trim().to_ascii_lowercase());
+                set("cutaway", canonical);
+            }
+            "--no-cutaway" => set("cutaway", "0".into()),
+            "--cutaway-mode" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_mode", v.trim().to_ascii_lowercase());
+            }
+            "--cutaway-alpha" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_alpha", clamp_f32(&v, 0.0, 1.0));
+            }
+            "--cutaway-radius" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_radius", clamp_f32(&v, 0.05, 256.0));
+            }
+            "--cutaway-rays" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_rays", v.trim().to_ascii_lowercase());
+            }
+            "--cutaway-recast-ms" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_recast_ms", clamp_i32(&v, 0, 10000));
+            }
+            "--cutaway-max-height" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_max_height", clamp_f32(&v, 0.1, 1000.0));
+            }
+            "--cutaway-max-targets" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_max_targets", clamp_i32(&v, 0, 8));
+            }
+            "--cutaway-max-points" => {
+                let v = take(&mut i, arg)?;
+                set("cutaway_max_points", clamp_i32(&v, 0, 32));
+            }
+            "--cutaway-all-npcs" => set("cutaway_all_npcs", "1".into()),
+            "--no-cutaway-all-npcs" => set("cutaway_all_npcs", "0".into()),
             "--rain" => set("r_rain", "1".into()),
             "--no-rain" => set("r_rain", "0".into()),
             "--details" => {
@@ -658,6 +701,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
             | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle"
+            | "--cutaway-entity"
             | "--connect" | "--name" => {
                 let _ = take(&mut i, arg)?;
             }
@@ -1034,5 +1078,34 @@ mod tests {
         apply_cli(&mut reg, &cli, &[]).unwrap();
         assert_eq!(reg.get_enum("r_window_mode"), Some("fullscreen"));
         assert_eq!(reg.get("r_resolution"), Some("2560x1440"));
+    }
+
+    #[test]
+    fn cutaway_flags_map_to_cvars() {
+        let cases: &[(&[&str], &str, &str)] = &[
+            (&["--cutaway", "1"], "cutaway", "1"),
+            (&["--cutaway"], "cutaway", "1"),
+            (&["--cutaway", "off"], "cutaway", "0"),
+            (&["--no-cutaway"], "cutaway", "0"),
+            (&["--cutaway-mode", "hide"], "cutaway_mode", "hide"),
+            (&["--cutaway-alpha", "0.5"], "cutaway_alpha", "0.5"),
+            (&["--cutaway-radius", "2"], "cutaway_radius", "2"),
+            (&["--cutaway-rays", "UP"], "cutaway_rays", "up"),
+            (&["--cutaway-recast-ms", "100"], "cutaway_recast_ms", "100"),
+            (&["--cutaway-max-height", "12"], "cutaway_max_height", "12"),
+            (&["--cutaway-max-targets", "3"], "cutaway_max_targets", "3"),
+            (&["--cutaway-max-points", "8"], "cutaway_max_points", "8"),
+            (&["--cutaway-all-npcs"], "cutaway_all_npcs", "1"),
+        ];
+        for (args, cvar, value) in cases {
+            assert_eq!(
+                mapped_one(args),
+                ((*cvar).to_owned(), (*value).to_owned()),
+                "{args:?}"
+            );
+        }
+        assert_eq!(mapped_one(&["--cutaway-alpha", "4"]), ("cutaway_alpha".into(), "1".into()));
+        assert_eq!(mapped_one(&["--cutaway-radius", "1000"]), ("cutaway_radius".into(), "256".into()));
+        assert!(mapped(&["--cutaway-entity", "player,1"]).is_empty(), "--cutaway-entity is CLI-only");
     }
 }

@@ -210,22 +210,26 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
 
     // --- Fresnel (Schlick, F0 = 0.02) + sky reflection ---------------------
     let fresnel = 0.02 + 0.98 * pow(1.0 - cos_v, 5.0);
-    // Strong ripple scatters the mirror direction: damp the reflection.
-    let refl_weight = clamp(fresnel * (1.0 - 0.55 * roughness), 0.0, 1.0);
+    // Murky pond: the sky reflection is only a faint sheen. The previous
+    // 0.40 weight turned grazing angles into a pale milky sheet ("glare");
+    // 0.16 with stronger roughness damping and sky * 0.72 keeps the body
+    // colour dominant while a soft reflection still shows the sky tone.
+    let refl_weight = clamp(fresnel * (1.0 - 0.85 * roughness) * 0.16, 0.0, 0.20);
     let r = reflect(-view_dir, n);
     let rs = safe_normalize(vec3<f32>(r.x, max(r.y, 0.02), r.z));
-    let refl = water_sky(rs) * 2.0;
+    let refl = water_sky(rs) * 0.72;
 
     // --- Sun glint (normalised Blinn-Phong, roughness widens the lobe) -----
+    // Kept intentionally subtle: the harsh glint was the main glare source.
     let half_v = safe_normalize(l + view_dir);
     let ndh = max(dot(n, half_v), 0.0);
-    let shininess = mix(900.0, 40.0, roughness);
+    let shininess = mix(1400.0, 70.0, roughness);
     let lobe = pow(ndh, shininess) * ((shininess + 8.0) / 25.13274);
     let sun_up = smoothstep(-0.02, 0.06, l.y);
     let sun_spec = env.sun_color.rgb
-        * (env.sun_dir.w * sun_up * clamp(lobe, 0.0, 24.0) * (0.35 + 0.65 * ndl) * 0.9);
+        * (env.sun_dir.w * sun_up * clamp(lobe, 0.0, 3.0) * (0.35 + 0.65 * ndl) * 0.10);
 
-    // --- Water body (depth absorption / colour) ----------------------------
+    // --- Water body (depth absorption / turbidity / colour) ----------------
     let surf_light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * max(ndl, 0.0));
     let body = base.rgb * surf_light;
     // Linear scene depth behind this pixel (metres, view depth) minus the
@@ -233,33 +237,36 @@ fn fs_main(in: FsIn) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
     let scene_depth = textureLoad(depth_tex, px, 0).r;
     let thickness = clamp(scene_depth - in.depth, 0.0, 60.0);
-    let depth_t = clamp(1.0 - exp(-thickness * 0.55 * absorb_scale), 0.0, 1.0);
-    let absorb = vec3<f32>(0.55, 0.16, 0.11) * absorb_scale;
+    let depth_t = clamp(1.0 - exp(-thickness * 1.15 * absorb_scale), 0.0, 1.0);
+    // Murky standing water: strong red/brown absorption even in the first
+    // decimetres, so the bottom and underwater grass disappear quickly.
+    let absorb = vec3<f32>(1.35, 0.55, 0.40) * absorb_scale;
     let trans = exp(-thickness * absorb);
-    // Shallow: turquoise and lit by the transmitted bottom; deep: the red
-    // part of the scattered light is absorbed -> dark blue-green.
-    let shallow = body * vec3<f32>(0.80, 1.0, 0.92);
-    let deep = body * (vec3<f32>(0.20, 0.42, 0.40) + vec3<f32>(0.10, 0.02, 0.02) * (1.0 - trans.r));
-    let body_col = mix(shallow, deep, depth_t);
-    let shore = smoothstep(0.0, 0.09, thickness);
+    // Shallow: olive-green and lit by the transmitted bottom; deep: dark
+    // green-brown. Suspended silt / algae in-scatter gives the opaque murky
+    // look instead of a clear tinted mirror.
+    let shallow = body * vec3<f32>(0.62, 0.74, 0.54);
+    let deep = body * (vec3<f32>(0.16, 0.24, 0.17) + vec3<f32>(0.09, 0.06, 0.025) * (1.0 - trans.r));
+    let murk = surf_light * vec3<f32>(0.11, 0.135, 0.085) * (0.35 + 0.65 * depth_t);
+    let body_col = mix(shallow, deep, depth_t) + murk;
+    let shore = smoothstep(0.0, 0.08, thickness);
 
-    // --- Foam: thin shoreline line + wind crests + rain dimples ------------
+    // --- Foam: wind crests + rain dimples -----------------------------------
+    // No shoreline foam ring: the thin bright ring read as a line artifact
+    // along the bank while wading; wind crests carry the foam instead.
     let foam_noise = 0.5 + 0.5 * sin(p.x * 5.3 + p.y * 4.1 + time * 1.7)
         * sin(p.y * 6.7 - p.x * 3.9 - time * 1.3);
     let foam_detail = clamp(0.5 + xy.x * 0.8 + xy.y * 0.8, 0.0, 1.0);
-    let shore_foam = smoothstep(0.015, 0.06, thickness) * (1.0 - smoothstep(0.20, 0.55, thickness));
-    let crest_foam = smoothstep(0.72, 0.95, foam_noise) * (0.45 + 0.55 * foam_detail);
+    let crest_foam = smoothstep(0.78, 0.97, foam_noise) * (0.45 + 0.55 * foam_detail);
     let rain_foam = smoothstep(0.80, 0.98, foam_noise) * rain;
-    let foam_mask = clamp(
-        shore_foam * (0.45 + 0.55 * foam_detail) + foam_amt * crest_foam * 0.60 + rain_foam * 0.25,
-        0.0,
-        1.0,
-    );
-    let foam_col = vec3<f32>(0.82, 0.88, 0.90)
+    let foam_mask = clamp(foam_amt * crest_foam * 0.45 + rain_foam * 0.20, 0.0, 1.0);
+    let foam_col = vec3<f32>(0.62, 0.68, 0.70)
         * (env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * max(ndl, 0.0) * 0.8));
 
     // --- Compose -----------------------------------------------------------
-    let body_opacity = clamp(depth_t * (0.55 + 0.45 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);
+    // Nearly opaque murky water (floor ~0.67): hides the bottom and the
+    // submerged grass that otherwise shows through as dark line artifacts.
+    let body_opacity = clamp((0.80 + 0.20 * depth_t) * (0.84 + 0.16 * clamp(base.a, 0.0, 1.0)), 0.0, 1.0);
     var color = mix(body_col, refl, refl_weight) + sun_spec;
     color = mix(color, foam_col, foam_mask);
     var alpha = clamp(max(max(body_opacity, refl_weight), foam_mask), 0.0, 1.0) * shore;

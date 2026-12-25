@@ -19,6 +19,7 @@ struct MaterialUniform {
 @group(1) @binding(7) var bump_tex: texture_2d<f32>;
 #include "env.wgsl"
 #include "finish_identity.wgsl"
+#include "cutaway.wgsl"
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
@@ -54,6 +55,9 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> GbOut {
+    if (cutaway_discard(in.world_pos, in.clip.xy)) {
+        discard;
+    }
     let lmap_mode = material.params.x;
     let detail_scale = material.params.y;
     let blend_code = material.params.z;

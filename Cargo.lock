@@ -1340,6 +1340,7 @@ dependencies = [
  "gwe-sound",
  "gwe-ui",
  "gwe-ui-xray",
+ "gwe-world",
  "log",
  "png",
  "rayon",
@@ -1486,6 +1487,7 @@ dependencies = [
  "gwe-input",
  "gwe-items",
  "gwe-profiler",
+ "gwe-save",
  "gwe-script",
  "gwe-script-lua",
  "gwe-ui",
@@ -1598,6 +1600,10 @@ dependencies = [
  "raw-window-handle",
  "wgpu",
 ]
+
+[[package]]
+name = "gwe-save"
+version = "0.1.0"
 
 [[package]]
 name = "gwe-script"

@@ -24,6 +24,8 @@ use gwe_render::{
 };
 use rayon::prelude::*;
 
+use crate::water_field::WaterField;
+
 /// World-space baking of instanced tree visuals (`level_tree.rs`).
 #[path = "level_tree.rs"]
 mod level_tree;
@@ -55,6 +57,9 @@ pub struct LevelAssets {
     /// geometry records (statics pass): lets gameplay hide picked-up items by
     /// visual id.
     pub static_visuals: Vec<(u32, u32)>,
+    /// Height grid of the level's water surfaces (`water_field.rs`): player
+    /// wading slowdown + culling of detail grass rooted under water.
+    pub water: WaterField,
     pub focus: ViewFocus,
     /// Human readable load report (one line per step, with timings in ms).
     pub report: Vec<String>,
@@ -2269,6 +2274,10 @@ pub fn load_with_options(
             mesh.indices.len()
         ));
     }
+    // Water surface height grid (wading slowdown + underwater detail culling).
+    let water = WaterField::from_level(&mesh, &batches);
+    report.push(water.stats_line());
+    log::info!("{}", water.stats_line());
     report.push(format!(
         "world mesh: {} vertices, {} indices ({} triangles) | decode {decode_ms:.1} ms, indices {index_ms:.1} ms, materials {textures_total_ms:.1} ms",
         mesh.vertex_count(),
@@ -2435,6 +2444,7 @@ pub fn load_with_options(
         bounds,
         sectors,
         static_visuals: statics_stats.spawn_visuals,
+        water,
         focus,
         report,
     })

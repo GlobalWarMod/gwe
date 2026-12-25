@@ -38,7 +38,8 @@ members = [
     "crates/gwe-profiler",
     "crates/gwe-contract-tests",
     "crates/gwe-net",
-    "crates/gwe-net-udp"
+    "crates/gwe-net-udp",
+    "crates/gwe-save",
 ]
 
 [workspace.package]
