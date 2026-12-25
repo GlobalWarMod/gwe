@@ -128,7 +128,7 @@
   меню, погода, HUD-тема, …), см. §3.4.
 - **Пак (location pack)** — аддон, заменяющий мир/уровни (аналог `type = location` в gw-site).
 - **Модуль (script module)** — Lua-единица аддона; **нативный плагин (plugin)** — бинарная
-  библиотека аддона (`.dll/.so/.dylib`) или Wasm-модуль.
+  библиотека аддона (`.dll/.so/.dylib`); Wasm-плагины исключены решением Q4 (§7.7).
 - **Встроенный провайдер (builtin)** — подсистема движка/игры, зарегистрированная через тот же API с
   владельцем `Builtin(...)`.
 - **Реестр (registry)** — таблица именованных записей одного вида с владельцами и порядком.
@@ -529,7 +529,6 @@ MAJOR, 10 MINOR, 12 PATCH); правила «только добавления»
   patches/                         data-патчи реестров (*.patch.toml) — §3.5
   scripts/                         Lua-модули аддона: <модуль>.lua (namespace <id>/<модуль>)
   native/<os>/<arch>/<name>.<ext>  нативный плагин (windows|x64 -> .dll, linux -> .so, macos -> .dylib)
-  wasm/<name>.wasm                 опциональный sandbox-плагин (Wasm), §7.7
   loc/<lang>.toml                  строки локализации аддона (или в content/configs/text/<lang>/)
   docs/README.md                   описание для каталога/мастера установки
 ```
@@ -580,7 +579,6 @@ MAJOR, 10 MINOR, 12 PATCH); правила «только добавления»
 | `[plugin] api_min` | semver | нет | минимальная версия Plugin API (по умолч. `[addon] api_min`) |
 | `[plugin] required` | bool (false) | нет | `true` — без плагина аддон `failed` |
 | `[plugin] entry` | string (`gwe_plugin_init`) | нет | имя экспорта точки входа (по умолч. стандарт) |
-| `[wasm] module` | string | нет | Wasm-плагин (`wasm/<name>.wasm`), sandbox |
 | `[capabilities]` | таблица bool/array | нет | декларация опасных возможностей (§9.2): `fs_write`, `fs_outside`, `net`, `process`, `ffi`, `input`, `ui`, `native`, `console`, `save`, `threads` |
 | `[settings]` | array таблиц | нет | схема настроек опций окна (`id, type, default, min, max, enum, label, description, scope, order, requires`) — §4.11 |
 | `[save] sections` | array<string> | нет | имена секций сейва аддона (версии/миграции; §8.1) |
@@ -1717,7 +1715,7 @@ GWE_EXPORT const uint32_t gwe_plugin_api_built = GWE_PLUGIN_API_VERSION;
 
 ### 7.3. Загрузка и жизненный цикл
 
-1. `gwe-addon`/`AddonHost`: для аддона с `[plugin]` (или `[wasm]`) в порядке ранга:
+1. `gwe-addon`/`AddonHost`: для аддона с `[plugin]` в порядке ранга:
    - проверка `api_min` (манифест) и `engine` range;
    - поиск файла `native/<os>/<arch>/<name>.<ext>` (`windows|x64|arm64` → `.dll`, `linux` → `.so`,
      `macos` → `.dylib`); `#cfg(target_arch)` в имени папки (`x64`, `arm64`, `x86`);
@@ -1812,19 +1810,16 @@ impl Plugin for MyPlugin {
 | сейвы | `GWESAVE\0` v1; секции с `version` | версия контейнера в заголовке; секция с версией + миграции (§8.1) |
 | сеть | `PROTOCOL_VERSION` (сейчас 4) | несовпадение — `UnsupportedProtocol` на handshake; контент-манифест отдельно (§8.4) |
 
-### 7.7. Wasm / WASI / component-model (опционально, Q4)
+### 7.7. Wasm / WASI / component-model — исключено решением владельца (Q4)
 
-- **Зачем:** sandbox-плагины для недоверенных аддонов (каталог), кроссплатформенность без сборки
-  под каждую ОС/арх (один `.wasm`), детерминизм/лимиты ресурсов «из коробки».
-- **Как:** `wasmtime`/`wasmi` (Rust), WASI-preview2 или компоненты с WIT; хост-функции — те же
-  `gwe_*` (импорт модуля `gwe`); память/время/инструкции — лимиты рантайма; плагин получает
-  урезанный набор (реестры/события/данные/сейвы/fs scoped/rng; без прямого рендера/потоков в v1).
-- **Цена:** производительность ниже нативной (~2–10× на горячих путях), зависимость и размер
-  (`wasmtime` — мегабайты), сложность ABI-обёртки; для Lua уже есть sandbox. Поэтому **v1**: нативный
-  C ABI (API-4) приоритетен, Wasm — этап API-6/отдельный крейт `gwe-plugin-wasm` за фичей
-  (например, `features = ["wasm-plugins"]`), не в базовой сборке; решение `Q4`.
-- Если берём: тот же `Plugin` trait в Rust за фасадом `PluginBackend` (`NativeLibrary` |
-  `WasmModule`), манифест `[wasm] module`, capabilities/бюджеты проверяются хостом.
+**Решение владельца (Q4): только нативный C ABI v1; Wasm не входит в план и не реализуется.**
+Раскладка пакета не содержит `wasm/`, манифест не содержит секции `[wasm]`, `gwe-plugin-wasm` не
+создаётся. Причины (для истории): производительность на горячих путях, отсутствие лишней
+зависимости/размера, для недоверенного Lua уже есть режим `Strict` (Q5). Если когда-либо
+понадобится sandbox-плагин — это отдельный будущий план, а не хвост API-0…API-6.
+
+- **Нативный C ABI v1 (API-4):** `PluginBackend` = `NativeLibrary`; интеграция с каталогом —
+  через `[integrity]` (хэш контента) и локальный `trust`, подписи — вне плана (Q11).
 
 ---
 
@@ -1979,7 +1974,7 @@ impl Plugin for MyPlugin {
 | `signed` | подписанные `ed25519` издателем каталога (будущее) | `Standard` | да (подпись проверена) | объявленные | ключи в каталоге/профиле |
 | `index` | аддон из каталога (загружен установщиком, без подписи) | `Standard` | **нет в v1** (как `trust=index` gw-site; в будущем — сборка сервером/подпись) | объявленные | с предупреждением о возможностях |
 | `local` | разработчик (`--addon-dir`, профиль с `trust = local`) | `Standard` (можно `Trusted` флагом `--addon-trusted`) | да (хеш/`consent`) | объявленные + unchecked | dev-команды (`reload`) разрешены |
-| `untrusted` | локальный чужой аддон/из zip без подписи | `Strict` | нет (только Wasm, если взят Q4) | только из белого списка | максимальные ограничения |
+| `untrusted` | локальный чужой аддон/из zip без подписи | `Strict` | нет (Wasm исключён, Q4; только Lua `Strict`) | только из белого списка | максимальные ограничения |
 
 - `trust` **никогда не берётся из манифеста** (как в gw-site): его назначает `gwe-addon`/профиль/
   лаунчер. Отображается в `addon_list`, `addons_report.json`.
@@ -2168,9 +2163,8 @@ impl Plugin for MyPlugin {
 |---|---|---|
 | `gwe-registry` | `Owner`, `Order`, `Registry<K,T>`, `RegistryHub`, `ListRegistry`, `ProviderSlot`, `PatchOp`/`PatchLayer`/`AtomTrace`, `EventBus` (типизированные/именованные события, схемы), `HookPoint`/`HookRegistry`, `ScopeHandle`; без доменных зависимостей | `gwe-core` (+ `parking_lot`/`rustc-hash` при необходимости; сейчас зависимости минимальны) |
 | `gwe-addon` | `AddonId`, манифест `addon.toml` (парсер + JSON-schema + валидатор), discovery, профиль/`addon.lock`, semver-резолвер, `AddonHost` (фазы, `AddonScope`, откат, реестры VFS-слоёв, отчёты), менеджер плагинов (через `gwe-plugin`) и Lua-частей (через `gwe-lua-api`), команды консоли | `gwe-core`, `gwe-registry`, `gwe-assets` (Vfs), `gwe-script` (контракт), `gwe-save` (секции), опц. `gwe-plugin`/`gwe-lua-api` за фичами/через трейты `AddonPartHost` (чтобы не было циклов: `gwe-addon` не зависит от `gwe-lua-api`, а получает `ScriptPartHost`/`PluginPartHost` трейты) |
-| `gwe-plugin` | загрузка нативных библиотек (`libloading`), теневые копии/хеши, `GweEngineApi` диспетчер (таблица функций → вызовы `gwe-registry`/доменных сервисов через `HostServices` трейт), `PluginBackend` (`Native` | опц. `Wasm`), падение/выгрузка | `gwe-core`, `gwe-registry`, `gwe-addon` (id/манифест) или только `gwe-registry`+`gwe-core` (передать конфиг) |
+| `gwe-plugin` | загрузка нативных библиотек (`libloading`), теневые копии/хеши, `GweEngineApi` диспетчер (таблица функций → вызовы `gwe-registry`/доменных сервисов через `HostServices` трейт), `PluginBackend` (`NativeLibrary`; Wasm исключён Q4), падение/выгрузка | `gwe-core`, `gwe-registry`, `gwe-addon` (id/манифест) или только `gwe-registry`+`gwe-core` (передать конфиг) |
 | `gwe-plugin-sdk` | независимый SDK (типы ABI, макросы, `Plugin` trait, `Ctx`, `EventView`, `SaveWriter/Reader`, генератор C-заголовка/доков), без зависимости от движка | `gwe-core`? нет — свой минимум (чистый Rust; `serde` не обязателен) |
-| `gwe-plugin-wasm` (опц., Q4) | backend Wasm (wasmtime/wasmi), тот же `PluginBackend` | `gwe-plugin`, `wasmtime` (feature) |
 | `gwe-compat` (опц., API-6) | адаптер `addons.*`/`RegisterScriptCallback`/`utils` поверх `gwe.*` | `gwe-lua-api`, `gwe-registry`, `gwe-addon` |
 | `gwe-addon-cli` (бинарь в `gwe-tools`) | `gwe-addon` CLI (§10.1) | `gwe-addon`, `gwe-plugin-sdk` |
 
@@ -2210,7 +2204,6 @@ gwe-core
 gwe-registry + gwe-assets + gwe-save + gwe-script + gwe-core
   └─ gwe-addon                          (манифест/профиль/resolve/AddonHost/AddonScope/отчёты)
         ├─ gwe-plugin                   (+ libloading; без зависимости от доменных крейтов)
-        │     └─ gwe-plugin-wasm (опц.)
         └─ (трейты ScriptPartHost/PluginPartHost) ◄── реализуются в gwe-lua-api / gwe-plugin
 gwe-plugin-sdk                          (без внутренних зависимостей; генератор ABI/доков)
 доменные крейты (gwe-configs, gwe-classes, gwe-items, gwe-dialogs, gwe-ai, gwe-alife,
@@ -2242,7 +2235,7 @@ API-6; API-5 (сеть) может идти после 23, API-4 — парал�
 | **API-3. События, хуки, жизненный цикл + Lua API аддонов** | `AddonHost` фазы (§5.1), `AddonScope`/откат; `EventBus`/`HookRegistry` подключены к подсистемам (типизированные события + именованные с схемой; хук-точки в горячих местах §5.3); `ScriptPartHost` → `gwe-lua-api`: модульная модель (`require`, `_ENV`, namespace, `[lua] entry`, `on_load/...`), модули `gwe.addon/registry/hooks/events/fs/cfg/timer/rng/storage/prof/cons/settings` (§6.3), sandbox/capabilities/лимиты (per-tick/память), `addon_reload`/`addon_enable/disable` (L2/L3), `plugin_reload` (заглушка до API-4), `--addon-strict/--addon-debug/--addon-trust`, команды `event_list/hook_list/data_list/timer_list/addon_perf`; `samples/mods` → пакеты (lua-примеры) | Lua-аддон из манифеста регистрирует реестры/события/хуки/команды/опции, сохраняет состояние, перезагружается и выгружается без утечек scope; ошибка в `on_load` откатывает регистрации; `--addon-strict` ловит конфликты; без аддонов — те же замеры; адаптер `addons.*` — начальная часть (опц., после основной) | unit/integration: Lua API (каждый модуль), reload/rollback ×20, protected callbacks, sandbox/лимиты, per-tick бюджет; example-аддон | самый большой по объёму этап (Lua-модули + интеграция); риск несовместимых решений в `EventBus`/`Registry` — закрыт API-0; Q5/Q6 |
 | **API-4. Нативный ABI + SDK** | `gwe-plugin` (libloading, теневые копии, хеш/consent/trust, версии/`GwePluginDesc`, `GweEngineApi` диспетчер, падение/выгрузка/перезапуск); `gwe-plugin-sdk` (C-заголовок, `Plugin`, `Ctx`, события/хуки/реестры/VFS/cvar/таймеры/RNG/сейв/сеть-заглушка, примеры); интеграция в `AddonHost` (`[plugin]`, `plugin_reload`, `addon_list`); контрактные тесты ABI; сборка примера на Windows/Linux/macOS (доки + CMake-шаблон `gwe_add_plugin`-аналог / cargo-шаблон) | нативный плагин-фикстура грузится, регистрирует событие/хук/реестр/секцию сейва, вызывается из Lua (`gwe.addon.call`), выгружается без утечек; падение (паника/abort-фикстура) помечает `crashed`, снимает scope, выгружается; несовпадение версии/мажора/`reserved`/хеша — отказ с точной причиной; C-плагин (не Rust) собирается по заголовку и работает | ABI layout (C static_assert + Rust `offset_of`), versioning (старый/новый заголовок), sandbox capabilities, crash/reload ×10, taints, perf (хук ≤ 20 нс) | `unsafe`/FFI: держать в `gwe-plugin`/SDK; кроссплатформенные тесты (Linux/macOS) требуют CI; на Unix падение плагина = процесс (документировать); Q4 |
 | **API-5. Сейвы + сеть + детерминизм** | `SaveSectionRegistry` + миграции + `gwe.save.section` + правила missing/new/version; интеграция `LuaSave` (44A/44D/44E) в `gwe-app`/`gwe-headless` (если 44 ещё не подключён — сделать здесь); `Owner`-метки объектов/`skipped`; `RngStreamRegistry` + сохранение потоков; `ContentManifest`/`content_hash` в handshake + `AddonMessage` (protocol v5) + `gwe.net.*` расширения; MP-политики (required/optional, hot reload запрет); детерминизм-тесты/`--determinism-check` | сейв с аддоном сохраняет/восстанавливает секции (версии/миграции), без аддона — предупреждение и пропуск без порчи остального; новый аддон — дефолт; MP: клиент без required-аддона/с другим хешем отклонён, optional работают, аддон-сообщения валидируются, client→server authoritative запрещён; двойной прогон с RNG-аддоном даёт одинаковый снапшот | unit: миграции/лимиты/детерминизм RNG; integration: save roundtrip с фикстурами, fuzz контейнера/секций; memory-net MP-сценарии (mismatch/optional/authority/message), 2-узловой кооп-прогон | зависит от волны 23 (`gwe-sim`/`gwe-net-session` в процессе выноса) и 44A/44D/44E — согласовать порядок (Q10); protocol bump v5 координировать с 23; Q6/Q7 |
-| **API-6. Экосистема, инструменты, перф, аудит** | `gwe-addon` CLI полностью (§10.1: new/validate/lint/resolve/graph/pack/hash/catalog export/doc/check/sim), `gwe-compat` (`addons.*` адаптер) + тесты по сценариям gw-site, опц. `gwe-plugin-wasm`, рендер-пассы/пост-эффекты/доп. хуки, SDK-интеграция (`gwe-sdk`: инструменты/панели аддонов через `gwe.ui`-режим SDK), каталог-адаптер, генерация доков + `--check` в CI, шаблоны/примеры/доки RU+EN, перф-профиль `addon_perf`, аудит безопасности/лимитов/утечек (`AddonScope` stress, fuzz-джобы) | `gwe-addon validate/lint/pack/resolve` работают на фикстурах и на импортированном аддоне GW; адаптер `addons.*` проходит согласованный набор сценариев (документированный список поддержанного); перф-числа §9.4 в норме; `docs/addons.md`/`docs/plugins.md`/`lua_api` RU+EN актуальны (`--check` зелёный) | CLI-тесты (snapshot JSON), compat-сценарии, fuzz-джобы, бенчи, доки-чек | адаптер `addons.*` — по объёму отдельная под-задача/решение Q8; Wasm — по Q4; пассы/пост-эффекты — можно отложить |
+| **API-6. Экосистема, инструменты, перф, аудит** | `gwe-addon` CLI полностью (§10.1: new/validate/lint/resolve/graph/pack/hash/catalog export/doc/check/sim), `gwe-compat` (`addons.*` адаптер) + тесты по сценариям gw-site, рендер-пассы/пост-эффекты/доп. хуки, SDK-интеграция (`gwe-sdk`: инструменты/панели аддонов через `gwe.ui`-режим SDK), каталог-адаптер, генерация доков + `--check` в CI, шаблоны/примеры/доки RU+EN, перф-профиль `addon_perf`, аудит безопасности/лимитов/утечек (`AddonScope` stress, fuzz-джобы) | `gwe-addon validate/lint/pack/resolve` работают на фикстурах и на импортированном аддоне GW; адаптер `addons.*` проходит согласованный набор сценариев (документированный список поддержанного); перф-числа §9.4 в норме; `docs/addons.md`/`docs/plugins.md`/`lua_api` RU+EN актуальны (`--check` зелёный) | CLI-тесты (snapshot JSON), compat-сценарии, fuzz-джобы, бенчи, доки-чек | адаптер `addons.*` — по объёму отдельная под-задача/решение Q8; Wasm — по Q4; пассы/пост-эффекты — можно отложить |
 
 ### 11.3. Что чем не является (уточнение объёма)
 
@@ -2280,7 +2273,7 @@ API-6; API-5 (сеть) может идти после 23, API-4 — парал�
 | API-3 | 8 000–12 000 (Lua-модули, фазы, событие/хуки, sandbox) | 200–300 | 2–3 волны |
 | API-4 | 5 000–7 000 (`gwe-plugin` + SDK + C-заголовок/примеры) | 80–120 | 1.5–2 волны |
 | API-5 | 3 000–5 000 (секции/миграции, RNG, manifest/net) | 80–120 | 1–1.5 волны (с 23/44) |
-| API-6 | 4 000–8 000 (CLI, compat-адаптер, доки, Wasm опц.) | 100–200 | 1.5–2 волны |
+| API-6 | 4 000–8 000 (CLI, compat-адаптер, доки) | 100–200 | 1.5–2 волны |
 | Итого | ~33 000–53 000 LOC | ~800–1 200 | ~10–14 волн/этапных спринтов |
 
 (Числа — ориентир планирования; уточнять после API-0. Не включают возможный Wasm-бэкенд и
@@ -2288,7 +2281,24 @@ API-6; API-5 (сеть) может идти после 23, API-4 — парал�
 
 ---
 
-## 12. Открытые вопросы и решения к согласованию владельцем
+## 12. Решения владельца по открытым вопросам (Q1–Q12 утверждены)
+
+**Все вопросы Q1–Q12 закрыты владельцем.** Ниже — утверждённые решения; таблица рекомендаций
+сохранена для истории (колонка «Рекомендация» = что было предложено, совпадает с решением).
+
+**Утверждено владельцем:**
+1. **Q1 — формат манифеста:** TOML, `addon.toml`.
+2. **Q2 — раскладка и совместимость:** (a) `content/` + `patches/` + `scripts/` + `native/` + `loc/` + конвертер `import-xray`.
+3. **Q3 — приоритет/порядок:** (a) единый: выше в списке = выше и в файлах, и в реестрах.
+4. **Q4 — нативный ABI vs Wasm:** только нативный C ABI v1; Wasm исключён (§7.7).
+5. **Q5 — модель скриптов/песочница:** (a) LuaJIT основной, `Standard` по умолчанию, `Strict` для `untrusted`.
+6. **Q6 — сейвы при отсутствующем/изменённом аддоне:** (b) как поведение по умолчанию — сохранять неизвестные секции, пока аддон не появится; `--save-strict` → отказ.
+7. **Q7 — контейнер сохранений:** (a) без ломки формата `GWESAVE\0` v1; метаданные аддонов — секцией `engine.addons`.
+8. **Q8 — слой совместимости `addons.*`:** (b) отдельный опциональный встроенный аддон, этап API-6; список поддержанного документируется явно.
+9. **Q9 — дефолтные лимиты/бюджеты:** принять §9.3 как стартовые; уточнить замерами на API-3/API-5.
+10. **Q10 — порядок относительно 23/44/SDK 31:** (a) API-0…API-4 параллельно волне 23; API-5 после 23/44.
+11. **Q11 — права/лицензия и подписи:** (a) пока без подписи, trust локально, `[integrity]` — задел в манифесте.
+12. **Q12 — UI-инструменты аддонов:** (a) в релизе только `gwe.ui`-панели, ImGui — в SDK-сборке (план 31).
 
 | # | Вопрос | Варианты | Рекомендация | Что блокирует |
 |---|---|---|---|---|
