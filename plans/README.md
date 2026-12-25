@@ -70,6 +70,17 @@
 | [41-level-details.md](41-level-details.md) | План: `level.details` — формат (49 моделей, 90 601 слот, `build_details.dds`), дизеринг/инстансинг, рендер травы (новый WGSL-модуль, `--details/--detail-radius/--detail-density`), бюджет и приёмка |
 | [42-external-shaders.md](42-external-shaders.md) | План: внешние шейдеры — WGSL в файлах ресурсов игры (`gamedata/shaders/gwe/`, канонические в репо `shaders/gwe/`, синк/оверрайды), минимальный препроцессор (`#include`, `#if hdr`), кэш компиляции (SPIR-V naga + Vulkan PipelineCache в `appdata/shaders_cache/gwe/`) |
 | [43-perf-churn.md](43-perf-churn.md) | План: перф-чистка — per-frame аллокации `Renderer::frame`, кэш `TextureView`, кольцо `samples_ms`, seq-скиннинг ≤128 NPC, reuse `PortalCuller`, `TransientPool` eviction, Rapier log, `--fps-cap`/`Fifo`, эталонные замеры и приёмка |
+| [44-full-saves-lua-hooks.md](44-full-saves-lua-hooks.md) | План (проект): полноценные сейвы мира (окно+headless, все подсистемы, слоты/автосейв/меню, контейнер `GWESAVE`), Lua-хуки `gwe.save.on_save/on_load`, побайтовые writer/reader (`r_u8`…`r_string`), сериализация чистых Lua-таблиц, лимиты/ошибки, этапы 44A–44E |
+
+## Очередь работ (по состоянию 2026-12-25)
+
+1. **Волна 22 — репликация/предсказание** (`plans/25-network-mp.md`): 22A реестр объектов + `SnapshotDelta`/interest-set, 22B игроки: `InputCommand`, серверный `PlayerController`, `PlayerPredictor`/реконсиляция/интерполяция, отображение чужих NPC/игроков, 22C интенты/события/урон/предметы и Lua API `gwe.net.*` + `mp_demo` + HUD-индикатор сети.
+2. **Волна 23 — dedicated/масштаб/кооп** (`plans/25-network-mp.md`): 23A `gwe-headless --dedicated` (+`--save/--load`), 23B interest/трафик/бенч 8–16 клиентов, 23C кооп-сценарий на factory, реконнект, LAN-обнаружение.
+3. **План 44 — полноценные сейвы + Lua-хуки** (44A–44E, см. выше; по запросу владельца — после сети либо параллельно, файлы `gwe-app` пересекаются).
+4. **План 39 — cutaway-окклюзия** (cvar + лучи от выделенных объектов, скрытие перекрытий в forward/deferred; сейчас команда `cutaway` — заглушка).
+5. **План 31 — SDK/редакторы** (`gwe-sdk`, ImGui-оверлей, Level Editor, SDK-0…SDK-6 — большой блок).
+6. **План 38 §2 — остатки погоды v2**: переходы `environment.ltx`/`dynamic_weather_sections.ltx`, высотный туман/`env_ambient.particles`, мокрые поверхности, 2-й слой дождя/брызги; перезагрузка кубокарты неба/облаков при часовом цикле.
+7. **Точечные долги/оптимизации**: alpha-test тени скиннинга NPC; пересоздание целей рендера при смене `r_resolution` на лету (сейчас только swapchain-масштаб); GPU-инстансинг деревьев; рефакторинг переросших файлов (`renderer.rs` ~10.8k, `main.rs` ~5.9k, `sim.rs` ~5.5k — см. `docs/architecture.md` §12); ревью/чистка; история git (80.9 МБ blob) — только после согласия владельца.
 
 Связанные документы воркспейса (вне репозитория `gwe`): `plans/optimization_mt/`,
 `plans/oxr_nvrhi_review/`, `plans/opengl/`, `plans/world_simulation/`.
