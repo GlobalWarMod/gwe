@@ -1,0 +1,12 @@
+[package]
+name = "gwe-viewmodel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = "0.34"
+
+[dev-dependencies]
+gwe-anim = { path = "../gwe-anim" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }

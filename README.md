@@ -14,8 +14,8 @@
 9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
-В репозитории **44 крейта**, 36 канонических WGSL-шейдеров, 101 cvar, 69 классов `CSE_*`;
-`#[test]`-функций в исходниках — 2083; полный `cargo test --workspace` зелёный (**2093 passed,
+В репозитории **45 крейтов**, 36 канонических WGSL-шейдеров, 101 cvar, 69 классов `CSE_*`;
+`#[test]`-функций в исходниках — 2136; полный `cargo test --workspace` зелёный (**2147 passed,
 0 failed, 7 ignored**; см. `docs/changelog.md`).
 
 ## 1. Цель и рамочные решения
@@ -72,7 +72,7 @@ NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 
 
 ```text
 gwe/
-├─ crates/        44 крейта (workspace)
+├─ crates/        45 крейтов (workspace)
 ├─ docs/          документация движка (индекс — docs/README.md)
 ├─ plans/         планы, спеки, отчёты волн (plans/README.md)
 ├─ shaders/gwe/   36 канонических WGSL-шейдеров (копируются в <root>/gamedata/shaders/gwe/)

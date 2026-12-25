@@ -45,6 +45,7 @@ members = [
     "crates/gwe-registry",
     "crates/gwe-addon",
     "crates/gwe-plugin-sdk",
+    "crates/gwe-viewmodel",
 ]
 
 [workspace.package]

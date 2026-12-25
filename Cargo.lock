@@ -1740,6 +1740,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gwe-viewmodel"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "gwe-anim",
+ "gwe-assets-xray",
+]
+
+[[package]]
 name = "gwe-world"
 version = "0.1.0"
 dependencies = [

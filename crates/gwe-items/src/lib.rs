@@ -38,6 +38,7 @@ mod spawn_items;
 mod trade;
 mod upgrades;
 
+pub mod attachment;
 pub mod entry_registry;
 pub use entry_registry::{item_value, weapon_value, ItemRegistries};
 
