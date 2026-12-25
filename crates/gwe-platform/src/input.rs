@@ -281,6 +281,18 @@ pub enum InputEvent {
     /// Key pressed/released. `key` is a layout-independent physical key;
     /// `repeat` is `true` for auto-repeat presses (`pressed == true`).
     Key { key: Key, pressed: bool, repeat: bool },
+    /// Modifier key state changed (Shift / Ctrl / Alt / Super). Emitted by
+    /// adapters that track the OS modifier state (winit
+    /// `WindowEvent::ModifiersChanged`), always *before* the key press that
+    /// follows the change, so listeners can e.g. tell Shift+Backquote from a
+    /// plain Backquote. Purely additive: listeners that do not care ignore
+    /// it, and it is never required for key bindings (which use [`Key`]).
+    ModifiersChanged {
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        super_key: bool,
+    },
     MouseButton { button: MouseButton, pressed: bool },
     /// Text produced by the key press, in the active keyboard layout
     /// (layout-dependent characters, e.g. `"a"`, `"я"`, `" "`).

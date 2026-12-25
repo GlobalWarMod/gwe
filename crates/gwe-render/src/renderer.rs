@@ -19,6 +19,7 @@ use gwe_rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
 
+use crate::frame_bits::ActiveMask;
 use crate::framegraph::{
     AttachmentLoad, FrameGraph, PassAttachment, PassNode, PassStore, ResourceKind, TransientPool,
 };
@@ -674,6 +675,10 @@ struct SkinnedGpu {
     /// one flat `f32` staging buffer per byte-level GPU buffer.
     batch_instances_staging: Vec<f32>,
     batch_palettes_staging: Vec<f32>,
+    /// Reused staging bytes of one per-instance palette
+    /// (`set_skinned_instances`): cleared and refilled per instance, so the
+    /// per-instance upload path does not allocate a palette buffer per call.
+    palette_scratch: Vec<u8>,
 }
 
 /// One uploaded UI texture kept alive alongside its group 0 bind group.
@@ -810,10 +815,10 @@ struct ShadowGpu {
 }
 
 struct ViewEncoded {
-    #[allow(dead_code)]
+    /// Index of the view in `Renderer::views` (the frame report reads the
+    /// view name from there; no per-frame `String` clone here).
     view_index: usize,
     id: ViewId,
-    name: String,
     commands: gwe_rhi::FinishedCommands,
     build_ms: f64,
     encode_ms: f64,
@@ -1147,8 +1152,10 @@ pub struct Renderer {
     /// Mark base of the present blit pass.
     present_mark_base: u32,
     /// Active-view masks of the frames awaiting their GPU marks (one per
-    /// in-flight timestamp frame; `gpu_lag` frames of delay).
-    gpu_masks: VecDeque<Vec<bool>>,
+    /// in-flight timestamp frame; `gpu_lag` frames of delay). A fixed-size
+    /// bitset (`ActiveMask`) instead of a `Vec<bool>`: no per-frame heap
+    /// allocation.
+    gpu_masks: VecDeque<ActiveMask>,
     /// Frames between `resolve_gpu_timers` and the marks we get back.
     gpu_lag: usize,
     /// Draw calls recorded in the previous frame; used by the adaptive
@@ -1157,6 +1164,20 @@ pub struct Renderer {
     /// Per-pass GPU durations (ms) of the last harvested timestamped frame
     /// (`Renderer::last_gpu_passes`), empty while GPU timings are off.
     last_gpu_passes: Vec<(&'static str, f32)>,
+    /// Reused per-frame scratch: indices of the views due this frame
+    /// (`Renderer::frame` takes it out and puts it back, keeping the
+    /// capacity, so a steady frame does not allocate).
+    scratch_active: Vec<usize>,
+    /// Reused per-frame scratch: encode results of the due views.
+    scratch_results: Vec<Result<ViewEncoded, RhiError>>,
+    /// Cached present-blit graph (`primary -> swapchain`), built once and
+    /// re-pointed at the acquired swapchain view every frame; rebuilt only
+    /// when the surface format changes.
+    present_fg: Option<FrameGraph<ViewPass>>,
+    /// Imported resource id of the cached present graph.
+    present_dst: crate::framegraph::ResourceId,
+    /// Surface format the cached present graph was built for.
+    present_format: Option<Format>,
 }
 
 fn px_rect_ndc(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32) -> [f32; 4] {
@@ -3313,6 +3334,11 @@ impl Renderer {
             present_mark_base,
             gpu_masks: VecDeque::new(),
             gpu_lag,
+            scratch_active: Vec::new(),
+            scratch_results: Vec::new(),
+            present_fg: None,
+            present_dst: crate::framegraph::ResourceId(0),
+            present_format: None,
         };
         me.rebuild_gpu_slots();
         me.last_pipeline_cache_save = std::time::Instant::now();
@@ -4138,6 +4164,7 @@ impl Renderer {
             batch_instances_count: 0,
             batch_instances_staging: Vec::new(),
             batch_palettes_staging: Vec::new(),
+            palette_scratch: Vec::new(),
         });
         Ok(stats)
     }
@@ -4217,8 +4244,12 @@ impl Renderer {
             skinned.instance_bind_groups = instance_bind_groups;
         }
 
-        // Upload the per-instance transforms and skinning palettes.
-        let mut palette_scratch: Vec<u8> = Vec::with_capacity(palette_bytes as usize);
+        // Upload the per-instance transforms and skinning palettes. The
+        // palette staging buffer lives on the skinned state and is reused
+        // (no per-call allocation).
+        let palette_scratch = &mut skinned.palette_scratch;
+        palette_scratch.clear();
+        palette_scratch.reserve(palette_bytes as usize);
         for (i, inst) in instances.iter().enumerate() {
             let mut uniform = [0u8; SKIN_INSTANCE_UNIFORM_BYTES as usize];
             let model = inst.model.to_cols_array();
@@ -4243,7 +4274,7 @@ impl Renderer {
                 }
             }
             self.device
-                .write_buffer(&skinned.palettes[i], 0, &palette_scratch);
+                .write_buffer(&skinned.palettes[i], 0, palette_scratch.as_slice());
         }
         Ok(())
     }
@@ -6196,13 +6227,16 @@ impl Renderer {
         // `high` water: rebuild its bind groups (mode / deferred / sky
         // changes) before any view is encoded; no-op on steady frames.
         self.ensure_water_high_ready()?;
-        let active: Vec<usize> = self
-            .views
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_due(frame_index))
-            .map(|(i, _)| i)
-            .collect();
+        // Reused active-view scratch: `take` leaves an empty Vec in the field
+        // so `self` can be borrowed immutably by `encode_view` below; the
+        // buffer is put back (with its capacity) before this function returns.
+        let mut active = std::mem::take(&mut self.scratch_active);
+        active.clear();
+        for (i, v) in self.views.iter().enumerate() {
+            if v.is_due(frame_index) {
+                active.push(i);
+            }
+        }
 
         // Parallel CPU encoding: one FrameGraph + CommandEncoder per view.
         // The dedicated pool is sized to the view count, so at most N views
@@ -6213,38 +6247,50 @@ impl Renderer {
         // hundred draw calls) stay sequential; from ~700 draw calls on the
         // views are encoded concurrently on the dedicated pool.
         const PARALLEL_ENCODE_MIN_DRAW_CALLS: u32 = 700;
-        let results: Vec<Result<ViewEncoded, RhiError>> =
-            if self.parallel_encode
-                && active.len() > 1
-                && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
-            {
-                use rayon::prelude::*;
-                let me: &Renderer = self;
-                let run = || -> Vec<Result<ViewEncoded, RhiError>> {
-                    active
-                        .par_iter()
-                        .map(|&vi| me.encode_view(vi))
-                        .collect()
-                };
-                match &self.encode_pool {
-                    Some(pool) => pool.install(run),
-                    None => run(),
-                }
-            } else {
-                active.iter().map(|&vi| self.encode_view(vi)).collect()
+        // Reused results buffer (`clear()` keeps the capacity): a steady frame
+        // allocates nothing for the per-view encode results.
+        let mut results = std::mem::take(&mut self.scratch_results);
+        results.clear();
+        if self.parallel_encode
+            && active.len() > 1
+            && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
+        {
+            use rayon::prelude::*;
+            let me: &Renderer = self;
+            let mut run = || {
+                active
+                    .par_iter()
+                    .map(|&vi| me.encode_view(vi))
+                    .collect_into_vec(&mut results);
             };
+            match &self.encode_pool {
+                Some(pool) => pool.install(run),
+                None => run(),
+            }
+        } else {
+            for &vi in &active {
+                results.push(self.encode_view(vi));
+            }
+        }
 
         let mut commands = Vec::with_capacity(results.len() + 1);
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
         let mut encode_cpu_ms = 0.0f64;
         let mut draw_calls: u32 = 0;
-        for result in results {
+        for result in results.drain(..) {
             let encoded = result?;
             encode_cpu_ms = encode_cpu_ms.max(encoded.encode_ms + encoded.build_ms);
             draw_calls = draw_calls.saturating_add(encoded.draw_calls);
+            // The view name comes from the renderer's view list (the encoded
+            // result carries only its index instead of cloning the name).
+            let name = self
+                .views
+                .get(encoded.view_index)
+                .map(|v| v.name.clone())
+                .unwrap_or_default();
             view_stats.push(ViewFrameStat {
                 id: encoded.id,
-                name: encoded.name.clone(),
+                name,
                 rendered: true,
                 build_ms: encoded.build_ms,
                 encode_ms: encoded.encode_ms,
@@ -6257,6 +6303,7 @@ impl Renderer {
             }
             commands.push(encoded.commands);
         }
+        self.scratch_results = results;
         self.last_draw_hint = draw_calls;
         // Shadow depth-pass counters of this frame (active views x cascades).
         self.shadow_last = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
@@ -6305,23 +6352,35 @@ impl Renderer {
 
         // Present blit: primary offscreen target -> swapchain frame.
         if let Some(frame) = surface_frame.as_ref() {
-            let mut present_fg: FrameGraph<ViewPass> = FrameGraph::new("present");
-            let dst = present_fg.import_texture(frame.view.clone());
-            let format = frame.format;
-            present_fg.add_pass(PassNode {
-                name: "present_blit".to_string(),
-                color: Some(PassAttachment {
-                    resource: dst,
-                    load: AttachmentLoad::ClearColor([0.0, 0.0, 0.0, 1.0]),
-                    store: PassStore::Store,
-                }),
-                extra_colors: Vec::new(),
-                depth: None,
-                depth_write: false,
-                reads: Vec::new(),
-                writes: vec![dst],
-                payload: ViewPass::Present { format },
-            });
+            // The present graph has a fixed one-pass shape: build it once and
+            // keep it cached, swapping only its imported texture for the
+            // acquired swapchain view every frame (no per-frame graph/pass
+            // allocation). A different surface format rebuilds it.
+            if self.present_fg.is_none() || self.present_format != Some(frame.format) {
+                let mut fg: FrameGraph<ViewPass> = FrameGraph::new("present");
+                let dst = fg.import_texture(frame.view.clone());
+                fg.add_pass(PassNode {
+                    name: "present_blit".to_string(),
+                    color: Some(PassAttachment {
+                        resource: dst,
+                        load: AttachmentLoad::ClearColor([0.0, 0.0, 0.0, 1.0]),
+                        store: PassStore::Store,
+                    }),
+                    extra_colors: Vec::new(),
+                    depth: None,
+                    depth_write: false,
+                    reads: Vec::new(),
+                    writes: vec![dst],
+                    payload: ViewPass::Present {
+                        format: frame.format,
+                    },
+                });
+                self.present_dst = dst;
+                self.present_format = Some(frame.format);
+                self.present_fg = Some(fg);
+            } else if let Some(fg) = self.present_fg.as_mut() {
+                fg.set_imported_view(self.present_dst, frame.view.clone());
+            }
             let p_start = Instant::now();
             let mut encoder = self.device.begin_encoder("present")?;
             let present_base = if self.gpu_timers.is_some() {
@@ -6329,7 +6388,13 @@ impl Renderer {
             } else {
                 None
             };
-            self.execute_graph(&present_fg, &mut *encoder, present_base)?;
+            // Take the cached graph out while `execute_graph(&self)` runs so
+            // the immutable renderer borrow and the graph field do not alias;
+            // put it back right after (rebuilt on the next frame on error).
+            let fg = self.present_fg.take().expect("present graph built above");
+            let result = self.execute_graph(&fg, &mut *encoder, present_base);
+            self.present_fg = Some(fg);
+            result?;
             let cmd = encoder.finish()?;
             commands.push(cmd);
             log::debug!("present encode {:.3} ms", p_start.elapsed().as_secs_f64() * 1000.0);
@@ -6367,15 +6432,17 @@ impl Renderer {
             };
             // Record this frame's mask: which views were rendered and whether
             // the present blit was encoded.
-            let mut this_mask = vec![false; self.views.len() + 1];
+            let mut this_mask = ActiveMask::new();
             for vi in &active {
-                this_mask[*vi] = true;
+                this_mask.set(*vi);
             }
-            this_mask[self.views.len()] = had_surface;
+            if had_surface {
+                this_mask.set(self.views.len());
+            }
             self.gpu_masks.push_back(this_mask);
             match mask {
                 Some(mask) if !marks.marks_ms.is_empty() => {
-                    self.collect_gpu_timings(&marks, &mask)
+                    self.collect_gpu_timings(&marks, mask)
                 }
                 _ => 0.0,
             }
@@ -6399,6 +6466,8 @@ impl Renderer {
         } else {
             0
         };
+        // Reuse the per-frame active list scratch next frame.
+        self.scratch_active = active;
         let report = FrameReport {
             frame_index,
             cpu_ms,
@@ -6524,11 +6593,11 @@ impl Renderer {
     /// in the frame the marks belong to (`mask`) and whose two marks span a
     /// non-zero duration. Returns the sum of the pass durations of that frame
     /// (ms).
-    fn collect_gpu_timings(&mut self, frame: &GpuTimingFrame, mask: &[bool]) -> f64 {
+    fn collect_gpu_timings(&mut self, frame: &GpuTimingFrame, mask: ActiveMask) -> f64 {
         let mut frame_ms = 0.0f64;
         self.last_gpu_passes.clear();
         for (slot, acc) in self.gpu_slots.iter().zip(self.gpu_acc.iter_mut()) {
-            if !mask.get(slot.mask_slot).copied().unwrap_or(false) {
+            if !mask.get(slot.mask_slot) {
                 continue;
             }
             let Some(ms) = frame.span_ms(slot.start_mark, slot.end_mark) else {
@@ -7085,7 +7154,6 @@ impl Renderer {
         Ok(ViewEncoded {
             view_index,
             id: view.id,
-            name: view.name.clone(),
             commands,
             build_ms,
             encode_ms,
@@ -9081,6 +9149,7 @@ mod tests {
             cache: true,
             cache_clear: false,
             sync: true,
+            force_sync: false,
         };
         crate::shader_files::init_shader_files(Some(&root), &opts).unwrap();
         let config = || RendererConfig {

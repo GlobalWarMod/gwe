@@ -128,6 +128,20 @@ impl<P> FrameGraph<P> {
         self.resources[id.0 as usize].imported_view.as_ref()
     }
 
+    /// Replaces the texture behind an imported resource in place (same
+    /// `ResourceId`): used to point a cached single-import graph at the
+    /// swapchain image of the current frame without rebuilding the graph.
+    pub fn set_imported_view(&mut self, id: ResourceId, view: TextureView) -> bool {
+        let Some(entry) = self.resources.get_mut(id.0 as usize) else {
+            return false;
+        };
+        if entry.kind != ResourceKind::Imported {
+            return false;
+        }
+        entry.imported_view = Some(view);
+        true
+    }
+
     pub fn resource_count(&self) -> usize {
         self.resources.len()
     }
@@ -255,19 +269,109 @@ impl<P> FrameGraph<P> {
 // Transient texture pool
 // ---------------------------------------------------------------------------
 
+/// Default cap on the number of recycled textures kept by a [`TransientPool`].
+pub const POOL_MAX_TEXTURES: usize = 16;
+/// Default cap on the GPU bytes of the recycled textures kept by a
+/// [`TransientPool`] (256 MiB out of the typical `Rgba16Float` targets).
+pub const POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 struct PooledTexture {
     texture: TextureResource,
+    /// Monotonic release stamp: the least recently released entry is evicted
+    /// first once the limits are exceeded.
+    stamp: u64,
+    /// GPU bytes of the texture (`width * height * bytes_per_pixel`).
+    bytes: u64,
+}
+
+fn texture_bytes(texture: &TextureResource) -> u64 {
+    texture.width() as u64
+        * texture.height() as u64
+        * texture.format().bytes_per_pixel() as u64
+}
+
+struct PoolState {
+    entries: Vec<PooledTexture>,
+    clock: u64,
+    total_bytes: u64,
+    evicted: u64,
+    max_textures: usize,
+    max_bytes: u64,
+}
+
+impl PoolState {
+    fn new(max_textures: usize, max_bytes: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            clock: 0,
+            total_bytes: 0,
+            evicted: 0,
+            max_textures,
+            max_bytes,
+        }
+    }
+
+    /// Drops the least recently released textures until both the count and
+    /// the byte budget fit the limits again. An entry larger than the whole
+    /// byte budget evicts itself.
+    fn evict(&mut self) {
+        while self.entries.len() > self.max_textures || self.total_bytes > self.max_bytes {
+            let Some((idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.stamp)
+            else {
+                break;
+            };
+            let removed = self.entries.swap_remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            self.evicted += 1;
+        }
+    }
 }
 
 /// Recycles transient render targets across views/frames (thread-safe).
-#[derive(Default)]
+///
+/// The pool is bounded: releasing a texture records it as the most recent
+/// entry and evicts the least recently released textures until both the count
+/// and the byte limits fit ([`POOL_MAX_TEXTURES`] / [`POOL_MAX_BYTES`]). This
+/// keeps the VRAM high-water mark flat when the transient sizes change
+/// (resolution / view target / shadow toggles).
 pub struct TransientPool {
-    inner: Mutex<Vec<PooledTexture>>,
+    inner: Mutex<PoolState>,
+}
+
+impl Default for TransientPool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TransientPool {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(POOL_MAX_TEXTURES, POOL_MAX_BYTES)
+    }
+
+    /// Pool with explicit limits (evicted lazily on release).
+    pub fn with_limits(max_textures: usize, max_bytes: u64) -> Self {
+        Self {
+            inner: Mutex::new(PoolState::new(max_textures, max_bytes)),
+        }
+    }
+
+    /// Changes the limits and evicts immediately when the pool is over them.
+    pub fn set_limits(&self, max_textures: usize, max_bytes: u64) {
+        let mut st = self.inner.lock().unwrap();
+        st.max_textures = max_textures;
+        st.max_bytes = max_bytes;
+        st.evict();
+    }
+
+    /// `(max_textures, max_bytes)` of this pool.
+    pub fn limits(&self) -> (usize, u64) {
+        let st = self.inner.lock().unwrap();
+        (st.max_textures, st.max_bytes)
     }
 
     /// Returns a pooled texture matching the transient descriptor, or creates
@@ -305,23 +409,58 @@ impl TransientPool {
         device.create_texture(&desc)
     }
 
-    fn take_matching(&self, width: u32, height: u32, format: Format) -> Option<TextureResource> {
-        let mut pool = self.inner.lock().unwrap();
-        let pos = pool.iter().position(|p| {
-            p.texture.width() == width
-                && p.texture.height() == height
-                && p.texture.format() == format
-        })?;
-        Some(pool.swap_remove(pos).texture)
+    /// Takes the most recently released pooled texture of that descriptor.
+    pub fn take_matching(
+        &self,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Option<TextureResource> {
+        let mut st = self.inner.lock().unwrap();
+        let idx = st
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.texture.width() == width
+                    && p.texture.height() == height
+                    && p.texture.format() == format
+            })
+            .max_by_key(|(_, p)| p.stamp)
+            .map(|(i, _)| i)?;
+        let entry = st.entries.swap_remove(idx);
+        st.total_bytes = st.total_bytes.saturating_sub(entry.bytes);
+        Some(entry.texture)
     }
 
-    /// Returns a transient texture to the pool for reuse.
+    /// Returns a transient texture to the pool for reuse (the least recently
+    /// released textures are evicted when the limits are exceeded).
     pub fn release(&self, texture: TextureResource) {
-        self.inner.lock().unwrap().push(PooledTexture { texture });
+        let bytes = texture_bytes(&texture);
+        let mut st = self.inner.lock().unwrap();
+        st.clock = st.clock.wrapping_add(1);
+        let stamp = st.clock;
+        st.total_bytes = st.total_bytes.saturating_add(bytes);
+        st.entries.push(PooledTexture {
+            texture,
+            stamp,
+            bytes,
+        });
+        st.evict();
     }
 
     pub fn pooled_count(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().unwrap().entries.len()
+    }
+
+    /// GPU bytes of the textures currently held by the pool.
+    pub fn pooled_bytes(&self) -> u64 {
+        self.inner.lock().unwrap().total_bytes
+    }
+
+    /// Total number of textures evicted so far (diagnostics / tests).
+    pub fn evicted_count(&self) -> u64 {
+        self.inner.lock().unwrap().evicted
     }
 }
 #[cfg(test)]
@@ -607,13 +746,155 @@ mod tests {
         );
     }
 
+    fn dummy_texture(w: u32, h: u32, format: Format) -> TextureResource {
+        TextureResource::new(
+            rhi::Texture::new(0u32),
+            TextureView::new(0u32),
+            w,
+            h,
+            format,
+        )
+    }
+
     #[test]
     fn transient_pool_reuses_matching_textures() {
-        // Pool matching is keyed by texture metadata; verify the empty pool
-        // reports nothing and that release/acquire round-trip works with a
-        // dummy texture key using a fake device-less check is not possible, so
-        // only the empty-pool state is asserted here.
         let pool = TransientPool::new();
         assert_eq!(pool.pooled_count(), 0);
+        assert_eq!(pool.pooled_bytes(), 0);
+        assert_eq!(
+            pool.limits(),
+            (POOL_MAX_TEXTURES, POOL_MAX_BYTES)
+        );
+        // Release two distinct descriptors; acquire returns the matching one
+        // and leaves the other pooled.
+        pool.release(dummy_texture(64, 64, Format::Rgba8Unorm));
+        pool.release(dummy_texture(32, 16, Format::Rgba16Float));
+        assert_eq!(pool.pooled_count(), 2);
+        // 64*64*4 + 32*16*8 = 16384 + 4096 = 20480 bytes.
+        assert_eq!(pool.pooled_bytes(), 20480);
+        assert_eq!(pool.evicted_count(), 0);
+        let taken = pool
+            .take_matching(32, 16, Format::Rgba16Float)
+            .expect("matching texture pooled");
+        assert_eq!(taken.width(), 32);
+        assert_eq!(taken.height(), 16);
+        assert_eq!(taken.format(), Format::Rgba16Float);
+        assert_eq!(pool.pooled_count(), 1);
+        assert_eq!(pool.pooled_bytes(), 16384);
+        assert!(pool.take_matching(32, 16, Format::Rgba16Float).is_none());
+        assert!(pool.take_matching(64, 64, Format::Depth32Float).is_none());
+        assert!(pool.take_matching(64, 64, Format::Rgba8Unorm).is_some());
+        assert_eq!(pool.pooled_count(), 0);
+        assert_eq!(pool.pooled_bytes(), 0);
+    }
+
+    #[test]
+    fn transient_pool_evicts_least_recently_released_by_count() {
+        let pool = TransientPool::with_limits(2, u64::MAX);
+        pool.release(dummy_texture(8, 8, Format::Rgba8Unorm));
+        pool.release(dummy_texture(16, 8, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 2);
+        assert_eq!(pool.evicted_count(), 0);
+        // Third release: the oldest (8x8) is evicted, the newest two stay.
+        pool.release(dummy_texture(32, 8, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 2);
+        assert_eq!(pool.evicted_count(), 1);
+        assert!(pool.take_matching(8, 8, Format::Rgba8Unorm).is_none());
+        assert!(pool.take_matching(16, 8, Format::Rgba8Unorm).is_some());
+        assert!(pool.take_matching(32, 8, Format::Rgba8Unorm).is_some());
+
+        // A texture released again becomes the most recent: releasing a third
+        // one evicts the middle entry, not the re-released one.
+        let pool = TransientPool::with_limits(2, u64::MAX);
+        pool.release(dummy_texture(8, 8, Format::Rgba8Unorm));
+        pool.release(dummy_texture(16, 8, Format::Rgba8Unorm));
+        let again = pool.take_matching(8, 8, Format::Rgba8Unorm).unwrap();
+        pool.release(again); // 8x8 is now the newest entry
+        pool.release(dummy_texture(32, 8, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 2);
+        assert!(pool.take_matching(16, 8, Format::Rgba8Unorm).is_none());
+        assert!(pool.take_matching(32, 8, Format::Rgba8Unorm).is_some());
+        assert!(pool.take_matching(8, 8, Format::Rgba8Unorm).is_some());
+    }
+
+    #[test]
+    fn transient_pool_evicts_by_byte_budget() {
+        // Each descriptor below is 256 bytes (Rgba8Unorm): 8x8, 16x4, 32x2.
+        // A 600-byte budget keeps two of them.
+        let pool = TransientPool::with_limits(usize::MAX, 600);
+        pool.release(dummy_texture(8, 8, Format::Rgba8Unorm));
+        pool.release(dummy_texture(16, 4, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 2);
+        assert_eq!(pool.pooled_bytes(), 512);
+        assert_eq!(pool.evicted_count(), 0);
+        // Third release: 768 > 600 -> the oldest (8x8) is evicted, 512 stays.
+        pool.release(dummy_texture(32, 2, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 2);
+        assert_eq!(pool.pooled_bytes(), 512);
+        assert!(pool.pooled_bytes() <= 600);
+        assert_eq!(pool.evicted_count(), 1);
+        assert!(pool.take_matching(8, 8, Format::Rgba8Unorm).is_none());
+        assert!(pool.take_matching(16, 4, Format::Rgba8Unorm).is_some());
+        assert!(pool.take_matching(32, 2, Format::Rgba8Unorm).is_some());
+
+        // A single texture larger than the whole budget evicts itself.
+        let tight = TransientPool::with_limits(usize::MAX, 200);
+        tight.release(dummy_texture(8, 8, Format::Rgba8Unorm)); // 256 bytes
+        assert_eq!(tight.pooled_count(), 0);
+        assert_eq!(tight.pooled_bytes(), 0);
+        assert_eq!(tight.evicted_count(), 1);
+        // Zero limits keep nothing pooled at all.
+        let zero = TransientPool::with_limits(0, 0);
+        zero.release(dummy_texture(8, 8, Format::Rgba8Unorm));
+        assert_eq!(zero.pooled_count(), 0);
+        assert_eq!(zero.evicted_count(), 1);
+    }
+
+    #[test]
+    fn transient_pool_set_limits_evicts_immediately() {
+        // Four distinct descriptors of 256 bytes each (8x8, 16x4, 32x2, 64x1).
+        let pool = TransientPool::with_limits(8, u64::MAX);
+        for (w, h) in [(8u32, 8u32), (16, 4), (32, 2), (64, 1)] {
+            pool.release(dummy_texture(w, h, Format::Rgba8Unorm));
+        }
+        assert_eq!(pool.pooled_count(), 4);
+        assert_eq!(pool.pooled_bytes(), 4 * 256);
+        pool.set_limits(2, 300);
+        assert_eq!(pool.limits(), (2, 300));
+        // 256 bytes each: one fits the 300-byte budget; the newest stays.
+        assert_eq!(pool.pooled_count(), 1);
+        assert!(pool.pooled_bytes() <= 300);
+        assert_eq!(pool.evicted_count(), 3);
+        assert!(pool.take_matching(64, 1, Format::Rgba8Unorm).is_some());
+        pool.set_limits(8, u64::MAX);
+        pool.release(dummy_texture(8, 8, Format::Rgba8Unorm));
+        assert_eq!(pool.pooled_count(), 1);
+    }
+
+    #[test]
+    fn set_imported_view_swaps_the_cached_present_texture() {
+        let mut fg: FrameGraph<u32> = FrameGraph::new("present");
+        let dst = fg.import_texture(TextureView::new(1u32));
+        fg.add_pass(PassNode {
+            name: "present_blit".to_string(),
+            color: Some(attachment(dst, AttachmentLoad::ClearColor([0.0, 0.0, 0.0, 1.0]))),
+            extra_colors: vec![],
+            depth: None,
+            depth_write: false,
+            reads: vec![],
+            writes: vec![dst],
+            payload: 7,
+        });
+        let resources_before = fg.resource_count();
+        let passes_before = fg.passes().len();
+        assert!(fg.set_imported_view(dst, TextureView::new(2u32)));
+        assert_eq!(fg.resource_count(), resources_before);
+        assert_eq!(fg.passes().len(), passes_before);
+        assert_eq!(fg.resource_kind(dst), &ResourceKind::Imported);
+        assert!(fg.imported_view(dst).is_some());
+        // A transient resource cannot be re-imported, unknown ids are rejected.
+        let transient = fg.create_color_target(16, 16, Format::Rgba8Unorm);
+        assert!(!fg.set_imported_view(transient, TextureView::new(3u32)));
+        assert!(!fg.set_imported_view(ResourceId(99), TextureView::new(4u32)));
     }
 }

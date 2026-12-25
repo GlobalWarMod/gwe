@@ -24,6 +24,7 @@ pub mod layout;
 pub mod style;
 pub mod text;
 pub mod console;
+pub mod log_window;
 pub mod stats_overlay;
 
 pub mod tree;
@@ -58,9 +59,14 @@ pub use dialog::{
     DIALOG_PANEL_WIDTH, DIALOG_PHRASE_HEIGHT, DIALOG_ROW_HEIGHT, LOCKED_MARK,
 };
 pub use console::{
-    build_console, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleModel, ConsoleNodes,
-    ConsoleOutcome, ConsoleUiState, CONSOLE_FONT_SIZE, CONSOLE_HISTORY_LIMIT, CONSOLE_MAX_COMPLETIONS,
-    CONSOLE_PAGE_LINES, CONSOLE_ROW_HEIGHT,
+    build_console, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleMetrics, ConsoleModel,
+    ConsoleNodes, ConsoleOutcome, ConsoleUiState, Suggestion, CONSOLE_FONT_SIZE,
+    CONSOLE_HISTORY_LIMIT, CONSOLE_MAX_COMPLETIONS, CONSOLE_PAGE_LINES, CONSOLE_ROW_HEIGHT,
+    MAX_CONSOLE_FONT_SCALE, MIN_CONSOLE_FONT_SCALE,
+};
+pub use log_window::{
+    build_log_window, LogLineKind, LogWindowLine, LogWindowModel, LogWindowNodes, LogWindowState,
+    LOG_WINDOW_PAGE_LINES, LOG_WINDOW_TITLE,
 };
 pub use stats_overlay::{
     build_stats_overlay, fps_color, window_stats, FrameSample, OverlayMode, StatsLineKind,

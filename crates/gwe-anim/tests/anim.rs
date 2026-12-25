@@ -687,3 +687,66 @@ fn clip_from_tracks_is_lower_case_named() {
     assert!((clip.duration - 1.0).abs() < 1e-6);
     assert_eq!(clip.track_count(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Sequential threshold (rayon wake-up overhead at small NPC counts)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_threshold_picks_seq_for_small_counts_and_par_above() {
+    use gwe_anim::{uses_parallel_path, PARALLEL_THRESHOLD};
+    // Default threshold: the decorative ring / `--sim-render 64` stay seq.
+    assert_eq!(PARALLEL_THRESHOLD, 128);
+    assert!(!uses_parallel_path(0, PARALLEL_THRESHOLD));
+    assert!(!uses_parallel_path(1, PARALLEL_THRESHOLD));
+    assert!(!uses_parallel_path(50, PARALLEL_THRESHOLD));
+    assert!(!uses_parallel_path(64, PARALLEL_THRESHOLD));
+    assert!(!uses_parallel_path(128, PARALLEL_THRESHOLD));
+    assert!(uses_parallel_path(129, PARALLEL_THRESHOLD));
+    assert!(uses_parallel_path(1000, PARALLEL_THRESHOLD));
+    // Configurable threshold.
+    assert!(uses_parallel_path(5, 4));
+    assert!(!uses_parallel_path(5, 5));
+    assert!(!uses_parallel_path(5, usize::MAX));
+    assert!(uses_parallel_path(5, 0));
+}
+
+#[test]
+fn batch_default_matches_seq_on_both_sides_of_the_threshold() {
+    let (skel, clip_a, clip_b) = batch_inputs();
+    let corpus: Vec<(f32, f32, f32)> = (0..135)
+        .map(|i| {
+            let f = i as f32;
+            (f * 0.031, f * 0.017, (f * 0.29).sin() * 0.5 + 0.5)
+        })
+        .collect();
+    for count in [1usize, 50, 128, 129, 135] {
+        let actors: Vec<ActorAnim<'_>> = corpus[..count]
+            .iter()
+            .map(|&(t, ft, w)| ActorAnim {
+                skeleton: &skel,
+                clip: &clip_a,
+                time: t,
+                fade_clip: Some(&clip_b),
+                fade_time: ft,
+                fade: w,
+            })
+            .collect();
+        let mut seq: Vec<Vec<Mat4>> = vec![Vec::new(); count];
+        sample_skinning_batch_seq(&actors, &mut seq);
+        // Default entry point: seq at <= 128, rayon above; same matrices.
+        let mut default: Vec<Vec<Mat4>> = vec![Vec::new(); count];
+        sample_skinning_batch(&actors, &mut default);
+        assert_eq!(default, seq, "default batch mismatch at {count} actors");
+        // Explicit parallel (threshold 0) and explicit sequential (usize::MAX).
+        let mut par: Vec<Vec<Mat4>> = vec![Vec::new(); count];
+        gwe_anim::sample_skinning_batch_with_threshold(&actors, &mut par, 0);
+        assert_eq!(par, seq, "forced parallel mismatch at {count} actors");
+        let mut forced_seq: Vec<Vec<Mat4>> = vec![Vec::new(); count];
+        gwe_anim::sample_skinning_batch_with_threshold(&actors, &mut forced_seq, usize::MAX);
+        assert_eq!(forced_seq, seq, "forced seq mismatch at {count} actors");
+        for out in &seq {
+            assert_eq!(out.len(), skel.bone_count());
+        }
+    }
+}

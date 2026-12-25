@@ -183,12 +183,15 @@ fn align_up(v: u32, align: u32) -> u32 {
 struct WgpuBuffer(wgpu::Buffer);
 struct WgpuTexture {
     texture: wgpu::Texture,
-    view: Arc<wgpu::TextureView>,
+    view: wgpu::TextureView,
     format: rhi::Format,
     width: u32,
     height: u32,
 }
-struct WgpuView(Arc<wgpu::TextureView>);
+/// GPU texture view payload. `wgpu::TextureView` is already a refcounted
+/// handle (cheap `Clone`), so no extra `Arc` wrapper is needed per view (the
+/// swapchain acquire path creates one view per frame).
+struct WgpuView(wgpu::TextureView);
 struct WgpuSampler(wgpu::Sampler);
 struct WgpuShader(wgpu::ShaderModule);
 struct WgpuBindGroupLayout(wgpu::BindGroupLayout);
@@ -451,7 +454,9 @@ impl WgpuDevice {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        // `wgpu::TextureView` is a cheap refcounted handle: cloned into the
+        // texture payload and the public view handle without an extra `Arc`.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let handle = Texture::new(WgpuTexture {
             texture,
             view: view.clone(),
@@ -1122,8 +1127,13 @@ impl Device for WgpuDevice {
             .get_default_config(&self.adapter, width.max(1), height.max(1))
             .ok_or_else(|| RhiError::Unsupported("surface not supported by adapter".into()))?;
         config.format = pick;
+        // Explicit `Fifo`, never `AutoVsync`: the automatic vsync mode
+        // resolves to the first supported fallback (FifoRelaxed on Vulkan),
+        // which lets the driver present uncapped / tear instead of pacing to
+        // the display refresh. `Fifo` is always supported and guarantees one
+        // frame per vblank (also the default with `r_vsync 1` / `--vsync`).
         config.present_mode = if vsync {
-            wgpu::PresentMode::AutoVsync
+            wgpu::PresentMode::Fifo
         } else {
             wgpu::PresentMode::AutoNoVsync
         };
@@ -1152,10 +1162,11 @@ impl Device for WgpuDevice {
             match wsurf.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(st)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(st) => {
-                    let view = Arc::new(
-                        st.texture
-                            .create_view(&wgpu::TextureViewDescriptor::default()),
-                    );
+                    // `wgpu::TextureView` is itself a refcounted handle: no
+                    // extra `Arc` wrapper allocation per acquired frame.
+                    let view = st
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
                     let view_handle = TextureView::new(WgpuView(view));
                     return Ok(SurfaceFrame::new(
                         state.width,

@@ -5,7 +5,7 @@
 //! * windowed mode integrates real frame time with an accumulator and runs fixed
 //!   60 Hz steps (at most [`MAX_STEPS_PER_FRAME`] per frame).
 //!
-//! Tick wall times are sampled for the avg/p95/max report lines.
+//! Tick wall times are sampled for the avg/p95/p99/max report lines.
 
 use std::time::Instant;
 
@@ -15,6 +15,83 @@ use gwe_headless::sim::{SimConfig, WorldSim};
 /// runaway catch-up after a long hitch).
 pub const MAX_STEPS_PER_FRAME: usize = 4;
 
+/// Maximum number of tick wall times kept in the ring: fixed, so the runtime
+/// memory does not grow with the number of ticks (4096 samples = 32 KiB).
+const SAMPLE_RING: usize = 4096;
+
+/// Bounded ring of tick wall times in milliseconds with a running average.
+/// Percentiles sort a copy only when a report asks for them (never per tick).
+#[derive(Clone, Debug)]
+struct SampleRing {
+    /// Backing storage (`buf.len() == SAMPLE_RING`), allocated once.
+    buf: Vec<f64>,
+    /// Slot of the next sample.
+    next: usize,
+    /// Filled slots (`<= buf.len()`).
+    len: usize,
+    /// Sum of the values currently in the ring (running average).
+    sum: f64,
+}
+
+impl SampleRing {
+    fn new() -> Self {
+        Self {
+            buf: vec![0.0; SAMPLE_RING],
+            next: 0,
+            len: 0,
+            sum: 0.0,
+        }
+    }
+
+    /// Records one sample, evicting the oldest value once the ring is full.
+    fn push(&mut self, value: f64) {
+        if self.len < self.buf.len() {
+            self.len += 1;
+            self.sum += value;
+        } else {
+            self.sum -= self.buf[self.next];
+            self.sum += value;
+        }
+        self.buf[self.next] = value;
+        self.next = (self.next + 1) % self.buf.len();
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = f64> + '_ {
+        self.buf[..self.len].iter().copied()
+    }
+
+    fn avg(&self) -> f64 {
+        if self.len == 0 {
+            0.0
+        } else {
+            self.sum / self.len as f64
+        }
+    }
+
+    fn max(&self) -> f64 {
+        self.iter().fold(0.0f64, f64::max)
+    }
+
+    /// Nearest-rank percentile (`p` in `0..=1`) over the samples in the ring.
+    fn percentile(&self, p: f64) -> f64 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        let mut sorted = self.iter().collect::<Vec<f64>>();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((sorted.len() as f64) * p).ceil() as usize;
+        sorted[idx.clamp(1, sorted.len()) - 1]
+    }
+}
+
 /// Simulation runtime: the world sim, its fixed step and tick-time samples.
 pub struct SimRuntime {
     pub sim: WorldSim,
@@ -23,8 +100,9 @@ pub struct SimRuntime {
     pub hz: u32,
     /// Fixed tick step (seconds).
     pub dt: f32,
-    /// Tick wall times in milliseconds (one per tick since construction).
-    samples_ms: Vec<f64>,
+    /// Tick wall times in milliseconds: bounded ring of the last
+    /// [`SAMPLE_RING`] ticks with a running average.
+    samples: SampleRing,
     /// Windowed accumulator (seconds not yet simulated).
     acc: f64,
     ticks: u64,
@@ -62,7 +140,7 @@ impl SimRuntime {
             agents,
             hz: cfg.hz,
             dt: 1.0 / cfg.hz as f32,
-            samples_ms: Vec::with_capacity(1024),
+            samples: SampleRing::new(),
             acc: 0.0,
             ticks: 0,
             last_tick_ms: 0.0,
@@ -74,7 +152,7 @@ impl SimRuntime {
         let t = Instant::now();
         self.sim.tick();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        self.samples_ms.push(ms);
+        self.samples.push(ms);
         self.ticks += 1;
         self.last_tick_ms = ms;
         ms
@@ -111,34 +189,43 @@ impl SimRuntime {
         self.ticks
     }
 
-
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`
     /// before the first tick) — the statistics overlay's `sim tick` line.
     pub fn last_tick_ms(&self) -> f64 {
         self.last_tick_ms
     }
+
+    /// Number of tick samples currently held (at most the ring capacity).
+    #[allow(dead_code)]
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Fixed capacity of the tick sample ring (bounded memory: it never grows
+    /// past this many samples, however long the run).
+    #[allow(dead_code)]
+    pub fn sample_capacity(&self) -> usize {
+        self.samples.capacity()
+    }
+
+    /// Average tick wall time over the samples currently in the ring (ms).
     pub fn avg_ms(&self) -> f64 {
-        if self.samples_ms.is_empty() {
-            0.0
-        } else {
-            self.samples_ms.iter().sum::<f64>() / self.samples_ms.len() as f64
-        }
+        self.samples.avg()
     }
 
     /// 95th percentile tick wall time (ms).
     pub fn p95_ms(&self) -> f64 {
-        if self.samples_ms.is_empty() {
-            return 0.0;
-        }
-        let mut sorted = self.samples_ms.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
-        sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+        self.samples.percentile(0.95)
     }
 
-    /// Largest tick wall time (ms).
+    /// 99th percentile tick wall time (ms).
+    pub fn p99_ms(&self) -> f64 {
+        self.samples.percentile(0.99)
+    }
+
+    /// Largest tick wall time (ms) in the ring.
     pub fn max_ms(&self) -> f64 {
-        self.samples_ms.iter().copied().fold(0.0f64, f64::max)
+        self.samples.max()
     }
 
     /// Build/load diagnostics of the world sim (cform trimesh, spawn, nav).
@@ -189,7 +276,7 @@ impl SimRuntime {
         let grounded_pct = c.grounded as f64 / c.samples.max(1) as f64 * 100.0;
         vec![
             format!(
-                "sim: level={} | {} agents online ({} spawned) | {} ticks @ {} Hz | tick avg {:.3} ms p95 {:.3} ms max {:.3} ms",
+                "sim: level={} | {} agents online ({} spawned) | {} ticks @ {} Hz | tick avg {:.3} ms p95 {:.3} ms p99 {:.3} ms max {:.3} ms (window {} of {} samples)",
                 self.level,
                 self.sim.agent_count(),
                 self.agents,
@@ -197,7 +284,10 @@ impl SimRuntime {
                 self.hz,
                 self.avg_ms(),
                 self.p95_ms(),
-                self.max_ms()
+                self.p99_ms(),
+                self.max_ms(),
+                self.samples.len(),
+                self.samples.capacity()
             ),
             format!(
                 "sim agents: moving(last tick) {} | grounded {:.1}% | resnapped {} | arrivals {} reached-goal {} stuck {} | phases avg (ms/tick): sensors {:.3} planning {:.3} nav_request {:.3} nav_paths {:.3} nav_follow {:.3} moves {:.3} move_batch {:.3} world_step {:.3} commit {:.3}",
@@ -218,5 +308,84 @@ impl SimRuntime {
                 ph.commit_ms
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_ring_percentiles_match_nearest_rank() {
+        let mut ring = SampleRing::new();
+        for i in 1..=100 {
+            ring.push(i as f64);
+        }
+        assert_eq!(ring.len(), 100);
+        assert!((ring.avg() - 50.5).abs() < 1e-9);
+        assert_eq!(ring.max(), 100.0);
+        assert_eq!(ring.percentile(0.95), 95.0);
+        assert_eq!(ring.percentile(0.99), 99.0);
+        assert_eq!(ring.percentile(1.0), 100.0);
+        // Nearest-rank of a tiny set: ceil(5 * 0.95) = 5 -> the max.
+        let mut small = SampleRing::new();
+        for v in [4.0, 1.0, 3.0, 2.0, 5.0] {
+            small.push(v);
+        }
+        assert_eq!(small.percentile(0.95), 5.0);
+        assert_eq!(small.percentile(0.99), 5.0);
+        assert_eq!(small.percentile(0.5), 3.0);
+    }
+
+    #[test]
+    fn sample_ring_is_empty_by_default() {
+        let ring = SampleRing::new();
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.capacity(), SAMPLE_RING);
+        assert_eq!(ring.avg(), 0.0);
+        assert_eq!(ring.max(), 0.0);
+        assert_eq!(ring.percentile(0.95), 0.0);
+        assert_eq!(ring.percentile(0.99), 0.0);
+    }
+
+    #[test]
+    fn sample_ring_wraps_and_keeps_bounded_memory() {
+        let mut ring = SampleRing::new();
+        // 10 001 samples: 2.4x the ring size; memory must stay at the fixed
+        // capacity while the statistics describe only the newest window.
+        let total = SAMPLE_RING + 1809;
+        for i in 1..=total {
+            ring.push(i as f64);
+        }
+        assert_eq!(ring.len(), SAMPLE_RING);
+        assert_eq!(ring.capacity(), SAMPLE_RING);
+        assert_eq!(ring.buf.len(), SAMPLE_RING);
+        let first = (total - SAMPLE_RING + 1) as f64;
+        let last = total as f64;
+        let expected_avg = (first + last) / 2.0;
+        assert!(
+            (ring.avg() - expected_avg).abs() < 1e-6,
+            "avg {} vs {}",
+            ring.avg(),
+            expected_avg
+        );
+        assert_eq!(ring.max(), last);
+        // The newest value sits at `next - 1` after wrap: p100 is the max.
+        assert_eq!(ring.percentile(1.0), last);
+        // Standard 4096-sample nearest rank: p95 and p99 are the top values
+        // of the window, not of the evicted history.
+        let p95 = first + ((SAMPLE_RING as f64 * 0.95).ceil() as f64 - 1.0);
+        let p99 = first + ((SAMPLE_RING as f64 * 0.99).ceil() as f64 - 1.0);
+        assert!((ring.percentile(0.95) - p95).abs() < 1e-6);
+        assert!((ring.percentile(0.99) - p99).abs() < 1e-6);
+
+        // Re-pushing the same constant keeps the running sum exact enough.
+        let mut flat = SampleRing::new();
+        for _ in 0..(SAMPLE_RING * 3 + 7) {
+            flat.push(2.5);
+        }
+        assert!((flat.avg() - 2.5).abs() < 1e-9);
+        assert_eq!(flat.max(), 2.5);
+        assert_eq!(flat.len(), SAMPLE_RING);
     }
 }

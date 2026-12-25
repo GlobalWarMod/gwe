@@ -26,7 +26,7 @@ pub struct OverlayPanels {
     console_tree: UiTree,
     console_engine: LayoutEngine,
     console_draw: UiDrawList,
-    console_key: Option<(u64, [f32; 2])>,
+    console_key: Option<(u64, [f32; 2], u32, u32)>,
     stats_tree: UiTree,
     stats_engine: LayoutEngine,
     stats_draw: UiDrawList,
@@ -92,10 +92,13 @@ impl OverlayPanels {
         self.stats.set_mode(mode);
     }
 
-    /// Syncs the console panel with `console`: rebuilds the tree, layout and
-    /// draw list only when the console state revision or the viewport changed
-    /// (or the console just closed). Returns `true` when the draw output
-    /// changed.
+    /// Syncs the console panel (command console or the read-only log window,
+    /// whichever is open) with `console`: rebuilds the tree, layout and
+    /// draw list only when the console state revision, the viewport, the
+    /// panel height (`con_height`) or the font scale (`con_font_scale`)
+    /// changed (or the console just closed). New engine log lines for the
+    /// log window are pulled from the capture ring first (`sync_log` bumps
+    /// the revision). Returns `true` when the draw output changed.
     pub fn sync_console(
         &mut self,
         console: &ConsoleApp,
@@ -112,13 +115,23 @@ impl OverlayPanels {
             self.revision += 1;
             return true;
         }
-        let key = (console.revision(), viewport);
+        console.sync_log();
+        let key = (
+            console.revision(),
+            viewport,
+            console.font_scale().to_bits(),
+            console.height_fraction().to_bits(),
+        );
         if self.console_key == Some(key) {
             return false;
         }
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
-        let built = console.build_ui(&mut tree, root, viewport).is_some();
+        let built = if console.log_visible() {
+            console.build_log_ui(&mut tree, root, viewport).is_some()
+        } else {
+            console.build_ui(&mut tree, root, viewport).is_some()
+        };
         self.console_tree = tree;
         self.console_engine.invalidate();
         self.console_draw = UiDrawList::new();
@@ -312,5 +325,47 @@ mod tests {
             assert!(text.contains("FPS"), "{mode:?}: {text}");
             assert!(!panels.stats_draw().vertices.is_empty(), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn console_panel_rebuilds_on_font_and_height_cvars_and_draws_log_window() {
+        let cvars = crate::cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut panels = OverlayPanels::new();
+        let mut shaper = shaper();
+        let viewport = [1280.0, 720.0];
+        console.open();
+        assert!(panels.sync_console(&console, viewport, &mut shaper));
+        assert!(!panels.console_draw().vertices.is_empty());
+        assert!(!panels.sync_console(&console, viewport, &mut shaper), "cached");
+        // con_font_scale change (no console input event) -> rebuild.
+        cvars.lock().unwrap().set("con_font_scale", "2.0").unwrap();
+        assert!(panels.sync_console(&console, viewport, &mut shaper));
+        assert!(!panels.sync_console(&console, viewport, &mut shaper), "cached");
+        // con_height change -> rebuild.
+        crate::cvars_app::lock(&cvars).set("con_height", "0.8").unwrap();
+        assert!(panels.sync_console(&console, viewport, &mut shaper));
+        assert!(!panels.sync_console(&console, viewport, &mut shaper), "cached");
+        // Log window (Shift+Backquote): same panel machinery, streamed engine
+        // log lines rebuild the draw list.
+        crate::console_app::log_capture::clear();
+        crate::console_app::log_capture::record(log::Level::Error, "overlay_test", "boom");
+        console.open_log();
+        assert!(panels.sync_console(&console, viewport, &mut shaper));
+        assert!(!panels.console_draw().vertices.is_empty(), "log window draws");
+        assert!(!panels.sync_console(&console, viewport, &mut shaper), "cached");
+        crate::console_app::log_capture::record(log::Level::Info, "overlay_test", "next");
+        assert!(
+            panels.sync_console(&console, viewport, &mut shaper),
+            "new log line rebuilds the log window"
+        );
+        // Closed: zero draw, zero work.
+        console.close();
+        assert!(panels.sync_console(&console, viewport, &mut shaper));
+        assert!(panels.console_draw().vertices.is_empty());
+        let rev = panels.revision();
+        assert!(!panels.sync_console(&console, viewport, &mut shaper));
+        assert_eq!(panels.revision(), rev);
+        crate::console_app::log_capture::clear();
     }
 }

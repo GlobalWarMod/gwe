@@ -32,6 +32,7 @@ mod cvars_runtime;
 mod overlays_ui;
 mod os_stats;
 mod stats_app;
+mod frame_pace;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -69,6 +70,12 @@ struct Config {
     frames: u64,
     width: u32,
     height: u32,
+    /// Window presentation mode (`r_window_mode` / `--window-mode`,
+    /// `--fullscreen`, `--borderless`, `--windowed`).
+    window_mode: gwe_platform::WindowMode,
+    /// `true` when `--width` / `--height` were passed on the CLI: they
+    /// override the archived `r_resolution`.
+    cli_size: bool,
     screenshot: Option<String>,
     headless: bool,
     vsync: bool,
@@ -260,6 +267,8 @@ impl Default for Config {
             frames: 0,
             width: 1280,
             height: 720,
+            window_mode: gwe_platform::WindowMode::Windowed,
+            cli_size: false,
             screenshot: None,
             headless: false,
             vsync: true,
@@ -345,9 +354,15 @@ fn print_help() {
     println!("  --frames N           render N frames then exit (0 = unlimited, default 0)");
     println!("  --width W            primary width in pixels (default 1280)");
     println!("  --height H           primary height in pixels (default 720)");
+    println!("  --resolution WxH     window / render resolution, e.g. 1920x1080 (alias of r_resolution; --width/--height win)");
+    println!("  --window-mode <m>    presentation mode: windowed (default) | borderless | fullscreen (alias of r_window_mode)");
+    println!("  --fullscreen         same as --window-mode fullscreen");
+    println!("  --borderless         same as --window-mode borderless");
+    println!("  --windowed           same as --window-mode windowed");
     println!("  --screenshot <file>  save the last Primary frame as PNG");
     println!("  --headless           render offscreen without a window");
     println!("  --no-vsync           disable vertical sync (window mode)");
+    println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
     println!("  --metrics-out <path> write CPU zone / GPU pass metrics as JSON on exit");
     println!("  --npcs N             animated skinned NPC instances, 0 = none (default 6)");
@@ -616,13 +631,32 @@ fn parse_args_from<I: Iterator<Item = String>>(
             "--width" => {
                 cfg.width = next("--width")?
                     .parse()
-                    .map_err(|e| format!("bad --width: {e}"))?
+                    .map_err(|e| format!("bad --width: {e}"))?;
+                cfg.cli_size = true;
             }
             "--height" => {
                 cfg.height = next("--height")?
                     .parse()
-                    .map_err(|e| format!("bad --height: {e}"))?
+                    .map_err(|e| format!("bad --height: {e}"))?;
+                cfg.cli_size = true;
             }
+            "--resolution" => {
+                let value = next("--resolution")?;
+                let (w, h) = cvars_app::parse_resolution(&value).ok_or_else(|| {
+                    format!("bad --resolution: {value} (expected WIDTHxHEIGHT, e.g. 1920x1080)")
+                })?;
+                cfg.width = w;
+                cfg.height = h;
+            }
+            "--window-mode" => {
+                let value = next("--window-mode")?;
+                cfg.window_mode = gwe_platform::WindowMode::parse(&value).ok_or_else(|| {
+                    format!("bad --window-mode: {value} (expected windowed|borderless|fullscreen)")
+                })?;
+            }
+            "--fullscreen" => cfg.window_mode = gwe_platform::WindowMode::Fullscreen,
+            "--borderless" => cfg.window_mode = gwe_platform::WindowMode::Borderless,
+            "--windowed" => cfg.window_mode = gwe_platform::WindowMode::Windowed,
             "--screenshot" => cfg.screenshot = Some(next("--screenshot")?),
             "--headless" => cfg.headless = true,
             // External shaders and the compilation cache (parsed by
@@ -636,6 +670,16 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders" => {}
             "--no-vsync" => cfg.vsync = false,
+            "--fps-cap" => {
+                let value = next("--fps-cap")?;
+                let cap: i32 = value
+                    .parse()
+                    .map_err(|e| format!("bad --fps-cap: {e}"))?;
+                if !(0..=1000).contains(&cap) {
+                    return Err(format!("bad --fps-cap: {value} (expected 0..1000)"));
+                }
+                cfg.cvars.push(format!("r_fps_cap={cap}"));
+            }
             "--profile" => {
                 let value = next("--profile")?;
                 cfg.profile = ProfileMode::parse(&value).ok_or_else(|| {
@@ -1578,11 +1622,10 @@ fn print_render_options(cfg: &Config) {
 /// Initializes `env_logger`: `--log-level` is the default filter, an explicit
 /// `RUST_LOG` environment variable takes priority.
 fn init_logging(log_level: Option<&str>) {
-    let default_filter = log_level.unwrap_or("info");
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
-        .format_timestamp_millis()
-        .try_init();
-    log::debug!("logging initialized (filter {default_filter})");
+    // `env_logger` + capture ring (console log window, Shift+Backquote) +
+    // panic hook, installed once.
+    console_app::log_capture::init(log_level);
+    log::debug!("logging initialized (filter {})", log_level.unwrap_or("info"));
 }
 
 fn rerr(e: RhiError) -> String {
@@ -2319,6 +2362,12 @@ impl PlayInput {
     }
 }
 
+/// Whether gameplay cursor capture should be (re)applied: gameplay wants it,
+/// the console is closed and no modal dialog owns the pointer.
+fn should_restore_capture(wanted: bool, console_visible: bool, dialog_or_modal_open: bool) -> bool {
+    wanted && !console_visible && !dialog_or_modal_open
+}
+
 struct WindowedState {
     surface: rhi::Surface,
     device: Arc<dyn Device>,
@@ -2362,6 +2411,20 @@ struct WindowedState {
     /// Statistics overlay sampler + the summary shared with the console.
     stats_sampler: stats_app::StatsSampler,
     stats_summary: stats_app::SharedStatsSummary,
+    /// Frame-time distribution of the windowed loop (bounded ring; one INFO
+    /// line every `frame_pace::FRAME_STATS_EVERY` frames).
+    frame_stats: frame_pace::FrameStats,
+    /// Fixed-rate frame pacer of `r_fps_cap` (deadlines keep the average
+    /// frame rate on the cap despite the event-loop dispatch overhead).
+    frame_pacer: frame_pace::FramePacer,
+    /// Whether gameplay wants the cursor captured (play / free-cam): re-applied
+    /// when the window regains focus or the console closes, released while the
+    /// console is open. Cleared by Escape / a play+ui_lua menu.
+    cursor_capture_wanted: bool,
+    /// Last applied presentation mode / client resolution of the window
+    /// video-option cvars (`r_window_mode`, `r_resolution`).
+    applied_window_mode: gwe_platform::WindowMode,
+    applied_window_resolution: (u32, u32),
 }
 
 fn run_windowed(
@@ -2386,6 +2449,7 @@ fn run_windowed(
         visible: true,
         resizable: true,
         vsync: cfg.vsync,
+        window_mode: cfg.window_mode,
     };
     let cfg = cfg.clone();
     // Binding-flag fallback used only until the window state exists.
@@ -2537,6 +2601,36 @@ fn run_windowed(
                                 Err(e) => log::warn!("console: UI pass not started: {e}"),
                             }
                         }
+                        // Console just opened: release the cursor so it is
+                        // visible/usable; gameplay input pauses.
+                        if st.console.visible() && was_closed {
+                            wref.set_cursor_capture(false);
+                            st.input.captured = false;
+                            st.input.paused = true;
+                            st.input.clear();
+                        }
+                        // Console just closed: restore gameplay capture.
+                        if action == console_app::ConsoleAction::CloseRequested
+                            && (cfg.free_cam || cfg.play)
+                        {
+                            let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
+                                ui.has_open_modal() || ui.dialog().map_or(false, |d| d.is_open())
+                            });
+                            if should_restore_capture(
+                                st.cursor_capture_wanted,
+                                st.console.visible(),
+                                dialog_open,
+                            ) {
+                                wref.set_cursor_capture(true);
+                                st.input.captured = wref.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "console closed: cursor capture restored -> captured {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
+                            }
+                        }
                         return match action {
                             console_app::ConsoleAction::QuitRequested => {
                                 finish(&mut state, wref)
@@ -2678,10 +2772,20 @@ fn run_windowed(
                             camera_override: cfg.camera,
                             stats_sampler: stats_app::StatsSampler::new(),
                             stats_summary: stats_for_handler.clone(),
+                            frame_stats: frame_pace::FrameStats::new(),
+                            frame_pacer: frame_pace::FramePacer::new(),
+                            cursor_capture_wanted: false,
+                            applied_window_mode: cfg.window_mode,
+                            applied_window_resolution: (cfg.width, cfg.height),
                         })
                     })();
                     match result {
                         Ok(mut st) => {
+                            // Gameplay wants the cursor: free-cam always, play
+                            // when there is no Lua UI menu (menu keeps it free
+                            // until Enter / a click enters the game).
+                            st.cursor_capture_wanted = cfg.free_cam
+                                || (cfg.play && st.player.is_some() && st.ui_lua.is_none());
                             if cfg.free_cam {
                                 // Capture the cursor for mouse look (Escape
                                 // toggles the release) and log the controls.
@@ -2801,6 +2905,7 @@ fn run_windowed(
                                 if key == gwe_platform::Key::Escape && pressed && !repeat {
                                     let captured = !wref.is_cursor_captured();
                                     wref.set_cursor_capture(captured);
+                                    st.cursor_capture_wanted = captured;
                                     st.input.captured = wref.is_cursor_captured();
                                     st.input.paused = !st.input.captured;
                                     if !st.input.captured {
@@ -2887,6 +2992,7 @@ fn run_windowed(
                         if st.input.just_pressed(ActionId::Pause) {
                             st.input.paused = true;
                             st.input.clear();
+                            st.cursor_capture_wanted = false;
                             wref.set_cursor_capture(false);
                             log::info!("play: paused (cursor released); Escape again exits");
                         }
@@ -2936,6 +3042,7 @@ fn run_windowed(
                             // Enter / UiAccept with no modal open enters the
                             // game (capture) as an alternative to clicking.
                             wref.set_cursor_capture(true);
+                            st.cursor_capture_wanted = true;
                             st.input.captured = wref.is_cursor_captured();
                             st.input.paused = !st.input.captured;
                             log::info!(
@@ -3057,6 +3164,7 @@ fn run_windowed(
                                         .map_or(false, |ui| ui.has_open_modal());
                                     if (clicked || empty_click) && !modal_open {
                                         wref.set_cursor_capture(true);
+                                        st.cursor_capture_wanted = true;
                                         st.input.captured = wref.is_cursor_captured();
                                         st.input.paused = !st.input.captured;
                                         log::info!(
@@ -3076,6 +3184,7 @@ fn run_windowed(
                             if st.player.is_some() && !st.input.captured {
                                 // Click restores the capture after Escape / Alt+Tab.
                                 wref.set_cursor_capture(true);
+                                st.cursor_capture_wanted = true;
                                 st.input.captured = wref.is_cursor_captured();
                                 st.input.paused = !st.input.captured;
                                 log::info!(
@@ -3140,12 +3249,29 @@ fn run_windowed(
                                 ui.send_event(viewport, UiEvent::FocusLost);
                             }
                         }
-                    } else if cfg.free_cam {
+                    } else if cfg.free_cam || cfg.play {
                         if let Some(st) = state.as_mut() {
-                            // Re-capture the cursor for mouse look.
-                            wref.set_cursor_capture(true);
-                            st.input.captured = wref.is_cursor_captured();
-                            st.input.paused = !st.input.captured;
+                            // Focus regained (Alt+Tab back): re-capture for
+                            // mouse look unless the console / a dialog / a
+                            // cursor-free menu owns the pointer.
+                            let dialog_open = st
+                                .ui_lua
+                                .as_ref()
+                                .map_or(false, |ui| ui.dialog().map_or(false, |d| d.is_open()));
+                            if should_restore_capture(
+                                st.cursor_capture_wanted,
+                                st.console.visible(),
+                                dialog_open,
+                            ) {
+                                wref.set_cursor_capture(true);
+                                st.input.captured = wref.is_cursor_captured();
+                                st.input.paused = !st.input.captured;
+                                log::info!(
+                                    "focus: cursor capture restored -> captured {} (paused {})",
+                                    st.input.captured,
+                                    st.input.paused
+                                );
+                            }
                         }
                     }
                     Flow::Continue
@@ -3502,6 +3628,19 @@ fn run_windowed(
                                     log::debug!("{}", d.stats_line());
                                 }
                             }
+                            // Frame-time distribution line every ~300 frames
+                            // (INFO): avg/p95/p99/max wall ms, FPS over the
+                            // window, renderer frame CPU, GPU ms, draw calls
+                            // and the sim/real ratio.
+                            st.frame_stats.push(frame_ms, report.cpu_ms as f32);
+                            if let Some(dist) = st.frame_stats.report(Instant::now()) {
+                                let line = dist.line(
+                                    report.gpu_frame_ms as f32,
+                                    report.draw_calls,
+                                    sample.sim_ratio,
+                                );
+                                log::info!("{line}");
+                            }
                             gwe_profiler::frame_mark!();
                             if cfg.frames > 0 && st.frames_done >= cfg.frames {
                                 return finish(&mut state, wref);
@@ -3511,6 +3650,50 @@ fn run_windowed(
                             log::error!("frame failed: {e}");
                             *error.borrow_mut() = Some(e.to_string());
                             return finish(&mut state, wref);
+                        }
+                    }
+                    // Frame cap (`r_fps_cap`, 0 = uncapped): pad the frame to
+                    // the cap budget when the presentation does not pace it
+                    // (uncapped present / `--no-vsync`). Read live from the
+                    // registry, so a console / `--cvar` change applies without
+                    // a restart.
+                    let fps_cap = frame_pace::sanitize_cap(
+                        cvars_app::lock(&cvars_for_handler)
+                            .get_i32("r_fps_cap")
+                            .unwrap_or(0),
+                    );
+                    st.frame_pacer.wait(fps_cap);
+                    // Live video options (`r_window_mode`, `r_resolution`):
+                    // switch presentation mode and resize the client area.
+                    {
+                        let reg = cvars_app::lock(&cvars_for_handler);
+                        let mode = cvars_app::window_mode_from_cvar(
+                            reg.get_enum("r_window_mode").unwrap_or("windowed"),
+                        );
+                        let resolution = reg
+                            .get("r_resolution")
+                            .and_then(cvars_app::parse_resolution);
+                        drop(reg);
+                        if mode != st.applied_window_mode {
+                            wref.set_window_mode(mode);
+                            st.applied_window_mode = mode;
+                            if mode == gwe_platform::WindowMode::Windowed {
+                                if let Some((w, h)) = resolution {
+                                    wref.set_inner_size(w, h);
+                                    st.applied_window_resolution = (w, h);
+                                }
+                            }
+                            log::info!("window: mode -> {}", mode.as_str());
+                        }
+                        if let Some(res) = resolution {
+                            if res != st.applied_window_resolution {
+                                st.applied_window_resolution = res;
+                                if st.applied_window_mode == gwe_platform::WindowMode::Windowed
+                                {
+                                    wref.set_inner_size(res.0, res.1);
+                                    log::info!("window: resolution -> {}x{}", res.0, res.1);
+                                }
+                            }
                         }
                     }
                     wref.request_redraw();
@@ -5016,6 +5199,71 @@ mod tests {
         assert!(parse(&["--showfps", "loud"]).is_err());
         assert!(parse(&["--exec", "  "]).is_err());
         assert!(parse(&["--showfps", "full", "--showfps", "off"]).is_ok());
+    }
+
+    #[test]
+    fn window_mode_and_resolution_flags_map_to_cvars_and_cfg() {
+        // `--window-mode` and `--resolution` parse into cfg + cvars.
+        let cfg = parse(&["--window-mode", "borderless", "--resolution", "1600x900"])
+            .expect("window flags");
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Borderless);
+        assert_eq!((cfg.width, cfg.height), (1600, 900));
+        let (cfg, cvars) = cvar_setup(
+            "",
+            &["--window-mode", "borderless", "--resolution", "1600x900"],
+        );
+        assert_eq!(
+            cvars_app::lock(&cvars).get_enum("r_window_mode"),
+            Some("borderless")
+        );
+        assert_eq!(
+            cvars_app::lock(&cvars).get("r_resolution"),
+            Some("1600x900")
+        );
+        assert_eq!((cfg.width, cfg.height), (1600, 900));
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Borderless);
+        // Short aliases.
+        let (cfg, _) = cvar_setup("", &["--fullscreen", "--resolution", "1920x1080"]);
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Fullscreen);
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+        let (cfg, _) = cvar_setup("", &["--borderless"]);
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Borderless);
+        let (cfg, _) = cvar_setup("", &["--window-mode", "fullscreen", "--windowed"]);
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Windowed);
+        // Explicit --width/--height win over r_resolution.
+        let (cfg, _) = cvar_setup(
+            "",
+            &["--resolution", "1600x900", "--width", "1024", "--height", "576"],
+        );
+        assert_eq!((cfg.width, cfg.height), (1024, 576));
+        // Archived r_window_mode / r_resolution reach cfg when the CLI is silent.
+        let root = std::env::temp_dir().join(format!("gwe-window-cvar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("appdata")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        std::fs::write(
+            cvars_app::settings_path(&root_str),
+            "[cvars]\nr_window_mode = borderless\nr_resolution = 1920x1080\n",
+        )
+        .unwrap();
+        let (cfg, _) = cvar_setup(&root_str, &["--root", root_str.as_str()]);
+        assert_eq!(cfg.window_mode, gwe_platform::WindowMode::Borderless);
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+        let _ = std::fs::remove_dir_all(&root);
+        // Errors.
+        assert!(parse(&["--window-mode", "maximized"]).is_err());
+        assert!(parse(&["--resolution", "abc"]).is_err());
+        assert!(parse(&["--resolution", "100x100"]).is_err(), "below minimum");
+        assert!(cvars_app::cli_cvars_from_args(&["--resolution".into(), "abc".into()]).is_err());
+    }
+
+    #[test]
+    fn focus_capture_predicate_skips_console_and_modals() {
+        assert!(should_restore_capture(true, false, false));
+        assert!(!should_restore_capture(false, false, false));
+        assert!(!should_restore_capture(true, true, false), "console open");
+        assert!(!should_restore_capture(true, false, true), "dialog/modal");
+        assert!(!should_restore_capture(true, true, true));
     }
 
     #[test]

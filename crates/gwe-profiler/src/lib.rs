@@ -736,9 +736,16 @@ impl Aggregate {
         agg.samples.push(ns);
     }
 
+    /// Records one GPU pass duration for `view`/`pass`. The view-name map
+    /// lookup does not allocate on the hot path: the `String` key is created
+    /// only the first time a view name is seen (so a frame with several GPU
+    /// passes holds no per-pass `String` allocation).
     fn add_gpu(&mut self, view: &str, pass: &'static str, ms: f64) {
         let max_samples = MAX_SAMPLES.load(Ordering::Relaxed);
-        let by_view = self.gpu.entry(view.to_string()).or_default();
+        if !self.gpu.contains_key(view) {
+            self.gpu.insert(view.to_owned(), HashMap::new());
+        }
+        let by_view = self.gpu.get_mut(view).expect("view entry inserted above");
         let agg = by_view.entry(pass).or_insert_with(|| GpuAgg {
             count: 0,
             total_ms: 0.0,
@@ -1524,6 +1531,27 @@ mod tests {
         set_mode(ProfileMode::Off);
         record_gpu_pass("Primary", "Scene", 5.0);
         assert!(snapshot().gpu.len() == 2);
+    }
+
+    #[test]
+    fn add_gpu_reuses_the_view_entry_without_growing_the_map() {
+        let mut agg = Aggregate::default();
+        agg.add_gpu("Primary", "Scene", 1.0);
+        agg.add_gpu("Primary", "Shadow", 0.25);
+        let cap = agg.gpu.capacity();
+        for i in 0..200 {
+            agg.add_gpu("Primary", "Scene", 1.0 + i as f64 * 0.01);
+            agg.add_gpu("ScopeLens", "Scene", 0.5);
+        }
+        // One entry per distinct view name (the `String` key is not
+        // re-created/inserted on every pass) and one aggregate per pass.
+        assert_eq!(agg.gpu.len(), 2);
+        assert_eq!(agg.gpu.capacity(), cap);
+        let primary = agg.gpu.get("Primary").unwrap();
+        assert_eq!(primary.len(), 2);
+        assert_eq!(primary["Scene"].count, 201);
+        assert_eq!(primary["Shadow"].count, 1);
+        assert_eq!(agg.gpu.get("ScopeLens").unwrap()["Scene"].count, 200);
     }
 
     #[test]

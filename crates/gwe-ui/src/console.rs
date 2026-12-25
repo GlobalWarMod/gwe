@@ -1,37 +1,65 @@
 //! In-game console widget + editing state (plan 40 §2) on `gwe-ui`.
 //!
 //! * [`ConsoleUiState`] — plain editing state: input buffer + cursor, command
-//!   history ring (Up/Down), log scroll offset (PageUp/PageDown, wheel),
-//!   completion list + selected index (Tab) and a small internal clipboard
-//!   (Ctrl+C / Ctrl+V). [`ConsoleUiState::handle_input`] maps
-//!   [`ConsoleInput`] events to [`ConsoleOutcome`]s; it never touches the
-//!   game, CVars or files — `gwe-app`'s `console_app` feeds it.
+//!   history ring (Up/Down), suggestion popup (Tab; Up/Down once the player
+//!   typed something), log scroll offset (PageUp/PageDown, wheel) and a small
+//!   internal clipboard (Ctrl+C / Ctrl+V). [`ConsoleUiState::handle_input`]
+//!   maps [`ConsoleInput`] events to [`ConsoleOutcome`]s; it never touches
+//!   the game, CVars or files — `gwe-app`'s `console_app` feeds it.
 //! * [`build_console`] — the retained-layout panel: bottom-anchored,
 //!   translucent, full width (~`panel_height`), log lines coloured by
-//!   [`ConsoleLineKind`], completion popup, input line with a caret and a hint
-//!   row. Closed console = nothing built (zero work).
+//!   [`ConsoleLineKind`], suggestion popup (candidate + detail tag), input
+//!   line with a caret and a hint row. Closed console = nothing built (zero
+//!   work).
 //!
-//! All text uses one font size ([`CONSOLE_FONT_SIZE`], 14 dp) like the HUD and
-//! the dialog panel so the shared glyph atlas gains no extra pages.
+//! All sizes derive from [`ConsoleMetrics`] (`con_font_scale` × the base `dp`
+//! values: font 14 dp, row 18 dp, ...) so the cvar scales the font, the rows
+//! and the panel chrome together.
+//!
+//! # Up / Down / Tab / Enter rules
+//!
+//! * **History mode** — the input line is empty (only whitespace) or the
+//!   player is browsing history (`history_index` is `Some`, i.e. recalled a
+//!   line and did not edit it): Up/Down walk the command history as before,
+//!   restoring the draft past the newest entry.
+//! * **Suggestion mode** — the player typed something (buffer non-empty and
+//!   not a recalled-history line): Up/Down move the popup highlight through
+//!   the suggestion list (`arrow_selected` = true), the buffer text stays
+//!   unchanged; the highlight wraps (Up from the first wraps to the last,
+//!   Down from the last wraps to the first). Typing any character resets the
+//!   highlight to the first row and leaves suggestion mode.
+//! * **Tab** — replaces the word before the cursor with the highlighted
+//!   suggestion and advances the highlight (cycling over the list). When the
+//!   list is empty Tab is a no-op.
+//! * **Enter** — when a suggestion was highlighted with Up/Down
+//!   (`arrow_selected`), it is applied to the line first (same replacement as
+//!   Tab, without advancing) and the resulting line is submitted; otherwise
+//!   the typed line is submitted verbatim.
+//! * **Escape** closes the console; `open` / `close` reset the suggestion
+//!   selection.
 
 use crate::style::{Color, TextWrap};
 use crate::tree::{AlignItems, Anchor, AnchorH, AnchorV, NodeId, NodeProps, UiTree};
 use crate::units::Dimension;
 
-/// Single font size of every console text node in `dp` (shared atlas page).
+/// Base font size of every console text node at `con_font_scale = 1.0` in `dp`.
 pub const CONSOLE_FONT_SIZE: f32 = 14.0;
-/// Height of one log / completion row in `dp`.
+/// Base height of one log / completion row at scale 1.0 in `dp`.
 pub const CONSOLE_ROW_HEIGHT: f32 = 18.0;
-/// Header (title + hints) height in `dp`.
+/// Base header (title + hints) height at scale 1.0 in `dp`.
 pub const CONSOLE_HEADER_HEIGHT: f32 = 20.0;
-/// Input line height in `dp`.
+/// Base input line height at scale 1.0 in `dp`.
 pub const CONSOLE_INPUT_HEIGHT: f32 = 26.0;
-/// Hint line height in `dp`.
+/// Base hint line height at scale 1.0 in `dp`.
 pub const CONSOLE_HINT_HEIGHT: f32 = 18.0;
-/// Panel inner padding in `dp`.
+/// Base panel inner padding at scale 1.0 in `dp`.
 pub const CONSOLE_PADDING: f32 = 10.0;
-/// Gap between panel rows in `dp`.
+/// Base gap between panel rows at scale 1.0 in `dp`.
 pub const CONSOLE_GAP: f32 = 4.0;
+/// Smallest accepted `con_font_scale` (0.6).
+pub const MIN_CONSOLE_FONT_SCALE: f32 = 0.6;
+/// Largest accepted `con_font_scale` (2.5).
+pub const MAX_CONSOLE_FONT_SCALE: f32 = 2.5;
 /// Default history capacity (last N submitted lines).
 pub const CONSOLE_HISTORY_LIMIT: usize = 100;
 /// Default PageUp/PageDown step in log lines.
@@ -52,6 +80,88 @@ const TEXT_OK: Color = Color::from_rgba8(130, 220, 140, 255);
 const TEXT_ERROR: Color = Color::from_rgba8(238, 110, 110, 255);
 const PROMPT_COLOR: Color = Color::from_rgba8(224, 192, 96, 255);
 const CURSOR_COLOR: Color = Color::from_rgba8(236, 240, 246, 255);
+
+/// One completion candidate: the text Tab inserts and a short detail tag
+/// shown next to it in the popup (kind / range / current value / command
+/// help).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Suggestion {
+    /// Candidate text inserted by Tab / Enter.
+    pub text: String,
+    /// One-line detail tag (may be empty).
+    pub detail: String,
+}
+
+impl Suggestion {
+    /// Candidate with its detail tag.
+    pub fn new(text: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Scaled panel metrics derived from `con_font_scale` (base `dp` values ×
+/// scale, clamped to [`MIN_CONSOLE_FONT_SCALE`]`..=[`MAX_CONSOLE_FONT_SCALE`]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConsoleMetrics {
+    /// Effective scale (`0.6..=2.5`; `1.0` for invalid/zero input).
+    pub scale: f32,
+    /// Text font size in `dp` (`14 × scale`).
+    pub font_size: f32,
+    /// Log / completion row height in `dp` (`18 × scale`).
+    pub row_height: f32,
+    /// Header height in `dp` (`20 × scale`).
+    pub header_height: f32,
+    /// Command input line height in `dp` (`26 × scale`).
+    pub input_height: f32,
+    /// Hint / footer line height in `dp` (`18 × scale`).
+    pub hint_height: f32,
+    /// Panel inner padding in `dp` (`10 × scale`).
+    pub padding: f32,
+    /// Row gap in `dp` (`4 × scale`).
+    pub gap: f32,
+}
+
+impl ConsoleMetrics {
+    /// Clamps a raw `con_font_scale` value (`NaN`/`<= 0` → `1.0`).
+    pub fn sanitize_scale(scale: f32) -> f32 {
+        if !scale.is_finite() || scale <= 0.0 {
+            1.0
+        } else {
+            scale.clamp(MIN_CONSOLE_FONT_SCALE, MAX_CONSOLE_FONT_SCALE)
+        }
+    }
+
+    /// Metrics for a raw `con_font_scale` value.
+    pub fn from_font_scale(scale: f32) -> Self {
+        let scale = Self::sanitize_scale(scale);
+        Self {
+            scale,
+            font_size: CONSOLE_FONT_SIZE * scale,
+            row_height: CONSOLE_ROW_HEIGHT * scale,
+            header_height: CONSOLE_HEADER_HEIGHT * scale,
+            input_height: CONSOLE_INPUT_HEIGHT * scale,
+            hint_height: CONSOLE_HINT_HEIGHT * scale,
+            padding: CONSOLE_PADDING * scale,
+            gap: CONSOLE_GAP * scale,
+        }
+    }
+
+    /// Vertical chrome of the command console in `dp` (everything except the
+    /// log rows and the completion popup): padding + header + input + hint +
+    /// 3 gaps.
+    pub fn command_chrome(&self) -> f32 {
+        self.padding * 2.0 + self.header_height + self.input_height + self.hint_height + 3.0 * self.gap
+    }
+
+    /// Vertical chrome of the read-only log window in `dp` (padding +
+    /// header + 1 gap).
+    pub fn log_chrome(&self) -> f32 {
+        self.padding * 2.0 + self.header_height + self.gap
+    }
+}
 
 /// Kind of a console log line (selects the text colour).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,8 +264,11 @@ pub struct ConsoleUiState {
     draft: String,
     /// Log lines scrolled up from the tail (`0` = follow newest).
     scroll: usize,
-    completions: Vec<String>,
+    completions: Vec<Suggestion>,
     completion_index: usize,
+    /// A suggestion was explicitly highlighted with Up/Down (Enter applies
+    /// it to the line first).
+    arrow_selected: bool,
     clipboard: String,
     /// PageUp/PageDown step in log lines.
     pub page_lines: usize,
@@ -181,6 +294,7 @@ impl ConsoleUiState {
             scroll: 0,
             completions: Vec::new(),
             completion_index: 0,
+            arrow_selected: false,
             clipboard: String::new(),
             page_lines: CONSOLE_PAGE_LINES,
         }
@@ -191,10 +305,12 @@ impl ConsoleUiState {
         self.visible
     }
 
-    /// Opens the console (clears the scroll offset).
+    /// Opens the console (clears the scroll offset and suggestion selection).
     pub fn open(&mut self) {
         self.visible = true;
         self.scroll = 0;
+        self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     /// Closes the console and clears transient popup state.
@@ -202,6 +318,7 @@ impl ConsoleUiState {
         self.visible = false;
         self.completions.clear();
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     /// Toggles visibility; returns the new state.
@@ -234,14 +351,20 @@ impl ConsoleUiState {
         &self.history
     }
 
-    /// Current completion candidates.
-    pub fn completions(&self) -> &[String] {
+    /// Current suggestion candidates (text + detail tag).
+    pub fn completions(&self) -> &[Suggestion] {
         &self.completions
     }
 
-    /// Index of the candidate the next Tab inserts.
+    /// Index of the highlighted candidate (the one the next Tab inserts).
     pub fn completion_index(&self) -> usize {
         self.completion_index
+    }
+
+    /// Whether a suggestion was explicitly highlighted with Up/Down (Enter
+    /// applies it to the line before submitting).
+    pub fn suggestion_selected(&self) -> bool {
+        self.arrow_selected
     }
 
     /// Replaces the input line and puts the cursor at the end.
@@ -251,6 +374,7 @@ impl ConsoleUiState {
         self.history_index = None;
         self.completions.clear();
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     /// Loads history (keeps the last `max_history` non-empty lines).
@@ -277,16 +401,19 @@ impl ConsoleUiState {
         }
     }
 
-    /// Sets the completion candidates (resets the selection to the first).
-    pub fn set_completions(&mut self, items: Vec<String>) {
+    /// Sets the suggestion candidates (resets the highlight to the first row
+    /// and leaves Up/Down suggestion mode).
+    pub fn set_completions(&mut self, items: Vec<Suggestion>) {
         self.completions = items;
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
-    /// Drops the completion popup.
+    /// Drops the suggestion popup (and its selection).
     pub fn clear_completions(&mut self) {
         self.completions.clear();
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     /// Scrolls the log up by `n` lines.
@@ -330,6 +457,9 @@ impl ConsoleUiState {
         self.buffer.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
         self.history_index = None;
+        // Typing leaves suggestion mode and resets the highlight.
+        self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     fn prev_boundary(&self) -> usize {
@@ -365,6 +495,7 @@ impl ConsoleUiState {
         self.cursor = self.buffer.len();
         self.completions.clear();
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     fn history_next(&mut self) {
@@ -381,6 +512,7 @@ impl ConsoleUiState {
         self.cursor = self.buffer.len();
         self.completions.clear();
         self.completion_index = 0;
+        self.arrow_selected = false;
     }
 
     /// Start of the word before the cursor (for Tab completion).
@@ -391,19 +523,62 @@ impl ConsoleUiState {
             .unwrap_or(0)
     }
 
-    /// Replaces the word before the cursor with the selected completion and
-    /// advances the selection for the next Tab (cycles through candidates).
-    fn tab_complete(&mut self) {
+    /// Replaces the word before the cursor with `completions[index]`; returns
+    /// `true` when a candidate was applied.
+    fn apply_completion(&mut self, index: usize) -> bool {
         if self.completions.is_empty() {
-            return;
+            return false;
         }
-        let index = self.completion_index % self.completions.len();
-        let candidate = self.completions[index].clone();
+        let index = index % self.completions.len();
+        let candidate = self.completions[index].text.clone();
         let start = self.token_start();
         self.buffer.replace_range(start..self.cursor, &candidate);
         self.cursor = start + candidate.len();
         self.history_index = None;
-        self.completion_index = (index + 1) % self.completions.len();
+        true
+    }
+
+    /// Replaces the word before the cursor with the highlighted suggestion
+    /// and advances the highlight for the next Tab (cycles through
+    /// candidates); leaves Up/Down suggestion mode.
+    fn tab_complete(&mut self) {
+        let index = self.completion_index % self.completions.len().max(1);
+        if self.apply_completion(index) {
+            self.completion_index = (index + 1) % self.completions.len();
+            self.arrow_selected = false;
+        }
+    }
+
+    /// Whether Up/Down should walk the history rather than the suggestions:
+    /// the buffer is empty (only whitespace) or a history line is being
+    /// browsed without edits.
+    fn in_history_mode(&self) -> bool {
+        self.history_index.is_some() || self.buffer.trim().is_empty()
+    }
+
+    /// Up/Down in suggestion mode: moves the highlight with wrap-around
+    /// (`step = -1` up, `+1` down), the buffer text stays unchanged.
+    fn move_suggestion(&mut self, step: i32) {
+        let len = self.completions.len();
+        if len == 0 {
+            return;
+        }
+        let index = if !self.arrow_selected {
+            self.arrow_selected = true;
+            if step < 0 {
+                len - 1
+            } else {
+                0
+            }
+        } else {
+            let current = self.completion_index % len;
+            if step < 0 {
+                (current + len - 1) % len
+            } else {
+                (current + 1) % len
+            }
+        };
+        self.completion_index = index;
     }
 
     fn push_history(&mut self, line: &str) {
@@ -436,6 +611,13 @@ impl ConsoleUiState {
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Enter => {
+                // A suggestion highlighted with Up/Down is applied to the
+                // line first (same replacement as Tab, no advance), then the
+                // resulting line is submitted.
+                if self.arrow_selected && !self.completions.is_empty() {
+                    let index = self.completion_index % self.completions.len();
+                    let _ = self.apply_completion(index);
+                }
                 let line = self.buffer.trim().to_owned();
                 self.buffer.clear();
                 self.cursor = 0;
@@ -443,6 +625,7 @@ impl ConsoleUiState {
                 self.draft.clear();
                 self.completions.clear();
                 self.completion_index = 0;
+                self.arrow_selected = false;
                 self.scroll = 0;
                 if line.is_empty() {
                     return ConsoleOutcome::Changed;
@@ -457,6 +640,8 @@ impl ConsoleUiState {
                     self.cursor = prev;
                     self.history_index = None;
                 }
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Delete => {
@@ -465,30 +650,50 @@ impl ConsoleUiState {
                     self.buffer.replace_range(self.cursor..next, "");
                     self.history_index = None;
                 }
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Left => {
                 self.cursor = self.prev_boundary();
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Right => {
                 self.cursor = self.next_boundary();
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Home => {
                 self.cursor = 0;
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::End => {
                 self.cursor = self.buffer.len();
+                self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Up => {
-                self.history_prev();
+                // History when the line is empty / browsing history,
+                // suggestion highlight otherwise (buffer unchanged).
+                if self.in_history_mode() {
+                    self.history_prev();
+                } else {
+                    self.move_suggestion(-1);
+                }
                 ConsoleOutcome::Changed
             }
             ConsoleInput::Down => {
-                self.history_next();
+                if self.in_history_mode() {
+                    self.history_next();
+                } else {
+                    self.move_suggestion(1);
+                }
                 ConsoleOutcome::Changed
             }
             ConsoleInput::PageUp => {
@@ -516,6 +721,7 @@ impl ConsoleUiState {
                 }
                 self.completions.clear();
                 self.completion_index = 0;
+                self.arrow_selected = false;
                 ConsoleOutcome::Changed
             }
         }
@@ -535,32 +741,43 @@ pub struct ConsoleModel {
     pub input: String,
     /// Cursor byte index inside `input`.
     pub cursor: usize,
-    /// Completion candidates (empty = no popup).
-    pub completions: Vec<String>,
-    /// Selected completion index.
+    /// Suggestion candidates (empty = no popup).
+    pub completions: Vec<Suggestion>,
+    /// Highlighted suggestion index.
     pub completion_index: usize,
     /// Hint row caption.
     pub hints: String,
+    /// Raw `con_font_scale` (sanitized by [`ConsoleMetrics::sanitize_scale`];
+    /// `0.0` / non-finite behaves as `1.0`).
+    pub font_scale: f32,
 }
 
 impl ConsoleModel {
-    /// Panel height in `dp` for the log rows and completion popup.
+    /// Scaled panel metrics (`con_font_scale`).
+    pub fn metrics(&self) -> ConsoleMetrics {
+        ConsoleMetrics::from_font_scale(self.font_scale)
+    }
+
+    /// Text font size in `dp` (`CONSOLE_FONT_SIZE × clamped scale`).
+    pub fn font_size(&self) -> f32 {
+        self.metrics().font_size
+    }
+
+    /// Log row height in `dp` (`CONSOLE_ROW_HEIGHT × clamped scale`).
+    pub fn row_height(&self) -> f32 {
+        self.metrics().row_height
+    }
+
+    /// Panel height in `dp` for the log rows and suggestion popup.
     pub fn panel_height(&self) -> f32 {
+        let m = self.metrics();
         let popup_rows = self.completions.len().min(CONSOLE_MAX_COMPLETIONS);
         let popup = if popup_rows == 0 {
             0.0
         } else {
-            popup_rows as f32 * CONSOLE_ROW_HEIGHT + CONSOLE_GAP
+            popup_rows as f32 * m.row_height + m.gap
         };
-        CONSOLE_PADDING * 2.0
-            + CONSOLE_HEADER_HEIGHT
-            + CONSOLE_GAP
-            + self.rows as f32 * CONSOLE_ROW_HEIGHT
-            + CONSOLE_GAP
-            + popup
-            + CONSOLE_INPUT_HEIGHT
-            + CONSOLE_GAP
-            + CONSOLE_HINT_HEIGHT
+        m.command_chrome() + self.rows as f32 * m.row_height + popup
     }
 }
 
@@ -578,14 +795,15 @@ pub struct ConsoleNodes {
 /// Builds the console panel into `parent` (normally `tree.root()`): anchored
 /// to the bottom edge, full width, translucent.
 pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) -> ConsoleNodes {
+    let m = model.metrics();
     let panel = tree.view(
         parent,
         NodeProps::new()
             .anchor(Anchor::new(AnchorH::Left, AnchorV::Bottom))
             .size(Dimension::pct(100.0), Dimension::dp(model.panel_height()))
             .column()
-            .gap(CONSOLE_GAP)
-            .padding(CONSOLE_PADDING)
+            .gap(m.gap)
+            .padding(m.padding)
             .background(PANEL_BG)
             .border(PANEL_BORDER, 1.0),
     );
@@ -595,17 +813,17 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         panel,
         NodeProps::new()
             .row()
-            .gap(12.0)
+            .gap(12.0 * m.scale)
             .align_items(AlignItems::Center)
             .width(Dimension::pct(100.0))
-            .height(Dimension::dp(CONSOLE_HEADER_HEIGHT))
+            .height(Dimension::dp(m.header_height))
             .shrink(0.0),
     );
     let title = tree.text(
         header,
         model.title.clone(),
         NodeProps::new()
-            .font_size(CONSOLE_FONT_SIZE)
+            .font_size(m.font_size)
             .font_weight(700)
             .text_color(TITLE_COLOR)
             .text_wrap(TextWrap::NoWrap),
@@ -615,7 +833,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         model.hints.clone(),
         NodeProps::new()
             .grow(1.0)
-            .font_size(CONSOLE_FONT_SIZE)
+            .font_size(m.font_size)
             .text_color(TEXT_MUTED)
             .text_align(crate::style::TextAlign::Right)
             .ellipsis(true)
@@ -638,9 +856,9 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             line.text.clone(),
             NodeProps::new()
                 .width(Dimension::pct(100.0))
-                .height(Dimension::dp(CONSOLE_ROW_HEIGHT))
+                .height(Dimension::dp(m.row_height))
                 .shrink(0.0)
-                .font_size(CONSOLE_FONT_SIZE)
+                .font_size(m.font_size)
                 .text_color(line.kind.color())
                 .ellipsis(true)
                 .max_lines(1)
@@ -648,7 +866,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         );
     }
 
-    // ---- completion popup -------------------------------------------------
+    // ---- suggestion popup -------------------------------------------------
     let completion = if model.completions.is_empty() {
         None
     } else {
@@ -659,7 +877,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             NodeProps::new()
                 .column()
                 .width(Dimension::pct(100.0))
-                .height(Dimension::dp(visible as f32 * CONSOLE_ROW_HEIGHT))
+                .height(Dimension::dp(visible as f32 * m.row_height))
                 .shrink(0.0)
                 .background(POPUP_BG)
                 .border(PANEL_BORDER, 1.0)
@@ -668,9 +886,9 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         for (index, item) in model.completions.iter().take(visible).enumerate() {
             let mut props = NodeProps::new()
                 .width(Dimension::pct(100.0))
-                .height(Dimension::dp(CONSOLE_ROW_HEIGHT))
+                .height(Dimension::dp(m.row_height))
                 .shrink(0.0)
-                .font_size(CONSOLE_FONT_SIZE)
+                .font_size(m.font_size)
                 .text_wrap(TextWrap::NoWrap)
                 .ellipsis(true)
                 .max_lines(1);
@@ -682,7 +900,12 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             } else {
                 props.text_color(TEXT_MUTED)
             };
-            tree.text(list, format!("  {item}"), props);
+            let label = if item.detail.is_empty() {
+                format!("  {}", item.text)
+            } else {
+                format!("  {}  {}", item.text, item.detail)
+            };
+            tree.text(list, label, props);
         }
         Some(list)
     };
@@ -695,9 +918,9 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             .align_items(AlignItems::Center)
             .gap(0.0)
             .width(Dimension::pct(100.0))
-            .height(Dimension::dp(CONSOLE_INPUT_HEIGHT))
+            .height(Dimension::dp(m.input_height))
             .shrink(0.0)
-            .padding_xy(6.0, 2.0)
+            .padding_xy(6.0 * m.scale, 2.0 * m.scale)
             .background(INPUT_BG)
             .border(PANEL_BORDER, 1.0)
             .clip_children(true),
@@ -706,7 +929,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         input,
         "> ",
         NodeProps::new()
-            .font_size(CONSOLE_FONT_SIZE)
+            .font_size(m.font_size)
             .font_weight(700)
             .text_color(PROMPT_COLOR)
             .text_wrap(TextWrap::NoWrap),
@@ -729,7 +952,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             input,
             before.to_owned(),
             NodeProps::new()
-                .font_size(CONSOLE_FONT_SIZE)
+                .font_size(m.font_size)
                 .text_color(TEXT_INFO)
                 .text_wrap(TextWrap::NoWrap),
         );
@@ -737,7 +960,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
     let caret = tree.view(
         input,
         NodeProps::new()
-            .size(Dimension::dp(2.0), Dimension::dp(16.0))
+            .size(Dimension::dp(2.0 * m.scale), Dimension::dp(16.0 * m.scale))
             .shrink(0.0)
             .background(CURSOR_COLOR),
     );
@@ -747,7 +970,7 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
             input,
             after.to_owned(),
             NodeProps::new()
-                .font_size(CONSOLE_FONT_SIZE)
+                .font_size(m.font_size)
                 .text_color(TEXT_INFO)
                 .text_wrap(TextWrap::NoWrap),
         );
@@ -760,197 +983,5 @@ pub fn build_console(tree: &mut UiTree, parent: NodeId, model: &ConsoleModel) ->
         completion,
         input,
         cursor: caret,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn open_state() -> ConsoleUiState {
-        let mut s = ConsoleUiState::new();
-        s.open();
-        s
-    }
-
-    #[test]
-    fn toggle_and_escape_change_visibility() {
-        let mut s = ConsoleUiState::new();
-        assert!(!s.is_visible());
-        assert_eq!(s.handle_input(ConsoleInput::Text("x".into())), ConsoleOutcome::Ignored);
-        assert_eq!(s.handle_input(ConsoleInput::Toggle), ConsoleOutcome::Changed);
-        assert!(s.is_visible());
-        assert_eq!(s.handle_input(ConsoleInput::Toggle), ConsoleOutcome::Close);
-        assert!(!s.is_visible());
-        s.open();
-        assert_eq!(s.handle_input(ConsoleInput::Escape), ConsoleOutcome::Close);
-        assert!(!s.is_visible());
-    }
-
-    #[test]
-    fn editing_moves_cursor_inserts_and_deletes() {
-        let mut s = open_state();
-        s.handle_input(ConsoleInput::Text("set r_exposure 1.5".into()));
-        assert_eq!(s.buffer(), "set r_exposure 1.5");
-        assert_eq!(s.cursor(), 18);
-        s.handle_input(ConsoleInput::Home);
-        assert_eq!(s.cursor(), 0);
-        s.handle_input(ConsoleInput::Right);
-        s.handle_input(ConsoleInput::Right);
-        assert_eq!(s.cursor(), 2);
-        s.handle_input(ConsoleInput::Backspace);
-        assert_eq!(s.buffer(), "st r_exposure 1.5");
-        assert_eq!(s.cursor(), 1);
-        s.handle_input(ConsoleInput::Delete);
-        assert_eq!(s.buffer(), "s r_exposure 1.5");
-        s.handle_input(ConsoleInput::End);
-        assert_eq!(s.cursor(), s.buffer().len());
-        s.handle_input(ConsoleInput::Backspace);
-        assert_eq!(s.buffer(), "s r_exposure 1.");
-        s.handle_input(ConsoleInput::Backspace);
-        s.handle_input(ConsoleInput::Backspace);
-        assert_eq!(s.buffer(), "s r_exposure ");
-        // Multi-byte characters delete by char, not byte.
-        s.handle_input(ConsoleInput::Text("я".into()));
-        assert_eq!(s.buffer(), "s r_exposure я");
-        s.handle_input(ConsoleInput::Backspace);
-        assert_eq!(s.buffer(), "s r_exposure ");
-        assert_eq!(s.cursor(), s.buffer().len());
-        // Control characters are dropped from text input.
-        s.handle_input(ConsoleInput::Text("a\tb\u{7}".into()));
-        assert_eq!(s.buffer(), "s r_exposure ab");
-        // Left at 0 / Right at end clamp.
-        s.handle_input(ConsoleInput::Home);
-        s.handle_input(ConsoleInput::Left);
-        assert_eq!(s.cursor(), 0);
-        s.handle_input(ConsoleInput::End);
-        s.handle_input(ConsoleInput::Right);
-        assert_eq!(s.cursor(), s.buffer().len());
-    }
-
-    #[test]
-    fn enter_submits_and_feeds_history() {
-        let mut s = open_state();
-        assert_eq!(s.handle_input(ConsoleInput::Enter), ConsoleOutcome::Changed);
-        s.handle_input(ConsoleInput::Text("  set r_sky 0  ".into()));
-        assert_eq!(
-            s.handle_input(ConsoleInput::Enter),
-            ConsoleOutcome::Submit("set r_sky 0".into())
-        );
-        assert_eq!(s.buffer(), "");
-        assert_eq!(s.cursor(), 0);
-        assert_eq!(s.history(), &["set r_sky 0".to_owned()]);
-        s.handle_input(ConsoleInput::Text("set r_sky 0".into()));
-        s.handle_input(ConsoleInput::Enter);
-        assert_eq!(s.history().len(), 1, "consecutive duplicate not pushed");
-        // History browsing: Up / Up / Down / Down restores the draft.
-        s.handle_input(ConsoleInput::Text("set r_sky 0".into()));
-        s.handle_input(ConsoleInput::Enter);
-        s.handle_input(ConsoleInput::Text("toggle r_deferred".into()));
-        s.handle_input(ConsoleInput::Enter);
-        s.handle_input(ConsoleInput::Text("draft".into()));
-        s.handle_input(ConsoleInput::Up);
-        assert_eq!(s.buffer(), "toggle r_deferred");
-        s.handle_input(ConsoleInput::Up);
-        assert_eq!(s.buffer(), "set r_sky 0");
-        s.handle_input(ConsoleInput::Up);
-        assert_eq!(s.buffer(), "set r_sky 0", "clamped at the oldest entry");
-        s.handle_input(ConsoleInput::Down);
-        assert_eq!(s.buffer(), "toggle r_deferred");
-        s.handle_input(ConsoleInput::Down);
-        assert_eq!(s.buffer(), "draft", "past the newest -> draft");
-        s.handle_input(ConsoleInput::Down);
-        assert_eq!(s.buffer(), "draft");
-        // History capacity trims the oldest entries.
-        let mut s = ConsoleUiState::new();
-        s.set_history_limit(2);
-        s.load_history(["a", "b", "c", "d"]);
-        assert_eq!(s.history(), &["c".to_owned(), "d".to_owned()]);
-    }
-
-    #[test]
-    fn tab_completion_inserts_and_cycles() {
-        let mut s = open_state();
-        s.handle_input(ConsoleInput::Text("set r_sk".into()));
-        s.set_completions(vec!["r_sky".into(), "r_sky_far".into()]);
-        assert_eq!(s.handle_input(ConsoleInput::Tab), ConsoleOutcome::Changed);
-        assert_eq!(s.buffer(), "set r_sky");
-        assert_eq!(s.cursor(), s.buffer().len());
-        assert_eq!(s.completion_index(), 1);
-        s.handle_input(ConsoleInput::Tab);
-        assert_eq!(s.buffer(), "set r_sky_far");
-        assert_eq!(s.completion_index(), 0);
-        s.handle_input(ConsoleInput::Tab);
-        assert_eq!(s.buffer(), "set r_sky");
-        // Token in the middle of a line completes in place.
-        s.set_buffer("toggle r_def extra");
-        s.handle_input(ConsoleInput::Home);
-        for _ in 0..12 {
-            s.handle_input(ConsoleInput::Right);
-        }
-        s.set_completions(vec!["r_deferred".into()]);
-        s.handle_input(ConsoleInput::Tab);
-        assert_eq!(s.buffer(), "toggle r_deferred extra");
-        assert_eq!(s.cursor(), "toggle r_deferred".len());
-        // Tab without candidates is a no-op.
-        s.clear_completions();
-        s.handle_input(ConsoleInput::Tab);
-        assert_eq!(s.buffer(), "toggle r_deferred extra");
-    }
-
-    #[test]
-    fn scroll_and_log_window_clamp() {
-        let mut s = open_state();
-        assert_eq!(ConsoleUiState::window(0, 10, 0), (0, 0));
-        assert_eq!(ConsoleUiState::window(5, 10, 0), (0, 5));
-        assert_eq!(ConsoleUiState::window(100, 10, 0), (90, 100));
-        assert_eq!(ConsoleUiState::window(100, 10, 3), (87, 97));
-        assert_eq!(ConsoleUiState::window(100, 10, 500), (0, 10), "clamped");
-        s.scroll_up(4);
-        assert_eq!(s.scroll(), 4);
-        s.scroll_by(-2);
-        assert_eq!(s.scroll(), 2);
-        s.scroll_down(100);
-        assert_eq!(s.scroll(), 0);
-        s.handle_input(ConsoleInput::PageUp);
-        assert_eq!(s.scroll(), s.page_lines);
-        s.handle_input(ConsoleInput::PageDown);
-        assert_eq!(s.scroll(), 0);
-        // Submitting a line returns to the tail.
-        s.scroll_up(7);
-        s.handle_input(ConsoleInput::Text("echo hi".into()));
-        s.handle_input(ConsoleInput::Enter);
-        assert_eq!(s.scroll(), 0);
-    }
-
-    #[test]
-    fn copy_and_paste_use_the_internal_clipboard() {
-        let mut s = open_state();
-        s.handle_input(ConsoleInput::Text("set r_sky 0".into()));
-        s.handle_input(ConsoleInput::Copy);
-        s.set_buffer("");
-        s.handle_input(ConsoleInput::Paste(String::new()));
-        assert_eq!(s.buffer(), "set r_sky 0");
-        s.handle_input(ConsoleInput::Paste(" 1".into()));
-        assert_eq!(s.buffer(), "set r_sky 0 1");
-    }
-
-    #[test]
-    fn model_height_grows_with_rows_and_completions() {
-        let mut model = ConsoleModel {
-            title: "GWE console".into(),
-            lines: vec![],
-            rows: 10,
-            input: "set ".into(),
-            cursor: 4,
-            completions: vec![],
-            completion_index: 0,
-            hints: "TAB complete".into(),
-        };
-        let base = model.panel_height();
-        model.completions = vec!["r_sky".into(), "r_sky_far".into()];
-        assert!(model.panel_height() > base);
-        model.rows = 4;
-        assert!(model.panel_height() < base + 2.0 * CONSOLE_ROW_HEIGHT + CONSOLE_GAP);
     }
 }

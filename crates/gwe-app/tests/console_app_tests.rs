@@ -465,4 +465,382 @@ mod tests {
         assert!(small.rows >= 3);
         let _ = app.execute_line("echo tail", &mut host);
     }
+
+    // ---- shift+backquote log window, live cvars, suggestions ----------------
+
+    fn key_event(key: Key, pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            key,
+            pressed,
+            repeat: false,
+        }
+    }
+
+    fn type_text(app: &mut ConsoleApp, host: &mut FakeHost, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(
+                app.handle_input(&InputEvent::Text(ch.to_string()), host),
+                ConsoleAction::Redraw,
+                "typing {ch:?}"
+            );
+        }
+    }
+
+    fn mods(shift: bool, ctrl: bool) -> InputEvent {
+        InputEvent::ModifiersChanged {
+            shift,
+            ctrl,
+            alt: false,
+            super_key: false,
+        }
+    }
+
+    #[test]
+    fn up_down_history_and_suggestions_through_app() {
+        let (mut app, shared, mut host) = app();
+        app.open();
+        type_text(&mut app, &mut host, "echo one");
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        type_text(&mut app, &mut host, "echo two");
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        // Empty input: Up/Down walk the history and restore the draft.
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.ui().buffer(), "echo two");
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.ui().buffer(), "echo one");
+        app.handle_input(&key_event(Key::ArrowDown, true), &mut host);
+        assert_eq!(app.ui().buffer(), "echo two");
+        app.handle_input(&key_event(Key::ArrowDown, true), &mut host);
+        assert_eq!(app.ui().buffer(), "");
+        // Typed text: Up/Down move the suggestion highlight instead.
+        type_text(&mut app, &mut host, "toggle r_de");
+        let cands = app.completion_candidates();
+        assert_eq!(cands, vec!["r_deferred".to_owned(), "r_details".to_owned()], "{cands:?}");
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.ui().buffer(), "toggle r_de", "buffer unchanged");
+        assert!(app.ui().suggestion_selected());
+        assert_eq!(app.ui().completion_index(), 1, "Up enters at the last row");
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.ui().completion_index(), 0);
+        app.handle_input(&key_event(Key::ArrowDown, true), &mut host);
+        assert_eq!(app.ui().completion_index(), 1);
+        // Enter applies the highlighted suggestion first, then submits.
+        assert_eq!(shared.lock().unwrap().get_bool("r_details"), Some(true));
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        assert_eq!(shared.lock().unwrap().get_bool("r_details"), Some(false));
+        assert_eq!(app.ui().buffer(), "");
+        assert!(app.log().iter().any(|l| l.text == "r_details = 0"));
+        // Typing resets the highlight and leaves suggestion mode.
+        type_text(&mut app, &mut host, "toggle r_de");
+        app.handle_input(&key_event(Key::ArrowDown, true), &mut host);
+        assert!(app.ui().suggestion_selected());
+        type_text(&mut app, &mut host, "f");
+        assert_eq!(app.ui().buffer(), "toggle r_def");
+        assert!(!app.ui().suggestion_selected());
+        assert_eq!(app.ui().completion_index(), 0);
+        // Clear back to empty -> history mode again.
+        for _ in 0.."toggle r_def".len() {
+            app.handle_input(&key_event(Key::Backspace, true), &mut host);
+        }
+        assert_eq!(app.ui().buffer(), "");
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.ui().buffer(), "toggle r_details");
+    }
+
+    #[test]
+    fn tab_completes_enum_bool_and_exec_candidates() {
+        let (mut app, shared, mut host) = app();
+        app.open();
+        // Enum value domain in declaration order, cycling with Tab.
+        type_text(&mut app, &mut host, "set r_tonemap ");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap none");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap reinhard");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap aces");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap xray");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap none", "cycles");
+        // Bool value domain: 0 / 1.
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        type_text(&mut app, &mut host, "r_deferred ");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "r_deferred 0");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "r_deferred 1");
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        assert_eq!(shared.lock().unwrap().get_bool("r_deferred"), Some(true));
+        // Prefix filtering of enum values.
+        type_text(&mut app, &mut host, "set r_tonemap a");
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap aces");
+        // Owning cvar name completion + suggestions carry a detail tag.
+        app.handle_input(&key_event(Key::Enter, true), &mut host);
+        type_text(&mut app, &mut host, "set r_to");
+        let rows = app.suggestions();
+        let tonemap = rows
+            .iter()
+            .find(|r| r.text == "r_tonemap")
+            .expect("r_tonemap suggested");
+        assert!(tonemap.detail.contains("enum"), "{}", tonemap.detail);
+        assert!(tonemap.detail.contains("[enum ("), "{}", tonemap.detail);
+        assert!(tonemap.detail.contains("] = "), "{}", tonemap.detail);
+        assert!(tonemap.detail.contains("Tone mapping"), "{}", tonemap.detail);
+        app.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(app.ui().buffer(), "set r_tonemap");
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        // toggle only suggests bool cvars; reset also offers `all`.
+        app.open();
+        app.ui_mut().set_buffer("");
+        type_text(&mut app, &mut host, "toggle r_de");
+        assert_eq!(
+            app.completion_candidates(),
+            vec!["r_deferred".to_owned(), "r_details".to_owned()]
+        );
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        app.open();
+        app.ui_mut().set_buffer("");
+        type_text(&mut app, &mut host, "reset a");
+        assert!(app.completion_candidates().contains(&"all".to_owned()));
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        // exec completes files of the root and appdata/.
+        let dir = std::env::temp_dir().join(format!("gwe-console-exec-suggest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("appdata")).unwrap();
+        std::fs::write(dir.join("batch.cfg"), "echo hi\n").unwrap();
+        std::fs::write(dir.join("appdata").join("autoexec.cfg"), "echo hi\n").unwrap();
+        std::fs::write(dir.join("other.bin"), "x").unwrap();
+        let mut rooted = ConsoleApp::new(shared).with_exec_root(&dir);
+        rooted.open();
+        type_text(&mut rooted, &mut host, "exec ");
+        let cands = rooted.completion_candidates();
+        assert!(cands.contains(&"batch.cfg".to_owned()), "{cands:?}");
+        assert!(cands.contains(&"appdata/autoexec.cfg".to_owned()), "{cands:?}");
+        assert!(!cands.contains(&"other.bin".to_owned()), "{cands:?}");
+        type_text(&mut rooted, &mut host, "b");
+        assert_eq!(rooted.completion_candidates(), vec!["batch.cfg".to_owned()]);
+        rooted.handle_input(&key_event(Key::Tab, true), &mut host);
+        assert_eq!(rooted.ui().buffer(), "exec batch.cfg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hints_and_help_show_argument_domains_and_current_values() {
+        let (mut app, _shared, mut host) = app();
+        app.open();
+        assert!(app.hint_line().is_none(), "empty input -> generic hints");
+        type_text(&mut app, &mut host, "set r_exposure ");
+        let hint = app.hint_line().expect("value hint");
+        assert!(hint.contains("float 0.05..8"), "{hint}");
+        assert!(hint.contains("current 1 (default 1)"), "{hint}");
+        let model = app.console_model([1280.0, 720.0]);
+        assert!(model.hints.contains("float 0.05..8"), "{}", model.hints);
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        app.open();
+        app.ui_mut().set_buffer("");
+        type_text(&mut app, &mut host, "r_deferred");
+        let hint = app.hint_line().expect("cvar hint");
+        assert!(hint.contains("bool"), "{hint}");
+        assert!(hint.contains("current 0 (default 0)"), "{hint}");
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        app.open();
+        app.ui_mut().set_buffer("");
+        type_text(&mut app, &mut host, "echo ");
+        let hint = app.hint_line().expect("usage hint");
+        assert!(hint.contains("echo <text...>"), "{hint}");
+        // `help set` prints usage + argument domains; `help toggle` keeps help.
+        app.execute_line("help set", &mut host);
+        let text: String = app.log().iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("usage: set <cvar> <value...>"), "{text}");
+        assert!(text.contains("args:"), "{text}");
+        assert!(text.contains("bool 0|1"), "{text}");
+        app.execute_line("help toggle", &mut host);
+        assert!(app.log().iter().any(|l| l.text.contains("flip a bool cvar")));
+        // `help` listing includes usage.
+        app.execute_line("help", &mut host);
+        let text: String = app.log().iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("get <cvar>"), "{text}");
+    }
+
+    #[test]
+    fn log_window_streams_engine_logs_and_scrolls() {
+        let (mut app, _shared, mut host) = app();
+        let log = crate::console_app::log_capture::clear;
+        log();
+        crate::console_app::log_capture::record(log::Level::Info, "unit_test", "first line");
+        // Shift+Backquote opens the read-only log window (modifier event first).
+        assert_eq!(app.handle_input(&mods(true, false), &mut host), ConsoleAction::None);
+        assert_eq!(app.handle_input(&key_event(Key::Backquote, true), &mut host), ConsoleAction::Redraw);
+        assert!(app.log_visible());
+        assert!(!app.command_visible());
+        assert!(app.visible());
+        // Its own text event (`~`) and any later typing are swallowed.
+        assert_eq!(app.handle_input(&InputEvent::Text("~".into()), &mut host), ConsoleAction::Redraw);
+        assert_eq!(app.handle_input(&InputEvent::Text("set r_sky 0".into()), &mut host), ConsoleAction::Redraw);
+        assert_eq!(app.ui().buffer(), "");
+        // Multi-line error is split into one line per physical line.
+        crate::console_app::log_capture::record(log::Level::Error, "unit_test", "boom\nsecond");
+        let model = app.log_window_model([1280.0, 720.0]);
+        assert_eq!(model.title, "Log");
+        assert!(model.lines.iter().any(|l| l.text.contains("first line") && l.kind == gwe_ui::LogLineKind::Info));
+        assert!(model.lines.iter().any(|l| l.text.contains("boom") && l.kind == gwe_ui::LogLineKind::Error));
+        assert!(model.lines.iter().any(|l| l.text == "second" || l.text.contains(": second")), "{:?}", model.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        // Incremental update: a new record bumps the revision on sync.
+        let rev = app.revision();
+        crate::console_app::log_capture::record(log::Level::Warn, "unit_test", "careful");
+        assert!(app.sync_log());
+        assert!(app.revision() > rev);
+        assert!(!app.sync_log(), "no new records -> no change");
+        let model = app.log_window_model([1280.0, 720.0]);
+        assert!(model.lines.iter().any(|l| l.text.contains("careful") && l.kind == gwe_ui::LogLineKind::Warn));
+        // Wheel: 3 lines per notch; PageUp/PageDown; arrows; Home/End.
+        assert_eq!(
+            app.handle_input(&InputEvent::MouseWheel { delta_y: -1.0 }, &mut host),
+            ConsoleAction::Redraw
+        );
+        assert_eq!(app.log_window().scroll(), 3);
+        app.handle_input(&key_event(Key::PageUp, true), &mut host);
+        assert_eq!(app.log_window().scroll(), 3 + app.log_window().page_lines);
+        app.handle_input(&InputEvent::MouseWheel { delta_y: 1.0 }, &mut host);
+        assert_eq!(app.log_window().scroll(), app.log_window().page_lines);
+        app.handle_input(&key_event(Key::PageDown, true), &mut host);
+        assert_eq!(app.log_window().scroll(), 0);
+        app.handle_input(&key_event(Key::ArrowUp, true), &mut host);
+        assert_eq!(app.log_window().scroll(), 1);
+        app.handle_input(&key_event(Key::End, true), &mut host);
+        assert_eq!(app.log_window().scroll(), 0);
+        // Enough lines to scroll: Home jumps to the oldest page.
+        for i in 0..80 {
+            crate::console_app::log_capture::record(log::Level::Info, "unit_test", &format!("bulk {i}"));
+        }
+        let model = app.log_window_model([1280.0, 720.0]);
+        assert!(model.lines.len() >= 3 && model.lines.len() <= 40, "rows {}", model.rows);
+        app.handle_input(&key_event(Key::Home, true), &mut host);
+        assert!(app.log_window().scroll() > 0, "scrolled to the top");
+        let top = app.log_window_model([1280.0, 720.0]);
+        assert!(top.lines[0].text.contains("first line"), "{:?}", top.lines[0].text);
+        app.handle_input(&key_event(Key::End, true), &mut host);
+        assert_eq!(app.log_window().scroll(), 0);
+        // Escape closes the log window.
+        assert_eq!(
+            app.handle_input(&key_event(Key::Escape, true), &mut host),
+            ConsoleAction::CloseRequested
+        );
+        assert!(!app.visible());
+        // Shift+Backquote toggles it closed/open; plain Backquote switches to
+        // the command console; F10 toggles the command console.
+        app.handle_input(&key_event(Key::Backquote, true), &mut host);
+        assert!(app.log_visible());
+        assert_eq!(
+            app.handle_input(&key_event(Key::Backquote, true), &mut host),
+            ConsoleAction::CloseRequested
+        );
+        assert!(!app.visible());
+        assert_eq!(app.handle_input(&mods(true, false), &mut host), ConsoleAction::None);
+        app.handle_input(&key_event(Key::Backquote, true), &mut host);
+        assert!(app.log_visible());
+        assert_eq!(app.handle_input(&mods(false, false), &mut host), ConsoleAction::Redraw);
+        app.handle_input(&key_event(Key::Backquote, true), &mut host);
+        assert!(app.command_visible());
+        assert!(!app.log_visible());
+        app.handle_input(&key_event(Key::F10, true), &mut host);
+        assert!(!app.visible());
+        // Shift key event also sets the modifier (fallback when the platform
+        // does not send ModifiersChanged).
+        app.handle_input(&key_event(Key::ShiftLeft, true), &mut host);
+        app.handle_input(&key_event(Key::Backquote, true), &mut host);
+        assert!(app.log_visible());
+        app.handle_input(&key_event(Key::ShiftLeft, false), &mut host);
+        app.handle_input(&key_event(Key::Escape, true), &mut host);
+        crate::console_app::log_capture::clear();
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_command_console_and_is_consumed() {
+        let (mut app, _shared, mut host) = app();
+        // Closed: wheel is not consumed.
+        assert_eq!(
+            app.handle_input(&InputEvent::MouseWheel { delta_y: 1.0 }, &mut host),
+            ConsoleAction::None
+        );
+        app.open();
+        for i in 0..60 {
+            app.push_log(format!("L{i}"), ConsoleLineKind::Info);
+        }
+        assert_eq!(
+            app.handle_input(&InputEvent::MouseWheel { delta_y: -1.0 }, &mut host),
+            ConsoleAction::Redraw,
+            "wheel consumed while open"
+        );
+        assert_eq!(app.ui().scroll(), 3, "3 lines per notch");
+        app.handle_input(&InputEvent::MouseWheel { delta_y: -2.0 }, &mut host);
+        assert_eq!(app.ui().scroll(), 9);
+        app.handle_input(&InputEvent::MouseWheel { delta_y: 1.0 }, &mut host);
+        assert_eq!(app.ui().scroll(), 6);
+        app.handle_input(&key_event(Key::PageDown, true), &mut host);
+        assert_eq!(app.ui().scroll(), 0);
+        // Clicks and motion are consumed while open too.
+        assert_eq!(
+            app.handle_input(&InputEvent::MouseMoved { x: 1.0, y: 2.0 }, &mut host),
+            ConsoleAction::Redraw
+        );
+    }
+
+    #[test]
+    fn font_scale_and_height_cvars_apply_live() {
+        let (mut app, shared, mut host) = app();
+        app.open();
+        let vp = [1280.0, 720.0];
+        let base = app.console_model(vp);
+        assert_eq!(base.font_size(), 14.0);
+        assert_eq!(base.row_height(), 18.0);
+        let rows_base = base.rows;
+        let height_base = base.panel_height();
+        // con_font_scale scales the font, the rows and the panel.
+        app.execute_line("set con_font_scale 2", &mut host);
+        let scaled = app.console_model(vp);
+        assert_eq!(scaled.font_size(), 28.0);
+        assert_eq!(scaled.row_height(), 36.0);
+        assert!(scaled.rows < rows_base, "bigger rows fit fewer lines");
+        // The panel still targets con_height of the viewport (within a row).
+        assert!(
+            scaled.panel_height() <= height_base + 1.0 && scaled.panel_height() >= height_base - 72.0,
+            "{} vs {height_base}",
+            scaled.panel_height()
+        );
+        let mut tree = UiTree::new(gwe_ui::Theme::default());
+        let root = tree.root();
+        let nodes = app.build_ui(&mut tree, root, vp).expect("built");
+        assert_eq!(tree.node(nodes.title).style.font_size, Some(28.0));
+        // Clamp: cvar accepts 0.5..3.0, console clamps to 0.6..2.5.
+        shared.lock().unwrap().set("con_font_scale", "3").unwrap();
+        assert_eq!(app.font_scale(), 2.5);
+        shared.lock().unwrap().set("con_font_scale", "0.5").unwrap();
+        assert_eq!(app.font_scale(), 0.6);
+        shared.lock().unwrap().set("con_font_scale", "1").unwrap();
+        // con_height fraction changes the panel height / row count live.
+        app.execute_line("set con_height 0.8", &mut host);
+        let tall = app.console_model(vp);
+        assert!(tall.rows > rows_base, "{} vs {rows_base}", tall.rows);
+        assert!(tall.panel_height() > height_base);
+        app.execute_line("set con_height 0.15", &mut host);
+        let short = app.console_model(vp);
+        assert!(short.rows < rows_base && short.rows >= 3, "rows {}", short.rows);
+        assert_eq!(app.height_fraction(), 0.15);
+        // The log window uses the same scale / height cvars.
+        app.close();
+        app.open_log();
+        let log_model = app.log_window_model(vp);
+        assert_eq!(log_model.font_scale, 1.0);
+        shared.lock().unwrap().set("con_font_scale", "2").unwrap();
+        let log_scaled = app.log_window_model(vp);
+        assert_eq!(log_scaled.font_size(), 28.0);
+        assert_eq!(log_scaled.row_height(), 36.0);
+        let mut tree = UiTree::new(gwe_ui::Theme::default());
+        let root = tree.root();
+        let nodes = app.build_log_ui(&mut tree, root, vp).expect("log built");
+        assert_eq!(tree.node(nodes.title).style.font_size, Some(28.0));
+    }
 }

@@ -207,6 +207,22 @@ pub fn water_mode_from_cvar(value: &str) -> WaterMode {
     WaterMode::parse(value).unwrap_or(WaterMode::Xray)
 }
 
+/// Parses a `WIDTHxHEIGHT` resolution string (`r_resolution`,
+/// `--resolution`): separators `x`, `X` or `*`; width 320..=7680, height
+/// 240..=4320. Returns `None` for anything else.
+pub fn parse_resolution(text: &str) -> Option<(u32, u32)> {
+    let trimmed = text.trim();
+    let sep = trimmed.find(['x', 'X', '*'])?;
+    let w: u32 = trimmed[..sep].trim().parse().ok()?;
+    let h: u32 = trimmed[sep + 1..].trim().parse().ok()?;
+    ((320..=7680).contains(&w) && (240..=4320).contains(&h)).then_some((w, h))
+}
+
+/// Parses the `r_window_mode` cvar (`windowed|borderless|fullscreen`).
+pub fn window_mode_from_cvar(value: &str) -> gwe_platform::WindowMode {
+    gwe_platform::WindowMode::parse(value).unwrap_or_default()
+}
+
 /// Frozen time from `r_fixed_time` (`< 0` = off).
 pub fn fixed_time_from_cvars(registry: &CVars) -> Option<f32> {
     let v = registry.get_f32("r_fixed_time").unwrap_or(-1.0);
@@ -232,6 +248,17 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     let f = |n: &str| registry.get_f32(n).unwrap_or(0.0);
     let text = |n: &str| registry.get(n).unwrap_or("").to_owned();
 
+    // ---- window (video options) -------------------------------------------
+    // Explicit `--width` / `--height` on the CLI win over the archived
+    // `r_resolution`; otherwise the cvar drives the start-up window and
+    // render targets.
+    cfg.window_mode = window_mode_from_cvar(registry.get_enum("r_window_mode").unwrap_or("windowed"));
+    if !cfg.cli_size {
+        if let Some((w, h)) = parse_resolution(&text("r_resolution")) {
+            cfg.width = w;
+            cfg.height = h;
+        }
+    }
     // ---- render ----------------------------------------------------------
     cfg.vsync = b("r_vsync");
     cfg.deferred = b("r_deferred");
@@ -371,6 +398,23 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
         let mut set = |name: &str, value: String| out.push((name.to_owned(), value));
         match arg {
             // ---- render: toggles -------------------------------------------
+            "--window-mode" => {
+                let v = take(&mut i, arg)?;
+                let canonical = gwe_platform::WindowMode::parse(&v)
+                    .map(|m| m.as_str().to_owned())
+                    .unwrap_or_else(|| v.trim().to_ascii_lowercase());
+                set("r_window_mode", canonical);
+            }
+            "--fullscreen" => set("r_window_mode", "fullscreen".into()),
+            "--borderless" => set("r_window_mode", "borderless".into()),
+            "--windowed" => set("r_window_mode", "windowed".into()),
+            "--resolution" => {
+                let v = take(&mut i, arg)?;
+                let (w, h) = parse_resolution(&v).ok_or_else(|| {
+                    format!("bad --resolution: {v} (expected WIDTHxHEIGHT, e.g. 1920x1080)")
+                })?;
+                set("r_resolution", format!("{w}x{h}"));
+            }
             "--no-vsync" => set("r_vsync", "0".into()),
             "--shadows" => set("r_shadows", "1".into()),
             "--shadow-res" => {
@@ -926,5 +970,33 @@ mod tests {
         assert_eq!(reg.get_bool("r_vsync"), Some(false), "CLI --no-vsync beats archive");
         assert_eq!(reg.get("r_weather"), Some("weather_default_clear"));
         assert_eq!(reg.get_bool("r_sky"), Some(false), "archive value kept when not on CLI");
+    }
+
+    #[test]
+    fn resolution_and_window_mode_cvars_parse_and_clamp() {
+        assert_eq!(parse_resolution("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_resolution(" 800 X 600 "), Some((800, 600)));
+        assert_eq!(parse_resolution("1024*768"), Some((1024, 768)));
+        assert_eq!(parse_resolution("319x240"), None, "width below 320");
+        assert_eq!(parse_resolution("320x239"), None, "height below 240");
+        assert_eq!(parse_resolution("7681x1080"), None, "width above 7680");
+        assert_eq!(parse_resolution("1920x"), None);
+        assert_eq!(parse_resolution("abc"), None);
+        assert_eq!(parse_resolution("1280x720x60"), None);
+        assert_eq!(window_mode_from_cvar("borderless"), gwe_platform::WindowMode::Borderless);
+        assert_eq!(window_mode_from_cvar("unknown"), gwe_platform::WindowMode::Windowed);
+        // CLI aliases feed r_window_mode / r_resolution.
+        let cli = cli_cvars_from_args(&[
+            "--window-mode".into(),
+            "exclusive".into(),
+            "--resolution".into(),
+            "2560x1440".into(),
+        ])
+        .unwrap();
+        let mut reg = CVars::new();
+        register_engine_cvars(&mut reg);
+        apply_cli(&mut reg, &cli, &[]).unwrap();
+        assert_eq!(reg.get_enum("r_window_mode"), Some("fullscreen"));
+        assert_eq!(reg.get("r_resolution"), Some("2560x1440"));
     }
 }

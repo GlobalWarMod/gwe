@@ -7,6 +7,7 @@ pub mod clouds;
 pub mod clouds_profile;
 pub mod details_render;
 pub mod clouds_wgsl;
+pub mod frame_bits;
 pub mod framegraph;
 pub mod shader_cache;
 pub mod shader_files;

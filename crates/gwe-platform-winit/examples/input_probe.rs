@@ -94,6 +94,7 @@ fn main() {
         visible: true,
         resizable: true,
         vsync: true,
+        window_mode: gwe_platform::WindowMode::Windowed,
     };
     let stats = Rc::new(RefCell::new(Stats {
         duration: Duration::from_secs(seconds),
@@ -219,6 +220,17 @@ fn main() {
                 }
                 InputEvent::Text(text) => {
                     println!("text: {text:?}");
+                    Flow::Continue
+                }
+                InputEvent::ModifiersChanged {
+                    shift,
+                    ctrl,
+                    alt,
+                    super_key,
+                } => {
+                    println!(
+                        "modifiers: shift={shift} ctrl={ctrl} alt={alt} super={super_key}"
+                    );
                     Flow::Continue
                 }
             },

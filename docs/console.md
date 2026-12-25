@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (69)
+## 2. Таблица cvar'ов (71)
 
 ### Рендер (`r_*`)
 
@@ -54,6 +54,9 @@
 | `r_tonemap` | none | enum none\|reinhard\|aces\|xray | `--tonemap` | рантайм: `set_tonemap` |
 | `r_exposure` | 1 | float 0.05..8 | `--exposure` | рантайм: `set_tonemap` |
 | `r_hdr` | 1 | bool | `--hdr` / `--no-hdr` | только старт (пайплайны HDR) |
+| `r_fps_cap` | 0 | int 0..1000 | `--fps-cap <N>` | рантайм: лимит FPS оконного цикла (0 = без лимита; `frame_pace::wait_for_cap`) |
+| `r_window_mode` | windowed | enum windowed\|borderless\|fullscreen | `--window-mode`, `--fullscreen`/`--borderless`/`--windowed` | рантайм: режим окна (winit `set_fullscreen`; exclusive по текущему размеру/видеорежиму монитора, иначе borderless) |
+| `r_resolution` | 1280x720 | string `WIDTHxHEIGHT` (320..7680 × 240..4320) | `--resolution WxH` | старт: размер окна и целей рендера; рантайм: resize клиентской области (внутреннее разрешение рендера — со старта; `--width/--height` побеждают) |
 | `r_pbr` | 1 | bool | `--no-pbr` | только старт (загрузка материалов) |
 | `r_sky` | 1 | bool | `--sky` / `--no-sky` | рантайм (небо/погода/облака) |
 | `r_rain` | 1 | bool | `--rain` / `--no-rain` | рантайм |
@@ -143,6 +146,9 @@
   консоли после инициализации, до первого кадра; результаты печатаются
   (`echo`) и пишутся в лог (`gwe_console`). Работает в окне и в `--headless`.
 - `--showfps <0|1|2|3|off|compact|detailed|full>` — алиас `r_showfps`.
+- `--fps-cap <0..1000>` — лимит FPS оконного цикла (0 = без лимита), алиас `r_fps_cap`; применяется на лету (сон + короткий спин остатка бюджета кадра).
+- `--resolution <WxH>` — разрешение окна/рендера (алиас `r_resolution`, 320..7680 × 240..4320); `--width`/`--height` побеждают его.
+- `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
 
 Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
 `--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,
@@ -155,7 +161,7 @@
 `--fixed-time`, `--cull-budget`, `--rpreset`, `--rspec`, `--shader-dir`,
 `--shader-cache`, `--profile`, `--sim-agents`, `--sim-render`,
 `--sim-distance`, `--npcs`, `--audio-volume`, `--ui`, `--ui-lang`, `--ui-lua`,
-`--ui-screen`, `--showfps`.
+`--ui-screen`, `--showfps`, `--fps-cap <N>` (алиас `r_fps_cap`, лимит FPS оконного цикла).
 
 Маппинг переключателя: `--no-vsync`, `--shadows`, `--hdr`/`--no-hdr`,
 `--deferred`/`--no-deferred`, `--no-pbr`, `--sky`/`--no-sky`,
@@ -182,6 +188,8 @@
 - профилировщик: `gwe_profiler::set_mode`;
 - состояние приложения: `r_fixed_time` (часы анимации), `r_view_far`
   (дальняя плоскость всех видов);
+- темп кадра: `r_fps_cap` читается каждый кадр оконного цикла (0 = без лимита) — лимит FPS применяется на лету (сон + короткий спин остатка бюджета кадра, `gwe-app/src/frame_pace.rs`); `--no-vsync`/`r_vsync 1` конфигурируют поверхность в `PresentMode::Fifo` (привязка к герцовке монитора) — смена `r_vsync` на лету по-прежнему требует перезапуска;
+- окно: `r_window_mode` и `r_resolution` читаются каждый кадр (`set_window_mode` / `set_inner_size` платформенного `Window`; winit `set_fullscreen` + `request_inner_size`); при возврате в `windowed` клиентский размер восстанавливается из `r_resolution`;
 - консоль/оверлей читают `con_height` и `r_showfps` сами.
 
 Настройки, которые нельзя менять на лету, сохраняют новое значение и один раз
@@ -298,8 +306,13 @@
 
 - Часть настроек стартовая (см. таблицу колонку «применение»): их смена в
   рантайме сохраняется и пишет `requires restart`.
-- `r_vsync` не переконфигурирует surface на лету; шрифт панели консоли
-  фиксирован 14 dp (`con_font_scale` хранится, но не применяется).
+- `r_vsync` не переконфигурирует surface на лету; `con_font_scale` меняет
+  масштаб текста панели на лету (0.5..3), `con_height` — высоту панели.
+- `r_resolution` на лету меняет размер клиентской области окна; внутренние
+  цели рендера (`Renderer` width/height) задаются при старте (`r_resolution`
+  из архива / `--resolution` / `--width`+`--height`) и на лету не
+  пересоздаются — картинка масштабируется на swapchain. Для нового
+  внутреннего разрешения нужен перезапуск.
 - `r_detail_density`/`r_detail_height` требуют перезагрузки сетки деталей;
   `r_details` вкл/выкл — только старт.
 - GPU-бюджет памяти (`VRAM ... / budget`) недоступен в wgpu 31.

@@ -38,7 +38,9 @@ pub mod state;
 pub(crate) mod tests_support;
 
 pub use batch::{
-    sample_skinning_actor, sample_skinning_batch, sample_skinning_batch_seq, ActorAnim, PoseScratch,
+    sample_skinning_actor, sample_skinning_batch, sample_skinning_batch_seq,
+    sample_skinning_batch_with_threshold, uses_parallel_path, ActorAnim, PoseScratch,
+    PARALLEL_THRESHOLD,
 };
 pub use clip::{quat_from_key, AnimationClip, BoneTrack};
 pub use error::AnimError;

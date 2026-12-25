@@ -37,6 +37,7 @@
 //! space, see `BoundsSource`), no vertex scan.
 
 use std::time::Instant;
+use std::sync::Arc;
 
 use gwe_assets_xray::{Frustum, PortalCamera, PortalCuller, SectorGraph, VisualBounds};
 use gwe_render::{
@@ -94,7 +95,9 @@ struct CullWorld {
     /// Sector / portal graph of the level (portal culling). `None` when the
     /// level has no `level` sector table (fallback geometry): the cull then
     /// stays frustum + far only.
-    graph: Option<SectorGraph>,
+    /// behind an `Arc` so its address is stable: the cached `PortalCuller`
+    /// of `CullContext` borrows it (see `CullContext::ensure_portal_culler`).
+    graph: Option<Arc<SectorGraph>>,
 }
 
 impl CullWorld {
@@ -140,7 +143,7 @@ impl CullWorld {
             graph: if assets.sectors.sectors.is_empty() {
                 None
             } else {
-                Some(assets.sectors.clone())
+                Some(Arc::new(assets.sectors.clone()))
             },
         })
     }
@@ -262,6 +265,15 @@ impl ViewAcc {
 /// the loaded level, so it outlives the CPU `LevelAssets` dropped after GPU
 /// upload.
 pub struct CullContext {
+    /// Cached portal traversal culler: its scratch buffers are sized from the
+    /// sector graph held by `world.graph` (behind an `Arc`, stable address).
+    /// `None` until the first portal cull / when the level has no sector
+    /// graph. Declared before `world` so it is dropped before the graph it
+    /// borrows (see `ensure_portal_culler`).
+    portal_culler: Option<PortalCuller<'static>>,
+    /// Identity of the graph the cached culler was built for: `(ptr,
+    /// sectors, portals)`. A different graph (re)builds the culler.
+    portal_graph_key: Option<(usize, usize, usize)>,
     world: CullWorld,
     detailed: bool,
     /// Portal (sector graph) culling on top of the frustum pass
@@ -291,6 +303,8 @@ impl CullContext {
         let world = CullWorld::from_assets(assets)?;
         let batch_count = world.batch_count();
         Some(Self {
+            portal_culler: None,
+            portal_graph_key: None,
             world,
             detailed,
             portal: true,
@@ -418,6 +432,38 @@ impl CullContext {
             .unwrap_or(false)
     }
 
+    /// Builds (or rebuilds after a graph change) the cached portal culler.
+    ///
+    /// The culler borrows the `SectorGraph` owned by `self.world.graph`
+    /// through an `Arc`: the graph lives at a stable heap address for the
+    /// whole lifetime of this context and is never replaced underneath the
+    /// culler (a new level builds a new `CullContext`). The culler field is
+    /// declared before `world` so it is dropped first; it never dereferences
+    /// the graph from `Drop`. Classic self-referential cache pattern.
+    fn ensure_portal_culler(&mut self) {
+        let Some(graph) = self.world.graph.as_ref() else {
+            self.portal_culler = None;
+            self.portal_graph_key = None;
+            return;
+        };
+        let key = (
+            Arc::as_ptr(graph) as usize,
+            graph.sectors.len(),
+            graph.portals.len(),
+        );
+        if self.portal_graph_key == Some(key) && self.portal_culler.is_some() {
+            return;
+        }
+        // SAFETY: the pointee is kept alive by `self.world.graph` (an `Arc`
+        // at a stable heap address) for the whole lifetime of `self`, the
+        // reference never escapes this context, the field order drops the
+        // culler before the `Arc`, and the key check above rebuilds the
+        // culler whenever the graph differs.
+        let graph_static: &'static SectorGraph = unsafe { &*Arc::as_ptr(graph) };
+        self.portal_culler = Some(PortalCuller::new(graph_static));
+        self.portal_graph_key = Some(key);
+    }
+
     /// Updates the per-view visible draw lists and hands them to the
     /// renderer (`Renderer::set_world_view_ranges`). Call once per frame,
     /// after the view cameras of the frame have been placed and before
@@ -429,14 +475,13 @@ impl CullContext {
         let n = renderer.views().len().min(self.views.len());
         // One portal traversal scratch shared by the views: the passes run
         // sequentially (0.34 us per query on labx8 — one shared culler is
-        // cheaper than per-view copies). Built on the first cull pass that
-        // actually runs (a fully cached frame allocates nothing).
-        let graph = if self.portal {
-            self.world.graph.as_ref()
-        } else {
-            None
-        };
-        let mut culler: Option<PortalCuller> = None;
+        // cheaper than per-view copies). The culler is cached in this context
+        // and its scratch buffers are rebuilt only when the sector graph
+        // changes, so a cull pass allocates nothing for it.
+        let portal_on = self.portal && self.world.graph.is_some();
+        if portal_on {
+            self.ensure_portal_culler();
+        }
         // Shadow settings + sun direction for the per-cascade caster culling
         // (`compute_shadow_cascades` uses the exact inputs of the renderer's
         // own cascade matrices).
@@ -489,7 +534,11 @@ impl CullContext {
                 continue;
             }
             let t0 = Instant::now();
-            let portal = graph.map(|g| culler.get_or_insert_with(|| PortalCuller::new(g)));
+            let portal = if portal_on {
+                self.portal_culler.as_mut()
+            } else {
+                None
+            };
             let outcome = cull_view(&self.world, &camera, aspect, self.detailed, portal, cache);
             let cull_ms = t0.elapsed().as_secs_f64() * 1000.0;
             cache.key = key;
@@ -1531,7 +1580,7 @@ mod tests {
         let draws = [draw(0, 0, 0, 6), draw(1, 0, 6, 6), draw(2, 0, 12, 6)];
         let mut world = test_world(bounds, &draws);
         let graph = two_sector_graph();
-        world.graph = Some(graph.clone());
+        world.graph = Some(Arc::new(graph.clone()));
         let cam = camera([0.0, 0.0, 0.0], [-10.0, 0.0, 0.0], 0.1, 100.0);
         // Frustum only: all three visuals are in front of the camera.
         let mut cache = ViewCache::new(world.batch_count());

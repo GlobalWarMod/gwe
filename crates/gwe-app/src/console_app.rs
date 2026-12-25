@@ -28,15 +28,30 @@
 #![allow(dead_code)]
 
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::MutexGuard;
+
+use console_commands::BUILTIN_ARG_DOMAINS;
 
 use gwe_core::{CVars, SharedCVars};
 use gwe_platform::{InputEvent, Key};
 use gwe_ui::{
-    build_console, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleModel, ConsoleNodes,
-    ConsoleOutcome, ConsoleUiState, NodeId, UiTree, UiScale,
+    build_console, build_log_window, ConsoleInput, ConsoleLine, ConsoleLineKind, ConsoleMetrics,
+    ConsoleModel, ConsoleNodes, ConsoleOutcome, ConsoleUiState, LogWindowLine,
+    LogWindowModel, LogWindowNodes, LogWindowState, NodeId, Suggestion, UiTree, UiScale,
+    LOG_WINDOW_TITLE,
+};
+
+#[path = "log_capture.rs"]
+pub mod log_capture;
+#[path = "console_suggest.rs"]
+pub mod console_suggest;
+#[path = "console_commands.rs"]
+mod console_commands;
+#[allow(unused_imports)]
+pub use console_commands::{
+    tokenize_line, CommandEntry, CommandHandler, CommandRegistry, ConsoleHost, EXTERNAL_COMMANDS,
 };
 
 /// Default number of log lines kept in memory.
@@ -45,8 +60,20 @@ pub const DEFAULT_LOG_LINES: usize = 512;
 pub const HISTORY_FILE_LINES: usize = 100;
 /// Maximum `exec` nesting depth.
 pub const MAX_EXEC_DEPTH: usize = 4;
-/// Console panel target height as a fraction of the viewport height.
+/// Console panel target height as a fraction of the viewport height
+/// (default of the `con_height` cvar; clamped to [`MIN_CONSOLE_HEIGHT`]`..=[`MAX_CONSOLE_HEIGHT`]`).
 pub const CONSOLE_HEIGHT_FRACTION: f32 = 0.4;
+/// Smallest accepted `con_height` fraction.
+pub const MIN_CONSOLE_HEIGHT: f32 = 0.1;
+/// Largest accepted `con_height` fraction.
+pub const MAX_CONSOLE_HEIGHT: f32 = 0.9;
+/// Lines scrolled per mouse wheel notch (both windows).
+pub const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
+/// Capacity of the log window ring view (lines kept in `ConsoleApp`).
+pub const LOG_WINDOW_MAX_LINES: usize = log_capture::LOG_RING_CAPACITY;
+/// Footer hint shown while the input line has no context-specific hint.
+pub const DEFAULT_CONSOLE_HINTS: &str =
+    "TAB complete  UP/DOWN history|suggestions  PGUP/PGDN scroll  ENTER run  ESC close";
 
 /// What the application must do after [`ConsoleApp::handle_input`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,216 +88,12 @@ pub enum ConsoleAction {
     QuitRequested,
 }
 
-/// Splits one console line into commands (`;` separated), each a list of
-/// tokens: whitespace separates tokens, `"..."` keeps whitespace / `;` / `//`
-/// literal (`\"` and `\\` escape inside quotes), `//` starts a comment to the
-/// end of the line. Empty commands are dropped.
-pub fn tokenize_line(line: &str) -> Vec<Vec<String>> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quoted = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        i += 1;
-        if quoted {
-            match ch {
-                '"' => quoted = false,
-                '\\' if i < chars.len() && matches!(chars[i], '"' | '\\') => {
-                    current.push(chars[i]);
-                    i += 1;
-                }
-                other => current.push(other),
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                quoted = true;
-                in_token = true;
-            }
-            ';' => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-                if !tokens.is_empty() {
-                    commands.push(std::mem::take(&mut tokens));
-                }
-            }
-            '/' if chars.get(i) == Some(&'/') => break,
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            other => {
-                current.push(other);
-                in_token = true;
-            }
-        }
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    if !tokens.is_empty() {
-        commands.push(tokens);
-    }
-    commands
-}
-
-/// Application callbacks the console cannot implement itself.
-///
-/// Every method has a safe default: `lua` reports "not available yet",
-/// `execute_external` returns `None` (also reported as "not available yet"),
-/// `log` is a no-op and the clipboard falls back to the console's internal
-/// buffer.
-pub trait ConsoleHost {
-    /// Runs `lua <code>` in the loaded Lua VM; returns the captured output
-    /// (printed in the console, may be multi-line) or an error message.
-    fn lua(&mut self, code: &str) -> Result<String, String> {
-        let _ = code;
-        Err("lua: not available yet".to_owned())
-    }
-
-    /// Runs a recognition-only subsystem command (`stats`, `profile`, `cam`,
-    /// `weather`, `time`, `clouds`, `water`, `cutaway`). `None` = not wired
-    /// yet (the console prints "`<name>` is not available yet").
-    fn execute_external(&mut self, name: &str, args: &[String]) -> Option<Result<String, String>> {
-        let _ = (name, args);
-        None
-    }
-
-    /// Receives every console output line (host `log::info!` / stdout).
-    fn log(&mut self, line: &str, kind: ConsoleLineKind) {
-        let _ = (line, kind);
-    }
-
-    /// OS clipboard text for Ctrl+V (`None` = no OS clipboard; the console
-    /// pastes its internal buffer instead).
-    fn clipboard(&mut self) -> Option<String> {
-        None
-    }
-
-    /// Receives Ctrl+C copies (OS clipboard write when available).
-    fn set_clipboard(&mut self, text: &str) {
-        let _ = text;
-    }
-}
-
-/// Handler of an application-registered console command.
-pub type CommandHandler = Rc<dyn Fn(&mut dyn ConsoleHost, &[String]) -> Result<String, String>>;
-
-/// Commands implemented inside [`ConsoleApp`].
-const BUILTIN_COMMANDS: &[(&str, &str)] = &[
-    ("help", "help [command] — list commands or describe one"),
-    ("cvars", "cvars [filter] — list cvars"),
-    ("get", "get <cvar> — print a cvar value"),
-    ("set", "set <cvar> <value...> — set a cvar value"),
-    ("toggle", "toggle <cvar> — flip a bool cvar"),
-    ("reset", "reset <cvar|all> — restore defaults"),
-    ("save", "save — write archive cvars to appdata/gwe_settings.ltx"),
-    ("echo", "echo <text...> — print text"),
-    ("clear", "clear — clear the console log"),
-    ("quit", "quit — exit the game"),
-    ("exit", "exit — alias of quit"),
-    ("lua", "lua <code> — run a Lua snippet in the loaded VM"),
-    ("exec", "exec <file> — run console commands from a file (one per line)"),
-];
-
-/// Recognised subsystem commands: listed by `help` and completed by Tab; the
-/// action itself comes from [`ConsoleHost::execute_external`].
-pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
-    ("stats", "stats — frame / pass timing report"),
-    ("profile", "profile on|off|metrics — profiler control"),
-    ("cam", "cam x y z yaw pitch — camera override"),
-    ("weather", "weather <name> — load a weather preset"),
-    ("time", "time <hour> — set the time of day"),
-    ("clouds", "clouds ... — cloud layer settings"),
-    ("water", "water ... — water settings"),
-    ("cutaway", "cutaway ... — cutaway / occlusion settings"),
-];
-
-/// One command of the console.
-pub struct CommandEntry {
-    /// Lowercase command name.
-    pub name: String,
-    /// One-line help.
-    pub help: String,
-    /// Application handler (`None` for built-ins / recognition-only commands).
-    pub handler: Option<CommandHandler>,
-}
-
-/// Registry of console commands (names are case-insensitive, stored lowercase).
+/// Cached copy of the engine log ring for the log window (incremental
+/// `since(seq)` updates, bounded to [`LOG_WINDOW_MAX_LINES`]).
 #[derive(Default)]
-pub struct CommandRegistry {
-    entries: Vec<CommandEntry>,
-}
-
-impl CommandRegistry {
-    /// Registry with every built-in command and every recognised subsystem
-    /// command (`stats`, `profile`, `cam`, `weather`, `time`, `clouds`,
-    /// `water`, `cutaway`).
-    pub fn with_builtins() -> Self {
-        let mut registry = Self::default();
-        for (name, help) in BUILTIN_COMMANDS.iter().chain(EXTERNAL_COMMANDS.iter()) {
-            registry.entries.push(CommandEntry {
-                name: (*name).to_owned(),
-                help: (*help).to_owned(),
-                handler: None,
-            });
-        }
-        registry
-    }
-
-    /// Registers (or replaces) an application command.
-    pub fn register<F>(&mut self, name: &str, help: &str, handler: F)
-    where
-        F: Fn(&mut dyn ConsoleHost, &[String]) -> Result<String, String> + 'static,
-    {
-        let key = name.trim().to_ascii_lowercase();
-        let entry = CommandEntry {
-            name: key.clone(),
-            help: help.to_owned(),
-            handler: Some(Rc::new(handler)),
-        };
-        match self.entries.iter_mut().find(|e| e.name == key) {
-            Some(existing) => *existing = entry,
-            None => self.entries.push(entry),
-        }
-    }
-
-    /// Entry of `name` (case-insensitive).
-    pub fn entry(&self, name: &str) -> Option<&CommandEntry> {
-        let key = name.trim().to_ascii_lowercase();
-        self.entries.iter().find(|e| e.name == key)
-    }
-
-    /// Whether `name` is a command (built-in, external or registered).
-    pub fn contains(&self, name: &str) -> bool {
-        self.entry(name).is_some()
-    }
-
-    /// Application handler of `name`, if any.
-    pub fn handler(&self, name: &str) -> Option<CommandHandler> {
-        self.entry(name).and_then(|e| e.handler.clone())
-    }
-
-    /// Every entry in registration order (built-ins, externals, then
-    /// application commands).
-    pub fn entries(&self) -> &[CommandEntry] {
-        &self.entries
-    }
-
-    /// Whether `name` is implemented inside [`ConsoleApp`].
-    pub fn is_builtin(name: &str) -> bool {
-        let key = name.trim().to_ascii_lowercase();
-        BUILTIN_COMMANDS.iter().any(|(n, _)| *n == key)
-    }
+struct LogCache {
+    lines: Vec<LogWindowLine>,
+    seq: u64,
 }
 
 /// In-game console: shared cvar registry, commands, log, history and UI state.
@@ -283,11 +106,21 @@ pub struct ConsoleApp {
     settings_path: Option<PathBuf>,
     history_path: Option<PathBuf>,
     exec_root: Option<PathBuf>,
+    /// Ctrl held state (`ModifiersChanged` and Ctrl key events).
     ctrl_down: bool,
+    /// Shift held state (`ModifiersChanged` and Shift key events).
+    shift_down: bool,
     swallow_text: bool,
+    /// Read-only log window state (Shift+Backquote).
+    log_ui: LogWindowState,
+    /// Cached view of the engine log ring (incremental `since(seq)`).
+    log_cache: RefCell<LogCache>,
+    /// Last log window row count (Home scrolls to the oldest visible page).
+    log_view_rows: Cell<usize>,
     /// Increments on every visible change of the console (log line, open /
-    /// close, input edit): the UI panel rebuilds only when it changed.
-    revision: u64,
+    /// close, input edit, new engine log line in the log window): the UI
+    /// panel rebuilds only when it changed.
+    revision: Cell<u64>,
 }
 
 impl ConsoleApp {
@@ -304,8 +137,12 @@ impl ConsoleApp {
             history_path: None,
             exec_root: None,
             ctrl_down: false,
+            shift_down: false,
             swallow_text: false,
-            revision: 0,
+            log_ui: LogWindowState::new(),
+            log_cache: RefCell::new(LogCache::default()),
+            log_view_rows: Cell::new(10),
+            revision: Cell::new(0),
         }
     }
 
@@ -360,29 +197,89 @@ impl ConsoleApp {
         &mut self.ui
     }
 
+    /// Log window state (scroll offset, visibility).
+    pub fn log_window(&self) -> &LogWindowState {
+        &self.log_ui
+    }
+
     /// Log lines (oldest first).
     pub fn log(&self) -> &[ConsoleLine] {
         &self.log
     }
 
-    /// Console is open.
+    /// Bumps the visible-state revision.
+    fn bump(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    /// Any console window is open (command console or log window).
     pub fn visible(&self) -> bool {
+        self.ui.is_visible() || self.log_ui.is_visible()
+    }
+
+    /// The command console is open.
+    pub fn command_visible(&self) -> bool {
         self.ui.is_visible()
     }
 
-    /// Opens the console panel.
-    pub fn open(&mut self) {
-        if !self.ui.is_visible() {
-            self.ui.open();
-            self.revision += 1;
+    /// The read-only log window is open.
+    pub fn log_visible(&self) -> bool {
+        self.log_ui.is_visible()
+    }
+
+    /// `con_font_scale` (clamped `0.6..=2.5`; `1.0` when unreadable).
+    pub fn font_scale(&self) -> f32 {
+        let raw = self.lock_cvars().get_f32("con_font_scale").unwrap_or(1.0);
+        ConsoleMetrics::sanitize_scale(raw)
+    }
+
+    /// `con_height` fraction of the viewport height (clamped `0.1..=0.9`).
+    pub fn height_fraction(&self) -> f32 {
+        let raw = self
+            .lock_cvars()
+            .get_f32("con_height")
+            .unwrap_or(CONSOLE_HEIGHT_FRACTION);
+        if raw.is_finite() {
+            raw.clamp(MIN_CONSOLE_HEIGHT, MAX_CONSOLE_HEIGHT)
+        } else {
+            CONSOLE_HEIGHT_FRACTION
         }
     }
 
-    /// Closes the console panel.
-    pub fn close(&mut self) {
+    /// Opens the command console panel (closes the log window).
+    pub fn open(&mut self) {
+        self.log_ui.close();
+        if !self.ui.is_visible() {
+            self.ui.open();
+            self.bump();
+        }
+    }
+
+    /// Opens the read-only log window (closes the command console).
+    pub fn open_log(&mut self) {
         if self.ui.is_visible() {
             self.ui.close();
-            self.revision += 1;
+        }
+        if !self.log_ui.is_visible() {
+            self.log_ui.open();
+            self.sync_log();
+            self.bump();
+        }
+    }
+
+    /// Closes whichever console window is open.
+    pub fn close(&mut self) {
+        let mut changed = false;
+        if self.ui.is_visible() {
+            self.ui.close();
+            changed = true;
+        }
+        if self.log_ui.is_visible() {
+            self.log_ui.close();
+            changed = true;
+        }
+        if changed {
+            self.bump();
         }
     }
 
@@ -400,13 +297,40 @@ impl ConsoleApp {
             let drop = self.log.len() - self.max_log;
             self.log.drain(..drop);
         }
-        self.revision += 1;
+        self.bump();
     }
 
     /// Revision of the visible console state: bumps on every log line, open /
-    /// close and input edit (the UI panel rebuilds only when it changed).
+    /// close, input edit and every new engine log line of the log window (the
+    /// UI panel rebuilds only when it changed).
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.revision.get()
+    }
+
+    /// Pulls new records from the global log ring into the log window cache
+    /// (`log_capture::since(seq)`); returns `true` when the log window is
+    /// open and got new lines (bumps the revision).
+    pub fn sync_log(&self) -> bool {
+        if !self.log_ui.is_visible() {
+            return false;
+        }
+        let seq = self.log_cache.borrow().seq;
+        let (records, last) = log_capture::since(seq);
+        if records.is_empty() && last == seq {
+            return false;
+        }
+        let mut cache = self.log_cache.borrow_mut();
+        for record in &records {
+            cache.lines.push(record.to_window_line());
+        }
+        if cache.lines.len() > LOG_WINDOW_MAX_LINES {
+            let drop = cache.lines.len() - LOG_WINDOW_MAX_LINES;
+            cache.lines.drain(..drop);
+        }
+        cache.seq = last;
+        drop(cache);
+        self.bump();
+        true
     }
 
     fn push_output(&mut self, text: &str, kind: ConsoleLineKind, host: &mut dyn ConsoleHost) {
@@ -623,7 +547,11 @@ impl ConsoleApp {
         let Some(target) = args.first() else {
             let mut out = String::from("commands:\n");
             for entry in self.commands.entries() {
-                out.push_str(&format!("  {:<10} {}\n", entry.name, entry.help));
+                if entry.usage.is_empty() {
+                    out.push_str(&format!("  {:<10} {}\n", entry.name, entry.help));
+                } else {
+                    out.push_str(&format!("  {:<10} {} — {}\n", entry.name, entry.usage, entry.help));
+                }
             }
             out.push_str("  <cvar>     print a cvar value (<cvar> <value> sets it)\n");
             out.push_str("cvars: type `cvars [filter]` to list them");
@@ -631,7 +559,14 @@ impl ConsoleApp {
         };
         let key = target.to_ascii_lowercase();
         if let Some(entry) = self.commands.entry(&key) {
-            return Ok(format!("{} — {}", entry.name, entry.help));
+            let mut out = format!("{} — {}", entry.name, entry.help);
+            if !entry.usage.is_empty() {
+                out.push_str(&format!("\nusage: {}", entry.usage));
+            }
+            if let Some((_, args)) = BUILTIN_ARG_DOMAINS.iter().find(|(n, _)| *n == entry.name) {
+                out.push_str(&format!("\nargs: {args}"));
+            }
+            return Ok(out);
         }
         let cvars = self.lock_cvars();
         if let Some(def) = cvars.def(target) {
@@ -687,15 +622,18 @@ impl ConsoleApp {
 
     /// Maps a platform input event onto the console.
     ///
-    /// While the console is visible every event is consumed (`Redraw` /
-    /// `CloseRequested` / `QuitRequested`); while it is closed only the
-    /// toggle keys (`` ` `` / `~` = `Backquote`, F10) and typing text open it,
-    /// everything else returns [`ConsoleAction::None`] so the game keeps the
-    /// event.
+    /// While a console window is open (command console or the read-only log
+    /// window) every event is consumed (`Redraw` / `CloseRequested` /
+    /// `QuitRequested`) so the game / Lua UI never sees it: typing, clicks
+    /// and the mouse wheel (3 lines per notch) stay inside the console.
+    /// While closed only the toggle keys (`` ` `` / `~` = `Backquote` opens
+    /// the command console, **Shift+`~`** opens the log window, F10 toggles
+    /// the command console), modifier state changes and typing text return a
+    /// non-`None` action; everything else is [`ConsoleAction::None`].
     pub fn handle_input(&mut self, event: &InputEvent, host: &mut dyn ConsoleHost) -> ConsoleAction {
         let action = self.handle_input_inner(event, host);
         if action != ConsoleAction::None {
-            self.revision += 1;
+            self.bump();
         }
         action
     }
@@ -706,14 +644,31 @@ impl ConsoleApp {
         host: &mut dyn ConsoleHost,
     ) -> ConsoleAction {
         match event {
+            InputEvent::ModifiersChanged { shift, ctrl, .. } => {
+                self.shift_down = *shift;
+                self.ctrl_down = *ctrl;
+                if self.visible() {
+                    ConsoleAction::Redraw
+                } else {
+                    ConsoleAction::None
+                }
+            }
             InputEvent::Text(text) => {
                 // Swallow only the toggle key's own character (` or ~) — never
                 // the first character the user actually types.
                 if self.swallow_text {
                     self.swallow_text = false;
                     if text == "`" || text == "~" {
-                        return ConsoleAction::Redraw;
+                        return if self.visible() {
+                            ConsoleAction::Redraw
+                        } else {
+                            ConsoleAction::None
+                        };
                     }
+                }
+                if self.log_ui.is_visible() && !self.ui.is_visible() {
+                    // The read-only log window swallows typed text.
+                    return ConsoleAction::Redraw;
                 }
                 if !self.ui.is_visible() {
                     return ConsoleAction::None;
@@ -727,21 +682,40 @@ impl ConsoleApp {
                 repeat,
             } => self.handle_key(*key, *pressed, *repeat, host),
             InputEvent::MouseWheel { delta_y } => {
-                if !self.ui.is_visible() {
+                if !self.visible() {
                     return ConsoleAction::None;
                 }
-                let lines = (*delta_y).abs().ceil().max(1.0) as usize;
-                if *delta_y < 0.0 {
-                    self.ui.scroll_up(lines);
-                } else if *delta_y > 0.0 {
-                    self.ui.scroll_down(lines);
+                // 3 lines per wheel notch (`delta_y` is in notches).
+                let count = (*delta_y * WHEEL_LINES_PER_NOTCH as f64).abs().round();
+                let lines = if count.is_finite() && count >= 1.0 {
+                    count as usize
+                } else if *delta_y == 0.0 {
+                    0
+                } else {
+                    1
+                };
+                if lines > 0 {
+                    let log_only = self.log_ui.is_visible() && !self.ui.is_visible();
+                    if *delta_y < 0.0 {
+                        if log_only {
+                            self.log_ui.scroll_up(lines);
+                        } else {
+                            self.ui.scroll_up(lines);
+                        }
+                    } else {
+                        if log_only {
+                            self.log_ui.scroll_down(lines);
+                        } else {
+                            self.ui.scroll_down(lines);
+                        }
+                    }
                 }
                 ConsoleAction::Redraw
             }
             InputEvent::MouseButton { .. }
             | InputEvent::MouseMoved { .. }
             | InputEvent::MouseDelta { .. } => {
-                if self.ui.is_visible() {
+                if self.visible() {
                     ConsoleAction::Redraw
                 } else {
                     ConsoleAction::None
@@ -758,28 +732,81 @@ impl ConsoleApp {
         repeat: bool,
         host: &mut dyn ConsoleHost,
     ) -> ConsoleAction {
-        if matches!(key, Key::ControlLeft | Key::ControlRight) {
-            self.ctrl_down = pressed;
+        match key {
+            Key::ControlLeft | Key::ControlRight => self.ctrl_down = pressed,
+            Key::ShiftLeft | Key::ShiftRight => self.shift_down = pressed,
+            _ => {}
         }
-        let visible = self.ui.is_visible();
-        if matches!(key, Key::Backquote | Key::F10) {
+        let command_visible = self.ui.is_visible();
+        let log_visible = self.log_ui.is_visible();
+        if key == Key::Backquote {
             if !pressed || repeat {
-                return if visible {
+                return if self.visible() {
                     ConsoleAction::Redraw
                 } else {
                     ConsoleAction::None
                 };
             }
-            // The key press that opens/closes the console must not also type
-            // its character (`\`` / `~`) into the input line.
-            self.swallow_text = matches!(key, Key::Backquote);
-            let outcome = self.ui.handle_input(ConsoleInput::Toggle);
-            return match outcome {
-                ConsoleOutcome::Close => ConsoleAction::CloseRequested,
+            // The key press that opens/closes a console window must not also
+            // type its character (`\`` / `~`) into the input line.
+            self.swallow_text = true;
+            return if self.shift_down {
+                self.toggle_log_window()
+            } else {
+                self.toggle_command_console()
+            };
+        }
+        if key == Key::F10 {
+            if !pressed || repeat {
+                return if self.visible() {
+                    ConsoleAction::Redraw
+                } else {
+                    ConsoleAction::None
+                };
+            }
+            self.swallow_text = false;
+            return self.toggle_command_console();
+        }
+        if log_visible && !command_visible {
+            if !pressed {
+                return ConsoleAction::Redraw;
+            }
+            return match key {
+                Key::Escape if !repeat => {
+                    self.log_ui.close();
+                    ConsoleAction::CloseRequested
+                }
+                Key::PageUp => {
+                    self.log_ui.scroll_up(self.log_ui.page_lines);
+                    ConsoleAction::Redraw
+                }
+                Key::PageDown => {
+                    self.log_ui.scroll_down(self.log_ui.page_lines);
+                    ConsoleAction::Redraw
+                }
+                Key::ArrowUp => {
+                    self.log_ui.scroll_up(1);
+                    ConsoleAction::Redraw
+                }
+                Key::ArrowDown => {
+                    self.log_ui.scroll_down(1);
+                    ConsoleAction::Redraw
+                }
+                Key::Home => {
+                    let total = self.log_line_count();
+                    self.log_ui
+                        .scroll_to_top(total, self.log_view_rows.get().max(1));
+                    ConsoleAction::Redraw
+                }
+                Key::End => {
+                    self.log_ui.scroll_to_bottom();
+                    ConsoleAction::Redraw
+                }
+                // Any other key is swallowed while the log window is open.
                 _ => ConsoleAction::Redraw,
             };
         }
-        if !visible {
+        if !command_visible {
             return ConsoleAction::None;
         }
         if !pressed {
@@ -818,18 +845,62 @@ impl ConsoleApp {
             Key::ArrowRight => self.map_edit(ConsoleInput::Right),
             Key::Home => self.map_edit(ConsoleInput::Home),
             Key::End => self.map_edit(ConsoleInput::End),
-            Key::ArrowUp => self.map_edit(ConsoleInput::Up),
-            Key::ArrowDown => self.map_edit(ConsoleInput::Down),
+            Key::ArrowUp => self.map_nav(ConsoleInput::Up),
+            Key::ArrowDown => self.map_nav(ConsoleInput::Down),
             Key::PageUp => self.map_edit(ConsoleInput::PageUp),
             Key::PageDown => self.map_edit(ConsoleInput::PageDown),
-            // Any other key is swallowed while the console is open.
+            // Modifier keys and any other key are swallowed while the
+            // console is open.
             _ => ConsoleAction::Redraw,
         }
+    }
+
+    /// Plain Backquote / F10: toggle the command console (closes the log
+    /// window when opening it).
+    fn toggle_command_console(&mut self) -> ConsoleAction {
+        if self.ui.is_visible() {
+            self.ui.close();
+            return ConsoleAction::CloseRequested;
+        }
+        if self.log_ui.is_visible() {
+            self.log_ui.close();
+        }
+        self.ui.open();
+        ConsoleAction::Redraw
+    }
+
+    /// Shift+Backquote: toggle the read-only log window (closes the command
+    /// console when opening it).
+    fn toggle_log_window(&mut self) -> ConsoleAction {
+        if self.log_ui.is_visible() {
+            self.log_ui.close();
+            return ConsoleAction::CloseRequested;
+        }
+        if self.ui.is_visible() {
+            self.ui.close();
+        }
+        self.log_ui.open();
+        self.sync_log();
+        ConsoleAction::Redraw
+    }
+
+    fn log_line_count(&self) -> usize {
+        self.log_cache.borrow().lines.len()
     }
 
     fn map_edit(&mut self, input: ConsoleInput) -> ConsoleAction {
         let _ = self.ui.handle_input(input);
         self.refresh_completions();
+        ConsoleAction::Redraw
+    }
+
+    /// Up/Down: a history recall refreshes the suggestions for the recalled
+    /// line; suggestion navigation keeps the Up/Down-highlighted row.
+    fn map_nav(&mut self, input: ConsoleInput) -> ConsoleAction {
+        let _ = self.ui.handle_input(input);
+        if !self.ui.suggestion_selected() {
+            self.refresh_completions();
+        }
         ConsoleAction::Redraw
     }
 
@@ -875,95 +946,80 @@ impl ConsoleApp {
         }
     }
 
-    // ---- completion ----------------------------------------------------------
+    // ---- suggestions / hints ------------------------------------------------
 
     fn refresh_completions(&mut self) {
-        let candidates = self.completion_candidates();
-        if candidates.is_empty() {
+        let items = self.suggestions();
+        if items.is_empty() {
             self.ui.clear_completions();
         } else {
-            self.ui.set_completions(candidates);
+            self.ui.set_completions(items);
         }
     }
 
-    /// Completion candidates for the word under the cursor: command names +
-    /// cvar names in the first position, cvar names after `get`/`set`/
-    /// `toggle`/`reset`; capped at 32 names, sorted.
+    /// Suggestion rows (text + detail) for the word under the cursor:
+    /// commands / cvars in the first position, cvar names after `set`/`get`/
+    /// `toggle`/`reset` (`toggle`: bool cvars only), value domains after
+    /// `set <cvar> ` or a direct `<cvar> ` assignment (enums in declaration
+    /// order, bool `0`/`1`), `exec` files; capped at 32 rows. See
+    /// [`console_suggest::suggestions`].
+    pub fn suggestions(&self) -> Vec<Suggestion> {
+        let cvars = self.lock_cvars();
+        console_suggest::suggestions(
+            &self.commands,
+            &cvars,
+            self.exec_root.as_deref(),
+            self.ui.buffer(),
+            self.ui.cursor(),
+        )
+    }
+
+    /// Candidate texts of [`ConsoleApp::suggestions`].
     pub fn completion_candidates(&self) -> Vec<String> {
-        let buffer = self.ui.buffer();
-        let cursor = self.ui.cursor().min(buffer.len());
-        if !buffer.is_char_boundary(cursor) {
-            return Vec::new();
-        }
-        let before = &buffer[..cursor];
-        let token_start = before
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let token = before[token_start..].to_ascii_lowercase();
-        let words: Vec<&str> = before[..token_start].split_whitespace().collect();
-        let mut out: Vec<String> = Vec::new();
-        let mut push = |name: &str, out: &mut Vec<String>| {
-            if name.to_ascii_lowercase().starts_with(&token) && !out.iter().any(|n| n == name) {
-                out.push(name.to_owned());
-            }
-        };
-        let list_cvars = |out: &mut Vec<String>, push: &mut dyn FnMut(&str, &mut Vec<String>)| {
-            for row in self.lock_cvars().list(None) {
-                push(&row.name, out);
-            }
-        };
-        match words.len() {
-            0 => {
-                for entry in self.commands.entries() {
-                    push(&entry.name, &mut out);
-                }
-                list_cvars(&mut out, &mut push);
-            }
-            1 if matches!(
-                words[0].to_ascii_lowercase().as_str(),
-                "get" | "set" | "toggle" | "reset"
-            ) =>
-            {
-                list_cvars(&mut out, &mut push);
-            }
-            _ => {}
-        }
-        out.sort();
-        out.truncate(32);
-        out
+        self.suggestions().into_iter().map(|s| s.text).collect()
+    }
+
+    /// Context hint line for the current input (expected argument type /
+    /// value domain and the cvar's current value); `None` = generic key
+    /// hints. See [`console_suggest::hint`].
+    pub fn hint_line(&self) -> Option<String> {
+        let cvars = self.lock_cvars();
+        console_suggest::hint(&self.commands, &cvars, self.ui.buffer(), self.ui.cursor())
     }
 
     // ---- UI ------------------------------------------------------------------
 
-    fn visible_rows(&self, viewport: [f32; 2]) -> usize {
+    /// Visible log rows for the viewport: panel height is `con_height`
+    /// (fraction of the viewport height, clamped `0.1..=0.9`) and the chrome
+    /// / row height scale with `con_font_scale`; both read here so cvar
+    /// changes apply live (the panel rebuild key in `overlays_ui` includes
+    /// them).
+    fn visible_rows_for(&self, log_window: bool, viewport: [f32; 2]) -> usize {
         let scale = UiScale::from_viewport(viewport, 1.0).scale;
-        let chrome = 2.0 * gwe_ui::console::CONSOLE_PADDING
-            + gwe_ui::console::CONSOLE_HEADER_HEIGHT
-            + gwe_ui::console::CONSOLE_INPUT_HEIGHT
-            + gwe_ui::console::CONSOLE_HINT_HEIGHT
-            + 3.0 * gwe_ui::console::CONSOLE_GAP;
-        // Panel height: the `con_height` cvar (fraction of the viewport
-        // height, default 0.4); read on every call so `set con_height 0.6`
-        // applies live.
-        let height = self
-            .lock_cvars()
-            .get_f32("con_height")
-            .unwrap_or(CONSOLE_HEIGHT_FRACTION);
+        let metrics = ConsoleMetrics::from_font_scale(self.font_scale());
+        let chrome = if log_window {
+            metrics.log_chrome()
+        } else {
+            metrics.command_chrome()
+        };
+        let height = self.height_fraction();
         let avail = viewport[1].max(1.0) * height / scale;
-        let rows = ((avail - chrome) / gwe_ui::console::CONSOLE_ROW_HEIGHT).floor();
+        let rows = ((avail - chrome) / metrics.row_height).floor();
         if rows.is_finite() {
-            (rows as i64).clamp(3, 40) as usize
+            (rows as i64).clamp(3, 64) as usize
         } else {
             12
         }
     }
 
     /// Console panel model for `viewport` (physical pixels): the visible log
-    /// window, input line, caret and completion popup.
+    /// window, input line, caret, suggestion popup and context hint.
     pub fn console_model(&self, viewport: [f32; 2]) -> ConsoleModel {
-        let rows = self.visible_rows(viewport);
+        let rows = self.visible_rows_for(false, viewport);
         let (start, end) = ConsoleUiState::window(self.log.len(), rows, self.ui.scroll());
+        let hints = self
+            .hint_line()
+            .unwrap_or_else(|| DEFAULT_CONSOLE_HINTS.to_owned());
         ConsoleModel {
             title: "GWE console".to_owned(),
             lines: self.log[start..end.min(self.log.len())].to_vec(),
@@ -972,13 +1028,32 @@ impl ConsoleApp {
             cursor: self.ui.cursor(),
             completions: self.ui.completions().to_vec(),
             completion_index: self.ui.completion_index(),
-            hints: "TAB complete  UP/DOWN history  PGUP/PGDN scroll  ENTER run  ESC close"
-                .to_owned(),
+            hints,
+            font_scale: self.font_scale(),
         }
     }
 
-    /// Builds the console panel into `tree`; `None` when the console is
-    /// closed (nothing built, zero pages uploaded).
+    /// Log window model for `viewport`: syncs new engine log lines from the
+    /// capture ring first (`since(seq)`), then windows the visible rows.
+    pub fn log_window_model(&self, viewport: [f32; 2]) -> LogWindowModel {
+        self.sync_log();
+        let rows = self.visible_rows_for(true, viewport);
+        self.log_view_rows.set(rows);
+        let cache = self.log_cache.borrow();
+        let total = cache.lines.len();
+        let (start, end) = self.log_ui.window(total, rows);
+        let hints = format!("{total} line(s)  PGUP/PGDN wheel scroll  ESC close");
+        LogWindowModel {
+            title: LOG_WINDOW_TITLE.to_owned(),
+            lines: cache.lines[start..end.min(total)].to_vec(),
+            rows,
+            hints,
+            font_scale: self.font_scale(),
+        }
+    }
+
+    /// Builds the command console panel into `tree`; `None` when the command
+    /// console is closed (nothing built, zero pages uploaded).
     pub fn build_ui(
         &self,
         tree: &mut UiTree,
@@ -990,5 +1065,21 @@ impl ConsoleApp {
         }
         Some(build_console(tree, parent, &self.console_model(viewport)))
     }
-}
 
+    /// Builds the read-only log window into `tree`; `None` when it is closed.
+    pub fn build_log_ui(
+        &self,
+        tree: &mut UiTree,
+        parent: NodeId,
+        viewport: [f32; 2],
+    ) -> Option<LogWindowNodes> {
+        if !self.log_ui.is_visible() {
+            return None;
+        }
+        Some(build_log_window(
+            tree,
+            parent,
+            &self.log_window_model(viewport),
+        ))
+    }
+}

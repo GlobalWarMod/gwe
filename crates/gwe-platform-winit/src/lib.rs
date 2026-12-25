@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use gwe_platform::{
     EventHandler, Flow, InputEvent, Key, MouseButton, Platform, PlatformError, PlatformEvent,
-    Window, WindowDesc, WindowRef, WHEEL_PIXELS_PER_LINE,
+    Window, WindowDesc, WindowMode, WindowRef, WHEEL_PIXELS_PER_LINE,
 };
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -29,7 +29,7 @@ use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorGrabMode, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, WindowAttributes, WindowId};
 
 /// Winit-backed platform. Construct and run on the main thread.
 pub struct WinitPlatform;
@@ -312,6 +312,17 @@ pub fn translate_mouse_button(button: winit::event::MouseButton) -> MouseButton 
     }
 }
 
+/// Translates a winit modifier state into the booleans of
+/// `InputEvent::ModifiersChanged` (`shift`, `ctrl`, `alt`, `super_key`).
+pub fn translate_modifiers(state: ModifiersState) -> (bool, bool, bool, bool) {
+    (
+        state.shift_key(),
+        state.control_key(),
+        state.alt_key(),
+        state.super_key(),
+    )
+}
+
 /// Normalizes a winit scroll delta to wheel "lines" (`InputEvent::MouseWheel`
 /// units): line deltas pass through, pixel deltas are divided by
 /// [`WHEEL_PIXELS_PER_LINE`].
@@ -425,6 +436,90 @@ impl Window for WinitWindow {
     fn is_cursor_captured(&self) -> bool {
         self.cursor_captured.load(Ordering::SeqCst)
     }
+
+    fn set_window_mode(&self, mode: WindowMode) {
+        match mode {
+            WindowMode::Windowed => {
+                self.window.set_fullscreen(None);
+            }
+            WindowMode::Borderless => {
+                self.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
+            WindowMode::Fullscreen => {
+                // Exclusive fullscreen: the monitor video mode matching the
+                // current client size (highest refresh), else the mode of the
+                // monitor's current resolution, else the largest mode; when
+                // the monitor exposes no modes at all -> borderless.
+                let current = self
+                    .window
+                    .current_monitor()
+                    .or_else(|| self.window.primary_monitor());
+                let mut applied = false;
+                if let Some(monitor) = current {
+                    let target = self.window.inner_size();
+                    let monitor_size = monitor.size();
+                    let modes: Vec<winit::monitor::VideoModeHandle> =
+                        monitor.video_modes().collect();
+                    let pick = modes
+                        .iter()
+                        .filter(|m| {
+                            m.size().width == target.width && m.size().height == target.height
+                        })
+                        .max_by_key(|m| m.refresh_rate_millihertz())
+                        .or_else(|| {
+                            modes.iter().find(|m| {
+                                m.size().width == monitor_size.width
+                                    && m.size().height == monitor_size.height
+                            })
+                        })
+                        .or_else(|| {
+                            modes.iter().max_by_key(|m| {
+                                (
+                                    u64::from(m.size().width) * u64::from(m.size().height),
+                                    m.refresh_rate_millihertz(),
+                                )
+                            })
+                        })
+                        .cloned();
+                    if let Some(video_mode) = pick {
+                        self.window
+                            .set_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
+                        applied = true;
+                    }
+                }
+                if !applied {
+                    log::warn!(
+                        "winit: no exclusive video mode for {}x{}; using borderless fullscreen",
+                        self.window.inner_size().width,
+                        self.window.inner_size().height
+                    );
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+            }
+        }
+        log::info!("winit: window mode -> {}", mode.as_str());
+    }
+
+    fn set_inner_size(&self, width: u32, height: u32) {
+        let requested = PhysicalSize::new(width.max(1), height.max(1));
+        if let Some(actual) = self.window.request_inner_size(requested) {
+            log::info!(
+                "winit: inner size requested {}x{} -> actual {}x{}",
+                requested.width,
+                requested.height,
+                actual.width,
+                actual.height
+            );
+        } else {
+            log::debug!(
+                "winit: inner size request {}x{} applied asynchronously",
+                requested.width,
+                requested.height
+            );
+        }
+    }
 }
 
 impl HasWindowHandle for WinitWindow {
@@ -500,12 +595,19 @@ impl ApplicationHandler for WinitApp {
                         pending_events: Mutex::new(Vec::new()),
                     });
                     let wref: WindowRef = win.clone();
-                    self.window = Some((win, wref.clone()));
+                    self.window = Some((win.clone(), wref.clone()));
                     log::info!(
-                        "winit: window created {}x{}",
+                        "winit: window created {}x{} mode {}",
                         self.desc.width,
-                        self.desc.height
+                        self.desc.height,
+                        self.desc.window_mode.as_str()
                     );
+                    // Apply the requested presentation mode before the app
+                    // configures the surface, so fullscreen already has its
+                    // final client size on the first frame.
+                    if self.desc.window_mode != WindowMode::Windowed {
+                        win.set_window_mode(self.desc.window_mode);
+                    }
                     self.dispatch(event_loop, PlatformEvent::Resumed(wref));
                 }
                 Err(err) => {
@@ -571,7 +673,20 @@ impl ApplicationHandler for WinitApp {
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
+                let next = modifiers.state();
+                if next != self.modifiers {
+                    self.modifiers = next;
+                    let (shift, ctrl, alt, super_key) = translate_modifiers(next);
+                    self.dispatch(
+                        event_loop,
+                        PlatformEvent::Input(InputEvent::ModifiersChanged {
+                            shift,
+                            ctrl,
+                            alt,
+                            super_key,
+                        }),
+                    );
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let key = translate_key(event.physical_key);
@@ -807,7 +922,59 @@ mod tests {
         assert_eq!(a, b);
         let c = InputEvent::CursorCaptureChanged { captured: false };
         assert_ne!(c, InputEvent::CursorCaptureChanged { captured: true });
-        let _debug = format!("{a:?} {c:?}");
+        let m = InputEvent::ModifiersChanged {
+            shift: true,
+            ctrl: false,
+            alt: false,
+            super_key: false,
+        };
+        assert_eq!(
+            m,
+            InputEvent::ModifiersChanged {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                super_key: false,
+            }
+        );
+        assert_ne!(
+            m,
+            InputEvent::ModifiersChanged {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                super_key: false,
+            }
+        );
+        let _debug = format!("{a:?} {c:?} {m:?}");
+    }
+
+    #[test]
+    fn modifier_state_maps_to_all_four_flags() {
+        assert_eq!(
+            translate_modifiers(ModifiersState::empty()),
+            (false, false, false, false)
+        );
+        assert_eq!(
+            translate_modifiers(ModifiersState::SHIFT),
+            (true, false, false, false)
+        );
+        assert_eq!(
+            translate_modifiers(ModifiersState::CONTROL),
+            (false, true, false, false)
+        );
+        assert_eq!(
+            translate_modifiers(ModifiersState::ALT),
+            (false, false, true, false)
+        );
+        assert_eq!(
+            translate_modifiers(ModifiersState::SUPER),
+            (false, false, false, true)
+        );
+        assert_eq!(
+            translate_modifiers(ModifiersState::SHIFT | ModifiersState::CONTROL),
+            (true, true, false, false)
+        );
     }
 
     #[test]

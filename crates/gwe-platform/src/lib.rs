@@ -15,6 +15,42 @@ use raw_window_handle::{
 
 pub use input::{InputEvent, Key, MouseButton, WHEEL_PIXELS_PER_LINE};
 
+/// Window presentation mode (video option `r_window_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowMode {
+    /// Normal decorated window (`windowed`).
+    #[default]
+    Windowed,
+    /// Fullscreen window without a title bar / border (`borderless`).
+    Borderless,
+    /// Exclusive fullscreen at a video mode (`fullscreen`).
+    Fullscreen,
+}
+
+impl WindowMode {
+    /// Parses the cvar / CLI spelling (`windowed|window|bordered`,
+    /// `borderless`, `fullscreen|exclusive`); case-insensitive.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "windowed" | "window" | "bordered" => Some(Self::Windowed),
+            "borderless" | "fullscreen-windowed" | "windowed-fullscreen" => {
+                Some(Self::Borderless)
+            }
+            "fullscreen" | "exclusive" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+
+    /// Canonical cvar spelling (`windowed|borderless|fullscreen`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windowed => "windowed",
+            Self::Borderless => "borderless",
+            Self::Fullscreen => "fullscreen",
+        }
+    }
+}
+
 /// Parameters for creating the application window. Sizes are in physical
 /// pixels so screenshots are reproducible regardless of DPI scaling.
 #[derive(Clone, Debug)]
@@ -26,6 +62,8 @@ pub struct WindowDesc {
     pub resizable: bool,
     /// Vertical sync / FIFO present mode.
     pub vsync: bool,
+    /// Window presentation mode at creation (`r_window_mode`).
+    pub window_mode: WindowMode,
 }
 
 impl Default for WindowDesc {
@@ -37,6 +75,7 @@ impl Default for WindowDesc {
             visible: true,
             resizable: true,
             vsync: true,
+            window_mode: WindowMode::Windowed,
         }
     }
 }
@@ -88,6 +127,21 @@ pub trait Window: HasWindowHandle + HasDisplayHandle + Send + Sync {
     fn is_cursor_captured(&self) -> bool {
         false
     }
+
+    /// Switches the window presentation mode (`r_window_mode`: windowed,
+    /// borderless fullscreen, exclusive fullscreen). The adapter picks the
+    /// video mode closest to the current client size for exclusive fullscreen
+    /// and falls back to borderless when no matching mode exists.
+    ///
+    /// Default implementation is a no-op for adapters without window-mode
+    /// support.
+    fn set_window_mode(&self, _mode: WindowMode) {}
+
+    /// Requests a client-area resize in physical pixels (`r_resolution`).
+    /// While fullscreen this is a hint only — leave fullscreen first.
+    ///
+    /// Default implementation is a no-op for adapters that cannot resize.
+    fn set_inner_size(&self, _width: u32, _height: u32) {}
 }
 
 /// Reference-counted window owned by the adapter and lent to the application.
@@ -125,6 +179,14 @@ impl SharedWindow {
 
     pub fn is_cursor_captured(&self) -> bool {
         self.0.is_cursor_captured()
+    }
+
+    pub fn set_window_mode(&self, mode: WindowMode) {
+        self.0.set_window_mode(mode);
+    }
+
+    pub fn set_inner_size(&self, width: u32, height: u32) {
+        self.0.set_inner_size(width, height);
     }
 }
 
@@ -173,4 +235,34 @@ pub trait Platform {
     /// Runs the platform event loop on the calling (main) thread until the
     /// handler returns [`Flow::Exit`].
     fn run(self: Box<Self>, desc: WindowDesc, handler: EventHandler) -> Result<(), PlatformError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_mode_parses_aliases_and_roundtrips() {
+        assert_eq!(WindowMode::parse(" windowed "), Some(WindowMode::Windowed));
+        assert_eq!(WindowMode::parse("WINDOW"), Some(WindowMode::Windowed));
+        assert_eq!(WindowMode::parse("bordered"), Some(WindowMode::Windowed));
+        assert_eq!(WindowMode::parse("borderless"), Some(WindowMode::Borderless));
+        assert_eq!(
+            WindowMode::parse("windowed-fullscreen"),
+            Some(WindowMode::Borderless)
+        );
+        assert_eq!(WindowMode::parse("Fullscreen"), Some(WindowMode::Fullscreen));
+        assert_eq!(WindowMode::parse("exclusive"), Some(WindowMode::Fullscreen));
+        assert_eq!(WindowMode::parse("maximized"), None);
+        assert_eq!(WindowMode::parse(""), None);
+        for mode in [
+            WindowMode::Windowed,
+            WindowMode::Borderless,
+            WindowMode::Fullscreen,
+        ] {
+            assert_eq!(WindowMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(WindowMode::default(), WindowMode::Windowed);
+        assert_eq!(WindowDesc::default().window_mode, WindowMode::Windowed);
+    }
 }

@@ -945,9 +945,12 @@ impl NpcSystem {
                     skin: self.palettes[i].as_slice(),
                 };
             }
+            // Batched path: one palette storage buffer + one instance buffer
+            // per frame (two `write_buffer` calls total instead of two per
+            // actor), one draw call for the whole ring.
             renderer
-                .set_skinned_instances(&instances[..n])
-                .map_err(|e| format!("set_skinned_instances: {e}"))
+                .set_skinned_batch(&instances[..n])
+                .map_err(|e| format!("set_skinned_batch: {e}"))
         } else {
             let instances: Vec<SkinnedInstance<'_>> = (0..n)
                 .map(|i| SkinnedInstance {
@@ -957,8 +960,8 @@ impl NpcSystem {
                 })
                 .collect();
             renderer
-                .set_skinned_instances(&instances)
-                .map_err(|e| format!("set_skinned_instances: {e}"))
+                .set_skinned_batch(&instances)
+                .map_err(|e| format!("set_skinned_batch: {e}"))
         }
     }
 

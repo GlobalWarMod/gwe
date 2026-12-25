@@ -96,6 +96,19 @@ fn skin_actor(
     compute_skin_matrices(skeleton, pose, out);
 }
 
+/// `rayon` wake-up overhead dominates tiny batches: up to this many
+/// instances are sampled sequentially on the calling thread (the default of
+/// [`sample_skinning_batch_with_threshold`]). The decorative NPC ring
+/// (`--npcs`, default 6..50) and the sim render cap (`--sim-render 64`) sit
+/// below it, so they never spin up the thread pool for one frame.
+pub const PARALLEL_THRESHOLD: usize = 128;
+
+/// `true` when a batch of `instances` actors takes the `rayon` path with the
+/// given threshold (`instances > threshold`).
+pub fn uses_parallel_path(instances: usize, threshold: usize) -> bool {
+    instances > threshold
+}
+
 /// Sample and skin `actors` in parallel (`rayon`), writing the skinning
 /// matrices into `out`.
 ///
@@ -105,10 +118,26 @@ fn skin_actor(
 /// `pool.install(|| sample_skinning_batch(..))`. The result is identical for
 /// any thread count.
 ///
+/// Small batches (`actors.len() <= PARALLEL_THRESHOLD`) run sequentially on
+/// the calling thread: waking the pool costs more than the work itself at
+/// those counts. The result is identical either way.
+///
 /// # Panics
 ///
 /// Panics when `out.len() < actors.len()`.
 pub fn sample_skinning_batch(actors: &[ActorAnim<'_>], out: &mut [Vec<Mat4>]) {
+    sample_skinning_batch_with_threshold(actors, out, PARALLEL_THRESHOLD);
+}
+
+/// [`sample_skinning_batch`] with an explicit sequential threshold
+/// (`actors.len() <= threshold` runs [`sample_skinning_batch_seq`], a larger
+/// batch runs on `rayon`). `0` forces the parallel path for any non-empty
+/// batch; `usize::MAX` forces the sequential one.
+pub fn sample_skinning_batch_with_threshold(
+    actors: &[ActorAnim<'_>],
+    out: &mut [Vec<Mat4>],
+    threshold: usize,
+) {
     assert!(
         out.len() >= actors.len(),
         "output holds {} entries, the batch has {} actors",
@@ -116,6 +145,10 @@ pub fn sample_skinning_batch(actors: &[ActorAnim<'_>], out: &mut [Vec<Mat4>]) {
         actors.len()
     );
     if actors.is_empty() {
+        return;
+    }
+    if !uses_parallel_path(actors.len(), threshold) {
+        sample_skinning_batch_seq(actors, out);
         return;
     }
     actors
@@ -132,6 +165,9 @@ pub fn sample_skinning_batch(actors: &[ActorAnim<'_>], out: &mut [Vec<Mat4>]) {
 
 /// Sample and skin `actors` sequentially (same result as
 /// [`sample_skinning_batch`], useful for single-threaded callers and tests).
+///
+/// Reuses the calling thread's pose scratch, so after the first call a batch
+/// of the same bone count allocates nothing.
 pub fn sample_skinning_batch_seq(actors: &[ActorAnim<'_>], out: &mut [Vec<Mat4>]) {
     assert!(
         out.len() >= actors.len(),
@@ -139,10 +175,16 @@ pub fn sample_skinning_batch_seq(actors: &[ActorAnim<'_>], out: &mut [Vec<Mat4>]
         out.len(),
         actors.len()
     );
-    let mut scratch = PoseScratch::default();
-    for (actor, dest) in actors.iter().zip(out.iter_mut()) {
-        sample_skinning_actor(actor, &mut scratch, dest);
+    if actors.is_empty() {
+        return;
     }
+    TL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let WrapScratch { pose, fade } = WrapScratch::from(&mut scratch);
+        for (actor, dest) in actors.iter().zip(out.iter_mut()) {
+            skin_actor(actor, pose, fade, dest);
+        }
+    });
 }
 
 /// Convenience: time wrap of a clip (same as [`AnimationClip::wrap`]).
