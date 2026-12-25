@@ -1327,6 +1327,8 @@ dependencies = [
  "gwe-input",
  "gwe-items",
  "gwe-lua-api",
+ "gwe-net",
+ "gwe-net-udp",
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-platform",

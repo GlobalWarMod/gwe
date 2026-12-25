@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (74)
+## 2. Таблица cvar'ов (75)
 
 ### Рендер (`r_*`)
 
@@ -54,7 +54,8 @@
 | `r_tonemap` | none | enum none\|reinhard\|aces\|xray | `--tonemap` | рантайм: `set_tonemap` |
 | `r_exposure` | 1 | float 0.05..8 | `--exposure` | рантайм: `set_tonemap` |
 | `r_hdr` | 1 | bool | `--hdr` / `--no-hdr` | только старт (пайплайны HDR) |
-| `r_fps_cap` | 0 | int 0..1000 | `--fps-cap <N>` | рантайм: лимит FPS оконного цикла (0 = без лимита; `frame_pace::wait_for_cap`) |
+| `r_vsync` | 1 | bool | `--no-vsync` → 0 | только старт: поверхность в `PresentMode::Fifo` (1) или без vsync (0); смена на лету требует перезапуска |
+| `r_fps_cap` | 0 | int 0..1000 | `--fps-cap <N>` | рантайм, только без vsync (`r_vsync 0`/`--no-vsync`): лимит FPS оконного цикла (0 = без лимита; `FramePacer`: 1 мс разрешение таймера Windows + короткий спин остатка бюджета); при `r_vsync 1` кадр пейсит FIFO-презент и лимит не применяется, чтобы не было двойной задержки |
 | `r_window_mode` | windowed | enum windowed\|borderless\|fullscreen | `--window-mode`, `--fullscreen`/`--borderless`/`--windowed` | рантайм: режим окна (winit `set_fullscreen`; exclusive по текущему размеру/видеорежиму монитора, иначе borderless) |
 | `r_resolution` | 1280x720 | string `WIDTHxHEIGHT` (320..7680 × 240..4320) | `--resolution WxH` | старт: размер окна и целей рендера; рантайм: resize клиентской области (внутреннее разрешение рендера — со старта; `--width/--height` побеждают) |
 | `r_pbr` | 1 | bool | `--no-pbr` | только старт (загрузка материалов) |
@@ -113,8 +114,8 @@
 | `in_sensitivity` | 1 | float 0.05..20 | — | хранится (требует рестарта) |
 | `snd_enabled` | 1 | bool | `--no-audio` | только старт (устройство звука) |
 | `snd_volume` | 1 | float 0..2 | `--audio-volume` | только старт |
-| `net_port` | 27015 | int 1..65535 | — | хранится (сеть) |
-| `net_max_clients` | 8 | int 1..64 | — | хранится (сеть) |
+| `net_port` | 27015 | int 1..65535 | `--port` | только старт (`--host`: UDP-порт; архивный) |
+| `net_max_clients` | 8 | int 1..64 | `--max-clients` | только старт (`--host`: слоты клиентов; архивный) |
 
 ### UI и консоль
 
@@ -137,9 +138,8 @@
 `--root`, `--level`, `--frames`, `--width`, `--height`, `--screenshot`,
 `--headless`, `--free-cam`, `--camera`, `--dialog`, `--dialog-profile`,
 `--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
-`--weather-cycle`,
-`--report-shaders`, `--metrics-out`, `--log-level`, `--shader-cache-clear`,
-`--exec`, `--cvar`, `--help`.
+`--weather-cycle`, `--host`, `--connect`, `--name`, `--report-shaders`,
+`--metrics-out`, `--log-level`, `--shader-cache-clear`, `--exec`, `--cvar`, `--help`.
 
 Новые флаги:
 
@@ -155,6 +155,7 @@
 - `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
 - `--sync-shaders-force` / `--force-sync-shaders` — разработка: перезаписать устаревшие `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (по умолчанию существующие копии не перезаписываются, чтобы не терять правки мода); без cvar'а.
 - `--weather-fx <low|high>`, `--lightning`/`--no-lightning`, `--flares`/`--no-flares` — погодные эффекты v2 (cvar'ы `r_weather_fx`, `r_lightning`, `r_flares`: молнии + вспышка неба/тумана, солнечные/лунные флейры; `low` — выключено).
+- `--host`, `--connect <ip:port>` — сетевая сессия хост/клиент (волна 21C, `gwe-app/src/net_app.rs`, `docs/net.md`): `--host` слушает UDP-порт, `--connect` подключается к хосту; взаимоисключающие (exit 2). Работают в окне, в `--headless` и с `--test-scene`. Остальные сетевые флаги: `--port N` (алиас `net_port`), `--max-clients N` (алиас `net_max_clients`), `--name <string>` (имя игрока/хоста, 1..32 печатных символа, только CLI).
 
 Маппинг значения-флага: `--shadow-res`, `--shadow-cascades`,
 `--shadow-distance`, `--shadow-pcf`, `--tonemap`, `--exposure`, `--weather`,
@@ -167,7 +168,8 @@
 `--fixed-time`, `--cull-budget`, `--rpreset`, `--rspec`, `--shader-dir`,
 `--shader-cache`, `--profile`, `--sim-agents`, `--sim-render`,
 `--sim-distance`, `--npcs`, `--audio-volume`, `--ui`, `--ui-lang`, `--ui-lua`,
-`--ui-screen`, `--showfps`, `--fps-cap <N>` (алиас `r_fps_cap`, лимит FPS оконного цикла).
+`--ui-screen`, `--showfps`, `--fps-cap <N>` (алиас `r_fps_cap`, лимит FPS оконного цикла),
+`--port <N>` (алиас `net_port`), `--max-clients <N>` (алиас `net_max_clients`).
 
 Маппинг переключателя: `--no-vsync`, `--shadows`, `--hdr`/`--no-hdr`,
 `--deferred`/`--no-deferred`, `--no-pbr`, `--sky`/`--no-sky`,
@@ -196,7 +198,7 @@
 - профилировщик: `gwe_profiler::set_mode`;
 - состояние приложения: `r_fixed_time` (часы анимации), `r_view_far`
   (дальняя плоскость всех видов);
-- темп кадра: `r_fps_cap` читается каждый кадр оконного цикла (0 = без лимита) — лимит FPS применяется на лету (сон + короткий спин остатка бюджета кадра, `gwe-app/src/frame_pace.rs`); `--no-vsync`/`r_vsync 1` конфигурируют поверхность в `PresentMode::Fifo` (привязка к герцовке монитора) — смена `r_vsync` на лету по-прежнему требует перезапуска;
+- темп кадра: `r_fps_cap` читается каждый кадр оконного цикла (0 = без лимита) — при `r_vsync 0`/`--no-vsync` лимит применяется на лету (`FramePacer`: сон + короткий спин до дедлайна, 1 мс разрешение таймера Windows, `gwe-app/src/frame_pace.rs`); при `r_vsync 1` поверхность в `PresentMode::Fifo` (кадр ограничен герцовкой монитора) и pacer не вызывается — иначе 60 Гц + cap 60 дало бы ~30 FPS; смена `r_vsync` на лету по-прежнему требует перезапуска;
 - окно: `r_window_mode` и `r_resolution` читаются каждый кадр (`set_window_mode` / `set_inner_size` платформенного `Window`; winit `set_fullscreen` + `request_inner_size`); при возврате в `windowed` клиентский размер восстанавливается из `r_resolution`;
 - консоль/оверлей читают `con_height` и `r_showfps` сами.
 
@@ -251,6 +253,8 @@
   `time fixed <sec|off>` — заморозка часов (`r_fixed_time`).
 - `clouds` — показать настройки; `clouds on|off|mode <m>|density F|opacity F|shadow F|speed F|scale F|quality low|high`.
 - `water [on|off|xray|high]`.
+- `net` — статус сетевой сессии (`--host`/`--connect`, волна 21C): роль/фаза, пиры joined/max,
+  RTT мс, пакеты/с tx/rx, drops, байты, уровень; без сессии — `net: no session ...`.
 - `cutaway` — распознаётся, но системы cutaway в движке нет:
   `"not implemented yet"`.
 - `lua <код>` — выполнить в Lua-VM UI-паса (нужен загруженный VM:
@@ -316,6 +320,8 @@
   рантайме сохраняется и пишет `requires restart`.
 - `r_vsync` не переконфигурирует surface на лету; `con_font_scale` меняет
   масштаб текста панели на лету (0.5..3), `con_height` — высоту панели.
+- `r_fps_cap` действует только при `r_vsync 0`/`--no-vsync`; при включённом vsync частота кадров равна герцовке монитора (лимит ниже герцовки не поддерживается);
+- `--weather-cycle` обновляет небо/дождь/туман и погодные ключи FX (молнии, флейры, far_plane); кубокарта неба и профиль облаков остаются стартового часа (перезагрузка текстур на лету не реализована).
 - `r_resolution` на лету меняет размер клиентской области окна; внутренние
   цели рендера (`Renderer` width/height) задаются при старте (`r_resolution`
   из архива / `--resolution` / `--width`+`--height`) и на лету не
@@ -328,3 +334,6 @@
 - Системный буфер обмена консоли не подключён (внутренний буфер).
 - Команда `cutaway` — заглушка (системы cutaway нет).
 - Сетевая синхронизация cvar'ов не реализована (консоль локальная).
+- Сетевая сессия (`--host`/`--connect`, `docs/net.md`) в 21C — только handshake, join/leave,
+  ping/pong и статус `net`; мир не репликуется (волна 22). `net_port`/`net_max_clients`
+  читаются при старте сессии (рантайм-смена требует перезапуска).

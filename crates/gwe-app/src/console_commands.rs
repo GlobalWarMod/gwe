@@ -152,6 +152,7 @@ pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
     ("time", "time <hour> â€” set the time of day"),
     ("clouds", "clouds ... â€” cloud layer settings"),
     ("water", "water ... â€” water settings"),
+    ("net", "net status - network session (role, peers, RTT, packets/s, drops)"),
     ("cutaway", "cutaway ... â€” cutaway / occlusion settings"),
 ];
 

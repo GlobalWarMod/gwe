@@ -12,6 +12,7 @@ mod details;
 mod free_cam;
 mod input_app;
 mod items_app;
+mod net_app;
 mod level;
 mod npc;
 mod player;
@@ -267,6 +268,16 @@ struct Config {
     /// `--exec <cmd; cmd>` / `--exec <file>`: console lines run at start-up
     /// after init (windowed and headless; results logged).
     exec: Vec<String>,
+    /// `--host`: listen-server UDP session (`net_port`, `net_max_clients`).
+    net_host: bool,
+    /// `--connect <ip:port>`: join a host session (mutually exclusive with `--host`).
+    net_connect: Option<String>,
+    /// `--port <N>`: UDP port of `--host` (alias of `net_port`, 1..65535).
+    net_port: u16,
+    /// `--max-clients <N>`: client slots of `--host` (alias of `net_max_clients`, 1..64).
+    net_max_clients: usize,
+    /// `--name <string>`: player / host display name (1..=32 printable chars, default `player`).
+    net_name: String,
 }
 
 impl Default for Config {
@@ -355,6 +366,11 @@ impl Default for Config {
             amb_lumscale: 1.0,
             cvars: Vec::new(),
             exec: Vec::new(),
+            net_host: false,
+            net_connect: None,
+            net_port: net_app::DEFAULT_PORT,
+            net_max_clients: net_app::DEFAULT_MAX_CLIENTS,
+            net_name: net_app::DEFAULT_NAME.to_string(),
         }
     }
 }
@@ -375,6 +391,11 @@ fn print_help() {
     println!("  --windowed           same as --window-mode windowed");
     println!("  --screenshot <file>  save the last Primary frame as PNG");
     println!("  --headless           render offscreen without a window");
+    println!("  --host               host a UDP session: listen on --port (net_port) and accept --max-clients players");
+    println!("  --connect <ip:port>  join a host session, e.g. 127.0.0.1:27015 (mutually exclusive with --host)");
+    println!("  --port N             UDP port of --host (alias of net_port, 1..65535, default 27015)");
+    println!("  --max-clients N      client slots of --host (alias of net_max_clients, 1..64, default 8)");
+    println!("  --name <string>      player / host name in the session (1..32 printable chars, default player)");
     println!("  --no-vsync           disable vertical sync (window mode)");
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
     println!("  --profile <mode>     profiling mode: off|metrics|tracy|all (default off, env GWE_PROFILE)");
@@ -1098,6 +1119,52 @@ fn parse_args_from<I: Iterator<Item = String>>(
                         .ok_or_else(|| format!("bad --log-level: {value}"))?,
                 );
             }
+            // ---- network session (wave 21C): `--host` / `--connect` -----------
+            // The UDP port/slots map to the archived `net_port` / `net_max_clients`
+            // cvars (`cvars_app::cli_cvars_from_args`); `--name` is CLI-only.
+            "--host" => cfg.net_host = true,
+            "--connect" => {
+                let value = next("--connect")?;
+                let trimmed = value.trim();
+                let valid = !trimmed.is_empty()
+                    && !trimmed.chars().any(|c| c.is_whitespace())
+                    && trimmed
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse::<u16>().ok())
+                        .map_or(false, |port| port > 0);
+                if !valid {
+                    return Err(format!(
+                        "bad --connect: {value} (expected <ip:port>, e.g. 127.0.0.1:27015)"
+                    ));
+                }
+                cfg.net_connect = Some(trimmed.to_string());
+            }
+            "--port" => {
+                let value = next("--port")?;
+                let port: u16 = value.parse().map_err(|e| format!("bad --port: {e}"))?;
+                if port == 0 {
+                    return Err(format!("bad --port: {value} (expected 1..65535)"));
+                }
+                cfg.net_port = port;
+            }
+            "--max-clients" => {
+                let value = next("--max-clients")?;
+                let slots: usize = value
+                    .parse()
+                    .map_err(|e| format!("bad --max-clients: {e}"))?;
+                if !(1..=net_app::MAX_CLIENTS_LIMIT).contains(&slots) {
+                    return Err(format!(
+                        "bad --max-clients: {value} (expected 1..={})",
+                        net_app::MAX_CLIENTS_LIMIT
+                    ));
+                }
+                cfg.net_max_clients = slots;
+            }
+            "--name" => {
+                let value = next("--name")?;
+                cfg.net_name = net_app::validate_name(&value)
+                    .map_err(|e| format!("bad --name '{value}': {e}"))?;
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -1142,10 +1209,36 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.free_cam && cfg.play {
         return Err("--play and --free-cam are mutually exclusive".to_string());
     }
+    if cfg.net_host && cfg.net_connect.is_some() {
+        return Err("--host and --connect are mutually exclusive".to_string());
+    }
+
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
     Ok(cfg)
+}
+
+/// Builds the network session requested by `--host` / `--connect` (wave 21C):
+/// the level identity/fingerprint of the loaded level (or the constant
+/// test-scene identity under `--test-scene` when no level is loaded), the CLI
+/// name and the UDP role (`net_port` / `net_max_clients`, `--connect`).
+fn start_net_session(
+    cfg: &Config,
+    loaded_level: Option<&str>,
+) -> Result<net_app::NetSession, String> {
+    let identity = if cfg.test_scene && loaded_level.is_none() {
+        net_app::LevelIdentity::test_scene()
+    } else {
+        let level = loaded_level.or(cfg.level.as_deref()).unwrap_or("factory");
+        net_app::level_identity(&cfg.root, level)?
+    };
+    if cfg.net_host {
+        net_app::NetSession::host(cfg.net_port, cfg.net_max_clients, &cfg.net_name, identity)
+    } else {
+        let addr = cfg.net_connect.as_deref().unwrap_or("");
+        net_app::NetSession::client(addr, &cfg.net_name, identity)
+    }
 }
 
 /// Shadow settings requested by the flags (`--shadows` + `--shadow-*`); the
@@ -1420,7 +1513,11 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         ..RainSettings::default()
     };
     let mut weather: Option<Weather> = None;
-    let mut base_env = renderer.environment();
+    // The base environment is the level/default environment the weather fog
+    // is layered on; remember it so re-applying the weather (runtime cvar,
+    // hour cycle) never inherits the previous weather's fog density/colour.
+    let base_env = renderer.weather_base_env();
+    renderer.set_weather_base_env(base_env);
     let mut cycle_day: Option<WeatherDay> = None;
     if let Some(name) = &cfg.weather {
         let path = weather_path(&cfg.root, name);
@@ -1441,9 +1538,7 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
                             wind_velocity: w.wind_velocity,
                             wind_direction: w.wind_direction,
                         };
-                        let base = renderer.environment();
-                        base_env = base;
-                        let mut env = base;
+                        let mut env = base_env;
                         w.apply_to_environment(&mut env);
                         renderer.set_water_intensity(w.water_intensity);
                         renderer.set_environment(env);
@@ -1539,6 +1634,7 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
     } else {
         renderer.set_weather_cycle(None, 0.0, base_env, cfg.sky, cfg.clouds, cfg.rain);
     }
+    renderer.set_weather_cycle_flares(flares_ltx);
     match AssetRoot::open(&cfg.root) {
         Ok(root) => apply_weather_textures(renderer, &root, weather.as_ref(), cfg),
         Err(e) => log::warn!(
@@ -2161,6 +2257,7 @@ fn run_headless(
     mut player: Option<player::PlayerSystem>,
     mut ui: Option<ui_app::UiScreen>,
     mut ui_lua: Option<ui_lua_app::LuaUiApp>,
+    mut net: Option<net_app::NetSession>,
 ) -> Result<(), String> {
     let instance = WgpuInstance::new().map_err(rerr)?;
     let device: Arc<dyn Device> = Arc::from(
@@ -2226,6 +2323,15 @@ fn run_headless(
     loop {
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
+        }
+        // Network session poll (wave 21C): non-blocking handshake / ping-pong /
+        // status; a fatal error (handshake rejected, host lost) stops the run.
+        if let Some(session) = net.as_mut() {
+            session.poll();
+            if let Some(err) = session.take_fatal() {
+                session.shutdown();
+                return Err(err);
+            }
         }
         let _zframe = gwe_profiler::zone!("frame");
         // 1) world simulation: exactly one fixed tick per frame.
@@ -2362,6 +2468,9 @@ fn run_headless(
         if frames_done % 10 == 0 || frames_done == cfg.frames {
             device.poll(false);
         }
+    }
+    if let Some(session) = net.as_mut() {
+        session.shutdown();
     }
     device.poll(true);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2520,6 +2629,8 @@ struct WindowedState {
     /// video-option cvars (`r_window_mode`, `r_resolution`).
     applied_window_mode: gwe_platform::WindowMode,
     applied_window_resolution: (u32, u32),
+    /// Network session (`--host` / `--connect`, wave 21C); `None` = offline run.
+    net: Option<net_app::NetSession>,
 }
 
 fn run_windowed(
@@ -2536,6 +2647,7 @@ fn run_windowed(
     console: console_app::ConsoleApp,
     cvars: gwe_core::SharedCVars,
     stats_summary: stats_app::SharedStatsSummary,
+    net: Option<net_app::NetSession>,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -2591,6 +2703,8 @@ fn run_windowed(
     let console_for_handler = console_slot.clone();
     let cvars_for_handler = cvars.clone();
     let stats_for_handler = stats_summary.clone();
+    let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
+    let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
         audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
     ));
@@ -2649,6 +2763,13 @@ fn run_windowed(
                         aud.shutdown();
                     }
                 }
+                // Clean network shutdown (sends Disconnect to the peers; logs
+                // `net: listening stopped` for a host).
+                if let Some(st) = state.as_mut() {
+                    if let Some(session) = st.net.as_mut() {
+                        session.shutdown();
+                    }
+                }
                 wref.request_close();
                 Flow::Exit
             };
@@ -2667,6 +2788,7 @@ fn run_windowed(
                             ui_lua,
                             camera_override,
                             stats_summary,
+                            net,
                             ..
                         } = st;
                         let mut host = console_host::AppConsoleHost {
@@ -2675,6 +2797,7 @@ fn run_windowed(
                             cvars: cvars_for_handler.clone(),
                             stats: stats_summary.clone(),
                             echo: false,
+                            net: net.as_ref(),
                         };
                         console.handle_input(ev, &mut host)
                     };
@@ -2872,6 +2995,7 @@ fn run_windowed(
                             cursor_capture_wanted: false,
                             applied_window_mode: cfg.window_mode,
                             applied_window_resolution: (cfg.width, cfg.height),
+                            net: net_for_handler.borrow_mut().take(),
                         })
                     })();
                     match result {
@@ -2925,6 +3049,14 @@ fn run_windowed(
                                         st.input.paused
                                     );
                                 }
+                            }
+                            if st.console.visible() {
+                                // Started with `--console`: the console owns
+                                // the pointer, release the gameplay capture.
+                                window.set_cursor_capture(false);
+                                st.input.captured = false;
+                                st.input.paused = true;
+                                st.input.clear();
                             }
                             state = Some(st);
                             window.request_redraw();
@@ -3349,10 +3481,10 @@ fn run_windowed(
                             // Focus regained (Alt+Tab back): re-capture for
                             // mouse look unless the console / a dialog / a
                             // cursor-free menu owns the pointer.
-                            let dialog_open = st
-                                .ui_lua
-                                .as_ref()
-                                .map_or(false, |ui| ui.dialog().map_or(false, |d| d.is_open()));
+                            let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
+                                ui.has_open_modal()
+                                    || ui.dialog().map_or(false, |d| d.is_open())
+                            });
                             if should_restore_capture(
                                 st.cursor_capture_wanted,
                                 st.console.visible(),
@@ -3398,6 +3530,16 @@ fn run_windowed(
                     st.last_frame = now;
                     let playing = st.player.is_some();
                     let paused = playing && (st.input.paused || !st.input.captured);
+                    // Network session poll (wave 21C): non-blocking socket drain +
+                    // app handshake / ping-pong / status; a fatal error ends the run.
+                    if let Some(session) = st.net.as_mut() {
+                        session.poll();
+                        if let Some(err) = session.take_fatal() {
+                            log::error!("{err}");
+                            *error.borrow_mut() = Some(err);
+                            return finish(&mut state, wref);
+                        }
+                    }
 
                     // Runtime cvar layer (plan 40 §3): one lock + revision
                     // compare when nothing changed; on a change the renderer /
@@ -3748,15 +3890,21 @@ fn run_windowed(
                         }
                     }
                     // Frame cap (`r_fps_cap`, 0 = uncapped): pad the frame to
-                    // the cap budget when the presentation does not pace it
-                    // (uncapped present / `--no-vsync`). Read live from the
-                    // registry, so a console / `--cvar` change applies without
-                    // a restart.
-                    let fps_cap = frame_pace::sanitize_cap(
-                        cvars_app::lock(&cvars_for_handler)
-                            .get_i32("r_fps_cap")
-                            .unwrap_or(0),
-                    );
+                    // the cap budget only when the presentation does not pace
+                    // the frame itself (`--no-vsync` / `r_vsync 0`). With vsync
+                    // the FIFO present already waits for vblank and a second
+                    // wait would halve the frame rate (60 Hz + cap 60 -> 30).
+                    // Read live from the registry, so a console / `--cvar`
+                    // change applies without a restart.
+                    let fps_cap = if cfg.vsync {
+                        0
+                    } else {
+                        frame_pace::sanitize_cap(
+                            cvars_app::lock(&cvars_for_handler)
+                                .get_i32("r_fps_cap")
+                                .unwrap_or(0),
+                        )
+                    };
                     st.frame_pacer.wait(fps_cap);
                     // Live video options (`r_window_mode`, `r_resolution`):
                     // switch presentation mode and resize the client area.
@@ -4508,6 +4656,23 @@ fn main() {
             }
         }
     }
+    // ---- network session (wave 21C): `--host` / `--connect` ----------------
+    // Started after the level load (the fingerprint hashes the loaded level's
+    // files; `--test-scene` uses the constant test-scene identity) and before
+    // `--exec`, so the console command `net` already sees the session.
+    let mut net_session: Option<net_app::NetSession> = None;
+    if cfg.net_host || cfg.net_connect.is_some() {
+        let loaded_level = assets.as_ref().map(|a| a.level_name.as_str());
+        match start_net_session(&cfg, loaded_level) {
+            Ok(session) => net_session = Some(session),
+            Err(e) => {
+                let line = format!("net: {e}");
+                eprintln!("error: {line}");
+                log::error!("{line}");
+                std::process::exit(2);
+            }
+        }
+    }
     // `--exec`: run the console lines now (after init, before the first
     // frame) and re-sync `cfg` so the effective cvar values reach the
     // renderer / game created by the run functions below.
@@ -4521,6 +4686,7 @@ fn main() {
                 cvars: cvars.clone(),
                 stats: stats_summary.clone(),
                 echo: true,
+                net: net_session.as_ref(),
             };
             let line = format!("exec: {spec}");
             log::info!("{line}");
@@ -4543,7 +4709,7 @@ fn main() {
     } else if cfg.headless {
         drop(items_app);
         drop(console);
-        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua)
+        run_headless(&cfg, assets, npcs, sim, sim_view, player_state, ui, ui_lua, net_session)
     } else {
         run_windowed(
             &cfg,
@@ -4559,6 +4725,7 @@ fn main() {
             console,
             cvars.clone(),
             stats_summary,
+            net_session,
         )
     };
     // Clean exit: persist the cvars changed at runtime (`save` command values
@@ -5540,5 +5707,191 @@ mod tests {
         // `--exec` lines are stored verbatim, in order.
         let cfg = parse(&["--exec", "set r_exposure 1.5", "--exec", "stats"]).unwrap();
         assert_eq!(cfg.exec, vec!["set r_exposure 1.5", "stats"]);
+    }
+
+    #[test]
+    fn network_flags_parse_and_validate() {
+        // Defaults: offline run, default port/slots/name.
+        let cfg = parse(&[]).unwrap();
+        assert!(!cfg.net_host && cfg.net_connect.is_none());
+        assert_eq!(cfg.net_port, net_app::DEFAULT_PORT);
+        assert_eq!(cfg.net_max_clients, net_app::DEFAULT_MAX_CLIENTS);
+        assert_eq!(cfg.net_name, "player");
+
+        // Host flags.
+        let cfg = parse(&["--host", "--port", "27100", "--max-clients", "4", "--name", "Host"])
+            .expect("host flags");
+        assert!(cfg.net_host);
+        assert_eq!(cfg.net_connect, None);
+        assert_eq!(cfg.net_port, 27100);
+        assert_eq!(cfg.net_max_clients, 4);
+        assert_eq!(cfg.net_name, "Host");
+        // Boundary values are accepted.
+        assert!(parse(&["--host", "--port", "1", "--max-clients", "1"]).is_ok());
+        assert!(parse(&["--host", "--port", "65535", "--max-clients", "64"]).is_ok());
+        assert!(parse(&["--name", &"a".repeat(32)]).is_ok());
+
+        // Client flags.
+        let cfg = parse(&["--connect", "127.0.0.1:27015", "--name", " Client "])
+            .expect("client flags");
+        assert!(!cfg.net_host);
+        assert_eq!(cfg.net_connect.as_deref(), Some("127.0.0.1:27015"));
+        assert_eq!(cfg.net_name, "Client");
+        assert!(parse(&["--connect", "localhost:27015"]).is_ok());
+
+        // Mutually exclusive + bad values.
+        let err = parse(&["--host", "--connect", "127.0.0.1:27015"]).unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+        for bad in [
+            vec!["--connect", "127.0.0.1"],
+            vec!["--connect", "127.0.0.1:0"],
+            vec!["--connect", "127.0.0.1:abc"],
+            vec!["--connect", ""],
+            vec!["--connect"],
+            vec!["--port", "0"],
+            vec!["--port", "70000"],
+            vec!["--port", "abc"],
+            vec!["--port"],
+            vec!["--max-clients", "0"],
+            vec!["--max-clients", "65"],
+            vec!["--max-clients", "x"],
+            vec!["--name", ""],
+            vec!["--name", "   "],
+            vec!["--name", "a\nb"],
+            vec!["--name", "0123456789012345678901234567890123"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} must be rejected");
+        }
+        let err = parse(&["--name", "a\nb"]).unwrap_err();
+        assert!(err.contains("bad --name"), "{err}");
+
+        // `--port` / `--max-clients` map to the archived net_* cvars; `--host`,
+        // `--connect`, `--name` consume their values without a cvar.
+        let normalized = normalize_args(
+            [
+                "--host",
+                "--port",
+                "28000",
+                "--max-clients",
+                "16",
+                "--name",
+                "Host",
+                "--connect",
+                "127.0.0.1:27015",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let cli = cvars_app::cli_cvars_from_args(&normalized).expect("net cli mapping");
+        assert!(cli.contains(&("net_port".to_owned(), "28000".to_owned())), "{cli:?}");
+        assert!(
+            cli.contains(&("net_max_clients".to_owned(), "16".to_owned())),
+            "{cli:?}"
+        );
+        assert!(!cli.iter().any(|(name, _)| name == "net_name"), "{cli:?}");
+        // The cvar values reach `Config` through the regular sync.
+        let (cfg, cvars) = cvar_setup("", &["--port", "28123", "--max-clients", "12"]);
+        assert_eq!(cfg.net_port, 28123);
+        assert_eq!(cfg.net_max_clients, 12);
+        assert_eq!(cvars_app::lock(&cvars).get_i32("net_port"), Some(28123));
+        assert_eq!(cvars_app::lock(&cvars).get_i32("net_max_clients"), Some(12));
+        // Archived values apply when the flags are absent.
+        let root = std::env::temp_dir().join(format!("gwe-net-cvar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("appdata")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        std::fs::write(
+            cvars_app::settings_path(&root_str),
+            "[cvars]\nnet_port = 29000\nnet_max_clients = 32\n",
+        )
+        .unwrap();
+        let (cfg, _) = cvar_setup(&root_str, &["--root", root_str.as_str()]);
+        assert_eq!(cfg.net_port, 29000);
+        assert_eq!(cfg.net_max_clients, 32);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_net_session_uses_loaded_level_or_test_scene_identity() {
+        let root = std::env::temp_dir().join(format!("gwe-net-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let level_dir = root.join("gamedata/levels/factory");
+        std::fs::create_dir_all(&level_dir).unwrap();
+        std::fs::create_dir_all(root.join("gamedata/configs")).unwrap();
+        std::fs::write(level_dir.join("level.geom"), b"geom").unwrap();
+        std::fs::write(level_dir.join("level.cform"), b"cform").unwrap();
+        std::fs::write(level_dir.join("level.ltx"), b"[level]\n").unwrap();
+        std::fs::write(root.join("gamedata/configs/system.ltx"), b"[system]\n").unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let free_port = |reserved: &[u16]| -> String {
+            for _ in 0..16 {
+                let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                let port = socket.local_addr().unwrap().port();
+                drop(socket);
+                if !reserved.contains(&port) {
+                    return port.to_string();
+                }
+            }
+            panic!("no free UDP port");
+        };
+        let port = free_port(&[]);
+
+        // `--test-scene` without a loaded level -> constant test-scene identity.
+        let cfg = parse(&[
+            "--root",
+            &root_str,
+            "--test-scene",
+            "--host",
+            "--port",
+            &port,
+            "--name",
+            "Host",
+        ])
+        .expect("test-scene host flags");
+        let mut host = start_net_session(&cfg, None).expect("test-scene host session");
+        assert_eq!(host.identity(), &net_app::LevelIdentity::test_scene());
+        assert_eq!(host.role(), net_app::NetRole::Host);
+        assert_eq!(host.name(), "Host");
+        host.shutdown();
+
+        // A loaded level uses its real file fingerprint; a client aimed at the
+        // host's port gets a matching identity.
+        let host_port = free_port(&[port.parse().unwrap()]);
+        let cfg = parse(&["--root", &root_str, "--host", "--port", &host_port])
+            .expect("host flags");
+        let mut host = start_net_session(&cfg, Some("factory")).expect("factory host session");
+        let identity = host.identity().clone();
+        assert_eq!(identity.name, "factory");
+        let expected = net_app::level_identity(&root_str, "factory").unwrap();
+        assert_eq!(identity, expected);
+        let addr = format!("127.0.0.1:{host_port}");
+        let cfg = parse(&["--root", &root_str, "--connect", &addr, "--name", "Client"])
+            .expect("client flags");
+        let mut client = start_net_session(&cfg, None).expect("client session");
+        assert_eq!(client.identity(), &identity);
+        assert_eq!(client.role(), net_app::NetRole::Client);
+        assert_eq!(client.connect_addr(), addr.as_str());
+        client.shutdown();
+        host.shutdown();
+
+        // A missing level is a clear error (no files under the level directory).
+        let missing_port = free_port(&[host_port.parse().unwrap()]);
+        let cfg = parse(&[
+            "--root",
+            &root_str,
+            "--level",
+            "nope",
+            "--host",
+            "--port",
+            &missing_port,
+        ])
+        .expect("missing level flags");
+        let err = match start_net_session(&cfg, None) {
+            Ok(_) => panic!("missing level must fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("level 'nope'"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

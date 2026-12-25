@@ -18,6 +18,8 @@
 //!   `r_water`, `r_water_mode`); the runtime cvar layer applies them on the
 //!   next frame.
 //! * `cutaway` — not implemented yet (the cutaway system does not exist).
+//! * `net` — network session status (`NetSession::status_line`: role, peers,
+//!   RTT, packets/s, drops); without `--host` / `--connect` it reports no session.
 //! * `log` — every console output line is written to the engine log
 //!   (target `gwe_console`); with `echo` set (start-up `--exec`) it is also
 //!   printed to stdout.
@@ -29,6 +31,7 @@ use gwe_ui::ConsoleLineKind;
 
 use super::console_app::{ConsoleApp, ConsoleHost};
 use super::cvars_app;
+use super::net_app::NetSession;
 use super::stats_app::{self, SharedStatsSummary};
 use super::ui_lua_app::LuaUiApp;
 
@@ -44,6 +47,8 @@ pub struct AppConsoleHost<'a> {
     pub stats: SharedStatsSummary,
     /// Also print every console line to stdout (start-up `--exec`).
     pub echo: bool,
+    /// Network session (`net` command); `None` without `--host` / `--connect`.
+    pub net: Option<&'a NetSession>,
 }
 
 impl AppConsoleHost<'_> {
@@ -113,6 +118,13 @@ impl AppConsoleHost<'_> {
             "cam {:.2} {:.2} {:.2} {:.1} {:.1}",
             pose[0], pose[1], pose[2], pose[3], pose[4]
         ))
+    }
+
+    fn external_net(&mut self, _args: &[String]) -> Result<String, String> {
+        match self.net {
+            Some(session) => Ok(session.status_line()),
+            None => Ok("net: no session (start with --host or --connect)".to_owned()),
+        }
     }
 
     fn external_weather(&mut self, args: &[String]) -> Result<String, String> {
@@ -263,6 +275,7 @@ impl ConsoleHost for AppConsoleHost<'_> {
             "time" => self.external_time(args),
             "clouds" => self.external_clouds(args),
             "water" => self.external_water(args),
+            "net" => self.external_net(args),
             "cutaway" => Err("cutaway: not implemented yet (no cutaway system in the engine)".to_owned()),
             other => Err(format!("unknown command `{other}`")),
         })
@@ -322,6 +335,7 @@ mod tests {
             cvars: cvars.clone(),
             stats: stats.clone(),
             echo: false,
+            net: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -386,6 +400,9 @@ mod tests {
         // `lua` without a VM reports it.
         console.execute_line("lua 1+1", &mut host);
         assert!(last(&console).contains("no Lua VM is loaded"), "{}", last(&console));
+        // `net` without a session reports it (the session is created by `--host`/`--connect`).
+        console.execute_line("net", &mut host);
+        assert!(last(&console).contains("net: no session"), "{}", last(&console));
     }
 
     #[test]
@@ -400,6 +417,7 @@ mod tests {
             cvars: cvars.clone(),
             stats,
             echo: false,
+            net: None,
         };
         // Inline: `cmd; cmd` with a quoted argument and `//` comment.
         let quit = run_exec(

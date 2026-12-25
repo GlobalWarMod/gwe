@@ -37,6 +37,8 @@ gwe-profiler = { path = "../gwe-profiler" }
 gwe-audio = { path = "../gwe-audio" }
 gwe-audio-cpal = { path = "../gwe-audio-cpal" }
 gwe-sound = { path = "../gwe-sound" }
+gwe-net = { path = "../gwe-net" }
+gwe-net-udp = { path = "../gwe-net-udp" }
 glam = "0.34"
 log = "0.4"
 env_logger = "0.11"

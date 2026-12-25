@@ -1045,6 +1045,9 @@ pub struct Renderer {
     /// Shared environment uniform buffer (see [`Renderer::set_environment`]).
     env_buffer: Buffer,
     environment: Environment,
+    /// Base environment (level / default) the weather fog is layered on; kept
+    /// separately so re-applying the weather never inherits its previous fog.
+    weather_base_env: Option<Environment>,
     /// UI overlay pipeline (pixel-space quads, alpha blended, no depth).
     ui_pipeline: Pipeline,
     /// 16-byte UI viewport uniform holding the primary target size.
@@ -3492,6 +3495,7 @@ impl Renderer {
             quad_pipelines,
             env_buffer,
             environment: Environment::default(),
+            weather_base_env: None,
             ui_pipeline,
             ui_uniform,
             ui: UiGpu::new(),
@@ -4689,6 +4693,19 @@ impl Renderer {
     /// Environment currently applied to the scene shaders.
     pub fn environment(&self) -> Environment {
         self.environment
+    }
+
+    /// Base environment for the weather layer: the environment captured the
+    /// first time the weather was applied (`set_weather_base_env`), or the
+    /// current environment while no weather has been applied yet.
+    pub fn weather_base_env(&self) -> Environment {
+        self.weather_base_env.unwrap_or(self.environment)
+    }
+
+    /// Remembers the base environment for the weather layer (see
+    /// [`Renderer::weather_base_env`]).
+    pub fn set_weather_base_env(&mut self, env: Environment) {
+        self.weather_base_env = Some(env);
     }
 
     /// Applies cascaded shadow map (CSM) settings; values are clamped by

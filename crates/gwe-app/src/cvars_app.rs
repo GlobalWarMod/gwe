@@ -319,6 +319,9 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     // ---- sound ---------------------------------------------------------------
     cfg.no_audio = !b("snd_enabled");
     cfg.audio_volume = f("snd_volume");
+    // ---- network -----------------------------------------------------------
+    cfg.net_port = i("net_port").clamp(1, 65535) as u16;
+    cfg.net_max_clients = i("net_max_clients").clamp(1, 64) as usize;
     // ---- UI --------------------------------------------------------------------
     cfg.ui = Some(text("ui_xray")).filter(|s| !s.is_empty());
     cfg.ui_lua = Some(text("ui_lua")).filter(|s| !s.is_empty());
@@ -610,6 +613,15 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
                 set("g_npcs", clamp_i32(&v, 0, 100000));
             }
             "--test-scene" => set("g_test_scene", "1".into()),
+            // ---- network ------------------------------------------------------
+            "--port" => {
+                let v = take(&mut i, arg)?;
+                set("net_port", clamp_i32(&v, 1, 65535));
+            }
+            "--max-clients" => {
+                let v = take(&mut i, arg)?;
+                set("net_max_clients", clamp_i32(&v, 1, 64));
+            }
             // ---- sound --------------------------------------------------------
             "--no-audio" => set("snd_enabled", "0".into()),
             "--audio-volume" => {
@@ -645,13 +657,14 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             // is never mistaken for a flag).
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
-            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle" => {
+            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle"
+            | "--connect" | "--name" => {
                 let _ = take(&mut i, arg)?;
             }
             // Value-less action flags (no cvar).
             "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
             | "--items-selftest" | "--report-shaders" | "--sync-shaders-force"
-            | "--force-sync-shaders" | "--help" | "-h" => {}
+            | "--force-sync-shaders" | "--help" | "-h" | "--host" => {}
             _ => {}
         }
     }

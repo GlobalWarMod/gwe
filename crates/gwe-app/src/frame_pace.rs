@@ -94,9 +94,102 @@ pub fn wait_for_cap(frame_start: Instant, cap_fps: u32) {
 /// wait is absorbed by the slack of the next budget, the average frame rate
 /// lands on the cap. A frame that ran longer than its budget restarts the
 /// schedule instead of spiralling (no burst of catch-up frames).
+/// 1 ms timer resolution while an FPS cap is active on Windows: without it
+/// `std::thread::sleep(13 ms)` wakes up at the default 15.6 ms tick, so a
+/// 60 FPS cap landed on ~50 FPS. No-op on other platforms.
+#[cfg(windows)]
+struct SleepTimer {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl SleepTimer {
+    fn new() -> Self {
+        Self { active: false }
+    }
+
+    fn enable(&mut self) {
+        if !self.active {
+            // SAFETY: plain Win32 multimedia timer call, balanced by
+            // `timeEndPeriod(1)` in `disable`/`Drop`.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            self.active = true;
+        }
+    }
+
+    fn disable(&mut self) {
+        if self.active {
+            unsafe {
+                timeEndPeriod(1);
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SleepTimer {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+#[cfg(windows)]
+impl Clone for SleepTimer {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for SleepTimer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SleepTimer")
+    }
+}
+
+#[cfg(windows)]
+impl Default for SleepTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, Default)]
+struct SleepTimer;
+
+#[cfg(not(windows))]
+impl SleepTimer {
+    fn new() -> Self {
+        Self
+    }
+
+    fn enable(&mut self) {}
+
+    fn disable(&mut self) {}
+}
+
+/// Fixed-rate frame pacer: one call after each presented frame waits until
+/// the next slot of a schedule spaced by `1 / r_fps_cap` seconds and advances
+/// the schedule by one budget. Because the deadlines (not the frame starts)
+/// are spaced by the budget and the event-loop dispatch overhead after the
+/// wait is absorbed by the slack of the next budget, the average frame rate
+/// lands on the cap. A frame that ran longer than its budget restarts the
+/// schedule instead of spiralling (no burst of catch-up frames).
 #[derive(Clone, Debug, Default)]
 pub struct FramePacer {
     next_deadline: Option<Instant>,
+    timer: SleepTimer,
 }
 
 impl FramePacer {
@@ -115,8 +208,10 @@ impl FramePacer {
     pub fn wait(&mut self, cap_fps: u32) {
         let Some(budget) = frame_budget(cap_fps) else {
             self.next_deadline = None;
+            self.timer.disable();
             return;
         };
+        self.timer.enable();
         let now = Instant::now();
         let deadline = match self.next_deadline {
             // Keep the cadence while the schedule is at most one budget late;
@@ -525,5 +620,21 @@ mod tests {
         nan_stats.push(f32::INFINITY, f32::NAN);
         nan_stats.push(-3.0, 1.0);
         assert_eq!(nan_stats.sample_count(), 3);
+    }
+
+    #[test]
+    fn frame_pacer_holds_60_fps_precisely() {
+        let mut pacer = FramePacer::new();
+        pacer.wait(60); // warm the schedule
+        let t = Instant::now();
+        for _ in 0..60 {
+            pacer.wait(60);
+        }
+        let avg_ms = t.elapsed().as_secs_f64() * 1000.0 / 60.0;
+        eprintln!("frame_pacer 60 fps avg frame {avg_ms:.2} ms");
+        assert!(
+            (15.8..=20.5).contains(&avg_ms),
+            "60 FPS cap averaged {avg_ms:.2} ms per frame"
+        );
     }
 }
