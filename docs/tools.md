@@ -147,7 +147,11 @@ deferred vs forward — 0.12–0.25 LSB mean / PSNR 48.7–55.5 dB (render.md §
   regen), спайк S5;
 * **world sim** (`--level <name>`) — полный тик NPC на реальном уровне: тримеш `level.cform`,
   Rapier `ControllerMode::Fast`, бюджетный GOAP, фиксированный шаг 60 Гц
-  (`gwe_headless::sim::WorldSim`).
+  (`gwe_sim::sim::WorldSim`).
+
+**Выделенный сервер (23A)**: `gwe-headless --dedicated` — режим без рендера/GPU: `--config`
+(`appdata/mp_server.ltx`), `--port/--max-clients/--name/--level/--frames/--save/--load`,
+WorldSim+ALife+Lua 60 Гц, приём клиентов по протоколу v4 (`gwe-net-session`); описание — `docs/net.md` §12.
 
 ```bash
 gwe-headless --agents 1000 --ticks 300 --profile metrics --metrics-out sim.json
@@ -182,7 +186,7 @@ agent states: … (after warm-up + 300 ticks)
 
 (форматы — `main.rs:1021-1100`; числа иллюстративные, фактические — по прогону.)
 
-**Снапшоты** (`crates/gwe-headless/src/sim_snapshot.rs`): `--save-snapshot` +
+**Снапшоты** (`crates/gwe-sim/src/sim_snapshot.rs`): `--save-snapshot` +
 `--snapshot-tick` пишут контейнер `gwe_world::snapshot` (magic, заголовок, chunked-секции,
 CRC32) с секциями `Sim`, `Counters`, `Nav`, `Alife`, `Lua`, `Combat`, `Logic`; `--load-snapshot`
 продолжает прогон с загруженного состояния. Lua-VM не сериализуется (модуль переоткрывается).

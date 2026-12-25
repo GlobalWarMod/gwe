@@ -243,18 +243,9 @@ fn select_agents(
 }
 
 /// Remote network player rendered as a skinned actor (wave 22B, produced from
-/// [`crate::net_app::players::RemotePlayerView`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct RemoteActorView {
-    /// Feet position in meters (the model origin).
-    pub feet: Vec3,
-    /// Model rotation about `+Y` (model forward is `+Z`).
-    pub yaw: f32,
-    /// Horizontal speed in m/s (walk/run animation state).
-    pub speed: f32,
-    /// `false` plays the death state.
-    pub alive: bool,
-}
+/// `gwe_net_session::net_app::players::RemotePlayerView`; the type itself moved to the
+/// shared session crate in wave 23A and is re-exported here for the renderer).
+pub use gwe_net_session::net_app::players::RemoteActorView;
 
 /// Per-frame CPU timing of the sim-driven NPC renderer.
 #[derive(Clone, Copy, Debug, Default)]

@@ -598,3 +598,15 @@ mod tests {
         assert!(app.try_pickup([0.0; 3], 0.0).is_none());
     }
 }
+
+/// Wave 23A: exposes the item store to the shared network session (`NetSession::configure_items`
+/// takes an `ItemsSource`, implemented here by the application's item state).
+impl gwe_net_session::net_app::ItemsSource for ItemsApp {
+    fn world_items(&self) -> &[WorldItem] {
+        &self.world
+    }
+
+    fn item_visuals(&self, spawn_id: u32) -> &[u32] {
+        self.visuals_for_spawn(spawn_id)
+    }
+}

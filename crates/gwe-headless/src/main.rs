@@ -120,6 +120,26 @@ struct Config {
     /// minimal executor as the console: `set`, `get`, `toggle`, `cvars`,
     /// `reset`, `echo`, `quit` + `<cvar> <value>` assignment).
     exec: Vec<String>,
+    /// Wave 23A: `--dedicated` runs the rendering-free host server instead of the bench.
+    dedicated: bool,
+    /// `--frames N`: dedicated server ticks before a clean exit (`0` = until Ctrl+C).
+    frames: u64,
+    /// `--port N` override of the `[server]` config (`--dedicated`).
+    port: Option<u16>,
+    /// `--max-clients N` override of the `[server]` config (`--dedicated`).
+    max_clients: Option<usize>,
+    /// `--name <server name>` override (`--dedicated`).
+    name: Option<String>,
+    /// `--config <ltx>`: dedicated server config (default `<root>/appdata/mp_server.ltx`).
+    config_file: Option<String>,
+    /// `--save <file>`: write the `WorldSim` snapshot at shutdown (`--dedicated`).
+    save: Option<String>,
+    /// `--load <file>`: load the `WorldSim` snapshot before listening (`--dedicated`).
+    load: Option<String>,
+    /// `--net-demo-item`: add a synthetic `medkit` near the player spawn (`--dedicated`).
+    net_demo_item: bool,
+    /// `--headless`: accepted for CLI compatibility (the dedicated server never renders).
+    headless: bool,
 }
 
 impl Default for Config {
@@ -158,6 +178,16 @@ impl Default for Config {
             save_snapshot: None,
             load_snapshot: None,
             snapshot_tick: None,
+            dedicated: false,
+            frames: 0,
+            port: None,
+            max_clients: None,
+            name: None,
+            config_file: None,
+            save: None,
+            load: None,
+            net_demo_item: false,
+            headless: false,
         }
     }
 }
@@ -204,6 +234,17 @@ fn usage() -> String {
          \x20 --snapshot-tick <N>  World sim: save the snapshot after N ticks of this run (requires --save-snapshot)\n\
          \x20 --cvar name=value   Set a cvar (repeatable, gwe_core::CVars registry; CLI priority)\n\
          \x20 --exec <cmd|file>   Run console commands at start (inline `cmd; cmd` or a file)\n\
+        \x20 --dedicated         Wave 23A dedicated server (no renderer): WorldSim + host session at 60 Hz\n\
+        \x20 --port N            Dedicated: UDP port (overrides [server] port, default 27015, 0 = ephemeral)\n\
+        \x20 --max-clients N     Dedicated: client slots 1..64 (overrides [server] max_clients, default 8)\n\
+        \x20 --name <text>       Dedicated: server name (overrides [server] name, default gwe-dedicated)\n\
+        \x20 --config <ltx>      Dedicated: config file (default <root>/appdata/mp_server.ltx, [server] section)\n\
+        \x20 --frames N          Dedicated: run N ticks at 60 Hz then exit cleanly (0 = until Ctrl+C)\n\
+        \x20 --save <file>       Dedicated: write the WorldSim snapshot at shutdown\n\
+        \x20 --load <file>       Dedicated: load the WorldSim snapshot before listening\n\
+        \x20 --net-demo-item     Dedicated: add a synthetic medkit item near the player spawn\n\
+        \x20 --headless          Accepted for compatibility (the dedicated server never renders)\n\
+        \x20 --sim-agents N      Alias of --agents\n\
          \x20 -h, --help          Print this help\n"
     )
 }
@@ -413,7 +454,74 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 }
                 config.exec.push(value);
             }
+            "--dedicated" => config.dedicated = true,
+            "--headless" => config.headless = true,
+            "--net-demo-item" => config.net_demo_item = true,
+            "--frames" => {
+                config.frames = next_value(args, &mut index, "--frames")?
+                    .parse()
+                    .map_err(|_| "invalid value for --frames".to_owned())?;
+            }
+            "--port" => {
+                let value: u16 = next_value(args, &mut index, "--port")?
+                    .parse()
+                    .map_err(|_| "invalid value for --port (0..65535)".to_owned())?;
+                config.port = Some(value);
+            }
+            "--max-clients" => {
+                let value: usize = next_value(args, &mut index, "--max-clients")?
+                    .parse()
+                    .map_err(|_| "invalid value for --max-clients (1..64)".to_owned())?;
+                config.max_clients = Some(value);
+            }
+            "--name" => {
+                let value = next_value(args, &mut index, "--name")?;
+                config.name = Some(value.trim().to_owned());
+            }
+            "--config" => {
+                let value = next_value(args, &mut index, "--config")?;
+                if value.trim().is_empty() {
+                    return Err("--config expects a file path".to_owned());
+                }
+                config.config_file = Some(value);
+            }
+            "--save" => {
+                let value = next_value(args, &mut index, "--save")?;
+                if value.trim().is_empty() {
+                    return Err("--save expects a file path".to_owned());
+                }
+                config.save = Some(value);
+            }
+            "--load" => {
+                let value = next_value(args, &mut index, "--load")?;
+                if value.trim().is_empty() {
+                    return Err("--load expects a file path".to_owned());
+                }
+                config.load = Some(value);
+            }
+            "--sim-agents" => {
+                config.agents = next_value(args, &mut index, "--sim-agents")?
+                    .parse()
+                    .map_err(|_| "invalid value for --sim-agents".to_owned())?;
+            }
             other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if !config.dedicated {
+        let dedicated_only = [
+            (config.port.is_some(), "--port"),
+            (config.max_clients.is_some(), "--max-clients"),
+            (config.name.is_some(), "--name"),
+            (config.config_file.is_some(), "--config"),
+            (config.save.is_some(), "--save"),
+            (config.load.is_some(), "--load"),
+            (config.frames > 0, "--frames"),
+            (config.net_demo_item, "--net-demo-item"),
+        ];
+        for (set, flag) in dedicated_only {
+            if set {
+                return Err(format!("{flag} requires --dedicated"));
+            }
         }
     }
     if config.snapshot_tick.is_some() && config.save_snapshot.is_none() {
@@ -493,6 +601,9 @@ fn run(config: &Config) -> ExitCode {
         std::env::set_var("RAYON_NUM_THREADS", config.threads.to_string());
     }
     let pool_threads = init_task_pool(config.threads);
+    if config.dedicated {
+        return run_dedicated(config);
+    }
     if config.level.is_some() {
         run_world_sim(config, pool_threads)
     } else {
@@ -1334,6 +1445,56 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Wave 23A: `--dedicated` entry point — builds the dedicated options from the CLI and runs
+/// the rendering-free host server (`gwe_headless::dedicated`).
+fn run_dedicated(config: &Config) -> ExitCode {
+    let options = gwe_headless::dedicated::DedicatedOptions {
+        root: config.root.clone(),
+        cli: gwe_headless::dedicated::CliOverrides {
+            port: config.port,
+            max_clients: config.max_clients,
+            name: config.name.clone(),
+            level: config.level.clone(),
+            config: config.config_file.clone(),
+        },
+        sim: gwe_headless::dedicated::SimSettings {
+            agents: config.agents,
+            plan_budget: config.plan_budget,
+            plan_budget_us: config.plan_budget_us,
+            nav_budget: config.nav_budget,
+            nav_budget_us: config.nav_budget_us,
+            no_nav: config.no_nav,
+            alife: config.alife,
+            alife_squads: config.alife_squads,
+            alife_rate: config.alife_rate,
+            lua_module: config.lua.clone(),
+            lua_events: config.lua_events,
+            lua_tick_interval: config.lua_tick_interval,
+            nav_floor: config.nav_floor,
+            nav_forbid_steep: config.nav_forbid_steep,
+            nav_angle_steep: config.nav_angle_steep,
+            nav_pick_cheap: config.nav_pick_cheap,
+            combat: config.combat,
+            combat_range: config.combat_range,
+            combat_damage: config.combat_damage,
+            heal_threshold: config.heal_threshold,
+            warmup: config.warmup,
+        },
+        frames: config.frames,
+        save: config.save.clone(),
+        load: config.load.clone(),
+        demo_item: config.net_demo_item,
+    };
+    match gwe_headless::dedicated::run_cli(&options) {
+        Ok(_summary) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: dedicated: {error}");
+            log::error!("dedicated: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     logging::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1416,6 +1577,16 @@ mod tests {
                 save_snapshot: None,
                 load_snapshot: None,
                 snapshot_tick: None,
+                dedicated: false,
+                frames: 0,
+                port: None,
+                max_clients: None,
+                name: None,
+                config_file: None,
+                save: None,
+                load: None,
+                net_demo_item: false,
+                headless: false,
             }
         );
     }
@@ -1739,5 +1910,92 @@ mod tests {
         assert!(registry.is_cli_locked("r_exposure"));
         assert_eq!(registry.get_f32("r_exposure"), Some(1.25));
         log_cvars_line(&registry);
+    }
+
+    #[test]
+    fn parses_dedicated_flags_and_defaults() {
+        let defaults = Config::default();
+        assert!(!defaults.dedicated);
+        assert_eq!(defaults.frames, 0);
+        assert_eq!(defaults.port, None);
+        assert_eq!(defaults.max_clients, None);
+        assert_eq!(defaults.name, None);
+        assert_eq!(defaults.config_file, None);
+        assert_eq!(defaults.save, None);
+        assert_eq!(defaults.load, None);
+        assert!(!defaults.net_demo_item);
+
+        let config = parse_args(&args(&[
+            "--dedicated",
+            "--root",
+            r"D:\Games\GlobalWarRust",
+            "--level",
+            "factory",
+            "--sim-agents",
+            "64",
+            "--port",
+            "27160",
+            "--max-clients",
+            "4",
+            "--name",
+            "  Factory Server  ",
+            "--config",
+            "appdata/mp_server.ltx",
+            "--frames",
+            "300",
+            "--save",
+            "out.snap",
+            "--load",
+            "in.snap",
+            "--net-demo-item",
+            "--headless",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(config.dedicated);
+        assert_eq!(config.root, r"D:\Games\GlobalWarRust");
+        assert_eq!(config.level.as_deref(), Some("factory"));
+        assert_eq!(config.agents, 64);
+        assert_eq!(config.port, Some(27160));
+        assert_eq!(config.max_clients, Some(4));
+        assert_eq!(config.name.as_deref(), Some("Factory Server"));
+        assert_eq!(config.config_file.as_deref(), Some("appdata/mp_server.ltx"));
+        assert_eq!(config.frames, 300);
+        assert_eq!(config.save.as_deref(), Some("out.snap"));
+        assert_eq!(config.load.as_deref(), Some("in.snap"));
+        assert!(config.net_demo_item);
+        assert!(config.headless);
+
+        // The alias `--sim-agents` maps to `--agents`; `--agents` keeps working.
+        let config = parse_args(&args(&["--dedicated", "--agents", "12"])).unwrap().unwrap();
+        assert_eq!(config.agents, 12);
+
+        // Dedicated-only flags require `--dedicated`.
+        for bad in [
+            vec!["--port", "27015"],
+            vec!["--max-clients", "4"],
+            vec!["--name", "x"],
+            vec!["--config", "a.ltx"],
+            vec!["--frames", "10"],
+            vec!["--save", "a.snap"],
+            vec!["--load", "a.snap"],
+            vec!["--net-demo-item"],
+        ] {
+            let err = parse_args(&args(&bad)).unwrap_err();
+            assert!(err.contains("requires --dedicated"), "{bad:?}: {err}");
+        }
+        // Bad numeric values are rejected.
+        for bad in [
+            vec!["--dedicated", "--port", "70000"],
+            vec!["--dedicated", "--port", "abc"],
+            vec!["--dedicated", "--max-clients", "many"],
+            vec!["--dedicated", "--frames", "-1"],
+            vec!["--dedicated", "--config", "  "],
+            vec!["--dedicated", "--save", ""],
+            vec!["--dedicated", "--load"],
+            vec!["--dedicated", "--sim-agents", "x"],
+        ] {
+            assert!(parse_args(&args(&bad)).is_err(), "{bad:?} must be rejected");
+        }
     }
 }

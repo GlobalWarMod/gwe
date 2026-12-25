@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use gwe_headless::sim::WorldSim;
+use gwe_sim::sim::WorldSim;
 use gwe_items::WorldItem;
 use gwe_net::{
     GameEvent, Intent, IntentKind, IntentRejectCode, InteractContext, PeerId, Tick,
@@ -1348,7 +1348,7 @@ mod tests {
         if !real_assets() {
             return None;
         }
-        let cfg = gwe_headless::sim::SimConfig {
+        let cfg = gwe_sim::sim::SimConfig {
             root: REAL_ROOT.to_owned(),
             level: "labx8".to_owned(),
             agents,

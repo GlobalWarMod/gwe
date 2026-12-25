@@ -1328,6 +1328,7 @@ dependencies = [
  "gwe-items",
  "gwe-lua-api",
  "gwe-net",
+ "gwe-net-session",
  "gwe-net-udp",
  "gwe-physics",
  "gwe-physics-rapier",
@@ -1436,13 +1437,20 @@ dependencies = [
  "gwe-assets-xray",
  "gwe-core",
  "gwe-goap",
+ "gwe-items",
  "gwe-lua-api",
  "gwe-nav",
+ "gwe-net",
+ "gwe-net-session",
  "gwe-physics",
  "gwe-physics-rapier",
  "gwe-profiler",
+ "gwe-render",
  "gwe-script",
+ "gwe-sim",
  "gwe-world",
+ "libc",
+ "log",
  "rayon",
 ]
 
@@ -1507,6 +1515,28 @@ dependencies = [
 [[package]]
 name = "gwe-net"
 version = "0.1.0"
+
+[[package]]
+name = "gwe-net-session"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "gwe-assets",
+ "gwe-assets-xray",
+ "gwe-core",
+ "gwe-items",
+ "gwe-lua-api",
+ "gwe-net",
+ "gwe-net-udp",
+ "gwe-physics",
+ "gwe-physics-rapier",
+ "gwe-platform",
+ "gwe-profiler",
+ "gwe-render",
+ "gwe-sim",
+ "gwe-world",
+ "log",
+]
 
 [[package]]
 name = "gwe-net-udp"
@@ -1616,6 +1646,27 @@ dependencies = [
  "gwe-profiler",
  "gwe-script",
  "mlua",
+]
+
+[[package]]
+name = "gwe-sim"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "gwe-ai",
+ "gwe-alife",
+ "gwe-assets",
+ "gwe-assets-xray",
+ "gwe-core",
+ "gwe-goap",
+ "gwe-lua-api",
+ "gwe-nav",
+ "gwe-physics",
+ "gwe-physics-rapier",
+ "gwe-profiler",
+ "gwe-script",
+ "gwe-world",
+ "rayon",
 ]
 
 [[package]]

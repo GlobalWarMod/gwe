@@ -13,12 +13,17 @@ writer/reader, формат чистых таблиц, секция `Lua`) и **
 
 ## 1. Что есть сейчас
 
-- **Снапшот мира** (`WorldSim::save_snapshot` / `load_snapshot`, `crates/gwe-headless/src/sim_snapshot.rs`):
+- **Снапшот мира** (`WorldSim::save_snapshot` / `load_snapshot`, `crates/gwe-sim/src/sim_snapshot.rs`,
+  реэкспортируется библиотекой `gwe-headless`):
   сохраняет и восстанавливает состояние headless-симуляции мира (агенты, GOAP, навигация,
   ALife, бой, схемы/селекторы) **бит-в-бит** (float пишутся как raw bit patterns) и
   проверяется тестами на детерминизм (snapshot → load → те же тики дают тот же снапшот).
 - **CLI `gwe-headless`**: `--save-snapshot <path>` (после `--ticks` или на `--snapshot-tick N`),
   `--load-snapshot <path>` (загрузить после инициализации и продолжить `--ticks`).
+- **Выделенный сервер (волна 23A, `docs/net.md` §12)**: `gwe-headless --dedicated --save <file>`
+  пишет тот же снапшот `WorldSim` (`GWESNAP\0` v2) при штатном завершении, `--load <file>`
+  загружает его до старта прослушивания; в снапшот входят только мир/агенты/ALife/Lua-метаданные,
+  без игроков, инвентарей/предметов и состояния Lua VM (см. раздел 9).
 - **Контейнер** `gwe_world::snapshot` (`crates/gwe-world/src/snapshot.rs`): magic `GWESNAP\0`,
   `FORMAT_VERSION = 2`, флаги `FLAG_ALIFE`/`FLAG_LUA`, заголовок (tick, hz, число агентов,
   seed (зарезервирован), имя уровня для проверки совместимости, root — информационно),
@@ -372,3 +377,25 @@ r:table() r:remaining() r:eof()`.
   (128 тестов, включая `tests/save_lua.rs` — 11 тестов Lua-слоя); замер Lua-таблицы
   из 2000 записей: ~160 КБ, encode (hook) ~28–34 мс, decode ~24 мс на машине
   разработки (обмен идёт по одной записи через границу Lua→Rust).
+
+## 9. Снапшот выделенного сервера (`gwe-headless --dedicated --save/--load`, волна 23A)
+
+`--dedicated` использует существующий `WorldSim`-снапшот `GWESNAP\0` v2 (`gwe-sim/src/sim_snapshot.rs`,
+секции `Sim`/`Counters`/`Nav`/`Alife`/`Lua`/`Combat`/`Logic`), без нового формата и без
+`GWESAVE\0` (44E не подключён):
+
+- `--save <file>` — при штатном завершении (`--frames`, Ctrl+C/SIGINT) после остановки
+  сессии, одним куском, без тика между остановкой и записью; в логе `dedicated: snapshot
+  saved path='...' bytes=N tick=T agents=A`.
+- `--load <file>` — до старта прослушивания; проверяются совместимость конфига (уровень,
+  число агентов, hz, флаги ALife/Lua) и целостность (CRC32/границы); ошибки чтения/парсинга
+  — код выхода 2 с понятным сообщением. Тик мира продолжает с сохранённого значения.
+- Round-trip проверен тестом `dedicated_save_and_load_snapshot_roundtrip`: позиции агентов
+  (f32 raw bits) и тик восстанавливаются побитово точно; последующие 3 тика дают
+  `sim_tick = saved + 3`.
+
+**Не сохраняется:** позиции/состояния подключённых игроков-пиров (`ServerPlayers`),
+инвентари и `taken_by` предметов (`ServerItems`/`ServerAuthority`), счётчики интентов/RPC,
+подключённые клиенты, состояние Lua VM (модуль открывается заново при старте). Периодическое
+сохранение и вызов Lua-хуков `gwe.save.on_save`/`on_load` сервером не выполняются — это
+часть 44E/23C (полноценные серверные сейвы с игроками и предметами).

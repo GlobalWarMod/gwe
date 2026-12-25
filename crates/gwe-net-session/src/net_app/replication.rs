@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gwe_core::EntityId;
-use gwe_headless::sim::WorldSim;
+use gwe_sim::sim::WorldSim;
 use gwe_net::{
     diff_mask, Channel, DeltaHeader, DeltaReplica, DeltaWriter, InterestConfig, InterestObject,
     InterestSet, NetMessage, ObjectDelta, ObjectState, PeerId, SnapshotDelta, SpawnRecord, Tick,

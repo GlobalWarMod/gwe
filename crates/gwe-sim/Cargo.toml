@@ -1,0 +1,31 @@
+[package]
+name = "gwe-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "gwe_sim"
+path = "src/lib.rs"
+
+[dependencies]
+gwe-core = { path = "../gwe-core" }
+gwe-world = { path = "../gwe-world" }
+gwe-profiler = { path = "../gwe-profiler" }
+# World-sim mode: GOAP planning, physics character controllers and level assets.
+gwe-goap = { path = "../gwe-goap" }
+gwe-ai = { path = "../gwe-ai" }
+gwe-nav = { path = "../gwe-nav" }
+gwe-physics = { path = "../gwe-physics" }
+gwe-physics-rapier = { path = "../gwe-physics-rapier" }
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
+# Wave 6: unified world - offline ALife squads (`gwe-alife`) + mod scripting (`gwe-lua-api`).
+gwe-alife = { path = "../gwe-alife" }
+gwe-lua-api = { path = "../gwe-lua-api" }
+gwe-script = { path = "../gwe-script" }
+# Deterministic chunked parallelism for the sequential simulation phases (sensors,
+# steering, commit helpers): results land in index order, so a 1-thread run is
+# bit-identical to the multi-threaded run.
+rayon = "1"
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }

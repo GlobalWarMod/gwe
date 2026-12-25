@@ -69,9 +69,9 @@ winit, rapier, mlua) наружу не выходят: контракт опер
   метрики, `gwe-tools` — утилиты (`gwe-asset-dump`, `frame-metrics`), `gwe-contract-tests` —
   placeholder (см. §10), `gwe-app` — приложение (`gwe`).
 
-## 3. Граф workspace (39 крейтов)
+## 3. Граф workspace (41 крейт)
 
-Workspace — 39 членов (`Cargo.toml:3-43`), edition 2021, `rust-version = "1.97"`,
+Workspace — 41 член (`Cargo.toml:3-45`), edition 2021, `rust-version = "1.97"`,
 `rust-toolchain.toml` → `1.97.1`. Внутренние зависимости (path-крейты, по `Cargo.toml`):
 
 ```text
@@ -164,7 +164,7 @@ gwe-app             -> 24 крейта (см. crates/gwe-app/Cargo.toml) + glam,
   character controllers (`ControllerMode::Fast`) + бюджетный GOAP. Один тик (`dt = 1/hz`) идёт
   фазами (`PhaseTimes`): `sensors` → `planning` → `nav_request`/`nav_paths` → `nav_follow`/`moves`
   → `move_batch` (`move_characters_batch`) → `world_step` → `commit` (+ `alife`, `lua`, `combat`,
-  см. `crates/gwe-headless/src/sim.rs:1-27`). ECS-мир — единственный источник истины по позициям
+  см. `crates/gwe-sim/src/sim.rs:1-27`). ECS-мир — единственный источник истины по позициям
   агентов, физика владеет только капсулами и статическим тримешем уровня.
 * **Отвязка от рендера.**
   * headless-прогон: ровно один фиксированный тик на кадр — детерминированно;
@@ -186,7 +186,7 @@ gwe-app             -> 24 крейта (см. crates/gwe-app/Cargo.toml) + glam,
     max 9.855 мс, провалов ≥15 мс нет (plans/43-perf-churn.md, changelog).
 * **Снапшоты.** `--save-snapshot`/`--load-snapshot` пишут состояние `WorldSim` контейнером
   `gwe_world::snapshot` (magic, заголовок, chunked-секции, CRC32): секции `Sim`, `Counters`,
-  `Nav`, `Alife`, `Lua`, `Combat`, `Logic` (`crates/gwe-headless/src/sim_snapshot.rs`). Lua-VM не
+  `Nav`, `Alife`, `Lua`, `Combat`, `Logic` (`crates/gwe-sim/src/sim_snapshot.rs`). Lua-VM не
   сериализуется — при загрузке модуль открывается заново.
 
 ## 6. Приложение `gwe-app`: `main.rs` и модули
@@ -220,7 +220,7 @@ gwe-app             -> 24 крейта (см. crates/gwe-app/Cargo.toml) + glam,
 | `frame_pace.rs` (509) | `FramePacer` (`r_fps_cap`) и периодический лог распределения кадра |
 | `input_app.rs` (462), `controls_app.rs` (99) | `AppInput`/`ActionState`, `appdata/controls.ltx`, `--bind`/`--dump-bindings`/`--reset-bindings`, общий layout привязок |
 | `audio_app.rs` (313) | Бэкенд `cpal`, банк звуков из `gamedata/sounds`, `SoundDirector` |
-| `net_app.rs` (1694) | `NetSession`: `--host`/`--connect`, handshake, ping/pong, статус `net` |
+| `gwe-net-session/src/net_app.rs` | `NetSession`: `--host`/`--connect`/`--dedicated`, handshake, ping/pong, статус `net`, репликация/игроки/интенты (21C–23A) |
 | `shader_report.rs` (218) | `--report-shaders`: инвентарь blender-имён уровня и покрытие семействами GWE (без GPU) |
 
 ### `main()` — порядок запуска
@@ -357,11 +357,11 @@ GPU: Renderer (FrameGraph на вид → пассы → Present-блит)
 |---|---|---|
 | `crates/gwe-render/src/renderer.rs` | 10 819 | Монолитный рендерер: пайплайны, пассы, погода, облака, вода, кэш present-графа — в одном файле; напрашивается распил по подсистемам |
 | `crates/gwe-app/src/main.rs` | 5 880 | CLI + `main()` + два цикла + обработчики событий окна; тесты парсинга в том же файле |
-| `crates/gwe-headless/src/sim.rs` | 5 564 | Весь тик мира/фазы/ECS-обвязка |
+| `crates/gwe-sim/src/sim.rs` | 5 564 | Весь тик мира/фазы/ECS-обвязка |
 | `crates/gwe-app/src/level.rs` | 3 553 | Загрузка уровня + батчи + инстансы деревьев |
 | `crates/gwe-app/src/player.rs` | 2 776 | Игрок, камера и ввод в одном модуле |
 | `crates/gwe-assets-xray/src/details.rs` | 2 737 | Декомпрессия `level.details` |
-| `crates/gwe-headless/src/sim_snapshot.rs` | 2 458 | Сериализация снапшотов |
+| `crates/gwe-sim/src/sim_snapshot.rs` | 2 458 | Сериализация снапшотов |
 
 Прочее:
 

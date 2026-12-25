@@ -1,4 +1,4 @@
-# Сеть GWE: сессия хост/клиент (волна 21C, D27) и репликация объектов (волна 22A)
+# Сеть GWE: сессия хост/клиент (21C), репликация (22A), игроки (22B), интенты/события (22C), выделенный сервер (23A)
 
 Документ описывает сетевой слой приложения `gwe-app` волны 21C: `crates/gwe-app/src/net_app.rs`
 (`NetSession`, `NetConfig`, `LevelIdentity`, `level_fingerprint`), флаги CLI `--host` /
@@ -887,3 +887,200 @@ HUD: `gwe-app/src/hud_app.rs` получил `HudApp::set_net_indicator(Option<N
   детерминированного теста на `Blocked` с геометрией уровня нет.
 - Замеры сняты в debug-профиле (test-профиль для микробенча); release-прогон и
   профилирование под 8–16 клиентами — 23B.
+
+## 12. Выделенный сервер `gwe-headless --dedicated` (волна 23A)
+
+Волна 23A добавляет в `gwe-headless` режим выделенного сервера без рендера/GPU: тот же
+авторитетный хост (`NetSession`), что и `gwe --host`, поверх `WorldSim` на фиксированных
+60 Гц, с приёмом обычных клиентов `gwe.exe --connect` (протокол **v4**, без изменений;
+клиенты 22A–22C и оффлайн-режим не затронуты).
+
+### 12.1. Общая библиотека: `gwe-sim` и `gwe-net-session`
+
+- **`crates/gwe-sim`** (`gwe_sim`) — ядро симуляции, вынесенное из библиотеки
+  `gwe-headless`: `sim.rs` (`WorldSim`, `SimConfig`), `combat.rs`, `sim_snapshot.rs`,
+  `alife_bridge.rs`, `lua_bridge.rs`. Библиотека `gwe-headless` реэкспортирует их
+  (`pub use gwe_sim::{sim, alife_bridge, lua_bridge}`), поэтому существующие пути
+  `gwe_headless::sim::*` и интеграционные тесты не менялись.
+- **`crates/gwe-net-session`** (`gwe_net_session`) — общая сессия хоста/клиента,
+  извлечённая из `gwe-app` без изменения протокола: `net_app.rs` (`NetSession`,
+  `NetConfig`, `LevelIdentity`, `ItemsSource`), `net_app/{replication,players,intents}.rs`,
+  а также `player.rs`, `player_step.rs`, `player_clock.rs`, `water_field.rs` (серверная
+  симуляция пиров `ServerPlayers` использует тот же `PlayerSystem`, что и локальный игрок;
+  из `gwe-render` нужны только типы данных `ViewFocus`/`WORLD_VERTEX_FLOATS` — GPU не
+  создаётся). `gwe-app` подключает крейт и реэкспортирует модули
+  (`use gwe_net_session::{net_app, player, water_field};`), так что поведение приложения и
+  его тесты не изменились: тесты `net_app` (102 passed, 2 ignored) теперь живут в
+  `gwe-net-session`, тесты `gwe-app` — 203 + 16 + 4 (те же 305 passed / 3 ignored).
+- `ItemsSource` — маленький трейт-мост для `NetSession::configure_items`: в `gwe-app` его
+  реализует `ItemsApp`, у выделенного сервера — свой список предметов без статических
+  визуалов. `RemoteActorView` переехал в `net_app::players` и реэкспортируется из
+  `gwe-app::sim_view`.
+- Добавлены только аддитивные аксессоры `NetSession`: `host_session_counts()`
+  (`joins, leaves, rejects`), `transport_stats()`, поля-счётчики сессии; протокол и
+  сообщения не трогались.
+
+### 12.2. Флаги CLI `gwe-headless`
+
+| Флаг | Значение |
+|---|---|
+| `--dedicated` | Включить выделенный сервер (без рендера/окна; `--headless` принимается как no-op) |
+| `--level <lvl>` | Уровень (перекрывает `[server] level`; иначе `factory`) |
+| `--root <dir>` | Корень ассетов (`<root>/gamedata`, `<root>/appdata`) |
+| `--port N` | UDP-порт (`0..65535`, `0` = эфемерный; перекрывает `[server] port`, умолч. 27015) |
+| `--max-clients N` | Слоты клиентов `1..64` (перекрывает `[server] max_clients`, умолч. 8) |
+| `--name <text>` | Имя сервера (перекрывает `[server] name`, умолч. `gwe-dedicated`) |
+| `--config <ltx>` | Конфиг; относительный путь считается от `--root`, умолч. `<root>/appdata/mp_server.ltx` |
+| `--frames N` | Прогнать `N` тиков сервера на 60 Гц и выйти штатно; `0` (умолч.) — до Ctrl+C/SIGINT |
+| `--save <file>` | Записать снапшот `WorldSim` при завершении (см. 12.5) |
+| `--load <file>` | Загрузить снапшот `WorldSim` перед стартом прослушивания |
+| `--net-demo-item` | Добавить синтетический `medkit` рядом со спавном первого подключившегося клиента |
+| `--sim-agents N` | Алиас `--agents` (число агентов мира; умолч. 1000) |
+
+Симы-флаги `--agents`, `--hz`, `--plan-budget*`, `--nav-*`, `--no-nav`, `--combat*`,
+`--heal-threshold`, `--alife*`, `--lua*`, `--warmup`, `--threads`, `--cvar`, `--exec`
+работают как в обычном world-sim режиме и передаются в `WorldSim` (`SimConfig`);
+`--hz` у сервера по умолчанию 60, а сетевой слой игроков всегда 60/30 Гц. Флаги
+`--port/--max-clients/--name/--config/--frames/--save/--load/--net-demo-item` без
+`--dedicated` отклоняются (`... requires --dedicated`).
+
+### 12.3. Конфиг `<root>/appdata/mp_server.ltx`
+
+Секция `[server]` (необязательная: отсутствие файла = встроенные умолчания, отсутствие
+явного `--config` — ошибка). Ключи (регистр не важен, `;`/`//`-комментарии, кавычки
+снимаются):
+
+| Ключ | Допустимо | Умолч. |
+|---|---|---|
+| `port` | `0..65535` (0 = эфемерный) | 27015 |
+| `max_clients` | `1..64` | 8 |
+| `name` | 1..32 печатных символа (как `--name`) | `gwe-dedicated` |
+| `level` | имя уровня без `/`, `\`, `..`, control | `factory` |
+| `tick_rate` | только `60` (протокол игроков фиксирован 60 Гц) | 60 |
+| `interest_radius` | `(0, 10000]` м | 250 |
+| `interest_hysteresis` | `[0, 1000]` м | 25 |
+| `snapshot_hz` | `1..60` Гц | 20 |
+
+Неизвестные ключи — предупреждение в лог (`unknown [server] key '...' ignored`), не
+ошибка. Приоритет: **CLI > LTX > умолчания**; все значения валидируются на старте
+(`load_settings`), ошибка печатает понятную причину и код выхода 2. `interest_radius`/
+`interest_hysteresis`/`snapshot_hz` уходят в `ReplicationConfig` (`with_interest`,
+`with_snapshot_hz`); на 23A это те же 20 Гц/радиус 250 м, что у хоста приложения, — их
+тюнинг под бюджет и приоритизация относятся к 23B.
+
+### 12.4. Цикл сервера и логи
+
+`DedicatedServer::start` (в `crates/gwe-headless/src/dedicated.rs`): загрузка настроек →
+`WorldSim::new` (+ опциональный `--load`) → `level_identity` (те же хеши `level.geom`/
+`level.cform`/`level.ltx`/`system.ltx`, что у `gwe --host`) → `NetSession::start_with_replication`
+(bind UDP, `net: listening ...`) → `configure_players` (авторитетные `ServerPlayers`,
+спавн пиров через `find_spawn_center` по фокусу из AABB `level.cform`, как в приложении)
+→ предметы уровня из `level.spawn` (`ItemsSource`, без визуалов; `level.spawn` фабрики
+сейчас даёт 0 предметов) + опциональный demo-item → при `--lua <mod>` установка Lua-моста
+`gwe.net` (`sim.lua().api.net()` в сессию, `pump_net()` каждый тик).
+
+Один тик (`tick_once`, 60 Гц с пейсингом по wall-clock, при отставании пропущенные тики
+отбрасываются, без догоняющего «взрыва»):
+
+1. `session.poll()` — приём датаграмм, handshake, ping/pong, ввод клиентов и
+   `host_player_pump` (фиксированные 60 Гц симуляции пиров, `PlayerStates` 30 Гц);
+2. ленивое размещение `--net-demo-item` у спавна первого пира;
+3. `session.service_world(Some(&mut sim))` — валидация и применение интентов (22C);
+4. `pump_net()` Lua-моста (входящие RPC/события в `gwe.events`/`gwe.net`);
+5. `sim.tick()` — `WorldSim` (+ALife/Lua/бой по флагам);
+6. `session.replicate_world_sim(&sim)` — снапшоты 22A (20 Гц, interest-set) + предметы.
+
+Логи: `dedicated: config ... loaded` / `no config ...`, строка настроек, `dedicated: world
+ready ...`, `net: listening on 0.0.0.0:PORT (...)` (из `NetSession`), `dedicated: player
+layer enabled ...`, `dedicated: items N ...`, `dedicated: Lua gwe.net bridge installed`,
+`net: client 'Name' joined (peer N)`, `net: rejected client 'Name' (peer N): <причина>
+[<код>]` (несовпадение уровня/протокола/хешей, `server full`), `net: client 'Name' left
+(peer N, <причина>)`, `net: client handshake timeout`, периодический `net: status host ...`
+раз в секунду и `activity_status` (интенты/события/items/rpc) при активности. Штатное
+завершение (Ctrl+C, `--frames`, `SIGINT/SIGTERM`): `session.shutdown()` рассылает
+`Disconnect` подключённым клиентам, печатает финальный `net: status`, `net: listening
+stopped`, `dedicated: snapshot saved ...` (если `--save`) и одну строку `dedicated: summary
+...` (тики, joins/leaves/rejects, интенты по видам, события, репликация, тики игроков,
+Lua RPC/события, тайминги тика/полла, UDP-пакеты/байты/КБ/с, retransmits/drops).
+`--frames` считает тики сервера (не тики `WorldSim`: тёплые тики `--warmup` идут до).
+
+### 12.5. Снапшот сервера (`--load` / `--save`): что входит и чего нет
+
+Используется существующий детерминированный снапшот `WorldSim` (`sim_snapshot.rs`,
+контейнер `GWESNAP\0` формата v2, см. `docs/saves.md`): тик, агенты (позиции/скорости/
+цели/физика/GOAP), счётчики, nav-настройки, полное офлайн-ALife-состояние, метаданные
+Lua, бой, логика схем. `--save` пишет файл при завершении (после остановки сессии, без
+тика между), `--load` читает до старта прослушивания и проверяет совместимость конфига
+(уровень/агенты/hz/ALife/Lua). В тесте подтверждён побитово точный round-trip позиций
+агентов и тика.
+
+**Не входит в снапшот сервера (ограничения, честно):** позиции/состояния игроков-пиров
+(`ServerPlayers` — клиенты при реконнекте спавнятся заново; реконнект — 23C), инвентари
+и `taken_by` предметов (`ServerItems`/`ServerAuthority`), счётчики интентов/RPC, состояние
+Lua VM (модуль открывается заново), подключённые клиенты. Сохранение по расписанию
+(периодическое) не реализовано — только на выходе; Lua-хуки `gwe.save.*` сервер не
+вызывает. Для полноценных серверных сейвов с игроками/предметами нужна интеграция
+GWESAVE/44E (вне 23A).
+
+### 12.6. Тесты и замеры
+
+- `cargo test -p gwe-headless` — **7 lib** (dedicated: настройки/валидация LTX и CLI,
+  `spawn_feet`/`level_focus` без ассетов, идемпотентное завершение, интеграция на реальном
+  `factory` (2 клиента, max_clients, отказы `level mismatch`/`geom hash mismatch`,
+  битые/oversized датаграммы, движение/предикт, pickup/damage/sound события, репликация,
+  выход клиентов), round-trip `--save`/`--load`) + **1 ignored** (тяжёлый замер) +
+  **15 bin** (в т.ч. новый `parses_dedicated_flags_and_defaults`: все флаги, алиас
+  `--sim-agents`, запрет dedicated-флагов без `--dedicated`, отказ плохих значений) +
+  **3** интеграционных `alife_reactions`.
+- `cargo test -p gwe-net-session` — **102 passed, 2 ignored** (все тесты 21C/22A/22B/22C
+  из `gwe-app/src/net_app*` + `player*`/`water_field`; перенесены без изменений логики,
+  2 реальных водных теста ушли в `gwe-app` вместе с загрузчиком уровня).
+- `cargo test -p gwe-sim` — **44** (бывшие lib-тесты `gwe-headless`: sim/combat/snapshot/
+  lua_bridge); `gwe-app` — **203 + 16 + 4** (1 ignored); `gwe-net` 87; `gwe-net-udp` 39 +
+  интеграционные; `gwe-world` 50 + 2 + 1; `gwe-lua-api` — все зелёные (см. отчёт волны).
+- **Встроенный замер** (`dedicated_1000_agents_four_clients_cpu_and_traffic`, ignored,
+  debug-профиль, `factory`, 1000 агентов, 4 loopback-клиента, 600 тиков ≈ 12 с):
+  тик сервера avg **4.41 мс**, p95 **6.94 мс**, max **14.0 мс**; `poll` avg **789 мкс**,
+  p95 **1199 мкс**; `ServerPlayers` avg **577 мкс/тик**; UDP tx **590 КБ/с** всего
+  (**≈148 КБ/с на клиента**), rx 14 КБ/с; retransmits 3, drops 0; 800 снапшотов
+  (`full 4`, spawns 3792). Это выше ориентира 32–64 КБ/с на клиента: при 1000 агентах в
+  радиусе 250 м в interest-set попадает почти весь мир, приоритизация/interest/частота —
+  задача 23B; замер снят в debug, не release.
+- **Реальный прогон** (debug `gwe-headless.exe` + 2 × `gwe.exe`, loopback, overlay-корень
+  с `appdata/mp_server.ltx`, `mp_demo` в `scripts/`): сервер `--dedicated --root <overlay>
+  --level factory --config appdata/mp_server.ltx --port 27160 --max-clients 4 --sim-agents
+  64 --combat --lua mp_demo --alife --alife-squads 50 --net-demo-item --frames 1080`;
+  клиенты `gwe.exe --root <overlay> --level factory --headless --play --sim --sim-agents 64
+  --ui-lua mp_demo --ui-hud --net-auto-move --connect 127.0.0.1:27160 --name Alice|Bob
+  --frames 420 --net-script ...`. Итог: `joins=2 leaves=2 rejects=0`, `intents recv=5
+  accepted=2 rejected=3 [blocked=3] [fire=1 pickup=1] dmg=20.0`, `events tx=3 in 2
+  packet(s)`, `replication snapshots=237 full=2 spawns=104 despawns=2`, `lua rpc=6 events=3`
+  (`mp_demo` ping/pong на сервере), `players ticks=1086 avg=181 мкс/тик`, тик avg **1.64 мс**
+  (p95 3.37, max 84 мс — первый тик/хитч), `poll` avg **334 мкс** (p95 1.21 мс), UDP tx
+  **370 057 Б ≈ 17.3 КБ/с**, rx 61 431 Б ≈ 2.9 КБ/с, retransmits 0, drops 1; клиенты
+  видели друг друга (`players 1 remote`), 65 объектов (64 NPC + предмет), получили
+  события (`events rx ... [damage 1 pickup 1 sound 1]`), оба скрипта отработали
+  (`script 3/3`, `2/2`), при выходе — `client ... left ... quit` и `net: listening stopped`.
+  В первом прогоне (скрипт `wait:1800,pickup:nearest,...` — игрок к этому моменту уже
+  отошёл от предмета) `intents recv=5 accepted=2 rejected=3 [blocked=2 out-of-range=1]`,
+  `fire 2`, `damage 40`, `rpc tx 8 rx 8`, tx ≈ 15.9 КБ/с, тик avg 1.64 мс (p95 3.11),
+  340 снапшотов. Оконный скриншот клиента в 23A не снимался (прогоны headless).
+
+### 12.7. Ограничения волны 23A
+
+- Нет локального игрока-хоста (`--play` у сервера отсутствует): `PeerId::SERVER`-игрок не
+  симулируется, только клиентские пиры (как в 22B для клиентов хоста); `dialog`/`trade`
+  интенты клиентов по-прежнему `NotOwner`.
+- На `factory` точка спавна пиров (`find_spawn_center` по центру AABB `level.cform`)
+  находится в закрытом месте: NPC в радиусе 120 м есть, но LOS с этой точки — нет;
+  бой/урон проверены интеграционным тестом (сервер размещает пира рядом с целью через
+  `ServerPlayers::set_peer_state`), а в реальном прогоне выстрелы `fire:nearest` частью
+  `Blocked` — выбор спавн-точки уровня (`level.spawn` player_start и т.п.) не входит в 23A.
+- Сервер грузит `level.spawn` предметы без визуалов; подбор работает через demo-item или
+  реальные предметы уровня (на `factory` их 0).
+- Предметы/игроки/инвентари не сохраняются в `--save` (см. 12.5); периодического
+  сохранения нет; реконнект клиента создаёт пира заново (полный снапшот 22A) — 23C.
+- Трафик 1000 агентов × 4 клиента ≈ 148 КБ/с на клиента (debug) — вне бюджета; interest
+  radius/hysteresis/`snapshot_hz` уже настраиваются в `mp_server.ltx`, приоритизация,
+  спящие/далёкие сущности и 8–16 клиентов — 23B.
+- Замеры сняты в debug-профиле; release-замеры и LAN-beacon — 23B/23C.

@@ -5,21 +5,21 @@
 //! a real DDS texture) through `gwe-assets` / `gwe-assets-xray` and renders it;
 //! `--test-scene` (or a failed load) keeps the procedural cube test scene.
 
+// Wave 23A: the player controller, water field and network session moved to the
+// `gwe-net-session` crate so the dedicated `gwe-headless --dedicated` server drives the
+// exact same code; the imports keep the `crate::player`, `crate::net_app`, ... paths.
+use gwe_net_session::{net_app, player, water_field};
+
 mod audio_app;
 mod controls_app;
 mod cull;
 mod cutaway_app;
 mod details;
-mod water_field;
 mod free_cam;
 mod input_app;
 mod items_app;
-mod net_app;
 mod level;
 mod npc;
-mod player;
-mod player_clock;
-mod player_step;
 mod shader_report;
 mod sim_app;
 mod sim_view;
@@ -6443,6 +6443,147 @@ mod tests {
         assert_eq!(
             cfg.cutaway_entities,
             vec![E::Player, E::Npc(2), E::Agent(1), E::Index(3)]
+        );
+    }
+
+    /// Wave 23A: moved here from the player controller (now in `gwe-net-session`) because it
+    /// needs the application level loader (`crate::level::load`). Real-level wading sanity on
+    /// `factory`: the level water field (`LevelAssets.water`, `effects\\water` batches) gives
+    /// full wading slowdown (`0.72`) when the feet are 1.5 m under a water surface, no
+    /// slowdown above / ankle-deep, partial in between. Ignored by default.
+    #[test]
+    #[ignore = "real level water field: run with --ignored --nocapture"]
+    fn real_level_factory_water_wade_scale() {
+        let root = std::env::var("GWE_TEST_ROOT")
+            .unwrap_or_else(|_| r"D:\Games\GlobalWarRust".to_string());
+        let cform_path = Path::new(&root)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level.cform");
+        if !cform_path.exists() {
+            eprintln!("skip: {} is not present", cform_path.display());
+            return;
+        }
+        let assets = crate::level::load(&root, Some("factory")).expect("load factory level");
+        let f = &assets.water;
+        assert!(!f.is_empty(), "factory: no water field");
+        let bounds = f.bounds().expect("water bounds");
+        let (cx, cz, _) = f.grid_dims();
+        let cell = crate::water_field::WATER_CELL_SIZE;
+        // Grid origin = floor(bounds min) - one cell margin.
+        let (ox, oz) = (bounds[0].floor() - cell, bounds[2].floor() - cell);
+        let mut pond: Option<(f32, f32, f32)> = None; // x, surface, z
+        let mut wet = 0u32;
+        for iz in 0..cz {
+            let z = oz + (iz as f32 + 0.5) * cell;
+            for ix in 0..cx {
+                let x = ox + (ix as f32 + 0.5) * cell;
+                if let Some(y) = f.surface_y(x, z) {
+                    wet += 1;
+                    if y < -1.0 && pond.map_or(true, |(_, py, _)| y < py) {
+                        pond = Some((x, y, z));
+                    }
+                }
+            }
+        }
+        assert!(wet > 0, "no wet cells in factory");
+        let (px, py, pz) = pond.expect("no pond below y=-1 in factory");
+        assert!(
+            (py - (-3.1)).abs() < 0.2,
+            "pond surface y {py:.2} (expected ~ -3.1)"
+        );
+        let above = f.wade_speed_scale([px, py + 0.5, pz]);
+        let ankle = f.wade_speed_scale([px, py - 0.05, pz]);
+        let mid = f.wade_speed_scale([px, py - 0.5, pz]);
+        let deep = f.wade_speed_scale([px, py - 1.5, pz]);
+        println!(
+            "factory water: {} | pond at ({px:.1}, {pz:.1}) surface {py:.2}; scale above={above:.3} ankle={ankle:.3} 0.5m={mid:.3} 1.5m={deep:.3}",
+            f.stats_line()
+        );
+        assert_eq!(above, 1.0);
+        assert_eq!(ankle, 1.0);
+        assert!(mid > 0.72 && mid < 1.0, "mid wade {mid}");
+        assert!((deep - 0.72).abs() < 1e-4, "deep wade {deep}");
+    }
+
+    /// Wave 23A: moved here from the water field (now in `gwe-net-session`) because it needs
+    /// the application level loader (`crate::level::load`). Real factory level: the water
+    /// field comes from the single `effects\\water` batch and reports sane grid stats
+    /// (skipped when the test root is missing).
+    #[test]
+    fn real_factory_water_field_has_surfaces() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: factory level is not present");
+            return;
+        }
+        let t = std::time::Instant::now();
+        let a = crate::level::load(ROOT, Some("factory")).expect("load factory");
+        let load_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let f = &a.water;
+        assert!(!f.is_empty(), "factory: no water surface field");
+        assert!(f.triangle_count() > 0);
+        assert!(f.wet_cells() > 0);
+        let (cx, cz, cells) = f.grid_dims();
+        assert!(cx > 0 && cz > 0 && cells == cx as usize * cz as usize);
+        let b = f.bounds().expect("water bounds");
+        assert!(b[0] < b[1] && b[2] < b[3]);
+        // Query the centroid of the first horizontal water triangle of the
+        // water batch: the grid must report a surface there.
+        let stride = gwe_render::WORLD_VERTEX_FLOATS;
+        let verts = &a.mesh.vertices;
+        let vpos = |i: u32| {
+            let base = i as usize * stride;
+            [verts[base], verts[base + 1], verts[base + 2]]
+        };
+        let mut found = false;
+        'outer: for batch in a.batches.iter().filter(|x| x.water) {
+            let start = batch.index_start as usize;
+            let end = (batch.index_start + batch.index_count) as usize;
+            for tri in a.mesh.indices[start..end].chunks_exact(3) {
+                let (pa, pb, pc) = (vpos(tri[0]), vpos(tri[1]), vpos(tri[2]));
+                let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let ny = u[2] * v[0] - u[0] * v[2];
+                let n = [
+                    u[1] * v[2] - u[2] * v[1],
+                    ny,
+                    u[0] * v[1] - u[1] * v[0],
+                ];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if len <= 1e-6
+                    || (n[1] / len).abs() < gwe_net_session::water_field::WATER_HORIZONTAL_NY
+                {
+                    continue;
+                }
+                let cxw = (pa[0] + pb[0] + pc[0]) / 3.0;
+                let czw = (pa[2] + pb[2] + pc[2]) / 3.0;
+                let cyw = (pa[1] + pb[1] + pc[1]) / 3.0;
+                match f.surface_y(cxw, czw) {
+                    Some(s) => {
+                        assert!(
+                            (s - cyw).abs() < 0.05,
+                            "centroid ({cxw:.1}, {czw:.1}): surface {s} vs {cyw}"
+                        );
+                        found = true;
+                        break 'outer;
+                    }
+                    None => continue,
+                }
+            }
+        }
+        assert!(found, "no water triangle centroid found in the grid");
+        eprintln!(
+            "factory: {} | level load {:.1} ms",
+            f.stats_line(),
+            load_ms
         );
     }
 }

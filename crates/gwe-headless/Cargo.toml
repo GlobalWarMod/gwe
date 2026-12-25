@@ -33,3 +33,15 @@ gwe-script = { path = "../gwe-script" }
 # bit-identical to the multi-threaded run.
 rayon = "1"
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }
+
+# Wave 23A: the simulation core and the shared network session (dedicated server).
+gwe-sim = { path = "../gwe-sim" }
+gwe-net = { path = "../gwe-net" }
+gwe-net-session = { path = "../gwe-net-session" }
+gwe-render = { path = "../gwe-render" }
+gwe-items = { path = "../gwe-items" }
+log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# SIGINT/SIGTERM clean shutdown of the dedicated server loop.
+libc = "0.2"

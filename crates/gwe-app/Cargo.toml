@@ -39,6 +39,9 @@ gwe-audio-cpal = { path = "../gwe-audio-cpal" }
 gwe-sound = { path = "../gwe-sound" }
 gwe-net = { path = "../gwe-net" }
 gwe-net-udp = { path = "../gwe-net-udp" }
+# Wave 23A: shared host/client network session (NetSession, players, intents, player
+# controller/water field) extracted so `gwe-headless --dedicated` drives the same code.
+gwe-net-session = { path = "../gwe-net-session" }
 gwe-world = { path = "../gwe-world" }
 glam = "0.34"
 log = "0.4"

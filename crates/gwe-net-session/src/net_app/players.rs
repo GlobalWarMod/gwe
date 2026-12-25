@@ -939,6 +939,20 @@ struct RemoteSample {
     state: PlayerState,
 }
 
+/// Remote network player rendered as a skinned actor (wave 22B; `gwe-app::sim_view`
+/// re-exports this type under its historical `crate::sim_view::RemoteActorView` path).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RemoteActorView {
+    /// Feet position in meters (the model origin).
+    pub feet: glam::Vec3,
+    /// Model rotation about `+Y` (model forward is `+Z`).
+    pub yaw: f32,
+    /// Horizontal speed in m/s (walk/run animation state).
+    pub speed: f32,
+    /// `false` plays the death state.
+    pub alive: bool,
+}
+
 /// Interpolated / extrapolated remote player view of one peer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RemotePlayerView {
@@ -980,8 +994,8 @@ impl RemotePlayerView {
     }
 
     /// Converts to the skinned actor view of `sim_view`.
-    pub fn actor_view(&self) -> crate::sim_view::RemoteActorView {
-        crate::sim_view::RemoteActorView {
+    pub fn actor_view(&self) -> RemoteActorView {
+        RemoteActorView {
             feet: glam::Vec3::new(self.position[0], self.position[1], self.position[2]),
             yaw: self.model_yaw(),
             speed: self.speed(),

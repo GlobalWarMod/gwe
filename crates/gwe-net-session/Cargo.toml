@@ -1,0 +1,29 @@
+[package]
+name = "gwe-net-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "gwe_net_session"
+path = "src/lib.rs"
+
+[dependencies]
+gwe-core = { path = "../gwe-core" }
+gwe-world = { path = "../gwe-world" }
+gwe-net = { path = "../gwe-net" }
+gwe-net-udp = { path = "../gwe-net-udp" }
+gwe-lua-api = { path = "../gwe-lua-api" }
+gwe-items = { path = "../gwe-items" }
+gwe-physics = { path = "../gwe-physics" }
+gwe-physics-rapier = { path = "../gwe-physics-rapier" }
+gwe-platform = { path = "../gwe-platform" }
+gwe-render = { path = "../gwe-render" }
+gwe-assets = { path = "../gwe-assets" }
+gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-profiler = { path = "../gwe-profiler" }
+# Simulation world driven by replication/intents (`WorldSim`) - split out of gwe-headless
+# in wave 23A so this shared session crate can be used by both `gwe` and the dedicated server.
+gwe-sim = { path = "../gwe-sim" }
+glam = "0.34"
+log = "0.4"

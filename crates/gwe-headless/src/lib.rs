@@ -1,10 +1,13 @@
 //! Library part of the `gwe-headless` benchmark binary.
 //!
-//! The world-sim loop lives here so that tests can build and drive it directly; the
-//! binary only parses the CLI and prints the reports.
+//! The world-simulation loop lives in the `gwe-sim` crate and is re-exported here so that
+//! `gwe_headless::sim` / `gwe_headless::alife_bridge` / `gwe_headless::lua_bridge` keep
+//! working for the application, integration tests and the dedicated server. The binary only
+//! parses the CLI and prints the reports; wave 23A adds the dedicated server
+//! ([`dedicated`]) driven by `gwe-headless --dedicated`.
 
-pub mod sim;
-/// Wave 6: offline ALife squads integrated into the unified tick.
-pub mod alife_bridge;
-/// Wave 6: Lua mod scripting layer integrated into the unified tick.
-pub mod lua_bridge;
+/// Wave 23A: dedicated (rendering-free) network server reusing the shared host session.
+pub mod dedicated;
+pub use gwe_sim::alife_bridge;
+pub use gwe_sim::lua_bridge;
+pub use gwe_sim::sim;

@@ -71,6 +71,19 @@ use gwe_net::{
 use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
 
 use crate::water_field::WaterField;
+use gwe_items::WorldItem;
+
+/// Source of the host's authoritative world items consumed by [`NetSession::configure_items`].
+///
+/// `gwe-app` implements it for `items_app::ItemsApp` (items from the level spawn + static
+/// visual ids); the dedicated server (`gwe-headless --dedicated`) passes its own item list
+/// and empty visuals.
+pub trait ItemsSource {
+    /// World items replicated as kind [`replication::KIND_ITEM`].
+    fn world_items(&self) -> &[WorldItem];
+    /// Static visual ids of a spawn object (empty when there is no renderer).
+    fn item_visuals(&self, spawn_id: u32) -> &[u32];
+}
 
 /// Default UDP port of a host (`net_port` cvar default, `--port`).
 pub const DEFAULT_PORT: u16 = 27015;
@@ -462,6 +475,13 @@ pub struct NetSession {
     pending: HashMap<PeerId, PendingClient>,
     rejected: HashMap<PeerId, (ServerReject, Instant)>,
     server_tick: u64,
+    // ---- session summary counters (wave 23A dedicated server) ---------------
+    /// Accepted client joins since start.
+    join_count: u64,
+    /// Client leaves / disconnects since start.
+    leave_count: u64,
+    /// Rejected handshakes since start.
+    reject_count: u64,
     // ---- client ----------------------------------------------------------
     assigned_peer: Option<PeerId>,
     phase: Option<ClientPhase>,
@@ -551,6 +571,9 @@ impl NetSession {
                     pending: HashMap::new(),
                     rejected: HashMap::new(),
                     server_tick: 0,
+                    join_count: 0,
+                    leave_count: 0,
+                    reject_count: 0,
                     assigned_peer: Some(PeerId::SERVER),
                     phase: None,
                     host_name: Some(name.clone()),
@@ -609,6 +632,9 @@ impl NetSession {
                     pending: HashMap::new(),
                     rejected: HashMap::new(),
                     server_tick: 0,
+                    join_count: 0,
+                    leave_count: 0,
+                    reject_count: 0,
                     assigned_peer: None,
                     phase: Some(ClientPhase::TransportConnecting),
                     host_name: None,
@@ -1048,7 +1074,7 @@ impl NetSession {
     }
 
     /// Client: remote players converted to skinned actor views for `sim_view`.
-    pub fn remote_actors(&self, now_ms: u64) -> Vec<crate::sim_view::RemoteActorView> {
+    pub fn remote_actors(&self, now_ms: u64) -> Vec<players::RemoteActorView> {
         self.remote_players
             .views(now_ms)
             .iter()
@@ -1237,6 +1263,16 @@ impl NetSession {
     }
 
     /// Current one-line status (console `net` command; the same line is logged every second).
+    /// Host: `(accepted joins, leaves, rejected handshakes)` since the session started.
+    pub fn host_session_counts(&self) -> (u64, u64, u64) {
+        (self.join_count, self.leave_count, self.reject_count)
+    }
+
+    /// Live UDP transport statistics (packets, bytes, retransmits, drops, RTT estimate).
+    pub fn transport_stats(&self) -> TransportStats {
+        self.transport.stats()
+    }
+
     pub fn status_line(&self) -> String {
         let stats = self.transport.stats();
         let now = Instant::now();
@@ -1367,6 +1403,7 @@ impl NetSession {
             NetEvent::Disconnected { peer, reason } => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.leave_count += 1;
                     self.host_rep.client_left(peer);
                     self.wave22c.authority.peer_left(peer);
                     self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
@@ -1441,6 +1478,7 @@ impl NetSession {
                 match hello.check_against(PROTOCOL_VERSION, &expected) {
                     Ok(()) => {
                         self.pending.remove(&peer);
+                        self.join_count += 1;
                         self.clients
                             .push(JoinedClient { peer, name: client_name.clone() });
                         self.host_rep.client_joined(peer);
@@ -1477,6 +1515,7 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.leave_count += 1;
                     self.host_rep.client_left(peer);
                     self.wave22c.authority.peer_left(peer);
                     self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
@@ -1565,6 +1604,7 @@ impl NetSession {
 
     fn reject_client(&mut self, peer: PeerId, client_name: &str, reject: ServerReject, now: Instant) {
         self.pending.remove(&peer);
+        self.reject_count += 1;
         self.send_server_reject(peer, &reject);
         self.emit_info(&format!(
             "net: rejected client '{}' (peer {}): {} [{:?}]",
@@ -1929,7 +1969,7 @@ impl NetSession {
 
     /// Host: wall-clock paced replication of the simulation world (20 Hz by default). Cheap
     /// no-op between publishes, on a client and when no client is joined.
-    pub fn replicate_world_sim(&mut self, sim: &gwe_headless::sim::WorldSim) {
+    pub fn replicate_world_sim(&mut self, sim: &gwe_sim::sim::WorldSim) {
         if self.closed || self.role != NetRole::Host || self.host_rep.client_count() == 0 {
             return;
         }
@@ -2000,15 +2040,16 @@ impl NetSession {
         self.wave22c.net_shared.as_ref()
     }
 
-    /// Host: installs the authoritative world items from the application item state
-    /// (`ItemsApp::world()` + static visuals). Replaces any previous item list.
-    pub fn configure_items(&mut self, app: &crate::items_app::ItemsApp) {
+    /// Host: installs the authoritative world items from `source` (the application's
+    /// `ItemsApp::world()` + static visuals, or the dedicated server's item list). Replaces
+    /// any previous item list.
+    pub fn configure_items(&mut self, source: &dyn ItemsSource) {
         if self.role != NetRole::Host {
             return;
         }
-        self.wave22c
-            .authority
-            .configure_items(app.world(), |spawn| app.visuals_for_spawn(spawn).to_vec());
+        self.wave22c.authority.configure_items(source.world_items(), |spawn| {
+            source.item_visuals(spawn).to_vec()
+        });
         log::info!(
             "net: items configured ({} world item(s) replicated as kind {})",
             self.wave22c.authority.items().items().len(),
@@ -2128,7 +2169,7 @@ impl NetSession {
     /// Host: applies every queued client intent against the authoritative world at
     /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
     /// ids of items picked up (for the host culler). No-op on a client / closed session.
-    pub fn service_world(&mut self, mut sim: Option<&mut gwe_headless::sim::WorldSim>) -> Vec<u32> {
+    pub fn service_world(&mut self, mut sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
         if self.closed || self.role != NetRole::Host {
             return Vec::new();
         }
@@ -3836,7 +3877,7 @@ mod tests {
         host.shutdown();
     }
 
-    fn session_test_sim(agents: usize) -> Option<gwe_headless::sim::WorldSim> {
+    fn session_test_sim(agents: usize) -> Option<gwe_sim::sim::WorldSim> {
         const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
         if !std::path::Path::new(REAL_ROOT)
             .join("gamedata")
@@ -3845,7 +3886,7 @@ mod tests {
         {
             return None;
         }
-        let cfg = gwe_headless::sim::SimConfig {
+        let cfg = gwe_sim::sim::SimConfig {
             root: REAL_ROOT.to_owned(),
             level: "labx8".to_owned(),
             agents,
@@ -3854,12 +3895,12 @@ mod tests {
             combat: true,
             ..Default::default()
         };
-        gwe_headless::sim::WorldSim::new(&cfg).ok()
+        gwe_sim::sim::WorldSim::new(&cfg).ok()
     }
 
     /// Finds an agent with a clear line of sight from a point ~1 m away (chest height) and
     /// returns `(agent, shooter_chest, shooter_feet)`.
-    fn choose_session_shot(sim: &gwe_headless::sim::WorldSim) -> Option<(usize, [f32; 3], [f32; 3])> {
+    fn choose_session_shot(sim: &gwe_sim::sim::WorldSim) -> Option<(usize, [f32; 3], [f32; 3])> {
         for agent in 0..sim.agent_count() {
             let pos = sim.agent_position(agent)?;
             for offset in [

@@ -341,6 +341,12 @@
   `set/get/toggle/cvars/reset/echo/quit` + `<cvar> <value>`, `;`-разделитель,
   `"..."`, `//`-комментарий. `lua`/`profile`/`stats` и подсистемные команды
   окна в headless недоступны.
+- `--dedicated` (волна 23A, `docs/net.md` §12) — выделенный сетевой сервер без рендера/GPU:
+  `WorldSim` (+ALife/Lua) и та же сессия хоста/клиента `gwe-net-session`, что у `gwe --host`,
+  на 60 Гц; флаги `--level`, `--root`, `--port`, `--max-clients`, `--name`, `--config`
+  (`<root>/appdata/mp_server.ltx`, секция `[server]`), `--frames N` (0 = до Ctrl+C/SIGINT),
+  `--save`/`--load` (снапшот `WorldSim`, `docs/saves.md` §9), `--net-demo-item`, `--sim-agents`
+  (алиас `--agents`). Dedicated-only флаги без `--dedicated` отклоняются.
 
 ## 8. Ограничения
 
