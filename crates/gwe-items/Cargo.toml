@@ -11,3 +11,4 @@ gwe-alife = { path = "../gwe-alife" }
 gwe-configs = { path = "../gwe-configs" }
 gwe-profiler = { path = "../gwe-profiler" }
 log = "0.4"
+gwe-registry = { path = "../gwe-registry" }

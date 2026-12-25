@@ -11,10 +11,11 @@
 //!   usual `--alife*`/`--lua*` flags), the authoritative per-client player simulation
 //!   (`ServerPlayers`, 22B), world/player replication (22A/22B) and client intents/events
 //!   (22C) — exactly the host code path of the application;
-//! * optional world snapshot load/save (`--load <file>` / `--save <file>`): the existing
-//!   deterministic `WorldSim` snapshot (`GWESNAP\0`, format v2, see `gwe-sim`'s
-//!   `sim_snapshot.rs` / `docs/saves.md`) — simulation state only, not players, intents or
-//!   item ownership (documented in `docs/net.md` and `docs/saves.md`);
+//! * optional server save/load (`--load <slot>` / `--save <slot>`): a `GWESAVE\0` v1 save
+//!   slot (`<root>/appdata/saves/<slot>.gwesave`) with the sections `Meta`/`World`/
+//!   `Players`/`Items`/`Intents` (wave 44E: `WorldSim` snapshot + authoritative players,
+//!   items and intent authority, see `dedicated/save.rs`, `docs/saves.md` and `docs/net.md`);
+//!   legacy `GWESNAP\0` files are still readable world-only by path;
 //! * session logging: `net: listening ...`, join/leave/reject/error lines from
 //!   `NetSession` plus the periodic `net: status host ...`, a final `dedicated: summary`
 //!   line and `net: listening stopped` on a clean shutdown (Ctrl+C, `--frames` end).
@@ -26,6 +27,7 @@
 mod config;
 mod items;
 mod lan;
+mod save;
 mod server;
 mod signals;
 mod summary;
@@ -45,6 +47,12 @@ pub use config::{
 };
 pub use items::{level_focus, load_level_items, spawn_feet, DedicatedItems};
 pub use lan::run_lan_discover;
+pub use save::{
+    decode_meta, encode_meta, load_save, save_fingerprint, save_save, validate_meta,
+    validate_save_slot, validate_sections, DedicatedMeta, LoadedSave, LoadedSaveInfo,
+    SaveExpect, SaveWriteInfo, KNOWN_SECTIONS, META_VERSION, SAVE_KIND, SECTION_INTENTS,
+    SECTION_ITEMS, SECTION_META, SECTION_PLAYERS, SECTION_VERSION, SECTION_WORLD,
+};
 pub use server::DedicatedServer;
 pub use signals::{
     install_signal_handler, request_stop, reset_stop_flag, run_cli, stop_flag,

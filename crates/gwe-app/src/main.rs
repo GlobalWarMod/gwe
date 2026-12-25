@@ -27,6 +27,9 @@ mod statics;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
+mod weather_app;
+#[cfg(test)]
+mod weather_app_tests;
 mod hud_app;
 mod dialog_app;
 mod console_app;
@@ -487,6 +490,21 @@ fn print_help() {
     println!("  --no-lightning       disable the lightning in --weather-fx high (`r_lightning 0`)");
     println!("  --no-flares          disable the lens flares in --weather-fx high (`r_flares 0`)");
     println!("  --weather-cycle S    resample the weather file's 24 hour sections at S seconds per game day (0 = frozen at --weather-hour)");
+    println!("  --weather-visual / --no-weather-visual  weather visual v2 master (height fog, wet surfaces, 2nd rain layer, gusts; default off = neutral)");
+    println!("  --weather-fog / --no-weather-fog  analytic height fog (with --weather-visual), replaces the legacy exponential fog");
+    println!("  --weather-fog-density F   height fog density at base 1/m, 0..=1 (0 = auto from weather fog_density/fog_distance)");
+    println!("  --weather-fog-falloff F   height fog exponential falloff 1/m, 0..=10 (default 0.12)");
+    println!("  --weather-fog-base M      height fog base height in metres, -1000..=5000 (default 0)");
+    println!("  --weather-fog-top M       height fog top clamp in metres, -1000..=10000 (default 300)");
+    println!("  --weather-wet F           wet surface factor, -1..=1 (-1 = auto from weather rain_density, default -1)");
+    println!("  --weather-rain-layers N   rain layers: 1 legacy (default) | 2 near streaks + far veil");
+    println!("  --weather-gust F          wind gust factor 0..=1 (default 0)");
+    println!("  --weather-gust-period S   wind gust period seconds 0.5..=60 (default 4)");
+    println!("  --weather-dynamic [seed]  dynamic weather transitions: hold 240 s / blend 10 s between clear|pasmurno|rain|groza (deterministic seed, default 1; default off)");
+    println!("  --no-weather-dynamic      disable dynamic weather (same as `--weather-dynamic off` / `r_weather_dynamic 0`)");
+    println!("  --weather-dynamic-seed N  dynamic weather PRNG seed, 0..=2147483647 (default 1; alias of r_weather_dynamic_seed)");
+    println!("  --weather-dynamic-hold S  dynamic weather dwell duration seconds, 1..=3600 (default 240)");
+    println!("  --weather-dynamic-blend S dynamic weather blend duration seconds, 0.5..=120 (default 10)");
     println!("  --no-clouds          no cloud layer at all (same as `--clouds off`; default on)");
     println!("  --clouds <mode>      cloud system: auto = follow the weather profile (default), off = no clouds (zero cost),");
     println!("                       legacy = the previous `sky_oblaka` two-layer look, cirrus|altocumulus|cumulus|stratus|nimbus|storm =");
@@ -610,6 +628,19 @@ fn parse_cloud_number(flag: &str, text: &str) -> Result<f32, String> {
         .ok_or_else(|| format!("bad {flag}: {text} (expected a number)"))
 }
 
+/// Parses one finite float flag value and validates its inclusive range
+/// (`--weather-fog-density 0.02`).
+fn parse_flag_float(flag: &str, text: &str, lo: f32, hi: f32) -> Result<f32, String> {
+    let v: f32 = text
+        .trim()
+        .parse()
+        .map_err(|e| format!("bad {flag}: {e}"))?;
+    if !(v.is_finite() && (lo..=hi).contains(&v)) {
+        return Err(format!("bad {flag}: {text} (expected {lo}..={hi})"));
+    }
+    Ok(v)
+}
+
 /// Details tuning of the parsed CLI flags (`--detail-*`).
 fn details_options(cfg: &Config) -> details::DetailsOptions {
     details::DetailsOptions {
@@ -669,6 +700,30 @@ fn normalize_args(raw: Vec<String>) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::with_capacity(raw.len());
     let mut k = 0;
     while k < raw.len() {
+        // `--weather-dynamic [seed]`: bare flag = default seed 1, an explicit
+        // numeric seed selects the deterministic schedule, `off` disables
+        // (`--no-weather-dynamic`). Normalized to `--weather-dynamic <seed>`
+        // so the parser and the cvar map consume the value uniformly.
+        if raw[k] == "--weather-dynamic" {
+            normalized.push("--weather-dynamic".to_string());
+            if let Some(v) = raw.get(k + 1) {
+                let lower = v.trim().to_ascii_lowercase();
+                if lower == "off" || lower == "no" {
+                    normalized.pop();
+                    normalized.push("--no-weather-dynamic".to_string());
+                    k += 2;
+                    continue;
+                }
+                if v.trim().parse::<u32>().is_ok() {
+                    normalized.push(v.clone());
+                    k += 2;
+                    continue;
+                }
+            }
+            normalized.push("1".to_string());
+            k += 1;
+            continue;
+        }
         if raw[k] == "--cutaway" {
             normalized.push("--cutaway".to_string());
             if let Some(v) = raw.get(k + 1) {
@@ -1072,6 +1127,107 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     ));
                 }
                 cfg.weather_cycle = s;
+            }
+            // ---- weather integration (plan 38 §2 remaining phase) ---------
+            // Visual v2 and dynamic weather flags map to the weather cvars
+            // (`r_weather_visual*`, `r_weather_dynamic*`); values are
+            // validated here and applied with CLI priority via `cfg.cvars`.
+            "--weather-visual" => cfg.cvars.push("r_weather_visual=1".to_string()),
+            "--no-weather-visual" => cfg.cvars.push("r_weather_visual=0".to_string()),
+            "--weather-fog" => cfg.cvars.push("r_weather_fog=1".to_string()),
+            "--no-weather-fog" => cfg.cvars.push("r_weather_fog=0".to_string()),
+            "--weather-fog-density" => {
+                let value = next("--weather-fog-density")?;
+                let v = parse_flag_float("--weather-fog-density", &value, 0.0, 1.0)?;
+                cfg.cvars.push(format!("r_weather_fog_density={v}"));
+            }
+            "--weather-fog-falloff" => {
+                let value = next("--weather-fog-falloff")?;
+                let v = parse_flag_float("--weather-fog-falloff", &value, 0.0, 10.0)?;
+                cfg.cvars.push(format!("r_weather_fog_falloff={v}"));
+            }
+            "--weather-fog-base" => {
+                let value = next("--weather-fog-base")?;
+                let v = parse_flag_float("--weather-fog-base", &value, -1000.0, 5000.0)?;
+                cfg.cvars.push(format!("r_weather_fog_base={v}"));
+            }
+            "--weather-fog-top" => {
+                let value = next("--weather-fog-top")?;
+                let v = parse_flag_float("--weather-fog-top", &value, -1000.0, 10000.0)?;
+                cfg.cvars.push(format!("r_weather_fog_top={v}"));
+            }
+            "--weather-wet" => {
+                let value = next("--weather-wet")?;
+                let v = parse_flag_float("--weather-wet", &value, -1.0, 1.0)?;
+                cfg.cvars.push(format!("r_weather_wet={v}"));
+            }
+            "--weather-rain-layers" => {
+                let value = next("--weather-rain-layers")?;
+                let n: u32 = value
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("bad --weather-rain-layers: {e}"))?;
+                if !(1..=2).contains(&n) {
+                    return Err(format!(
+                        "bad --weather-rain-layers: {value} (expected 1|2)"
+                    ));
+                }
+                cfg.cvars.push(format!("r_weather_rain_layers={n}"));
+            }
+            "--weather-gust" => {
+                let value = next("--weather-gust")?;
+                let v = parse_flag_float("--weather-gust", &value, 0.0, 1.0)?;
+                cfg.cvars.push(format!("r_weather_gust={v}"));
+            }
+            "--weather-gust-period" => {
+                let value = next("--weather-gust-period")?;
+                let v = parse_flag_float("--weather-gust-period", &value, 0.5, 60.0)?;
+                cfg.cvars.push(format!("r_weather_gust_period={v}"));
+            }
+            "--weather-dynamic" => {
+                let value = next("--weather-dynamic")?;
+                let lower = value.trim().to_ascii_lowercase();
+                if lower == "off" || lower == "no" {
+                    cfg.cvars.push("r_weather_dynamic=0".to_string());
+                } else {
+                    let seed: i64 = value
+                        .trim()
+                        .parse()
+                        .map_err(|e| format!("bad --weather-dynamic: {e}"))?;
+                    if !(0..=i64::from(i32::MAX)).contains(&seed) {
+                        return Err(format!(
+                            "bad --weather-dynamic: {value} (expected seed 0..={}, or off)",
+                            i32::MAX
+                        ));
+                    }
+                    cfg.cvars.push("r_weather_dynamic=1".to_string());
+                    cfg.cvars.push(format!("r_weather_dynamic_seed={seed}"));
+                }
+            }
+            "--no-weather-dynamic" => cfg.cvars.push("r_weather_dynamic=0".to_string()),
+            "--weather-dynamic-seed" => {
+                let value = next("--weather-dynamic-seed")?;
+                let seed: i64 = value
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("bad --weather-dynamic-seed: {e}"))?;
+                if !(0..=i64::from(i32::MAX)).contains(&seed) {
+                    return Err(format!(
+                        "bad --weather-dynamic-seed: {value} (expected 0..={})",
+                        i32::MAX
+                    ));
+                }
+                cfg.cvars.push(format!("r_weather_dynamic_seed={seed}"));
+            }
+            "--weather-dynamic-hold" => {
+                let value = next("--weather-dynamic-hold")?;
+                let v = parse_flag_float("--weather-dynamic-hold", &value, 1.0, 3600.0)?;
+                cfg.cvars.push(format!("r_weather_dynamic_hold={v}"));
+            }
+            "--weather-dynamic-blend" => {
+                let value = next("--weather-dynamic-blend")?;
+                let v = parse_flag_float("--weather-dynamic-blend", &value, 0.5, 120.0)?;
+                cfg.cvars.push(format!("r_weather_dynamic_blend={v}"));
             }
             "--clouds" => cfg.clouds = true,
             "--no-clouds" => cfg.clouds = false,
@@ -2494,6 +2650,10 @@ fn run_headless(
     // Shadow maps / tone mapping flags (`--shadows`, `--tonemap`, ...):
     // disabled + default tonemap leaves the frame unchanged.
     apply_render_options(&mut renderer, cfg);
+    let mut weather_rt = weather_app::WeatherRuntime::new(cfg);
+    let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
+    let weather_opts_rev = 1u64;
+    let weather_generation = 0u64;
     print_render_options(cfg);
 
     let focus = match &assets {
@@ -2631,6 +2791,20 @@ fn run_headless(
         let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
         renderer.set_time(t);
+        {
+            // Deterministic headless stepping: fixed 1/60 s per frame (the
+            // `--fixed-time` clock only freezes renderer animation visuals).
+            let dt_weather = fixed_dt;
+            weather_rt.frame(
+                &mut renderer,
+                &cvars,
+                t,
+                dt_weather,
+                &weather_opts,
+                weather_opts_rev,
+                weather_generation,
+            );
+        }
         if let Some(pl) = player.as_ref() {
             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
         } else {
@@ -2832,7 +3006,22 @@ fn run_headless(
         println!("{line}");
         log::info!("{line}");
     }
-    // `--save <slot>`: headless run writes the world save on clean exit.
+    weather_rt.sync_state(&cvars);
+    {
+        let ws = weather_rt.stats();
+        if ws.samples_applied > 0 || ws.visual_updates > 0 {
+            let line = format!(
+                "weather runtime: {} sample(s) applied, {} visual update(s), {} texture reload(s), {} cloud profile update(s), dynamic {}",
+                ws.samples_applied,
+                ws.visual_updates,
+                ws.texture_reloads,
+                ws.cloud_profile_updates,
+                if weather_rt.dynamic_active() { "on" } else { "off" }
+            );
+            println!("{line}");
+            log::info!("{line}");
+        }
+    }
     if let Some(slot) = cfg.save.as_deref() {
         let inputs = save_app::SaveInputs {
             sim: sim.as_ref(),
@@ -2987,6 +3176,9 @@ struct WindowedState {
     cutaway: cutaway_app::CutawayApp,
     /// Save / load menu was open on the previous frame (capture transition).
     save_menu_was_open: bool,
+    /// Weather integration runtime (plan 38 §2 remaining phase): dynamic
+    /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
+    weather: weather_app::WeatherRuntime,
 }
 
 fn run_windowed(
@@ -3073,6 +3265,9 @@ fn run_windowed(
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
             let finish = |state: &mut Option<WindowedState>, wref: &WindowRef| -> Flow {
+                if let Some(st) = state.as_mut() {
+                    st.weather.sync_state(&cvars_for_handler);
+                }
                 if let Some(st) = state.as_ref() {
                     // `--save <slot>`: write the world save before the window /
                     // GPU resources are dropped (clean exit).
@@ -3394,6 +3589,7 @@ fn run_windowed(
                             net: net_for_handler.borrow_mut().take(),
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                             save_menu_was_open: false,
+                            weather: weather_app::WeatherRuntime::new(&cfg),
                         })
                     })();
                     match result {
@@ -4202,6 +4398,26 @@ fn run_windowed(
                         .or(cfg.fixed_time)
                         .unwrap_or_else(|| st.start.elapsed().as_secs_f32());
                     st.renderer.set_time(t);
+                    {
+                        // Dynamic weather runs on frame/sim time; `--fixed-time`
+                        // only freezes the renderer animation clock.
+                        let dt_weather = dt;
+                        let WindowedState {
+                            renderer,
+                            runtime,
+                            weather,
+                            ..
+                        } = st;
+                        weather.frame(
+                            renderer,
+                            &cvars_for_handler,
+                            t,
+                            dt_weather,
+                            &runtime.weather_opts,
+                            runtime.weather_opts_rev,
+                            runtime.weather_generation,
+                        );
+                    }
                     if st.free_cam.is_some() {
                         // Free camera (`--free-cam`): its own pose drives every
                         // view (no orbit animation, no player camera and no
@@ -6035,6 +6251,138 @@ mod tests {
             .expect("runtime set");
         let text = cvars_app::runtime_archive_text(&cvars_app::lock(&fresh)).unwrap_or_default();
         assert!(text.contains("r_lightning = 0"), "{text}");
+    }
+
+    #[test]
+    fn wave25_weather_integration_flags_and_cvars_parse() {
+        // Defaults: visual off, dynamic off, neutral options.
+        let registry = cvars_app::new_registry();
+        let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&registry));
+        assert!(!opts.visual.enabled && !opts.dynamic.enabled);
+        assert_eq!(opts.dynamic.seed, 1);
+        assert_eq!(opts.dynamic.hold_secs, 240.0);
+        assert_eq!(opts.dynamic.blend_secs, 10.0);
+        // `--weather-dynamic [seed]`: bare enables with seed 1, numeric seed,
+        // `off` and `--no-weather-dynamic` disable.
+        let c = parse(&["--weather-dynamic"]).expect("bare");
+        assert_eq!(
+            c.cvars,
+            vec![
+                "r_weather_dynamic=1".to_string(),
+                "r_weather_dynamic_seed=1".to_string()
+            ]
+        );
+        let c = parse(&["--weather-dynamic", "42"]).expect("seed");
+        assert_eq!(
+            c.cvars,
+            vec![
+                "r_weather_dynamic=1".to_string(),
+                "r_weather_dynamic_seed=42".to_string()
+            ]
+        );
+        let c = parse(&["--weather-dynamic", "off"]).expect("off");
+        assert_eq!(c.cvars, vec!["r_weather_dynamic=0".to_string()]);
+        let c = parse(&["--no-weather-dynamic"]).expect("no");
+        assert_eq!(c.cvars, vec!["r_weather_dynamic=0".to_string()]);
+        assert!(parse(&["--weather-dynamic", "junk"]).is_err());
+        assert!(parse(&["--weather-dynamic", "-5"]).is_err());
+        assert!(parse(&["--weather-dynamic", "3000000000"]).is_err());
+        // Timing flags.
+        let c = parse(&[
+            "--weather-dynamic-seed",
+            "7",
+            "--weather-dynamic-hold",
+            "30",
+            "--weather-dynamic-blend",
+            "5",
+        ])
+        .expect("timings");
+        assert!(c.cvars.contains(&"r_weather_dynamic_seed=7".to_string()));
+        assert!(c.cvars.contains(&"r_weather_dynamic_hold=30".to_string()));
+        assert!(c.cvars.contains(&"r_weather_dynamic_blend=5".to_string()));
+        // Visual flags.
+        let c = parse(&[
+            "--weather-visual",
+            "--weather-fog",
+            "--weather-fog-density",
+            "0.02",
+            "--weather-fog-falloff",
+            "0.3",
+            "--weather-fog-base",
+            "-5",
+            "--weather-fog-top",
+            "150",
+            "--weather-wet",
+            "0.5",
+            "--weather-rain-layers",
+            "2",
+            "--weather-gust",
+            "0.4",
+            "--weather-gust-period",
+            "6",
+        ])
+        .expect("visual");
+        for want in [
+            "r_weather_visual=1",
+            "r_weather_fog=1",
+            "r_weather_fog_density=0.02",
+            "r_weather_fog_falloff=0.3",
+            "r_weather_fog_base=-5",
+            "r_weather_fog_top=150",
+            "r_weather_wet=0.5",
+            "r_weather_rain_layers=2",
+            "r_weather_gust=0.4",
+            "r_weather_gust_period=6",
+        ] {
+            assert!(c.cvars.contains(&want.to_string()), "missing {want} in {:?}", c.cvars);
+        }
+        for bad in [
+            vec!["--weather-fog-density", "2"],
+            vec!["--weather-fog-falloff", "-1"],
+            vec!["--weather-rain-layers", "3"],
+            vec!["--weather-wet", "1.5"],
+            vec!["--weather-gust-period", "0"],
+            vec!["--weather-dynamic-hold", "0"],
+            vec!["--weather-dynamic-blend", "121"],
+        ] {
+            assert!(parse(&bad).is_err(), "accepted bad flags {bad:?}");
+        }
+        // CLI -> cvar mapping (CLI priority) -> runtime options snapshot.
+        let args = vec![
+            "--weather-visual".to_string(),
+            "--weather-fog".to_string(),
+            "--weather-dynamic".to_string(),
+            "9".to_string(),
+        ];
+        let normalized = normalize_args(args.clone());
+        let cli = cvars_app::cli_cvars_from_args(&normalized).expect("cli map");
+        let cfg = parse(&["--weather-visual", "--weather-fog", "--weather-dynamic", "9"])
+            .expect("flags");
+        let registry = cvars_app::new_registry();
+        cvars_app::apply_cli(&mut cvars_app::lock(&registry), &cli, &cfg.cvars).expect("apply");
+        let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&registry));
+        assert!(opts.visual.enabled && opts.visual.fog);
+        assert!(opts.dynamic.enabled);
+        assert_eq!(opts.dynamic.seed, 9);
+        // Runtime cvar changes classify into the weather visual / dynamic groups.
+        assert_eq!(cvars_runtime::classify_change("r_weather_visual"), cvars_runtime::ChangeKind::WeatherVisual);
+        assert_eq!(cvars_runtime::classify_change("r_weather_fog_density"), cvars_runtime::ChangeKind::WeatherVisual);
+        assert_eq!(cvars_runtime::classify_change("r_weather_dynamic_seed"), cvars_runtime::ChangeKind::WeatherDynamic);
+        assert_eq!(cvars_runtime::classify_change("r_weather_dynamic_state"), cvars_runtime::ChangeKind::WeatherDynamic);
+        // Archived visual/dynamic settings persist when changed at runtime; the
+        // machine state cvar is never archived.
+        let fresh = cvars_app::new_registry();
+        {
+            let mut reg = cvars_app::lock(&fresh);
+            reg.set("r_weather_visual", "1").expect("runtime set");
+            reg.set("r_weather_dynamic", "1").expect("runtime set");
+            reg.set("r_weather_dynamic_state", "v1;cur=clear")
+                .expect("runtime set");
+        }
+        let text = cvars_app::runtime_archive_text(&cvars_app::lock(&fresh)).unwrap_or_default();
+        assert!(text.contains("r_weather_visual = 1"), "{text}");
+        assert!(text.contains("r_weather_dynamic = 1"), "{text}");
+        assert!(!text.contains("r_weather_dynamic_state"), "{text}");
     }
 
     #[test]

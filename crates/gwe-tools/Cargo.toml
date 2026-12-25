@@ -16,8 +16,13 @@ path = "src/main.rs"
 name = "frame-metrics"
 path = "src/bin/frame_metrics.rs"
 
+[[bin]]
+name = "gwe-save-info"
+path = "src/bin/gwe_save_info/main.rs"
+
 [dependencies]
 gwe-addon = { path = "../gwe-addon" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
+gwe-save = { path = "../gwe-save" }
 png = "0.18"

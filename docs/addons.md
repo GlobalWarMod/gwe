@@ -395,6 +395,69 @@ API-1a реализует ядро (VFS, discovery/резолвер, профи�
 * правка `gwe-addon pack`/`new`/`lint`/`doc` — вне API-1a/1b (API-6), базовые `validate`,
   `resolve`, `graph`, `verify-lock`, `hash`, `import-xray` уже есть.
 
+## API-2a: доменные реестры (итерация 1, без интеграции в приложение)
+
+Внедрён `gwe-registry` (`Registry<K, T>`, `ListRegistry`, `ProviderSlot`,
+`PatchLayer`, `RegistryHub`, `Owner`/`Order`/`Scope`) в доменные крейты
+итерации 1 (§4.2–4.4, §4.9–4.12). Существующие публичные API крейтов не
+менялись — реестры аддитивны (новые модули `*_registry.rs` / `registry.rs`).
+
+Общие правила: ключи — lower-case имена (секции/идентификаторы), встроенные
+записи регистрируются через `Ctx::builtin("<крейт>")` тем же путём
+`register`/`register_ordered`/`push`, что и аддоны (dogfooding §7.5), владелец
+`Owner::Builtin(...)`; `remove_owner(&scope.owner())` снимает всё, что добавил
+аддон (переопределённая чужая запись по семантике `gwe-registry` переходит
+новому владельцу); `into_hub(&hub)` кладёт набор в `RegistryHub`
+(`gwe-<крейт>.*`); проекция записи `*_value(...) -> Value` позволяет применять
+`PatchLayer`/`Registry::patch` с откатом при ошибке.
+
+| Крейт | Реестр (модуль) | Тип записи | Встроенные записи (источник) | Регистрация / патч | Тесты |
+|---|---|---|---|---|---|
+| `gwe-core` | `CVarRegistry` (`cvar_registry.rs`) | `CVarDef` (+ change hooks) | все определения `register_engine_cvars` (≈85), через `CVars::names`/`CVars::def` | `register`, `register_builtins`, `on_change`/`notify_change`, `remove_hook`, `cvar_value` | 7 unit (кол-во = `CVars::len`, порядок, override/Deny, хуки, scope, `PatchLayer`+`Registry::patch`, Send+Sync/hub) |
+| `gwe-items` | `ItemRegistries` (`entry_registry.rs`) | `Registry<String, ItemDef>` (items) + `Registry<String, WeaponStats>` (weapons) | `ItemRegistry::load` (порядок загрузки; оружие — из `ItemDef::weapon`) | `register_item`, `register_weapon`, `lookup`, `weapon`, `item_value`/`weapon_value` | 5 integration (`tests/registry.rs`: синтетический корень 4 предмета/2 оружия + реальный `D:\Games\GlobalWarRust` при наличии; override/Deny, scope, патч/откат, Send+Sync/hub) |
+| `gwe-configs` | `ConfigRegistries` (`registry.rs`) | `CreatureDef`, `ZoneDef`, `TradeDef`, `TradeProfileDef`, `DiscountDef`, `UpgradeDef`, `UpgradeGroupDef`, `UpgradeEffectDef`, `UpgradeInfoDef` | типизированные представления `ConfigDb` (`from_config`, порядок БД) | `register_creature/zone/trade/upgrade`, `creature/zone/trade/…`, `counts`, `creature_value` | 5 integration (`tests/registry.rs`: синтетический LTX-фикстур 2/1/1/3/1/1/1/1/1, реальные конфиги при наличии, override/Deny, scope, патч/откат, Send+Sync/hub) |
+| `gwe-classes` | `ClassRegistries` (`registry.rs`) | `ClassDef` (classes) + `String` (aliases) | `ClassRegistry::builtin()` — 69 классов `CSE_*` (порядок «родители раньше»), алиасы — тексты CLSID (`W_KNIFE ` → `cse_alife_item_weapon`) | `register`, `register_alias`, `lookup`, `resolve_alias`, `lookup_alias`, `class_value` | 6 unit (69 записей и порядок, алиасы, add/remove scope, override/Deny, патч/откат, Send+Sync/hub) |
+| `gwe-dialogs` | `DialogRegistries` (`registry.rs`) | `Dialog` (dialogs) + `InfoPortionDef` (info_portions) | `DialogDb::parse_str`/`load_*` (диалоги + информационные порции из `has_info`/`dont_has_info`/`give_info`/`disable_info` и `actor_*_info`) | `register`, `register_info`, `lookup`, `info`, `dialog_value`/`info_value` | 6 unit (диалоги/порции из XML, порядок БД, add/remove scope, override/Deny, патч/откат диалога и порции, Send+Sync/hub) |
+| `gwe-input` | `InputRegistries` (`registry.rs`) | `ActionDef`, `ContextDef`, `InputGroupDef` | 24 действия `ActionId::ALL` (вкл. `quick_save`/`quick_load`), 2 контекста (`gameplay`/`menu`), 5 групп; дефолтные биндинги из `BindingMap::defaults()` | `register_action/context/group`, открытое множество контекстов, `action_value` | 5 unit (24/2/5, группы покрывают 24 действия, новый контекст+действие и scope, override/Deny, патч/откат, Send+Sync/hub) |
+| `gwe-sound` | `SoundRegistries` (`registry.rs`) | `SoundEntry` (sound_banks), `SoundRule` (sound_rules), `MusicStateDef` (music_states) | 4 роли банка (`footstep_a`, `footstep_b`, `shot`, `ambient` + файлы-кандидаты), 3 правила (`footstep`/`shot`/`ambient`), 2 состояния музыки (`silent`/`ambient`); громкости/приоритеты из `DirectorConfig::default()` и `PRIORITY_*` | `register_bank/rule/state`, `bank`/`candidates_for`/`rule`/`state`, `bank_entry_value` | 5 unit (4/3/2, роли правил существуют в банке, add/remove scope, override/Deny, патч/откат, Send+Sync/hub) |
+| `gwe-ui` | `UiRegistries` (`registry.rs`) | `WidgetDef` (widgets), `ScreenDef` (screens), `Theme` (ProviderSlot `ui.theme`), `HudWidgetDef` (ListRegistry `ui_hud_widgets`) | 12 видов виджетов (`NodeKind`), 7 экранов (`hud`, `inventory`, `dialog`, `console`, `log_window`, `save_menu`, `stats_overlay`), тема `default` (`Theme::default()`), 8 HUD-виджетов (порядок отрисовки = порядок списка) | `register_widget/screen/theme/hud_widget`, `widget`/`screen`/`theme`/`active_theme`, `select` слота темы, `widget_value` | 5 unit (12/7/1/8, порядок, слот темы и выбор провайдера, add/remove scope, override/Deny, патч/откат, Send+Sync/hub) |
+| `gwe-audio` | — (без изменений) | — | — | контракт аудио; реестры голосов/банков — API-2b | существующие 35 тестов зелёные |
+
+Тесты (до/после, `cargo test --offline` по перечисленным крейтам):
+`gwe-core` 45→52 (+2 doc), `gwe-items` 24→29, `gwe-configs` 14→19,
+`gwe-classes` 20→26 (+2 doc), `gwe-dialogs` 41→47 (+1 doc),
+`gwe-input` 29→34, `gwe-sound` 8→13, `gwe-audio` 35→35, `gwe-ui` 85→90,
+`gwe-registry` 119→119.
+
+Запуск:
+
+```
+$env:CARGO_TARGET_DIR = 'D:\Games\gwe-targets\agent-api2a'
+cargo test --offline -p gwe-core -p gwe-items -p gwe-configs -p gwe-classes -p gwe-dialogs -p gwe-input -p gwe-sound -p gwe-audio -p gwe-ui -p gwe-registry
+```
+
+### API-2b: что осталось из этапа API-2
+
+* интеграция в приложение: `gwe-app`/`gwe-headless`/`gwe-render` создают
+  наборы реестров, кладут их в `RegistryHub`, передают слоты/провайдеры и
+  применяют `patches/*.patch.toml` к доменным реестрам через `*_value`/`PatchLayer`;
+* консольные команды `registry_list` / `registry_owner` (сейчас
+  `CommandRegistry` живёт в `gwe-app`, `gwe-core` его не содержит);
+* Lua API: модуль `gwe.registry`, `gwe.cvars.register/on_change`,
+  `gwe.input.register_action/group`, `gwe.ui.hud.register_widget`,
+  `gwe.dialogs.register_*`, `gwe.classes.register` поверх реестров;
+  существующие `gwe.*`-функции не ломаются;
+* оставшиеся подсистемы: рендер (материалы/шейдеры/пассы/погода/вода/FX/камера),
+  сеть (сообщения/RPC/события), сохранения (секции/хуки), RNG-потоки,
+  мир/спавн/луты, ALife (смарты/отряды/работы), ИИ/GOAP (домены/действия/цели/
+  эвалуаторы/селекторы), навигация, физика, ECS-фазы/системы, провайдеры-слоты
+  профиля (`[slots]`), режимы игры/правила/фракции, инструменты SDK;
+* перевод оставшихся захардкоженных списков и лимитов на реестры/бюджеты §9.3.
+
+Проверено: `cargo test --offline` по 10 крейтам зелёный (0 предупреждений),
+существующие тесты приложения не запускались — `gwe-app`/`gwe-headless`/
+`gwe-render` в этой итерации не менялись.
+
 ## TODO: следующие этапы (§11.2)
 
 * **API-1b. Интеграция контента/загрузчика в приложение** (см. список выше).

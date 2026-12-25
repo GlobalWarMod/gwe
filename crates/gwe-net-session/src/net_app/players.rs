@@ -484,6 +484,82 @@ impl ServerPlayers {
     pub fn stats(&self) -> ServerPlayerStats {
         self.stats
     }
+
+    /// Wave 44E: serializable state of the server-side player simulation (server saves).
+    pub fn save_state(&self) -> super::server_save::SavedPlayers {
+        super::server_save::SavedPlayers {
+            tick: self.tick,
+            host: self.host_state,
+            peers: self
+                .peers
+                .iter()
+                .map(|(&peer, entry)| super::server_save::SavedPeer {
+                    peer,
+                    state: entry.last_state,
+                    last_accepted_seq: entry.last_accepted_seq,
+                    last_applied_seq: entry.last_applied_seq,
+                    commands_applied: entry.commands_applied,
+                    queue: entry.queue.iter().copied().collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Wave 44E: restores a saved player simulation state (validated first): the previous
+    /// peer controllers are dropped (their physics characters removed), every saved peer gets
+    /// a fresh controller restored to its saved authoritative state with its pending input
+    /// queue and sequence watermarks, and the player tick counter is restored.
+    pub fn restore_state(
+        &mut self,
+        saved: &super::server_save::SavedPlayers,
+    ) -> Result<(), String> {
+        super::server_save::validate_saved_players(saved)?;
+        for entry in self.peers.values() {
+            let _ = self.world.remove_character(entry.system.character);
+        }
+        self.peers.clear();
+        self.host_state = saved.host.map(|state| {
+            let mut state = state.sanitized();
+            state.peer = PeerId::SERVER;
+            state
+        });
+        for saved_peer in &saved.peers {
+            let mut system = PlayerSystem::new_shared(
+                &mut self.world,
+                self.config,
+                self.focus,
+                self.foliage.clone(),
+                self.water.clone(),
+            )?;
+            let state = saved_peer.state;
+            let feet = Vec3::new(state.position[0], state.position[1], state.position[2]);
+            let horizontal = Vec3::new(state.velocity[0], 0.0, state.velocity[2]);
+            system.restore_state(
+                feet,
+                horizontal,
+                state.velocity[1],
+                state.grounded,
+                state.yaw,
+                state.pitch,
+                Some(&mut self.world),
+            )?;
+            let mut last_state = state;
+            last_state.peer = saved_peer.peer;
+            self.peers.insert(
+                saved_peer.peer,
+                ServerPeer {
+                    system,
+                    queue: saved_peer.queue.iter().copied().collect(),
+                    last_accepted_seq: saved_peer.last_accepted_seq,
+                    last_applied_seq: saved_peer.last_applied_seq,
+                    last_state,
+                    commands_applied: saved_peer.commands_applied,
+                },
+            );
+        }
+        self.tick = saved.tick;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

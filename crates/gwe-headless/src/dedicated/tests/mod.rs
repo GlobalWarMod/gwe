@@ -10,6 +10,7 @@ mod bench;
 mod config;
 mod coop;
 mod integration;
+mod save;
 
 fn temp_root(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(

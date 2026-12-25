@@ -55,6 +55,7 @@ pub mod discovery;
 pub mod intents;
 pub mod players;
 pub mod reconnect;
+pub mod server_save;
 pub mod replication;
 
 use std::fs::File;

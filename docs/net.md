@@ -932,8 +932,8 @@ HUD: `gwe-app/src/hud_app.rs` получил `HudApp::set_net_indicator(Option<N
 | `--name <text>` | Имя сервера (перекрывает `[server] name`, умолч. `gwe-dedicated`) |
 | `--config <ltx>` | Конфиг; относительный путь считается от `--root`, умолч. `<root>/appdata/mp_server.ltx` |
 | `--frames N` | Прогнать `N` тиков сервера на 60 Гц и выйти штатно; `0` (умолч.) — до Ctrl+C/SIGINT |
-| `--save <file>` | Записать снапшот `WorldSim` при завершении (см. 12.5) |
-| `--load <file>` | Загрузить снапшот `WorldSim` перед стартом прослушивания |
+| `--save <slot>` | Записать сейв сервера (слот `GWESAVE` v1, см. 12.5) при завершении; алиас `--save-slot` |
+| `--load <slot|path>` | Загрузить сейв сервера (слот или legacy-путь `GWESNAP`) перед стартом прослушивания; алиас `--load-slot` |
 | `--net-demo-item` | Добавить синтетический `medkit` рядом со спавном первого подключившегося клиента |
 | `--sim-agents N` | Алиас `--agents` (число агентов мира; умолч. 1000) |
 
@@ -1004,34 +1004,88 @@ stopped`, `dedicated: snapshot saved ...` (если `--save`) и одну стр
 Lua RPC/события, тайминги тика/полла, UDP-пакеты/байты/КБ/с, retransmits/drops).
 `--frames` считает тики сервера (не тики `WorldSim`: тёплые тики `--warmup` идут до).
 
-### 12.5. Снапшот сервера (`--load` / `--save`): что входит и чего нет
+### 12.5. Сейв сервера (`--load <slot>` / `--save <slot>`, волна 44E): что входит и чего нет
 
-Используется существующий детерминированный снапшот `WorldSim` (`sim_snapshot.rs`,
-контейнер `GWESNAP\0` формата v2, см. `docs/saves.md`): тик, агенты (позиции/скорости/
-цели/физика/GOAP), счётчики, nav-настройки, полное офлайн-ALife-состояние, метаданные
-Lua, бой, логика схем. `--save` пишет файл при завершении (после остановки сессии, без
-тика между), `--load` читает до старта прослушивания и проверяет совместимость конфига
-(уровень/агенты/hz/ALife/Lua). В тесте подтверждён побитово точный round-trip позиций
-агентов и тика.
+С 44E dedicated-сервер пишет и читает полноценный слот **`GWESAVE\0` v1**
+(`<root>/appdata/saves/<slot>.gwesave`, `gwe_save::SlotManager`, атомарная запись; алиасы
+флагов `--save-slot`/`--load-slot`; путь вместо имени слота → ошибка `invalid save slot
+name`). Формат, политика секций и проверки — `docs/saves.md` §9. Секции: `Meta` (уровень +
+`fingerprint`, протокол v4, тик/hz/агенты, сводка `[server]`-настроек, ALife/Lua/combat),
+`World` (`WorldSim`-снапшот `GWESNAP\0` v2), `Players` (все пиры `ServerPlayers`: позиция/
+скорость/взгляд/grounded/flags/`acked_seq`, `last_accepted_seq`/`last_applied_seq`,
+`commands_applied`, очередь `InputCommand` ≤ 64, опциональный хост-игрок, тик симуляции
+игроков, удерживаемые reconnect-сессии `token/name/peer/remaining_ms`), `Items` (предметы:
+ключ/spawn id/секция/кол-во/позиция/визуалы/`taken_by` + инвентари пиров), `Intents`
+(по пиру: alive/armed, ammo, `reload_until_ms`, `last_fire_ms`, `last_seq`, `tokens`,
+`last_token_ms` + база часов сессии `now_ms`). Протокол v4 не менялся; `PROTOCOL_VERSION`
+остаётся 4.
 
-**Не входит в снапшот сервера (ограничения, честно):** позиции/состояния игроков-пиров
-(`ServerPlayers` — клиенты при реконнекте спавнятся заново; реконнект — 23C), инвентари
-и `taken_by` предметов (`ServerItems`/`ServerAuthority`), счётчики интентов/RPC, состояние
-Lua VM (модуль открывается заново), подключённые клиенты. Сохранение по расписанию
-(периодическое) не реализовано — только на выходе; Lua-хуки `gwe.save.*` сервер не
-вызывает. Для полноценных серверных сейвов с игроками/предметами нужна интеграция
-GWESAVE/44E (вне 23A).
+- `--save <slot>` — при штатном завершении (`--frames`, Ctrl+C/SIGINT) после остановки
+  сессии (без тика между остановкой и записью). Лог: `dedicated: save written slot='...'
+  path='...' bytes=N sections=5 [Intents, Items, Meta, Players, World] tick=T players=P
+  items=I unknown=0 [] | encode=X ms write=Y ms`; блок `save ...` дописан в финальную
+  строку `dedicated: summary`.
+- `--load <slot>` — до старта прослушивания; проверяются контейнер (magic/CRC/усечение),
+  метаданные (уровень/отпечаток), политика секций (неизвестная опциональная сохраняется и
+  пишется обратно при следующем `--save`, неизвестная обязательная → отказ), `Meta`
+  (уровень, отпечаток, протокол, число агентов, hz/`tick_rate`, ALife, Lua-модуль, combat),
+  все секции (лимиты/NaN/дубликаты/ключи предметов) и только потом мир и сессия
+  (`WorldSim::load_snapshot`, `NetSession::apply_server_sections`); любая ошибка → сообщение
+  и код выхода 2, мир/сессия не меняются. Логи: `dedicated: save loaded ... | read=X ms
+  decode=Y ms world=Z ms`, `dedicated: save session restored players=P held=H dropped=D
+  items=I authority_peers=A | apply=W ms`.
+- **Legacy `GWESNAP\0`** (снапшот 23A) по-прежнему читается, если передать **путь** к файлу:
+  world-only (`dedicated: legacy GWESNAP snapshot loaded ... | world only: players/items/
+  intents are not restored`); слот, в котором лежит `GWESNAP\0`, отвергается с подсказкой.
+- **Reconnect после загрузки**: сохранённые игроки удерживаются в reconnect-таблице (23C,
+  §14.2, §14.10). При `--save` grace-записи сохраняются с остатком окна, присоединённые
+  клиенты с токеном — с полным окном `[server] reconnect_grace_s`; после `--load` остаток
+  урезается до текущего окна (`0` = grace выключен → игроки отбрасываются). Клиент с
+  сохранённым токеном в пределах окна резюмирует сессию (позиция/патроны/инвентарь + полный
+  базовый ресинк); свежий клиент спавнится заново, удерживаемое состояние паркуется (23C).
+  Игроки без токена (старые v4-клиенты) отбрасываются: их предметы остаются `taken`
+  (дубликатов подбора нет), инвентарь удаляется. `--net-demo-item` при `--load`
+  игнорируется (демо-предмет уже в `Items`). Счётчики summary после загрузки начинаются
+  заново.
+
+**Не входит в сейв сервера (ограничения):** Lua VM и Lua-хуки `gwe.save.*` (модуль
+открывается заново), состояние репликации (object id/базовые тики — после загрузки каждый
+клиент получает полный базовый снапшот), счётчики интентов/RPC, периодическое сохранение
+(только на штатном завершении).
+
+**Тесты и замеры 44E** (2026-12-28, `cargo test --offline -p gwe-headless -p gwe-net-session
+-p gwe-save`): `gwe-net-session` — 130 passed + 2 ignored (10 новых
+`net_app::server_save::tests`: roundtrip секций, усечения/бит-флипы/мусор, лимиты, NaN,
+чужая версия payload); `gwe-headless` — 16 lib (7 новых `dedicated::tests::save`: имена
+слотов, `Meta`, политика секций, реальный `factory` save→load с игроком/предметом/
+патронами/инвентарём и resume по токену, загрузка с `grace = 0`, детерминизм
+`save → load → 4 тика` против эталона 14 тиков, legacy/неизвестные секции/битый CRC/
+усечение/несовпадение уровня и числа агентов) + 3 ignored + 16 bin + 3 `alife_reactions`;
+`gwe-save` — 20. Реальные прогоны (debug `gwe-headless.exe`, release `gwe.exe` 8c7fa6e,
+`factory`, loopback): сервер `--agents 64 --no-nav --combat --net-demo-item --frames 720
+--save 44e-smoke` + клиент Alice (`--net-auto-move`, 420 кадров) → `net: client 'Alice'
+joined (peer 1)`, `dedicated: save written ... bytes=28667 ... players=1 items=1 ... |
+encode=0.05 ms write=1.10 ms`; второй запуск `--load 44e-smoke --save 44e-smoke2 --frames
+720` + клиент Bob (release v4 без resume-токена) → `dedicated: save loaded ... bytes=28667
+... players=1 items=1 ... | read=0.08 ms decode=0.09 ms world=1.22 ms`, `dedicated: save
+session restored players=1 held=0 dropped=1 items=1 authority_peers=1 | apply=2.57 ms`
+(игрок без токена отброшен, предмет остался `taken`), `net: client 'Bob' joined (peer 1)`,
+тик мира продолжил с 721 до 1441, `save written ... bytes=28442 ... players=0 items=1 ...
+encode=0.05 ms write=1.78 ms`. 1000 агентов (`--agents 1000 --no-nav --frames 120`): слот
+**423 423 Б**, `encode=0.71 ms write=2.45 ms`; `--load` — `read=0.18 ms decode=0.59 ms
+world=2.20 ms session=0.02 ms`.
 
 ### 12.6. Тесты и замеры
 
-- `cargo test -p gwe-headless` — **7 lib** (dedicated: настройки/валидация LTX и CLI,
+- `cargo test -p gwe-headless` — **16 lib** (23A: настройки/валидация LTX и CLI,
   `spawn_feet`/`level_focus` без ассетов, идемпотентное завершение, интеграция на реальном
   `factory` (2 клиента, max_clients, отказы `level mismatch`/`geom hash mismatch`,
   битые/oversized датаграммы, движение/предикт, pickup/damage/sound события, репликация,
-  выход клиентов), round-trip `--save`/`--load`) + **3 ignored** (тяжёлые замеры 4/8/16
-  клиентов, см. §13.7) + **15 bin** (в т.ч. новый `parses_dedicated_flags_and_defaults`:
-  все флаги, алиас `--sim-agents`, запрет dedicated-флагов без `--dedicated`, отказ плохих
-  значений) + **3** интеграционных `alife_reactions`.
+  выход клиентов), round-trip слота `--save`/`--load`; 44E: 7 тестов
+  `dedicated::tests::save`, см. 12.5) + **3 ignored** (тяжёлые замеры 4/8/16 клиентов,
+  см. §13.7) + **16 bin** (в т.ч. `parses_dedicated_flags_and_defaults`: все флаги, алиас
+  `--sim-agents`, запрет dedicated-флагов без `--dedicated`, отказ плохих значений) +
+  **3** интеграционных `alife_reactions`.
 - `cargo test -p gwe-net-session` — **109 passed, 2 ignored** (102 в 23A + 7 тестов 23B,
   см. §13.6; все тесты 21C/22A/22B/22C из `gwe-app/src/net_app*` + `player*`/`water_field`;
   перенесены без изменений логики, 2 реальных водных теста ушли в `gwe-app`).
@@ -1078,8 +1132,9 @@ GWESAVE/44E (вне 23A).
   `Blocked` — выбор спавн-точки уровня (`level.spawn` player_start и т.п.) не входит в 23A.
 - Сервер грузит `level.spawn` предметы без визуалов; подбор работает через demo-item или
   реальные предметы уровня (на `factory` их 0).
-- Предметы/игроки/инвентари не сохраняются в `--save` (см. 12.5); периодического
-  сохранения нет; реконнект клиента создаёт пира заново (полный снапшот 22A) — 23C.
+- 44E закрывает сохранение игроков/предметов/интентов (`GWESAVE`, см. 12.5); периодического
+  сохранения по-прежнему нет (только на штатном завершении), Lua-хуки `gwe.save.*` сервер не
+  вызывает.
 - Трафик 1000 агентов × 4 клиента ≈ 148 КБ/с на клиента (debug) — вне бюджета 23A; в 23B
   закрыто: 50–61 КБ/с на клиента при 4/8/16 клиентах (бюджет 52 КиБ/с, см. §13).
 - В 23A замеры сняты в debug-профиле; release-замеры 23B — в §13.7, LAN-beacon — 23C.
@@ -1634,3 +1689,19 @@ Beacon (UDP, little-endian, максимум `MAX_BEACON_BYTES = 320`, типо�
 - Замеры 23C сняты в dev/test-профиле (opt-level 2 в workspace dev); release-прогон
   выделенного сервера 23C не выполнялся (release-клиенты `gwe.exe` 915e6c2 использованы
   только для совместимости).
+
+### 14.10. Реконнект после загрузки сейва (44E)
+
+Сейв сервера (`--save <slot>`, `GWESAVE`, см. 12.5) хранит удерживаемые reconnect-сессии:
+grace-записи — с остатком окна, присоединённые клиенты с токеном (`ResumeHello`) — с полным
+окном `[server] reconnect_grace_s`. После `--load <slot>` `NetSession::apply_server_sections`
+ставит их обратно в reconnect-таблицу (остаток урезается до текущего окна; `0` — grace
+выключен, сохранённые игроки отбрасываются, предметы остаются `taken`). Дальше работает
+штатный механизм 23C: клиент с сохранённым токеном (`resume_with_token`) в пределах окна
+резюмирует сессию — восстановленные позиция/патроны/инвентарь и полный базовый ресинк;
+свежий клиент спавнится заново, удерживаемое состояние паркуется на высокий peer id. Игроки
+без токена (старые v4-клиенты, не запрашивавшие resume) при загрузке отбрасываются.
+Проверено тестами `dedicated::tests::save::dedicated_save_slot_players_items_intents_and_resume_after_load`
+(сохранённый токен после `--load` резюмирует позицию `moved`, патроны 29, инвентарь
+`medkit×1`, полный снапшот; повтор `seq 1` → `duplicate`, повторный pickup → отказ) и
+`dedicated_save_load_without_grace_drops_players_but_keeps_items`.

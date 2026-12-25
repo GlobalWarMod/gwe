@@ -38,6 +38,9 @@ mod spawn_items;
 mod trade;
 mod upgrades;
 
+pub mod entry_registry;
+pub use entry_registry::{item_value, weapon_value, ItemRegistries};
+
 pub use equipment::{
     slot_from_config, slot_name, EquipError, EquipOutcome, EquippedItem, EquipmentDb,
     EquipmentDbStats, EquipmentState, EquipmentStats, OutfitInfo, Protection, UpgradeReceipt,

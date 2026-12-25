@@ -8,6 +8,7 @@ license.workspace = true
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "calc", "content_size"] }
 parley = { version = "0.14", default-features = false, features = ["std"] }
 swash = "0.2"
+gwe-registry = { path = "../gwe-registry" }
 
 [[bin]]
 name = "ui_core_bench"

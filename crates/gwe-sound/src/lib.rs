@@ -16,6 +16,11 @@
 
 mod bank;
 mod director;
+pub mod registry;
+
+pub use registry::{
+    bank_entry_value, MusicStateDef, SoundEntry, SoundRegistries, SoundRule,
+};
 
 pub use bank::{BankConfig, SoundBank, SoundBankStats};
 pub use director::{

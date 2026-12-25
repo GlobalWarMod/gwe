@@ -18,6 +18,7 @@
 | `gwe-profiler` | `crates/gwe-profiler/src/lib.rs` | Зоны CPU, метрики, GPU-пассы, опционально Tracy (feature `tracy`) |
 | `--report-shaders` | `crates/gwe-app/src/shader_report.rs` | Инвентарь blender-имён уровня и покрытие семействами GWE без GPU |
 | `--screenshot` | `main.rs:1874-1938` | PNG последнего кадра + пиксельная статистика в stdout/лог |
+| `gwe-save-info` | `crates/gwe-tools/src/bin/gwe_save_info/` | Read-only инспектор слотов `*.gwesave` (`GWESAVE\0` v1): метаданные, таблица секций, CRC, валидность (§11) |
 | бенчмарки крейтов | `crates/*/src/bin/*.rs` | Таблица в §8 |
 | стенд `GlobalWar/utils/ui_sim` | вне `gwe` (мод) | Про UI оригинального X-Ray/GlobalWar, не про GWE (§9) |
 
@@ -303,3 +304,73 @@ GPU-тесты в `cargo test` не требуют окна: рендер-тес
 FrameGraph-планирование, шейдерный препроцессор; тяжёлые прогоны (FPS, GPU-пассы, кадры) — через
 §3-§5. Золотых эталонов изображения в репозитории нет: сравнение — только численное
 (`frame-metrics`, `--screenshot`), детали — [architecture.md](architecture.md) §11.
+
+## 11. `gwe-save-info` — read-only инспектор слотов сохранений
+
+Бинарь `gwe-save-info` (`crates/gwe-tools/src/bin/gwe_save_info/`: `main.rs` — CLI и коды
+возврата, `report.rs` — сбор отчёта, `render.rs` — текст, `json.rs` — JSON) разбирает файлы
+`GWESAVE\0` v1 **только через строгий парсер `gwe-save`** (`SaveFile::parse`, `SlotManager::list`)
+и ничего не пишет на диск. Формат контейнера — [saves.md](saves.md) §6.
+
+```bash
+cargo run --release -p gwe-tools --bin gwe-save-info -- appdata/saves/quick.gwesave
+gwe-save-info appdata/saves/quick.gwesave --json     # детерминированный JSON
+gwe-save-info --list appdata/saves                   # все *.gwesave каталога
+gwe-save-info --list appdata/saves --json
+gwe-save-info --help
+```
+
+Что печатается по одному файлу:
+
+- `save`/`size`/`valid` — путь, размер, вердикт парсера; при ошибке — строка `error:`
+  (человекочитаемый текст `SaveError`);
+- `header` — `magic=ok|bad`, `version`, `flags` из первых 16 байт (или `absent`, если файл
+  короче 16 байт);
+- `crc` — `stored`/`computed` (hex) и `match=yes|no`; CRC32 (IEEE) считается независимо от
+  парсера, поэтому состояние контрольной суммы видно и у структурно битого файла (`absent`,
+  если файл короче 4 байт);
+- `metadata` — `slot`, `display_name`, `level`, `engine_version`, `fingerprint` (32 hex),
+  `tick`, `game_time_ms`, `hours`, `saved_at_ms` (+ UTC `YYYY-MM-DDTHH:MM:SS.mmmZ`),
+  `created_at_ms: absent` — в v1 хранится только `saved_at_ms`;
+- `sections: N` и по строке на секцию: `name`, `version`, `flags` (hex), `required`, `length`,
+  `offset` (смещение в payload; каноническая раскладка = сумма длин предыдущих секций в
+  порядке имён), `known` / `known_version` / `version_matches` — сверка с таблицей известных
+  секций приложения (`World/Sim`, `Player`, `Actor`, `Inventory`, `Equipment`, `Trade`,
+  `Dialogs`, `Items`, `HUD`, `Weather/Time`, `Lua`, `LuaMeta`, `Preview`, у всех версия 1),
+  `layout=canonical|non-canonical` — действительно ли байты payload на этом смещении
+  принадлежат секции;
+- `payload: N bytes`, `warning: ...` (неизвестная секция, другая версия известной секции,
+  неканонический порядок таблицы — это не ошибка контейнера) и `validation: OK (N section(s),
+  M payload byte(s))` либо `validation: FAILED: <текст ошибки>`.
+
+`--list <saves-dir>` идёт через `SlotManager::list` (битые слоты не ломают листинг, `.part` и
+чужие расширения игнорируются) и печатает `slots: N (valid V, invalid I)` плюс строку на слот:
+`slot: name=… valid=yes size=… level=… tick=… hours=… saved_at_ms=… saved_at_utc=…
+display_name="…" engine_version="…"` либо `… valid=no … error="…"`. Каталог должен
+существовать, иначе — ошибка I/O (код 2).
+
+`--json` — плоский документ с фиксированным порядком полей (тот же стиль ручного писателя и
+то же экранирование строк, что у `gwe-addon`): `ok`, `path`, `size`, `valid`, `error`,
+`header{magic_ok,version,flags,supported_version}`, `crc{stored,stored_hex,computed,computed_hex,
+match}`, `metadata{…,saved_at_utc,created_at_ms:null}`, `payload_bytes`, `section_count`,
+`sections[{name,version,flags,required,length,offset,known,known_version,version_matches,layout}]`,
+`warnings[]`, `validation{ok,errors[],warnings[]}`; для `--list` — `ok`, `dir`, `count`, `valid`,
+`invalid`, `slots[{slot,path,size,valid,error,metadata}]`.
+
+Коды возврата: `0` — файл валиден (или все слоты в `--list` валидны); `1` — ошибка
+разбора/CRC (или в `--list` есть хотя бы один битый слот); `2` — ошибка аргументов или I/O
+(нет файла, путь — каталог, нет каталога для `--list`, неизвестный флаг).
+
+Тесты: `crates/gwe-tools/tests/gwe_save_info.rs` — 8 интеграционных (текстовый отчёт;
+JSON-снимок и детерминизм; предупреждения о неизвестной секции и версии; битый CRC → код 1;
+усечённый заголовок, мусор и 2-байтный файл → код 1; отсутствующий файл и каталог → код 2;
+usage и `--help`; `--list` с валидным и битым слотами) плюс 3 unit-теста в самом бинаре
+(разбор аргументов, UTC-формат, таблица известных секций). Прогон:
+
+```bash
+cargo test --offline -p gwe-tools -p gwe-save
+```
+
+Объём: `main.rs` 199, `report.rs` 407, `render.rs` 194, `json.rs` 204, тесты 384 строки (все
+файлы ≤ 600 строк). Зависимость `gwe-save` добавлена в `crates/gwe-tools/Cargo.toml` путём
+`path = "../gwe-save"`, новых внешних крейтов нет.

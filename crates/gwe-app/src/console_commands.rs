@@ -148,7 +148,7 @@ pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
     ("stats", "stats â€” frame / pass timing report"),
     ("profile", "profile on|off|metrics â€” profiler control"),
     ("cam", "cam x y z yaw pitch â€” camera override"),
-    ("weather", "weather <name> â€” load a weather preset"),
+    ("weather", "weather <name> â€” load a weather preset (`dynamic ...` / `visual ...` tune the integration)"),
     ("time", "time <hour> â€” set the time of day"),
     ("clouds", "clouds ... â€” cloud layer settings"),
     ("water", "water ... â€” water settings"),

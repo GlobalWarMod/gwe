@@ -16,6 +16,7 @@
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
 //! | 6 | `Combat` | real-combat state (`--combat`, wave 12) |
 //! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
+//! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
 //! `Goal`, `Agent`), the physics character id and full
@@ -909,7 +910,8 @@ impl WorldSim {
             .encode_combat_section()
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
         let logic = self.encode_logic_section();
-        let sections: [(u32, &[u8]); 7] = [
+        let shots_section = self.encode_shots_section();
+        let mut sections: Vec<(u32, &[u8])> = vec![
             (SECTION_SIM, &sim),
             (SECTION_COUNTERS, &counters),
             (SECTION_NAV, &nav),
@@ -918,6 +920,11 @@ impl WorldSim {
             (combat::SECTION_COMBAT, &combat),
             (SECTION_LOGIC, &logic),
         ];
+        // Optional `Shots` section: written only once the shot manager was used,
+        // so worlds without shot commands keep the 7-section snapshot.
+        if let Some(data) = shots_section.as_ref() {
+            sections.push((shots::SECTION_SHOTS, data));
+        }
         container::encode_container(&header, &sections)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
     }
@@ -1525,6 +1532,7 @@ impl WorldSim {
             if !(SECTION_SIM..=SECTION_LUA).contains(id)
                 && *id != combat::SECTION_COMBAT
                 && *id != SECTION_LOGIC
+                && *id != shots::SECTION_SHOTS
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -1671,6 +1679,8 @@ impl WorldSim {
         // ---- apply: real-combat state (optional `Combat` section, wave 12) ----
         // After the counters: the combat counters live in that section, not in `Counters`.
         self.restore_combat_section(parsed.section(combat::SECTION_COMBAT))?;
+        // Optional `Shots` section (shot/bullet manager): absent in old snapshots.
+        self.restore_shots_section(parsed.section(shots::SECTION_SHOTS))?;
         self.nav_budget = nav.nav_budget as usize;
         self.nav_budget_us = nav.nav_budget_us;
         self.nav_floor_tolerance = nav.nav_floor_tolerance;

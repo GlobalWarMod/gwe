@@ -10,3 +10,4 @@ gwe-audio = { path = "../gwe-audio" }
 gwe-audio-cpal = { path = "../gwe-audio-cpal" }
 gwe-profiler = { path = "../gwe-profiler" }
 log = "0.4"
+gwe-registry = { path = "../gwe-registry" }

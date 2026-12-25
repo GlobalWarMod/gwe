@@ -36,6 +36,8 @@ bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "m
 
 # Wave 23A: the simulation core and the shared network session (dedicated server).
 gwe-sim = { path = "../gwe-sim" }
+# Wave 44E: GWESAVE container + slot manager for the dedicated server saves.
+gwe-save = { path = "../gwe-save" }
 gwe-net = { path = "../gwe-net" }
 gwe-net-session = { path = "../gwe-net-session" }
 gwe-render = { path = "../gwe-render" }

@@ -646,19 +646,19 @@ max 255 (ядро болта); diff 9.30 LSB mean, max 233, >8 LSB 47.4 %, >16 L
 файл погоды читается целиком (24 секции `_00.._23`), `Weather::lerp` линейно интерполирует
 числовые ключи (цвета, плотности, ветер, `sun_dir`/`wind_direction` по кратчайшей дуге,
 `bolt_period`/`bolt_duration`, `water_intensity`), а текстуры/секция/`flares` следуют
-ближнему часу (`t < 0.5` — нижний). В каждом кадре `hour = (time / seconds_per_day * 24) mod 24`
-(0 — часы заморожены на `--weather-hour`); `Renderer::apply_weather_cycle` обновляет
-sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_default_clear`,
-`--weather-cycle 60`): `--fixed-time 30` (12:00) против замороженного часа 12 при том же
-времени — 1:1 (0.0000 LSB, одинаковый размер PNG); `--fixed-time 5` (02:00) против
-`--weather-hour 2` — 3.36 LSB mean (расходится только кубокарта неба: при цикле остаётся
-стартовая `sky_*_cube`, на лету она не перегружается); 02:00 против 12:00 — 57.93 LSB mean
-(цикл реально меняет кадр); повторный прогон 08:30 — 0.0000 LSB. Ограничения цикла: профиль
-облаков и кубокарта неба фиксируются на стартовом часе; переходы
-`environment.ltx`/`dynamic_weather_sections.ltx` (5–15 с blend) — модель разобрана в §6.6, но в
-рендер/приложение ещё не подключена; высотный туман, мокрые поверхности и
-2-й слой дождя с порывами — рендер-ядро готово в §6.5.1 (без app-обвязки);
-`env_ambient.particles`, брызги — не сделаны.
+В каждом кадре `hour = (time / seconds_per_day * 24) mod 24` (0 — часы заморожены на
+`--weather-hour`); `Renderer::apply_weather_cycle` обновляет sky/rain/fog/water_intensity
+и пишет env-uniform. Замеры ядра (`weather_default_clear`, `--weather-cycle 60`):
+`--fixed-time 30` (12:00) против замороженного часа 12 — 1:1 (0.0000 LSB, одинаковый
+размер PNG); `--fixed-time 5` (02:00) против `--weather-hour 2` — 3.36 LSB mean (тогда
+оставалась стартовая кубокарта неба); 02:00 против 12:00 — 57.93 LSB mean; повторный
+прогон 08:30 — 0.0000 LSB. С волной 25 (`weather_app.rs::frame_cycle`) при смене часа
+runtime подгружает кубокарту неба/облака (кэш декодированных DDS, GPU-загрузка только
+при смене имени текстуры) и пересчитывает профиль облаков — троттлинг по границе часа;
+sky/rain/fog/fx по-прежнему сэмплирует рендерер каждый кадр. Ограничения: высотный
+туман/мокрые поверхности/2-й слой дождя (§6.5.1) и dynamic-переходы (§6.6) подключены
+через cvars/CLI (`r_weather_visual`, `r_weather_dynamic`); `env_ambient.particles` и
+брызги не сделаны.
 
 **Флаги/API**: `--weather-fx low|high` (`r_weather_fx`), `--lightning`/`--no-lightning`
 (`r_lightning`), `--flares`/`--no-flares` (`r_flares`), `--weather-cycle S` (флаг без cvar'а);
@@ -677,7 +677,7 @@ sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_d
 `env.wgsl`, `world.wgsl`, `world_gbuffer.wgsl`, `lighting.wgsl`, `sky.wgsl`,
 `scene.wgsl`, `skinned*.wgsl`, `details.wgsl`). **Дефолт — всё выключено**
 (`WeatherVisualSettings::default()`), кадр бит-в-бит прежний; подключение в
-`gwe-app` (cvars/CLI/консоль) — фаза интеграции.
+`gwe-app` (cvars/CLI/консоль) — волна 25, см. ниже и §6.6.
 
 **API (`gwe-render`).**
 * `WeatherVisualSettings { fog: HeightFogSettings, wetness, rain_layers,
@@ -781,14 +781,23 @@ mean **0.100 LSB**, >8 LSB 0.00 %. Wetness 1.0 на мире со specular 0.35/
 `D:\Games\GlobalWarRust\gamedata\shaders\gwe\` (SHA-256 совпадают, список
 неизменен, новых файлов нет).
 
-**Отложено (фаза интеграции):** подключение в `gwe-app` (cvars/CLI вида
-`--weather-visual`, `--fog-height`, `--wet`, `--rain-layers`, `--gust…`; вывод
-`wetness` из `rain_density`/погоды, `density/falloff` — из `fog_density`/
-`fog_distance`, `far_plane` уже в `Weather`), консоль (`docs/console.md`) и
-`docs/changelog.md`; `env_ambient.particles` / `fog_stormy`-клочья; брызги;
-высотный туман в воде/`rain.wgsl`; снег; Lua API/сейвы.
+**Интеграция (волна 25):** подключено в `gwe-app` (`crates/gwe-app/src/weather_app*.rs`,
+`cvars_app`, `cvars_runtime`, `console_host`): cvar'ы `r_weather_visual` (мастер),
+`r_weather_fog`, `r_weather_fog_density` (0 = авто из `fog_density/fog_distance`),
+`r_weather_fog_falloff` (0.12), `r_weather_fog_base` (0), `r_weather_fog_top` (300),
+`r_weather_wet` (-1 = авто из `rain_density`, 0..1 явно), `r_weather_rain_layers` (1|2),
+`r_weather_gust`, `r_weather_gust_period` (4 с); CLI `--weather-visual`/`--no-weather-visual`,
+`--weather-fog`/`--no-weather-fog`, `--weather-fog-density/-falloff/-base/-top`,
+`--weather-wet`, `--weather-rain-layers`, `--weather-gust`, `--weather-gust-period`;
+консоль `weather visual ...`. Цвет тумана выводится из горизонта текущей погоды
+(`fog_color*1.15+0.04`), `far_plane` — из `Weather::far_plane`; настройки применяются
+через `Renderer::set_weather_visual` только при изменении (сравнение `PartialEq`), мастер
+выкл возвращает `WeatherVisualSettings::default()` (бит-в-бит прежний кадр). Работает с
+`--weather weather_default_clear|rain|groza`, `--weather-cycle` и dynamic-режимом (§6.6).
+**Осталось:** `env_ambient.particles` / `fog_stormy`-клочья; брызги/капли на земле;
+высотный туман в воде/`rain.wgsl`; снег; Lua API (`gwe.weather.*`).
 
-### 6.6 Динамические переходы погоды (модель, не подключена)
+### 6.6 Динамические переходы погоды (ядро и интеграция)
 
 Отдельный модуль `crates/gwe-render/src/weather_dynamic.rs` (план 38 §2): разбор реальных
 `weathers/dynamic_weather_sections.ltx` (384 секции `dw_<from>_<to>_<N>` = 4×4×24: классы
@@ -800,9 +809,79 @@ mean **0.100 LSB**, >8 LSB 0.00 %. Wetness 1.0 на мире со specular 0.35/
 10 с (0.5..=120) через smoothstep (`blend_factor`) и `Weather::lerp` (`blend_weather`);
 состояние PRNG — один `u64` (`rng_state()/set_rng_state`), `update(dt)` без аллокаций.
 11 unit-тестов (реальные файлы, детерминизм по seed, непрерывность бленда, fallback слота).
-**Не подключено**: вызов `update(dt)` и применение `sample()` к env/sky/fog/rain в
-`Renderer`/приложении, флаг/cvar/консоль, сохранение состояния в сейвы, документация
-`docs/console.md` — фаза интеграции.
+**Подключено (волна 25, `crates/gwe-app/src/weather_app*.rs`)**: `r_weather_dynamic`
+(`--weather-dynamic [seed]`, по умолчанию выкл) в окне и `--headless`:
+`DynamicWeather::update(dt)` на времени симуляции (headless — фиксированный шаг 1/60 с
+на кадр; окно — реальный dt кадра ≤0.25 с; `--fixed-time`/`r_fixed_time` замораживают
+только часы анимации рендерера, не расписание погоды — поэтому
+`--headless --fixed-time 0 --weather-dynamic N --frames K` бит-в-бит воспроизводим),
+выборка текущего/целевого класса из `weather_default_<class>.ltx` на активном
+часе и бленд `Weather::lerp` (allocation-free `blend_weather_into`, бит-в-бит равен
+`Weather::lerp`); применение к `Renderer` — `set_sky`/`set_rain`/`set_environment`/
+`set_water_intensity` (каждый кадр бленда), `set_weather_fx` (ключи `bolt_period`/
+`bolt_duration`/`far_plane`/`flares` — при смене класса/часа, flare-секция кэшируется),
+`set_clouds` (профиль — при смене класса/часа), `set_sky_textures` (куб/облака — при
+смене имени текстуры, DDS декодируется один раз и кэшируется, GPU-загрузка только на
+смену). Seed/выдержка/бленд — cvar'ы `r_weather_dynamic_seed`/`_hold`/`_blend`
+(SplitMix64; `--weather-dynamic [seed]`, `--weather-dynamic-hold/blend`); состояние
+машины (`DynamicWeatherState`) сериализуется в `r_weather_dynamic_state` (не в архив,
+синхронизируется ≤1 раз в секунду симуляции и на каждом переходе) и сохраняется в
+секции `Weather/Time` (старые сейвы без новых записей грузятся, новые поля — дефолты).
+Детерминизм: одинаковый seed + последовательность `dt` даёт одинаковое состояние;
+`--headless --weather-dynamic 7 --frames N` воспроизводим. При включённом dynamic
+внутренний часовой цикл рендерера отключается (runtime сам сэмплирует час из
+`--weather-cycle`, если задан). Дефолт (всё выключено) — 3 булевы проверки в кадре,
+без файловых операций, аллокаций и обращений к GPU (кадр бит-в-бит прежний).
+Машина получила `state()`/`restore_state()` (`DynamicWeatherState` с seed; seed
+проверяется при восстановлении).
+
+**Замеры и приёмка волны 25** (release, factory, RTX 5070/Vulkan; окно 1920×1080 из
+архива `appdata/gwe_settings.ltx`):
+* **Паритет дефолта (0.000 LSB)**: `--headless --fixed-time 0 --frames 3` два прогона —
+  mean 0.000 LSB, max 0 (0% пикселей); `--weather weather_default_rain` + включенные
+  `--weather-fog --weather-fog-density 0.02 --weather-rain-layers 2 --weather-gust 0.5`
+  без мастера `--weather-visual` против простого `--weather weather_default_rain` —
+  mean 0.000 LSB, max 0; `--weather-cycle 60 --fixed-time 5` (час 2.0) против
+  `--weather-hour 2` и `--weather-cycle 60 --fixed-time 30` (час 12.0) против
+  `--weather-hour 12` — 0.000 LSB (кубокарта/профиль облаков на границе часа
+  перезагружаются и совпадают со статичным часом; в логе `sky textures reloaded`).
+* **Визуалы v2 включены** (против базы без `--weather-visual`, `--fixed-time 0`):
+  `clear` + `--weather-fog --weather-fog-density 0.02` — mean 9.92 LSB, max 146,
+  >2 LSB 73.85%, >8 LSB 29.94%; `rain` + `--weather-visual --weather-fog` (авто
+  плотность/влажность) — mean 6.26 LSB, max 106, >2 LSB 71.75%; `rain` +
+  `--weather-fog-density 0.02 --weather-rain-layers 2 --weather-gust 0.5` — mean
+  5.80 LSB, max 96, >2 LSB 74.27%; `groza` + fog 0.02/layers 2 — mean 6.41 LSB,
+  max 108, >2 LSB 76.81%. (Изменения — высотный туман поверх старого, мокрые
+  поверхности, дальний слой дождя.)
+* **Dynamic-погода**: `--weather-dynamic 7 --weather-dynamic-hold 1
+  --weather-dynamic-blend 0.5 --fixed-time 0 --frames 195` (3.25 s, середина
+  бленда `clear -> groza`, переход начат на 3.0 s, 16 применённых сэмплов) против
+  повтора — **mean 0.000 LSB, max 0** (детерминизм); `--frames 330` (2 перехода:
+  `clear -> groza -> pasmurno`, 63 сэмпла, 2 перезагрузки текстур, 2 смены профиля
+  облаков) повтор — 0.000 LSB; середина бленда против статичного `clear` (тот же
+  кадр) — mean 6.11 LSB, max 65, >2 LSB 74.63%; dynamic + `--weather-visual
+  --weather-fog --weather-fog-density 0.01` против dynamic — mean 7.73 LSB, max 109.
+* **Сейв/лоад**: сейв на кадре 195 с dynamic (16 сэмплов) пишет `Weather/Time` с
+  `r_weather_dynamic*` и `r_weather_dynamic_state`; `--load` в новом процессе —
+  `weather dynamic: restored state 'clear' -> 'groza' (transition true, 3.3 s,
+  transitions 1)`, далее переход продолжается (`transition 'clear' -> 'groza'`,
+  текстура `sky_13_cube`). Старый payload без новых записей декодируется и грузится с
+  дефолтами (тест `weather_integration_fields_roundtrip_and_old_slots_load`).
+* **Оконный FPS** (`--frames 400 --no-vsync`, 1920×1080, 3 прогона, среднее):
+  дефолт (всё выкл) — 363.2 / 373.4 / 401.1 FPS (среднее 379.2), frame CPU 1.443 ms;
+  dynamic — 333.4 / 348.7 / 361.4 (среднее 347.8; range пересекается с шумом),
+  frame CPU 1.445 ms (+0.002 ms — CPU-стоимость нулевая; разница FPS — профиль
+  облаков/небо грозы в переходе); visual вкл (`rain`, fog 0.02, layers 2, gust 0.5) —
+  294.1 / 281.5 / 268.5 (среднее 281.4), frame CPU 2.078 ms (+0.64 ms — высотный
+  туман во всех шейдерах + мокрые поверхности + 2-й слой дождя; ожидаемая цена
+  включённой фичи, дефолт не затронут).
+* **Тесты**: `gwe-app` 241 passed / 2 ignored (в т.ч. 7 `weather_app_tests`: бит-в-бит
+  `blend_weather_into` == `Weather::lerp` и `day_at_into` == `WeatherDay::at` по всем
+  полям/битам, классы файлов, визуалы/дефолт, cvar-снапшот, детерминизм+state
+  roundtrip, sample класса; `wave25_weather_integration_flags_and_cvars_parse`;
+  `weather_integration_fields_roundtrip_and_old_slots_load`); `gwe-render`
+  `weather_dynamic` 11 passed. Модули: `weather_app.rs` 485, `weather_app_math.rs`
+  398, `weather_app_ops.rs` 675, `weather_app_tests.rs` 456 строк (≤800).
 
 ## 7. Флаги рендера CLI (`gwe-app/src/main.rs`)
 
@@ -843,6 +922,11 @@ mean **0.100 LSB**, >8 LSB 0.00 %. Wetness 1.0 на мире со specular 0.35/
 | `--weather-hour HH` | час секции погоды 0..=23 (12) |
 | `--weather-fx low\|high` | погодные эффекты v2 (`r_weather_fx`): `low` (по умолчанию) — выключено (0 стоимости), `high` — молнии (`thunderbolt.ltx` + `bolt_period`/`bolt_duration`), флейры (`flares.ltx`); `--no-lightning`/`--no-flares` отключают по отдельности |
 | `--weather-cycle S` | часовой цикл погоды: пересэмплировать 24 секции `_00.._23` файла погоды раз в S секунд игровых суток (0 = заморожено на `--weather-hour`); `WeatherDay` + линейная интерполяция |
+| `--weather-visual` / `--no-weather-visual` | мастер погодных визуалов v2 (`r_weather_visual`, по умолчанию off = нейтрально, кадр бит-в-бит прежний): высотный туман, мокрые поверхности, 2-й слой дождя, порывы |
+| `--weather-fog` / `--no-weather-fog`, `--weather-fog-density F` (0..1, 0 = авто из `fog_density/fog_distance`), `--weather-fog-falloff F` (0..10), `--weather-fog-base M`, `--weather-fog-top M` | аналитический высотный туман (`r_weather_fog*`), заменяет прежний экспоненциальный туман при включении |
+| `--weather-wet F` (-1 = авто из `rain_density`, 0..1 явно), `--weather-rain-layers N` (1\|2), `--weather-gust F` (0..1), `--weather-gust-period S` (0.5..60) | мокрые поверхности/2-й слой дождя/порывы (`r_weather_wet`, `r_weather_rain_layers`, `r_weather_gust*`) |
+| `--weather-dynamic [seed]`, `--no-weather-dynamic`, `--weather-dynamic off` | динамическая смена погоды (`r_weather_dynamic`, по умолчанию off): выдержка 240 с / бленд 10 с между классами clear\|pasmurno\|rain\|groza по графу `weather_dynamic_graphs.ltx`, детерминированный SplitMix64 от seed (по умолчанию 1) |
+| `--weather-dynamic-seed N` (0..2147483647), `--weather-dynamic-hold S` (1..3600), `--weather-dynamic-blend S` (0.5..120) | параметры dynamic-погоды (`r_weather_dynamic_seed/_hold/_blend`); состояние машины хранится в `r_weather_dynamic_state` и сейве `Weather/Time` |
 | `--clouds <mode>` | система облаков: `auto` (по погоде, по умолчанию), `off` (нет облаков, нулевая цена), `legacy` (прежний 2-слойный `sky_oblaka`), `cirrus\|altocumulus\|cumulus\|stratus\|nimbus\|storm` (фиксированный профиль), `rts` (редкие высокие перистые без теней), `cinematic` (максимум слоёв/октав, медленнее) |
 | `--no-clouds` / `--clouds` | синоним `--clouds off` / включить облака (голый `--clouds` без значения — прежний тумблер) |
 | `--cloud-density F`, `--cloud-opacity F` | множители покрытия и непрозрачности облаков (1.0) |

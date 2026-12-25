@@ -1401,12 +1401,16 @@ dependencies = [
 [[package]]
 name = "gwe-classes"
 version = "0.1.0"
+dependencies = [
+ "gwe-registry",
+]
 
 [[package]]
 name = "gwe-configs"
 version = "0.1.0"
 dependencies = [
  "gwe-assets",
+ "gwe-registry",
 ]
 
 [[package]]
@@ -1419,6 +1423,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "glam 0.34.4",
+ "gwe-registry",
  "log",
 ]
 
@@ -1426,6 +1431,7 @@ dependencies = [
 name = "gwe-dialogs"
 version = "0.1.0"
 dependencies = [
+ "gwe-registry",
  "quick-xml",
 ]
 
@@ -1457,6 +1463,7 @@ dependencies = [
  "gwe-physics-rapier",
  "gwe-profiler",
  "gwe-render",
+ "gwe-save",
  "gwe-script",
  "gwe-sim",
  "gwe-world",
@@ -1470,6 +1477,7 @@ name = "gwe-input"
 version = "0.1.0"
 dependencies = [
  "gwe-platform",
+ "gwe-registry",
 ]
 
 [[package]]
@@ -1480,6 +1488,7 @@ dependencies = [
  "gwe-assets",
  "gwe-configs",
  "gwe-profiler",
+ "gwe-registry",
  "log",
 ]
 
@@ -1544,6 +1553,7 @@ dependencies = [
  "gwe-platform",
  "gwe-profiler",
  "gwe-render",
+ "gwe-save",
  "gwe-sim",
  "gwe-world",
  "log",
@@ -1695,6 +1705,7 @@ dependencies = [
  "gwe-audio",
  "gwe-audio-cpal",
  "gwe-profiler",
+ "gwe-registry",
  "log",
 ]
 
@@ -1705,6 +1716,7 @@ dependencies = [
  "gwe-addon",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-save",
  "png",
 ]
 
@@ -1712,6 +1724,7 @@ dependencies = [
 name = "gwe-ui"
 version = "0.1.0"
 dependencies = [
+ "gwe-registry",
  "parley",
  "swash",
  "taffy",

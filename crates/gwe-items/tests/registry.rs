@@ -1,0 +1,310 @@
+//! Registry tests for `gwe-items` (plan 45 §4.3, API-2a): synthetic item root
+//! plus the real `D:\Games\GlobalWarRust` root when present.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use gwe_items::entry_registry::BUILTIN_PROVIDER;
+use gwe_items::{ItemDef, ItemKind, ItemRegistries, ItemRegistry, WeaponStats};
+use gwe_registry::{
+    AddonId, ConflictPolicy, Ctx, Owner, PatchLayer, PatchOp, PatchTarget, RegistryError,
+    RegistryHub, RegisterOutcome, Scope, Value,
+};
+
+const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+struct TempRoot {
+    root: PathBuf,
+}
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "gwe-items-registry-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn addon() -> AddonId {
+    AddonId::parse("test_addon").unwrap()
+}
+
+fn fixture_registry() -> (TempRoot, ItemRegistry) {
+    let tree = TempRoot::new("synthetic");
+    tree.write(
+        "gamedata/configs/system.ltx",
+        "[wpn_sys]\n\
+         inv_name = st_wpn_sys\n\
+         class = WP_TEST\n\
+         inv_weight = 2.0\n\
+         cost = 100\n",
+    );
+    tree.write(
+        "gamedata/configs/weapons/w_test.ltx",
+        "[wpn_ak_test]\n\
+         inv_name = st_wpn_ak_test\n\
+         class = WP_AK_TEST\n\
+         inv_weight = 3.5\n\
+         cost = 1500\n\
+         hit_power = 2.0\n\
+         rpm = 600\n\
+         fire_modes = 1, -1\n\
+         ammo_class = ammo_9x18_fmj, ammo_9x18_pmm\n\
+         ammo_mag_size = 30\n",
+    );
+    tree.write(
+        "gamedata/configs/misc/items/items.ltx",
+        "[medkit_test]\n\
+         inv_name = st_medkit_test\n\
+         class = II_MEDKIT\n\
+         inv_weight = 0.4\n\
+         cost = 50\n",
+    );
+    tree.write(
+        "gamedata/configs/misc/outfit/outfit.ltx",
+        "[outfit_test]\n\
+         inv_name = st_outfit_test\n\
+         class = EQU_TEST\n\
+         inv_weight = 5.0\n\
+         cost = 500\n\
+         additional_inventory_weight = 10\n",
+    );
+    let reg = ItemRegistry::load(&tree.root);
+    assert!(reg.warnings().is_empty(), "{:?}", reg.warnings());
+    (tree, reg)
+}
+
+#[test]
+fn builtins_match_the_item_registry_counts_and_order() {
+    let (_tree, items) = fixture_registry();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items.stats().weapons, 2);
+    let reg = ItemRegistries::from_items(&items);
+    assert_eq!(reg.len(), items.len());
+    assert_eq!(reg.len(), 4);
+    assert_eq!(reg.weapon_count(), items.stats().weapons);
+    assert_eq!(reg.weapon_count(), 2);
+    // Lookup by id (case-insensitive) and registration order equals load order.
+    let ak = reg.lookup("wpn_ak_test").expect("wpn_ak_test");
+    assert_eq!(ak.kind, ItemKind::Weapon);
+    assert_eq!(ak.cost, 1500);
+    assert_eq!(reg.lookup("WPN_AK_TEST").map(|d| d.section.as_str()), Some("wpn_ak_test"));
+    assert_eq!(reg.lookup("medkit_test").unwrap().kind, ItemKind::Item);
+    assert_eq!(reg.lookup("outfit_test").unwrap().kind, ItemKind::Outfit);
+    assert!(reg.lookup("nope").is_none());
+    let order: Vec<&str> = reg.items().iter().map(|(k, _)| k.as_str()).collect();
+    let expected: Vec<String> = items
+        .defs()
+        .iter()
+        .map(|d| d.section.to_ascii_lowercase())
+        .collect();
+    assert_eq!(order, expected);
+    // Weapon record.
+    let weapon = reg.weapon("wpn_ak_test").expect("ak weapon stats");
+    assert_eq!(weapon.mag_size, Some(30));
+    assert_eq!(weapon.fire_modes, vec![1, -1]);
+    assert_eq!(weapon.ammo_class.len(), 2);
+    assert!(reg.weapon("medkit_test").is_none());
+    // Builtin owner, no conflicts.
+    assert_eq!(reg.owner_of("wpn_ak_test"), Some(&Owner::builtin(BUILTIN_PROVIDER)));
+    assert!(reg.items().conflicts().is_empty());
+    assert!(reg.weapons().conflicts().is_empty());
+}
+
+#[test]
+fn real_root_registry_matches_the_item_registry_when_present() {
+    if !Path::new(REAL_ROOT).join("gamedata/configs").is_dir() {
+        eprintln!("skip: no real root {REAL_ROOT}");
+        return;
+    }
+    let items = ItemRegistry::load(Path::new(REAL_ROOT));
+    let reg = ItemRegistries::from_items(&items);
+    assert_eq!(reg.len(), items.len());
+    assert_eq!(reg.weapon_count(), items.stats().weapons);
+    assert!(reg.len() > 0, "real root has item definitions");
+    assert!(reg.weapon_count() > 0, "real root has weapons");
+    for def in items.defs() {
+        let found = reg.lookup(&def.section).expect("every def registered");
+        assert_eq!(found.section, def.section);
+    }
+}
+
+#[test]
+fn addon_item_added_overridden_and_removed_via_scope() {
+    let (_tree, items) = fixture_registry();
+    let mut reg = ItemRegistries::from_items(&items);
+    let before = reg.len();
+    let mut ctx = Ctx::addon(addon());
+    let def = ItemDef {
+        section: "my_mod_artefact".into(),
+        name_id: "st_my_mod_artefact".into(),
+        weight: 0.5,
+        cost: 2500,
+        visual: Some("artefact\\mod".into()),
+        kind: ItemKind::Item,
+        class: "ARTEFACT".into(),
+        weapon: None,
+        outfit: None,
+    };
+    assert_eq!(
+        reg.register_item(def, &mut ctx).unwrap(),
+        RegisterOutcome::Inserted
+    );
+    assert_eq!(reg.len(), before + 1);
+    assert_eq!(reg.lookup("my_mod_artefact").unwrap().cost, 2500);
+    // Addon weapon.
+    let stats = WeaponStats {
+        hit_power: Some(1.5),
+        rpm: Some(300.0),
+        fire_modes: vec![1],
+        ammo_class: vec!["ammo_mod".into()],
+        mag_size: Some(10),
+    };
+    assert_eq!(
+        reg.register_weapon("wpn_mod", stats, &mut ctx).unwrap(),
+        RegisterOutcome::Inserted
+    );
+    assert_eq!(reg.weapon_count(), 3);
+    // Scope cleanup removes the addon item + weapon; builtins stay.
+    let scope = Scope::new(Owner::addon(addon()));
+    assert_eq!(reg.remove_owner(scope.owner()), (1, 1));
+    assert_eq!(reg.len(), before);
+    assert_eq!(reg.weapon_count(), 2);
+    assert!(reg.lookup("my_mod_artefact").is_none());
+    assert!(reg.lookup("medkit_test").is_some());
+    // Foreign override of a builtin item: replaced + conflict recorded
+    // (gwe-registry transfers the entry to the incoming owner).
+    let mut copy = reg.lookup("medkit_test").unwrap().clone();
+    copy.cost = 99;
+    assert_eq!(
+        reg.register_item(copy.clone(), &mut ctx).unwrap(),
+        RegisterOutcome::ReplacedConflict
+    );
+    assert_eq!(reg.lookup("medkit_test").unwrap().cost, 99);
+    assert_eq!(reg.items().conflicts().len(), 1);
+    assert_eq!(reg.owner_of("medkit_test"), Some(&Owner::addon(addon())));
+    assert_eq!(
+        reg.register_item(copy, &mut ctx).unwrap(),
+        RegisterOutcome::ReplacedSameOwner
+    );
+    assert_eq!(reg.items().conflicts().len(), 1);
+    // Deny policy rejects foreign duplicates.
+    let mut deny = ItemRegistries::from_items(&items);
+    deny.items_mut().set_policy(ConflictPolicy::Deny);
+    let mut copy = deny.lookup("medkit_test").unwrap().clone();
+    copy.cost = 1;
+    let err = deny
+        .register_item(copy, &mut Ctx::addon(AddonId::parse("other").unwrap()))
+        .unwrap_err();
+    assert!(matches!(err, RegistryError::Duplicate { .. }), "{err}");
+}
+
+#[test]
+fn patch_layer_applies_and_rolls_back_item_and_weapon_records() {
+    let (_tree, items) = fixture_registry();
+    let reg = ItemRegistries::from_items(&items);
+    let mut value = gwe_items::item_value(reg.lookup("wpn_ak_test").unwrap());
+    assert_eq!(value.get("cost").and_then(Value::as_i64), Some(1500));
+    let mut layer = PatchLayer::new();
+    let mut ctx = Ctx::addon(addon());
+    layer.push_with_ctx(
+        PatchTarget::field("items", "wpn_ak_test", "cost"),
+        PatchOp::Set(Value::Int(2000)),
+        &mut ctx,
+    );
+    layer.push_with_ctx(
+        PatchTarget::field("items", "wpn_ak_test", "weight"),
+        PatchOp::Set(Value::Float(4.0)),
+        &mut ctx,
+    );
+    let report = layer
+        .apply_record("items", "wpn_ak_test", &mut value, &|_| true)
+        .unwrap();
+    assert_eq!(report.applied, 2);
+    assert_eq!(value.get("cost").and_then(Value::as_i64), Some(2000));
+    assert_eq!(value.get("weight").and_then(Value::as_f64), Some(4.0));
+    let before = value.clone();
+    let mut bad = PatchLayer::new();
+    bad.push_with_ctx(
+        PatchTarget::field("items", "wpn_ak_test", "cost"),
+        PatchOp::Set(Value::Int(1)),
+        &mut ctx,
+    );
+    bad.push_with_ctx(
+        PatchTarget::field("items", "wpn_ak_test", "cost"),
+        PatchOp::Append(Value::Int(1)),
+        &mut ctx,
+    );
+    assert!(bad
+        .apply_record("items", "wpn_ak_test", &mut value, &|_| true)
+        .is_err());
+    assert_eq!(value, before, "rollback");
+    // Weapon record: append an ammo class, then roll back a failing batch.
+    let mut weapon = gwe_items::weapon_value(reg.weapon("wpn_ak_test").unwrap());
+    let mut wlayer = PatchLayer::new();
+    wlayer.push_with_ctx(
+        PatchTarget::field("weapons", "wpn_ak_test", "ammo_class"),
+        PatchOp::Append(Value::Str("ammo_mod".into())),
+        &mut ctx,
+    );
+    let report = wlayer
+        .apply_record("weapons", "wpn_ak_test", &mut weapon, &|_| true)
+        .unwrap();
+    assert_eq!(report.applied, 1);
+    assert_eq!(
+        weapon.get("ammo_class").and_then(Value::as_list).map(Vec::len),
+        Some(3)
+    );
+    let before = weapon.clone();
+    let mut wbad = PatchLayer::new();
+    wbad.push_with_ctx(
+        PatchTarget::field("weapons", "wpn_ak_test", "rpm"),
+        PatchOp::Set(Value::Float(900.0)),
+        &mut ctx,
+    );
+    wbad.push_with_ctx(
+        PatchTarget::field("weapons", "wpn_ak_test", "rpm"),
+        PatchOp::Append(Value::Int(1)),
+        &mut ctx,
+    );
+    assert!(wbad
+        .apply_record("weapons", "wpn_ak_test", &mut weapon, &|_| true)
+        .is_err());
+    assert_eq!(weapon, before, "rollback");
+}
+
+#[test]
+fn item_registries_are_send_sync_and_fit_the_hub() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ItemRegistries>();
+    let (_tree, items) = fixture_registry();
+    let hub = RegistryHub::new();
+    let handle = ItemRegistries::from_items(&items).into_hub(&hub).unwrap();
+    assert_eq!(handle.name(), "gwe-items.registries");
+    assert_eq!(handle.read().len(), 4);
+    assert!(hub.contains::<ItemRegistries>());
+}

@@ -533,3 +533,94 @@ fn console_saves_lists_previews_and_deletes_slots() {
     assert!(console_saves(&store, &[]).unwrap().contains("saves: 0 slot(s)"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn weather_integration_fields_roundtrip_and_old_slots_load() {
+    // Old-slot payload written before the weather integration: only the
+    // original entries, decoded without errors and leaving the added cvars
+    // at their neutral defaults.
+    let mut w = Writer::new();
+    w.u32(2);
+    w.str("r_weather");
+    w.str("weather_default_clear");
+    w.str("r_weather_hour");
+    w.str("7");
+    let pairs = decode_weather(&w.into_vec()).expect("old payload decodes");
+    assert_eq!(pairs.len(), 2);
+    let cvars = cvars_app::new_registry();
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        for (name, value) in &pairs {
+            reg.set(name, value).expect("apply old entry");
+        }
+    }
+    {
+        let reg = cvars_app::lock(&cvars);
+        assert_eq!(reg.get("r_weather"), Some("weather_default_clear"));
+        assert_eq!(reg.get_i32("r_weather_hour"), Some(7));
+        assert_eq!(reg.get_bool("r_weather_visual"), Some(false));
+        assert_eq!(reg.get_bool("r_weather_dynamic"), Some(false));
+        assert_eq!(reg.get_i32("r_weather_dynamic_seed"), Some(1));
+        assert_eq!(reg.get_f32("r_weather_dynamic_hold"), Some(240.0));
+        assert_eq!(reg.get_f32("r_weather_dynamic_blend"), Some(10.0));
+        assert_eq!(reg.get("r_weather_dynamic_state"), Some(""));
+    }
+    // New save section carries the added visual / dynamic cvars and the
+    // serialized dynamic machine state.
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        reg.set("r_weather_visual", "1").expect("visual");
+        reg.set("r_weather_fog", "1").expect("fog");
+        reg.set("r_weather_fog_density", "0.03").expect("density");
+        reg.set("r_weather_rain_layers", "2").expect("layers");
+        reg.set("r_weather_dynamic", "1").expect("dynamic");
+        reg.set("r_weather_dynamic_seed", "42").expect("seed");
+        reg.set("r_weather_dynamic_hold", "30").expect("hold");
+        reg.set("r_weather_dynamic_blend", "4").expect("blend");
+        reg.set(
+            "r_weather_dynamic_state",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42",
+        )
+        .expect("state");
+    }
+    let bytes = encode_weather(&cvars);
+    let decoded = decode_weather(&bytes).expect("decode new payload");
+    let find = |name: &str| {
+        decoded
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(find("r_weather_visual"), Some("1"));
+    assert_eq!(find("r_weather_fog"), Some("1"));
+    assert_eq!(find("r_weather_fog_density"), Some("0.03"));
+    assert_eq!(find("r_weather_rain_layers"), Some("2"));
+    assert_eq!(find("r_weather_dynamic"), Some("1"));
+    assert_eq!(find("r_weather_dynamic_seed"), Some("42"));
+    assert_eq!(find("r_weather_dynamic_hold"), Some("30"));
+    assert_eq!(find("r_weather_dynamic_blend"), Some("4"));
+    assert_eq!(
+        find("r_weather_dynamic_state"),
+        Some("v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42")
+    );
+    // Restore into mutated cvars.
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        reg.set("r_weather_visual", "0").expect("reset visual");
+        reg.set("r_weather_dynamic", "0").expect("reset dynamic");
+        reg.set("r_weather_dynamic_state", "").expect("reset state");
+        reg.set("r_weather_dynamic_seed", "1").expect("reset seed");
+        for (name, value) in &decoded {
+            reg.set(name, value).expect("restore weather entry");
+        }
+    }
+    let reg = cvars_app::lock(&cvars);
+    assert_eq!(reg.get_bool("r_weather_visual"), Some(true));
+    assert_eq!(reg.get_f32("r_weather_fog_density"), Some(0.03));
+    assert_eq!(reg.get_bool("r_weather_dynamic"), Some(true));
+    assert_eq!(reg.get_i32("r_weather_dynamic_seed"), Some(42));
+    assert_eq!(
+        reg.get("r_weather_dynamic_state"),
+        Some("v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42")
+    );
+}

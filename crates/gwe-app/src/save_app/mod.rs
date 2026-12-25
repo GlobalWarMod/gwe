@@ -162,6 +162,23 @@ pub const WEATHER_CVARS: &[&str] = &[
     "r_water",
     "r_water_mode",
     "r_fixed_time",
+    // Weather integration (plan 38 §2 remaining phase): additive entries —
+    // old saves simply lack them and load with the defaults.
+    "r_weather_visual",
+    "r_weather_fog",
+    "r_weather_fog_density",
+    "r_weather_fog_falloff",
+    "r_weather_fog_base",
+    "r_weather_fog_top",
+    "r_weather_wet",
+    "r_weather_rain_layers",
+    "r_weather_gust",
+    "r_weather_gust_period",
+    "r_weather_dynamic",
+    "r_weather_dynamic_seed",
+    "r_weather_dynamic_hold",
+    "r_weather_dynamic_blend",
+    crate::weather_app::DYNAMIC_STATE_CVAR,
 ];
 
 /// Default slot used by quick save / load (`--save` without a name in the

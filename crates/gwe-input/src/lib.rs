@@ -26,7 +26,10 @@ mod action;
 mod binding;
 mod error;
 mod map;
+pub mod registry;
 mod state;
+
+pub use registry::{action_value, ActionDef, ContextDef, InputGroupDef, InputRegistries};
 
 pub use action::{ActionId, Context};
 pub use binding::{

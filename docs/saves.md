@@ -17,7 +17,7 @@ writer/reader, формат чистых таблиц, секция `Lua`) и **
 консольные команды `save <slot>` / `load <slot>` / `saves`, CLI `--save <slot>` /
 `--load <slot>`, вызов Lua-хуков. Подробно — **§10**. **44D** (UI слотов,
 превью-метаданные `Preview`, F5/F9, автосейв) реализован — см. **§11**;
-44E (сеть/ObjectId/dedicated на `GWESAVE`) остаётся на следующий этап.
+**44E** (серверная часть: dedicated-сервер на `GWESAVE` с игроками/предметами/интентами) реализован — см. **§9**.
 
 ## 1. Что есть сейчас
 
@@ -105,8 +105,8 @@ ALife/Lua загрузка — ошибка; секции `Combat` v1 читаю
   торговлю/диалоги/время/погоду), 44B (контейнер `GWESAVE`, слоты, команды `save/load/saves`,
   меню), 44C (Lua-хуки `gwe.save.on_save/on_load` + writer/reader + таблицы), 44D (UI слотов
   и автосейв), 44E (ObjectId/сеть/dedicated `--save/--load`).
-- Dedicated-сервер (волна 23, plans/25-network-mp.md) планирует `--save`/`--load` для
-  серверного снапшота; формат снапшота версионируется (`FORMAT_VERSION`, версии секций).
+- Dedicated-сервер (волна 23, plans/25-network-mp.md) сохраняет игру в слот `GWESAVE` (44E, §9)
+  и читает legacy-снапшоты `GWESNAP` world-only; формат снапшота версионируется (`FORMAT_VERSION`, версии секций).
 - Старые сейвы X-Ray (`.scoc`/`.scop`) не читаются и не пишутся (D10).
 
 ## 6. Ядро сейвов (план 44, этапы 44B + хранилище 44C): `crates/gwe-save`
@@ -388,27 +388,116 @@ r:table() r:remaining() r:eof()`.
   из 2000 записей: ~160 КБ, encode (hook) ~28–34 мс, decode ~24 мс на машине
   разработки (обмен идёт по одной записи через границу Lua→Rust).
 
-## 9. Снапшот выделенного сервера (`gwe-headless --dedicated --save/--load`, волна 23A)
+## 9. Сейвы выделенного сервера (`gwe-headless --dedicated --save/--load`, волна 44E)
 
-`--dedicated` использует существующий `WorldSim`-снапшот `GWESNAP\0` v2 (`gwe-sim/src/sim_snapshot.rs`,
-секции `Sim`/`Counters`/`Nav`/`Alife`/`Lua`/`Combat`/`Logic`), без нового формата и без
-`GWESAVE\0` (44E не подключён):
+`--save <slot>` / `--load <slot>` (аддитивные алиасы `--save-slot` / `--load-slot`) пишут и
+читают полноценный слот **`GWESAVE\0` v1** — `<root>/appdata/saves/<slot>.gwesave`
+(`gwe_save::SlotManager`, атомарная запись `.part` + fsync + rename, имя слота проверяется
+`validate_slot_name`; путь вместо имени слота → ошибка `invalid save slot name ...`).
+Реализация: `crates/gwe-headless/src/dedicated/save.rs` (секции, политика, загрузка, запись),
+`crates/gwe-headless/src/dedicated/server.rs` (`start`/`finish`), кодеки сетевого состояния —
+`crates/gwe-net-session/src/net_app/server_save/{mod.rs,codec.rs}` (`NetSession::encode_players_section`
+/ `encode_items_section` / `encode_intents_section`, `decode_server_sections`,
+`apply_server_sections`; данные `ServerPlayers::save_state`/`restore_state`,
+`ServerAuthority::save_peer_actions`/`restore_state`, `NetSession::save_grace_snapshot` /
+`host_restore_grace_sessions`). Протокол v4 и `PROTOCOL_VERSION` не менялись.
 
-- `--save <file>` — при штатном завершении (`--frames`, Ctrl+C/SIGINT) после остановки
-  сессии, одним куском, без тика между остановкой и записью; в логе `dedicated: snapshot
-  saved path='...' bytes=N tick=T agents=A`.
-- `--load <file>` — до старта прослушивания; проверяются совместимость конфига (уровень,
-  число агентов, hz, флаги ALife/Lua) и целостность (CRC32/границы); ошибки чтения/парсинга
-  — код выхода 2 с понятным сообщением. Тик мира продолжает с сохранённого значения.
-- Round-trip проверен тестом `dedicated_save_and_load_snapshot_roundtrip`: позиции агентов
-  (f32 raw bits) и тик восстанавливаются побитово точно; последующие 3 тика дают
-  `sim_tick = saved + 3`.
+Секции (все версии 1, все с `SECTION_FLAG_REQUIRED`, контейнер сортирует их по имени):
 
-**Не сохраняется:** позиции/состояния подключённых игроков-пиров (`ServerPlayers`),
-инвентари и `taken_by` предметов (`ServerItems`/`ServerAuthority`), счётчики интентов/RPC,
-подключённые клиенты, состояние Lua VM (модуль открывается заново при старте). Периодическое
-сохранение и вызов Lua-хуков `gwe.save.on_save`/`on_load` сервером не выполняются — это
-часть 44E/23C (полноценные серверные сейвы с игроками и предметами).
+| секция | payload |
+|---|---|
+| `Meta` | `kind` = `gwe-dedicated-server`, версия meta (1), имя уровня + 16-байтовый `fingerprint` (та же формула, что в 44A: `[0..8]` = `combined_hash`, `[8..16]` = FNV-1a по имени уровня и трём хешам с солью `GWESAVE level fingerprint v1`), `protocol_version` (4), `sim_tick`, `sim_hz`, `agents`, число серверных тиков, счётчики `players`/`items`, сводка `[server]`-настроек (name, max_clients, reconnect_grace_s, snapshot_hz, interest_radius/hysteresis, send_budget_kbps, near_fraction, far_rate_divisor, idle_rate_divisor, lan_beacon, lan_port, tick_rate), флаги мира (ALife, Lua-модуль, combat), `saved_at_ms`, `engine_version` |
+| `World` | байты детерминированного снапшота `WorldSim` (`GWESNAP\0` v2, `gwe-sim/src/sim_snapshot.rs`, см. §2) |
+| `Players` | `ServerPlayers`: тик симуляции игроков, опциональный хост-игрок, по каждому пиру — `PlayerState` (позиция/скорость/yaw/pitch/grounded/flags, `acked_seq`), `last_accepted_seq`, `last_applied_seq`, `commands_applied`, очередь необработанных `InputCommand` (≤ `MAX_INPUT_QUEUE` = 64, с флагами jump/run/sprint), плюс удерживаемые reconnect-сессии (`token`, `name`, `peer`, `remaining_ms`) |
+| `Items` | `ServerItems`: все предметы (ключ `ITEM_KEY_BASE + spawn_id`, `spawn_id`, `section`, `count`, позиция, `visual_ids`, `taken_by`) и инвентари пиров (секция + количество) |
+| `Intents` | `ServerAuthority`: по каждому пиру `joined`/`alive`/`armed`, `ammo` (≤ `MAX_AMMO` = 30), `reload_until_ms`, `last_fire_ms`, `last_seq`, `tokens` (0..10), `last_token_ms`, плюс база часов сессии `now_ms` |
+
+**Политика секций** (`validate_sections`): известные секции обязательны и должны иметь версию
+payload 1 (`section 'X' has payload version N (supported 1)`); неизвестная секция **без**
+`SECTION_FLAG_REQUIRED` сохраняется (`LoadedSave::unknown`) и записывается обратно при следующем
+`--save` (имя, версия и байты как были); неизвестная **обязательная** секция → отказ
+`unknown required section '...' (written by a newer engine?)`.
+
+**Загрузка** (`load_save`, до старта прослушивания; любая ошибка → сообщение и код выхода 2):
+1. Источник: значение, валидное как имя слота (`validate_slot_name`), читается из
+   `<root>/appdata/saves/<slot>.gwesave` (`SlotManager::load_bytes`, нет файла → `save slot
+   '<slot>' not found ('<path>')`); иначе значение трактуется как путь (относительный — от
+   `--root`).
+2. **Legacy `GWESNAP\0`**: файл по пути, начинающийся с `GWESNAP\0`, грузится **world-only**
+   (`sim.load_snapshot`, совместимость конфига — как в 23A) с логом `dedicated: legacy GWESNAP
+   snapshot loaded path='...' bytes=N tick=T agents=A | world only: players/items/intents are
+   not restored`. Слот, в котором лежит `GWESNAP\0`, отвергается с подсказкой передать путь
+   напрямую (`save slot '...' holds a legacy GWESNAP snapshot, not a GWESAVE container ...`).
+3. `SaveFile::parse` (magic/версия/флаги/CRC32/границы), метаданные контейнера (уровень,
+   `fingerprint`), политика секций, `Meta` (`validate_meta`: уровень, отпечаток, протокол,
+   число агентов, hz/`tick_rate`, ALife, Lua-модуль, combat), декодирование `Players`/`Items`/
+   `Intents` (`NetSession::decode_server_sections` — все лимиты, NaN/∞, дубликаты, домены peer
+   id, `key == ITEM_KEY_BASE + spawn_id`, очередь ≤ 64, `ammo`/`tokens`), сверка счётчиков
+   `Meta` с секциями и тика контейнера с `Meta.sim_tick`.
+4. Только после всех проверок — `sim.load_snapshot(World)` (сверка `sim.tick == meta.sim_tick`),
+   затем после `configure_players`/`configure_items` — `NetSession::apply_server_sections`
+   (валидирует ещё раз, восстанавливает `ServerPlayers`, `ServerAuthority` с пересчётом
+   таймеров `reload_until_ms`/`last_fire_ms`/`last_token_ms` на новые часы сессии, предметы и
+   инвентари, удерживаемые reconnect-сессии). Ошибка на любом шаге прерывает старт — мир и
+   сессия не остаются частично изменёнными.
+
+**Reconnect после загрузки** (правило): сохранённые игроки восстанавливаются в
+`ServerPlayers`/`ServerAuthority` и **удерживаются в reconnect-таблице** (механизм 23C, §14.2
+`docs/net.md`). При `--save` удерживаемые grace-записи сохраняются с остатком окна, а
+присоединённые клиенты с токеном (`ResumeHello`) — с полным окном `[server] reconnect_grace_s`.
+После `--load` остаток урезается до текущего `reconnect_grace_s`; `0` (grace выключен) —
+сохранённые игроки отбрасываются. Клиент с сохранённым токеном в пределах окна **резюмирует**
+сессию: получает восстановленные позицию/патроны/инвентарь и полный базовый ресинк; свежий
+клиент спавнится заново (удерживаемое состояние «паркуется» на свободный высокий peer id, как
+в 23C). Сохранённые игроки без токена (старые v4-клиенты, не запрашивавшие resume) при загрузке
+отбрасываются: их подобранные предметы остаются `taken` (дубликатов подбора нет), инвентарь
+удаляется, мир и предметы сохраняются. Флаг `--net-demo-item` при `--load` игнорируется
+(демо-предмет уже в секции `Items`, если он был). Счётчики summary (joins/интенты/события)
+после загрузки начинаются заново — это статистика текущего запуска.
+
+**Логи**: `dedicated: save written slot='...' path='...' bytes=N sections=5 [Intents, Items,
+Meta, Players, World] tick=T players=P items=I unknown=0 [] | encode=X ms write=Y ms`;
+`dedicated: save loaded slot='...' path='...' bytes=N sections=5 [...] tick=T players=P
+items=I unknown=0 [] | read=X ms decode=Y ms world=Z ms`; `dedicated: save session restored
+players=P held=H dropped=D items=I authority_peers=A | apply=W ms`; финальная строка
+`dedicated: summary ... | save slot='...' bytes=N sections=5 tick=T players=P items=I
+encode=X ms write=Y ms`.
+
+**Ограничения**: Lua VM и Lua-хуки `gwe.save.on_save`/`on_load` сервер не вызывает (модуль
+открывается заново, как в 23A); периодического сохранения нет — только на штатном завершении
+(`--frames`, Ctrl+C/SIGINT); состояние репликации (object id, базовые тики) не сохраняется —
+после загрузки каждый клиент получает полный базовый снапшот заново; счётчики интентов/RPC не
+сохраняются; `--save` принимает только имя слота.
+
+**Тесты и замеры** (2026-12-28, `cargo test --offline -p gwe-headless -p gwe-net-session`):
+- `gwe-net-session::net_app::server_save::tests` (10): roundtrip `Players`/`Items`/`Intents`
+  бит-в-бит (флаги jump/run/sprint, хост-игрок, `taken_by`, инвентари), все префиксы усечения
+  и хвостовые байты, бит-флипы/мусор без паник, чужая версия payload, NaN/∞/оси вне `-1..=1`,
+  SERVER/NONE-пиры, дубликаты, очередь > 64, нулевой/дублирующий токен, grace > 600 с, ключ ≠
+  `ITEM_KEY_BASE + spawn_id`, `count`/строки/виды/владельцы, `ammo > 30`, `tokens` вне 0..10.
+- `gwe-headless::dedicated::tests::save` (7): имена слотов; roundtrip и проверки `Meta`;
+  политика секций (неизвестная опциональная сохраняется и пишется обратно, неизвестная
+  обязательная / битая версия / отсутствующая секция / битый CRC / усечение / magic);
+  реальный `factory` (16 агентов): save → load с игроком/предметом/патронами/`taken_by`/
+  инвентарём и resume по сохранённому токену (полный ресинк, повтор `seq` → `duplicate`,
+  повторный pickup → отказ); загрузка с `reconnect_grace_s = 0` (игроки сброшены, предмет
+  остался `taken`, свежий клиент — полный магазин и спавн); детерминизм `save → load → 4 тика`
+  (тик и позиции агентов бит-в-бит равны эталонному прогону 14 тиков); legacy `GWESNAP` по
+  пути (world-only), слот с `GWESNAP`, сохранение неизвестной секции `Mods` при пересохранении,
+  отказы при несовпадении уровня/числа агентов.
+- `dedicated::tests::integration::dedicated_save_and_load_slot_roundtrip`: слот `factory`
+  (8 агентов, 20 тиков) — секции `[Intents, Items, Meta, Players, World]`, позиции агентов и
+  тик побитово точно, продолжение `sim_tick = saved + 3`, отсутствующий слот и путь вместо
+  имени слота — понятные ошибки.
+- Замеры (debug `gwe-headless`, `factory`, loopback):
+  - 16 агентов + 1 игрок + 1 предмет (тест): слот **8 430 Б**; load `read=0.07 мс`,
+    `decode=0.04 мс`, `world=0.49 мс`, `session=2.49 мс` (пересоздание контроллера пира);
+  - 64 агента + 1 игрок + 1 предмет (реальный прогон): слот **28 667 Б**, `encode=0.05 мс`,
+    `write=1.10 мс`; load `read=0.08 мс`, `decode=0.09 мс`, `world=1.22 мс`, `session=2.57 мс`;
+    пересохранение после загрузки (без игроков, 1 предмет): 28 442 Б, `encode=0.05 мс`,
+    `write=1.78 мс`;
+  - 1000 агентов, 0 игроков (реальный прогон): слот **423 423 Б (0.40 МБ)**, `encode=0.71 мс`,
+    `write=2.45 мс`; load `read=0.18 мс`, `decode=0.59 мс`, `world=2.20 мс`, `session=0.02 мс`.
 
 ## 10. Волна 44A: состояние мира и конвейер сейвов в `gwe-app`
 
@@ -531,8 +620,8 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
   сэмплы времени тиков, статистика/оверлеи, кнопки/выделение диалогового окна
   (выделение активного диалога — UI-состояние, не сохраняется; сам диалог — в
   `Dialogs`), торговые/диалоговые UI-панели.
-- Сетевые `ObjectId`/сессия/`ServerPlayers`/`ServerItems` — 44E; dedicated-сервер
-  (`gwe-headless --dedicated --save/--load`) остаётся на `GWESNAP\0` (§9).
+- Сетевые `ObjectId`/сессия/`ServerPlayers`/`ServerItems` в оконных сейвах `gwe-app` не
+  сохраняются; dedicated-сервер пишет и читает их в `GWESAVE` (§9, 44E).
 - Состояние `--free-cam` (поза/скорость), `--ui`/`--ui-lua` экраны, cvar'ы вне
   `Weather/Time` (они уже в архиве `gwe_settings.ltx`).
 
@@ -591,7 +680,7 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
 - **44D** реализован — см. §11 (UI слотов, превью `Preview`, F5/F9, автосейв).
 - **44E**: `ObjectId`/сетевое состояние в сейвах, dedicated-сервер на
   `GWESAVE` (`gwe-headless --dedicated --save/--load`), миграции формата,
-  серверные игроки/предметы.
+  серверные игроки/предметы — реализовано в 44E, см. §9 (оконные сейвы `gwe-app` сетевое состояние не включают).
 
 ## 11. Волна 44D: UI слотов, превью, F5/F9, автосейв (2026-12-27)
 
@@ -730,6 +819,6 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
   - Проверка старых 44A-слотов: `preview_section_is_optional_and_44a_saves_still_load`
     (файл с удалённой секцией `Preview` грузится `load_slot`, в списке
     `preview = None`).
-- Осталось: 44E (ObjectId/сеть/dedicated `GWESAVE`, миграции формата);
+- 44E (серверная часть) реализован — см. §9 (dedicated `GWESAVE`); сетевое состояние в оконные сейвы `gwe-app` не входило.
   превью-скриншот слота (GPU readback) не делался — только текст; фоновая
   запись/асинхронный fsync не выносились (запись синхронная, ≤12 мс).

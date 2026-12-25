@@ -82,8 +82,10 @@ pub mod engine;
 pub mod host;
 pub mod model;
 pub mod parse;
+pub mod registry;
 pub mod xml;
 
+pub use registry::{dialog_value, info_value, DialogRegistries, InfoPortionDef};
 pub use encoding::{decode_bytes, decode_cp1251, Encoding};
 pub use engine::{
     evaluate_condition, ConditionFailure, DialogError, DialogEvent, DialogHost, DialogLog,

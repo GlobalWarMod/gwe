@@ -63,6 +63,20 @@ pub(super) struct GraceEntry {
     pub(super) deadline: Instant,
 }
 
+/// Wave 44E: one held reconnect session as stored in a server save (`Players` section):
+/// session token, client name, peer id and the remaining grace time in milliseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedGraceEntry {
+    /// Session resume token (`!= 0`).
+    pub token: u64,
+    /// Client name shown in the logs.
+    pub name: String,
+    /// Peer id the held player/authority state is keyed by.
+    pub peer: PeerId,
+    /// Grace time left at the moment of the save (milliseconds, `<= MAX_RECONNECT_GRACE_S * 1000`).
+    pub remaining_ms: u64,
+}
+
 /// Result of deciding how a validated `ClientHello` should join.
 pub(super) enum JoinDecision {
     /// Resume the held session bound to the presented token.
@@ -163,6 +177,85 @@ impl NetSession {
     /// Host: session token of a joined client (`None` for a client without resume support).
     pub fn peer_session_token(&self, peer: PeerId) -> Option<u64> {
         self.reconnect.client_tokens.get(&peer).copied()
+    }
+
+    /// Wave 44E: held reconnect sessions to persist in a server save: every held grace entry
+    /// (with its remaining grace time) plus joined clients that own a session token (they get
+    /// the full grace window so they can resume after a server restart).
+    pub fn save_grace_snapshot(&self, now: Instant) -> Vec<SavedGraceEntry> {
+        let mut out: Vec<SavedGraceEntry> = self
+            .reconnect
+            .grace_entries
+            .iter()
+            .map(|entry| SavedGraceEntry {
+                token: entry.token,
+                name: entry.name.clone(),
+                peer: entry.peer,
+                remaining_ms: entry.deadline.saturating_duration_since(now).as_millis() as u64,
+            })
+            .collect();
+        for client in &self.clients {
+            if let Some(&token) = self.reconnect.client_tokens.get(&client.peer) {
+                if out.iter().any(|entry| entry.token == token) {
+                    continue;
+                }
+                out.push(SavedGraceEntry {
+                    token,
+                    name: client.name.clone(),
+                    peer: client.peer,
+                    remaining_ms: self.reconnect.grace.as_millis() as u64,
+                });
+            }
+        }
+        out
+    }
+
+    /// Wave 44E: installs held reconnect sessions from a server save at `now`: the remaining
+    /// grace time is clamped to the current grace window and zero-remaining entries are
+    /// dropped. Returns the peer ids that are now held (resumable within the window); an empty
+    /// list when the reconnect grace window is disabled (`0` s).
+    pub(super) fn host_restore_grace_sessions(
+        &mut self,
+        saved: Vec<SavedGraceEntry>,
+        now: Instant,
+    ) -> Vec<PeerId> {
+        if self.reconnect.grace.is_zero() {
+            return Vec::new();
+        }
+        let window_ms = self.reconnect.grace.as_millis() as u64;
+        let mut held = Vec::new();
+        for entry in saved {
+            let SavedGraceEntry {
+                token,
+                name,
+                peer,
+                remaining_ms,
+            } = entry;
+            if token == 0 {
+                continue;
+            }
+            let remaining_ms = remaining_ms.min(window_ms);
+            if remaining_ms == 0 {
+                continue;
+            }
+            if self
+                .reconnect
+                .grace_entries
+                .iter()
+                .any(|other| other.token == token)
+            {
+                continue;
+            }
+            self.reconnect.grace_entries.push(GraceEntry {
+                token,
+                name,
+                peer,
+                disconnected_at: now,
+                deadline: now + Duration::from_millis(remaining_ms),
+            });
+            held.push(peer);
+        }
+        held
     }
 
     /// Client: asks the server for a session token on the next join (enables resume).

@@ -271,7 +271,130 @@ impl AppConsoleHost<'_> {
         }
     }
 
+    fn weather_dynamic_status(&self) -> String {
+        let reg = cvars_app::lock(&self.cvars);
+        let state = reg.get(crate::weather_app::DYNAMIC_STATE_CVAR).unwrap_or("");
+        format!(
+            "weather dynamic: on={} seed={} hold={} blend={} state={}",
+            reg.get("r_weather_dynamic").unwrap_or("0"),
+            reg.get("r_weather_dynamic_seed").unwrap_or("1"),
+            reg.get("r_weather_dynamic_hold").unwrap_or("240"),
+            reg.get("r_weather_dynamic_blend").unwrap_or("10"),
+            if state.is_empty() {
+                "(none)".to_owned()
+            } else {
+                format!("{} char(s)", state.len())
+            }
+        )
+    }
+
+    /// `weather dynamic [on|off|status|seed N|hold S|blend S]`: dynamic
+    /// weather transitions (plan 38 §2). Writes the `r_weather_dynamic*`
+    /// cvars; the runtime cvar layer and the weather runtime apply them on
+    /// the next frame.
+    fn external_weather_dynamic(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(first) = args.first() else {
+            return Ok(self.weather_dynamic_status());
+        };
+        let option = first.to_ascii_lowercase();
+        match option.as_str() {
+            "status" => return Ok(self.weather_dynamic_status()),
+            "on" => return self.set_cvar("r_weather_dynamic", "1"),
+            "off" => return self.set_cvar("r_weather_dynamic", "0"),
+            "seed" | "hold" | "blend" => {}
+            other => {
+                return Err(format!(
+                    "unknown weather dynamic option '{other}' (expected on|off|status|seed N|hold S|blend S)"
+                ))
+            }
+        }
+        let Some(value) = args.get(1) else {
+            return Err(format!("usage: weather dynamic {option} <value>"));
+        };
+        let cvar = match option.as_str() {
+            "seed" => "r_weather_dynamic_seed",
+            "hold" => "r_weather_dynamic_hold",
+            _ => "r_weather_dynamic_blend",
+        };
+        self.set_cvar(cvar, value)
+    }
+
+    fn weather_visual_status(&self) -> String {
+        let reg = cvars_app::lock(&self.cvars);
+        format!(
+            "weather visual: on={} fog={} fog_density={} fog_falloff={} fog_base={} fog_top={} wet={} rain_layers={} gust={} gust_period={}",
+            reg.get("r_weather_visual").unwrap_or("0"),
+            reg.get("r_weather_fog").unwrap_or("0"),
+            reg.get("r_weather_fog_density").unwrap_or("0"),
+            reg.get("r_weather_fog_falloff").unwrap_or("0.12"),
+            reg.get("r_weather_fog_base").unwrap_or("0"),
+            reg.get("r_weather_fog_top").unwrap_or("300"),
+            reg.get("r_weather_wet").unwrap_or("-1"),
+            reg.get("r_weather_rain_layers").unwrap_or("1"),
+            reg.get("r_weather_gust").unwrap_or("0"),
+            reg.get("r_weather_gust_period").unwrap_or("4"),
+        )
+    }
+
+    /// `weather visual [...]`: weather visual v2 settings (`r_weather_visual`
+    /// master, height fog, wet surfaces, rain layers, wind gusts).
+    fn external_weather_visual(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(first) = args.first() else {
+            return Ok(self.weather_visual_status());
+        };
+        let option = first.to_ascii_lowercase();
+        match option.as_str() {
+            "status" => return Ok(self.weather_visual_status()),
+            "on" => return self.set_cvar("r_weather_visual", "1"),
+            "off" => return self.set_cvar("r_weather_visual", "0"),
+            "fog" => {
+                let Some(flag) = args.get(1) else {
+                    return Err("usage: weather visual fog <on|off>".to_owned());
+                };
+                let value = match flag.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" | "yes" => "1",
+                    "off" | "0" | "false" | "no" => "0",
+                    other => {
+                        return Err(format!(
+                            "bad weather visual fog '{other}' (expected on|off)"
+                        ))
+                    }
+                };
+                return self.set_cvar("r_weather_fog", value);
+            }
+            "density" | "falloff" | "base" | "top" | "wet" | "layers" | "gust" | "period"
+            | "gust-period" => {}
+            other => {
+                return Err(format!(
+                    "unknown weather visual option '{other}' (expected on|off|status|fog on|off|density F|falloff F|base M|top M|wet F|layers N|gust F|gust-period S)"
+                ))
+            }
+        }
+        let Some(value) = args.get(1) else {
+            return Err(format!("usage: weather visual {option} <value>"));
+        };
+        let cvar = match option.as_str() {
+            "density" => "r_weather_fog_density",
+            "falloff" => "r_weather_fog_falloff",
+            "base" => "r_weather_fog_base",
+            "top" => "r_weather_fog_top",
+            "wet" => "r_weather_wet",
+            "layers" => "r_weather_rain_layers",
+            "gust" => "r_weather_gust",
+            _ => "r_weather_gust_period",
+        };
+        self.set_cvar(cvar, value)
+    }
+
     fn external_weather(&mut self, args: &[String]) -> Result<String, String> {
+        if let Some(first) = args.first() {
+            if first.eq_ignore_ascii_case("dynamic") {
+                return self.external_weather_dynamic(&args[1..]);
+            }
+            if first.eq_ignore_ascii_case("visual") {
+                return self.external_weather_visual(&args[1..]);
+            }
+        }
         let Some(name) = args.first() else {
             let w = self.get_cvar("r_weather");
             return Ok(if w.is_empty() {

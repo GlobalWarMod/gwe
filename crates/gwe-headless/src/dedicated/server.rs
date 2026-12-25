@@ -4,13 +4,16 @@ use std::time::{Duration, Instant};
 
 use gwe_lua_api::SharedNet;
 use gwe_net_session::net_app::discovery::{Beacon, LanBeacon, DEFAULT_BEACON_INTERVAL_MS};
+use gwe_net_session::net_app::server_save::DecodedServerSections;
 use gwe_net_session::net_app::{self, replication, NetConfig, NetRole, NetSession};
+use gwe_save::Section;
 use gwe_net_session::player::PlayerConfig;
 use gwe_net_session::water_field::WaterField;
 use gwe_sim::sim::{SimConfig, WorldSim};
 
 use super::config::*;
 use super::items::*;
+use super::save::{self, LoadedSaveInfo, SaveExpect, SaveWriteInfo};
 use super::summary::*;
 
 /// LAN beacon runtime of the dedicated server (only created when `[server] lan_beacon` is on).
@@ -34,6 +37,12 @@ pub struct DedicatedServer {
     frames: u64,
     ticks: u64,
     save: Option<String>,
+    /// Level identity of the running server (handshake + save fingerprint).
+    identity: net_app::LevelIdentity,
+    /// Wave 44E: unknown optional sections preserved from `--load` (written back on `--save`).
+    unknown_sections: Vec<Section>,
+    /// Wave 44E: summary of the loaded save (`--load`).
+    loaded_save: Option<LoadedSaveInfo>,
     /// `--net-demo-item`: adds the demo item near the first joined client's spawn.
     demo_item_pending: bool,
     /// Wave 23C: LAN beacon runtime (`None` when `[server] lan_beacon` is off: zero cost).
@@ -83,7 +92,9 @@ impl DedicatedServer {
         let settings = loaded.settings;
         let level = settings.level.clone();
         let root = options.root.clone();
-        emit(&format!(
+        if let Some(slot) = options.save.as_deref() {
+            save::validate_save_slot(slot).map_err(|e| format!("--save: {e}"))?;
+        }        emit(&format!(
             "dedicated: name='{}' port={} max_clients={} level='{}' root='{}' tick={} Hz | interest {:.0} m / hysteresis {:.0} m | snapshot {} Hz | budget {} KiB/s | near {:.2} | far 1/{} idle 1/{} | frames {} | demo_item {}",
             settings.name,
             settings.port,
@@ -145,23 +156,56 @@ impl DedicatedServer {
         for _ in 0..options.sim.warmup {
             sim.tick();
         }
-        // ---- optional snapshot load (world state only, see module docs) ----
-        if let Some(path) = options.load.as_deref() {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("cannot read snapshot '{path}': {e}"))?;
-            sim.load_snapshot(&bytes)
-                .map_err(|e| format!("snapshot '{path}': {e}"))?;
-            emit(&format!(
-                "dedicated: snapshot loaded path='{path}' bytes={} tick={} agents={}",
-                bytes.len(),
-                sim.tick,
-                sim.agent_count()
-            ));
-        }
-        // ---- level identity for the handshake (same files as `gwe --host`) ----
+        // ---- level identity for the handshake and the save fingerprint (same files as `gwe --host`) ----
         let identity = net_app::level_identity(&root, &level)
             .map_err(|e| format!("level identity: {e}"))?;
         let level_hash = identity.combined_hash();
+        // ---- wave 44E: optional server save load (GWESAVE slot or legacy GWESNAP path) ----
+        let mut unknown_sections: Vec<Section> = Vec::new();
+        let mut pending_sections: Option<DecodedServerSections> = None;
+        let mut loaded_save: Option<LoadedSaveInfo> = None;
+        let mut load_raw: Option<String> = None;
+        if let Some(raw) = options.load.as_deref() {
+            let expect = SaveExpect {
+                level: &level,
+                fingerprint: save::save_fingerprint(&identity),
+                agents: sim.agent_count(),
+                hz: settings.tick_rate,
+                alife: sim.alife().is_some(),
+                lua_module: sim.lua().map(|lua| lua.module.clone()),
+                combat: sim.combat_enabled(),
+                tick_rate: settings.tick_rate,
+            };
+            let loaded = save::load_save(&root, raw, &expect, &mut sim)
+                .map_err(|e| format!("--load {raw}: {e}"))?;
+            if loaded.legacy {
+                emit(&format!(
+                    "dedicated: legacy GWESNAP snapshot loaded path='{}' bytes={} tick={} agents={} | world only: players/items/intents are not restored",
+                    loaded.path, loaded.bytes, loaded.tick, loaded.agents
+                ));
+            } else {
+                emit(&format!(
+                    "dedicated: save loaded slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} unknown={} [{}] | read={:.2} ms decode={:.2} ms world={:.2} ms",
+                    loaded.slot,
+                    loaded.path,
+                    loaded.bytes,
+                    loaded.sections.len(),
+                    loaded.sections.join(", "),
+                    loaded.tick,
+                    loaded.players,
+                    loaded.items,
+                    loaded.unknown_sections.len(),
+                    loaded.unknown_sections.join(", "),
+                    loaded.read_ms,
+                    loaded.decode_ms,
+                    loaded.apply_world_ms
+                ));
+            }
+            unknown_sections = loaded.unknown.clone();
+            pending_sections = loaded.server_sections.clone();
+            load_raw = Some(raw.to_owned());
+            loaded_save = Some(loaded.info());
+        }
         // ---- host session with the shared replication config ----
         let rep_config = replication::ReplicationConfig::default()
             .with_snapshot_hz(settings.snapshot_hz)
@@ -176,7 +220,7 @@ impl DedicatedServer {
                 port: settings.port,
                 max_clients: settings.max_clients,
                 name: settings.name.clone(),
-                identity,
+                identity: identity.clone(),
             },
             rep_config,
         )
@@ -264,8 +308,35 @@ impl DedicatedServer {
             "dedicated: items {item_count} world item(s) replicated as kind {}",
             replication::KIND_ITEM
         ));
-        let demo_item_pending = options.demo_item;
-        // ---- Lua network bridge (`gwe.net.*`) when the world sim runs a Lua module ----
+        // ---- wave 44E: apply the decoded server sections to the session ----
+        if let Some(decoded) = pending_sections {
+            let apply_started = Instant::now();
+            let applied = session.apply_server_sections(decoded).map_err(|e| {
+                format!(
+                    "--load {}: server sections: {e}",
+                    load_raw.as_deref().unwrap_or("?")
+                )
+            })?;
+            let apply_session_ms = apply_started.elapsed().as_secs_f64() * 1e3;
+            emit(&format!(
+                "dedicated: save session restored players={} held={} dropped={} items={} authority_peers={} | apply={:.2} ms",
+                applied.peers,
+                applied.held,
+                applied.dropped,
+                applied.items,
+                applied.authority_peers,
+                apply_session_ms
+            ));
+            if let Some(info) = loaded_save.as_mut() {
+                info.held_players = applied.held;
+                info.dropped_players = applied.dropped;
+                info.apply_session_ms = apply_session_ms;
+            }
+        }
+        if options.demo_item && loaded_save.is_some() {
+            emit("dedicated: --net-demo-item ignored for a loaded save (the saved Items section already holds the demo item if it existed)");
+        }
+        let demo_item_pending = options.demo_item && loaded_save.is_none();        // ---- Lua network bridge (`gwe.net.*`) when the world sim runs a Lua module ----
         let lua_net = sim.lua().map(|lua| {
             let shared = lua.api.net().clone();
             session.install_net_shared(shared.clone());
@@ -289,6 +360,9 @@ impl DedicatedServer {
             frames: options.frames,
             ticks: 0,
             save: options.save.clone(),
+            identity,
+            unknown_sections,
+            loaded_save,
             demo_item_pending,
             lan,
             lan_port: configured_lan_port,
@@ -334,6 +408,11 @@ impl DedicatedServer {
     /// The simulated world.
     pub fn sim(&self) -> &WorldSim {
         &self.sim
+    }
+
+    /// Wave 44E: summary of the loaded save (`--load`), when one was loaded.
+    pub fn loaded_save(&self) -> Option<&LoadedSaveInfo> {
+        self.loaded_save.as_ref()
     }
 
     /// The shared host session.
@@ -464,26 +543,38 @@ impl DedicatedServer {
             self.lua_events += report.events as u64;
         }
         let clients_at_shutdown = self.session.joined_count();
-        // Save the world snapshot after the session is shut down (no tick runs in between).
+        // Save after the session is shut down (no tick runs in between).
         self.session.shutdown();
-        let mut snapshot_saved = None;
-        if let Some(path) = self.save.as_deref() {
-            match self
-                .sim
-                .save_snapshot()
-                .and_then(|bytes| {
-                    std::fs::write(path, &bytes)
-                        .map(|_| bytes.len())
-                        .map_err(|e| format!("cannot write snapshot '{path}': {e}"))
-                }) {
-                Ok(len) => {
+        let mut save_written: Option<SaveWriteInfo> = None;
+        if let Some(slot) = self.save.as_deref() {
+            match save::save_save(
+                &self.root,
+                &self.settings,
+                &self.level,
+                &self.identity,
+                &self.sim,
+                &self.session,
+                self.ticks,
+                slot,
+                &self.unknown_sections,
+            ) {
+                Ok(info) => {
                     emit(&format!(
-                        "dedicated: snapshot saved path='{path}' bytes={len} ({:.2} MB) tick={} agents={}",
-                        len as f64 / (1024.0 * 1024.0),
-                        self.sim.tick,
-                        self.sim.agent_count()
+                        "dedicated: save written slot='{}' path='{}' bytes={} sections={} [{}] tick={} players={} items={} unknown={} [{}] | encode={:.2} ms write={:.2} ms",
+                        info.slot,
+                        info.path,
+                        info.bytes,
+                        info.sections.len(),
+                        info.sections.join(", "),
+                        info.tick,
+                        info.players,
+                        info.items,
+                        info.unknown_sections.len(),
+                        info.unknown_sections.join(", "),
+                        info.encode_ms,
+                        info.write_ms
                     ));
-                    snapshot_saved = Some((path.to_owned(), len));
+                    save_written = Some(info);
                 }
                 Err(error) => {
                     log::error!("dedicated: {error}");
@@ -491,7 +582,7 @@ impl DedicatedServer {
                 }
             }
         }
-        let summary = self.build_summary(clients_at_shutdown, snapshot_saved);
+        let summary = self.build_summary(clients_at_shutdown, save_written);
         emit(&format_summary(&summary, &self.settings));
         self.finished = Some(summary.clone());
         summary
@@ -528,7 +619,7 @@ impl DedicatedServer {
     fn build_summary(
         &self,
         clients_at_shutdown: usize,
-        snapshot_saved: Option<(String, usize)>,
+        save: Option<SaveWriteInfo>,
     ) -> DedicatedSummary {
         let transport = self.session.transport_stats();
         let (joins, leaves, rejects) = self.session.host_session_counts();
@@ -596,7 +687,7 @@ impl DedicatedServer {
             drops: transport.dropped,
             rtt_ms: transport.rtt_ms_estimate,
             elapsed_s: self.started.elapsed().as_secs_f64(),
-            snapshot_saved,
+            save,
         }
     }
 }

@@ -1,0 +1,625 @@
+//! Wave 44E: dedicated server saves on the `GWESAVE\0` v1 container.
+//!
+//! The dedicated server (`gwe-headless --dedicated --save <slot>` / `--load <slot>`) stores its
+//! complete session in a regular save slot (`<root>/appdata/saves/<slot>.gwesave`, see
+//! `docs/saves.md` §6/§9/§10) instead of the WorldSim-only `GWESNAP\0` file of wave 23A.
+//!
+//! # Sections
+//!
+//! | section | version | required | payload |
+//! |---|---|---|---|
+//! | `Meta` | 1 | yes | save kind, level name + 16-byte fingerprint, protocol version, sim tick/hz/agents, server ticks, player/item counts, `[server]` settings summary, ALife/Lua/combat flags, save timestamp, engine version |
+//! | `World` | 1 | yes | the deterministic `WorldSim` snapshot bytes (`GWESNAP\0` v2, `gwe-sim/src/sim_snapshot.rs`) |
+//! | `Players` | 1 | yes | `gwe_net_session::net_app::server_save`: every simulated peer (authoritative state, input watermarks, pending command queue), optional host player, player tick, held reconnect sessions (token/name/peer/remaining grace) |
+//! | `Items` | 1 | yes | authoritative item store: every item (key, spawn id, section, count, position, visual ids, `taken_by`) and per-peer inventories |
+//! | `Intents` | 1 | yes | per-peer intent authority state (alive/armed, ammo, reload deadline, fire cooldown, last intent `seq`, rate-limit tokens) + session clock base |
+//!
+//! Unknown **optional** sections of a loaded save are kept and written back on the next save;
+//! an unknown **required** section (`SECTION_FLAG_REQUIRED`) or a known section with another
+//! payload version is refused. Every payload is decoded and validated before the live
+//! world/session is touched: a failed load aborts startup (exit code 2) without changes.
+//!
+//! # Backward compatibility
+//!
+//! `--load` also accepts a legacy `GWESNAP\0` snapshot file by path (wave 23A format): the
+//! world is restored world-only (players/items/intents are not part of a legacy snapshot).
+//! A slot holding a legacy `GWESNAP` file is refused with a hint to pass the path. `--save`
+//! always writes a `GWESAVE` slot (`--save` takes a slot name, not a path).
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use gwe_net_session::net_app::server_save::DecodedServerSections;
+use gwe_net_session::net_app::{self, Fnv1a64, NetSession};
+use gwe_save::{
+    validate_slot_name, SaveFile, SaveMetadata, Section, SlotManager, SECTION_FLAG_REQUIRED,
+};
+use gwe_sim::sim::WorldSim;
+
+use super::config::ServerSettings;
+
+/// Section holding the dedicated save metadata (`DedicatedMeta`).
+pub const SECTION_META: &str = "Meta";
+/// Section holding the `WorldSim` snapshot bytes (`GWESNAP\0` v2).
+pub const SECTION_WORLD: &str = "World";
+/// Section holding the authoritative player simulation + held reconnect sessions.
+pub const SECTION_PLAYERS: &str = "Players";
+/// Section holding the authoritative item store.
+pub const SECTION_ITEMS: &str = "Items";
+/// Section holding the intent authority state.
+pub const SECTION_INTENTS: &str = "Intents";
+/// Payload version of every dedicated section written by this build.
+pub const SECTION_VERSION: u32 = 1;
+
+/// Known sections of a dedicated save (in table order).
+pub const KNOWN_SECTIONS: [&str; 5] = [
+    SECTION_META,
+    SECTION_WORLD,
+    SECTION_PLAYERS,
+    SECTION_ITEMS,
+    SECTION_INTENTS,
+];
+/// Magic of the legacy WorldSim snapshot (`GWESNAP\0`), accepted by `--load <path>`.
+const LEGACY_SNAPSHOT_MAGIC: &[u8; 8] = b"GWESNAP\0";
+
+/// Save metadata payload (`Meta` section).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DedicatedMeta {
+    /// Save kind marker ([`SAVE_KIND`]).
+    pub kind: String,
+    /// Payload version ([`META_VERSION`]).
+    pub meta_version: u32,
+    /// Level name.
+    pub level: String,
+    /// 16-byte level fingerprint (same derivation as the 44A app saves).
+    pub fingerprint: [u8; 16],
+    /// Network protocol version the server spoke.
+    pub protocol_version: u32,
+    /// `WorldSim` tick at save time.
+    pub sim_tick: u64,
+    /// Simulation tick rate (Hz).
+    pub sim_hz: u32,
+    /// Simulated agents.
+    pub agents: u32,
+    /// Server ticks executed in the saved run.
+    pub server_ticks: u64,
+    /// Simulated client peers saved in `Players`.
+    pub players: u32,
+    /// Items saved in `Items` (taken or not).
+    pub items: u32,
+    /// `[server] tick_rate`.
+    pub tick_rate: u32,
+    /// `[server] name`.
+    pub server_name: String,
+    /// `[server] max_clients`.
+    pub max_clients: u32,
+    /// `[server] reconnect_grace_s`.
+    pub reconnect_grace_s: u32,
+    /// `[server] snapshot_hz`.
+    pub snapshot_hz: u32,
+    /// `[server] interest_radius`.
+    pub interest_radius: f32,
+    /// `[server] interest_hysteresis`.
+    pub interest_hysteresis: f32,
+    /// `[server] send_budget_kbps`.
+    pub send_budget_kbps: f32,
+    /// `[server] near_fraction`.
+    pub near_fraction: f32,
+    /// `[server] far_rate_divisor`.
+    pub far_rate_divisor: u32,
+    /// `[server] idle_rate_divisor`.
+    pub idle_rate_divisor: u32,
+    /// `[server] lan_beacon`.
+    pub lan_beacon: bool,
+    /// `[server] lan_port`.
+    pub lan_port: u16,
+    /// Offline ALife enabled in the saved world.
+    pub alife: bool,
+    /// Lua module of the saved world (`None` = no Lua bridge).
+    pub lua_module: Option<String>,
+    /// Combat enabled in the saved world.
+    pub combat: bool,
+    /// Unix timestamp of the save (milliseconds).
+    pub saved_at_ms: u64,
+    /// Engine version that wrote the save.
+    pub engine_version: String,
+}
+
+/// What the running server expects a save to match (validated before any mutation).
+#[derive(Clone, Debug)]
+pub struct SaveExpect<'a> {
+    pub level: &'a str,
+    pub fingerprint: [u8; 16],
+    pub agents: usize,
+    pub hz: u32,
+    pub alife: bool,
+    pub lua_module: Option<String>,
+    pub combat: bool,
+    pub tick_rate: u32,
+}
+
+/// Result of writing a dedicated save slot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SaveWriteInfo {
+    /// Slot name (`<slot>.gwesave` under `<root>/appdata/saves`).
+    pub slot: String,
+    /// Full path of the slot file.
+    pub path: String,
+    /// File size in bytes.
+    pub bytes: usize,
+    /// Section names written (sorted by the container).
+    pub sections: Vec<String>,
+    /// Preserved unknown optional sections written back.
+    pub unknown_sections: Vec<String>,
+    /// `WorldSim` tick at save time.
+    pub tick: u64,
+    /// Simulated client peers saved.
+    pub players: usize,
+    /// Items saved (taken or not).
+    pub items: usize,
+    /// Time spent encoding the container (`SaveFile::encode`), milliseconds.
+    pub encode_ms: f64,
+    /// Time spent in `SlotManager::save` (encode + atomic write + fsync), milliseconds.
+    pub write_ms: f64,
+}
+
+/// Result of loading a dedicated save (container slot or legacy snapshot path).
+#[derive(Clone, Debug)]
+pub struct LoadedSave {
+    /// Slot name (container slot) or raw path (legacy / explicit path).
+    pub slot: String,
+    /// Full path of the loaded file.
+    pub path: String,
+    /// File size in bytes.
+    pub bytes: usize,
+    /// Section names of the container (empty for a legacy snapshot).
+    pub sections: Vec<String>,
+    /// Preserved unknown optional sections (written back on the next save).
+    pub unknown: Vec<Section>,
+    /// Names of the preserved unknown optional sections.
+    pub unknown_sections: Vec<String>,
+    /// `true` for a legacy `GWESNAP\0` world-only load.
+    pub legacy: bool,
+    /// Decoded `Meta` payload (`None` for a legacy snapshot).
+    pub meta: Option<DedicatedMeta>,
+    /// `WorldSim` tick after the world was restored.
+    pub tick: u64,
+    /// Simulated agents after the world was restored.
+    pub agents: usize,
+    /// Simulated peers in the `Players` section.
+    pub players: usize,
+    /// Items in the `Items` section.
+    pub items: usize,
+    /// Read + container parse time, milliseconds.
+    pub read_ms: f64,
+    /// Section decode + validation time, milliseconds.
+    pub decode_ms: f64,
+    /// World restore (`WorldSim::load_snapshot`) time, milliseconds.
+    pub apply_world_ms: f64,
+    /// Decoded server sections waiting to be applied to the session.
+    pub server_sections: Option<DecodedServerSections>,
+}
+
+/// Derives the 16-byte save fingerprint of a level identity (same algorithm as the 44A app
+/// saves: `[0..8]` = combined hash, `[8..16]` = FNV-1a over the level name and file hashes).
+pub fn save_fingerprint(identity: &net_app::LevelIdentity) -> [u8; 16] {
+    let mut hasher = Fnv1a64::new();
+    hasher.update(b"GWESAVE level fingerprint v1");
+    hasher.update(identity.name.as_bytes());
+    hasher.update(&identity.configs_hash.to_le_bytes());
+    hasher.update(&identity.geom_hash.to_le_bytes());
+    hasher.update(&identity.cform_hash.to_le_bytes());
+    let mut fingerprint = [0u8; 16];
+    fingerprint[..8].copy_from_slice(&identity.combined_hash().to_le_bytes());
+    fingerprint[8..].copy_from_slice(&hasher.finish().to_le_bytes());
+    fingerprint
+}
+
+/// Validates a `--save` slot name (same rules as the app slots).
+pub fn validate_save_slot(raw: &str) -> Result<String, String> {
+    validate_slot_name(raw).map_err(|error| {
+        format!(
+            "invalid save slot name '{raw}': {error} (dedicated saves are written to \
+             <root>/appdata/saves/<slot>.gwesave; allowed: 1..64 of A-Z a-z 0-9 _ -)"
+        )
+    })?;
+    Ok(raw.to_owned())
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+mod meta;
+pub use meta::*;
+
+// ---------------------------------------------------------------------------------------------
+// Load
+// ---------------------------------------------------------------------------------------------
+
+fn has_magic(bytes: &[u8], magic: &[u8; 8]) -> bool {
+    bytes.len() >= 8 && &bytes[..8] == magic
+}
+
+/// Section policy of a dedicated save: known sections must have the supported payload version,
+/// every known section is required, unknown **optional** sections are returned for
+/// preservation and an unknown **required** section is refused.
+pub fn validate_sections(file: &SaveFile) -> Result<Vec<Section>, String> {
+    let mut unknown = Vec::new();
+    for section in file.sections() {
+        if KNOWN_SECTIONS.contains(&section.name.as_str()) {
+            if section.version != SECTION_VERSION {
+                return Err(format!(
+                    "section '{}' has payload version {} (supported {SECTION_VERSION})",
+                    section.name, section.version
+                ));
+            }
+        } else if section.flags & SECTION_FLAG_REQUIRED != 0 {
+            return Err(format!(
+                "unknown required section '{}' (written by a newer engine?)",
+                section.name
+            ));
+        } else {
+            unknown.push(section.clone());
+        }
+    }
+    for name in KNOWN_SECTIONS {
+        if file.section(name).is_none() {
+            return Err(format!("missing required section '{name}'"));
+        }
+    }
+    Ok(unknown)
+}
+/// Loads a dedicated save into `sim` and decodes the server sections (not yet applied).
+///
+/// `raw` is either a slot name (valid `validate_slot_name`, resolved under
+/// `<root>/appdata/saves/<slot>.gwesave`) or an explicit path to a `GWESAVE` file or a legacy
+/// `GWESNAP\0` snapshot (relative paths resolve under `root`). All validations and decodes run
+/// before `sim` is mutated.
+pub fn load_save(
+    root: &str,
+    raw: &str,
+    expect: &SaveExpect<'_>,
+    sim: &mut WorldSim,
+) -> Result<LoadedSave, String> {
+    let read_started = Instant::now();
+    let slot_name = if validate_slot_name(raw).is_ok() {
+        Some(raw.to_owned())
+    } else {
+        None
+    };
+    let (slot, path, bytes) = match &slot_name {
+        Some(slot) => {
+            let manager = SlotManager::for_appdata(root);
+            let path = manager
+                .path_for(slot)
+                .map_err(|e| format!("save slot '{slot}': {e}"))?;
+            let bytes = manager.load_bytes(slot).map_err(|e| match e {
+                gwe_save::SlotError::NotFound { .. } => format!(
+                    "save slot '{slot}' not found ('{}')",
+                    path.display()
+                ),
+                other => format!("save slot '{slot}': {other}"),
+            })?;
+            (slot.clone(), path, bytes)
+        }
+        None => {
+            let path = std::path::Path::new(raw);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::path::Path::new(root).join(path)
+            };
+            let bytes = std::fs::read(&path)
+                .map_err(|e| format!("cannot read save '{raw}' ('{}'): {e}", path.display()))?;
+            (raw.to_owned(), path, bytes)
+        }
+    };
+    let path_text = path.display().to_string();
+    let read_ms = read_started.elapsed().as_secs_f64() * 1e3;
+    // ---- legacy GWESNAP snapshot: world only ----
+    if has_magic(&bytes, LEGACY_SNAPSHOT_MAGIC) {
+        if slot_name.is_some() {
+            return Err(format!(
+                "save slot '{slot}' holds a legacy GWESNAP snapshot, not a GWESAVE container \
+                 (pass the file path directly to --load to restore it world-only)"
+            ));
+        }
+        let apply_started = Instant::now();
+        sim.load_snapshot(&bytes)
+            .map_err(|e| format!("legacy snapshot '{raw}': {e}"))?;
+        let apply_world_ms = apply_started.elapsed().as_secs_f64() * 1e3;
+        return Ok(LoadedSave {
+            slot,
+            path: path_text,
+            bytes: bytes.len(),
+            sections: Vec::new(),
+            unknown: Vec::new(),
+            unknown_sections: Vec::new(),
+            legacy: true,
+            meta: None,
+            tick: sim.tick,
+            agents: sim.agent_count(),
+            players: 0,
+            items: 0,
+            read_ms,
+            decode_ms: 0.0,
+            apply_world_ms,
+            server_sections: None,
+        });
+    }
+    // ---- GWESAVE container ----
+    let decode_started = Instant::now();
+    let file = SaveFile::parse(&bytes).map_err(|e| format!("save '{raw}': {e}"))?;
+    if file.metadata.level != expect.level {
+        return Err(format!(
+            "save '{slot}' is for level '{}' (the server runs '{}')",
+            file.metadata.level, expect.level
+        ));
+    }
+    if file.metadata.fingerprint != expect.fingerprint {
+        return Err(format!(
+            "save '{slot}' fingerprint mismatch for level '{}' (level files changed since the save)",
+            expect.level
+        ));
+    }
+    let unknown = validate_sections(&file)?;
+    let unknown_sections: Vec<String> = unknown.iter().map(|s| s.name.clone()).collect();
+    let meta = decode_meta(
+        file.section_bytes(SECTION_META)
+            .ok_or_else(|| "missing required section 'Meta'".to_owned())?,
+    )?;
+    validate_meta(&meta, expect)?;
+    let world = file
+        .section_bytes(SECTION_WORLD)
+        .ok_or_else(|| "missing required section 'World'".to_owned())?;
+    let players = file
+        .section_bytes(SECTION_PLAYERS)
+        .ok_or_else(|| "missing required section 'Players'".to_owned())?;
+    let items = file
+        .section_bytes(SECTION_ITEMS)
+        .ok_or_else(|| "missing required section 'Items'".to_owned())?;
+    let intents = file
+        .section_bytes(SECTION_INTENTS)
+        .ok_or_else(|| "missing required section 'Intents'".to_owned())?;
+    let server_sections = NetSession::decode_server_sections(players, items, intents)
+        .map_err(|e| format!("save '{slot}': {e}"))?;
+    if meta.players as usize != server_sections.session.players.peers.len() {
+        return Err(format!(
+            "save '{slot}': meta players {} does not match the Players section ({})",
+            meta.players,
+            server_sections.session.players.peers.len()
+        ));
+    }
+    if meta.items as usize != server_sections.items.items.len() {
+        return Err(format!(
+            "save '{slot}': meta items {} does not match the Items section ({})",
+            meta.items,
+            server_sections.items.items.len()
+        ));
+    }
+    if meta.sim_tick != 0 && file.metadata.tick != meta.sim_tick {
+        return Err(format!(
+            "save '{slot}': container tick {} does not match meta tick {}",
+            file.metadata.tick, meta.sim_tick
+        ));
+    }
+    let decode_ms = decode_started.elapsed().as_secs_f64() * 1e3;
+    // ---- apply the world last (all checks passed) ----
+    let apply_started = Instant::now();
+    sim.load_snapshot(world)
+        .map_err(|e| format!("save '{slot}' world section: {e}"))?;
+    if sim.tick != meta.sim_tick {
+        return Err(format!(
+            "save '{slot}': world snapshot tick {} does not match meta tick {}",
+            sim.tick, meta.sim_tick
+        ));
+    }
+    let apply_world_ms = apply_started.elapsed().as_secs_f64() * 1e3;
+    let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
+    Ok(LoadedSave {
+        slot,
+        path: path_text,
+        bytes: bytes.len(),
+        sections,
+        unknown,
+        unknown_sections,
+        legacy: false,
+        meta: Some(meta),
+        tick: sim.tick,
+        agents: sim.agent_count(),
+        players: server_sections.session.players.peers.len(),
+        items: server_sections.items.items.len(),
+        read_ms,
+        decode_ms,
+        apply_world_ms,
+        server_sections: Some(server_sections),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Save
+// ---------------------------------------------------------------------------------------------
+
+/// Writes the complete dedicated session into the slot `<root>/appdata/saves/<slot>.gwesave`
+/// (atomic write through `SlotManager::save`). Unknown optional sections of a previous load
+/// are preserved. Returns the write summary (slot, path, bytes, sections, timings).
+#[allow(clippy::too_many_arguments)]
+pub fn save_save(
+    root: &str,
+    settings: &ServerSettings,
+    level: &str,
+    identity: &net_app::LevelIdentity,
+    sim: &WorldSim,
+    session: &NetSession,
+    server_ticks: u64,
+    slot_raw: &str,
+    unknown: &[Section],
+) -> Result<SaveWriteInfo, String> {
+    let slot = validate_save_slot(slot_raw)?;
+    let fingerprint = save_fingerprint(identity);
+    let world = sim.save_snapshot().map_err(|e| format!("world snapshot: {e}"))?;
+    let players = session.encode_players_section()?;
+    let items = session.encode_items_section()?;
+    let intents = session.encode_intents_section()?;
+    // Self-check: the encoded server payloads must decode cleanly (counts + validation).
+    let decoded = NetSession::decode_server_sections(&players, &items, &intents)
+        .map_err(|e| format!("server sections: {e}"))?;
+    let player_count = decoded.session.players.peers.len();
+    let item_count = decoded.items.items.len();
+    let saved_at_ms = unix_ms();
+    let meta = DedicatedMeta {
+        kind: SAVE_KIND.to_owned(),
+        meta_version: META_VERSION,
+        level: level.to_owned(),
+        fingerprint,
+        protocol_version: gwe_net::PROTOCOL_VERSION,
+        sim_tick: sim.tick,
+        sim_hz: settings.tick_rate,
+        agents: sim.agent_count() as u32,
+        server_ticks,
+        players: player_count as u32,
+        items: item_count as u32,
+        tick_rate: settings.tick_rate,
+        server_name: settings.name.clone(),
+        max_clients: settings.max_clients as u32,
+        reconnect_grace_s: settings.reconnect_grace_s,
+        snapshot_hz: settings.snapshot_hz,
+        interest_radius: settings.interest_radius,
+        interest_hysteresis: settings.interest_hysteresis,
+        send_budget_kbps: settings.send_budget_kbps,
+        near_fraction: settings.near_fraction,
+        far_rate_divisor: settings.far_rate_divisor,
+        idle_rate_divisor: settings.idle_rate_divisor,
+        lan_beacon: settings.lan_beacon,
+        lan_port: settings.lan_port,
+        alife: sim.alife().is_some(),
+        lua_module: sim.lua().map(|lua| lua.module.clone()),
+        combat: sim.combat_enabled(),
+        saved_at_ms,
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let game_time_ms = sim
+        .tick
+        .saturating_mul(1000)
+        .checked_div(u64::from(settings.tick_rate.max(1)))
+        .unwrap_or(0);
+    let mut file = SaveFile::new(SaveMetadata {
+        slot: slot.clone(),
+        display_name: slot.clone(),
+        level: level.to_owned(),
+        fingerprint,
+        tick: sim.tick,
+        game_time_ms,
+        hours: game_time_ms as f64 / 3_600_000.0,
+        saved_at_ms,
+        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+    });
+    for (name, bytes) in [
+        (SECTION_META, encode_meta(&meta)),
+        (SECTION_WORLD, world),
+        (SECTION_PLAYERS, players),
+        (SECTION_ITEMS, items),
+        (SECTION_INTENTS, intents),
+    ] {
+        file.set_section(Section::new(name, SECTION_VERSION, bytes).required())
+            .map_err(|e| format!("section '{name}': {e}"))?;
+    }
+    let mut written_unknown = Vec::new();
+    for section in unknown {
+        if file.section(&section.name).is_some() {
+            continue;
+        }
+        file.set_section(section.clone())
+            .map_err(|e| format!("unknown section '{}': {e}", section.name))?;
+        written_unknown.push(section.name.clone());
+    }
+    let encode_started = Instant::now();
+    file.encode().map_err(|e| format!("encode save '{slot}': {e}"))?;
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
+    let manager = SlotManager::for_appdata(root);
+    let path = manager
+        .path_for(&slot)
+        .map_err(|e| format!("save slot '{slot}': {e}"))?;
+    let write_started = Instant::now();
+    let info = manager
+        .save(&slot, &file)
+        .map_err(|e| format!("cannot write save slot '{slot}': {e}"))?;
+    let write_ms = write_started.elapsed().as_secs_f64() * 1e3;
+    let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
+    Ok(SaveWriteInfo {
+        slot,
+        path: path.display().to_string(),
+        bytes: info.size as usize,
+        sections,
+        unknown_sections: written_unknown,
+        tick: sim.tick,
+        players: player_count,
+        items: item_count,
+        encode_ms,
+        write_ms,
+    })
+}
+
+/// Compact summary of a loaded save (logged at startup and kept in the summary).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LoadedSaveInfo {
+    /// Slot name (container slot) or raw path (legacy / explicit path).
+    pub slot: String,
+    /// Full path of the loaded file.
+    pub path: String,
+    /// File size in bytes.
+    pub bytes: usize,
+    /// Section names of the container (empty for a legacy snapshot).
+    pub sections: Vec<String>,
+    /// Preserved unknown optional sections.
+    pub unknown_sections: Vec<String>,
+    /// `true` for a legacy `GWESNAP\0` world-only load.
+    pub legacy: bool,
+    /// `WorldSim` tick after the world restore.
+    pub tick: u64,
+    /// Simulated agents after the world restore.
+    pub agents: usize,
+    /// Simulated peers restored from the `Players` section.
+    pub players: usize,
+    /// Peers held for a reconnect after the load.
+    pub held_players: usize,
+    /// Restored peers dropped as non-resumable.
+    pub dropped_players: usize,
+    /// Items restored from the `Items` section.
+    pub items: usize,
+    /// Read + container parse time, milliseconds.
+    pub read_ms: f64,
+    /// Section decode + validation time, milliseconds.
+    pub decode_ms: f64,
+    /// World restore time, milliseconds.
+    pub apply_world_ms: f64,
+    /// Session sections apply time, milliseconds.
+    pub apply_session_ms: f64,
+}
+
+impl LoadedSave {
+    /// Builds the log/summary view of this load.
+    pub fn info(&self) -> LoadedSaveInfo {
+        LoadedSaveInfo {
+            slot: self.slot.clone(),
+            path: self.path.clone(),
+            bytes: self.bytes,
+            sections: self.sections.clone(),
+            unknown_sections: self.unknown_sections.clone(),
+            legacy: self.legacy,
+            tick: self.tick,
+            agents: self.agents,
+            players: self.players,
+            held_players: 0,
+            dropped_players: 0,
+            items: self.items,
+            read_ms: self.read_ms,
+            decode_ms: self.decode_ms,
+            apply_world_ms: self.apply_world_ms,
+            apply_session_ms: 0.0,
+        }
+    }
+}

@@ -147,9 +147,9 @@ struct Config {
     name: Option<String>,
     /// `--config <ltx>`: dedicated server config (default `<root>/appdata/mp_server.ltx`).
     config_file: Option<String>,
-    /// `--save <file>`: write the `WorldSim` snapshot at shutdown (`--dedicated`).
+    /// `--save <slot>`: write the server save slot (`GWESAVE` v1) at shutdown (`--dedicated`).
     save: Option<String>,
-    /// `--load <file>`: load the `WorldSim` snapshot before listening (`--dedicated`).
+    /// `--load <slot|path>`: load a server save slot (or a legacy `GWESNAP` path) before listening (`--dedicated`).
     load: Option<String>,
     /// `--net-demo-item`: add a synthetic `medkit` near the player spawn (`--dedicated`).
     net_demo_item: bool,
@@ -262,8 +262,8 @@ fn usage() -> String {
         \x20 --name <text>       Dedicated: server name (overrides [server] name, default gwe-dedicated)\n\
         \x20 --config <ltx>      Dedicated: config file (default <root>/appdata/mp_server.ltx, [server] section)\n\
         \x20 --frames N          Dedicated: run N ticks at 60 Hz then exit cleanly (0 = until Ctrl+C)\n\
-        \x20 --save <file>       Dedicated: write the WorldSim snapshot at shutdown\n\
-        \x20 --load <file>       Dedicated: load the WorldSim snapshot before listening\n\
+        \x20 --save <slot>       Dedicated: write the server save slot at shutdown (<root>/appdata/saves/<slot>.gwesave)\n\
+        \x20 --load <slot|path>  Dedicated: load a server save slot (or legacy GWESNAP path) before listening\n\
         \x20 --net-demo-item     Dedicated: add a synthetic medkit item near the player spawn\n\
         \x20 --reconnect-grace-s N Dedicated: reconnect grace window in seconds, 0 = disabled (default 45; wave 23C)\n\
         \x20 --lan-beacon         Dedicated: advertise this server with GWE1 LAN beacons, 1 Hz (default off; wave 23C)\n\
@@ -555,17 +555,17 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 }
                 config.config_file = Some(value);
             }
-            "--save" => {
+            "--save" | "--save-slot" => {
                 let value = next_value(args, &mut index, "--save")?;
                 if value.trim().is_empty() {
-                    return Err("--save expects a file path".to_owned());
+                    return Err("--save expects a slot name".to_owned());
                 }
                 config.save = Some(value);
             }
-            "--load" => {
+            "--load" | "--load-slot" => {
                 let value = next_value(args, &mut index, "--load")?;
                 if value.trim().is_empty() {
-                    return Err("--load expects a file path".to_owned());
+                    return Err("--load expects a slot name or path".to_owned());
                 }
                 config.load = Some(value);
             }

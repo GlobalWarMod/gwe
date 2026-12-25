@@ -52,7 +52,10 @@ mod creatures;
 mod raw;
 mod trade;
 mod upgrades;
+pub mod registry;
 mod zones;
+
+pub use registry::ConfigRegistries;
 
 pub use creatures::CreatureDef;
 pub use raw::SpawnSectionDef;

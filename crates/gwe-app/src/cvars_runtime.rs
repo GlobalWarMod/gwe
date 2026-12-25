@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use gwe_render::{Renderer, ShadowSettings, TonemapSettings};
 
 use super::cvars_app;
-use super::{cull, details, Config};
+use super::{cull, details, weather_app, Config};
 
 /// What a changed cvar does at runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,11 @@ pub enum ChangeKind {
     Deferred,
     /// Sky / rain / weather / clouds (`r_sky`, `r_rain`, `r_weather*`, `r_cloud*`).
     Weather,
+    /// Weather visual v2 settings (`r_weather_visual`, `r_weather_fog*`,
+    /// `r_weather_wet`, `r_weather_rain_layers`, `r_weather_gust*`).
+    WeatherVisual,
+    /// Dynamic weather settings (`r_weather_dynamic*`).
+    WeatherDynamic,
     /// Water branch on/off (`r_water`).
     Water,
     /// Water shader mode (`r_water_mode`).
@@ -71,6 +76,12 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
         | "r_clouds_quality" | "r_weather_fx" | "r_lightning" | "r_flares" => ChangeKind::Weather,
+        "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
+        | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
+        | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
+        | "r_weather_gust_period" => ChangeKind::WeatherVisual,
+        "r_weather_dynamic" | "r_weather_dynamic_seed" | "r_weather_dynamic_hold"
+        | "r_weather_dynamic_blend" | "r_weather_dynamic_state" => ChangeKind::WeatherDynamic,
         "r_water" => ChangeKind::Water,
         "r_water_mode" => ChangeKind::WaterMode,
         "r_fixed_time" => ChangeKind::FixedTime,
@@ -103,9 +114,18 @@ pub struct RuntimeCvars {
     pub fixed_time: Option<f32>,
     /// Far plane override for every view (`r_view_far`; `None` = camera own).
     pub view_far: Option<f32>,
-    /// Number of cvar changes applied at runtime (diagnostics).
     /// Autosave interval in seconds (`save_autosave`; `0` = off).
     pub autosave_secs: f32,
+    /// Weather integration snapshot (visual + dynamic + weather name/hour +
+    /// saved machine state); rebuilt only when a weather cvar changes.
+    pub weather_opts: weather_app::WeatherRuntimeCvars,
+    /// Revision bumped when `weather_opts` was rebuilt (the weather runtime
+    /// compares it per frame instead of locking the registry).
+    pub weather_opts_rev: u64,
+    /// Bumped whenever `apply_sky_options` re-applied the baseline weather
+    /// (weather / sky / cloud / FX cvars changed).
+    pub weather_generation: u64,
+    /// Number of cvar changes applied at runtime (diagnostics).
     pub applied_changes: u64,
 }
 
@@ -113,7 +133,7 @@ impl RuntimeCvars {
     /// Snapshots the current registry state as the already-applied baseline
     /// (the start-up configuration came from the same values).
     pub fn new(registry: &gwe_core::SharedCVars) -> Self {
-        let (revision, values, fixed_time, view_far, autosave_secs) = {
+        let (revision, values, fixed_time, view_far, autosave_secs, weather_opts) = {
             let reg = cvars_app::lock(registry);
             (
                 reg.revision(),
@@ -121,6 +141,7 @@ impl RuntimeCvars {
                 cvars_app::fixed_time_from_cvars(&reg),
                 cvars_app::view_far_from_cvars(&reg),
                 cvars_app::autosave_secs_from_cvars(&reg),
+                cvars_app::weather_from_cvars(&reg),
             )
         };
         Self {
@@ -130,6 +151,9 @@ impl RuntimeCvars {
             fixed_time,
             view_far,
             autosave_secs,
+            weather_opts,
+            weather_opts_rev: 0,
+            weather_generation: 0,
             applied_changes: 0,
         }
     }
@@ -180,6 +204,8 @@ impl RuntimeCvars {
         let mut shadows = false;
         let mut deferred = false;
         let mut weather = false;
+        let mut weather_visual = false;
+        let mut weather_dynamic = false;
         let mut water = false;
         let mut water_mode = false;
         let mut detail_live = false;
@@ -191,6 +217,8 @@ impl RuntimeCvars {
                 ChangeKind::Shadows => shadows = true,
                 ChangeKind::Deferred => deferred = true,
                 ChangeKind::Weather => weather = true,
+                ChangeKind::WeatherVisual => weather_visual = true,
+                ChangeKind::WeatherDynamic => weather_dynamic = true,
                 ChangeKind::Water => water = true,
                 ChangeKind::WaterMode => water_mode = true,
                 ChangeKind::Details => detail_live = true,
@@ -211,6 +239,13 @@ impl RuntimeCvars {
             let reg = cvars_app::lock(registry);
             self.fixed_time = cvars_app::fixed_time_from_cvars(&reg);
             self.view_far = cvars_app::view_far_from_cvars(&reg);
+            if weather || weather_visual || weather_dynamic {
+                self.weather_opts = cvars_app::weather_from_cvars(&reg);
+                self.weather_opts_rev = self.weather_opts_rev.wrapping_add(1);
+            }
+            if weather {
+                self.weather_generation = self.weather_generation.wrapping_add(1);
+            }
             if tonemap {
                 let settings = TonemapSettings {
                     exposure: reg.get_f32("r_exposure").unwrap_or(1.0),

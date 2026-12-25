@@ -912,6 +912,8 @@ pub struct WorldSim {
     config_lua_root: Option<String>,
     /// Real-combat context (`--combat`, wave 12).
     combat: combat::CombatCtx,
+    /// Shot/Bullet Manager simulation core (weapon fire/ammo/reload/bullets/events).
+    shots: shots::ShotManager,
     /// Stalker movement speeds (`m_stalker.ltx` or [`MovementSpeeds::FALLBACK`]).
     speeds: MovementSpeeds,
     /// Where [`Self::speeds`] came from (report note).
@@ -1431,6 +1433,7 @@ impl WorldSim {
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
             combat: combat::CombatCtx::new(config, config.agents, config.hz)?,
+            shots: shots::ShotManager::new(config.hz),
             logic,
             scheme_rt,
             scheme_events: Vec::new(),
@@ -1465,6 +1468,7 @@ impl WorldSim {
         self.times = PhaseTimes::default();
         self.measured_ticks = 0;
         self.combat.reset_times();
+        self.shots.reset_phase_times();
     }
 
     /// Average phase times of the ticks measured since [`WorldSim::reset_stats`].
@@ -1615,6 +1619,12 @@ impl WorldSim {
             }
             let combat_fire_ns = t.elapsed().as_nanos() as u64;
             self.combat.record_times(combat_sensors_ns, combat_fire_ns);
+        }
+
+        // a2b) shot/bullet manager (only while commands or reloads are pending) -----
+        if self.shots.active() {
+            let _z = gwe_profiler::zone!("sim/shots");
+            self.shots_phase(tick, &mut counters);
         }
 
         // a3) scheme/selector logic (budgeted X-Ray-style logic layer) --------------------
@@ -3962,7 +3972,17 @@ impl WorldSim {
 mod combat;
 /// Public combat diagnostics snapshot (see [`WorldSim::combat_summary`]).
 pub use combat::CombatSummary;
-
+/// Shot/Bullet Manager simulation core: weapon fire/ammo/reload/bullets/hits/events.
+#[path = "shots/mod.rs"]
+mod shots;
+/// Public Shot/Bullet Manager types (see [`WorldSim::shots`] and [`WorldSim::queue_shot`]).
+pub use shots::{
+    BulletKind, BulletRecord, ShotCommand, ShotCommandKind, ShotEvent, ShotManager, ShotReject,
+    ShotStats, ShotSummary, ShotWeaponConfig, Shooter, NO_ACTOR, NO_TICK, SECTION_SHOTS,
+    SHOT_BULLET_POOL, SHOT_COMMAND_CAP, SHOT_DAMAGE, SHOT_EVENT_CAP, SHOT_MAGAZINE,
+    SHOT_MAX_SHOOTERS, SHOT_RANGE, SHOT_RECOIL_MAX_DEG, SHOT_RECOIL_RESET_TICKS,
+    SHOT_RECOIL_STEP_DEG, SHOT_RELOAD_SECS, SHOT_RESERVE, SHOT_SPREAD_DEG, SHOT_INTERVAL_SECS,
+};
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
 

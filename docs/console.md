@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (86)
+## 2. Таблица cvar'ов (101)
 
 ### Рендер (`r_*`)
 
@@ -77,6 +77,30 @@
 | `r_weather_fx` | low | enum low\|high | `--weather-fx <low\|high>` | рантайм: `apply_sky_options` → `Renderer::set_weather_fx` (погодные эффекты v2: молнии + флейры; `low` = выкл, 0 стоимости) |
 | `r_lightning` | 1 | bool | `--lightning` / `--no-lightning` | рантайм (молнии и вспышка неба/тумана в `--weather-fx high`) |
 | `r_flares` | 1 | bool | `--flares` / `--no-flares` | рантайм (солнечные/лунные флейры в `--weather-fx high`) |
+
+### Погодная интеграция (волна 25, `weather_app.rs`)
+
+Все — `archive` (пишутся в `appdata/gwe_settings.ltx`), кроме `r_weather_dynamic_state`
+(рантайм-состояние машины, попадает только в сейв `Weather/Time`). Дефолты нейтральные
+(визуалы off, dynamic off): кадр бит-в-бит прежний, накладных расходов нет (3 булевы проверки).
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `r_weather_visual` | 0 | bool | `--weather-visual` / `--no-weather-visual` | рантайм: мастер визуалов v2 (`WeatherVisualSettings`); 0 — `WeatherVisualSettings::default()` (нейтрально) |
+| `r_weather_fog` | 0 | bool | `--weather-fog` / `--no-weather-fog` | рантайм: высотный туман (`HeightFogSettings.enabled`) |
+| `r_weather_fog_density` | 0.0 | float 0..1 | `--weather-fog-density` | рантайм: плотность 1/м на базе (0 = авто из `fog_density/fog_distance` текущей погоды) |
+| `r_weather_fog_falloff` | 0.12 | float 0..10 | `--weather-fog-falloff` | рантайм: спад плотности 1/м |
+| `r_weather_fog_base` | 0.0 | float -1000..5000 | `--weather-fog-base` | рантайм: базовая высота тумана, м |
+| `r_weather_fog_top` | 300.0 | float -1000..10000 | `--weather-fog-top` | рантайм: верхний зажим высоты, м |
+| `r_weather_wet` | -1.0 | float -1..1 | `--weather-wet` | рантайм: мокрые поверхности (-1 = авто из `rain_density`, 0..1 явно) |
+| `r_weather_rain_layers` | 1 | int 1..2 | `--weather-rain-layers` | рантайм: слои дождя (1 — прежний, 2 — ближний + дальняя пелена) |
+| `r_weather_gust` | 0.0 | float 0..1 | `--weather-gust` | рантайм: сила порывов ветра (скорость/прозрачность/наклон дождя) |
+| `r_weather_gust_period` | 4.0 | float 0.5..60 | `--weather-gust-period` | рантайм: период порывов, с |
+| `r_weather_dynamic` | 0 | bool | `--weather-dynamic [seed]` / `--no-weather-dynamic` | рантайм: динамические переходы погоды (`DynamicWeather::update(dt)`: 240 с выдержка / 10 с бленд, классы clear\|pasmurno\|rain\|groza) |
+| `r_weather_dynamic_seed` | 1 | int 0..2147483647 | `--weather-dynamic-seed` | рантайм: seed SplitMix64 (смена seed перезапускает расписание) |
+| `r_weather_dynamic_hold` | 240 | float 1..3600 | `--weather-dynamic-hold` | рантайм: выдержка класса, с |
+| `r_weather_dynamic_blend` | 10 | float 0.5..120 | `--weather-dynamic-blend` | рантайм: длительность бленда, с |
+| `r_weather_dynamic_state` | "" | string 512 | — (только сейв/консоль) | состояние машины (`v1;cur=..;tgt=..;tr=..;be=..;he=..;t=..;trs=..;rng=..;slot=..;seed=..`), пишется runtime ≤1 раз/с и на переходах, сохраняется в `Weather/Time`, при загрузке восстанавливается (seed проверяется) |
 | `r_fixed_time` | -1 | float -1..100000 | `--fixed-time` | рантайм: заморозка часов анимации (−1 = выкл) |
 | `r_view_far` | 250 | float 10..5000 | `--view-far` | рантайм: дальняя плоскость камер (дефолт не навязывается: у `--play` свои 700 м) |
 | `r_cull` | 1 | bool | `--no-cull` | только старт (режим куллинга) |
@@ -186,6 +210,8 @@
 - `--window-mode <windowed|borderless|fullscreen>`, `--fullscreen`, `--borderless`, `--windowed` — режим окна (алиасы `r_window_mode`).
 - `--sync-shaders-force` / `--force-sync-shaders` — разработка: перезаписать устаревшие `.wgsl` в `<root>/gamedata/shaders/gwe/` каноническими файлами (по умолчанию существующие копии не перезаписываются, чтобы не терять правки мода); без cvar'а.
 - `--weather-fx <low|high>`, `--lightning`/`--no-lightning`, `--flares`/`--no-flares` — погодные эффекты v2 (cvar'ы `r_weather_fx`, `r_lightning`, `r_flares`: молнии + вспышка неба/тумана, солнечные/лунные флейры; `low` — выключено).
+- `--weather-visual` / `--no-weather-visual`, `--weather-fog` / `--no-weather-fog`, `--weather-fog-density <0..1>`, `--weather-fog-falloff <0..10>`, `--weather-fog-base <M>`, `--weather-fog-top <M>`, `--weather-wet <-1..1>`, `--weather-rain-layers <1|2>`, `--weather-gust <0..1>`, `--weather-gust-period <0.5..60>` — погодные визуалы v2 (cvar'ы `r_weather_visual`, `r_weather_fog*`, `r_weather_wet`, `r_weather_rain_layers`, `r_weather_gust*`; по умолчанию off = нейтрально, кадр бит-в-бит прежний; `--weather-wet -1`/`r_weather_fog_density 0` — авто из погоды: `rain_density` / `fog_density/fog_distance`).
+- `--weather-dynamic [seed]` / `--no-weather-dynamic` / `--weather-dynamic off`, `--weather-dynamic-seed <0..2147483647>`, `--weather-dynamic-hold <1..3600>`, `--weather-dynamic-blend <0.5..120>` — динамическая смена погоды (cvar'ы `r_weather_dynamic`, `r_weather_dynamic_seed/_hold/_blend`; по умолчанию off); работает в окне и `--headless` (там шаг фиксирован 1/60 с на кадр, воспроизводимо по seed); `--fixed-time`/`r_fixed_time` замораживает только часы анимации рендерера, расписание погоды идёт по времени симуляции (детерминированные скриншоты: `--headless --fixed-time 0 --weather-dynamic N --frames K`).
 - `--host`, `--connect <ip:port>` — сетевая сессия хост/клиент (волна 21C, `gwe-app/src/net_app.rs`, `docs/net.md`): `--host` слушает UDP-порт, `--connect` подключается к хосту; взаимоисключающие (exit 2). Работают в окне, в `--headless` и с `--test-scene`. Остальные сетевые флаги: `--port N` (алиас `net_port`), `--max-clients N` (алиас `net_max_clients`), `--name <string>` (имя игрока/хоста, 1..32 печатных символа, только CLI).
 - `--cutaway`, `--no-cutaway`, `--cutaway-mode`, `--cutaway-alpha`, `--cutaway-radius`, `--cutaway-rays`, `--cutaway-recast-ms`, `--cutaway-max-height`, `--cutaway-max-targets`, `--cutaway-max-points`, `--cutaway-all-npcs` / `--no-cutaway-all-npcs` — cutaway-окклюзия (cvar'ы `cutaway*`, см. §2 «Cutaway-окклюзия»); значения валидируются при разборе (диапазоны те же, что у cvar'ов). Голый `--cutaway` = `1`; `--cutaway 0|1|on|off` тоже принимается.
 - `--cutaway-entity <list>` (повторяемый, через запятую; только CLI, cvar'а нет) — цели cutaway: `player`, `npc:<i>` (индекс декоративного NPC в `NpcSystem::actor_positions()`), `agent:<i>` (индекс агента симуляции `WorldSim`, `sim:<i>` — алиас) или голый `<i>`: агент симуляции при `--sim`, иначе декоративный NPC. Порядок сохраняется, дубликаты отбрасываются, не более `cutaway_max_targets`.
@@ -233,6 +259,15 @@
   `r_cloud*`, `r_clouds_quality`, `r_weather_fx`, `r_lightning`, `r_flares`) — перезагрузка
   файла погоды, текстур неба/облаков/воды/дождя, настроек облаков и погодных эффектов v2
   (`--weather-fx`: молнии/флейры; `--weather-cycle` — флаг без cvar'а, только старт);
+- погодная интеграция (`weather_app.rs`, план 38 §2): `r_weather_visual` + `r_weather_fog*`/
+  `r_weather_wet`/`r_weather_rain_layers`/`r_weather_gust*` (`ChangeKind::WeatherVisual`) и
+  `r_weather_dynamic`/`_seed`/`_hold`/`_blend` (`ChangeKind::WeatherDynamic`) обновляют
+  снапшот `RuntimeCvars::weather_opts` (`rev`), сам runtime в кадре применяет
+  `Renderer::set_weather_visual` (только при изменении) и dynamic-переходы через
+  `DynamicWeather::update(dt)` + `set_sky/set_rain/set_environment/set_water_intensity/
+  set_weather_fx/set_clouds/set_sky_textures`; `r_weather_dynamic_state` пишется runtime
+  ≤1 раза в секунду симуляции (не архивный, только для сейвов); `apply_sky_options`
+  смена погоды/облаков/погодных FX поднимает `RuntimeCvars::weather_generation`;
 - детали: радиус/масштаб (`DetailsSystem::apply_live_options`);
 - портальный куллинг: `CullContext::set_portal_culling`;
 - профилировщик: `gwe_profiler::set_mode`;
@@ -306,6 +341,7 @@
   `cam` — показать, `cam off|reset` — сбросить.
 - `weather <name>` — сменить файл погоды (`r_weather`); `weather off` —
   дефолтное небо; `weather` — показать.
+- `weather dynamic [on|off|status|seed N|hold S|blend S]` — динамическая смена погоды (план 38 §2, cvar'ы `r_weather_dynamic*`, по умолчанию off): выдержка 240 с / бленд 10 с между классами `clear|pasmurno|rain|groza`; seed 0..2147483647 (SplitMix64), hold 1..3600 с, blend 0.5..120 с; состояние машины хранится в `r_weather_dynamic_state` и сейве `Weather/Time` (старые слоты грузятся). `weather visual [on|off|status|fog on|off|density F|falloff F|base M|top M|wet F|layers N|gust F|gust-period S]` — настройки визуалов v2 (`r_weather_*`: высотный туман, мокрые поверхности, 2-й слой дождя, порывы; мастер `r_weather_visual`, по умолчанию off = нейтрально/бит-в-бит).
 - `time <hour>` — час секции погоды (`r_weather_hour`);
   `time fixed <sec|off>` — заморозка часов (`r_fixed_time`).
 - `clouds` — показать настройки; `clouds on|off|mode <m>|density F|opacity F|shadow F|speed F|scale F|quality low|high`.
@@ -399,7 +435,7 @@
 - `r_vsync` не переконфигурирует surface на лету; `con_font_scale` меняет
   масштаб текста панели на лету (0.5..3), `con_height` — высоту панели.
 - `r_fps_cap` действует только при `r_vsync 0`/`--no-vsync`; при включённом vsync частота кадров равна герцовке монитора (лимит ниже герцовки не поддерживается);
-- `--weather-cycle` обновляет небо/дождь/туман и погодные ключи FX (молнии, флейры, far_plane); кубокарта неба и профиль облаков остаются стартового часа (перезагрузка текстур на лету не реализована).
+- `--weather-cycle` обновляет небо/дождь/туман и погодные ключи FX (молнии, флейры, far_plane); в волне 25 runtime (`weather_app.rs::frame_cycle`) на границе часа дополнительно перезагружает кубокарту неба/облака (кэш DDS, GPU-загрузка только при смене имени текстуры) и профиль облаков (троттлинг по часу; переходы `dynamic`-режима — §6.6 `render.md`). Не реализованы: `env_ambient.particles`/клочья `fog_stormy`, брызги/капли на земле, высотный туман в воде/`rain.wgsl`, снег, Lua API `gwe.weather.*`.
 - `r_resolution` на лету меняет размер клиентской области окна; внутренние
   цели рендера (`Renderer` width/height) задаются при старте (`r_resolution`
   из архива / `--resolution` / `--width`+`--height`) и на лету не

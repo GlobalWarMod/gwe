@@ -8,3 +8,4 @@ description = "GWE dialogs: X-Ray dialogue XML parser and dialog graph engine (g
 
 [dependencies]
 quick-xml = "0.41"
+gwe-registry = { path = "../gwe-registry" }

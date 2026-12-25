@@ -88,6 +88,9 @@ pub(crate) const COMBAT_SENSE_RANGE: f32 = 45.0;
 pub(crate) const COMBAT_LOS_BUDGET: usize = 64;
 /// Magazine size (rounds).
 pub(crate) const COMBAT_MAGAZINE: u32 = 30;
+/// Eye height above the agent's ECS `Position` (capsule centre + 0.6 m),
+/// shared by the combat LOS/fire raycasts and the shot manager hitscan.
+pub(crate) const COMBAT_EYE_HEIGHT: f32 = 0.6;
 /// hp/s restored while healing and safe.
 pub(crate) const COMBAT_HEAL_RATE: f32 = 8.0;
 /// Seconds without taking damage before healing starts.
@@ -576,7 +579,7 @@ impl WorldSim {
 
     /// ECS position of agent `i`.
     #[inline]
-    fn combat_ecs_pos(&self, i: usize) -> Vec3 {
+    pub(crate) fn combat_ecs_pos(&self, i: usize) -> Vec3 {
         self.world
             .get::<Position>(self.agents[i].entity)
             .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z))
@@ -585,7 +588,7 @@ impl WorldSim {
 
     /// ECS health of agent `i`.
     #[inline]
-    fn combat_hp(&self, i: usize) -> f32 {
+    pub(crate) fn combat_hp(&self, i: usize) -> f32 {
         self.world
             .get::<Agent>(self.agents[i].entity)
             .map(|a| a.hp)
@@ -594,7 +597,7 @@ impl WorldSim {
 
     /// Writes ECS health of agent `i`.
     #[inline]
-    fn combat_set_hp(&mut self, i: usize, hp: f32) {
+    pub(crate) fn combat_set_hp(&mut self, i: usize, hp: f32) {
         let entity = self.agents[i].entity;
         if let Some(mut a) = self.world.get_mut::<Agent>(entity) {
             a.hp = hp;
@@ -1213,7 +1216,7 @@ impl WorldSim {
     // ---- combat executor (`sim/combat_fire`) --------------------------------
 
     /// Handles damage dealt to `t` by `i` (`hp_before -> hp_after`).
-    fn combat_on_damaged(
+    pub(crate) fn combat_on_damaged(
         &mut self,
         i: usize,
         t: usize,
@@ -1255,7 +1258,7 @@ impl WorldSim {
     }
 
     /// Kills agent `victim`: cleared for planning/navigation/movement/reports.
-    fn combat_kill(&mut self, victim: usize, killer: usize, counters: &mut TickCounters) {
+    pub(crate) fn combat_kill(&mut self, victim: usize, killer: usize, counters: &mut TickCounters) {
         if !self.agents[victim].combat.alive {
             return;
         }

@@ -26,11 +26,16 @@ pub mod text;
 pub mod console;
 pub mod log_window;
 pub mod save_menu;
+pub mod registry;
 pub mod stats_overlay;
 
 pub mod tree;
 pub mod units;
 pub mod widgets;
+
+pub use registry::{
+    widget_value, HudWidgetDef, ScreenDef, UiRegistries, WidgetDef, WidgetKind,
+};
 
 pub use draw::{
     emit_nine_slice_quads, ClipRange, TextBatch, TextureBatch, UiDrawList, UiVertex, MODE_QUAD,

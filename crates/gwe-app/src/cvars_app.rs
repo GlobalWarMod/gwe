@@ -36,11 +36,13 @@ pub fn history_path(root: &str) -> PathBuf {
 }
 
 /// Fresh shared registry with the built-in engine cvars (`register_engine_cvars`)
-/// plus the app-level save cvars (`save_autosave`).
+/// plus the app-level save cvars (`save_autosave`) and the weather
+/// integration cvars (`r_weather_visual*`, `r_weather_dynamic*`).
 pub fn new_registry() -> SharedCVars {
     let mut registry = CVars::new();
     register_engine_cvars(&mut registry);
     register_save_cvars(&mut registry);
+    register_weather_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
 }
 
@@ -57,6 +59,119 @@ pub fn register_save_cvars(registry: &mut CVars) {
         )
         .flags(CVarFlags::new().archive()),
     );
+}
+
+/// Registers the weather integration cvars (plan 38 §2 remaining phase):
+/// visual v2 settings (`r_weather_visual`, `r_weather_fog*`,
+/// `r_weather_wet`, `r_weather_rain_layers`, `r_weather_gust*`) and dynamic
+/// weather (`r_weather_dynamic`, seed, hold/blend), all archived except the
+/// runtime machine state (`r_weather_dynamic_state`, carried by saves in the
+/// `Weather/Time` section). Defaults are neutral: visual off, dynamic off,
+/// so a default run is bit-identical to one without the integration.
+pub fn register_weather_cvars(registry: &mut CVars) {
+    use gwe_core::{CVarDef, CVarFlags, CVarKind};
+    let arch = || CVarFlags::new().archive();
+    let mut def = |name: &'static str,
+                   default: &'static str,
+                   kind: CVarKind,
+                   help: &'static str| {
+        registry.register(CVarDef::new(name, default, kind, help).flags(arch()));
+    };
+    def(
+        "r_weather_visual",
+        "0",
+        CVarKind::Bool,
+        "Weather visual v2 master switch (height fog, wet surfaces, 2nd rain layer, gusts)",
+    );
+    def(
+        "r_weather_fog",
+        "0",
+        CVarKind::Bool,
+        "Height fog (with r_weather_visual)",
+    );
+    def(
+        "r_weather_fog_density",
+        "0.0",
+        CVarKind::Float { min: 0.0, max: 1.0 },
+        "Height fog density at base height 1/m (0 = auto from the weather fog_density/fog_distance)",
+    );
+    def(
+        "r_weather_fog_falloff",
+        "0.12",
+        CVarKind::Float { min: 0.0, max: 10.0 },
+        "Height fog exponential falloff 1/m",
+    );
+    def(
+        "r_weather_fog_base",
+        "0.0",
+        CVarKind::Float { min: -1000.0, max: 5000.0 },
+        "Height fog base height in metres",
+    );
+    def(
+        "r_weather_fog_top",
+        "300.0",
+        CVarKind::Float { min: -1000.0, max: 10000.0 },
+        "Height fog top height clamp in metres",
+    );
+    def(
+        "r_weather_wet",
+        "-1.0",
+        CVarKind::Float { min: -1.0, max: 1.0 },
+        "Wet surface factor (-1 = auto from weather rain_density, 0..1 explicit)",
+    );
+    def(
+        "r_weather_rain_layers",
+        "1",
+        CVarKind::Int { min: 1, max: 2 },
+        "Rain layers: 1 legacy single layer, 2 near streaks + far thin veil",
+    );
+    def(
+        "r_weather_gust",
+        "0.0",
+        CVarKind::Float { min: 0.0, max: 1.0 },
+        "Wind gust factor modulating rain speed / opacity / slant",
+    );
+    def(
+        "r_weather_gust_period",
+        "4.0",
+        CVarKind::Float { min: 0.5, max: 60.0 },
+        "Wind gust period in seconds",
+    );
+    def(
+        "r_weather_dynamic",
+        "0",
+        CVarKind::Bool,
+        "Dynamic weather transitions (hold/blend classes clear|pasmurno|rain|groza)",
+    );
+    def(
+        "r_weather_dynamic_seed",
+        "1",
+        CVarKind::Int { min: 0, max: i32::MAX },
+        "Dynamic weather PRNG seed (deterministic schedule)",
+    );
+    def(
+        "r_weather_dynamic_hold",
+        "240",
+        CVarKind::Float { min: 1.0, max: 3600.0 },
+        "Dynamic weather dwell duration in seconds (default 240)",
+    );
+    def(
+        "r_weather_dynamic_blend",
+        "10",
+        CVarKind::Float { min: 0.5, max: 120.0 },
+        "Dynamic weather transition blend duration in seconds (default 10)",
+    );
+    registry.register(CVarDef::new(
+        "r_weather_dynamic_state",
+        "",
+        CVarKind::Str { max_len: 512 },
+        "Dynamic weather machine state (saved in Weather/Time, not archived)",
+    ));
+}
+
+/// Weather integration cvar snapshot (see `weather_app::WeatherRuntimeCvars`).
+pub fn weather_from_cvars(registry: &CVars) -> crate::weather_app::WeatherRuntimeCvars {
+    crate::weather_app::WeatherRuntimeCvars::from_cvars(registry)
 }
 
 /// Autosave interval in seconds from `save_autosave` (`0` = off, clamped to

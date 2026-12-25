@@ -1220,6 +1220,122 @@ impl DynamicWeather {
         self.active_section
             .and_then(|index| self.config.sections.sections().get(index))
     }
+
+    /// Snapshot of the mutable machine state (timers, RNG, current/target
+    /// class) for saves, diagnostics and tests. The config is not part of
+    /// the snapshot: restore it into a machine built from the same config
+    /// (`DynamicWeather::new` with the matching seed) via
+    /// [`Self::restore_state`].
+    pub fn state(&self) -> DynamicWeatherState {
+        DynamicWeatherState {
+            current: self.names[self.current].clone(),
+            target: self.names[self.target].clone(),
+            transitioning: self.transitioning,
+            blend_elapsed: self.blend_elapsed,
+            hold_elapsed: self.hold_elapsed,
+            time: self.time,
+            transitions: self.transitions,
+            rng: self.rng,
+            active_slot: self.active_slot,
+            seed: self.seed,
+        }
+    }
+
+    /// Restores a [`DynamicWeatherState`] saved by [`Self::state`]: class
+    /// names must be known to this machine (case-insensitive), non-finite
+    /// timers are rejected, timers are clamped to the configured dwell /
+    /// blend durations and the `dw_*` section of a transition is re-resolved
+    /// by `(current, target, active_slot)`. Returns an error and leaves the
+    /// machine untouched when the state does not fit this config.
+    pub fn restore_state(&mut self, state: &DynamicWeatherState) -> Result<(), String> {
+        let find = |name: &str| -> Result<usize, String> {
+            self.names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| format!("unknown weather class '{name}'"))
+        };
+        let current = find(&state.current)?;
+        let target = find(&state.target)?;
+        if state.seed != self.seed {
+            return Err(format!(
+                "seed mismatch (state {}, machine {})",
+                state.seed, self.seed
+            ));
+        }
+        if !state.blend_elapsed.is_finite()
+            || !state.hold_elapsed.is_finite()
+            || !state.time.is_finite()
+            || state.time < 0.0
+        {
+            return Err("non-finite or negative dynamic weather state".to_owned());
+        }
+        let hold = if self.config.hold_secs > 0.0 {
+            self.config.hold_secs
+        } else {
+            DEFAULT_HOLD_SECS
+        };
+        let blend = if self.config.blend_secs > 0.0 {
+            self.config.blend_secs
+        } else {
+            DEFAULT_BLEND_SECS
+        };
+        let transitioning = state.transitioning;
+        let new_target = if transitioning { target } else { current };
+        let active = if transitioning {
+            let from = self.names[current].clone();
+            let to = self.names[new_target].clone();
+            self.config
+                .sections
+                .find_for_slot(&from, &to, state.active_slot.min(23))
+        } else {
+            None
+        };
+        self.current = current;
+        self.target = new_target;
+        self.transitioning = transitioning;
+        self.blend_elapsed = if transitioning {
+            state.blend_elapsed.clamp(0.0, blend)
+        } else {
+            0.0
+        };
+        self.hold_elapsed = if transitioning {
+            0.0
+        } else {
+            state.hold_elapsed.clamp(0.0, hold)
+        };
+        self.time = state.time;
+        self.transitions = state.transitions;
+        self.rng = state.rng;
+        self.active_slot = state.active_slot.min(23);
+        self.active_section = active;
+        Ok(())
+    }
+}
+
+/// Mutable state of a [`DynamicWeather`] machine (see
+/// [`DynamicWeather::state`] / [`DynamicWeather::restore_state`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DynamicWeatherState {
+    /// Current weather class name.
+    pub current: String,
+    /// Target class name (equals `current` while idle).
+    pub target: String,
+    /// `true` while blending from `current` to `target`.
+    pub transitioning: bool,
+    /// Seconds elapsed inside the active blend (`0` while idle).
+    pub blend_elapsed: f32,
+    /// Seconds elapsed inside the current dwell (`0` while blending).
+    pub hold_elapsed: f32,
+    /// Simulated time advanced by `update` (seconds).
+    pub time: f64,
+    /// Number of transitions started so far.
+    pub transitions: u64,
+    /// SplitMix64 state.
+    pub rng: u64,
+    /// Hour slot of the active transition (`0..24`).
+    pub active_slot: u8,
+    /// Seed the machine was created with (`DynamicWeather::seed`).
+    pub seed: u64,
 }
 
 #[cfg(test)]

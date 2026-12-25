@@ -135,6 +135,17 @@ impl ServerItems {
         &self.items
     }
 
+    /// Wave 44E: full serializable state (items including picked-up ones + inventories).
+    pub fn save_state(&self) -> (Vec<ServerItem>, Vec<(PeerId, Vec<(String, u32)>)>) {
+        (
+            self.items.clone(),
+            self.inventories
+                .iter()
+                .map(|(peer, entries)| (*peer, entries.clone()))
+                .collect(),
+        )
+    }
+
     /// Item with replication key `key`.
     pub fn item(&self, key: u64) -> Option<&ServerItem> {
         self.items.iter().find(|item| item.key == key)
@@ -440,6 +451,76 @@ impl ServerAuthority {
     /// Counters.
     pub fn stats(&self) -> &IntentStats {
         &self.stats
+    }
+
+    /// Wave 44E: serializable per-peer authority state (ammo, cooldowns, rate tokens, seq).
+    pub fn save_peer_actions(&self) -> Vec<super::server_save::SavedPeerActions> {
+        self.peers
+            .iter()
+            .map(|(&peer, actions)| super::server_save::SavedPeerActions {
+                peer,
+                joined: actions.joined,
+                alive: actions.alive,
+                armed: actions.armed,
+                ammo: actions.ammo,
+                reload_until_ms: actions.reload_until_ms,
+                last_fire_ms: actions.last_fire_ms,
+                last_seq: actions.last_seq,
+                tokens: actions.tokens,
+                last_token_ms: actions.last_token_ms,
+            })
+            .collect()
+    }
+
+    /// Wave 44E: restores the intent authority from a server save: per-peer action state
+    /// with the timers rebased from the saved session clock (`saved.now_ms`) onto the current
+    /// one (`now_ms`), plus the authoritative item store (items, `taken_by` owners,
+    /// inventories). Everything is validated before any live state changes.
+    pub fn restore_state(
+        &mut self,
+        saved: super::server_save::SavedAuthority,
+        items: super::server_save::SavedItems,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        super::server_save::validate_peer_actions(&saved.peers)?;
+        super::server_save::validate_items(&items)?;
+        let base = saved.now_ms;
+        let mut peers = BTreeMap::new();
+        for entry in saved.peers {
+            let reload_until_ms = if entry.reload_until_ms > base {
+                now_ms.saturating_add(entry.reload_until_ms - base)
+            } else {
+                0
+            };
+            let last_fire_ms = entry.last_fire_ms.and_then(|fire| {
+                let elapsed = base.saturating_sub(fire);
+                if elapsed < FIRE_COOLDOWN_MS {
+                    Some(now_ms.saturating_sub(elapsed))
+                } else {
+                    None
+                }
+            });
+            peers.insert(
+                entry.peer,
+                PeerActions {
+                    joined: entry.joined,
+                    alive: entry.alive,
+                    armed: entry.armed,
+                    ammo: entry.ammo,
+                    reload_until_ms,
+                    last_fire_ms,
+                    last_seq: entry.last_seq,
+                    tokens: entry.tokens,
+                    last_token_ms: now_ms,
+                },
+            );
+        }
+        self.peers = peers;
+        self.items = ServerItems {
+            items: items.items,
+            inventories: items.inventories.into_iter().collect(),
+        };
+        Ok(())
     }
 
     /// Builds the Lua named event (`net_damage`, `net_death`, `net_item_picked`, `net_sound`,

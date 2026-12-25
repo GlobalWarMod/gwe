@@ -72,6 +72,9 @@
 #![forbid(unsafe_code)]
 
 mod builtin;
+pub mod registry;
+
+pub use registry::{class_value, ClassRegistries};
 
 use std::collections::HashMap;
 use std::fmt;

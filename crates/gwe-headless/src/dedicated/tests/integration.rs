@@ -446,31 +446,38 @@ fn dedicated_shutdown_is_idempotent_and_logs_stopped() {
 }
 
 #[test]
-fn dedicated_save_and_load_snapshot_roundtrip() {
+fn dedicated_save_and_load_slot_roundtrip() {
     if !real_assets() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!(
-        "gwe-dedicated-snap-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("server.snap");
-    let path_str = path.to_string_lossy().to_string();
+    let slot = format!("gwe-test-ded-snap-{}", std::process::id());
+    let manager = gwe_save::SlotManager::for_appdata(REAL_ROOT);
+    let _ = manager.delete(&slot);
     let mut options = dedicated_options("factory");
     options.sim.agents = 8;
     options.sim.no_nav = true;
     options.demo_item = false;
     options.frames = 20;
-    options.save = Some(path_str.clone());
+    options.save = Some(slot.clone());
     let mut first = DedicatedServer::start(&options).expect("start save run");
     let stop = AtomicBool::new(false);
     let summary = first.run_paced(&stop);
     assert_eq!(summary.ticks, 20);
-    let saved = summary.snapshot_saved.clone().expect("snapshot saved");
-    assert_eq!(saved.0, path_str);
-    assert!(saved.1 > 0, "snapshot bytes {}", saved.1);
+    let saved = summary.save.clone().expect("save written");
+    assert_eq!(saved.slot, slot);
+    assert!(saved.bytes > 0, "save bytes {}", saved.bytes);
+    assert!(
+        saved.path.ends_with(&format!("{slot}.gwesave")),
+        "{}",
+        saved.path
+    );
+    assert_eq!(
+        saved.sections,
+        vec!["Intents", "Items", "Meta", "Players", "World"],
+        "container sections (sorted by the container)"
+    );
+    assert_eq!(saved.players, 0);
+    assert_eq!(saved.items, 0);
     let saved_tick = summary.sim_tick;
     assert!(saved_tick >= 20, "sim tick {saved_tick}");
     let saved_positions: Vec<[f32; 3]> = (0..first.sim().agent_count())
@@ -484,12 +491,21 @@ fn dedicated_save_and_load_snapshot_roundtrip() {
     assert!(!saved_positions.is_empty());
     drop(first);
 
-    // `--load`: the restored world starts at the saved tick with bit-identical positions.
+    // `--load <slot>`: the restored world starts at the saved tick with bit-identical positions.
     let mut options2 = options.clone();
     options2.frames = 3;
     options2.save = None;
-    options2.load = Some(path_str.clone());
+    options2.load = Some(slot.clone());
     let mut second = DedicatedServer::start(&options2).expect("start load run");
+    let info = second.loaded_save().expect("loaded save info").clone();
+    assert!(!info.legacy);
+    assert_eq!(info.slot, slot);
+    assert_eq!(info.tick, saved_tick);
+    assert_eq!(info.players, 0);
+    assert_eq!(info.held_players, 0);
+    assert_eq!(info.dropped_players, 0);
+    assert_eq!(info.items, 0);
+    assert_eq!(info.sections, saved.sections);
     assert_eq!(second.sim().tick, saved_tick, "restored tick");
     let loaded_positions: Vec<[f32; 3]> = (0..second.sim().agent_count())
         .filter_map(|agent| {
@@ -514,13 +530,22 @@ fn dedicated_save_and_load_snapshot_roundtrip() {
     let summary2 = second.run_paced(&AtomicBool::new(false));
     assert_eq!(summary2.ticks, 3);
     assert_eq!(summary2.sim_tick, saved_tick + 3);
+    assert!(summary2.save.is_none());
     drop(second);
 
-    // Missing snapshot file is a clear startup error.
-    let mut options3 = options;
+    // Missing slot is a clear startup error.
+    let mut options3 = options.clone();
     options3.save = None;
-    options3.load = Some(dir.join("missing.snap").to_string_lossy().to_string());
-    let err = DedicatedServer::start(&options3).err().expect("missing snapshot");
-    assert!(err.contains("cannot read snapshot"), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
+    options3.load = Some("gwe-missing-slot".to_owned());
+    let err = DedicatedServer::start(&options3).err().expect("missing slot");
+    assert!(err.contains("not found"), "{err}");
+
+    // A file path is not a valid save slot name (`--save` writes GWESAVE slots only).
+    let mut options4 = options;
+    options4.save = Some("out.snap".to_owned());
+    options4.load = None;
+    options4.frames = 1;
+    let err = DedicatedServer::start(&options4).err().expect("bad slot name");
+    assert!(err.contains("invalid save slot name"), "{err}");
+    let _ = manager.delete(&slot);
 }

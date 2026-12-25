@@ -11,3 +11,4 @@ path = "src/lib.rs"
 
 [dependencies]
 gwe-platform = { path = "../gwe-platform" }
+gwe-registry = { path = "../gwe-registry" }
