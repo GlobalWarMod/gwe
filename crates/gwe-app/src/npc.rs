@@ -612,9 +612,11 @@ pub struct NpcSystem {
     focus: ViewFocus,
     /// The first update placed the actors for the live camera (done once).
     front_placed: bool,
-    /// Finite world-mesh vertex positions captured in [`Self::attach`] for the
-    /// ground-height samplers used by [`Self::place_in_front`].
-    ground: Vec<[f32; 3]>,
+    /// World-mesh ground index captured in [`Self::attach`]: finite vertex
+    /// positions plus upward-facing triangles and their XZ grid, used by the
+    /// downward ground raycast and the coarse vertex fallback of
+    /// [`Self::place_in_front`].
+    ground: GroundMesh,
     /// Whether the Primary view is the first-person player camera (`--play`):
     /// the actors are then placed in front of the player.
     player_camera: bool,
@@ -640,7 +642,7 @@ impl NpcSystem {
             placed: false,
             focus: ViewFocus::default(),
             front_placed: false,
-            ground: Vec::new(),
+            ground: GroundMesh::default(),
             player_camera: false,
             transitions: [0; AnimState::COUNT],
             last_tick_states: [0; AnimState::COUNT],
@@ -732,18 +734,42 @@ impl NpcSystem {
         // The level focus centre is the centre of the level bounds and may sit
         // far from any walkable surface (factory: ~11 m below the floor). The
         // reference floor height is the dominant world-mesh surface near the
-        // ring, so the actors stand on the real floor. The compact vertex copy
-        // is kept for the front placement under the player camera.
-        let ground = world.map(ground_points).unwrap_or_default();
-        let floor_y = dominant_ground_y(&ground, focus.center.x, focus.center.z, ring + 2.0);
+        // ring, so the actors stand on the real floor. The compact ground
+        // index (finite vertices + upward-facing triangles with an XZ grid)
+        // is kept for the exact downward raycast of the ring and front
+        // placement under the player camera.
+        let t_ground = Instant::now();
+        let ground = world.map(ground_mesh).unwrap_or_default();
+        let ground_ms = t_ground.elapsed().as_secs_f64() * 1000.0;
+        if world.is_some() {
+            report.push(format!(
+                "npc ground index: {} tris ({} upward kept), {} points, grid {}x{}, built in {:.1} ms",
+                ground.world_tris,
+                ground.tris.len(),
+                ground.points.len(),
+                ground.cols,
+                ground.rows,
+                ground_ms
+            ));
+        }
+        let floor_y = dominant_ground_y(&ground.points, focus.center.x, focus.center.z, ring + 2.0);
         let y_ref = floor_y.unwrap_or(focus.center.y);
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
+        let mut ray_hits = 0usize;
         for (i, actor) in self.actors.iter_mut().enumerate() {
             let angle = i as f32 * TAU / n.max(1) as f32 + 0.35;
             let x = focus.center.x + angle.cos() * ring;
             let z = focus.center.z + angle.sin() * ring;
-            let y = ground_height_near(&ground, x, z, (ring * 0.6).max(0.75), y_ref)
+            // Exact vertical downward raycast at the actor's (x, z); the
+            // coarse vertex sampler only rescues rays that miss the level
+            // triangles (out-of-level / inside a building).
+            let ray = ground_raycast_y(&ground, x, z, y_ref);
+            if ray.is_some() {
+                ray_hits += 1;
+            }
+            let y = ray
+                .or_else(|| ground_height_near(&ground.points, x, z, (ring * 0.6).max(0.75), y_ref))
                 .unwrap_or(y_ref - 1.2);
             actor.pos = Vec3::new(x, y, z);
             // Face the centre (model forward assumed +Z).
@@ -752,7 +778,7 @@ impl NpcSystem {
             max_y = max_y.max(y);
         }
         report.push(format!(
-            "npc placement: {n} actors on ring r={ring:.2} m around ({:.1}, {:.1}, {:.1}), feet y {:.2}..{:.2}",
+            "npc placement: {n} actors on ring r={ring:.2} m around ({:.1}, {:.1}, {:.1}), feet y {:.2}..{:.2} (raycast hits {ray_hits}/{n})",
             focus.center.x, focus.center.y, focus.center.z, min_y, max_y
         ));
 
@@ -786,10 +812,11 @@ impl NpcSystem {
 
     /// Places the actors on an arc in front of the Primary camera when it is
     /// the first-person player camera (`--play`, see
-    /// [`Self::set_player_camera`]); each actor's feet are snapped to the
-    /// stored level ground under its position. Returns `true` when the actors
-    /// were placed, `false` when the camera is not usable yet (the caller
-    /// retries on the next frame instead of latching `front_placed`).
+    /// stored level ground under its exact `(x, z)` by a vertical downward
+    /// raycast against the world-mesh triangles (coarse vertex fallback when
+    /// the ray misses). Returns `true` when the actors were placed, `false`
+    /// when the camera is not usable yet (the caller retries on the next
+    /// frame instead of latching `front_placed`).
     fn place_in_front(&mut self, renderer: &Renderer) -> bool {
         if self.actors.is_empty() {
             return false;
@@ -824,6 +851,9 @@ impl NpcSystem {
         let half_arc = 0.52f32;
         let eye_floor = cam.position.y - PLAYER_EYE_HEIGHT;
         let n = self.actors.len();
+        let mut ray_hits = 0usize;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
         for (i, actor) in self.actors.iter_mut().enumerate() {
             let frac = if n > 1 {
                 (i as f32 / (n - 1) as f32) * 2.0 - 1.0
@@ -837,15 +867,31 @@ impl NpcSystem {
                 fwd_xz.x * sa + fwd_xz.z * ca,
             );
             let mut pos = Vec3::new(cam.position.x, eye_floor, cam.position.z) + dir * dist;
-            // Stand the actor on the real floor below the spot when the level
-            // mesh has a walkable surface nearby (falls back to the eye plane).
-            if let Some(y) = ground_height_near(&self.ground, pos.x, pos.z, 1.2, eye_floor) {
+            // Stand the actor on the exact floor surface hit by the vertical
+            // ray at its (x, z); the coarse vertex sampler only covers rays
+            // that miss (out-of-level / inside a building), then the eye plane.
+            let ray = ground_raycast_y(&self.ground, pos.x, pos.z, eye_floor);
+            if ray.is_some() {
+                ray_hits += 1;
+            }
+            if let Some(y) = ray.or_else(|| {
+                ground_height_near(&self.ground.points, pos.x, pos.z, 1.2, eye_floor)
+            }) {
                 pos.y = y;
             }
+            min_y = min_y.min(pos.y);
+            max_y = max_y.max(pos.y);
             actor.pos = pos;
             // Face the camera (model forward is +Z).
             actor.yaw = (cam.position.x - pos.x).atan2(cam.position.z - pos.z);
         }
+        log::info!(
+            "npc front placement: {n} actors at dist {dist:.2} m in front of the player, feet y {:.2}..{:.2} (spread {:.2} m), ground ray hits {ray_hits}/{n}, fallback misses {}",
+            min_y,
+            max_y,
+            max_y - min_y,
+            n - ray_hits
+        );
         true
     }
 
@@ -1107,8 +1153,8 @@ fn ground_height_near(
     y_ref: f32,
 ) -> Option<f32> {
     let r2 = radius * radius;
-    let lo = y_ref - 4.0;
-    let hi = y_ref + 0.35;
+    let lo = y_ref - GROUND_BAND_BELOW_M;
+    let hi = y_ref + GROUND_BAND_ABOVE_M;
     let mut best: Option<f32> = None;
     for &[px, py, pz] in points {
         if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
@@ -1122,6 +1168,250 @@ fn ground_height_near(
         if dx * dx + dz * dz <= r2 {
             best = Some(best.map_or(py, |b: f32| b.max(py)));
         }
+    }
+    best
+}
+/// Acceptance band of the ground samplers around the reference height (m):
+/// a surface may be at most this far above the reference (a small step) and
+/// at most this far below it; anything else belongs to a roof/another floor.
+const GROUND_BAND_ABOVE_M: f32 = 0.35;
+const GROUND_BAND_BELOW_M: f32 = 4.0;
+/// XZ spatial grid cell size of the ground triangle raycast (m).
+const GROUND_GRID_CELL_M: f32 = 4.0;
+/// Minimum normalized world normal `y` of a triangle that can be walked on /
+/// hit by the downward ground ray (steeper faces and undersides are ignored).
+const GROUND_MIN_NORMAL_Y: f32 = 0.3;
+/// Triangles overlapping more grid cells than this are kept in an always
+/// tested list instead of being bucketed per cell.
+const GROUND_GRID_MAX_CELLS_PER_TRI: usize = 256;
+/// Cap of the XZ grid cell count; larger levels skip the grid and scan the
+/// upward-facing triangles linearly.
+const GROUND_GRID_MAX_CELLS: usize = 1 << 20;
+
+/// Compact ground index built from a [`WorldMesh`]: the finite vertex
+/// positions, the upward-facing triangles (indices into those points) and an
+/// XZ spatial grid so a vertical downward ray only visits a handful of
+/// triangles.
+#[derive(Default)]
+struct GroundMesh {
+    /// Finite world-mesh vertex positions (`[x, y, z]`), also the input of
+    /// the coarse vertex fallback sampler.
+    points: Vec<[f32; 3]>,
+    /// Upward-facing finite triangles (indices into `points`).
+    tris: Vec<[u32; 3]>,
+    /// Source triangle count of the world mesh.
+    world_tris: usize,
+    /// Grid origin (minimum XZ of the kept triangles).
+    min_x: f32,
+    min_z: f32,
+    cols: usize,
+    rows: usize,
+    /// Per-cell triangle indices (`rows * cols` buckets, row-major); empty
+    /// when the grid is skipped (huge bounds).
+    cells: Vec<Vec<u32>>,
+    /// Triangles spanning too many cells (always tested).
+    large: Vec<u32>,
+}
+
+/// Builds the ground index of a world mesh: finite vertex positions, the
+/// upward-facing triangles (`normalized n.y > GROUND_MIN_NORMAL_Y`) and their
+/// XZ grid. Degenerate/non-finite triangles are dropped.
+fn ground_mesh(world: &WorldMesh) -> GroundMesh {
+    let points = ground_points(world);
+    // Original vertex index -> compact finite point index (`u32::MAX` for
+    // non-finite vertices, whose triangles are dropped).
+    let mut remap = vec![u32::MAX; world.vertex_count()];
+    {
+        let mut next = 0u32;
+        for (i, v) in world
+            .vertices
+            .chunks_exact(gwe_render::WORLD_VERTEX_FLOATS)
+            .enumerate()
+        {
+            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                remap[i] = next;
+                next += 1;
+            }
+        }
+    }
+    let world_tris = world.triangle_count();
+    let mut mesh = GroundMesh {
+        points,
+        world_tris,
+        ..Default::default()
+    };
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
+    for tri in world.indices.chunks_exact(3) {
+        let a = remap.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+        let b = remap.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+        let c = remap.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+        if a == u32::MAX || b == u32::MAX || c == u32::MAX {
+            continue;
+        }
+        let (pa, pb, pc) = (
+            mesh.points[a as usize],
+            mesh.points[b as usize],
+            mesh.points[c as usize],
+        );
+        let e1 = Vec3::new(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+        let e2 = Vec3::new(pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]);
+        let n = e1.cross(e2);
+        let len = n.length();
+        if !(len.is_finite() && len > 1e-12) {
+            continue;
+        }
+        if !(n.y / len > GROUND_MIN_NORMAL_Y) {
+            continue;
+        }
+        tris.push([a, b, c]);
+        for p in [pa, pb, pc] {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+        }
+    }
+    mesh.tris = tris;
+    if mesh.tris.is_empty() {
+        return mesh;
+    }
+    // XZ grid over the kept triangle bounds.
+    let cols_f = ((max_x - min_x) / GROUND_GRID_CELL_M).ceil().max(1.0);
+    let rows_f = ((max_z - min_z) / GROUND_GRID_CELL_M).ceil().max(1.0);
+    if !(cols_f.is_finite() && rows_f.is_finite())
+        || cols_f * rows_f > GROUND_GRID_MAX_CELLS as f32
+    {
+        // Pathological bounds: skip the grid, rays scan `tris` linearly.
+        return mesh;
+    }
+    let cols = (cols_f as usize).max(1);
+    let rows = (rows_f as usize).max(1);
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); cols * rows];
+    let mut large: Vec<u32> = Vec::new();
+    let cell = |v: f32, origin: f32, n: usize| -> usize {
+        (((v - origin) / GROUND_GRID_CELL_M).floor().max(0.0) as usize).min(n - 1)
+    };
+    for (ti, &[a, b, c]) in mesh.tris.iter().enumerate() {
+        let (pa, pb, pc) = (
+            mesh.points[a as usize],
+            mesh.points[b as usize],
+            mesh.points[c as usize],
+        );
+        let (tx0, tx1) = (pa[0].min(pb[0]).min(pc[0]), pa[0].max(pb[0]).max(pc[0]));
+        let (tz0, tz1) = (pa[2].min(pb[2]).min(pc[2]), pa[2].max(pb[2]).max(pc[2]));
+        let (c0, c1) = (cell(tx0, min_x, cols), cell(tx1, min_x, cols));
+        let (r0, r1) = (cell(tz0, min_z, rows), cell(tz1, min_z, rows));
+        let span = (c1 - c0 + 1) * (r1 - r0 + 1);
+        if span > GROUND_GRID_MAX_CELLS_PER_TRI {
+            large.push(ti as u32);
+            continue;
+        }
+        for r in r0..=r1 {
+            let row = r * cols;
+            for col in c0..=c1 {
+                cells[row + col].push(ti as u32);
+            }
+        }
+    }
+    mesh.min_x = min_x;
+    mesh.min_z = min_z;
+    mesh.cols = cols;
+    mesh.rows = rows;
+    mesh.cells = cells;
+    mesh.large = large;
+    mesh
+}
+
+/// Tests one ground triangle against the vertical ray at `(x, z)`: the ray
+/// hits the triangle when its XZ projection contains the point; the surface
+/// height is the barycentric interpolated `y`, accepted inside `[lo, hi]`.
+fn consider_ground_tri(
+    points: &[[f32; 3]],
+    tri: [u32; 3],
+    x: f32,
+    z: f32,
+    lo: f32,
+    hi: f32,
+    best: &mut Option<f32>,
+) {
+    let (Some(&a), Some(&b), Some(&c)) = (
+        points.get(tri[0] as usize),
+        points.get(tri[1] as usize),
+        points.get(tri[2] as usize),
+    ) else {
+        return;
+    };
+    let denom = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+    if !(denom.abs() > 1e-12) {
+        return;
+    }
+    let w0 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / denom;
+    let w1 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / denom;
+    let w2 = 1.0 - w0 - w1;
+    const EDGE_EPS: f32 = 1e-4;
+    if w0 < -EDGE_EPS || w1 < -EDGE_EPS || w2 < -EDGE_EPS {
+        return;
+    }
+    let y = w0 * a[1] + w1 * b[1] + w2 * c[1];
+    if !y.is_finite() || y < lo || y > hi {
+        return;
+    }
+    if best.map_or(true, |b0| y > b0) {
+        *best = Some(y);
+    }
+}
+
+/// Exact vertical downward ground raycast at `(x, z)`: the highest hit of an
+/// upward-facing world triangle inside `[y_ref - 4.0, y_ref + 0.35]`. Uses
+/// the XZ grid when present (falls back to a linear scan over the kept
+/// triangles when the grid was skipped). Pure: no allocation, no globals.
+fn ground_raycast_y(mesh: &GroundMesh, x: f32, z: f32, y_ref: f32) -> Option<f32> {
+    if mesh.tris.is_empty() || !(x.is_finite() && z.is_finite() && y_ref.is_finite()) {
+        return None;
+    }
+    let lo = y_ref - GROUND_BAND_BELOW_M;
+    let hi = y_ref + GROUND_BAND_ABOVE_M;
+    let mut best: Option<f32> = None;
+    if mesh.cells.is_empty() || mesh.cols == 0 || mesh.rows == 0 {
+        for &tri in &mesh.tris {
+            consider_ground_tri(&mesh.points, tri, x, z, lo, hi, &mut best);
+        }
+        return best;
+    }
+    let cx = ((x - mesh.min_x) / GROUND_GRID_CELL_M).floor();
+    let cz = ((z - mesh.min_z) / GROUND_GRID_CELL_M).floor();
+    if !(cx.is_finite() && cz.is_finite()) || cx < 0.0 || cz < 0.0 {
+        return None;
+    }
+    let col = (cx as usize).min(mesh.cols - 1);
+    let row = (cz as usize).min(mesh.rows - 1);
+    for &ti in &mesh.cells[row * mesh.cols + col] {
+        if let Some(&tri) = mesh.tris.get(ti as usize) {
+            consider_ground_tri(&mesh.points, tri, x, z, lo, hi, &mut best);
+        }
+    }
+    for &ti in &mesh.large {
+        if let Some(&tri) = mesh.tris.get(ti as usize) {
+            consider_ground_tri(&mesh.points, tri, x, z, lo, hi, &mut best);
+        }
+    }
+    best
+}
+
+/// Brute-force reference of [`ground_raycast_y`] over every kept triangle
+/// (test oracle for the grid).
+#[cfg(test)]
+fn ground_raycast_y_brute(mesh: &GroundMesh, x: f32, z: f32, y_ref: f32) -> Option<f32> {
+    if mesh.tris.is_empty() || !(x.is_finite() && z.is_finite() && y_ref.is_finite()) {
+        return None;
+    }
+    let lo = y_ref - GROUND_BAND_BELOW_M;
+    let hi = y_ref + GROUND_BAND_ABOVE_M;
+    let mut best: Option<f32> = None;
+    for &tri in &mesh.tris {
+        consider_ground_tri(&mesh.points, tri, x, z, lo, hi, &mut best);
     }
     best
 }
@@ -1443,5 +1733,164 @@ mod tests {
             ground_points(&mesh),
             vec![[0.0, 0.0, 0.0], [0.5, 0.05, 0.5], [10.0, 9.0, 10.0]]
         );
+    }
+
+    // --- ground raycast tests ---------------------------------------------
+
+    fn world_from_tris(tris: &[[[f32; 3]; 3]]) -> WorldMesh {
+        use gwe_render::WORLD_VERTEX_FLOATS;
+        let mut vertices = Vec::with_capacity(tris.len() * 3 * WORLD_VERTEX_FLOATS);
+        let mut indices = Vec::with_capacity(tris.len() * 3);
+        for t in tris {
+            for p in t {
+                vertices.extend_from_slice(&[p[0], p[1], p[2], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+                indices.push(indices.len() as u32);
+            }
+        }
+        WorldMesh { vertices, indices }
+    }
+
+    /// Upward-facing quad (two triangles) at height `y`.
+    fn flat_quad(x0: f32, x1: f32, z0: f32, z1: f32, y: f32) -> [[[f32; 3]; 3]; 2] {
+        [
+            [[x0, y, z0], [x0, y, z1], [x1, y, z0]],
+            [[x1, y, z0], [x0, y, z1], [x1, y, z1]],
+        ]
+    }
+
+    #[test]
+    fn ground_raycast_ignores_nearby_prop_vertices() {
+        let mut tris: Vec<[[f32; 3]; 3]> = flat_quad(-5.0, 5.0, -5.0, 5.0, 0.0).to_vec();
+        // Nearby prop tops: a crate at +0.3 m (inside the old sampler band)
+        // 0.54 m from the query point and another at +1.0 m, neither covering
+        // the actor's (x, z).
+        tris.extend(flat_quad(0.5, 0.9, -0.2, 0.2, 0.3));
+        tris.extend(flat_quad(0.4, 0.8, 0.5, 0.9, 1.0));
+        let gm = ground_mesh(&world_from_tris(&tris));
+        // Regression: the coarse vertex sampler (the old placement) lifts the
+        // actor to the crate top 0.3 m above the floor.
+        let old = ground_height_near(&gm.points, 0.0, 0.0, 1.2, 0.0);
+        assert_eq!(old, Some(0.3), "old sampler should see the nearby prop top");
+        // The exact downward raycast at (x, z) lands on the real floor.
+        let y = ground_raycast_y(&gm, 0.0, 0.0, 0.0).expect("floor hit");
+        assert!(y.abs() < 1e-5, "actor lifted by a nearby prop: y={y}");
+    }
+
+    #[test]
+    fn ground_raycast_hits_step_and_ramp_top() {
+        let mut tris: Vec<[[f32; 3]; 3]> = flat_quad(-5.0, 5.0, -5.0, 5.0, 0.0).to_vec();
+        // A 0.25 m step top over x in [0, 1], z in [-1, 1].
+        tris.extend(flat_quad(0.0, 1.0, -1.0, 1.0, 0.25));
+        // A ramp rising 0.1 m per metre in +x from x = 2 to 4.
+        tris.push([[2.0, 0.0, -1.0], [2.0, 0.0, 1.0], [4.0, 0.2, -1.0]]);
+        tris.push([[4.0, 0.2, -1.0], [2.0, 0.0, 1.0], [4.0, 0.2, 1.0]]);
+        let gm = ground_mesh(&world_from_tris(&tris));
+        let y = ground_raycast_y(&gm, 0.5, 0.0, 0.0).expect("step");
+        assert!((y - 0.25).abs() < 1e-5, "step top: {y}");
+        let y = ground_raycast_y(&gm, 3.0, 0.0, 0.0).expect("ramp");
+        assert!((y - 0.1).abs() < 1e-4, "ramp surface: {y}");
+        let y = ground_raycast_y(&gm, -2.0, 0.0, 0.0).expect("floor");
+        assert!(y.abs() < 1e-5, "plain floor: {y}");
+    }
+
+    #[test]
+    fn ground_raycast_ignores_walls_steep_faces_and_undersides() {
+        // Only non-walkable faces: a vertical wall, a downward-facing
+        // underside and a steep face (normal (1, 0.2, 0), ny ~ 0.196 < 0.3).
+        let mut tris: Vec<[[f32; 3]; 3]> = vec![
+            [[0.0, 0.0, -1.0], [0.0, 1.0, -1.0], [0.0, 0.0, 1.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.2, -1.0, 0.0]],
+        ];
+        tris.extend(flat_quad(0.0, 2.0, 0.0, 2.0, 1.0).map(|t| [t[2], t[1], t[0]]));
+        let gm = ground_mesh(&world_from_tris(&tris));
+        assert!(
+            gm.tris.is_empty(),
+            "no upward-facing triangles kept: {}",
+            gm.tris.len()
+        );
+        assert_eq!(ground_raycast_y(&gm, 0.5, 0.5, 0.0), None);
+        assert_eq!(ground_raycast_y(&gm, 0.05, 0.2, 0.0), None);
+
+        // Ceiling underside and a vertical wall above a real floor: the ray
+        // must land on the floor, not on the wall or the ceiling.
+        let mut tris2: Vec<[[f32; 3]; 3]> = flat_quad(-2.0, 2.0, -2.0, 2.0, 0.0).to_vec();
+        tris2.extend(flat_quad(-2.0, 2.0, -2.0, 2.0, 1.0).map(|t| [t[2], t[1], t[0]]));
+        tris2.push([[0.0, 0.0, -2.0], [0.0, 2.0, -2.0], [0.0, 0.0, 2.0]]);
+        let gm2 = ground_mesh(&world_from_tris(&tris2));
+        let y = ground_raycast_y(&gm2, 0.5, 0.5, 0.0).expect("floor under the ceiling");
+        assert!(y.abs() < 1e-5, "ceiling/underside must be ignored: {y}");
+    }
+
+    #[test]
+    fn ground_raycast_misses_without_a_triangle_in_the_band() {
+        let tris = flat_quad(-5.0, 5.0, -5.0, 5.0, 0.0);
+        let gm = ground_mesh(&world_from_tris(&tris));
+        assert_eq!(ground_raycast_y(&gm, 0.0, 0.0, 0.0).map(|y| y.round()), Some(0.0));
+        // Out of the acceptance band: the floor is 10 m below / above.
+        assert_eq!(ground_raycast_y(&gm, 0.0, 0.0, 10.0), None);
+        assert_eq!(ground_raycast_y(&gm, 0.0, 0.0, -10.0), None);
+        // Outside the level bounds.
+        assert_eq!(ground_raycast_y(&gm, 20.0, 0.0, 0.0), None);
+        assert_eq!(ground_raycast_y(&gm, 0.0, -20.0, 0.0), None);
+        // NaN inputs and an empty world.
+        assert_eq!(ground_raycast_y(&gm, f32::NAN, 0.0, 0.0), None);
+        assert_eq!(ground_raycast_y(&gm, 0.0, 0.0, f32::NAN), None);
+        assert_eq!(ground_raycast_y(&GroundMesh::default(), 0.0, 0.0, 0.0), None);
+    }
+
+    fn lcg_unit(state: &mut u64) -> f32 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*state >> 40) as f32) / (1u32 << 24) as f32
+    }
+
+    #[test]
+    fn ground_raycast_grid_agrees_with_brute_force_on_random_triangles() {
+        let mut seed = 0x5EED_1234u64;
+        let mut tris: Vec<[[f32; 3]; 3]> = Vec::new();
+        for _ in 0..3000 {
+            let cx = -45.0 + 90.0 * lcg_unit(&mut seed);
+            let cz = -45.0 + 90.0 * lcg_unit(&mut seed);
+            let mut v = [[0.0f32; 3]; 3];
+            for p in &mut v {
+                p[0] = cx + (lcg_unit(&mut seed) - 0.5) * 5.0;
+                p[1] = (lcg_unit(&mut seed) - 0.2) * 3.0;
+                p[2] = cz + (lcg_unit(&mut seed) - 0.5) * 5.0;
+            }
+            let cross2 = (v[1][0] - v[0][0]) * (v[2][2] - v[0][2])
+                - (v[2][0] - v[0][0]) * (v[1][2] - v[0][2]);
+            if cross2.abs() < 1e-4 {
+                continue; // degenerate XZ projection
+            }
+            if cross2 > 0.0 {
+                v.swap(1, 2); // make the world normal point up (+Y)
+            }
+            tris.push(v);
+        }
+        let gm = ground_mesh(&world_from_tris(&tris));
+        assert!(!gm.tris.is_empty());
+        assert!(!gm.cells.is_empty(), "grid should be built for 90 m bounds");
+        let mut hits = 0usize;
+        for _ in 0..4000 {
+            let x = -52.0 + 104.0 * lcg_unit(&mut seed);
+            let z = -52.0 + 104.0 * lcg_unit(&mut seed);
+            let y_ref = -2.0 + 6.0 * lcg_unit(&mut seed);
+            let gridded = ground_raycast_y(&gm, x, z, y_ref);
+            let brute = ground_raycast_y_brute(&gm, x, z, y_ref);
+            assert_eq!(
+                gridded.is_some(),
+                brute.is_some(),
+                "hit/miss mismatch at ({x}, {z}) y_ref {y_ref}: {gridded:?} vs {brute:?}"
+            );
+            if let (Some(a), Some(b)) = (gridded, brute) {
+                hits += 1;
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "height mismatch at ({x}, {z}) y_ref {y_ref}: {a} vs {b}"
+                );
+            }
+        }
+        assert!(hits > 100, "too few random ground hits: {hits}");
     }
 }
