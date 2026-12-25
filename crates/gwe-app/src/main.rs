@@ -11,6 +11,7 @@
 use gwe_net_session::{net_app, player, water_field};
 
 mod audio_app;
+mod body_app;
 mod controls_app;
 mod cull;
 mod cutaway_app;
@@ -314,6 +315,16 @@ struct Config {
     /// Force aim mode of the viewmodel (`--viewmodel-aim`, deterministic
     /// screenshots; otherwise the `Aim` action / RMB drives it).
     viewmodel_aim: bool,
+    /// First-person body rig (`--body-rig`, plan 48 wave 2C): visible legs /
+    /// lower body of the worn suit; `false` = disabled (zero cost, default).
+    body_rig: bool,
+    /// `--body-visual <ogf>`: explicit body model override (relative to
+    /// `gamedata/meshes`); `None` = resolve from the game configs.
+    body_visual: Option<String>,
+    /// `--body-mask <lower|all>`: precomputed body visibility mask preset.
+    body_mask: body_app::MaskPreset,
+    /// `--body-shadow`: let the body cast CSM shadows (default: receiver only).
+    body_shadow: bool,
 }
 
 impl Default for Config {
@@ -416,6 +427,10 @@ impl Default for Config {
             save_menu: false,
             viewmodel: None,
             viewmodel_aim: false,
+            body_rig: false,
+            body_visual: None,
+            body_mask: body_app::MaskPreset::Lower,
+            body_shadow: false,
         }
     }
 }
@@ -452,6 +467,10 @@ fn print_help() {
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
+    println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
+    println!("  --body-visual <ogf>  body model override relative to gamedata/meshes (default: [actor] visual of configs/creatures/actor.ltx); requires --body-rig");
+    println!("  --body-mask lower|all  precomputed body visibility mask preset (default lower = pelvis/legs/feet only); requires --body-rig");
+    println!("  --body-shadow        let the body cast CSM shadows through the existing skinned shadow pass (default: receiver only); requires --body-rig");
     println!("  --free-cam           inspection camera: WASD move, Space/Ctrl up/down, mouse look, Shift x4, wheel speed, Esc release (start pose: --camera or the default camera)");
     println!("  --sim                tick the world simulation (WorldSim) and render its agents as skinned NPCs");
     println!("  --sim-agents N       number of simulated agents (default 200)");
@@ -882,6 +901,20 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 );
             }
             "--viewmodel-aim" => cfg.viewmodel_aim = true,
+            "--body-rig" => cfg.body_rig = true,
+            "--body-visual" => {
+                let value = next("--body-visual")?;
+                cfg.body_visual = Some(
+                    body_app::validate_body_model_path(&value)
+                        .map_err(|e| format!("bad --body-visual: {e}"))?,
+                );
+            }
+            "--body-mask" => {
+                let value = next("--body-mask")?;
+                cfg.body_mask = body_app::MaskPreset::parse(&value)
+                    .map_err(|e| format!("bad --body-mask: {e}"))?;
+            }
+            "--body-shadow" => cfg.body_shadow = true,
             "--free-cam" => cfg.free_cam = true,
             "--sim" => cfg.sim = true,
             "--dump-bindings" => cfg.dump_bindings = true,
@@ -1569,6 +1602,15 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.viewmodel_aim && cfg.viewmodel.is_none() {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
+    }
+    if cfg.body_visual.is_some() && !cfg.body_rig {
+        return Err("--body-visual requires --body-rig".to_string());
+    }
+    if cfg.body_shadow && !cfg.body_rig {
+        return Err("--body-shadow requires --body-rig".to_string());
+    }
+    if cfg.body_mask != body_app::MaskPreset::Lower && !cfg.body_rig {
+        return Err("--body-mask requires --body-rig".to_string());
     }
     if cfg.dialog_profile.is_some() && cfg.dialog.is_none() {
         return Err("--dialog-profile requires --dialog".to_string());
@@ -2631,6 +2673,20 @@ fn attach_viewmodel(
     }
 }
 
+/// Uploads the first-person body mesh + texture into `HudLayer::Body`
+/// (plan 48, wave 2C); disables the body rig (keeping the rest intact) when
+/// the upload fails. No-op without `--body-rig`.
+fn attach_body(renderer: &mut Renderer, body: &mut Option<body_app::BodyApp>) {
+    let Some(b) = body.as_mut() else {
+        return;
+    };
+    if let Err(e) = b.attach(renderer) {
+        log::warn!("body rig attach failed: {e}");
+        println!("body rig: disabled ({e})");
+        *body = None;
+    }
+}
+
 /// First-person camera position for the sim-driven NPC selection: the player
 /// eye when play mode is active, otherwise the level focus centre.
 #[allow(dead_code)]
@@ -2659,6 +2715,7 @@ fn run_headless(
     assets: Option<Arc<level::LevelAssets>>,
     mut npcs: Option<npc::NpcSystem>,
     mut viewmodel: Option<viewmodel_app::ViewModelApp>,
+    mut body: Option<body_app::BodyApp>,
     mut sim: Option<sim_app::SimRuntime>,
     mut sim_view: Option<sim_view::SimNpcView>,
     mut player: Option<player::PlayerSystem>,
@@ -2706,6 +2763,7 @@ fn run_headless(
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
     attach_viewmodel(&mut renderer, &mut viewmodel);
+    attach_body(&mut renderer, &mut body);
     if let Some(screen) = ui.as_mut() {
         if let Err(e) = screen.attach(&mut renderer) {
             log::warn!("ui attach failed: {e}");
@@ -2977,6 +3035,15 @@ fn run_headless(
         if let Some(vm) = viewmodel.as_mut() {
             vm.update(&mut renderer, false, fixed_dt);
         }
+        // First-person body rig (plan 48, wave 2C): the legs of the worn suit
+        // at the player's feet, after the camera/player are final and before
+        // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
+        if let Some(b) = body.as_mut() {
+            let input = player
+                .as_ref()
+                .map(|pl| body_app::BodyInput::from_player(pl, false));
+            b.update(&mut renderer, input.as_ref(), fixed_dt);
+        }
         let report = renderer.frame(None).map_err(rerr)?;
         frames_done += 1;
         gwe_profiler::frame_mark!();
@@ -3170,6 +3237,8 @@ struct WindowedState {
     npcs: Option<npc::NpcSystem>,
     /// HUD weapon viewmodel (plan 48, wave 2B; attached in `Resumed`).
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    /// First-person body rig (plan 48, wave 2C; attached in `Resumed`).
+    body: Option<body_app::BodyApp>,
     /// Timestamp of the previous redraw (real frame delta for clip clocks).
     last_frame: Instant,
     /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
@@ -3234,6 +3303,7 @@ fn run_windowed(
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    body: Option<body_app::BodyApp>,
     sim: Option<sim_app::SimRuntime>,
     sim_view: Option<sim_view::SimNpcView>,
     player: Option<player::PlayerSystem>,
@@ -3270,6 +3340,8 @@ fn run_windowed(
     let viewmodel_slot: Rc<RefCell<Option<viewmodel_app::ViewModelApp>>> =
         Rc::new(RefCell::new(viewmodel));
     let viewmodel_for_handler = viewmodel_slot.clone();
+    let body_slot: Rc<RefCell<Option<body_app::BodyApp>>> = Rc::new(RefCell::new(body));
+    let body_for_handler = body_slot.clone();
     let sim_slot: Rc<RefCell<Option<sim_app::SimRuntime>>> = Rc::new(RefCell::new(sim));
     let sim_for_handler = sim_slot.clone();
     let sim_view_slot: Rc<RefCell<Option<sim_view::SimNpcView>>> =
@@ -3549,6 +3621,8 @@ fn run_windowed(
                         attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
                         let mut viewmodel = viewmodel_for_handler.borrow_mut().take();
                         attach_viewmodel(&mut renderer, &mut viewmodel);
+                        let mut body = body_for_handler.borrow_mut().take();
+                        attach_body(&mut renderer, &mut body);
                         let details = attach_details(&mut renderer, &cfg, level_assets.as_deref());
                         let mut ui = ui_for_handler.borrow_mut().take();
                         if let Some(screen) = ui.as_mut() {
@@ -3617,6 +3691,7 @@ fn run_windowed(
                             focus,
                             npcs,
                             viewmodel,
+                            body,
                             last_frame: Instant::now(),
                             sim,
                             sim_view,
@@ -4687,6 +4762,18 @@ fn run_windowed(
                         let aiming = !paused && st.input.held(ActionId::Aim);
                         vm.update(&mut st.renderer, aiming, dt);
                     }
+                    // First-person body rig (plan 48, wave 2C): the legs of the
+                    // worn suit at the player's feet, after the camera/player
+                    // are final and before `renderer.frame`. Disabled
+                    // (`--body-rig` absent) = `None`, no HUD API calls at all.
+                    if let Some(b) = st.body.as_mut() {
+                        let crouch = !paused && st.input.held(ActionId::Crouch);
+                        let input = st
+                            .player
+                            .as_ref()
+                            .map(|pl| body_app::BodyInput::from_player(pl, crouch));
+                        b.update(&mut st.renderer, input.as_ref(), dt);
+                    }
                     let frame = {
                     // Autosave (44D): tick-interval driven (`save_autosave` cvar
                     // via the runtime cvar layer; 0 = off — one float compare).
@@ -5327,6 +5414,48 @@ fn main() {
             if cfg.viewmodel_aim { "on" } else { "off" }
         );
     }
+    // First-person body rig (`--body-rig`, plan 48 wave 2C): the model is
+    // resolved from the game configs (`--body-visual` override, else `[actor]
+    // visual`) and decoded once on the CPU here, then uploaded to
+    // `HudLayer::Body` when the renderer exists (`attach_body` in both render
+    // loops). Without the flag `from_cli` returns `None` before any asset
+    // access (zero cost, no HUD API calls); a load failure is logged and keeps
+    // the app running without the body.
+    let body: Option<body_app::BodyApp> = match body_app::BodyApp::from_cli(
+        &cfg.root,
+        cfg.body_rig,
+        cfg.body_visual.as_deref(),
+        cfg.body_mask,
+        cfg.body_shadow,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("body rig disabled: {e}");
+            println!("body rig: disabled ({e})");
+            None
+        }
+    };
+    if let Some(b) = body.as_ref() {
+        for line in b.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        let stats = b.stats();
+        let mask = b.mask_stats();
+        println!(
+            "body rig: '{}' configured from {} (mask '{}' [{}], {} / {} triangles, {} / {} vertices, {} bones, shadow caster {})",
+            b.model_path(),
+            b.model_source(),
+            b.mask_preset().name(),
+            mask.visible_bones.join(", "),
+            stats.triangles,
+            stats.source_triangles,
+            stats.vertices,
+            stats.source_vertices,
+            stats.bones,
+            if stats.cast_shadow { "on" } else { "off" }
+        );
+    }
     // Animated skinned NPCs: the model/skeleton/clips are decoded once on the
     // CPU here and uploaded to the renderer on attach. With an active world
     // simulation the rendered NPCs are the simulation agents (`--sim-render`),
@@ -5852,6 +5981,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            body,
             sim,
             sim_view,
             player_state,
@@ -5868,6 +5998,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            body,
             sim,
             sim_view,
             player_state,
@@ -5956,6 +6087,53 @@ mod tests {
         assert!(parse(&["--viewmodel-aim"]).is_err());
         let err = parse(&["--viewmodel-aim"]).unwrap_err();
         assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
+    }
+
+    #[test]
+    fn body_rig_flags_parse_and_validate_paths() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.body_rig, "body rig is off by default (zero cost)");
+        assert!(cfg.body_visual.is_none());
+        assert_eq!(cfg.body_mask, body_app::MaskPreset::Lower);
+        assert!(!cfg.body_shadow);
+        let cfg = parse(&[
+            "--body-rig",
+            "--body-visual",
+            r"actors\stalker_neutral\stalker_neutral_1.ogf",
+            "--body-mask",
+            "all",
+            "--body-shadow",
+        ])
+        .expect("body flags");
+        assert!(cfg.body_rig);
+        assert_eq!(
+            cfg.body_visual.as_deref(),
+            Some("actors/stalker_neutral/stalker_neutral_1.ogf")
+        );
+        assert_eq!(cfg.body_mask, body_app::MaskPreset::All);
+        assert!(cfg.body_shadow);
+        // `--body-rig` alone uses the config model and the LowerBody mask.
+        let cfg = parse(&["--body-rig"]).expect("body rig only");
+        assert!(cfg.body_rig);
+        assert!(cfg.body_visual.is_none());
+        assert_eq!(cfg.body_mask, body_app::MaskPreset::Lower);
+        // Negative paths: missing value, bad path, flags without `--body-rig`.
+        assert!(parse(&["--body-visual"]).is_err());
+        assert!(parse(&["--body-rig", "--body-visual", ""]).is_err());
+        assert!(parse(&["--body-rig", "--body-visual", "../evil.ogf"]).is_err());
+        assert!(parse(&["--body-rig", "--body-visual", "/abs/hero.ogf"]).is_err());
+        assert!(parse(&["--body-rig", "--body-visual", r"C:\hero.ogf"]).is_err());
+        assert!(parse(&["--body-rig", "--body-visual", "actors/hero.txt"]).is_err());
+        assert!(parse(&["--body-mask"]).is_err());
+        assert!(parse(&["--body-rig", "--body-mask", "arms"]).is_err());
+        let err = parse(&["--body-visual", "actors/stalker_hero/stalker_hero_1.ogf"]).unwrap_err();
+        assert!(err.contains("--body-visual requires --body-rig"), "{err}");
+        let err = parse(&["--body-shadow"]).unwrap_err();
+        assert!(err.contains("--body-shadow requires --body-rig"), "{err}");
+        let err = parse(&["--body-mask", "all"]).unwrap_err();
+        assert!(err.contains("--body-mask requires --body-rig"), "{err}");
+        // The default mask without the flag is not an error.
+        assert!(parse(&["--body-mask", "lower"]).is_ok());
     }
 
     #[test]
