@@ -1,15 +1,17 @@
 // Bullet visual FX (render core, `bullet_fx.rs`): additive camera-facing
 // tracer ribbons, muzzle flash stars and bullet impact dust / spark
-// billboards built on the CPU per view (`build_bullet_fx_vertices`). Drawn in
-// one indexed additive draw call per view after the scene / transparent pass
-// (`bullet-fx-pipeline`), depth-tested against the scene depth with no depth
-// write.
+// billboards built on the CPU per view (`build_bullet_fx_vertices`), plus the
+// laser dot glow (`laser_dot.rs`, kind `3`: one camera-facing additive
+// billboard at the laser world hit). Drawn in one indexed additive draw call
+// per view after the scene / transparent pass (`bullet-fx-pipeline`),
+// depth-tested against the scene depth with no depth write.
 //
 // Group 0: per-view `BulletFxUniform` (`view_proj` + reserved params, 80 B).
 // Vertex layout (44 B): `pos.xyz` (world), `uv.xy` (tracer ribbon: `x` across
 // `-1..1`, `y` `0` tail .. `1` head; billboards: both `-1..1`), `color.rgba`
-// (`rgb` tint, `a` = faded intensity), `misc.xy` (`x` = kind `0` tracer / `1`
-// muzzle flash / `2` impact, `y` = impact variant `0` dust puff / `1` sparks).
+// (`rgb` tint, `a` = faded intensity; laser dot: `a` = emissive intensity),
+// `misc.xy` (`x` = kind `0` tracer / `1` muzzle flash / `2` impact / `3`
+// laser dot, `y` = impact variant `0` dust puff / `1` sparks).
 struct BulletFxUniform {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
@@ -59,7 +61,7 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
         let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0) * clamp(1.0 - abs(in.uv.y), 0.0, 1.0);
         a = clamp(glow + (ray_x + ray_y) * 0.65, 0.0, 1.0) * in.color.a;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), glow * 0.6);
-    } else {
+    } else if (in.misc.x < 2.5) {
         // Bullet impact: dust puff (`misc.y < 0.5`) or radial sparks.
         let r = length(in.uv);
         if (in.misc.y < 0.5) {
@@ -73,6 +75,15 @@ fn fs_main(in: BulletFxOut) -> @location(0) vec4<f32> {
             a = clamp(core + streak * 0.9, 0.0, 1.0) * in.color.a;
             rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.8), core * 0.5);
         }
+    } else {
+        // Laser dot glow: compact hot core plus a soft halo, radial profile
+        // over `uv` (`r = 1` is the quad edge). The HDR tone map turns the
+        // hot core white.
+        let r = length(in.uv);
+        let core = pow(clamp(1.0 - r * 2.6, 0.0, 1.0), 3.0);
+        let halo = pow(clamp(1.0 - r, 0.0, 1.0), 2.4) * 0.35;
+        a = clamp(core + halo, 0.0, 1.0) * in.color.a;
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.65);
     }
     return vec4<f32>(rgb * a, a);
 }

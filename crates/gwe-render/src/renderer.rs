@@ -53,6 +53,7 @@ use crate::bullet_fx::{
     BulletFx, BulletFxSettings, ImpactFx, ImpactKind, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
     BULLET_FX_UNIFORM_BYTES, BULLET_FX_VERTEX_STRIDE,
 };
+use crate::laser_dot::{build_laser_dot_vertices, LaserDot, LASER_DOT_VERTEX_BYTES};
 use crate::weather_fx::{
     apply_weather_fx_keys, build_fx_vertices, flash_at, FxCamera, FlashState, WeatherFxSettings,
     BOLT_COLOR, FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_STRIDE,
@@ -854,6 +855,24 @@ struct BulletFxGpu {
     /// Quads built for the current frame, per view (`0` = no draw call).
     view_quads: Vec<u32>,
 }
+/// GPU side of the laser dot glow layer (`laser_dot.rs`): one single-quad
+/// vertex buffer (4 vertices, 176 B), one `BulletFxUniform` (80 B) for the
+/// Primary view and its bind group (shared `fx_layout`). Drawn through the
+/// existing `bullet_fx_pipeline` in the Primary view only.
+struct LaserDotGpu {
+    /// Single-quad vertex buffer (`LASER_DOT_VERTEX_BYTES`).
+    vb: Buffer,
+    /// `BulletFxUniform` of the Primary view.
+    uniform: Buffer,
+    /// Group 0 bind group of `uniform` (shared `fx_layout`).
+    bind_group: BindGroup,
+    /// CPU staging reused every frame (no per-frame allocation).
+    staging: Vec<f32>,
+    /// Little-endian byte form of `staging` (reused upload buffer).
+    staging_bytes: Vec<u8>,
+    /// Quads built for the current frame (`0` = no draw call).
+    quads: u32,
+}
 
 /// Hourly weather cycle state (`--weather-cycle`): the 24-hour weather file
 /// resampled at the animation clock (`Renderer::set_time`).
@@ -1273,6 +1292,11 @@ pub struct Renderer {
     bullet_fx_pipeline: Pipeline,
     /// Per-view bullet FX vertex buffers / uniforms / bind groups.
     bullet_fx_gpu: BulletFxGpu,
+    /// Active laser dot glow (sanitized); `None` (default) = off: nothing is
+    /// built, written or drawn.
+    laser_dot: Option<LaserDot>,
+    /// Primary-only additive laser dot billboard GPU state (`bullet_fx_pipeline`).
+    laser_dot_gpu: LaserDotGpu,
     /// Hourly weather cycle (`--weather-cycle`); `None` = frozen hour.
     weather_cycle: Option<WeatherCycleGpu>,
 
@@ -3654,6 +3678,41 @@ impl Renderer {
             staging_bytes: Vec::new(),
             view_quads: vec![0; views.len()],
         };
+        // --- laser dot glow GPU state (Primary view only) --------------------
+        // One single-quad vertex buffer + one 80-byte uniform (shared
+        // `fx_layout`) and its bind group; the index buffer is the shared quad
+        // one (`rain_ib`). Nothing is written or drawn while no dot is set.
+        let laser_dot_vb = device.create_buffer(&BufferDesc::new(
+            "laser-dot-vb",
+            LASER_DOT_VERTEX_BYTES as u64,
+            BufferUsage::VERTEX | BufferUsage::COPY_DST,
+        ))?;
+        let laser_dot_uniform = device.create_buffer(&BufferDesc::new(
+            "laser-dot-uniform",
+            BULLET_FX_UNIFORM_BYTES,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(&laser_dot_uniform, 0, &[0u8; BULLET_FX_UNIFORM_BYTES as usize]);
+        let laser_dot_bg = device.create_bind_group(&BindGroupDesc {
+            label: "laser-dot-bg".to_string(),
+            layout: fx_layout.clone(),
+            entries: vec![BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::UniformBuffer {
+                    buffer: laser_dot_uniform.clone(),
+                    offset: 0,
+                    size: BULLET_FX_UNIFORM_BYTES,
+                },
+            }],
+        })?;
+        let laser_dot_gpu = LaserDotGpu {
+            vb: laser_dot_vb,
+            uniform: laser_dot_uniform,
+            bind_group: laser_dot_bg,
+            staging: Vec::new(),
+            staging_bytes: Vec::new(),
+            quads: 0,
+        };
         let rain_gpu = RainGpu {
             vbs: rain_vbs,
             ib: rain_ib,
@@ -3934,6 +3993,8 @@ impl Renderer {
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
         bullet_fx_gpu,
+        laser_dot: None,
+        laser_dot_gpu,
         weather_cycle: None,
         anim_time: 0.0,
             frame_index: 0,
@@ -6148,6 +6209,46 @@ impl Renderer {
             .unwrap_or(0)
     }
 
+    /// Sets (or clears with `None`) the laser dot glow: one additive emissive
+    /// camera-facing billboard at the laser world hit (`laser_dot.rs`, drawn
+    /// through the existing `bullet_fx_pipeline` in the **Primary** view only,
+    /// depth-tested against the scene with no depth write — no dynamic light,
+    /// no second shadow / lighting pass).
+    ///
+    /// `dot.position` is the world hit point (callers usually offset it a few
+    /// millimetres toward the camera or along the surface normal to avoid
+    /// z-fighting with the hit surface). The dot is sanitized on set:
+    /// non-finite position or `intensity <= 0` clears it, non-finite scalars /
+    /// colour channels fall back to defaults and every range is clamped
+    /// (`intensity 0..=16`, `radius_m 0.001..=5`, `min_px 0.5..=256`,
+    /// `max_px min_px..=512`) — never panics. Call once per frame before
+    /// [`Renderer::frame`]; the setting persists until changed or cleared.
+    ///
+    /// Zero cost when off (`None`, the default): no uniform / vertex writes,
+    /// no draw call, the frame stays bit-identical. An active dot adds one
+    /// additive indexed draw call in the Primary Scene / Transparent pass
+    /// (2 triangles); `ScopeLens` / `RearView` never draw it.
+    pub fn set_laser_dot(&mut self, dot: Option<LaserDot>) {
+        self.laser_dot = dot.and_then(|d| d.sanitized());
+    }
+
+    /// Clears the laser dot glow (same as `set_laser_dot(None)`): no draw
+    /// call, the next frame returns to the baseline bit-for-bit.
+    pub fn clear_laser_dot(&mut self) {
+        self.laser_dot = None;
+    }
+
+    /// Active (sanitized) laser dot glow; `None` when off.
+    pub fn laser_dot(&self) -> Option<LaserDot> {
+        self.laser_dot
+    }
+
+    /// Laser dot quads built for the last prepared frame (`0` or `1`; `0` =
+    /// no draw call). Primary view only.
+    pub fn laser_dot_quads(&self) -> u32 {
+        self.laser_dot_gpu.quads
+    }
+
     /// Installs the hourly weather cycle (`--weather-cycle <seconds per game
     /// day>`, [`WeatherDay`]): every frame the renderer resamples the weather
     /// file at `hour = anim_time / seconds_per_day * 24` (wrapped to `0..24`,
@@ -6512,6 +6613,52 @@ impl Renderer {
         }
         self.bullet_fx_gpu.staging = staging;
         self.bullet_fx_gpu.staging_bytes = bytes;
+    }
+
+    /// Builds and uploads the Primary-view laser dot billboard (`laser_dot.rs`,
+    /// kind `3` of `bullet_fx.wgsl`) when a dot is set: one camera-facing quad
+    /// sized from `radius_m` with the `min_px` / `max_px` clamp for the Primary
+    /// view target height and FOV, plus the Primary `view_proj` uniform.
+    /// No dot: `quads = 0`, no buffer writes, no draw call (frame unchanged).
+    /// Secondary views (`ScopeLens`, `RearView`) never build the dot.
+    fn prepare_laser_dot(&mut self) {
+        self.laser_dot_gpu.quads = 0;
+        let Some(dot) = self.laser_dot else {
+            return;
+        };
+        // Primary view only (view index 0), like the HUD layers.
+        let Some(view) = self.views.first() else {
+            return;
+        };
+        let cam_pos = view.camera.position.to_array();
+        let fov_y_rad = view.camera.fov_y_deg.to_radians();
+        let (vw, vh) = view.render_size(self.primary_size);
+        let aspect = vw as f32 / vh.max(1) as f32;
+        let vp = view.camera.view_proj(aspect).to_cols_array();
+        let mut staging = std::mem::take(&mut self.laser_dot_gpu.staging);
+        let quads = build_laser_dot_vertices(&mut staging, Some(dot), cam_pos, fov_y_rad, vh as f32);
+        if quads == 0 {
+            self.laser_dot_gpu.staging = staging;
+            return;
+        }
+        let mut bytes = std::mem::take(&mut self.laser_dot_gpu.staging_bytes);
+        bytes.clear();
+        bytes.reserve(staging.len() * 4);
+        for v in &staging {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let len = bytes.len().min(LASER_DOT_VERTEX_BYTES);
+        self.device
+            .write_buffer(&self.laser_dot_gpu.vb, 0, &bytes[..len]);
+        let mut data = [0u8; BULLET_FX_UNIFORM_BYTES as usize];
+        for i in 0..16 {
+            data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+        }
+        self.device
+            .write_buffer(&self.laser_dot_gpu.uniform, 0, &data);
+        self.laser_dot_gpu.staging = staging;
+        self.laser_dot_gpu.staging_bytes = bytes;
+        self.laser_dot_gpu.quads = quads;
     }
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
@@ -7441,6 +7588,7 @@ impl Renderer {
         // independent; the per-view uniforms are written in `encode_view`).
         self.prepare_frame_weather();
         self.prepare_bullet_fx();
+        self.prepare_laser_dot();
         self.prepare_cutaway();
         // `high` water: rebuild its bind groups (mode / deferred / sky
         // changes) before any view is encoded; no-op on steady frames.
@@ -7793,6 +7941,8 @@ impl Renderer {
                 + s.indices as u64 * std::mem::size_of::<u32>() as u64;
         }
         geometry += self.hud_skinned.geometry_bytes();
+        // Laser dot glow: single-quad vertex buffer + its 80-byte uniform.
+        geometry += (LASER_DOT_VERTEX_BYTES as u64) + BULLET_FX_UNIFORM_BYTES;
         ((textures / MB) as f32, (geometry as f64 / MB) as f32)
     }
 
@@ -8482,6 +8632,11 @@ impl Renderer {
             // additive indexed draw call in the Scene / Transparent pass.
             n = n.saturating_add(1);
         }
+        if view_index == 0 && self.laser_dot_gpu.quads > 0 {
+            // Laser dot glow: one additive indexed draw call in the Primary
+            // Scene / Transparent pass (Primary only).
+            n = n.saturating_add(1);
+        }
         if self.deferred {
             // Deferred-lite: the full-screen lighting pass is one extra draw
             // call per view (the scene geometry / sky draw calls are the same
@@ -9060,6 +9215,9 @@ impl Renderer {
         // Bullet visual FX (tracers, muzzle flashes, impacts) last, additive
         // over the finished scene, depth-tested (no depth write).
         self.record_bullet_fx(pe, view_index);
+        // Laser dot glow (Primary only): one more additive draw call after
+        // the bullet FX, same pipeline / depth test.
+        self.record_laser_dot(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -9220,6 +9378,7 @@ impl Renderer {
         self.record_rain(pe, view_index);
         self.record_weather_fx(pe, view_index);
         self.record_bullet_fx(pe, view_index);
+        self.record_laser_dot(pe, view_index);
     }
 
     /// Records the full-screen linear depth copy pass of the `high` water:
@@ -9365,6 +9524,20 @@ impl Renderer {
         pe.set_vertex_buffer(0, vb, 0);
         pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
+    }
+    /// Draws the frame's laser dot glow: one additive indexed draw call of the
+    /// single camera-facing quad through `bullet_fx_pipeline` / `bullet_fx.wgsl`
+    /// (kind `3`). Primary view only (`view_index == 0`): `ScopeLens` and
+    /// `RearView` never draw it. `0` quads (no dot) records nothing.
+    fn record_laser_dot(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        if view_index != 0 || self.laser_dot_gpu.quads == 0 {
+            return;
+        }
+        pe.set_pipeline(&self.bullet_fx_pipeline);
+        pe.set_bind_group(0, &self.laser_dot_gpu.bind_group, &[]);
+        pe.set_vertex_buffer(0, &self.laser_dot_gpu.vb, 0);
+        pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(0..self.laser_dot_gpu.quads * 6, 0, 0..1);
     }
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
     /// test-scene cubes, the world mesh ranges visible in this view, skinned
@@ -12645,6 +12818,318 @@ pub(crate) mod tests {
             mean < 3.0,
             "deferred bullet FX must match forward (mean {mean:.3} LSB)"
         );
+        assert!(gt8 < 2.0, "at most 2% of pixels may differ by >8 LSB ({gt8:.3}%)");
+    }
+
+    #[test]
+    fn laser_dot_off_is_zero_cost_and_frame_identical() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        assert_eq!(r.laser_dot(), None, "laser dot is off by default");
+        assert_eq!(r.laser_dot_quads(), 0, "no laser dot quads by default");
+        assert_eq!(r.laser_dot_gpu.quads, 0);
+        assert_eq!(r.laser_dot_gpu.staging.capacity(), 0, "nothing staged while off");
+        // Explicit None is a no-op: identical frame and draw calls.
+        r.set_laser_dot(None);
+        assert_eq!(r.laser_dot(), None);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        // Invalid dots sanitize to off without panicking.
+        r.set_laser_dot(Some(LaserDot::new([f32::NAN, 0.0, 0.0])));
+        assert_eq!(r.laser_dot(), None);
+        let mut zero = LaserDot::new([2.8, 2.6, 0.0]);
+        zero.intensity = 0.0;
+        r.set_laser_dot(Some(zero));
+        assert_eq!(r.laser_dot(), None);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        // Set then clear returns to the baseline bit-for-bit (0 diff).
+        r.set_laser_dot(Some(LaserDot::new([2.8, 2.6, 0.0])));
+        let _ = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.laser_dot_quads(), 1);
+        r.clear_laser_dot();
+        assert_eq!(r.laser_dot(), None);
+        let after = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(after, base, "clearing the laser dot must restore the baseline frame");
+        assert_eq!(r.laser_dot_quads(), 0);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+    #[test]
+    fn laser_dot_draws_radial_glow_in_primary_only_and_clears() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (w, h) = r.primary_size();
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        // Secondary view targets baseline (2 consecutive frames cover the
+        // even-frame RearView and the every-frame ScopeLens).
+        let _ = render_scene_bytes(&mut r, &device, 2);
+        device.poll(true);
+        let scope_base = device
+            .read_texture(r.view_targets[1].texture.texture())
+            .expect("read scope")
+            .data;
+        let rear_base = device
+            .read_texture(r.view_targets[2].texture.texture())
+            .expect("read rear")
+            .data;
+        let (dc0, dc1, dc2) = (
+            r.count_view_draw_calls(0),
+            r.count_view_draw_calls(1),
+            r.count_view_draw_calls(2),
+        );
+        let mut dot = LaserDot::new([2.8, 2.6, 0.0]);
+        dot.radius_m = 1.0;
+        dot.intensity = 6.0;
+        r.set_laser_dot(Some(dot));
+        assert_eq!(r.laser_dot(), Some(dot), "valid dot kept verbatim");
+        let on = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.laser_dot_quads(), 1);
+        assert_eq!(r.laser_dot_gpu.quads, 1);
+        let (x0, y0, x1, y1, changed, mean) = changed_bbox(&base, &on, w);
+        // Project the world hit into the 128x72 Primary image.
+        let view = &r.views()[0];
+        let vp = view.camera.view_proj(w as f32 / h as f32);
+        let c = vp * glam::Vec4::new(dot.position[0], dot.position[1], dot.position[2], 1.0);
+        let cx = (c.x / c.w * 0.5 + 0.5) * w as f32;
+        let cy = (0.5 - c.y / c.w * 0.5) * h as f32;
+        eprintln!(
+            "laser dot: {changed} px changed, bbox ({x0},{y0})..({x1},{y1}), mean {mean:.3} LSB, projected centre ({cx:.1},{cy:.1})"
+        );
+        assert!(changed > 20, "laser dot must change pixels ({changed})");
+        assert!(
+            x0 as f32 >= cx - 25.0 && x1 as f32 <= cx + 25.0,
+            "changed pixels must stay around the projected hit x {cx:.1}: ({x0}..{x1})"
+        );
+        assert!(
+            y0 as f32 >= cy - 25.0 && y1 as f32 <= cy + 25.0,
+            "changed pixels must stay around the projected hit y {cy:.1}: ({y0}..{y1})"
+        );
+        // Radial profile: compact bright core + soft halo.
+        let sample = |img: &[u8], px: usize, py: usize| -> f64 {
+            let i = (py * w as usize + px) * 4;
+            img[i] as f64 + img[i + 1] as f64 + img[i + 2] as f64
+        };
+        let (mut core, mut core_n, mut halo, mut halo_n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for py in 0..h as usize {
+            for px in 0..w as usize {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let rr = (dx * dx + dy * dy).sqrt();
+                let d = (sample(&on, px, py) - sample(&base, px, py)).max(0.0);
+                if rr <= 3.0 {
+                    core += d;
+                    core_n += 1.0;
+                } else if (8.0..=12.0).contains(&rr) {
+                    halo += d;
+                    halo_n += 1.0;
+                }
+            }
+        }
+        let (core_mean, halo_mean) = (core / core_n.max(1.0), halo / halo_n.max(1.0));
+        eprintln!(
+            "laser dot radial: core {core_mean:.2} LSB/px, halo {halo_mean:.2} LSB/px"
+        );
+        assert!(
+            core_mean > halo_mean * 2.0,
+            "compact bright core must dominate the halo ({core_mean:.2} vs {halo_mean:.2})"
+        );
+        assert!(halo_mean > 0.0, "the soft halo must be visible");
+        // Draw calls: exactly +1 in Primary, unchanged in ScopeLens / RearView.
+        assert_eq!(r.count_view_draw_calls(0), dc0 + 1, "Primary +1 draw call");
+        assert_eq!(r.count_view_draw_calls(1), dc1, "ScopeLens draw calls unchanged");
+        assert_eq!(r.count_view_draw_calls(2), dc2, "RearView draw calls unchanged");
+        let on_draws = even_frame_draws(&mut r);
+        eprintln!(
+            "laser dot draw calls: baseline {base_draws}, with dot {on_draws} (+{})",
+            on_draws - base_draws
+        );
+        assert_eq!(on_draws, base_draws + 1, "one extra draw call, Primary only");
+        // Secondary view targets are byte-identical (dot drawn only in Primary).
+        device.poll(true);
+        let scope_on = device
+            .read_texture(r.view_targets[1].texture.texture())
+            .expect("read scope")
+            .data;
+        let rear_on = device
+            .read_texture(r.view_targets[2].texture.texture())
+            .expect("read rear")
+            .data;
+        assert_eq!(scope_on, scope_base, "ScopeLens must not draw the laser dot");
+        assert_eq!(rear_on, rear_base, "RearView must not draw the laser dot");
+        // Clear restores the baseline frame and draw calls.
+        r.clear_laser_dot();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        assert_eq!(r.laser_dot_quads(), 0);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+    #[test]
+    fn laser_dot_is_occluded_by_scene_depth() {
+        let _gpu = gpu_test_lock();
+        // Hidden dot behind the central pillar: from the Primary camera at
+        // (7, 2.2, 0) the world hit (-3, 1.2, 0) lies behind the pillar
+        // (spans x/z +-0.6, y 0..3).
+        {
+            let Some((device, mut r)) = test_renderer() else {
+                return;
+            };
+            let (w, _h) = r.primary_size();
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut dot = LaserDot::new([-3.0, 1.2, 0.0]);
+            dot.radius_m = 0.4;
+            dot.intensity = 8.0;
+            r.set_laser_dot(Some(dot));
+            let on = render_scene_bytes(&mut r, &device, 2);
+            assert_eq!(r.laser_dot_quads(), 1, "hidden dot is still built");
+            let (_, _, _, _, changed, mean) = changed_bbox(&base, &on, w);
+            eprintln!(
+                "laser dot behind pillar: {changed} px changed, mean {mean:.4} LSB (must be 0)"
+            );
+            assert_eq!(changed, 0, "depth test must hide the occluded laser dot");
+            assert_eq!(on, base);
+        }
+        // Control: a dot in front of the scene geometry (between the camera
+        // and the pillar) is visible, proving the depth test hides the one above.
+        {
+            let Some((device, mut r)) = test_renderer() else {
+                return;
+            };
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut dot = LaserDot::new([2.8, 2.6, 0.0]);
+            dot.radius_m = 0.5;
+            dot.intensity = 8.0;
+            r.set_laser_dot(Some(dot));
+            let on = render_scene_bytes(&mut r, &device, 2);
+            let changed = changed_pixels(&base, &on);
+            eprintln!("laser dot in front of the pillar: {changed} px changed");
+            assert!(
+                changed > 20,
+                "control dot in front of the scene must be visible ({changed} px)"
+            );
+        }
+    }
+
+    #[test]
+    fn laser_dot_color_intensity_and_pixel_clamp_change_the_glow() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let mut red = LaserDot::new([2.8, 2.6, 0.0]);
+        red.radius_m = 1.5;
+        red.color = [1.0, 0.05, 0.05];
+        red.intensity = 1.5;
+        r.set_laser_dot(Some(red));
+        let red_img = render_scene_bytes(&mut r, &device, 2);
+        let mut green = red;
+        green.color = [0.05, 1.0, 0.05];
+        r.set_laser_dot(Some(green));
+        let green_img = render_scene_bytes(&mut r, &device, 2);
+        let sum_delta = |img: &[u8], ch: usize| -> f64 {
+            img.chunks_exact(4)
+                .zip(base.chunks_exact(4))
+                .map(|(a, b)| (a[ch] as f64 - b[ch] as f64).max(0.0))
+                .sum()
+        };
+        let (rr, rg) = (sum_delta(&red_img, 0), sum_delta(&red_img, 1));
+        let (gr, gg) = (sum_delta(&green_img, 0), sum_delta(&green_img, 1));
+        eprintln!(
+            "laser dot colour: red R+{rr:.0} G+{rg:.0}; green R+{gr:.0} G+{gg:.0}"
+        );
+        assert!(rr > rg * 1.2, "red dot must add more red than green ({rr:.0} vs {rg:.0})");
+        assert!(gg > gr * 1.2, "green dot must add more green than red ({gg:.0} vs {gr:.0})");
+        assert!(changed_pixels(&red_img, &green_img) > 10, "colour must change the pixels");
+        // Intensity scales the contribution.
+        let mut dim = red;
+        dim.intensity = 0.5;
+        r.set_laser_dot(Some(dim));
+        let dim_img = render_scene_bytes(&mut r, &device, 2);
+        let mut bright = red;
+        bright.intensity = 2.0;
+        r.set_laser_dot(Some(bright));
+        let bright_img = render_scene_bytes(&mut r, &device, 2);
+        let energy = |img: &[u8]| -> f64 {
+            img.chunks_exact(4)
+                .zip(base.chunks_exact(4))
+                .map(|(a, b)| {
+                    (a[0] as f64 - b[0] as f64)
+                        + (a[1] as f64 - b[1] as f64)
+                        + (a[2] as f64 - b[2] as f64)
+                })
+                .sum()
+        };
+        let (e_dim, e_bright) = (energy(&dim_img), energy(&bright_img));
+        eprintln!("laser dot intensity: energy 0.5 -> {e_dim:.0}, 2.0 -> {e_bright:.0}");
+        assert!(
+            e_bright > e_dim * 1.5,
+            "higher intensity must add more light ({e_bright:.0} vs {e_dim:.0})"
+        );
+        // min_px keeps a tiny far dot visible.
+        let mut tiny = LaserDot::new([2.8, 2.6, 0.0]);
+        tiny.radius_m = 0.001;
+        tiny.min_px = 8.0;
+        tiny.max_px = 8.0;
+        r.set_laser_dot(Some(tiny));
+        let tiny_img = render_scene_bytes(&mut r, &device, 2);
+        let tiny_px = changed_pixels(&base, &tiny_img);
+        eprintln!("laser dot min_px 8: {tiny_px} px changed");
+        assert!(tiny_px >= 8, "min_px must keep the dot visible ({tiny_px} px)");
+        // max_px caps a huge near dot.
+        let mut huge = LaserDot::new([2.8, 2.6, 0.0]);
+        huge.radius_m = 5.0;
+        huge.min_px = 3.0;
+        huge.max_px = 12.0;
+        huge.intensity = 1.0;
+        r.set_laser_dot(Some(huge));
+        let huge_img = render_scene_bytes(&mut r, &device, 2);
+        let huge_px = changed_pixels(&base, &huge_img);
+        eprintln!("laser dot max_px 12: {huge_px} px changed");
+        assert!(huge_px < 500, "max_px must cap the close dot ({huge_px} px)");
+        // Clear restores the baseline frame.
+        r.clear_laser_dot();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn laser_dot_forward_and_deferred_draw_the_same() {
+        let _gpu = gpu_test_lock();
+        let dot = || {
+            let mut d = LaserDot::new([2.8, 2.6, 0.0]);
+            d.radius_m = 1.0;
+            d.intensity = 5.0;
+            d
+        };
+        let Some((dev_f, mut fwd)) = test_renderer() else {
+            return;
+        };
+        let fbase = render_scene_bytes(&mut fwd, &dev_f, 2);
+        fwd.set_laser_dot(Some(dot()));
+        let fon = render_scene_bytes(&mut fwd, &dev_f, 2);
+        let f_changed = changed_pixels(&fbase, &fon);
+        assert!(f_changed > 0, "forward path must draw the laser dot");
+        let Some((dev_d, mut def)) = test_renderer() else {
+            return;
+        };
+        def.set_deferred(true).expect("deferred");
+        let dbase = render_scene_bytes(&mut def, &dev_d, 2);
+        def.set_laser_dot(Some(dot()));
+        let don = render_scene_bytes(&mut def, &dev_d, 2);
+        let d_changed = changed_pixels(&dbase, &don);
+        assert!(d_changed > 0, "deferred Transparent pass must draw the laser dot");
+        let (mean, gt2, gt4, gt8) = image_diff(&fon, &don);
+        eprintln!(
+            "laser dot forward/deferred: changed fwd {f_changed} px, def {d_changed} px; parity mean {mean:.3} LSB, >2 {gt2:.2}%, >4 {gt4:.2}%, >8 {gt8:.2}%"
+        );
+        assert!(mean < 3.0, "deferred laser dot must match forward (mean {mean:.3} LSB)");
         assert!(gt8 < 2.0, "at most 2% of pixels may differ by >8 LSB ({gt8:.3}%)");
     }
 

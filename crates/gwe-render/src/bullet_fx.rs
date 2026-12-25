@@ -727,7 +727,7 @@ fn ribbon_side(tail: [f32; 3], head: [f32; 3], cam: [f32; 3], half_width: f32) -
 
 /// Camera-facing billboard basis at `center` seen from `cam`, rolled by `roll`.
 /// World `+Y` is the up hint; a vertical view falls back to `+Z` / `+X`.
-fn billboard_axes(center: [f32; 3], cam: [f32; 3], roll: f32) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn billboard_axes(center: [f32; 3], cam: [f32; 3], roll: f32) -> ([f32; 3], [f32; 3]) {
     let to_cam = normalize_or(sub(cam, center), [0.0, 0.0, 1.0]);
     let mut right = cross([0.0, 1.0, 0.0], to_cam);
     if length(right) <= 1e-4 {
@@ -765,7 +765,14 @@ fn push_quad(
     }
 }
 
-fn push_billboard(out: &mut Vec<f32>, center: [f32; 3], axes: ([f32; 3], [f32; 3]), half: f32, color: [f32; 4], misc: [f32; 2]) {
+pub(crate) fn push_billboard(
+    out: &mut Vec<f32>,
+    center: [f32; 3],
+    axes: ([f32; 3], [f32; 3]),
+    half: f32,
+    color: [f32; 4],
+    misc: [f32; 2],
+) {
     let r = scale3(axes.0, half);
     let u = scale3(axes.1, half);
     let p = [

@@ -887,6 +887,11 @@ mod tests {
             "let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0)",
             "if (in.misc.y < 0.5) {",
             "let spokes = abs(cos(ang * 4.0));",
+            "} else if (in.misc.x < 2.5) {",
+            "let core = pow(clamp(1.0 - r * 2.6, 0.0, 1.0), 3.0);",
+            "let halo = pow(clamp(1.0 - r, 0.0, 1.0), 2.4) * 0.35;",
+            "a = clamp(core + halo, 0.0, 1.0) * in.color.a;",
+            "rgb = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.65);",
             "return vec4<f32>(rgb * a, a);",
         ] {
             assert!(src.contains(needle), "bullet fx shader missing {needle}");

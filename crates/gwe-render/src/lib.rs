@@ -12,6 +12,7 @@ pub mod clouds_wgsl;
 pub mod frame_bits;
 pub mod framegraph;
 pub mod hud_skinned;
+pub mod laser_dot;
 pub mod shader_cache;
 pub mod shader_files;
 pub mod preset;
@@ -74,6 +75,14 @@ pub use shadow::{
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
 pub use hud_skinned::{
     HudLayer, HudSkinnedStats, HUD_INSTANCE_UNIFORM_BYTES, HUD_LAYER_COUNT, HUD_SCENE_UNIFORM_BYTES,
+};
+pub use laser_dot::{
+    build_laser_dot_vertices, laser_dot_half_size, LaserDot, LASER_DOT_DEFAULT_COLOR,
+    LASER_DOT_DEFAULT_INTENSITY, LASER_DOT_DEFAULT_MAX_PX, LASER_DOT_DEFAULT_MIN_PX,
+    LASER_DOT_DEFAULT_RADIUS_M, LASER_DOT_INTENSITY_MAX, LASER_DOT_INTENSITY_MIN,
+    LASER_DOT_KIND, LASER_DOT_MAX_PX_MAX, LASER_DOT_MAX_PX_MIN, LASER_DOT_MIN_PX_MAX,
+    LASER_DOT_MIN_PX_MIN, LASER_DOT_QUADS, LASER_DOT_RADIUS_MAX_M, LASER_DOT_RADIUS_MIN_M,
+    LASER_DOT_VERTEX_BYTES, LASER_DOT_VERTEX_FLOATS, LASER_DOT_VERTICES,
 };
 pub use renderer::{
     build_rain_vertices, rain_quad_count, FrameReport, GpuPassStat, RainSettings, RenderStats,

@@ -1440,7 +1440,8 @@ draw) и канонический шейдер `shaders/gwe/bullet_fx.wgsl`. П�
   имеет нулевую длину и пропускается (становится виден после первого `advance_bullet_fx`).
 * Шейдер `bullet_fx.wgsl` (канонический `shaders/gwe/bullet_fx.wgsl`, копия в
   `D:\Games\GlobalWarRust\gamedata\shaders\gwe\bullet_fx.wgsl`, SHA-256
-  `2FC28ACFBD64E776873E1B3429643761E022BCA7AD84CA4E1C978DF6A739CAC4` — совпадают):
+  `C230EA3AAB8DF5BD0444A001AE9E013F7073AEF592CCA63BF286E64AF0E7D1BE` — совпадают; в §17
+  добавлен kind `3` — точка ЛЦУ, ветки kind'ов `0/1/2` не изменились):
   группа 0 binding 0 — `BulletFxUniform { view_proj: mat4x4<f32>, params: vec4<f32> }`
   (80 Б, переиспользуется `fx_layout` и 80-байтные per-view uniform-буферы), режим
   `Additive` (`One/One`, как `lightning.wgsl`). FS: лента — горячее ядро поперёк ширины
@@ -1639,3 +1640,136 @@ tint, skin })` до `frame()` → при выключении вьюмодели
 (`Replace`, без alpha-test/блендинга; bind group под cutout-shadow пайплайны создаётся, но не
 используется); тени слота считаются только в каскадах Primary-вида; подключения в `gwe-app`
 (вьюмодель, `BodyRig`, cvar'ы, CLI) в этой волне нет — только ядро рендера и API.
+
+## 17. Свечение точки ЛЦУ (рендер-ядро, план 48 §4.1)
+
+Ядро свечения точки ЛЦУ: **один аддитивный emissive-билборд** в точке мирового хита, без
+динамического света, без второй карты теней и без второго пасса освещения. Код —
+`crates/gwe-render/src/laser_dot.rs` (чистая CPU-математика + вершины), тонкая проводка в
+`renderer.rs` (буферы/uniform/prepare/draw/счётчики) и новый **kind `3`** в каноническом
+шейдере `shaders/gwe/bullet_fx.wgsl` (переиспользуется существующий additive-путь `bullet_fx`:
+тот же пайплайн `bullet-fx-pipeline`, тот же формат вершины 44 Б, тот же общий квад-индексный
+буфер). Подключения в `gwe-app` (луч физики, cvar'ы, конфиг ЛЦУ) в этой фазе нет — только API
+рендерера.
+
+**Публичный API (`gwe-render`, реэкспорт из `lib.rs`).**
+
+* `LaserDot { position: [f32; 3], color: [f32; 3], intensity: f32, radius_m: f32, min_px: f32,
+  max_px: f32 }` (`LaserDot::new(position)`: красный `[1.0, 0.12, 0.08]`, `intensity = 6`,
+  `radius_m = 0.05`, `min_px = 3`, `max_px = 96`; `Default` — `new([0, 0, 0])`).
+  `LaserDot::sanitized() -> Option<LaserDot>`: non-finite `position` или `intensity <= 0` →
+  `None` (точка не рисуется); non-finite канал цвета / скаляр → дефолт; `color` поканально
+  `0..=4`, `intensity` `0..=16`, `radius_m` `0.001..=5`, `min_px` `0.5..=256`, `max_px`
+  `1..=512` и не меньше `min_px` (поднимается до `min_px`); паник нет.
+* `Renderer::set_laser_dot(&mut self, Option<LaserDot>)` — установить/сбросить точку на кадр
+  (санитизация на входе; `None` = выкл, дефолт). Настройка живёт до изменения/сброса; вызывать
+  раз в кадр до `frame()`.
+* `Renderer::clear_laser_dot(&mut self)` — сброс (`set_laser_dot(None)`), следующий кадр
+  бит-в-бит как до фичи.
+* `Renderer::laser_dot(&self) -> Option<LaserDot>` — активная (санитизированная) точка.
+* `Renderer::laser_dot_quads(&self) -> u32` — квадов точки за последний подготовленный кадр
+  (`0` или `1`; `0` = draw call не записан).
+* CPU-эталон (`pub`): `laser_dot_half_size(radius_m, distance, fov_y_rad, viewport_h_px,
+  min_px, max_px) -> f32`, `build_laser_dot_vertices(out, dot, cam_pos, fov_y_rad,
+  viewport_h_px) -> u32`; константы `LASER_DOT_*` (`KIND = 3.0`, `QUADS = 1`,
+  `VERTICES = 4`, `VERTEX_FLOATS = 11`, `VERTEX_BYTES = 176`, дефолты и границы).
+
+**Профиль и цвет (шейдер, kind `3`).** Фрагмент `bullet_fx.wgsl` для `misc.x >= 2.5`
+(`misc.x` — kind `3`, `misc.y` не используется, `color.rgb` — оттенок, `color.a` —
+интенсивность, `uv ∈ [-1, 1]²`):
+
+```
+r    = length(uv)                                  // 0 центр .. 1 край квада
+core = pow(clamp(1 - r * 2.6, 0, 1), 3)            // компактное ядро (r < ~0.385)
+halo = pow(clamp(1 - r, 0, 1), 2.4) * 0.35         // мягкий ореол до края квада
+a    = clamp(core + halo, 0, 1) * color.a          // color.a = intensity (до 16)
+rgb  = mix(color.rgb, vec3(1), core * 0.65)        // горячее ядро уходит в белое
+out  = vec4(rgb * a, a)                            // premultiplied, BlendMode::Additive
+```
+
+Аддитивный blend `One/One` поверх HDR-цели: ядро с интенсивностью > 1 тонмапится в яркое
+белое ядро, ореол окрашен цветом настройки. Затухания по дистанции нет (интенсивность задаёт
+вызывающий); существующие kind'ы `0` (трассер) / `1` (вспышка) / `2` (попадание) идут в свои
+ветки без изменений.
+
+**Размер билборда (кламп по пикселям).** `radius_m` — мировой радиус ореола (полуразмер
+квада, полная ширина `2 * radius_m`). Экранный диаметр клампится по `min_px` / `max_px` с
+учётом высоты цели вида и вертикального FOV камеры:
+
+```
+px_per_m = viewport_h_px / (2 * distance * tan(fov_y / 2))
+px       = 2 * radius_m * px_per_m
+half_m   = 0.5 * clamp(px, min_px, max_px) / px_per_m
+```
+
+`distance` — расстояние от камеры до `position`; при `distance <= 1e-4` (точка в камере),
+невалидном FOV/вьюпорте или нулевом размере квад не строится (`0` квадов). Так точка не
+пропадает вдали (`min_px`) и не раздувается вплотную (`max_px`). Квад — камера-фейсинг
+билборд (`billboard_axes`, world `+Y` как up-hint, фолбэки при взгляде строго вверх/вниз) в
+точке `position` (мировой хит).
+
+**Пайплайн, батч и порядок.** Отдельный маленький persistent-слой на **том же** пайплайне
+`bullet-fx-pipeline` (`bullet_fx.wgsl`, `BlendMode::Additive`, `depth_compare = Less`,
+`depth_write = false`, `CullMode::None`): один вершинный буфер на 1 квад (4 вершины, 176 Б),
+один `BulletFxUniform` (80 Б, общий `fx_layout`, `view_proj` камеры Primary) и bind group;
+индексный буфер — общий квад-буфер `bullet_fx_gpu.ib`. `prepare_laser_dot()` в `frame()`
+(после `prepare_bullet_fx`) строит/загружает квад и uniform только при активной точке;
+`record_laser_dot()` вызывается в конце forward Scene-пасса и deferred-lite Transparent-пасса
+(после `record_bullet_fx`, т.е. после прозрачных/погодных эффектов и до UI) — один
+`draw_indexed(0..6)` (2 треугольника).
+
+**Только Primary.** `record_laser_dot` и `prepare_laser_dot` работают только с видом
+`Primary` (`view_index == 0`): `ScopeLens` и `RearView` точку не строят и не рисуют (их цели
+бит-в-бит не меняются). `count_view_draw_calls` увеличивается на 1 только для `view_index ==
+0`; `FrameReport::draw_calls` включает этот вызов.
+
+**Нулевая цена.** При `None` / `clear_laser_dot()` / отклонённой точке (`intensity <= 0`,
+non-finite `position`): `laser_dot_gpu.quads = 0`, 0 записей вершин и uniform, 0 новых draw
+call, кадр бит-в-бит совпадает с кадром без фичи (буферы 176 + 80 Б выделены один раз в
+`Renderer::new` и учтены в `tracked_memory_mb` как геометрия). Активная точка: **+1 draw call**
+в Primary (в forward и в deferred — одинаково), пиксели меняются только в области пятна.
+
+**Тесты и GPU-числа (`cargo test --offline -p gwe-render`: lib 212 + cache 5 + files 8 = 225
+passed, 0 failed; новых 9: 4 CPU в `laser_dot::tests` + 5 GPU в `renderer::tests`; расширен
+shader-контракт `bullet_fx_shader_draws_tracers_flashes_and_impacts`).** Тест-сцена 128×72,
+HDR, читается сцена-цель `view_targets[0]`:
+
+* CPU (`laser_dot::tests`): дефолты/санитизация (NaN/Inf/отрицательные, `max_px < min_px`,
+  `intensity = 0` → off), формула `laser_dot_half_size` (мир в диапазоне, клампы `min_px` /
+  `max_px`, вырожденные входы → 0), вершины (1 квад, 4 вершины, kind `3`, `color.a =
+  intensity`, uv `-1..1`, центр = хит, плоскость смотрит в камеру, детерминизм, off/камера в
+  точке/нулевой вьюпорт → 0), `min_px 4 → 20` увеличивает квад;
+* `laser_dot_off_is_zero_cost_and_frame_identical`: дефолт `None`, `set_laser_dot(None)`,
+  NaN-позиция и `intensity = 0` — **0 отличий** кадра и **0** новых draw call; set → clear
+  возвращает базовый кадр бит-в-бит и `0` квадов;
+* `laser_dot_draws_radial_glow_in_primary_only_and_clears`: точка `(2.8, 2.6, 0)`,
+  `radius_m 1.0`, `intensity 6`: **691 px** изменилось, bbox `(49,3)..(78,33)` при проекции
+  центра `(64.0, 19.1)`, mean **2.298 LSB**; радиальный профиль — ядро **504.25 LSB/px**
+  против ореола **53.54 LSB/px** (в 9.4× ярче); draw calls **48 → 49 (+1)**, `count_view_
+  draw_calls(1)`/`(2)` без изменений; цели `ScopeLens`/`RearView` **байт-в-байт** те же;
+  `clear_laser_dot` возвращает базовый кадр и 48 DC;
+* `laser_dot_is_occluded_by_scene_depth`: точка за центральной колонной `(-3, 1.2, 0)` —
+  **0 px**, mean **0.0000 LSB**, кадр совпадает с базовым (квад при этом строится, `quads =
+  1`); контрольная точка перед геометрией `(2.8, 2.6, 0)` — **175 px** изменено;
+* `laser_dot_color_intensity_and_pixel_clamp_change_the_glow`: красная точка R+**37083**
+  G+**5561**, зелёная R+**5486** G+**36947**; интенсивность 0.5 → **17072**, 2.0 → **60684**
+  (суммарная энергия); `min_px 8` при `radius_m 0.001` — **52 px** (не пропадает),
+  `max_px 12` при `radius_m 5` — **99 px** (не раздувается); очистка → базовый кадр;
+* `laser_dot_forward_and_deferred_draw_the_same`: forward **679 px**, deferred **678 px**,
+  паритет mean **0.135 LSB**, >2/>4/>8 LSB — **0.00 %**.
+
+**Ограничения.**
+
+* Луча (тонкой additive-ленты от эмиттера до хита) **нет** — `LaserBeam` отложен: ядро
+  рисует только точку; лента может быть добавлена позже тем же `bullet_fx`-путём (kind `4`
+  или трассер-лента) без нового пайплайна.
+* Физический луч (первый хит из камеры через кость `dot`, исключение игрока, дальность ЛЦУ)
+  и вычисление `LaserDot.position`/цвета/радиуса/яркости из конфига и cvar'ов — задача
+  `gwe-app`; рендер-ядро получает готовый мировой хит. Нет хита — `set_laser_dot(None)`.
+* Смещение от z-fight не делается автоматически: вызывающий сдвигает `position` на
+  0.003–0.01 м к камере (или по нормали поверхности), иначе центр пятна на самой поверхности
+  может проигрывать depth-тест (`Less`) и подрезаться.
+* Затухания по дистанции/углу нет (яркость = `intensity`); тонмап HDR даёт белое ядро
+  только в HDR-режиме, в legacy LDR цвет аддитивно клампится к 1.
+* Один квад на кадр (одна точка ЛЦУ); одновременно несколько точек/источников — отдельная
+  задача. Новых шейдеров, карт теней и пассов освещения нет.
