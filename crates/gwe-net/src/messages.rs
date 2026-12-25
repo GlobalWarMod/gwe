@@ -14,15 +14,30 @@
 //! | 3 | [`ServerReject`] | server -> client | handshake refused (code + reason) |
 //! | 4 | [`Ping`] | both | RTT probe (echoed tick) |
 //! | 5 | [`Pong`] | both | RTT reply |
-//! | 6 | [`InputPacket`] | client -> server | newest [`InputCommand`] + up to 8 recent ones |
+//! | 6 | [`InputPacket`] | client -> server | newest [`InputCommand`] + up to 32 recent ones |
 //! | 7 | [`SnapshotDelta`] | server -> client | world snapshot delta (see [`crate::delta`]) |
 //! | 8 | [`SnapshotRequest`] | client -> server | "I lost the base, send a full snapshot" |
 //! | 9 | [`RpcCall`] | both | named call with opaque argument bytes (Lua) |
 //! | 10 | [`Disconnect`] | both | clean disconnect with a reason |
 //! | 11 | [`SnapshotAck`](crate::replication::SnapshotAck) | client -> server | last applied snapshot tick (delta baseline acknowledgement) |
+//! | 12 | [`PlayerStatesPacket`] | server -> client | authoritative per-peer player state (ack seq, position, velocity, angles, flags) |
+//! | 13 | [`IntentPacket`](crate::intents::IntentPacket) | client -> server | one validated gameplay intent (`Fire`, `Reload`, `Interact`, `Use`, `Pickup`; wave 22C) |
+//! | 14 | [`GameEventPacket`](crate::intents::GameEventPacket) | server -> client | authoritative gameplay events (`Damage`, `Death`, `ItemPicked`, `Sound`, `AnimEvent`; wave 22C) |
+//! | 15 | [`IntentReject`](crate::intents::IntentReject) | server -> client | refusal of an intent (seq, kind, code, reason; wave 22C) |
 //!
 //! Snapshot lifecycle records (`spawns`/`despawns`) travel inside [`SnapshotDelta`] (see
 //! [`crate::replication`]), so a delta packet is atomic relative to its base tick.
+//!
+//! # Channels and cadence (wave 22B, implemented by `gwe-app`)
+//!
+//! * `Input` — client -> server, `Unreliable`, sent at the client fixed 60 Hz cadence (and
+//!   re-sent every ~50 ms while a command is unacknowledged). Carries up to
+//!   [`MAX_INPUT_COMMANDS`] unacknowledged commands (oldest first); the server dedupes by seq
+//!   and consumes at most one command per 60 Hz tick.
+//! * `PlayerStates` — server -> client, `Unreliable`, broadcast at 30 Hz (every second server
+//!   tick) and immediately on join/leave. The packet is a complete list of every player peer
+//!   (`PeerId::SERVER` for the host player when it exists, plus every joined client); each
+//!   entry acknowledges `acked_seq` — the last input command the server applied for that peer.
 
 use crate::codec::{
     dequantize_angle_u16, dequantize_axis, quantize_angle_u16, quantize_axis, NetReader, NetWriter,
@@ -31,13 +46,28 @@ use crate::delta::SnapshotDelta;
 use crate::error::NetError;
 use crate::replication::SnapshotAck;
 use crate::types::{PeerId, Tick, PROTOCOL_VERSION};
+use crate::intents::{GameEventPacket, IntentPacket, IntentReject};
 
 /// Maximum byte length of a string field (level name, player name, RPC name, reject reason).
 pub const MAX_STRING_BYTES: usize = 1024;
 /// Maximum byte length of [`RpcCall::args`].
 pub const MAX_RPC_ARGS: usize = 32 * 1024;
 /// Maximum number of [`InputCommand`]s in one [`InputPacket`] (newest last).
-pub const MAX_INPUT_COMMANDS: usize = 8;
+pub const MAX_INPUT_COMMANDS: usize = 32;
+/// Maximum number of [`PlayerState`] entries in one [`PlayerStatesPacket`] (host + 64 clients).
+pub const MAX_PLAYER_STATES: usize = 65;
+/// Highest client peer id accepted in a [`PlayerState`] (`PeerId(0)` is the host player).
+const MAX_PLAYER_PEER_RAW: u16 = 0xFFFE;
+/// Flags byte of [`InputCommand`]: jump bit.
+const INPUT_FLAG_JUMP: u8 = 1 << 0;
+/// Flags byte of [`InputCommand`]: run (Shift) bit.
+const INPUT_FLAG_RUN: u8 = 1 << 1;
+/// Flags byte of [`InputCommand`]: sprint (Shift + Crouch) bit.
+const INPUT_FLAG_SPRINT: u8 = 1 << 2;
+/// Every defined bit of the [`InputCommand`] flags byte.
+const INPUT_FLAGS_ALL: u8 = INPUT_FLAG_JUMP | INPUT_FLAG_RUN | INPUT_FLAG_SPRINT;
+/// Maximum accepted flags byte (`7`).
+pub const INPUT_FLAGS_MAX: u8 = INPUT_FLAGS_ALL;
 
 const TAG_CLIENT_HELLO: u8 = 1;
 const TAG_SERVER_WELCOME: u8 = 2;
@@ -50,6 +80,10 @@ const TAG_SNAPSHOT_REQUEST: u8 = 8;
 const TAG_RPC: u8 = 9;
 const TAG_DISCONNECT: u8 = 10;
 const TAG_SNAPSHOT_ACK: u8 = 11;
+const TAG_PLAYER_STATES: u8 = 12;
+const TAG_INTENT: u8 = 13;
+const TAG_GAME_EVENTS: u8 = 14;
+const TAG_INTENT_REJECT: u8 = 15;
 
 // ---------------------------------------------------------------------------------------------
 // Handshake
@@ -305,11 +339,12 @@ pub struct Pong {
 // Player input
 // ---------------------------------------------------------------------------------------------
 
-/// One player input sample (D27).
+/// One player input sample (D27, wave 22B).
 ///
 /// `axes[0]` is forward/back, `axes[1]` is right/left, both in `-1.0..=1.0` and quantized to
 /// `u16` (error ≤ 3.1e-5); `yaw`/`pitch` are quantized to `u16` over a full turn (error
-/// ≤ 4.79e-5 rad).
+/// ≤ 4.79e-5 rad). `jump`/`run`/`sprint` travel in one flags byte whose reserved bits are
+/// rejected on decode ([`NetError::InvalidInputFlags`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputCommand {
     /// Client simulation tick the command was generated for.
@@ -322,13 +357,51 @@ pub struct InputCommand {
     pub yaw: f32,
     /// View pitch in radians.
     pub pitch: f32,
-    /// Button bitmask (game-defined; e.g. fire/reload/use/crouch/sprint).
+    /// Button bitmask (game-defined; e.g. fire/reload/use).
     pub buttons: u32,
     /// Jump intent.
     pub jump: bool,
+    /// Run modifier (Shift): `run_speed`.
+    pub run: bool,
+    /// Sprint modifier (Shift + Crouch): `sprint_speed`.
+    pub sprint: bool,
 }
 
 impl InputCommand {
+    /// Packs the movement flags (`jump`/`run`/`sprint`) into the wire flags byte.
+    pub fn flags(&self) -> u8 {
+        (if self.jump { INPUT_FLAG_JUMP } else { 0 })
+            | (if self.run { INPUT_FLAG_RUN } else { 0 })
+            | (if self.sprint { INPUT_FLAG_SPRINT } else { 0 })
+    }
+
+    /// Replaces the movement flags from a wire flags byte; reserved bits are rejected.
+    pub fn set_flags(&mut self, flags: u8) -> Result<(), NetError> {
+        if flags & !INPUT_FLAGS_ALL != 0 {
+            return Err(NetError::InvalidInputFlags(flags));
+        }
+        self.jump = flags & INPUT_FLAG_JUMP != 0;
+        self.run = flags & INPUT_FLAG_RUN != 0;
+        self.sprint = flags & INPUT_FLAG_SPRINT != 0;
+        Ok(())
+    }
+
+    /// Clamps/normalizes the command fields into the legal wire domain (axes `-1..=1`,
+    /// `NaN` axes to `0`, non-finite angles to `0`) so a locally built command matches what
+    /// the server decodes.
+    pub fn sanitized(mut self) -> Self {
+        for axis in &mut self.axes {
+            *axis = if axis.is_nan() { 0.0 } else { axis.clamp(-1.0, 1.0) };
+        }
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = 0.0;
+        }
+        self
+    }
+
     fn encode(&self, w: &mut NetWriter) {
         w.write_varint_u64(self.tick.raw());
         w.write_varint_u32(self.seq);
@@ -337,22 +410,33 @@ impl InputCommand {
         w.write_u16_le(quantize_angle_u16(self.yaw));
         w.write_u16_le(quantize_angle_u16(self.pitch));
         w.write_varint_u32(self.buttons);
-        w.write_bool(self.jump);
+        w.write_u8(self.flags());
     }
 
     fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
-        Ok(Self {
-            tick: Tick::new(r.read_varint_u64()?),
-            seq: r.read_varint_u32()?,
-            axes: [
-                dequantize_axis(r.read_u16_le()?),
-                dequantize_axis(r.read_u16_le()?),
-            ],
-            yaw: dequantize_angle_u16(r.read_u16_le()?),
-            pitch: dequantize_angle_u16(r.read_u16_le()?),
-            buttons: r.read_varint_u32()?,
-            jump: r.read_bool()?,
-        })
+        let tick = Tick::new(r.read_varint_u64()?);
+        let seq = r.read_varint_u32()?;
+        let axes = [
+            dequantize_axis(r.read_u16_le()?),
+            dequantize_axis(r.read_u16_le()?),
+        ];
+        let yaw = dequantize_angle_u16(r.read_u16_le()?);
+        let pitch = dequantize_angle_u16(r.read_u16_le()?);
+        let buttons = r.read_varint_u32()?;
+        let flags = r.read_u8()?;
+        let mut command = Self {
+            tick,
+            seq,
+            axes,
+            yaw,
+            pitch,
+            buttons,
+            jump: false,
+            run: false,
+            sprint: false,
+        };
+        command.set_flags(flags)?;
+        Ok(command)
     }
 }
 
@@ -412,6 +496,183 @@ impl InputPacket {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Authoritative player state (wave 22B)
+// ---------------------------------------------------------------------------------------------
+
+/// Authoritative simulation state of one player peer (D27, wave 22B).
+///
+/// Produced by the server-side `PlayerController` of the peer and sent in
+/// [`PlayerStatesPacket`]. `acked_seq` acknowledges every [`InputCommand`] with `seq <= acked_seq`
+/// (the server applied it); the client removes those from its pending input list and reconciles
+/// its prediction against `position`/`velocity`/`grounded`.
+///
+/// Wire precision: `position` is the codec position (1/128 m, worst-case error 3.9 mm); `yaw` and
+/// `pitch` are `u16` per full turn (≤ 4.79e-5 rad); `velocity` is 3 × f32 LE; `grounded` one byte
+/// (`0`/`1`); `flags` a varint `u32`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerState {
+    /// Player peer (`PeerId::SERVER` = the host player, `1..=0xFFFE` = clients).
+    pub peer: PeerId,
+    /// Last input command sequence number applied by the server for this peer (`0` = none yet).
+    pub acked_seq: u32,
+    /// Feet (capsule bottom) position in meters.
+    pub position: [f32; 3],
+    /// Movement velocity in m/s: `[horizontal.x, vertical, horizontal.z]`.
+    pub velocity: [f32; 3],
+    /// View yaw in radians.
+    pub yaw: f32,
+    /// View pitch in radians.
+    pub pitch: f32,
+    /// Whether the capsule rests on walkable ground.
+    pub grounded: bool,
+    /// Game-defined state flags.
+    pub flags: u32,
+}
+
+impl PlayerState {
+    /// Validates the peer id (`SERVER` or `1..=0xFFFE`; `NONE` and `0xFFFF` are rejected).
+    pub fn validate_peer(peer: PeerId) -> Result<(), NetError> {
+        let raw = peer.raw();
+        if raw == PeerId::NONE.raw() || raw > MAX_PLAYER_PEER_RAW {
+            return Err(NetError::InvalidPeerId(raw));
+        }
+        Ok(())
+    }
+
+    /// Clamps/normalizes the numeric fields to the wire domain (non-finite coordinates zeroed).
+    pub fn sanitized(mut self) -> Self {
+        for value in self.position.iter_mut().chain(self.velocity.iter_mut()) {
+            if !value.is_finite() {
+                *value = 0.0;
+            }
+        }
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = 0.0;
+        }
+        self
+    }
+
+    fn encode(&self, w: &mut NetWriter) {
+        w.write_u16_le(self.peer.raw());
+        w.write_varint_u32(self.acked_seq);
+        w.write_pos(self.position);
+        w.write_f32(self.velocity[0]);
+        w.write_f32(self.velocity[1]);
+        w.write_f32(self.velocity[2]);
+        w.write_angle(self.yaw);
+        w.write_angle(self.pitch);
+        w.write_bool(self.grounded);
+        w.write_varint_u32(self.flags);
+    }
+
+    fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
+        let peer = PeerId::new(r.read_u16_le()?);
+        Self::validate_peer(peer)?;
+        let acked_seq = r.read_varint_u32()?;
+        let position = r.read_pos()?;
+        let velocity = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        let yaw = r.read_angle()?;
+        let pitch = r.read_angle()?;
+        let grounded = r.read_bool()?;
+        let flags = r.read_varint_u32()?;
+        Ok(Self {
+            peer,
+            acked_seq,
+            position,
+            velocity,
+            yaw,
+            pitch,
+            grounded,
+            flags,
+        })
+    }
+}
+
+/// `PlayerStates`: complete authoritative player list broadcast by the server (tag 12).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlayerStatesPacket {
+    /// Server tick the states were sampled at.
+    pub tick: Tick,
+    /// One entry per player peer, ascending by peer id.
+    pub states: Vec<PlayerState>,
+}
+
+impl PlayerStatesPacket {
+    /// Wraps the states of `tick` (sorted ascending by peer id, duplicates keep the last entry).
+    pub fn new(tick: Tick, mut states: Vec<PlayerState>) -> Self {
+        states.sort_by_key(|state| state.peer.raw());
+        let mut out: Vec<PlayerState> = Vec::with_capacity(states.len());
+        for state in states {
+            if let Some(last) = out.last_mut() {
+                if last.peer == state.peer {
+                    *last = state;
+                    continue;
+                }
+            }
+            out.push(state);
+        }
+        Self { tick, states: out }
+    }
+
+    /// State of `peer`, if present.
+    pub fn player(&self, peer: PeerId) -> Option<&PlayerState> {
+        self.states.iter().find(|state| state.peer == peer)
+    }
+
+    /// Validates every peer id and rejects duplicate peers; returns the checked list.
+    pub fn validate(&self) -> Result<(), NetError> {
+        if self.states.len() > MAX_PLAYER_STATES {
+            return Err(NetError::CountLimit {
+                what: "player states",
+                count: self.states.len(),
+                max: MAX_PLAYER_STATES,
+            });
+        }
+        for (index, state) in self.states.iter().enumerate() {
+            PlayerState::validate_peer(state.peer)?;
+            if self.states[..index]
+                .iter()
+                .any(|other| other.peer == state.peer)
+            {
+                return Err(NetError::DuplicatePlayerPeer(state.peer.raw()));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self, w: &mut NetWriter) {
+        w.write_varint_u64(self.tick.raw());
+        let count = self.states.len().min(MAX_PLAYER_STATES);
+        w.write_varint_u32(count as u32);
+        for state in &self.states[..count] {
+            state.encode(w);
+        }
+    }
+
+    fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
+        let tick = Tick::new(r.read_varint_u64()?);
+        let count = r.read_varint_u32()? as usize;
+        if count > MAX_PLAYER_STATES {
+            return Err(NetError::CountLimit {
+                what: "player states",
+                count,
+                max: MAX_PLAYER_STATES,
+            });
+        }
+        let mut states = Vec::with_capacity(count);
+        for _ in 0..count {
+            states.push(PlayerState::decode(r)?);
+        }
+        let packet = Self { tick, states };
+        packet.validate()?;
+        Ok(packet)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Misc
 // ---------------------------------------------------------------------------------------------
 
@@ -465,10 +726,18 @@ pub enum NetMessage {
     SnapshotRequest(SnapshotRequest),
     /// Snapshot acknowledgement: last snapshot tick applied by the client (client -> server).
     SnapshotAck(SnapshotAck),
+    /// Authoritative per-peer player states (server -> client, wave 22B).
+    PlayerStates(PlayerStatesPacket),
     /// Remote procedure call (both directions).
     Rpc(RpcCall),
     /// Clean disconnect.
     Disconnect(Disconnect),
+    /// One client gameplay intent (client -> server, wave 22C).
+    Intent(IntentPacket),
+    /// Authoritative gameplay events (server -> client, wave 22C).
+    GameEvents(GameEventPacket),
+    /// Intent refused by the server (server -> client, wave 22C).
+    IntentReject(IntentReject),
 }
 
 impl NetMessage {
@@ -484,8 +753,12 @@ impl NetMessage {
             NetMessage::Delta(_) => TAG_DELTA,
             NetMessage::SnapshotRequest(_) => TAG_SNAPSHOT_REQUEST,
             NetMessage::SnapshotAck(_) => TAG_SNAPSHOT_ACK,
+            NetMessage::PlayerStates(_) => TAG_PLAYER_STATES,
             NetMessage::Rpc(_) => TAG_RPC,
             NetMessage::Disconnect(_) => TAG_DISCONNECT,
+            NetMessage::Intent(_) => TAG_INTENT,
+            NetMessage::GameEvents(_) => TAG_GAME_EVENTS,
+            NetMessage::IntentReject(_) => TAG_INTENT_REJECT,
         }
     }
 
@@ -502,11 +775,15 @@ impl NetMessage {
             NetMessage::Delta(message) => message.encode(w),
             NetMessage::SnapshotRequest(message) => w.write_varint_u64(message.tick.raw()),
             NetMessage::SnapshotAck(message) => w.write_varint_u64(message.tick.raw()),
+            NetMessage::PlayerStates(message) => message.encode(w),
             NetMessage::Rpc(message) => {
                 w.write_str(&message.name);
                 w.write_bytes(&message.args);
             }
             NetMessage::Disconnect(message) => w.write_str(&message.reason),
+            NetMessage::Intent(packet) => packet.intent.write_wire(w),
+            NetMessage::GameEvents(packet) => packet.write_wire(w),
+            NetMessage::IntentReject(reject) => reject.write_wire(w),
         }
     }
 
@@ -531,6 +808,7 @@ impl NetMessage {
             TAG_SNAPSHOT_ACK => Ok(NetMessage::SnapshotAck(SnapshotAck {
                 tick: Tick::new(r.read_varint_u64()?),
             })),
+            TAG_PLAYER_STATES => Ok(NetMessage::PlayerStates(PlayerStatesPacket::decode(r)?)),
             TAG_RPC => Ok(NetMessage::Rpc(RpcCall {
                 name: r.read_string("rpc name", MAX_STRING_BYTES)?,
                 args: r.read_bytes("rpc args", MAX_RPC_ARGS)?.to_vec(),
@@ -538,6 +816,9 @@ impl NetMessage {
             TAG_DISCONNECT => Ok(NetMessage::Disconnect(Disconnect {
                 reason: r.read_string("disconnect reason", MAX_STRING_BYTES)?,
             })),
+            TAG_INTENT => Ok(NetMessage::Intent(IntentPacket::decode(r)?)),
+            TAG_GAME_EVENTS => Ok(NetMessage::GameEvents(GameEventPacket::decode(r)?)),
+            TAG_INTENT_REJECT => Ok(NetMessage::IntentReject(IntentReject::decode(r)?)),
             other => Err(NetError::UnknownMessageTag(other)),
         }
     }
@@ -607,7 +888,37 @@ mod tests {
             pitch: dequantize_angle_u16(quantize_angle_u16(-0.3)),
             buttons: 0b1010,
             jump: seq % 2 == 0,
+            run: seq % 3 == 0,
+            sprint: seq % 5 == 0,
         }
+    }
+
+    fn sample_player_state(peer: u16, seq: u32) -> PlayerState {
+        PlayerState {
+            peer: PeerId::new(peer),
+            acked_seq: seq,
+            position: [
+                crate::codec::dequantize_pos_component(crate::codec::quantize_pos_component(12.5)),
+                crate::codec::dequantize_pos_component(crate::codec::quantize_pos_component(-1.25)),
+                crate::codec::dequantize_pos_component(crate::codec::quantize_pos_component(40.0)),
+            ],
+            velocity: [1.5, -0.25, -3.0],
+            yaw: dequantize_angle_u16(quantize_angle_u16(0.75)),
+            pitch: dequantize_angle_u16(quantize_angle_u16(-0.1)),
+            grounded: seq % 2 == 0,
+            flags: 0x3,
+        }
+    }
+
+    fn sample_player_states() -> PlayerStatesPacket {
+        PlayerStatesPacket::new(
+            Tick::new(500),
+            vec![
+                sample_player_state(1, 42),
+                sample_player_state(2, 77),
+                sample_player_state(0, 0),
+            ],
+        )
     }
 
     fn sample_state() -> ObjectState {
@@ -677,6 +988,7 @@ mod tests {
             NetMessage::SnapshotAck(SnapshotAck {
                 tick: Tick::new(500),
             }),
+            NetMessage::PlayerStates(sample_player_states()),
         ]
     }
 
@@ -691,7 +1003,7 @@ mod tests {
         }
         // Every tag in the table is covered by the sample list.
         let tags: Vec<u8> = messages.iter().map(|m| m.tag()).collect();
-        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     #[test]
@@ -786,10 +1098,13 @@ mod tests {
 
     #[test]
     fn input_packet_keeps_only_the_newest_commands() {
-        let history: Vec<InputCommand> = (0..12u32).map(|i| sample_input(i as u64, i)).collect();
+        let total = MAX_INPUT_COMMANDS + 4;
+        let history: Vec<InputCommand> = (0..total as u32)
+            .map(|i| sample_input(i as u64, i))
+            .collect();
         let packet = InputPacket::from_history(&history);
         assert_eq!(packet.commands.len(), MAX_INPUT_COMMANDS);
-        assert_eq!(packet.latest().unwrap().seq, 11);
+        assert_eq!(packet.latest().unwrap().seq, total as u32 - 1);
         assert_eq!(packet.commands[0].seq, 4);
 
         let bytes = NetMessage::Input(packet.clone()).encode_envelope();
@@ -803,7 +1118,7 @@ mod tests {
         match decoded {
             NetMessage::Input(packet) => {
                 assert_eq!(packet.commands.len(), MAX_INPUT_COMMANDS);
-                assert_eq!(packet.latest().unwrap().seq, 11);
+                assert_eq!(packet.latest().unwrap().seq, total as u32 - 1);
             }
             other => panic!("unexpected message {other:?}"),
         }
@@ -835,6 +1150,8 @@ mod tests {
             pitch: -1.25,
             buttons: 0x1_0000,
             jump: true,
+            run: true,
+            sprint: false,
         };
         let bytes = NetMessage::Input(InputPacket::new(vec![command])).encode_envelope();
         let decoded = NetMessage::decode_envelope(&bytes).unwrap();
@@ -845,6 +1162,8 @@ mod tests {
                 assert_eq!(back.seq, command.seq);
                 assert_eq!(back.buttons, command.buttons);
                 assert_eq!(back.jump, command.jump);
+                assert_eq!(back.run, command.run);
+                assert_eq!(back.sprint, command.sprint);
                 for (a, b) in back.axes.iter().zip(command.axes.iter()) {
                     assert!((a - b).abs() <= 2.0 / 65_535.0 + 1e-6, "{a} vs {b}");
                 }
@@ -969,5 +1288,206 @@ mod tests {
         let input = NetMessage::Input(InputPacket::from_history(&history));
         let bytes = input.encode_envelope();
         assert!(bytes.len() < 8 * 20, "input envelope is {} bytes", bytes.len());
+    }
+
+    #[test]
+    fn input_flags_and_redundancy_are_validated() {
+        // run/sprint/jump flags roundtrip and reserved bits are rejected.
+        let mut command = sample_input(1, 1);
+        command.jump = true;
+        command.run = true;
+        command.sprint = true;
+        assert_eq!(command.flags(), 0x07);
+        let bytes = NetMessage::Input(InputPacket::new(vec![command])).encode_envelope();
+        match NetMessage::decode_envelope(&bytes).unwrap() {
+            NetMessage::Input(packet) => {
+                let back = packet.latest().unwrap();
+                assert!(back.jump && back.run && back.sprint);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let clean = InputCommand {
+            jump: false,
+            run: false,
+            sprint: false,
+            ..command
+        };
+        assert_eq!(clean.flags(), 0);
+
+        // Reserved flag bits fail decode with InvalidInputFlags.
+        let mut w = NetWriter::new();
+        w.write_varint_u32(PROTOCOL_VERSION);
+        w.write_u8(TAG_INPUT);
+        w.write_varint_u32(1);
+        w.write_varint_u64(1);
+        w.write_varint_u32(1);
+        w.write_u16_le(quantize_axis(0.0));
+        w.write_u16_le(quantize_axis(0.0));
+        w.write_u16_le(quantize_angle_u16(0.0));
+        w.write_u16_le(quantize_angle_u16(0.0));
+        w.write_varint_u32(0);
+        w.write_u8(0x80);
+        let bytes = w.into_vec();
+        assert_eq!(
+            NetMessage::decode_envelope(&bytes),
+            Err(NetError::InvalidInputFlags(0x80))
+        );
+
+        // Truncated command fails cleanly.
+        let mut truncated = NetMessage::Input(InputPacket::new(vec![sample_input(1, 1)]))
+            .encode_envelope();
+        truncated.truncate(truncated.len() - 2);
+        assert!(matches!(
+            NetMessage::decode_envelope(&truncated),
+            Err(NetError::UnexpectedEof { .. })
+        ));
+
+        // 32 commands fit one packet (redundancy budget).
+        let history: Vec<InputCommand> = (0..MAX_INPUT_COMMANDS as u32)
+            .map(|i| sample_input(i as u64 + 10, i + 100))
+            .collect();
+        let packet = InputPacket::from_history(&history);
+        assert_eq!(packet.commands.len(), MAX_INPUT_COMMANDS);
+        assert_eq!(packet.latest().unwrap().seq, 100 + MAX_INPUT_COMMANDS as u32 - 1);
+        let bytes = NetMessage::Input(packet.clone()).encode_envelope();
+        assert_eq!(
+            NetMessage::decode_envelope(&bytes).unwrap(),
+            NetMessage::Input(packet)
+        );
+    }
+
+    #[test]
+    fn player_states_roundtrip_and_limits() {
+        let packet = sample_player_states();
+        assert_eq!(packet.states.len(), 3);
+        // Sorted ascending by peer (host = 0 first).
+        assert_eq!(
+            packet.states.iter().map(|s| s.peer.raw()).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(packet.player(PeerId::new(1)).unwrap().acked_seq, 42);
+        let message = NetMessage::PlayerStates(packet.clone());
+        let bytes = message.encode_envelope();
+        assert!(bytes.len() < 200, "player states envelope is {} bytes", bytes.len());
+        let decoded = NetMessage::decode_envelope(&bytes).unwrap();
+        assert_eq!(decoded, message);
+        match decoded {
+            NetMessage::PlayerStates(back) => {
+                assert_eq!(back.tick, Tick::new(500));
+                for (a, b) in back.states.iter().zip(packet.states.iter()) {
+                    // The quantized fixture roundtrips exactly.
+                    assert_eq!(a, b);
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Position quantization error is bounded.
+        let raw = PlayerState {
+            peer: PeerId::new(3),
+            acked_seq: 9,
+            position: [1.2345, -7.65, 300.125],
+            velocity: [0.5, 0.0, -1.0],
+            yaw: 1.2345,
+            pitch: -0.4321,
+            grounded: true,
+            flags: 7,
+        };
+        let bytes = NetMessage::PlayerStates(PlayerStatesPacket::new(Tick::new(1), vec![raw]))
+            .encode_envelope();
+        match NetMessage::decode_envelope(&bytes).unwrap() {
+            NetMessage::PlayerStates(back) => {
+                let s = back.states[0];
+                for i in 0..3 {
+                    assert!(
+                        (s.position[i] - raw.position[i]).abs()
+                            <= crate::codec::POS_MAX_ERROR_METERS + 1e-6
+                    );
+                }
+                assert!(s.velocity == raw.velocity);
+                assert!((s.yaw - raw.yaw).abs() <= crate::codec::ANGLE_MAX_ERROR_RADIANS + 1e-6);
+                assert!((s.pitch - raw.pitch).abs() <= crate::codec::ANGLE_MAX_ERROR_RADIANS + 1e-6);
+                assert_eq!(s.grounded, raw.grounded);
+                assert_eq!(s.flags, raw.flags);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Reserved / out-of-range peer ids are rejected.
+        for bad in [0xFFFFu16] {
+            let mut w = NetWriter::new();
+            w.write_varint_u32(PROTOCOL_VERSION);
+            w.write_u8(TAG_PLAYER_STATES);
+            w.write_varint_u64(1);
+            w.write_varint_u32(1);
+            w.write_u16_le(bad);
+            w.write_varint_u32(0);
+            w.write_pos([0.0; 3]);
+            for _ in 0..3 {
+                w.write_f32(0.0);
+            }
+            w.write_angle(0.0);
+            w.write_angle(0.0);
+            w.write_bool(false);
+            w.write_varint_u32(0);
+            assert_eq!(
+                NetMessage::decode_envelope(&w.into_vec()),
+                Err(NetError::InvalidPeerId(bad))
+            );
+        }
+
+        // Duplicate peers are rejected.
+        let dup = PlayerStatesPacket {
+            tick: Tick::new(1),
+            states: vec![
+                sample_player_state(1, 1),
+                sample_player_state(1, 2),
+            ],
+        };
+        let mut w = NetWriter::new();
+        w.write_varint_u32(PROTOCOL_VERSION);
+        w.write_u8(TAG_PLAYER_STATES);
+        dup.encode(&mut w);
+        assert_eq!(
+            NetMessage::decode_envelope(&w.into_vec()),
+            Err(NetError::DuplicatePlayerPeer(1))
+        );
+
+        // Count limit.
+        let mut w = NetWriter::new();
+        w.write_varint_u32(PROTOCOL_VERSION);
+        w.write_u8(TAG_PLAYER_STATES);
+        w.write_varint_u64(1);
+        w.write_varint_u32(MAX_PLAYER_STATES as u32 + 1);
+        let bytes = w.into_vec();
+        assert_eq!(
+            NetMessage::decode_envelope(&bytes),
+            Err(NetError::CountLimit {
+                what: "player states",
+                count: MAX_PLAYER_STATES + 1,
+                max: MAX_PLAYER_STATES,
+            })
+        );
+
+        // Truncated packet.
+        let mut truncated = NetMessage::PlayerStates(sample_player_states()).encode_envelope();
+        truncated.truncate(truncated.len() - 3);
+        assert!(matches!(
+            NetMessage::decode_envelope(&truncated),
+            Err(NetError::UnexpectedEof { .. })
+        ));
+
+        // `sanitized` zeroes non-finite values and keeps sane peers.
+        let dirty = PlayerState {
+            position: [f32::NAN, f32::INFINITY, 1.0],
+            velocity: [f32::NEG_INFINITY, 0.0, f32::NAN],
+            yaw: f32::NAN,
+            pitch: f32::INFINITY,
+            ..raw
+        }
+        .sanitized();
+        assert_eq!(dirty.position, [0.0, 0.0, 1.0]);
+        assert_eq!(dirty.velocity, [0.0, 0.0, 0.0]);
+        assert_eq!(dirty.yaw, 0.0);
+        assert_eq!(dirty.pitch, 0.0);
     }
 }

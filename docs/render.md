@@ -61,14 +61,32 @@ GPU-таймеров на вид). Виды по умолчанию (`view.rs`):
   зависит только от fov/aspect/сплитов, не от поворота камеры), световая база фиксирована
   направлением солнца, центр сферы привязывается к целому текселу этой сетки — тексели стоят
   в мире, пока камера бежит; глубина `near = 64`, `far = 2R + 64`.
-   Кастеры мира с `AlphaTest` (`flora\leaf_wave`, `def_aref[_v]`, `models\model_aref`)
-   рисуются отдельным пайплайном `shadow_world_alpha_pipeline` (`shaders/gwe/shadow_alpha.wgsl`:
-   тот же VS, FS сэмплит базовую текстуру материала из group 1 = `world_texture_layout` и
-   делает `discard` при `base.a < 0.5`, как `world.wgsl`), поэтому листва даёт тень по
-   силуэту листьев, а не сплошные угловатые блобы. Opaque-батчи идут прежним
-   `shadow_world_pipeline` без FS (лишней выборки текстуры нет), прозрачные
-   (AlphaBlend/Additive) кастеры не рисуются; скиннинг-кастеры NPC пока depth-only
-   (у `SkinnedGpu` нет флага blend/alpha-test).
+  Кастеры мира с `AlphaTest` (`flora\leaf_wave`, `def_aref[_v]`, `models\model_aref`)
+  рисуются отдельным пайплайном `shadow_world_alpha_pipeline` (`shaders/gwe/shadow_alpha.wgsl`:
+  тот же VS, FS сэмплит базовую текстуру материала из group 1 = `world_texture_layout` и
+  делает `discard` при `base.a < 0.5`, как `world.wgsl`), поэтому листва даёт тень по
+  силуэту листьев, а не сплошные угловатые блобы. Opaque-батчи идут прежним
+  `shadow_world_pipeline` без FS (лишней выборки текстуры нет), прозрачные
+  (AlphaBlend/Additive) кастеры не рисуются.
+  Скиннинг-кастеры NPC: по умолчанию материал opaque (`SkinnedMaterial { alpha_test: false }`,
+  `Renderer::skinned_material()`), идут прежними depth-only пайплайнами
+  `shadow_skin_pipeline` / `shadow_skin_batch_pipeline` (`shaders/gwe/shadow_skinned*.wgsl`,
+  без FS — лишней выборки текстуры нет, кадр бит-в-бит как раньше). Флаг alpha-test
+  (`SkinnedMaterial::alpha_test()`, `Renderer::set_skinned_material`; сбрасывается в `false`
+  при каждом `set_skinned_mesh`) переключает кастеры (per-instance и пакетный путь) на
+  `shadow_skin_alpha_pipeline` / `shadow_skin_batch_alpha_pipeline`
+  (`shaders/gwe/shadow_alpha_skinned*.wgsl`): тот же skinning-VS и group 1
+  (`skin_layout` / `skin_batch_storage_layout`), FS сэмплит альбедо-текстуру скиннинг-меша
+  из group 2 (`skin_alpha_layout`: binding 0 текстура, 1 repeat-sampler; bind group
+  создаётся один раз в `set_skinned_mesh`) и делает `discard` при `base.a < 0.5` (тот же
+  порог, что у мира), поэтому вырезанные скиннинг-материалы (NPC-полосы с alpha-дырами)
+  дают тень по силуэту, а не сплошной блоб. Draw calls/треугольники теневого прохода не
+  меняются (`discard` во FS). Цветовой пасс скиннинга не меняется (`skinned*.wgsl` /
+  `skinned_gbuffer*.wgsl` alpha-test не делают). Тест
+  `alpha_test_skinned_casters_cast_cutout_shadows` (GPU, 128×72, forward и deferred):
+  непрозрачная текстура с флагом даёт пиксель-в-пиксель тот же кадр, что depth-only;
+  полностью прозрачная — 4935 пикселей тени убираются (порог >4 LSB), счётчики теневого
+  прохода (60 draw calls / 680 tris) совпадают; legacy и пакетный пути идентичны.
 2. **Scene** — один MRT-проход в HDR-цель вида (в legacy — LDR):
    * тест-сцена (`--test-scene` / без ассетов);
    * world opaque + alpha-test: material batches, `world_pipeline` (замена цвета) —
@@ -567,6 +585,11 @@ alpha-blend пассом: в forward — в Scene после неба, в deferr
 облако). `set_rain_texture(None)` (или невалидная текстура) пересобирает bind groups на
 встроенный процедурный штрих — как `set_water_normal(None)`.
 
+Дополнение волны 24 (ядро, `weather_visual.rs`, см. §6.5.1): второй слой
+дождя (`rain_layers = 2`, ближние крупные + дальняя тонкая пелена; буфер до
+3000 квадов, один draw call) и порывы ветра (`wind_gust_factor`/`period`,
+модулируют скорость/прозрачность/наклон). Дефолт (1 слой, порывы 0) —
+прежний буфер бит-в-байт.
 Отложено: брызги, `env_ambient.particles`, `level.ps_static`/`env_mod`/`fog_vol`, парсер
 `particles.xr`, снег (данных `snow` в ltx нет), маршруты/переходы `environment.ltx` и
 `dynamic_weather_sections.ltx`. Молнии/флейры и часовой цикл — §6.5 (режим `--weather-fx high`).
@@ -633,8 +656,9 @@ sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_d
 (цикл реально меняет кадр); повторный прогон 08:30 — 0.0000 LSB. Ограничения цикла: профиль
 облаков и кубокарта неба фиксируются на стартовом часе; переходы
 `environment.ltx`/`dynamic_weather_sections.ltx` (5–15 с blend) — модель разобрана в §6.6, но в
-рендер/приложение ещё не подключена; высотный туман/`env_ambient.particles`,
-мокрые поверхности, 2-й слой дождя и брызги — не сделаны.
+рендер/приложение ещё не подключена; высотный туман, мокрые поверхности и
+2-й слой дождя с порывами — рендер-ядро готово в §6.5.1 (без app-обвязки);
+`env_ambient.particles`, брызги — не сделаны.
 
 **Флаги/API**: `--weather-fx low|high` (`r_weather_fx`), `--lightning`/`--no-lightning`
 (`r_lightning`), `--flares`/`--no-flares` (`r_flares`), `--weather-cycle S` (флаг без cvar'а);
@@ -645,6 +669,124 @@ sky/rain/fog/water_intensity и пишет env-uniform. Замеры (`weather_d
 `push_flares`, `build_fx_vertices`. Тесты: `weather_fx::tests::*` (10),
 `sky::tests::wave23_*` (2), `shaders::tests::wave23_lightning_*`, `naga`-валидация,
 `shader_cache_tests` (`lightning.wgsl`), `wave23_weather_fx_flags_and_cvars_parse` (gwe-app).
+
+### 6.5.1 Погодные эффекты v2: высотный туман, мокрые поверхности, 2-й слой дождя (волна 24)
+
+Рендер-ядро оставшихся эффектов плана 38 §2 — отдельный модуль
+`crates/gwe-render/src/weather_visual.rs` (+ тонкие правки `renderer.rs`,
+`env.wgsl`, `world.wgsl`, `world_gbuffer.wgsl`, `lighting.wgsl`, `sky.wgsl`,
+`scene.wgsl`, `skinned*.wgsl`, `details.wgsl`). **Дефолт — всё выключено**
+(`WeatherVisualSettings::default()`), кадр бит-в-бит прежний; подключение в
+`gwe-app` (cvars/CLI/консоль) — фаза интеграции.
+
+**API (`gwe-render`).**
+* `WeatherVisualSettings { fog: HeightFogSettings, wetness, rain_layers,
+  rain_far_length_scale, rain_far_width_scale, rain_far_opacity,
+  rain_far_speed_scale, wind_gust_factor, wind_gust_period }` —
+  `sanitized()` зажимает все поля (NaN/inf → дефолт поля), `active()`,
+  `affects_env()`. Дефолт: `wetness 0`, `rain_layers 1`, `wind_gust_factor 0`,
+  `wind_gust_period 4.0`, far-слой: длина ×2.0, ширина ×0.4, прозрачность
+  0.35, скорость ×0.85.
+* `HeightFogSettings { enabled, density, falloff, base_height, top_height,
+  color, sun_scatter_color, sun_scatter_intensity, anisotropy, far_plane }`:
+  `density` 1/м на `base_height` (clamp 0..1), `falloff` 1/м (0..10),
+  `base_height`/`top_height` (м, `top >= base`; clamp −1000..5000 / до 10000),
+  `color`/`sun_scatter_color` (0..8), `sun_scatter_intensity` 0..8,
+  `anisotropy` ±0.95, `far_plane` >0 либо 0 (без зажима). Дефолт: выкл;
+  density 0.004, falloff 0.12, base 0, top 300, цвет (0.55,0.62,0.70),
+  scatter (1.0,0.93,0.78)×0.6, g 0.6, far_plane 0.
+* `Renderer::set_weather_visual(settings)` / `weather_visual()`.
+* CPU-эталоны (те же формулы, что в WGSL): `height_fog_antiderivative`,
+  `height_fog_optical_depth`, `height_fog_transmittance`, `height_fog_mix_cpu`,
+  `henyey_greenstein_phase`, `wet_albedo_factor`, `wet_gloss`, `wet_spec_weight`,
+  `wet_ripple`, `wet_normal`, `rain_layer_quads`, `wind_gust_envelope`,
+  `wind_gust`, `build_rain_vertices_visual`, `pack_env_uniform`.
+
+**Униформа окружения.** `EnvironmentUniform` вырос с 4 до 9 `vec4` (64 → 144
+байта; `ENV_UNIFORM_BYTES`/`ENV_UNIFORM_FLOATS`): первые 64 байта — прежний
+layout без изменений, далее `visual = (wetness, time, height_fog_on, 0)`,
+`fog_height = (density, falloff, base, top)`, `fog_color_h (rgb)`,
+`fog_sun = (rgb, intensity)`, `fog_phase = (anisotropy, far_plane, 0, 0)`. При
+дефолтных настройках хвост — точные нули (байт-в-байт прежнему uniform).
+`pack_env_uniform` пишется стековым scratch в `prepare_frame_weather`
+(аллокаций в кадре нет) только при `affects_env()` или после
+`set_weather_visual`; мокрые поверхности каждый кадр берут `set_time`.
+`details_render` использует общий `weather_visual::ENV_UNIFORM_BYTES` (144).
+
+**Высотный туман** (`env.wgsl`: `height_fog_*`, `height_fog_mix`). Профиль
+плотности `sigma(y) = density * exp(-falloff * (clamp(y, base, top) - base))`
+(1/м; ниже `base` — const `density`, выше `top` — floor). Аналитический
+интеграл вдоль луча от высоты камеры: первообразная `G(y)` кусочно
+(`y<=base`: линейная; `base..top`: `density*(1-exp(-falloff*(y-base)))/falloff`;
+`y>top`: `span + floor*(y-top)`), `tau = max((G(y1)-G(y0))/dir.y, 0)`; при
+`|dir.y| < 1e-3` — горизонтальное приближение `sigma(cam_y)*dist`, при
+`falloff = 0` — `density*dist`. Дистанция — евклидова до фрагмента, зажата
+`far_plane` (>0); для неба (`sky.wgsl`) интегрируется до `far_plane`, иначе
+1000 м. `T = exp(-clamp(tau, 0, 80))`, `fog = 1 - T`;
+`fog_col = fog_color_h + fog_sun.rgb * (sun_scatter_intensity * HG(dot(dir,sun),
+g) * smoothstep(-0.08, 0.12, sun.y))`, `out = color*T + fog_col*fog` (HG
+нормирована: g=0 → 1, `(1-g²)/(1+g²-2g·cos)^{3/2}`). Применяется в
+`world.wgsl` (forward), `lighting.wgsl` (deferred-lite), `sky.wgsl` (фон),
+`scene.wgsl`/`skinned*.wgsl` (через `shade_surface`) и `details.wgsl` с
+одинаковой математикой (forward/deferred паритет). При `enabled = false`
+(`env.visual.z = 0`) ветка не исполняется — работает прежняя экспоненциальная
+формула по view-depth. **Когда включён — заменяет старый fog** в этих шейдерах
+(не суммируется). Вода (`water_*`) и `rain.wgsl` пока используют прежний
+туман. Для тумана от камеры вида в `ObjectUniform`/`SceneUniform`/
+`BatchSceneUniform` добавлен `cam_pos` (+16 байт: буферы 144/144/96 байт).
+
+**Мокрые поверхности** (`env.wgsl`: `wet_*`; `world.wgsl` и
+`world_gbuffer.wgsl` — идентичный блок после bump-карты):
+`wetness = clamp(env.visual.x, 0, 1)`; при `wetness > 0` и `blend_code < 2.5`:
+`albedo *= 1 - 0.15*wetness` (×0.85 на 1.0), `gloss = clamp(gloss*(1 +
+1.5*wetness), 1, 256)`, `spec_weight += 0.55*wetness`, нормаль
+`normalize(n + (ripple.x, 0, ripple.y)*wetness*0.06)`, где `ripple` —
+детерминированные синус-косинусы от `world_pos.xz` и времени
+(`env.visual.y`). В deferred G-буфер получает уже мокрые albedo/gloss (G0),
+нормаль (G1) и specular-вес (G2), `lighting.wgsl` считает блик по ним —
+паритет с forward; рябь анимируется `set_time`. `wetness = 0` — 0 LSB.
+
+**2-й слой дождя и порывы** (`weather_visual.rs`, `prepare_frame_weather`):
+`rain_layers = 2` делит `rain_quad_count(density)` на ближний слой (0.65×,
+прежние длина/ширина/скорость; префикс вершин совпадает с одиночным слоем) и
+дальнюю тонкую пелену (0.55×, длина ×`rain_far_length_scale`, ширина
+×`rain_far_width_scale`, скорость ×`rain_far_speed_scale`, прозрачность
+×`rain_far_opacity`, радиус облака 2.2×, свой хеш-поток). Оба слоя — в один VB
+(ёмкость `RAIN_TWO_LAYER_MAX_QUADS = 3000` квадов, индексный буфер тоже) и
+один индексный draw call на вид. Порывы:
+`wind_gust = wind_gust_factor * 0.5*(1 - cos(2π·t/wind_gust_period))` в
+`0..=factor`; множители скорости `1+0.30·gust`, прозрачности `1+0.35·gust`
+(alpha ≤1), наклон `+9°·gust`. Всё — чистая функция `time` (детерминизм
+`--fixed-time`); `rain_layers = 1, wind_gust_factor = 0` вызывает прежний
+`build_rain_vertices` (буфер бит-в-байт прежний, 0 LSB).
+
+**Тесты/числа (test-сцена 128×72 HDR, RTX 5070):** `gwe-render` lib **178**
+(+15: 10 CPU `weather_visual`, контракт WGSL
+`wave24_weather_visual_shaders_contract`, 4 GPU `wave24_*`),
+`shader_cache_tests` 5, `shader_files_tests` 8 — все зелёные (включая
+naga-валидацию изменённых WGSL). GPU: height fog (density 0.1/м, falloff 0,
+far_plane 30 м, светлый цвет) — mean **58.23 LSB** к базе (100 % пикселей
+>2 LSB), falloff 0.5 → **29.26 LSB**; forward vs deferred с тем же туманом —
+mean **0.100 LSB**, >8 LSB 0.00 %. Wetness 1.0 на мире со specular 0.35/gloss 16
+(включая insets `ScopeLens`/`RearView`): **759 px** изменено, mean luminance
+64.46 → 64.35, рябь меняется с временем; wet forward vs deferred — mean
+**0.155 LSB**, >8 LSB 0.00 %. Дождь 2 слоя: 2312 → 2775 квадов, кадр
+детерминирован по времени и отличается от 1 слоя; возврат к 1 слою/0 порывов —
+бит-в-байт прежний кадр; `set_weather_visual(default)` и выключенные поля —
+0 отличий; 2-й слой рисуется и в deferred Transparent.
+
+**Шейдеры в корне игры:** `env.wgsl`, `world.wgsl`, `world_gbuffer.wgsl`,
+`lighting.wgsl`, `sky.wgsl`, `scene.wgsl`, `skinned.wgsl`,
+`skinned_batch.wgsl`, `details.wgsl` синхронизированы вручную в
+`D:\Games\GlobalWarRust\gamedata\shaders\gwe\` (SHA-256 совпадают, список
+неизменен, новых файлов нет).
+
+**Отложено (фаза интеграции):** подключение в `gwe-app` (cvars/CLI вида
+`--weather-visual`, `--fog-height`, `--wet`, `--rain-layers`, `--gust…`; вывод
+`wetness` из `rain_density`/погоды, `density/falloff` — из `fog_density`/
+`fog_distance`, `far_plane` уже в `Weather`), консоль (`docs/console.md`) и
+`docs/changelog.md`; `env_ambient.particles` / `fog_stormy`-клочья; брызги;
+высотный туман в воде/`rain.wgsl`; снег; Lua API/сейвы.
 
 ### 6.6 Динамические переходы погоды (модель, не подключена)
 
@@ -1012,10 +1154,10 @@ NPC), PSNR 53.2 dB.
 
 ## 12. Шейдеры: внешние файлы WGSL, препроцессор, кэш компиляции (план 42)
 
-* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (32 файла: `world`, `world_gbuffer`,
+* **Где лежат.** Канонические шейдеры — `gwe/shaders/gwe/*.wgsl` (36 файлов: `world`, `world_gbuffer`,
   `scene`, `scene_gbuffer`, `skinned*`, `shadow*` (`shadow`, `shadow_alpha`, `shadow_common`, `shadow_block`,
-  `shadow_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
-  `rain`, `lightning`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
+  `shadow_skinned*`, `shadow_alpha_skinned*`), `lighting`, `sky`, `sky_sampling`, `water_xray`, `water_high`, `water_depth_copy`,
+  `rain`, `lightning`, `bullet_fx`, `ui`, `quad`, `tonemap_quad`, `tonemap_finish`, `finish_identity`, `env`, `clouds_common`,
   `cloud_sky`, `cloud_shadow`, `details`). Движок читает их из ресурсов игры: `<root>/gamedata/shaders/gwe/*.wgsl`
   (у нас `D:\Games\GlobalWarRust\gamedata\shaders\gwe\`). Порядок поиска: `--shader-dir` →
   `<root>/gamedata/shaders/gwe/` → `<exe_dir>/shaders/gwe/` → `gwe/shaders/gwe` репозитория (тесты/разработка)
@@ -1142,3 +1284,160 @@ NPC), PSNR 53.2 dB.
   * GPU-пассы (`--profile metrics`, 180 кадров, 2 пары замеров): Primary/Scene **0.1842–0.1858 → 0.2149–0.2150 мс** (+0.029…+0.031 мс), Composite 0.0088→0.0092, ScopeLens 0.0213→0.0250, RearView 0.0427→0.0448, Present 0.0189→0.0188 мс;
   * шейдеры в корне игры: `cutaway.wgsl` (`CBC4B4DC…2C14`), `world.wgsl` (`270C43B3…2125`), `world_gbuffer.wgsl` (`B58BF11D…20BA`) — SHA-256 копий в `D:\Games\GlobalWarRust\gamedata\shaders\gwe\` совпадают с каноническими `gwe/shaders/gwe/`.
 * **Ограничения:** выбор целей — только `--cutaway-entity` / `cutaway_all_npcs` (прицельного выбора и Lua-привязок `gwe.cutaway` пока нет); сферы мировые, без учёта нормалей и прозрачности — в зону выреза попадает любая геометрия мира (включая стёкла/листву в радиусе); `discard` не влияет на физику/коллизии и на тени; без мира физики (`--sim` отсутствует и у игрока нет собственного мира) сфер не бывает.
+
+## 15. Трассеры, вспышки и попадания (рендер-ядро)
+
+Визуальный слой выстрелов (трассеры, вспышки у дула, попадания) — отдельный модуль
+`crates/gwe-render/src/bullet_fx.rs` + тонкие правки `renderer.rs` (буферы/пайплайн/вызовы
+draw) и канонический шейдер `shaders/gwe/bullet_fx.wgsl`. Подключения в приложение
+(Shot/Bullet Manager, сетевые события, звук, CLI/cvar'ы, Lua/консоль) в этой фазе **нет** —
+модуль только принимает команды через API рендерера. **Дефолт — пустые пулы при
+`enabled = true`**: ничего не собирается, draw call не записывается, кадр бит-в-бит
+совпадает с кадром без системы.
+
+**Пул и API (`bullet_fx.rs`, `Renderer`).**
+
+* `Renderer::set_bullet_fx_settings(BulletFxSettings)` / `bullet_fx_settings()` — настройки
+  (санитизируются: `enabled`, `tracer_width_scale`, `tracer_lifetime_scale`,
+  `flash_size_scale`, `impact_size_scale` в `0.1..=4.0` (non-finite → `1.0`), `max_tracers`
+  `0..=128`, `max_flashes` `0..=64`, `max_impacts` `0..=128`; `0` отключает пул). Дефолт:
+  `enabled = true`, масштабы `1.0`, лимиты равны жёстким кэпам.
+* `Renderer::push_tracer(Tracer) -> bool`, `push_muzzle_flash(MuzzleFlash) -> bool`,
+  `push_bullet_impact(ImpactFx) -> bool`. `Tracer { start, end, speed, width, color, life,
+  trail, max_range, age, seed }` (`Tracer::new(start, end)`: скорость 350 м/с, ширина 0.05 м,
+  жизнь 0.08 с, цвет `[1.0, 0.78, 0.42]`, `age = 0`); `MuzzleFlash { pos, direction, size,
+  life, color, age, seed }` (`new(pos, direction)`: 0.35 м, 0.06 с, `[1.0, 0.84, 0.56]`);
+  `ImpactFx { pos, normal, size, life, color, age, kind, seed }`, `kind: ImpactKind::{Dust,
+  Sparks}` (`new(pos, normal, color)`: 0.3 м, 0.25 с, пыль). Санитизация при `push`:
+  non-finite позиция/нормаль/жизнь или `life <= 0` или вырожденный отрезок (`start == end`) —
+  отказ (`false`); `speed` (`1..=5000` м/с, non-finite/`<=0` → 350), `width`
+  (`0.004..=0.5` м, non-finite → 0.05), `size` (0.02..=3 м, non-finite → дефолт) и `life`
+  (трассер `0.02..=3` с, вспышка `0.01..=1` с, попадание `0.02..=2` с) зажимаются и
+  умножаются на масштабы настроек; цвет — поканальный `clamp(0..4)`, non-finite канал →
+  дефолтный; `trail`/`max_range` зажимаются длиной отрезка (`trail = 0` — рисовать весь
+  пройденный путь от `start`, `max_range <= 0` — весь отрезок); `normal = 0`/non-finite →
+  `+Y`, `direction = 0`/non-finite → без смещения. `seed` присваивается пулом (монотонный
+  счётчик + SplitMix64; `clear` сбрасывает счётчик в 0) — одинаковую последовательность
+  вызовов можно воспроизвести бит-в-бит. При переполнении пула **вытесняется самый старый**
+  элемент (детерминированно, без роста ёмкости); уменьшение `max_*` в настройках сразу
+  отбрасывает старые элементы.
+* `Renderer::advance_bullet_fx(dt)` — увеличивает `age` всех элементов на `dt` (сек) и удаляет
+  завершённые (`age >= life`); non-finite/`<= 0` `dt` игнорируется. Вызывается приложением
+  раз в кадр до `frame()`; сам `frame()` возрасты не двигает (кадр воспроизводим).
+  `Renderer::clear_bullet_fx()` — очистка пулов и сброс seed-счётчика.
+  `Renderer::bullet_fx_counts() -> (tracers, flashes, impacts)`,
+  `Renderer::bullet_fx_quads() -> u32` (максимум квадов по видам за последний кадр).
+* Ёмкости жёсткие и преаллоцируются в `BulletFx::new()` (`Vec::with_capacity`): трассеры
+  `TRACER_MAX = 128`, вспышки `FLASH_MAX = 64`, попадания `IMPACT_MAX = 128`; всего не более
+  `BULLET_FX_MAX_QUADS = 320` квадов на вид. Аллокаций в кадре после прогрева нет
+  (staging-векторы `Vec<f32>`/`Vec<u8>` переиспользуются, ёмкость пулов не меняется).
+* CPU-эталон (`pub` для тестов и будущего менеджера): `tracer_head(start, end, speed, age)`
+  (голова = `start + dir * min(speed * age, len)`), `tracer_tail(start, end, speed, age,
+  trail)` (хвост = `max(travel - trail, 0)` от `start`, `trail <= 0` → `start`), затухания
+  `tracer_alpha(age, life) = (1 - age/life)^2` (1 → 0.25 на середине → 0), `flash_alpha =
+  (1 - u)^3` (быстрое затухание, 0.125 на середине), `impact_alpha = (1 - u)^2`;
+  `tracer_end(start, end, max_range)`; `build_bullet_fx_vertices(out, tracers, flashes,
+  impacts, enabled, cam_pos) -> u32`.
+
+**Геометрия, формат вершины и шейдер.**
+
+* Вершина — 44 Б (`BULLET_FX_VERTEX_FLOATS = 11`, `BULLET_FX_VERTEX_STRIDE = 44`):
+  `pos.xyz` (world), `uv.xy` (лента трассера: `x` поперёк `-1..1`, `y` `0` хвост .. `1`
+  голова; билборды: обе оси `-1..1`), `color.rgba` (`rgb` — оттенок, `a` — затухание),
+  `misc.xy` (`x` = тип `0` трассер / `1` вспышка / `2` попадание, `y` = вариант попадания
+  `0` пыль / `1` искры). Один квад на элемент (`4` вершины, индексы `0,1,2, 2,1,3` из общего
+  квад-индексного буфера `rain_ib`).
+* Трассер — камера-фейсинг лента от хвоста к голове: `side = normalize(cross(dir, to_cam)) *
+  width/2` (при взгляде вдоль отрезка — фолбэк на перпендикуляр к world-up / `+Z`, квад не
+  вырождается). Вспышка — камера-фейсинг билборд-«звезда», центр сдвинут на `size * 0.25`
+  вдоль ствола (`direction`), поворот вокруг оси взгляда — из `seed`. Попадание — билборд,
+  центр приподнят на `size * 0.12` вдоль нормали поверхности, цвет — оттенок поверхности
+  (пыль — мягкое круглое пятно, искры — яркое ядро + радиальные лучи). Трассер с `age = 0`
+  имеет нулевую длину и пропускается (становится виден после первого `advance_bullet_fx`).
+* Шейдер `bullet_fx.wgsl` (канонический `shaders/gwe/bullet_fx.wgsl`, копия в
+  `D:\Games\GlobalWarRust\gamedata\shaders\gwe\bullet_fx.wgsl`, SHA-256
+  `2FC28ACFBD64E776873E1B3429643761E022BCA7AD84CA4E1C978DF6A739CAC4` — совпадают):
+  группа 0 binding 0 — `BulletFxUniform { view_proj: mat4x4<f32>, params: vec4<f32> }`
+  (80 Б, переиспользуется `fx_layout` и 80-байтные per-view uniform-буферы), режим
+  `Additive` (`One/One`, как `lightning.wgsl`). FS: лента — горячее ядро поперёк ширины
+  (`pow(1-|uv.x|, 2)`) + мягкое свечение, ярче к голове; вспышка — радиальное свечение +
+  4-лучевая звезда; попадание — пыль (`pow(1-r, 1.6)`) либо искры (4 луча `cos(4*atan2)` +
+  ядро). Выход premultiplied `rgb * a, a` (аддитивно). Шейдер добавлен в реестр
+  `shaders.rs::bullet_fx_wgsl`, валидируется naga (`shaders::tests::
+  bullet_fx_shader_draws_tracers_flashes_and_impacts`) и компилируется в SPIR-V
+  (`shader_cache_tests::every_canonical_shader_compiles_to_spirv`), загружается без
+  игрового корня (`shader_files_tests::canonical_shaders_load_without_a_game_root`).
+
+**Проходы, глубина, blending, многовидовость.**
+
+* Конвейер `bullet-fx-pipeline`: `BlendMode::Additive`, `depth_compare = Less`,
+  `depth_write = false`, `CullMode::None` — рисуется **после** сцены/неба/дождя/погодных
+  эффектов и тестируется по глубине сцены (перекрывается геометрией), глубина не пишется.
+* Forward (`record_scene`): вызов `record_bullet_fx` после `record_weather_fx`, в том же
+  Scene-пассе (HDR-цель вида `Rgba16Float` либо legacy `Rgba8Unorm`). Deferred-lite
+  (`record_transparent`): тот же вызов в Transparent-пассе после `record_weather_fx` —
+  эффекты рисуются поверх освещённой HDR-цели с depth-тестом по глубине G-буфера.
+* На каждый вид — свой вершинный буфер (`BULLET_FX_MAX_QUADS = 320` квадов × 4 × 44 Б =
+  56 320 Б; 3 вида — 169 920 Б), свой 80-байтный uniform (`view_proj` камеры этого вида,
+  `aspect` из `view.render_size`) и bind group; вершины строятся на CPU под камеру вида
+  (Primary, ScopeLens, RearView), GPU отсекает по фрустуму вида. Один индексный draw call на
+  вид за кадр (`draw_indexed(0..quads*6)`) **только** при `quads > 0`; пустые пулы/выключенные
+  настройки — `0` квадов, `0` draw calls, `count_view_draw_calls` не растёт.
+* **Дефолт бит-в-бит:** пустые пулы (и `clear_bullet_fx`) не пишут буферы и не меняют кадр
+  (тест `bullet_fx_defaults_and_empty_pools_keep_the_frame_identical`: 0 отличий по пикселям,
+  число draw calls совпадает).
+
+**Тесты и числа (`cargo test -p gwe-render`: 195 lib + 5 cache + 8 files, всё зелёное;
++17 новых тестов: 10 CPU в `bullet_fx::tests` + 1 shader-тест + 6 GPU в `renderer::tests`).**
+
+* CPU (`bullet_fx::tests`): дефолт/санитизация настроек, голова/хвост/`max_range`/`trail`,
+  затухания в 0/середине/конце, отказ non-finite/вырожденных/просроченных, кэпы и вытеснение
+  старейших, `advance`/истечение/`clear` (сброс seed), детерминизм вершин (одинаковые входы →
+  идентичные `Vec<f32>`), формат вершин и типы (`misc.x = 0/1/2`, `misc.y = 0/1`), ёмкости
+  пулов и staging не растут за 50 циклов прогрева/пересборки, указатель буфера пула стабилен.
+* GPU (тест-сцена 128×72, HDR и legacy; читается сцена-цель `view_targets[0]`, у HDR
+  декодируется из `Rgba16Float` в RGBA8, чтобы не ловить наложения вставок вторичных видов):
+  * трассер `x = 2.8, y = 2.6, z ∈ [-0.7, 0.7]`, ширина 0.14 м, `speed 200`, `age 0.02`:
+    **44 px** изменились, bbox `(53,18)..(74,19)` при проекции отрезка
+    `(74.7,19.1)..(53.3,19.1)`, mean **0.195 LSB**; draw calls на чётном кадре
+    **48 → 51 (+3**, по одному на вид: Primary/ScopeLens/RearView); после `advance` за
+    `life` — **0 отличий** от базового кадра, draw calls возвращаются к 48;
+  * окклюзия глубиной: тот же трассер (ширина 0.3 м, ярче) **за центральной колонной**
+    (отрезок `(-3, 1.2, -0.6)..(-3, 1.2, 0.6)` целиком за геометрией) — **0 px** отличий,
+    mean **0.0000 LSB**, кадр совпадает с базовым; контрольный такой же трассер **перед**
+    геометрией — **66 px** отличий;
+  * вспышка у дула `(3.0, 2.6, 0)`, размер 0.8 м, жизнь 0.06 с: **116 px**, bbox
+    `(58,13)..(69,24)`, mean **0.608 LSB**; после истечения — 0 отличий;
+  * попадание-пыль (`size 0.6`, жизнь 0.15 с): **57 px**, mean **0.200 LSB**; искры:
+    **47 px**, mean **0.163 LSB**, изображения пыли и искр различаются; после истечения —
+    бит-в-бит база;
+  * forward ↔ deferred (трассер + вспышка + попадание одновременно): изменилось по **131 px**
+    в обоих режимах, разница кадров mean **0.136 LSB**, `>2` **0.00 %**, `>4` **0.00 %**,
+    `>8` **0.00 %** — эффекты совпадают;
+  * legacy LDR (`hdr = false`): эффекты в углу, свободном от вставок вторичных видов
+    (пиксель (14,14) на 2.2 м от камеры): **150 px**, bbox `(7,9)..(22,20)`, mean
+    **0.587 LSB**, после истечения — 0 отличий;
+  * многовидовост: вспышка на оси каждой камеры в 1.2 м меняет свой таргет каждого вида —
+    Primary **210 px**, ScopeLens **22 826 px**, RearView **907 px**; `view_quads = [1,1,1]`.
+* **Стоимость:** GPU-пасс не профилировался отдельно (в тестах нет GPU-таймеров) — оценочно
+  одна индексная аддитивная отрисовка ≤ 320 квадов (≈ 640 треугольников) на вид; CPU-сборка
+  — линейный проход по ≤ 320 живым элементам, без аллокаций; память — 56 320 Б VB + 80 Б
+  uniform на вид (3 вида ≈ 169 КБ).
+
+**Ограничения и что осталось (вне рендер-ядра):**
+
+* Нет Shot/Bullet Manager и приложения: кто и когда вызывает `push_tracer` /
+  `push_muzzle_flash` / `push_bullet_impact` / `advance_bullet_fx`, ещё не подключено (нет
+  CLI/cvar'ов, консольных команд, Lua-API, сетевых событий выстрела/попадания, звука).
+* Текстуры и декали: вспышка/пыль/искры процедурные в шейдере — нет спрайт-атласа вспышки,
+  decal-попаданий на поверхностях (следы пуль), гильз, дыма от ствола, отдачи/тряски камеры.
+* Нет CPU-отсечения по фрустуму: вершины строятся для каждого вида, у которого есть элемент
+  (GPU отсекает сам); нет LOD/дальнего затухания трассеров.
+* Трассер — один прямой отрезок на элемент (без сегментной ломаной/баллистики); при `age = 0`
+  квад нулевой длины и не рисуется; вспышка и попадание — один билборд без анимации
+  вращения/масштаба во времени (меняется только альфа).
+* В 128×72 тестовой сцене композит HDR/Legacy накрывает центр кадра вставками вторичных
+  видов, поэтому GPU-тесты читают сцену-цель (HDR) либо размещают эффект в свободном углу
+  (legacy); на реальном размере окна вставки малы и эффект виден в центре.
+* Проверка только на встроенной тест-сцене `gwe-render`; на реальном уровне/в `gwe-app`
+  не запускалось (нет точек вызова).

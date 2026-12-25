@@ -14,9 +14,9 @@
 9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
-В репозитории **39 крейтов**, 33 канонических WGSL-шейдера, 85 cvar'ов, 69 классов `CSE_*`;
-`#[test]`-функций в исходниках — 1593; полный `cargo test --workspace` зелёный (см.
-`docs/changelog.md`).
+В репозитории **39 крейтов**, 36 канонических WGSL-шейдеров, 85 cvar'ов, 69 классов `CSE_*`;
+`#[test]`-функций в исходниках — 1692; полный `cargo test --workspace` зелёный (**1705 passed,
+3 ignored**; см. `docs/changelog.md`).
 
 ## 1. Цель и рамочные решения
 
@@ -80,7 +80,7 @@ gwe/
 ├─ crates/        39 крейтов (workspace)
 ├─ docs/          документация движка (индекс — docs/README.md)
 ├─ plans/         планы, спеки, отчёты волн (plans/README.md)
-├─ shaders/gwe/   33 канонических WGSL-шейдера (копируются в <root>/gamedata/shaders/gwe/)
+├─ shaders/gwe/   36 канонических WGSL-шейдеров (копируются в <root>/gamedata/shaders/gwe/)
 ├─ samples/mods/  демо Lua-моды (classes_demo, dialogs_demo, hud_demo, inventory_demo, …)
 ├─ tools/         w20_baseline.py — раннер сценариев/скриншотов/диффов
 └─ Cargo.toml, rust-toolchain.toml (1.97.1), LICENSE, README.md

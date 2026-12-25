@@ -22,8 +22,10 @@ Cross-check against the sources: which tables and globals are actually registere
 | `gwe.trade` | traders, prices, deals | `trade/mod.rs` | "`gwe.trade`" |
 | `gwe.dialogs` | dialogs, info flags, hooks | `dialogs/mod.rs` | "`gwe.dialogs`" |
 | `gwe.cvars` | engine settings (CVars) | `cvars.rs` | "`gwe.cvars`" |
+| `gwe.save` | Lua state save/load via hooks and binary IO (core; engine-side hook invocation on save/load is still being wired up) | `save/mod.rs`, `save/io.rs` | "`gwe.save`" |
 | `gwe.ui` | declarative screens, callbacks, themes | `ui/{prelude,natives,props,mod}.rs` | "`gwe.ui`" |
-| none | `gwe.net`, `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray callbacks | — | "What the Lua API does not have yet" |
+| `gwe.net` | network: role, peers, stats, RPC (`rpc`/`rpc_to`/`on_rpc`) and named network events | `net.rs` | "`gwe.net` — network" |
+| none | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray callbacks | — | "What the Lua API does not have yet" |
 
 ## `gwe.input` — actions and bindings
 
@@ -881,6 +883,104 @@ Values coming from the command line (`--cvar name=value` and the mapping of the 
 - `set` updates the registry immediately; applying it to subsystems (renderer, simulation, sound) is done by the application via `revision()` — some cvars are stored only and will be wired as subsystems are ported.
 - Changes to `cheat` cvars are not replicated over the network (local client/host settings).
 
+## `gwe.save` — Lua state save/load hooks
+
+Lua save/load hooks and binary IO layer (plan 44, stage 44C; `crates/gwe-lua-api/src/save/mod.rs`, `save/io.rs`, prelude `SAVE_PRELUDE`). Available in the GWE Lua machine; the Rust handle is `LuaApi::save() -> &LuaSave`. The machine never saves state on its own: the application save loader calls `on_save`/`on_load` (currently only through the Rust API `collect_save_sections` / `invoke_load_hooks`, not wired into `gwe-app` or `gwe-headless` yet; format and status — `docs/saves.md`, sections 6–8). The `gwe.save.version` field is the layer version (`1`).
+
+### `gwe.save` hooks and utilities
+
+| Lua | Meaning |
+|---|---|
+| `gwe.save.on_save(fn)` | registers `on_save(w)`: `fn` receives a writer; returns `true`; a non-function gives the error `gwe.save.on_save: expected a function, got <type>` |
+| `gwe.save.on_load(fn)` | registers `on_load(r)`: `fn` receives a reader; returns `true`; a bad argument gives `gwe.save.on_load: expected a function, got <type>` |
+| `gwe.save.slot()` | current slot name (string) or `nil` when the host has not set a slot (`LuaSave::set_slot`) |
+| `gwe.save.is_loading()` | `true` while `on_load` hooks are running |
+| `gwe.save.write(name, fn)` | inside `on_save`: writes a named raw block, `fn(w)` receives a writer; returns `true` |
+| `gwe.save.read(name)` | inside `on_load`: binary string of the block with that name (hook or raw) or `nil` |
+
+- Hooks are kept per VM in registration order and belong to the module active at registration time (`__gwe_module`, including hooks registered from `mod.on_load`); hooks outside a module (for example from `eval`) belong to `global`.
+- The hook name is the Lua block name in the `Lua` section: `mod_a`, `mod_a#2`, `mod_a#3`, ... for a module, `global`, `global#2`, ... outside one. The k-th `on_load` hook of a module gets a reader over the k-th saved block of the same name.
+- A module must keep the same number of `on_save` and `on_load` hooks. An `on_load` hook with no saved block is not called and is reported in `LoadReport::missing_blocks`; a saved block no `on_load` hook claims is ignored, reported in `LoadReport::orphan_blocks` and logged as `WARN` (target `gwe_lua`).
+- Hooks are isolated: every hook runs under `pcall`; a failure is logged as `WARN` (target `gwe_lua`) and collected in `SaveCollection::failures` / `LoadReport::failures`, the other hooks still run. A failed `on_save` hook stores nothing: its bytes and the raw blocks it wrote through `gwe.save.write` are dropped. A failed `on_load` hook leaves the module state as it was.
+- When a successful `on_load` hook leaves bytes unread, a `WARN` is logged and the remainder is reported in `LoadReport::unconsumed { hook, remaining }` (not an error — an unread tail is allowed).
+- Lifecycle: `LuaApi::unload_module` drops the module's hooks (`LuaSave::drop_module`); a hot reload (`LuaApi::reload_module_vfs`) is bracketed with `begin_module_reload` / `finish_module_reload`: on success the old version's hooks are replaced by the new ones (same block name, no duplicates), on a failed reload the new version's hooks are rolled back and the old hooks stay.
+- `gwe.save.write(name, fn)`: `name` is a non-empty string unique among raw blocks (duplicate — ``gwe.save.write: duplicate raw block name `<name>` ``); `fn` is a function; an invalid block name — `gwe.save.write: <error>`; a block over the limit — ``gwe.save.write: block `<name>` is <N> bytes (limit <M>)``. Outside a save collection — the error `gwe.save.write: no save is in progress (call it from an on_save hook)`. An error inside `fn` fails the whole `on_save` hook.
+- `gwe.save.read(name)`: `name` is a string (otherwise `gwe.save.read: name must be a string`); it looks the block up among the hook blocks and the raw blocks of the section (blocks of any module are visible); outside `invoke_load_hooks` or when the block is absent it returns `nil`. The returned string is binary (bytes mapped latin-1 across the Lua↔Rust boundary).
+
+### Writer (`w`, in `on_save` / `gwe.save.write`)
+
+`w:u8(v) w:i8(v) w:u16(v) w:i16(v) w:u32(v) w:i32(v) w:u64(v) w:i64(v) w:f32(v) w:f64(v) w:bool(v) w:string(s) w:bytes(b) w:vec2(x, y) w:vec3(x, y, z) w:table(t[, opts]) w:len() w:raw()`.
+
+- Every `w:<method>(v)` writes little-endian and returns `nil`; `w:len()` returns the number of bytes written, `w:raw()` — a binary copy of the buffer.
+- Integers are range checked: `u8` 0..255, `i8` -128..127, `u16` 0..65535, `i16` -32768..32767, `u32` 0..4294967295, `i32` -2147483648..2147483647; a violation raises a Lua error with the method name: `gwe.save: writer:u8: value 300 out of range 0..255`; a fractional number — `expected an integer, got 1.5`; a missing argument — `gwe.save: writer:<method>: missing argument`.
+- `w:u64(v)` / `w:i64(v)` accept an integer number or a decimal string (`"18446744073709551615"`, `"-9223372036854775808"`): LuaJIT numbers are doubles, pass exact 64-bit values as strings; a negative number for `u64` and garbage in the string (`` `nope` is not a decimal u64``) are errors.
+- `w:f32(v)` / `w:f64(v)` write raw IEEE-754 bits (NaN payload, `±inf`, `-0.0` are preserved) and accept a number (an integer too).
+- `w:bool(v)` requires a `boolean` (`1`/`0` gives `expected a boolean, got number`).
+- `w:string(s)` writes `u32` length + UTF-8; invalid UTF-8 is a conversion error (use `w:bytes` for arbitrary bytes).
+- `w:bytes(b)` writes `u32` length + raw bytes: `\0` and any byte are allowed; across the Lua↔Rust boundary the string is latin-1 mapped (byte `b` ↔ code point `U+0000..U+00FF`).
+- `w:vec2(x, y)` / `w:vec3(x, y, z)` write 2/3 `f64` values (all arguments are required).
+- `w:table(t[, opts])` — pure data in the binary `gwe_save::value` format (see "Tables: `w:table` and `r:table`").
+- Limits: the block size (`Limits::max_block_bytes`) is checked on every write — exceeding it gives the error `gwe.save: writer:<method>: block size limit <N> bytes exceeded (needs <M> bytes)`, the failed write is rolled back and the writer stays usable; the string limit (`max_string_bytes`) — the error `string is <N> bytes (limit <M>)`.
+
+### Reader (`r`, in `on_load`)
+
+`r:u8() r:i8() r:u16() r:i16() r:u32() r:i32() r:u64() r:i64() r:u64str() r:i64str() r:f32() r:f64() r:bool() r:string() r:bytes() r:vec2() r:vec3() r:table() r:remaining() r:eof()`.
+
+- Every read is little-endian and bounds checked: reading past the end is the Lua error `gwe.save: reader:<method>: truncated save data while reading ...`, never a panic.
+- `r:u64()` / `r:i64()` return a Lua number (double, exact up to 2^53); `r:u64str()` / `r:i64str()` return the exact decimal string (including for `u64::MAX` and `i64::MIN`).
+- `r:string()` requires valid UTF-8 (otherwise a conversion error), `r:bytes()` returns arbitrary bytes (including `\0`, latin-1 across the boundary), `r:bool()` rejects bytes other than 0/1 (`boolean byte <N>`).
+- `r:vec2()` / `r:vec3()` return multiple values: `x, y` / `x, y, z`.
+- `r:table()` — a table in the `gwe_save::value` format; `r:remaining()` — bytes of the block not read yet, `r:eof()` — `true` when the block is fully consumed.
+
+### Tables: `w:table` and `r:table`
+
+- Only pure data is serialized: `boolean`, numbers, strings and tables; table keys may only be numbers, strings or `boolean`. `nil` is not stored in a Lua table (an absent key), there is no separate tag.
+- Functions, userdata and threads are rejected with the error `gwe.save: cannot serialize <type> at <path>` (paths like `$.cb`, `$.nested.x`); a table used as a key — `cannot serialize table key of type table at <path>`; a key of another unsupported type — `cannot serialize table key of type <type> at <path>`; a non-table passed to `w:table` — `expected a table, got <type>`; `opts` neither a table nor `nil` — `options must be a table or nil, got <type>`.
+- Metatables are not serialized: only the table's own keys are read (`next`/`rawget`), metamethods are not invoked, and the metatable itself never reaches the data.
+- Key order is deterministic: numbers ascending first, then strings bytewise, then `boolean` (`false`, `true`). The bytes match the Rust encoder `gwe_save::value::TableGraph::encode` (checked by the test `save_lua.rs::table_codec_matches_rust_value_format_and_roundtrips`).
+- int/float discriminant: an integral number in the `i64` range (including `-0.0` as a key) is written with the `INT` tag, every other number (fractions, `±inf`, outside `i64`, the value `-0.0`) — as `FLOAT` raw bits; keys are normalized the same way.
+- Shared references and cycles: tables are numbered in first-visit order (`0, 1, 2, ...`); a table met again (a shared reference or a cycle) is written with the `REF` tag carrying its number and decodes to the same table. Cycles are allowed by default (`Limits::allow_cycles = true`); `w:table(t, { cycles = false })` rejects cycles (error `gwe.save: cannot serialize table: cycle detected at <path>`), while shared acyclic references still work through `REF`.
+- Limits (`gwe_save::Limits::default`, set by the host via `LuaSave::set_limits`): table depth 64 (the root is depth 0), 1 000 000 entries in total per value, 100 000 tables, string 1 MiB, block/value 16 MiB. Writer errors: `gwe.save: table nesting depth limit 64 exceeded at <path>`, `gwe.save: table entry limit 1000000 exceeded at <path>`, `gwe.save: table count limit 100000 exceeded at <path>`; the reader applies the same checks — `gwe.save: reader:table: nesting depth limit ... exceeded`, `... entry limit ... exceeded`, `... table count limit ... exceeded`.
+- Strict decoder: bad tag — `unknown value tag 0x..`, bad key tag — `tag 0x.. is not a valid table key`, a reference to a missing table — `dangling table reference <N>`, a non-table root — `expected a table value, got <type>`.
+
+### Block format and container
+
+- Hook k writes a `Lua`-section block named after the hook (block wrapper — `BLOCK_FORMAT_VERSION = 1`); `gwe.save.write(name, fn)` puts a block into the raw block list. The `Lua` section (`LUA_SECTION_VERSION = 1`) keeps two lists: `hooks` (one block per completed `on_save` hook, in hook order) and `raw`; up to 1024 blocks in each list, names unique within a list, a block ≤ 16 MiB (`max_block_bytes`), the whole section ≤ 64 MiB (`max_section_bytes`).
+- The module writes its own data version as the first field inside the block (for example `w:u32(2)` in `on_save` and `r:u32()` in `on_load`); the core does no migrations.
+- The blocks live in the `GWESAVE\0` v1 container (named sections, metadata, CRC32) — the container, slots and format are described in `docs/saves.md` (sections 6–7) and are not reachable from Lua.
+
+### Example: module state
+
+```lua
+local mod = { quest = "q1", pos = { x = 1, y = 2 } }
+
+gwe.save.on_save(function(w)
+    w:u32(1) -- module data version
+    w:table({ quest = mod.quest, pos = mod.pos })
+    gwe.save.write("extra", function(w2)
+        w2:string(mod.quest)
+    end)
+end)
+
+gwe.save.on_load(function(r)
+    local version = r:u32()
+    local t = r:table()
+    mod.quest, mod.pos = t.quest, t.pos
+    local raw = gwe.save.read("extra") -- binary string or nil
+end)
+
+return mod
+```
+
+### `gwe.save` limitations
+
+- Stage 44C: the layer works in the VM, but the engine never invokes the hooks on its own. `gwe-app` and `gwe-headless` have no `save`/`load` commands, `--save/--load` flags, slot menu, auto-save or F5/F9; calling `collect_save_sections` / `invoke_load_hooks` on save/load is the next integration step (stages 44A/44D/44E, `docs/saves.md` §7.4). Therefore `gwe.save.slot()` returns `nil` until the host calls `LuaSave::set_slot`.
+- Everything needed for integration is the Rust API `LuaApi::save()`: `collect_save_sections()`, `SaveCollection::to_section(&limits)`, `invoke_load_hooks(&LuaSection)`, `set_slot`, `limits`/`set_limits`, `hook_counts`, `drop_module`, `begin_module_reload`/`finish_module_reload`.
+- There is no automatic serialization of module globals or tables: only what the hooks wrote (and `gwe.save.write`) is saved.
+- `gwe.save.write` only works inside `on_save` during a collection; `gwe.save.read` only during `invoke_load_hooks`, and by name it sees the blocks of all hooks plus the raw blocks of the section.
+- Limits are set by the host (`Limits`) and cannot be changed from Lua. `w:table`/`r:table` is not a hot path: elements cross the Lua↔Rust boundary one by one (2000 records ≈ 160 KB — tens of ms, `docs/saves.md` §8).
+- Hook errors never abort a save or load: they go to the log (`WARN`, target `gwe_lua`) and to the reports (`SaveCollection::failures`, `LoadReport::failures`, `missing_blocks`, `unconsumed`, `orphan_blocks`).
+
 ## Core: the `gwe` table, globals and userdata
 
 The base part of the Lua API (`crates/gwe-lua-api/src/api.rs`, prelude `PRELUDE`; globals and userdata — `crates/gwe-script-lua/src/{init,types,vm}.rs`). `gwe` is a plain Lua table: the engine registers the natives when the VM opens, the remaining fields are added by the module preludes.
@@ -1292,13 +1392,73 @@ Application run: `gwe.exe --root <game folder> --level factory --ui-lua ui_demo 
 - The application HUD, inventory overlay and dialog panel are drawn by Rust code, not through `gwe.ui`: they are not reachable from Lua, but they read the same `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*` state. The `gwe-ui` strings themselves (`Choose`, `Close`, `[locked]`, `(final)`) are English — it has no localization.
 - For debugging, the application console has the `lua <code>` command (it runs in the UI pass VM); the VM has no `print` — use `gwe.log(...)`, the command prints the return value itself.
 
+## `gwe.net` — network
+
+Lua bridge to the engine network session (wave 22C, protocol v4; transport, intents and authority — `docs/net.md` §11). The `gwe.net` table always exists: without an active session (`--host`/`--connect`) the functions are safe, return `false`/`nil`/`0`, and `rpc`/`rpc_to` return `nil, "no active network session"`.
+
+### `gwe.net` surface
+
+| Function / field | What it does |
+|---|---|
+| `is_server()` / `is_client()` | `true` on the host / on a connected client; `false` offline |
+| `local_peer()` | local peer id (host — `0`, client — assigned `1..N`) or `nil` |
+| `peers()` | array of `{id, name, ping, rtt}` tables (ping/rtt in ms, `0` before the first exchange) |
+| `stats()` | counters table: `rpc_sent`, `rpc_recv`, `rpc_dropped`, `events_recv`, `events_dropped`, `rpc_sent_wire`, `rpc_send_failed` |
+| `rpc(name, ...)` | client → host (or host → all clients) RPC; `true` when queued or `nil, err` |
+| `rpc_to(peer, name, ...)` | RPC to one peer (client — server `0`; host — a client id); bad arguments give `nil, err` |
+| `on_rpc(name, fn)` | subscribes `fn(sender, ...)`; returns the handler index |
+| `off_rpc(name[, fn])` | removes one handler (by function) or all; returns `true`/`false` |
+| `rpc_handlers(name)` | number of active handlers for the name |
+| `MAX_ARGS=8`, `MAX_STRING_BYTES=256`, `MAX_NAME_BYTES=64` | public RPC argument/string/name limits |
+
+RPC arguments: only string (UTF-8 ≤ 256 bytes), finite number (not NaN/∞) and boolean; up to 8 values; the name is `1..=64` bytes from `[A-Za-z0-9_.:-]`. Invalid values are rejected with a clear error text and queue nothing. Queues are bounded (64 outgoing, 128 incoming RPC, 256 events): overflow drops the oldest entry and is counted in `stats()`.
+
+### Named network events
+
+The host validates client intents (`Fire`, `Reload`, `Interact`, `Use`, `Pickup`) and broadcasts authoritative events; Lua receives them through `gwe.events.on(name, fn)` on both sides (on a client the event arrives after the replica was updated):
+
+| Event | Fields |
+|---|---|
+| `net_damage` | `target`, `amount`, `source` |
+| `net_death` | `target`, `killer`, `killer_object` |
+| `net_item_picked` | `item`, `peer`, `section` |
+| `net_sound` | `source`, `kind`, `x`, `y`, `z`, `radius` |
+| `net_anim_event` | `object`, `clip`, `phase` |
+| `net_intent_rejected` | `seq`, `peer`, `kind`, `code`, `reason` (local on the host and on the client that received `IntentReject`) |
+
+### Example: `mp_demo`
+
+The sample `samples/mods/mp_demo/main.lua` (copy it to `<root>/gamedata/scripts/mp_demo/main.lua`) shows a minimal network mod:
+
+```lua
+gwe.net.on_rpc("ping", function(sender, nonce)
+    gwe.net.rpc_to(sender, "pong", nonce) -- echo
+end)
+gwe.net.on_rpc("chat", function(sender, text)
+    gwe.events.emit("net_chat", { peer = sender, text = tostring(text) })
+end)
+gwe.events.on("net_damage", function(ev) mod.events.net_damage = mod.events.net_damage + 1 end)
+if gwe.net.is_client() and tick % 120 == 0 then
+    gwe.net.rpc("ping", tick)
+end
+```
+
+The mod also registers the `mp_demo` screen (`gwe.ui.screen`), so it runs with `--ui-lua mp_demo --ui-hud`: the panel shows the event counters and the HUD badge (`NET {host|client} {connected|connecting} | peers N/M | ping X ms | drops K`) shows the session state. The `on_rpc`/`gwe.events.on` handlers belong to the module and are removed on unload/hot reload (`gwe.net._drop_module`); offline the module does nothing and makes no outgoing calls.
+
+### `gwe.net` limitations
+
+- RPC is not routed between clients: a client sends only to the host (`rpc`/`rpc_to(0, ...)`), the host — to one client or to all at once.
+- RPC payloads are strings/numbers/booleans only (up to 8 positional arguments); no tables, nested values or binary data.
+- `peers()` on the host does not include the host itself (clients only); on a client — the server (`id=0`) and the other clients known from `PlayerStates`.
+- `net_intent_rejected` is a local Lua notification, not a broadcast bus event; on rejection the host sends a targeted `IntentReject` to that client only.
+- Named events travel on the reliable ordered channel; when queues overflow, `gwe.net.stats()` records the losses (`events_dropped`, `rpc_dropped`).
+
 ## What the Lua API does not have yet
 
 This section lists what is **not registered** in the GWE Lua machine: those tables and functions do not exist, calling them gives `attempt to index a nil value`. The list keeps the plans apart from the real API.
 
 | Missing | What exists instead | Status |
 |---|---|---|
-| `gwe.net.*` (`is_server`, `is_client`, `local_peer`, `peers`, `rpc`, `on_rpc`) | `plans/25-network-mp.md` — wave 22C "intents, events, damage/items and the network Lua API" | planned; `gwe-lua-api` has no `net` module. The crates `gwe-net` / `gwe-net-udp` and the cvars `net_port`, `net_max_clients` (`gwe.cvars`) exist |
 | `gwe.weather.*` (`clouds`, `set_clouds`) | `plans/38-clouds-and-weather.md` — a proposal only | planned; weather is configured through `gwe.cvars` (`r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_weather`, `r_weather_hour`) |
 | `gwe.configs.*` | `crates/gwe-lua-api/src/configs.rs` is the internal Rust handle `LazyConfigs` (one lazy `ConfigDb` parse for equipment and trade), not a Lua module | none: raw configs are not readable from Lua. Exposed instead: `gwe.items.*` (item registry), `gwe.actor.*` (equipment and upgrades), `gwe.trade.trader(id)` |
 | `gwe.world.*` | `crates/gwe-lua-api/src/world.rs` — `WorldView` (the snapshot behind `gwe.entity` / `gwe.entity_pos`) | none: the world is reachable only through those two functions and the `entity_moved` / `goal_reached` events |
@@ -1308,5 +1468,6 @@ This section lists what is **not registered** in the GWE Lua machine: those tabl
 | `xr_logic`, `xr_effects`, `xr_conditions` (the X-Ray-compatible script tables) | the `gwe.logic` / `gwe.ai` layer | none; see "`gwe.logic`, `gwe.ai` — NPC schemes and selectors" |
 | `gwe.command` in the UI host (`--ui-lua`) | `crates/gwe-app/src/ui_lua_app.rs` | only `log` works; `move_to`, `set_goal`, `set_timer` are dropped with a warning (the UI pass has no simulation) |
 | screen hot reload from Lua | `crates/gwe-lua-api/src/ui/mod.rs` | none from Lua: `load_screen` / `reload_screen` / `unload_screen` are Rust API methods (`LuaUi`), Lua only has `gwe.ui.unload(name)` |
+| saving/loading in the application: `save`/`load` commands, `--save/--load`, slot menu, auto-save, F5/F9, engine hook invocation | `crates/gwe-lua-api/src/save/mod.rs` (`LuaSave`), `docs/saves.md` §7.4 | `gwe.save.*` works from Lua (stage 44C), but the engine never calls the hooks on its own: `collect_save_sections` / `invoke_load_hooks` are Rust API `LuaApi::save()`, not wired into `gwe-app` / `gwe-headless` (stages 44A/44D/44E) |
 
-Internal (underscore) names are not a contract: they are called by the engine and the preludes and are not needed by mods — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.
+Internal (underscore) names are not a contract: they are called by the engine and the preludes and are not needed by mods — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.save._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.

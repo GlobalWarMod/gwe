@@ -74,10 +74,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let dt_add = 0.5 * dtl;
         albedo = albedo * (2.0 * (d * dt_mul + vec3<f32>(dt_add, dt_add, dt_add)));
     }
-    let spec_weight = material.params.w;
+    var spec_weight = material.params.w;
     let bump_strength = material.params2.x;
     let bump_encoding = material.params2.y;
-    let gloss = material.params2.z;
+    var gloss = material.params2.z;
     var n = safe_normalize(in.normal);
     if (bump_strength > 0.0 && blend_code < 2.5) {
         // Tangent-space normal of the X-Ray bump map: (x, y) from the
@@ -116,6 +116,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 n = safe_normalize(tn * nxy.x + bn * nxy.y + n * nz);
             }
         }
+    }
+    // Wet surfaces (plan 38 §2): wetness darkens the albedo, boosts gloss /
+    // specular and perturbs the normal with an animated world-space ripple.
+    let wetness = clamp(env.visual.x, 0.0, 1.0);
+    if (wetness > 0.0 && blend_code < 2.5) {
+        albedo = wet_albedo(albedo, wetness);
+        gloss = wet_gloss(gloss, wetness);
+        spec_weight = wet_spec_weight(spec_weight, wetness);
+        n = wet_normal(n, in.world_pos, env.visual.y, wetness);
     }
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
@@ -160,6 +169,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
-    let fogged = mix(color, env.fog_color.rgb, fog);
+    var fogged = mix(color, env.fog_color.rgb, fog);
+    if (env.visual.z > 0.5) {
+        // Height fog (plan 38 §2): analytic height profile + sun scatter.
+        let to_p = in.world_pos - obj.cam_pos.xyz;
+        fogged = height_fog_mix(color, env, obj.cam_pos.xyz, safe_normalize(to_p), length(to_p));
+    }
     return vec4<f32>(finish_color(fogged, env), alpha);
 }

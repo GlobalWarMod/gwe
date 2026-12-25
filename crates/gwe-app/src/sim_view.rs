@@ -242,6 +242,20 @@ fn select_agents(
     stats
 }
 
+/// Remote network player rendered as a skinned actor (wave 22B, produced from
+/// [`crate::net_app::players::RemotePlayerView`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RemoteActorView {
+    /// Feet position in meters (the model origin).
+    pub feet: Vec3,
+    /// Model rotation about `+Y` (model forward is `+Z`).
+    pub yaw: f32,
+    /// Horizontal speed in m/s (walk/run animation state).
+    pub speed: f32,
+    /// `false` plays the death state.
+    pub alive: bool,
+}
+
 /// Per-frame CPU timing of the sim-driven NPC renderer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimNpcFrameStats {
@@ -493,6 +507,21 @@ impl SimNpcView {
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
+        self.update_with_remote(dt, Some(sim), &[], cull, renderer)
+    }
+
+    /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
+    /// and accepts `sim = None` (a client that only displays remote players): remote actors are
+    /// appended after the simulation agents and share the same cull, animation state machine and
+    /// skinned batch.
+    pub fn update_with_remote(
+        &mut self,
+        dt: f32,
+        sim: Option<&WorldSim>,
+        remote: &[RemoteActorView],
+        cull: SimCull,
+        renderer: &mut Renderer,
+    ) -> Result<SimNpcFrameStats, String> {
         let _z = gwe_profiler::zone!("sim/npc_update");
         if !self.placed {
             return Ok(SimNpcFrameStats::default());
@@ -502,28 +531,41 @@ impl SimNpcView {
         self.last_distance = cull.max_distance;
 
         // --- collect agent positions ---------------------------------------
-        let n = sim.agent_count();
-        if self.states.len() < n {
+        let n = sim.map_or(0, |sim| sim.agent_count());
+        let total = n + remote.len();
+        if self.states.len() < total {
             let own_texture = self.own_texture;
             let lib = &self.model.library;
-            for i in self.states.len()..n {
+            for i in self.states.len()..total {
                 self.states.push(SimActor::new(i, own_texture, lib));
             }
         }
         self.positions.clear();
         self.feet_buf.clear();
         self.feet_valid.clear();
-        self.feet_buf.reserve(n);
-        self.feet_valid.reserve(n);
+        self.feet_buf.reserve(total);
+        self.feet_valid.reserve(total);
         for i in 0..n {
             let mut feet = Vec3::ZERO;
             let mut ok = 0u8;
-            if let Some(pos) = sim.character_position(i) {
+            if let Some(pos) = sim.and_then(|sim| sim.character_position(i)) {
                 if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
                     feet = Vec3::new(pos.x, pos.y - CAPSULE_CENTER, pos.z);
                     ok = 1;
                     self.positions.push((i, feet));
                 }
+            }
+            self.feet_buf.push(feet);
+            self.feet_valid.push(ok);
+        }
+        for (k, actor) in remote.iter().enumerate() {
+            let index = n + k;
+            let mut feet = Vec3::ZERO;
+            let mut ok = 0u8;
+            if actor.feet.x.is_finite() && actor.feet.y.is_finite() && actor.feet.z.is_finite() {
+                feet = actor.feet;
+                ok = 1;
+                self.positions.push((index, feet));
             }
             self.feet_buf.push(feet);
             self.feet_valid.push(ok);
@@ -546,7 +588,7 @@ impl SimNpcView {
         // --- state from the simulation positions + combat signals ----------
         let t_sample = Instant::now();
         self.frame_states = [0; AnimState::COUNT];
-        {
+        if let Some(sim) = sim {
             // Update the combat-signal mirrors of *every* agent, including the
             // ones outside the selection this frame: an agent that fired or
             // was hit while culled must not replay that hp/ammo drop as a fake
@@ -585,7 +627,7 @@ impl SimNpcView {
             let selected = &self.selected;
             let transitions = &mut self.transitions;
             let frame_states = &mut self.frame_states;
-            let combat = sim.combat_enabled();
+            let combat = sim.map_or(false, |sim| sim.combat_enabled());
             for &agent in selected.iter() {
                 if self.feet_valid.get(agent).copied().unwrap_or(0) == 0 {
                     continue;
@@ -597,35 +639,53 @@ impl SimNpcView {
                     actor.primed = true;
                 }
                 actor.feet = feet;
-                // Speed comes from the simulation's own travel speed (the
-                // agent's acceleration ramp), not from a per-frame position
-                // delta: the sim steps at 60 Hz while the window renders at
-                // several hundred FPS, so a position delta reads 0 m/s on
-                // most frames and ~14 m/s on the tick frame (the collision
-                // clipped `Velocity` would chatter the same way per tick).
-                // The facing direction still follows the achieved velocity.
-                actor.speed = sim
-                    .agent_travel_speed(agent)
-                    .filter(|s| s.is_finite())
-                    .unwrap_or(0.0);
-                if let Some(v) = sim.agent_velocity(agent) {
-                    let hs = (v.x * v.x + v.z * v.z).sqrt();
-                    if hs.is_finite() && hs > MOVE_SPEED_MIN {
-                        // Model forward is +Z: rotate yaw so +Z points along the movement.
-                        let target = v.x.atan2(v.z);
-                        actor.yaw = lerp_angle(actor.yaw, target, dt * TURN_RATE);
+                let (alive, aiming, reloading);
+                if let Some(sim) = sim.filter(|_| agent < n) {
+                    // Speed comes from the simulation's own travel speed (the
+                    // agent's acceleration ramp), not from a per-frame position
+                    // delta: the sim steps at 60 Hz while the window renders at
+                    // several hundred FPS, so a position delta reads 0 m/s on
+                    // most frames and ~14 m/s on the tick frame (the collision
+                    // clipped `Velocity` would chatter the same way per tick).
+                    // The facing direction still follows the achieved velocity.
+                    actor.speed = sim
+                        .agent_travel_speed(agent)
+                        .filter(|s| s.is_finite())
+                        .unwrap_or(0.0);
+                    if let Some(v) = sim.agent_velocity(agent) {
+                        let hs = (v.x * v.x + v.z * v.z).sqrt();
+                        if hs.is_finite() && hs > MOVE_SPEED_MIN {
+                            // Model forward is +Z: rotate yaw so +Z points along the movement.
+                            let target = v.x.atan2(v.z);
+                            actor.yaw = lerp_angle(actor.yaw, target, dt * TURN_RATE);
+                        }
                     }
-                }
 
-                // --- combat signals of the sim (`--combat`) ------------------
-                // The hp/ammo deltas and the pulse timers were refreshed for
-                // every agent above; only the state machine consumes them
-                // here (without combat every agent is alive, has no target and
-                // no weapon: only the movement signals drive the machine).
-                let alive = if combat { sim.agent_alive(agent) } else { true };
-                let aiming = combat && sim.agent_combat_target(agent).is_some();
-                let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
-                let reloading = combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
+                    // --- combat signals of the sim (`--combat`) ------------------
+                    // The hp/ammo deltas and the pulse timers were refreshed for
+                    // every agent above; only the state machine consumes them
+                    // here (without combat every agent is alive, has no target and
+                    // no weapon: only the movement signals drive the machine).
+                    alive = if combat { sim.agent_alive(agent) } else { true };
+                    aiming = combat && sim.agent_combat_target(agent).is_some();
+                    let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
+                    reloading = combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
+                } else {
+                    // Remote network player actor (wave 22B): the interpolated view already
+                    // carries the model yaw, speed and alive flag.
+                    let remote = &remote[agent - n];
+                    actor.speed = if remote.speed.is_finite() {
+                        remote.speed.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if remote.yaw.is_finite() {
+                        actor.yaw = remote.yaw;
+                    }
+                    alive = remote.alive;
+                    aiming = false;
+                    reloading = false;
+                }
                 // Walk <-> Run hysteresis: the threshold drops while the actor
                 // already runs, so a speed hovering around it does not chatter
                 // between the two clips (every change costs a 0.2 s fade).

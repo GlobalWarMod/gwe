@@ -58,6 +58,34 @@ pub enum NetError {
     },
     /// An object id is reserved (`0`, `0xFFFF` or `0xFFFF_FFFF`).
     InvalidObjectId(u32),
+    /// A player state carried an invalid peer id (`PeerId::NONE` or outside the client range).
+    InvalidPeerId(u16),
+    /// A [`PlayerStates`](crate::PlayerStatesPacket) listed the same peer twice.
+    DuplicatePlayerPeer(u16),
+    /// An [`InputCommand`](crate::InputCommand) flags byte had reserved bits set.
+    InvalidInputFlags(u8),
+    /// An intent kind byte is unknown (`gwe-net` wave 22C [`crate::intents::IntentKind`]).
+    InvalidIntentKind(u8),
+    /// An interact context byte is unknown ([`crate::intents::InteractContext`]).
+    InvalidIntentContext(u8),
+    /// An intent carries a field outside its wire domain (non-finite aim, stray target/context).
+    InvalidIntentField {
+        /// Offending field.
+        what: &'static str,
+    },
+    /// A gameplay event kind byte is unknown ([`crate::intents::GameEvent`]).
+    InvalidGameEventKind(u8),
+    /// A gameplay event carries an out-of-domain field (amount, radius, phase, kind).
+    InvalidGameEventField {
+        /// Offending field.
+        what: &'static str,
+    },
+    /// An RPC name is empty, too long or contains characters outside `[A-Za-z0-9_.:-]`.
+    InvalidRpcName,
+    /// An RPC numeric argument is `NaN` or infinite.
+    InvalidRpcValue,
+    /// An RPC payload value tag is unknown.
+    InvalidRpcValueTag(u8),
     /// A delta cannot be applied on top of the replica state: the base snapshot is missing or a
     /// different one. The caller requests a full snapshot (`SnapshotRequest`, `base_tick == 0`).
     MissingBase {
@@ -97,6 +125,19 @@ impl fmt::Display for NetError {
             NetError::CountLimit { what, count, max } => {
                 write!(f, "{what} count {count} exceeds the limit {max}")
             }
+            NetError::InvalidPeerId(raw) => write!(f, "invalid player peer id {raw}"),
+            NetError::DuplicatePlayerPeer(raw) => write!(f, "duplicate player peer id {raw}"),
+            NetError::InvalidInputFlags(raw) => write!(f, "invalid input flags {raw:#04x}"),
+            NetError::InvalidIntentKind(raw) => write!(f, "unknown intent kind {raw}"),
+            NetError::InvalidIntentContext(raw) => write!(f, "unknown interact context {raw}"),
+            NetError::InvalidIntentField { what } => write!(f, "invalid intent field ({what})"),
+            NetError::InvalidGameEventKind(raw) => write!(f, "unknown game event kind {raw}"),
+            NetError::InvalidGameEventField { what } => {
+                write!(f, "invalid game event field ({what})")
+            }
+            NetError::InvalidRpcName => f.write_str("invalid rpc name"),
+            NetError::InvalidRpcValue => f.write_str("invalid rpc value (non-finite number)"),
+            NetError::InvalidRpcValueTag(raw) => write!(f, "unknown rpc value tag {raw}"),
             NetError::InvalidObjectId(raw) => write!(f, "invalid object id {raw}"),
             NetError::MissingBase { tick, expected } => write!(
                 f,
@@ -175,6 +216,9 @@ mod tests {
                 max: 8,
             },
             NetError::InvalidObjectId(0),
+            NetError::InvalidPeerId(0xFFFF),
+            NetError::DuplicatePlayerPeer(3),
+            NetError::InvalidInputFlags(0x80),
             NetError::MissingBase {
                 tick: 10,
                 expected: 12,

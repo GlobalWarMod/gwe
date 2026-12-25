@@ -49,20 +49,28 @@
 //! `(name, combined_hash)` helper; `--test-scene` sessions use the constant
 //! [`LevelIdentity::test_scene`] identity so networking can be tested without level assets.
 use std::collections::HashMap;
+use std::time::Instant;
 
+pub mod intents;
+pub mod players;
 pub mod replication;
 
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use gwe_lua_api::{EventValue, NetPeerInfo, NetRpcValue, SharedNet};
 use gwe_net::{
-    Channel, ClientHello, Disconnect, NetEvent, NetMessage, PeerId, Ping, Pong, RejectCode,
+    decode_rpc_payload, encode_rpc_payload, validate_rpc_name, Channel, ClientHello, Disconnect,
+    EventQueue, GameEvent, GameEventPacket, Intent, IntentPacket, IntentReject, NetEvent,
+    NetMessage, PeerId, Ping, PlayerStatesPacket, Pong, RejectCode, RpcCall, RpcValue,
     ServerReject, ServerWelcome, SnapshotAck, SnapshotDelta, SnapshotRequest, Tick, Transport,
-    PROTOCOL_VERSION,
+    MAX_EVENTS_PER_PACKET, PROTOCOL_VERSION,
 };
 use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
+
+use crate::water_field::WaterField;
 
 /// Default UDP port of a host (`net_port` cvar default, `--port`).
 pub const DEFAULT_PORT: u16 = 27015;
@@ -95,6 +103,12 @@ pub const HALF_OPEN_TIMEOUT_MS: u64 = 10_000;
 /// How long the host keeps a rejected peer connected so the reliable `ServerReject` can be
 /// retransmitted before the peer is disconnected.
 pub const REJECT_GRACE: Duration = Duration::from_millis(300);
+/// Fixed server player simulation rate (Hz, wave 22B).
+pub const PLAYER_TICK_HZ: u32 = 60;
+/// Authoritative `PlayerStates` broadcast rate (Hz, wave 22B; every second server tick).
+pub const PLAYER_STATE_HZ: u32 = 30;
+/// Maximum server player ticks simulated per `poll` call (hitch guard).
+pub const MAX_PLAYER_TICKS_PER_POLL: u32 = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Hashing / level identity
@@ -374,6 +388,59 @@ struct JoinedClient {
     name: String,
 }
 
+
+
+/// Wave 22C session state: intent authority, pending gameplay events, client event counters,
+/// the Lua network bridge and the `--net-script` runner. Kept in one `Default` struct so the
+/// [`NetSession`] constructors only add one field.
+struct Wave22c {
+    /// Host: validated intent authority (peers, ammo/reload, items).
+    authority: intents::ServerAuthority,
+    /// Host: intents received from clients waiting for `service_world`.
+    pending_intents: Vec<(PeerId, Intent)>,
+    /// Host: authoritative gameplay events waiting to be broadcast.
+    pending_game_events: EventQueue,
+    /// Client: applied network event / reject counters.
+    client_event_stats: intents::ClientEventStats,
+    /// Active Lua bridge (`gwe.net.*`), installed by the application.
+    net_shared: Option<SharedNet>,
+    /// Latest RTT sample per peer (milliseconds) for `gwe.net.peers()`.
+    rtt_last_ms: HashMap<PeerId, f32>,
+    /// Client: scripted intent steps (`--net-script`).
+    script: Vec<intents::ScriptStep>,
+    /// Client: next script step index.
+    script_index: usize,
+    /// Client: earliest instant of the next script step.
+    script_ready_at: Option<Instant>,
+    /// Client: sequence number of the next scripted intent.
+    script_seq: u32,
+    /// Rate-limited rejection logging: `(peer, code)` → last logged instant.
+    reject_log: HashMap<(u16, u8), Instant>,
+    /// Host: `GameEvents` packets sent.
+    game_event_packets_sent: u64,
+    /// Host: gameplay events sent (batched).
+    game_events_sent: u64,
+}
+
+impl Default for Wave22c {
+    fn default() -> Self {
+        Self {
+            authority: intents::ServerAuthority::new(),
+            pending_intents: Vec::new(),
+            pending_game_events: EventQueue::new(gwe_net::MAX_EVENT_QUEUE),
+            client_event_stats: intents::ClientEventStats::default(),
+            net_shared: None,
+            rtt_last_ms: HashMap::new(),
+            script: Vec::new(),
+            script_index: 0,
+            script_ready_at: None,
+            script_seq: 0,
+            reject_log: HashMap::new(),
+            game_event_packets_sent: 0,
+            game_events_sent: 0,
+        }
+    }
+}
 /// A transport-connected peer that has not sent a valid `ClientHello` yet.
 #[derive(Clone, Copy, Debug)]
 struct PendingClient {
@@ -412,6 +479,29 @@ pub struct NetSession {
     host_rep: replication::HostReplication,
     /// Client-side replicated world view (unused on a host).
     client_rep: replication::ClientReplication,
+    // ---- players (wave 22B) ------------------------------------------------
+    /// Host: authoritative per-peer player simulation (`None` until `configure_players`).
+    server_players: Option<players::ServerPlayers>,
+    /// Client: local prediction/reconciliation (`None` until `configure_players`).
+    predictor: Option<players::ClientPredictor>,
+    /// Client: remote player interpolation buffer.
+    remote_players: players::RemotePlayers,
+    /// Session start (monotonic ms for remote interpolation timestamps).
+    started: Instant,
+    /// Host: accumulator of real time towards 60 Hz player ticks.
+    player_accum: f64,
+    /// Last poll instant used for the player tick accumulator.
+    last_player_poll: Instant,
+    /// Host: player ticks since the last `PlayerStates` broadcast.
+    player_ticks_since_broadcast: u32,
+    /// Host: `PlayerStates` broadcasts sent.
+    player_broadcasts: u64,
+    /// Host: player ticks simulated.
+    player_ticks: u64,
+    /// Client: `PlayerStates` packets received.
+    player_state_packets: u64,
+    /// Wave 22C session state (intent authority, events, Lua bridge, script).
+    wave22c: Wave22c,
 }
 
 #[allow(dead_code)] // session accessors are used by the console, tests and the next network waves
@@ -427,13 +517,23 @@ impl NetSession {
         cfg: NetConfig,
         rep_config: replication::ReplicationConfig,
     ) -> Result<Self, String> {
+        Self::start_with_transport(cfg, rep_config, TransportConfig::new())
+    }
+
+    /// Wave 22C: starts a session with an explicit transport configuration (fault injection in
+    /// tests: loss / duplicate / reorder vector).
+    pub fn start_with_transport(
+        cfg: NetConfig,
+        rep_config: replication::ReplicationConfig,
+        base_transport: TransportConfig,
+    ) -> Result<Self, String> {
         let name = validate_name(&cfg.name).map_err(|error| format!("bad name: {error}"))?;
         let now = Instant::now();
         match cfg.role {
             NetRole::Host => {
                 let max_clients = cfg.max_clients.clamp(1, MAX_CLIENTS_LIMIT);
                 let bind = format!("0.0.0.0:{}", cfg.port);
-                let mut transport_config = TransportConfig::new().with_max_peers(max_clients);
+                let mut transport_config = base_transport.with_max_peers(max_clients);
                 transport_config.half_open_timeout_ms = HALF_OPEN_TIMEOUT_MS;
                 let transport = UdpTransport::bind_with(&bind, transport_config)
                     .map_err(|error| format!("bind {bind}: {error}"))?;
@@ -463,6 +563,17 @@ impl NetSession {
                     last_stats_at: now,
                     host_rep: replication::HostReplication::new(rep_config),
                     client_rep: replication::ClientReplication::new(),
+                    server_players: None,
+                    predictor: None,
+                    remote_players: players::RemotePlayers::new(),
+                    started: now,
+                    player_accum: 0.0,
+                    last_player_poll: now,
+                    player_ticks_since_broadcast: 0,
+                    player_broadcasts: 0,
+                    player_ticks: 0,
+                    player_state_packets: 0,
+                    wave22c: Wave22c::default(),
                 };
                 let addr = session
                     .transport
@@ -482,7 +593,7 @@ impl NetSession {
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| "missing connect address".to_owned())?
                     .to_owned();
-                let transport = UdpTransport::connect_with(&addr, TransportConfig::new())
+                let transport = UdpTransport::connect_with(&addr, base_transport)
                     .map_err(|error| format!("connect {addr}: {error}"))?;
                 let stats = transport.stats();
                 let session = Self {
@@ -510,6 +621,17 @@ impl NetSession {
                     last_stats_at: now,
                     host_rep: replication::HostReplication::new(rep_config),
                     client_rep: replication::ClientReplication::new(),
+                    server_players: None,
+                    predictor: None,
+                    remote_players: players::RemotePlayers::new(),
+                    started: now,
+                    player_accum: 0.0,
+                    last_player_poll: now,
+                    player_ticks_since_broadcast: 0,
+                    player_broadcasts: 0,
+                    player_ticks: 0,
+                    player_state_packets: 0,
+                    wave22c: Wave22c::default(),
                 };
                 session.emit_info(&format!(
                     "net: connecting to {addr} (name '{name}', {})",
@@ -521,6 +643,52 @@ impl NetSession {
     }
 
     /// Starts a host session on `0.0.0.0:<port>` (`0` = ephemeral port, tests).
+
+    /// Wave 22C: host session with explicit replication + transport configuration (fault
+    /// injection for delivery tests).
+    pub fn host_with_transport(
+        port: u16,
+        max_clients: usize,
+        name: &str,
+        identity: LevelIdentity,
+        rep_config: replication::ReplicationConfig,
+        transport: TransportConfig,
+    ) -> Result<Self, String> {
+        Self::start_with_transport(
+            NetConfig {
+                role: NetRole::Host,
+                connect: None,
+                port,
+                max_clients,
+                name: name.to_owned(),
+                identity,
+            },
+            rep_config,
+            transport,
+        )
+    }
+
+    /// Wave 22C: client session with explicit replication + transport configuration.
+    pub fn client_with_transport(
+        addr: &str,
+        name: &str,
+        identity: LevelIdentity,
+        rep_config: replication::ReplicationConfig,
+        transport: TransportConfig,
+    ) -> Result<Self, String> {
+        Self::start_with_transport(
+            NetConfig {
+                role: NetRole::Client,
+                connect: Some(addr.to_owned()),
+                port: DEFAULT_PORT,
+                max_clients: DEFAULT_MAX_CLIENTS,
+                name: name.to_owned(),
+                identity,
+            },
+            rep_config,
+            transport,
+        )
+    }
     pub fn host(
         port: u16,
         max_clients: usize,
@@ -742,14 +910,330 @@ impl NetSession {
             NetRole::Client => self.client_rep.len(),
         };
         format!(
-            "net: status {role} ({phase}) | peers {peers}/{max_clients} | rtt {rtt:.2} ms | pps tx {tx_pps:.1} rx {rx_pps:.1} | drops {drops} | bytes tx {tx_bytes} rx {rx_bytes} | level '{level}' | objs {objects}",
+            "net: status {role} ({phase}) | peers {peers}/{max_clients} | rtt {rtt:.2} ms | pps tx {tx_pps:.1} rx {rx_pps:.1} | drops {drops} | bytes tx {tx_bytes} rx {rx_bytes} | level '{level}' | objs {objects} | {players}",
             phase = self.phase_label(),
             rtt = self.rtt_sample_ms(),
             drops = stats.dropped,
             tx_bytes = stats.bytes_sent,
             rx_bytes = stats.bytes_recv,
             level = self.identity.name,
+            players = self.players_status(),
         )
+    }
+
+    /// One-line summary of the wave 22B player state (part of [`NetSession::status_line`]).
+    pub fn players_status(&self) -> String {
+        match self.role {
+            NetRole::Host => {
+                let simulated = self
+                    .server_players
+                    .as_ref()
+                    .map_or(0, |server| server.peer_count());
+                let host_player = self
+                    .server_players
+                    .as_ref()
+                    .map_or(false, |server| server.state_of(PeerId::SERVER).is_some());
+                format!(
+                    "players {} simulated{} | player ticks {} | state tx {}",
+                    simulated,
+                    if host_player { " + host" } else { "" },
+                    self.player_ticks,
+                    self.player_broadcasts
+                )
+            }
+            NetRole::Client => match self.predictor.as_ref() {
+                Some(predictor) => {
+                    let stats = predictor.stats();
+                    format!(
+                        "players {} remote | local seq {} pending {} | err {:.2} m | corr {} ign {} snap {}",
+                        self.remote_players.len(),
+                        predictor.next_seq().saturating_sub(1),
+                        predictor.pending_len(),
+                        stats.last_error_m,
+                        stats.smoothed,
+                        stats.ignored,
+                        stats.snapped
+                    )
+                }
+                None => format!("players {} remote", self.remote_players.len()),
+            },
+        }
+    }
+
+    /// Wave 22B: enables the player layer of this session (host: loads the level physics world
+    /// and creates the per-peer simulation; client: creates the local predictor). Safe to call
+    /// once after the level assets were loaded; without it only world replication runs.
+    pub fn configure_players(
+        &mut self,
+        root: &str,
+        level: &str,
+        config: crate::player::PlayerConfig,
+        focus: gwe_render::ViewFocus,
+        water: WaterField,
+    ) -> Result<(), String> {
+        match self.role {
+            NetRole::Host => {
+                let server = players::ServerPlayers::load(root, level, config, focus, water)?;
+                self.server_players = Some(server);
+                Ok(())
+            }
+            NetRole::Client => {
+                self.predictor = Some(players::ClientPredictor::new());
+                Ok(())
+            }
+        }
+    }
+
+    /// Host: `true` when the authoritative player simulation is configured.
+    pub fn has_server_players(&self) -> bool {
+        self.server_players.is_some()
+    }
+
+    /// Host: installs a prepared authoritative player simulation (tests inject a synthetic
+    /// physics world; the app loads the level world in [`NetSession::configure_players`]).
+    pub fn install_server_players(&mut self, server: players::ServerPlayers) -> Result<(), String> {
+        if self.role != NetRole::Host {
+            return Err("server players can only be installed on a host session".to_owned());
+        }
+        self.server_players = Some(server);
+        Ok(())
+    }
+
+    /// Client: enables local prediction with an empty predictor (tests; the app calls
+    /// [`NetSession::configure_players`]).
+    pub fn enable_client_predictor(&mut self) {
+        if self.role == NetRole::Client {
+            self.predictor = Some(players::ClientPredictor::new());
+        }
+    }
+
+    /// Host: authoritative player simulation access (tests / diagnostics).
+    pub fn server_players(&self) -> Option<&players::ServerPlayers> {
+        self.server_players.as_ref()
+    }
+
+    /// Host: mutable authoritative player simulation access (tests).
+    pub fn server_players_mut(&mut self) -> Option<&mut players::ServerPlayers> {
+        self.server_players.as_mut()
+    }
+
+    /// Client: predictor access (tests / diagnostics).
+    pub fn predictor(&self) -> Option<&players::ClientPredictor> {
+        self.predictor.as_ref()
+    }
+
+    /// Client: remote players buffer.
+    pub fn remote_players(&self) -> &players::RemotePlayers {
+        &self.remote_players
+    }
+
+    /// Host: server player simulation counters.
+    pub fn server_player_stats(&self) -> Option<players::ServerPlayerStats> {
+        self.server_players.as_ref().map(|server| server.stats())
+    }
+
+    /// Client: predictor counters.
+    pub fn predictor_stats(&self) -> Option<players::PredictorStats> {
+        self.predictor.as_ref().map(|predictor| predictor.stats())
+    }
+
+    /// Client: `PlayerStates` packets received so far.
+    pub fn player_state_packets(&self) -> u64 {
+        self.player_state_packets
+    }
+
+    /// Client: remote player views interpolated at `now_ms` (monotonic since session start).
+    pub fn remote_views(&self, now_ms: u64) -> Vec<players::RemotePlayerView> {
+        self.remote_players.views(now_ms)
+    }
+
+    /// Client: remote players converted to skinned actor views for `sim_view`.
+    pub fn remote_actors(&self, now_ms: u64) -> Vec<crate::sim_view::RemoteActorView> {
+        self.remote_players
+            .views(now_ms)
+            .iter()
+            .map(|view| view.actor_view())
+            .collect()
+    }
+
+    /// Monotonic session time in milliseconds (same clock as remote interpolation timestamps).
+    pub fn session_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Host: steps the authoritative player simulation `ticks` times immediately and broadcasts
+    /// the resulting `PlayerStates` (deterministic tests / benchmarks; `poll` does this at 60 Hz).
+    pub fn host_step_players(&mut self, ticks: u32) {
+        if self.closed || self.role != NetRole::Host {
+            return;
+        }
+        if let Some(server) = self.server_players.as_mut() {
+            for _ in 0..ticks {
+                server.step();
+                self.player_ticks += 1;
+            }
+        }
+        self.host_broadcast_players();
+    }
+
+    /// Host: broadcasts the current authoritative player list to every joined client and points
+    /// each client's interest-set viewer at its own player position.
+    fn host_broadcast_players(&mut self) {
+        if self.closed || self.role != NetRole::Host {
+            return;
+        }
+        let Some(server) = self.server_players.as_ref() else {
+            return;
+        };
+        if self.clients.is_empty() {
+            return;
+        }
+        let packet = server.packet();
+        let viewers: Vec<(PeerId, [f32; 3])> = self
+            .clients
+            .iter()
+            .filter_map(|client| {
+                server
+                    .state_of(client.peer)
+                    .map(|state| (client.peer, state.position))
+            })
+            .collect();
+        for (peer, position) in viewers {
+            self.host_rep.set_client_viewer(peer, position);
+        }
+        let message = NetMessage::PlayerStates(packet);
+        let bytes = message.encode_envelope();
+        let peers: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
+        for peer in peers {
+            if let Err(error) = self.transport.send(peer, Channel::Unreliable, &bytes) {
+                log::debug!(
+                    "net: player states to peer {} failed: {error}",
+                    peer.raw()
+                );
+            }
+        }
+        self.player_broadcasts += 1;
+        self.player_ticks_since_broadcast = 0;
+    }
+
+    /// Host: wall-clock paced fixed 60 Hz player ticks and 30 Hz `PlayerStates` broadcast.
+    fn host_player_pump(&mut self, now: Instant) {
+        if self.server_players.is_none() {
+            return;
+        }
+        let elapsed = now
+            .duration_since(self.last_player_poll)
+            .as_secs_f64()
+            .clamp(0.0, 0.25);
+        self.last_player_poll = now;
+        let dt = 1.0 / f64::from(PLAYER_TICK_HZ);
+        self.player_accum += elapsed;
+        let due = (self.player_accum / dt).floor().max(0.0) as u32;
+        let ticks = due.min(MAX_PLAYER_TICKS_PER_POLL);
+        if due >= MAX_PLAYER_TICKS_PER_POLL {
+            self.player_accum = 0.0;
+        } else {
+            self.player_accum -= f64::from(ticks) * dt;
+        }
+        let broadcast_every = (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1);
+        for _ in 0..ticks {
+            if let Some(server) = self.server_players.as_mut() {
+                server.step();
+            }
+            self.player_ticks += 1;
+            self.player_ticks_since_broadcast += 1;
+            if self.player_ticks_since_broadcast >= broadcast_every {
+                self.host_broadcast_players();
+            }
+        }
+    }
+
+    /// Local-player step of this frame (wave 22B):
+    ///
+    /// * **Host**: the host player runs its local `PlayerSystem` unchanged and its state is
+    ///   published to clients as `PeerId::SERVER` when the player simulation is configured.
+    /// * **Client** (`Connected` + configured predictor): predicted fixed stepping with input
+    ///   commands sent in `InputPacket`s; before the first authoritative local state and without
+    ///   a session it is exactly the offline [`PlayerSystem::apply_frame`] path.
+    pub fn step_local_player(
+        &mut self,
+        input: &crate::player::PlayerInput,
+        frame_dt: f32,
+        paused: bool,
+        player: &mut crate::player::PlayerSystem,
+        mut shared: Option<&mut gwe_physics_rapier::RapierPhysicsWorld>,
+    ) -> Result<usize, String> {
+        match self.role {
+            NetRole::Host => {
+                let steps = player.apply_frame(input, frame_dt, paused, shared.as_deref_mut())?;
+                let state = players::state_from_player_opt(
+                    PeerId::SERVER,
+                    0,
+                    player,
+                    shared.as_deref(),
+                );
+                if let Some(server) = self.server_players.as_mut() {
+                    server.set_host_state(Some(state));
+                }
+                Ok(steps)
+            }
+            NetRole::Client => {
+                if matches!(self.phase, Some(ClientPhase::Connected)) {
+                    if let Some(pred) = self.predictor.as_mut() {
+                        if pred.try_sync(player, shared.as_deref_mut())? {
+                            let steps = pred.step_frame(
+                                input,
+                                frame_dt,
+                                paused,
+                                player,
+                                shared.as_deref_mut(),
+                            )?;
+                            let now_ms = self.started.elapsed().as_millis() as u64;
+                            let packet = pred.input_packet(now_ms);
+                            if let Some(packet) = packet {
+                                let message = NetMessage::Input(packet);
+                                if let Err(error) =
+                                    self.send(PeerId::SERVER, Channel::Unreliable, &message)
+                                {
+                                    log::debug!("net: input send failed: {error}");
+                                }
+                            }
+                            return Ok(steps);
+                        }
+                    }
+                }
+                // Not connected / before the first authoritative state: offline behaviour.
+                player.apply_frame(input, frame_dt, paused, shared)
+            }
+        }
+    }
+
+    /// Client: applies a received `PlayerStates` packet to the predictor and remote players.
+    fn handle_client_player_states(&mut self, packet: PlayerStatesPacket, now: Instant) {
+        let local_peer = self
+            .assigned_peer
+            .or_else(|| self.transport.local_peer())
+            .unwrap_or(PeerId::FIRST_CLIENT);
+        let now_ms = now.duration_since(self.started).as_millis() as u64;
+        self.player_state_packets += 1;
+        if let Some(pred) = self.predictor.as_mut() {
+            pred.on_states(&packet, local_peer);
+        }
+        let update = self.remote_players.on_states(&packet, local_peer, now_ms);
+        for peer in &update.spawned {
+            log::info!("net: player {} spawned", peer.raw());
+        }
+        for peer in &update.despawned {
+            log::info!("net: player {} despawned", peer.raw());
+        }
+    }
+
+    /// Client: resets the predictor / remote players when the host link drops.
+    fn reset_client_players(&mut self) {
+        if self.predictor.is_some() {
+            self.predictor = Some(players::ClientPredictor::new());
+        }
+        self.remote_players.clear();
     }
 
     /// Current one-line status (console `net` command; the same line is logged every second).
@@ -784,6 +1268,9 @@ impl NetSession {
             self.last_status = now;
             let line = self.refresh_status(now);
             self.emit_info(&line);
+            if let Some(activity) = self.activity_status() {
+                self.emit_info(&activity);
+            }
         }
     }
 
@@ -805,10 +1292,16 @@ impl NetSession {
             }
         }
         match self.role {
-            NetRole::Host => self.host_timers(now),
+            NetRole::Host => {
+                self.host_timers(now);
+                self.host_player_pump(now);
+            }
             NetRole::Client => self.client_timers(now),
         }
         self.expire_pings(now);
+        self.host_flush_game_events();
+        self.run_intent_script();
+        self.sync_net_shared();
         self.status_timer(now);
     }
 
@@ -842,6 +1335,7 @@ impl NetSession {
             return;
         }
         let rtt = rtt as f32;
+        self.wave22c.rtt_last_ms.insert(peer, rtt);
         let slot = self.rtt_ms.entry(peer).or_insert(0.0);
         *slot = if *slot <= 0.0 {
             rtt
@@ -874,6 +1368,12 @@ impl NetSession {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     self.host_rep.client_left(peer);
+                    self.wave22c.authority.peer_left(peer);
+                    self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
+                    self.wave22c.rtt_last_ms.remove(&peer);
+                    if let Some(server) = self.server_players.as_mut() {
+                        server.remove_peer(peer);
+                    }
                     self.rtt_ms.remove(&peer);
                     self.emit_info(&format!(
                         "net: client '{}' left (peer {}, {})",
@@ -881,6 +1381,7 @@ impl NetSession {
                         peer.raw(),
                         reason
                     ));
+                    self.host_broadcast_players();
                 } else if self.pending.remove(&peer).is_some() {
                     log::warn!(
                         "net: client handshake dropped (peer {}, {})",
@@ -943,6 +1444,15 @@ impl NetSession {
                         self.clients
                             .push(JoinedClient { peer, name: client_name.clone() });
                         self.host_rep.client_joined(peer);
+                        self.wave22c.authority.peer_joined(peer);
+                        if let Some(server) = self.server_players.as_mut() {
+                            if let Err(error) = server.add_peer(peer) {
+                                log::warn!(
+                                    "net: host player spawn for peer {} failed: {error}",
+                                    peer.raw()
+                                );
+                            }
+                        }
                         self.rtt_ms.entry(peer).or_insert(0.0);
                         self.send_welcome(peer);
                         self.emit_info(&format!(
@@ -959,6 +1469,7 @@ impl NetSession {
                             peer.raw()
                         );
                         self.send_ping(peer, now);
+                        self.host_broadcast_players();
                     }
                     Err(reject) => self.reject_client(peer, &client_name, reject, now),
                 }
@@ -967,6 +1478,12 @@ impl NetSession {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     self.host_rep.client_left(peer);
+                    self.wave22c.authority.peer_left(peer);
+                    self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
+                    self.wave22c.rtt_last_ms.remove(&peer);
+                    if let Some(server) = self.server_players.as_mut() {
+                        server.remove_peer(peer);
+                    }
                     self.rtt_ms.remove(&peer);
                     self.emit_info(&format!(
                         "net: client '{}' left (peer {}, {})",
@@ -975,6 +1492,7 @@ impl NetSession {
                         disconnect.reason
                     ));
                     self.transport.disconnect(peer);
+                    self.host_broadcast_players();
                 } else if self.pending.remove(&peer).is_some() || self.rejected.remove(&peer).is_some()
                 {
                     self.transport.disconnect(peer);
@@ -987,6 +1505,23 @@ impl NetSession {
                 }
             }
             NetMessage::Pong(pong) => self.note_pong(peer, pong.tick, now),
+            NetMessage::Input(packet) => {
+                if let Some(server) = self.server_players.as_mut() {
+                    let accepted = server.handle_input(peer, &packet);
+                    log::trace!(
+                        "net: input from peer {}: {} commands, {} accepted, acked seq {}",
+                        peer.raw(),
+                        packet.commands.len(),
+                        accepted,
+                        server.acked_seq(peer)
+                    );
+                } else {
+                    log::debug!(
+                        "net: host ignoring input from peer {} (no player simulation)",
+                        peer.raw()
+                    );
+                }
+            }
             NetMessage::SnapshotAck(ack) => {
                 self.host_rep.ack_client(peer, ack.tick);
             }
@@ -998,6 +1533,8 @@ impl NetSession {
                 );
                 self.host_rep.request_full(peer);
             }
+            NetMessage::Intent(packet) => self.handle_host_intent(peer, packet.intent, now),
+            NetMessage::Rpc(call) => self.handle_incoming_rpc(peer, call),
             other => log::debug!(
                 "net: host ignoring message tag {} from peer {}",
                 other.tag(),
@@ -1116,6 +1653,7 @@ impl NetSession {
                     }
                     Some(ClientPhase::Connected) => {
                         self.phase = Some(ClientPhase::Failed);
+                        self.reset_client_players();
                         self.fail(format!("disconnected: {reason}"));
                     }
                     Some(ClientPhase::Rejected)
@@ -1209,12 +1747,17 @@ impl NetSession {
             }
             NetMessage::Pong(pong) => self.note_pong(PeerId::SERVER, pong.tick, now),
             NetMessage::Delta(delta) => self.handle_client_delta(delta),
+            NetMessage::PlayerStates(states) => self.handle_client_player_states(states, now),
             NetMessage::Disconnect(disconnect) => {
                 if matches!(self.phase, Some(ClientPhase::Connected)) {
                     self.phase = Some(ClientPhase::Failed);
+                    self.reset_client_players();
                     self.fail(format!("disconnected by host: {}", disconnect.reason));
                 }
             }
+            NetMessage::GameEvents(packet) => self.handle_client_game_events(packet),
+            NetMessage::IntentReject(reject) => self.handle_client_intent_reject(reject),
+            NetMessage::Rpc(call) => self.handle_incoming_rpc(PeerId::SERVER, call),
             other => log::debug!("net: client ignoring message tag {}", other.tag()),
         }
     }
@@ -1355,6 +1898,9 @@ impl NetSession {
                 }
             }
         }
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.set_offline(true);
+        }
     }
 
     // ---- replication (wave 22A) -----------------------------------------------------
@@ -1390,7 +1936,8 @@ impl NetSession {
         if !self.host_rep.publish_due(Instant::now()) {
             return;
         }
-        let objects = replication::objects_from_sim(sim);
+        let mut objects = replication::objects_from_sim(sim);
+        objects.extend(self.wave22c.authority.replicated_objects());
         self.replicate_tick(Tick::new(sim.tick), &objects);
     }
 
@@ -1438,6 +1985,809 @@ impl NetSession {
     }
 }
 
+impl NetSession {
+
+    // ---- wave 22C: intents, gameplay events, items, Lua bridge and scripts --------------
+
+    /// Installs the Lua network bridge (`gwe.net.*`) from the UI pass; `NetSession::poll`
+    /// updates its view and forwards RPC calls both ways.
+    pub fn install_net_shared(&mut self, shared: SharedNet) {
+        self.wave22c.net_shared = Some(shared);
+    }
+
+    /// Installed Lua network bridge, if any.
+    pub fn net_shared(&self) -> Option<&SharedNet> {
+        self.wave22c.net_shared.as_ref()
+    }
+
+    /// Host: installs the authoritative world items from the application item state
+    /// (`ItemsApp::world()` + static visuals). Replaces any previous item list.
+    pub fn configure_items(&mut self, app: &crate::items_app::ItemsApp) {
+        if self.role != NetRole::Host {
+            return;
+        }
+        self.wave22c
+            .authority
+            .configure_items(app.world(), |spawn| app.visuals_for_spawn(spawn).to_vec());
+        log::info!(
+            "net: items configured ({} world item(s) replicated as kind {})",
+            self.wave22c.authority.items().items().len(),
+            replication::KIND_ITEM
+        );
+    }
+
+    /// Host: adds a synthetic demo item (`--net-demo-item`) at `position` and returns its
+    /// replication key (`ITEM_KEY_BASE + 999_999`).
+    pub fn add_demo_item(&mut self, section: &str, position: [f32; 3]) -> Option<u64> {
+        if self.role != NetRole::Host {
+            return None;
+        }
+        let key = self
+            .wave22c
+            .authority
+            .items_mut()
+            .add_item(999_999, section, 1, position);
+        self.emit_info(&format!(
+            "net: demo item '{section}' added at [{:.2}, {:.2}, {:.2}] (key {key})",
+            position[0], position[1], position[2]
+        ));
+        Some(key)
+    }
+
+    /// Host: authoritative intent validator / item ownership state.
+    pub fn authority(&self) -> &intents::ServerAuthority {
+        &self.wave22c.authority
+    }
+
+    /// Host: mutable authority (tests / demo setup).
+    pub fn authority_mut(&mut self) -> &mut intents::ServerAuthority {
+        &mut self.wave22c.authority
+    }
+
+    /// Host: intent counters.
+    pub fn intent_stats(&self) -> &intents::IntentStats {
+        self.wave22c.authority.stats()
+    }
+
+    /// Client: received/applied gameplay event counters.
+    pub fn client_event_stats(&self) -> intents::ClientEventStats {
+        self.wave22c.client_event_stats.clone()
+    }
+
+    /// Host: `(events, packets)` of broadcast `GameEvents`.
+    pub fn host_game_event_stats(&self) -> (u64, u64) {
+        (
+            self.wave22c.game_events_sent,
+            self.wave22c.game_event_packets_sent,
+        )
+    }
+
+    /// Compact indicator for the HUD network badge (`None` once the session is closed).
+    pub fn net_indicator(&self) -> Option<intents::NetIndicator> {
+        if self.closed {
+            return None;
+        }
+        let stats = self.transport.stats();
+        match self.role {
+            NetRole::Host => Some(intents::NetIndicator {
+                is_host: true,
+                connected: true,
+                peers: self.clients.len(),
+                max_clients: self.max_clients,
+                rtt_ms: self.rtt_sample_ms(),
+                drops: stats.dropped,
+            }),
+            NetRole::Client => {
+                let connected = matches!(self.phase, Some(ClientPhase::Connected));
+                Some(intents::NetIndicator {
+                    is_host: false,
+                    connected,
+                    peers: usize::from(connected),
+                    max_clients: 1,
+                    rtt_ms: self.rtt_sample_ms(),
+                    drops: stats.dropped,
+                })
+            }
+        }
+    }
+
+    /// Client: installs a scripted intent sequence (`--net-script`, parsed by
+    /// [`intents::parse_script`]) executed once the handshake completes.
+    pub fn set_intent_script(&mut self, spec: &str) -> Result<(), String> {
+        let steps = intents::parse_script(spec)?;
+        let count = steps.len();
+        self.wave22c.script = steps;
+        self.wave22c.script_index = 0;
+        self.wave22c.script_ready_at = None;
+        self.wave22c.script_seq = 0;
+        if count > 0 {
+            log::info!("net: intent script configured ({count} step(s))");
+        }
+        Ok(())
+    }
+
+    /// Client: validates and sends one gameplay intent to the host on the reliable ordered
+    /// channel. Returns `Err` when offline / not connected / invalid.
+    pub fn send_intent(&mut self, intent: Intent) -> Result<(), String> {
+        intent
+            .validate()
+            .map_err(|error| format!("invalid intent: {error}"))?;
+        if self.role != NetRole::Client {
+            return Err("intents can only be sent by a client session".to_owned());
+        }
+        if !matches!(self.phase, Some(ClientPhase::Connected)) {
+            return Err("client is not connected".to_owned());
+        }
+        self.send(
+            PeerId::SERVER,
+            Channel::ReliableOrdered,
+            &NetMessage::Intent(IntentPacket::new(intent)),
+        )
+    }
+
+    /// Host: applies every queued client intent against the authoritative world at
+    /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
+    /// ids of items picked up (for the host culler). No-op on a client / closed session.
+    pub fn service_world(&mut self, mut sim: Option<&mut gwe_headless::sim::WorldSim>) -> Vec<u32> {
+        if self.closed || self.role != NetRole::Host {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.wave22c.pending_intents);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = self.session_ms();
+        let mut picked_visuals = Vec::new();
+        for (peer, intent) in pending {
+            if !self.clients.iter().any(|client| client.peer == peer) {
+                self.reject_intent(
+                    peer,
+                    &intent,
+                    gwe_net::IntentRejectCode::UnknownPeer,
+                    format!("peer {} is not a joined client", peer.raw()),
+                );
+                continue;
+            }
+            let result = self.wave22c.authority.handle_intent(
+                peer,
+                intent,
+                now_ms,
+                &self.host_rep,
+                self.server_players.as_ref(),
+                sim.as_deref_mut(),
+            );
+            match result {
+                Ok(accepted) => {
+                    picked_visuals.extend(accepted.picked_visual_ids.iter().copied());
+                    log::info!(
+                        "net: accepted '{}' intent seq {} from peer {} ({} event(s))",
+                        accepted.kind.name(),
+                        intent.seq,
+                        peer.raw(),
+                        accepted.events.len()
+                    );
+                    for event in accepted.events {
+                        if let Some(shared) = &self.wave22c.net_shared {
+                            intents::ServerAuthority::publish_named_event(shared, &event);
+                        }
+                        self.wave22c.pending_game_events.push(event);
+                    }
+                }
+                Err(rejection) => {
+                    self.reject_intent(peer, &intent, rejection.code, rejection.reason);
+                }
+            }
+        }
+        drop(sim);
+        self.host_flush_game_events();
+        picked_visuals
+    }
+
+    /// Host: queues/validates a received client intent (`poll` -> `service_world`).
+    fn handle_host_intent(&mut self, peer: PeerId, intent: Intent, _now: Instant) {
+        if !self.clients.iter().any(|client| client.peer == peer) {
+            self.reject_intent(
+                peer,
+                &intent,
+                gwe_net::IntentRejectCode::UnknownPeer,
+                format!("peer {} is not a joined client", peer.raw()),
+            );
+            return;
+        }
+        if self.wave22c.pending_intents.len() >= intents::MAX_PENDING_INTENTS {
+            self.reject_intent(
+                peer,
+                &intent,
+                gwe_net::IntentRejectCode::RateLimited,
+                format!(
+                    "intent queue full ({} pending per poll)",
+                    intents::MAX_PENDING_INTENTS
+                ),
+            );
+            return;
+        }
+        self.wave22c.pending_intents.push((peer, intent));
+    }
+
+    /// Sends an `IntentReject` to `peer`, logs it (rate limited to one line per second per
+    /// peer and code) and queues a `net_intent_rejected` named event for the host Lua bridge.
+    fn reject_intent(
+        &mut self,
+        peer: PeerId,
+        intent: &Intent,
+        code: gwe_net::IntentRejectCode,
+        reason: String,
+    ) {
+        let reject = IntentReject::new(intent.seq, intent.kind, code, reason.clone());
+        if self.clients.iter().any(|client| client.peer == peer) {
+            let _ = self.send(
+                peer,
+                Channel::ReliableUnordered,
+                &NetMessage::IntentReject(reject),
+            );
+        }
+        let line = format!(
+            "rejected '{}' intent seq {} from peer {}: {} [{}]",
+            intent.kind.name(),
+            intent.seq,
+            peer.raw(),
+            reason,
+            code.name()
+        );
+        let now = Instant::now();
+        let key = (peer.raw(), code.as_u8());
+        let due = self
+            .wave22c
+            .reject_log
+            .get(&key)
+            .map_or(true, |last| now.duration_since(*last) >= Duration::from_secs(1));
+        if due {
+            self.wave22c.reject_log.insert(key, now);
+            log::warn!("net: {line}");
+        } else {
+            log::debug!("net: {line}");
+        }
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.push_named_event(
+                "net_intent_rejected",
+                vec![
+                    ("seq", EventValue::Num(f64::from(intent.seq))),
+                    ("peer", EventValue::Num(f64::from(peer.raw()))),
+                    ("kind", EventValue::Str(intent.kind.name().to_owned())),
+                    ("code", EventValue::Str(code.name().to_owned())),
+                    ("reason", EventValue::Str(reason)),
+                ],
+            );
+        }
+    }
+
+    /// Host: broadcasts queued authoritative gameplay events in bounded `GameEvents` packets.
+    fn host_flush_game_events(&mut self) {
+        if self.closed
+            || self.role != NetRole::Host
+            || self.wave22c.pending_game_events.is_empty()
+        {
+            return;
+        }
+        if self.clients.is_empty() {
+            self.wave22c.pending_game_events.clear();
+            return;
+        }
+        let peers: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
+        while !self.wave22c.pending_game_events.is_empty() {
+            let batch = self
+                .wave22c
+                .pending_game_events
+                .take_batch(MAX_EVENTS_PER_PACKET);
+            if batch.is_empty() {
+                break;
+            }
+            let count = batch.len() as u64;
+            let packet = GameEventPacket::new(Tick::new(self.server_tick.max(1)), batch);
+            let message = NetMessage::GameEvents(packet);
+            for &peer in &peers {
+                if let Err(error) = self.send(peer, Channel::ReliableOrdered, &message) {
+                    log::debug!(
+                        "net: game events to peer {} failed: {error}",
+                        peer.raw()
+                    );
+                }
+            }
+            self.wave22c.game_events_sent += count;
+            self.wave22c.game_event_packets_sent += 1;
+        }
+    }
+
+    /// Client: applies an authoritative `GameEvents` packet to the replica and queues the
+    /// Lua named events (`net_damage`, `net_death`, `net_item_picked`, `net_sound`,
+    /// `net_anim_event`).
+    fn handle_client_game_events(&mut self, packet: GameEventPacket) {
+        self.wave22c.client_event_stats.packets += 1;
+        let mut events_applied = 0u64;
+        for event in &packet.events {
+            match event {
+                GameEvent::Damage {
+                    target, amount, ..
+                } => {
+                    if self
+                        .client_rep
+                        .apply_event_damage(*target, *amount)
+                        .is_some()
+                    {
+                        self.wave22c.client_event_stats.damage += 1;
+                    } else {
+                        self.wave22c.client_event_stats.unknown_target += 1;
+                    }
+                }
+                GameEvent::Death { target, .. } => {
+                    if self.client_rep.apply_event_death(*target) {
+                        self.wave22c.client_event_stats.deaths += 1;
+                    } else {
+                        self.wave22c.client_event_stats.unknown_target += 1;
+                    }
+                }
+                GameEvent::ItemPicked { item, .. } => {
+                    let _ = self.client_rep.apply_event_pickup(*item);
+                    self.wave22c.client_event_stats.picked += 1;
+                }
+                GameEvent::Sound { .. } => self.wave22c.client_event_stats.sounds += 1,
+                GameEvent::AnimEvent { .. } => self.wave22c.client_event_stats.anims += 1,
+            }
+            self.wave22c.client_event_stats.events += 1;
+            events_applied += 1;
+            if let Some(shared) = &self.wave22c.net_shared {
+                intents::ServerAuthority::publish_named_event(shared, event);
+            }
+        }
+        log::debug!(
+            "net: {} game event(s) at tick {} applied (damage {}, deaths {}, picked {})",
+            events_applied,
+            packet.tick.raw(),
+            self.wave22c.client_event_stats.damage,
+            self.wave22c.client_event_stats.deaths,
+            self.wave22c.client_event_stats.picked
+        );
+    }
+
+    /// Client: records an `IntentReject` received from the host and delivers
+    /// `net_intent_rejected` to Lua.
+    fn handle_client_intent_reject(&mut self, reject: IntentReject) {
+        self.wave22c.client_event_stats.rejects += 1;
+        self.wave22c.client_event_stats.last_reject_reason = Some(reject.reason.clone());
+        log::warn!(
+            "net: intent '{}' seq {} rejected by host: {} [{}]",
+            reject.kind.name(),
+            reject.seq,
+            reject.reason,
+            reject.code.name()
+        );
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.push_named_event(
+                "net_intent_rejected",
+                vec![
+                    ("seq", EventValue::Num(f64::from(reject.seq))),
+                    ("peer", EventValue::Num(0.0)),
+                    ("kind", EventValue::Str(reject.kind.name().to_owned())),
+                    ("code", EventValue::Str(reject.code.name().to_owned())),
+                    ("reason", EventValue::Str(reject.reason)),
+                ],
+            );
+        }
+    }
+
+    /// Routes one incoming `Rpc` message (tag 9) into the Lua network bridge.
+    fn handle_incoming_rpc(&mut self, sender: PeerId, call: RpcCall) {
+        if self.role == NetRole::Host && !self.clients.iter().any(|c| c.peer == sender) {
+            log::warn!(
+                "net: rpc '{}' from non-joined peer {} dropped",
+                call.name,
+                sender.raw()
+            );
+            return;
+        }
+        if let Err(error) = validate_rpc_name(&call.name) {
+            log::warn!(
+                "net: rpc with invalid name from peer {} dropped: {error}",
+                sender.raw()
+            );
+            return;
+        }
+        let args = match decode_rpc_payload(&call.args) {
+            Ok(args) => args,
+            Err(error) => {
+                log::warn!(
+                    "net: malformed rpc '{}' from peer {} dropped: {error}",
+                    call.name,
+                    sender.raw()
+                );
+                return;
+            }
+        };
+        let values: Vec<NetRpcValue> = args
+            .into_iter()
+            .map(|value| match value {
+                RpcValue::Str(text) => NetRpcValue::Str(text),
+                RpcValue::Num(number) => NetRpcValue::Num(number),
+                RpcValue::Bool(flag) => NetRpcValue::Bool(flag),
+            })
+            .collect();
+        log::debug!(
+            "net: rpc '{}' from peer {} queued for Lua ({} arg(s))",
+            call.name,
+            sender.raw(),
+            values.len()
+        );
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.push_incoming_rpc(sender.raw(), &call.name, values);
+        }
+    }
+
+    /// Sends one queued Lua RPC call on the wire (client → server; server → one/all clients).
+    fn send_net_rpc(&mut self, call: gwe_lua_api::NetOutgoingRpc) -> bool {
+        let ok = self.try_send_rpc(&call);
+        if let Some(shared) = &self.wave22c.net_shared {
+            shared.note_rpc_sent(ok);
+        }
+        if !ok {
+            log::warn!(
+                "net: rpc '{}' (target {:?}) was not sent",
+                call.name,
+                call.target
+            );
+        }
+        ok
+    }
+
+    fn try_send_rpc(&mut self, call: &gwe_lua_api::NetOutgoingRpc) -> bool {
+        if validate_rpc_name(&call.name).is_err() {
+            return false;
+        }
+        let values: Vec<RpcValue> = call
+            .args
+            .iter()
+            .map(|arg| match arg {
+                NetRpcValue::Str(text) => RpcValue::Str(text.clone()),
+                NetRpcValue::Num(number) => RpcValue::Num(*number),
+                NetRpcValue::Bool(flag) => RpcValue::Bool(*flag),
+            })
+            .collect();
+        let args = match encode_rpc_payload(&values) {
+            Ok(args) => args,
+            Err(error) => {
+                log::warn!("net: rpc '{}' payload rejected: {error}", call.name);
+                return false;
+            }
+        };
+        let message = NetMessage::Rpc(RpcCall {
+            name: call.name.clone(),
+            args,
+        });
+        match self.role {
+            NetRole::Host => {
+                let targets: Vec<PeerId> = match call.target {
+                    Some(raw) => {
+                        let peer = PeerId::new(raw);
+                        if peer.is_client() && self.clients.iter().any(|c| c.peer == peer) {
+                            vec![peer]
+                        } else {
+                            log::warn!("net: rpc '{}' to unknown peer {}", call.name, raw);
+                            return false;
+                        }
+                    }
+                    None => self.clients.iter().map(|c| c.peer).collect(),
+                };
+                if targets.is_empty() {
+                    return false;
+                }
+                let mut sent = false;
+                for peer in targets {
+                    match self.send(peer, Channel::ReliableOrdered, &message) {
+                        Ok(()) => sent = true,
+                        Err(error) => log::debug!(
+                            "net: rpc '{}' to peer {} failed: {error}",
+                            call.name,
+                            peer.raw()
+                        ),
+                    }
+                }
+                sent
+            }
+            NetRole::Client => {
+                if !matches!(self.phase, Some(ClientPhase::Connected)) {
+                    return false;
+                }
+                self.send(PeerId::SERVER, Channel::ReliableOrdered, &message)
+                    .is_ok()
+            }
+        }
+    }
+
+    /// Pushes the session view (`is_server`/`is_client`/`local_peer`/`peers`) into the Lua
+    /// bridge and sends RPC calls queued by Lua.
+    fn sync_net_shared(&mut self) {
+        let Some(shared) = self.wave22c.net_shared.clone() else {
+            return;
+        };
+        let server = self.role == NetRole::Host;
+        let connected = match self.role {
+            NetRole::Host => true,
+            NetRole::Client => matches!(self.phase, Some(ClientPhase::Connected)),
+        };
+        let local_peer = match self.role {
+            NetRole::Host => Some(PeerId::SERVER.raw()),
+            NetRole::Client => self
+                .assigned_peer
+                .or_else(|| self.transport.local_peer())
+                .map(|peer| peer.raw()),
+        };
+        let mut peers: Vec<NetPeerInfo> = Vec::new();
+        match self.role {
+            NetRole::Host => {
+                for client in &self.clients {
+                    peers.push(NetPeerInfo {
+                        id: client.peer.raw(),
+                        name: client.name.clone(),
+                        ping: self
+                            .wave22c
+                            .rtt_last_ms
+                            .get(&client.peer)
+                            .copied()
+                            .unwrap_or(0.0),
+                        rtt: self.rtt_ms.get(&client.peer).copied().unwrap_or(0.0),
+                    });
+                }
+            }
+            NetRole::Client => {
+                if connected {
+                    peers.push(NetPeerInfo {
+                        id: PeerId::SERVER.raw(),
+                        name: self
+                            .host_name
+                            .clone()
+                            .unwrap_or_else(|| "server".to_owned()),
+                        ping: self
+                            .wave22c
+                            .rtt_last_ms
+                            .get(&PeerId::SERVER)
+                            .copied()
+                            .unwrap_or(0.0),
+                        rtt: self
+                            .rtt_ms
+                            .get(&PeerId::SERVER)
+                            .copied()
+                            .unwrap_or(0.0),
+                    });
+                    let local = self.assigned_peer.or_else(|| self.transport.local_peer());
+                    for peer in self.remote_players.peers() {
+                        if peer == PeerId::SERVER || Some(peer) == local {
+                            continue;
+                        }
+                        peers.push(NetPeerInfo {
+                            id: peer.raw(),
+                            name: format!("peer{}", peer.raw()),
+                            ping: 0.0,
+                            rtt: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+        shared.set_session(server, connected, local_peer, peers);
+        let outgoing = shared.take_outgoing();
+        for call in outgoing {
+            self.send_net_rpc(call);
+        }
+    }
+
+    /// Client: resolves the target of a scripted intent: explicit ids are sent as-is; `None`
+    /// picks the nearest replicated NPC (`item == false`) or item (`item == true`) to the
+    /// local player's authoritative position.
+    fn script_target(&self, explicit: Option<u32>, item: bool) -> Option<u32> {
+        if let Some(id) = explicit {
+            return Some(id);
+        }
+        let origin = self
+            .predictor
+            .as_ref()
+            .and_then(|predictor| predictor.authoritative_position())
+            .unwrap_or([0.0; 3]);
+        let mut best: Option<(f32, u32)> = None;
+        for (id, kind, state) in self.client_rep.objects() {
+            let matches = if item {
+                kind == replication::KIND_ITEM
+            } else {
+                kind == replication::KIND_NPC && state.flags & replication::FLAG_ALIVE != 0
+            };
+            if !matches {
+                continue;
+            }
+            let dx = state.position[0] - origin[0];
+            let dy = state.position[1] - origin[1];
+            let dz = state.position[2] - origin[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if best.map_or(true, |(best_d2, _)| d2 < best_d2) {
+                best = Some((d2, id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Client: runs the next `--net-script` step when its delay elapsed and the client is
+    /// connected; `None` targets wait for a matching replicated object.
+    fn run_intent_script(&mut self) {
+        if self.role != NetRole::Client
+            || self.closed
+            || self.wave22c.script.is_empty()
+            || self.wave22c.script_index >= self.wave22c.script.len()
+        {
+            return;
+        }
+        if !matches!(self.phase, Some(ClientPhase::Connected)) {
+            return;
+        }
+        let now = Instant::now();
+        let delay_ms = self.wave22c.script[self.wave22c.script_index].delay_ms;
+        let ready_at = *self
+            .wave22c
+            .script_ready_at
+            .get_or_insert_with(|| now + Duration::from_millis(delay_ms));
+        if now < ready_at {
+            return;
+        }
+        let action = self.wave22c.script[self.wave22c.script_index].action.clone();
+        let seq = self.wave22c.script_seq + 1;
+        let tick = Tick::new(u64::from(seq));
+        let intent = match action {
+            intents::ScriptAction::Reload => Intent::reload(seq, tick),
+            intents::ScriptAction::Fire(target) => {
+                let Some(id) = self.script_target(target, false) else {
+                    log::debug!("net: script waiting for a replicated NPC to fire at");
+                    return;
+                };
+                Intent::fire(seq, tick, id, 0.0, 0.0)
+            }
+            intents::ScriptAction::Interact(target, context) => {
+                let Some(id) = self.script_target(target, false) else {
+                    log::debug!("net: script waiting for a replicated target to interact with");
+                    return;
+                };
+                Intent::interact(seq, tick, id, context)
+            }
+            intents::ScriptAction::Use(target) => {
+                let Some(id) = self.script_target(target, false) else {
+                    log::debug!("net: script waiting for a replicated target to use");
+                    return;
+                };
+                Intent::use_item(seq, tick, id)
+            }
+            intents::ScriptAction::Pickup(target) => {
+                let Some(id) = self.script_target(target, true) else {
+                    log::debug!("net: script waiting for a replicated item to pick up");
+                    return;
+                };
+                Intent::pickup(seq, tick, id)
+            }
+        };
+        let label = format!(
+            "{} (target {}, context {})",
+            intent.kind.name(),
+            intent.target,
+            intent.context.name()
+        );
+        match self.send_intent(intent) {
+            Ok(()) => {
+                self.wave22c.script_seq = seq;
+                self.wave22c.script_index += 1;
+                let next = self.wave22c.script_index;
+                self.wave22c.script_ready_at = self
+                    .wave22c
+                    .script
+                    .get(next)
+                    .map(|step| now + Duration::from_millis(step.delay_ms));
+                log::info!(
+                    "net: script sent intent seq {seq}: {label} [{}/{}]",
+                    self.wave22c.script_index,
+                    self.wave22c.script.len()
+                );
+                if self.wave22c.script_index >= self.wave22c.script.len() {
+                    log::info!(
+                        "net: script finished ({} step(s) sent)",
+                        self.wave22c.script.len()
+                    );
+                }
+            }
+            Err(error) => {
+                log::warn!("net: script intent '{label}' failed: {error}");
+                self.wave22c.script_index += 1;
+                let next = self.wave22c.script_index;
+                self.wave22c.script_ready_at = self
+                    .wave22c
+                    .script
+                    .get(next)
+                    .map(|step| now + Duration::from_millis(step.delay_ms));
+            }
+        }
+    }
+
+    /// One-line 22C activity summary for the periodic status line (only when something
+    /// happened: intents, gameplay events, RPC or script steps).
+    fn activity_status(&self) -> Option<String> {
+        let rpc = self
+            .wave22c
+            .net_shared
+            .as_ref()
+            .map(|shared| shared.stats())
+            .unwrap_or_default();
+        match self.role {
+            NetRole::Host => {
+                let stats = self.wave22c.authority.stats();
+                let script = (!self.wave22c.script.is_empty()) as usize;
+                let _ = script;
+                if stats.received == 0
+                    && self.wave22c.game_event_packets_sent == 0
+                    && rpc.rpc_recv == 0
+                    && rpc.rpc_sent_wire == 0
+                {
+                    return None;
+                }
+                let rejected: Vec<String> = stats
+                    .rejected_by
+                    .iter()
+                    .map(|(code, count)| format!("{code}={count}"))
+                    .collect();
+                let items = self.wave22c.authority.items();
+                let taken = items.items().iter().filter(|i| i.taken_by.is_some()).count();
+                Some(format!(
+                    "net: intents recv {} accepted {} rejected {} [{}] | fire {} reload {} interact {} use {} pickup {} | damage {:.1} kills {} | events tx {} in {} packet(s) | items {} (taken {}) | rpc tx {} rx {}",
+                    stats.received,
+                    stats.accepted,
+                    stats.rejected,
+                    rejected.join(" "),
+                    stats.fire,
+                    stats.reload,
+                    stats.interact,
+                    stats.use_item,
+                    stats.pickup,
+                    stats.damage,
+                    stats.kills,
+                    self.wave22c.game_events_sent,
+                    self.wave22c.game_event_packets_sent,
+                    items.items().len(),
+                    taken,
+                    rpc.rpc_sent_wire,
+                    rpc.rpc_recv
+                ))
+            }
+            NetRole::Client => {
+                let stats = self.wave22c.client_event_stats.clone();
+                if stats.packets == 0
+                    && stats.rejects == 0
+                    && rpc.rpc_recv == 0
+                    && rpc.rpc_sent_wire == 0
+                    && self.wave22c.script.is_empty()
+                {
+                    return None;
+                }
+                Some(format!(
+                    "net: events rx {} packet(s) {} event(s) [damage {} death {} pickup {} sound {} anim {} unknown {}] | rejects {} | rpc tx {} rx {} | script {}/{}",
+                    stats.packets,
+                    stats.events,
+                    stats.damage,
+                    stats.deaths,
+                    stats.picked,
+                    stats.sounds,
+                    stats.anims,
+                    stats.unknown_target,
+                    stats.rejects,
+                    rpc.rpc_sent_wire,
+                    rpc.rpc_recv,
+                    self.wave22c.script_index,
+                    self.wave22c.script.len()
+                ))
+            }
+        }
+    }
+}
 impl Drop for NetSession {
     fn drop(&mut self) {
         self.shutdown();
@@ -1912,6 +3262,1073 @@ mod tests {
             per_poll_us < 500.0,
             "idle poll is too expensive: {per_poll_us:.2} us/call"
         );
+        host.shutdown();
+    }
+
+    // ---- wave 22C: session-level intent / event / RPC / fault-injection tests ----------
+
+    fn flat_session_players() -> players::ServerPlayers {
+        use crate::player::PlayerConfig;
+        use gwe_assets_xray::FoliageField;
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        use gwe_render::ViewFocus;
+        let cfg = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0.0, cfg.gravity, 0.0));
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(80.0, 0.5, 80.0))
+                    .at(PVec3::new(0.0, -0.5, 0.0))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0);
+        let focus = ViewFocus {
+            center: glam::Vec3::new(0.0, 1.2, 0.0),
+            radius: 3.0,
+        };
+        players::ServerPlayers::from_world(world, cfg, focus, FoliageField::empty(), WaterField::default())
+    }
+
+    fn floor_state(peer: PeerId, position: [f32; 3]) -> gwe_net::PlayerState {
+        gwe_net::PlayerState {
+            peer,
+            acked_seq: 0,
+            position,
+            velocity: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            grounded: true,
+            flags: 0,
+        }
+    }
+
+    fn item_object(key: u64, position: [f32; 3]) -> replication::ReplicatedObject {
+        replication::ReplicatedObject {
+            key,
+            kind: replication::KIND_ITEM,
+            state: gwe_net::ObjectState {
+                position,
+                ..Default::default()
+            },
+            sector: None,
+        }
+    }
+
+    fn replicated_id_of_kind(session: &NetSession, kind: u16) -> Option<u32> {
+        session
+            .replicated_objects()
+            .into_iter()
+            .find(|(_, object_kind, _)| *object_kind == kind)
+            .map(|(id, _, _)| id)
+    }
+
+    #[test]
+    fn net_session_intents_events_pickup_and_duplicate_replay() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host(0, 2, "Host", identity.clone()).expect("host");
+        host.install_server_players(flat_session_players()).unwrap();
+        let host_net = gwe_lua_api::SharedNet::new();
+        host.install_net_shared(host_net.clone());
+        let addr = loopback_addr(&host);
+        let mut client = NetSession::client(&addr, "One", identity.clone()).expect("client");
+        let client_net = gwe_lua_api::SharedNet::new();
+        client.install_net_shared(client_net.clone());
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if host.joined_count() == 1 && client.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined, "client must join; host has {:?}", host.joined_names());
+        let peer = client.assigned_peer().expect("assigned peer");
+        assert!(host.authority().has_peer(peer));
+
+        // Publish one authoritative item near the joined peer.
+        let pos = host
+            .server_players()
+            .unwrap()
+            .state_of(peer)
+            .expect("peer state")
+            .position;
+        let item_pos = [pos[0] + 0.5, pos[1], pos[2]];
+        let key = host
+            .authority_mut()
+            .items_mut()
+            .add_item(7, "medkit", 2, item_pos);
+        host.replicate_tick(Tick::new(1), &[item_object(key, item_pos)]);
+        let mut replicated = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if client.replicated_count() == 1 {
+                replicated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(replicated, "item must replicate to the client");
+        let item_id = replicated_id_of_kind(&client, replication::KIND_ITEM).expect("item id");
+
+        // 1) Fire (aim-only): accepted, Sound broadcast to Lua on both sides.
+        client
+            .send_intent(Intent::fire(1, Tick::new(10), 0, 0.0, 0.0))
+            .unwrap();
+        let mut fired = false;
+        for _ in 0..2000 {
+            host.poll();
+            assert!(host.service_world(None).is_empty());
+            client.poll();
+            if client.client_event_stats().sounds == 1 {
+                fired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fired, "Sound event must reach the client: {:?}", client.client_event_stats());
+        assert_eq!(host.intent_stats().accepted, 1);
+        assert_eq!(host.intent_stats().fire, 1);
+        assert_eq!(host.authority().peer_ammo(peer), Some(intents::MAX_AMMO - 1));
+        let host_events: Vec<String> = host_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(host_events, vec!["net_sound".to_owned()]);
+        let client_events: Vec<String> = client_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(client_events, vec!["net_sound".to_owned()]);
+
+        // 2) Pickup: accepted once, item moves to the peer inventory, client removes it.
+        client
+            .send_intent(Intent::pickup(2, Tick::new(20), item_id))
+            .unwrap();
+        let mut picked = false;
+        for _ in 0..2000 {
+            host.poll();
+            let _ = host.service_world(None);
+            client.poll();
+            if client.client_event_stats().picked == 1 && host.intent_stats().accepted == 2 {
+                picked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(picked, "ItemPicked must arrive: {:?}", client.client_event_stats());
+        assert_eq!(
+            host.authority().items().item(key).unwrap().taken_by,
+            Some(peer)
+        );
+        assert_eq!(
+            host.authority().items().peer_inventory(peer),
+            &[("medkit".to_owned(), 2)]
+        );
+        assert!(
+            replicated_id_of_kind(&client, replication::KIND_ITEM).is_none(),
+            "picked item must disappear from the client replica"
+        );
+        let client_events: Vec<String> = client_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(client_events, vec!["net_item_picked".to_owned()]);
+
+        // 3) Replaying the exact pickup sequence is rejected as Duplicate and changes nothing.
+        client
+            .send_intent(Intent::pickup(2, Tick::new(20), item_id))
+            .unwrap();
+        let mut rejected = false;
+        for _ in 0..2000 {
+            host.poll();
+            let _ = host.service_world(None);
+            client.poll();
+            if client.client_event_stats().rejects == 1 {
+                rejected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rejected, "duplicate pickup must be rejected");
+        assert!(
+            client
+                .client_event_stats()
+                .last_reject_reason
+                .unwrap_or_default()
+                .contains("duplicate or stale"),
+            "{:?}",
+            client.client_event_stats()
+        );
+        assert_eq!(
+            host.authority().items().peer_inventory(peer),
+            &[("medkit".to_owned(), 2)],
+            "replayed pickup must not duplicate the inventory"
+        );
+        assert_eq!(host.intent_stats().pickup, 1);
+        assert_eq!(host.intent_stats().accepted, 2);
+        let client_events: Vec<String> = client_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(client_events, vec!["net_intent_rejected".to_owned()]);
+
+        // 4) Replaying the earlier fire sequence spends no second round.
+        client
+            .send_intent(Intent::fire(1, Tick::new(10), 0, 0.0, 0.0))
+            .unwrap();
+        let mut rejected = false;
+        for _ in 0..2000 {
+            host.poll();
+            let _ = host.service_world(None);
+            client.poll();
+            if client.client_event_stats().rejects == 2 {
+                rejected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rejected);
+        assert_eq!(host.authority().peer_ammo(peer), Some(intents::MAX_AMMO - 1));
+        assert_eq!(host.intent_stats().fire, 1);
+        assert_eq!(host.intent_stats().rejected, 2);
+
+        // 5) A foreign peer id never reaches the authority queue or changes state.
+        let received_before = host.intent_stats().received;
+        host.handle_host_intent(
+            PeerId::new(99),
+            Intent::reload(1, Tick::new(1)),
+            Instant::now(),
+        );
+        assert!(host.wave22c.pending_intents.is_empty());
+        assert_eq!(host.intent_stats().received, received_before);
+        assert_eq!(host.joined_count(), 1);
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn net_session_pickup_race_between_two_clients_has_one_winner() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host(0, 2, "Host", identity.clone()).expect("host");
+        host.install_server_players(flat_session_players()).unwrap();
+        let addr = loopback_addr(&host);
+        let mut c1 = NetSession::client(&addr, "First", identity.clone()).expect("c1");
+        let mut c2 = NetSession::client(&addr, "Second", identity.clone()).expect("c2");
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if host.joined_count() == 2 && c1.is_connected() && c2.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined, "both clients must join");
+        let p1 = c1.assigned_peer().unwrap();
+        let p2 = c2.assigned_peer().unwrap();
+        assert_ne!(p1, p2);
+        let key = host
+            .authority_mut()
+            .items_mut()
+            .add_item(7, "medkit", 2, [0.5, 0.0, 0.0]);
+        host.replicate_tick(Tick::new(1), &[item_object(key, [0.5, 0.0, 0.0])]);
+        let mut replicated = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if c1.replicated_count() == 1 && c2.replicated_count() == 1 {
+                replicated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(replicated, "item must replicate to both clients");
+        let item_id = replicated_id_of_kind(&c1, replication::KIND_ITEM).expect("item id");
+        assert_eq!(
+            replicated_id_of_kind(&c2, replication::KIND_ITEM),
+            Some(item_id),
+            "both clients see the same object id"
+        );
+
+        // Both intents are queued before a single authoritative `service_world` pass.
+        c1.send_intent(Intent::pickup(1, Tick::new(1), item_id)).unwrap();
+        c2.send_intent(Intent::pickup(1, Tick::new(1), item_id)).unwrap();
+        let mut queued = false;
+        for _ in 0..2000 {
+            host.poll();
+            if host.wave22c.pending_intents.len() == 2 {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(queued, "both race intents must queue before service_world");
+        if let Some(players) = host.server_players_mut() {
+            players.set_peer_state(p1, floor_state(p1, [0.0, 0.0, 0.0]));
+            players.set_peer_state(p2, floor_state(p2, [0.0, 0.0, 0.0]));
+        }
+        let picked_visuals = host.service_world(None);
+        assert!(picked_visuals.is_empty(), "synthetic item has no static visuals");
+        assert!(host.wave22c.pending_intents.is_empty());
+
+        let stats = host.intent_stats();
+        assert_eq!(stats.pickup, 1, "exactly one pickup accepted: {stats:?}");
+        assert_eq!(stats.accepted, 1);
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(*stats.rejected_by.get("unavailable").unwrap_or(&0), 1);
+        let winner = host
+            .authority()
+            .items()
+            .item(key)
+            .unwrap()
+            .taken_by
+            .expect("item has an owner");
+        assert!(winner == p1 || winner == p2);
+        let loser = if winner == p1 { p2 } else { p1 };
+        assert_eq!(
+            host.authority().items().peer_inventory(winner),
+            &[("medkit".to_owned(), 2)]
+        );
+        assert!(host.authority().items().peer_inventory(loser).is_empty());
+
+        // Both clients converge: each gets ItemPicked and removes the item; the loser also
+        // receives a typed rejection naming the winning peer.
+        let mut converged = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if c1.client_event_stats().picked == 1
+                && c2.client_event_stats().picked == 1
+                && (c1.client_event_stats().rejects + c2.client_event_stats().rejects) == 1
+            {
+                converged = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            converged,
+            "c1 {:?} c2 {:?}",
+            c1.client_event_stats(),
+            c2.client_event_stats()
+        );
+        assert!(replicated_id_of_kind(&c1, replication::KIND_ITEM).is_none());
+        assert!(replicated_id_of_kind(&c2, replication::KIND_ITEM).is_none());
+        let loser_client = if winner == p1 { &c2 } else { &c1 };
+        let reason = loser_client
+            .client_event_stats()
+            .last_reject_reason
+            .unwrap_or_default();
+        assert!(
+            reason.contains(&format!("already picked up by peer {}", winner.raw())),
+            "{reason}"
+        );
+        c1.shutdown();
+        c2.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn net_session_rpc_roundtrip_and_malformed_rpc_dropped() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host(0, 2, "Host", identity.clone()).expect("host");
+        let host_net = gwe_lua_api::SharedNet::new();
+        host.install_net_shared(host_net.clone());
+        let addr = loopback_addr(&host);
+        let mut client = NetSession::client(&addr, "One", identity.clone()).expect("client");
+        let client_net = gwe_lua_api::SharedNet::new();
+        client.install_net_shared(client_net.clone());
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if host.joined_count() == 1 && client.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined);
+        let peer = client.assigned_peer().unwrap();
+
+        // Client -> host RPC queued through the Lua bridge (`gwe.net.rpc`).
+        client.poll(); // syncs the bridge session view
+        client_net
+            .queue_rpc(Some(0), "ping", vec![gwe_lua_api::NetRpcValue::Num(7.0)])
+            .unwrap();
+        let mut ping_received = false;
+        for _ in 0..2000 {
+            client.poll();
+            host.poll();
+            if host_net.pending_incoming() > 0 {
+                ping_received = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ping_received, "host must receive the client RPC");
+        let incoming = host_net.take_incoming_rpc();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].sender, peer.raw());
+        assert_eq!(incoming[0].name, "ping");
+        assert_eq!(incoming[0].args, vec![gwe_lua_api::NetRpcValue::Num(7.0)]);
+
+        // Host -> specific client RPC reply (`gwe.net.rpc_to`).
+        host_net
+            .queue_rpc(
+                Some(peer.raw()),
+                "pong",
+                vec![gwe_lua_api::NetRpcValue::Num(7.0)],
+            )
+            .unwrap();
+        let mut pong_received = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if client_net.pending_incoming() > 0 {
+                pong_received = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pong_received, "client must receive the host RPC");
+        let incoming = client_net.take_incoming_rpc();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].sender, 0);
+        assert_eq!(incoming[0].name, "pong");
+        assert_eq!(incoming[0].args, vec![gwe_lua_api::NetRpcValue::Num(7.0)]);
+        let recv_before_malformed = host_net.stats().rpc_recv;
+        assert_eq!(recv_before_malformed, 1, "one valid RPC counted so far");
+        // Malformed RPC names/payloads on the wire are dropped without panic or delivery.
+        let malformed = [
+            RpcCall {
+                name: "bad name".to_owned(),
+                args: Vec::new(),
+            },
+            RpcCall {
+                name: "chat".to_owned(),
+                args: vec![9u8],
+            },
+            RpcCall {
+                name: "a".repeat(65),
+                args: Vec::new(),
+            },
+            RpcCall {
+                name: "chat".to_owned(),
+                args: vec![1u8, 2u8], // string tag with an invalid UTF-8 length
+            },
+        ];
+        for call in malformed {
+            client
+                .send(
+                    PeerId::SERVER,
+                    Channel::ReliableOrdered,
+                    &NetMessage::Rpc(call),
+                )
+                .unwrap();
+            for _ in 0..20 {
+                client.poll();
+                host.poll();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                host_net.pending_incoming(),
+                0,
+                "malformed RPC must not reach Lua"
+            );
+        }
+        assert_eq!(
+            host_net.stats().rpc_recv,
+            recv_before_malformed,
+            "malformed RPC not counted"
+        );
+        // A structurally valid RPC with an invalid name sent server -> client is dropped too.
+        host.send(
+            peer,
+            Channel::ReliableOrdered,
+            &NetMessage::Rpc(RpcCall {
+                name: "bad name".to_owned(),
+                args: Vec::new(),
+            }),
+        )
+        .unwrap();
+        for _ in 0..50 {
+            host.poll();
+            client.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(client_net.pending_incoming(), 0);
+        client.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn pending_intent_queue_overflow_rejects_cleanly() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host(0, 1, "Host", identity.clone()).expect("host");
+        let host_net = gwe_lua_api::SharedNet::new();
+        host.install_net_shared(host_net.clone());
+        let addr = loopback_addr(&host);
+        let mut client = NetSession::client(&addr, "One", identity.clone()).expect("client");
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if host.joined_count() == 1 && client.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined);
+        let peer = client.assigned_peer().unwrap();
+
+        for seq in 1..=intents::MAX_PENDING_INTENTS as u32 {
+            host.handle_host_intent(
+                peer,
+                Intent::reload(seq, Tick::new(u64::from(seq))),
+                Instant::now(),
+            );
+        }
+        assert_eq!(host.wave22c.pending_intents.len(), intents::MAX_PENDING_INTENTS);
+        // One more intent overflows the bounded queue: rejected with the typed reason, no queue
+        // growth and no authority state change.
+        host.handle_host_intent(
+            peer,
+            Intent::reload(999, Tick::new(999)),
+            Instant::now(),
+        );
+        assert_eq!(host.wave22c.pending_intents.len(), intents::MAX_PENDING_INTENTS);
+        assert_eq!(host.intent_stats().received, 0, "authority not touched");
+
+        let mut saw_reject = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if client.client_event_stats().rejects == 1 {
+                saw_reject = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(saw_reject, "overflow must produce an IntentReject");
+        let reason = client.client_event_stats().last_reject_reason.unwrap_or_default();
+        assert!(reason.contains("intent queue full"), "{reason}");
+        let names: Vec<String> = host_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(names, vec!["net_intent_rejected".to_owned()]);
+        client.shutdown();
+        host.shutdown();
+    }
+
+    fn session_test_sim(agents: usize) -> Option<gwe_headless::sim::WorldSim> {
+        const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(REAL_ROOT)
+            .join("gamedata")
+            .join("levels")
+            .is_dir()
+        {
+            return None;
+        }
+        let cfg = gwe_headless::sim::SimConfig {
+            root: REAL_ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            no_nav: true,
+            combat: true,
+            ..Default::default()
+        };
+        gwe_headless::sim::WorldSim::new(&cfg).ok()
+    }
+
+    /// Finds an agent with a clear line of sight from a point ~1 m away (chest height) and
+    /// returns `(agent, shooter_chest, shooter_feet)`.
+    fn choose_session_shot(sim: &gwe_headless::sim::WorldSim) -> Option<(usize, [f32; 3], [f32; 3])> {
+        for agent in 0..sim.agent_count() {
+            let pos = sim.agent_position(agent)?;
+            for offset in [
+                [0.8f32, 0.6, 0.0],
+                [0.0, 0.6, 0.8],
+                [-0.8, 0.6, 0.0],
+                [0.0, 1.0, 0.0],
+            ] {
+                let from = [pos.x + offset[0], pos.y + offset[1], pos.z + offset[2]];
+                if sim.net_line_of_sight(from, agent) {
+                    return Some((agent, from, [from[0], from[1] - 0.9, from[2]]));
+                }
+            }
+        }
+        None
+    }
+
+    fn lossy_transport(loss: f32, seed: u64) -> TransportConfig {
+        TransportConfig::new()
+            .with_timeouts(25, 150, 5_000)
+            .with_faults(
+                gwe_net_udp::LinkFaults::new()
+                    .with_loss(loss)
+                    .with_delay(0, 8)
+                    .with_duplicate(0.10)
+                    .with_seed(seed),
+            )
+    }
+
+    #[test]
+    fn net_session_two_clients_fire_race_kills_npc_once() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host(0, 2, "Host", identity.clone()).expect("host");
+        host.install_server_players(flat_session_players()).unwrap();
+        let addr = loopback_addr(&host);
+        let mut c1 = NetSession::client(&addr, "First", identity.clone()).expect("c1");
+        let mut c2 = NetSession::client(&addr, "Second", identity.clone()).expect("c2");
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if host.joined_count() == 2 && c1.is_connected() && c2.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined, "both clients must join");
+        let p1 = c1.assigned_peer().unwrap();
+        let p2 = c2.assigned_peer().unwrap();
+
+        let Some(mut sim) = session_test_sim(1) else {
+            eprintln!("skipping two-client fire race: no game assets at D:\\Games\\GlobalWarRust");
+            c1.shutdown();
+            c2.shutdown();
+            host.shutdown();
+            return;
+        };
+        let Some((agent, _from, feet)) = choose_session_shot(&sim) else {
+            eprintln!("skipping two-client fire race: no clear LOS candidate");
+            c1.shutdown();
+            c2.shutdown();
+            host.shutdown();
+            return;
+        };
+        // Pre-damage to 20 HP: either racing shot is lethal if it is accepted first.
+        assert_eq!(sim.apply_net_damage(agent, 80.0).unwrap().hp_after, 20.0);
+        let objects = replication::objects_from_sim(&sim);
+        host.replicate_tick(Tick::new(1), &objects);
+        let mut replicated = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if replicated_id_of_kind(&c1, replication::KIND_NPC).is_some()
+                && replicated_id_of_kind(&c2, replication::KIND_NPC).is_some()
+            {
+                replicated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(replicated, "NPC must replicate to both clients");
+        let npc_id = replicated_id_of_kind(&c1, replication::KIND_NPC).unwrap();
+        assert_eq!(replicated_id_of_kind(&c2, replication::KIND_NPC), Some(npc_id));
+
+        c1.send_intent(Intent::fire(1, Tick::new(1), npc_id, 0.0, 0.0))
+            .unwrap();
+        c2.send_intent(Intent::fire(1, Tick::new(1), npc_id, 0.0, 0.0))
+            .unwrap();
+        let mut queued = false;
+        for _ in 0..2000 {
+            host.poll();
+            if host.wave22c.pending_intents.len() == 2 {
+                queued = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(queued, "both racing shots must queue before service_world");
+        if let Some(players) = host.server_players_mut() {
+            players.set_peer_state(p1, floor_state(p1, feet));
+            players.set_peer_state(p2, floor_state(p2, feet));
+        }
+        assert!(host.service_world(Some(&mut sim)).is_empty());
+
+        let stats = host.intent_stats();
+        assert_eq!(stats.fire, 1, "one shot accepted: {stats:?}");
+        assert_eq!(stats.accepted, 1);
+        assert_eq!(stats.kills, 1, "NPC death applied once");
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(*stats.rejected_by.get("unavailable").unwrap_or(&0), 1);
+        assert_eq!(sim.agent_hp(agent), 0.0);
+        assert!(!sim.net_agent_alive(agent));
+        let ammo: Vec<Option<u32>> = vec![
+            host.authority().peer_ammo(p1),
+            host.authority().peer_ammo(p2),
+        ];
+        assert!(
+            ammo.contains(&Some(intents::MAX_AMMO - 1))
+                && ammo.contains(&Some(intents::MAX_AMMO)),
+            "only the winner spends a round: {ammo:?}"
+        );
+
+        let mut converged = false;
+        for _ in 0..2000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            let s1 = c1.client_event_stats();
+            let s2 = c2.client_event_stats();
+            if s1.damage == 1
+                && s2.damage == 1
+                && s1.deaths == 1
+                && s2.deaths == 1
+                && s1.sounds == 1
+                && s2.sounds == 1
+                && (s1.rejects + s2.rejects) == 1
+            {
+                converged = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            converged,
+            "c1 {:?} c2 {:?}",
+            c1.client_event_stats(),
+            c2.client_event_stats()
+        );
+        for (name, client) in [("c1", &c1), ("c2", &c2)] {
+            let state = client.replicated_object(npc_id).expect("npc replicated");
+            assert_eq!(state.hp, 0.0, "{name}: hp after death");
+            assert_eq!(state.flags & replication::FLAG_ALIVE, 0, "{name}: dead flag");
+        }
+        let loser = if c1.client_event_stats().rejects == 1 {
+            &c1
+        } else {
+            &c2
+        };
+        let reason = loser.client_event_stats().last_reject_reason.unwrap_or_default();
+        assert!(reason.contains("not alive"), "{reason}");
+        c1.shutdown();
+        c2.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn net_session_delivery_survives_25_percent_loss_and_reorder() {
+        let identity = test_identity("factory");
+        let mut host = NetSession::host_with_transport(
+            0,
+            2,
+            "Host",
+            identity.clone(),
+            replication::ReplicationConfig::default(),
+            lossy_transport(0.25, 0x22C0_0001),
+        )
+        .expect("lossy host");
+        host.install_server_players(flat_session_players()).unwrap();
+        let host_net = gwe_lua_api::SharedNet::new();
+        host.install_net_shared(host_net.clone());
+        let addr = loopback_addr(&host);
+        let mut c1 = NetSession::client_with_transport(
+            &addr,
+            "First",
+            identity.clone(),
+            replication::ReplicationConfig::default(),
+            lossy_transport(0.25, 0x22C0_0002),
+        )
+        .expect("lossy c1");
+        let mut c2 = NetSession::client_with_transport(
+            &addr,
+            "Second",
+            identity.clone(),
+            replication::ReplicationConfig::default(),
+            lossy_transport(0.25, 0x22C0_0003),
+        )
+        .expect("lossy c2");
+        let c1_net = gwe_lua_api::SharedNet::new();
+        let c2_net = gwe_lua_api::SharedNet::new();
+        c1.install_net_shared(c1_net.clone());
+        c2.install_net_shared(c2_net.clone());
+
+        let mut joined = false;
+        for _ in 0..6000 {
+            host.poll();
+            c1.poll();
+            c2.poll();
+            if host.joined_count() == 2 && c1.is_connected() && c2.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            joined,
+            "both clients must join over a lossy link; host joined {}",
+            host.joined_count()
+        );
+        let p1 = c1.assigned_peer().unwrap();
+        let p2 = c2.assigned_peer().unwrap();
+        assert!(host.authority().has_peer(p1) && host.authority().has_peer(p2));
+
+        let mut sim = session_test_sim(1);
+        let npc = match sim.as_ref() {
+            Some(sim) => choose_session_shot(sim),
+            None => None,
+        };
+        let (npc_agent, feet) = match npc {
+            Some((agent, _from, feet)) => (Some(agent), feet),
+            None => {
+                eprintln!("no sim/LOS: loss test covers delivery of ItemPicked only");
+                (None, [0.0, 0.0, 0.0])
+            }
+        };
+        let item_pos = [feet[0] + 0.5, feet[1], feet[2]];
+        let key = host
+            .authority_mut()
+            .items_mut()
+            .add_item(7, "medkit", 2, item_pos);
+        let mut objects = sim
+            .as_ref()
+            .map(replication::objects_from_sim)
+            .unwrap_or_default();
+        objects.extend(host.authority().replicated_objects());
+        host.replicate_tick(Tick::new(1), &objects);
+
+        let reset_peers = |host: &mut NetSession| {
+            if let Some(players) = host.server_players_mut() {
+                players.set_peer_state(p1, floor_state(p1, feet));
+                players.set_peer_state(p2, floor_state(p2, feet));
+            }
+        };
+        let mut replicated = false;
+        for _ in 0..6000 {
+            host.poll();
+            reset_peers(&mut host);
+            c1.poll();
+            c2.poll();
+            let item_ready = replicated_id_of_kind(&c1, replication::KIND_ITEM).is_some()
+                && replicated_id_of_kind(&c2, replication::KIND_ITEM).is_some();
+            let npc_ready = npc_agent.is_none()
+                || (replicated_id_of_kind(&c1, replication::KIND_NPC).is_some()
+                    && replicated_id_of_kind(&c2, replication::KIND_NPC).is_some());
+            if item_ready && npc_ready {
+                replicated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(replicated, "objects must replicate over the lossy link");
+        let item_id = replicated_id_of_kind(&c1, replication::KIND_ITEM).unwrap();
+        assert_eq!(replicated_id_of_kind(&c2, replication::KIND_ITEM), Some(item_id));
+        let npc_id = replicated_id_of_kind(&c1, replication::KIND_NPC);
+        if npc_agent.is_some() {
+            assert_eq!(npc_id, replicated_id_of_kind(&c2, replication::KIND_NPC));
+            assert!(npc_id.is_some());
+        }
+
+        // 1) Pickup by c1: event must arrive on both clients in order (ItemPicked).
+        c1.send_intent(Intent::pickup(1, Tick::new(1), item_id)).unwrap();
+        let mut picked = false;
+        for _ in 0..6000 {
+            host.poll();
+            reset_peers(&mut host);
+            let _ = host.service_world(sim.as_mut());
+            c1.poll();
+            c2.poll();
+            if c1.client_event_stats().picked == 1 && c2.client_event_stats().picked == 1 {
+                picked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            picked,
+            "ItemPicked must arrive on both clients: c1 {:?} c2 {:?}",
+            c1.client_event_stats(),
+            c2.client_event_stats()
+        );
+        assert_eq!(host.authority().items().item(key).unwrap().taken_by, Some(p1));
+        assert_eq!(host.authority().items().peer_inventory(p2), &[] as &[(String, u32)]);
+        assert!(replicated_id_of_kind(&c1, replication::KIND_ITEM).is_none());
+        assert!(replicated_id_of_kind(&c2, replication::KIND_ITEM).is_none());
+
+        // 2) Interact with the live NPC: AnimEvent delivered to both clients.
+        if let Some(npc_id) = npc_id {
+            c1.send_intent(Intent::interact(2, Tick::new(2), npc_id, gwe_net::InteractContext::None))
+                .unwrap();
+            let mut anim = false;
+            for _ in 0..6000 {
+                host.poll();
+                reset_peers(&mut host);
+                let _ = host.service_world(sim.as_mut());
+                c1.poll();
+                c2.poll();
+                if c1.client_event_stats().anims == 1 && c2.client_event_stats().anims == 1 {
+                    anim = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                anim,
+                "AnimEvent must arrive on both clients: c1 {:?} c2 {:?}",
+                c1.client_event_stats(),
+                c2.client_event_stats()
+            );
+        }
+
+        // 3) Five shots kill the NPC: Damage/Death/Sound delivered reliably under 25% loss.
+        if let (Some(npc_id), Some(agent)) = (npc_id, npc_agent) {
+            for shot in 0..5u64 {
+                let seq = 3 + shot as u32;
+                c1.send_intent(Intent::fire(seq, Tick::new(u64::from(seq)), npc_id, 0.0, 0.0))
+                    .unwrap();
+                let mut seen = false;
+                for _ in 0..8000 {
+                    host.poll();
+                    reset_peers(&mut host);
+                    let _ = host.service_world(sim.as_mut());
+                    c1.poll();
+                    c2.poll();
+                    if c1.client_event_stats().damage >= shot + 1
+                        && c2.client_event_stats().damage >= shot + 1
+                    {
+                        seen = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    seen,
+                    "shot {shot} Damage not delivered: c1 {:?} c2 {:?} host {:?}",
+                    c1.client_event_stats(),
+                    c2.client_event_stats(),
+                    host.intent_stats()
+                );
+                if shot < 4 {
+                    // Fire cooldown is 250 ms measured at the host; the events were already
+                    // received, so waiting 260 ms guarantees the next shot is in time.
+                    std::thread::sleep(Duration::from_millis(260));
+                }
+            }
+            let mut deaths = false;
+            for _ in 0..4000 {
+                host.poll();
+                reset_peers(&mut host);
+                let _ = host.service_world(sim.as_mut());
+                c1.poll();
+                c2.poll();
+                if c1.client_event_stats().deaths == 1
+                    && c2.client_event_stats().deaths == 1
+                    && c1.client_event_stats().sounds >= 5
+                    && c2.client_event_stats().sounds >= 5
+                {
+                    deaths = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                deaths,
+                "Death/Sound not delivered: c1 {:?} c2 {:?}",
+                c1.client_event_stats(),
+                c2.client_event_stats()
+            );
+            let sim_ref = sim.as_ref().unwrap();
+            assert_eq!(sim_ref.agent_hp(agent), 0.0, "server NPC died");
+            assert!(!sim_ref.net_agent_alive(agent));
+            for (name, client) in [("c1", &c1), ("c2", &c2)] {
+                let state = client.replicated_object(npc_id).expect("npc replicated");
+                assert_eq!(state.hp, 0.0, "{name}: replicated hp matches server");
+                assert_eq!(state.flags & replication::FLAG_ALIVE, 0, "{name}: dead matches server");
+            }
+            let stats = host.intent_stats();
+            assert_eq!(stats.fire, 5, "{stats:?}");
+            assert_eq!(stats.kills, 1, "{stats:?}");
+            assert!((stats.damage - 100.0).abs() < 1e-3, "{stats:?}");
+            assert_eq!(stats.accepted, 7, "pickup + interact + 5 shots: {stats:?}");
+            assert_eq!(stats.rejected, 0, "no duplicates/replays under loss: {stats:?}");
+            for (name, client) in [("c1", &c1), ("c2", &c2)] {
+                let stats = client.client_event_stats();
+                assert_eq!(stats.picked, 1, "{name}: {stats:?}");
+                assert_eq!(stats.anims, 1, "{name}: {stats:?}");
+                assert_eq!(stats.damage, 5, "{name}: {stats:?}");
+                assert_eq!(stats.deaths, 1, "{name}: {stats:?}");
+                assert_eq!(stats.sounds, 5, "{name}: {stats:?}");
+                assert_eq!(stats.rejects, 0, "{name}: {stats:?}");
+            }
+        }
+
+        // Ordered named events observed by both clients (ReliableOrdered channel).
+        let mut expected = vec!["net_item_picked".to_owned()];
+        if npc_agent.is_some() {
+            expected.push("net_anim_event".to_owned());
+            for shot in 0..5 {
+                expected.push("net_damage".to_owned());
+                if shot == 4 {
+                    expected.push("net_death".to_owned());
+                }
+                expected.push("net_sound".to_owned());
+            }
+        }
+        for (name, shared) in [("c1", &c1_net), ("c2", &c2_net)] {
+            let names: Vec<String> = shared
+                .take_incoming_events()
+                .into_iter()
+                .map(|event| event.name)
+                .collect();
+            assert_eq!(names, expected, "{name}: ordered named events");
+        }
+        let host_names: Vec<String> = host_net
+            .take_incoming_events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(host_names, expected, "host authoritative event order");
+
+        let hs = host.transport.stats();
+        let s1 = c1.transport.stats();
+        let s2 = c2.transport.stats();
+        println!(
+            "22C 25% loss: host sent={} recv={} retransmits={} dropped={}; c1 sent={} recv={} retransmits={} dropped={}; c2 sent={} recv={} retransmits={} dropped={}",
+            hs.packets_sent,
+            hs.packets_recv,
+            hs.retransmits,
+            hs.dropped,
+            s1.packets_sent,
+            s1.packets_recv,
+            s1.retransmits,
+            s1.dropped,
+            s2.packets_sent,
+            s2.packets_recv,
+            s2.retransmits,
+            s2.dropped
+        );
+        assert!(
+            hs.retransmits + s1.retransmits + s2.retransmits > 0,
+            "25% loss must trigger reliable retransmissions"
+        );
+        assert!(
+            hs.dropped + s1.dropped + s2.dropped > 0,
+            "simulated loss must be counted in transport stats"
+        );
+        c1.shutdown();
+        c2.shutdown();
         host.shutdown();
     }
 }

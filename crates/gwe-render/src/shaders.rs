@@ -166,6 +166,24 @@ pub fn shadow_skinned_batch_wgsl() -> String {
     load_shader("shadow_skinned_batch.wgsl", false, VARS_NONE)
 }
 
+/// Alpha-tested shadow caster for per-instance skinned meshes: same light
+/// transform and GPU vertex skinning as [`shadow_skinned_wgsl`] (group 1 =
+/// the existing per-instance skin bind group), plus a fragment stage that
+/// samples the skinned mesh's material base texture (group 2: binding 0 =
+/// texture, binding 1 = repeat sampler) and discards below the alpha-test
+/// cutoff (`0.5`, matching `world.wgsl` / [`shadow_alpha_wgsl`]).
+pub fn shadow_alpha_skinned_wgsl() -> String {
+    load_shader("shadow_alpha_skinned.wgsl", false, VARS_NONE)
+}
+
+/// Alpha-tested shadow caster for the batched skinned path: same batch
+/// uniform and storage buffers as [`shadow_skinned_batch_wgsl`], with the
+/// same base-texture alpha-test fragment stage as
+/// [`shadow_alpha_skinned_wgsl`] (group 2 = texture + sampler).
+pub fn shadow_alpha_skinned_batch_wgsl() -> String {
+    load_shader("shadow_alpha_skinned_batch.wgsl", false, VARS_NONE)
+}
+
 /// UI pass: pixel-space vertices (origin top-left, +Y down) mapped through
 /// the target size uniform; straight-alpha color multiplied with the texture
 /// and blended source-over by the pipeline (no depth test).
@@ -241,6 +259,16 @@ pub fn rain_wgsl() -> String {
 /// reserved params, 80 bytes).
 pub fn lightning_wgsl() -> String {
     load_shader("lightning.wgsl", false, VARS_NONE)
+}
+
+/// Bullet visual FX shader (`bullet_fx.wgsl`): CPU-built additive camera-facing
+/// tracer ribbons (`misc.x < 0.5`: hot core across the width, brighter head),
+/// muzzle flash star billboards (`misc.x < 1.5`: radial glow + 4-point star)
+/// and impact billboards (`misc.x >= 1.5`: `misc.y < 0.5` dust puff, else
+/// radial sparks). Group 0: `BulletFxUniform` (`view_proj` + reserved params,
+/// 80 bytes).
+pub fn bullet_fx_wgsl() -> String {
+    load_shader("bullet_fx.wgsl", false, VARS_NONE)
 }
 
 // ---------------------------------------------------------------------------
@@ -364,6 +392,52 @@ mod tests {
         naga_validate("shadow_alpha", &alpha);
         assert!(shadow_skinned_wgsl().contains("@location(3) bones"));
         assert!(shadow_skinned_batch_wgsl().contains("@builtin(instance_index)"));
+        // Alpha-tested skinned shadow casters: same skinning inputs, base UV
+        // and material texture in group 2 (dedicated `skin_alpha_layout`),
+        // discard below the world alpha-test cutoff.
+        let alpha_skin = shadow_alpha_skinned_wgsl();
+        for needle in [
+            "@group(0) @binding(0) var<uniform> light_pass: ShadowPassUniform;",
+            "@group(1) @binding(0) var<uniform> inst: InstanceUniform;",
+            "@group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;",
+            "@group(2) @binding(0) var tex: texture_2d<f32>;",
+            "@group(2) @binding(1) var tex_sampler: sampler;",
+            "@location(1) uv: vec2<f32>,",
+            "@location(3) bones: vec4<u32>,",
+            "@location(4) weights: vec4<f32>,",
+            "const SHADOW_ALPHA_CUTOFF: f32 = 0.5;",
+            "textureSample(tex, tex_sampler, in.uv).a < SHADOW_ALPHA_CUTOFF",
+            "discard;",
+        ] {
+            assert!(
+                alpha_skin.contains(needle),
+                "shadow_alpha_skinned shader missing {needle}"
+            );
+        }
+        naga_validate("shadow_alpha_skinned", &alpha_skin);
+        let alpha_skin_batch = shadow_alpha_skinned_batch_wgsl();
+        for needle in [
+            "@group(0) @binding(0) var<uniform> light_pass: ShadowBatchUniform;",
+            "@group(1) @binding(0) var<storage, read> instances: array<BatchInstance>;",
+            "@group(1) @binding(1) var<storage, read> skin: array<mat4x4<f32>>;",
+            "@group(2) @binding(0) var tex: texture_2d<f32>;",
+            "@group(2) @binding(1) var tex_sampler: sampler;",
+            "@builtin(instance_index) instance_index: u32",
+            "@location(1) uv: vec2<f32>,",
+            "const SHADOW_ALPHA_CUTOFF: f32 = 0.5;",
+            "textureSample(tex, tex_sampler, in.uv).a < SHADOW_ALPHA_CUTOFF",
+            "discard;",
+        ] {
+            assert!(
+                alpha_skin_batch.contains(needle),
+                "shadow_alpha_skinned_batch shader missing {needle}"
+            );
+        }
+        naga_validate("shadow_alpha_skinned_batch", &alpha_skin_batch);
+        // Depth-only skinned shaders stay fragment-free (opaque casters keep
+        // zero extra texture fetches).
+        assert!(!shadow_skinned_wgsl().contains("@fragment"));
+        assert!(!shadow_skinned_batch_wgsl().contains("@fragment"));
     }
 
     #[test]
@@ -462,10 +536,10 @@ mod tests {
                 "@group(1) @binding(7) var bump_tex: texture_2d<f32>;",
                 "cam_pos: vec4<f32>",
                 "params2: vec4<f32>",
-                "let spec_weight = material.params.w;",
+                "var spec_weight = material.params.w;",
                 "let bump_strength = material.params2.x;",
                 "let bump_encoding = material.params2.y;",
-                "let gloss = material.params2.z;",
+                "var gloss = material.params2.z;",
                 "vec2<f32>(bt.r, bt.b) * 2.0",
                 "vec2<f32>(bt.a, bt.b) * 2.0",
                 "vec2<f32>(bt.r, bt.g) * 2.0",
@@ -586,7 +660,7 @@ mod tests {
                 "let spec = pow(ndh, gloss) * g2.a * vis;",
                 "color = color + env.sun_color.rgb * (env.sun_dir.w * spec * 0.85);",
                 "let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);",
-                "let fogged = mix(color, env.fog_color.rgb, fog);",
+                "var fogged = mix(color, env.fog_color.rgb, fog);",
                 "return vec4<f32>(finish_color(fogged, env), 1.0);",
             ] {
                 assert!(src.contains(needle), "lighting shader missing {needle}");
@@ -793,5 +867,112 @@ mod tests {
         }
         assert!(!src.contains("{{"), "lightning shader has unresolved template vars");
         naga_validate("lightning", &src);
+    }
+
+    #[test]
+    fn bullet_fx_shader_draws_tracers_flashes_and_impacts() {
+        let src = bullet_fx_wgsl();
+        for needle in [
+            "struct BulletFxUniform {",
+            "@group(0) @binding(0) var<uniform> fx: BulletFxUniform;",
+            "@location(0) pos: vec3<f32>,",
+            "@location(1) uv: vec2<f32>,",
+            "@location(2) color: vec4<f32>,",
+            "@location(3) misc: vec2<f32>,",
+            "out.clip = fx.view_proj * vec4<f32>(in.pos, 1.0);",
+            "if (in.misc.x < 0.5) {",
+            "let across = clamp(1.0 - abs(in.uv.x), 0.0, 1.0);",
+            "} else if (in.misc.x < 1.5) {",
+            "let ray_x = clamp(1.0 - abs(in.uv.y) * 6.0, 0.0, 1.0)",
+            "let ray_y = clamp(1.0 - abs(in.uv.x) * 6.0, 0.0, 1.0)",
+            "if (in.misc.y < 0.5) {",
+            "let spokes = abs(cos(ang * 4.0));",
+            "return vec4<f32>(rgb * a, a);",
+        ] {
+            assert!(src.contains(needle), "bullet fx shader missing {needle}");
+        }
+        assert!(!src.contains("{{"), "bullet fx shader has unresolved template vars");
+        assert!(!src.contains("#include"), "bullet fx shader has unresolved includes");
+        naga_validate("bullet_fx", &src);
+    }
+
+    /// Weather visual v2 (plan 38 §2): height fog (analytic integral + HG
+    /// phase), wet surfaces and the shared env uniform tail.
+    #[test]
+    fn wave24_weather_visual_shaders_contract() {
+        let env_src = try_load_shader("env.wgsl", false, VARS_NONE).unwrap();
+        for needle in [
+            "visual: vec4<f32>,",
+            "fog_height: vec4<f32>,",
+            "fog_color_h: vec4<f32>,",
+            "fog_sun: vec4<f32>,",
+            "fog_phase: vec4<f32>,",
+            "const HEIGHT_FOG_EPS: f32 = 1e-3;",
+            "const HEIGHT_FOG_MAX_TAU: f32 = 80.0;",
+            "const WET_ALBEDO_DARKEN: f32 = 0.15;",
+            "const WET_GLOSS_GAIN: f32 = 1.5;",
+            "const WET_SPEC_ADD: f32 = 0.55;",
+            "const WET_RIPPLE: f32 = 0.06;",
+            "fn height_fog_antiderivative(fh: vec4<f32>, y: f32) -> f32 {",
+            "fn height_fog_optical_depth(fh: vec4<f32>, cam_y: f32, dir_y: f32, distance: f32) -> f32 {",
+            "fn height_fog_phase(cos_theta: f32, anisotropy: f32) -> f32 {",
+            "fn height_fog_mix(",
+            "fn wet_albedo(albedo: vec3<f32>, wetness: f32) -> vec3<f32> {",
+            "fn wet_gloss(gloss: f32, wetness: f32) -> f32 {",
+            "fn wet_spec_weight(spec: f32, wetness: f32) -> f32 {",
+            "fn wet_ripple(world_pos: vec3<f32>, time: f32) -> vec2<f32> {",
+            "fn wet_normal(n: vec3<f32>, world_pos: vec3<f32>, time: f32, wetness: f32) -> vec3<f32> {",
+            "let g = clamp(anisotropy, -0.95, 0.95);",
+            "return color * trans + fog_col * amount;",
+        ] {
+            assert!(env_src.contains(needle), "env.wgsl missing {needle}");
+        }
+        // Forward world and G-buffer carry the identical wet block.
+        for (name, src) in [
+            ("world", world_wgsl()),
+            ("world_gbuffer", world_gbuffer_wgsl()),
+        ] {
+            for needle in [
+                "let wetness = clamp(env.visual.x, 0.0, 1.0);",
+                "albedo = wet_albedo(albedo, wetness);",
+                "gloss = wet_gloss(gloss, wetness);",
+                "spec_weight = wet_spec_weight(spec_weight, wetness);",
+                "n = wet_normal(n, in.world_pos, env.visual.y, wetness);",
+            ] {
+                assert!(src.contains(needle), "{name}: missing wet branch {needle}");
+            }
+        }
+        // Forward world + deferred lighting apply height fog on top of the
+        // legacy exponential fog branch.
+        for (name, src) in [
+            ("world", world_wgsl_for(true)),
+            ("lighting", lighting_wgsl(true)),
+            ("lighting_ldr", lighting_wgsl(false)),
+        ] {
+            for needle in [
+                "if (env.visual.z > 0.5) {",
+                "fogged = height_fog_mix(color, env,",
+                "var fogged = mix(color, env.fog_color.rgb, fog);",
+            ] {
+                assert!(src.contains(needle), "{name}: missing height fog branch {needle}");
+            }
+            naga_validate(name, &src);
+        }
+        // Sky background integrates height fog up to the far plane / default.
+        let sky = sky_wgsl(true);
+        for needle in [
+            "if (env.visual.z > 0.5) {",
+            "let far = select(1000.0, env.fog_phase.y, env.fog_phase.y > 0.0);",
+            "color = height_fog_mix(color, env, sky.cam_pos.xyz, dir, far);",
+        ] {
+            assert!(sky.contains(needle), "sky shader missing {needle}");
+        }
+        // The G-buffer pass never applies height fog itself (lighting does).
+        // Only the shared `env.wgsl` helper body (1 call) — the G-buffer
+        // fragment itself never applies height fog; deferred lighting does.
+        assert_eq!(world_gbuffer_wgsl().matches("= height_fog_mix(").count(), 1);
+        assert_eq!(world_wgsl().matches("= height_fog_mix(").count(), 2);
+        assert_eq!(lighting_wgsl(true).matches("= height_fog_mix(").count(), 2);
+        assert_eq!(sky_wgsl(true).matches("= height_fog_mix(").count(), 2);
     }
 }

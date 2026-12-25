@@ -162,6 +162,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let color = base.rgb * light * DETAIL_LIGHT_FACTOR;
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(in.depth, 0.0)), 0.0, 1.0);
-    let fogged = mix(color, env.fog_color.rgb, fog);
+    var fogged = mix(color, env.fog_color.rgb, fog);
+    if (env.visual.z > 0.5) {
+        let to_p = in.world_pos - obj.cam_pos.xyz;
+        fogged = height_fog_mix(color, env, obj.cam_pos.xyz, safe_normalize(to_p), length(to_p));
+    }
     return vec4<f32>(finish_color(fogged, env), 1.0);
 }

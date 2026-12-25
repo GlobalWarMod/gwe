@@ -12,7 +12,7 @@
 //! | [`transport`] | [`Transport`] trait, [`NetEvent`] (`Connected`, `Disconnected`, `Data`) |
 //! | [`memory`] | [`MemoryNetwork`], [`MemoryNode`], [`NetPair`], [`FaultConfig`]: deterministic in-memory transport with fault injection |
 //! | [`rng`] | [`SplitMix64`] deterministic PRNG |
-//! | [`messages`] | [`NetMessage`] and the message structs (handshake, ping, input, RPC, ...) |
+//! | [`messages`] | [`NetMessage`] and the message structs (handshake, ping, input + redundancy, authoritative `PlayerStates`, RPC, ...) |
 //! | [`delta`] | [`DeltaHeader`], [`NetFieldMask`], [`ObjectState`], [`DeltaWriter`]/[`DeltaReader`], [`SnapshotDelta`], [`DeltaReplica`] |
 //! | [`replication`] | [`SpawnRecord`], [`SnapshotAck`], [`diff_mask`], [`InterestSet`] (wave 22A) |
 //!
@@ -74,12 +74,20 @@
 pub mod codec;
 pub mod delta;
 pub mod error;
+pub mod intents;
 pub mod memory;
 pub mod messages;
 pub mod replication;
 pub mod rng;
 pub mod transport;
 pub mod types;
+pub use intents::{
+    decode_rpc_payload, encode_rpc_payload, validate_rpc_name, EventQueue, GameEvent,
+    GameEventKind, GameEventPacket, Intent, IntentKind, IntentPacket, IntentReject,
+    IntentRejectCode, InteractContext, RpcValue, MAX_DAMAGE_AMOUNT, MAX_EVENTS_PER_PACKET,
+    MAX_EVENT_QUEUE, MAX_ITEM_SECTION_BYTES, MAX_REJECT_REASON_BYTES, MAX_RPC_NAME_BYTES,
+    MAX_RPC_PAYLOAD_ARGS, MAX_RPC_STRING_BYTES, MAX_SOUND_KIND, MAX_SOUND_RADIUS,
+};
 
 pub use codec::{
     dequantize_angle_u16, dequantize_axis, dequantize_pos_component, dequantize_unit_u16,
@@ -100,9 +108,10 @@ pub use memory::{
     REASON_LOCAL_DISCONNECT, REASON_PEER_DISCONNECT, REASON_PEER_SHUTDOWN,
 };
 pub use messages::{
-    ClientHello, Disconnect, InputCommand, InputPacket, LevelFingerprint, NetMessage, Ping, Pong,
-    RejectCode, RpcCall, ServerReject, ServerWelcome, SnapshotRequest, MAX_INPUT_COMMANDS,
-    MAX_RPC_ARGS, MAX_STRING_BYTES,
+    ClientHello, Disconnect, InputCommand, InputPacket, LevelFingerprint, NetMessage, Ping,
+    PlayerState, PlayerStatesPacket, Pong, RejectCode, RpcCall, ServerReject, ServerWelcome,
+    SnapshotRequest, INPUT_FLAGS_MAX, MAX_INPUT_COMMANDS, MAX_PLAYER_STATES, MAX_RPC_ARGS,
+    MAX_STRING_BYTES,
 };
 pub use replication::{
     diff_mask, InterestConfig, InterestDiff, InterestObject, InterestSet, SnapshotAck, SpawnRecord,
@@ -127,7 +136,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session

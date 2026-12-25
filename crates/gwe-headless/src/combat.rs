@@ -1865,6 +1865,101 @@ impl WorldSim {
     }
 }
 
+/// Outcome of one authoritative network shot applied to an agent (wave 22C).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetDamageOutcome {
+    /// Health before the hit.
+    pub hp_before: f32,
+    /// Health after the hit (`0.0` when killed).
+    pub hp_after: f32,
+    /// `true` when the hit killed the agent.
+    pub killed: bool,
+}
+
+impl WorldSim {
+    /// Wave 22C: applies authoritative network damage `amount` to agent `target`.
+    ///
+    /// Returns `None` when `target` is out of range, already dead, or `amount` is not a finite
+    /// positive number (the world is left untouched). A lethal hit uses the regular combat kill
+    /// path (ECS `Agent::hp = 0`, movement cancelled, brain offline, death counters) without
+    /// touching the RNG, so server-authoritative shots stay deterministic.
+    pub fn apply_net_damage(&mut self, target: usize, amount: f32) -> Option<NetDamageOutcome> {
+        if target >= self.agents.len() || !amount.is_finite() || amount <= 0.0 {
+            return None;
+        }
+        if !self.agents[target].combat.alive {
+            return None;
+        }
+        let hp_before = self.combat_hp(target);
+        let hp_after = (hp_before - amount).max(0.0);
+        self.combat_set_hp(target, hp_after);
+        self.counters.shots += 1;
+        self.counters.hits += 1;
+        self.counters.damage_total += f64::from(amount);
+        let tick = self.tick;
+        self.agents[target].combat.last_damaged_tick = tick;
+        self.agents[target].combat.last_attacker = None;
+        let killed = hp_after <= 0.0;
+        if killed {
+            let mut tmp = TickCounters::default();
+            self.combat_kill(target, target, &mut tmp);
+            self.counters.kills += tmp.kills;
+            self.counters.deaths += tmp.deaths;
+        }
+        Some(NetDamageOutcome {
+            hp_before,
+            hp_after,
+            killed,
+        })
+    }
+
+    /// Wave 22C: `true` while agent `index` is alive in the combat state.
+    pub fn net_agent_alive(&self, index: usize) -> bool {
+        self.agents
+            .get(index)
+            .map_or(false, |agent| agent.combat.alive)
+    }
+
+    /// Wave 22C: 3D distance (metres) between `from` and agent `target`, `None` for a bad index.
+    pub fn net_agent_distance(&self, from: [f32; 3], target: usize) -> Option<f32> {
+        if target >= self.agents.len() || !from.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let pos = self.combat_ecs_pos(target);
+        let dx = pos.x - from[0];
+        let dy = (pos.y + 0.6) - from[1];
+        let dz = pos.z - from[2];
+        Some((dx * dx + dy * dy + dz * dz).sqrt())
+    }
+
+    /// Wave 22C: line-of-sight check from `from` (shooter chest/eye) to agent `target`.
+    ///
+    /// Only static level geometry blocks (the target's own capsule is excluded), matching the
+    /// combat LOS rules. Bad indices or non-finite origins return `false`.
+    pub fn net_line_of_sight(&self, from: [f32; 3], target: usize) -> bool {
+        if target >= self.agents.len() || !from.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let pos = self.combat_ecs_pos(target);
+        let origin = Vec3::new(from[0], from[1], from[2]);
+        let goal = Vec3::new(pos.x, pos.y + 0.6, pos.z);
+        let dx = goal.x - origin.x;
+        let dy = goal.y - origin.y;
+        let dz = goal.z - origin.z;
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist <= 0.05 {
+            return true;
+        }
+        let hit = self.physics.cast_ray_excluding(
+            origin,
+            Vec3::new(dx, dy, dz),
+            dist,
+            None,
+            Some(self.agents[target].character),
+        );
+        !(hit.hit && hit.character.is_none() && hit.distance < dist - 0.05)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

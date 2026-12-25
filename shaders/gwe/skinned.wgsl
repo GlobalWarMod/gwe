@@ -1,7 +1,8 @@
 struct SceneUniform {
     view_proj: mat4x4<f32>,
     model: mat4x4<f32>,
-};
+    cam_pos: vec4<f32>,
+}
 @group(0) @binding(0) var<uniform> scene: SceneUniform;
 @group(0) @binding(1) var albedo_tex: texture_2d<f32>;
 @group(0) @binding(2) var albedo_sampler: sampler;
@@ -65,5 +66,5 @@ fn vs_main(in: VsIn) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let albedo = textureSample(albedo_tex, albedo_sampler, in.uv);
     let vis = shadow_visibility(in.world_pos, in.normal, in.depth);
-    return vec4<f32>(shade_surface(albedo.rgb * inst.tint.rgb, in.normal, in.depth, env, vis), 1.0);
+    return vec4<f32>(shade_surface(albedo.rgb * inst.tint.rgb, in.normal, in.depth, in.world_pos, scene.cam_pos.xyz, env, vis), 1.0);
 }

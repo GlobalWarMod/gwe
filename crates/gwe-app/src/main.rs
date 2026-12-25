@@ -283,6 +283,15 @@ struct Config {
     net_port: u16,
     /// `--max-clients <N>`: client slots of `--host` (alias of `net_max_clients`, 1..64).
     net_max_clients: usize,
+    /// `--net-auto-move`: drive the local player with a deterministic synthetic walk/jump
+    /// input and pace the headless loop at 60 Hz (automated host+client runs/tests, wave 22B).
+    net_auto_move: bool,
+    /// `--net-script <spec>`: client-side scripted intents sent once connected (wave 22C),
+    /// e.g. `wait:500,fire:nearest,wait:500,reload,pickup:nearest`.
+    net_script: Option<String>,
+    /// `--net-demo-item`: host adds a synthetic `medkit` item near the host spawn point for
+    /// the scripted pickup demo / tests (wave 22C).
+    net_demo_item: bool,
     /// `--name <string>`: player / host display name (1..=32 printable chars, default `player`).
     net_name: String,
 }
@@ -379,6 +388,9 @@ impl Default for Config {
             net_port: net_app::DEFAULT_PORT,
             net_max_clients: net_app::DEFAULT_MAX_CLIENTS,
             net_name: net_app::DEFAULT_NAME.to_string(),
+            net_auto_move: false,
+            net_script: None,
+            net_demo_item: false,
         }
     }
 }
@@ -403,6 +415,9 @@ fn print_help() {
     println!("  --connect <ip:port>  join a host session, e.g. 127.0.0.1:27015 (mutually exclusive with --host)");
     println!("  --port N             UDP port of --host (alias of net_port, 1..65535, default 27015)");
     println!("  --max-clients N      client slots of --host (alias of net_max_clients, 1..64, default 8)");
+    println!("  --net-auto-move      automate host+client runs: synthetic walk/jump input, 60 Hz headless pacing");
+    println!("  --net-script <spec>  client scripted intents once connected: wait:<ms>, fire[:id|nearest], reload, interact[:id|nearest][:none|dialog|trade|use], use[:id|nearest], pickup[:id|nearest]");
+    println!("  --net-demo-item      host adds a demo 'medkit' item near the host spawn (scripted pickup runs)");
     println!("  --name <string>      player / host name in the session (1..32 printable chars, default player)");
     println!("  --no-vsync           disable vertical sync (window mode)");
     println!("  --fps-cap N          frame rate cap in FPS, 0 = unlimited (alias of r_fps_cap; 0..1000)");
@@ -1243,6 +1258,14 @@ fn parse_args_from<I: Iterator<Item = String>>(
             // The UDP port/slots map to the archived `net_port` / `net_max_clients`
             // cvars (`cvars_app::cli_cvars_from_args`); `--name` is CLI-only.
             "--host" => cfg.net_host = true,
+            "--net-auto-move" => cfg.net_auto_move = true,
+            "--net-script" => {
+                let value = next("--net-script")?;
+                net_app::intents::parse_script(&value)
+                    .map_err(|e| format!("bad --net-script: {e}"))?;
+                cfg.net_script = Some(value);
+            }
+            "--net-demo-item" => cfg.net_demo_item = true,
             "--connect" => {
                 let value = next("--connect")?;
                 let trimmed = value.trim();
@@ -1330,6 +1353,12 @@ fn parse_args_from<I: Iterator<Item = String>>(
         return Err("--play and --free-cam are mutually exclusive".to_string());
     }
     if cfg.net_host && cfg.net_connect.is_some() {
+    if cfg.net_script.is_some() && cfg.net_connect.is_none() {
+        return Err("--net-script requires --connect".to_string());
+    }
+    if cfg.net_demo_item && !cfg.net_host {
+        return Err("--net-demo-item requires --host".to_string());
+    }
         return Err("--host and --connect are mutually exclusive".to_string());
     }
 
@@ -2368,6 +2397,19 @@ fn camera_point(player: &Option<player::PlayerSystem>, focus: Option<ViewFocus>)
     }
 }
 
+/// Deterministic synthetic player input for automated network runs (`--net-auto-move`):
+/// walks forward with run held, strafes periodically and jumps once per 3 s window.
+fn net_auto_input(frame: u64) -> player::PlayerInput {
+    let t = frame as f32 / 60.0;
+    player::PlayerInput {
+        forward: 1.0,
+        strafe: if (t % 4.0) > 2.0 { 0.5 } else { 0.0 },
+        run: true,
+        sprint: false,
+        jump: frame % 180 == 30,
+    }
+}
+
 fn run_headless(
     cfg: &Config,
     assets: Option<Arc<level::LevelAssets>>,
@@ -2443,6 +2485,7 @@ fn run_headless(
     let fixed_dt = 1.0f32 / 60.0;
     let mut sim_ticks = 0u64;
     loop {
+        let frame_started = Instant::now();
         if cfg.frames > 0 && frames_done >= cfg.frames {
             break;
         }
@@ -2455,6 +2498,16 @@ fn run_headless(
                 return Err(err);
             }
         }
+        if let Some(session) = net.as_mut() {
+            let sim_world = sim.as_mut().map(|rt| &mut rt.sim);
+            let _ = session.service_world(sim_world);
+        }
+        if let Some(lua_ui) = ui_lua.as_mut() {
+            if let Some(hud) = lua_ui.hud_mut() {
+                hud.set_net_indicator(net.as_ref().and_then(|session| session.net_indicator()));
+            }
+            lua_ui.pump_net();
+        }
         let _zframe = gwe_profiler::zone!("frame");
         // 1) world simulation: exactly one fixed tick per frame.
         if let Some(rt) = sim.as_mut() {
@@ -2465,10 +2518,23 @@ fn run_headless(
                 session.replicate_world_sim(&rt.sim);
             }
         }
-        // 2) player physics step (no input in headless mode: gravity settles the capsule).
+        // 2) player physics step (headless has no keyboard: default input; the
+        // `--net-auto-move` automation drives a synthetic walk/jump through the
+        // network player path).
+        let pl_input = if cfg.net_auto_move {
+            net_auto_input(frames_done + 1)
+        } else {
+            player::PlayerInput::default()
+        };
         if let Some(pl) = player.as_mut() {
             let shared = sim.as_mut().map(|rt| &mut rt.sim.physics);
-            if let Err(e) = pl.apply(&player::PlayerInput::default(), fixed_dt, shared) {
+            let result = match net.as_mut() {
+                Some(session) => {
+                    session.step_local_player(&pl_input, fixed_dt, false, pl, shared)
+                }
+                None => pl.apply(&pl_input, fixed_dt, shared).map(|_| 1),
+            };
+            if let Err(e) = result {
                 log::warn!("player move failed: {e}");
             }
         }
@@ -2635,6 +2701,13 @@ fn run_headless(
         }
         if frames_done % 10 == 0 || frames_done == cfg.frames {
             device.poll(false);
+        }
+        if cfg.net_auto_move {
+            let frame = std::time::Duration::from_secs_f64(1.0 / 60.0);
+            let elapsed = frame_started.elapsed();
+            if elapsed < frame {
+                std::thread::sleep(frame - elapsed);
+            }
         }
     }
     if let Some(session) = net.as_mut() {
@@ -3721,7 +3794,11 @@ fn run_windowed(
                     };
                     st.last_frame = now;
                     let playing = st.player.is_some();
-                    let paused = playing && (st.input.paused || !st.input.captured);
+                    let paused = if cfg.net_auto_move {
+                        false
+                    } else {
+                        playing && (st.input.paused || !st.input.captured)
+                    };
                     // Network session poll (wave 21C): non-blocking socket drain +
                     // app handshake / ping-pong / status; a fatal error ends the run.
                     if let Some(session) = st.net.as_mut() {
@@ -3730,6 +3807,34 @@ fn run_windowed(
                             log::error!("{err}");
                             *error.borrow_mut() = Some(err);
                             return finish(&mut state, wref);
+                        }
+                    }
+                    // Wave 22C: apply queued client intents to the authoritative world and
+                    // broadcast the resulting gameplay events; hide picked item visuals.
+                    if let Some(session) = st.net.as_mut() {
+                        let sim_world = st.sim.as_mut().map(|rt| &mut rt.sim);
+                        let picked = session.service_world(sim_world);
+                        if !picked.is_empty() {
+                            if let Some(cull) = st.cull.as_mut() {
+                                let n = cull.hide_visuals(picked.into_iter());
+                                log::info!(
+                                    "net: {} visual(s) hidden in cull for picked item(s) ({} total)",
+                                    n,
+                                    cull.hidden_visuals()
+                                );
+                            }
+                        }
+                    }
+                    {
+                        let indicator = st
+                            .net
+                            .as_ref()
+                            .and_then(|session| session.net_indicator());
+                        if let Some(lua_ui) = st.ui_lua.as_mut() {
+                            if let Some(hud) = lua_ui.hud_mut() {
+                                hud.set_net_indicator(indicator);
+                            }
+                            lua_ui.pump_net();
                         }
                     }
 
@@ -3773,12 +3878,28 @@ fn run_windowed(
                     // frame rate); the render camera interpolates between the last
                     // two physics positions with the clock's alpha.
                     if playing {
-                        let input = st.input.input();
-                        let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                        if let Some(pl) = st.player.as_mut() {
-                            if let Err(e) = pl.apply_frame(&input, dt, paused, shared) {
-                                log::warn!("player move failed: {e}");
+                        // `--net-auto-move` drives a deterministic synthetic walk/jump input.
+                        let input = if cfg.net_auto_move {
+                            net_auto_input(st.frames_done + 1)
+                        } else {
+                            st.input.input()
+                        };
+                        match (st.player.as_mut(), st.net.as_mut()) {
+                            (Some(pl), Some(session)) => {
+                                let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                                if let Err(e) =
+                                    session.step_local_player(&input, dt, paused, pl, shared)
+                                {
+                                    log::warn!("player move failed: {e}");
+                                }
                             }
+                            (Some(pl), None) => {
+                                let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
+                                if let Err(e) = pl.apply_frame(&input, dt, paused, shared) {
+                                    log::warn!("player move failed: {e}");
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     // 1b) pickup (`Interact` / E): nearest world item within
@@ -3968,9 +4089,21 @@ fn run_windowed(
                     // 4) NPCs: sim-driven agents, or the decorative ring.
                     if st.sim_view.is_some() {
                         let sdt = if paused { 0.0 } else { dt };
+                        // Wave 22B: remote network players at the interpolation clock.
+                        let remote_actors: Vec<sim_view::RemoteActorView> = st
+                            .net
+                            .as_ref()
+                            .map(|session| session.remote_actors(session.session_ms()))
+                            .unwrap_or_default();
                         if let (Some(sv), Some(rt)) = (st.sim_view.as_mut(), st.sim.as_ref()) {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
-                            match sv.update(sdt, &rt.sim, cull, &mut st.renderer) {
+                            match sv.update_with_remote(
+                                sdt,
+                                Some(&rt.sim),
+                                &remote_actors,
+                                cull,
+                                &mut st.renderer,
+                            ) {
                                 Ok(s) => log::debug!(
                                     "sim npcs: {} rendered of {} agents ({} in cone, {} distance-culled, {} frustum-culled) | {} draw call | sample {:.4} ms | upload {:.4} ms | prep {:.4} ms",
                                     s.count,
@@ -3982,6 +4115,24 @@ fn run_windowed(
                                     s.sample_ms,
                                     s.upload_ms,
                                     s.prep_ms()
+                                ),
+                                Err(e) => log::warn!("sim npc update failed: {e}"),
+                            }
+                        } else if let Some(sv) = st.sim_view.as_mut() {
+                            let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
+                            match sv.update_with_remote(
+                                sdt,
+                                None,
+                                &remote_actors,
+                                cull,
+                                &mut st.renderer,
+                            ) {
+                                Ok(s) => log::debug!(
+                                    "sim npcs (remote players only): {} rendered of {} actors | {} draw call | sample {:.4} ms",
+                                    s.count,
+                                    s.total_agents,
+                                    s.draw_calls,
+                                    s.sample_ms
                                 ),
                                 Err(e) => log::warn!("sim npc update failed: {e}"),
                             }
@@ -4605,7 +4756,7 @@ fn main() {
     // so the decorative `--npcs` ring is skipped.
     let mut npcs: Option<npc::NpcSystem> = None;
     let mut sim_view: Option<sim_view::SimNpcView> = None;
-    if sim.is_some() {
+    if sim.is_some() || cfg.net_connect.is_some() {
         if cfg.npcs > 0 {
             println!(
                 "npcs: decorative ring disabled (--sim renders simulation agents; --npcs {})",
@@ -4930,6 +5081,70 @@ fn main() {
                 let line = format!("net: {e}");
                 eprintln!("error: {line}");
                 log::error!("{line}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // Wave 22B: player authority/prediction layer (needs a loaded level `level.cform`).
+    if let Some(session) = net_session.as_mut() {
+        match assets.as_deref() {
+            Some(a) => {
+                let pcfg = player::PlayerConfig::from_root(&cfg.root);
+                match session.configure_players(
+                    &cfg.root,
+                    &a.level_name,
+                    pcfg,
+                    a.focus,
+                    a.water.clone(),
+                ) {
+                    Ok(()) => {
+                        let line = format!(
+                            "net: player layer enabled (level '{}', role {:?}, tick {} Hz, state {} Hz)",
+                            a.level_name,
+                            session.role(),
+                            net_app::PLAYER_TICK_HZ,
+                            net_app::PLAYER_STATE_HZ
+                        );
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
+                    Err(e) => {
+                        log::warn!("net: player layer disabled: {e}");
+                        println!("net: player layer disabled ({e})");
+                    }
+                }
+            }
+            None => {
+                log::warn!("net: player layer disabled: no loaded level (players need level.cform)");
+                println!("net: player layer disabled (no loaded level)");
+            }
+        }
+    }
+    // Wave 22C: Lua network bridge, authoritative items, demo item and intent script.
+    if let Some(session) = net_session.as_mut() {
+        if let Some(ui) = ui_lua.as_ref() {
+            session.install_net_shared(ui.net_shared());
+            log::info!("net: Lua gwe.net bridge installed");
+        }
+        if session.role() == net_app::NetRole::Host {
+            if let Some(items) = items_app.as_ref() {
+                session.configure_items(items);
+            }
+            if cfg.net_demo_item {
+                let pos = player_state
+                    .as_ref()
+                    .map(|p| {
+                        let pos = p.controller.player.position;
+                        [pos.x + 1.0, pos.y, pos.z]
+                    })
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                session.add_demo_item("medkit", pos);
+            }
+        }
+        if let Some(spec) = cfg.net_script.as_deref() {
+            if let Err(e) = session.set_intent_script(spec) {
+                log::error!("--net-script: {e}");
+                eprintln!("error: --net-script: {e}");
                 std::process::exit(2);
             }
         }

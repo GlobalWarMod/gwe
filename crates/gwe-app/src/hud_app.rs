@@ -29,6 +29,8 @@ use gwe_ui::hud::{
     build_hud, build_inventory, format_money, HintItem, HudModel, HudNodes, InventoryModel,
     InventoryNav, InventoryNodes, InventoryRow, MAX_POPUPS,
 };
+use gwe_ui::style::{Color, TextWrap};
+use gwe_ui::tree::{AlignItems, Anchor, AnchorH, AnchorV, NodeProps};
 use gwe_ui::{
     LayoutEngine, TextShaper, Theme, UiAction, UiDrawList, UiEvent, UiKey, UiLayout, UiTree,
 };
@@ -43,6 +45,26 @@ pub const POPUP_TTL: f32 = 2.5;
 pub const MAX_WEIGHT: f32 = gwe_items::BASE_MAX_WEIGHT;
 /// HP restored when an `item` kind item is used.
 pub const USE_HEAL: f32 = 10.0;
+
+/// Formats the network HUD badge of an active session: role, link state, peers `N/M`, smoothed
+/// RTT (`ping`) and the transport drop counter. Finite numbers only (NaN/negative → `0`).
+pub fn format_net_indicator(indicator: &crate::net_app::intents::NetIndicator) -> String {
+    let role = if indicator.is_host { "host" } else { "client" };
+    let state = if indicator.connected {
+        "connected"
+    } else {
+        "connecting"
+    };
+    let rtt = if indicator.rtt_ms.is_finite() {
+        indicator.rtt_ms.max(0.0)
+    } else {
+        0.0
+    };
+    format!(
+        "NET {role} {state} | peers {}/{} | ping {rtt:.1} ms | drops {}",
+        indicator.peers, indicator.max_clients, indicator.drops
+    )
+}
 
 // HUD chrome texts (Russian, the project UI language). `gwe-app` has no own
 // localization keys/table for the HUD chrome yet; item names and popups are
@@ -265,6 +287,10 @@ pub struct HudApp {
     rebuild_pending: bool,
     redraw_pending: bool,
     stats: HudStats,
+    /// Wave 22C: active network session indicator (`None` offline => badge not drawn).
+    net_indicator: Option<crate::net_app::intents::NetIndicator>,
+    /// Formatted network badge text (empty when offline).
+    net_text: String,
 }
 
 impl HudApp {
@@ -311,6 +337,8 @@ impl HudApp {
             rebuild_pending: true,
             redraw_pending: false,
             stats: HudStats::default(),
+            net_indicator: None,
+            net_text: String::new(),
         }
     }
 
@@ -337,6 +365,55 @@ impl HudApp {
     /// Current HUD revision: changes whenever the drawn output changed.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Wave 22C: sets (or clears) the network session badge shown in the top-right corner of
+    /// the HUD. `None` removes the badge entirely (offline frames draw no extra nodes); a
+    /// changed value schedules one rebuild.
+    pub fn set_net_indicator(&mut self, indicator: Option<crate::net_app::intents::NetIndicator>) {
+        if self.net_indicator == indicator {
+            return;
+        }
+        self.net_text = match &indicator {
+            Some(value) => format_net_indicator(value),
+            None => String::new(),
+        };
+        self.net_indicator = indicator;
+        self.mark_dirty();
+    }
+
+    /// Formatted network badge text currently drawn (`""` when offline).
+    pub fn net_badge_text(&self) -> &str {
+        &self.net_text
+    }
+
+    /// Adds the compact top-right network badge to `tree` (no nodes when offline).
+    fn build_net_badge(&self, tree: &mut UiTree, root: gwe_ui::tree::NodeId) {
+        if self.net_text.is_empty() {
+            return;
+        }
+        let panel = tree.view(
+            root,
+            NodeProps::new()
+                .anchor(Anchor::new(AnchorH::Right, AnchorV::Top).with_offset(24.0, 22.0))
+                .row()
+                .align_items(AlignItems::Center)
+                .padding_xy(10.0, 4.0)
+                .background(Color::from_rgba8(12, 14, 19, 204))
+                .border(Color::from_rgba8(57, 64, 77, 255), 1.0)
+                .radius(4.0)
+                .pointer_events(false),
+        );
+        tree.text(
+            panel,
+            self.net_text.clone(),
+            NodeProps::new()
+                .font_size(14.0)
+                .font_weight(700)
+                .text_color(Color::from_rgba8(190, 220, 255, 255))
+                .text_wrap(TextWrap::NoWrap)
+                .pointer_events(false),
+        );
     }
 
     /// Counters of the last update.
@@ -600,6 +677,7 @@ impl HudApp {
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
         let hud_nodes = build_hud(&mut tree, root, &hud_model);
+        self.build_net_badge(&mut tree, root);
         let inv_nodes = if self.inventory_open {
             Some(build_inventory(&mut tree, root, &inv_model))
         } else {
@@ -1238,5 +1316,97 @@ mod tests {
         let bare = HudApp::from_parts(test_theme(), items, inventory, actor);
         let row = bare.inventory_model().rows.into_iter().next().unwrap();
         assert_eq!(row.name, name_id);
+    }
+
+    #[test]
+    fn net_indicator_formats_role_peers_ping_and_drops() {
+        use crate::net_app::intents::NetIndicator;
+        let host = NetIndicator {
+            is_host: true,
+            connected: true,
+            peers: 2,
+            max_clients: 8,
+            rtt_ms: 1.234,
+            drops: 3,
+        };
+        assert_eq!(
+            format_net_indicator(&host),
+            "NET host connected | peers 2/8 | ping 1.2 ms | drops 3"
+        );
+        let client = NetIndicator {
+            is_host: false,
+            connected: true,
+            peers: 1,
+            max_clients: 1,
+            rtt_ms: 20.0,
+            drops: 0,
+        };
+        assert_eq!(
+            format_net_indicator(&client),
+            "NET client connected | peers 1/1 | ping 20.0 ms | drops 0"
+        );
+        let connecting = NetIndicator {
+            connected: false,
+            ..client.clone()
+        };
+        assert_eq!(
+            format_net_indicator(&connecting),
+            "NET client connecting | peers 1/1 | ping 20.0 ms | drops 0"
+        );
+        // Non-finite / negative RTT is sanitized to 0.0.
+        let bad = NetIndicator {
+            rtt_ms: f32::NAN,
+            ..host.clone()
+        };
+        assert!(format_net_indicator(&bad).contains("ping 0.0 ms"));
+        let negative = NetIndicator {
+            rtt_ms: -5.0,
+            ..host
+        };
+        assert!(format_net_indicator(&negative).contains("ping 0.0 ms"));
+    }
+
+    #[test]
+    fn net_badge_adds_no_nodes_offline_and_appears_only_when_active() {
+        use crate::net_app::intents::NetIndicator;
+        let mut hud = synthetic_hud();
+        let mut shaper = test_shaper();
+        assert!(hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
+        let base_vertices = hud.draw().vertices.len();
+        let base_glyphs = hud.draw().glyph_quads;
+        let base_rev = hud.revision();
+        assert_eq!(hud.net_badge_text(), "");
+        // Offline steady state: no rebuild, byte-identical draw list.
+        assert!(!hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
+        assert_eq!(hud.revision(), base_rev);
+        assert_eq!(hud.draw().vertices.len(), base_vertices);
+
+        let indicator = NetIndicator {
+            is_host: true,
+            connected: true,
+            peers: 2,
+            max_clients: 8,
+            rtt_ms: 1.5,
+            drops: 0,
+        };
+        hud.set_net_indicator(Some(indicator.clone()));
+        assert_eq!(
+            hud.net_badge_text(),
+            "NET host connected | peers 2/8 | ping 1.5 ms | drops 0"
+        );
+        assert!(hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
+        assert!(hud.draw().vertices.len() > base_vertices, "badge adds geometry");
+        assert!(hud.draw().glyph_quads > base_glyphs, "badge text shaped");
+        let active_rev = hud.revision();
+        // Same indicator: no rebuild, no extra nodes.
+        hud.set_net_indicator(Some(indicator));
+        assert!(!hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
+        assert_eq!(hud.revision(), active_rev);
+        // Offline again: badge removed, geometry returns to the baseline.
+        hud.set_net_indicator(None);
+        assert_eq!(hud.net_badge_text(), "");
+        assert!(hud.sync([1920.0, 1080.0], 1.0 / 60.0, &mut shaper));
+        assert_eq!(hud.draw().vertices.len(), base_vertices);
+        assert!(hud.revision() > active_rev);
     }
 }

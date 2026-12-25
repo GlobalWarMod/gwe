@@ -54,6 +54,50 @@ pub struct SkinnedMesh {
     pub bone_count: u32,
 }
 
+/// Material flags of the skinned mesh set by
+/// [`crate::Renderer::set_skinned_mesh`], applied through
+/// [`crate::Renderer::set_skinned_material`].
+///
+/// The default (`alpha_test = false`) keeps the skinned draws on the
+/// depth-only shadow pipelines (no fragment stage, no material texture
+/// fetch), so existing frames stay bit-identical. With `alpha_test = true`
+/// the shadow pass routes the skinned casters to the cutout pipelines
+/// (`shadow_alpha_skinned*.wgsl`: the same skinning vertex stage plus a
+/// fragment stage that samples the skinned mesh's albedo texture and
+/// `discard`s below alpha 0.5, like the world alpha-test shadow path), so
+/// cutout skinned materials (e.g. NPC strips with alpha holes) stop casting
+/// solid blobs. The scene colour pass is unchanged: the flag only affects
+/// the shadow casters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SkinnedMaterial {
+    /// Alpha-tested (cutout) shadow caster: sample the skinned albedo
+    /// texture in the shadow fragment stage and discard below alpha 0.5.
+    pub alpha_test: bool,
+}
+
+impl SkinnedMaterial {
+    /// Opaque material (the default): depth-only shadow casters.
+    pub const fn opaque() -> Self {
+        Self { alpha_test: false }
+    }
+
+    /// Alpha-tested (cutout) shadow caster.
+    pub const fn alpha_test() -> Self {
+        Self { alpha_test: true }
+    }
+
+    /// Alias of [`SkinnedMaterial::opaque`].
+    pub const fn new() -> Self {
+        Self::opaque()
+    }
+
+    /// Builder-style flag setter (`SkinnedMaterial::new().with_alpha_test(true)`).
+    pub const fn with_alpha_test(mut self, alpha_test: bool) -> Self {
+        self.alpha_test = alpha_test;
+        self
+    }
+}
+
 impl SkinnedMesh {
     pub fn vertex_count(&self) -> usize {
         self.vertices.len()
@@ -274,6 +318,22 @@ mod tests {
                 f(base + 60)
             ],
             [1.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn material_defaults_to_opaque_and_builders_are_stable() {
+        assert_eq!(SkinnedMaterial::default(), SkinnedMaterial::opaque());
+        assert_eq!(SkinnedMaterial::new(), SkinnedMaterial::opaque());
+        assert!(!SkinnedMaterial::default().alpha_test);
+        assert!(!SkinnedMaterial::opaque().alpha_test);
+        assert!(SkinnedMaterial::alpha_test().alpha_test);
+        assert!(SkinnedMaterial::default().with_alpha_test(true).alpha_test);
+        assert!(!SkinnedMaterial::alpha_test().with_alpha_test(false).alpha_test);
+        // Field literal matches the constructors.
+        assert_eq!(
+            SkinnedMaterial { alpha_test: true },
+            SkinnedMaterial::alpha_test()
         );
     }
 }

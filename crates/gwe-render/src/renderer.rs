@@ -33,8 +33,8 @@ use crate::clouds::{
     pack_cloud_uniform, CloudMode, CloudProfile, CloudSettings, CloudWeather, CLOUD_UNIFORM_BYTES,
 };
 use crate::shadow::{
-    compute_shadow_cascades, pack_environment_with_tonemap, pack_shadow_uniform, ShadowSettings,
-    TonemapSettings, MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
+    compute_shadow_cascades, pack_shadow_uniform, ShadowSettings, TonemapSettings,
+    MAX_SHADOW_CASCADES, SHADOW_BATCH_UNIFORM_BYTES, SHADOW_PASS_UNIFORM_BYTES,
     SHADOW_UNIFORM_BYTES,
 };
 use crate::shader_files::{shader_source, VARS_NONE, VARS_SHADOW_1, VARS_SHADOW_2, VARS_SKY};
@@ -43,13 +43,22 @@ use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
 use crate::skinned::{
-    SkinnedInstance, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
+    SkinnedInstance, SkinnedMaterial, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES,
+    SKIN_VERTEX_STRIDE,
 };
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
+use crate::bullet_fx::{
+    BulletFx, BulletFxSettings, ImpactFx, ImpactKind, MuzzleFlash, Tracer, BULLET_FX_MAX_QUADS,
+    BULLET_FX_UNIFORM_BYTES, BULLET_FX_VERTEX_STRIDE,
+};
 use crate::weather_fx::{
     apply_weather_fx_keys, build_fx_vertices, flash_at, FxCamera, FlashState, WeatherFxSettings,
     BOLT_COLOR, FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_STRIDE,
+};
+use crate::weather_visual::{
+    build_rain_vertices_visual, pack_env_uniform, rain_layer_quads, WeatherVisualSettings,
+    ENV_UNIFORM_BYTES,
 };
 use crate::water::{
     water_wave_params, WaterMode, WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
@@ -71,11 +80,14 @@ pub const RAIN_DROP_LENGTH: f32 = 5.0;
 /// Rain streak width in metres (`drop_width`).
 pub const RAIN_DROP_WIDTH: f32 = 0.30;
 /// Floats per rain vertex: `pos.xyz` (3) + `uv` (2) + `color.rgba` (4).
-const RAIN_VERTEX_FLOATS: usize = 9;
+pub(crate) const RAIN_VERTEX_FLOATS: usize = 9;
 /// Stride of one rain vertex in bytes.
 const RAIN_VERTEX_STRIDE: u32 = (RAIN_VERTEX_FLOATS * 4) as u32;
 /// Size of the per-view rain uniform (`RainUniform`: view_proj + params).
 const RAIN_UNIFORM_BYTES: u64 = 80;
+/// Capacity (quads) of the reusable per-view rain buffers: the single-layer
+/// maximum plus room for the second (far veil) layer.
+const RAIN_BUFFER_QUADS: usize = crate::weather_visual::RAIN_TWO_LAYER_MAX_QUADS;
 /// Sky / cloud textures set by the app (wave 20B): the weather `sky_texture`
 /// cube map packed as a 3x2 face atlas ([`gwe_assets_xray`] `dds_cube_atlas`)
 /// and the `clouds_texture` 2D layer (`sky\sky_oblaka`). `None` keeps the
@@ -258,12 +270,13 @@ const SKIN_IDENTITY_COLS: [f32; 16] = [
     0.0, 0.0, 1.0, 0.0, //
     0.0, 0.0, 0.0, 1.0, //
 ];
-/// Size of the shared environment uniform (`EnvironmentUniform`).
-const ENV_UNIFORM_BYTES: u64 = 64;
+/// Size of the shared environment uniform (`EnvironmentUniform`, 144 bytes:
+/// historical 64-byte layout + weather visual v2 tail; see
+/// [`crate::weather_visual::ENV_UNIFORM_BYTES`]).
 /// Size of the tone mapping quad uniform (`TonemapQuadUniform`: rect + tonemap).
 const TONEMAP_QUAD_UNIFORM_BYTES: u64 = 32;
 /// Size of the per-view batch skinned uniform (`view_proj` + `bones` vec4).
-const SKIN_BATCH_UNIFORM_BYTES: u64 = 80;
+const SKIN_BATCH_UNIFORM_BYTES: u64 = 96;
 /// Clear colour of every view (near-black blue).
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 
@@ -686,6 +699,15 @@ struct SkinnedGpu {
     /// (`set_skinned_instances`): cleared and refilled per instance, so the
     /// per-instance upload path does not allocate a palette buffer per call.
     palette_scratch: Vec<u8>,
+    /// Material flags (`set_skinned_material`): default `alpha_test = false`
+    /// keeps the depth-only shadow casters. Reset to the default when a new
+    /// mesh/texture is uploaded, so stale flags never leak across meshes.
+    material: SkinnedMaterial,
+    /// Group 2 bind group of the alpha-tested shadow pipelines: the skinned
+    /// mesh's albedo texture + repeat sampler (`skin_alpha_layout`), created
+    /// once per `set_skinned_mesh`. Only bound by the cutout shadow
+    /// pipelines; opaque skinned draws never touch it.
+    alpha_bind_group: BindGroup,
 }
 
 /// One uploaded UI texture kept alive alongside its group 0 bind group.
@@ -807,6 +829,28 @@ struct FxGpu {
     /// Little-endian byte form of `staging` (reused upload buffer).
     staging_bytes: Vec<u8>,
     /// Quads built for the current frame, per view (`0` = no FX draw).
+    view_quads: Vec<u32>,
+}
+
+/// GPU side of the bullet visual FX layer (`bullet_fx.wgsl`): one additive
+/// vertex buffer of [`BULLET_FX_MAX_QUADS`] quads per view (camera-facing
+/// tracer ribbons + muzzle flash / impact billboards built on the CPU for
+/// that view), one per-view uniform (80 bytes, shared `fx_layout`) and its
+/// bind group; the index buffer is the shared quad one.
+struct BulletFxGpu {
+    /// Per-view vertex buffers (`views[vi]` owns `vbs[vi]`).
+    vbs: Vec<Buffer>,
+    /// Shared quad index buffer (`0,1,2, 2,1,3` per quad).
+    ib: Buffer,
+    /// Per-view `BulletFxUniform` (80 bytes).
+    uniforms: Vec<Buffer>,
+    /// Per-view group 0 bind groups.
+    bind_groups: Vec<BindGroup>,
+    /// CPU staging reused every frame (no per-frame allocation).
+    staging: Vec<f32>,
+    /// Little-endian byte form of `staging` (reused upload buffer).
+    staging_bytes: Vec<u8>,
+    /// Quads built for the current frame, per view (`0` = no draw call).
     view_quads: Vec<u32>,
 }
 
@@ -1037,6 +1081,11 @@ pub struct Renderer {
     skin_batch_layout: BindGroupLayout,
     /// Layout group 1 of the batched skinned pipeline (two storage buffers).
     skin_batch_storage_layout: BindGroupLayout,
+    /// Layout group 2 of the alpha-tested skinned shadow pipelines: the
+    /// skinned mesh's material base texture (binding 0) + repeat sampler
+    /// (binding 1). Only used by `shadow_skin_alpha_pipeline` /
+    /// `shadow_skin_batch_alpha_pipeline`.
+    skin_alpha_layout: BindGroupLayout,
     /// Batched skinned pipeline (all instances of a mesh in one draw call).
     skin_batch_pipeline: Pipeline,
     world_sampler: Sampler,
@@ -1106,6 +1155,14 @@ pub struct Renderer {
     shadow_skin_pipeline: Pipeline,
     /// Depth-only pipeline for batched skinned meshes.
     shadow_skin_batch_pipeline: Pipeline,
+    /// Alpha-tested shadow pipeline for per-instance skinned meshes
+    /// (`SkinnedMaterial::alpha_test`): same skinning VS as
+    /// `shadow_skin_pipeline`, fragment samples the skinned albedo texture
+    /// (group 2 = `skin_alpha_layout`) and discards below alpha 0.5.
+    shadow_skin_alpha_pipeline: Pipeline,
+    /// Alpha-tested shadow pipeline for batched skinned meshes (cutout
+    /// counterparts of the depth-only batched skinned shadow pipeline).
+    shadow_skin_batch_alpha_pipeline: Pipeline,
     shadow_gpu: ShadowGpu,
     shadow_last: ShadowFrameStat,
     /// Procedural sky pass: bind group layout (sky uniform + environment),
@@ -1176,6 +1233,12 @@ pub struct Renderer {
     rain_layout: BindGroupLayout,
     /// Current rain parameters (`set_rain`).
     rain: RainSettings,
+    /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
+    /// surfaces, second rain layer + gusts. Default = all off.
+    weather_visual: WeatherVisualSettings,
+    /// `true` when the extended environment uniform must be rewritten on the
+    /// next frame (`set_weather_visual` changed the settings).
+    env_visual_dirty: bool,
     rain_gpu: RainGpu,
     /// Animation clock in seconds (`set_time`): cloud scroll, water scroll
     /// and the rain fall phase. `0` (default) keeps every frame static.
@@ -1196,6 +1259,15 @@ pub struct Renderer {
     /// `true` while the environment uniform carries a flash tint (restored
     /// to the plain environment once the flash fades).
     fx_env_flashed: bool,
+    // --- bullet visual FX (tracers, muzzle flashes, impacts) ----------------
+    /// CPU pools + settings of the bullet visual FX layer (`bullet_fx.rs`).
+    /// Default = empty pools: nothing built, no draw call, frame unchanged.
+    bullet_fx: BulletFx,
+    /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
+    /// muzzle flash stars, impact billboards (depth-tested, no depth write).
+    bullet_fx_pipeline: Pipeline,
+    /// Per-view bullet FX vertex buffers / uniforms / bind groups.
+    bullet_fx_gpu: BulletFxGpu,
     /// Hourly weather cycle (`--weather-cycle`); `None` = frozen hour.
     weather_cycle: Option<WeatherCycleGpu>,
 
@@ -1289,6 +1361,7 @@ fn write_uniform_f32(device: &dyn Device, buffer: &Buffer, values: &[f32], scrat
     let len = values.len() * 4;
     device.write_buffer(buffer, 0, &scratch[..len.min(scratch.len())]);
 }
+
 
 /// Writes a `{ view_proj, model }` 128-byte pass uniform from the stack.
 fn write_mat_pair(device: &dyn Device, buffer: &Buffer, view_proj: &Mat4, model: &Mat4) {
@@ -1628,7 +1701,7 @@ impl Renderer {
             entries: vec![
                 BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: ShaderStages::VERTEX,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
                 BindGroupLayoutEntry {
@@ -1664,6 +1737,25 @@ impl Renderer {
                     },
                 ],
             })?;
+        // Group 2 of the alpha-tested skinned shadow pipelines: the skinned
+        // mesh's material base texture (binding 0) + repeat sampler
+        // (binding 1). Group 1 stays the existing skin instance / batch
+        // storage bind group, so opaque and cutout casters share it.
+        let skin_alpha_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "skin-alpha-layout".to_string(),
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::SamplerFiltering,
+                },
+            ],
+        })?;
         // Shadow sampling group (per view): the `ShadowUniform` (cascade
         // matrices/splits/params), up to 4 cascade depth maps sampled as
         // `texture_depth_2d` via `textureLoad` (no sampler needed) and the
@@ -1855,9 +1947,11 @@ impl Renderer {
         device.write_buffer(
             &env_buffer,
             0,
-            &f32_bytes(&pack_environment_with_tonemap(
+            &f32_bytes(&pack_env_uniform(
                 &Environment::default(),
                 &TonemapSettings::default(),
+                &WeatherVisualSettings::default(),
+                0.0,
             )),
         );
         // Cutaway occlusion uniform (plan 39, `cutaway.rs`): 544 bytes,
@@ -1921,6 +2015,19 @@ impl Renderer {
             label: "shadow-skinned-batch.wgsl".to_string(),
             source: shader_source(device.as_ref(), "shadow_skinned_batch.wgsl", false, VARS_NONE)?,
         })?;
+        let shadow_skin_alpha_shader = device.create_shader(&ShaderDesc {
+            label: "shadow-alpha-skinned.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "shadow_alpha_skinned.wgsl", false, VARS_NONE)?,
+        })?;
+        let shadow_skin_batch_alpha_shader = device.create_shader(&ShaderDesc {
+            label: "shadow-alpha-skinned-batch.wgsl".to_string(),
+            source: shader_source(
+                device.as_ref(),
+                "shadow_alpha_skinned_batch.wgsl",
+                false,
+                VARS_NONE,
+            )?,
+        })?;
         let sky_shader = device.create_shader(&ShaderDesc {
             label: "sky.wgsl".to_string(),
             source: shader_source(device.as_ref(), "sky.wgsl", hdr, VARS_SKY)?,
@@ -1936,6 +2043,10 @@ impl Renderer {
         let lightning_shader = device.create_shader(&ShaderDesc {
             label: "lightning.wgsl".to_string(),
             source: shader_source(device.as_ref(), "lightning.wgsl", false, VARS_NONE)?,
+        })?;
+        let bullet_fx_shader = device.create_shader(&ShaderDesc {
+            label: "bullet_fx.wgsl".to_string(),
+            source: shader_source(device.as_ref(), "bullet_fx.wgsl", false, VARS_NONE)?,
         })?;
         let tonemap_quad_shader = device.create_shader(&ShaderDesc {
             label: "tonemap-quad.wgsl".to_string(),
@@ -2451,6 +2562,121 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
+        // Alpha-tested skinned shadow pass (per-instance): same light
+        // transform, GPU skinning and group 1 instance bind group as
+        // `shadow-skin-pipeline`, plus the fragment stage that samples the
+        // skinned albedo texture (group 2 = `skin_alpha_layout`) and
+        // discards cut-out texels below alpha 0.5 (like the world alpha-test
+        // shadow pipeline).
+        let shadow_skin_alpha_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-skin-alpha-pipeline".to_string(),
+            layout: vec![
+                shadow_pass_layout.clone(),
+                skin_layout.clone(),
+                skin_alpha_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: shadow_skin_alpha_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: shadow_skin_alpha_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Vec::new(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        // Alpha-tested skinned shadow pass (batched): group 1 is the existing
+        // batch storage bind group (instances + palettes), group 2 the
+        // skinned albedo texture + sampler.
+        let shadow_skin_batch_alpha_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-skin-batch-alpha-pipeline".to_string(),
+            layout: vec![
+                shadow_pass_layout.clone(),
+                skin_batch_storage_layout.clone(),
+                skin_alpha_layout.clone(),
+            ],
+            vertex: VertexState {
+                shader: shadow_skin_batch_alpha_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: SKIN_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 32,
+                            format: VertexFormat::Uint32x4,
+                        },
+                        VertexAttribute {
+                            location: 4,
+                            offset: 48,
+                            format: VertexFormat::Float32x4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: shadow_skin_batch_alpha_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Vec::new(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
 
         // --- UI pipeline (pixel-space quads, straight alpha, no depth) --------
         let ui_pipeline = device.create_pipeline(&PipelineDesc {
@@ -2709,6 +2935,63 @@ impl Renderer {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
+        // --- bullet visual FX pipeline (tracers, muzzle flashes, impacts) ---
+        // Same vertex layout (44 B) and additive blending as the weather FX
+        // pipeline; group 0 is the shared single-uniform `fx_layout` (per-view
+        // `BulletFxUniform`: view_proj + reserved params). Depth-tested against
+        // the scene (occluded by geometry, no depth write), no culling.
+        let bullet_fx_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "bullet-fx-pipeline".to_string(),
+            layout: vec![fx_layout.clone()],
+            vertex: VertexState {
+                shader: bullet_fx_shader.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: BULLET_FX_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 12,
+                            format: VertexFormat::Float32x2,
+                        },
+                        VertexAttribute {
+                            location: 2,
+                            offset: 20,
+                            format: VertexFormat::Float32x4,
+                        },
+                        VertexAttribute {
+                            location: 3,
+                            offset: 36,
+                            format: VertexFormat::Float32x2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: bullet_fx_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: vec![ColorTargetState {
+                    format: scene_color_format,
+                    blend: BlendMode::Additive,
+                }],
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: false,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
 
         // World textures tile across level surfaces: repeat addressing, linear
         // filtering with linear mip blending and anisotropic filtering (clamped
@@ -2822,20 +3105,22 @@ impl Renderer {
             ],
         })?;
 
-        // --- rain streak resources (wave 20B) --------------------------------
-        // One reusable vertex buffer per view of RAIN_MAX_QUADS quads (4
-        // vertices, 36 bytes each) — allocated in the per-view loop below —
-        // a static index buffer (0,1,2, 2,1,3 per quad) and a procedural 8x32
-        // streak texture used until the app supplies `fx\fx_rain`.
-        let rain_vb_bytes = (RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize) as u64;
-        let rain_ib_bytes = (RAIN_MAX_QUADS * 6 * 4) as u64;
+        // --- rain streak resources (wave 20B, second layer wave 24) --------
+        // One reusable vertex buffer per view of `RAIN_BUFFER_QUADS` quads
+        // (3000 = 1.2x the single-layer maximum so the optional second far
+        // layer fits in the same buffer / one draw call), 4 vertices of 36
+        // bytes each — allocated in the per-view loop below — a static index
+        // buffer (0,1,2, 2,1,3 per quad) and a procedural 8x32 streak texture
+        // used until the app supplies `fx\fx_rain`.
+        let rain_vb_bytes = (RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize) as u64;
+        let rain_ib_bytes = (RAIN_BUFFER_QUADS * 6 * 4) as u64;
         let rain_ib = device.create_buffer(&BufferDesc::new(
             "rain-ib",
             rain_ib_bytes,
             BufferUsage::INDEX | BufferUsage::COPY_DST,
         ))?;
-        let mut rain_indices: Vec<u32> = Vec::with_capacity(RAIN_MAX_QUADS * 6);
-        for q in 0..RAIN_MAX_QUADS as u32 {
+        let mut rain_indices: Vec<u32> = Vec::with_capacity(RAIN_BUFFER_QUADS * 6);
+        for q in 0..RAIN_BUFFER_QUADS as u32 {
             let base = q * 4;
             rain_indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
         }
@@ -2938,7 +3223,7 @@ impl Renderer {
             for (oi, _) in object_models.iter().enumerate() {
                 let uniform = device.create_buffer(&BufferDesc::new(
                     &format!("view{vi}-obj{oi}-uniform"),
-                    128,
+                    144,
                     BufferUsage::UNIFORM | BufferUsage::COPY_DST,
                 ))?;
                 let bind_group = device.create_bind_group(&BindGroupDesc {
@@ -2950,7 +3235,7 @@ impl Renderer {
                             resource: BindingResource::UniformBuffer {
                                 buffer: uniform.clone(),
                                 offset: 0,
-                                size: 128,
+                                size: 144,
                             },
                         },
                         BindGroupEntry {
@@ -3320,6 +3605,50 @@ impl Renderer {
             staging_bytes: Vec::new(),
             view_quads: vec![0; views.len()],
         };
+        // --- bullet visual FX GPU state --------------------------------------
+        // One additive vertex buffer per view (quads built around that view's
+        // own camera), one 80-byte uniform per view, shared quad index buffer.
+        let bullet_fx_vb_bytes = (BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize) as u64;
+        let mut bullet_fx_vbs = Vec::with_capacity(views.len());
+        let mut bullet_fx_uniforms = Vec::with_capacity(views.len());
+        let mut bullet_fx_bind_groups = Vec::with_capacity(views.len());
+        for vi in 0..views.len() {
+            let vb = device.create_buffer(&BufferDesc::new(
+                &format!("bullet-fx-vb-{vi}"),
+                bullet_fx_vb_bytes,
+                BufferUsage::VERTEX | BufferUsage::COPY_DST,
+            ))?;
+            bullet_fx_vbs.push(vb);
+            let uniform = device.create_buffer(&BufferDesc::new(
+                &format!("bullet-fx-uniform-{vi}"),
+                BULLET_FX_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&uniform, 0, &[0u8; BULLET_FX_UNIFORM_BYTES as usize]);
+            let bg = device.create_bind_group(&BindGroupDesc {
+                label: format!("bullet-fx-bg-{vi}"),
+                layout: fx_layout.clone(),
+                entries: vec![BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: uniform.clone(),
+                        offset: 0,
+                        size: BULLET_FX_UNIFORM_BYTES,
+                    },
+                }],
+            })?;
+            bullet_fx_uniforms.push(uniform);
+            bullet_fx_bind_groups.push(bg);
+        }
+        let bullet_fx_gpu = BulletFxGpu {
+            vbs: bullet_fx_vbs,
+            ib: rain_ib.clone(),
+            uniforms: bullet_fx_uniforms,
+            bind_groups: bullet_fx_bind_groups,
+            staging: Vec::new(),
+            staging_bytes: Vec::new(),
+            view_quads: vec![0; views.len()],
+        };
         let rain_gpu = RainGpu {
             vbs: rain_vbs,
             ib: rain_ib,
@@ -3513,6 +3842,7 @@ impl Renderer {
             skin_pipeline,
             skin_batch_layout,
             skin_batch_storage_layout,
+            skin_alpha_layout,
             skin_batch_pipeline,
             world_sampler,
             world_lmap_sampler,
@@ -3547,6 +3877,8 @@ impl Renderer {
             shadow_world_alpha_pipeline,
             shadow_skin_pipeline,
             shadow_skin_batch_pipeline,
+            shadow_skin_alpha_pipeline,
+            shadow_skin_batch_alpha_pipeline,
             shadow_gpu,
             shadow_last: ShadowFrameStat::default(),
             sky_layout,
@@ -3584,6 +3916,8 @@ impl Renderer {
         rain_layout,
         rain: RainSettings::default(),
         rain_gpu,
+        weather_visual: WeatherVisualSettings::default(),
+        env_visual_dirty: false,
         fx_pipeline,
         fx_layout,
         fx_gpu,
@@ -3591,6 +3925,9 @@ impl Renderer {
         fx_flash: None,
         fx_flash_intensity: 0.0,
         fx_env_flashed: false,
+        bullet_fx: BulletFx::new(),
+        bullet_fx_pipeline,
+        bullet_fx_gpu,
         weather_cycle: None,
         anim_time: 0.0,
             frame_index: 0,
@@ -4323,7 +4660,7 @@ impl Renderer {
         for vi in 0..self.views.len() {
             let uniform = self.device.create_buffer(&BufferDesc::new(
                 &format!("view{vi}-skin-uniform"),
-                128,
+                144,
                 BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             ))?;
             let bind_group = self.device.create_bind_group(&BindGroupDesc {
@@ -4335,7 +4672,7 @@ impl Renderer {
                         resource: BindingResource::UniformBuffer {
                             buffer: uniform.clone(),
                             offset: 0,
-                            size: 128,
+                            size: 144,
                         },
                     },
                     BindGroupEntry {
@@ -4403,6 +4740,25 @@ impl Renderer {
             batch_view_bind_groups.push(bind_group);
         }
 
+        // --- alpha-tested shadow material group (group 2) ----------------
+        // The skinned mesh's base texture + repeat sampler under
+        // `skin_alpha_layout`; only bound by the cutout skinned shadow
+        // pipelines when `SkinnedMaterial::alpha_test` is set.
+        let alpha_bind_group = self.device.create_bind_group(&BindGroupDesc {
+            label: "skin-alpha-bg2".to_string(),
+            layout: self.skin_alpha_layout.clone(),
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Texture(tex.clone()),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(self.world_sampler.clone()),
+                },
+            ],
+        })?;
+
         let stats = SkinnedStats {
             vertices: vertex_count,
             indices: index_count,
@@ -4446,8 +4802,46 @@ impl Renderer {
             batch_instances_staging: Vec::new(),
             batch_palettes_staging: Vec::new(),
             palette_scratch: Vec::new(),
+            material: SkinnedMaterial::default(),
+            alpha_bind_group,
         });
         Ok(stats)
+    }
+
+    /// Sets the material flags of the skinned mesh uploaded by
+    /// [`Renderer::set_skinned_mesh`] (see [`SkinnedMaterial`]).
+    ///
+    /// `alpha_test = true` routes the skinned shadow casters (both the
+    /// per-instance and the batched path) to the cutout shadow pipelines
+    /// (`shadow_alpha_skinned*.wgsl`), which sample the skinned mesh's albedo
+    /// texture in the shadow fragment stage and discard below alpha 0.5, so
+    /// skinned materials with alpha holes cast cutout shadows instead of
+    /// solid blobs. The default (`SkinnedMaterial::default()`, also restored
+    /// by every [`Renderer::set_skinned_mesh`] upload) keeps the depth-only
+    /// shadow pipelines: no fragment stage, no extra texture fetch, the frame
+    /// stays bit-identical. The scene colour pass is not affected.
+    ///
+    /// Errors when no skinned mesh has been uploaded yet.
+    pub fn set_skinned_material(&mut self, material: SkinnedMaterial) -> Result<(), RhiError> {
+        let Some(skinned) = self.skinned.as_mut() else {
+            return Err(RhiError::Backend(
+                "set_skinned_material: no skinned mesh uploaded".to_string(),
+            ));
+        };
+        if skinned.material != material {
+            log::info!(
+                "renderer: skinned material alpha_test = {}",
+                material.alpha_test
+            );
+        }
+        skinned.material = material;
+        Ok(())
+    }
+
+    /// Material flags currently applied to the skinned mesh (`None` when no
+    /// skinned mesh is uploaded).
+    pub fn skinned_material(&self) -> Option<SkinnedMaterial> {
+        self.skinned.as_ref().map(|s| s.material)
     }
 
     /// Uploads the per-instance data of the skinned mesh set by
@@ -4721,8 +5115,7 @@ impl Renderer {
     /// in the two reserved padding slots of the same uniform and are kept.
     pub fn set_environment(&mut self, env: Environment) {
         self.environment = env;
-        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
-        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        self.write_env_uniform(&self.environment);
     }
 
     /// Environment currently applied to the scene shaders.
@@ -4841,8 +5234,7 @@ impl Renderer {
     pub fn set_tonemap(&mut self, settings: TonemapSettings) {
         let _z = gwe_profiler::zone!("render/set_tonemap");
         self.tonemap = settings.sanitized();
-        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
-        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        self.write_env_uniform(&self.environment);
         // HDR Composite tone mapping quads carry their own `{ rect, tonemap }`
         // uniform: rewrite the exposure / mode slots (the rect stays).
         if !self.tonemap_quads.is_empty() {
@@ -5525,6 +5917,29 @@ impl Renderer {
         self.rain_gpu.quads
     }
 
+    /// Applies the weather visual v2 settings (plan 38 §2): height fog, wet
+    /// surfaces, the second rain layer and wind gusts. Values are clamped by
+    /// [`WeatherVisualSettings::sanitized`]; the default is fully disabled
+    /// (the frame stays bit-identical to a renderer without the system).
+    pub fn set_weather_visual(&mut self, settings: WeatherVisualSettings) {
+        self.weather_visual = settings.sanitized();
+        self.env_visual_dirty = true;
+    }
+
+    /// Weather visual v2 settings currently applied (sanitized).
+    pub fn weather_visual(&self) -> WeatherVisualSettings {
+        self.weather_visual
+    }
+
+    /// Writes the shared environment uniform (`EnvironmentUniform`, 144
+    /// bytes): the historical lighting/fog prefix plus the weather visual v2
+    /// tail (wetness/time + height fog). Stack scratch only (no allocation).
+    fn write_env_uniform(&self, env: &Environment) {
+        let packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        let mut scratch = [0u8; ENV_UNIFORM_BYTES as usize];
+        write_uniform_f32(&*self.device, &self.env_buffer, &packed, &mut scratch);
+    }
+
     /// Sets the animation clock in seconds (`set_time`): cloud scroll, water
     /// scroll and the rain fall phase. `0.0` (the default) keeps everything
     /// static, so frames without a clock stay reproducible.
@@ -5563,6 +5978,71 @@ impl Renderer {
     /// maximum over the views; `0` = no FX draw call).
     pub fn fx_quads(&self) -> u32 {
         self.fx_gpu.view_quads.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Applies the bullet visual FX settings (`bullet_fx.rs`): master switch,
+    /// width / lifetime / size scales and per-pool caps (sanitized). The
+    /// default settings with empty pools build nothing and record no draw
+    /// call — a frame stays bit-identical to one without the system.
+    pub fn set_bullet_fx_settings(&mut self, settings: BulletFxSettings) {
+        self.bullet_fx.set_settings(settings);
+    }
+
+    /// Bullet visual FX settings currently applied (sanitized).
+    pub fn bullet_fx_settings(&self) -> BulletFxSettings {
+        self.bullet_fx.settings()
+    }
+
+    /// Spawns one tracer (start -> end segment, speed, width, lifetime,
+    /// colour, optional trail / max range). Returns `false` when the input is
+    /// rejected (non-finite position, invalid life, degenerate segment,
+    /// disabled settings or zero cap). Full pool drops the oldest tracer.
+    /// Traces are visible once the head moved past the muzzle (advance with
+    /// [`Renderer::advance_bullet_fx`]) and expire at `age >= life`.
+    pub fn push_tracer(&mut self, tracer: Tracer) -> bool {
+        self.bullet_fx.push_tracer(tracer)
+    }
+
+    /// Spawns one muzzle flash billboard (position, barrel direction, size,
+    /// lifetime, colour). Returns `false` when rejected (non-finite position,
+    /// invalid life, disabled settings or zero cap).
+    pub fn push_muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+        self.bullet_fx.push_muzzle_flash(flash)
+    }
+
+    /// Spawns one bullet impact billboard (hit position, surface normal,
+    /// surface tint, dust / sparks variant). Returns `false` when rejected.
+    pub fn push_bullet_impact(&mut self, impact: ImpactFx) -> bool {
+        self.bullet_fx.push_impact(impact)
+    }
+
+    /// Advances the bullet FX ages by `dt` seconds and expires the finished
+    /// items (`age >= life`). Non-finite / non-positive `dt` is ignored. Call
+    /// once per frame with the simulation step before [`Renderer::frame`].
+    pub fn advance_bullet_fx(&mut self, dt: f32) {
+        self.bullet_fx.advance(dt);
+    }
+
+    /// Drops every live tracer / muzzle flash / impact and resets the
+    /// deterministic seed counter (pool capacities are kept).
+    pub fn clear_bullet_fx(&mut self) {
+        self.bullet_fx.clear();
+    }
+
+    /// `(tracers, flashes, impacts)` live item counts of the bullet FX pools.
+    pub fn bullet_fx_counts(&self) -> (usize, usize, usize) {
+        self.bullet_fx.counts()
+    }
+
+    /// Bullet FX quads built for the last prepared frame (maximum over the
+    /// views; `0` = no draw call).
+    pub fn bullet_fx_quads(&self) -> u32 {
+        self.bullet_fx_gpu
+            .view_quads
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
     }
 
     /// Installs the hourly weather cycle (`--weather-cycle <seconds per game
@@ -5629,8 +6109,7 @@ impl Renderer {
         self.environment = env;
         // Keep the shared environment uniform in sync with the sampled hour
         // (the flash write in `prepare_weather_fx` builds on this value).
-        let packed = pack_environment_with_tonemap(&self.environment, &self.tonemap);
-        self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+        self.write_env_uniform(&self.environment);
         self.water_intensity = w.water_intensity;
         // Weather-derived FX keys follow the sampled hour (bolt period /
         // duration, flare section, far plane); the FX mode and the enable
@@ -5712,6 +6191,15 @@ impl Renderer {
         if self.weather_cycle.is_some() {
             self.apply_weather_cycle();
         }
+        // Weather visual v2 (plan 38 §2): the extended environment uniform
+        // (wetness + height fog) is rewritten while active (wet surface
+        // ripples follow the animation clock) or after `set_weather_visual`
+        // changed the settings. Default settings write nothing here.
+        if self.weather_visual.affects_env() || self.env_visual_dirty {
+            let env = self.environment;
+            self.write_env_uniform(&env);
+            self.env_visual_dirty = false;
+        }
         if self.water_enabled {
             let packed = self.water_uniform_floats();
             let device = self.device.clone();
@@ -5719,12 +6207,16 @@ impl Renderer {
             let mut scratch = [0u8; WATER_UNIFORM_BYTES as usize];
             write_uniform_f32(&*device, &self.water_uniform, &packed, &mut scratch);
         }
-        let quads = if self.rain.enabled {
+        let base_quads = if self.rain.enabled {
             rain_quad_count(self.rain.density)
         } else {
             0
         };
-        let max_bytes = RAIN_MAX_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
+        // Optional second (far veil) rain layer: the legacy single layer keeps
+        // its exact quad count; two layers add quads (near + far <= buffer cap).
+        let (near, far) = rain_layer_quads(base_quads, self.weather_visual.rain_layers);
+        let quads = near + far;
+        let max_bytes = RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         {
             let rg = &mut self.rain_gpu;
@@ -5732,15 +6224,23 @@ impl Renderer {
             if quads > 0 {
                 // One streak cloud per view: every view builds its own vertices
                 // around its own camera (`encode_view` draws `vbs[view_index]`),
-                // so ScopeLens / RearView get rain inside their frustum. For the
-                // single Primary view this is the same cloud as before.
+                // so ScopeLens / RearView get rain inside their frustum. With
+                // the default settings this is byte-identical to the legacy
+                // single-layer buffer.
                 for vi in 0..view_count {
                     let cam = self
                         .views
                         .get(vi)
                         .map(|v| v.camera.position.to_array())
                         .unwrap_or([0.0, 0.0, 0.0]);
-                    build_rain_vertices(&mut rg.staging, quads, cam, self.anim_time, &self.rain);
+                    build_rain_vertices_visual(
+                        &mut rg.staging,
+                        base_quads,
+                        cam,
+                        self.anim_time,
+                        &self.rain,
+                        &self.weather_visual,
+                    );
                     rg.staging_bytes.clear();
                     rg.staging_bytes.reserve(rg.staging.len() * 4);
                     for v in &rg.staging {
@@ -5856,10 +6356,59 @@ impl Renderer {
                     env.sun_color[k] += f * tb.sun_color * 0.35 * BOLT_COLOR[k];
                 }
             }
-            let packed = pack_environment_with_tonemap(&env, &self.tonemap);
-            self.device.write_buffer(&self.env_buffer, 0, &f32_bytes(&packed));
+            self.write_env_uniform(&env);
         }
         self.fx_env_flashed = flashed;
+    }
+
+    /// Builds and uploads this frame's bullet visual FX for every view:
+    /// camera-facing tracer ribbons, muzzle flash stars and impact billboards
+    /// from the live CPU pools (`bullet_fx`), one additive vertex buffer +
+    /// `BulletFxUniform` per view. Empty pools / disabled settings clear the
+    /// per-view quad counts and upload nothing (`0` draw calls, frame
+    /// bit-identical). Reuses the staging buffers: no per-frame allocation
+    /// after warm-up.
+    fn prepare_bullet_fx(&mut self) {
+        let view_count = self.views.len().min(self.bullet_fx_gpu.vbs.len());
+        let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
+        for q in self.bullet_fx_gpu.view_quads.iter_mut() {
+            *q = 0;
+        }
+        if !active {
+            return;
+        }
+        let mut staging = std::mem::take(&mut self.bullet_fx_gpu.staging);
+        let mut bytes = std::mem::take(&mut self.bullet_fx_gpu.staging_bytes);
+        let max_bytes = BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_STRIDE as usize;
+        for vi in 0..view_count {
+            let view = &self.views[vi];
+            let cam_pos = view.camera.position.to_array();
+            let quads = self.bullet_fx.build_vertices(&mut staging, cam_pos);
+            self.bullet_fx_gpu.view_quads[vi] = quads;
+            if quads == 0 {
+                continue;
+            }
+            bytes.clear();
+            bytes.reserve(staging.len() * 4);
+            for v in &staging {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let len = bytes.len().min(max_bytes);
+            self.device
+                .write_buffer(&self.bullet_fx_gpu.vbs[vi], 0, &bytes[..len]);
+            // Per-view `BulletFxUniform`: view_proj of this view's camera.
+            let (vw, vh) = view.render_size(self.primary_size);
+            let aspect = vw as f32 / vh.max(1) as f32;
+            let vp = view.camera.view_proj(aspect).to_cols_array();
+            let mut data = [0u8; BULLET_FX_UNIFORM_BYTES as usize];
+            for i in 0..16 {
+                data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+            }
+            self.device
+                .write_buffer(&self.bullet_fx_gpu.uniforms[vi], 0, &data);
+        }
+        self.bullet_fx_gpu.staging = staging;
+        self.bullet_fx_gpu.staging_bytes = bytes;
     }
     /// Enables or disables the deferred-lite pipeline (`--deferred`).
     ///
@@ -6788,6 +7337,7 @@ impl Renderer {
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
         self.prepare_frame_weather();
+        self.prepare_bullet_fx();
         self.prepare_cutaway();
         // `high` water: rebuild its bind groups (mode / deferred / sky
         // changes) before any view is encoded; no-op on steady frames.
@@ -7652,12 +8202,18 @@ impl Renderer {
 
         // Upload per-object uniforms for this view (this view's own buffers).
         let vp = view_proj.to_cols_array();
+        let cam_pos = self.views[view_index].camera.position.to_array();
         for (oi, model) in self.object_models.iter().enumerate() {
             let m = model.to_cols_array();
-            let mut data = [0u8; 128];
+            let mut data = [0u8; 144];
             for i in 0..16 {
                 data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
                 data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&m[i].to_le_bytes());
+            }
+            // Camera position for height fog (`scene.wgsl` ObjectUniform
+            // `cam_pos` at byte 128).
+            for k in 0..3 {
+                data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam_pos[k].to_le_bytes());
             }
             self.device
                 .write_buffer(&self.view_objects[view_index][oi].uniform, 0, &data);
@@ -7693,11 +8249,16 @@ impl Renderer {
         // the per-instance group 1 uniform).
         if let Some(skin) = &self.skinned {
             if let Some(uniform) = skin.view_uniforms.get(view_index) {
-                let mut data = [0u8; 128];
+                let mut data = [0u8; 144];
                 let id = Mat4::IDENTITY.to_cols_array();
                 for i in 0..16 {
                     data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
                     data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
+                }
+                // Camera position for height fog (`skinned.wgsl`
+                // `SceneUniform.cam_pos` at byte 128).
+                for k in 0..3 {
+                    data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam_pos[k].to_le_bytes());
                 }
                 self.device.write_buffer(uniform, 0, &data);
             }
@@ -7707,6 +8268,11 @@ impl Renderer {
                     data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
                 }
                 data[64..68].copy_from_slice(&skin.bones.to_le_bytes());
+                // Camera position for height fog (`skinned_batch.wgsl`
+                // `BatchSceneUniform.cam_pos` at byte 80).
+                for k in 0..3 {
+                    data[80 + k * 4..80 + k * 4 + 4].copy_from_slice(&cam_pos[k].to_le_bytes());
+                }
                 self.device.write_buffer(uniform, 0, &data);
             }
         }
@@ -7789,6 +8355,18 @@ impl Renderer {
         }
         if self.fx_gpu.view_quads.get(view_index).copied().unwrap_or(0) > 0 {
             // Weather effects (bolt / flares): one additive indexed draw call.
+            n = n.saturating_add(1);
+        }
+        if self
+            .bullet_fx_gpu
+            .view_quads
+            .get(view_index)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            // Bullet visual FX (tracers, muzzle flashes, impacts): one
+            // additive indexed draw call in the Scene / Transparent pass.
             n = n.saturating_add(1);
         }
         if self.deferred {
@@ -8348,6 +8926,9 @@ impl Renderer {
         // lightning bolt / flares blend additively on top.
         self.record_rain(pe, view_index);
         self.record_weather_fx(pe, view_index);
+        // Bullet visual FX (tracers, muzzle flashes, impacts) last, additive
+        // over the finished scene, depth-tested (no depth write).
+        self.record_bullet_fx(pe, view_index);
     }
 
     /// Records the deferred-lite GBuffer pass (`deffer`) of `view_index`:
@@ -8497,9 +9078,10 @@ impl Renderer {
             .record(pe, view_index, self.shadow_gpu.sample_bind_groups.get(view_index));
         self.record_world_pass(pe, view_index, true);
         // Rain streaks + weather effects over the lit HDR target (after sky,
-        // before Composite).
+        // before Composite); bullet FX blend additively on top of both.
         self.record_rain(pe, view_index);
         self.record_weather_fx(pe, view_index);
+        self.record_bullet_fx(pe, view_index);
     }
 
     /// Records the full-screen linear depth copy pass of the `high` water:
@@ -8620,9 +9202,39 @@ impl Renderer {
         pe.set_index_buffer(&self.fx_gpu.ib, IndexFormat::Uint32, 0);
         pe.draw_indexed(0..quads * 6, 0, 0..1);
     }
+    /// Draws the frame's bullet visual FX quads of this view (tracer ribbons,
+    /// muzzle flash stars, impact billboards): one additive indexed draw call
+    /// from the per-view vertex buffer (`bullet_fx.wgsl`). A view that built
+    /// no quads (`0`) records nothing.
+    fn record_bullet_fx(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
+        let quads = self
+            .bullet_fx_gpu
+            .view_quads
+            .get(view_index)
+            .copied()
+            .unwrap_or(0);
+        if quads == 0 {
+            return;
+        }
+        let (Some(bg), Some(vb)) = (
+            self.bullet_fx_gpu.bind_groups.get(view_index),
+            self.bullet_fx_gpu.vbs.get(view_index),
+        ) else {
+            return;
+        };
+        pe.set_pipeline(&self.bullet_fx_pipeline);
+        pe.set_bind_group(0, bg, &[]);
+        pe.set_vertex_buffer(0, vb, 0);
+        pe.set_index_buffer(&self.bullet_fx_gpu.ib, IndexFormat::Uint32, 0);
+        pe.draw_indexed(0..quads * 6, 0, 0..1);
+    }
     /// Records one depth-only shadow pass of `cascade` for `view_index`: the
     /// test-scene cubes, the world mesh ranges visible in this view, skinned
-    /// instances and the batched skinned mesh. No fragment stage, no color.
+    /// instances and the batched skinned mesh. World opaque/alpha-test and
+    /// opaque skinned casters have no fragment stage; world AlphaTest and
+    /// skinned alpha-test casters (`SkinnedMaterial::alpha_test`) sample their
+    /// base texture and discard cut-out texels. No color target.
+    /// Shadow-caster classification of a world material blend mode:
     /// Shadow-caster classification of a world material blend mode:
     /// `Some(true)` = alpha-tested caster (`WorldBlendMode::AlphaTest`,
     /// `shadow_world_alpha_pipeline`), `Some(false)` = plain opaque caster
@@ -8749,8 +9361,13 @@ impl Renderer {
                 }
             }
         }
-        // Skinned instances (group 1 = per-instance model + palette).
+        // Skinned casters: group 1 = per-instance model + palette (or the
+        // batch storage buffers). Opaque material (`alpha_test = false`, the
+        // default) stays on the depth-only pipelines; alpha-tested material
+        // routes to the cutout pipelines and binds the skinned albedo
+        // texture + sampler in group 2.
         if let Some(skin) = &self.skinned {
+            let alpha_test = skin.material.alpha_test;
             if !skin.instance_bind_groups.is_empty() {
                 if let Some(bg0) = self
                     .shadow_gpu
@@ -8758,10 +9375,18 @@ impl Renderer {
                     .get(view_index)
                     .and_then(|c| c.get(cascade))
                 {
-                    pe.set_pipeline(&self.shadow_skin_pipeline);
+                    let pipeline = if alpha_test {
+                        &self.shadow_skin_alpha_pipeline
+                    } else {
+                        &self.shadow_skin_pipeline
+                    };
+                    pe.set_pipeline(pipeline);
                     pe.set_vertex_buffer(0, &skin.vb, 0);
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
+                    if alpha_test {
+                        pe.set_bind_group(2, &skin.alpha_bind_group, &[]);
+                    }
                     for bg1 in &skin.instance_bind_groups {
                         pe.set_bind_group(1, bg1, &[]);
                         pe.draw_indexed(0..skin.index_count, 0, 0..1);
@@ -8776,11 +9401,19 @@ impl Renderer {
                         .and_then(|c| c.get(cascade)),
                     skin.batch_bind_group.as_ref(),
                 ) {
-                    pe.set_pipeline(&self.shadow_skin_batch_pipeline);
+                    let pipeline = if alpha_test {
+                        &self.shadow_skin_batch_alpha_pipeline
+                    } else {
+                        &self.shadow_skin_batch_pipeline
+                    };
+                    pe.set_pipeline(pipeline);
                     pe.set_vertex_buffer(0, &skin.vb, 0);
                     pe.set_index_buffer(&skin.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, bg0, &[]);
                     pe.set_bind_group(1, bg1, &[]);
+                    if alpha_test {
+                        pe.set_bind_group(2, &skin.alpha_bind_group, &[]);
+                    }
                     pe.draw_indexed(0..skin.index_count, 0, 0..skin.batch_instances_count);
                 }
             }
@@ -9755,6 +10388,197 @@ pub(crate) mod tests {
             with_batch, with_legacy,
             "batched and legacy skinned paths must produce the same image"
         );
+    }
+
+    /// Alpha-test material flag on the skinned mesh: absent before the mesh
+    /// upload, default `false` (depth-only casters) after every upload, and
+    /// settable/gettable through `set_skinned_material` / `skinned_material`.
+    #[test]
+    fn skinned_material_defaults_to_opaque_and_resets_on_mesh_upload() {
+        let _gpu = gpu_test_lock();
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        assert_eq!(r.skinned_material(), None);
+        assert!(
+            r.set_skinned_material(SkinnedMaterial::alpha_test()).is_err(),
+            "set_skinned_material without an uploaded mesh must report an error"
+        );
+        let (mesh, tex, _instances) = skinned_test_quad();
+        r.set_skinned_mesh(&mesh, &tex).expect("skinned mesh");
+        assert_eq!(
+            r.skinned_material(),
+            Some(SkinnedMaterial::default()),
+            "a freshly uploaded skinned mesh must default to opaque (depth-only)"
+        );
+        assert_eq!(r.skinned_material().unwrap().alpha_test, false);
+        r.set_skinned_material(SkinnedMaterial::alpha_test())
+            .expect("alpha-test material");
+        assert_eq!(r.skinned_material(), Some(SkinnedMaterial::alpha_test()));
+        // Re-uploading a mesh resets the flags (no stale cutout state).
+        r.set_skinned_mesh(&mesh, &tex).expect("re-upload");
+        assert_eq!(
+            r.skinned_material(),
+            Some(SkinnedMaterial::opaque()),
+            "a new mesh upload must reset the material flag"
+        );
+    }
+
+    /// Alpha-tested skinned casters (both the batched and the legacy
+    /// per-instance path) must cast cutout shadows: with `alpha_test = true`
+    /// the shadow fragment stage samples the skinned albedo texture and
+    /// discards below alpha 0.5. An opaque texture casts the same shadow as
+    /// the default depth-only path (pixel-for-pixel), an all-transparent
+    /// texture casts none (`alpha_test = false` still casts a solid blob).
+    /// The skinned colour pass is unchanged, so the quad itself stays visible
+    /// in every frame.
+    #[test]
+    fn alpha_test_skinned_casters_cast_cutout_shadows() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let empty = render_bytes(&mut r, &device, 4);
+        let stat_empty = r.shadow_frame_stat();
+
+        // Helper: count pixels significantly darker in `a` than in `b`.
+        fn count_darker(a: &[u8], b: &[u8]) -> u32 {
+            let mut n = 0u32;
+            for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                let la =
+                    0.2126 * pa[0] as f32 + 0.7152 * pa[1] as f32 + 0.0722 * pa[2] as f32;
+                let lb =
+                    0.2126 * pb[0] as f32 + 0.7152 * pb[1] as f32 + 0.0722 * pb[2] as f32;
+                if la + 4.0 < lb {
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        let (mesh, opaque_tex, instances) = skinned_test_quad();
+        let clear_tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 0].repeat(4));
+
+        // 1. Opaque texture, default material (`alpha_test = false`): the
+        //    depth-only skinned shadow pipeline casts the solid shadow.
+        r.set_skinned_mesh(&mesh, &opaque_tex).expect("skinned mesh");
+        r.set_skinned_batch(&instances).expect("batch");
+        let solid_opaque = render_bytes(&mut r, &device, 4);
+        let stat_solid = r.shadow_frame_stat();
+        assert!(
+            count_darker(&solid_opaque, &empty) > 30,
+            "the opaque skinned quad must cast a visible shadow"
+        );
+        assert!(
+            stat_solid.draw_calls > stat_empty.draw_calls
+                && stat_solid.triangles > stat_empty.triangles,
+            "the skinned caster must be submitted to the shadow pass"
+        );
+        assert_eq!(r.skinned_material(), Some(SkinnedMaterial::opaque()));
+
+        // 2. Opaque texture, `alpha_test = true`: routed to the cutout
+        //    pipeline, every texel passes the 0.5 cutoff -> identical image
+        //    and identical shadow counters (caster not skipped).
+        r.set_skinned_material(SkinnedMaterial::alpha_test())
+            .expect("alpha-test material");
+        let cutout_opaque = render_bytes(&mut r, &device, 4);
+        let stat_cutout_opaque = r.shadow_frame_stat();
+        assert_eq!(
+            cutout_opaque, solid_opaque,
+            "alpha-test with alpha = 1 must match the depth-only skinned caster pixel for pixel"
+        );
+        assert_eq!(
+            stat_cutout_opaque.draw_calls, stat_solid.draw_calls,
+            "routing to the alpha-test skinned pipeline must not change draw calls"
+        );
+        assert_eq!(
+            stat_cutout_opaque.triangles, stat_solid.triangles,
+            "routing to the alpha-test skinned pipeline must not change triangles"
+        );
+
+        // 3. All-transparent texture: flag off casts the solid blob, flag on
+        //    discards every shadow fragment (the colour pass still draws the
+        //    quad, so compare the two flag states against each other).
+        r.set_skinned_mesh(&mesh, &clear_tex)
+            .expect("transparent skinned mesh");
+        r.set_skinned_batch(&instances).expect("batch");
+        r.set_skinned_material(SkinnedMaterial::opaque())
+            .expect("opaque material");
+        let solid = render_bytes(&mut r, &device, 4);
+        let stat_blob = r.shadow_frame_stat();
+        r.set_skinned_material(SkinnedMaterial::alpha_test())
+            .expect("alpha-test material");
+        let cutout = render_bytes(&mut r, &device, 4);
+        let stat_cutout = r.shadow_frame_stat();
+        eprintln!(
+            "alpha-test skinned cutout (forward, 128x72): solid-vs-cutout {} px darker >4 LSB, \
+             solid-vs-empty {} px darker, shadow draws {} / tris {} (blob {} / {})",
+            count_darker(&solid, &cutout),
+            count_darker(&solid, &empty),
+            stat_cutout.draw_calls,
+            stat_cutout.triangles,
+            stat_blob.draw_calls,
+            stat_blob.triangles
+        );
+        assert!(
+            count_darker(&solid, &cutout) > 30,
+            "the all-transparent texture must remove the shadow when alpha_test is on \
+             (solid blob still cast when off)"
+        );
+        assert_eq!(
+            stat_cutout.draw_calls, stat_blob.draw_calls,
+            "cutout skinned casters are still submitted to the shadow pass"
+        );
+        assert_eq!(
+            stat_cutout.triangles, stat_blob.triangles,
+            "cutout skinned casters draw the same triangles (discard happens in FS)"
+        );
+
+        // 4. Legacy per-instance skinned path: same cutout behaviour and
+        //    pixel parity with the batched path.
+        r.set_skinned_batch(&[]).expect("clear batch");
+        r.set_skinned_instances(&instances).expect("instances");
+        r.set_skinned_material(SkinnedMaterial::alpha_test())
+            .expect("alpha-test material");
+        let cutout_legacy = render_bytes(&mut r, &device, 4);
+        assert_eq!(
+            cutout_legacy, cutout,
+            "legacy and batched alpha-test skinned shadow paths must match"
+        );
+        r.set_skinned_material(SkinnedMaterial::opaque())
+            .expect("opaque material");
+        let solid_legacy = render_bytes(&mut r, &device, 4);
+        assert_eq!(
+            solid_legacy, solid,
+            "legacy and batched depth-only skinned shadow paths must match"
+        );
+
+        // 5. Deferred-lite shares the same shadow pass: the cutout difference
+        //    between flag off/on must persist with `--deferred`.
+        r.set_skinned_instances(&[]).expect("clear instances");
+        r.set_skinned_batch(&instances).expect("batch");
+        r.set_deferred(true).expect("enable deferred");
+        r.set_skinned_material(SkinnedMaterial::opaque())
+            .expect("opaque material");
+        let solid_deferred = render_bytes(&mut r, &device, 4);
+        r.set_skinned_material(SkinnedMaterial::alpha_test())
+            .expect("alpha-test material");
+        let cutout_deferred = render_bytes(&mut r, &device, 4);
+        eprintln!(
+            "alpha-test skinned cutout (deferred, 128x72): solid-vs-cutout {} px darker >4 LSB",
+            count_darker(&solid_deferred, &cutout_deferred)
+        );
+        assert!(
+            count_darker(&solid_deferred, &cutout_deferred) > 30,
+            "deferred-lite shadow pass must also discard cut-out skinned fragments"
+        );
+        r.set_deferred(false).expect("disable deferred");
     }
 
     /// Per-cascade shadow caster ranges (`set_world_shadow_ranges`): the
@@ -10933,4 +11757,824 @@ pub(crate) mod tests {
         }
     }
 
+
+    // --- wave 24: weather visual v2 (plan 38 §2) --------------------------
+
+    fn wave24_fog() -> crate::weather_visual::HeightFogSettings {
+        crate::weather_visual::HeightFogSettings {
+            enabled: true,
+            density: 0.1,
+            falloff: 0.0,
+            base_height: 0.0,
+            top_height: 600.0,
+            color: [0.85, 0.85, 0.85],
+            sun_scatter_color: [1.0, 0.93, 0.78],
+            sun_scatter_intensity: 0.0,
+            anisotropy: 0.0,
+            far_plane: 30.0,
+        }
+    }
+
+    #[test]
+    fn wave24_weather_visual_defaults_are_bit_identical() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        let base = render_bytes(&mut r, &device, 2);
+        // Applying the default settings (and a non-zero clock) changes
+        // nothing: the extended env uniform tail is all zeros, rain is 1
+        // layer and gusts are off.
+        let d = WeatherVisualSettings::default();
+        r.set_weather_visual(d);
+        r.set_time(3.25);
+        assert_eq!(r.weather_visual(), d);
+        assert_eq!(render_bytes(&mut r, &device, 2), base, "default weather visual must be a no-op");
+        // Non-default fields with all features off stay bit-identical too.
+        r.set_time(0.0);
+        let off = WeatherVisualSettings {
+            fog: crate::weather_visual::HeightFogSettings {
+                enabled: false,
+                density: 0.7,
+                falloff: 2.0,
+                base_height: 1.0,
+                top_height: 20.0,
+                color: [1.0, 0.0, 0.0],
+                sun_scatter_color: [1.0, 1.0, 0.0],
+                sun_scatter_intensity: 2.0,
+                anisotropy: 0.9,
+                far_plane: 50.0,
+            },
+            wetness: 0.0,
+            rain_layers: 1,
+            rain_far_length_scale: 5.0,
+            rain_far_width_scale: 0.9,
+            rain_far_opacity: 0.8,
+            rain_far_speed_scale: 2.0,
+            wind_gust_factor: 0.0,
+            wind_gust_period: 2.0,
+        };
+        r.set_weather_visual(off);
+        assert_eq!(render_bytes(&mut r, &device, 2), base, "disabled fog/wet/gust must be a no-op");
+    }
+
+    #[test]
+    fn wave24_height_fog_changes_world_and_sky() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        let base = render_bytes(&mut r, &device, 2);
+        let base_lum = mean_lum(&base);
+        // Uniform height fog over the scene + sky (far plane 30 m).
+        let fog = wave24_fog();
+        r.set_weather_visual(WeatherVisualSettings { fog, ..WeatherVisualSettings::default() });
+        let fogged = render_bytes(&mut r, &device, 2);
+        let (mean, gt2, _gt4, _gt8) = image_diff(&base, &fogged);
+        eprintln!("wave24 fog (falloff 0): mean {mean:.3} LSB, >2: {gt2:.2}%");
+        assert!(mean > 3.0, "height fog must change world + sky pixels (mean {mean:.3})");
+        assert!(gt2 > 10.0, "expected many fogged pixels ({gt2:.2}%)");
+        let fogged_lum = mean_lum(&fogged);
+        assert!(
+            fogged_lum > base_lum,
+            "light fog colour must brighten the frame ({fogged_lum:.2} vs {base_lum:.2})"
+        );
+        // Exponential falloff thins the fog with camera height (~2.2 m).
+        let falloff = crate::weather_visual::HeightFogSettings { falloff: 0.5, ..fog };
+        r.set_weather_visual(WeatherVisualSettings { fog: falloff, ..WeatherVisualSettings::default() });
+        let thin = render_bytes(&mut r, &device, 2);
+        let (mean_thin, ..) = image_diff(&base, &thin);
+        let (mean_between, ..) = image_diff(&fogged, &thin);
+        eprintln!("wave24 fog falloff 0.5: mean {mean_thin:.3} LSB (vs {mean:.3}), between {mean_between:.3}");
+        assert!(mean_thin < mean, "falloff must reduce fog at camera height ({mean_thin:.3} < {mean:.3})");
+        assert!(mean_thin > 0.5, "falloff fog still visible ({mean_thin:.3})");
+        // Sun in-scattering adds brightness on top of the ambient fog colour.
+        let scatter = crate::weather_visual::HeightFogSettings {
+            sun_scatter_intensity: 2.0,
+            anisotropy: 0.6,
+            ..fog
+        };
+        r.set_weather_visual(WeatherVisualSettings { fog: scatter, ..WeatherVisualSettings::default() });
+        let sunny = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&fogged, &sunny) > 0, "sun scatter must change the fog");
+        // Disabling restores the exact baseline frame.
+        r.set_weather_visual(WeatherVisualSettings::default());
+        assert_eq!(render_bytes(&mut r, &device, 2), base, "disabling height fog restores the frame");
+
+        // Deferred-lite: height fog runs in `lighting.wgsl` (and `sky.wgsl`).
+        r.set_deferred(true).expect("deferred");
+        let def_base = render_bytes(&mut r, &device, 2);
+        r.set_weather_visual(WeatherVisualSettings { fog, ..WeatherVisualSettings::default() });
+        let def_fog = render_bytes(&mut r, &device, 2);
+        let (def_changed, ..) = image_diff(&def_base, &def_fog);
+        let (def_base_vs_base, ..) = image_diff(&base, &def_base);
+        eprintln!(
+            "wave24 deferred fog mean {def_changed:.3}; def_base vs base {def_base_vs_base:.3}; lum base {:.2} fogged {:.2} def_base {:.2} def_fog {:.2}",
+            mean_lum(&base),
+            mean_lum(&fogged),
+            mean_lum(&def_base),
+            mean_lum(&def_fog)
+        );
+        assert!(def_changed > 3.0, "deferred height fog must change the frame ({def_changed:.3})");
+        // Forward vs deferred parity with the same fog.
+        let (mean_par, gt2_par, gt4_par, gt8_par) = image_diff(&fogged, &def_fog);
+        eprintln!(
+            "wave24 fog forward/deferred parity: mean {mean_par:.3} LSB, >2: {gt2_par:.2}%, >4: {gt4_par:.2}%, >8: {gt8_par:.2}%"
+        );
+        assert!(mean_par < 2.5, "deferred fog must match forward (mean {mean_par:.3} LSB)");
+        assert!(gt8_par < 1.0, "at most 1% of pixels may differ by more than 8 LSB ({gt8_par:.3}%)");
+    }
+
+    #[test]
+    fn wave24_wet_surfaces_darken_and_match_deferred() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, mut batches) = test_world();
+        for b in &mut batches {
+            b.specular = 0.35;
+            b.gloss = 16.0;
+        }
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_time(1.5);
+        let dry = render_bytes(&mut r, &device, 2);
+        let dry_lum = mean_lum(&dry);
+        let wet = WeatherVisualSettings { wetness: 1.0, ..WeatherVisualSettings::default() };
+        r.set_weather_visual(wet);
+        let wet_img = render_bytes(&mut r, &device, 2);
+        let changed = changed_pixels(&dry, &wet_img);
+        let wet_lum = mean_lum(&wet_img);
+        eprintln!("wave24 wet: {changed} px changed, mean lum {dry_lum:.2} -> {wet_lum:.2}");
+        assert!(changed > 500, "wetness must change lit world pixels ({changed})");
+        assert!(wet_lum < dry_lum, "wet albedo darkening must lower mean luminance ({wet_lum:.2} vs {dry_lum:.2})");
+        // Half wetness sits between the dry and fully wet frames.
+        r.set_weather_visual(WeatherVisualSettings { wetness: 0.5, ..WeatherVisualSettings::default() });
+        let half = render_bytes(&mut r, &device, 2);
+        let (half_diff, ..) = image_diff(&dry, &half);
+        let (full_diff, ..) = image_diff(&dry, &wet_img);
+        assert!(half_diff > 0.1 && half_diff < full_diff, "half wetness lies between ({half_diff:.3} vs {full_diff:.3})");
+        // Ripple animates with the clock.
+        r.set_weather_visual(wet);
+        r.set_time(2.7);
+        let wet_later = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&wet_img, &wet_later) > 0, "wet ripple must animate with time");
+        r.set_time(1.5);
+        // Dry again: bit-identical to the baseline frame.
+        r.set_weather_visual(WeatherVisualSettings::default());
+        assert_eq!(render_bytes(&mut r, &device, 2), dry, "wetness 0 must restore the dry frame");
+
+        // Deferred-lite parity: the G-buffer carries the wet albedo / gloss /
+        // normal / specular weight and lighting reproduces the forward look.
+        r.set_deferred(true).expect("deferred");
+        r.set_weather_visual(WeatherVisualSettings::default());
+        let dry_def = render_bytes(&mut r, &device, 2);
+        r.set_weather_visual(wet);
+        let wet_def = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&dry_def, &wet_def) > 500, "deferred wet must change the frame");
+        let (mean_par, gt2_par, gt4_par, gt8_par) = image_diff(&wet_img, &wet_def);
+        eprintln!(
+            "wave24 wet forward/deferred parity: mean {mean_par:.3} LSB, >2: {gt2_par:.2}%, >4: {gt4_par:.2}%, >8: {gt8_par:.2}%"
+        );
+        assert!(mean_par < 2.5, "wet deferred must match forward (mean {mean_par:.3} LSB)");
+        assert!(gt8_par < 1.5, "at most 1.5% of pixels may differ by more than 8 LSB ({gt8_par:.3}%)");
+    }
+
+    #[test]
+    fn wave24_rain_two_layers_and_gusts_are_deterministic() {
+        let _gpu = gpu_test_lock();
+        let wet_rain = RainSettings {
+            enabled: true,
+            density: 0.85,
+            color: [1.0, 1.0, 1.0],
+            wind_velocity: 20.0,
+            wind_direction: 0.0,
+        };
+        let base_quads = rain_quad_count(wet_rain.density);
+        // 1 layer (default): baseline frame + legacy quad count.
+        let Some((dev1, mut r1)) = test_renderer() else {
+            return;
+        };
+        r1.set_rain(wet_rain);
+        r1.set_time(1.5);
+        let single = render_bytes(&mut r1, &dev1, 2);
+        assert_eq!(r1.rain_quads(), base_quads);
+        // Default settings keep the exact legacy rain buffer/frame.
+        r1.set_weather_visual(WeatherVisualSettings::default());
+        assert_eq!(render_bytes(&mut r1, &dev1, 2), single);
+
+        let two = WeatherVisualSettings {
+            rain_layers: 2,
+            ..WeatherVisualSettings::default()
+        };
+        let (n, f) = rain_layer_quads(base_quads, 2);
+        // 2 layers: more quads, deterministic per time, changed frame.
+        let Some((dev2, mut r2)) = test_renderer() else {
+            return;
+        };
+        r2.set_rain(wet_rain);
+        r2.set_time(1.5);
+        r2.set_weather_visual(two);
+        let layered = render_bytes(&mut r2, &dev2, 2);
+        assert_eq!(r2.rain_quads(), n + f);
+        assert!(r2.rain_quads() > base_quads, "two layers add quads");
+        assert!(
+            changed_pixels(&single, &layered) > 500,
+            "second rain layer must change the frame"
+        );
+        let Some((dev3, mut r3)) = test_renderer() else {
+            return;
+        };
+        r3.set_rain(wet_rain);
+        r3.set_time(1.5);
+        r3.set_weather_visual(two);
+        assert_eq!(
+            render_bytes(&mut r3, &dev3, 2),
+            layered,
+            "two-layer rain must be deterministic at a fixed time"
+        );
+        // Back to 1 layer on the same renderer restores the single-layer frame.
+        r2.set_weather_visual(WeatherVisualSettings::default());
+        assert_eq!(render_bytes(&mut r2, &dev2, 2), single, "1 layer restores the baseline rain frame");
+
+        // Wind gusts modulate the streaks deterministically (peak at t=1 s
+        // for a 4 s period; one layer keeps the legacy quad count).
+        let gusty = WeatherVisualSettings {
+            wind_gust_factor: 0.8,
+            wind_gust_period: 4.0,
+            ..WeatherVisualSettings::default()
+        };
+        let Some((dev4, mut r4)) = test_renderer() else {
+            return;
+        };
+        r4.set_rain(wet_rain);
+        r4.set_time(1.5);
+        r4.set_weather_visual(gusty);
+        let gust_frame = render_bytes(&mut r4, &dev4, 2);
+        assert_eq!(r4.rain_quads(), base_quads, "gusts do not change the quad count");
+        assert!(changed_pixels(&single, &gust_frame) > 100, "gusts must change the rain frame");
+        let Some((dev5, mut r5)) = test_renderer() else {
+            return;
+        };
+        r5.set_rain(wet_rain);
+        r5.set_time(1.5);
+        r5.set_weather_visual(gusty);
+        assert_eq!(render_bytes(&mut r5, &dev5, 2), gust_frame, "gusts deterministic at fixed time");
+
+        // Deferred: the Transparent pass draws both layers in one call.
+        let Some((dev_d, mut rd)) = test_renderer() else {
+            return;
+        };
+        rd.set_deferred(true).expect("deferred");
+        rd.set_rain(wet_rain);
+        rd.set_time(1.5);
+        let def_single = render_bytes(&mut rd, &dev_d, 2);
+        rd.set_weather_visual(two);
+        let def_two = render_bytes(&mut rd, &dev_d, 2);
+        assert!(
+            changed_pixels(&def_single, &def_two) > 100,
+            "second rain layer must draw in the deferred Transparent pass"
+        );
+        assert_eq!(rd.rain_quads(), n + f);
+        // Buffer capacity covers the two-layer total.
+        assert!(r2.rain_gpu.vbs.len() == r2.views().len());
+    }
+
+    // --- bullet visual FX render core (tracers, muzzle flashes, impacts) ---
+
+    /// Reads the colour target of view `vi` after `frames` frames.
+    fn read_view_bytes(
+        r: &mut Renderer,
+        device: &Arc<dyn Device>,
+        vi: usize,
+        frames: u32,
+    ) -> Vec<u8> {
+        for _ in 0..frames {
+            r.frame(None).expect("frame");
+            device.poll(false);
+        }
+        device.poll(true);
+        let td = device
+            .read_texture(r.view_targets[vi].texture.texture())
+            .expect("read view target");
+        let data = match td.format {
+            gwe_rhi::Format::Rgba16Float => {
+                let (vw, vh) = (r.view_targets[vi].width, r.view_targets[vi].height);
+                decode_f16_rgba_to_u8(&td.data, vw, vh)
+            }
+            _ => td.data,
+        };
+        assert!(!data.is_empty(), "empty readback of view {vi}");
+        data
+    }
+
+    /// Decodes raw `Rgba16Float` texels (`w x h`, 8 bytes per pixel) into
+    /// RGBA8 (`0..=255`, clamped) so tests can compare pixels uniformly.
+    fn decode_f16_rgba_to_u8(data: &[u8], w: u32, h: u32) -> Vec<u8> {
+        fn half_to_f32(bits: u16) -> f32 {
+            let sign = (bits >> 15) as u32;
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let frac = (bits & 0x3FF) as u32;
+            let v = if exp == 0 {
+                if frac == 0 {
+                    0.0
+                } else {
+                    (frac as f32 / 1024.0) * 2f32.powi(-14)
+                }
+            } else if exp == 31 {
+                if frac == 0 {
+                    f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            } else {
+                (1.0 + frac as f32 / 1024.0) * 2f32.powi(exp - 15)
+            };
+            if sign == 1 {
+                -v
+            } else {
+                v
+            }
+        }
+        let px = (w * h) as usize;
+        let mut out = vec![0u8; px * 4];
+        for i in 0..px {
+            for c in 0..4 {
+                let off = i * 8 + c * 2;
+                if off + 1 >= data.len() {
+                    continue;
+                }
+                let bits = u16::from_le_bytes([data[off], data[off + 1]]);
+                let v = half_to_f32(bits);
+                out[i * 4 + c] = if v.is_finite() {
+                    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                } else {
+                    0
+                };
+            }
+        }
+        out
+    }
+
+    /// Renders `warm` frames and reads the Primary *scene* target
+    /// (`view_targets[0]`) — the image the scene / transparent passes draw
+    /// into. Unlike `primary_texture()` (the composited LDR output) the HDR
+    /// scene target is not overlaid by the secondary-view insets, so bullet
+    /// FX placed anywhere in the frame are visible in it. `Rgba16Float` HDR
+    /// texels are decoded to RGBA8; the legacy target is RGBA8 already.
+    fn render_scene_bytes(r: &mut Renderer, device: &Arc<dyn Device>, warm: u32) -> Vec<u8> {
+        for _ in 0..warm {
+            r.frame(None).expect("frame");
+            device.poll(false);
+        }
+        device.poll(true);
+        let (w, h) = r.primary_size();
+        let td = device
+            .read_texture(r.view_targets[0].texture.texture())
+            .expect("read primary scene target");
+        match td.format {
+            gwe_rhi::Format::Rgba16Float => decode_f16_rgba_to_u8(&td.data, w, h),
+            _ => td.data,
+        }
+    }
+
+    /// World point `distance` metres from view `vi`'s camera along the ray
+    /// that projects to pixel `(px, py)` of a `w x h` view target.
+    fn world_at_pixel(
+        r: &Renderer,
+        vi: usize,
+        w: u32,
+        h: u32,
+        px: f32,
+        py: f32,
+        distance: f32,
+    ) -> [f32; 3] {
+        let cam = r.views()[vi].camera;
+        let vp = cam.view_proj(w as f32 / h.max(1) as f32);
+        let inv = vp.inverse();
+        let nx = 2.0 * px / w as f32 - 1.0;
+        let ny = 1.0 - 2.0 * py / h as f32;
+        let p = inv * glam::Vec4::new(nx, ny, 0.5, 1.0);
+        let p = glam::Vec3::new(p.x / p.w, p.y / p.w, p.z / p.w);
+        let dir = (p - cam.position).normalize();
+        (cam.position + dir * distance).to_array()
+    }
+
+    /// Bounding box `(min_x, min_y, max_x, max_y, count)` of pixels that differ
+    /// between two frames (any channel) plus the mean absolute diff.
+    fn changed_bbox(a: &[u8], b: &[u8], w: u32) -> (usize, usize, usize, usize, usize, f64) {
+        assert_eq!(a.len(), b.len());
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (usize::MAX, usize::MAX, 0usize, 0usize, 0usize);
+        let mut sum = 0.0f64;
+        for (i, (pa, pb)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+            let mut diff = 0i32;
+            for c in 0..3 {
+                diff += (pa[c] as i32 - pb[c] as i32).abs();
+            }
+            sum += diff as f64;
+            if pa != pb {
+                let (x, y) = (i % w as usize, i / w as usize);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                n += 1;
+            }
+        }
+        let mean = sum / ((a.len() / 4).max(1) * 3) as f64;
+        if n == 0 {
+            (0, 0, 0, 0, 0, mean)
+        } else {
+            (x0, y0, x1, y1, n, mean)
+        }
+    }
+
+    #[test]
+    fn bullet_fx_defaults_and_empty_pools_keep_the_frame_identical() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base = render_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(r.bullet_fx_quads(), 0, "no bullet FX by default");
+        assert_eq!(
+            r.bullet_fx_gpu.vbs.len(),
+            r.views().len(),
+            "one bullet FX VB per view"
+        );
+        assert_eq!(r.bullet_fx_gpu.uniforms.len(), r.views().len());
+        assert_eq!(r.bullet_fx_gpu.view_quads.iter().sum::<u32>(), 0);
+        // Explicit default settings (and a non-zero clock) change nothing.
+        r.set_bullet_fx_settings(BulletFxSettings::default());
+        r.set_time(3.25);
+        assert_eq!(r.bullet_fx_settings(), BulletFxSettings::default());
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "default bullet FX settings must be a no-op"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws, "no extra draw calls");
+        // Pushed then cleared pools are a no-op again.
+        assert!(r.push_tracer(Tracer::new([3.6, 2.5, 0.0], [2.2, 2.5, 0.0])));
+        assert!(r.push_muzzle_flash(MuzzleFlash::new([3.0, 2.6, 0.0], [-1.0, 0.0, 0.0])));
+        assert!(r.push_bullet_impact(ImpactFx::new([2.6, 2.2, 0.3], [-1.0, 0.0, 0.0], [0.9, 0.8, 0.65])));
+        assert_eq!(r.bullet_fx_counts(), (1, 1, 1));
+        r.clear_bullet_fx();
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(render_bytes(&mut r, &device, 2), base);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        // Disabled settings with live items also draw nothing.
+        assert!(r.push_tracer(Tracer::new([3.6, 2.5, 0.0], [2.2, 2.5, 0.0])));
+        r.advance_bullet_fx(0.02);
+        r.set_bullet_fx_settings(BulletFxSettings {
+            enabled: false,
+            ..BulletFxSettings::default()
+        });
+        assert_eq!(
+            render_bytes(&mut r, &device, 2),
+            base,
+            "disabled bullet FX must not draw even with live items"
+        );
+        assert_eq!(r.bullet_fx_quads(), 0);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        r.set_bullet_fx_settings(BulletFxSettings::default());
+        r.clear_bullet_fx();
+    }
+
+    #[test]
+    fn bullet_fx_tracer_draws_along_the_line_and_clears_to_baseline() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (w, h) = r.primary_size();
+        // The Primary *scene* target (before the composite overlays the
+        // secondary-view insets) shows the whole 128x72 frame.
+        let base = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        // Horizontal segment across the Primary view: x = 2.8, y = 2.6,
+        // z from -0.7 to +0.7 (perpendicular to the camera at (7, 2.2, 0)).
+        let start = [2.8f32, 2.6, -0.7];
+        let end = [2.8f32, 2.6, 0.7];
+        let mut t = Tracer::new(start, end);
+        t.speed = 200.0;
+        t.width = 0.14;
+        t.life = 0.08;
+        assert!(r.push_tracer(t));
+        assert_eq!(r.bullet_fx_counts(), (1, 0, 0));
+        r.advance_bullet_fx(0.02); // travel 4 m -> full 1.4 m path visible
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let (x0, y0, x1, y1, changed, mean) = changed_bbox(&base, &on, w);
+        // Project the segment endpoints into the 128x72 Primary image and
+        // check the changed pixels lie on / around that line.
+        let view = &r.views()[0];
+        let vp = view.camera.view_proj(w as f32 / h as f32);
+        let project = |p: [f32; 3]| -> (f32, f32) {
+            let c = vp * glam::Vec4::new(p[0], p[1], p[2], 1.0);
+            let nx = c.x / c.w;
+            let ny = c.y / c.w;
+            ((nx * 0.5 + 0.5) * w as f32, (0.5 - ny * 0.5) * h as f32)
+        };
+        let pa = project(start);
+        let pb = project(end);
+        eprintln!(
+            "bullet tracer: {changed} px changed, bbox ({x0},{y0})..({x1},{y1}), mean {mean:.3} LSB, projected line ({:.1},{:.1})..({:.1},{:.1})",
+            pa.0, pa.1, pb.0, pb.1
+        );
+        assert!(changed > 0, "tracer must change pixels along the line");
+        let bx0 = x0 as f32 >= pa.0.min(pb.0) - 4.0 && x1 as f32 <= pa.0.max(pb.0) + 4.0;
+        let by0 = y0 as f32 >= pa.1.min(pb.1) - 5.0 && y1 as f32 <= pa.1.max(pb.1) + 5.0;
+        assert!(
+            bx0 && by0,
+            "changed pixels ({x0},{y0})..({x1},{y1}) must follow the projected tracer line ({:.1},{:.1})..({:.1},{:.1})",
+            pa.0, pa.1, pb.0, pb.1
+        );
+        // One extra additive draw call per active view (3 views on even frames).
+        assert_eq!(r.bullet_fx_gpu.view_quads, vec![1, 1, 1]);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        let on_draws = even_frame_draws(&mut r);
+        eprintln!(
+            "bullet tracer draw calls: baseline {base_draws}, with FX {on_draws} (+{})",
+            on_draws - base_draws
+        );
+        assert_eq!(
+            on_draws,
+            base_draws + 3,
+            "one bullet FX draw call per rendered view"
+        );
+        // Advancing past the lifetime expires the item and restores the
+        // baseline frame bit-for-bit (0 diff).
+        r.advance_bullet_fx(0.2);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        let after = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(after, base, "expired tracer must return to the baseline frame");
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        // Clear drops live items mid-flight as well.
+        assert!(r.push_tracer(t));
+        r.advance_bullet_fx(0.02);
+        let on2 = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&base, &on2) > 0);
+        r.clear_bullet_fx();
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        assert_eq!(r.bullet_fx_quads(), 0);
+    }
+
+    #[test]
+    fn bullet_fx_tracer_is_occluded_by_scene_depth() {
+        let _gpu = gpu_test_lock();
+        // Hidden tracer behind the central pillar: from the Primary camera at
+        // (7, 2.2, 0) the segment (-3, 1.2, -0.6)..(-3, 1.2, 0.6) passes
+        // through the pillar (spans x/z +-0.6, y 0..3).
+        {
+            let Some((device, mut r)) = test_renderer() else {
+                return;
+            };
+            let (w, _h) = r.primary_size();
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut t = Tracer::new([-3.0, 1.2, -0.6], [-3.0, 1.2, 0.6]);
+            t.speed = 350.0;
+            t.width = 0.3;
+            t.life = 0.2;
+            t.color = [1.0, 0.9, 0.6];
+            assert!(r.push_tracer(t));
+            r.advance_bullet_fx(0.01);
+            let on = render_scene_bytes(&mut r, &device, 2);
+            assert_eq!(
+                r.bullet_fx_gpu.view_quads,
+                vec![1, 1, 1],
+                "hidden tracer is still built"
+            );
+            let (_, _, _, _, changed, mean) = changed_bbox(&base, &on, w);
+            eprintln!(
+                "bullet tracer behind pillar: {changed} px changed, mean {mean:.4} LSB (must be 0)"
+            );
+            assert_eq!(
+                changed, 0,
+                "depth test must hide the occluded tracer segment"
+            );
+            assert_eq!(on, base);
+        }
+        // Control: the same kind of tracer in front of the geometry is visible,
+        // proving the depth test (not a missing draw) is what hides it.
+        {
+            let Some((device, mut r)) = test_renderer() else {
+                return;
+            };
+            let base = render_scene_bytes(&mut r, &device, 2);
+            let mut t = Tracer::new([2.8, 2.6, -0.7], [2.8, 2.6, 0.7]);
+            t.speed = 400.0;
+            t.width = 0.2;
+            t.life = 0.2;
+            t.color = [1.0, 0.9, 0.6];
+            assert!(r.push_tracer(t));
+            r.advance_bullet_fx(0.01);
+            let on = render_scene_bytes(&mut r, &device, 2);
+            let changed = changed_pixels(&base, &on);
+            eprintln!("bullet tracer in front of pillar: {changed} px changed");
+            assert!(
+                changed > 0,
+                "control tracer in front of the scene must be visible"
+            );
+        }
+    }
+
+    #[test]
+    fn bullet_fx_flash_and_impact_show_then_expire() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let w = r.primary_size().0;
+        let base = render_scene_bytes(&mut r, &device, 2);
+        // Muzzle flash: bright star billboard, fades fast.
+        let mut f = MuzzleFlash::new([3.0, 2.6, 0.0], [-1.0, 0.0, 0.0]);
+        f.size = 0.8;
+        f.life = 0.06;
+        assert!(r.push_muzzle_flash(f));
+        assert_eq!(r.bullet_fx_counts(), (0, 1, 0));
+        let flash_img = render_scene_bytes(&mut r, &device, 2);
+        assert_eq!(r.bullet_fx_quads(), 1);
+        let (fx0, fy0, fx1, fy1, flash_px, flash_mean) = changed_bbox(&base, &flash_img, w);
+        eprintln!("bullet muzzle flash: {flash_px} px changed, bbox ({fx0},{fy0})..({fx1},{fy1}), mean {flash_mean:.3} LSB");
+        assert!(flash_px > 20, "muzzle flash must be visible ({flash_px} px)");
+        r.advance_bullet_fx(0.1);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(
+            render_scene_bytes(&mut r, &device, 2),
+            base,
+            "expired muzzle flash restores the baseline"
+        );
+        // Impact dust puff.
+        let mut d = ImpactFx::new([2.6, 2.2, 0.3], [-1.0, 0.0, 0.0], [0.9, 0.8, 0.65]);
+        d.size = 0.6;
+        d.life = 0.15;
+        assert!(r.push_bullet_impact(d));
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 1));
+        let dust_img = render_scene_bytes(&mut r, &device, 2);
+        let (_, _, _, _, dust_px, dust_mean) = changed_bbox(&base, &dust_img, w);
+        eprintln!("bullet impact dust: {dust_px} px changed, mean {dust_mean:.3} LSB");
+        assert!(dust_px > 10, "dust impact must be visible ({dust_px} px)");
+        r.advance_bullet_fx(0.2);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+        // Impact sparks variant: visible and visibly different from dust.
+        let mut s = d;
+        s.kind = ImpactKind::Sparks;
+        assert!(r.push_bullet_impact(s));
+        let sparks_img = render_scene_bytes(&mut r, &device, 2);
+        let (_, _, _, _, sparks_px, sparks_mean) = changed_bbox(&base, &sparks_img, w);
+        eprintln!("bullet impact sparks: {sparks_px} px changed, mean {sparks_mean:.3} LSB");
+        assert!(sparks_px > 5, "sparks impact must be visible ({sparks_px} px)");
+        assert!(
+            changed_pixels(&dust_img, &sparks_img) > 0,
+            "dust and sparks variants must render differently"
+        );
+        r.advance_bullet_fx(0.2);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+    }
+
+    #[test]
+    fn bullet_fx_forward_and_deferred_draw_the_same() {
+        let _gpu = gpu_test_lock();
+        let push_effects = |r: &mut Renderer| {
+            let mut t = Tracer::new([2.8, 2.6, -0.7], [2.8, 2.6, 0.7]);
+            t.speed = 200.0;
+            t.width = 0.14;
+            t.life = 0.2;
+            assert!(r.push_tracer(t));
+            let mut f = MuzzleFlash::new([3.0, 2.6, 0.0], [-1.0, 0.0, 0.0]);
+            f.size = 0.6;
+            f.life = 0.2;
+            assert!(r.push_muzzle_flash(f));
+            let mut i = ImpactFx::new([2.6, 2.2, 0.3], [-1.0, 0.0, 0.0], [0.9, 0.8, 0.65]);
+            i.size = 0.5;
+            i.life = 0.2;
+            assert!(r.push_bullet_impact(i));
+            r.advance_bullet_fx(0.02);
+        };
+        let Some((dev_f, mut fwd)) = test_renderer() else {
+            return;
+        };
+        let fbase = render_scene_bytes(&mut fwd, &dev_f, 2);
+        push_effects(&mut fwd);
+        assert_eq!(fwd.bullet_fx_counts(), (1, 1, 1));
+        let fon = render_scene_bytes(&mut fwd, &dev_f, 2);
+        let f_changed = changed_pixels(&fbase, &fon);
+        assert!(f_changed > 0, "forward path must draw the bullet FX");
+        let Some((dev_d, mut def)) = test_renderer() else {
+            return;
+        };
+        def.set_deferred(true).expect("deferred");
+        let dbase = render_scene_bytes(&mut def, &dev_d, 2);
+        push_effects(&mut def);
+        let don = render_scene_bytes(&mut def, &dev_d, 2);
+        let d_changed = changed_pixels(&dbase, &don);
+        assert!(
+            d_changed > 0,
+            "deferred Transparent pass must draw the bullet FX"
+        );
+        let (mean, gt2, gt4, gt8) = image_diff(&fon, &don);
+        eprintln!(
+            "bullet FX forward/deferred: changed fwd {f_changed} px, def {d_changed} px; parity mean {mean:.3} LSB, >2 {gt2:.2}%, >4 {gt4:.2}%, >8 {gt8:.2}%"
+        );
+        assert!(
+            mean < 3.0,
+            "deferred bullet FX must match forward (mean {mean:.3} LSB)"
+        );
+        assert!(gt8 < 2.0, "at most 2% of pixels may differ by >8 LSB ({gt8:.3}%)");
+    }
+
+    #[test]
+    fn bullet_fx_legacy_ldr_draws_and_expires_to_baseline() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer_mode(false) else {
+            return;
+        };
+        assert!(!r.hdr);
+        let (w, h) = r.primary_size();
+        let base = render_scene_bytes(&mut r, &device, 2);
+        // Legacy composites the secondary-view insets straight into the
+        // Primary target; the top-left 28x28 px corner stays free of them, so
+        // place the FX there (pixel (14, 14) at 2.2 m from the camera).
+        let center = world_at_pixel(&r, 0, w, h, 14.0, 14.0, 2.2);
+        let a = world_at_pixel(&r, 0, w, h, 7.0, 14.0, 2.2);
+        let b = world_at_pixel(&r, 0, w, h, 21.0, 14.0, 2.2);
+        let cam = r.views()[0].camera;
+        let dir = (cam.target - cam.position).normalize().to_array();
+        let mut t = Tracer::new(a, b);
+        t.speed = 200.0;
+        t.width = 0.1;
+        t.life = 0.1;
+        assert!(r.push_tracer(t));
+        let mut f = MuzzleFlash::new(center, dir);
+        f.size = 0.35;
+        f.life = 0.1;
+        assert!(r.push_muzzle_flash(f));
+        r.advance_bullet_fx(0.02);
+        let on = render_scene_bytes(&mut r, &device, 2);
+        let (x0, y0, x1, y1, changed, mean) = changed_bbox(&base, &on, w);
+        eprintln!(
+            "bullet FX legacy LDR: {changed} px changed, bbox ({x0},{y0})..({x1},{y1}), mean {mean:.3} LSB"
+        );
+        assert!(changed > 0, "legacy LDR path must draw the bullet FX");
+        assert!(
+            x1 <= 28 && y1 <= 28,
+            "corner FX must stay inside the inset-free corner ({x0},{y0})..({x1},{y1})"
+        );
+        r.advance_bullet_fx(0.2);
+        assert_eq!(r.bullet_fx_counts(), (0, 0, 0));
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base);
+    }
+
+
+    #[test]
+    fn bullet_fx_is_built_for_every_view() {
+        let _gpu = gpu_test_lock();
+        // Each default view (Primary, ScopeLens, RearView) gets its own
+        // camera-facing quads and uniform: a flash placed 1.2 m down that
+        // view's own view axis changes that view's image.
+        for vi in 0..3usize {
+            let Some((dev_dry, mut dry)) = test_renderer() else {
+                return;
+            };
+            let dry_img = read_view_bytes(&mut dry, &dev_dry, vi, 2);
+            let Some((dev_wet, mut wet)) = test_renderer() else {
+                return;
+            };
+            let cam = wet.views()[vi].camera;
+            let dir = (cam.target - cam.position).normalize();
+            let pos = (cam.position + dir * 1.2).to_array();
+            let mut f = MuzzleFlash::new(pos, dir.to_array());
+            f.size = 0.35;
+            f.life = 0.5;
+            assert!(wet.push_muzzle_flash(f));
+            let wet_img = read_view_bytes(&mut wet, &dev_wet, vi, 2);
+            assert_eq!(
+                wet.bullet_fx_gpu.view_quads,
+                vec![1, 1, 1],
+                "every view builds its own quad list"
+            );
+            assert_eq!(wet.bullet_fx_quads(), 1);
+            let changed = changed_pixels(&dry_img, &wet_img);
+            eprintln!(
+                "bullet FX view {vi} ({}): {changed} px changed",
+                wet.views()[vi].name
+            );
+            assert!(
+                changed > 0,
+                "bullet FX must draw in view {vi} ({})",
+                wet.views()[vi].name
+            );
+        }
+    }
 }

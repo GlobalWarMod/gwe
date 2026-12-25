@@ -23,8 +23,10 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 | `gwe.trade` | торговцы, цены, сделки | `trade/mod.rs` | «`gwe.trade`» |
 | `gwe.dialogs` | диалоги, info-флаги, хуки | `dialogs/mod.rs` | «`gwe.dialogs`» |
 | `gwe.cvars` | настройки движка (CVars) | `cvars.rs` | «`gwe.cvars`» |
+| `gwe.save` | сохранение/загрузка Lua-состояния через хуки и бинарный IO (ядро; вызов хуков движком при save/load ещё подключается) | `save/mod.rs`, `save/io.rs` | «`gwe.save`» |
 | `gwe.ui` | декларативные экраны, колбэки, темы | `ui/{prelude,natives,props,mod}.rs` | «`gwe.ui`» |
-| нет | `gwe.net`, `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray-callbacks | — | «Чего в Lua API ещё нет» |
+| `gwe.net` | сеть: роль, пиры, статистика, RPC (`rpc`/`rpc_to`/`on_rpc`) и именованные сетевые события | `net.rs` | «`gwe.net` — сеть» |
+| нет | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray-callbacks | — | «Чего в Lua API ещё нет» |
 
 ## `gwe.input` — действия и привязки
 
@@ -882,6 +884,104 @@ return mod
 - `set` меняет значение в реестре сразу; применение к подсистемам (рендерер, симуляция, звук) выполняет приложение по `revision()` — часть cvar'ов пока только хранится и будет подключена по мере переноса подсистем.
 - Изменения `cheat`-cvar'ов по сети не синхронизируются (локальные настройки клиента/хоста).
 
+## `gwe.save` — сохранение и загрузка состояния Lua
+
+Слой Lua-хуков сохранения/загрузки и бинарного ввода-вывода (план 44, этап 44C; `crates/gwe-lua-api/src/save/mod.rs`, `save/io.rs`, прелюдия `SAVE_PRELUDE`). Доступен в Lua-машине GWE; Rust-ручка — `LuaApi::save() -> &LuaSave`. Машина сама состояние не сохраняет: `on_save`/`on_load` вызывает загрузчик сохранений приложения (сейчас — только Rust API `collect_save_sections` / `invoke_load_hooks`, в `gwe-app` и `gwe-headless` ещё не подключён; формат и статус — `docs/saves.md`, разделы 6–8). Поле `gwe.save.version` — версия слоя (`1`).
+
+### Хуки и утилиты `gwe.save`
+
+| Lua | Значение |
+|---|---|
+| `gwe.save.on_save(fn)` | регистрирует `on_save(w)`: `fn` получает writer; возвращает `true`; не функция — ошибка `gwe.save.on_save: expected a function, got <тип>` |
+| `gwe.save.on_load(fn)` | регистрирует `on_load(r)`: `fn` получает reader; возвращает `true`; ошибка аргумента — `gwe.save.on_load: expected a function, got <тип>` |
+| `gwe.save.slot()` | имя текущего слота (строка) или `nil`, если хост слот не задал (`LuaSave::set_slot`) |
+| `gwe.save.is_loading()` | `true`, пока выполняются `on_load`-хуки |
+| `gwe.save.write(name, fn)` | внутри `on_save`: пишет именованный сырой блок, `fn(w)` получает writer; возвращает `true` |
+| `gwe.save.read(name)` | внутри `on_load`: бинарная строка блока с этим именем (хука или сырого) или `nil` |
+
+- Хуки хранятся на VM в порядке регистрации и привязаны к модулю (`__gwe_module` на момент регистрации, в том числе если хук зарегистрирован из `mod.on_load`); хуки вне модуля (например из `eval`) принадлежат `global`.
+- Имя хука — имя блока в секции `Lua`: у модуля `mod_a`, `mod_a#2`, `mod_a#3`, ...; вне модуля — `global`, `global#2`, ... . k-й `on_load`-хук модуля получает reader над k-м сохранённым блоком того же имени.
+- Число `on_save` и `on_load` хуков в модуле должно совпадать. `on_load`-хук без сохранённого блока не вызывается и попадает в `LoadReport::missing_blocks`; сохранённый блок, который не забрал ни один `on_load`-хук, игнорируется, попадает в `LoadReport::orphan_blocks` и пишется в лог как `WARN` (цель `gwe_lua`).
+- Хуки изолированы: каждый вызывается под `pcall`; ошибка логируется `WARN` (цель `gwe_lua`) и попадает в `SaveCollection::failures` / `LoadReport::failures`, остальные хуки выполняются. Упавший `on_save`-хук ничего не сохраняет: его байты и сырые блоки, записанные им через `gwe.save.write`, отбрасываются. Упавший `on_load`-хук оставляет состояние модуля как было.
+- Если успешный `on_load`-хук не дочитал блок до конца, в лог пишется `WARN`, а остаток попадает в `LoadReport::unconsumed { hook, remaining }` (это не ошибка — недочитанный хвост допустим).
+- Время жизни: `LuaApi::unload_module` снимает хуки модуля (`LuaSave::drop_module`); горячая перезагрузка (`LuaApi::reload_module_vfs`) оборачивается `begin_module_reload` / `finish_module_reload`: при успехе хуки старой версии заменяются хуками новой (имя блока прежнее, дубликатов нет), при ошибке перезагрузки хуки новой версии откатываются и остаются хуки старой.
+- `gwe.save.write(name, fn)`: `name` — непустая строка, уникальная среди сырых блоков (дубликат — ``gwe.save.write: duplicate raw block name `<имя>` ``); `fn` — функция; невалидное имя блока — `gwe.save.write: <ошибка>`; блок больше лимита — ``gwe.save.write: block `<имя>` is <N> bytes (limit <M>)``. Вне сбора сохранения — ошибка `gwe.save.write: no save is in progress (call it from an on_save hook)`. Ошибка внутри `fn` валит весь `on_save`-хук.
+- `gwe.save.read(name)`: `name` — строка (иначе ошибка `gwe.save.read: name must be a string`); ищет блок с таким именем среди блоков хуков и сырых блоков секции (видны блоки любого модуля); вне `invoke_load_hooks` или при отсутствии блока возвращает `nil`. Возвращаемая строка бинарная (байты через latin-1 отображение границы Lua↔Rust).
+
+### Writer (`w`, в `on_save` / `gwe.save.write`)
+
+`w:u8(v) w:i8(v) w:u16(v) w:i16(v) w:u32(v) w:i32(v) w:u64(v) w:i64(v) w:f32(v) w:f64(v) w:bool(v) w:string(s) w:bytes(b) w:vec2(x, y) w:vec3(x, y, z) w:table(t[, opts]) w:len() w:raw()`.
+
+- Все `w:<метод>(v)` пишут little-endian и возвращают `nil`; `w:len()` возвращает число записанных байт, `w:raw()` — бинарную копию буфера.
+- Целые проверяются по диапазону: `u8` 0..255, `i8` -128..127, `u16` 0..65535, `i16` -32768..32767, `u32` 0..4294967295, `i32` -2147483648..2147483647; нарушение — ошибка Lua с именем метода: `gwe.save: writer:u8: value 300 out of range 0..255`; дробное число — `expected an integer, got 1.5`; пропущенный аргумент — `gwe.save: writer:<метод>: missing argument`.
+- `w:u64(v)` / `w:i64(v)` принимают целое число или десятичную строку (`"18446744073709551615"`, `"-9223372036854775808"`): числа в LuaJIT — double, точные 64-битные значения передавайте строкой; отрицательное число для `u64` и мусор в строке (`` `nope` is not a decimal u64``) — ошибки.
+- `w:f32(v)` / `w:f64(v)` пишут сырые биты IEEE-754 (NaN-пейлоад, `±inf`, `-0.0` сохраняются), принимают число (в т.ч. целое).
+- `w:bool(v)` требует `boolean` (`1`/`0` — ошибка `expected a boolean, got number`).
+- `w:string(s)` пишет `u32` длина + UTF-8; невалидный UTF-8 — ошибка конвертации (для произвольных байтов — `w:bytes`).
+- `w:bytes(b)` пишет `u32` длина + сырые байты: допустим `\0` и любой байт; через границу Lua↔Rust строка идёт latin-1 отображением (байт `b` ↔ кодовая точка `U+0000..U+00FF`).
+- `w:vec2(x, y)` / `w:vec3(x, y, z)` пишут 2/3 значения `f64` (нужны все аргументы).
+- `w:table(t[, opts])` — чистые данные в бинарном формате `gwe_save::value` (см. «Таблицы: `w:table` и `r:table`»).
+- Лимиты: размер блока (`Limits::max_block_bytes`) проверяется на каждой записи — превышение даёт ошибку `gwe.save: writer:<метод>: block size limit <N> bytes exceeded (needs <M> bytes)`, неудачная запись откатывается и writer остаётся пригоден; лимит строки (`max_string_bytes`) — ошибка `string is <N> bytes (limit <M>)`.
+
+### Reader (`r`, в `on_load`)
+
+`r:u8() r:i8() r:u16() r:i16() r:u32() r:i32() r:u64() r:i64() r:u64str() r:i64str() r:f32() r:f64() r:bool() r:string() r:bytes() r:vec2() r:vec3() r:table() r:remaining() r:eof()`.
+
+- Все чтения little-endian и с проверкой границ: чтение за концом — ошибка Lua `gwe.save: reader:<метод>: truncated save data while reading ...`, не паника.
+- `r:u64()` / `r:i64()` возвращают Lua number (double, точно до 2^53); `r:u64str()` / `r:i64str()` — точную десятичную строку (в том числе для `u64::MAX` и `i64::MIN`).
+- `r:string()` требует валидный UTF-8 (иначе ошибка конвертации), `r:bytes()` возвращает произвольные байты (включая `\0`, latin-1 через границу), `r:bool()` отвергает байты кроме 0/1 (`boolean byte <N>`).
+- `r:vec2()` / `r:vec3()` возвращают несколько значений: `x, y` / `x, y, z`.
+- `r:table()` — таблица из формата `gwe_save::value`; `r:remaining()` — сколько байт блока не прочитано, `r:eof()` — `true`, если блок дочитан.
+
+### Таблицы: `w:table` и `r:table`
+
+- Сериализуются только чистые данные: `boolean`, числа, строки и таблицы; ключи таблиц — только числа, строки и `boolean`. `nil` в таблице Lua не хранится (отсутствующий ключ), отдельного тега нет.
+- Функции, userdata и потоки отвергаются ошибкой `gwe.save: cannot serialize <тип> at <путь>` (путь вида `$.cb`, `$.nested.x`); таблица как ключ — `cannot serialize table key of type table at <путь>`; ключ другого неподдерживаемого типа — `cannot serialize table key of type <тип> at <путь>`; не таблица в `w:table` — `expected a table, got <тип>`; `opts` не таблица и не `nil` — `options must be a table or nil, got <тип>`.
+- Метатаблицы не сериализуются: читаются только собственные ключи (`next`/`rawget`), метаметоды не вызываются; сама метатаблица в данные не попадает.
+- Порядок ключей детерминированный: сначала числа по возрастанию, затем строки побайтово, затем `boolean` (`false`, `true`). Байты совпадают с Rust-энкодером `gwe_save::value::TableGraph::encode` (проверяется тестом `save_lua.rs::table_codec_matches_rust_value_format_and_roundtrips`).
+- Различение int/float: целое число в диапазоне `i64` (в т.ч. `-0.0` как ключ) пишется тегом `INT`, остальные числа (дробные, `±inf`, вне `i64`, значение `-0.0`) — `FLOAT` сырыми битами; ключи нормализуются так же.
+- Общие ссылки и циклы: таблицы нумеруются в порядке первого обхода (`0, 1, 2, ...`); повторная встреча уже записанной таблицы (общая ссылка или цикл) пишется тегом `REF` с её номером и при чтении даёт ту же таблицу. Циклы по умолчанию разрешены (`Limits::allow_cycles = true`); `w:table(t, { cycles = false })` запрещает циклы (ошибка `gwe.save: cannot serialize table: cycle detected at <путь>`), общие ациклические ссылки при этом по-прежнему работают через `REF`.
+- Лимиты (`gwe_save::Limits::default`, задаются хостом через `LuaSave::set_limits`): глубина таблиц 64 (корень — глубина 0), суммарно 1 000 000 записей на значение, 100 000 таблиц, строка 1 МиБ, блок/значение 16 МиБ. Ошибки записи: `gwe.save: table nesting depth limit 64 exceeded at <путь>`, `gwe.save: table entry limit 1000000 exceeded at <путь>`, `gwe.save: table count limit 100000 exceeded at <путь>`; на чтении те же проверки — `gwe.save: reader:table: nesting depth limit ... exceeded`, `... entry limit ... exceeded`, `... table count limit ... exceeded`.
+- Строгий декодер: битый тег — `unknown value tag 0x..`, неверный тег ключа — `tag 0x.. is not a valid table key`, ссылка на несуществующую таблицу — `dangling table reference <N>`, корень не таблица — `expected a table value, got <тип>`.
+
+### Формат блоков и контейнер
+
+- Хук k пишет блок `Lua`-секции с именем хука (обёртка блока — `BLOCK_FORMAT_VERSION = 1`); `gwe.save.write(name, fn)` кладёт блок в список сырых блоков. Секция `Lua` (`LUA_SECTION_VERSION = 1`) хранит два списка: `hooks` (по блоку на отработавший `on_save`-хук, в порядке хуков) и `raw`; до 1024 блоков в каждом списке, имя уникально внутри списка, блок ≤ 16 МиБ (`max_block_bytes`), вся секция ≤ 64 МиБ (`max_section_bytes`).
+- Версию данных модуля пишет сам модуль первым полем внутри блока (например `w:u32(2)` в `on_save` и `r:u32()` в `on_load`); ядро миграций не делает.
+- Блоки лежат в контейнере `GWESAVE\0` v1 (именованные секции, метаданные, CRC32) — контейнер, слоты и формат описаны в `docs/saves.md` (§6–7) и из Lua недоступны.
+
+### Пример: состояние модуля
+
+```lua
+local mod = { quest = "q1", pos = { x = 1, y = 2 } }
+
+gwe.save.on_save(function(w)
+    w:u32(1) -- версия данных модуля
+    w:table({ quest = mod.quest, pos = mod.pos })
+    gwe.save.write("extra", function(w2)
+        w2:string(mod.quest)
+    end)
+end)
+
+gwe.save.on_load(function(r)
+    local version = r:u32()
+    local t = r:table()
+    mod.quest, mod.pos = t.quest, t.pos
+    local raw = gwe.save.read("extra") -- бинарная строка или nil
+end)
+
+return mod
+```
+
+### Ограничения `gwe.save`
+
+- Этап 44C: слой работает в VM, но движок сам хуки не вызывает. В `gwe-app` и `gwe-headless` нет команд `save`/`load`, флагов `--save/--load`, меню слотов, автосейва и F5/F9; вызов `collect_save_sections` / `invoke_load_hooks` при сохранении/загрузке — следующая интеграция (этапы 44A/44D/44E, `docs/saves.md` §7.4). Поэтому `gwe.save.slot()` возвращает `nil`, пока хост не вызовет `LuaSave::set_slot`.
+- Всё для интеграции — Rust API `LuaApi::save()`: `collect_save_sections()`, `SaveCollection::to_section(&limits)`, `invoke_load_hooks(&LuaSection)`, `set_slot`, `limits`/`set_limits`, `hook_counts`, `drop_module`, `begin_module_reload`/`finish_module_reload`.
+- Автоматической сериализации глоболов и таблиц модуля нет: сохраняется только то, что записали хуки (и `gwe.save.write`).
+- `gwe.save.write` работает только внутри `on_save` во время сбора; `gwe.save.read` — только во время `invoke_load_hooks`, причём по имени видит блоки всех хуков и сырые блоки секции.
+- Лимиты задаёт хост (`Limits`); из Lua их поменять нельзя. `w:table`/`r:table` не горячий путь: элементы идут через границу Lua↔Rust по одному (2000 записей ≈ 160 КБ — десятки мс, `docs/saves.md` §8).
+- Ошибки хуков не прерывают сохранение/загрузку: они в логе (`WARN`, цель `gwe_lua`) и в отчётах (`SaveCollection::failures`, `LoadReport::failures`, `missing_blocks`, `unconsumed`, `orphan_blocks`).
+
 ## Ядро: таблица `gwe`, глобалы и юзердата
 
 Базовая часть Lua API (`crates/gwe-lua-api/src/api.rs`, прелюдия `PRELUDE`; глобалы и юзердата — `crates/gwe-script-lua/src/{init,types,vm}.rs`). `gwe` — обычная таблица Lua: нативы регистрирует движок при открытии VM, остальные поля добавляют прелюдии модулей.
@@ -1293,13 +1393,73 @@ return mod
 - HUD, инвентарный оверлей и панель диалога приложения рисуются Rust-кодом, а не через `gwe.ui`: из Lua они недоступны, но читают то же состояние `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*`. Строки самого `gwe-ui` (`Choose`, `Close`, `[locked]`, `(final)`) английские — локализации у него нет.
 - Для отладки из консоли приложения доступна команда `lua <код>` (работает в VM UI-прохода); `print` в VM нет — используйте `gwe.log(...)`, возвращаемое значение команда выводит сама.
 
+## `gwe.net` — сеть
+
+Мост Lua к сетевой сессии движка (волна 22C, протокол v4; транспорт, интенты и авторитет — `docs/net.md` §11). Таблица `gwe.net` существует всегда: без активной сессии (`--host`/`--connect`) функции безопасны, возвращают `false`/`nil`/`0`, а `rpc`/`rpc_to` возвращают `nil, "no active network session"`.
+
+### Состав `gwe.net`
+
+| Функция / поле | Что делает |
+|---|---|
+| `is_server()` / `is_client()` | `true` на хосте / на подключённом клиенте; `false` без сессии |
+| `local_peer()` | id локального пира (хост — `0`, клиент — выданный `1..N`) или `nil` |
+| `peers()` | массив таблиц `{id, name, ping, rtt}` (пинг/ппг в мс, `0` до первого обмена) |
+| `stats()` | таблица счётчиков: `rpc_sent`, `rpc_recv`, `rpc_dropped`, `events_recv`, `events_dropped`, `rpc_sent_wire`, `rpc_send_failed` |
+| `rpc(name, ...)` | клиент → хост (или хост → всем клиентам) RPC; `true` при постановке в очередь или `nil, err` |
+| `rpc_to(peer, name, ...)` | RPC конкретному пиру (клиент — серверу `0`; хост — id клиента); ошибки аргументов — `nil, err` |
+| `on_rpc(name, fn)` | подписка `fn(sender, ...)`; возвращает индекс хендлера |
+| `off_rpc(name[, fn])` | снимает один хендлер (по функции) или все; возвращает `true`/`false` |
+| `rpc_handlers(name)` | число активных хендлеров имени |
+| `MAX_ARGS=8`, `MAX_STRING_BYTES=256`, `MAX_NAME_BYTES=64` | публичные лимиты аргументов/строк/имени RPC |
+
+Аргументы RPC: только string (UTF-8 ≤ 256 байт), конечное число (не NaN/∞) и boolean; до 8 штук; имя — `1..=64` байт из `[A-Za-z0-9_.:-]`. Неверные значения отклоняются с понятным текстом ошибки и ничего не ставят в очередь. Очереди ограничены (64 исходящих, 128 входящих RPC, 256 событий): переполнение отбрасывает самый старый элемент и учитывается в `stats()`.
+
+### Именованные сетевые события
+
+Хост проверяет интенты клиентов (`Fire`, `Reload`, `Interact`, `Use`, `Pickup`) и рассылает авторитетные события; Lua получает их через `gwe.events.on(name, fn)` на обеих сторонах (у клиента событие приходит после применения к реплике):
+
+| Событие | Поля |
+|---|---|
+| `net_damage` | `target`, `amount`, `source` |
+| `net_death` | `target`, `killer`, `killer_object` |
+| `net_item_picked` | `item`, `peer`, `section` |
+| `net_sound` | `source`, `kind`, `x`, `y`, `z`, `radius` |
+| `net_anim_event` | `object`, `clip`, `phase` |
+| `net_intent_rejected` | `seq`, `peer`, `kind`, `code`, `reason` (локально у хоста и у клиента, получившего `IntentReject`) |
+
+### Пример: `mp_demo`
+
+Образец `samples/mods/mp_demo/main.lua` (копируется в `<root>/gamedata/scripts/mp_demo/main.lua`) показывает минимальный сетевой мод:
+
+```lua
+gwe.net.on_rpc("ping", function(sender, nonce)
+    gwe.net.rpc_to(sender, "pong", nonce) -- эхо
+end)
+gwe.net.on_rpc("chat", function(sender, text)
+    gwe.events.emit("net_chat", { peer = sender, text = tostring(text) })
+end)
+gwe.events.on("net_damage", function(ev) mod.events.net_damage = mod.events.net_damage + 1 end)
+if gwe.net.is_client() and tick % 120 == 0 then
+    gwe.net.rpc("ping", tick)
+end
+```
+
+Мод также регистрирует экран `mp_demo` (`gwe.ui.screen`), поэтому запускается с `--ui-lua mp_demo --ui-hud`: панель показывает счётчики событий, а HUD-бейдж (`NET {host|client} {connected|connecting} | peers N/M | ping X ms | drops K`) — состояние сессии. Хендлеры `on_rpc`/`gwe.events.on` принадлежат модулю и снимаются при выгрузке/hot-reload (`gwe.net._drop_module`); без сети модуль ничего не делает и не создаёт исходящих вызовов.
+
+### Ограничения `gwe.net`
+
+- RPC не маршрутизируется между клиентами: клиент отправляет только хосту (`rpc`/`rpc_to(0, ...)`), хост — любому клиенту или всем сразу.
+- Полезная нагрузка RPC — только строки/числа/булевы значения (до 8 позиционных аргументов); таблиц, вложенных значений и бинарных данных нет.
+- `peers()` на хосте не содержит самого хоста (только клиенты); на клиенте — сервер (`id=0`) и остальные клиенты, известные из `PlayerStates`.
+- `net_intent_rejected` — локальное уведомление Lua, а не широковещательное событие шины; при отказе хост шлёт адресный `IntentReject` только этому клиенту.
+- Именованные события идут в надёжном упорядоченном канале; при переполнении очередей `gwe.net.stats()` фиксирует потери (`events_dropped`, `rpc_dropped`).
+
 ## Чего в Lua API ещё нет
 
 Раздел перечисляет то, чего в Lua-машине GWE **не зарегистрировано**: таких таблиц и функций нет, вызов даст `attempt to index a nil value`. Список нужен, чтобы не путать планы с реальным API.
 
 | Чего нет | Что есть вместо | Статус |
 |---|---|---|
-| `gwe.net.*` (`is_server`, `is_client`, `local_peer`, `peers`, `rpc`, `on_rpc`) | `plans/25-network-mp.md` — волна 22C «Интенты, события, урон/предметы и Lua-API сети» | запланировано; в `gwe-lua-api` модуля `net` нет. Есть крейты `gwe-net` / `gwe-net-udp` и cvar'ы `net_port`, `net_max_clients` (`gwe.cvars`) |
 | `gwe.weather.*` (`clouds`, `set_clouds`) | `plans/38-clouds-and-weather.md` — только предложение | запланировано; погода настраивается через `gwe.cvars` (`r_clouds`, `r_cloud_shadow`, `r_cloud_density`, `r_cloud_opacity`, `r_rain`, `r_sky`, `r_weather`, `r_weather_hour`) |
 | `gwe.configs.*` | `crates/gwe-lua-api/src/configs.rs` — это внутренний Rust-хендл `LazyConfigs` (один ленивый разбор `ConfigDb` для экипировки и торговли), а не Lua-модуль | нет: сырые конфиги из Lua не читаются. Открыто: `gwe.items.*` (реестр предметов), `gwe.actor.*` (экипировка и апгрейды), `gwe.trade.trader(id)` |
 | `gwe.world.*` | `crates/gwe-lua-api/src/world.rs` — `WorldView` (снимок для `gwe.entity` / `gwe.entity_pos`) | нет: мир доступен только этими двумя функциями и событиями `entity_moved` / `goal_reached` |
@@ -1309,5 +1469,6 @@ return mod
 | `xr_logic`, `xr_effects`, `xr_conditions` (X-Ray-совместимые таблицы скриптов) | слой `gwe.logic` / `gwe.ai` | нет; см. «`gwe.logic`, `gwe.ai` — схемы поведения и селекторы» |
 | `gwe.command` в UI-хосте (`--ui-lua`) | `crates/gwe-app/src/ui_lua_app.rs` | работает только `log`; `move_to`, `set_goal`, `set_timer` отбрасываются с предупреждением (в UI-проходе нет симуляции) |
 | hot-reload экрана из Lua | `crates/gwe-lua-api/src/ui/mod.rs` | из Lua нет: `load_screen` / `reload_screen` / `unload_screen` — методы Rust-API (`LuaUi`), из Lua доступен только `gwe.ui.unload(name)` |
+| сохранение/загрузка в приложении: команды `save`/`load`, `--save/--load`, меню слотов, автосейв, F5/F9, вызов хуков движком | `crates/gwe-lua-api/src/save/mod.rs` (`LuaSave`), `docs/saves.md` §7.4 | из Lua `gwe.save.*` работает (этап 44C), но движок сам хуки не зовёт: `collect_save_sections` / `invoke_load_hooks` — Rust API `LuaApi::save()`, в `gwe-app` / `gwe-headless` не подключены (этапы 44A/44D/44E) |
 
-Внутренние имена (с подчёркиванием) контрактом не являются: их зовут движок и прелюдии, модулям они не нужны — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.
+Внутренние имена (с подчёркиванием) контрактом не являются: их зовут движок и прелюдии, модулям они не нужны — `gwe._entity_info`, `gwe.events._subs` / `_dispatch` / `_drop_module`, `gwe.ai._drop_module` / `_invoke_selector`, `gwe.dialogs._drop_module`, `gwe.alife._state` / `_set`, `gwe.actor._*`, `gwe.inventory._*`, `gwe.logic._*`, `gwe.trade._*`, `gwe.cvars._*`, `gwe.input._*`, `gwe.classes._*`, `gwe.save._*`, `gwe.ui._callbacks` / `_callbacks_old` / `_themes` / `_Builder` / `_Screen` / `_screen_begin` / `_node_add` / `_screen_abort` / `_screen_commit` / `_apply_theme` / `_remove_screen` / `_dispatch` / `_rollback_callbacks` / `_forget_callbacks` / `_run_source`.

@@ -77,6 +77,8 @@ pub const FLAG_ALIVE: u32 = 1 << 0;
 pub const FLAG_MOVING: u32 = 1 << 1;
 /// Shift of the team/group bits inside [`ObjectState::flags`].
 pub const FLAG_TEAM_SHIFT: u32 = 8;
+/// Entity kind of a replicated world item (wave 22C; `key = ITEM_KEY_BASE + spawn_id`).
+pub const KIND_ITEM: u16 = 2;
 
 /// Tuning of the replication layer (per [`NetSession`](super::NetSession)).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -312,6 +314,39 @@ impl HostReplication {
         self.clients.len()
     }
 
+
+    /// Wave 22C: host object id (`ObjectId::raw`) currently assigned to replication key `key`.
+    pub fn object_id_of_key(&self, key: u64) -> Option<u32> {
+        self.registry
+            .object_id(EntityId::new(key))
+            .map(|id| id.raw())
+    }
+
+    /// Wave 22C: replication key bound to object id `object_id` (`None` when unknown).
+    pub fn key_of_object_id(&self, object_id: u32) -> Option<u64> {
+        self.registry
+            .entity(gwe_core::ObjectId::new(object_id))
+            .map(|entity| entity.raw())
+    }
+
+    /// Wave 22C: entity kind of object id `object_id` (`KIND_NPC`, `KIND_ITEM`, ...).
+    pub fn kind_of_object_id(&self, object_id: u32) -> Option<u16> {
+        self.kinds.get(&object_id).copied()
+    }
+
+    /// Wave 22C: registered object ids with their replication keys and kinds (tests).
+    pub fn object_table(&self) -> Vec<(u32, u64, u16)> {
+        self.registry
+            .iter()
+            .map(|entry| {
+                (
+                    entry.object_id.raw(),
+                    entry.entity.raw(),
+                    self.kinds.get(&entry.object_id.raw()).copied().unwrap_or(entry.kind),
+                )
+            })
+            .collect()
+    }
     #[allow(dead_code)] // public diagnostic accessor (status line/flags use `current_objects`)
     /// Number of registered (live) replicated objects.
     pub fn tracked_objects(&self) -> usize {
@@ -687,6 +722,28 @@ impl ClientReplication {
         self.kinds.get(&object_id).copied()
     }
     /// Replicated object ids ascending.
+
+    /// Wave 22C: applies an authoritative `Damage` event to the replicated object's HP.
+    /// Returns the new HP, or `None` when the object is not replicated.
+    pub fn apply_event_damage(&mut self, object_id: u32, amount: f32) -> Option<f32> {
+        self.replica.apply_damage(object_id, amount)
+    }
+
+    /// Wave 22C: applies an authoritative `Death` event (HP 0, alive flag cleared).
+    pub fn apply_event_death(&mut self, object_id: u32) -> bool {
+        self.replica.mark_dead(object_id, FLAG_ALIVE)
+    }
+
+    /// Wave 22C: applies an authoritative `ItemPicked` event (item removed immediately; the
+    /// next snapshot delta would despawn it anyway).
+    pub fn apply_event_pickup(&mut self, object_id: u32) -> bool {
+        let removed = self.replica.remove_object(object_id);
+        if removed {
+            self.kinds.remove(&object_id);
+            self.stats.despawns_applied += 1;
+        }
+        removed
+    }
     pub fn object_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.replica.object_ids()
     }

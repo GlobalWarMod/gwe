@@ -885,6 +885,18 @@ impl LuaUiApp {
         }
     }
 
+    /// Network bridge handle (`gwe.net.*`, wave 22C): clone it into the active session so
+    /// Lua sees peers / role and RPC + events flow both ways.
+    pub fn net_shared(&self) -> gwe_lua_api::SharedNet {
+        self.api.net().clone()
+    }
+
+    /// Drains incoming network RPC calls and named gameplay events into the Lua VM
+    /// (`gwe.net` / `gwe.events`) and returns how many were delivered.
+    pub fn pump_net(&mut self) -> gwe_lua_api::NetPumpReport {
+        self.api.pump_net()
+    }
+
     /// Evaluates a Lua chunk in the VM (host-driven scripts / self tests).
     pub fn eval_lua(&mut self, source: &str) -> Result<(), String> {
         self.api

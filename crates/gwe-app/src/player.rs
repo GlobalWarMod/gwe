@@ -827,6 +827,20 @@ impl PlayerController {
         Ok(outcome)
     }
 
+    /// Resets the movement state to `feet` with zero velocity and cleared jump buffer
+    /// (additive helper for network reconciliation / server peer spawn; offline stepping
+    /// never calls it).
+    pub fn reset_to(&mut self, feet: Vec3, yaw: f32, pitch: f32) {
+        self.player.position = feet;
+        self.prev_position = feet;
+        self.player.velocity = Vec3::ZERO;
+        self.player.horizontal_velocity = Vec3::ZERO;
+        self.player.grounded = false;
+        self.player.yaw = yaw;
+        self.player.pitch = pitch;
+        self.jump_buffer = 0.0;
+    }
+
     /// One-line diagnostics for the run summary.
     pub fn summary_line(&self) -> String {
         format!(
@@ -1256,6 +1270,112 @@ impl PlayerSystem {
     /// physics positions (`0..1`).
     pub fn alpha(&self) -> f32 {
         self.alpha
+    }
+
+    /// Overrides the render interpolation factor (additive: network prediction
+    /// runs its own fixed clock and mirrors its alpha here so `apply_views`
+    /// keeps interpolating; offline `apply_frame` manages it itself).
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Teleports the capsule to an authoritative player state (additive, wave
+    /// 22B reconciliation / server snapshot): sets the character state in the
+    /// physics world (feet + capsule offset, vertical velocity and grounded
+    /// flag) and mirrors the controller fields, clearing any jump buffer.
+    pub fn restore_state(
+        &mut self,
+        feet: Vec3,
+        horizontal_velocity: Vec3,
+        vertical_velocity: f32,
+        grounded: bool,
+        yaw: f32,
+        pitch: f32,
+        shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<(), String> {
+        let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let feet = Vec3::new(sanitize(feet.x), sanitize(feet.y), sanitize(feet.z));
+        let horizontal = Vec3::new(
+            sanitize(horizontal_velocity.x),
+            0.0,
+            sanitize(horizontal_velocity.z),
+        );
+        let vertical = sanitize(vertical_velocity);
+        let yaw = if yaw.is_finite() { yaw } else { 0.0 };
+        let pitch = if pitch.is_finite() { pitch } else { 0.0 };
+        let offset = self.controller.cfg.capsule_center_offset();
+        let center = Vec3::new(feet.x, feet.y + offset, feet.z);
+        let world = match shared {
+            Some(world) => world,
+            None => self
+                .own_world
+                .as_mut()
+                .ok_or_else(|| "player has no physics world".to_string())?,
+        };
+        world
+            .set_character_state(
+                self.character,
+                &CharacterState {
+                    position: to_p(center),
+                    vertical_velocity: vertical,
+                    grounded,
+                },
+            )
+            .map_err(|e| format!("set_character_state: {e}"))?;
+        self.controller.reset_to(feet, yaw, pitch);
+        self.controller.player.horizontal_velocity = horizontal;
+        self.controller.player.velocity =
+            Vec3::new(horizontal.x, vertical, horizontal.z);
+        self.controller.player.grounded = grounded;
+        self.pending_jump = false;
+        self.clock.reset();
+        self.alpha = 1.0;
+        Ok(())
+    }
+
+    /// Shifts the capsule by `delta` without touching velocity (additive,
+    /// wave 22B smooth reconciliation: the correction residual is applied in
+    /// small per-step nudges so prediction never fights local input).
+    pub fn nudge_position(
+        &mut self,
+        delta: Vec3,
+        shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<(), String> {
+        if !delta.is_finite() || delta.length_squared() <= 1.0e-12 {
+            return Ok(());
+        }
+        let offset = self.controller.cfg.capsule_center_offset();
+        let feet = self.controller.player.position + delta;
+        let center = Vec3::new(feet.x, feet.y + offset, feet.z);
+        let grounded = self.controller.player.grounded;
+        let world = match shared {
+            Some(world) => world,
+            None => self
+                .own_world
+                .as_mut()
+                .ok_or_else(|| "player has no physics world".to_string())?,
+        };
+        let vertical = world
+            .character_state(self.character)
+            .map(|state| state.vertical_velocity)
+            .unwrap_or(self.controller.player.velocity.y);
+        world
+            .set_character_state(
+                self.character,
+                &CharacterState {
+                    position: to_p(center),
+                    vertical_velocity: vertical,
+                    grounded,
+                },
+            )
+            .map_err(|e| format!("set_character_state: {e}"))?;
+        self.controller.player.position = feet;
+        self.controller.prev_position += delta;
+        Ok(())
     }
 
     /// Eye position of the render camera: the last two fixed physics positions

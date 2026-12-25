@@ -11,7 +11,12 @@ use std::fmt;
 /// * `1` — wave 21A: handshake, ping/pong, input, field-mask snapshot deltas, RPC, disconnect.
 /// * `2` — wave 22A: snapshot deltas carry spawn/despawn lifecycle records (`spawns`,
 ///   `despawns`) and `SnapshotAck` (tag 11) acknowledges the applied snapshot baseline.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// * `3` — wave 22B: `InputCommand` carries `run`/`sprint` in a validated flags byte, input
+///   redundancy covers up to 32 commands per packet, and `PlayerStates` (tag 12) carries the
+///   authoritative per-peer player simulation state (ack seq, position/velocity/angles).
+/// * `4` — wave 22C: gameplay intents (`IntentPacket`, tag 13), server gameplay events
+///   (`GameEventPacket`, tag 14) and intent refusals (`IntentReject`, tag 15).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

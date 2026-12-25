@@ -260,8 +260,8 @@ Payload секции `Lua` (версия секции `LUA_SECTION_VERSION = 1`)
 момент регистрации, в т.ч. если хук зарегистрирован из `mod.on_load()`). Хуки
 одного модуля нумеруются внутри поколения (`#2`, `#3`, ...). Совпадение числа
 `on_save`/`on_load` хуков в модуле — обязанность модуля: `on_load` без блока
-пропускается и попадает в `LoadReport::missing_blocks`, блок без `on_load` — в
-`LoadReport::orphan_blocks` (оба WARN в лог).
+пропускается и попадает в `LoadReport::missing_blocks` (без WARN), блок без `on_load` — в
+`LoadReport::orphan_blocks` (с `WARN` в лог).
 
 Ошибки хуков не ломают сейв (правило плана §1.3): каждый хук вызывается под
 `pcall`, ошибка логируется `WARN` (target `gwe_lua`) и попадает в
@@ -348,8 +348,8 @@ r:table() r:remaining() r:eof()`.
   `to_snapshot/from_snapshot` в `GWESAVE`;
 - 44D: UI слотов, превью-скриншот, автосейв, F5/F9;
 - 44E: `ObjectId` в сейвах, сеть/dedicated `--save/--load`, миграции формата;
-- документация Lua API (`docs/lua_api*.md`) — раздел `gwe.save.*` ещё не описан,
-  это отдельная задача (вики-писатель).
+- документация Lua API (`docs/lua_api.md` + `docs/lua_api.en.md`) — раздел `gwe.save` описан
+  1:1 (RU/EN).
 
 ## 8. Ограничения и отличия от снапшота `GWESNAP\0`
 

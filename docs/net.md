@@ -404,3 +404,486 @@ use_sectors: false }`; в коде доступны `NetSession::start_with_repl
 - Хост не хранит per-client состояние между реконнектами: переподключившийся пир получает
   новый `PeerId` и полный снапшот с теми же `ObjectId` (ids не переиспользуются в рамках
   сессии хоста).
+
+## 10. Игроки: предсказание, реконсиляция, интерполяция (волна 22B)
+
+### 10.1. Протокол v3: ввод и состояние игроков
+
+- `PROTOCOL_VERSION` поднят до **3** (несовместимо с 22A/21C): `ClientHello`/`ServerWelcome`/конверт
+  проверяют версию как раньше, старый пир получает `ServerReject(ProtocolVersion)`.
+- `InputCommand` (tag 6, `InputPacket`): `tick`, `seq`, `axes[2]` (forward/right, `u16` -1..1),
+  `yaw`/`pitch` (`u16` на оборот), `buttons: u32`, и **байт флагов** `jump | run | sprint`
+  (биты 0..2; зарезервированные биты отклоняются `NetError::InvalidInputFlags`).
+  `InputCommand::sanitized()` приводит `NaN`/выход за диапазон к домену; `command_from_input` в
+  `gwe-app` квантует оси/углы ровно до проводной точности, чтобы локальное предсказание
+  применяло те же значения, что декодирует сервер.
+- Избыточность ввода: `MAX_INPUT_COMMANDS = 32` (было 8) — клиент кладёт в `InputPacket`
+  последние до 32 неподтверждённых команд (старые первыми, новые последними).
+- Новое сообщение tag **12** `PlayerStates(PlayerStatesPacket { tick, states: Vec<PlayerState> })`
+  (сервер -> клиент, `Unreliable`, 30 Гц + немедленно при join/leave): полный список игроков
+  (`PeerId::SERVER` — игрок-хост, `1..=0xFFFE` — клиенты), отсортирован по peer.
+  `PlayerState`: `peer: PeerId`, `acked_seq: u32` (последний применённый сервером `seq` ввода),
+  `position` (кодек позиции 1/128 м, ошибка ≤ 3.9 мм), `velocity` (`[hv.x, vertical, hv.z]`,
+  3×f32), `yaw`/`pitch` (`u16`), `grounded: bool`, `flags: u32` (бит 0 `PLAYER_FLAG_ALIVE`, бит 1
+  `PLAYER_FLAG_GROUNDED`).
+- Валидация декодера: `MAX_PLAYER_STATES = 65`, запрещённый `PeerId::NONE`/`0xFFFF`
+  (`InvalidPeerId`), дубликаты пиров (`DuplicatePlayerPeer`), лимиты длины/количества
+  (`CountLimit`/`UnexpectedEof`), обрезанные пакеты отклоняются без паник.
+- Каналы/каденция: `Input` — клиент -> сервер, `Unreliable`, на каждом фиксированном шаге 60 Гц
+  (и повтор каждые 50 мс, пока есть неподтверждённые команды); `PlayerStates` — сервер ->
+  клиент, `Unreliable`, каждые 2 серверных тика (30 Гц).
+
+### 10.2. Серверная симуляция игроков (`net_app/players.rs::ServerPlayers`)
+
+- `ServerPlayers::load(root, level, cfg, focus, water)` грузит `level.cform` тем же загрузчиком,
+  что и игрок (`player::load_level_physics_with_foliage`, `ControllerMode::Full`), и держит один
+  `PlayerSystem` на каждого подключённого клиента (спавн в `focus`; телесная капсула + KCC).
+- Игрок-хост: отдельный серверный контроллер не создаётся — локальный `PlayerSystem` хоста
+  (`--play`) исполняется в главном цикле, а его состояние каждый кадр кладётся в
+  `ServerPlayers::set_host_state` и публикуется как `PeerId::SERVER` (если у хоста нет
+  `--play`/игрока, серверная запись хоста отсутствует — хост-наблюдатель).
+- `InputPacket` от клиента: `handle_input` санитизирует команды, отбрасывает `seq <= последнего
+  принятого` (дубли/повторы из избыточности), ограничивает очередь `MAX_INPUT_QUEUE = 64`
+  (при переполнении отбрасывается самая старая неприменённая), счётчики
+  `inputs_received/accepted/stale/dropped/applied`.
+- Серверный тик 60 Гц (`ServerPlayers::step`, в `NetSession::poll` — аккумулятор реального
+  времени с ограничением 4 тиков за `poll`): каждый пир с непустой очередью потребляет **ровно
+  одну** команду и делает один шаг контроллера (`yaw`/`pitch` из команды, `dt = 1/60`, скорость
+  и оси ограничены доменом); при пустой очереди пир замирает — его авторитетное состояние
+  является чистой функцией последовательности команд (нет «фантомных» шагов от джиттера
+  таймингов/потерь). `acked_seq` = `seq` последней применённой команды.
+- `PlayerStates` рассылается всем присоединённым клиентам каждые 2 тика (30 Гц), а также сразу
+  при join/leave (новый пир получает начальное состояние `acked_seq = 0`). Заодно
+  `set_client_viewer(peer, position)` переводит interest-set клиента на его позицию игрока.
+- `ServerPlayers::handle_input` уведомляет `NetMessage::Input` в `handle_host_data`; при
+  `ClientHello` (join) создаётся пир (`add_peer`), при `Disconnect`/обрыве — удаляется
+  (`remove_peer`, деспавн уходит клиентам следующим `PlayerStates`).
+- Стоимость: ~40 мкс на тик симуляции для 2 пиров (см. 10.7), счётчики в `status_line`.
+
+### 10.3. Клиентское предсказание и реконсиляция (`ClientPredictor`)
+
+- Активируется при `--connect` после `configure_players` (клиент) и первого `PlayerStates` для
+  своего пира (`try_sync`): капсула восстанавливается в авторитетную позицию
+  (`PlayerSystem::restore_state`), после чего клиент предсказывает сам. До синхронизации и без
+  сети (`--connect` не задан / ещё не `Connected`) главный цикл зовёт обычный
+  `PlayerSystem::apply_frame` — поведение одиночной игры не меняется.
+- На каждом фиксированном шаге 60 Гц (свой `FixedClock`, тот же latch прыжка, что у
+  `apply_frame`) генерируется `InputCommand` с монотонным `seq` (с 1), квантованными
+  осями/углами, `run/sprint/jump`; команда сразу применяется локально (предсказание) и
+  хранится в `pending` (до 256; последние 32 уходят в `InputPacket`).
+- При `PlayerStates` для своего пира (`acked_seq = k`): команды `<= k` удаляются из `pending`;
+  сравнивается позиция из истории предсказания на `seq = k` (с учётом остаточного
+  `correction`) с авторитетной позицией:
+  - горизонтальная/вертикальная ошибка `<= PREDICT_IGNORE_M = 0.05 м` — игнорируется
+    (квантование позиции на проводе ≤ 3.9 мм, обычные ack не корректируются);
+  - `0.05..1.5 м` (горизонталь) — **плавная коррекция**: остаток добавляется в
+    `correction` и в каждый шаг вдвигается в капсулу через `PlayerSystem::nudge_position`
+    (экспоненциальное затухание `CORRECTION_RATE = 8/с`, скорость ≤ `CORRECTION_MAX_SPEED =
+    4 м/с`, полное схождение ~0.4–0.5 с); локальный ввод продолжает работать, сравнение идёт
+    против `записанная позиция + остаток`, поэтому один и тот же остаток не корректируется
+    повторно (без осцилляции);
+  - `> PREDICT_SNAP_M = 1.5 м` по горизонтали или `> PREDICT_SNAP_HALF_M = 0.6 м` по вертикали
+    — **снап**: восстановление авторитетного состояния и реплей всех `pending`-команд
+    (`> k`) тем же контроллером (`replay_steps`), остаток сбрасывается.
+- Отправка ввода: `InputPacket` (Unreliable) при появлении новых команд (каждый шаг) и повтор
+  каждые `INPUT_RESEND_MS = 50 мс`, пока `pending` не пуст; при потере пакетов избыточность
+  32 команд восстанавливает пропущенные `seq` (сервер дедуплицирует).
+- Счётчики `PredictorStats`: `commands_generated`, `input_packets`, `commands_sent`,
+  `acks_received`, `ignored`, `smoothed`, `snapped`, `last_error_m`/`max_error_m`/
+  `max_vertical_error_m`, `pending`, `replay_steps`, `reconcile_seconds`/`avg_reconcile_us()`.
+  В `net: status` клиента добавлено: `players N remote | local seq K pending P | err E m |
+  corr S ign I snap N`.
+
+### 10.4. Интерполяция и экстраполяция чужих игроков (`RemotePlayers`)
+
+- На каждого чужого пира — буфер из `REMOTE_SAMPLES = 3` сэмплов `(at_ms, PlayerState)`;
+  `PlayerStates` — полный список, поэтому появление пира = spawn, отсутствие в более новом
+  пакете = despawn; пакеты с `tick <= последнего` игнорируются; свой пир и `PeerId::NONE`
+  пропускаются.
+- Сэмплирование на `render_time = now_ms - INTERP_DELAY_MS (100 мс)`: между двумя соседними
+  сэмплами — линейная интерполяция позиции/скорости/`pitch` и кратчайшая интерполяция `yaw`
+  (через шов ±π); если `render_time` старше нового сэмпла — экстраполяция по скорости,
+  ограниченная `MAX_EXTRAPOLATION_MS = 250 мс` и скоростью `EXTRAP_MAX_SPEED = 12 м/с`
+  (позиция зажимается, а не улетает); если раньше первого сэмпла — держится первый.
+  `RemotePlayerView`: `peer`, `position` (ноги), `velocity`, `yaw`, `pitch`, `grounded`,
+  `flags`, `extrapolated_ms`, `newest_age_ms`, `is_extrapolated()`, `model_yaw()` (= `yaw + π`,
+  модель смотрит вдоль +Z), `speed()`, `actor_view()`.
+- API/статус: `NetSession::remote_views(now_ms)`, `remote_actors(now_ms)`,
+  `remote_players()` (`len`, `contains`, `peers`, `spawned_total`, `despawned_total`,
+  `buffered_samples`, `last_tick`), `session_ms()`. В лог пишутся `net: player N spawned/despawned`.
+
+### 10.5. Отображение чужих игроков
+
+- `SimNpcView::update_with_remote(dt, Some(sim)|None, &[RemoteActorView], cull, renderer)` —
+  аддитивный путь поверх существующего `SimNpcView::update`: чужие игроки добавляются как
+  дополнительные скелетные акторы (индексы после агентов симуляции), проходят тот же
+  distance/frustum-cull, state machine анимаций (idle/walk/run/aim/dead) и общий skinned-batch;
+  `RemoteActorView { feet, yaw (model_yaw), speed, alive }`. `update()` остался прежним и
+  делегирует в `update_with_remote(..., Some(sim), &[], ...)`.
+- Главный цикл: для `--connect` клиента `sim_view` создаётся и без `--sim`
+  (`sim.is_some() || cfg.net_connect.is_some()`), в оконном цикле вызывается
+  `update_with_remote` с `net.remote_actors(session_ms())` (при `--sim` — вместе с NPC
+  симуляции, без `--sim` — только чужие игроки); в headless рендера нет, доступны
+  `remote_views/remote_actors` и статус.
+
+### 10.6. Флаги и интеграция
+
+- `--net-auto-move` (новый, только для автоматизации прогонов/тестов): синтетический ввод
+  (бег вперёд, периодический стрейф, прыжок раз в 3 с через `net_auto_input`) и пейсинг
+  headless-цикла 60 Гц; в оконном режиме снимает паузу по захвату курсора. Без флага
+  поведение не меняется.
+- `NetSession::configure_players(root, level, cfg, focus, water)` вызывается в `main.rs` после
+  старта сессии при загруженном уровне (`level.cform`): хост грузит `ServerPlayers`, клиент
+  создаёт `ClientPredictor`. Без уровня (например `--test-scene`) слой игроков отключён (в лог —
+  `net: player layer disabled`). Тестовые хелперы: `install_server_players`,
+  `enable_client_predictor`, `host_step_players(ticks)` (детерминированный шаг без таймера).
+- `step_local_player(input, frame_dt, paused, player, shared)`: хост — обычный
+  `apply_frame` + публикация состояния хоста; клиент — предсказание/реконсиляция/отправка
+  ввода; вне соединения/до синка — ровно `apply_frame` (оффлайн-парность).
+- `net: status`: хост — `| players N simulated [+ host] | player ticks T | state tx B`;
+  клиент — `| players N remote | local seq K pending P | err E m | corr S ign I snap N`.
+- Статус-строка/логи: `net: player N spawned/despawned`, `net: disconnected`.
+
+### 10.7. Тесты и замеры волны 22B
+
+- `cargo test -p gwe-net` — **71** юнит-тест + doctest: v3-конверт, `InputCommand` с флагами
+  `jump/run/sprint` (зарезервированные биты -> `InvalidInputFlags`, обрезка -> `UnexpectedEof`),
+  избыточность 32 команды, `PlayerStates` roundtrip/квантование позиции/углов, отказ
+  `PeerId::NONE`, дубликатов (`DuplicatePlayerPeer`), лимит 65 (`CountLimit`), `sanitized` для
+  NaN/∞; прежние 22A/21C тесты зелёные.
+- `cargo test -p gwe-net-udp` — 39 юнит + 35 интеграционных + doctest: зелёные (транспорт не
+  менялся). `cargo test -p gwe-world` — 50 юнит + 2 интеграционных: зелёные.
+- `cargo test -p gwe-app` — **282 passed, 3 ignored** (+16 `console_app_tests`, +4
+  `log_capture_tests`), в т.ч. 8 новых в `net_app::players::tests`:
+  - сервер: одна команда за тик, дедуп `seq`, граница очереди 64, санитизация, неизвестный пир,
+    `PlayerState` хоста в пакете, despawn при выходе; прыжок даёт вертикальную скорость, апекс
+    > 0.5 м и приземление;
+  - предсказание при 25 % потерь пакетов в обе стороны и задержке 90/110 мс (900 тиков, прогулка/
+    бег/стрейф/прыжки/простой, кодеки на каждом пакете): `pending ≤ 32`, 0 снапов,
+    `max_error ≤ 0.05 м`, финальное схождение после дрейн-фазы ≤ 0.01 м;
+  - пороги реконсиляции: 2 см — ignored (pending prune, игрок продолжает идти), 0.5 м — smooth
+    (остаток > 0.2 м, затухает до 0, финал совпадает с эталоном + 0.5 м в пределах 6 см, без
+    снапов), 3 м — snap (`replay_steps = 30`, позиция = эталон + 3 м в пределах 15 см,
+    движение продолжается);
+  - парность с оффлайном: несinxронизированный предсказатель ничего не двигает; 240 кадров
+    `step_frame` vs `apply_frame` (ходьба/бег/стрейф/прыжок/простой) — расхождение ≤ 0.02 м;
+  - удалённые игроки: интерполяция по времени (100 мс задержки), шов yaw ±π, экстраполяция
+    50/250 мс, зажим скорости 12 м/с, spawn/despawn, игнор устаревших тиков, буфер ≤ 3;
+  - реальный UDP loopback (хост + 2 клиента, порт 0, `install_server_players` на плоском
+    полигоне): оба клиента двигаются, сервер применяет > 150 команд каждому, 0 снапов,
+    `max_error ≤ 0.06 м`, оба видят друг друга, после выхода B — despawn на A и на сервере.
+- Замер loopback-теста (2 клиента, 240 тиков + drain, 0.16 с, test-профиль): tx хоста 58 860 Б
+  (rx 31 048 Б) ≈ **340–356 КБ/с** суммарно (58 860 Б за 0.16–0.17 с) (включая ping/pong и статусы); серверные тики игроков —
+  **40.1 мкс/тик** в среднем (worst 142.9 мкс); у A/B по 300 ack: 299 ignored, 0 smooth, 0 snap,
+  ошибка 0.005/0.006 м, пройдено 27.63/27.46 м; реконсиляция ~0.06–0.07 мкс/ack (обычно ack ниже
+  порога).
+- Реальный прогон (debug `gwe.exe`, хост + 2 клиента на localhost, `factory`, `--headless
+  --play --net-auto-move`, 700 кадров клиентов): хост 60 Гц тиков игроков (≈60/с) и 30 Гц
+  `PlayerStates`; на клиента ~91 пакет/с tx/rx, трафик ≈ 6 КБ/с tx и ≈ 8 КБ/с rx (включая
+  ping/статусы); `local seq 698`, `pending 1–2`, ошибка 0.00–0.05 м, `corr 41 ign 315 snap 0`
+  (у второго клиента `corr 57 ign 298 snap 0`), пройдено 16.21 м; 0 снапов/сбросов.
+- Оконный клиент (`--connect`, `--screenshot`, 1280×720, `factory`, 260 кадров): в консоли
+  `sim npcs: 2 of 2 rendered actors inside the Primary frustum cone` (2 чужих игрока — хост и
+  второй клиент), `sim npc anim states (frame 120): 2 rendered of 2 agents | states [idle=1
+  run=1]`, скриншот сохранён (`screenshot saved`, 1 468 532 Б, 1280×720, 90 219 цветов), кадр
+  311 FPS.
+
+### 10.8. Ограничения волны 22B
+
+- Предсказание и реконсиляция работают только для локального движения; стрельба/урон/предметы
+  (интенты) — волна 22C. NPC на клиенте пока не ведутся из реплики 22A (только игроки
+  рендерятся через `RemoteActors`); interest-set клиента переведён на позицию его игрока, но
+  NPC-реплика в `sim_view` не подключена — 22C/23.
+- Серверный пир без новых команд замирает (не гравитирует в простое) — детерминизм важнее
+  «живого» простоя; клиент всё равно шлёт команды каждый шаг, пока подключён и не на паузе
+  (на паузе `step_local_player` не генерирует команды, повтор pending идёт только при вызове
+  `input_packet`).
+- При 100 % потерь пакетов дольше, чем покрывает 32-командная избыточность (~0.5 с), сервер
+  пропускает потерянные `seq` и применяет более новые; расхождение исправляется плавной
+  коррекцией или снапом после восстановления связи.
+- Хост-игрок без `--play` отсутствует в списке игроков (хост-наблюдатель); для видимого
+  хост-игрока нужен `--play` (в headless-прогоне — вместе с `--net-auto-move`).
+- Прыжковый буфер (`jump_buffer`) не входит в `PlayerState`: при снапе с отложенным прыжком
+  (нажатие в воздухе перед приземлением) возможна потеря буфера до 0.15 с; обычные ack ниже
+  порога его не затрагивают.
+- Реальные замеры сняты в debug-профиле на `factory` (headless/окно); release-прогон и
+  профилирование CPU сервера под 8–16 клиентами — волна 23B.
+
+## 11. Интенты, события, урон/предметы и Lua-API сети (волна 22C)
+
+Волна 22C добавляет поверх 21C/22A/22B авторитетные игровые действия клиентов, рассылку
+событий мира (урон, смерть, подбор, звук, анимация), серверный учёт предметов и Lua-API
+`gwe.net.*`. Транспорт (`gwe-net-udp`) не менялся: всё идёт по существующим каналам
+(надёжный упорядоченный / ненадёжный упорядоченный), поэтому потери и реордер лечатся
+штатными ретрансмиссиями, а дубликаты отсекаются транспортом и `seq` сервера.
+
+### 11.1. Протокол v4: сообщения 13/14/15
+
+`PROTOCOL_VERSION` поднят с 3 до **4**. Рукопожатие не изменилось: хост с v4 отвергает
+клиента v3 `ServerReject(ProtocolVersion)`, и наоборот.
+
+| Тег | Сообщение | Направление / канал | Полезная нагрузка |
+|---|---|---|---|
+| 13 | `Intent(IntentPacket)` | клиент → сервер, `ReliableOrdered` | `tick varint u64`, `seq varint u32`, `kind u8`; `Fire`: `target varint u32`, `yaw angle u16`, `pitch angle u16`; `Reload`: пусто; `Interact`: `target`, `context u8`; `Use`/`Pickup`: `target` |
+| 14 | `GameEvents(GameEventPacket)` | сервер → клиенты, `ReliableOrdered` | `tick varint u64`, `count varint u32` (≤ 32), затем события: `damage` (target, amount f32, source u16), `death` (target, killer u16, killer_object), `item_picked` (item, peer u16, section ≤ 96 байт), `sound` (source, kind u8, position 3×f32, radius f32), `anim_event` (object, clip u16, phase 0..1) |
+| 15 | `IntentReject(IntentReject)` | сервер → клиент, `ReliableUnordered` | `seq varint u32`, `kind u8`, `code u8`, `reason` (строка ≤ 128 байт) |
+
+Коды отказа `IntentRejectCode`: `1 UnknownPeer`, `2 RateLimited`, `3 Cooldown`,
+`4 OutOfRange`, `5 Blocked`, `6 NoTarget`, `7 UnknownTarget`, `8 NotOwner`,
+`9 Unavailable`, `10 Invalid`, `11 Duplicate`.
+
+RPC (`gwe.net.rpc`) использует существующий тег 9 `RpcCall`, но его `args` теперь несут
+позиционный payload: `count varint` (≤ 8), затем значения `tag u8`:
+`1 string` (varint длина ≤ 256, UTF-8), `2 number` (f64 LE, конечное), `3 bool` (0/1).
+Имя RPC — `1..=64` байт из `[A-Za-z0-9_.:-]`; хвостовые байты запрещены.
+Лимиты: `MAX_RPC_NAME_BYTES 64`, `MAX_RPC_STRING_BYTES 256`, `MAX_RPC_PAYLOAD_ARGS 8`.
+
+Валидация декодера: неизвестная версия/тег, обрезанный пакет, хвост, неизвестный вид
+интента/события/контекста, NaN/∞ в полях, нулевые/зарезервированные id, слишком длинные
+строки и счётчики больше лимита отклоняются `NetError` без паники и без аллокаций по
+заявленному счётчику (fuzz-тест по тегам 13/14/15, 2048 итераций).
+
+### 11.2. Интенты и серверная власть (`net_app/intents.rs`)
+
+Константы власти: `FIRE_COOLDOWN_MS 250`, `RELOAD_TIME_MS 2000`, `MAX_AMMO 30`,
+`NET_SHOT_DAMAGE 20`, `MAX_FIRE_RANGE 120` м, `MAX_INTERACT_RANGE 4` м,
+`MAX_USE_RANGE 3` м, `MAX_PICKUP_RANGE 4` м, токены `10` (burst) и `10/с`,
+`MAX_PENDING_INTENTS 64`, `ITEM_KEY_BASE 1_000_000`, `MAX_EVENTS_PER_PACKET 32`,
+`MAX_EVENT_QUEUE 256`.
+
+Порядок проверки одного интента в `ServerAuthority::handle_intent`: (1) пир — только
+подключённый клиент (`UnknownPeer` для чужого/неизвестного/`SERVER`/`NONE`); (2) строго
+возрастающий `seq` на пира (`Duplicate` при повторе/устаревшем); (3) токен-бакет
+(`RateLimited`); (4) `Intent::validate` (`Invalid`); (5) проверки вида. Отказ не меняет
+мир, боезапас, предмет и не применяет урон — двигаются только `seq`/токены.
+
+| Интент | Проверки | Принятое действие |
+|---|---|---|
+| `Reload` | жив, вооружён, не перезаряжается, патронов < 30 | таймер 2 с; по истечении магазин = 30 |
+| `Fire` | жив, вооружён, не перезаряжается, патронов > 0, кулдаун 250 мс; при `target != 0`: это NPC, жив, ≤ 120 м, есть линия видимости (`WorldSim::net_line_of_sight`), агент есть в мире | −1 патрон; 20 урона через `WorldSim::apply_net_damage` (летальный => `Death`); события `Damage`, `Death` (при убийстве), `Sound` (выстрел, в т.ч. для выстрела без цели) |
+| `Interact` | контекст `dialog`/`trade` — только владелец-хост (`NotOwner` для клиентов); цель существует; ≤ 4 м | `AnimEvent` (clip 1) |
+| `Use` | цель существует; ≤ 3 м | `AnimEvent` (clip 2) |
+| `Pickup` | цель — существующий неподобранный предмет; ≤ 4 м | предмет помечается взятым (`taken_by`), кладётся в инвентарь пира, `ItemPicked`; из репликации предмет исчезает (despawn), статические визуалы возвращаются хосту для скрытия |
+
+Гонки и идемпотентность:
+
+- интенты одного `poll` складываются в `pending_intents` (≤ 64; переполнение —
+  `IntentReject(RateLimited, "intent queue full ...")`), затем один `service_world`
+  применяет их последовательно: при одновременном `Pickup` одного предмета побеждает
+  первый, второй получает `Unavailable` с причиной `already picked up by peer N`;
+  при одновременном летальном выстреле двух клиентов первый убивает NPC, второй
+  получает `Unavailable ("not alive")`; смерть применяется ровно один раз;
+- повтор `seq` (реплей после потерь/дубль) отсекается `Duplicate` до действия:
+  урон, патроны и инвентарь не дублируются;
+- реальный прогон: headless-хост без ограничения FPS крутит симуляцию быстрее реального
+  времени, поэтому боевая регенерация NPC (`8 HP/с` сим-времени) успевает восстанавливать
+  урон между редкими выстрелами; окно/скрипт с интервалом 260 мс или два клиента
+  компенсируют (см. §11.6–11.7) — это поведение боя `WorldSim`, а не авторитета интентов.
+
+Лог отказов: `net: rejected '<kind>' intent seq N from peer P: <reason> [<code>]`,
+не чаще 1 строки в секунду на пару (пир, код); остальные — `debug`. Клиент получает
+`IntentReject` (адресно), пишет warn `net: intent '<kind>' seq N rejected by host: ...`
+и учитывает отказ в `ClientEventStats` (`rejects`, `last_reject_reason`).
+
+### 11.3. Авторитетные события и предметы
+
+`handle_host_event` / `handle_host_data` при joined/left клиента заводят/снимают пира в
+`ServerAuthority` (`peer_joined`, `peer_left`), снимают его интенты из очереди и
+`rtt_last_ms`. Исходящие события копятся в `EventQueue` (256, при переполнении
+отбрасывается самое старое с учётом `dropped`) и рассылаются всем клиентам пачками
+до 32 событий в `GameEvents` на `ReliableOrdered` (при пустом списке клиентов очередь
+очищается). На клиенте `handle_client_game_events` применяет события к реплике
+(`DeltaReplica::apply_damage`, `mark_dead`, `remove_object`; неизвестная цель —
+`unknown_target`) и кладёт именованные события в Lua-мост.
+
+Предметы: `ServerItems` (`configure_items` из `ItemsApp::world()` + `visuals_for_spawn`,
+либо `add_item`/`--net-demo-item`) реплицируются как объекты вида `KIND_ITEM = 2` с
+ключом `ITEM_KEY_BASE + spawn_id`; `authority.replicated_objects()` дописывается к
+снапшотам `replicate_world_sim`. Взят взятый предмет из репликации удаляется
+(despawn по 22A), клиент дополнительно убирает его сразу по `ItemPicked`; хост скрывает
+его статические визуалы по `service_world(...) -> Vec<u32>`. Инвентарь пира
+(`peer_inventory`) очищается при выходе пира, сам предмет остаётся `taken_by`.
+
+### 11.4. Lua API `gwe.net`, образец `mp_demo`, HUD и флаги
+
+Модуль `gwe-lua-api/src/net.rs` (`SharedNet`, `NetPumpReport`) и мост в `LuaApi`:
+
+- `gwe.net.is_server()`, `is_client()`, `local_peer()`, `peers()`, `stats()`;
+- `gwe.net.rpc(name, ...)`, `gwe.net.rpc_to(peer, name, ...)`;
+- `gwe.net.on_rpc(name, fn)` / `off_rpc(name[, fn])` / `rpc_handlers(name)`;
+- лимиты `MAX_ARGS=8`, `MAX_STRING_BYTES=256`, `MAX_NAME_BYTES=64`;
+- события через `gwe.events.on`: `net_damage`, `net_death`, `net_item_picked`,
+  `net_sound`, `net_anim_event`, `net_intent_rejected` (поля — в `docs/lua_api.md`
+  и `docs/lua_api.en.md`, раздел «`gwe.net` — сеть / network»);
+- без сессии таблица существует: `is_server()/is_client() == false`, `local_peer() == nil`,
+  `peers() == {}`, `rpc/rpc_to` возвращают `nil, "no active network session"`.
+
+Очереди моста ограничены: 64 исходящих RPC, 128 входящих RPC, 256 именованных событий;
+переполнение отбрасывает самый старый элемент и учитывается в `stats()`
+(`rpc_dropped`, `events_dropped`). Вызовы из Lua в сессию забирает `NetSession::poll`
+(`sync_net_shared`), входящие — `LuaApi::pump_net` (в главном цикле приложения).
+Хендлеры `on_rpc` принадлежат модулю: `gwe.net._drop_module(module)` снимает их при
+выгрузке/hot-reload; неудачная загрузка модуля также откатывает его сетевые хендлеры;
+при reload старые хендлеры снимаются до пересборки, при ошибке — восстанавливаются.
+Ошибка Lua в `on_rpc`-колбэке изолируется `pcall` и не ломает остальные хендлеры и сеть.
+
+Образец `samples/mods/mp_demo/main.lua` (копируется в
+`<root>/gamedata/scripts/mp_demo/main.lua`): эхо `ping` → `pong`, `chat` → именованное
+событие `net_chat` + лог, `hello`, подписка на пять сетевых событий, периодический
+`gwe.net.rpc("ping", tick)` с клиента (раз в 120 тиков) и экран `mp_demo` со счётчиками
+событий (обновляется через `set_text`). Без сети модуль инертен.
+
+HUD: `gwe-app/src/hud_app.rs` получил `HudApp::set_net_indicator(Option<NetIndicator>)`
+и бейдж `build_net_badge` в правом верхнем углу:
+`NET {host|client} {connected|connecting} | peers N/M | ping X ms | drops K`
+(без сессии/после `shutdown()` узлы не добавляются; нечисловой/отрицательный RTT
+показывается как `0.0`). `NetIndicator` собирается в `NetSession::net_indicator()`
+(`rtt_last_ms` обновляется по pong, `drops` из статистики транспорта).
+
+Флаги (только автоматизация прогонов/демо):
+
+- `--net-script <spec>` — клиентский сценарий интентов после подключения:
+  `wait:<ms>`, `fire[:<id>|nearest]`, `reload`, `interact[:<id>|nearest][:none|dialog|trade|use]`,
+  `use[:<id>|nearest]`, `pickup[:<id>|nearest]` (через запятую; `nearest` ждёт появления
+  подходящего объекта в реплике). Требует `--connect`.
+- `--net-demo-item` — хост добавляет синтетический `medkit` (`key 1999999`) рядом со
+  спавном игрока (или в `[0,0,0]`); требует `--host`.
+- Оффлайн без `--host/--connect` сетевые модули не создаются: `NetSession` не
+  инстанцируется, HUD-бейдж не строится, Lua-мост `gwe.net` ничего не вызывает;
+  `--net-auto-move` и прежние флаги работают как раньше.
+
+### 11.5. Тесты и замеры волны 22C
+
+- `cargo test -p gwe-net --lib` — **87** тестов (в т.ч. новый `hostile_oversized_and_...`:
+  все префиксы валидных пакетов тегов 13/14/15, переполнение varint/u32, огромные
+  счётчики/длины, неизвестные теги/версии/виды/контексты, 3 хвостовых байта, 2048
+  мусорных пакетов — только `Err`, без паники; прежние 86 зелёные).
+- `cargo test -p gwe-app --bin gwe` — **305 passed, 3 ignored** (+ 16 `console_app_tests`,
+  + 4 `log_capture_tests`). Новые тесты 22C:
+  - `net_app::intents::tests` (15): разбор скрипта, цели по реестру, события/пакеты;
+    7 authority-тестов: неизвестный пир/`SERVER`/`NONE`/`Duplicate`/`seq` назад,
+    токен-бакет 10 + пополнение 10/с и потолок burst, смерть/без оружия/кулдаун 250 мс/
+    пустой магазин/перезарядка 2 с/полный магазин/нет состояния пира, неизвестная цель/
+    не-NPC/нет мира/вне 120 м/нет LOS/урон 20×5 = смерть/выстрел по мёртвому,
+    interact/use (dialog/trade => `NotOwner`, дальность 4/3 м, неверный вид),
+    pickup (вне 4 м, не предмет, неизвестный, один победитель, инвентарь, despawn,
+    выход пира), именованные Lua-события и поля; `Duplicate`-реплей не повторяет
+    урон/предмет; NaN/∞/нулевые id => `Invalid` без мутации; гонка двух пиров по
+    летальному выстрелу — смерть один раз, второй `Unavailable ("not alive")`;
+    микробенч: **0.059 мкс/интент** (`handle_intent`, принятый Fire с игроками,
+    кулдауном и токеном) и **0.020 мкс/событие** (encode+decode+validate пакета из 32
+    событий, 0.66 мкс/пакет), test-профиль.
+  - `net_app::tests` (6): сквозной поток host+client (Fire aim-only → `net_sound`;
+    Pickup → `net_item_picked`, despawn на клиенте и инвентарь пира; повтор
+    `pickup`/`fire` => `Duplicate` без изменений; чужой peer id не попадает в очередь);
+    гонка двух клиентов по одному предмету (оба интента в очереди до одного
+    `service_world`, один победитель, второй `Unavailable` с id победителя, оба клиента
+    сходятся); RPC туда-обратно через Lua-мост (sender/args) и отброс битых имён/
+    payload'ов на проводе (без Lua-доставки и без счёта `rpc_recv`); переполнение
+    очереди 64 интентов (`RateLimited`, `net_intent_rejected`, authority не тронута);
+    гонка двух клиентов по летальному выстрелу через сеть (один победитель, смерть
+    один раз, реплики обоих клиентов мёртвые, hp 0); доставка при **25 % потерь + 8 мс
+    задержки + 10 % дублей**: `Pickup`, `Interact` (AnimEvent) и 5 выстрелов до смерти
+    NPC — оба клиента получают все 18 событий (`damage 5, death 1, pickup 1, sound 5,
+    anim 1`) в порядке `ReliableOrdered`, 0 отказов/дублей, `kills 1`, `rejected 0`;
+    в прогоне теста: хост sent 113/recv 63, retransmits 12, dropped 36;
+    клиенты sent 47/41, retransmits 3/0, dropped 14/17 (сиды фиксированы).
+- `cargo test -p gwe-lua-api --test net_lua` — **9** тестов на реальной LuaJIT VM:
+  оффлайн-ошибки `rpc`/`rpc_to`, роли/`local_peer`/`peers` на сервере/клиенте/оффлайне,
+  лимиты аргументов (8), строк (256), имени (64), очередь 64, `pcall`-изоляция
+  `on_rpc` (упавший средний хендлер не ломает первый/третий), входящие/исходящие
+  RPC и именованные события, снятие/перезагрузка хендлеров модуля (`unload`,
+  `reload`, failed load), образец `mp_demo` (`ping`→`pong`, `chat`→`net_chat`,
+  подписки) и инертность `mp_demo` оффлайн (`sim_tick` 120 не создаёт RPC/событий,
+  `stats` = 0). `cargo test -p gwe-lua-api --lib` — 28 зелёных.
+- `cargo test -p gwe-net-udp` — 39 юнит + 35 интеграционных зелёных (транспорт не
+  менялся); `gwe-world` — 50 + 2; `gwe-headless` — 44 + 14 + 3 (зелёные, включая новые
+  `apply_net_damage`/LOS-экспорты);
+  полный совместный прогон пакетов — 0 падений.
+
+### 11.6. Реальные прогоны (debug `gwe.exe`, `factory`, loopback)
+
+Корень ассетов — оверлей в `scratch` (junction'ы на `D:\Games\GlobalWarRust` + копия
+`samples/mods/mp_demo` в `gamedata/scripts/mp_demo`), чтобы не менять игровые файлы.
+Хост: `--root <overlay> --level factory --headless --sim --sim-agents 64 --combat
+--ui-lua mp_demo --ui-hud --host --port 27134 --max-clients 2 --net-demo-item --play`.
+
+1. **Headless host + 2 клиента (Alice/Bob, `--net-script`)**, 13.5 с:
+   - хост: `intents recv 23 accepted 10 rejected 13 [not-owner=2 unavailable=11] |
+     fire 6 reload 1 interact 1 use 1 pickup 1 | damage 103.3 kills 1 | events tx 16 in 9
+     packet(s) | items 1 (taken 1) | rpc tx 57 rx 57`; `net: status host ... peers 2/2 |
+     rtt 2.68 ms | pps tx 156.9 rx 150.9 | drops 0 | bytes tx 490562 rx 29710 | objs 64 |
+     players 2 simulated + host | player ticks 708 | state tx 245` (≈ 37.7 КБ/с tx и
+     2.3 КБ/с rx, включая 64 объекта репликации и 30 Гц `PlayerStates`; 13 с ≈ 160 пакетов/с
+     на хост);
+   - клиенты (оба): `events rx 9 packet(s) 16 event(s) [damage 6 death 1 pickup 1 sound 6
+     anim 2 unknown 0] | rejects 6/7 | rpc tx/rx 28/28 и 29/29 | script 13/13 и 10/10`;
+     `mp_demo: ... pings=58` на хосте (эхо ping→pong работает, RPC 57/57);
+   - в логах: `accepted 'interact' seq 1` (интеракция с предметом), `accepted 'use' seq 2`,
+     `accepted 'pickup' seq 1` (Bob), `accepted 'fire'` ×6, `accepted 'reload' seq 12`,
+     `rejected 'interact' ... dialog is only allowed for the host owner ... [not-owner]`
+     (дважды — unauthorized dialog от обоих клиентов), `rejected 'fire' ... agent 49 is
+     not alive [unavailable]` после смерти (повторные выстрелы не добивают труп и не
+     дают второго `Death`).
+2. **Оконный клиент со скриншотом** (1280×720, 720 кадров, `--fps-cap 60 --no-vsync`,
+   `--screenshot scratch/run22c-hud.png`, один клиент + хост 64 агента): PNG сохранён
+   (1 458 905 Б, 62 135 цветов), на клиенте `events rx 11 packet(s) 20 event(s) [damage 8
+   death 1 pickup 1 sound 8 anim 2] | rejects 13 | script 24/24`, хост `intents recv 24
+   accepted 11 rejected 13 [not-owner=1 unavailable=12] | fire 8 reload 0 interact 1
+   use 1 pickup 1 | damage 156.8 kills 1 | events tx 20 in 11 packet(s) | items 1
+   (taken 1) | rpc tx 6 rx 6`; в HUD-бейдже видно подключение/ping, на панели `mp_demo`
+   — счётчики `damage=8 death=1 pickup=1 sound=8 anim=2`.
+3. **Оффлайн/старые флаги**: `--test-scene --headless --frames 120` без сети — exit 0,
+   ни одной строки `net:`; `--test-scene --headless --host --net-auto-move` + клиент
+   `--connect --net-auto-move` — `client 'MoveClient' joined (peer 1)` и
+   `connected (host 'player', peer 1, ... level 'test_scene')`, 0 ошибок.
+
+### 11.7. Найдено и исправлено по тестам/прогонам волны 22C
+
+- Сырая строка `NET_PRELUDE` с `r#"..."#` ломалась на `select("#", ...)` — переведена на
+  `r##"..."##` (LuaJIT VM падал на компиляции прелюдии).
+- `ClientEventStats` был `Copy` с `Option<String>` — убран `Copy` (компиляция).
+- `ClientReplication`/`DeltaReplica`: `apply_event_*` и `remove_object` добавлены в
+  `DeltaReplica`; восстановлены пропущенные скобки `clear`/`impl` при вставках.
+- Пропущенная обёртка `impl NetSession { ... }` и неверные позиции методов
+  (`service_world`, `reject_intent`, `sync_net_shared`) — блок собран целиком.
+- Хендлеры `gwe.net.on_rpc` не снимались при hot-reload/failed load модуля: добавлены
+  `detach_net_module`/`finish_net_reload`/`_drop_module` и откат в `reload_module_vfs`/
+  `load_module_vfs`; иначе reload терял новые хендлеры или оставлял старые.
+- `gwe.net._drop_module` в Lua не инициализировал `dropped` (nil-арифметика) —
+  исправлено, тест `unload_and_reload_drop_only_that_modules_rpc_handlers`.
+- В `mp_demo` не было экрана — `--ui-lua mp_demo` не загружался в приложении
+  (`module 'mp_demo' does not define screen`); добавлен минимальный экран `mp_demo`
+  со строкой статуса, обновляемой по `set_text`.
+- Реальные прогоны выявили не дефект кода, а подбор сценария: при 2 агентах ближайший
+  NPC на `factory` был в 162 м (все `fire:nearest` → `out-of-range`), при 64 агентах —
+  24.7 м в прямой видимости; выстрелы в headless-хосте (сотни тиков/с) догоняются
+  регенерацией боя, поэтому в финальных прогонах два клиента стреляют по одному NPC
+  с интервалом 350 мс (или один клиент с 260 мс), и смерть фиксируется один раз.
+- Шаг `pickup:nearest` в `--net-script` ждёт появления предмета в реплике; если предмет
+  уже подобрал другой клиент, шаг остаётся в ожидании (скрипт не «падает»). В реальных
+  прогонах подбор делает один клиент, остальные действия адресуются явными id.
+- `net_session_rpc...` тест считал `rpc_recv == 0` после двух валидных RPC — проверка
+  исправлена на «не изменился после битых пакетов».
+
+### 11.8. Ограничения волны 22C
+
+- Нет модели здоровья/смерти самих игроков-пиров (`alive`/`armed`/боезапас — серверные
+  флаги-хуки, урон получают только NPC `WorldSim`); PvP-урон и респавн — 23C.
+- RPC не маршрутизируется между клиентами (только клиент ↔ хост), payload — только
+  строки/числа/булевы значения, без таблиц.
+- Переподключение/ресинк состояния после разрыва и восстановление инвентарей при
+  реконнекте — 23C; сейчас выход пира чистит его инвентарь, предмет остаётся взятым.
+- Клиент не рендерит подобранные/выпавшие предметы отдельным слоем (визуалы предметов
+  остаются на хосте и скрываются хостом; клиент удаляет объект из реплики).
+- `fire:nearest` в скрипте выбирает ближайшего живого NPC по реплике клиента; при
+  быстрой симуляции headless-хоста (сотни тиков/с) регенерация боя (`8 HP/с`) успевает
+  восстанавливать урон между редкими выстрелами — в реальном прогоне для гарантии
+  смерти два клиента стреляют с интервалом 350 мс или один клиент чаще (260 мс).
+- Host-игрок без `--play` не имеет `player_state`, поэтому `--net-demo-item` ставит
+  предмет в `[0,0,0]` (с `--play` — рядом со спавном).
+- LOS-проверка (`Blocked`) покрыта юнит-логикой, но в реальных прогонах фабрики
+  заблокированных выстрелов не случилось (цель в прямой видимости); отдельного
+  детерминированного теста на `Blocked` с геометрией уровня нет.
+- Замеры сняты в debug-профиле (test-профиль для микробенча); release-прогон и
+  профилирование под 8–16 клиентами — 23B.

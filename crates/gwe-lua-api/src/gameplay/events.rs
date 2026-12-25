@@ -151,6 +151,11 @@ function gwe.events._drop_module(module)
             gwe.events._subs[name] = kept
         end
     end
+    -- Wave 22C: RPC handlers registered through `gwe.net.on_rpc` follow the same
+    -- module ownership; forward the unload / hot-reload cleanup to `gwe.net`.
+    if gwe.net and gwe.net._drop_module then
+        gwe.net._drop_module(module)
+    end
     return dropped
 end
 

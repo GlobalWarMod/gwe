@@ -76,10 +76,10 @@ fn fs_main(in: VsOut) -> GbOut {
         let dt_add = 0.5 * dtl;
         albedo = albedo * (2.0 * (d * dt_mul + vec3<f32>(dt_add, dt_add, dt_add)));
     }
-    let spec_weight = material.params.w;
+    var spec_weight = material.params.w;
     let bump_strength = material.params2.x;
     let bump_encoding = material.params2.y;
-    let gloss = clamp(material.params2.z, 1.0, 256.0);
+    var gloss = clamp(material.params2.z, 1.0, 256.0);
     var n = safe_normalize(in.normal);
     if (bump_strength > 0.0 && blend_code < 2.5) {
         let bt = textureSample(bump_tex, tex_sampler, in.uv);
@@ -114,6 +114,15 @@ fn fs_main(in: VsOut) -> GbOut {
                 n = safe_normalize(tn * nxy.x + bn * nxy.y + n * nz);
             }
         }
+    }
+    // Wet surfaces (plan 38 §2): identical to `world.wgsl` so the deferred
+    // lighting pass sees the same wet albedo / gloss / normal / specular.
+    let wetness = clamp(env.visual.x, 0.0, 1.0);
+    if (wetness > 0.0 && blend_code < 2.5) {
+        albedo = wet_albedo(albedo, wetness);
+        gloss = wet_gloss(gloss, wetness);
+        spec_weight = wet_spec_weight(spec_weight, wetness);
+        n = wet_normal(n, in.world_pos, env.visual.y, wetness);
     }
     var static_light = env.ambient.rgb;
     var sun_factor = 1.0;

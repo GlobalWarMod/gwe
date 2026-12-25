@@ -70,6 +70,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color = g0.rgb * g2.rgb + (color - g0.rgb * g2.rgb) * cloud_vis;
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * depth), 0.0, 1.0);
-    let fogged = mix(color, env.fog_color.rgb, fog);
+    var fogged = mix(color, env.fog_color.rgb, fog);
+    if (env.visual.z > 0.5) {
+        // Height fog (plan 38 §2): analytic height profile + sun scatter.
+        let to_p = world_pos - light.cam_pos.xyz;
+        fogged = height_fog_mix(color, env, light.cam_pos.xyz, safe_normalize(to_p), length(to_p));
+    }
     return vec4<f32>(finish_color(fogged, env), 1.0);
 }

@@ -573,6 +573,36 @@ impl DeltaReplica {
         self.objects.clear();
     }
 
+    /// Wave 22C: applies authoritative damage `amount` to a replicated object's HP (`None`
+    /// when the object is not replicated or `amount` is not a finite non-negative number).
+    /// Returns the HP left. The next snapshot delta remains authoritative.
+    pub fn apply_damage(&mut self, object_id: u32, amount: f32) -> Option<f32> {
+        if !amount.is_finite() || amount < 0.0 {
+            return None;
+        }
+        let state = self.objects.get_mut(&object_id)?;
+        state.hp = (state.hp - amount).max(0.0);
+        Some(state.hp)
+    }
+
+    /// Wave 22C: marks a replicated object dead (HP `0`, `alive_mask` flags cleared).
+    pub fn mark_dead(&mut self, object_id: u32, alive_mask: u32) -> bool {
+        match self.objects.get_mut(&object_id) {
+            Some(state) => {
+                state.hp = 0.0;
+                state.flags &= !alive_mask;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wave 22C: removes a replicated object immediately (e.g. a picked-up item); returns
+    /// `true` when it existed.
+    pub fn remove_object(&mut self, object_id: u32) -> bool {
+        self.objects.remove(&object_id).is_some()
+    }
+
     /// Applies `delta` atomically (on error the replica is unchanged).
     ///
     /// * `header.base_tick == 0` — full snapshot: the replica contents are replaced by the

@@ -3,6 +3,7 @@
 //! Depends only on the `gwe-rhi` contract; no backend types leak in.
 
 pub mod environment;
+pub mod bullet_fx;
 pub mod clouds;
 pub mod clouds_profile;
 pub mod cutaway;
@@ -26,7 +27,20 @@ pub mod water;
 pub mod weather_fx;
 pub mod weather_dynamic;
 pub mod world;
+pub mod weather_visual;
 
+pub use bullet_fx::{
+    build_bullet_fx_vertices, flash_alpha, impact_alpha, tracer_alpha, tracer_end, tracer_head,
+    tracer_tail, BulletFx, BulletFxSettings, ImpactFx, ImpactKind, MuzzleFlash, Tracer,
+    BULLET_FX_MAX_QUADS, BULLET_FX_UNIFORM_BYTES, BULLET_FX_VERTEX_FLOATS,
+    BULLET_FX_VERTEX_STRIDE, FLASH_DEFAULT_COLOR, FLASH_DEFAULT_LIFE, FLASH_DEFAULT_SIZE,
+    FLASH_LIFE_MAX, FLASH_LIFE_MIN, FLASH_MAX, FLASH_SIZE_MAX, FLASH_SIZE_MIN,
+    IMPACT_DEFAULT_COLOR, IMPACT_DEFAULT_LIFE, IMPACT_DEFAULT_SIZE, IMPACT_LIFE_MAX,
+    IMPACT_LIFE_MIN, IMPACT_MAX, IMPACT_SIZE_MAX, IMPACT_SIZE_MIN, TRACER_DEFAULT_COLOR,
+    TRACER_DEFAULT_LIFE, TRACER_DEFAULT_SPEED, TRACER_DEFAULT_WIDTH, TRACER_LIFE_MAX,
+    TRACER_LIFE_MIN, TRACER_MAX, TRACER_SPEED_MAX, TRACER_SPEED_MIN, TRACER_WIDTH_MAX,
+    TRACER_WIDTH_MIN,
+};
 pub use clouds::{
     cloud_coverage, cloud_noise_texture, cloud_shadow_multiplier, cloud_shadow_wgsl,
     cloud_shadow_strength, cloud_sky_wgsl, coverage_fraction, effective_profile, noise_sample,
@@ -71,6 +85,15 @@ pub use weather_fx::{
     FlashState, FxCamera, ThunderboltSettings, WeatherFxMode, WeatherFxSettings, BOLT_COLOR,
     FX_MAX_QUADS, FX_UNIFORM_BYTES, FX_VERTEX_FLOATS, FX_VERTEX_STRIDE,
 };
+pub use weather_visual::{
+    build_rain_vertices_visual, height_fog_antiderivative, height_fog_mix_cpu,
+    height_fog_optical_depth, height_fog_transmittance, henyey_greenstein_phase, pack_env_uniform,
+    rain_layer_quads, wet_albedo_factor, wet_gloss, wet_normal, wet_ripple, wet_spec_weight,
+    wind_gust, wind_gust_envelope, HeightFogSettings, WeatherVisualSettings, ENV_UNIFORM_BYTES,
+    ENV_UNIFORM_FLOATS, HEIGHT_FOG_EPS, HEIGHT_FOG_MAX_TAU, RAIN_FAR_FRACTION, RAIN_NEAR_FRACTION,
+    RAIN_TWO_LAYER_MAX_QUADS, SKY_FOG_DISTANCE, WET_ALBEDO_DARKEN, WET_GLOSS_GAIN, WET_RIPPLE,
+    WET_SPEC_ADD,
+};
 pub use weather_dynamic::{
     blend_weather, clamp_blend_secs, clamp_hold_secs, DynamicWeather, DynamicWeatherHour,
     DynamicWeatherSection, DynamicWeatherSections, EnvironmentDynamics, WeatherDynamicConfig,
@@ -102,5 +125,6 @@ pub use details_render::{
     DETAIL_VERTEX_STRIDE,
 };
 pub use skinned::{
-    SkinnedInstance, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
+    SkinnedInstance, SkinnedMaterial, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES,
+    SKIN_VERTEX_STRIDE,
 };

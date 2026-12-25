@@ -1,0 +1,1313 @@
+//! Bullet visual FX render core: tracers, muzzle flashes and bullet impacts.
+//!
+//! CPU-side pools with fixed hard caps (`TRACER_MAX` / `FLASH_MAX` /
+//! `IMPACT_MAX`) preallocated once: push / advance / clear never allocate and
+//! the pools never grow past their caps. The renderer builds one additive
+//! vertex list per view (camera-facing tracer ribbons, muzzle flash star
+//! billboards, impact dust / spark billboards) and draws it in one indexed
+//! additive draw call per view after the scene / transparent pass, depth
+//! tested against the scene depth with no depth write.
+//!
+//! Defaults are empty pools with `enabled = true`: nothing is built, no draw
+//! call is recorded and the frame is bit-identical to one without the system.
+//! The future Shot / Bullet Manager feeds the pools via [`BulletFx::push_tracer`],
+//! [`BulletFx::push_muzzle_flash`] and [`BulletFx::push_impact`], advances the
+//! ages by the frame `dt` ([`BulletFx::advance`]) and clears them on reload
+//! ([`BulletFx::clear`]). Nothing here touches the network or the save.
+//!
+//! Vertex layout (11 floats / 44 B, matches `bullet_fx.wgsl`): `pos.xyz`
+//! (world), `uv.xy` (ribbon: `x` across `-1..1`, `y` `0` tail .. `1` head;
+//! billboards both `-1..1`), `color.rgba` (`rgb` tint, `a` faded intensity),
+//! `misc.xy` (`x` kind `0` tracer / `1` flash / `2` impact, `y` variant
+//! `0` dust / `1` sparks).
+
+/// Floats per bullet FX vertex (`pos.xyz`, `uv`, `color.rgba`, `misc.xy`).
+pub const BULLET_FX_VERTEX_FLOATS: usize = 11;
+/// Stride of one bullet FX vertex in bytes (`bullet_fx.wgsl` layout).
+pub const BULLET_FX_VERTEX_STRIDE: u32 = (BULLET_FX_VERTEX_FLOATS * 4) as u32;
+/// Size of the per-view bullet FX uniform (`view_proj` + reserved params).
+pub const BULLET_FX_UNIFORM_BYTES: u64 = 80;
+/// Hard cap of live tracers per frame (the pool never grows past this).
+pub const TRACER_MAX: usize = 128;
+/// Hard cap of live muzzle flashes per frame.
+pub const FLASH_MAX: usize = 64;
+/// Hard cap of live bullet impacts per frame.
+pub const IMPACT_MAX: usize = 128;
+/// Maximum bullet FX quads built for one view per frame (sum of the pool caps).
+pub const BULLET_FX_MAX_QUADS: usize = TRACER_MAX + FLASH_MAX + IMPACT_MAX;
+
+/// Tracer width clamp / default in metres (full ribbon width).
+pub const TRACER_WIDTH_MIN: f32 = 0.004;
+pub const TRACER_WIDTH_MAX: f32 = 0.5;
+pub const TRACER_DEFAULT_WIDTH: f32 = 0.05;
+/// Tracer life clamp / default in seconds.
+pub const TRACER_LIFE_MIN: f32 = 0.02;
+pub const TRACER_LIFE_MAX: f32 = 3.0;
+pub const TRACER_DEFAULT_LIFE: f32 = 0.08;
+/// Tracer speed clamp / default in m/s.
+pub const TRACER_SPEED_MIN: f32 = 1.0;
+pub const TRACER_SPEED_MAX: f32 = 5000.0;
+pub const TRACER_DEFAULT_SPEED: f32 = 350.0;
+/// Default warm tracer colour (linear RGB).
+pub const TRACER_DEFAULT_COLOR: [f32; 3] = [1.0, 0.78, 0.42];
+/// Muzzle flash size clamp / default (full billboard width, metres).
+pub const FLASH_SIZE_MIN: f32 = 0.02;
+pub const FLASH_SIZE_MAX: f32 = 3.0;
+pub const FLASH_DEFAULT_SIZE: f32 = 0.35;
+/// Muzzle flash life clamp / default in seconds (very brief).
+pub const FLASH_LIFE_MIN: f32 = 0.01;
+pub const FLASH_LIFE_MAX: f32 = 1.0;
+pub const FLASH_DEFAULT_LIFE: f32 = 0.06;
+/// Default muzzle flash colour (linear RGB).
+pub const FLASH_DEFAULT_COLOR: [f32; 3] = [1.0, 0.84, 0.56];
+/// Impact billboard size clamp / default (metres).
+pub const IMPACT_SIZE_MIN: f32 = 0.02;
+pub const IMPACT_SIZE_MAX: f32 = 3.0;
+pub const IMPACT_DEFAULT_SIZE: f32 = 0.3;
+/// Impact life clamp / default in seconds.
+pub const IMPACT_LIFE_MIN: f32 = 0.02;
+pub const IMPACT_LIFE_MAX: f32 = 2.0;
+pub const IMPACT_DEFAULT_LIFE: f32 = 0.25;
+/// Default impact tint (neutral dust / sparks highlight).
+pub const IMPACT_DEFAULT_COLOR: [f32; 3] = [0.78, 0.72, 0.62];
+
+/// Shape kind written to `misc.x` (matches `bullet_fx.wgsl`).
+const KIND_TRACER: f32 = 0.0;
+const KIND_FLASH: f32 = 1.0;
+const KIND_IMPACT: f32 = 2.0;
+
+/// One flying tracer: `start -> end` segment, head moved by `speed * age`,
+/// visible ribbon spans `tail -> head`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tracer {
+    /// Spawn position of the bullet (muzzle).
+    pub start: [f32; 3],
+    /// Nominal impact / end point of the segment.
+    pub end: [f32; 3],
+    /// Bullet speed in m/s (clamped; non-finite / `<= 0` -> default).
+    pub speed: f32,
+    /// Full ribbon width in metres (clamped, scaled by `tracer_width_scale`).
+    pub width: f32,
+    /// Linear RGB tint.
+    pub color: [f32; 3],
+    /// Lifetime in seconds (clamped, scaled); non-finite / `<= 0` is rejected.
+    pub life: f32,
+    /// Trail length behind the head in metres; `0` draws the whole path from `start`.
+    pub trail: f32,
+    /// Optional max path length in metres (`<= 0` / non-finite = full `start..end`).
+    pub max_range: f32,
+    /// Seconds since spawn.
+    pub age: f32,
+    /// Deterministic jitter seed assigned by the pool at spawn (caller value ignored).
+    pub seed: u32,
+}
+
+impl Tracer {
+    /// Tracer from `start` to `end` with defaults: speed 350 m/s, width 0.05 m,
+    /// life 0.08 s, warm tint, `age = 0`.
+    pub fn new(start: [f32; 3], end: [f32; 3]) -> Self {
+        Self {
+            start,
+            end,
+            speed: TRACER_DEFAULT_SPEED,
+            width: TRACER_DEFAULT_WIDTH,
+            color: TRACER_DEFAULT_COLOR,
+            life: TRACER_DEFAULT_LIFE,
+            trail: 0.0,
+            max_range: 0.0,
+            age: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl Default for Tracer {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    }
+}
+
+/// One muzzle flash billboard (brief additive star at the barrel).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MuzzleFlash {
+    /// World position of the muzzle.
+    pub pos: [f32; 3],
+    /// Barrel direction (zero / non-finite = no offset; centre is lifted
+    /// `size * 0.25` along it).
+    pub direction: [f32; 3],
+    /// Full billboard width in metres (clamped, scaled by `flash_size_scale`).
+    pub size: f32,
+    /// Lifetime in seconds (clamped); non-finite / `<= 0` is rejected.
+    pub life: f32,
+    /// Linear RGB tint.
+    pub color: [f32; 3],
+    /// Seconds since spawn.
+    pub age: f32,
+    /// Deterministic jitter seed assigned by the pool at spawn.
+    pub seed: u32,
+}
+
+impl MuzzleFlash {
+    /// Muzzle flash at `pos` along `direction` with defaults (`size 0.35` m,
+    /// `life 0.06` s, warm white, `age = 0`).
+    pub fn new(pos: [f32; 3], direction: [f32; 3]) -> Self {
+        Self {
+            pos,
+            direction,
+            size: FLASH_DEFAULT_SIZE,
+            life: FLASH_DEFAULT_LIFE,
+            color: FLASH_DEFAULT_COLOR,
+            age: 0.0,
+            seed: 0,
+        }
+    }
+}
+
+impl Default for MuzzleFlash {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    }
+}
+
+/// Impact visual variant (dust puff vs metal / stone sparks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImpactKind {
+    /// Soft round dust puff tinted by the surface colour.
+    Dust,
+    /// Brighter radial sparks with a hot core.
+    Sparks,
+}
+
+/// One bullet impact billboard at a hit point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImpactFx {
+    /// Hit position on the surface (world metres).
+    pub pos: [f32; 3],
+    /// Surface normal (zero / non-finite -> `+Y`; centre lifted `size * 0.12`).
+    pub normal: [f32; 3],
+    /// Full billboard width in metres (clamped, scaled by `impact_size_scale`).
+    pub size: f32,
+    /// Lifetime in seconds (clamped); non-finite / `<= 0` is rejected.
+    pub life: f32,
+    /// Surface / material tint (linear RGB).
+    pub color: [f32; 3],
+    /// Seconds since spawn.
+    pub age: f32,
+    /// Dust puff or sparks.
+    pub kind: ImpactKind,
+    /// Deterministic jitter seed assigned by the pool at spawn.
+    pub seed: u32,
+}
+
+impl ImpactFx {
+    /// Dust impact at `pos` with normal `normal` and surface tint `color`
+    /// (`size 0.3` m, `life 0.25` s, `age = 0`).
+    pub fn new(pos: [f32; 3], normal: [f32; 3], color: [f32; 3]) -> Self {
+        Self {
+            pos,
+            normal,
+            size: IMPACT_DEFAULT_SIZE,
+            life: IMPACT_DEFAULT_LIFE,
+            color,
+            age: 0.0,
+            kind: ImpactKind::Dust,
+            seed: 0,
+        }
+    }
+}
+
+impl Default for ImpactFx {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], IMPACT_DEFAULT_COLOR)
+    }
+}
+
+/// Bullet visual FX settings. [`Default`] = `enabled = true`, unit scales and
+/// the hard pool caps with empty pools (bit-identical frame). Sanitized:
+/// non-finite scales -> `1.0`, scales clamped `0.1..=4.0`, `max_*` clamped to
+/// the hard caps (`0` disables that pool).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BulletFxSettings {
+    /// Master switch (`false` = no pushes, no builds, no draw call).
+    pub enabled: bool,
+    /// Tracer width multiplier applied at spawn (`0.1..=4.0`).
+    pub tracer_width_scale: f32,
+    /// Tracer lifetime multiplier applied at spawn (`0.1..=4.0`).
+    pub tracer_lifetime_scale: f32,
+    /// Muzzle flash size multiplier applied at spawn (`0.1..=4.0`).
+    pub flash_size_scale: f32,
+    /// Impact size multiplier applied at spawn (`0.1..=4.0`).
+    pub impact_size_scale: f32,
+    /// Live tracer cap (`0..=TRACER_MAX`).
+    pub max_tracers: u32,
+    /// Live muzzle flash cap (`0..=FLASH_MAX`).
+    pub max_flashes: u32,
+    /// Live impact cap (`0..=IMPACT_MAX`).
+    pub max_impacts: u32,
+}
+
+impl Default for BulletFxSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tracer_width_scale: 1.0,
+            tracer_lifetime_scale: 1.0,
+            flash_size_scale: 1.0,
+            impact_size_scale: 1.0,
+            max_tracers: TRACER_MAX as u32,
+            max_flashes: FLASH_MAX as u32,
+            max_impacts: IMPACT_MAX as u32,
+        }
+    }
+}
+
+impl BulletFxSettings {
+    /// Clamps every field into its valid range (non-finite scales -> `1.0`).
+    pub fn sanitized(&self) -> Self {
+        let scale = |v: f32| if v.is_finite() { v.clamp(0.1, 4.0) } else { 1.0 };
+        Self {
+            enabled: self.enabled,
+            tracer_width_scale: scale(self.tracer_width_scale),
+            tracer_lifetime_scale: scale(self.tracer_lifetime_scale),
+            flash_size_scale: scale(self.flash_size_scale),
+            impact_size_scale: scale(self.impact_size_scale),
+            max_tracers: self.max_tracers.min(TRACER_MAX as u32),
+            max_flashes: self.max_flashes.min(FLASH_MAX as u32),
+            max_impacts: self.max_impacts.min(IMPACT_MAX as u32),
+        }
+    }
+
+    /// `true` when the master switch is on.
+    pub fn active(&self) -> bool {
+        self.enabled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference math
+// ---------------------------------------------------------------------------
+
+fn finite3(p: [f32; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn length(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+fn normalize_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !finite3(a) {
+        return fallback;
+    }
+    let l = length(a);
+    if l > 1e-6 && l.is_finite() {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        fallback
+    }
+}
+/// Direction and length of `start -> end` (`+Z`, 0 for a degenerate segment).
+fn segment(start: [f32; 3], end: [f32; 3]) -> ([f32; 3], f32) {
+    if !finite3(start) || !finite3(end) {
+        return ([0.0, 0.0, 1.0], 0.0);
+    }
+    let d = sub(end, start);
+    let l = length(d);
+    if l > 1e-6 && l.is_finite() {
+        ([d[0] / l, d[1] / l, d[2] / l], l)
+    } else {
+        ([0.0, 0.0, 1.0], 0.0)
+    }
+}
+
+fn tracer_travel(start: [f32; 3], end: [f32; 3], speed: f32, age: f32) -> ([f32; 3], f32, f32) {
+    let (dir, len) = segment(start, end);
+    let travel = if len > 0.0 && speed.is_finite() && speed > 0.0 && age.is_finite() && age > 0.0 {
+        (speed * age).min(len)
+    } else {
+        0.0
+    };
+    (dir, len, travel)
+}
+
+/// Head position of a tracer at `age` seconds: `start + dir * min(speed * age,
+/// len)`. Non-finite / `age <= 0` / `speed <= 0` / degenerate segment -> `start`.
+pub fn tracer_head(start: [f32; 3], end: [f32; 3], speed: f32, age: f32) -> [f32; 3] {
+    let (dir, _, travel) = tracer_travel(start, end, speed, age);
+    add(start, scale3(dir, travel))
+}
+
+/// Tail position of a tracer ribbon at `age` seconds. `trail` is the visible
+/// length behind the head; `trail <= 0` / non-finite draws the whole travelled
+/// path from `start`. Clamped to `0..=travel`.
+pub fn tracer_tail(start: [f32; 3], end: [f32; 3], speed: f32, age: f32, trail: f32) -> [f32; 3] {
+    let (dir, len, travel) = tracer_travel(start, end, speed, age);
+    if len <= 0.0 {
+        return start;
+    }
+    let trail_len = if trail.is_finite() && trail > 0.0 {
+        trail.min(len)
+    } else {
+        len
+    };
+    add(start, scale3(dir, (travel - trail_len).clamp(0.0, len)))
+}
+
+fn fade(age: f32, life: f32, power: i32) -> f32 {
+    if !age.is_finite() || !life.is_finite() || life <= 0.0 || age < 0.0 || age >= life {
+        return 0.0;
+    }
+    (1.0 - (age / life).clamp(0.0, 1.0)).powi(power)
+}
+
+/// Tracer ribbon alpha: `(1 - age/life)^2` (1 -> 0.25 at mid -> 0).
+pub fn tracer_alpha(age: f32, life: f32) -> f32 {
+    fade(age, life, 2)
+}
+/// Muzzle flash alpha: fast fade `(1 - age/life)^3` (0.125 at mid).
+pub fn flash_alpha(age: f32, life: f32) -> f32 {
+    fade(age, life, 3)
+}
+/// Impact alpha: `(1 - age/life)^2` (0.25 at mid).
+pub fn impact_alpha(age: f32, life: f32) -> f32 {
+    fade(age, life, 2)
+}
+
+fn sanitize_color(c: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let ch = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 4.0) } else { d };
+    [ch(c[0], fallback[0]), ch(c[1], fallback[1]), ch(c[2], fallback[2])]
+}
+fn sanitize_size(v: f32, default: f32, min: f32, max: f32, scale: f32) -> f32 {
+    let base = if v.is_finite() { v } else { default };
+    ((base.clamp(min, max)) * scale).clamp(min, max)
+}
+fn sanitize_life(v: f32, min: f32, max: f32, scale: f32) -> Option<f32> {
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    Some(((v.clamp(min, max)) * scale).clamp(min, max))
+}
+fn sanitize_age(age: f32) -> f32 {
+    if age.is_finite() && age > 0.0 {
+        age
+    } else {
+        0.0
+    }
+}
+fn clamped_end(start: [f32; 3], end: [f32; 3], max_range: f32) -> [f32; 3] {
+    if max_range.is_finite() && max_range > 0.0 {
+        let (dir, len) = segment(start, end);
+        if len > max_range {
+            return add(start, scale3(dir, max_range));
+        }
+    }
+    end
+}
+fn seed_roll(seed: u32) -> f32 {
+    ((seed & 0xFFFF) as f32 / 65536.0) * std::f32::consts::TAU
+}
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// World-space helper: the tracer end point after `max_range` clamping.
+pub fn tracer_end(start: [f32; 3], end: [f32; 3], max_range: f32) -> [f32; 3] {
+    clamped_end(start, end, max_range)
+}
+
+// ---------------------------------------------------------------------------
+// Pools + deterministic update
+// ---------------------------------------------------------------------------
+
+/// CPU pools, settings and deterministic seed counter of the bullet FX layer.
+#[derive(Clone, Debug)]
+pub struct BulletFx {
+    settings: BulletFxSettings,
+    tracers: Vec<Tracer>,
+    flashes: Vec<MuzzleFlash>,
+    impacts: Vec<ImpactFx>,
+    next_seed: u64,
+}
+
+impl Default for BulletFx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BulletFx {
+    pub fn new() -> Self {
+        Self {
+            settings: BulletFxSettings::default(),
+            tracers: Vec::with_capacity(TRACER_MAX),
+            flashes: Vec::with_capacity(FLASH_MAX),
+            impacts: Vec::with_capacity(IMPACT_MAX),
+            next_seed: 0,
+        }
+    }
+
+    pub fn settings(&self) -> BulletFxSettings {
+        self.settings
+    }
+
+    /// Applies sanitized settings; shrinking a `max_*` cap drops the oldest
+    /// items of that pool. Disabling keeps the live items (not built/drawn).
+    pub fn set_settings(&mut self, settings: BulletFxSettings) {
+        self.settings = settings.sanitized();
+        let (mt, mf, mi) = (
+            self.settings.max_tracers as usize,
+            self.settings.max_flashes as usize,
+            self.settings.max_impacts as usize,
+        );
+        trim_oldest(&mut self.tracers, mt);
+        trim_oldest(&mut self.flashes, mf);
+        trim_oldest(&mut self.impacts, mi);
+    }
+
+    fn next_seed(&mut self) -> u32 {
+        self.next_seed = self.next_seed.wrapping_add(1);
+        ((splitmix64(self.next_seed ^ 0xA5A5_5A5A) >> 16) as u32) | 1
+    }
+
+    /// Spawns one tracer. Rejects (`false`): non-finite `start` / `end`, life
+    /// non-finite / `<= 0`, degenerate segment, `age >= life`, disabled
+    /// settings or zero cap. Other scalars are sanitized / clamped (see the
+    /// field docs) and `width` / `life` get the settings scales. A full pool
+    /// drops its oldest tracer.
+    pub fn push_tracer(&mut self, tracer: Tracer) -> bool {
+        let s = self.settings;
+        let cap = (s.max_tracers as usize).min(TRACER_MAX);
+        if !s.enabled || cap == 0 || !finite3(tracer.start) || !finite3(tracer.end) {
+            return false;
+        }
+        let Some(life) =
+            sanitize_life(tracer.life, TRACER_LIFE_MIN, TRACER_LIFE_MAX, s.tracer_lifetime_scale)
+        else {
+            return false;
+        };
+        let (_, len) = segment(tracer.start, tracer.end);
+        if len <= 1e-4 {
+            return false;
+        }
+        let age = sanitize_age(tracer.age);
+        if age >= life {
+            return false;
+        }
+        let speed = if tracer.speed.is_finite() && tracer.speed > 0.0 {
+            tracer.speed.clamp(TRACER_SPEED_MIN, TRACER_SPEED_MAX)
+        } else {
+            TRACER_DEFAULT_SPEED
+        };
+        let width = sanitize_size(
+            tracer.width,
+            TRACER_DEFAULT_WIDTH,
+            TRACER_WIDTH_MIN,
+            TRACER_WIDTH_MAX,
+            s.tracer_width_scale,
+        );
+        let clamp_len = |v: f32| if v.is_finite() && v > 0.0 { v.min(len) } else { 0.0 };
+        let seed = self.next_seed();
+        let item = Tracer {
+            start: tracer.start,
+            end: tracer.end,
+            speed,
+            width,
+            color: sanitize_color(tracer.color, TRACER_DEFAULT_COLOR),
+            life,
+            trail: clamp_len(tracer.trail),
+            max_range: clamp_len(tracer.max_range),
+            age,
+            seed,
+        };
+        push_capped(&mut self.tracers, cap, item);
+        true
+    }
+
+    /// Spawns one muzzle flash. Rejects non-finite `pos`, invalid life,
+    /// disabled settings or zero cap. `size` is sanitized / scaled, direction
+    /// non-finite / zero becomes no offset, colour non-finite -> default.
+    pub fn push_muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+        let s = self.settings;
+        let cap = (s.max_flashes as usize).min(FLASH_MAX);
+        if !s.enabled || cap == 0 || !finite3(flash.pos) {
+            return false;
+        }
+        let Some(life) = sanitize_life(flash.life, FLASH_LIFE_MIN, FLASH_LIFE_MAX, 1.0) else {
+            return false;
+        };
+        let age = sanitize_age(flash.age);
+        if age >= life {
+            return false;
+        }
+        let size = sanitize_size(
+            flash.size,
+            FLASH_DEFAULT_SIZE,
+            FLASH_SIZE_MIN,
+            FLASH_SIZE_MAX,
+            s.flash_size_scale,
+        );
+        let direction = if finite3(flash.direction) && length(flash.direction) > 1e-6 {
+            normalize_or(flash.direction, [0.0, 0.0, 0.0])
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let seed = self.next_seed();
+        let item = MuzzleFlash {
+            pos: flash.pos,
+            direction,
+            size,
+            life,
+            color: sanitize_color(flash.color, FLASH_DEFAULT_COLOR),
+            age,
+            seed,
+        };
+        push_capped(&mut self.flashes, cap, item);
+        true
+    }
+
+    /// Spawns one bullet impact. Rejects non-finite `pos`, invalid life,
+    /// disabled settings or zero cap. `normal` non-finite / zero -> `+Y`,
+    /// `size` sanitized / scaled, colour non-finite -> default.
+    pub fn push_impact(&mut self, impact: ImpactFx) -> bool {
+        let s = self.settings;
+        let cap = (s.max_impacts as usize).min(IMPACT_MAX);
+        if !s.enabled || cap == 0 || !finite3(impact.pos) {
+            return false;
+        }
+        let Some(life) = sanitize_life(impact.life, IMPACT_LIFE_MIN, IMPACT_LIFE_MAX, 1.0) else {
+            return false;
+        };
+        let age = sanitize_age(impact.age);
+        if age >= life {
+            return false;
+        }
+        let size = sanitize_size(
+            impact.size,
+            IMPACT_DEFAULT_SIZE,
+            IMPACT_SIZE_MIN,
+            IMPACT_SIZE_MAX,
+            s.impact_size_scale,
+        );
+        let seed = self.next_seed();
+        let item = ImpactFx {
+            pos: impact.pos,
+            normal: normalize_or(impact.normal, [0.0, 1.0, 0.0]),
+            size,
+            life,
+            color: sanitize_color(impact.color, IMPACT_DEFAULT_COLOR),
+            age,
+            kind: impact.kind,
+            seed,
+        };
+        push_capped(&mut self.impacts, cap, item);
+        true
+    }
+
+    /// Advances every age by `dt` seconds and expires `age >= life` items.
+    /// Non-finite / non-positive `dt` is ignored. In-place, order preserved.
+    pub fn advance(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for t in &mut self.tracers {
+            t.age += dt;
+        }
+        self.tracers.retain(|t| t.age < t.life);
+        for f in &mut self.flashes {
+            f.age += dt;
+        }
+        self.flashes.retain(|f| f.age < f.life);
+        for i in &mut self.impacts {
+            i.age += dt;
+        }
+        self.impacts.retain(|i| i.age < i.life);
+    }
+
+    /// Drops every live item and resets the deterministic seed counter.
+    pub fn clear(&mut self) {
+        self.tracers.clear();
+        self.flashes.clear();
+        self.impacts.clear();
+        self.next_seed = 0;
+    }
+
+    /// `(tracers, flashes, impacts)` live item counts.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.tracers.len(), self.flashes.len(), self.impacts.len())
+    }
+
+    /// `true` when no item is alive.
+    pub fn is_empty(&self) -> bool {
+        self.tracers.is_empty() && self.flashes.is_empty() && self.impacts.is_empty()
+    }
+
+    pub fn tracers(&self) -> &[Tracer] {
+        &self.tracers
+    }
+    pub fn flashes(&self) -> &[MuzzleFlash] {
+        &self.flashes
+    }
+    pub fn impacts(&self) -> &[ImpactFx] {
+        &self.impacts
+    }
+
+    /// Builds the per-view vertex list of the live items as seen from
+    /// `cam_pos` (`quads * 4 * BULLET_FX_VERTEX_FLOATS` floats, `0` = no draw).
+    /// Deterministic: same pool contents + camera -> identical vertices.
+    pub fn build_vertices(&self, out: &mut Vec<f32>, cam_pos: [f32; 3]) -> u32 {
+        build_bullet_fx_vertices(
+            out,
+            &self.tracers,
+            &self.flashes,
+            &self.impacts,
+            self.settings.enabled,
+            cam_pos,
+        )
+    }
+}
+
+fn trim_oldest<T>(pool: &mut Vec<T>, cap: usize) {
+    if pool.len() > cap {
+        let excess = pool.len() - cap;
+        pool.drain(0..excess);
+    }
+}
+
+fn push_capped<T>(pool: &mut Vec<T>, cap: usize, item: T) {
+    if pool.len() >= cap {
+        let excess = pool.len() + 1 - cap;
+        pool.drain(0..excess);
+    }
+    pool.push(item);
+}
+
+// ---------------------------------------------------------------------------
+// CPU vertex builder (camera-facing ribbons / billboards)
+// ---------------------------------------------------------------------------
+
+/// Half-width vector of a camera-facing ribbon quad seen from `cam`;
+/// fallback when looking along the segment: perpendicular to world up / `+Z`.
+fn ribbon_side(tail: [f32; 3], head: [f32; 3], cam: [f32; 3], half_width: f32) -> [f32; 3] {
+    let (dir, len) = segment(tail, head);
+    if len <= 1e-6 {
+        return [half_width, 0.0, 0.0];
+    }
+    let mid = scale3(add(tail, head), 0.5);
+    let to_cam = normalize_or(sub(cam, mid), [0.0, 0.0, 1.0]);
+    let mut side = cross(dir, to_cam);
+    if length(side) <= 1e-4 {
+        side = cross(dir, [0.0, 1.0, 0.0]);
+        if length(side) <= 1e-4 {
+            side = cross(dir, [0.0, 0.0, 1.0]);
+        }
+        if length(side) <= 1e-4 {
+            side = [1.0, 0.0, 0.0];
+        }
+    }
+    scale3(normalize_or(side, [1.0, 0.0, 0.0]), half_width)
+}
+
+/// Camera-facing billboard basis at `center` seen from `cam`, rolled by `roll`.
+/// World `+Y` is the up hint; a vertical view falls back to `+Z` / `+X`.
+fn billboard_axes(center: [f32; 3], cam: [f32; 3], roll: f32) -> ([f32; 3], [f32; 3]) {
+    let to_cam = normalize_or(sub(cam, center), [0.0, 0.0, 1.0]);
+    let mut right = cross([0.0, 1.0, 0.0], to_cam);
+    if length(right) <= 1e-4 {
+        right = cross([0.0, 0.0, 1.0], to_cam);
+    }
+    if length(right) <= 1e-4 {
+        right = cross([1.0, 0.0, 0.0], to_cam);
+    }
+    let right = normalize_or(right, [1.0, 0.0, 0.0]);
+    let up = normalize_or(cross(to_cam, right), [0.0, 1.0, 0.0]);
+    if roll.is_finite() && roll != 0.0 {
+        let (s, c) = roll.sin_cos();
+        (
+            add(scale3(right, c), scale3(up, s)),
+            sub(scale3(up, c), scale3(right, s)),
+        )
+    } else {
+        (right, up)
+    }
+}
+
+/// Appends four vertices in the shared quad index order (`0,1,2` / `2,1,3`).
+fn push_quad(
+    out: &mut Vec<f32>,
+    p: [[f32; 3]; 4],
+    uv: [[f32; 2]; 4],
+    color: [f32; 4],
+    misc: [f32; 2],
+) {
+    for i in 0..4 {
+        out.extend_from_slice(&[
+            p[i][0], p[i][1], p[i][2], uv[i][0], uv[i][1], color[0], color[1], color[2], color[3],
+            misc[0], misc[1],
+        ]);
+    }
+}
+
+fn push_billboard(out: &mut Vec<f32>, center: [f32; 3], axes: ([f32; 3], [f32; 3]), half: f32, color: [f32; 4], misc: [f32; 2]) {
+    let r = scale3(axes.0, half);
+    let u = scale3(axes.1, half);
+    let p = [
+        sub(sub(center, r), u),
+        add(sub(center, r), u),
+        sub(add(center, r), u),
+        add(add(center, r), u),
+    ];
+    let uv = [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
+    push_quad(out, p, uv, color, misc);
+}
+
+/// Builds the additive vertex list of one view: tracers as camera-facing
+/// ribbons, muzzle flashes as star billboards, impacts as dust / spark
+/// billboards. `out` is cleared first and receives at most
+/// `BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_FLOATS` floats (reuses its
+/// capacity: no per-frame allocation after warm-up). Returns the quad count
+/// (`0` = no draw). Items with `age >= life` or zero-length ribbons (tracer at
+/// `age = 0`) are skipped.
+pub fn build_bullet_fx_vertices(
+    out: &mut Vec<f32>,
+    tracers: &[Tracer],
+    flashes: &[MuzzleFlash],
+    impacts: &[ImpactFx],
+    enabled: bool,
+    cam_pos: [f32; 3],
+) -> u32 {
+    out.clear();
+    if !enabled || !finite3(cam_pos) {
+        return 0;
+    }
+    let mut quads = 0usize;
+
+    for t in tracers {
+        if quads >= BULLET_FX_MAX_QUADS {
+            break;
+        }
+        if !finite3(t.start) || !finite3(t.end) || t.age >= t.life || t.life <= 0.0 {
+            continue;
+        }
+        let alpha = tracer_alpha(t.age, t.life);
+        if alpha <= 1e-4 {
+            continue;
+        }
+        let end = clamped_end(t.start, t.end, t.max_range);
+        let head = tracer_head(t.start, end, t.speed, t.age);
+        let tail = tracer_tail(t.start, end, t.speed, t.age, t.trail);
+        if length(sub(head, tail)) <= 1e-4 {
+            continue;
+        }
+        let side = ribbon_side(tail, head, cam_pos, t.width * 0.5);
+        let p = [sub(tail, side), add(tail, side), sub(head, side), add(head, side)];
+        let uv = [[-1.0, 0.0], [1.0, 0.0], [-1.0, 1.0], [1.0, 1.0]];
+        push_quad(out, p, uv, [t.color[0], t.color[1], t.color[2], alpha], [KIND_TRACER, 0.0]);
+        quads += 1;
+    }
+
+    for f in flashes {
+        if quads >= BULLET_FX_MAX_QUADS {
+            break;
+        }
+        if !finite3(f.pos) || f.age >= f.life || f.life <= 0.0 {
+            continue;
+        }
+        let alpha = flash_alpha(f.age, f.life);
+        if alpha <= 1e-4 {
+            continue;
+        }
+        let dir = normalize_or(f.direction, [0.0, 0.0, 0.0]);
+        let center = add(f.pos, scale3(dir, f.size * 0.25));
+        let axes = billboard_axes(center, cam_pos, seed_roll(f.seed));
+        push_billboard(
+            out,
+            center,
+            axes,
+            f.size * 0.5,
+            [f.color[0], f.color[1], f.color[2], alpha],
+            [KIND_FLASH, 0.0],
+        );
+        quads += 1;
+    }
+
+    for i in impacts {
+        if quads >= BULLET_FX_MAX_QUADS {
+            break;
+        }
+        if !finite3(i.pos) || i.age >= i.life || i.life <= 0.0 {
+            continue;
+        }
+        let alpha = impact_alpha(i.age, i.life);
+        if alpha <= 1e-4 {
+            continue;
+        }
+        let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
+        let center = add(i.pos, scale3(n, i.size * 0.12));
+        let axes = billboard_axes(center, cam_pos, seed_roll(i.seed));
+        let variant = match i.kind {
+            ImpactKind::Dust => 0.0,
+            ImpactKind::Sparks => 1.0,
+        };
+        push_billboard(
+            out,
+            center,
+            axes,
+            i.size * 0.5,
+            [i.color[0], i.color[1], i.color[2], alpha],
+            [KIND_IMPACT, variant],
+        );
+        quads += 1;
+    }
+
+    quads as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tracer() -> Tracer {
+        Tracer {
+            start: [0.0, 0.0, 0.0],
+            end: [10.0, 0.0, 0.0],
+            speed: 100.0,
+            width: 0.1,
+            color: [1.0, 0.5, 0.25],
+            life: 0.2,
+            trail: 0.0,
+            max_range: 0.0,
+            age: 0.0,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn settings_default_and_sanitize() {
+        let p = BulletFx::new();
+        let d = BulletFxSettings::default();
+        assert!(d.enabled && d.active());
+        assert_eq!((d.tracer_width_scale, d.tracer_lifetime_scale), (1.0, 1.0));
+        assert_eq!(
+            (d.max_tracers, d.max_flashes, d.max_impacts),
+            (TRACER_MAX as u32, FLASH_MAX as u32, IMPACT_MAX as u32)
+        );
+        assert_eq!(p.settings(), d);
+        assert!(p.is_empty());
+        assert_eq!(p.counts(), (0, 0, 0));
+        let mut out = vec![9.0; 16];
+        assert_eq!(p.build_vertices(&mut out, [0.0; 3]), 0);
+        assert!(out.is_empty(), "empty pool clears the vertex list");
+        let s = BulletFxSettings {
+            enabled: false,
+            tracer_width_scale: f32::NAN,
+            tracer_lifetime_scale: 99.0,
+            flash_size_scale: -5.0,
+            impact_size_scale: f32::INFINITY,
+            max_tracers: 9999,
+            max_flashes: 9999,
+            max_impacts: 9999,
+        }
+        .sanitized();
+        assert!(!s.enabled);
+        assert_eq!(
+            (s.tracer_width_scale, s.tracer_lifetime_scale, s.flash_size_scale, s.impact_size_scale),
+            (1.0, 4.0, 0.1, 1.0)
+        );
+        assert_eq!(
+            (s.max_tracers, s.max_flashes, s.max_impacts),
+            (TRACER_MAX as u32, FLASH_MAX as u32, IMPACT_MAX as u32)
+        );
+        let zero = BulletFxSettings { max_tracers: 0, ..BulletFxSettings::default() }.sanitized();
+        assert_eq!(zero.max_tracers, 0, "0 cap kept (pool disabled)");
+    }
+
+    #[test]
+    fn tracer_head_and_tail_follow_speed_and_clamp() {
+        let (s, e) = ([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        assert_eq!(tracer_head(s, e, 100.0, 0.0), s);
+        assert_eq!(tracer_head(s, e, 100.0, 0.05), [5.0, 0.0, 0.0]);
+        assert_eq!(tracer_head(s, e, 100.0, 5.0), e, "overshoot clamps at end");
+        for (speed, age) in [(f32::NAN, 0.05), (100.0, -1.0), (0.0, 0.05)] {
+            assert_eq!(tracer_head(s, e, speed, age), s);
+        }
+        assert_eq!(tracer_head(s, s, 100.0, 0.05), s, "degenerate segment");
+        assert_eq!(tracer_tail(s, e, 100.0, 0.05, 0.0), s, "trail 0 = full path");
+        assert_eq!(tracer_tail(s, e, 100.0, 0.05, 2.0), [3.0, 0.0, 0.0]);
+        assert_eq!(tracer_tail(s, e, 100.0, 0.01, 2.0), s, "trail clamps at start");
+        assert_eq!(tracer_tail(s, e, 100.0, 0.05, f32::NAN), s);
+        assert_eq!(tracer_end(s, e, 4.0), [4.0, 0.0, 0.0]);
+        assert_eq!(tracer_end(s, e, 0.0), e);
+        assert_eq!(tracer_end(s, e, f32::NAN), e);
+        assert_eq!(tracer_head([1.0, 2.0, 3.0], [1.0, 2.0, 5.0], 50.0, 0.02), [1.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    fn fade_alpha_at_start_mid_and_end() {
+        let cases: [(fn(f32, f32) -> f32, i32); 3] = [
+            (tracer_alpha, 2),
+            (flash_alpha, 3),
+            (impact_alpha, 2),
+        ];
+        for (f, power) in cases {
+            assert!((f(0.0, 0.1) - 1.0).abs() < 1e-6, "alpha at age 0 = 1");
+            let expect = 0.5f32.powi(power);
+            assert!((f(0.05, 0.1) - expect).abs() < 1e-6, "mid alpha vs {expect}");
+            assert_eq!(f(0.1, 0.1), 0.0, "alpha at end = 0");
+            assert_eq!(f(0.2, 0.1), 0.0);
+            assert_eq!(f(-1.0, 0.1), 0.0);
+            assert_eq!(f(0.05, 0.0), 0.0);
+            assert_eq!(f(f32::NAN, 0.1), 0.0);
+            assert_eq!(f(0.05, f32::INFINITY), 0.0);
+            let mut prev = 1.0;
+            for step in 1..=10 {
+                let a = f(step as f32 * 0.008, 0.1);
+                assert!(a <= prev + 1e-6, "alpha must not rise over time");
+                prev = a;
+            }
+        }
+        assert!((flash_alpha(0.05, 0.1) - 0.125).abs() < 1e-6);
+        assert!((tracer_alpha(0.05, 0.1) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pool_sanitizes_and_rejects_non_finite() {
+        let mut p = BulletFx::new();
+        let mut bad = sample_tracer();
+        bad.start[0] = f32::NAN;
+        assert!(!p.push_tracer(bad));
+        let mut bad = sample_tracer();
+        bad.end[2] = f32::INFINITY;
+        assert!(!p.push_tracer(bad));
+        let mut deg = sample_tracer();
+        deg.end = deg.start;
+        assert!(!p.push_tracer(deg));
+        for life in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let mut t = sample_tracer();
+            t.life = life;
+            assert!(!p.push_tracer(t), "life {life} must be rejected");
+        }
+        let mut stale = sample_tracer();
+        stale.age = 5.0;
+        assert!(!p.push_tracer(stale));
+        assert_eq!(p.counts(), (0, 0, 0), "rejections leave the pool empty");
+
+        let mut t = sample_tracer();
+        t.width = f32::NAN;
+        t.speed = 1.0e9;
+        t.color = [f32::NAN, 0.5, -3.0];
+        t.trail = f32::INFINITY;
+        t.max_range = 1.0;
+        assert!(p.push_tracer(t));
+        let got = p.tracers()[0];
+        assert_eq!(got.width, TRACER_DEFAULT_WIDTH);
+        assert_eq!(got.speed, TRACER_SPEED_MAX);
+        assert_eq!(got.color[0], TRACER_DEFAULT_COLOR[0]);
+        assert_eq!((got.color[1], got.color[2]), (0.5, 0.0));
+        assert_eq!(got.trail, 0.0);
+        assert_eq!(got.max_range, 1.0);
+        assert_ne!(got.seed, 0, "seed assigned by the pool");
+
+        let mut p2 = BulletFx::new();
+        p2.set_settings(BulletFxSettings {
+            tracer_width_scale: 2.0,
+            tracer_lifetime_scale: 0.5,
+            ..BulletFxSettings::default()
+        });
+        let mut t = sample_tracer();
+        t.width = 0.1;
+        t.life = 0.2;
+        assert!(p2.push_tracer(t));
+        let got = p2.tracers()[0];
+        assert!((got.width - 0.2).abs() < 1e-6);
+        assert!((got.life - 0.1).abs() < 1e-6);
+        let mut t = sample_tracer();
+        t.width = 1.0e-9;
+        t.life = 1.0e-9;
+        assert!(p2.push_tracer(t));
+        let got = p2.tracers()[1];
+        assert_eq!(got.width, (TRACER_WIDTH_MIN * 2.0).clamp(TRACER_WIDTH_MIN, TRACER_WIDTH_MAX));
+        assert_eq!(got.life, TRACER_LIFE_MIN);
+
+        p.set_settings(BulletFxSettings { enabled: false, ..BulletFxSettings::default() });
+        assert!(!p.push_tracer(sample_tracer()));
+        assert!(!p.push_muzzle_flash(MuzzleFlash::new([1.0, 2.0, 3.0], [1.0, 0.0, 0.0])));
+        assert!(!p.push_impact(ImpactFx::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0])));
+
+        let mut p3 = BulletFx::new();
+        assert!(!p3.push_muzzle_flash(MuzzleFlash::new([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0])));
+        let mut f = MuzzleFlash::new([1.0, 2.0, 3.0], [f32::NAN, 0.0, 0.0]);
+        f.size = 100.0;
+        assert!(p3.push_muzzle_flash(f));
+        let got = p3.flashes()[0];
+        assert_eq!(got.size, FLASH_SIZE_MAX);
+        assert_eq!(got.direction, [0.0, 0.0, 0.0], "bad direction = no offset");
+
+        assert!(!p3.push_impact(ImpactFx::new([0.0, f32::NAN, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0])));
+        let mut imp = ImpactFx::new([2.0, 1.0, 3.0], [0.0, 0.0, 0.0], [f32::NAN, 0.4, 9.0]);
+        imp.size = -4.0;
+        imp.life = 0.0;
+        assert!(!p3.push_impact(imp), "non-positive life rejected");
+        imp.life = 0.3;
+        assert!(p3.push_impact(imp));
+        let got = p3.impacts()[0];
+        assert_eq!(got.size, IMPACT_SIZE_MIN);
+        assert_eq!(got.normal, [0.0, 1.0, 0.0], "zero normal falls back to +Y");
+        assert_eq!(got.color[0], IMPACT_DEFAULT_COLOR[0]);
+        assert_eq!((got.color[1], got.color[2]), (0.4, 4.0));
+    }
+
+    #[test]
+    fn pool_caps_drop_oldest_and_counters_stay_bounded() {
+        let mut p = BulletFx::new();
+        p.set_settings(BulletFxSettings {
+            max_tracers: 2,
+            max_flashes: 1,
+            max_impacts: 2,
+            ..BulletFxSettings::default()
+        });
+        for x in 0..5 {
+            let mut t = sample_tracer();
+            t.start = [x as f32, 0.0, 0.0];
+            t.end = [x as f32 + 1.0, 0.0, 0.0];
+            assert!(p.push_tracer(t));
+        }
+        let starts: Vec<f32> = p.tracers().iter().map(|t| t.start[0]).collect();
+        assert_eq!(starts, vec![3.0, 4.0], "oldest dropped, newest kept");
+        for _ in 0..3 {
+            assert!(p.push_muzzle_flash(MuzzleFlash::new([1.0, 1.0, 1.0], [1.0, 0.0, 0.0])));
+        }
+        assert_eq!(p.flashes().len(), 1);
+        for i in 0..4 {
+            let mut fx = ImpactFx::new([i as f32, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]);
+            fx.age = i as f32 * 0.01;
+            assert!(p.push_impact(fx));
+        }
+        assert_eq!(p.counts(), (2, 1, 2));
+        let ages: Vec<f32> = p.impacts().iter().map(|i| i.age).collect();
+        assert_eq!(ages, vec![0.02, 0.03], "two newest impacts kept");
+
+        let mut big = BulletFx::new();
+        for i in 0..(TRACER_MAX + 50) {
+            let mut t = sample_tracer();
+            t.start = [i as f32, 0.0, 0.0];
+            t.end = [i as f32 + 1.0, 0.0, 0.0];
+            assert!(big.push_tracer(t));
+        }
+        assert_eq!(big.counts().0, TRACER_MAX);
+        assert_eq!(big.tracers.capacity(), TRACER_MAX, "pool capacity stays fixed");
+        assert_eq!(big.tracers()[0].start[0], 50.0, "oldest 50 dropped");
+        big.set_settings(BulletFxSettings { max_tracers: 4, ..BulletFxSettings::default() });
+        assert_eq!(big.counts().0, 4);
+        assert_eq!(big.tracers()[3].start[0], (TRACER_MAX + 49) as f32);
+        big.set_settings(BulletFxSettings { max_tracers: 0, ..BulletFxSettings::default() });
+        assert_eq!(big.counts().0, 0);
+        assert!(!big.push_tracer(sample_tracer()), "zero cap disables the pool");
+    }
+
+    #[test]
+    fn advance_ages_and_expires_all_pools() {
+        let mut p = BulletFx::new();
+        assert!(p.push_tracer(sample_tracer())); // life 0.2
+        let mut f = MuzzleFlash::new([1.0, 2.0, 3.0], [1.0, 0.0, 0.0]);
+        f.life = 0.05;
+        assert!(p.push_muzzle_flash(f));
+        let mut i = ImpactFx::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]);
+        i.life = 0.1;
+        assert!(p.push_impact(i));
+        assert_eq!(p.counts(), (1, 1, 1));
+        for dt in [0.0, -1.0, f32::NAN] {
+            p.advance(dt);
+        }
+        assert_eq!(p.counts(), (1, 1, 1));
+        assert_eq!(p.tracers()[0].age, 0.0);
+        p.advance(0.03);
+        assert_eq!(p.counts(), (1, 1, 1));
+        assert!((p.tracers()[0].age - 0.03).abs() < 1e-6);
+        assert!((p.flashes()[0].age - 0.03).abs() < 1e-6);
+        p.advance(0.03);
+        assert_eq!(p.counts(), (1, 0, 1), "flash expired");
+        assert!((p.tracers()[0].age - 0.06).abs() < 1e-6);
+        p.advance(0.05);
+        assert_eq!(p.counts(), (1, 0, 0), "impact expired");
+        p.advance(0.5);
+        assert_eq!(p.counts(), (0, 0, 0));
+        assert!(p.is_empty());
+
+        let mut a = BulletFx::new();
+        assert!(a.push_tracer(sample_tracer()));
+        let seed1 = a.tracers()[0].seed;
+        a.clear();
+        assert_eq!(a.counts(), (0, 0, 0));
+        assert!(a.push_tracer(sample_tracer()));
+        assert_eq!(a.tracers()[0].seed, seed1, "clear resets the deterministic seed");
+    }
+
+    #[test]
+    fn build_vertices_is_deterministic_and_well_formed() {
+        let (mut a, mut b) = (BulletFx::new(), BulletFx::new());
+        for p in [&mut a, &mut b] {
+            let mut t = sample_tracer();
+            t.age = 0.05; // head at 5 m, alpha 0.75^2
+            t.width = 0.2;
+            assert!(p.push_tracer(t));
+            assert!(p.push_muzzle_flash(MuzzleFlash::new([2.0, 3.0, 0.0], [-1.0, 0.0, 0.0])));
+            let mut i = ImpactFx::new([1.0, 0.5, 2.0], [0.0, 1.0, 0.0], [0.7, 0.6, 0.5]);
+            i.age = 0.05;
+            i.kind = ImpactKind::Sparks;
+            assert!(p.push_impact(i));
+        }
+        let cam = [0.0, 0.0, 20.0];
+        let (mut va, mut vb) = (Vec::new(), Vec::new());
+        assert_eq!(a.build_vertices(&mut va, cam), 3, "one quad per live item");
+        assert_eq!(b.build_vertices(&mut vb, cam), 3);
+        assert_eq!(va, vb, "same inputs -> identical vertices");
+        assert_eq!(va.len(), 3 * 4 * BULLET_FX_VERTEX_FLOATS);
+        let mut again = Vec::new();
+        assert_eq!(a.build_vertices(&mut again, cam), 3);
+        assert_eq!(again, va, "rebuild is identical");
+
+        let v = |q: usize| &va[q * 4 * BULLET_FX_VERTEX_FLOATS..(q + 1) * 4 * BULLET_FX_VERTEX_FLOATS];
+        // Tracer: kind 0, alpha 0.75^2, ribbon root at the start (x 0..5).
+        let qt = v(0);
+        assert_eq!(qt[9], 0.0, "tracer kind");
+        assert!((qt[8] - 0.75_f32.powi(2)).abs() < 1e-5, "tracer alpha {}", qt[8]);
+        assert_eq!((qt[3], qt[4]), (-1.0, 0.0), "tail-left uv");
+        let qt2 = qt.chunks_exact(BULLET_FX_VERTEX_FLOATS).nth(2).unwrap();
+        assert_eq!((qt2[3], qt2[4]), (-1.0, 1.0), "head-left uv");
+        let xs: Vec<f32> = qt.chunks_exact(BULLET_FX_VERTEX_FLOATS).map(|q| q[0]).collect();
+        let ys: Vec<f32> = qt.chunks_exact(BULLET_FX_VERTEX_FLOATS).map(|q| q[1]).collect();
+        assert!(xs.iter().cloned().fold(f32::INFINITY, f32::min).abs() < 1e-4);
+        assert!((xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - 5.0).abs() < 1e-4);
+        for y in ys {
+            assert!((y.abs() - 0.1).abs() < 1e-4, "ribbon half width 0.1, got {y}");
+        }
+        // Flash: kind 1, alpha 1 at age 0, centre lifted `size * 0.25` along dir.
+        let qf = v(1);
+        assert_eq!(qf[9], 1.0, "flash kind");
+        assert!((qf[8] - 1.0).abs() < 1e-5);
+        let center = [
+            (qf[0] + qf[33]) * 0.5,
+            (qf[1] + qf[34]) * 0.5,
+            (qf[2] + qf[35]) * 0.5,
+        ];
+        assert!((center[0] - (2.0 - FLASH_DEFAULT_SIZE * 0.25)).abs() < 1e-4);
+        assert!((center[1] - 3.0).abs() < 1e-4 && center[2].abs() < 1e-4);
+        // Impact: kind 2, variant 1 (sparks), alpha 0.8^2, centre lifted +Y.
+        let qi = v(2);
+        assert_eq!((qi[9], qi[10]), (2.0, 1.0), "impact kind + sparks variant");
+        assert!((qi[8] - 0.8_f32.powi(2)).abs() < 1e-5);
+        let icy = (qi[1] + qi[34]) * 0.5;
+        assert!((icy - (0.5 + IMPACT_DEFAULT_SIZE * 0.12)).abs() < 1e-4);
+
+        // Age 0 tracer has zero length -> skipped; disabled builds nothing.
+        let mut fresh = BulletFx::new();
+        assert!(fresh.push_tracer(sample_tracer()));
+        let mut out = Vec::new();
+        assert_eq!(fresh.build_vertices(&mut out, cam), 0);
+        fresh.set_settings(BulletFxSettings { enabled: false, ..BulletFxSettings::default() });
+        fresh.advance(0.01);
+        assert_eq!(fresh.build_vertices(&mut out, cam), 0);
+        // Camera on the line: ribbon fallback stays finite (no NaN).
+        let mut edge = BulletFx::new();
+        let mut t = sample_tracer();
+        t.age = 0.05;
+        assert!(edge.push_tracer(t));
+        assert_eq!(edge.build_vertices(&mut out, [5.0, 0.0, 0.0]), 1);
+        assert!(out.iter().all(|v| v.is_finite()), "ribbon fallback stays finite");
+        assert!(edge.push_tracer(t));
+        assert_eq!(edge.build_vertices(&mut out, [f32::NAN, 0.0, 0.0]), 0);
+        assert!(out.is_empty(), "non-finite camera builds nothing");
+    }
+
+    #[test]
+    fn max_range_and_trail_clamp_in_build() {
+        let mut p = BulletFx::new();
+        let mut t = sample_tracer();
+        t.speed = 1000.0;
+        t.age = 0.05;
+        t.max_range = 2.0;
+        t.trail = 0.5;
+        assert!(p.push_tracer(t));
+        let mut out = Vec::new();
+        assert_eq!(p.build_vertices(&mut out, [0.0, 0.0, 20.0]), 1);
+        let xs: Vec<f32> = out.chunks_exact(BULLET_FX_VERTEX_FLOATS).map(|v| v[0]).collect();
+        let min = xs.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!((min - 1.5).abs() < 1e-4, "tail at 1.5 m, got {min}");
+        assert!((max - 2.0).abs() < 1e-4, "head at 2 m, got {max}");
+    }
+
+    #[test]
+    fn pools_and_staging_reuse_capacity_without_growth() {
+        let mut p = BulletFx::new();
+        assert_eq!(
+            (p.tracers.capacity(), p.flashes.capacity(), p.impacts.capacity()),
+            (TRACER_MAX, FLASH_MAX, IMPACT_MAX)
+        );
+        let t_ptr = p.tracers.as_ptr();
+        let mut out = Vec::new();
+        for i in 0..TRACER_MAX {
+            let mut t = sample_tracer();
+            t.start = [i as f32, 0.0, 0.0];
+            t.end = [i as f32 + 1.0, 0.0, 0.0];
+            t.age = 0.05;
+            assert!(p.push_tracer(t));
+        }
+        for i in 0..FLASH_MAX {
+            let mut f = MuzzleFlash::new([i as f32, 1.0, 0.0], [0.0, 0.0, 1.0]);
+            f.age = 0.001;
+            assert!(p.push_muzzle_flash(f));
+        }
+        for i in 0..IMPACT_MAX {
+            let mut fx = ImpactFx::new([i as f32, 2.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]);
+            fx.age = 0.01;
+            assert!(p.push_impact(fx));
+        }
+        let q = p.build_vertices(&mut out, [0.0, 0.0, 20.0]);
+        assert_eq!(q as usize, BULLET_FX_MAX_QUADS);
+        assert_eq!(out.len(), BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_FLOATS);
+        let staging_cap = out.capacity();
+        for _ in 0..50 {
+            p.advance(0.001);
+            for _ in 0..4 {
+                let mut t = sample_tracer();
+                t.age = 0.05;
+                p.push_tracer(t);
+                p.push_muzzle_flash(MuzzleFlash::new([1.0, 1.0, 1.0], [0.0, 0.0, 1.0]));
+                p.push_impact(ImpactFx::new([1.0, 1.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]));
+            }
+            p.build_vertices(&mut out, [0.0, 0.0, 20.0]);
+            assert_eq!(out.capacity(), staging_cap, "staging never grows after warm-up");
+        }
+        assert_eq!(
+            (p.tracers.capacity(), p.flashes.capacity(), p.impacts.capacity()),
+            (TRACER_MAX, FLASH_MAX, IMPACT_MAX)
+        );
+        assert_eq!(p.tracers.as_ptr(), t_ptr, "pool storage never reallocates");
+        p.clear();
+        assert_eq!(p.tracers.as_ptr(), t_ptr);
+        let mut cold = BulletFx::new();
+        let mut out2 = Vec::new();
+        cold.clear();
+        assert_eq!(cold.build_vertices(&mut out2, [0.0, 0.0, 0.0]), 0);
+        assert!(out2.is_empty());
+    }
+}

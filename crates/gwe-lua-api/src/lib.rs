@@ -108,10 +108,16 @@ mod input;
 mod logic;
 mod save;
 mod trade;
+mod net;
+pub use net::{
+    NetIncomingRpc, NetNamedEvent, NetOutgoingRpc, NetPeerInfo, NetRpcValue, NetStats, SharedNet,
+    MAX_INCOMING_EVENTS, MAX_INCOMING_RPC, MAX_OUTGOING_RPC, MAX_RPC_ARGS, MAX_RPC_NAME_BYTES,
+    MAX_RPC_STRING_BYTES,
+};
 mod ui;
 mod world;
 
-pub use api::{LuaApi, LuaApiConfig, TickReport};
+pub use api::{LuaApi, LuaApiConfig, NetPumpReport, TickReport};
 /// X-Ray `class "name"(parent)` declaration rewrite used when loading modules
 /// (see [`classes::transform`]).
 pub use classes::transform_class_syntax;

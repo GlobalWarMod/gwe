@@ -112,5 +112,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         color = mix(color, ccloud.rgb, ccloud.a);
     }
+    // Height fog over the sky background (plan 38 §2): integrate along the
+    // view ray up to the weather far plane (or a default distance when the
+    // weather supplies none).
+    if (env.visual.z > 0.5) {
+        let far = select(1000.0, env.fog_phase.y, env.fog_phase.y > 0.0);
+        color = height_fog_mix(color, env, sky.cam_pos.xyz, dir, far);
+    }
     return vec4<f32>(finish_color(color, env), 1.0);
 }

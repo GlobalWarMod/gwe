@@ -45,8 +45,9 @@ pub const DETAIL_MAX_MODELS: usize = 63;
 /// Size of one per-view detail uniform (`WorldUniform`: two `mat4x4` +
 /// `vec4`, i.e. the world layout group 0).
 const DETAIL_VIEW_UNIFORM_BYTES: u64 = 144;
-/// Size of the shared environment uniform (`EnvironmentUniform`, 4 `vec4`).
-const ENV_UNIFORM_BYTES: u64 = 64;
+/// Shared environment uniform (`EnvironmentUniform`, 9 `vec4` = 144 bytes:
+/// the historical 64 bytes + weather visual v2 tail).
+use crate::weather_visual::ENV_UNIFORM_BYTES;
 
 /// Per-model range inside the combined [`DetailMesh`] vertex / index buffers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

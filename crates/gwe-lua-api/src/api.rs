@@ -65,6 +65,7 @@ use crate::command::{parse_command, GweCommand};
 use crate::cvars;
 use crate::save;
 use crate::error::LuaApiError;
+use crate::net::{self, SharedNet};
 use crate::event::{build_batch, GweEvent};
 use crate::input::{self, LuaInput, SharedInput};
 use crate::trade::{self, SharedTrade};
@@ -328,6 +329,15 @@ impl LuaApiConfig {
     }
 }
 
+
+/// Outcome of [`LuaApi::pump_net`]: how many incoming RPC / named events were dispatched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetPumpReport {
+    /// Incoming RPC calls dispatched to `gwe.net` handlers.
+    pub rpcs: usize,
+    /// Incoming named events dispatched to `gwe.events` handlers.
+    pub events: usize,
+}
 /// Result of one [`LuaApi::tick`] call: drain statistics and collected commands.
 #[derive(Clone, Debug)]
 pub struct TickReport {
@@ -363,6 +373,7 @@ pub struct LuaApi {
     dialogs: SharedDialogs,
     cvars: gwe_core::SharedCVars,
     save: save::LuaSave,
+    net: SharedNet,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -470,6 +481,9 @@ impl LuaApi {
         dialogs::register_natives(&host, &dialogs)?;
         host.eval(dialogs::DIALOGS_PRELUDE)?;
         let save = save::register(&host)?;
+        let net = SharedNet::new();
+        net::register_natives(&host, &net)?;
+        host.eval(net::NET_PRELUDE)?;
         crate::classes::register_all(&host, root)?;
         Ok(Self {
             assets,
@@ -491,6 +505,7 @@ impl LuaApi {
             dialogs,
             cvars: config.cvars.clone(),
             save,
+            net,
             strings,
             loc_missing,
         })
@@ -556,6 +571,49 @@ impl LuaApi {
     /// never saves on its own.
     pub fn save(&self) -> &save::LuaSave {
         &self.save
+    }
+
+    /// Network bridge (`gwe.net.*`, wave 22C): the application installs a clone of this handle
+    /// into the active network session, which feeds it peer info, RPC calls and named events.
+    pub fn net(&self) -> &SharedNet {
+        &self.net
+    }
+
+    /// Drains the incoming RPC calls and named events queued in [`SharedNet`] and dispatches
+    /// them to `gwe.net` / `gwe.events` handlers on the VM. Handler failures are isolated with
+    /// `pcall` in the Lua prelude. `rpcs` counts RPC calls delivered, `events` counts event
+    /// handler invocations.
+    pub fn pump_net(&self) -> NetPumpReport {
+        let mut report = NetPumpReport::default();
+        for rpc in self.net.take_incoming_rpc() {
+            let args = [
+                ScriptValue::Str(rpc.name),
+                ScriptValue::Int(i64::from(rpc.sender)),
+                crate::net::args_table(&rpc.args),
+            ];
+            match self.host.call("gwe.net._dispatch", &args) {
+                Ok(_) => report.rpcs += 1,
+                Err(error) => {
+                    log::warn!(target: "gwe_lua", "gwe.net: rpc dispatch failed: {error}")
+                }
+            }
+        }
+        for event in self.net.take_incoming_events() {
+            let fields: Vec<(&str, EventValue)> = event
+                .fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.clone()))
+                .collect();
+            match self.emit_named(&event.name, &fields) {
+                Ok(count) => report.events += count,
+                Err(error) => log::warn!(
+                    target: "gwe_lua",
+                    "gwe.net: event '{}' dispatch failed: {error}",
+                    event.name
+                ),
+            }
+        }
+        report
     }
 
     /// Shared item registry backing `gwe.items.*`.
@@ -658,7 +716,13 @@ impl LuaApi {
         self.ui.set_loading_script(Some(virtual_path.to_owned()));
         let result = self.host.load_module(module_name, &source);
         self.ui.set_loading_script(None);
-        result?;
+        if let Err(error) = result {
+            // A chunk that registered `gwe.net.on_rpc` handlers and then failed leaves no
+            // handlers behind (the VM keeps `gwe.events` subscriptions from failed chunks).
+            let token = self.detach_net_module(module_name);
+            self.finish_net_reload(token, true);
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -690,6 +754,7 @@ impl LuaApi {
                 "gwe.save: starting reload hooks of `{module_name}` failed: {error}"
             );
         }
+        let net_token = self.detach_net_module(module_name);
         let result = self.host.reload_module(module_name, &source);
         self.ui.set_loading_script(None);
         match result {
@@ -704,6 +769,7 @@ impl LuaApi {
                     );
                 }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
+                self.finish_net_reload(net_token, true);
                 Ok(report)
             }
             Err(error) => {
@@ -718,6 +784,7 @@ impl LuaApi {
                     );
                 }
                 self.clear_lua_dialog_hooks(&dropped_dialogs);
+                self.finish_net_reload(net_token, false);
                 Err(error.into())
             }
         }
@@ -788,6 +855,45 @@ impl LuaApi {
         let _ = self.host.eval(&source);
     }
 
+
+    /// Hot reload: detaches the RPC handlers of `module` into the Lua stash (`gwe.net`) and
+    /// suspends the VM's module-scoped drop for it while the new chunk runs. Returns the token
+    /// used by [`Self::finish_net_reload`] (0 when nothing was detached / the eval failed).
+    fn detach_net_module(&self, module: &str) -> i64 {
+        let escaped = module.replace('\\', "\\\\").replace('"', "\\\"");
+        match self
+            .host
+            .eval(&format!("return gwe.net._detach_module(\"{escaped}\")"))
+        {
+            Ok(value) => value.as_i64().unwrap_or(0),
+            Err(error) => {
+                log::warn!(
+                    target: "gwe_lua",
+                    "gwe.net: detaching handlers of `{module}` failed: {error}"
+                );
+                0
+            }
+        }
+    }
+
+    /// Hot reload: commits (`commit == true`) or rolls back the detached RPC handlers of
+    /// `gwe.net`.
+    fn finish_net_reload(&self, token: i64, commit: bool) {
+        if token <= 0 {
+            return;
+        }
+        let source = if commit {
+            format!("return gwe.net._finish_reload({token})")
+        } else {
+            format!("return gwe.net._restore_module({token})")
+        };
+        if let Err(error) = self.host.eval(&source) {
+            log::warn!(
+                target: "gwe_lua",
+                "gwe.net: finishing reload token {token} (commit={commit}) failed: {error}"
+            );
+        }
+    }
     /// Names of all loaded modules.
     pub fn module_names(&self) -> Result<Vec<String>, LuaApiError> {
         Ok(self.host.module_names()?)
