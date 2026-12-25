@@ -58,6 +58,12 @@ pub struct ShaderFileOptions {
     /// `--sync-shaders` / `--no-sync-shaders` (default `on`): copy canonical
     /// files missing in `<root>/gamedata/shaders/gwe/`.
     pub sync: bool,
+    /// `--sync-shaders-force` (default `off`): also overwrite stale copies in
+    /// `<root>/gamedata/shaders/gwe/` with the canonical files (development:
+    /// after the engine updates a shader; only files whose bytes differ are
+    /// rewritten). Regular `--sync-shaders` never overwrites so mods keep
+    /// their edits.
+    pub force_sync: bool,
 }
 
 impl Default for ShaderFileOptions {
@@ -67,6 +73,7 @@ impl Default for ShaderFileOptions {
             cache: true,
             cache_clear: false,
             sync: true,
+            force_sync: false,
         }
     }
 }
@@ -109,6 +116,10 @@ impl ShaderFileOptions {
                 "--shader-cache-clear" => opts.cache_clear = true,
                 "--sync-shaders" => opts.sync = true,
                 "--no-sync-shaders" => opts.sync = false,
+                "--sync-shaders-force" | "--force-sync-shaders" => {
+                    opts.sync = true;
+                    opts.force_sync = true;
+                }
                 _ => {}
             }
             i += 1;
@@ -140,10 +151,16 @@ pub fn search_dirs(root: Option<&Path>, opts: &ShaderFileOptions) -> Vec<PathBuf
     dirs
 }
 
-/// Copies canonical `.wgsl` files that are missing from `game_dir`; existing
-/// files are never overwritten (the game root takes precedence). Returns the
-/// number of files copied.
-pub fn sync_shader_files(canonical: &Path, game_dir: &Path) -> std::io::Result<usize> {
+/// Copies canonical `.wgsl` files that are missing from `game_dir`. With
+/// `overwrite == false` existing files are never touched (the game root takes
+/// precedence); with `overwrite == true` stale copies whose bytes differ from
+/// the canonical file are replaced (identical files are left alone). Returns
+/// the number of files copied/updated.
+pub fn sync_shader_files(
+    canonical: &Path,
+    game_dir: &Path,
+    overwrite: bool,
+) -> std::io::Result<usize> {
     if !canonical.is_dir() {
         return Ok(0);
     }
@@ -162,6 +179,13 @@ pub fn sync_shader_files(canonical: &Path, game_dir: &Path) -> std::io::Result<u
         if !dest.exists() {
             std::fs::copy(&src, &dest)?;
             copied += 1;
+        } else if overwrite {
+            let canonical_bytes = std::fs::read(&src)?;
+            let existing_bytes = std::fs::read(&dest)?;
+            if canonical_bytes != existing_bytes {
+                std::fs::write(&dest, &canonical_bytes)?;
+                copied += 1;
+            }
         }
     }
     Ok(copied)
@@ -183,7 +207,7 @@ impl ShaderResolver {
         if opts.sync {
             if let Some(root) = root {
                 let game_dir = root.join(SHADER_SUBDIR);
-                match sync_shader_files(&canonical_shader_dir(), &game_dir) {
+                match sync_shader_files(&canonical_shader_dir(), &game_dir, opts.force_sync) {
                     Ok(0) => {}
                     Ok(n) => log::info!(
                         "shaders: synced {n} canonical file(s) into {}",

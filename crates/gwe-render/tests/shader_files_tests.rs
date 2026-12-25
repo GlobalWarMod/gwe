@@ -28,6 +28,7 @@ fn resolver_with(dir: &Path) -> ShaderResolver {
         cache: false,
         cache_clear: false,
         sync: false,
+        force_sync: false,
     };
     ShaderResolver::new(None, &opts).unwrap()
 }
@@ -179,6 +180,7 @@ fn search_order_prefers_explicit_then_root_then_repo() {
         cache: false,
         cache_clear: false,
         sync: false,
+        force_sync: false,
     };
     let r = ShaderResolver::new(Some(&root), &opts).unwrap();
     assert_eq!(r.load("probe.wgsl", false, &[]).unwrap().trim(), "explicit");
@@ -211,6 +213,7 @@ fn sync_copies_only_missing_files() {
         cache: false,
         cache_clear: false,
         sync: true,
+        force_sync: false,
     };
     let r = ShaderResolver::new(Some(&root), &opts).unwrap();
     // The existing file is never overwritten.
@@ -246,9 +249,17 @@ fn sync_copies_only_missing_files() {
     );
     // A second sync copies nothing.
     assert_eq!(
-        sync_shader_files(&canonical, &game_dir).unwrap(),
+        sync_shader_files(&canonical, &game_dir, false).unwrap(),
         0
     );
+    // Forced sync replaces the edited game-root copy; identical files are not
+    // counted again on the next forced pass.
+    assert_eq!(sync_shader_files(&canonical, &game_dir, true).unwrap(), 1);
+    assert_ne!(
+        std::fs::read_to_string(game_dir.join("world.wgsl")).unwrap(),
+        "// edited in game root\n"
+    );
+    assert_eq!(sync_shader_files(&canonical, &game_dir, true).unwrap(), 0);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -290,6 +301,7 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
         cache: true,
         cache_clear: true,
         sync: false,
+        force_sync: false,
     };
     let r = ShaderResolver::new(Some(&root), &opts).unwrap();
     assert!(r.cache_enabled());
@@ -305,6 +317,7 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
             cache: false,
             cache_clear: false,
             sync: false,
+            force_sync: false,
         },
     )
     .unwrap();
