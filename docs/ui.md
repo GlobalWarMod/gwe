@@ -527,6 +527,34 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 
 ---
 
+### 3.7 Меню сохранений (`--save-menu` / `savemenu`, план 44D)
+
+- **Модель/панель** `gwe-ui::save_menu` (`SaveMenuModel`, `SaveSlotRow`,
+  `SaveMenuNodes`, `build_save_menu`): панель 860×600 dp по центру,
+  заголовок «SAVES (N)», виртуальный список слотов (26 dp строка, markers
+  `[quick]`/`[auto]`/`[invalid]`), блок превью/метаданных (150 dp, перенос),
+  строка статуса, кнопки Save/Load/Delete/Close, подсказки клавиш; шрифт
+  14 dp (общий атлас глифов UI-паса). В подтверждении удаления кнопки
+  переименовываются (`Confirm`/`Cancel`), превью показывает предупреждение.
+- **Хост** `gwe-app/src/save_menu_app.rs::SaveMenuApp`: открытие/закрытие,
+  построение строк из `save_app::SlotView` (`list_save_views`: метаданные
+  контейнера + секция `Preview`), выбор, активация (Load / Save новой
+  строки), подтверждение удаления, обработка `UiKey` (Up/Down/Enter/Space/
+  Escape/Tab/BackTab) и `UiEvent` (PointerMove/Down/Up/Wheel, клик вне
+  панели). Возвращает `SaveMenuAction` (Save/Load/Delete/Refresh) — хост
+  `gwe-app/src/save_ui.rs` выполняет действие через `save_app` и обновляет
+  список.
+- **UI-пас**: `LuaUiApp` (`ui_lua_app.rs`) владеет `save_menu` (как HUD и
+  диалог), синкает его каждый кадр, включает ревизию в `FrameKey` и
+  добавляет draw-лист после HUD/диалога и до панели консоли/статистики.
+  Закрытая панель — пустой draw-лист (0 узлов, кэш кадра не сбрасывается).
+- **Ввод** (`main.rs`, окно): пока панель открыта, она модальна — все
+  клавиши/кнопки/колесо идут в неё (F3/F5/F9/игра не видят), захват курсора
+  отпущен и игра на паузе; при закрытии захват восстанавливается
+  (`should_restore_capture`). `--save-menu` в headless печатает `disabled`;
+  при отсутствии `--ui-lua`/`--console`/`--dialog` окно создаёт overlay-only
+  Lua-пас (как для консоли/F3).
+
 ## 4. Карта файлов и ключевые типы
 
 | Файл | Что внутри |
@@ -544,6 +572,7 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 | `crates/gwe-ui/src/stats_overlay.rs` | `StatsOverlay`, `OverlayMode`, `FrameSample`, `WindowStats`, `StatsLineKind`, `fps_color`, `build_stats_overlay` |
 | `crates/gwe-ui/src/hud.rs` | `HudModel/Nodes`, `InventoryModel/Row/Nodes`, `HintItem`, `InventoryNav`, `build_hud`, `build_inventory` |
 | `crates/gwe-ui/src/dialog.rs` | `DialogModel/Nav/Nodes/ReplyRow`, `build_dialog` |
+| `crates/gwe-ui/src/save_menu.rs` | `SaveMenuModel/SlotRow/Nodes`, `build_save_menu` (меню сохранений 44D) |
 | `crates/gwe-ui/src/bin/ui_core_bench.rs` | бенч ядра (~200 узлов, 4 разрешения, счётчик аллокаций) |
 | `crates/gwe-ui-xray/src/*.rs` | `xml`, `layout`, `fonts`, `textures`, `strings`, `atlas`, `draw`, `ltx`, `encoding`, `bin/ui_bench.rs` |
 | `crates/gwe-render/src/ui.rs` | `UiVertex`, `UiBatch`, `UiClip`, `UiFrame`, `UiDrawCmd`, `validate` |
@@ -559,6 +588,8 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 | `crates/gwe-app/src/stats_app.rs` | `StatsSampler`, `FrameSample` → сводка для консоли |
 | `crates/gwe-app/src/hud_app.rs` | `HudApp` (+инвентарь) |
 | `crates/gwe-app/src/dialog_app.rs` | `DialogApp` |
+| `crates/gwe-app/src/save_menu_app.rs` | `SaveMenuApp` (панель сохранений 44D, действия Save/Load/Delete/Refresh) |
+| `crates/gwe-app/src/save_ui.rs` | окно: маршрутизация ввода в панель сохранений, F5/F9, автосейв |
 | `crates/gwe-app/src/main.rs` | CLI-флаги, ввод → `UiEvent`, ленивый overlay-only пасс |
 
 ### Как добавить виджет

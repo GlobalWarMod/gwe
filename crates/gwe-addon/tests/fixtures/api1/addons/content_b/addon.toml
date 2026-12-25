@@ -1,0 +1,14 @@
+schema = 1
+
+[addon]
+id = "content_b"
+name = "Content B"
+version = "1.1.0"
+kind = "content"
+engine = ">=0.1"
+
+[dependencies]
+required = ["content_a >=1.0.0"]
+
+[[content]]
+path = "content"

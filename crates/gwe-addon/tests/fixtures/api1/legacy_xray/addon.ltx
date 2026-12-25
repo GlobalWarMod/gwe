@@ -1,0 +1,14 @@
+[addon]
+id = legacy_xray
+name = Legacy X-Ray Addon
+version = 1.2.3
+type = content
+description = Ported legacy addon
+authors = Alice, Bob
+license = MIT
+depends = content_a >=1.0.0, lib_base
+conflicts = old_conflict <2.0.0
+load_after = content_b
+
+[lua]
+entry = legacy_xray_main

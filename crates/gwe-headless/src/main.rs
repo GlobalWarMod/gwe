@@ -53,6 +53,8 @@ const DEFAULT_NAV_FLOOR: f32 = 3.0;
 const DEFAULT_NAV_ANGLE_STEEP: f32 = 45.0;
 /// Default heal trigger threshold (`--heal-threshold`): hp below this starts healing.
 const DEFAULT_HEAL_THRESHOLD: f32 = 40.0;
+/// Default `--lan-timeout-ms` of the `--lan-discover` probe (wave 23C).
+const DEFAULT_LAN_TIMEOUT_MS: u64 = 2000;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
@@ -131,6 +133,16 @@ struct Config {
     /// `--send-budget-kbps <kbps>` override of the `[server]` config (`--dedicated`,
     /// `0` = unlimited; wave 23B).
     send_budget_kbps: Option<f32>,
+    /// `--reconnect-grace-s <N>` override of `[server] reconnect_grace_s` (wave 23C).
+    reconnect_grace_s: Option<u32>,
+    /// `--lan-beacon` / `--no-lan-beacon` override of `[server] lan_beacon` (wave 23C).
+    lan_beacon: Option<bool>,
+    /// `--lan-port <N>` override of `[server] lan_port` (wave 23C).
+    lan_port: Option<u16>,
+    /// `--lan-discover`: LAN discovery probe mode (no server; wave 23C).
+    lan_discover: bool,
+    /// `--lan-timeout-ms <N>`: `--lan-discover` duration (wave 23C).
+    lan_timeout_ms: u64,
     /// `--name <server name>` override (`--dedicated`).
     name: Option<String>,
     /// `--config <ltx>`: dedicated server config (default `<root>/appdata/mp_server.ltx`).
@@ -186,6 +198,11 @@ impl Default for Config {
             port: None,
             max_clients: None,
             send_budget_kbps: None,
+            reconnect_grace_s: None,
+            lan_beacon: None,
+            lan_port: None,
+            lan_discover: false,
+            lan_timeout_ms: DEFAULT_LAN_TIMEOUT_MS,
             name: None,
             config_file: None,
             save: None,
@@ -248,6 +265,12 @@ fn usage() -> String {
         \x20 --save <file>       Dedicated: write the WorldSim snapshot at shutdown\n\
         \x20 --load <file>       Dedicated: load the WorldSim snapshot before listening\n\
         \x20 --net-demo-item     Dedicated: add a synthetic medkit item near the player spawn\n\
+        \x20 --reconnect-grace-s N Dedicated: reconnect grace window in seconds, 0 = disabled (default 45; wave 23C)\n\
+        \x20 --lan-beacon         Dedicated: advertise this server with GWE1 LAN beacons, 1 Hz (default off; wave 23C)\n\
+        \x20 --no-lan-beacon      Dedicated: disable the LAN beacon (default)\n\
+        \x20 --lan-port N         Dedicated/LAN discover: LAN beacon UDP port (default 27016; wave 23C)\n\
+        \x20 --lan-discover       Wave 23C: LAN discovery probe mode (listens for GWE1 beacons, then exits)\n\
+        \x20 --lan-timeout-ms N   --lan-discover duration in milliseconds (default 2000)\n\
         \x20 --headless          Accepted for compatibility (the dedicated server never renders)\n\
         \x20 --sim-agents N      Alias of --agents\n\
          \x20 -h, --help          Print this help\n"
@@ -461,6 +484,39 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             }
             "--dedicated" => config.dedicated = true,
             "--headless" => config.headless = true,
+            "--lan-discover" => config.lan_discover = true,
+            "--lan-beacon" => config.lan_beacon = Some(true),
+            "--no-lan-beacon" => config.lan_beacon = Some(false),
+            "--lan-port" => {
+                let value: u16 = next_value(args, &mut index, "--lan-port")?
+                    .parse()
+                    .map_err(|_| "invalid value for --lan-port (1..65535)".to_owned())?;
+                if value == 0 {
+                    return Err("--lan-port must be in 1..=65535".to_owned());
+                }
+                config.lan_port = Some(value);
+            }
+            "--lan-timeout-ms" => {
+                let value: u64 = next_value(args, &mut index, "--lan-timeout-ms")?
+                    .parse()
+                    .map_err(|_| "invalid value for --lan-timeout-ms".to_owned())?;
+                if value == 0 || value > 60_000 {
+                    return Err("--lan-timeout-ms must be in 1..=60000".to_owned());
+                }
+                config.lan_timeout_ms = value;
+            }
+            "--reconnect-grace-s" => {
+                let value: u32 = next_value(args, &mut index, "--reconnect-grace-s")?
+                    .parse()
+                    .map_err(|_| "invalid value for --reconnect-grace-s".to_owned())?;
+                if value > gwe_headless::dedicated::MAX_RECONNECT_GRACE_S {
+                    return Err(format!(
+                        "--reconnect-grace-s must be in 0..={}",
+                        gwe_headless::dedicated::MAX_RECONNECT_GRACE_S
+                    ));
+                }
+                config.reconnect_grace_s = Some(value);
+            }
             "--net-demo-item" => config.net_demo_item = true,
             "--frames" => {
                 config.frames = next_value(args, &mut index, "--frames")?
@@ -521,11 +577,19 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if config.lan_discover && config.dedicated {
+        return Err("--lan-discover cannot be combined with --dedicated".to_owned());
+    }
+    if !config.lan_discover && config.lan_timeout_ms != DEFAULT_LAN_TIMEOUT_MS {
+        return Err("--lan-timeout-ms requires --lan-discover".to_owned());
+    }
     if !config.dedicated {
         let dedicated_only = [
             (config.port.is_some(), "--port"),
             (config.max_clients.is_some(), "--max-clients"),
             (config.send_budget_kbps.is_some(), "--send-budget-kbps"),
+            (config.reconnect_grace_s.is_some(), "--reconnect-grace-s"),
+            (config.lan_beacon.is_some(), "--lan-beacon/--no-lan-beacon"),
             (config.name.is_some(), "--name"),
             (config.config_file.is_some(), "--config"),
             (config.save.is_some(), "--save"),
@@ -538,6 +602,9 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                 return Err(format!("{flag} requires --dedicated"));
             }
         }
+    }
+    if config.lan_port.is_some() && !config.dedicated && !config.lan_discover {
+        return Err("--lan-port requires --dedicated or --lan-discover".to_owned());
     }
     if config.snapshot_tick.is_some() && config.save_snapshot.is_none() {
         return Err("--snapshot-tick requires --save-snapshot".to_owned());
@@ -616,6 +683,9 @@ fn run(config: &Config) -> ExitCode {
         std::env::set_var("RAYON_NUM_THREADS", config.threads.to_string());
     }
     let pool_threads = init_task_pool(config.threads);
+    if config.lan_discover {
+        return run_lan_discover(config);
+    }
     if config.dedicated {
         return run_dedicated(config);
     }
@@ -1469,6 +1539,9 @@ fn run_dedicated(config: &Config) -> ExitCode {
             port: config.port,
             max_clients: config.max_clients,
             send_budget_kbps: config.send_budget_kbps,
+            reconnect_grace_s: config.reconnect_grace_s,
+            lan_beacon: config.lan_beacon,
+            lan_port: config.lan_port,
             name: config.name.clone(),
             level: config.level.clone(),
             config: config.config_file.clone(),
@@ -1506,6 +1579,21 @@ fn run_dedicated(config: &Config) -> ExitCode {
         Err(error) => {
             eprintln!("error: dedicated: {error}");
             log::error!("dedicated: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Wave 23C: `--lan-discover` entry point — listens for `GWE1` LAN beacons and prints them.
+fn run_lan_discover(config: &Config) -> ExitCode {
+    let port = config
+        .lan_port
+        .unwrap_or(gwe_headless::dedicated::DEFAULT_LAN_PORT);
+    match gwe_headless::dedicated::run_lan_discover(port, config.lan_timeout_ms) {
+        Ok(_count) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: lan-discover: {error}");
+            log::error!("lan-discover: {error}");
             ExitCode::from(2)
         }
     }
@@ -1597,7 +1685,12 @@ mod tests {
                 frames: 0,
                 port: None,
                 max_clients: None,
-            send_budget_kbps: None,
+                send_budget_kbps: None,
+                reconnect_grace_s: None,
+                lan_beacon: None,
+                lan_port: None,
+                lan_discover: false,
+                lan_timeout_ms: DEFAULT_LAN_TIMEOUT_MS,
                 name: None,
                 config_file: None,
                 save: None,
@@ -2021,6 +2114,74 @@ mod tests {
             vec!["--dedicated", "--send-budget-kbps", "999999"],
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn parses_wave_23c_lan_and_reconnect_flags() {
+        assert_eq!(Config::default().reconnect_grace_s, None);
+        assert_eq!(Config::default().lan_beacon, None);
+        assert_eq!(Config::default().lan_port, None);
+        assert!(!Config::default().lan_discover);
+        assert_eq!(Config::default().lan_timeout_ms, DEFAULT_LAN_TIMEOUT_MS);
+
+        let config = parse_args(&args(&[
+            "--dedicated",
+            "--reconnect-grace-s",
+            "30",
+            "--lan-beacon",
+            "--lan-port",
+            "27030",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(config.dedicated);
+        assert_eq!(config.reconnect_grace_s, Some(30));
+        assert_eq!(config.lan_beacon, Some(true));
+        assert_eq!(config.lan_port, Some(27030));
+        let config = parse_args(&args(&["--dedicated", "--no-lan-beacon"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.lan_beacon, Some(false));
+        let config = parse_args(&args(&["--dedicated", "--reconnect-grace-s", "0"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.reconnect_grace_s, Some(0));
+
+        // LAN discovery probe mode (no --dedicated).
+        let config = parse_args(&args(&[
+            "--lan-discover",
+            "--lan-port",
+            "27040",
+            "--lan-timeout-ms",
+            "500",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(config.lan_discover);
+        assert_eq!(config.lan_port, Some(27040));
+        assert_eq!(config.lan_timeout_ms, 500);
+        assert!(!config.dedicated);
+
+        // Rejections: dedicated-only flags, bad values, incompatible combinations.
+        for bad in [
+            vec!["--reconnect-grace-s", "30"],
+            vec!["--lan-beacon"],
+            vec!["--no-lan-beacon"],
+            vec!["--lan-port", "27016"],
+            vec!["--dedicated", "--reconnect-grace-s", "601"],
+            vec!["--dedicated", "--reconnect-grace-s", "-1"],
+            vec!["--dedicated", "--lan-port", "0"],
+            vec!["--dedicated", "--lan-port", "70000"],
+            vec!["--dedicated", "--lan-port", "abc"],
+            vec!["--lan-timeout-ms", "500"],
+            vec!["--lan-discover", "--dedicated"],
+            vec!["--lan-discover", "--lan-timeout-ms", "0"],
+            vec!["--lan-discover", "--lan-timeout-ms", "60001"],
+            vec!["--lan-discover", "--lan-port", "0"],
+        ] {
+            let err = parse_args(&args(&bad)).unwrap_err();
+            assert!(!err.is_empty(), "{bad:?} must be rejected with a reason");
         }
     }
 }

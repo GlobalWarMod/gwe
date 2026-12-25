@@ -1,0 +1,12 @@
+[[patch]]
+target = "items:wpn_ak74"
+set.cost = 15000
+set.weight = 3.5
+
+[[patch]]
+target = "items:wpn_ak74.tags"
+append = "balanced"
+
+[[patch]]
+target = "trade:trader_demo"
+append = "wpn_ak74"

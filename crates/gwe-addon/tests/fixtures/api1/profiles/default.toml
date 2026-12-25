@@ -1,0 +1,33 @@
+schema = 1
+pack = "content_b"
+
+[[addons]]
+id = "content_a"
+enabled = true
+path = "../addons/content_a"
+trust = "local"
+
+[[addons]]
+id = "content_b"
+enabled = true
+path = "../addons/content_b"
+trust = "local"
+
+[[addons]]
+id = "patch_balance"
+path = "../addons/patch_balance"
+
+[[addons]]
+id = "patch_balance_b"
+path = "../addons/patch_balance_b"
+
+[[addons]]
+id = "lib_consumer"
+path = "../addons/lib_consumer"
+
+[[addons]]
+id = "lib_base"
+path = "../addons/lib_base"
+
+[slots]
+world = "content_a"

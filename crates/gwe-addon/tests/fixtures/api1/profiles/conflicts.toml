@@ -1,0 +1,9 @@
+schema = 1
+
+[[addons]]
+id = "conflict_a"
+path = "../addons/conflict_a"
+
+[[addons]]
+id = "conflict_b"
+path = "../addons/conflict_b"

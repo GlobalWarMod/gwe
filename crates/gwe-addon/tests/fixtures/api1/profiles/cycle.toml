@@ -1,0 +1,9 @@
+schema = 1
+
+[[addons]]
+id = "dep_cycle_a"
+path = "../addons/dep_cycle_a"
+
+[[addons]]
+id = "dep_cycle_b"
+path = "../addons/dep_cycle_b"

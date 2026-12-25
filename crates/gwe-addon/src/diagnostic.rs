@@ -104,6 +104,90 @@ pub mod codes {
     pub const INTEGRITY_ALGORITHM: &str = "W_INTEGRITY_ALGORITHM";
     /// `integrity.content_hash` is not valid hex of the expected length.
     pub const INTEGRITY_HASH: &str = "E_INTEGRITY_HASH";
+    /// Profile TOML syntax error.
+    pub const PROFILE_SYNTAX: &str = "E_PROFILE_SYNTAX";
+    /// Unsupported profile schema version.
+    pub const PROFILE_SCHEMA: &str = "E_PROFILE_SCHEMA";
+    /// Invalid profile addon id.
+    pub const PROFILE_ADDON_ID: &str = "E_PROFILE_ADDON_ID";
+    /// Duplicate addon entry in a profile.
+    pub const PROFILE_DUPLICATE: &str = "E_PROFILE_DUPLICATE";
+    /// Invalid profile trust level.
+    pub const PROFILE_TRUST: &str = "E_PROFILE_TRUST";
+    /// Wrong TOML type of a profile field.
+    pub const PROFILE_FIELD_TYPE: &str = "E_PROFILE_FIELD_TYPE";
+    /// `addon.toml` is missing or unreadable in an addon directory.
+    pub const MANIFEST_MISSING: &str = "E_MANIFEST_MISSING";
+    /// Addon directory named by a profile does not exist.
+    pub const ADDON_DIR_MISSING: &str = "E_ADDON_DIR_MISSING";
+    /// Package directory is missing or not a directory.
+    pub const PACKAGE_DIR: &str = "E_PACKAGE_DIR";
+    /// Legacy `gamedata/` directory in a package root is not mounted.
+    pub const LEGACY_LAYOUT: &str = "W_LEGACY_LAYOUT";
+    /// `wasm/` directory is not supported (decision Q4).
+    pub const WASM_EXCLUDED: &str = "W_WASM_EXCLUDED";
+    /// Declared `[[content]]` layer directory does not exist.
+    pub const CONTENT_MISSING: &str = "W_CONTENT_MISSING";
+    /// `[lua] entry` module file is missing under `scripts/`.
+    pub const LUA_ENTRY_MISSING: &str = "E_LUA_ENTRY_MISSING";
+    /// `[lua] modules` module file is missing under `scripts/`.
+    pub const LUA_MODULE_MISSING: &str = "E_LUA_MODULE_MISSING";
+    /// `scripts/` exists but `[lua]` is not declared.
+    pub const SCRIPTS_UNUSED: &str = "W_SCRIPTS_UNUSED";
+    /// Required plugin library is missing under `native/`.
+    pub const PLUGIN_LIBRARY_MISSING: &str = "E_PLUGIN_LIBRARY_MISSING";
+    /// Optional plugin library is missing under `native/`.
+    pub const PLUGIN_LIBRARY_OPTIONAL: &str = "W_PLUGIN_LIBRARY_OPTIONAL";
+    /// Patch TOML syntax error.
+    pub const PATCH_SYNTAX: &str = "E_PATCH_SYNTAX";
+    /// Invalid patch `target`.
+    pub const PATCH_TARGET: &str = "E_PATCH_TARGET";
+    /// Missing or conflicting patch operation.
+    pub const PATCH_OP: &str = "E_PATCH_OP";
+    /// Wrong type of a patch field.
+    pub const PATCH_FIELD_TYPE: &str = "E_PATCH_FIELD_TYPE";
+    /// Unknown key in a patch entry (ignored).
+    pub const PATCH_UNKNOWN_KEY: &str = "W_PATCH_UNKNOWN_KEY";
+    /// Patch file unreadable or missing.
+    pub const PATCH_FILE_MISSING: &str = "E_PATCH_FILE_MISSING";
+    /// Files differing only by case inside one content layer.
+    pub const CASE_DUPLICATE: &str = "W_CASE_DUPLICATE";
+    /// `[integrity] content_hash` does not match the package content.
+    pub const CONTENT_HASH_MISMATCH: &str = "E_CONTENT_HASH_MISMATCH";
+    /// Duplicate addon id during discovery (first one wins).
+    pub const DUPLICATE_ID: &str = "W_DUPLICATE_ID";
+    /// Required dependency is not installed.
+    pub const RESOLVE_MISSING_DEPENDENCY: &str = "E_RESOLVE_MISSING_DEPENDENCY";
+    /// Required dependency version does not satisfy the range.
+    pub const RESOLVE_VERSION_MISMATCH: &str = "E_RESOLVE_VERSION_MISMATCH";
+    /// Required dependency is disabled in the profile.
+    pub const RESOLVE_DEPENDENCY_DISABLED: &str = "E_RESOLVE_DEPENDENCY_DISABLED";
+    /// Required dependency failed earlier.
+    pub const RESOLVE_DEPENDENCY_FAILED: &str = "E_RESOLVE_DEPENDENCY_FAILED";
+    /// Dependency cycle.
+    pub const RESOLVE_CYCLE: &str = "E_RESOLVE_CYCLE";
+    /// Virtual package has multiple active providers.
+    pub const RESOLVE_AMBIGUOUS_PROVIDER: &str = "E_RESOLVE_AMBIGUOUS_PROVIDER";
+    /// Two active addons declare a conflict.
+    pub const RESOLVE_CONFLICT: &str = "W_RESOLVE_CONFLICT";
+    /// Optional dependency is not installed.
+    pub const RESOLVE_OPTIONAL_MISSING: &str = "W_RESOLVE_OPTIONAL_MISSING";
+    /// Optional dependency version does not satisfy the range.
+    pub const RESOLVE_OPTIONAL_INCOMPATIBLE: &str = "W_RESOLVE_OPTIONAL_INCOMPATIBLE";
+    /// `load_after`/`load_before` cycle broken deterministically.
+    pub const RESOLVE_LOAD_CYCLE: &str = "W_RESOLVE_LOAD_CYCLE";
+    /// Lock file TOML syntax error.
+    pub const LOCK_SYNTAX: &str = "E_LOCK_SYNTAX";
+    /// Unsupported lock schema version.
+    pub const LOCK_SCHEMA: &str = "E_LOCK_SCHEMA";
+    /// Invalid lock entry.
+    pub const LOCK_INVALID: &str = "E_LOCK_INVALID";
+    /// Legacy input file skipped or converted partially by `import-xray`.
+    pub const IMPORT_SKIPPED: &str = "W_IMPORT_SKIPPED";
+    /// Legacy feature not representable in the package format.
+    pub const IMPORT_UNSUPPORTED: &str = "W_IMPORT_UNSUPPORTED";
+    /// Legacy manifest field fallback applied by `import-xray`.
+    pub const IMPORT_MANIFEST: &str = "W_IMPORT_MANIFEST";
 }
 
 /// One validator diagnostic.

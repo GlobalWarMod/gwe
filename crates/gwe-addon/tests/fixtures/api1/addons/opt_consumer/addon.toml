@@ -1,0 +1,12 @@
+schema = 1
+
+[addon]
+id = "opt_consumer"
+name = "Optional Consumer"
+version = "1.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+required = ["lib_base"]
+optional = ["optional_missing >=1.0"]

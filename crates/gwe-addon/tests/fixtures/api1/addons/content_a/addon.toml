@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "content_a"
+name = "Content A"
+version = "1.0.0"
+kind = "content"
+engine = ">=0.1"
+
+[[content]]
+path = "content"

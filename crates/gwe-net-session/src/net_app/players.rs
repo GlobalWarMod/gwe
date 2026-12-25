@@ -323,6 +323,25 @@ impl ServerPlayers {
         self.peers.remove(&peer).is_some()
     }
 
+    /// Wave 23C: re-keys a simulated peer to a new peer id, keeping its controller, queued
+    /// input, input sequence watermark and authoritative state (session resume). Returns
+    /// `true` when `old` existed (or, for `old == new`, is present); a collision with an
+    /// existing `new` peer leaves both untouched and returns `false`.
+    pub fn move_peer(&mut self, old: PeerId, new: PeerId) -> bool {
+        if old == new {
+            return self.peers.contains_key(&old);
+        }
+        if self.peers.contains_key(&new) {
+            return false;
+        }
+        let Some(mut entry) = self.peers.remove(&old) else {
+            return false;
+        };
+        entry.last_state.peer = new;
+        self.peers.insert(new, entry);
+        true
+    }
+
     /// Sets (or clears) the host player's authoritative state (the host runs its own local
     /// `PlayerSystem`; the server publishes its state alongside the client peers).
     pub fn set_host_state(&mut self, state: Option<PlayerState>) {

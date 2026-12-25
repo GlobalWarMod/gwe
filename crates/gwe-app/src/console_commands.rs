@@ -154,7 +154,8 @@ pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
     ("water", "water ... â€” water settings"),
     ("net", "net status - network session (role, peers, RTT, packets/s, drops)"),
     ("load", "load <slot> - load a world save from appdata/saves/<slot>.gwesave"),
-    ("saves", "saves - list world save slots (metadata or parse error)"),
+    ("saves", "saves [delete <slot>] - list world save slots (metadata/preview) or delete one"),
+    ("savemenu", "savemenu [on|off|toggle] - open / close the save / load menu panel"),
     ("cutaway", "cutaway ... â€” cutaway / occlusion settings"),
 ];
 

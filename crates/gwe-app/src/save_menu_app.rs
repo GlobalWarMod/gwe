@@ -1,0 +1,681 @@
+//! Rust-side save/load menu of the application (wave 44D).
+//!
+//! [`SaveMenuApp`] builds the retained `gwe-ui` panel
+//! ([`gwe_ui::save_menu::build_save_menu`]) from the live slot list
+//! ([`crate::save_app::SlotView`]: container metadata + optional `Preview`
+//! section) and feeds its draw list into the same UI pass as the HUD /
+//! dialogue panel (`ui_lua_app` appends it after the Lua screen and the HUD:
+//! same `TextShaper`, glyph atlas and frame).
+//!
+//! Interaction:
+//! * `Up` / `Down` — move the slot selection (the preview box follows);
+//! * `Enter` / `Space` — activate the selected row: `Load` for an existing
+//!   valid slot, `Save` for the synthetic `New save: saveN` row;
+//! * `Tab` / `Shift+Tab` — focus the Save / Load / Delete / Close buttons
+//!   (`Enter` / `Space` then clicks the focused button);
+//! * `Delete` button first asks for confirmation (`Confirm` / `Cancel`),
+//!   only the second activation returns [`SaveMenuAction::Delete`];
+//! * `Escape` — cancel a pending delete confirmation or close the menu;
+//! * pointer move / click — hover, row select, buttons; a click outside the
+//!   panel closes the menu (unless a delete confirmation is pending).
+//!
+//! The menu only produces [`SaveMenuAction`] values; the host (`save_ui.rs`)
+//! performs the actual save / load / delete with the live application state
+//! and refreshes the slot list.
+
+use std::time::Instant;
+
+use gwe_ui::save_menu::{
+    build_save_menu, SaveMenuModel, SaveMenuNodes, SaveSlotRow, INVALID_MARK,
+};
+use gwe_ui::{
+    LayoutEngine, PointerButton, TextShaper, Theme, UiAction, UiDrawList, UiEvent, UiKey,
+    UiLayout, UiTree,
+};
+
+use crate::save_app::{slot_detail_text, slot_row_label, SlotView, AUTOSAVE_SLOT, QUICK_SLOT};
+
+/// Panel title of the save menu.
+pub const SAVE_MENU_TITLE: &str = "SAVES";
+/// Prefix of the synthetic "new save" slot names (`save1`, `save2`, ...).
+pub const NEW_SLOT_PREFIX: &str = "save";
+
+/// One action requested by the save menu; the host performs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveMenuAction {
+    /// Write the current state to the slot (existing or the new-slot name).
+    Save(String),
+    /// Load an existing valid slot.
+    Load(String),
+    /// Delete an existing slot (after the in-menu confirmation).
+    Delete(String),
+    /// Apply one entry to the slot list immediately.
+    Refresh,
+}
+
+/// Counters of the save menu layer.
+#[derive(Clone, Debug, Default)]
+pub struct SaveMenuStats {
+    pub opens: u64,
+    pub closes: u64,
+    pub rebuilds: u64,
+    pub redraws: u64,
+    pub last_build_ms: f64,
+    pub last_draw_ms: f64,
+    pub vertices: usize,
+    pub indices: usize,
+    pub glyph_quads: usize,
+    pub selections: u64,
+    pub confirmations: u64,
+    pub cancelled: u64,
+    pub refreshes: u64,
+    pub rows: usize,
+    pub selected: usize,
+}
+
+/// Save menu panel state and retained UI of the application.
+pub struct SaveMenuApp {
+    open: bool,
+    theme: Theme,
+    model: SaveMenuModel,
+    /// Generated slot name of the synthetic "new save" row.
+    new_slot: String,
+    tree: UiTree,
+    engine: LayoutEngine,
+    layout: Option<UiLayout>,
+    viewport: [f32; 2],
+    draw: UiDrawList,
+    nodes: Option<SaveMenuNodes>,
+    revision: u64,
+    last_visual_rev: u64,
+    pointer: Option<[f32; 2]>,
+    rebuild_pending: bool,
+    redraw_pending: bool,
+    stats: SaveMenuStats,
+}
+
+impl Default for SaveMenuApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SaveMenuApp {
+    /// Closed menu (builds nothing, draws nothing).
+    pub fn new() -> Self {
+        Self::from_theme(Theme::default())
+    }
+
+    /// Closed menu over an explicit theme (tests / custom fonts).
+    pub fn from_theme(theme: Theme) -> Self {
+        Self {
+            open: false,
+            theme: theme.clone(),
+            model: SaveMenuModel {
+                title: SAVE_MENU_TITLE.to_owned(),
+                hints: SaveMenuModel::default_hints(),
+                ..SaveMenuModel::default()
+            },
+            new_slot: format!("{NEW_SLOT_PREFIX}1"),
+            tree: UiTree::new(theme),
+            engine: LayoutEngine::new(),
+            layout: None,
+            viewport: [1280.0, 720.0],
+            draw: UiDrawList::new(),
+            nodes: None,
+            revision: 0,
+            last_visual_rev: 0,
+            pointer: None,
+            rebuild_pending: false,
+            redraw_pending: false,
+            stats: SaveMenuStats::default(),
+        }
+    }
+
+    // ---- state -----------------------------------------------------------
+
+    /// Draw list of the current frame (valid after [`SaveMenuApp::sync`]).
+    pub fn draw(&self) -> &UiDrawList {
+        &self.draw
+    }
+
+    /// Revision: changes whenever the drawn output changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Counters of the layer.
+    pub fn stats(&self) -> &SaveMenuStats {
+        &self.stats
+    }
+
+    /// The menu is open.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Current model (rows, selection, status, confirmation).
+    pub fn model(&self) -> &SaveMenuModel {
+        &self.model
+    }
+
+    /// Slot name of the selected row (including the synthetic new-slot row).
+    pub fn selected_slot(&self) -> Option<String> {
+        self.model.selected_row().map(|row| row.slot.clone())
+    }
+
+    /// One-line report for the app summary.
+    pub fn report_line(&self) -> String {
+        let s = &self.stats;
+        format!(
+            "save-menu: {} | {} rebuilds {} redraws | last build {:.2} ms draw {:.2} ms | {} vertices, {} indices, {} glyph quads | {} open(s), {} close(s), {} selection(s), {} confirm(s), {} cancel(s), {} refresh(es) | {} row(s), selected {} | revision {}",
+            if self.open { "open" } else { "closed" },
+            s.rebuilds,
+            s.redraws,
+            s.last_build_ms,
+            s.last_draw_ms,
+            s.vertices,
+            s.indices,
+            s.glyph_quads,
+            s.opens,
+            s.closes,
+            s.selections,
+            s.confirmations,
+            s.cancelled,
+            s.refreshes,
+            s.rows,
+            s.selected,
+            self.revision
+        )
+    }
+
+    // ---- open / close / refresh -----------------------------------------
+
+    /// Opens the menu with the given slot list and a fresh slot list model.
+    /// The selection starts on the first existing slot (or the new-slot row).
+    pub fn open_with(&mut self, views: &[SlotView], status: impl Into<String>) {
+        self.open = true;
+        self.model.confirm_delete = None;
+        self.model.status = status.into();
+        self.model.selected = 0;
+        self.apply_views(views, true);
+        self.pointer = None;
+        self.stats.opens += 1;
+        self.mark_dirty();
+    }
+
+    /// Closes the menu and clears the pending confirmation.
+    pub fn close(&mut self) {
+        if self.open {
+            self.stats.closes += 1;
+        }
+        self.open = false;
+        self.model.confirm_delete = None;
+        self.pointer = None;
+        self.mark_dirty();
+    }
+
+    /// Replaces the slot list keeping the current selection (by slot name)
+    /// and confirmation state; used after save / load / delete.
+    pub fn refresh(&mut self, views: &[SlotView]) {
+        self.apply_views(views, false);
+        self.stats.refreshes += 1;
+        self.mark_dirty();
+    }
+
+    /// Sets the status line under the list.
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        let status = status.into();
+        if self.model.status != status {
+            self.model.status = status;
+            self.redraw_pending = true;
+        }
+    }
+
+    /// Cancels a pending delete confirmation (e.g. after an error).
+    pub fn cancel_confirm(&mut self) {
+        if self.model.confirm_delete.take().is_some() {
+            self.stats.cancelled += 1;
+            self.mark_dirty();
+        }
+    }
+
+    /// Builds the rows: synthetic "new save" row first, then the slot list in
+    /// directory order (`SlotManager::list` is sorted by slot name).
+    fn apply_views(&mut self, views: &[SlotView], keep_first: bool) {
+        let previous_selected = if keep_first {
+            None
+        } else {
+            self.selected_slot()
+        };
+        self.new_slot = next_slot_name(views);
+        let mut rows = Vec::with_capacity(views.len() + 1);
+        rows.push(SaveSlotRow {
+            slot: self.new_slot.clone(),
+            label: format!("New save: {}", self.new_slot),
+            detail: format!(
+                "New save slot '{}' — press Save (or Enter) to write the current game to appdata/saves/{}.gwesave.",
+                self.new_slot, self.new_slot
+            ),
+            valid: true,
+            existing: false,
+            is_quick: false,
+            is_autosave: false,
+        });
+        for view in views {
+            let slot = view.info.slot.clone();
+            rows.push(SaveSlotRow {
+                label: slot_row_label(view),
+                detail: slot_detail_text(view),
+                valid: view.info.is_valid(),
+                existing: true,
+                is_quick: slot == QUICK_SLOT,
+                is_autosave: slot == AUTOSAVE_SLOT,
+                slot,
+            });
+        }
+        self.model.rows = rows;
+        self.model.selected = if keep_first {
+            // Prefer the first existing slot (or quick / autosave) over the
+            // new-slot row when there is anything to load.
+            self.model
+                .rows
+                .iter()
+                .position(|row| row.existing)
+                .unwrap_or(0)
+        } else {
+            previous_selected
+                .and_then(|slot| self.model.rows.iter().position(|row| row.slot == slot))
+                .unwrap_or_else(|| {
+                    self.model
+                        .selected
+                        .min(self.model.rows.len().saturating_sub(1))
+                })
+        };
+        let selected = &self.model.rows[self.model.selected];
+        if !self.model.rows.iter().any(|row| row.slot == selected.slot && row.existing) {
+            // The confirmation target disappeared (deleted elsewhere).
+            self.model.confirm_delete = None;
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.rebuild_pending = true;
+    }
+
+    // ---- actions ---------------------------------------------------------
+
+    /// Default activation of the selected row (`Enter` / `Space` without a
+    /// focused button): `Loaded` for an existing valid slot, `Save` for the
+    /// new-slot row.
+    fn activate_selected(&mut self) -> Option<SaveMenuAction> {
+        let row = self.model.selected_row()?.clone();
+        if !row.existing {
+            return self.request_save();
+        }
+        if row.valid {
+            self.request_load()
+        } else {
+            self.set_status(format!(
+                "Slot '{}' is invalid (see preview); Delete removes the file",
+                row.slot
+            ));
+            None
+        }
+    }
+
+    // (invalid slot reasons live in the row detail built by `save_app`)
+
+    /// Save action for the selected row (creates the new slot or overwrites).
+    fn request_save(&mut self) -> Option<SaveMenuAction> {
+        let row = self.model.selected_row()?.clone();
+        if self.model.confirm_delete.is_some() {
+            return None;
+        }
+        Some(SaveMenuAction::Save(row.slot))
+    }
+
+    /// Load action for the selected row (only an existing valid slot).
+    fn request_load(&mut self) -> Option<SaveMenuAction> {
+        if self.model.confirm_delete.is_some() {
+            return None;
+        }
+        let row = self.model.selected_row()?.clone();
+        if !row.can_load() {
+            self.set_status(if row.existing {
+                format!("Slot '{}' is invalid and cannot be loaded", row.slot)
+            } else {
+                format!("Slot '{}' is a new save; press Save to create it", row.slot)
+            });
+            return None;
+        }
+        Some(SaveMenuAction::Load(row.slot))
+    }
+
+    /// Delete action: the first activation enters the confirmation state, the
+    /// second (or the `Confirm` button) returns [`SaveMenuAction::Delete`].
+    fn request_delete(&mut self) -> Option<SaveMenuAction> {
+        if let Some(slot) = self.model.confirm_delete.clone() {
+            self.model.confirm_delete = None;
+            return Some(SaveMenuAction::Delete(slot));
+        }
+        let row = self.model.selected_row()?.clone();
+        if !row.can_delete() {
+            self.set_status(format!(
+                "Slot '{}' has no file to delete (press Save to create it)",
+                row.slot
+            ));
+            return None;
+        }
+        self.model.confirm_delete = Some(row.slot.clone());
+        self.stats.confirmations += 1;
+        self.mark_dirty();
+        None
+    }
+
+    fn request_close(&mut self) -> Option<SaveMenuAction> {
+        if self.model.confirm_delete.take().is_some() {
+            self.stats.cancelled += 1;
+            self.set_status("Delete cancelled");
+        } else {
+            self.close();
+        }
+        self.mark_dirty();
+        None
+    }
+
+    fn apply_button_action(&mut self, button: &str) -> Option<SaveMenuAction> {
+        match button {
+            "save" => {
+                if self.model.confirm_delete.is_some() {
+                    None
+                } else {
+                    self.request_save()
+                }
+            }
+            "load" => self.request_load(),
+            "delete" => self.request_delete(),
+            "close" => self.request_close(),
+            _ => None,
+        }
+    }
+
+    // ---- input -----------------------------------------------------------
+
+    /// Handles one key edge while the menu is open. Returns an action when
+    /// the key activates a row / button. The host routes every key here while
+    /// [`SaveMenuApp::is_open`] is true (F5 / F9 never fire while the menu is
+    /// open).
+    pub fn handle_key(&mut self, key: UiKey, pressed: bool, repeat: bool) -> Option<SaveMenuAction> {
+        if !self.open || !pressed {
+            return None;
+        }
+        if repeat && !matches!(key, UiKey::Up | UiKey::Down) {
+            return None;
+        }
+        if self.model.confirm_delete.is_some() {
+            return match key {
+                UiKey::Enter | UiKey::Space => self.request_delete(),
+                UiKey::Escape => self.request_close(),
+                _ => None,
+            };
+        }
+        match key {
+            UiKey::Up | UiKey::Down => {
+                let delta = if matches!(key, UiKey::Up) { -1 } else { 1 };
+                if self.model.move_selection(delta) {
+                    self.stats.selections += 1;
+                    self.mark_dirty();
+                }
+                None
+            }
+            UiKey::Escape => self.request_close(),
+            UiKey::Enter | UiKey::Space => {
+                // A focused button consumes the activation first.
+                if let Some(action) = self.feed_tree_key(key) {
+                    return Some(action);
+                }
+                self.activate_selected()
+            }
+            UiKey::Tab | UiKey::BackTab | UiKey::Left | UiKey::Right => {
+                self.feed_tree_key(key);
+                None
+            }
+        }
+    }
+
+    /// Sends one key to the retained tree (focus traversal / focused button
+    /// activation) and maps a button click to an action.
+    fn feed_tree_key(&mut self, key: UiKey) -> Option<SaveMenuAction> {
+        let layout = self.layout.clone()?;
+        self.tree
+            .handle_event(UiEvent::Key { key, pressed: true }, &layout);
+        let actions = self.tree.take_actions();
+        self.handle_ui_actions(&actions)
+    }
+
+    /// Sends one pointer / wheel event to the open panel. Returns `true` when
+    /// the panel consumed the event (it is open).
+    pub fn send_event(&mut self, viewport: [f32; 2], event: UiEvent) -> Option<SaveMenuAction> {
+        if !self.open {
+            return None;
+        }
+        if let UiEvent::PointerMove { x, y } = event {
+            self.pointer = Some([x, y]);
+        }
+        self.viewport = [viewport[0].max(1.0), viewport[1].max(1.0)];
+        let Some(layout) = self.layout.clone() else {
+            self.rebuild_pending = true;
+            return None;
+        };
+        self.tree.handle_event(event, &layout);
+        let actions = self.tree.take_actions();
+        let mut out = self.handle_ui_actions(&actions);
+        if out.is_none() {
+            if let Some(nodes) = self.nodes.as_ref() {
+                if let Some(off) = self.tree.scroll_offset(nodes.list) {
+                    if (off - self.model.offset).abs() > 0.01 {
+                        self.model.offset = off;
+                        self.redraw_pending = true;
+                    }
+                }
+            }
+        }
+        // A click outside the panel closes the menu (unless a delete
+        // confirmation is pending: outside clicks then cancel it).
+        if matches!(event, UiEvent::PointerDown { .. }) {
+            if let Some(p) = self.pointer {
+                if self.tree.hit_test(&layout, p).is_none() {
+                    if self.model.confirm_delete.is_some() {
+                        self.cancel_confirm();
+                        self.set_status("Delete cancelled");
+                    } else {
+                        self.close();
+                    }
+                    out = None;
+                }
+            }
+        }
+        if self.rebuild_pending {
+            // structural change: rebuild on the next sync
+        } else if self.tree.visual_revision() != self.last_visual_rev {
+            self.redraw_pending = true;
+        }
+        out
+    }
+
+    fn handle_ui_actions(&mut self, actions: &[UiAction]) -> Option<SaveMenuAction> {
+        let Some(nodes) = self.nodes.clone() else {
+            return None;
+        };
+        for action in actions {
+            match action {
+                UiAction::RowClicked(id, row) if *id == nodes.list => {
+                    if self.model.confirm_delete.is_none() && self.model.select(*row as usize) {
+                        self.stats.selections += 1;
+                        self.mark_dirty();
+                    }
+                }
+                UiAction::Click(id)
+                    if *id == nodes.save_button
+                        || *id == nodes.load_button
+                        || *id == nodes.delete_button
+                        || *id == nodes.close_button =>
+                {
+                    let name = if *id == nodes.save_button {
+                        "save"
+                    } else if *id == nodes.load_button {
+                        "load"
+                    } else if *id == nodes.delete_button {
+                        "delete"
+                    } else {
+                        "close"
+                    };
+                    return self.apply_button_action(name);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    // ---- update / draw ---------------------------------------------------
+
+    /// Per-frame update: rebuilds the retained UI when the state or viewport
+    /// changed and clears the draw list while closed. `shaper` is the host's
+    /// shared text shaper. Returns `true` when the draw list changed.
+    pub fn sync(&mut self, viewport: [f32; 2], _dt: f32, shaper: &mut TextShaper) -> bool {
+        let vw = viewport[0].max(1.0);
+        let vh = viewport[1].max(1.0);
+        if (vw - self.viewport[0]).abs() > 0.01 || (vh - self.viewport[1]).abs() > 0.01 {
+            self.viewport = [vw, vh];
+            self.rebuild_pending = true;
+        }
+        if !self.open {
+            if self.draw.vertices.is_empty() && self.nodes.is_none() {
+                self.rebuild_pending = false;
+                self.redraw_pending = false;
+                return false;
+            }
+            self.rebuild_pending = false;
+            self.redraw_pending = false;
+            self.tree = UiTree::new(self.theme.clone());
+            self.engine.invalidate();
+            self.layout = None;
+            self.nodes = None;
+            self.draw = UiDrawList::new();
+            self.revision += 1;
+            self.stats.vertices = 0;
+            self.stats.indices = 0;
+            self.stats.glyph_quads = 0;
+            return true;
+        }
+        if self.rebuild_pending || self.layout.is_none() {
+            self.rebuild(shaper);
+            return true;
+        }
+        if self.redraw_pending {
+            self.redraw(shaper);
+            return true;
+        }
+        false
+    }
+
+    fn rebuild(&mut self, shaper: &mut TextShaper) {
+        let t = Instant::now();
+        self.rebuild_pending = false;
+        self.redraw_pending = false;
+        let mut tree = UiTree::new(self.theme.clone());
+        let root = tree.root();
+        let nodes = build_save_menu(&mut tree, root, &self.model);
+        self.tree = tree;
+        // A fresh tree shares revision 0 with the previous one: drop the
+        // layout cache so the new tree is laid out for real.
+        self.engine.invalidate();
+        let layout = self
+            .engine
+            .layout(&self.tree, shaper, self.viewport, 1.0)
+            .clone();
+        self.draw.build_into(&self.tree, &layout, shaper);
+        self.last_visual_rev = self.tree.visual_revision();
+        self.nodes = Some(nodes);
+        self.layout = Some(layout);
+        self.revision += 1;
+        self.stats.rebuilds += 1;
+        self.stats.last_build_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.stats.vertices = self.draw.vertices.len();
+        self.stats.indices = self.draw.indices.len();
+        self.stats.glyph_quads = self.draw.glyph_quads;
+        self.stats.rows = self.model.rows.len();
+        self.stats.selected = self.model.selected;
+    }
+
+    fn redraw(&mut self, shaper: &mut TextShaper) {
+        self.redraw_pending = false;
+        let Some(layout) = self.layout.clone() else {
+            self.rebuild(shaper);
+            return;
+        };
+        let t = Instant::now();
+        self.draw.build_into(&self.tree, &layout, shaper);
+        self.last_visual_rev = self.tree.visual_revision();
+        self.revision += 1;
+        self.stats.redraws += 1;
+        self.stats.last_draw_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.stats.vertices = self.draw.vertices.len();
+        self.stats.indices = self.draw.indices.len();
+        self.stats.glyph_quads = self.draw.glyph_quads;
+    }
+
+    /// Row height of the slot list in `dp` (`SaveMenuModel` layout), for
+    /// pointer tests.
+    pub const fn row_height() -> f32 {
+        gwe_ui::save_menu::SAVE_ROW_HEIGHT
+    }
+
+    /// Whether the selected row label carries the `[invalid]` marker.
+    pub fn selected_is_invalid(&self) -> bool {
+        self.model
+            .selected_row()
+            .map_or(false, |row| row.existing && !row.valid)
+    }
+
+    /// Label marker constant re-exported for tests.
+    pub const fn invalid_mark() -> &'static str {
+        INVALID_MARK
+    }
+
+    /// Button handler test hook: clicks the button by pointer coordinates.
+    #[cfg(test)]
+    fn click_point(&mut self, x: f32, y: f32) -> Option<SaveMenuAction> {
+        self.send_event(self.viewport, UiEvent::PointerMove { x, y });
+        self.send_event(
+            self.viewport,
+            UiEvent::PointerDown {
+                button: PointerButton::Left,
+            },
+        );
+        self.send_event(
+            self.viewport,
+            UiEvent::PointerUp {
+                button: PointerButton::Left,
+            },
+        )
+    }
+}
+
+/// First free `saveN` slot name (starting at `save1`) for the new-save row.
+pub fn next_slot_name(views: &[SlotView]) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{NEW_SLOT_PREFIX}{n}");
+        if !views.iter().any(|view| view.info.slot == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+
+#[cfg(test)]
+mod tests;

@@ -39,7 +39,7 @@
 - Числа CLI, выходящие за диапазон cvar'а, зажимаются в домен cvar'а
   (`--exposure 0..100` → `r_exposure 0.05..8`).
 
-## 2. Таблица cvar'ов (85)
+## 2. Таблица cvar'ов (86)
 
 ### Рендер (`r_*`)
 
@@ -131,6 +131,12 @@
 | `con_height` | 0.4 | float 0.15..0.9 | — | рантайм: высота панели (доля экрана) |
 | `con_font_scale` | 1 | float 0.5..3 | — | хранится (размер шрифта панели фиксирован 14 dp) |
 
+### Сохранения (план 44D)
+
+| cvar | дефолт | тип | флаг CLI | применение |
+|---|---|---|---|---|
+| `save_autosave` | 0 | float 0..3600 | `--autosave <сек\|off>` | рантайм: интервал автосейва в слот `autosave` в секундах симуляции (тики 60 Гц; 0 = выкл; архивный); читается `RuntimeCvars` и `save_app::autosave` |
+
 ### Cutaway-окклюзия (план 39)
 
 Читаются каждый кадр приложением (`gwe-app/src/cutaway_app.rs::options_from_cvars`), а не через `RuntimeCvars`: смена значения в консоли / по CLI применяется со следующего кадра. Все — `archive` (пишутся в `appdata/gwe_settings.ltx`; значения, заданные CLI, не сохраняются).
@@ -157,7 +163,7 @@
 `--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
 `--weather-cycle`, `--host`, `--connect`, `--name`, `--report-shaders`,
 `--metrics-out`, `--log-level`, `--shader-cache-clear`, `--exec`, `--cvar`, `--help`,
-`--save`, `--load`, `--cutaway-entity` (см. ниже).
+`--save`, `--load`, `--save-menu`, `--cutaway-entity` (см. ниже).
 
 Новые флаги:
 
@@ -196,6 +202,8 @@
 `--shader-cache`, `--profile`, `--sim-agents`, `--sim-render`,
 `--sim-distance`, `--npcs`, `--audio-volume`, `--ui`, `--ui-lang`, `--ui-lua`,
 `--ui-screen`, `--showfps`, `--fps-cap <N>` (алиас `r_fps_cap`, лимит FPS оконного цикла),
+`--autosave <секунды|off>` (cvar `save_autosave`: интервал автосейва в слот
+`autosave`, 0/off = выкл; 0..3600),
 `--port <N>` (алиас `net_port`), `--max-clients <N>` (алиас `net_max_clients`).
 
 `--cutaway-mode <dither|hide>`, `--cutaway-alpha <0..1>`, `--cutaway-radius <0.05..256>`,
@@ -233,6 +241,11 @@
 - темп кадра: `r_fps_cap` читается каждый кадр оконного цикла (0 = без лимита) — при `r_vsync 0`/`--no-vsync` лимит применяется на лету (`FramePacer`: сон + короткий спин до дедлайна, 1 мс разрешение таймера Windows, `gwe-app/src/frame_pace.rs`); при `r_vsync 1` поверхность в `PresentMode::Fifo` (кадр ограничен герцовкой монитора) и pacer не вызывается — иначе 60 Гц + cap 60 дало бы ~30 FPS; смена `r_vsync` на лету по-прежнему требует перезапуска;
 - окно: `r_window_mode` и `r_resolution` читаются каждый кадр (`set_window_mode` / `set_inner_size` платформенного `Window`; winit `set_fullscreen` + `request_inner_size`); при возврате в `windowed` клиентский размер восстанавливается из `r_resolution`;
 - консоль/оверлей читают `con_height` и `r_showfps` сами.
+- сохранения: `save_autosave` (секунды, 0 = выкл) читается `RuntimeCvars`
+  (`autosave_secs`) и планировщиком `save_app::autosave`: автосейв в слот
+  `autosave` по тикам симуляции (60 Гц), пропуск при открытой панели
+  сохранений/консоли и без загруженного уровня; при 0 — одна проверка float
+  за кадр, без записи.
 - cutaway-окклюзия: `cutaway*` читаются каждый кадр `CutawayApp` (`gwe-app/src/cutaway_app.rs`, см. §2 «Cutaway-окклюзия»); по таймеру `cutaway_recast_ms`, сдвигу цели > 0.25 м или смене настроек — лучи `PhysicsWorld::cast_ray_world` и загрузка сфер в `Renderer::set_cutaway_settings` / `set_cutaway_points`.
 
 Настройки, которые нельзя менять на лету, сохраняют новое значение и один раз
@@ -266,15 +279,19 @@
 - `save` без аргумента пишет `<root>/appdata/gwe_settings.ltx` (архив
   отличающихся от дефолта `archive`-cvar'ов); `save <slot>` — сейв мира в
   `appdata/saves/<slot>.gwesave`; `saves` — список слотов (размер, уровень,
-  тик, игровое время, часы, дата, версия движка; битые файлы — с ошибкой
-  разбора); `load <slot>` — проверка и загрузка слота в живой мир (ошибка не
-  меняет текущее состояние); см. `docs/saves.md` §10.
+  тик, игровое время, часы, дата, версия движка, превью `Preview`: HP/патроны/
+  деньги/инвентарь/позиция игрока/агенты/погода; битые файлы — с ошибкой
+  разбора); `saves delete <slot>` — удалить файл слота; `load <slot>` —
+  проверка и загрузка слота в живой мир (ошибка не меняет текущее состояние);
+  `savemenu [on|off|toggle|status]` — панель сохранений (44D); см.
+  `docs/saves.md` §10–11.
 - История: `<root>/appdata/gwe_console_history.txt` (последние 100 строк);
   чистый выход дописывает cvar'ы, изменённые в рантайме (не CLI).
 
 Команды: `help [cmd|cvar]`, `cvars [фильтр]`, `get <cvar>`,
 `set <cvar> <значение>` (и просто `<cvar> <значение>`), `toggle <cvar>`,
-`reset <cvar>|all`, `save [slot]`, `saves`, `load <slot>`,
+`reset <cvar>|all`, `save [slot]`, `saves [delete <slot>]`, `load <slot>`,
+`savemenu [on|off|toggle|status]`,
 `exec <file>` (относительно `--root`), `echo <текст>`, `clear`,
 `quit`/`exit`, `lua <код>`.
 Несколько команд в строке — через `;`, комментарий — `//`.
@@ -295,12 +312,19 @@
 - `water [on|off|xray|high]`.
 - `net` — статус сетевой сессии (`--host`/`--connect`, волна 21C): роль/фаза, пиры joined/max,
   RTT мс, пакеты/с tx/rx, drops, байты, уровень; без сессии — `net: no session ...`.
-- `save <slot>`, `saves`, `load <slot>` — сейвы мира (план 44A, `docs/saves.md`
-  §10): запись/чтение `appdata/saves/<slot>.gwesave`; `load` после проверки
-  контейнера/метаданных/секций применяет мир, игрока, инвентарь/актёра,
-  экипировку/торговлю/диалоги, предметы, HUD, погоду/время и вызывает
-  Lua-хуки `on_load`; скрытые визуалы подобранных предметов обновляются в
-  куллере. `save` без аргумента (builtin) по-прежнему пишет архив cvar'ов.
+- `save <slot>`, `saves`, `load <slot>`, `savemenu` — сейвы мира (планы 44A и
+  44D, `docs/saves.md` §10–11): запись/чтение `appdata/saves/<slot>.gwesave`;
+  `load` после проверки контейнера/метаданных/секций применяет мир, игрока,
+  инвентарь/актёра, экипировку/торговлю/диалоги, предметы, HUD, погоду/время
+  и вызывает Lua-хуки `on_load`; скрытые визуалы подобранных предметов
+  обновляются в куллере. `save` без аргумента (builtin) по-прежнему пишет
+  архив cvar'ов. `saves` показывает превью-метаданные `Preview` (HP/патроны/
+  деньги/инвентарь/позиция игрока/агенты/погода), `saves delete <slot>` удаляет
+  файл слота; `savemenu [on|off|toggle|status]` открывает панель сохранений
+  в UI-пассе (слоты, превью, кнопки Save/Load/Delete с подтверждением).
+  В окне `--play` быстрые F5 (сохранить) / F9 (загрузить) пишут/читают слот
+  `quick` (действия `quick_save`/`quick_load`, переназначаются `--bind`);
+  в headless они недоступны — используйте `--exec` / консоль.
 - `cutaway` — показать состояние (`cutaway: on=.. mode=.. rays=.. alpha=.. radius=.. recast_ms=.. max_height=.. targets=.. points=.. all_npcs=..`);
   `cutaway on|off`, `cutaway mode dither|hide`, `cutaway alpha F`, `cutaway radius F`,
   `cutaway rays up|camera|both`, `cutaway recast|recast-ms N`, `cutaway max-height F`,

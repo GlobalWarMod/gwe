@@ -25,6 +25,7 @@ pub mod style;
 pub mod text;
 pub mod console;
 pub mod log_window;
+pub mod save_menu;
 pub mod stats_overlay;
 
 pub mod tree;
@@ -74,4 +75,8 @@ pub use stats_overlay::{
     STATS_EMA_TAU_SECS, STATS_OVERLAY_FONT_SIZE, STATS_OVERLAY_GAP, STATS_OVERLAY_MARGIN,
     STATS_OVERLAY_PADDING, STATS_OVERLAY_ROW_HEIGHT, STATS_RING_LEN, STATS_SPARK_LEN,
     STATS_TEXT_REFRESH_SECS,
+};
+pub use save_menu::{
+    build_save_menu, SaveMenuModel, SaveMenuNodes, SaveSlotRow, AUTOSAVE_MARK, INVALID_MARK,
+    QUICK_MARK, SAVE_DETAIL_HEIGHT, SAVE_PANEL_HEIGHT, SAVE_PANEL_WIDTH, SAVE_ROW_HEIGHT,
 };

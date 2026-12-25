@@ -8,6 +8,7 @@ use super::*;
 
 mod bench;
 mod config;
+mod coop;
 mod integration;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -111,8 +112,7 @@ fn dedicated_options(level: &str) -> DedicatedOptions {
             max_clients: Some(2),
             name: Some("DedicatedTest".to_owned()),
             level: Some(level.to_owned()),
-            config: None,
-            send_budget_kbps: None,
+            ..CliOverrides::default()
         },
         sim: SimSettings {
             agents: 64,

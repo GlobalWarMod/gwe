@@ -36,6 +36,8 @@ mod cvars_runtime;
 mod overlays_ui;
 mod os_stats;
 mod save_app;
+mod save_menu_app;
+mod save_ui;
 mod stats_app;
 mod frame_pace;
 use std::cell::RefCell;
@@ -300,6 +302,8 @@ struct Config {
     /// `--load <slot>`: load `<root>/appdata/saves/<slot>.gwesave` at start-up
     /// (after world/player/Lua init, before the first frame/tick).
     load: Option<String>,
+    /// `--save-menu` (44D): open the save / load menu panel at start (windowed).
+    save_menu: bool,
 }
 
 impl Default for Config {
@@ -399,6 +403,7 @@ impl Default for Config {
             net_demo_item: false,
             save: None,
             load: None,
+            save_menu: false,
         }
     }
 }
@@ -527,6 +532,8 @@ fn print_help() {
     println!("  --exec <cmd; cmd>    run console commands at start (windowed and headless; a file path runs its lines)");
     println!("  --save <slot>        write a world save to appdata/saves/<slot>.gwesave on exit (windowed/headless)");
     println!("  --load <slot>        load appdata/saves/<slot>.gwesave at start-up (after world/player/Lua init, before the first frame)");
+            println!("  --save-menu          open the save / load menu panel at start (windowed; slots, preview, Save/Load/Delete)");
+            println!("  --autosave <secs|off>  periodic autosave to the `autosave` slot every <secs> simulation seconds (0/off = off, default; cvar save_autosave)");
     println!("  --showfps <mode>     statistics overlay: off|compact|detailed|full or 0..3 (alias of r_showfps; F3 cycles)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
@@ -1276,6 +1283,26 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.net_script = Some(value);
             }
             "--net-demo-item" => cfg.net_demo_item = true,
+            "--save-menu" => cfg.save_menu = true,
+            "--autosave" => {
+                let value = next("--autosave")?;
+                let lower = value.trim().to_ascii_lowercase();
+                let secs = if lower == "off" {
+                    0.0f32
+                } else {
+                    let secs: f32 = value
+                        .parse()
+                        .map_err(|e| format!("bad --autosave: {e}"))?;
+                    if !(secs.is_finite() && (0.0..=save_app::MAX_AUTOSAVE_SECS).contains(&secs)) {
+                        return Err(format!(
+                            "bad --autosave: {value} (expected seconds 0..={} or off)",
+                            save_app::MAX_AUTOSAVE_SECS
+                        ));
+                    }
+                    secs
+                };
+                cfg.cvars.push(format!("save_autosave={secs}"));
+            }
             "--save" => {
                 let value = next("--save")?;
                 gwe_save::validate_slot_name(&value)
@@ -2508,6 +2535,8 @@ fn run_headless(
     // Deterministic headless stepping: one sim tick and one player step per frame.
     let fixed_dt = 1.0f32 / 60.0;
     let mut sim_ticks = 0u64;
+    let mut autosave_timer = save_app::AutosaveTimer::new();
+    let mut autosave_secs = 0.0f32;
     loop {
         let frame_started = Instant::now();
         if cfg.frames > 0 && frames_done >= cfg.frames {
@@ -2560,6 +2589,42 @@ fn run_headless(
             };
             if let Err(e) = result {
                 log::warn!("player move failed: {e}");
+            }
+        }
+        // Autosave (44D): due on the simulation tick interval (`save_autosave`
+        // cvar; 0 = off). Saving is a pure I/O side effect — the simulation
+        // continuation stays bit-identical (see `save_app::autosave`).
+        if frames_done % 60 == 0 {
+            autosave_secs = save_app::autosave_interval_secs(&cvars);
+        }
+        if autosave_secs > 0.0 {
+            let tick = if sim.is_some() {
+                sim_ticks
+            } else {
+                frames_done + 1
+            };
+            let inputs = save_app::SaveInputs {
+                sim: sim.as_ref(),
+                player: player.as_ref(),
+                items: items.as_ref(),
+                ui_lua: ui_lua.as_ref(),
+                cvars: &cvars,
+            };
+            let busy = ui_lua.as_ref().map_or(false, |ui| ui.save_menu_open());
+            if let save_app::AutosaveOutcome::Saved(Ok(report)) = save_app::autosave_if_due(
+                save_store,
+                &mut autosave_timer,
+                autosave_secs,
+                tick,
+                busy,
+                &inputs,
+            ) {
+                let line = format!(
+                    "autosave: slot '{}' written ({} B, tick {})",
+                    report.slot, report.bytes, report.metadata.tick
+                );
+                println!("{line}");
+                log::info!("{line}");
             }
         }
         // 3) camera views.
@@ -2920,6 +2985,8 @@ struct WindowedState {
     /// Cutaway occlusion application layer (plan 39): cvar-driven target
     /// selection, throttled world ray-casts and the renderer upload.
     cutaway: cutaway_app::CutawayApp,
+    /// Save / load menu was open on the previous frame (capture transition).
+    save_menu_was_open: bool,
 }
 
 fn run_windowed(
@@ -3001,6 +3068,7 @@ fn run_windowed(
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
     let mut state: Option<WindowedState> = None;
+    let mut autosave_timer = save_app::AutosaveTimer::new();
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
@@ -3325,6 +3393,7 @@ fn run_windowed(
                             applied_window_resolution: (cfg.width, cfg.height),
                             net: net_for_handler.borrow_mut().take(),
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
+                            save_menu_was_open: false,
                         })
                     })();
                     match result {
@@ -3408,6 +3477,25 @@ fn run_windowed(
                         pressed,
                         repeat,
                     };
+                    // Save / load menu (44D): while open it owns every key
+                    // (modal overlay; F3 / F5 / F9 and the gameplay never see it).
+                    if let Some(st) = state.as_mut() {
+                        if crate::save_ui::menu_is_open(st) {
+                            let mut store = save_store_for_handler.borrow_mut();
+                            crate::save_ui::handle_menu_key(
+                                st,
+                                key,
+                                false,
+                                pressed,
+                                repeat,
+                                &mut store,
+                                &cvars_for_handler,
+                            );
+                            st.input.end_frame();
+                            wref.request_redraw();
+                            return Flow::Continue;
+                        }
+                    }
                     // F3 (console closed, handled above: the console swallows
                     // every key while open): cycle the statistics overlay
                     // Off → Compact → Detailed → Full → Off (`r_showfps`).
@@ -3544,6 +3632,26 @@ fn run_windowed(
                     st.input.set_context(context);
                     st.input.feed(&event);
                     if context == Context::Gameplay {
+                        // Quick save / load (44D): F5 writes the `quick` slot,
+                        // F9 restores it; never while paused, in a modal
+                        // dialog, in the save menu or with the console open.
+                        if !st.input.paused && !st.console.visible() {
+                            let modal = st.ui_lua.as_ref().map_or(false, |ui| {
+                                ui.has_open_modal()
+                                    || ui.save_menu_open()
+                                    || ui.dialog().map_or(false, |d| d.is_open())
+                            });
+                            if !modal {
+                                if st.input.just_pressed(ActionId::QuickSave) {
+                                    let mut store = save_store_for_handler.borrow_mut();
+                                    crate::save_ui::quick_save(st, &mut store, &cvars_for_handler);
+                                }
+                                if st.input.just_pressed(ActionId::QuickLoad) {
+                                    let mut store = save_store_for_handler.borrow_mut();
+                                    crate::save_ui::quick_load(st, &mut store, &cvars_for_handler);
+                                }
+                            }
+                        }
                         // Escape (Pause) releases the capture and pauses the sim.
                         if st.input.just_pressed(ActionId::Pause) {
                             st.input.paused = true;
@@ -3653,6 +3761,29 @@ fn run_windowed(
                             if let Some(ui) = st.ui_lua.as_mut() {
                                 ui.poll_input_capture();
                             }
+                            return Flow::Continue;
+                        }
+                    }
+                    // Save / load menu (44D): while open the panel consumes
+                    // every pointer press (modal overlay).
+                    if let Some(st) = state.as_mut() {
+                        if crate::save_ui::menu_is_open(st) {
+                            if let Some(ui_button) = ui_button {
+                                let event = if pressed {
+                                    UiEvent::PointerDown { button: ui_button }
+                                } else {
+                                    UiEvent::PointerUp { button: ui_button }
+                                };
+                                let mut store = save_store_for_handler.borrow_mut();
+                                crate::save_ui::handle_menu_event(
+                                    st,
+                                    event,
+                                    &mut store,
+                                    &cvars_for_handler,
+                                );
+                            }
+                            st.input.end_frame();
+                            wref.request_redraw();
                             return Flow::Continue;
                         }
                     }
@@ -3857,6 +3988,36 @@ fn run_windowed(
                         0.0
                     };
                     st.last_frame = now;
+                    // Save / load menu (44D): modal panel — release the cursor
+                    // capture and pause gameplay while open, restore on close.
+                    let menu_open = crate::save_ui::menu_is_open(st);
+                    if menu_open && !st.save_menu_was_open {
+                        st.input.paused = true;
+                        st.input.clear();
+                        wref.set_cursor_capture(false);
+                        st.input.captured = wref.is_cursor_captured();
+                        log::info!("save-menu: opened (cursor released, game paused)");
+                    } else if !menu_open && st.save_menu_was_open {
+                        let dialog_open = st.ui_lua.as_ref().map_or(false, |ui| {
+                            ui.has_open_modal()
+                                || ui.dialog().map_or(false, |d| d.is_open())
+                        });
+                        if should_restore_capture(
+                            st.cursor_capture_wanted,
+                            st.console.visible(),
+                            dialog_open,
+                        ) {
+                            wref.set_cursor_capture(true);
+                            st.input.captured = wref.is_cursor_captured();
+                            st.input.paused = !st.input.captured;
+                        }
+                        log::info!(
+                            "save-menu: closed (capture restored -> captured {} paused {})",
+                            st.input.captured,
+                            st.input.paused
+                        );
+                    }
+                    st.save_menu_was_open = menu_open;
                     let playing = st.player.is_some();
                     let paused = if cfg.net_auto_move {
                         false
@@ -4249,6 +4410,26 @@ fn run_windowed(
                         }
                     }
                     let frame = {
+                    // Autosave (44D): tick-interval driven (`save_autosave` cvar
+                    // via the runtime cvar layer; 0 = off — one float compare).
+                    // Saving is a pure I/O side effect; the sim continuation
+                    // stays bit-identical (see `save_app::autosave`).
+                    {
+                        let secs = st.runtime.autosave_secs;
+                        let tick = match st.sim.as_ref() {
+                            Some(rt) => rt.ticks(),
+                            None => st.frames_done + 1,
+                        };
+                        let mut store = save_store_for_handler.borrow_mut();
+                        crate::save_ui::poll_autosave(
+                            st,
+                            &mut store,
+                            &cvars_for_handler,
+                            &mut autosave_timer,
+                            secs,
+                            tick,
+                        );
+                    }
                         let _zpresent = gwe_profiler::zone!("present");
                         match st.device.acquire_frame(&st.surface) {
                             Ok(f) => f,
@@ -4407,6 +4588,20 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseMoved { x, y }) => {
                     if let Some(st) = state.as_mut() {
+                        // Save / load menu (44D): pointer hover routing.
+                        if crate::save_ui::menu_is_open(st) {
+                            let mut store = save_store_for_handler.borrow_mut();
+                            crate::save_ui::handle_menu_event(
+                                st,
+                                UiEvent::PointerMove {
+                                    x: x as f32,
+                                    y: y as f32,
+                                },
+                                &mut store,
+                                &cvars_for_handler,
+                            );
+                            return Flow::Continue;
+                        }
                         let capturing = st
                             .ui_lua
                             .as_ref()
@@ -4442,6 +4637,20 @@ fn run_windowed(
                 }
                 PlatformEvent::Input(InputEvent::MouseWheel { delta_y }) => {
                     if let Some(st) = state.as_mut() {
+                        // Save / load menu (44D): wheel scrolls the open panel.
+                        if crate::save_ui::menu_is_open(st) {
+                            let dy = (delta_y as f32) * WHEEL_DP_PER_NOTCH;
+                            let mut store = save_store_for_handler.borrow_mut();
+                            crate::save_ui::handle_menu_event(
+                                st,
+                                UiEvent::Wheel { delta_y: dy },
+                                &mut store,
+                                &cvars_for_handler,
+                            );
+                            st.input.end_frame();
+                            wref.request_redraw();
+                            return Flow::Continue;
+                        }
                         // Free camera: the wheel scales the flight speed
                         // (`0.5..=100` m/s).
                         if let Some(fc) = st.free_cam.as_mut() {
@@ -5130,6 +5339,7 @@ fn main() {
     // the overlay-only pass when they are requested without `--ui-lua` /
     // `--dialog` (interactive Backquote / F3 do the same lazily).
     let overlay_wanted = console.visible()
+        || cfg.save_menu
         || cvars_app::overlay_mode_from_cvars(&cvars_app::lock(&cvars)).is_on();
     if !cfg.headless && overlay_wanted && ui_lua.is_none() {
         if !root_exists {
@@ -5164,6 +5374,37 @@ fn main() {
                     log::warn!("console/overlay: UI pass not started: {e}");
                     println!("console/overlay: UI pass not started ({e})");
                 }
+            }
+        }
+    }
+    // `--save-menu` (44D): open the save / load menu panel in the windowed UI
+    // pass (the overlay-only pass above was created for it when needed).
+    if cfg.save_menu {
+        if cfg.headless {
+            println!("save-menu: disabled (headless run has no UI pass)");
+        } else {
+            let mut opened = false;
+            if let Some(ui) = ui_lua.as_mut() {
+                let (views, note) = match save_app::list_save_views(&save_store) {
+                    Ok(views) => {
+                        let note = format!(
+                            "{} slot(s) in {}",
+                            views.len(),
+                            save_store.slot_manager().dir().display()
+                        );
+                        (views, note)
+                    }
+                    Err(e) => (Vec::new(), format!("saves: {e}")),
+                };
+                ui.open_save_menu(&views, note.clone());
+                let line = format!("save-menu: open ({note})");
+                println!("{line}");
+                log::info!("{line}");
+                opened = true;
+            }
+            if !opened {
+                log::warn!("save-menu: disabled (no UI pass; root '{}' missing or UI failed)", cfg.root);
+                println!("save-menu: disabled (no UI pass)");
             }
         }
     }

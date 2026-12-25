@@ -23,6 +23,11 @@ fn defaults_match_the_dedicated_spec() {
     assert_eq!(s.near_fraction, DEFAULT_NEAR_FRACTION);
     assert_eq!(s.far_rate_divisor, DEFAULT_FAR_RATE_DIVISOR);
     assert_eq!(s.idle_rate_divisor, DEFAULT_IDLE_RATE_DIVISOR);
+    assert_eq!(s.reconnect_grace_s, DEFAULT_RECONNECT_GRACE_S);
+    assert_eq!(s.reconnect_grace_s, 45);
+    assert!(!s.lan_beacon, "LAN beacon is opt-in by default");
+    assert_eq!(s.lan_port, DEFAULT_LAN_PORT);
+    assert_eq!(s.lan_port, 27016);
     let sim = SimSettings::default();
     assert_eq!(sim.agents, 1000);
     assert_eq!(sim.plan_budget, 32);
@@ -44,7 +49,7 @@ fn ltx_server_section_is_parsed_and_cli_overrides_win() {
     let root = temp_root("ltx");
     write_config(
         &root,
-        "; dedicated server settings\r\n[server]\r\nport = 27160\r\nmax_clients = 4\r\nname = \"Factory One\"\r\nlevel = factory\r\ntick_rate = 60\r\ninterest_radius = 180.5\r\ninterest_hysteresis = 20\r\nsnapshot_hz = 25\r\nsend_budget_kbps = 48\r\nnear_fraction = 0.25\r\nfar_rate_divisor = 3\r\nidle_rate_divisor = 6\r\n",
+        "; dedicated server settings\r\n[server]\r\nport = 27160\r\nmax_clients = 4\r\nname = \"Factory One\"\r\nlevel = factory\r\ntick_rate = 60\r\ninterest_radius = 180.5\r\ninterest_hysteresis = 20\r\nsnapshot_hz = 25\r\nsend_budget_kbps = 48\r\nnear_fraction = 0.25\r\nfar_rate_divisor = 3\r\nidle_rate_divisor = 6\r\nreconnect_grace_s = 90\r\nlan_beacon = yes\r\nlan_port = 27020\r\n",
     );
     let loaded = load_settings(root.to_str().unwrap(), &CliOverrides::default()).unwrap();
     assert!(loaded.config_path.is_some());
@@ -62,6 +67,9 @@ fn ltx_server_section_is_parsed_and_cli_overrides_win() {
     assert_eq!(s.near_fraction, 0.25);
     assert_eq!(s.far_rate_divisor, 3);
     assert_eq!(s.idle_rate_divisor, 6);
+    assert_eq!(s.reconnect_grace_s, 90);
+    assert!(s.lan_beacon);
+    assert_eq!(s.lan_port, 27020);
 
     // CLI wins over every LTX key.
     let cli = CliOverrides {
@@ -71,6 +79,7 @@ fn ltx_server_section_is_parsed_and_cli_overrides_win() {
         level: Some("labx8".to_owned()),
         config: None,
         send_budget_kbps: Some(32.0),
+        ..CliOverrides::default()
     };
     let loaded = load_settings(root.to_str().unwrap(), &cli).unwrap();
     let s = loaded.settings;
@@ -82,6 +91,21 @@ fn ltx_server_section_is_parsed_and_cli_overrides_win() {
     // Non-overridden LTX keys still apply.
     assert_eq!(s.interest_radius, 180.5);
     assert_eq!(s.snapshot_hz, 25);
+    assert_eq!(s.reconnect_grace_s, 90);
+    assert!(s.lan_beacon);
+    assert_eq!(s.lan_port, 27020);
+
+    // 23C CLI overrides: reconnect grace + LAN beacon switch/port.
+    let cli = CliOverrides {
+        reconnect_grace_s: Some(0),
+        lan_beacon: Some(false),
+        lan_port: Some(27123),
+        ..CliOverrides::default()
+    };
+    let loaded = load_settings(root.to_str().unwrap(), &cli).unwrap();
+    assert_eq!(loaded.settings.reconnect_grace_s, 0);
+    assert!(!loaded.settings.lan_beacon);
+    assert_eq!(loaded.settings.lan_port, 27123);
 
     // Explicit `--config` resolves relative to the root and missing is an error.
     let custom = root.join("appdata").join("custom.ltx");
@@ -140,6 +164,13 @@ fn settings_validation_rejects_bad_values() {
         ("[server]\nfar_rate_divisor = 0\n", "far_rate_divisor"),
         ("[server]\nfar_rate_divisor = 9\n", "far_rate_divisor"),
         ("[server]\nidle_rate_divisor = 0\n", "idle_rate_divisor"),
+        ("[server]\nreconnect_grace_s = 601\n", "reconnect_grace_s"),
+        ("[server]\nreconnect_grace_s = -1\n", "reconnect_grace_s"),
+        ("[server]\nreconnect_grace_s = soon\n", "reconnect_grace_s"),
+        ("[server]\nlan_beacon = maybe\n", "lan_beacon"),
+        ("[server]\nlan_port = 0\n", "lan_port"),
+        ("[server]\nlan_port = 70000\n", "lan_port"),
+        ("[server]\nlan_port = abc\n", "lan_port"),
     ];
     for (text, needle) in bad_ltx {
         write_config(&root, text);
@@ -178,6 +209,20 @@ fn settings_validation_rejects_bad_values() {
     assert!(load_settings(&root_str, &cli)
         .unwrap_err()
         .contains("--send-budget-kbps"));
+    let cli = CliOverrides {
+        reconnect_grace_s: Some(MAX_RECONNECT_GRACE_S + 1),
+        ..CliOverrides::default()
+    };
+    assert!(load_settings(&root_str, &cli)
+        .unwrap_err()
+        .contains("--reconnect-grace-s"));
+    let cli = CliOverrides {
+        lan_port: Some(0),
+        ..CliOverrides::default()
+    };
+    assert!(load_settings(&root_str, &cli)
+        .unwrap_err()
+        .contains("--lan-port"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

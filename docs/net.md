@@ -1324,3 +1324,313 @@ CLI `gwe-headless --dedicated`: добавлен `--send-budget-kbps <K>` (пе�
 - 23C: кооп-сценарий на `factory`, реконнект с полным снапшотом (сейчас реконнект создаёт
   пира заново, 12.5), LAN-beacon, приёмка и отчёт волны; серверные сейвы игроков/предметов
   вне 23B.
+
+## 14. Кооп-сценарий, реконнект и LAN-обнаружение (волна 23C)
+
+Волна 23C закрывает хвост плана 23: повторяемый кооп-сценарий на `factory`, реконнект
+клиента с восстановлением сессии в окне grace и LAN-обнаружение серверов (`GWE1` beacon).
+**`PROTOCOL_VERSION` остаётся 4**: добавлены только два новых тега сообщений (16/17),
+которые старые пиры v4 никогда не отправляют и не получают; рукопожатие, `ClientHello`,
+`ServerWelcome`, `ServerReject` и формат всех прежних сообщений не менялись. Клиенты
+`gwe.exe` сборки 915e6c2 (v4) подключаются к новому выделенному серверу без изменений
+(проверено реальными прогонами, см. 14.8). `gwe-app` в этой волне не менялся — остаётся
+прикладная обвязка (см. 14.9).
+
+### 14.1. Протокол: `ResumeHello` (16) и `SessionToken` (17)
+
+| Тег | Сообщение | Направление / канал | Полезная нагрузка |
+|---|---|---|---|
+| 16 | `ResumeHello { token: u64 }` | клиент → сервер, `ReliableOrdered`, перед `ClientHello` | `u64 LE token`: `0` = «выдай токен сессии» (клиент поддерживает resume), `!= 0` = «восстанови сессию по токену» |
+| 17 | `SessionToken { token: u64, resumed: bool, previous_peer: PeerId }` | сервер → клиент, `ReliableOrdered`, сразу после `ServerWelcome` | `u64 LE token`, `u8 resumed`, `u16 LE previous_peer` (`PeerId::NONE` отклоняется `InvalidPeerId`) |
+
+- Конверт v4: `ResumeHello` — 10 Б (1 версия + 1 тег + 8 токен), `SessionToken` — 13 Б.
+  Декодеры отклоняют обрезанные пакеты, хвостовые байты, `previous_peer == NONE` без паник;
+  fuzz-тест по тегам 16/17 (1024 мусорных пакета + все префиксы валидных).
+- **Старые пиры**: v4-клиент (в т.ч. `gwe.exe` 915e6c2) не шлёт `ResumeHello` → сервер не
+  шлёт ему `SessionToken`, поведение при обрыве прежнее (немедленный `leave`, без grace,
+  без токена). Новый клиент к старому серверу: старый сервер пишет warn
+  `net: bad message from peer: unknown message tag 16` на попытку `ResumeHello` и продолжает
+  рукопожатие по `ClientHello` (совместимо, но токен не выдаётся).
+- `gwe-net`: новые `NetMessage::ResumeHello`/`NetMessage::SessionToken`, структуры
+  `ResumeHello`, `SessionToken`, реэкспорт из корня крейта.
+
+### 14.2. Реконнект: серверная часть (`net_app/reconnect.rs`)
+
+- Состояние `ReconnectState` в `NetSession` (как `Wave22c`): окно `grace` (по умолчанию
+  **45 с**, `[server] reconnect_grace_s`, `0` = выключено; максимум 600 с), таблица
+  `grace_entries` (`token`, `name`, старый `peer`, `disconnected_at`, `deadline`), карты
+  `pending_resume` (токен из `ResumeHello` до `ClientHello`) и `client_tokens`
+  (присоединённые пиры с токеном), `SplitMix64`-генератор ненулевых токенов (сид —
+  время+pid).
+- **Выдача токена**: клиент шлёт `ResumeHello{0}`; при успешном `ClientHello` сервер выдаёт
+  токен (`SessionToken{token, resumed:false, previous_peer:SERVER}`), пишет
+  `net: client 'X' resume token issued` (debug/info) и помнит `peer -> token`.
+- **Обрыв** (`NetEvent::Disconnected` или `NetMessage::Disconnect`) для пира с токеном при
+  `grace > 0`: пир убирается из `clients`, его replication-состояние сбрасывается
+  (`host_rep.client_left`), очередь интентов чистится, RTT-записи удаляются, но
+  **авторитетное состояние игрока (`ServerPlayers`) и интенты (`ServerAuthority`: ammo,
+  reload-таймер, токены, последний `seq`, инвентарь, `taken_by` предметов) сохраняются**, а
+  `leave_count` не растёт и деспавн не рассылается. Лог:
+  `net: client 'X' disconnected (peer P, <reason>); holding session for 45 s (token 0x...)`.
+  Пир без токена (старый клиент) уходит прежним немедленным путём.
+- **Слот**: записи grace занимают слот в `max_clients` (новый клиент при заполненных
+  слотах получает `ServerFull`), а резюмирующий клиент проходит проверку вместимости по
+  своему токену.
+- **Возобновление** (`ResumeHello{token}` → `ClientHello` проходит проверку уровня):
+  `ServerAuthority::resume_peer(old,new)` + `ServerPlayers::move_peer(old,new)` переносят
+  состояние (при смене `PeerId`), `ServerItems::rename_peer` перекладывает инвентарь и
+  `taken_by`; пир снова добавляется в `clients`, replication-состояние создаётся заново
+  (`host_rep.client_joined`) → следующая публикация идёт **полным снапшотом**
+  (`base_tick == 0`) — принудительный полный ресинк; `ServerWelcome` с новым `peer`, затем
+  `SessionToken{token, resumed:true, previous_peer}`. Логи:
+  `net: client 'X' resumed (peer old -> new, token 0x..., held 0.12 s, full resync)`,
+  `net: session resumed (previous peer old, token 0x...)` на клиенте.
+- **Поздние/дублирующие пакеты старой сессии**: сохранённые `last_seq` интентов и
+  `last_accepted_seq` ввода отсекают повторы (интент → `IntentReject(Duplicate)`, ввод →
+  `inputs_stale`), состояние/урон/патроны не дублируются. Старый транспортный пир
+  отключён; занятый токен активного пира отвергается `ServerReject(Other,
+  "session resume token is already active")`.
+- **Истечение grace** (таймер в `host_timers`): запись удаляется, выполняется обычный
+  выход — `server.remove_peer`, `authority.peer_left`, `leave_count += 1`, деспавн
+  следующим `PlayerStates`, лог `net: client 'X' left (peer P, reconnect grace expired)`.
+  Неизвестный/истёкший токен в `ResumeHello` → обычный свежий join с новым токеном
+  (`resumed:false`), полный спавн (позиция спавна, `MAX_AMMO=30`, пустой инвентарь).
+- **Коллизия `PeerId`**: транспорт выдаёт минимальный свободный id, поэтому новый клиент
+  может занять id удерживаемого пира. Тогда удерживаемое состояние «паркуется» под
+  свободный высокий peer id (`0xFFFE` вниз, `ServerPlayers::move_peer` +
+  `ServerAuthority::resume_peer`), запись grace обновляет `peer`, а не-присоединённые
+  (parked/grace) пиры **не попадают в `PlayerStates`** (`host_broadcast_players` шлёт только
+  `PeerId::SERVER` + присоединённых) — клиенты не видят «призраков».
+- Публичный API: `NetSession::set_reconnect_grace(Duration)`, `reconnect_grace()`,
+  `reconnect_stats() -> ReconnectStats { tokens_issued, resumed, expired, rejected,
+  active_grace }`, `peer_session_token(peer) -> Option<u64>`; клиентская половина:
+  `enable_session_resume()`, `resume_with_token(token)`, `session_token()`,
+  `resumed_from_peer()`; методы слоёв: `ServerPlayers::move_peer(old,new)`,
+  `ServerAuthority::resume_peer(old,new)`, `ServerItems::rename_peer(old,new)`.
+
+### 14.3. Реконнект: клиентская половина и ограничение `gwe-app`
+
+- `NetSession` клиента при `enable_session_resume()` шлёт `ResumeHello{0}` перед каждым
+  `ClientHello` (и при повторе hello/500 мс); при `resume_with_token(token)` — `ResumeHello{
+  token}`. Полученный `SessionToken` сохраняется (`session_token()`), при `resumed:true`
+  фиксируется `resumed_from_peer()` и лог `net: session resumed (...)`.
+- Автоматического переподключения внутри одного `NetSession` нет (как и в 21C): при потере
+  хоста клиент по-прежнему завершается с фатальной ошибкой. Сценарий «дроп → реконнект»
+  выполняет приложение: сохранить `session_token()`, создать новый `NetSession` и вызвать
+  `resume_with_token(token)` в пределах grace. В `gwe-app` (вне разрешённых файлов 23C)
+  эта обвязка **не сделана**: оконный клиент не запрашивает токен и не переподключается
+  (остаётся шагом приложения, см. 14.9).
+
+### 14.4. LAN-обнаружение: beacon `GWE1` и API `net_app::discovery`
+
+Beacon (UDP, little-endian, максимум `MAX_BEACON_BYTES = 320`, типовой размер **51 Б** для
+`gwe-dedicated`/`factory`):
+
+| Смещение | Размер | Поле |
+|---|---|---|
+| 0 | 4 | magic `GWE1` |
+| 4 | 1 | версия формата beacon (`BEACON_VERSION = 1`) |
+| 5 | 2 | протокол (`gwe_net::PROTOCOL_VERSION = 4`) |
+| 7 | 2 | игровой UDP-порт сервера (`1..=65535`) |
+| 9 | 2 | `max_clients` (`1..=64`) |
+| 11 | 2 | игроков сейчас (`0..=max_clients`) |
+| 13 | 8 | `level_hash` — combined-хеш `LevelIdentity::combined_hash()` |
+| 21 | 8 | `instance` — id экземпляра сервера (меняется при рестарте; ключ дедупа) |
+| 29 | varint+bytes | имя сервера (UTF-8, 1..=128 Б, без control-символов) |
+| .. | varint+bytes | имя уровня (UTF-8, 1..=128 Б, без control и `/`, `\`, `.`, `..`) |
+
+- **Передатчик** `LanBeacon` (`net_app::discovery`): bind `0.0.0.0:0`, `SO_BROADCAST`,
+  non-blocking; `tick(beacon, now_ms, interval_ms)` (интервал по умолчанию 1 Гц,
+  `DEFAULT_BEACON_INTERVAL_MS = 1000`) отправляет закодированный beacon на
+  **`127.0.0.1:<lan_port>`** и **`255.255.255.255:<lan_port>`** (loopback первым — для
+  локального обнаружения на той же машине; широковещательный пакет доставляется локальным
+  слушателям через LAN-IP интерфейса). Ошибка одного адреса не роняет второй; оба
+  адреса считаются в `sent/bytes/errors`.
+- **Конфиг выделенного сервера** (`<root>/appdata/mp_server.ltx`, `[server]`):
+  `lan_beacon` (`true/false/1/0/yes/no/on/off`, по умолчанию **false** — согласованное
+  безопасное умолчание: широковещание включается только явным согласием),
+  `lan_port` (`1..=65535`, по умолчанию **27016**). CLI: `--lan-beacon` / `--no-lan-beacon`
+  и `--lan-port N`. При `lan_beacon = false` сокет и таймер не создаются: в тике сервера
+  только проверка `Option` (см. замер 14.7), в summary `lan_beacon off port=27016 beacon_tx=0 B(0)`.
+  При включении сервер пишет `dedicated: LAN beacon enabled on udp <port> (broadcast
+  255.255.255.255 + loopback 127.0.0.1, 51 B, 1000 ms interval, advertised port <game port>)`;
+  в beacon подставляется актуальное число игроков (joined clients), реальный игровой порт
+  (в т.ч. эфемерный при `--port 0`) и `level_hash` из handshake-отпечатка.
+- **Приёмник** `LanDiscovery` (`net_app::discovery`): bind `0.0.0.0:<lan_port>`,
+  non-blocking, `poll(now_ms)` читает до `MAX_PACKETS_PER_POLL = 256` датаграмм, строго
+  валидирует `Beacon::decode` (magic/версия/протокол/размеры/тексты/`players <=
+  max_clients`/`port != 0`/`max_clients 1..=64`; ошибки — `BeaconError`, без паник и без
+  аллокаций по непроверенным счётчикам), rate-limit **16 пакетов/с на IP источника**
+  (`RATE_LIMIT_PER_SEC`, окно 1 с), дедуп по `(instance, advertised port)` (один сервер,
+  видимый через LAN-IP и loopback, — одна запись; для `addr` предпочитается loopback,
+  иначе LAN-IP), потолок `MAX_SERVERS = 64`, TTL `DEFAULT_TTL_MS = 3000` мс (запись
+  истекает без beacon'ов; `servers(now_ms)` чистит и возвращает список, сортировка по
+  `addr`), счётчики `DiscoveryStats { packets, valid, invalid, ignored_protocol,
+  rate_limited, deduped, expired, overflow, servers }`. `discover(lan_port, timeout)` —
+  блокирующая обёртка (bind + poll до таймаута, пустой список — не ошибка). `LanServer {
+  addr, beacon, source, first_seen_ms, last_seen_ms, updates }`, `age_ms(now_ms)`.
+- **CLI-проба**: `gwe-headless --lan-discover [--lan-port N] [--lan-timeout-ms N]`
+  (таймаут 1..=60000, по умолчанию 2000 мс; несовместимо с `--dedicated`; `--lan-port`
+  допустим только с `--dedicated` или `--lan-discover`). Реализация — `dedicated/lan.rs`
+  (`run_lan_discover`): печатает `lan-discover: listening on 0.0.0.0:<port> for <ms> ms
+  (expected protocol v4)`, по каждому найденному серверу `lan-discover: server '<name>' at
+  <addr> level '<lvl>' players P/M protocol 4 hash 0x... instance 0x... (age N ms)` и итог
+  `lan-discover: N server(s) found in T ms | packets ... valid ... invalid ...
+  ignored_protocol ... rate_limited ... deduped ... expired ... overflow ...`.
+
+### 14.5. Конфиг `[server]` и CLI (новое в 23C)
+
+| Ключ `[server]` | Допустимо | Умолч. | CLI |
+|---|---|---|---|
+| `reconnect_grace_s` | `0..=600` с (`0` = выкл.) | 45 | `--reconnect-grace-s N` |
+| `lan_beacon` | bool (`true/false/1/0/yes/no/on/off`) | **false** (opt-in) | `--lan-beacon` / `--no-lan-beacon` |
+| `lan_port` | `1..=65535` | 27016 | `--lan-port N` (dedicated или `--lan-discover`) |
+
+Новые режимные флаги `gwe-headless`: `--lan-discover`, `--lan-timeout-ms N` (требует
+`--lan-discover`). Валидация значений — как раньше, код выхода 2 с понятной причиной;
+`--reconnect-grace-s/--lan-beacon/--lan-port` без `--dedicated` отклоняются
+(`... requires --dedicated`), `--lan-discover` + `--dedicated` — ошибка. Строка настроек
+`dedicated: ...` и `dedicated: summary` дополнены `reconnect grace=45s resumed=0 expired=0`
+и `lan_beacon off|on port=... beacon_tx=<B>(<datagrams>)`; в логе старта —
+`dedicated: reconnect grace N s (...)`.
+
+### 14.6. Кооп-сценарий и образец `samples/mods/mp_coop`
+
+- **`samples/mods/mp_coop/main.lua`** (копируется в `<root>/gamedata/scripts/mp_coop/main.lua`):
+  клиентский образец под сценарий — RPC `coop_ready` (клиент раз в ~3 сим-секунды) →
+  хост отвечает `coop_ack`; `coop_state` → `coop_state_report` (ростер/счётчики);
+  `coop_chat` (лог + именованное событие `coop_chat`); подписки на `net_damage`,
+  `net_death`, `net_item_picked`, `net_sound`, `net_anim_event`, `net_intent_rejected`;
+  экран `mp_coop` со строкой статуса (`sim_tick`, раз в ~5 с). Использует только
+  существующий `gwe.net.*` API (без изменений `gwe-lua-api`, `docs/lua_api*.md` не
+  менялись). Без сети модуль инертен.
+- **Интеграционный сценарий** `gwe-headless/src/dedicated/tests/coop.rs`:
+  `dedicated_coop_factory_scenario_consistency` — выделенный сервер на `factory` (64 агента,
+  `--no-nav`, `--combat`, `--net-demo-item`), 2 клиента `NetSession` с предиктором (общий
+  Lua-мост `SharedNet` установлен на хосте и обоих клиентах), детерминированные
+  синтетические инпуты (190 кадров + 25 дренажных тиков): Bob с позиции с LOS (1 м)
+  стреляет по NPC каждые 22 кадра (~330 мс > КД 250 мс) до смерти; Alice идёт
+  (`step_local_player`), подбирает `medkit` в радиусе 3.5 м, шлёт `coop_ready`; хост
+  отвечает `coop_ack`; проверяются события у обоих (5 damage, 1 death, 1 pickup, 5 sound —
+  12 событий, 6 пакетов), согласованность реплик убитого NPC (одинаковые позиция/HP/флаги),
+  6 принятых интентов (5 fire + 1 pickup, урон 100, 1 смерть), полные снапшоты на входе,
+  счётчики summary. Второй тест `dedicated_factory_reconnect_resumes_then_fresh_after_grace`
+  — реконнект на выделенном сервере (см. 14.7). Оба теста пропускаются без
+  `D:\Games\GlobalWarRust`.
+- **Реальный прогон** (инструкция): см. 14.8; для оконного/headless клиента `gwe.exe`
+  достаточно `--connect 127.0.0.1:<port> --ui-lua mp_coop --play --net-auto-move
+  --net-script "pickup:nearest"` (старый бинарник v4 работает).
+
+### 14.7. Тесты и замеры
+
+- `cargo test -p gwe-net --lib`: **89 passed** (было 87; +2: `resume_messages_roundtrip_and_
+  validate_peer`, `resume_messages_reject_truncated_trailing_and_hostile_packets`), doctest 1.
+- `cargo test -p gwe-net-udp --tests`: **39 lib** + **35 интеграционных** (clients 2, echo 3,
+  garbage 5, loss 2, perf 3, reorder 2, review_fixes 13, timeouts 5) + doctest 1 — все
+  зелёные; транспорт не менялся.
+- `cargo test -p gwe-net-session --lib`: **120 passed, 2 ignored** (было 109+2; +11:
+  `net_app::reconnect::tests` — 5: `resume_within_grace_restores_player_authority_inventory_
+  and_full_snapshot`, `reconnect_after_grace_is_a_fresh_join_with_full_spawn`,
+  `duplicate_active_token_is_rejected_and_original_stays_connected`,
+  `clients_without_resume_and_zero_grace_leave_immediately`,
+  `resume_rekeys_state_when_the_transport_assigns_a_new_peer_id`;
+  `net_app::discovery::tests` — 6: `beacon_encode_decode_roundtrip_and_typical_size`,
+  `beacon_rejects_hostile_truncated_and_trailing_packets` (+4096 fuzz-итераций),
+  `discovery_finds_local_beacon_dedups_and_expires_by_ttl`,
+  `blocking_discover_finds_beaconing_server_within_timeout`,
+  `discovery_rate_limits_sources_and_ignores_hostile_or_foreign_beacons`,
+  `disabled_beacon_branch_is_zero_overhead`).
+- `cargo test -p gwe-headless --lib`: **9 passed, 3 ignored** (было 7+3; +2 `coop`),
+  `--bin gwe-headless`: **16 passed** (было 15; +`parses_wave_23c_lan_and_reconnect_flags`),
+  `--test alife_reactions`: **3 passed**; `--lib` конфиг-тесты дополнены ключами
+  `reconnect_grace_s=90/lan_beacon=yes/lan_port=27020`, CLI-переопределениями и отказом
+  плохих значений (`0`, `601`, `-1`, `soon`, `maybe`, `70000`, `abc`).
+- **Замеры реконнекта** (loopback, `test_scene`, grace 5 с; и выделенный сервер `factory`,
+  grace 5 с):
+  - дроп → восстановление сессии: **2.5 мс** (unit-тест, peer 1→1) и **3.6 мс**
+    (dedicated-тест, peer 1→1; при занятом старом id `resume_rekeys...` переносит
+    состояние на новый peer); позиция игрока, патроны (29), инвентарь (`medkit`),
+    `taken_by` восстановлены; следующий снапшот — полный (`full_snapshots +1`);
+    повтор `seq 1` отвергнут `Duplicate` (патроны не изменились), `seq 2` принят; после
+    истечения grace (120 мс) `expired=1, leaves=1`, тот же токен даёт свежий join
+    (`resumed=false`, новый токен, `MAX_AMMO=30`, позиция спавна).
+- **Замеры кооп-сценария** (`factory`, 64 агента, 190 кадров + дрейн = 218 тиков, 7.41 с
+  вместе с загрузкой): у каждого клиента 1 полный + 57 дельт-снапшотов
+  (`full_snapshots 1, deltas_applied 57, spawns_applied 57`, у Bob `despawns_applied 19` —
+  выпадение из interest-set), 12 событий (`damage 5, death 1, picked 1, sounds 5,
+  anim 0, unknown 0`), 0 отказов; цель (NPC 0) в обеих репликах идентична:
+  `position [-214.32813, 7.125, -36.78125], hp 0.0, flags 0`; сервер: 6 интентов
+  принято (`fire 5, pickup 1`), `dmg 100.0, kills 1`, 12 событий в 6 пакетах, 116
+  снапшотов (full 2, spawns 114, despawns 19, rate_skipped 1197, drops 0), tx 106 415 Б /
+  rx 19 118 Б за 7.41 с (≈ **14.0 КБ/с tx**, 2.5 КБ/с rx на 2 клиентов; с учётом
+  `PlayerStates` и 64 агентов), `players ticks 202 avg 120.8 мкс/тик`, тик сервера avg
+  **1.060 мс** (p95 2.024, max 5.729), `poll` avg 161.8 мкс (p95 314.7).
+- **Замеры LAN-beacon**:
+  - размер пакета **51 Б** (типовой `gwe-dedicated`/`factory`; лимит 320 Б);
+  - частота **1 Гц × 2 адреса** (loopback + broadcast) = **2 датаграммы/с, 102 Б/с**
+    полезной нагрузки (реальный прогон 12 с: `beacon_tx=1224 B(24)` в summary);
+  - `--lan-discover --lan-port 27116 --lan-timeout-ms 1500` при работающем dedicated:
+    найден 1 сервер (`'gwe-dedicated' at 127.0.0.1:27160 level 'factory' players 0/3
+    protocol 4 hash 0xf00acd6d00536926 instance 0x848a0e440ad56604`), `packets 2 valid 1
+    deduped 1`, 1504 мс; без сервера: `0 server(s) found in 1500 ms | packets 0`;
+  - при выключенном beacon: ветка `Option::None` — **0.39 нс/итерация**, включённый
+    `tick()` не по расписанию — **1.5 нс/вызов**; сокет/таймер не создаются, в summary
+    `beacon_tx=0 B(0)`.
+
+### 14.8. Реальные прогоны (новый `gwe-headless` + старые `gwe.exe` 915e6c2)
+
+Оверлей-корень в scratch: junction'ы на `gamedata/*` реального `D:\Games\GlobalWarRust`
+(кроме `scripts` — там junction'ы подпапок + скопированные `samples/mods/mp_coop` и
+`mp_demo`), пустой `appdata`; сервер — `gwe-headless.exe` из dev-сборки 23C, клиенты —
+`D:\Games\gwe-targets\main\release\gwe.exe` (v4, сборка 915e6c2, без изменений).
+
+1. **Beacon + 2 клиента**: сервер `--dedicated --root <ov> --level factory --port 27160
+   --max-clients 3 --sim-agents 64 --no-nav --combat --net-demo-item --lua mp_coop
+   --lan-beacon --lan-port 27116 --frames 720` (14.84 с); `--lan-discover` (1504 мс) нашёл
+   сервер (51 Б, 2 пакета, дедуп 1); клиенты `Alice`/`Bob` (`--connect 127.0.0.1:27160
+   --headless --play --sim --sim-agents 64 --ui-lua mp_coop --net-auto-move --frames 480/450`)
+   подключились: `net: client 'Bob' joined (peer 2)`, `net: client 'Alice' joined (peer 1)`;
+   оба получили полный снапшот (231 снапшот, full 2); `mp_coop` RPC работал через Lua-мост
+   (`lua rpc=4 events=3` на сервере, у клиентов `rpc tx 1 rx 1` / `2 rx 2`); интенты
+   `fire:nearest` отклонены `blocked` (нет LOS из закрытого спавна dedicated на `factory` —
+   известное ограничение 23A), `pickup` — `out-of-range` (5.2 м: клиент уже отошёл
+   `--net-auto-move` до `wait:900`). Сервер: `joins=2 leaves=0 rejects=0`, tx 279 376 Б /
+   rx 58 023 Б (18.4/3.8 КБ/с), тик avg 1.652 мс (p95 3.405), poll avg 431 мкс.
+2. **Pickup-сценарий** (скрипт `pickup:nearest` сразу): сервер port 27161, `--frames 420`
+   (9.92 с), 2 клиента (300/280 кадров). `intents recv=1 accepted=1 rejected=0 [pickup=1]`,
+   `items 1 (taken 1)`, `events tx=1 in 1 packet`, оба клиента получили
+   `events rx 1 [pickup 1]`, у Alice `script 1/1`; `lua rpc=2 events=1`; 120 снапшотов
+   (full 2, spawns 114, despawns 2 — despawn подобранного предмета); tx 138 029 Б / rx
+   29 784 Б (13.6/2.9 КБ/с), тик avg 1.239 мс (p95 1.771, max 70.7 — первый тик), poll avg
+   232 мкс; `reconnect grace=45s resumed=0 expired=0 | lan_beacon off port=27016 beacon_tx=0 B(0)`.
+3. **Совместимость**: старый `gwe.exe` v4 не шлёт `ResumeHello` и не получает
+   `SessionToken` — в логах клиентов нет предупреждений о неизвестных тегах; сервер
+   работает в прежнем режиме (без токена — немедленный leave). Новый клиент к старому
+   серверу не проверялся процессно (старый `gwe-app` — только клиент/хост 21C; см. 14.9).
+
+### 14.9. Ограничения 23C и оставшаяся обвязка `gwe-app`
+
+- `gwe-app` не менялся (вне разрешённых файлов): оконный клиент не запрашивает токен
+  (`enable_session_resume`), не сохраняет его и не переподключается после разрыва (сейчас
+  фатальная ошибка и выход); хост приложения не пробрасывает `[server]`-ключи
+  `reconnect_grace_s`/`lan_beacon`/`lan_port` (они относятся к `[server]` выделенного
+  сервера; `NetSession` API доступен и для `gwe --host` — `set_reconnect_grace` работает
+  по умолчанию 45 с для клиентов, запросивших токен). LAN-список серверов в меню/UI и
+  горячая клавиша/флаг обнаружения в `gwe` не добавлены — есть API `LanDiscovery`/
+  `discover` и CLI-проба `gwe-headless --lan-discover --lan-port N`; подключение к
+  найденному серверу — обычным `gwe --connect <addr>`.
+- Автоматического реконнекта в пределах одного `NetSession` нет (см. 14.3); токен живёт
+  только в памяти процесса клиента.
+- Токен не криптостойкий (SplitMix64 от времени/pid), аутентификации/шифрования нет —
+  LAN-доверие, как в X-Ray; занятый токен активного пира отвергается, но подбор токена
+  теоретически возможен на доверенной LAN.
+- `ServerPlayers::move_peer` переносит контроллер и очередь ввода; при смене `PeerId`
+  (`old != new`) удерживаемый пир паркуется под высокий id и не публикуется в
+  `PlayerStates` до резюма/истечения grace.
+- `lan_beacon` по умолчанию **выключен** (opt-in); при включении широковещание идёт на
+  `255.255.255.255` (без multicast и без выбора интерфейса), discovery слушает
+  `0.0.0.0:<lan_port>` (один слушатель на машину без `SO_REUSEADDR`: параллельные
+  discovery-процессы на одном порту конфликтуют).
+- Замеры 23C сняты в dev/test-профиле (opt-level 2 в workspace dev); release-прогон
+  выделенного сервера 23C не выполнялся (release-клиенты `gwe.exe` 915e6c2 использованы
+  только для совместимости).

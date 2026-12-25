@@ -109,9 +109,9 @@ pub use memory::{
 };
 pub use messages::{
     ClientHello, Disconnect, InputCommand, InputPacket, LevelFingerprint, NetMessage, Ping,
-    PlayerState, PlayerStatesPacket, Pong, RejectCode, RpcCall, ServerReject, ServerWelcome,
-    SnapshotRequest, INPUT_FLAGS_MAX, MAX_INPUT_COMMANDS, MAX_PLAYER_STATES, MAX_RPC_ARGS,
-    MAX_STRING_BYTES,
+    PlayerState, PlayerStatesPacket, Pong, RejectCode, ResumeHello, RpcCall, ServerReject,
+    ServerWelcome, SessionToken, SnapshotRequest, INPUT_FLAGS_MAX, MAX_INPUT_COMMANDS,
+    MAX_PLAYER_STATES, MAX_RPC_ARGS, MAX_STRING_BYTES,
 };
 pub use replication::{
     diff_mask, InterestConfig, InterestDiff, InterestObject, InterestSet, SnapshotAck, SpawnRecord,

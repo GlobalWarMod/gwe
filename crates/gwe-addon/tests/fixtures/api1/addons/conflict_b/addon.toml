@@ -1,0 +1,8 @@
+schema = 1
+
+[addon]
+id = "conflict_b"
+name = "Conflict B"
+version = "1.5.0"
+kind = "library"
+engine = ">=0.1"

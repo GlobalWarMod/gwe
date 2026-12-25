@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "dep_missing"
+name = "Version Mismatch"
+version = "1.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+required = ["lib_base >=3.0"]

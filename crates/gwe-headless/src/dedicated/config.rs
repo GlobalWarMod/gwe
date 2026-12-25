@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gwe_assets::ltx::LtxDocument;
 
-use gwe_net_session::net_app::{self, replication};
+use gwe_net_session::net_app::{self, discovery, reconnect, replication};
 
 /// Default `[server]` config file, relative to the asset root (`--root`).
 pub const DEFAULT_CONFIG_PATH: &str = "appdata/mp_server.ltx";
@@ -25,6 +25,14 @@ pub const DEFAULT_NEAR_FRACTION: f32 = replication::DEFAULT_NEAR_FRACTION;
 pub const DEFAULT_FAR_RATE_DIVISOR: u32 = replication::DEFAULT_FAR_RATE_DIVISOR;
 /// Default far idle/static cadence divisor (wave 23B; every 4th snapshot).
 pub const DEFAULT_IDLE_RATE_DIVISOR: u32 = replication::DEFAULT_IDLE_RATE_DIVISOR;
+/// Default reconnect grace window in seconds (`[server] reconnect_grace_s`, wave 23C).
+pub const DEFAULT_RECONNECT_GRACE_S: u32 = reconnect::DEFAULT_RECONNECT_GRACE_S;
+/// Maximum accepted reconnect grace window in seconds (wave 23C).
+pub const MAX_RECONNECT_GRACE_S: u32 = reconnect::MAX_RECONNECT_GRACE_S;
+/// Default LAN beacon switch (`[server] lan_beacon`): off unless the server opts in (wave 23C).
+pub const DEFAULT_LAN_BEACON: bool = false;
+/// Default LAN beacon/discovery UDP port (`[server] lan_port`, wave 23C).
+pub const DEFAULT_LAN_PORT: u16 = discovery::DEFAULT_LAN_PORT;
 /// Maximum client slots (same limit as `NetSession`).
 pub const MAX_CLIENTS_LIMIT: usize = net_app::MAX_CLIENTS_LIMIT;
 /// Simulation defaults mirror `gwe-headless`'s benchmark CLI.
@@ -83,6 +91,12 @@ pub struct ServerSettings {
     pub far_rate_divisor: u32,
     /// Far idle/static entity cadence divisor (`1..=8`).
     pub idle_rate_divisor: u32,
+    /// Reconnect grace window in seconds (`0` = no session holding; wave 23C).
+    pub reconnect_grace_s: u32,
+    /// LAN discovery beacon enabled (`[server] lan_beacon`, default off; wave 23C).
+    pub lan_beacon: bool,
+    /// LAN discovery beacon UDP port (`[server] lan_port`, wave 23C).
+    pub lan_port: u16,
 }
 
 impl Default for ServerSettings {
@@ -100,6 +114,9 @@ impl Default for ServerSettings {
             near_fraction: DEFAULT_NEAR_FRACTION,
             far_rate_divisor: DEFAULT_FAR_RATE_DIVISOR,
             idle_rate_divisor: DEFAULT_IDLE_RATE_DIVISOR,
+            reconnect_grace_s: DEFAULT_RECONNECT_GRACE_S,
+            lan_beacon: DEFAULT_LAN_BEACON,
+            lan_port: DEFAULT_LAN_PORT,
         }
     }
 }
@@ -115,6 +132,12 @@ pub struct CliOverrides {
     pub config: Option<String>,
     /// `--send-budget-kbps <kbps>`: per-client outbound budget override (`0` = unlimited).
     pub send_budget_kbps: Option<f32>,
+    /// `--reconnect-grace-s <N>`: reconnect grace window override (`0` = disabled).
+    pub reconnect_grace_s: Option<u32>,
+    /// `--lan-beacon` / `--no-lan-beacon`: LAN beacon switch override.
+    pub lan_beacon: Option<bool>,
+    /// `--lan-port <N>`: LAN beacon/discovery port override.
+    pub lan_port: Option<u16>,
 }
 
 /// Result of [`load_settings`].
@@ -339,6 +362,38 @@ fn parse_rate_divisor(key: &str, value: &str) -> Result<u32, String> {
     Ok(divisor)
 }
 
+fn parse_reconnect_grace_s(value: &str) -> Result<u32, String> {
+    let seconds: u32 = value
+        .parse()
+        .map_err(|_| format!("[server] reconnect_grace_s: '{value}' is not a number"))?;
+    if seconds > MAX_RECONNECT_GRACE_S {
+        return Err(format!(
+            "[server] reconnect_grace_s: {seconds} out of range 0..={MAX_RECONNECT_GRACE_S}"
+        ));
+    }
+    Ok(seconds)
+}
+
+fn parse_lan_beacon(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "[server] lan_beacon: '{value}' is not a boolean (true/false/1/0/yes/no/on/off)"
+        )),
+    }
+}
+
+fn parse_lan_port(value: &str) -> Result<u16, String> {
+    let port: u16 = value
+        .parse()
+        .map_err(|_| format!("[server] lan_port: '{value}' is not a valid port (1..65535)"))?;
+    if port == 0 {
+        return Err("[server] lan_port: port must be in 1..=65535".to_owned());
+    }
+    Ok(port)
+}
+
 fn apply_ltx_text(settings: &mut ServerSettings, text: &str) -> Result<Vec<String>, String> {
     let doc = LtxDocument::parse(text);
     let Some(section) = doc.section("server") else {
@@ -373,6 +428,11 @@ fn apply_ltx_text(settings: &mut ServerSettings, text: &str) -> Result<Vec<Strin
             "idle_rate_divisor" => {
                 settings.idle_rate_divisor = parse_rate_divisor("idle_rate_divisor", value)?
             }
+            "reconnect_grace_s" => {
+                settings.reconnect_grace_s = parse_reconnect_grace_s(value)?
+            }
+            "lan_beacon" => settings.lan_beacon = parse_lan_beacon(value)?,
+            "lan_port" => settings.lan_port = parse_lan_port(value)?,
             other => warnings.push(format!("unknown [server] key '{other}' ignored")),
         }
     }
@@ -430,6 +490,23 @@ pub fn load_settings(root: &str, cli: &CliOverrides) -> Result<LoadedSettings, S
         }
         settings.send_budget_kbps = kbps;
     }
+    if let Some(seconds) = cli.reconnect_grace_s {
+        if seconds > MAX_RECONNECT_GRACE_S {
+            return Err(format!(
+                "--reconnect-grace-s: {seconds} out of range 0..={MAX_RECONNECT_GRACE_S}"
+            ));
+        }
+        settings.reconnect_grace_s = seconds;
+    }
+    if let Some(lan_beacon) = cli.lan_beacon {
+        settings.lan_beacon = lan_beacon;
+    }
+    if let Some(lan_port) = cli.lan_port {
+        if lan_port == 0 {
+            return Err("--lan-port: port must be in 1..=65535".to_owned());
+        }
+        settings.lan_port = lan_port;
+    }
     // Final validation (covers defaults + every override).
     if settings.max_clients == 0 || settings.max_clients > MAX_CLIENTS_LIMIT {
         return Err(format!(
@@ -444,6 +521,15 @@ pub fn load_settings(root: &str, cli: &CliOverrides) -> Result<LoadedSettings, S
             "tick_rate: {} is not supported (fixed {TICK_HZ} Hz)",
             settings.tick_rate
         ));
+    }
+    if settings.reconnect_grace_s > MAX_RECONNECT_GRACE_S {
+        return Err(format!(
+            "reconnect_grace_s: {} out of range 0..={MAX_RECONNECT_GRACE_S}",
+            settings.reconnect_grace_s
+        ));
+    }
+    if settings.lan_port == 0 {
+        return Err("lan_port: port must be in 1..=65535".to_owned());
     }
     Ok(LoadedSettings {
         settings,

@@ -1,0 +1,8 @@
+schema = 1
+
+[addon]
+id = "same_addon"
+name = "Same Addon First"
+version = "1.0.0"
+kind = "content"
+engine = ">=0.1"

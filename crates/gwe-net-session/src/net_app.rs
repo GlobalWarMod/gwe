@@ -51,8 +51,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+pub mod discovery;
 pub mod intents;
 pub mod players;
+pub mod reconnect;
 pub mod replication;
 
 use std::fs::File;
@@ -522,6 +524,8 @@ pub struct NetSession {
     player_state_packets: u64,
     /// Wave 22C session state (intent authority, events, Lua bridge, script).
     wave22c: Wave22c,
+    /// Wave 23C: reconnect/resume state (host grace table + client token half).
+    reconnect: reconnect::ReconnectState,
 }
 
 #[allow(dead_code)] // session accessors are used by the console, tests and the next network waves
@@ -597,6 +601,7 @@ impl NetSession {
                     player_ticks: 0,
                     player_state_packets: 0,
                     wave22c: Wave22c::default(),
+                    reconnect: reconnect::ReconnectState::default(),
                 };
                 let addr = session
                     .transport
@@ -658,6 +663,7 @@ impl NetSession {
                     player_ticks: 0,
                     player_state_packets: 0,
                     wave22c: Wave22c::default(),
+                    reconnect: reconnect::ReconnectState::default(),
                 };
                 session.emit_info(&format!(
                     "net: connecting to {addr} (name '{name}', {})",
@@ -1120,9 +1126,15 @@ impl NetSession {
             return;
         };
         self.sync_client_viewers_from_players();
+        // Wave 23C: only joined clients (+ the host player) are published; held grace
+        // sessions keep their player state server-side without appearing as ghost players.
+        let joined: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
+        let mut states = packet.states;
+        states.retain(|state| state.peer == PeerId::SERVER || joined.contains(&state.peer));
+        let packet = PlayerStatesPacket::new(packet.tick, states);
         let message = NetMessage::PlayerStates(packet);
         let bytes = message.encode_envelope();
-        let peers: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
+        let peers: Vec<PeerId> = joined;
         for peer in peers {
             if let Err(error) = self.transport.send(peer, Channel::Unreliable, &bytes) {
                 log::debug!(
@@ -1401,6 +1413,14 @@ impl NetSession {
             NetEvent::Disconnected { peer, reason } => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    // Wave 23C: hold the player/authority state for a reconnect within grace.
+                    if self.host_enter_grace(peer, &client.name, &reason, now) {
+                        self.host_rep.client_left(peer);
+                        self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
+                        self.wave22c.rtt_last_ms.remove(&peer);
+                        self.rtt_ms.remove(&peer);
+                        return;
+                    }
                     self.leave_count += 1;
                     self.host_rep.client_left(peer);
                     self.wave22c.authority.peer_left(peer);
@@ -1449,6 +1469,7 @@ impl NetSession {
             }
         };
         match message {
+            NetMessage::ResumeHello(hello) => self.host_handle_resume_hello(peer, hello),
             NetMessage::ClientHello(hello) => {
                 if self.clients.iter().any(|client| client.peer == peer) {
                     // Repeated hello (lost welcome): answer with the welcome again.
@@ -1464,46 +1485,69 @@ impl NetSession {
                     self.pending.insert(peer, PendingClient { since: now });
                 }
                 let client_name = display_name(&hello.name);
-                if self.clients.len() >= self.max_clients {
-                    let reject = ServerReject::new(
-                        RejectCode::ServerFull,
-                        format!("server full ({} clients)", self.max_clients),
-                    );
-                    self.reject_client(peer, &client_name, reject, now);
-                    return;
-                }
                 let expected = self.identity.fingerprint();
                 match hello.check_against(PROTOCOL_VERSION, &expected) {
                     Ok(()) => {
-                        self.pending.remove(&peer);
-                        self.join_count += 1;
-                        self.clients
-                            .push(JoinedClient { peer, name: client_name.clone() });
-                        self.host_rep.client_joined(peer);
-                        self.wave22c.authority.peer_joined(peer);
-                        if let Some(server) = self.server_players.as_mut() {
-                            if let Err(error) = server.add_peer(peer) {
-                                log::warn!(
-                                    "net: host player spawn for peer {} failed: {error}",
-                                    peer.raw()
-                                );
-                            }
+                        let decision = self.host_join_decide(peer, now);
+                        if let reconnect::JoinDecision::Rejected(reject) = decision {
+                            self.reject_client(peer, &client_name, reject, now);
+                            return;
                         }
+                        let resumed = matches!(decision, reconnect::JoinDecision::Resumed);
+                        // Wave 23C: a held grace entry reserves its slot; a resume consumes it.
+                        if !resumed
+                            && self.clients.len() + self.reconnect_stats().active_grace
+                                >= self.max_clients
+                        {
+                            let reject = ServerReject::new(
+                                RejectCode::ServerFull,
+                                format!("server full ({} clients)", self.max_clients),
+                            );
+                            self.reject_client(peer, &client_name, reject, now);
+                            return;
+                        }
+                        self.pending.remove(&peer);
+                        let resumed_token = if resumed {
+                            self.host_perform_resume(peer, now)
+                        } else {
+                            self.host_release_colliding_grace(peer);
+                            self.join_count += 1;
+                            self.clients
+                                .push(JoinedClient { peer, name: client_name.clone() });
+                            self.host_rep.client_joined(peer);
+                            self.wave22c.authority.peer_joined(peer);
+                            if let Some(server) = self.server_players.as_mut() {
+                                if let Err(error) = server.add_peer(peer) {
+                                    log::warn!(
+                                        "net: host player spawn for peer {} failed: {error}",
+                                        peer.raw()
+                                    );
+                                }
+                            }
+                            None
+                        };
                         self.rtt_ms.entry(peer).or_insert(0.0);
                         self.send_welcome(peer);
-                        self.emit_info(&format!(
-                            "net: client '{}' joined (peer {})",
-                            client_name,
-                            peer.raw()
-                        ));
-                        log::info!(
-                            "net: client '{}' hello: protocol {}, level '{}', name '{}' (peer {})",
-                            client_name,
-                            hello.protocol,
-                            hello.level,
-                            client_name,
-                            peer.raw()
-                        );
+                        if let Some((old_peer, token)) = resumed_token {
+                            self.host_send_resume_confirmation(peer, token, old_peer);
+                        } else {
+                            self.host_fresh_join_token(peer);
+                        }
+                        if !resumed {
+                            self.emit_info(&format!(
+                                "net: client '{}' joined (peer {})",
+                                client_name,
+                                peer.raw()
+                            ));
+                            log::info!(
+                                "net: client '{}' hello: protocol {}, level '{}', name '{}' (peer {})",
+                                client_name,
+                                hello.protocol,
+                                hello.level,
+                                client_name,
+                                peer.raw()
+                            );
+                        }
                         self.send_ping(peer, now);
                         self.host_broadcast_players();
                     }
@@ -1513,6 +1557,14 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    if self.host_enter_grace(peer, &client.name, &disconnect.reason, now) {
+                        self.host_rep.client_left(peer);
+                        self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
+                        self.wave22c.rtt_last_ms.remove(&peer);
+                        self.rtt_ms.remove(&peer);
+                        self.transport.disconnect(peer);
+                        return;
+                    }
                     self.leave_count += 1;
                     self.host_rep.client_left(peer);
                     self.wave22c.authority.peer_left(peer);
@@ -1615,6 +1667,8 @@ impl NetSession {
     }
 
     fn host_timers(&mut self, now: Instant) {
+        // Wave 23C: finalize held reconnect sessions whose grace window elapsed.
+        self.host_expire_grace(now);
         // Rejected peers: keep the reliable reject alive for a short grace, then drop the peer.
         let due: Vec<PeerId> = self
             .rejected
@@ -1796,6 +1850,8 @@ impl NetSession {
             NetMessage::GameEvents(packet) => self.handle_client_game_events(packet),
             NetMessage::IntentReject(reject) => self.handle_client_intent_reject(reject),
             NetMessage::Rpc(call) => self.handle_incoming_rpc(PeerId::SERVER, call),
+            NetMessage::SessionToken(token) => self.client_handle_session_token(token, now),
+            NetMessage::ResumeHello(_) => {}
             other => log::debug!("net: client ignoring message tag {}", other.tag()),
         }
     }
@@ -1835,6 +1891,8 @@ impl NetSession {
         }
     }
     fn send_hello(&mut self, now: Instant) {
+        // Wave 23C: optional resume capability/token message, ordered before ClientHello.
+        self.client_send_resume_hello();
         let hello = NetMessage::ClientHello(ClientHello {
             protocol: PROTOCOL_VERSION,
             level: self.identity.name.clone(),

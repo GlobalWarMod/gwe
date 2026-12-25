@@ -68,13 +68,13 @@ Comma`, `Unknown` (всё, что вне контракта: F13–F35, меди
 
 ## 3. Семантические действия (`gwe-input`)
 
-**Действия** (`action.rs`): 22 `ActionId` — `MoveForward`, `MoveBack`, `MoveLeft`,
+**Действия** (`action.rs`): 24 `ActionId` — `MoveForward`, `MoveBack`, `MoveLeft`,
 `MoveRight`, `Jump`, `Sprint`, `Crouch`, `Interact`, `Use`, `Aim`, `Fire`, `Reload`,
 `Inventory`, `Pause`, `UiAccept`, `UiCancel`, `UiUp`, `UiDown`, `UiLeft`, `UiRight`,
-`UiTab`, `UiBackTab`. Имена (`name()`): `move_forward`, `jump`, `ui_accept`,
-`ui_back_tab`, …; `from_name` игнорирует регистр, `_` и `-`.
-`is_ui()` — 8 UI-действий; `default_context()`: UI-действия → `Menu`, остальные →
-`Gameplay`.
+`UiTab`, `UiBackTab`, `QuickSave`, `QuickLoad`. Имена (`name()`): `move_forward`,
+`jump`, `ui_accept`, `ui_back_tab`, `quick_save`, `quick_load`, …; `from_name`
+игнорирует регистр, `_` и `-`. `is_ui()` — 8 UI-действий; `default_context()`:
+UI-действия → `Menu`, остальные → `Gameplay`.
 
 **Контексты** (`Context`): `Gameplay` и `Menu` — раздельные таблицы привязок; одно
 имя клавиши может быть занято разными действиями (`Escape` = `Pause` в игре,
@@ -109,7 +109,8 @@ Comma`, `Unknown` (всё, что вне контракта: F13–F35, меди
   `ShiftLeft` (+ `ShiftRight`) — `Sprint`; `ControlLeft` (+ `KeyC`) — `Crouch`;
   `KeyE` — `Interact` (приоритет 10) и `Use` (0); `MouseRight` — `Aim`;
   `MouseLeft` — `Fire`; `KeyR` — `Reload`; `KeyI` (+ `Tab`) — `Inventory`;
-  `Escape` — `Pause`.
+  `Escape` — `Pause`; `F5` — `QuickSave` (слот `quick`), `F9` — `QuickLoad`
+  (план 44D).
 - `Menu`: `Enter` (+ `NumpadEnter`) — `UiAccept`; `Escape` — `UiCancel` (10) и
   `Pause` (0); стрелки (+ `W`/`S`/`A`/`D`) — `UiUp/Down/Left/Right`; `Tab` — `UiTab`;
   `Shift+Tab` — `UiBackTab`.
@@ -237,10 +238,15 @@ ui_back_tab|0|0|Shift+Tab
 
 ## 7. Ограничения
 
-- Клавиши HUD/диалога (`Tab`/`KeyI`, стрелки, `Enter`, `Space`, `Escape`) и клавиши
-  консоли (`Backquote`, `F10`, `F3`, `Esc`, `Tab`, `Up/Down`, `PgUp/PgDn`) —
-  **литеральные** сопоставления в `main.rs`/`console_app.rs`, а не привязки
-  `gwe-input`: переназначить их через `controls.ltx` нельзя.
+- Клавиши HUD/диалога (`Tab`/`KeyI`, стрелки, `Enter`, `Space`, `Escape`), клавиши
+  консоли (`Backquote`, `F10`, `F3`, `Esc`, `Tab`, `Up/Down`, `PgUp/PgDn`) и панели
+  сохранений (стрелки, `Enter`, `Space`, `Esc`, `Tab`) — **литеральные**
+  сопоставления в `main.rs`/`console_app.rs`/`save_ui.rs`, а не привязки
+  `gwe-input`: переназначить их через `controls.ltx` нельзя. Быстрые сохранение/
+  загрузка (план 44D) — наоборот, действия `QuickSave`/`QuickLoad` (`F5`/`F9` по
+  умолчанию в `Gameplay`) и переназначаются `--bind quick_save=KeyK` /
+  `--bind gameplay.quick_load=F8`; пока открыта консоль, панель сохранений или
+  модальное окно, F5/F9 не срабатывают.
 - `in_sensitivity` (cvar, диапазон 0.05..20) не подключён к чувствительности мыши
   игрока (0.002 рад/ед.) и `--free-cam`; значение только хранится.
 - Привязки — только к физическим клавишам/кнопкам/колесу: нет скриптовых

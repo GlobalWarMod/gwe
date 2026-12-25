@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
+name = "gwe-addon"
+path = "src/bin/gwe_addon/main.rs"
+
+[[bin]]
 name = "gwe-asset-dump"
 path = "src/main.rs"
 
@@ -13,6 +17,7 @@ name = "frame-metrics"
 path = "src/bin/frame_metrics.rs"
 
 [dependencies]
+gwe-addon = { path = "../gwe-addon" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 png = "0.18"

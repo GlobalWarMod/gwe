@@ -1,0 +1,10 @@
+schema = 1
+
+[[addons]]
+id = "content_a"
+enabled = false
+path = "../addons/content_a"
+
+[[addons]]
+id = "content_b"
+path = "../addons/content_b"

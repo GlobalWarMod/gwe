@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "dep_cycle_a"
+name = "Cycle A"
+version = "1.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+required = ["dep_cycle_b"]

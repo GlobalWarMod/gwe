@@ -104,6 +104,8 @@ pub struct RuntimeCvars {
     /// Far plane override for every view (`r_view_far`; `None` = camera own).
     pub view_far: Option<f32>,
     /// Number of cvar changes applied at runtime (diagnostics).
+    /// Autosave interval in seconds (`save_autosave`; `0` = off).
+    pub autosave_secs: f32,
     pub applied_changes: u64,
 }
 
@@ -111,13 +113,14 @@ impl RuntimeCvars {
     /// Snapshots the current registry state as the already-applied baseline
     /// (the start-up configuration came from the same values).
     pub fn new(registry: &gwe_core::SharedCVars) -> Self {
-        let (revision, values, fixed_time, view_far) = {
+        let (revision, values, fixed_time, view_far, autosave_secs) = {
             let reg = cvars_app::lock(registry);
             (
                 reg.revision(),
                 snapshot(&reg),
                 cvars_app::fixed_time_from_cvars(&reg),
                 cvars_app::view_far_from_cvars(&reg),
+                cvars_app::autosave_secs_from_cvars(&reg),
             )
         };
         Self {
@@ -126,6 +129,7 @@ impl RuntimeCvars {
             warned: HashSet::new(),
             fixed_time,
             view_far,
+            autosave_secs,
             applied_changes: 0,
         }
     }
@@ -149,14 +153,19 @@ impl RuntimeCvars {
         mut cull: Option<&mut cull::CullContext>,
         cfg: &Config,
     ) -> bool {
-        let (revision, current) = {
+        let (revision, current, autosave_secs) = {
             let reg = cvars_app::lock(registry);
-            (reg.revision(), snapshot(&reg))
+            (
+                reg.revision(),
+                snapshot(&reg),
+                cvars_app::autosave_secs_from_cvars(&reg),
+            )
         };
         if revision == self.revision {
             return false;
         }
         self.revision = revision;
+        self.autosave_secs = autosave_secs;
         let mut changed: Vec<(String, String)> = current
             .iter()
             .filter(|(name, value)| self.value(name) != Some(value.as_str()))

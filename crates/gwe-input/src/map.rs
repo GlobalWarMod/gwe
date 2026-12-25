@@ -115,6 +115,9 @@ impl BindingMap {
         map.add_binding(ActionId::Inventory, Binding::key(Key::KeyI), 0, g);
         map.add_alternate(ActionId::Inventory, Binding::key(Key::Tab), g);
         map.add_binding(ActionId::Pause, Binding::key(Key::Escape), 0, g);
+        // Quick save / quick load (plan 44D): F5 / F9 in gameplay.
+        map.add_binding(ActionId::QuickSave, Binding::key(Key::F5), 0, g);
+        map.add_binding(ActionId::QuickLoad, Binding::key(Key::F9), 0, g);
         // --- Menu -----------------------------------------------------------
         let m = Context::Menu;
         map.add_binding(ActionId::UiAccept, Binding::key(Key::Enter), 0, m);

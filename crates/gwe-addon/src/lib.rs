@@ -1,17 +1,21 @@
-//! GWE addon package model (plan 45 "Addon & Plugin API foundations", stage
-//! API-0).
-//!
-//! This crate is the manifest part of `gwe-addon` only: the loader, VFS layer
-//! mounting, dependency resolver, `AddonHost` and plugin/Lua hosts arrive in
-//! API-1…API-4. API-0 provides:
+//! GWE addon package model, discovery, resolver, profile/lock, data patches
+//! and the `import-xray` converter (plan 45, stages API-0 and API-1a).
 //!
 //! | module | contents |
 //! |---|---|
 //! | [`version`] | [`Version`] (semver `MAJOR.MINOR.PATCH[-pre][+build]`), [`VersionRange`] (`>=1.0 <2`, `^0.2`, ...) |
-//! | [`manifest`] | data model of `addon.toml` schema 1: [`Manifest`], [`AddonInfo`], [`Dependencies`], [`ContentLayer`], [`LuaSection`], [`PluginSection`], [`SettingDef`], ... |
+//! | [`manifest`] | data model of `addon.toml` schema 1 |
 //! | [`parse`] | TOML parser + validator with structured [`Diagnostic`]s (`code`, `path`, `message`) |
 //! | [`diagnostic`] | [`Diagnostic`], [`Severity`], [`ValidateOptions`], stable [`codes`] |
 //! | [`schema`] | embedded JSON Schema artifact (`schema/addon.schema.json`) |
+//! | [`profile`] | `profile.toml` (addon list, priority, trust, slots, conflicts, pack) |
+//! | [`discovery`] | addon discovery from explicit dirs and profile |
+//! | [`resolve`] | deterministic semver dependency resolver + load order (`rank`) |
+//! | [`hash`] / [`sha256`] | deterministic `content_hash` (pure-Rust SHA-256) |
+//! | [`lock`] | deterministic `addon.lock` (`write_lock`/`verify_lock`) |
+//! | [`patches`] | declarative `patches/*.patch.toml` → [`gwe_registry::PatchLayer`] |
+//! | [`package`] | package layout validation (`validate_package`) |
+//! | [`import`] | legacy X-Ray/gw-site addon → package converter (`import_xray`) |
 //!
 //! # Manifest (`addon.toml`, schema 1)
 //!
@@ -28,7 +32,7 @@
 //!
 //! # Example
 //!
-//! ```rust
+//! ```
 //! let outcome = gwe_addon::parse_manifest("schema = 1\n[addon]\nid = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\nkind = \"script\"\nengine = \">=1.0 <2\"\n");
 //! assert!(outcome.is_valid());
 //! assert_eq!(outcome.manifest.unwrap().addon.id.as_str(), "demo");
@@ -36,21 +40,57 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-
+mod import_meta;
+mod resolve_order;
 pub mod diagnostic;
+pub mod discovery;
+pub mod hash;
+pub mod import;
+pub mod lock;
 pub mod manifest;
+pub mod package;
 pub mod parse;
+pub mod patches;
+pub mod profile;
+pub mod resolve;
 pub mod schema;
+pub mod sha256;
 pub mod version;
 
 pub use diagnostic::{codes, Diagnostic, Severity, ValidateOptions};
+pub use discovery::{
+    discover, CandidateSource, DiscoveredAddon, Discovery, DiscoveryOptions,
+};
 pub use gwe_registry::{AddonId, AddonIdError, ADDON_ID_MAX_LEN};
+pub use hash::{
+    collect_content_files, content_hash_dir, content_hash_files, hash_bytes, hash_bytes_hex,
+    is_ignored_dir_name, is_ignored_file_name, HashError,
+};
+pub use import::{
+    import_xray, ImportError, ImportFileKind, ImportOptions, ImportReport, ImportedFile,
+    LEGACY_MANIFEST, PACKAGE_MANIFEST,
+};
+pub use lock::{
+    verify_lock, write_lock, Lock, LockDiff, LockEntry, LockError, LockVerification, LOCK_SCHEMA,
+};
 pub use manifest::{
     AddonInfo, Capabilities, Capability, CatalogSection, ConfigSection, ContentLayer,
     Dependencies, DependencySpec, IntegritySection, LuaContext, LuaSection, Manifest,
     PackSection, PluginSection, ProvidesSpec, SaveSection, SettingDef, SettingScope, SettingValue,
     Side, KNOWN_KINDS, SUPPORTED_SCHEMA,
 };
+pub use package::{find_case_duplicates, validate_package, PackageValidation};
 pub use parse::{parse_manifest, parse_manifest_with, parse_table, ParseOutcome};
+pub use patches::{
+    extend_patch_layer, load_addon_patches, parse_patch_file, parse_patches, toml_to_value,
+    PatchCollection, PatchDef, PatchOutcome,
+};
+pub use profile::{
+    parse_profile, Profile, ProfileAddon, ProfileOutcome, Trust,
+};
+pub use resolve::{
+    resolve, AddonState, DependencyConflict, EdgeKind, GraphEdge, Resolution, ResolvedAddon,
+};
 pub use schema::{ADDON_SCHEMA_JSON, ADDON_SCHEMA_PATH};
+pub use sha256::{sha256, sha256_hex};
 pub use version::{Comparator, ComparatorOp, Version, VersionError, VersionRange};

@@ -31,7 +31,7 @@ Cross-check against the sources: which tables and globals are actually registere
 
 `gwe` is the Lua API table of the GWE engine (GlobalWar Engine, Rust; the LuaJIT virtual machine `gwe-lua-api`). `gwe.input.*` reads and changes the **live** action layout: a rebind from Lua takes effect in the application immediately, and the layout itself is saved to `<root>/appdata/controls.ltx`.
 
-Actions are the 22 named engine actions (`move_forward`, `move_back`, `move_left`, `move_right`, `jump`, `sprint`, `crouch`, `interact`, `use`, `aim`, `fire`, `reload`, `inventory`, `pause`, `ui_accept`, `ui_cancel`, `ui_up`, `ui_down`, `ui_left`, `ui_right`, `ui_tab`, `ui_back_tab`); an action name is not case-sensitive and ignores `_` and `-`. Contexts are `gameplay` (in-game controls) and `menu` (menus and UI): one key name may belong to different actions in different contexts (`Escape` is `pause` in game and `ui_cancel` in menus). An action has its own slot list in each context: `0` is the primary binding, `1` the alternate, further slots are added later; every slot has a priority (higher goes first, equal priorities tie-break by engine action order).
+Actions are the 24 named engine actions (`move_forward`, `move_back`, `move_left`, `move_right`, `jump`, `sprint`, `crouch`, `interact`, `use`, `aim`, `fire`, `reload`, `inventory`, `pause`, `ui_accept`, `ui_cancel`, `ui_up`, `ui_down`, `ui_left`, `ui_right`, `ui_tab`, `ui_back_tab`, `quick_save`, `quick_load`); an action name is not case-sensitive and ignores `_` and `-`. Contexts are `gameplay` (in-game controls) and `menu` (menus and UI): one key name may belong to different actions in different contexts (`Escape` is `pause` in game and `ui_cancel` in menus). An action has its own slot list in each context: `0` is the primary binding, `1` the alternate, further slots are added later; every slot has a priority (higher goes first, equal priorities tie-break by engine action order).
 
 | Function | Arguments | Returns | Notes |
 |---|---|---|---|
@@ -49,7 +49,7 @@ Actions are the 22 named engine actions (`move_forward`, `move_back`, `move_left
 | `gwe.input.cancel_capture()` | — | `bool` | cancels the capture; `true` means a capture was armed |
 | `gwe.input.is_capturing()` | — | `bool` | whether a capture is armed right now |
 
-The built-in default layout (`gwe.input.reset()`): `gameplay` — `W`/`S`/`A`/`D` and arrows — `move_*`, `Space` — `jump`, `ShiftLeft`/`ShiftRight` — `sprint`, `ControlLeft`/`KeyC` — `crouch`, `KeyE` — `interact` (priority 10) and `use` (0), `Mouse1` — `aim`, `Mouse0` — `fire`, `KeyR` — `reload`, `KeyI`/`Tab` — `inventory`, `Escape` — `pause`; `menu` — `Enter`/`NumpadEnter` — `ui_accept`, `Escape` — `ui_cancel` (10) and `pause` (0), arrows and `W`/`S`/`A`/`D` — `ui_up`/`ui_down`/`ui_left`/`ui_right`, `Tab` — `ui_tab`, `Shift+Tab` — `ui_back_tab`.
+The built-in default layout (`gwe.input.reset()`): `gameplay` — `W`/`S`/`A`/`D` and arrows — `move_*`, `Space` — `jump`, `ShiftLeft`/`ShiftRight` — `sprint`, `ControlLeft`/`KeyC` — `crouch`, `KeyE` — `interact` (priority 10) and `use` (0), `Mouse1` — `aim`, `Mouse0` — `fire`, `KeyR` — `reload`, `KeyI`/`Tab` — `inventory`, `Escape` — `pause`, `F5` — `quick_save`, `F9` — `quick_load` (`quick` slot, plan 44D); `menu` — `Enter`/`NumpadEnter` — `ui_accept`, `Escape` — `ui_cancel` (10) and `pause` (0), arrows and `W`/`S`/`A`/`D` — `ui_up`/`ui_down`/`ui_left`/`ui_right`, `Tab` — `ui_tab`, `Shift+Tab` — `ui_back_tab`.
 
 ### Example: controls screen
 

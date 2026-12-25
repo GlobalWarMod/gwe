@@ -1,0 +1,217 @@
+use super::*;
+use gwe_save::SlotInfo;
+use gwe_ui::{FontBook, TextShaper};
+
+const FONT_BYTES: &[u8] = include_bytes!("../../../gwe-ui/tests/fixtures/DroidSans.ttf");
+
+fn test_shaper() -> TextShaper {
+    let mut book = FontBook::new();
+    book.add("DroidSans", FONT_BYTES.to_vec());
+    TextShaper::new(book)
+}
+
+fn test_theme() -> Theme {
+    let mut t = Theme::default();
+    t.tokens.font_family = "DroidSans".to_string();
+    t
+}
+
+fn view(slot: &str, valid: bool) -> SlotView {
+    let meta = valid.then(|| gwe_save::SaveMetadata {
+        slot: slot.to_owned(),
+        display_name: slot.to_owned(),
+        level: "factory".to_owned(),
+        fingerprint: [1u8; 16],
+        tick: 120,
+        game_time_ms: 2000,
+        hours: 2000.0 / 3_600_000.0,
+        saved_at_ms: 1_700_000_000_000,
+        engine_version: "0.1.0".to_owned(),
+    });
+    SlotView {
+        info: SlotInfo {
+            slot: slot.to_owned(),
+            path: std::path::PathBuf::from(format!("appdata/saves/{slot}.gwesave")),
+            size: 4425,
+            metadata: meta,
+            error: (!valid).then(|| "checksum mismatch".to_owned()),
+        },
+        preview: None,
+    }
+}
+
+fn app() -> SaveMenuApp {
+    SaveMenuApp::from_theme(test_theme())
+}
+
+#[test]
+fn open_builds_rows_and_draws_only_while_open() {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    assert!(!app.sync(vp, 1.0 / 60.0, &mut shaper));
+    assert!(app.draw().vertices.is_empty());
+    app.open_with(&[view("quick", true), view("broken", false)], "ready");
+    assert!(app.is_open());
+    let model = app.model();
+    assert_eq!(model.rows.len(), 3);
+    assert_eq!(model.rows[0].slot, "save1");
+    assert!(!model.rows[0].existing);
+    assert_eq!(model.rows[1].slot, "quick");
+    assert!(model.rows[1].is_quick && model.rows[1].valid);
+    assert_eq!(model.rows[2].slot, "broken");
+    assert!(model.rows[2].existing && !model.rows[2].valid);
+    assert_eq!(model.selected, 1, "first existing slot selected");
+    assert!(app.sync(vp, 1.0 / 60.0, &mut shaper), "open sync builds");
+    assert!(!app.draw().vertices.is_empty());
+    assert!(app.draw().glyph_quads > 0);
+    let rev = app.revision();
+    assert!(!app.sync(vp, 1.0 / 60.0, &mut shaper), "steady state cached");
+    assert_eq!(app.revision(), rev);
+    app.close();
+    assert!(app.sync(vp, 1.0 / 60.0, &mut shaper));
+    assert!(app.draw().vertices.is_empty());
+    assert!(!app.is_open());
+    assert!(app.report_line().starts_with("save-menu:"));
+}
+
+#[test]
+fn new_slot_name_skips_existing_slots() {
+    let views = vec![view("save1", true), view("save3", true), view("quick", true)];
+    assert_eq!(next_slot_name(&views), "save2");
+    assert_eq!(next_slot_name(&[]), "save1");
+    let all = vec![view("save1", true), view("save2", true)];
+    assert_eq!(next_slot_name(&all), "save3");
+}
+
+#[test]
+fn keyboard_selection_activation_and_confirmation() {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("quick", true), view("broken", false)], "ready");
+    app.sync(vp, 1.0 / 60.0, &mut shaper);
+    // Selection starts on quick; Enter loads it.
+    assert_eq!(app.selected_slot().as_deref(), Some("quick"));
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Load("quick".to_owned()))
+    );
+    // Down to the invalid slot: Enter reports the error, no action.
+    assert_eq!(app.handle_key(UiKey::Down, true, false), None);
+    assert_eq!(app.selected_slot().as_deref(), Some("broken"));
+    assert_eq!(app.handle_key(UiKey::Enter, true, false), None);
+    assert!(app.model().status.contains("invalid"));
+    assert!(app.selected_is_invalid());
+    // Up to the new-save row (index 0): Enter returns Save("save1").
+    assert_eq!(app.handle_key(UiKey::Up, true, false), None);
+    assert_eq!(app.handle_key(UiKey::Up, true, false), None);
+    assert_eq!(app.selected_slot().as_deref(), Some("save1"));
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Save("save1".to_owned()))
+    );
+    // Down through the list; Tab focus cycling is consumed without an action.
+    assert_eq!(app.handle_key(UiKey::Down, true, false), None);
+    assert_eq!(app.handle_key(UiKey::Down, true, false), None);
+    assert_eq!(app.selected_slot().as_deref(), Some("broken"));
+    assert_eq!(app.handle_key(UiKey::Up, true, false), None);
+    assert_eq!(app.selected_slot().as_deref(), Some("quick"));
+    assert_eq!(app.handle_key(UiKey::Tab, true, false), None);
+    // Escape closes the menu.
+    assert_eq!(app.handle_key(UiKey::Escape, true, false), None);
+    assert!(!app.is_open());
+    // Repeats of Enter are ignored while open.
+    app.open_with(&[view("quick", true)], "ready");
+    assert_eq!(app.handle_key(UiKey::Enter, true, true), None);
+}
+
+#[test]
+fn delete_requires_confirmation_and_escape_cancels_it() {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("quick", true)], "ready");
+    app.sync(vp, 1.0 / 60.0, &mut shaper);
+    // First activation of Delete enters the confirmation state.
+    let action = app.apply_button_action("delete");
+    assert_eq!(action, None);
+    assert_eq!(app.model().confirm_delete.as_deref(), Some("quick"));
+    assert_eq!(app.stats().confirmations, 1);
+    // Save / Load are ignored while confirming; Escape cancels.
+    assert_eq!(app.apply_button_action("save"), None);
+    assert_eq!(app.apply_button_action("load"), None);
+    assert_eq!(app.handle_key(UiKey::Escape, true, false), None);
+    assert_eq!(app.model().confirm_delete, None);
+    assert_eq!(app.stats().cancelled, 1);
+    assert!(app.is_open(), "Escape cancels the confirmation, not the menu");
+    // Confirm again and confirm via Enter.
+    assert_eq!(app.apply_button_action("delete"), None);
+    assert_eq!(
+        app.handle_key(UiKey::Enter, true, false),
+        Some(SaveMenuAction::Delete("quick".to_owned()))
+    );
+    assert_eq!(app.model().confirm_delete, None);
+}
+
+#[test]
+fn refresh_keeps_the_selection_by_slot_name() {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("alpha", true), view("quick", true)], "ready");
+    app.sync(vp, 1.0 / 60.0, &mut shaper);
+    assert_eq!(app.selected_slot().as_deref(), Some("alpha"));
+    app.handle_key(UiKey::Down, true, false);
+    assert_eq!(app.selected_slot().as_deref(), Some("quick"));
+    // A new slot appears before `quick`; selection follows the name.
+    app.refresh(&[view("alpha", true), view("beta", true), view("quick", true)]);
+    assert_eq!(app.selected_slot().as_deref(), Some("quick"));
+    // The selected slot disappears: selection clamps to a valid row.
+    app.refresh(&[view("alpha", true)]);
+    assert_eq!(app.selected_slot().as_deref(), Some("alpha"));
+    assert!(app.sync(vp, 1.0 / 60.0, &mut shaper));
+    assert!(!app.draw().vertices.is_empty());
+}
+
+#[test]
+fn pointer_click_selects_a_row_and_outside_click_closes() {
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("quick", true), view("second", true)], "ready");
+    app.sync(vp, 1.0 / 60.0, &mut shaper);
+    // Panel is centred: 860x600 on a 1920x1080 viewport. The slot list starts
+    // under the 16 dp padding + 28 dp header + 10 dp gap.
+    let panel_x = (vp[0] - gwe_ui::save_menu::SAVE_PANEL_WIDTH) * 0.5;
+    let panel_y = (vp[1] - gwe_ui::save_menu::SAVE_PANEL_HEIGHT) * 0.5;
+    let list_y = panel_y + 16.0 + 28.0 + 10.0;
+    let row_y = list_y + SaveMenuApp::row_height() * 2.5; // row 2 = "second"
+    let x = panel_x + 60.0;
+    app.send_event(vp, UiEvent::PointerMove { x, y: row_y });
+    app.send_event(
+        vp,
+        UiEvent::PointerDown {
+            button: PointerButton::Left,
+        },
+    );
+    app.send_event(
+        vp,
+        UiEvent::PointerUp {
+            button: PointerButton::Left,
+        },
+    );
+    assert_eq!(app.selected_slot().as_deref(), Some("second"));
+    assert!(app.is_open());
+    assert!(app.sync(vp, 1.0 / 60.0, &mut shaper));
+    // Outside click closes the menu.
+    app.send_event(vp, UiEvent::PointerMove { x: 4.0, y: 4.0 });
+    app.send_event(
+        vp,
+        UiEvent::PointerDown {
+            button: PointerButton::Left,
+        },
+    );
+    assert!(!app.is_open());
+    assert_eq!(SaveMenuApp::invalid_mark(), "[invalid]");
+}

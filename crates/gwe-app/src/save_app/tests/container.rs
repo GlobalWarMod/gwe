@@ -380,3 +380,156 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn preview_section_is_optional_and_44a_saves_still_load() {
+    let root = fake_level_root("preview");
+    let cvars = cvars_app::new_registry();
+    let inputs = SaveInputs {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let report = save_to_slot(&mut store, "newsave", &inputs).expect("save");
+    assert!(
+        report.sections.iter().any(|s| s == SECTION_PREVIEW),
+        "44D saves carry the Preview section: {:?}",
+        report.sections
+    );
+    let views = list_save_views(&store).expect("views");
+    assert_eq!(views.len(), 1);
+    let preview = views[0].preview.as_ref().expect("preview decoded");
+    assert!(!preview.has_actor && !preview.has_player);
+    assert_eq!(preview.sim_agents, 0);
+    assert!(slot_detail_text(&views[0]).contains("preview: "));
+    assert!(format_save_list(&store).unwrap().contains("preview: "));
+
+    // Strip the Preview section: this is exactly what a 44A file looks like.
+    let saved = store.slot_manager().load("newsave").expect("reload");
+    let mut old = saved.clone();
+    old.remove_section(SECTION_PREVIEW);
+    store.slot_manager().save("oldsave", &old).expect("save old");
+    let views = list_save_views(&store).expect("views");
+    let old_view = views.iter().find(|v| v.info.slot == "oldsave").expect("old");
+    assert!(old_view.preview.is_none(), "44A file has no preview");
+    assert_eq!(old_view.info.slot, "oldsave");
+    assert!(slot_detail_text(old_view).contains("pre-44D save"));
+    // The old file loads with the same pipeline (no Preview validation).
+    let mut targets = LoadTargets {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let summary = load_slot(&mut store, "oldsave", &mut targets).expect("old save loads");
+    assert!(summary.unknown_sections.is_empty());
+    // A corrupt Preview payload is rejected on load (known optional section).
+    let mut bad = saved.clone();
+    bad.section_mut(SECTION_PREVIEW).unwrap().bytes = vec![0xff, 0x00];
+    store.slot_manager().save("badpreview", &bad).unwrap();
+    let err = load_slot(&mut store, "badpreview", &mut targets).expect_err("bad preview");
+    assert!(err.contains("Preview"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn autosave_timer_writes_the_autosave_slot_and_skips_busy_or_level_less() {
+    let root = fake_level_root("autosave");
+    let cvars = cvars_app::new_registry();
+    let inputs = SaveInputs {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let mut timer = AutosaveTimer::new();
+    // Off: no slot, no timer state.
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 0.0, 10, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    assert!(!store.slot_manager().dir().exists(), "off writes nothing");
+    // 1 s = 60 ticks: the first poll arms, the 60-tick-later poll fires.
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 100, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 159, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    match autosave_if_due(&mut store, &mut timer, 1.0, 160, false, &inputs) {
+        AutosaveOutcome::Saved(Ok(report)) => {
+            assert_eq!(report.slot, AUTOSAVE_SLOT);
+            assert_eq!(report.slot, "autosave");
+        }
+        other => panic!("expected Saved(Ok), got {other:?}"),
+    }
+    assert!(store.slot_manager().exists(AUTOSAVE_SLOT).unwrap());
+    let views = list_save_views(&store).expect("views");
+    let auto = views
+        .iter()
+        .find(|v| v.info.slot == AUTOSAVE_SLOT)
+        .expect("autosave slot listed");
+    assert!(auto.info.is_valid(), "autosave slot parses");
+    assert!(auto.preview.is_some(), "autosave slot has preview metadata");
+    assert_eq!(timer.saves(), 1);
+    // Busy host (save menu / console): the due tick is skipped, no write.
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 220, true, &inputs),
+        AutosaveOutcome::Skipped("busy")
+    ));
+    assert_eq!(timer.saves(), 1);
+    assert_eq!(timer.skips(), 1);
+    // A store without a loaded level skips as well.
+    let mut no_level = SaveStore::new(&root.to_string_lossy(), None);
+    assert!(matches!(
+        autosave_if_due(&mut no_level, &mut timer, 1.0, 280, false, &inputs),
+        AutosaveOutcome::Skipped("no loaded level")
+    ));
+    // The next free tick with a valid level writes again.
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 340, false, &inputs),
+        AutosaveOutcome::Saved(Ok(_))
+    ));
+    assert_eq!(timer.saves(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn console_saves_lists_previews_and_deletes_slots() {
+    let root = fake_level_root("saves-cmd");
+    let cvars = cvars_app::new_registry();
+    let inputs = SaveInputs {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    save_to_slot(&mut store, "quick", &inputs).expect("save");
+    let text = console_saves(&store, &[]).expect("list");
+    assert!(text.contains("saves: 1 slot(s)"), "{text}");
+    assert!(text.contains("preview: "), "{text}");
+    let err = console_saves(&store, &["bogus".to_owned()]).expect_err("unknown option");
+    assert!(err.contains("unknown saves option"), "{err}");
+    let err = console_saves(&store, &["delete".to_owned()]).expect_err("missing slot");
+    assert!(err.contains("usage: saves delete <slot>"), "{err}");
+    let out = console_saves(
+        &store,
+        &["delete".to_owned(), "quick".to_owned()],
+    )
+    .expect("delete");
+    assert!(out.contains("deleted slot 'quick'"), "{out}");
+    assert!(!store.slot_manager().exists("quick").unwrap());
+    assert!(console_saves(&store, &[]).unwrap().contains("saves: 0 slot(s)"));
+    let _ = std::fs::remove_dir_all(&root);
+}

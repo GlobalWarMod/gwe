@@ -73,6 +73,20 @@ pub struct DedicatedSummary {
     pub replication_rate_skipped: u64,
     /// Wave 23B: far position-only changes skipped below the epsilon.
     pub replication_epsilon_skipped: u64,
+    /// Wave 23C: reconnect grace window in seconds (`[server] reconnect_grace_s`).
+    pub reconnect_grace_s: u32,
+    /// Wave 23C: successful client session resumes.
+    pub reconnect_resumed: u64,
+    /// Wave 23C: held sessions finalized after the grace window expired.
+    pub reconnect_expired: u64,
+    /// Wave 23C: LAN beacon enabled (`[server] lan_beacon`).
+    pub lan_beacon: bool,
+    /// Wave 23C: LAN beacon / discovery port.
+    pub lan_port: u16,
+    /// Wave 23C: LAN beacon datagrams sent (broadcast + loopback).
+    pub beacon_packets: u64,
+    /// Wave 23C: LAN beacon payload bytes sent.
+    pub beacon_bytes: u64,
     /// Wall-clock duration of the run (seconds).
     pub elapsed_s: f64,
     /// Saved snapshot `(path, bytes)` when `--save` was used.
@@ -93,7 +107,7 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
     let tx_kb_s = summary.bytes_tx as f64 / 1024.0 / elapsed;
     let rx_kb_s = summary.bytes_rx as f64 / 1024.0 / elapsed;
     format!(
-        "dedicated: summary ticks={} sim_tick={} agents={} elapsed={:.2}s | peers joins={} leaves={} rejects={} clients_at_stop={} (max {}) | intents recv={} accepted={} rejected={} [fire={} reload={} interact={} use={} pickup={}] dmg={:.1} kills={} | events tx={} in {} packet(s) | replication snapshots={} full={} spawns={} despawns={} dropped={} coalesced={} rate_skipped={} eps_skipped={} | players ticks={} avg={:.1} us/tick | lua rpc={} events={} | tick avg={:.3} ms p95={:.3} ms max={:.3} ms | poll avg={:.1} us p95={:.1} us | udp tx={} pkt / {} B ({:.1} KB/s) rx={} pkt / {} B ({:.1} KB/s) retransmits={} drops={} rtt={:.1} ms | name='{}' level='{}' port={}",
+        "dedicated: summary ticks={} sim_tick={} agents={} elapsed={:.2}s | peers joins={} leaves={} rejects={} clients_at_stop={} (max {}) | intents recv={} accepted={} rejected={} [fire={} reload={} interact={} use={} pickup={}] dmg={:.1} kills={} | events tx={} in {} packet(s) | replication snapshots={} full={} spawns={} despawns={} dropped={} coalesced={} rate_skipped={} eps_skipped={} | players ticks={} avg={:.1} us/tick | lua rpc={} events={} | reconnect grace={}s resumed={} expired={} | lan_beacon {} port={} beacon_tx={} B({}) | tick avg={:.3} ms p95={:.3} ms max={:.3} ms | poll avg={:.1} us p95={:.1} us | udp tx={} pkt / {} B ({:.1} KB/s) rx={} pkt / {} B ({:.1} KB/s) retransmits={} drops={} rtt={:.1} ms | name='{}' level='{}' port={}",
         summary.ticks,
         summary.sim_tick,
         summary.agents,
@@ -127,6 +141,13 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
         summary.player_avg_tick_us,
         summary.lua_rpcs,
         summary.lua_events,
+        summary.reconnect_grace_s,
+        summary.reconnect_resumed,
+        summary.reconnect_expired,
+        if summary.lan_beacon { "on" } else { "off" },
+        summary.lan_port,
+        summary.beacon_bytes,
+        summary.beacon_packets,
         summary.tick_avg_ms,
         summary.tick_p95_ms,
         summary.tick_max_ms,

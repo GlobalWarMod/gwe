@@ -205,13 +205,70 @@ impl AppConsoleHost<'_> {
     }
 
     fn external_saves(&mut self, args: &[String]) -> Result<String, String> {
-        if !args.is_empty() {
-            return Err("usage: saves".to_owned());
-        }
         let Some(store) = self.save_store.as_deref() else {
             return Err("saves: no save store configured for this session".to_owned());
         };
-        save_app::format_save_list(store)
+        save_app::console_saves(store, args)
+    }
+
+    /// `savemenu [on|off|toggle|status]`: toggles the save / load menu panel
+    /// in the UI pass (`--save-menu`, `--exec "savemenu on"`, interactive).
+    fn external_savemenu(&mut self, args: &[String]) -> Result<String, String> {
+        let Self {
+            lua, save_store, ..
+        } = self;
+        let Some(ui) = lua.as_deref_mut() else {
+            return Err(
+                "savemenu: no UI pass is loaded (windowed run with --ui-lua / --save-menu)"
+                    .to_owned(),
+            );
+        };
+        let action = args
+            .first()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "toggle".to_owned());
+        if args.len() > 1 {
+            return Err("usage: savemenu [on|off|toggle|status]".to_owned());
+        }
+        match action.as_str() {
+            "status" => Ok(format!(
+                "save menu: {}",
+                if ui.save_menu_open() { "open" } else { "closed" }
+            )),
+            "off" | "close" => {
+                if ui.save_menu_open() {
+                    ui.close_save_menu();
+                    Ok("save menu: closed".to_owned())
+                } else {
+                    Ok("save menu: already closed".to_owned())
+                }
+            }
+            "on" | "open" | "toggle" => {
+                if action == "toggle" && ui.save_menu_open() {
+                    ui.close_save_menu();
+                    return Ok("save menu: closed".to_owned());
+                }
+                let Some(store) = save_store.as_deref() else {
+                    return Err("savemenu: no save store configured for this session".to_owned());
+                };
+                let (views, note) = match save_app::list_save_views(store) {
+                    Ok(views) => {
+                        let note = format!(
+                            "{} slot(s) in {}",
+                            views.len(),
+                            store.slot_manager().dir().display()
+                        );
+                        (views, note)
+                    }
+                    Err(e) => (Vec::new(), format!("saves: {e}")),
+                };
+                ui.open_save_menu(&views, note.clone());
+                Ok(format!("save menu: open ({note})"))
+            }
+            other => Err(format!(
+                "unknown savemenu option '{other}' (expected on|off|toggle|status)"
+            )),
+        }
     }
 
     fn external_weather(&mut self, args: &[String]) -> Result<String, String> {
@@ -433,6 +490,7 @@ impl ConsoleHost for AppConsoleHost<'_> {
             "save" => self.external_save(args),
             "load" => self.external_load(args),
             "saves" => self.external_saves(args),
+            "savemenu" => self.external_savemenu(args),
             "cutaway" => self.external_cutaway(args),
             other => Err(format!("unknown command `{other}`")),
         })

@@ -153,6 +153,28 @@ impl ServerItems {
         self.inventories.remove(&peer);
     }
 
+    /// Wave 23C: re-keys a peer's inventory and picked-up item ownership (`old` -> `new`).
+    pub fn rename_peer(&mut self, old: PeerId, new: PeerId) {
+        if old == new {
+            return;
+        }
+        if let Some(inventory) = self.inventories.remove(&old) {
+            let entry = self.inventories.entry(new).or_default();
+            for (section, count) in inventory {
+                if let Some(existing) = entry.iter_mut().find(|(s, _)| *s == section) {
+                    existing.1 = existing.1.saturating_add(count);
+                } else {
+                    entry.push((section, count));
+                }
+            }
+        }
+        for item in &mut self.items {
+            if item.taken_by == Some(old) {
+                item.taken_by = Some(new);
+            }
+        }
+    }
+
     /// Marks the item with `key` as taken by `peer` and records it in the peer inventory.
     pub fn pickup(&mut self, key: u64, peer: PeerId) -> Option<ServerItem> {
         let item = self.items.iter_mut().find(|item| item.key == key)?;
@@ -342,6 +364,25 @@ impl ServerAuthority {
     pub fn peer_left(&mut self, peer: PeerId) {
         self.peers.remove(&peer);
         self.items.remove_peer(peer);
+    }
+
+    /// Wave 23C: moves a peer's action state and inventory from `old` to `new` on session
+    /// resume, keeping ammo/reload timer/rate tokens and the last accepted intent `seq`
+    /// (so replayed or late packets of the old session are still rejected as duplicates).
+    /// Items picked up by `old` are re-assigned to `new`.
+    pub fn resume_peer(&mut self, old: PeerId, new: PeerId) -> bool {
+        if old == new {
+            return self.peers.contains_key(&old);
+        }
+        if self.peers.contains_key(&new) {
+            return false;
+        }
+        let Some(actions) = self.peers.remove(&old) else {
+            return false;
+        };
+        self.peers.insert(new, actions);
+        self.items.rename_peer(old, new);
+        true
     }
 
     /// `true` when `peer` is a joined peer of the authority.

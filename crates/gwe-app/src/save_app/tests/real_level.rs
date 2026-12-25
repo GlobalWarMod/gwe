@@ -122,6 +122,62 @@ fn real_level_sim_save_load_continuation_is_bit_exact() {
     let _ = store.slot_manager().delete(&slot);
 }
 
+/// Autosave is a pure I/O side effect: writing the `autosave` slot at a tick
+/// does not change the live simulation state, so a run with autosave enabled
+/// produces the same continuation as a run without it.
+#[test]
+fn real_level_autosave_is_a_pure_side_effect() {
+    const LEVEL: &str = "labx8";
+    if !real_level_ready(LEVEL) {
+        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
+        return;
+    }
+    let mut rt = SimRuntime::new(REAL_ROOT, LEVEL, 4).expect("build sim");
+    for _ in 0..30 {
+        rt.tick_once();
+    }
+    let before = rt.sim.save_snapshot().expect("snapshot before autosave");
+    let cvars = cvars_app::new_registry();
+    let inputs = SaveInputs {
+        sim: Some(&rt),
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let mut timer = AutosaveTimer::new();
+    // Arm at tick 0 of the timer, then fire at tick 60 (1 s interval).
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    match autosave_if_due(&mut store, &mut timer, 1.0, 60, false, &inputs) {
+        AutosaveOutcome::Saved(Ok(report)) => {
+            assert_eq!(report.slot, AUTOSAVE_SLOT);
+            assert_eq!(report.metadata.tick, rt.sim.tick);
+        }
+        other => panic!("expected autosave, got {other:?}"),
+    }
+    let after = rt.sim.save_snapshot().expect("snapshot after autosave");
+    assert_eq!(
+        before, after,
+        "autosave must not mutate the simulation state (bit-identical snapshot)"
+    );
+    // The autosave slot carries the preview metadata of this run.
+    let views = list_save_views(&store).expect("views");
+    let auto = views
+        .iter()
+        .find(|v| v.info.slot == AUTOSAVE_SLOT)
+        .expect("autosave slot listed");
+    assert_eq!(auto.preview.as_ref().map(|p| p.sim_agents), Some(4));
+    assert_eq!(
+        auto.info.metadata.as_ref().map(|m| m.tick),
+        Some(rt.sim.tick)
+    );
+    let _ = store.slot_manager().delete(AUTOSAVE_SLOT);
+}
+
 /// Player position/velocity/look + inventory + actor + items + weather
 /// roundtrip on a real level (`--play`-style state, no world sim).
 #[test]

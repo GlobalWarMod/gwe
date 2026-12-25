@@ -1,0 +1,16 @@
+[[patch]]
+target = "items:wpn_ak74"
+set.cost = 16000
+
+[[patch]]
+target = "items:demo_flask"
+replace = { name = "st_demo_flask", cost = 50 }
+
+[[patch]]
+target = "items:obsolete"
+remove = true
+
+[[patch]]
+target = "items:wpn_ak74.tags"
+append = "conditional"
+condition = "demo_mode"

@@ -10,6 +10,8 @@ use gwe_save::{Reader, Section, SlotInfo, SlotManager, Writer};
 
 use crate::cvars_app;
 
+use super::preview::{preview_from_file, SavePreview};
+
 use super::sections::{read_string, MAX_STRING_BYTES};
 use super::WEATHER_CVARS;
 
@@ -224,17 +226,206 @@ pub fn list_saves(store: &SaveStore) -> Result<Vec<SlotInfo>, String> {
         .map_err(|e| format!("saves: {e}"))
 }
 
-/// Formats the `saves` console output: one line per slot with size, level,
-/// tick, game time, hours, timestamp, engine version or the parse error.
-pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
+/// One save slot with its parsed preview metadata (44D).
+#[derive(Clone, Debug)]
+pub struct SlotView {
+    /// Slot file info from [`list_saves`] (metadata or parse error).
+    pub info: SlotInfo,
+    /// Decoded `Preview` section (`None` for pre-44D saves or bad payloads).
+    pub preview: Option<SavePreview>,
+}
+
+/// Lists the save slots with their preview metadata. A corrupt slot keeps its
+/// error and has no preview; a valid 44A slot has `preview = None`.
+pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
     let manager = store.slot_manager();
     let infos = list_saves(store)?;
+    let mut out = Vec::with_capacity(infos.len());
+    for info in infos {
+        let preview = if info.is_valid() {
+            manager
+                .load(&info.slot)
+                .ok()
+                .and_then(|file| preview_from_file(&file))
+        } else {
+            None
+        };
+        out.push(SlotView { info, preview });
+    }
+    Ok(out)
+}
+
+/// Formats a Unix timestamp (milliseconds) as UTF-16-free UTC
+/// `YYYY-MM-DD HH:MM:SS` (civil-from-days algorithm; `0` = unknown).
+pub fn format_saved_at(saved_at_ms: u64) -> String {
+    if saved_at_ms == 0 {
+        return "unknown".to_owned();
+    }
+    let secs = (saved_at_ms / 1000).min(253_402_300_799) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's `civil_from_days` (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
+/// One-line slot label of the save menu list / preview row (without the
+/// leading two spaces and the quick / auto / invalid markers the panel adds).
+pub fn slot_row_label(view: &SlotView) -> String {
+    match &view.info.metadata {
+        Some(meta) => format!(
+            "{} | level '{}' | tick {} | {:.1} s game | {} B | {}",
+            view.info.slot,
+            meta.level,
+            meta.tick,
+            meta.game_time_ms as f64 / 1000.0,
+            view.info.size,
+            format_saved_at(meta.saved_at_ms)
+        ),
+        None => format!("{} | invalid save", view.info.slot),
+    }
+}
+
+/// Short preview summary appended to the console `saves` line (empty when the
+/// save has no `Preview` section, e.g. a 44A file).
+pub fn preview_summary(preview: &SavePreview) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if preview.has_actor {
+        parts.push(format!(
+            "HP {:.0}/{:.0}",
+            preview.hp.max(0.0),
+            preview.max_hp.max(0.0)
+        ));
+        parts.push(format!(
+            "AMMO {}/{}",
+            preview.ammo, preview.max_ammo
+        ));
+        parts.push(format!("money {}", preview.money));
+    }
+    if preview.inventory_stacks > 0 || preview.inventory_items > 0 {
+        parts.push(format!(
+            "inv {} stack(s)/{} item(s)",
+            preview.inventory_stacks, preview.inventory_items
+        ));
+    }
+    if preview.has_player {
+        parts.push(format!(
+            "player ({:.1}, {:.1}, {:.1}) yaw {:.0} pitch {:.0}",
+            preview.player_pos[0],
+            preview.player_pos[1],
+            preview.player_pos[2],
+            preview.player_yaw.to_degrees(),
+            preview.player_pitch.to_degrees()
+        ));
+    }
+    if preview.world_items > 0 || preview.picked_up > 0 {
+        parts.push(format!(
+            "items {}/{} taken",
+            preview.picked_up, preview.world_items
+        ));
+    }
+    if preview.sim_agents > 0 {
+        parts.push(format!("agents {}", preview.sim_agents));
+    }
+    parts.push(format!(
+        "weather {}",
+        if preview.weather.is_empty() {
+            "(default)"
+        } else {
+            preview.weather.as_str()
+        }
+    ));
+    parts.join(" | ")
+}
+
+/// Multi-line preview / metadata text of the selected save menu slot.
+pub fn slot_detail_text(view: &SlotView) -> String {
+    let info = &view.info;
+    if !info.is_valid() {
+        return format!(
+            "Slot '{}' is invalid: {}\nFile: {}\n{} B — the slot cannot be loaded; Delete removes the file.",
+            info.slot,
+            info.error.as_deref().unwrap_or("unknown parse error"),
+            info.path.display(),
+            info.size
+        );
+    }
+    let Some(meta) = &info.metadata else {
+        return format!("Slot '{}' has no metadata.", info.slot);
+    };
+    let mut out = format!(
+        "Slot '{}' — {} B — engine {}\nlevel '{}' | tick {} | game time {:.1} s ({:.3} h)\nsaved {} ({} ms)\nfingerprint {}",
+        info.slot,
+        info.size,
+        meta.engine_version,
+        meta.level,
+        meta.tick,
+        meta.game_time_ms as f64 / 1000.0,
+        meta.hours,
+        format_saved_at(meta.saved_at_ms),
+        meta.saved_at_ms,
+        meta.fingerprint
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    match &view.preview {
+        Some(preview) => {
+            out.push_str("\npreview: ");
+            out.push_str(&preview_summary(preview));
+        }
+        None => out.push_str("\npreview: not available (pre-44D save)"),
+    }
+    out
+}
+
+/// Console `saves` command: `saves` lists the slots with metadata and preview
+/// (`saves delete <slot>` removes a slot file).
+pub fn console_saves(store: &SaveStore, args: &[String]) -> Result<String, String> {
+    match args.first().map(String::as_str) {
+        None => format_save_list(store),
+        Some("delete") => {
+            let Some(slot) = args.get(1) else {
+                return Err("usage: saves delete <slot>".to_owned());
+            };
+            if args.len() > 2 {
+                return Err("usage: saves delete <slot>".to_owned());
+            }
+            store
+                .slot_manager()
+                .delete(slot)
+                .map_err(|e| format!("saves delete '{slot}': {e}"))?;
+            Ok(format!("saves: deleted slot '{slot}'"))
+        }
+        Some(other) => Err(format!(
+            "unknown saves option '{other}' (expected `saves` or `saves delete <slot>`)"
+        )),
+    }
+}
+
+/// Formats the `saves` console output: one line per slot with size, level,
+/// tick, game time, hours, timestamp, engine version, preview summary or the
+/// parse error.
+pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
+    let manager = store.slot_manager();
+    let views = list_save_views(store)?;
     let mut out = format!(
         "saves: {} slot(s) in {}",
-        infos.len(),
+        views.len(),
         manager.dir().display()
     );
-    for info in &infos {
+    for view in &views {
+        let info = &view.info;
         match &info.metadata {
             Some(meta) => {
                 out.push_str(&format!(
@@ -248,6 +439,10 @@ pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
                     meta.saved_at_ms,
                     meta.engine_version
                 ));
+                if let Some(preview) = &view.preview {
+                    out.push_str(" | preview: ");
+                    out.push_str(&preview_summary(preview));
+                }
             }
             None => {
                 out.push_str(&format!(
@@ -262,4 +457,102 @@ pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_at_formats_utc_calendar_dates() {
+        assert_eq!(format_saved_at(0), "unknown");
+        assert_eq!(format_saved_at(1_000), "1970-01-01 00:00:01");
+        // 2000-01-01 00:00:00 UTC = 946684800 s.
+        assert_eq!(format_saved_at(946_684_800_000), "2000-01-01 00:00:00");
+        // 2026-12-27 12:34:56 UTC = 1_798_374_896 s (leap years 2000/2024 handled).
+        assert_eq!(format_saved_at(1_798_374_896_000), "2026-12-27 12:34:56");
+        // A leap day: 2024-02-29 23:59:59 UTC.
+        assert_eq!(format_saved_at(1_709_251_199_000), "2024-02-29 23:59:59");
+    }
+
+    #[test]
+    fn preview_summary_and_detail_text_cover_old_and_new_saves() {
+        let meta = gwe_save::SaveMetadata {
+            slot: "quick".to_owned(),
+            display_name: "quick".to_owned(),
+            level: "factory".to_owned(),
+            fingerprint: [0xab; 16],
+            tick: 120,
+            game_time_ms: 2000,
+            hours: 2000.0 / 3_600_000.0,
+            saved_at_ms: 1_700_000_000_000,
+            engine_version: "0.1.0".to_owned(),
+        };
+        let info = SlotInfo {
+            slot: "quick".to_owned(),
+            path: std::path::PathBuf::from("appdata/saves/quick.gwesave"),
+            size: 4425,
+            metadata: Some(meta),
+            error: None,
+        };
+        // Pre-44D slot: no preview section.
+        let old = SlotView {
+            info: info.clone(),
+            preview: None,
+        };
+        assert_eq!(
+            slot_row_label(&old),
+            "quick | level 'factory' | tick 120 | 2.0 s game | 4425 B | 2023-11-14 22:13:20"
+        );
+        let detail = slot_detail_text(&old);
+        assert!(detail.contains("Slot 'quick' — 4425 B — engine 0.1.0"), "{detail}");
+        assert!(detail.contains("preview: not available (pre-44D save)"), "{detail}");
+        // 44D slot with preview metadata.
+        let preview = SavePreview {
+            has_actor: true,
+            hp: 90.0,
+            max_hp: 100.0,
+            stamina: 70.0,
+            max_stamina: 100.0,
+            ammo: 8,
+            max_ammo: 30,
+            money: 500,
+            inventory_stacks: 2,
+            inventory_items: 3,
+            has_player: true,
+            player_pos: [1.0, 2.0, 3.0],
+            player_yaw: 0.0,
+            player_pitch: 0.0,
+            world_items: 12,
+            picked_up: 2,
+            sim_agents: 4,
+            weather: "weather_default_clear".to_owned(),
+        };
+        let new = SlotView {
+            info,
+            preview: Some(preview.clone()),
+        };
+        let detail = slot_detail_text(&new);
+        assert!(detail.contains("preview: HP 90/100 | AMMO 8/30 | money 500"), "{detail}");
+        assert!(detail.contains("player (1.0, 2.0, 3.0)"), "{detail}");
+        assert!(detail.contains("agents 4"), "{detail}");
+        assert!(detail.contains("weather weather_default_clear"), "{detail}");
+        let summary = preview_summary(&preview);
+        assert!(summary.contains("inv 2 stack(s)/3 item(s)"), "{summary}");
+        assert!(summary.contains("items 2/12 taken"), "{summary}");
+        // Corrupt slot: row label and detail describe the error, no preview.
+        let broken = SlotView {
+            info: SlotInfo {
+                slot: "broken".to_owned(),
+                path: std::path::PathBuf::from("appdata/saves/broken.gwesave"),
+                size: 9,
+                metadata: None,
+                error: Some("bad magic".to_owned()),
+            },
+            preview: None,
+        };
+        assert_eq!(slot_row_label(&broken), "broken | invalid save");
+        assert!(slot_detail_text(&broken).contains("bad magic"));
+        assert!(slot_detail_text(&broken).contains("cannot be loaded"));
+    }
 }

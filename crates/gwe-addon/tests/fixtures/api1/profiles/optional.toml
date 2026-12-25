@@ -1,0 +1,9 @@
+schema = 1
+
+[[addons]]
+id = "lib_base"
+path = "../addons/lib_base"
+
+[[addons]]
+id = "opt_consumer"
+path = "../addons/opt_consumer"

@@ -1,0 +1,13 @@
+schema = 1
+
+[[addons]]
+id = "lib_base"
+path = "../addons/lib_base"
+
+[[addons]]
+id = "dep_missing"
+path = "../addons/dep_missing"
+
+[[addons]]
+id = "dep_absent"
+path = "../addons/dep_absent"

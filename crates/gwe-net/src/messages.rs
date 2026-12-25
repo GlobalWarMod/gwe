@@ -24,6 +24,8 @@
 //! | 13 | [`IntentPacket`](crate::intents::IntentPacket) | client -> server | one validated gameplay intent (`Fire`, `Reload`, `Interact`, `Use`, `Pickup`; wave 22C) |
 //! | 14 | [`GameEventPacket`](crate::intents::GameEventPacket) | server -> client | authoritative gameplay events (`Damage`, `Death`, `ItemPicked`, `Sound`, `AnimEvent`; wave 22C) |
 //! | 15 | [`IntentReject`](crate::intents::IntentReject) | server -> client | refusal of an intent (seq, kind, code, reason; wave 22C) |
+//! | 16 | [`ResumeHello`] | client -> server | optional session-resume capability/token (wave 23C; `0` = request a token) |
+//! | 17 | [`SessionToken`] | server -> client | issued resume token (fresh join) or resume confirmation (reconnect, wave 23C) |
 //!
 //! Snapshot lifecycle records (`spawns`/`despawns`) travel inside [`SnapshotDelta`] (see
 //! [`crate::replication`]), so a delta packet is atomic relative to its base tick.
@@ -84,6 +86,8 @@ const TAG_PLAYER_STATES: u8 = 12;
 const TAG_INTENT: u8 = 13;
 const TAG_GAME_EVENTS: u8 = 14;
 const TAG_INTENT_REJECT: u8 = 15;
+const TAG_RESUME_HELLO: u8 = 16;
+const TAG_SESSION_TOKEN: u8 = 17;
 
 // ---------------------------------------------------------------------------------------------
 // Handshake
@@ -694,6 +698,56 @@ pub struct RpcCall {
     pub args: Vec<u8>,
 }
 
+/// `ResumeHello`: optional client capability/resume message sent before (or with) the
+/// `ClientHello` on the reliable ordered channel (wave 23C).
+///
+/// * `token == 0` — the client supports session resume and asks the server to issue a token
+///   for this connection (`SessionToken` follows `ServerWelcome`).
+/// * `token != 0` — the client wants to resume its previous session within the server's
+///   reconnect grace window. Unknown/expired tokens are treated as a fresh join (a new token
+///   is issued), matching the v4 handshake behaviour of a brand new client.
+///
+/// Old protocol v4 peers never send this message, so the v4 handshake is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResumeHello {
+    /// Session resume token (`0` = request a token for a fresh session).
+    pub token: u64,
+}
+
+/// `SessionToken`: server response to [`ResumeHello`] (reliable ordered, sent right after
+/// `ServerWelcome`, wave 23C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionToken {
+    /// Session token to present on a reconnect (`ResumeHello::token`).
+    pub token: u64,
+    /// `true` when the previous session state was restored (resume), `false` for a fresh join.
+    pub resumed: bool,
+    /// Previous peer id when `resumed` (`PeerId::SERVER` otherwise).
+    pub previous_peer: PeerId,
+}
+
+impl SessionToken {
+    fn encode(&self, w: &mut NetWriter) {
+        w.write_u64_le(self.token);
+        w.write_bool(self.resumed);
+        w.write_u16_le(self.previous_peer.raw());
+    }
+
+    fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
+        let token = r.read_u64_le()?;
+        let resumed = r.read_bool()?;
+        let previous_peer = PeerId::new(r.read_u16_le()?);
+        if previous_peer == PeerId::NONE {
+            return Err(NetError::InvalidPeerId(previous_peer.raw()));
+        }
+        Ok(Self {
+            token,
+            resumed,
+            previous_peer,
+        })
+    }
+}
+
 /// `Disconnect`: clean disconnect notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disconnect {
@@ -738,6 +792,10 @@ pub enum NetMessage {
     GameEvents(GameEventPacket),
     /// Intent refused by the server (server -> client, wave 22C).
     IntentReject(IntentReject),
+    /// Optional session resume capability/token (client -> server, wave 23C).
+    ResumeHello(ResumeHello),
+    /// Issued session token / resume confirmation (server -> client, wave 23C).
+    SessionToken(SessionToken),
 }
 
 impl NetMessage {
@@ -759,6 +817,8 @@ impl NetMessage {
             NetMessage::Intent(_) => TAG_INTENT,
             NetMessage::GameEvents(_) => TAG_GAME_EVENTS,
             NetMessage::IntentReject(_) => TAG_INTENT_REJECT,
+            NetMessage::ResumeHello(_) => TAG_RESUME_HELLO,
+            NetMessage::SessionToken(_) => TAG_SESSION_TOKEN,
         }
     }
 
@@ -784,6 +844,8 @@ impl NetMessage {
             NetMessage::Intent(packet) => packet.intent.write_wire(w),
             NetMessage::GameEvents(packet) => packet.write_wire(w),
             NetMessage::IntentReject(reject) => reject.write_wire(w),
+            NetMessage::ResumeHello(message) => w.write_u64_le(message.token),
+            NetMessage::SessionToken(message) => message.encode(w),
         }
     }
 
@@ -819,6 +881,10 @@ impl NetMessage {
             TAG_INTENT => Ok(NetMessage::Intent(IntentPacket::decode(r)?)),
             TAG_GAME_EVENTS => Ok(NetMessage::GameEvents(GameEventPacket::decode(r)?)),
             TAG_INTENT_REJECT => Ok(NetMessage::IntentReject(IntentReject::decode(r)?)),
+            TAG_RESUME_HELLO => Ok(NetMessage::ResumeHello(ResumeHello {
+                token: r.read_u64_le()?,
+            })),
+            TAG_SESSION_TOKEN => Ok(NetMessage::SessionToken(SessionToken::decode(r)?)),
             other => Err(NetError::UnknownMessageTag(other)),
         }
     }
@@ -1489,5 +1555,84 @@ mod tests {
         assert_eq!(dirty.velocity, [0.0, 0.0, 0.0]);
         assert_eq!(dirty.yaw, 0.0);
         assert_eq!(dirty.pitch, 0.0);
+    }
+
+    #[test]
+    fn resume_messages_roundtrip_and_validate_peer() {
+        for token in [0u64, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let hello = NetMessage::ResumeHello(ResumeHello { token });
+            let bytes = hello.encode_envelope();
+            assert_eq!(bytes.len(), 10, "v4 envelope: 1 version + 1 tag + 8 token");
+            assert_eq!(NetMessage::decode_envelope(&bytes).unwrap(), hello);
+            assert_eq!(hello.tag(), 16);
+        }
+        let fresh = NetMessage::SessionToken(SessionToken {
+            token: 0xfeed_face_cafe_beef,
+            resumed: false,
+            previous_peer: PeerId::SERVER,
+        });
+        assert_eq!(fresh.tag(), 17);
+        let bytes = fresh.encode_envelope();
+        assert_eq!(bytes.len(), 1 + 1 + 8 + 1 + 2);
+        assert_eq!(NetMessage::decode_envelope(&bytes).unwrap(), fresh);
+        let resumed = NetMessage::SessionToken(SessionToken {
+            token: 7,
+            resumed: true,
+            previous_peer: PeerId::new(3),
+        });
+        let bytes = resumed.encode_envelope();
+        assert_eq!(NetMessage::decode_envelope(&bytes).unwrap(), resumed);
+        // The `NONE` sentinel is never a valid previous peer.
+        let mut w = NetWriter::new();
+        w.write_varint_u32(PROTOCOL_VERSION);
+        w.write_u8(17);
+        w.write_u64_le(7);
+        w.write_bool(true);
+        w.write_u16_le(PeerId::NONE.raw());
+        assert_eq!(
+            NetMessage::decode_envelope(&w.into_vec()),
+            Err(NetError::InvalidPeerId(PeerId::NONE.raw()))
+        );
+    }
+
+    #[test]
+    fn resume_messages_reject_truncated_trailing_and_hostile_packets() {
+        let mut samples = vec![
+            NetMessage::ResumeHello(ResumeHello { token: 0x1122_3344_5566_7788 }),
+            NetMessage::SessionToken(SessionToken {
+                token: 0x99aa_bbcc_ddee_ff00,
+                resumed: true,
+                previous_peer: PeerId::new(0x1234),
+            }),
+        ];
+        samples.push(NetMessage::ResumeHello(ResumeHello { token: 0 }));
+        for message in samples {
+            let bytes = message.encode_envelope();
+            for cut in 0..bytes.len() {
+                assert!(
+                    NetMessage::decode_envelope(&bytes[..cut]).is_err(),
+                    "truncated to {cut} bytes must fail"
+                );
+            }
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(matches!(
+                NetMessage::decode_envelope(&trailing),
+                Err(NetError::TrailingBytes { count: 1 })
+            ));
+        }
+        // Deterministic pseudo-random garbage on the new tags: never panics, only Err.
+        let mut rng = crate::rng::SplitMix64::new(0x23c0_deed);
+        for round in 0..1024u32 {
+            let len = (round % 48) as usize;
+            let mut w = NetWriter::new();
+            w.write_varint_u32(PROTOCOL_VERSION);
+            w.write_u8(if round % 2 == 0 { 16 } else { 17 });
+            for _ in 0..len {
+                w.write_u8((rng.next_u64() & 0xff) as u8);
+            }
+            let bytes = w.into_vec();
+            let _ = NetMessage::decode_envelope(&bytes);
+        }
     }
 }

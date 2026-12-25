@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gwe_lua_api::SharedNet;
+use gwe_net_session::net_app::discovery::{Beacon, LanBeacon, DEFAULT_BEACON_INTERVAL_MS};
 use gwe_net_session::net_app::{self, replication, NetConfig, NetRole, NetSession};
 use gwe_net_session::player::PlayerConfig;
 use gwe_net_session::water_field::WaterField;
@@ -11,6 +12,16 @@ use gwe_sim::sim::{SimConfig, WorldSim};
 use super::config::*;
 use super::items::*;
 use super::summary::*;
+
+/// LAN beacon runtime of the dedicated server (only created when `[server] lan_beacon` is on).
+struct DedicatedLan {
+    sender: LanBeacon,
+    beacon: Beacon,
+    interval_ms: u64,
+    packets: u64,
+    bytes: u64,
+    errors: u64,
+}
 
 /// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
 pub struct DedicatedServer {
@@ -25,6 +36,10 @@ pub struct DedicatedServer {
     save: Option<String>,
     /// `--net-demo-item`: adds the demo item near the first joined client's spawn.
     demo_item_pending: bool,
+    /// Wave 23C: LAN beacon runtime (`None` when `[server] lan_beacon` is off: zero cost).
+    lan: Option<DedicatedLan>,
+    /// Wave 23C: configured LAN beacon port (for the summary even when disabled).
+    lan_port: u16,
     started: Instant,
     // ---- timing samples ----
     tick_ms: Vec<f64>,
@@ -146,6 +161,7 @@ impl DedicatedServer {
         // ---- level identity for the handshake (same files as `gwe --host`) ----
         let identity = net_app::level_identity(&root, &level)
             .map_err(|e| format!("level identity: {e}"))?;
+        let level_hash = identity.combined_hash();
         // ---- host session with the shared replication config ----
         let rep_config = replication::ReplicationConfig::default()
             .with_snapshot_hz(settings.snapshot_hz)
@@ -165,6 +181,63 @@ impl DedicatedServer {
             rep_config,
         )
         .map_err(|e| format!("host session: {e}"))?;
+        // ---- wave 23C: reconnect grace window ----
+        session.set_reconnect_grace(Duration::from_secs(u64::from(settings.reconnect_grace_s)));
+        // ---- wave 23C: optional LAN beacon (no socket / timer when disabled) ----
+        let actual_port = session
+            .local_addr()
+            .and_then(|addr| addr.rsplit(':').next()?.parse::<u16>().ok())
+            .unwrap_or(settings.port);
+        let mut lan = None;
+        let mut lan_error = None;
+        let configured_lan_port = settings.lan_port;
+        if settings.lan_beacon {
+            match LanBeacon::start(settings.lan_port) {
+                Ok(sender) => {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0)
+                        ^ (u64::from(std::process::id()) << 17);
+                    let instance = gwe_net::SplitMix64::new(seed).next_u64().max(1);
+                    let beacon = Beacon::new(
+                        actual_port,
+                        settings.max_clients,
+                        0,
+                        level_hash,
+                        instance,
+                        &settings.name,
+                        &level,
+                    );
+                    emit(&format!(
+                        "dedicated: LAN beacon enabled on udp {} (broadcast 255.255.255.255 + loopback 127.0.0.1,{} B, {} ms interval, advertised port {})",
+                        settings.lan_port,
+                        beacon.encode().len(),
+                        DEFAULT_BEACON_INTERVAL_MS,
+                        actual_port
+                    ));
+                    lan = Some(DedicatedLan {
+                        sender,
+                        beacon,
+                        interval_ms: DEFAULT_BEACON_INTERVAL_MS,
+                        packets: 0,
+                        bytes: 0,
+                        errors: 0,
+                    });
+                }
+                Err(error) => {
+                    lan_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = lan_error {
+            log::error!("dedicated: LAN beacon disabled: {error}");
+            println!("dedicated: LAN beacon disabled: {error}");
+        }
+        emit(&format!(
+            "dedicated: reconnect grace {:.0} s (resume tokens issued on request; 0 = disabled)",
+            settings.reconnect_grace_s
+        ));
         // ---- authoritative player layer (22B) ----
         let player_cfg = PlayerConfig::from_root(&root);
         let focus = level_focus(&root, &level);
@@ -217,6 +290,8 @@ impl DedicatedServer {
             ticks: 0,
             save: options.save.clone(),
             demo_item_pending,
+            lan,
+            lan_port: configured_lan_port,
             started,
             tick_ms: Vec::new(),
             poll_us: Vec::new(),
@@ -338,6 +413,7 @@ impl DedicatedServer {
         }
         self.sim.tick();
         self.session.replicate_world_sim(&self.sim);
+        self.tick_lan_beacon();
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1e3;
         self.ticks += 1;
         self.tick_sum_ms += tick_ms;
@@ -421,6 +497,34 @@ impl DedicatedServer {
         summary
     }
 
+    /// Wave 23C: sends the LAN beacon when due (1 Hz) with the current player count.
+    /// Zero cost when `[server] lan_beacon` is off (`lan` is `None`: one branch per tick).
+    fn tick_lan_beacon(&mut self) {
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let joined = self.session.joined_count();
+        let max_clients = self.settings.max_clients;
+        let Some(lan) = self.lan.as_mut() else {
+            return;
+        };
+        lan.beacon.players = joined.min(max_clients) as u16;
+        let before_sent = lan.sender.sent();
+        let before_errors = lan.sender.errors();
+        match lan.sender.tick(&lan.beacon, now_ms, lan.interval_ms) {
+            Ok(written) => {
+                let packets = lan.sender.sent() - before_sent;
+                lan.errors += lan.sender.errors() - before_errors;
+                if written > 0 {
+                    lan.packets += packets;
+                    lan.bytes += written as u64;
+                }
+            }
+            Err(error) => {
+                lan.errors += lan.sender.errors() - before_errors;
+                log::debug!("dedicated: LAN beacon send failed at {} ms: {error}", now_ms);
+            }
+        }
+    }
+
     fn build_summary(
         &self,
         clients_at_shutdown: usize,
@@ -431,6 +535,7 @@ impl DedicatedServer {
         let intents = self.session.intent_stats();
         let (events_sent, event_packets) = self.session.host_game_event_stats();
         let repl = self.session.host_replication_stats();
+        let reconnect_stats = self.session.reconnect_stats();
         let player_stats = self.session.server_player_stats();
         let ticks = self.ticks.max(1);
         let mut sorted_ticks = self.tick_ms.clone();
@@ -467,6 +572,13 @@ impl DedicatedServer {
             replication_coalesced: repl.coalesced,
             replication_rate_skipped: repl.rate_skipped,
             replication_epsilon_skipped: repl.epsilon_skipped,
+            reconnect_grace_s: self.settings.reconnect_grace_s,
+            reconnect_resumed: reconnect_stats.resumed,
+            reconnect_expired: reconnect_stats.expired,
+            lan_beacon: self.settings.lan_beacon,
+            lan_port: self.lan_port,
+            beacon_packets: self.lan.as_ref().map_or(0, |lan| lan.packets),
+            beacon_bytes: self.lan.as_ref().map_or(0, |lan| lan.bytes),
             player_ticks: player_stats.map(|s| s.ticks).unwrap_or(0),
             player_avg_tick_us: player_stats.map(|s| s.avg_tick_us()).unwrap_or(0.0),
             lua_rpcs: self.lua_rpcs,

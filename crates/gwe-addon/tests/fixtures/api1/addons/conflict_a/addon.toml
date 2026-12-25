@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "conflict_a"
+name = "Conflict A"
+version = "1.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+conflicts = ["conflict_b <2.0.0"]

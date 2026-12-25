@@ -64,6 +64,8 @@ struct FrameKey {
     dialog_rev: u64,
     /// Console / statistics overlay panels revision (0 = no overlay drawn).
     overlay_rev: u64,
+    /// Save menu revision (0 when no save menu is attached).
+    save_menu_rev: u64,
 }
 
 /// CPU-side counters of the Lua UI host layer.
@@ -158,6 +160,8 @@ pub struct LuaUiApp {
     overlays: crate::overlays_ui::OverlayPanels,
     /// from the shared `gwe.dialogs` state and appended after the HUD.
     dialog: Option<crate::dialog_app::DialogApp>,
+    /// Save / load menu panel (plan 44D; draws nothing while closed).
+    save_menu: Option<crate::save_menu_app::SaveMenuApp>,
 }
 
 impl LuaUiApp {
@@ -316,6 +320,7 @@ impl LuaUiApp {
             hud: None,
             dialog: None,
             overlays: crate::overlays_ui::OverlayPanels::new(),
+            save_menu: None,
         })
     }
 
@@ -398,6 +403,7 @@ impl LuaUiApp {
             report,
             hud: None,
             overlays: crate::overlays_ui::OverlayPanels::new(),
+            save_menu: None,
             dialog: None,
         })
     }
@@ -496,6 +502,81 @@ impl LuaUiApp {
     /// availability for an NPC profile.
     pub fn lua_dialogs(&self) -> gwe_lua_api::SharedDialogs {
         self.api.dialogs().clone()
+    }
+
+    /// Save / load menu panel (plan 44D): `None` until enabled by
+    /// `--save-menu`, the console `savemenu` command or `open_save_menu`.
+    pub fn save_menu(&self) -> Option<&crate::save_menu_app::SaveMenuApp> {
+        self.save_menu.as_ref()
+    }
+
+    /// Mutable save menu panel (created by [`LuaUiApp::enable_save_menu`]).
+    pub fn save_menu_mut(&mut self) -> Option<&mut crate::save_menu_app::SaveMenuApp> {
+        self.save_menu.as_mut()
+    }
+
+    /// Whether the save / load menu is open (input modal guard: F5 / F9 do
+    /// not fire while it is open).
+    pub fn save_menu_open(&self) -> bool {
+        self.save_menu.as_ref().map_or(false, |menu| menu.is_open())
+    }
+
+    /// Creates the save menu panel (closed) if it does not exist yet.
+    pub fn enable_save_menu(&mut self) -> &mut crate::save_menu_app::SaveMenuApp {
+        if self.save_menu.is_none() {
+            self.save_menu = Some(crate::save_menu_app::SaveMenuApp::new());
+        }
+        self.save_menu.as_mut().expect("save menu created above")
+    }
+
+    /// Opens the save menu with the given slot list (creates the panel when
+    /// needed) and returns the panel.
+    pub fn open_save_menu(
+        &mut self,
+        views: &[crate::save_app::SlotView],
+        status: impl Into<String>,
+    ) -> &mut crate::save_menu_app::SaveMenuApp {
+        let menu = self.enable_save_menu();
+        menu.open_with(views, status);
+        menu
+    }
+
+    /// Closes the save menu (the panel stays attached for the next open).
+    pub fn close_save_menu(&mut self) {
+        if let Some(menu) = self.save_menu.as_mut() {
+            menu.close();
+        }
+    }
+
+    /// Routes one key edge to the open save menu; returns the requested
+    /// action (the host performs it and refreshes the slot list).
+    pub fn send_save_menu_key(
+        &mut self,
+        key: UiKey,
+        pressed: bool,
+        repeat: bool,
+    ) -> Option<crate::save_menu_app::SaveMenuAction> {
+        self.save_menu
+            .as_mut()
+            .and_then(|menu| menu.handle_key(key, pressed, repeat))
+    }
+
+    /// Routes one pointer / wheel event to the open save menu.
+    pub fn send_save_menu_event(
+        &mut self,
+        viewport: [f32; 2],
+        event: UiEvent,
+    ) -> Option<crate::save_menu_app::SaveMenuAction> {
+        self.save_menu
+            .as_mut()
+            .and_then(|menu| menu.send_event(viewport, event))
+    }
+
+    /// Replaces the save menu slot list (after save / load / delete).
+    pub fn refresh_save_menu(&mut self, views: &[crate::save_app::SlotView]) {
+        if let Some(menu) = self.save_menu.as_mut() {
+            menu.refresh(views);
+        }
     }
 
     /// Opens the dialogue panel on dialog `id` (`--dialog <id>`).
@@ -610,6 +691,13 @@ impl LuaUiApp {
             None => 0,
         };
 
+        let save_menu_rev = match self.save_menu.as_mut() {
+            Some(menu) => {
+                menu.sync(viewport, dt, &mut self.shaper);
+                menu.revision()
+            }
+            None => 0,
+        };
         // ---- 1) cached layout + draw list (zero alloc on cache hit) ------
         enum Step {
             Cached,
@@ -652,6 +740,7 @@ impl LuaUiApp {
                 hud_rev,
                 dialog_rev,
                 overlay_rev: self.overlays.revision(),
+                save_menu_rev,
             };
             if !rebuilt && self.key == Some(key) && self.uploaded_once {
                 Step::Cached
@@ -669,6 +758,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    &self.save_menu,
                     &self.overlays,
                     &mut collected,
                     &mut self.textures,
@@ -688,6 +778,7 @@ impl LuaUiApp {
                 hud_rev,
                 dialog_rev,
                 overlay_rev: self.overlays.revision(),
+                save_menu_rev,
             };
             if self.key == Some(key) && self.uploaded_once {
                 Step::Cached
@@ -696,6 +787,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    &self.save_menu,
                     &self.overlays,
                     &mut collected,
                     &mut self.textures,
@@ -1116,6 +1208,7 @@ fn empty_collected() -> CollectedDraw {
 fn append_overlays(
     hud: &Option<crate::hud_app::HudApp>,
     dialog: &Option<crate::dialog_app::DialogApp>,
+    save_menu: &Option<crate::save_menu_app::SaveMenuApp>,
     overlays: &crate::overlays_ui::OverlayPanels,
     collected: &mut CollectedDraw,
     textures: &mut Vec<WorldTexture>,
@@ -1141,6 +1234,20 @@ fn append_overlays(
             append_draw(
                 collected,
                 dialog_draw,
+                textures,
+                texture_index,
+                gamedata,
+                0,
+            );
+        }
+    }
+    // Save / load menu panel (plan 44D): empty draw list while closed.
+    if let Some(menu) = save_menu.as_ref() {
+        let menu_draw = menu.draw();
+        if !menu_draw.vertices.is_empty() && !menu_draw.indices.is_empty() {
+            append_draw(
+                collected,
+                menu_draw,
                 textures,
                 texture_index,
                 gamedata,

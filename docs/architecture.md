@@ -113,10 +113,10 @@ gwe-net-udp         -> gwe-net
 gwe-headless        -> gwe-ai, gwe-alife, gwe-assets, gwe-assets-xray, gwe-core, gwe-goap,
                        gwe-lua-api, gwe-nav, gwe-physics, gwe-physics-rapier, gwe-profiler,
                        gwe-script, gwe-world
-gwe-tools           -> gwe-assets, gwe-assets-xray          (два бинаря: gwe-asset-dump, frame-metrics)
+gwe-tools           -> gwe-assets, gwe-assets-xray, gwe-addon (три бинаря: gwe-asset-dump, frame-metrics, gwe-addon)
 gwe-contract-tests  -> (пусто, placeholder)
 gwe-registry        ->                    (API-0: реестры/события/хуки/патчи/scope, без внешних зависимостей)
-gwe-addon           -> gwe-registry, toml (API-0: манифест addon.toml; загрузчик VFS — API-1)
+gwe-addon           -> gwe-registry, gwe-assets, toml (API-0/API-1a: манифест + discovery/резолвер/профиль/lock/data-патчи/import-xray)
 gwe-plugin-sdk      ->                    (API-0: C ABI v1 типы/генератор заголовка, без зависимостей)
 gwe-app             -> 24 крейта (см. crates/gwe-app/Cargo.toml) + glam, log, env_logger, png, rayon,
                        windows-sys (только Windows: статистика ОС)

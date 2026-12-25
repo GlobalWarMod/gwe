@@ -1,0 +1,14 @@
+schema = 1
+
+[addon]
+id = "lib_base"
+name = "Lib Base"
+version = "2.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+provides = ["demo.api@2"]
+
+[[content]]
+path = "content"

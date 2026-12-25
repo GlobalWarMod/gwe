@@ -15,8 +15,9 @@ writer/reader, формат чистых таблиц, секция `Lua`) и **
 `World/Sim`, `Player`, `Actor`, `Inventory`, `Equipment`, `Trade`, `Dialogs`, `Items`,
 `HUD`, `Weather/Time`, `Lua`, `LuaMeta`, слоты `appdata/saves/<slot>.gwesave`,
 консольные команды `save <slot>` / `load <slot>` / `saves`, CLI `--save <slot>` /
-`--load <slot>`, вызов Lua-хуков. Подробно — **§10**. 44D (UI слотов/F5/F9/автосейв)
-и 44E (сеть/ObjectId/dedicated на `GWESAVE`) остаются на следующие этапы.
+`--load <slot>`, вызов Lua-хуков. Подробно — **§10**. **44D** (UI слотов,
+превью-метаданные `Preview`, F5/F9, автосейв) реализован — см. **§11**;
+44E (сеть/ObjectId/dedicated на `GWESAVE`) остаётся на следующий этап.
 
 ## 1. Что есть сейчас
 
@@ -585,10 +586,150 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
     (`level.cform` 63 МБ) это добавляет время к первому `--save`/`--load`
     вне замеров encode/load (кэшируется на сессию).
 
-### 10.5. Осталось (44D/44E)
+### 10.5. Осталось (44E)
 
-- **44D**: экран/меню сохранений в GWE UI (слоты, превью-скриншот), быстрые
-  F5/F9, автосейв по таймеру/событию, фоновая запись.
+- **44D** реализован — см. §11 (UI слотов, превью `Preview`, F5/F9, автосейв).
 - **44E**: `ObjectId`/сетевое состояние в сейвах, dedicated-сервер на
   `GWESAVE` (`gwe-headless --dedicated --save/--load`), миграции формата,
   серверные игроки/предметы.
+
+## 11. Волна 44D: UI слотов, превью, F5/F9, автосейв (2026-12-27)
+
+### 11.1. Меню сохранений (`gwe-ui` + `gwe-app`)
+
+- **Панель** `gwe-ui::save_menu::build_save_menu` (860×600 dp, по центру):
+  заголовок «SAVES (N)», виртуальный список слотов (26 dp строка), блок
+  превью/метаданных выбранного слота (150 dp, перенос строк), строка
+  статуса, кнопки **Save / Load / Delete / Close** и подсказки клавиш; один
+  размер шрифта 14 dp (общий атлас глифов UI-паса, как у диалога/HUD).
+- **Строки списка**: первая строка — синтетическая `New save: saveN`
+  (`save1`, `save2`, … первый свободный слот; создаётся кнопкой Save/Enter),
+  далее слоты каталога `appdata/saves` в порядке `SlotManager::list`
+  (сортировка по имени). Маркеры: `[quick]` слот `quick` (F5/F9),
+  `[auto]` слот `autosave`, `[invalid]` битый файл (ошибка разбора видна в
+  превью). Метка слота: `слот | level '…' | tick N | X.X s game | N B | дата UTC`.
+- **Навигация**: `Up`/`Down` — выбор слота (превью следует), `Enter`/`Space` —
+  активация выбранного (Load для существующего валидного слота, Save для
+  строки новой записи; для битого — статус с ошибкой), `Tab`/`Shift+Tab` —
+  фокус кнопок (`Enter`/`Space` нажимают сфокусированную кнопку), `Escape` —
+  закрыть панель (или отменить подтверждение удаления), мышь — наведение,
+  выбор строки, кнопки, колесо — прокрутка; клик вне панели закрывает её
+  (при подтверждении удаления — отменяет подтверждение).
+- **Удаление с подтверждением**: первое нажатие Delete (кнопка / `Delete`) —
+  режим подтверждения (`Confirm` / `Cancel`, статус «Confirm delete of slot
+  '…'», в превью — предупреждение); повторное подтверждение (кнопка/`Enter`)
+  возвращает действие `Delete(slot)` и удаляет файл слота; `Escape`/`Cancel`
+  отменяют. Битый слот удалить можно, загрузить — нет.
+- **Интеграция**: `gwe-app/src/save_menu_app.rs` (`SaveMenuApp` — модель,
+  retained-дерево, ревизия для кэша кадров, счётчики) встроен в UI-пас
+  `ui_lua_app` (поле `save_menu`, ревизия в `FrameKey`, draw-лист
+  добавляется после HUD/диалога и до панели консоли/оверлея статистики).
+  Хост `gwe-app/src/save_ui.rs` выполняет действия через `save_app`
+  (`save_to_slot`/`load_slot`/`SlotManager::delete`) и обновляет список.
+  Панель модальная: пока открыта, она забирает все клавиши/указатель,
+  отпускает захват курсора и ставит игру на паузу; при закрытии захват
+  восстанавливается (`should_restore_capture`).
+- **Открытие**: CLI `--save-menu` (в `--headless` печатает «disabled»),
+  консольная команда `savemenu [on|off|toggle|status]`, `--exec "savemenu on"`
+  (нужен UI-пас: `--ui-lua`, `--console`, `--save-menu` или overlay-пас,
+  лениво создаваемый окном). Если у окна нет UI-паса, `--save-menu` создаёт
+  overlay-only Lua-пас (как `--console`/`--showfps`).
+
+### 11.2. Секция `Preview` (аддитивно, обратная совместимость с 44A)
+
+Необязательная секция верхнего уровня `Preview` (payload версии 1, флаг
+`SECTION_FLAG_REQUIRED` **не** ставится; в `KNOWN_SECTIONS`, но не в
+`REQUIRED_SECTIONS`). Формат — little-endian (`Writer`/`Reader`):
+`has_actor` bool; `hp`, `max_hp`, `stamina`, `max_stamina` f32; `ammo`,
+`max_ammo` u32; `money` i64; `inventory_stacks`, `inventory_items` u32;
+`has_player` bool; `player_pos` 3×f32; `player_yaw`, `player_pitch` f32;
+`world_items`, `picked_up`, `sim_agents` u32; `weather` string (≤128 Б).
+
+- **Старые сейвы 44A** без `Preview` загружаются как раньше (проверка секции
+  пропускается); в списке/UI у них `preview = None` («not available
+  (pre-44D save)»). Старые читатели считают `Preview` неизвестной
+  необязательной секцией и сохраняют её при перезаписи (механизм §10.1).
+- **Валидация при загрузке**: `decode_preview` (границы, хвост, конечность
+  float'ов, `picked_up ≤ world_items`); битый payload известной секции —
+  ошибка загрузки (`save '<slot>': Preview: …`) до мутаций мира. В
+  `SlotManager::list` битые файлы по-прежнему дают `metadata = None, error`.
+- **Где показывается**: `saves` (строка ` | preview: HP …/… | AMMO …/… | money
+  … | inv … stack(s)/… item(s) | player (x, y, z) yaw … pitch … | items …/…
+  taken | agents … | weather …`), превью-блок меню сохранений, строка
+  `save_app::SlotView` (`list_save_views`, `slot_row_label`,
+  `slot_detail_text`, `preview_summary`).
+
+### 11.3. Быстрые сохранение/загрузка (F5 / F9)
+
+- Действия `ActionId::QuickSave` (`quick_save`) и `ActionId::QuickLoad`
+  (`quick_load`) в `gwe-input`; дефолт — `F5` / `F9` в контексте `Gameplay`
+  (в `Menu` не привязаны). Переназначаются `--bind quick_save=KeyK`,
+  `--bind gameplay.quick_load=F8`, снимаются `--bind quick_save=none`;
+  пишутся в `appdata/controls.ltx` (`quick_save|0|0|F5`, `quick_load|0|0|F9`).
+- В окне (`--play` с захватом курсора, контекст `Gameplay`) `F5` пишет
+  текущее состояние в слот **`quick`** (`save_to_slot`), `F9` — читает его
+  (`load_slot`, включая куллер скрытых визуалов и Lua `on_load`). Ошибки —
+  `WARN` в лог, состояние не меняется.
+- **Защита**: F5/F9 не срабатывают при открытой консоли (консоль забирает
+  ввод), при открытой панели сохранений, открытом модальном окне Lua-UI,
+  открытом диалоге, на паузе и в контексте `Menu` (меню/пауза/UI). В
+  headless F5/F9 недоступны (нет ввода) — используйте `save`/`load` через
+  `--exec`/консоль.
+
+### 11.4. Автосейв (`save_autosave`, `--autosave`)
+
+- Cvar `save_autosave` (float `0..3600`, дефолт `0.0` = выкл, `archive`;
+  регистрируется в `gwe-app/src/cvars_app.rs::register_save_cvars`) и флаг
+  CLI `--autosave <секунды|off>` (пишется как `save_autosave=<v>`). При
+  старте значение читает `RuntimeCvars` (`autosave_secs`, обновляется при
+  смене cvar'а в рантайме).
+- **Расписание**: `save_app::autosave::AutosaveTimer` — интервал в секундах
+  переводится в целые тики 60 Гц (`ceil(secs*60)`, минимум 1); первый poll
+  взводит таймер на текущем тике, запись — когда прошло ≥ интервала тиков.
+  Тик берётся из симуляции (`--sim` — `rt.ticks()`), без неё — счётчик
+  кадров окна / headless (60 Гц шаг). Ход симуляции назад (загрузка слота
+  с меньшим тиком) перевзводит таймер без ложного срабатывания. Смена
+  интервала перевзводит отсчёт.
+- **Слот**: `autosave` (`appdata/saves/autosave.gwesave`) — атомарная запись
+  тем же `save_to_slot` (`.part` + fsync + rename + CRC32), с секцией
+  `Preview`.
+- **Пропуск**: при `busy` (открыта панель сохранений или консоль) и в сторе
+  без загруженного уровня (`SaveStore::level == None`) тик пропускается без
+  записи и без ошибок (`AutosaveOutcome::Skipped`), счётчик `skips`.
+- **Выключено (0)**: в кадре окна — ветка по `runtime.autosave_secs > 0.0`
+  (одно сравнение float, без блокировок и записи); в headless cvar читается
+  раз в 60 кадров (≈ раз в сим-секунду), при 0 — `Idle`. Нулевой оверхед.
+- **Детерминизм**: запись — чистое I/O-побочное действие (читает
+  `WorldSim::save_snapshot`, общие ручки и cvar'ы, ничего не мутирует);
+  `real_level::real_level_autosave_is_a_pure_side_effect` проверяет
+  бит-идентичность снапшота `WorldSim` до/после автосейва. Автосейв
+  выполняется в потоке приложения (не в фоне), на тик записи тратится
+  `save_ms` (см. §10.4: ~2–12 мс).
+
+### 11.5. Консоль и тесты
+
+- Консоль: `saves` (список с `preview:`), `saves delete <slot>`, `savemenu
+  [on|off|toggle|status]` (панель в UI-пассе; без UI-паса — понятная
+  ошибка). `format_save_list` сохранена (старые поля + `preview:`).
+- Тесты (2026-12-27, `cargo test --offline -p gwe-app -p gwe-ui -p gwe-input`):
+  - `gwe-input`: `tests/quick_save_bindings.rs` (2) + lib 27 — F5/F9
+    дефолты, отсутствие в `Menu`, `--bind`-перепривязка, roundtrip `controls.ltx`;
+  - `gwe-ui`: `save_menu` (3 unit) + `tests/gwe_ui_save_menu.rs` (4) —
+    центрирование панели 860×600, все дочерние узлы внутри, высота detail
+    150 dp, порядок кнопок, клики Save/Load/Delete/Close, клик по строке
+    списка (`RowClicked(1)`), маркеры `[quick]`/`[invalid]`, перекраска
+    кнопок в подтверждении;
+  - `gwe-app`: `save_app::preview` (3), `save_app::autosave` (2),
+    `save_menu_app` (7), `save_ui` (2), `save_app::meta` (2),
+    `save_app::tests::container` (+3: `Preview` аддитивен/44A-сейв без
+    `Preview` грузится/битый `Preview` отвергается; автосейв пишет `autosave`
+    и пропускает busy/без уровня/выкл; `saves delete`) +
+    `real_level::real_level_autosave_is_a_pure_side_effect` (слот с превью,
+    снапшот до/после бит-идентичен). Итог `gwe-app`: 234 unit (2 ignored —
+    `real_level_factory_1000_agents_timing` и др. тяжёлые) + 16 + 4.
+  - Проверка старых 44A-слотов: `preview_section_is_optional_and_44a_saves_still_load`
+    (файл с удалённой секцией `Preview` грузится `load_slot`, в списке
+    `preview = None`).
+- Осталось: 44E (ObjectId/сеть/dedicated `GWESAVE`, миграции формата);
+  превью-скриншот слота (GPU readback) не делался — только текст; фоновая
+  запись/асинхронный fsync не выносились (запись синхронная, ≤12 мс).

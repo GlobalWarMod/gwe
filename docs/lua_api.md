@@ -32,7 +32,7 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 
 `gwe` — таблица Lua API движка GWE (GlobalWar Engine, Rust; LuaJIT-виртуальная машина `gwe-lua-api`). `gwe.input.*` читает и меняет **живую** раскладку действий: переназначение из Lua сразу действует в приложении, а сама раскладка сохраняется в `<root>/appdata/controls.ltx`.
 
-Действия — 22 именованных действия движка (`move_forward`, `move_back`, `move_left`, `move_right`, `jump`, `sprint`, `crouch`, `interact`, `use`, `aim`, `fire`, `reload`, `inventory`, `pause`, `ui_accept`, `ui_cancel`, `ui_up`, `ui_down`, `ui_left`, `ui_right`, `ui_tab`, `ui_back_tab`); имя действия не чувствительно к регистру, `_` и `-`. Контексты — `gameplay` (управление в игре) и `menu` (меню и UI): одно имя клавиши может быть занято разными действиями в разных контекстах (`Escape` — `pause` в игре, `ui_cancel` в меню). У действия в каждом контексте свой список слотов: `0` — основное, `1` — дополнительное, дальше — добавленные; у слота есть приоритет (больше — раньше, при равном — по порядку действий в движке).
+Действия — 24 именованных действия движка (`move_forward`, `move_back`, `move_left`, `move_right`, `jump`, `sprint`, `crouch`, `interact`, `use`, `aim`, `fire`, `reload`, `inventory`, `pause`, `ui_accept`, `ui_cancel`, `ui_up`, `ui_down`, `ui_left`, `ui_right`, `ui_tab`, `ui_back_tab`, `quick_save`, `quick_load`); имя действия не чувствительно к регистру, `_` и `-`. Контексты — `gameplay` (управление в игре) и `menu` (меню и UI): одно имя клавиши может быть занято разными действиями в разных контекстах (`Escape` — `pause` в игре, `ui_cancel` в меню). У действия в каждом контексте свой список слотов: `0` — основное, `1` — дополнительное, дальше — добавленные; у слота есть приоритет (больше — раньше, при равном — по порядку действий в движке).
 
 | Функция | Аргументы | Возвращает | Примечания |
 |---|---|---|---|
@@ -50,7 +50,7 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 | `gwe.input.cancel_capture()` | — | `bool` | снять захват; `true` — захват был |
 | `gwe.input.is_capturing()` | — | `bool` | идёт ли захват сейчас |
 
-Встроенная раскладка (`gwe.input.reset()`): `gameplay` — `W`/`S`/`A`/`D` и стрелки — `move_*`, `Space` — `jump`, `ShiftLeft`/`ShiftRight` — `sprint`, `ControlLeft`/`KeyC` — `crouch`, `KeyE` — `interact` (приоритет 10) и `use` (0), `Mouse1` — `aim`, `Mouse0` — `fire`, `KeyR` — `reload`, `KeyI`/`Tab` — `inventory`, `Escape` — `pause`; `menu` — `Enter`/`NumpadEnter` — `ui_accept`, `Escape` — `ui_cancel` (10) и `pause` (0), стрелки и `W`/`S`/`A`/`D` — `ui_up`/`ui_down`/`ui_left`/`ui_right`, `Tab` — `ui_tab`, `Shift+Tab` — `ui_back_tab`.
+Встроенная раскладка (`gwe.input.reset()`): `gameplay` — `W`/`S`/`A`/`D` и стрелки — `move_*`, `Space` — `jump`, `ShiftLeft`/`ShiftRight` — `sprint`, `ControlLeft`/`KeyC` — `crouch`, `KeyE` — `interact` (приоритет 10) и `use` (0), `Mouse1` — `aim`, `Mouse0` — `fire`, `KeyR` — `reload`, `KeyI`/`Tab` — `inventory`, `Escape` — `pause`, `F5` — `quick_save`, `F9` — `quick_load` (слот `quick`, план 44D); `menu` — `Enter`/`NumpadEnter` — `ui_accept`, `Escape` — `ui_cancel` (10) и `pause` (0), стрелки и `W`/`S`/`A`/`D` — `ui_up`/`ui_down`/`ui_left`/`ui_right`, `Tab` — `ui_tab`, `Shift+Tab` — `ui_back_tab`.
 
 ### Пример: экран управления
 

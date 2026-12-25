@@ -9,13 +9,14 @@ use crate::cvars_app;
 
 use super::gameplay::{decode_hud, decode_player};
 use super::meta::{decode_lua_meta, decode_weather};
+use super::preview::decode_preview;
 use super::sections::{
     decode_world, find_section, KNOWN_SECTIONS, REQUIRED_SECTIONS,
 };
 use super::{
     LoadSummary, LoadTargets, SaveStore, SECTION_ACTOR, SECTION_DIALOGS, SECTION_EQUIPMENT,
     SECTION_HUD, SECTION_INVENTORY, SECTION_ITEMS, SECTION_LUA_META, SECTION_PLAYER,
-    SECTION_TRADE, SECTION_WEATHER, SECTION_WORLD,
+    SECTION_PREVIEW, SECTION_TRADE, SECTION_WEATHER, SECTION_WORLD,
 };
 
 fn hex16(bytes: &[u8; 16]) -> String {
@@ -155,6 +156,11 @@ pub fn load_slot(
         Some(section) => decode_hud(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?,
         None => None,
     };
+    // Optional 44D preview section: validated like every known payload but
+    // never applied (display metadata only); absent in 44A saves.
+    if let Some(section) = find_sec!(SECTION_PREVIEW) {
+        decode_preview(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?;
+    }
     let lua_meta = match find_sec!(SECTION_LUA_META) {
         Some(section) => {
             decode_lua_meta(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?

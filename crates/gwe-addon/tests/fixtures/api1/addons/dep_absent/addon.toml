@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "dep_absent"
+name = "Absent Dependency"
+version = "1.0.0"
+kind = "library"
+engine = ">=0.1"
+
+[dependencies]
+required = ["no_such_addon"]

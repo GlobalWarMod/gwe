@@ -35,11 +35,39 @@ pub fn history_path(root: &str) -> PathBuf {
     PathBuf::from(root).join(HISTORY_FILE)
 }
 
-/// Fresh shared registry with the built-in engine cvars (`register_engine_cvars`).
+/// Fresh shared registry with the built-in engine cvars (`register_engine_cvars`)
+/// plus the app-level save cvars (`save_autosave`).
 pub fn new_registry() -> SharedCVars {
     let mut registry = CVars::new();
     register_engine_cvars(&mut registry);
+    register_save_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
+}
+
+/// Registers the application save cvars: `save_autosave` (seconds, `0` =
+/// off, `0..=3600`, archived).
+pub fn register_save_cvars(registry: &mut CVars) {
+    use gwe_core::{CVarDef, CVarFlags, CVarKind};
+    registry.register(
+        CVarDef::new(
+            "save_autosave",
+            "0.0",
+            CVarKind::Float { min: 0.0, max: 3600.0 },
+            "Autosave interval in seconds (0 = off)",
+        )
+        .flags(CVarFlags::new().archive()),
+    );
+}
+
+/// Autosave interval in seconds from `save_autosave` (`0` = off, clamped to
+/// `0..=3600`, non-finite values treated as off).
+pub fn autosave_secs_from_cvars(registry: &CVars) -> f32 {
+    let secs = registry.get_f32("save_autosave").unwrap_or(0.0);
+    if secs.is_finite() {
+        secs.clamp(0.0, 3600.0)
+    } else {
+        0.0
+    }
 }
 
 /// Locks the registry (a poisoned mutex is recovered).
@@ -701,14 +729,14 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
             | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle"
-            | "--cutaway-entity"
+            | "--cutaway-entity" | "--autosave"
             | "--connect" | "--name" => {
                 let _ = take(&mut i, arg)?;
             }
             // Value-less action flags (no cvar).
             "--headless" | "--free-cam" | "--dump-bindings" | "--reset-bindings"
             | "--items-selftest" | "--report-shaders" | "--sync-shaders-force"
-            | "--force-sync-shaders" | "--help" | "-h" | "--host" => {}
+            | "--force-sync-shaders" | "--help" | "-h" | "--host" | "--save-menu" => {}
             _ => {}
         }
     }

@@ -62,23 +62,36 @@ use crate::player::PlayerSystem;
 use crate::sim_app::SimRuntime;
 use crate::ui_lua_app::LuaUiApp;
 
+mod autosave;
 mod gameplay;
 mod load;
 mod meta;
+mod preview;
 mod sections;
 #[cfg(test)]
 mod tests;
 
 use gameplay::{encode_hud, encode_player};
 use meta::{encode_lua_meta, encode_weather};
-use sections::encode_world;
 
-pub use load::load_slot;
-#[allow(unused_imports)]
-pub use meta::{format_save_list, list_saves, SaveIdentity, SaveStore};
+use sections::encode_world;
 
 /// Save container section holding the world simulation (`SimRuntime` +
 /// deterministic `WorldSim` snapshot).
+pub use autosave::{
+    autosave_if_due, autosave_interval_secs, AutosaveOutcome, AutosaveTimer, AUTOSAVE_SLOT,
+    MAX_AUTOSAVE_SECS,
+};
+pub use load::load_slot;
+#[allow(unused_imports)]
+pub use meta::{
+    console_saves, format_save_list, list_save_views, list_saves, preview_summary,
+    slot_detail_text, slot_row_label, SlotView, SaveIdentity, SaveStore,
+};
+#[allow(unused_imports)]
+pub use preview::{
+    collect_preview, decode_preview, encode_preview, preview_from_file, SavePreview,
+};
 pub const SECTION_WORLD: &str = "World/Sim";
 /// Section payload version of [`SECTION_WORLD`].
 pub const VERSION_WORLD: u32 = 1;
@@ -122,6 +135,10 @@ pub const VERSION_WEATHER: u32 = 1;
 pub const SECTION_LUA_META: &str = "LuaMeta";
 /// Section payload version of [`SECTION_LUA_META`].
 pub const VERSION_LUA_META: u32 = 1;
+/// Optional slot preview / metadata section (44D; absent in 44A saves).
+pub const SECTION_PREVIEW: &str = "Preview";
+/// Section payload version of [`SECTION_PREVIEW`].
+pub const VERSION_PREVIEW: u32 = 1;
 
 /// Cvar names captured in the `Weather/Time` section (weather, sky, clouds,
 /// water, rain, weather fx and the frozen animation clock).
@@ -380,6 +397,15 @@ pub fn build_save_file(
         );
         section.flags |= SECTION_FLAG_REQUIRED;
         put_section(&mut file, section)?;
+    }
+
+    // ---- Preview (optional, 44D) ------------------------------------------
+    {
+        let preview = collect_preview(inputs);
+        put_section(
+            &mut file,
+            Section::new(SECTION_PREVIEW, VERSION_PREVIEW, encode_preview(&preview)),
+        )?;
     }
 
     // ---- Lua --------------------------------------------------------------

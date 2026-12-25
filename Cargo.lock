@@ -1284,6 +1284,7 @@ dependencies = [
 name = "gwe-addon"
 version = "0.1.0"
 dependencies = [
+ "gwe-assets",
  "gwe-registry",
  "serde_json",
  "toml",
@@ -1701,6 +1702,7 @@ dependencies = [
 name = "gwe-tools"
 version = "0.1.0"
 dependencies = [
+ "gwe-addon",
  "gwe-assets",
  "gwe-assets-xray",
  "png",
