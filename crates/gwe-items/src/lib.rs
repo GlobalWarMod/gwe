@@ -22,6 +22,8 @@
 //!   transactional `buy` / `sell` against an [`Inventory`].
 //! * [`EquipmentDb`] / [`EquipmentState`] — outfit stats, engine slots,
 //!   equip / unequip, upgrade installation and derived [`EquipmentStats`].
+//! * [`hud`] — HUD profiles / hand slots / `hud_item_measures` / anchors and
+//!   laser (ЛЦУ) metadata with a tolerant parser of the real GW configs.
 //! * [`UpgradeCatalog`] — upgrade nodes, groups, effect stat deltas and
 //!   technician availability tables (`configs/misc/upgrade_infos/**`).
 //!
@@ -39,6 +41,7 @@ mod trade;
 mod upgrades;
 
 pub mod attachment;
+pub mod hud;
 pub mod entry_registry;
 pub use entry_registry::{item_value, weapon_value, ItemRegistries};
 

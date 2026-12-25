@@ -115,6 +115,17 @@ offhand/профили по костюмам и ЛЦУ/`dot` — заплани�
 225 (+9: 4 CPU + 5 GPU); шейдер синхронизирован в `D:\Games\GlobalWarRust` (SHA `C230EA3A…`).
 Осталось: трассировка/кость `dot`/конфиг/скрытие меша/смещение z-fight в `gwe-app`.
 
+### 4.2 HUD-профили/ЛЦУ-данные (`gwe-items`) — сделано 2026-12-26
+
+`gwe-items/src/hud/` (9 файлов ≤800 строк): `HudSlot::{Right, Left}`, 5 состояний
+`HudHandState`, `HudMeasures` (`hud_item_measures`, `ancor_N`, `_16x9`, fov), `HudProfileDef`/
+`HudRigProfile`, `HudSlotState`/`HudRigState` (2 слота, задел H2), `LaserConfig` (цвет/дальность/
+радиус/яркость/кость `dot`/`beam`/клампы), реестры на `gwe-registry` + `HudRegistries`;
+толерантный парсер реальных конфигов GW (282 файла, 294 профиля, 626 состояний рук, 49
+laser-секций, 0 warnings, ~113 мс один раз). Тесты `gwe-items` 66 (+17) и `gwe-registry` 119.
+Ограничения: нет анимаций/перезарядки/Lua/сети/сейвов; `player_hud_section_left` в GW нет;
+левый слот использует секцию правой руки. Документация — `docs/hud_items.md`.
+
 ## 5. Приёмка и замеры
 
 - `cargo test --offline --workspace` (0 failed), release-сборка, шейдеры 36/36 SHA-256
