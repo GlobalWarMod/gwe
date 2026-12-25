@@ -1,0 +1,15 @@
+schema = 1
+
+[addon]
+id = "code"
+name = "Code"
+version = "1.0.0"
+kind = "script"
+api_min = "1.0.0"
+engine = ">=1.0"
+
+[plugin]
+name = "bad name!"
+abi = 2
+required = "yes"
+entry = "1bad"

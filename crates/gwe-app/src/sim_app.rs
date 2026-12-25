@@ -131,6 +131,12 @@ impl SimRuntime {
             agents,
             hz: 60,
             combat,
+            // Plan 44A: deterministic stepping — the per-tick plan/nav counts
+            // (`plan_budget` / `nav_budget`, default 32) still bound the work,
+            // but wall-clock time budgets would make the tick outcome depend
+            // on machine load and break save/load continuation determinism.
+            plan_budget_us: 0,
+            nav_budget_us: 0,
             ..SimConfig::default()
         };
         let sim = WorldSim::new(&cfg).map_err(|e| format!("world sim: {e}"))?;
@@ -187,6 +193,19 @@ impl SimRuntime {
     /// render frame count). Drives the `sim_tick` value shown to Lua/UIs.
     pub fn ticks(&self) -> u64 {
         self.ticks
+    }
+
+    /// Windowed fixed-step accumulator residual (seconds not yet simulated) —
+    /// plan 44A save state accessor.
+    pub fn accumulator(&self) -> f64 {
+        self.acc
+    }
+
+    /// Restores the tick counter and accumulator residual from a save
+    /// (sanitised: non-finite / negative accumulator becomes `0`).
+    pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
+        self.ticks = ticks;
+        self.acc = if acc.is_finite() { acc.clamp(0.0, 0.25) } else { 0.0 };
     }
 
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`

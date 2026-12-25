@@ -1,0 +1,6 @@
+[addon]
+id = "noschema"
+name = "No Schema"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"

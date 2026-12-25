@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "saver"
+name = "Saver"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"
+
+[save]
+sections = ["Bad Name", "dup", "dup"]

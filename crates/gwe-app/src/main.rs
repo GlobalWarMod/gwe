@@ -35,6 +35,7 @@ mod cvars_app;
 mod cvars_runtime;
 mod overlays_ui;
 mod os_stats;
+mod save_app;
 mod stats_app;
 mod frame_pace;
 use std::cell::RefCell;
@@ -294,6 +295,11 @@ struct Config {
     net_demo_item: bool,
     /// `--name <string>`: player / host display name (1..=32 printable chars, default `player`).
     net_name: String,
+    /// `--save <slot>`: write the world save to `<root>/appdata/saves/<slot>.gwesave` on exit.
+    save: Option<String>,
+    /// `--load <slot>`: load `<root>/appdata/saves/<slot>.gwesave` at start-up
+    /// (after world/player/Lua init, before the first frame/tick).
+    load: Option<String>,
 }
 
 impl Default for Config {
@@ -391,6 +397,8 @@ impl Default for Config {
             net_auto_move: false,
             net_script: None,
             net_demo_item: false,
+            save: None,
+            load: None,
         }
     }
 }
@@ -517,6 +525,8 @@ fn print_help() {
     println!("  --cvar name=value    set any cvar (repeatable; CLI wins over the settings archive)");
     println!("  --console            open the in-game console at start (Backquote / F10 toggle it, Escape closes)");
     println!("  --exec <cmd; cmd>    run console commands at start (windowed and headless; a file path runs its lines)");
+    println!("  --save <slot>        write a world save to appdata/saves/<slot>.gwesave on exit (windowed/headless)");
+    println!("  --load <slot>        load appdata/saves/<slot>.gwesave at start-up (after world/player/Lua init, before the first frame)");
     println!("  --showfps <mode>     statistics overlay: off|compact|detailed|full or 0..3 (alias of r_showfps; F3 cycles)");
     println!("  --log-level <level>  log filter: error|warn|info|debug|trace (env RUST_LOG overrides)");
     println!("  --help               show this help");
@@ -1266,6 +1276,18 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.net_script = Some(value);
             }
             "--net-demo-item" => cfg.net_demo_item = true,
+            "--save" => {
+                let value = next("--save")?;
+                gwe_save::validate_slot_name(&value)
+                    .map_err(|e| format!("bad --save slot '{value}': {e}"))?;
+                cfg.save = Some(value);
+            }
+            "--load" => {
+                let value = next("--load")?;
+                gwe_save::validate_slot_name(&value)
+                    .map_err(|e| format!("bad --load slot '{value}': {e}"))?;
+                cfg.load = Some(value);
+            }
             "--connect" => {
                 let value = next("--connect")?;
                 let trimmed = value.trim();
@@ -2421,6 +2443,8 @@ fn run_headless(
     mut ui_lua: Option<ui_lua_app::LuaUiApp>,
     mut net: Option<net_app::NetSession>,
     cvars: gwe_core::SharedCVars,
+    items: Option<items_app::ItemsApp>,
+    save_store: &mut save_app::SaveStore,
 ) -> Result<(), String> {
     let mut cutaway = cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone());
     let instance = WgpuInstance::new().map_err(rerr)?;
@@ -2743,6 +2767,18 @@ fn run_headless(
         println!("{line}");
         log::info!("{line}");
     }
+    // `--save <slot>`: headless run writes the world save on clean exit.
+    if let Some(slot) = cfg.save.as_deref() {
+        let inputs = save_app::SaveInputs {
+            sim: sim.as_ref(),
+            player: player.as_ref(),
+            items: items.as_ref(),
+            ui_lua: ui_lua.as_ref(),
+            cvars: &cvars,
+        };
+        save_app::save_to_slot(save_store, slot, &inputs)
+            .map_err(|e| format!("--save {slot}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -2901,6 +2937,7 @@ fn run_windowed(
     cvars: gwe_core::SharedCVars,
     stats_summary: stats_app::SharedStatsSummary,
     net: Option<net_app::NetSession>,
+    save_store: save_app::SaveStore,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -2961,12 +2998,30 @@ fn run_windowed(
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
         audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
     ));
+    // World save store shared by the console host and the clean-exit `--save`.
+    let save_store_for_handler = Rc::new(RefCell::new(save_store));
     let mut state: Option<WindowedState> = None;
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
             let finish = |state: &mut Option<WindowedState>, wref: &WindowRef| -> Flow {
                 if let Some(st) = state.as_ref() {
+                    // `--save <slot>`: write the world save before the window /
+                    // GPU resources are dropped (clean exit).
+                    if let Some(slot) = cfg.save.as_deref() {
+                        let inputs = save_app::SaveInputs {
+                            sim: st.sim.as_ref(),
+                            player: st.player.as_ref(),
+                            items: st.items.as_ref(),
+                            ui_lua: st.ui_lua.as_ref(),
+                            cvars: &cvars_for_handler,
+                        };
+                        let mut store = save_store_for_handler.borrow_mut();
+                        if let Err(e) = save_app::save_to_slot(&mut store, slot, &inputs) {
+                            log::error!("--save {slot}: {e}");
+                            eprintln!("error: --save {slot}: {e}");
+                        }
+                    }
                     st.device.poll(true);
                     if let Err(e) = capture_screenshot(&cfg, &*st.device, &st.renderer) {
                         log::error!("screenshot failed: {e}");
@@ -3053,6 +3108,10 @@ fn run_windowed(
                             camera_override,
                             stats_summary,
                             net,
+                            sim,
+                            player,
+                            items,
+                            cull,
                             ..
                         } = st;
                         let mut host = console_host::AppConsoleHost {
@@ -3062,6 +3121,11 @@ fn run_windowed(
                             stats: stats_summary.clone(),
                             echo: false,
                             net: net.as_ref(),
+                            sim: sim.as_mut(),
+                            player: player.as_mut(),
+                            items: items.as_mut(),
+                            cull: cull.as_mut(),
+                            save_store: Some(&mut *save_store_for_handler.borrow_mut()),
                         };
                         console.handle_input(ev, &mut host)
                     };
@@ -5017,6 +5081,41 @@ fn main() {
         println!("{line}");
         log::info!("{line}");
     }
+    // ---- world saves (plan 44A): `--load` at start-up, console save/load/saves,
+    // `--save` on exit (windowed / headless) ---------------------------------
+    let level_for_save = assets.as_ref().map(|a| a.level_name.clone());
+    let mut save_store = save_app::SaveStore::new(&cfg.root, level_for_save.as_deref());
+    if let Some(slot) = cfg.load.clone() {
+        let mut targets = save_app::LoadTargets {
+            sim: sim.as_mut(),
+            player: player_state.as_mut(),
+            items: items_app.as_mut(),
+            ui_lua: ui_lua.as_mut(),
+            cull: None,
+            cvars: &cvars,
+        };
+        match save_app::load_slot(&mut save_store, &slot, &mut targets) {
+            Ok(summary) => {
+                log::info!(
+                    "--load {slot}: restored ({} bytes, sim {}, player {}, items {}, {} lua hook(s), {} lua failure(s))",
+                    summary.bytes,
+                    summary.sim_restored,
+                    summary.player_restored,
+                    summary.items_restored,
+                    summary.lua_hooks,
+                    summary.lua_failures
+                );
+                // The loaded Weather/Time cvars must reach the start-up renderer
+                // configuration (weather / sky / cloud / water settings).
+                cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+            }
+            Err(e) => {
+                eprintln!("error: --load {slot}: {e}");
+                log::error!("--load {slot}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     // ---- in-game console + statistics overlay (plan 40 §2/§4) ------------
     let mut console = console_app::ConsoleApp::new(cvars.clone())
         .with_settings_path(cvars_app::settings_path(&cfg.root))
@@ -5163,6 +5262,11 @@ fn main() {
                 stats: stats_summary.clone(),
                 echo: true,
                 net: net_session.as_ref(),
+                sim: sim.as_mut(),
+                player: player_state.as_mut(),
+                items: items_app.as_mut(),
+                cull: None,
+                save_store: Some(&mut save_store),
             };
             let line = format!("exec: {spec}");
             log::info!("{line}");
@@ -5181,9 +5285,22 @@ fn main() {
         cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     }
     let result = if exec_quit {
-        Ok(())
+        if let Some(slot) = cfg.save.as_deref() {
+            let inputs = save_app::SaveInputs {
+                sim: sim.as_ref(),
+                player: player_state.as_ref(),
+                items: items_app.as_ref(),
+                ui_lua: ui_lua.as_ref(),
+                cvars: &cvars,
+            };
+            match save_app::save_to_slot(&mut save_store, slot, &inputs) {
+                Ok(_) => Ok(()),
+                Err(e) => Err(format!("--save {slot}: {e}")),
+            }
+        } else {
+            Ok(())
+        }
     } else if cfg.headless {
-        drop(items_app);
         drop(console);
         run_headless(
             &cfg,
@@ -5196,6 +5313,8 @@ fn main() {
             ui_lua,
             net_session,
             cvars.clone(),
+            items_app,
+            &mut save_store,
         )
     } else {
         run_windowed(
@@ -5213,6 +5332,7 @@ fn main() {
             cvars.clone(),
             stats_summary,
             net_session,
+            save_store,
         )
     };
     // Clean exit: persist the cvars changed at runtime (`save` command values

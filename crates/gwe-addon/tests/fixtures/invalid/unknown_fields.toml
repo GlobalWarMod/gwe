@@ -1,0 +1,10 @@
+schema = 1
+foo = 1
+
+[addon]
+id = "unknowns"
+name = "Unknowns"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"
+colour = "red"

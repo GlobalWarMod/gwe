@@ -446,6 +446,25 @@ impl HudApp {
         self.selected
     }
 
+    /// Mutable UI state saved in a world save (plan 44A): inventory panel
+    /// open flag, selected row and scroll offset.
+    pub fn save_ui_state(&self) -> (bool, usize, f32) {
+        (self.inventory_open, self.selected, self.scroll)
+    }
+
+    /// Restores the UI state written by [`Self::save_ui_state`] (the derived
+    /// HUD values come from the shared actor / inventory / equipment handles
+    /// restored by their own sections; the next sync rebuilds the panel).
+    pub fn restore_ui_state(&mut self, open: bool, selected: usize, scroll: f32) {
+        self.inventory_open = open;
+        self.selected = selected;
+        self.scroll = if scroll.is_finite() { scroll.max(0.0) } else { 0.0 };
+        if open {
+            self.status = TEXT_SELECT_ITEM.to_owned();
+        }
+        self.mark_dirty();
+    }
+
     /// One-line report for the app summary.
     pub fn report_line(&self) -> String {
         let s = &self.stats;

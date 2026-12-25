@@ -816,6 +816,11 @@ impl NetSession {
         self.clients.iter().map(|c| c.name.clone()).collect()
     }
 
+    /// Host: peer ids of the joined clients in join order (diagnostics/benchmarks).
+    pub fn joined_peers(&self) -> Vec<PeerId> {
+        self.clients.iter().map(|client| client.peer).collect()
+    }
+
     /// Host: number of joined clients.
     pub fn joined_count(&self) -> usize {
         self.clients.len()
@@ -1103,30 +1108,18 @@ impl NetSession {
     }
 
     /// Host: broadcasts the current authoritative player list to every joined client and points
-    /// each client's interest-set viewer at its own player position.
+    /// each client's interest-set viewer at its own authoritative player position (wave 23B).
     fn host_broadcast_players(&mut self) {
         if self.closed || self.role != NetRole::Host {
             return;
         }
-        let Some(server) = self.server_players.as_ref() else {
-            return;
-        };
         if self.clients.is_empty() {
             return;
         }
-        let packet = server.packet();
-        let viewers: Vec<(PeerId, [f32; 3])> = self
-            .clients
-            .iter()
-            .filter_map(|client| {
-                server
-                    .state_of(client.peer)
-                    .map(|state| (client.peer, state.position))
-            })
-            .collect();
-        for (peer, position) in viewers {
-            self.host_rep.set_client_viewer(peer, position);
-        }
+        let Some(packet) = self.server_players.as_ref().map(|server| server.packet()) else {
+            return;
+        };
+        self.sync_client_viewers_from_players();
         let message = NetMessage::PlayerStates(packet);
         let bytes = message.encode_envelope();
         let peers: Vec<PeerId> = self.clients.iter().map(|client| client.peer).collect();
@@ -1271,6 +1264,11 @@ impl NetSession {
     /// Live UDP transport statistics (packets, bytes, retransmits, drops, RTT estimate).
     pub fn transport_stats(&self) -> TransportStats {
         self.transport.stats()
+    }
+
+    /// Wave 23B: per-peer UDP transport statistics (bytes/packets/retransmits/drops/RTT).
+    pub fn peer_stats(&self, peer: PeerId) -> Option<gwe_net_udp::PeerStats> {
+        self.transport.peer_stats(peer)
     }
 
     pub fn status_line(&self) -> String {
@@ -1969,6 +1967,10 @@ impl NetSession {
 
     /// Host: wall-clock paced replication of the simulation world (20 Hz by default). Cheap
     /// no-op between publishes, on a client and when no client is joined.
+    ///
+    /// Wave 23B: before each publish the per-client interest viewers are refreshed from the
+    /// authoritative player positions (`ServerPlayers`), so the interest set is centred on the
+    /// real player instead of the default origin.
     pub fn replicate_world_sim(&mut self, sim: &gwe_sim::sim::WorldSim) {
         if self.closed || self.role != NetRole::Host || self.host_rep.client_count() == 0 {
             return;
@@ -1976,9 +1978,39 @@ impl NetSession {
         if !self.host_rep.publish_due(Instant::now()) {
             return;
         }
+        self.sync_client_viewers_from_players();
         let mut objects = replication::objects_from_sim(sim);
         objects.extend(self.wave22c.authority.replicated_objects());
         self.replicate_tick(Tick::new(sim.tick), &objects);
+    }
+
+    /// Wave 23B: points every joined client's interest-set viewer at its authoritative player
+    /// position from [`players::ServerPlayers`] (the actual player position, not the default
+    /// origin). Clients without an authoritative player state keep their current viewer.
+    /// Returns the number of viewers updated; no-op (`0`) on a client or without players.
+    pub fn sync_client_viewers_from_players(&mut self) -> usize {
+        if self.role != NetRole::Host {
+            return 0;
+        }
+        let viewers: Vec<(PeerId, [f32; 3])> = match self.server_players.as_ref() {
+            Some(server) => self
+                .clients
+                .iter()
+                .filter_map(|client| {
+                    server
+                        .state_of(client.peer)
+                        .map(|state| (client.peer, state.position))
+                })
+                .collect(),
+            None => return 0,
+        };
+        let mut updated = 0;
+        for (peer, position) in viewers {
+            if self.host_rep.set_client_viewer(peer, position) {
+                updated += 1;
+            }
+        }
+        updated
     }
 
     /// Host: viewer position of `peer` (interest set centre).
@@ -1994,6 +2026,11 @@ impl NetSession {
     /// Host: replication counters.
     pub fn host_replication_stats(&self) -> replication::HostReplicationStats {
         self.host_rep.stats()
+    }
+
+    /// Wave 23B: per-client replication traffic/scheduling counters (`None` unknown peer).
+    pub fn host_client_traffic(&self, peer: PeerId) -> Option<replication::ClientTrafficStats> {
+        self.host_rep.client_traffic(peer)
     }
 
     /// Client: replication counters.
@@ -4370,6 +4407,113 @@ mod tests {
         );
         c1.shutdown();
         c2.shutdown();
+        host.shutdown();
+    }
+
+    #[test]
+    fn interest_viewer_follows_authoritative_player_positions() {
+        let identity = test_identity("factory");
+        let config = replication::ReplicationConfig::default().with_interest(100.0, 10.0);
+        let mut host = NetSession::host_with_replication(0, 2, "Host", identity.clone(), config)
+            .expect("host");
+        host.install_server_players(flat_session_players()).unwrap();
+        let addr = loopback_addr(&host);
+        let mut client = NetSession::client(&addr, "Walker", identity.clone()).expect("client");
+        let mut joined = false;
+        for _ in 0..3000 {
+            host.poll();
+            client.poll();
+            if host.joined_count() == 1 && client.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(joined, "client must join");
+        let peer = client.assigned_peer().unwrap();
+        // The authoritative player is at x = 500, far from the default origin [0, 0, 0].
+        host.server_players_mut()
+            .unwrap()
+            .set_peer_state(peer, floor_state(peer, [500.0, 0.0, 0.0]));
+        assert_eq!(host.sync_client_viewers_from_players(), 1);
+        assert_eq!(
+            host.host_rep.client_viewer(peer),
+            Some([500.0, 0.0, 0.0]),
+            "viewer must follow the ServerPlayers position"
+        );
+        let state_at = |x: f32| gwe_net::ObjectState {
+            position: [x, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            velocity: [0.0; 3],
+            anim_clip: 0,
+            anim_phase: 0.0,
+            hp: 100.0,
+            flags: replication::FLAG_ALIVE,
+        };
+        let objects = vec![
+            replication::ReplicatedObject {
+                key: 1,
+                kind: replication::KIND_NPC,
+                state: state_at(0.0),
+                sector: None,
+            },
+            replication::ReplicatedObject {
+                key: 2,
+                kind: replication::KIND_NPC,
+                state: state_at(500.0),
+                sector: None,
+            },
+        ];
+        host.replicate_tick(Tick::new(1), &objects);
+        let mut replicated = false;
+        for _ in 0..3000 {
+            host.poll();
+            client.poll();
+            if client.replicated_count() == 1 {
+                replicated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(replicated, "object near the player must replicate");
+        let ids: Vec<u32> = client
+            .replicated_objects()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        // key 2 at x = 500 is within 100 m of the viewer; key 1 at the origin is not.
+        assert_eq!(ids, vec![0x1_0001], "interest set must be centred on the player");
+
+        // Move the player back to the origin: the next sync + publish brings key 1 in and key 2 out.
+        host.server_players_mut()
+            .unwrap()
+            .set_peer_state(peer, floor_state(peer, [0.0, 0.0, 0.0]));
+        assert_eq!(host.sync_client_viewers_from_players(), 1);
+        assert_eq!(host.host_rep.client_viewer(peer), Some([0.0, 0.0, 0.0]));
+        for _ in 0..5 {
+            host.poll();
+            client.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.replicate_tick(Tick::new(2), &objects);
+        let mut swapped = false;
+        for _ in 0..3000 {
+            host.poll();
+            client.poll();
+            let ids: Vec<u32> = client
+                .replicated_objects()
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            if ids == vec![0x1_0000] {
+                swapped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(swapped, "interest set must follow the player back to the origin");
+        client.shutdown();
         host.shutdown();
     }
 }

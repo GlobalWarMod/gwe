@@ -1,0 +1,310 @@
+//! Real-level save/load tests (`labx8` continuation, player+items+weather
+//! roundtrip and the 1000-agent `factory` benchmark).
+
+use super::super::*;
+use super::{real_level_ready, REAL_ROOT};
+use crate::cvars_app;
+
+/// Deterministic continuation: save at tick N -> load -> K ticks must give
+/// the exact same `WorldSim` snapshot as K ticks without the save/load.
+/// Also measures the real save/load times and slot size.
+#[test]
+fn real_level_sim_save_load_continuation_is_bit_exact() {
+    const LEVEL: &str = "labx8";
+    if !real_level_ready(LEVEL) {
+        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
+        return;
+    }
+    let mut rt = SimRuntime::new(REAL_ROOT, LEVEL, 4).expect("build sim");
+    for _ in 0..12 {
+        rt.tick_once();
+    }
+    let saved_tick = rt.sim.tick;
+    let saved_snapshot = rt.sim.save_snapshot().expect("snapshot at save");
+    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let cvars = cvars_app::new_registry();
+    let slot = format!("gwe-test-cont-{}", std::process::id());
+    let report = save_to_slot(
+        &mut store,
+        &slot,
+        &SaveInputs {
+            sim: Some(&rt),
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        },
+    )
+    .expect("save sim");
+    assert_eq!(report.metadata.tick, saved_tick);
+    // Reference continuation without load.
+    for _ in 0..8 {
+        rt.tick_once();
+    }
+    let expected = rt.sim.save_snapshot().expect("expected snapshot");
+    // Fresh world loaded from the slot then the same 8 ticks.
+    let mut rt2 = SimRuntime::new(REAL_ROOT, LEVEL, 4).expect("build sim 2");
+    let mut targets = LoadTargets {
+        sim: Some(&mut rt2),
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let summary = load_slot(&mut store, &slot, &mut targets).expect("load sim");
+    assert!(summary.sim_restored);
+    assert_eq!(rt2.sim.tick, saved_tick);
+    assert_eq!(rt2.ticks(), saved_tick);
+    let loaded_snapshot = rt2.sim.save_snapshot().expect("loaded snapshot");
+    assert_eq!(
+        loaded_snapshot, saved_snapshot,
+        "the loaded world snapshot equals the snapshot taken at save time"
+    );
+    for _ in 0..8 {
+        rt2.tick_once();
+    }
+    let actual = rt2.sim.save_snapshot().expect("actual snapshot");
+    // Counters section: 40 u64 words + nav_path_len_m f64 = 328 bytes of
+    // simulation counters, then 11 f64 PhaseTimes wall-clock diagnostics,
+    // then measured_ticks + resnapped. The wall-clock timings are not
+    // simulation state; everything else must be bit-identical.
+    const COUNTERS_STATE_PREFIX: usize = 40 * 8 + 8;
+    const COUNTERS_STATE_TRAILER: usize = 2 * 8;
+    let same = (|| {
+        let Ok(pa) = gwe_world::snapshot::parse_container(&actual) else {
+            return false;
+        };
+        let Ok(pe) = gwe_world::snapshot::parse_container(&expected) else {
+            return false;
+        };
+        if pa.header.tick != pe.header.tick {
+            return false;
+        }
+        for id in 1..=8u32 {
+            match (pa.section(id), pe.section(id)) {
+                (None, None) => {}
+                (Some(a), Some(e)) => {
+                    if a.len() != e.len() {
+                        return false;
+                    }
+                    if id == 2
+                        && a.len() >= COUNTERS_STATE_PREFIX + COUNTERS_STATE_TRAILER
+                    {
+                        let len = a.len();
+                        if a[..COUNTERS_STATE_PREFIX]
+                            != e[..COUNTERS_STATE_PREFIX]
+                            || a[len - COUNTERS_STATE_TRAILER..]
+                                != e[len - COUNTERS_STATE_TRAILER..]
+                        {
+                            return false;
+                        }
+                    } else if a != e {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    })();
+    assert!(
+        same,
+        "continuation after load must match the no-save reference bit for bit \
+         (excluding PhaseTimes wall-clock diagnostics); actual {} bytes, expected {} bytes",
+        actual.len(),
+        expected.len()
+    );
+    println!(
+        "save/load measured ({} agents): slot {} bytes, encode {:.2} ms, save {:.2} ms, load {:.2} ms",
+        4, report.bytes, report.encode_ms, report.save_ms, summary.load_ms
+    );
+    let _ = store.slot_manager().delete(&slot);
+}
+
+/// Player position/velocity/look + inventory + actor + items + weather
+/// roundtrip on a real level (`--play`-style state, no world sim).
+#[test]
+fn real_level_player_items_weather_roundtrip() {
+    const LEVEL: &str = "labx8";
+    if !real_level_ready(LEVEL) {
+        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
+        return;
+    }
+    let focus = gwe_render::ViewFocus {
+        center: glam::Vec3::new(-81.4, -7.4, 85.8),
+        radius: 60.3,
+    };
+    let mut items = crate::items_app::ItemsApp::load(REAL_ROOT, Some(LEVEL), &[]);
+    let picked = items.selftest_pickup().expect("labx8 has a pickup item");
+    let mut player = crate::player::PlayerSystem::new_standalone(
+        REAL_ROOT,
+        LEVEL,
+        crate::player::PlayerConfig::from_root(REAL_ROOT),
+        focus,
+    )
+    .expect("spawn player");
+    // Move and look so position / yaw / pitch / velocity differ from spawn.
+    player.controller.look(120.0, -40.0);
+    let input = crate::player::PlayerInput {
+        forward: 1.0,
+        strafe: 0.25,
+        run: true,
+        sprint: false,
+        jump: false,
+    };
+    for _ in 0..20 {
+        player
+            .apply(&input, 1.0 / 60.0, None)
+            .expect("player step");
+    }
+    let saved_position = player.controller.player.position;
+    let saved_yaw = player.controller.player.yaw;
+    let saved_pitch = player.controller.player.pitch;
+    let saved_hp = 73.5;
+    {
+        let inv = items.shared_inventory();
+        inv.add(&picked.section, 2);
+        inv.set_money(1234);
+        let actor = items.shared_actor();
+        actor.set_hp(saved_hp);
+        actor.set_stamina(64.0);
+        actor.set_ammo(17);
+    }
+    let cvars = cvars_app::new_registry();
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        reg.set("r_weather", "weather_default_rain").unwrap();
+        reg.set("r_weather_hour", "19").unwrap();
+        reg.set("r_fixed_time", "42.5").unwrap();
+        reg.set("r_water_mode", "high").unwrap();
+    }
+    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let slot = format!("gwe-test-player-{}", std::process::id());
+    let report = save_to_slot(
+        &mut store,
+        &slot,
+        &SaveInputs {
+            sim: None,
+            player: Some(&player),
+            items: Some(&items),
+            ui_lua: None,
+            cvars: &cvars,
+        },
+    )
+    .expect("save player world");
+    assert!(report.bytes > 0);
+    // Diverge every piece of live state.
+    player.controller.look(-300.0, 80.0);
+    for _ in 0..20 {
+        player
+            .apply(&crate::player::PlayerInput::default(), 1.0 / 60.0, None)
+            .expect("step away");
+    }
+    {
+        let inv = items.shared_inventory();
+        inv.add("bread", 5);
+        inv.set_money(1);
+        let actor = items.shared_actor();
+        actor.set_hp(10.0);
+        actor.set_ammo(1);
+    }
+    {
+        let mut reg = cvars_app::lock(&cvars);
+        reg.set("r_weather", "").unwrap();
+        reg.set("r_weather_hour", "6").unwrap();
+        reg.set("r_fixed_time", "-1").unwrap();
+        reg.set("r_water_mode", "xray").unwrap();
+    }
+    let mut targets = LoadTargets {
+        sim: None,
+        player: Some(&mut player),
+        items: Some(&mut items),
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let summary = load_slot(&mut store, &slot, &mut targets).expect("load player world");
+    assert!(summary.player_restored && summary.items_restored);
+    assert_eq!(player.controller.player.position, saved_position);
+    assert_eq!(player.controller.player.yaw, saved_yaw);
+    assert_eq!(player.controller.player.pitch, saved_pitch);
+    assert_eq!(items.shared_inventory().money(), 1234);
+    assert_eq!(
+        items.shared_inventory().count("bread"),
+        0,
+        "bread added after the save is gone"
+    );
+    assert_eq!(items.shared_inventory().count(&picked.section), 3);
+    let snap = items.shared_actor().snapshot();
+    assert_eq!(snap.hp, saved_hp);
+    assert_eq!(snap.stamina, 64.0);
+    assert_eq!(snap.ammo, 17);
+    assert_eq!(items.taken(), 1);
+    assert_eq!(items.hidden_visuals(), &{
+        let mut set = std::collections::BTreeSet::new();
+        for id in picked.visual_ids.iter() {
+            set.insert(*id);
+        }
+        set
+    });
+    {
+        let reg = cvars_app::lock(&cvars);
+        assert_eq!(reg.get("r_weather"), Some("weather_default_rain"));
+        assert_eq!(reg.get_i32("r_weather_hour"), Some(19));
+        assert_eq!(reg.get_f32("r_fixed_time"), Some(42.5));
+        assert_eq!(reg.get_enum("r_water_mode"), Some("high"));
+    }
+    println!(
+        "save/load measured (player+items): slot {} bytes, encode {:.2} ms, save {:.2} ms, load {:.2} ms",
+        report.bytes, report.encode_ms, report.save_ms, summary.load_ms
+    );
+    let _ = store.slot_manager().delete(&slot);
+}
+
+/// 1000-agent factory budget measurement (run with `--ignored --nocapture`).
+#[test]
+#[ignore = "1000-agent factory save/load timing (run with --ignored --nocapture)"]
+fn real_level_factory_1000_agents_timing() {
+    const LEVEL: &str = "factory";
+    if !real_level_ready(LEVEL) {
+        eprintln!("skip: {LEVEL} level files are not present under {REAL_ROOT}");
+        return;
+    }
+    let mut rt = SimRuntime::new_with_combat(REAL_ROOT, LEVEL, 1000, true).expect("sim");
+    for _ in 0..30 {
+        rt.tick_once();
+    }
+    let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
+    let cvars = cvars_app::new_registry();
+    let slot = format!("gwe-test-1000-{}", std::process::id());
+    let report = save_to_slot(
+        &mut store,
+        &slot,
+        &SaveInputs {
+            sim: Some(&rt),
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        },
+    )
+    .expect("save 1000");
+    let mut rt2 = SimRuntime::new_with_combat(REAL_ROOT, LEVEL, 1000, true).expect("sim2");
+    let mut targets = LoadTargets {
+        sim: Some(&mut rt2),
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let summary = load_slot(&mut store, &slot, &mut targets).expect("load 1000");
+    println!(
+        "1000 agents factory: slot {} bytes, encode {:.2} ms, save total {:.2} ms, load {:.2} ms",
+        report.bytes, report.encode_ms, report.save_ms, summary.load_ms
+    );
+    assert!(report.encode_ms <= 20.0, "encode budget: {} ms", report.encode_ms);
+    assert!(summary.load_ms <= 50.0, "load budget: {} ms", summary.load_ms);
+    let _ = store.slot_manager().delete(&slot);
+}

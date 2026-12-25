@@ -1,0 +1,8 @@
+schema = 1
+
+[addon]
+id = "minimal"
+name = "Minimal"
+version = "0.1.0"
+kind = "content"
+engine = ">=0.1"

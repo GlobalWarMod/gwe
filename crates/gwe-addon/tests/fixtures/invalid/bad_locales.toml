@@ -1,0 +1,11 @@
+schema = 1
+
+[addon]
+id = "loc"
+name = "Loc"
+version = "1.0.0"
+kind = "localization"
+engine = ">=1.0"
+
+[locales]
+languages = ["rus", "bad lang!"]

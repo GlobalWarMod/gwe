@@ -42,6 +42,9 @@ members = [
     "crates/gwe-net",
     "crates/gwe-net-udp",
     "crates/gwe-save",
+    "crates/gwe-registry",
+    "crates/gwe-addon",
+    "crates/gwe-plugin-sdk",
 ]
 
 [workspace.package]

@@ -1,0 +1,13 @@
+schema = 1
+
+[addon]
+id = "caps"
+name = "Caps"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"
+
+[capabilities]
+fs_write = "yes"
+shiny = true
+native = true

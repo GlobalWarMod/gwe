@@ -1,0 +1,672 @@
+//! Typed hook points and the hook registry (plan 45 §5.3).
+//!
+//! A hook registry stores callbacks per hook point name (`on_damage_calc`,
+//! `engine:on_trade_price`, ...) and runs them around an original
+//! implementation:
+//!
+//! * `Before` — receives `&mut args`, may mutate them;
+//! * `After` — receives `&mut args` and `&mut result`, may rewrite the result;
+//! * `Around` — receives `&mut args` and a `next` continuation; may call it,
+//!   skip it or call it with modified arguments;
+//! * `Replace` — replaces the implementation; only the highest-priority
+//!   `Replace` hook is used, the others are reported as conflicts.
+//!
+//! Execution order for each kind: `priority` descending, addon `rank`
+//! descending, `seq` ascending (plan 45 §5.3). `Before` hooks run first, then
+//! the `Around` chain around the base call (`Replace` hook or the original
+//! implementation), then `After` hooks; all `After` hooks run in the same
+//! priority order and see the final result of the base call.
+//!
+//! Every callback is protected with `catch_unwind` unless the host uses an
+//! unprotected entry point; a panic is counted and treated as the safe default
+//! ("as without the hook": mutated arguments/result are restored, the original
+//! implementation runs). A hook callback never panics the engine.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use crate::error::HookError;
+use crate::ids::Owner;
+use crate::patch::Value;
+use crate::scope::ScopeHandle;
+
+/// Maximum length of a hook point name in bytes.
+pub const MAX_HOOK_POINT_LEN: usize = 128;
+
+/// Kind of a hook callback (plan 45 §5.3).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum HookKind {
+    /// Observe/mutate the arguments before the call.
+    Before,
+    /// Observe/mutate the result after the call.
+    After,
+    /// Wrap the call with a `next` continuation.
+    Around,
+    /// Replace the implementation (the highest-priority one wins).
+    Replace,
+}
+
+impl HookKind {
+    /// Name of the kind (`before`, `after`, `around`, `replace`).
+    pub fn name(&self) -> &'static str {
+        match self {
+            HookKind::Before => "before",
+            HookKind::After => "after",
+            HookKind::Around => "around",
+            HookKind::Replace => "replace",
+        }
+    }
+
+    /// Parse a hook kind name.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "before" => HookKind::Before,
+            "after" => HookKind::After,
+            "around" => HookKind::Around,
+            "replace" => HookKind::Replace,
+            _ => return None,
+        })
+    }
+}
+
+/// Outcome of a hook callback.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HookOutcome {
+    /// Keep going (continue the chain / keep the current value).
+    Continue,
+    /// Stop the chain (skip the base call for `Before`, keep the current
+    /// value for `After`/`Around`).
+    Cancel,
+    /// Use this value as the result (for `Before`: replacement arguments;
+    /// for `After`/`Around`/`Replace`: replacement result).
+    Value(Value),
+}
+
+/// `Before` callback: may mutate arguments.
+pub type BeforeFn = Arc<dyn Fn(&mut Value) -> HookOutcome + Send + Sync>;
+
+/// `After` callback: receives arguments and the mutable result.
+pub type AfterFn = Arc<dyn Fn(&mut Value, &mut Value) -> HookOutcome + Send + Sync>;
+
+/// `Around` callback: receives arguments and the `next` continuation.
+pub type AroundFn = Arc<
+    dyn Fn(&mut Value, &mut dyn FnMut(&mut Value) -> Value) -> HookOutcome + Send + Sync,
+>;
+
+/// `Replace` callback: returns the replacement result.
+pub type ReplaceFn = Arc<dyn Fn(&mut Value) -> HookOutcome + Send + Sync>;
+
+/// Type-erased hook callback; the variant must match the registered
+/// [`HookKind`].
+#[derive(Clone)]
+pub enum HookFn {
+    /// `Before` callback.
+    Before(BeforeFn),
+    /// `After` callback.
+    After(AfterFn),
+    /// `Around` callback.
+    Around(AroundFn),
+    /// `Replace` callback.
+    Replace(ReplaceFn),
+}
+
+impl HookFn {
+    /// Wrap a `Before` closure.
+    pub fn before(f: impl Fn(&mut Value) -> HookOutcome + Send + Sync + 'static) -> Self {
+        HookFn::Before(Arc::new(f))
+    }
+
+    /// Wrap an `After` closure.
+    pub fn after(
+        f: impl Fn(&mut Value, &mut Value) -> HookOutcome + Send + Sync + 'static,
+    ) -> Self {
+        HookFn::After(Arc::new(f))
+    }
+
+    /// Wrap an `Around` closure.
+    pub fn around(
+        f: impl Fn(&mut Value, &mut dyn FnMut(&mut Value) -> Value) -> HookOutcome
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        HookFn::Around(Arc::new(f))
+    }
+
+    /// Wrap a `Replace` closure.
+    pub fn replace(f: impl Fn(&mut Value) -> HookOutcome + Send + Sync + 'static) -> Self {
+        HookFn::Replace(Arc::new(f))
+    }
+
+    /// Kind of the wrapped callback.
+    pub fn kind(&self) -> HookKind {
+        match self {
+            HookFn::Before(_) => HookKind::Before,
+            HookFn::After(_) => HookKind::After,
+            HookFn::Around(_) => HookKind::Around,
+            HookFn::Replace(_) => HookKind::Replace,
+        }
+    }
+
+    fn as_before(&self) -> Option<&BeforeFn> {
+        match self {
+            HookFn::Before(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn as_after(&self) -> Option<&AfterFn> {
+        match self {
+            HookFn::After(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn as_around(&self) -> Option<&AroundFn> {
+        match self {
+            HookFn::Around(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    fn as_replace(&self) -> Option<&ReplaceFn> {
+        match self {
+            HookFn::Replace(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
+/// Handle of a registered hook; idempotent for [`HookRegistry::unregister`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct HookId(pub u64);
+
+/// Diagnostics view of one registered hook.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookInfo {
+    /// Hook handle.
+    pub id: HookId,
+    /// Hook point name.
+    pub point: String,
+    /// Callback kind.
+    pub kind: HookKind,
+    /// Priority (higher runs first).
+    pub priority: i32,
+    /// Addon load rank (higher runs first at equal priority).
+    pub rank: u16,
+    /// Registration sequence number.
+    pub seq: u64,
+    /// Owner of the hook.
+    pub owner: Owner,
+}
+
+/// Conflict between two `Replace` hooks of one point: only the winner runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookConflict {
+    /// Hook point name.
+    pub point: String,
+    /// Hook that won (highest priority).
+    pub winner: HookId,
+    /// Hook that was shadowed.
+    pub loser: HookId,
+    /// Owner of the winner.
+    pub winner_owner: Owner,
+    /// Owner of the loser.
+    pub loser_owner: Owner,
+}
+
+/// Result of running a hook point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookRun {
+    /// Value returned by the chain.
+    pub result: Value,
+    /// Number of callbacks that completed (includes `Cancel`/`Value`).
+    pub ran: usize,
+    /// Number of callbacks that panicked (isolated).
+    pub errors: usize,
+    /// True when a callback returned [`HookOutcome::Cancel`].
+    pub cancelled: bool,
+    /// True when a `Replace` hook was used as the base implementation.
+    pub used_replace: bool,
+    /// `Replace` hooks that were shadowed by the winner.
+    pub conflicts: Vec<HookConflict>,
+}
+
+#[derive(Clone)]
+struct HookEntry {
+    id: HookId,
+    point: String,
+    kind: HookKind,
+    priority: i32,
+    rank: u16,
+    seq: u64,
+    owner: Owner,
+    func: HookFn,
+}
+
+impl HookEntry {
+    fn info(&self) -> HookInfo {
+        HookInfo {
+            id: self.id,
+            point: self.point.clone(),
+            kind: self.kind,
+            priority: self.priority,
+            rank: self.rank,
+            seq: self.seq,
+            owner: self.owner.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct HookStats {
+    ran: Cell<usize>,
+    errors: Cell<usize>,
+    cancelled: Cell<bool>,
+}
+
+/// Registry of hook points shared by the engine and addons (plan 45 §5.3).
+pub struct HookRegistry {
+    points: RwLock<HashMap<String, Vec<HookEntry>>>,
+    total: AtomicUsize,
+    next_id: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl Default for HookRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HookRegistry {
+    /// Create an empty hook registry.
+    pub fn new() -> Self {
+        Self {
+            points: RwLock::new(HashMap::new()),
+            total: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Validate a hook point name: non-empty, at most [`MAX_HOOK_POINT_LEN`]
+    /// bytes, characters `[A-Za-z0-9_.:-]`.
+    pub fn validate_point(point: &str) -> Result<(), HookError> {
+        if point.is_empty() || point.len() > MAX_HOOK_POINT_LEN {
+            return Err(HookError::InvalidPoint(point.to_string()));
+        }
+        for ch in point.chars() {
+            if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-')) {
+                return Err(HookError::InvalidPoint(point.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Register a hook callback. `priority` and `rank` are descending, `seq`
+    /// is assigned from the registration id (ascending).
+    pub fn register(
+        &self,
+        point: &str,
+        kind: HookKind,
+        priority: i32,
+        owner: Owner,
+        rank: u16,
+        func: HookFn,
+    ) -> Result<HookId, HookError> {
+        Self::validate_point(point)?;
+        if func.kind() != kind {
+            return Err(HookError::KindMismatch {
+                function: func.kind().name(),
+                requested: kind.name(),
+            });
+        }
+        let id = HookId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let entry = HookEntry {
+            id,
+            point: point.to_string(),
+            kind,
+            priority,
+            rank,
+            seq: id.0,
+            owner,
+            func,
+        };
+        let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
+        points.entry(point.to_string()).or_default().push(entry);
+        self.total.fetch_add(1, Ordering::Relaxed);
+        Ok(id)
+    }
+
+    /// Build a scope handle that unregisters `id` when released.
+    pub fn hook_handle(self: &Arc<Self>, id: HookId) -> ScopeHandle {
+        let registry = Arc::clone(self);
+        ScopeHandle::new(move || {
+            registry.unregister(id);
+        })
+    }
+
+    /// Unregister a hook by handle. Idempotent: returns true only when a hook
+    /// was actually removed.
+    pub fn unregister(&self, id: HookId) -> bool {
+        let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
+        for subs in points.values_mut() {
+            let before = subs.len();
+            subs.retain(|entry| entry.id != id);
+            let removed = before - subs.len();
+            if removed > 0 {
+                self.total.fetch_sub(removed, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove every hook owned by `owner` (scope cleanup). Returns the number
+    /// of removed hooks.
+    pub fn unregister_owner(&self, owner: &Owner) -> usize {
+        let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        for subs in points.values_mut() {
+            let before = subs.len();
+            subs.retain(|entry| &entry.owner != owner);
+            removed += before - subs.len();
+        }
+        if removed > 0 {
+            self.total.fetch_sub(removed, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Total number of registered hooks.
+    pub fn hook_count(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// True when no hooks are registered (fast path for P8).
+    pub fn is_empty(&self) -> bool {
+        self.hook_count() == 0
+    }
+
+    /// Number of hook points that have at least one hook.
+    pub fn point_count(&self) -> usize {
+        let points = self.points.read().unwrap_or_else(|e| e.into_inner());
+        points.values().filter(|entries| !entries.is_empty()).count()
+    }
+
+    /// True when the point has at least one hook.
+    pub fn has_hooks(&self, point: &str) -> bool {
+        if self.total.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let points = self.points.read().unwrap_or_else(|e| e.into_inner());
+        points.get(point).map_or(false, |entries| !entries.is_empty())
+    }
+
+    /// All hook point names that have hooks, sorted.
+    pub fn point_names(&self) -> Vec<String> {
+        let points = self.points.read().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = points
+            .iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Hooks of one point in execution order (`priority` desc, `rank` desc,
+    /// `seq` asc).
+    pub fn hooks(&self, point: &str) -> Vec<HookInfo> {
+        let entries = self.sorted_entries(point);
+        entries.iter().map(|entry| entry.info()).collect()
+    }
+
+    /// Number of callbacks that panicked (isolated) across all runs.
+    pub fn error_count(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    fn sorted_entries(&self, point: &str) -> Vec<HookEntry> {
+        let points = self.points.read().unwrap_or_else(|e| e.into_inner());
+        let mut entries = points.get(point).cloned().unwrap_or_default();
+        entries.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.rank.cmp(&a.rank))
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
+        entries
+    }
+
+    /// Run the hook point around `original`. The callbacks are protected
+    /// (panics are isolated, see the module docs).
+    pub fn run(
+        &self,
+        point: &str,
+        args: &mut Value,
+        original: &mut dyn FnMut(&mut Value) -> Value,
+    ) -> HookRun {
+        if self.total.load(Ordering::Relaxed) == 0 {
+            return HookRun {
+                result: original(args),
+                ran: 0,
+                errors: 0,
+                cancelled: false,
+                used_replace: false,
+                conflicts: Vec::new(),
+            };
+        }
+        let entries = self.sorted_entries(point);
+        if entries.is_empty() {
+            return HookRun {
+                result: original(args),
+                ran: 0,
+                errors: 0,
+                cancelled: false,
+                used_replace: false,
+                conflicts: Vec::new(),
+            };
+        }
+
+        let mut before: Vec<&HookEntry> = Vec::new();
+        let mut after: Vec<&HookEntry> = Vec::new();
+        let mut around: Vec<&HookEntry> = Vec::new();
+        let mut replace: Vec<&HookEntry> = Vec::new();
+        for entry in &entries {
+            match entry.kind {
+                HookKind::Before => before.push(entry),
+                HookKind::After => after.push(entry),
+                HookKind::Around => around.push(entry),
+                HookKind::Replace => replace.push(entry),
+            }
+        }
+        let mut conflicts = Vec::new();
+        if replace.len() > 1 {
+            let winner = replace[0];
+            for loser in replace.iter().skip(1) {
+                conflicts.push(HookConflict {
+                    point: point.to_string(),
+                    winner: winner.id,
+                    loser: loser.id,
+                    winner_owner: winner.owner.clone(),
+                    loser_owner: loser.owner.clone(),
+                });
+            }
+        }
+
+        let stats = HookStats::default();
+
+        // 1. Before hooks: may mutate arguments.
+        for entry in &before {
+            let callback = match entry.func.as_before() {
+                Some(callback) => callback,
+                None => continue,
+            };
+            let snapshot = args.clone();
+            let outcome = catch_unwind(AssertUnwindSafe(|| callback(args)));
+            match outcome {
+                Ok(HookOutcome::Continue) => {
+                    stats.ran.set(stats.ran.get() + 1);
+                }
+                Ok(HookOutcome::Value(value)) => {
+                    *args = value;
+                    stats.ran.set(stats.ran.get() + 1);
+                }
+                Ok(HookOutcome::Cancel) => {
+                    stats.ran.set(stats.ran.get() + 1);
+                    stats.cancelled.set(true);
+                    break;
+                }
+                Err(_) => {
+                    stats.errors.set(stats.errors.get() + 1);
+                    self.errors.fetch_add(1, Ordering::Relaxed);
+                    *args = snapshot;
+                }
+            }
+        }
+
+        let mut result = Value::Null;
+        if !stats.cancelled.get() {
+            // 2. Base call: replace hook (if any) else the original function,
+            // wrapped by the Around chain.
+            let error_counter = &self.errors;
+            let mut base = |call_args: &mut Value| -> Value {
+                if let Some(rep) = replace.first() {
+                    let callback = match rep.func.as_replace() {
+                        Some(callback) => callback,
+                        None => return original(call_args),
+                    };
+                    let snapshot = call_args.clone();
+                    match catch_unwind(AssertUnwindSafe(|| callback(call_args))) {
+                        Ok(HookOutcome::Value(value)) => {
+                            stats.ran.set(stats.ran.get() + 1);
+                            return value;
+                        },
+                        Ok(HookOutcome::Continue) => {
+                            stats.ran.set(stats.ran.get() + 1);
+                            return original(call_args);
+                        },
+                        Ok(HookOutcome::Cancel) => {
+                            stats.ran.set(stats.ran.get() + 1);
+                            return Value::Null;
+                        },
+                        Err(_) => {
+                            stats.errors.set(stats.errors.get() + 1);
+                            error_counter.fetch_add(1, Ordering::Relaxed);
+                            *call_args = snapshot;
+                            return original(call_args);
+                        }
+                    }
+                }
+                original(call_args)
+            };
+            if around.is_empty() {
+                result = base(args);
+            } else {
+                result = run_around_chain(&around, 0, args, &mut base, &stats, &self.errors);
+            }
+
+        }
+
+        // 3. After hooks: may rewrite the result.
+        if !stats.cancelled.get() {
+            for entry in &after {
+                let callback = match entry.func.as_after() {
+                    Some(callback) => callback,
+                    None => continue,
+                };
+                let snapshot = result.clone();
+                let outcome = catch_unwind(AssertUnwindSafe(|| callback(args, &mut result)));
+                match outcome {
+                    Ok(HookOutcome::Continue) => {
+                        stats.ran.set(stats.ran.get() + 1);
+                    }
+                    Ok(HookOutcome::Value(value)) => {
+                        result = value;
+                        stats.ran.set(stats.ran.get() + 1);
+                    }
+                    Ok(HookOutcome::Cancel) => {
+                        stats.ran.set(stats.ran.get() + 1);
+                        stats.cancelled.set(true);
+                        break;
+                    }
+                    Err(_) => {
+                        stats.errors.set(stats.errors.get() + 1);
+                        self.errors.fetch_add(1, Ordering::Relaxed);
+                        result = snapshot;
+                    }
+                }
+            }
+        }
+
+        HookRun {
+            result,
+            ran: stats.ran.get(),
+            errors: stats.errors.get(),
+            cancelled: stats.cancelled.get(),
+            used_replace: !replace.is_empty(),
+            conflicts,
+        }
+    }
+}
+
+fn run_around_chain(
+    chain: &[&HookEntry],
+    pos: usize,
+    args: &mut Value,
+    base: &mut dyn FnMut(&mut Value) -> Value,
+    stats: &HookStats,
+    error_counter: &AtomicU64,
+) -> Value {
+    if pos >= chain.len() {
+        return base(args);
+    }
+    let entry = chain[pos];
+    let callback = match entry.func.as_around() {
+        Some(callback) => callback,
+        None => return run_around_chain(chain, pos + 1, args, base, stats, error_counter),
+    };
+    let snapshot = args.clone();
+    let mut next_result: Option<Value> = None;
+    let mut next_called = false;
+    let outcome = {
+        let mut next = |a: &mut Value| -> Value {
+            next_called = true;
+            let value = run_around_chain(chain, pos + 1, a, base, stats, error_counter);
+            next_result = Some(value.clone());
+            value
+        };
+        catch_unwind(AssertUnwindSafe(|| callback(args, &mut next)))
+    };
+    let outcome = match outcome {
+        Ok(outcome) => {
+            stats.ran.set(stats.ran.get() + 1);
+            outcome
+        },
+        Err(_) => {
+            stats.errors.set(stats.errors.get() + 1);
+            error_counter.fetch_add(1, Ordering::Relaxed);
+            *args = snapshot;
+            return run_around_chain(chain, pos + 1, args, base, stats, error_counter);
+        }
+    };
+    match outcome {
+        HookOutcome::Value(value) => value,
+        HookOutcome::Cancel => {
+            stats.cancelled.set(true);
+            next_result.unwrap_or(Value::Null)
+        }
+        HookOutcome::Continue => {
+            if next_called {
+                next_result.unwrap_or(Value::Null)
+            } else {
+                run_around_chain(chain, pos + 1, args, base, stats, error_counter)
+            }
+        }
+    }
+}

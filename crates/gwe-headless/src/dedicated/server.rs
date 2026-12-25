@@ -1,0 +1,490 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gwe_lua_api::SharedNet;
+use gwe_net_session::net_app::{self, replication, NetConfig, NetRole, NetSession};
+use gwe_net_session::player::PlayerConfig;
+use gwe_net_session::water_field::WaterField;
+use gwe_sim::sim::{SimConfig, WorldSim};
+
+use super::config::*;
+use super::items::*;
+use super::summary::*;
+
+/// The dedicated server: authoritative [`WorldSim`] + host [`NetSession`] stepped at 60 Hz.
+pub struct DedicatedServer {
+    settings: ServerSettings,
+    root: String,
+    level: String,
+    sim: WorldSim,
+    session: NetSession,
+    lua_net: Option<SharedNet>,
+    frames: u64,
+    ticks: u64,
+    save: Option<String>,
+    /// `--net-demo-item`: adds the demo item near the first joined client's spawn.
+    demo_item_pending: bool,
+    started: Instant,
+    // ---- timing samples ----
+    tick_ms: Vec<f64>,
+    poll_us: Vec<f64>,
+    tick_sum_ms: f64,
+    tick_max_ms: f64,
+    poll_sum_us: f64,
+    // ---- accumulated Lua bridge counters ----
+    lua_rpcs: u64,
+    lua_events: u64,
+    // ---- finish state ----
+    finished: Option<DedicatedSummary>,
+}
+
+fn emit(line: &str) {
+    println!("{line}");
+    log::info!("{line}");
+}
+
+/// Sample cap for the p95 tick/poll windows (unbounded runs keep the first 60k samples
+/// ≈ 16 minutes at 60 Hz and the running average / max for the rest).
+const SAMPLE_CAP: usize = 60_000;
+
+impl DedicatedServer {
+    /// Resolves settings, builds the world and starts the host session (binds the UDP
+    /// socket and logs `net: listening ...`). No renderer / GPU object is created.
+    pub fn start(options: &DedicatedOptions) -> Result<Self, String> {
+        let started = Instant::now();
+        let loaded = load_settings(&options.root, &options.cli)?;
+        for warning in &loaded.warnings {
+            log::warn!("dedicated: {warning}");
+            println!("dedicated: warning: {warning}");
+        }
+        match loaded.config_path.as_deref() {
+            Some(path) => emit(&format!("dedicated: config '{path}' loaded")),
+            None => emit(&format!(
+                "dedicated: no config at '{}' (built-in defaults)",
+                Path::new(&options.root).join(DEFAULT_CONFIG_PATH).display()
+            )),
+        }
+        let settings = loaded.settings;
+        let level = settings.level.clone();
+        let root = options.root.clone();
+        emit(&format!(
+            "dedicated: name='{}' port={} max_clients={} level='{}' root='{}' tick={} Hz | interest {:.0} m / hysteresis {:.0} m | snapshot {} Hz | budget {} KiB/s | near {:.2} | far 1/{} idle 1/{} | frames {} | demo_item {}",
+            settings.name,
+            settings.port,
+            settings.max_clients,
+            level,
+            root,
+            settings.tick_rate,
+            settings.interest_radius,
+            settings.interest_hysteresis,
+            settings.snapshot_hz,
+            if settings.send_budget_kbps <= 0.0 {
+                "unlimited".to_owned()
+            } else {
+                format!("{:.0}", settings.send_budget_kbps)
+            },
+            settings.near_fraction,
+            settings.far_rate_divisor,
+            settings.idle_rate_divisor,
+            if options.frames == 0 { "until Ctrl+C".to_owned() } else { options.frames.to_string() },
+            options.demo_item
+        ));
+        // ---- simulation world ----
+        let sim_cfg = SimConfig {
+            root: root.clone(),
+            level: level.clone(),
+            agents: options.sim.agents,
+            hz: settings.tick_rate,
+            plan_budget: options.sim.plan_budget,
+            plan_budget_us: options.sim.plan_budget_us,
+            nav_budget: options.sim.nav_budget,
+            nav_budget_us: options.sim.nav_budget_us,
+            no_nav: options.sim.no_nav,
+            alife: options.sim.alife,
+            alife_squads: options.sim.alife_squads,
+            alife_rate: options.sim.alife_rate,
+            lua_module: options.sim.lua_module.clone(),
+            lua_events: options.sim.lua_events,
+            lua_tick_interval: options.sim.lua_tick_interval,
+            lua_root: None,
+            nav_floor_tolerance: options.sim.nav_floor,
+            nav_forbid_steep: options.sim.nav_forbid_steep,
+            nav_steep_max_angle_deg: options.sim.nav_angle_steep,
+            nav_pick_cheap: options.sim.nav_pick_cheap,
+            combat: options.sim.combat,
+            combat_range: options.sim.combat_range,
+            combat_damage: options.sim.combat_damage,
+            heal_threshold: options.sim.heal_threshold,
+        };
+        let mut sim = WorldSim::new(&sim_cfg).map_err(|e| format!("world init: {e}"))?;
+        emit(&format!(
+            "dedicated: world ready level='{}' agents={} alife={} lua={} combat={} | load {:.1} ms",
+            level,
+            sim.agent_count(),
+            sim.alife().is_some(),
+            sim.lua().map(|lua| lua.module.as_str()).unwrap_or("off"),
+            sim.combat_enabled(),
+            started.elapsed().as_secs_f64() * 1e3
+        ));
+        for _ in 0..options.sim.warmup {
+            sim.tick();
+        }
+        // ---- optional snapshot load (world state only, see module docs) ----
+        if let Some(path) = options.load.as_deref() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("cannot read snapshot '{path}': {e}"))?;
+            sim.load_snapshot(&bytes)
+                .map_err(|e| format!("snapshot '{path}': {e}"))?;
+            emit(&format!(
+                "dedicated: snapshot loaded path='{path}' bytes={} tick={} agents={}",
+                bytes.len(),
+                sim.tick,
+                sim.agent_count()
+            ));
+        }
+        // ---- level identity for the handshake (same files as `gwe --host`) ----
+        let identity = net_app::level_identity(&root, &level)
+            .map_err(|e| format!("level identity: {e}"))?;
+        // ---- host session with the shared replication config ----
+        let rep_config = replication::ReplicationConfig::default()
+            .with_snapshot_hz(settings.snapshot_hz)
+            .with_interest(settings.interest_radius, settings.interest_hysteresis)
+            .with_send_budget_kbps(settings.send_budget_kbps)
+            .with_near_fraction(settings.near_fraction)
+            .with_rate_divisors(settings.far_rate_divisor, settings.idle_rate_divisor);
+        let mut session = NetSession::start_with_replication(
+            NetConfig {
+                role: NetRole::Host,
+                connect: None,
+                port: settings.port,
+                max_clients: settings.max_clients,
+                name: settings.name.clone(),
+                identity,
+            },
+            rep_config,
+        )
+        .map_err(|e| format!("host session: {e}"))?;
+        // ---- authoritative player layer (22B) ----
+        let player_cfg = PlayerConfig::from_root(&root);
+        let focus = level_focus(&root, &level);
+        session
+            .configure_players(&root, &level, player_cfg, focus, WaterField::default())
+            .map_err(|e| format!("player layer: {e}"))?;
+        emit(&format!(
+            "dedicated: player layer enabled (tick {} Hz, state {} Hz, spawn [{:.2}, {:.2}, {:.2}])",
+            net_app::PLAYER_TICK_HZ,
+            net_app::PLAYER_STATE_HZ,
+            focus.center.x,
+            focus.center.y - player_cfg.capsule_center_offset(),
+            focus.center.z
+        ));
+        // ---- authoritative items (22C): level.spawn items, no static visuals ----
+        let (world_items, item_warning) = load_level_items(&root, &level);
+        let item_count = world_items.len();
+        let items = DedicatedItems { world: world_items };
+        session.configure_items(&items);
+        if let Some(warning) = item_warning {
+            emit(&format!("dedicated: items: level.spawn unavailable ({warning})"));
+        }
+        emit(&format!(
+            "dedicated: items {item_count} world item(s) replicated as kind {}",
+            replication::KIND_ITEM
+        ));
+        let demo_item_pending = options.demo_item;
+        // ---- Lua network bridge (`gwe.net.*`) when the world sim runs a Lua module ----
+        let lua_net = sim.lua().map(|lua| {
+            let shared = lua.api.net().clone();
+            session.install_net_shared(shared.clone());
+            shared
+        });
+        if lua_net.is_some() {
+            emit("dedicated: Lua gwe.net bridge installed");
+        }
+        emit(&format!(
+            "dedicated: protocol v{} | ready for {} client(s)",
+            gwe_net::PROTOCOL_VERSION,
+            settings.max_clients
+        ));
+        Ok(Self {
+            settings,
+            root,
+            level,
+            sim,
+            session,
+            lua_net,
+            frames: options.frames,
+            ticks: 0,
+            save: options.save.clone(),
+            demo_item_pending,
+            started,
+            tick_ms: Vec::new(),
+            poll_us: Vec::new(),
+            tick_sum_ms: 0.0,
+            tick_max_ms: 0.0,
+            poll_sum_us: 0.0,
+            lua_rpcs: 0,
+            lua_events: 0,
+            finished: None,
+        })
+    }
+
+    /// Resolved `[server]` settings.
+    pub fn settings(&self) -> &ServerSettings {
+        &self.settings
+    }
+
+    /// Asset root.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Level name.
+    pub fn level(&self) -> &str {
+        &self.level
+    }
+
+    /// Bound UDP address (as reported by the transport; `0.0.0.0:<port>`).
+    pub fn local_addr(&self) -> Option<String> {
+        self.session.local_addr()
+    }
+
+    /// Address a local client connects to (`127.0.0.1:<port>` for the wildcard bind).
+    pub fn connect_addr(&self) -> Option<String> {
+        self.session
+            .local_addr()
+            .map(|addr| addr.replace("0.0.0.0", "127.0.0.1"))
+    }
+
+    /// The simulated world.
+    pub fn sim(&self) -> &WorldSim {
+        &self.sim
+    }
+
+    /// The shared host session.
+    pub fn session(&self) -> &NetSession {
+        &self.session
+    }
+
+    /// Mutable access to the shared host session (host-side tests/diagnostics: e.g.
+    /// `ServerPlayers::set_peer_state` to place a client for a scripted shot).
+    pub fn session_mut(&mut self) -> &mut NetSession {
+        &mut self.session
+    }
+
+    /// Lua network bridge handle when a Lua module is loaded.
+    pub fn lua_net(&self) -> Option<&SharedNet> {
+        self.lua_net.as_ref()
+    }
+
+    /// Server ticks executed so far.
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// Places the `--net-demo-item` `medkit` next to the first joined client's authoritative
+    /// spawn (the server player spawn is resolved by `find_spawn_center` from the level
+    /// geometry, so it is only known once a peer joined); no-op without pending flag/clients.
+    fn place_pending_demo_item(&mut self) {
+        if !self.demo_item_pending {
+            return;
+        }
+        let position = match self.session.server_players() {
+            Some(server) => server
+                .player_states()
+                .into_iter()
+                .find(|state| state.peer != gwe_net::PeerId::SERVER)
+                .map(|state| {
+                    [
+                        state.position[0] + 1.0,
+                        state.position[1],
+                        state.position[2],
+                    ]
+                }),
+            None => None,
+        };
+        let Some(position) = position else {
+            return;
+        };
+        self.demo_item_pending = false;
+        if let Some(key) = self.session.add_demo_item("medkit", position) {
+            log::info!("dedicated: demo item key {key} at [{:.2}, {:.2}, {:.2}]", position[0], position[1], position[2]);
+        }
+    }
+
+    /// One fixed 60 Hz server tick: poll the socket (handshake/ping/input/player pump),
+    /// apply queued intents against the world, pump the Lua network bridge, step `WorldSim`
+    /// and publish replication snapshots. Mirrors the application headless loop order.
+    pub fn tick_once(&mut self) {
+        let tick_started = Instant::now();
+        let poll_started = Instant::now();
+        self.session.poll();
+        if let Some(fatal) = self.session.take_fatal() {
+            // Host sessions never fail fatally on their own; keep serving and log it.
+            log::error!("dedicated: session fatal: {fatal}");
+        }
+        let poll_s = poll_started.elapsed().as_secs_f64() * 1e6;
+        self.place_pending_demo_item();
+        let _ = self.session.service_world(Some(&mut self.sim));
+        if let Some(shared) = self.lua_net.as_ref() {
+            // Drain queued outgoing RPCs and publish session state to Lua (`poll` also
+            // calls `sync_net_shared`; this is a cheap idempotent sync for the first tick).
+            let _ = shared;
+        }
+        if let Some(lua) = self.sim.lua() {
+            let report = lua.api.pump_net();
+            self.lua_rpcs += report.rpcs as u64;
+            self.lua_events += report.events as u64;
+        }
+        self.sim.tick();
+        self.session.replicate_world_sim(&self.sim);
+        let tick_ms = tick_started.elapsed().as_secs_f64() * 1e3;
+        self.ticks += 1;
+        self.tick_sum_ms += tick_ms;
+        if tick_ms > self.tick_max_ms {
+            self.tick_max_ms = tick_ms;
+        }
+        if self.tick_ms.len() < SAMPLE_CAP {
+            self.tick_ms.push(tick_ms);
+        }
+        self.poll_sum_us += poll_s;
+        if self.poll_us.len() < SAMPLE_CAP {
+            self.poll_us.push(poll_s);
+        }
+    }
+
+    /// Runs the server at the fixed 60 Hz wall-clock pace until `stop` is set or the
+    /// `--frames` limit is reached, then shuts down cleanly (disconnects clients, saves the
+    /// snapshot when `--save` was given, logs `dedicated: summary`) and returns the summary.
+    pub fn run_paced(&mut self, stop: &AtomicBool) -> DedicatedSummary {
+        let frame = Duration::from_secs_f64(1.0 / f64::from(self.settings.tick_rate.max(1)));
+        let mut next = Instant::now();
+        while !stop.load(Ordering::Relaxed) && (self.frames == 0 || self.ticks < self.frames) {
+            let now = Instant::now();
+            if now < next {
+                std::thread::sleep(next - now);
+            }
+            self.tick_once();
+            next += frame;
+            let after = Instant::now();
+            if next < after {
+                // Fell behind (hitch/start): drop the lost ticks instead of bursting.
+                next = after;
+            }
+        }
+        self.finish()
+    }
+
+    /// Clean shutdown: stops the session (sends `Disconnect` to joined clients, logs the
+    /// final status and `net: listening stopped`), writes the `--save` snapshot and logs the
+    /// `dedicated: summary`. Idempotent.
+    pub fn finish(&mut self) -> DedicatedSummary {
+        if let Some(summary) = &self.finished {
+            return summary.clone();
+        }
+        if let Some(lua) = self.sim.lua() {
+            let report = lua.api.pump_net();
+            self.lua_rpcs += report.rpcs as u64;
+            self.lua_events += report.events as u64;
+        }
+        let clients_at_shutdown = self.session.joined_count();
+        // Save the world snapshot after the session is shut down (no tick runs in between).
+        self.session.shutdown();
+        let mut snapshot_saved = None;
+        if let Some(path) = self.save.as_deref() {
+            match self
+                .sim
+                .save_snapshot()
+                .and_then(|bytes| {
+                    std::fs::write(path, &bytes)
+                        .map(|_| bytes.len())
+                        .map_err(|e| format!("cannot write snapshot '{path}': {e}"))
+                }) {
+                Ok(len) => {
+                    emit(&format!(
+                        "dedicated: snapshot saved path='{path}' bytes={len} ({:.2} MB) tick={} agents={}",
+                        len as f64 / (1024.0 * 1024.0),
+                        self.sim.tick,
+                        self.sim.agent_count()
+                    ));
+                    snapshot_saved = Some((path.to_owned(), len));
+                }
+                Err(error) => {
+                    log::error!("dedicated: {error}");
+                    println!("dedicated: error: {error}");
+                }
+            }
+        }
+        let summary = self.build_summary(clients_at_shutdown, snapshot_saved);
+        emit(&format_summary(&summary, &self.settings));
+        self.finished = Some(summary.clone());
+        summary
+    }
+
+    fn build_summary(
+        &self,
+        clients_at_shutdown: usize,
+        snapshot_saved: Option<(String, usize)>,
+    ) -> DedicatedSummary {
+        let transport = self.session.transport_stats();
+        let (joins, leaves, rejects) = self.session.host_session_counts();
+        let intents = self.session.intent_stats();
+        let (events_sent, event_packets) = self.session.host_game_event_stats();
+        let repl = self.session.host_replication_stats();
+        let player_stats = self.session.server_player_stats();
+        let ticks = self.ticks.max(1);
+        let mut sorted_ticks = self.tick_ms.clone();
+        sorted_ticks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut sorted_polls = self.poll_us.clone();
+        sorted_polls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        DedicatedSummary {
+            ticks: self.ticks,
+            sim_tick: self.sim.tick,
+            agents: self.sim.agent_count(),
+            joins,
+            leaves,
+            rejects,
+            clients: clients_at_shutdown,
+            intents_received: intents.received,
+            intents_accepted: intents.accepted,
+            intents_rejected: intents.rejected,
+            intents_by_kind: [
+                intents.fire,
+                intents.reload,
+                intents.interact,
+                intents.use_item,
+                intents.pickup,
+            ],
+            damage: intents.damage,
+            kills: intents.kills,
+            events_sent,
+            event_packets,
+            snapshots_sent: repl.snapshots_sent,
+            full_snapshots: repl.full_snapshots_sent,
+            replication_spawns: repl.spawns_sent,
+            replication_despawns: repl.despawns_sent,
+            replication_dropped: repl.dropped_records,
+            replication_coalesced: repl.coalesced,
+            replication_rate_skipped: repl.rate_skipped,
+            replication_epsilon_skipped: repl.epsilon_skipped,
+            player_ticks: player_stats.map(|s| s.ticks).unwrap_or(0),
+            player_avg_tick_us: player_stats.map(|s| s.avg_tick_us()).unwrap_or(0.0),
+            lua_rpcs: self.lua_rpcs,
+            lua_events: self.lua_events,
+            tick_avg_ms: self.tick_sum_ms / ticks as f64,
+            tick_p95_ms: percentile(&sorted_ticks, 0.95),
+            tick_max_ms: self.tick_max_ms,
+            poll_avg_us: self.poll_sum_us / ticks as f64,
+            poll_p95_us: percentile(&sorted_polls, 0.95),
+            packets_tx: transport.packets_sent,
+            packets_rx: transport.packets_recv,
+            bytes_tx: transport.bytes_sent,
+            bytes_rx: transport.bytes_recv,
+            retransmits: transport.retransmits,
+            drops: transport.dropped,
+            rtt_ms: transport.rtt_ms_estimate,
+            elapsed_s: self.started.elapsed().as_secs_f64(),
+            snapshot_saved,
+        }
+    }
+}

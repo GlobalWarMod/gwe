@@ -1,0 +1,13 @@
+schema = 1
+
+[addon]
+id = "code"
+name = "Code"
+version = "1.0.0"
+kind = "script"
+api_min = "1.0.0"
+engine = ">=1.0"
+
+[lua]
+entry = "other_main"
+modules = ["Bad-Module"]

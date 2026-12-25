@@ -1,0 +1,13 @@
+[package]
+name = "gwe-addon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE addon package model (plan 45 API-0): AddonId, addon.toml manifest schema 1 parser/validator with structured diagnostics"
+
+[dependencies]
+gwe-registry = { path = "../gwe-registry" }
+toml = "1"
+
+[dev-dependencies]
+serde_json = "1"

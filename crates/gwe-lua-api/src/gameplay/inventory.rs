@@ -147,7 +147,59 @@ impl SharedInventory {
         self.bump();
         balance
     }
+
+    /// Writes the live inventory (stacks in insertion order + wallet) to a
+    /// save section payload (plan 44A; `gwe_save::Writer`, little-endian).
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        let inv = self.lock();
+        let entries = inv.entries();
+        w.u32(entries.len().min(u32::MAX as usize) as u32);
+        for entry in entries {
+            w.str(&entry.section);
+            w.u32(entry.count);
+        }
+        w.i64(inv.money());
+    }
+
+    /// Restores the live inventory from a save section payload written by
+    /// [`Self::encode_state`]. All values are validated and built into a new
+    /// `Inventory` before the live state is replaced, so a decode error leaves
+    /// the current inventory untouched.
+    pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let count = r.u32().map_err(|e| format!("inventory: {e}"))? as usize;
+        if count > MAX_SAVE_ENTRIES {
+            return Err(format!(
+                "inventory: {count} stacks exceed the limit of {MAX_SAVE_ENTRIES}"
+            ));
+        }
+        let mut entries: Vec<(String, u32)> = Vec::with_capacity(count.min(1024));
+        for index in 0..count {
+            let section = r
+                .str_limited(MAX_SECTION_BYTES, "inventory stack section")
+                .map_err(|e| format!("inventory: stack {index}: {e}"))?
+                .to_owned();
+            if section.is_empty() {
+                return Err(format!("inventory: stack {index} has an empty section"));
+            }
+            let n = r.u32().map_err(|e| format!("inventory: stack {index}: {e}"))?;
+            entries.push((section, n));
+        }
+        let money = r.i64().map_err(|e| format!("inventory: money: {e}"))?;
+        let mut next = gwe_items::Inventory::new();
+        for (section, n) in entries {
+            next.add(&section, n);
+        }
+        next.set_money(money);
+        *self.lock() = next;
+        self.bump();
+        Ok(())
+    }
 }
+
+/// Maximum item stacks in a save payload (bounds check before allocating).
+const MAX_SAVE_ENTRIES: usize = 65_536;
+/// Maximum byte length of an item section string in a save payload.
+const MAX_SECTION_BYTES: usize = 256;
 
 fn wrap<F>(host: &Arc<dyn ScriptHost>, name: &str, f: F) -> Result<(), LuaApiError>
 where

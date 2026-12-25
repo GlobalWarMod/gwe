@@ -21,6 +21,11 @@
 //!   mode, rays, alpha, radius, recast, budgets, all-npcs).
 //! * `net` — network session status (`NetSession::status_line`: role, peers,
 //!   RTT, packets/s, drops); without `--host` / `--connect` it reports no session.
+//! * `save <slot>`, `load <slot>`, `saves` — world saves (plan 44A):
+//!   `save <slot>` writes `<root>/appdata/saves/<slot>.gwesave` (the bare
+//!   `save` built-in still writes the cvar archive), `load <slot>` validates
+//!   and applies a slot to the live world/player/items/Lua state, `saves`
+//!   lists the slots with metadata or parse errors.
 //! * `log` — every console output line is written to the engine log
 //!   (target `gwe_console`); with `echo` set (start-up `--exec`) it is also
 //!   printed to stdout.
@@ -33,6 +38,7 @@ use gwe_ui::ConsoleLineKind;
 use super::console_app::{ConsoleApp, ConsoleHost};
 use super::cvars_app;
 use super::net_app::NetSession;
+use super::save_app;
 use super::stats_app::{self, SharedStatsSummary};
 use super::ui_lua_app::LuaUiApp;
 
@@ -50,6 +56,16 @@ pub struct AppConsoleHost<'a> {
     pub echo: bool,
     /// Network session (`net` command); `None` without `--host` / `--connect`.
     pub net: Option<&'a NetSession>,
+    /// World simulation (`save` / `load`).
+    pub sim: Option<&'a mut crate::sim_app::SimRuntime>,
+    /// First-person player (`save` / `load`).
+    pub player: Option<&'a mut crate::player::PlayerSystem>,
+    /// Items app (`save` / `load`).
+    pub items: Option<&'a mut crate::items_app::ItemsApp>,
+    /// Per-view culler (`load` refreshes the hidden pickup visuals).
+    pub cull: Option<&'a mut crate::cull::CullContext>,
+    /// Save store (`save` / `load` / `saves`); `None` = saves unavailable.
+    pub save_store: Option<&'a mut save_app::SaveStore>,
 }
 
 impl AppConsoleHost<'_> {
@@ -126,6 +142,76 @@ impl AppConsoleHost<'_> {
             Some(session) => Ok(session.status_line()),
             None => Ok("net: no session (start with --host or --connect)".to_owned()),
         }
+    }
+
+    fn external_save(&mut self, args: &[String]) -> Result<String, String> {
+        if args.len() > 1 {
+            return Err("usage: save [slot]".to_owned());
+        }
+        let slot = args.first().map(String::as_str);
+        let Self {
+            sim,
+            player,
+            items,
+            lua,
+            save_store,
+            cvars,
+            ..
+        } = self;
+        let Some(store) = save_store.as_deref_mut() else {
+            return Err("save: no save store configured for this session".to_owned());
+        };
+        save_app::console_save(
+            store,
+            slot,
+            sim.as_deref(),
+            player.as_deref(),
+            items.as_deref(),
+            lua.as_deref(),
+            cvars,
+        )
+    }
+
+    fn external_load(&mut self, args: &[String]) -> Result<String, String> {
+        let Some(slot) = args.first() else {
+            return Err("usage: load <slot>".to_owned());
+        };
+        if args.len() > 1 {
+            return Err("usage: load <slot>".to_owned());
+        }
+        let Self {
+            sim,
+            player,
+            items,
+            lua,
+            cull,
+            save_store,
+            cvars,
+            ..
+        } = self;
+        let Some(store) = save_store.as_deref_mut() else {
+            return Err("load: no save store configured for this session".to_owned());
+        };
+        save_app::console_load(
+            store,
+            slot,
+            sim.as_deref_mut(),
+            player.as_deref_mut(),
+            items.as_deref_mut(),
+            lua.as_deref_mut(),
+            cull.as_deref_mut(),
+            cvars,
+        )
+    }
+
+    fn external_saves(&mut self, args: &[String]) -> Result<String, String> {
+        if !args.is_empty() {
+            return Err("usage: saves".to_owned());
+        }
+        let Some(store) = self.save_store.as_deref() else {
+            return Err("saves: no save store configured for this session".to_owned());
+        };
+        save_app::format_save_list(store)
     }
 
     fn external_weather(&mut self, args: &[String]) -> Result<String, String> {
@@ -344,6 +430,9 @@ impl ConsoleHost for AppConsoleHost<'_> {
             "clouds" => self.external_clouds(args),
             "water" => self.external_water(args),
             "net" => self.external_net(args),
+            "save" => self.external_save(args),
+            "load" => self.external_load(args),
+            "saves" => self.external_saves(args),
             "cutaway" => self.external_cutaway(args),
             other => Err(format!("unknown command `{other}`")),
         })
@@ -406,6 +495,11 @@ mod tests {
             stats: stats.clone(),
             echo: false,
             net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -524,6 +618,11 @@ mod tests {
             stats,
             echo: false,
             net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
         };
         // Inline: `cmd; cmd` with a quoted argument and `//` comment.
         let quit = run_exec(
@@ -551,5 +650,84 @@ mod tests {
         );
         assert!(console.log().iter().any(|l| l.text == "hello world"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_load_and_saves_commands() {
+        let root =
+            std::env::temp_dir().join(format!("gwe-console-saves-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cvars = cvars_app::new_registry();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), None);
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let stats = stats_app::shared_summary();
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats,
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: Some(&mut store),
+        };
+        let last = |console: &ConsoleApp| -> String {
+            console
+                .log()
+                .last()
+                .map(|l| l.text.clone())
+                .unwrap_or_default()
+        };
+        console.execute_line("saves", &mut host);
+        assert!(
+            last(&console).contains("saves: 0 slot(s)"),
+            "{}",
+            last(&console)
+        );
+        console.execute_line("save quick", &mut host);
+        assert!(
+            last(&console).contains("no loaded level"),
+            "{}",
+            last(&console)
+        );
+        console.execute_line("load missing", &mut host);
+        assert!(
+            last(&console).contains("does not exist"),
+            "{}",
+            last(&console)
+        );
+        console.execute_line("load", &mut host);
+        assert!(
+            last(&console).contains("usage: load <slot>"),
+            "{}",
+            last(&console)
+        );
+        // Bare `save` still writes the cvar archive when a settings path is set.
+        let mut console2 =
+            ConsoleApp::new(cvars.clone()).with_settings_path(root.join("gwe_settings.ltx"));
+        let mut host2 = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
+        };
+        console2.execute_line("save", &mut host2);
+        assert!(root.join("gwe_settings.ltx").is_file());
+        assert!(console2
+            .log()
+            .last()
+            .map_or(false, |l| l.text.starts_with("saved cvars to")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

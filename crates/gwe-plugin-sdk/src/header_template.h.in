@@ -1,0 +1,314 @@
+/*
+ * gwe_plugin_api.h — GWE native plugin C ABI v1 (plan 45 §7, stage API-0).
+ *
+ * GENERATED FILE. Single source of truth: crates/gwe-plugin-sdk/src/abi.rs
+ * (regenerate with `cargo run -p gwe-plugin-sdk --bin gwe-plugin-sdk-gen`).
+ * Do not edit by hand.
+ *
+ * Rules of the ABI:
+ *  - C types only (stdint.h / stddef.h); no C++ types, exceptions or STL.
+ *  - Functions are only appended to GweEngineApi; a plugin checks optional
+ *    fields with GWE_API_HAS(api, field).
+ *  - Structs with a `size` field are read up to min(size, sizeof(...)).
+ *  - `reserved` fields and unknown flag bits must be 0; non-zero values are
+ *    rejected with GWE_ERROR_INVALID_ARGUMENT.
+ *  - Memory: caller allocates, callee fills; strings are UTF-8 with explicit
+ *    byte lengths and are valid until the call returns.
+ *  - Wasm/WASI is not part of this ABI (owner decision Q4).
+ */
+#ifndef GWE_PLUGIN_API_H
+#define GWE_PLUGIN_API_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#  define GWE_CALL __cdecl
+#  define GWE_EXPORT __declspec(dllexport)
+#else
+#  define GWE_CALL
+#  define GWE_EXPORT __attribute__((visibility("default")))
+#endif
+
+#if defined(__cplusplus)
+#  define GWE_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#  define GWE_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#  define GWE_STATIC_ASSERT(cond, msg) typedef char gwe_static_assert_##__LINE__[(cond) ? 1 : -1]
+#endif
+
+/* Version of the Plugin API: 10 bits major | 10 bits minor | 12 bits patch. */
+#define GWE_MAKE_VERSION(major, minor, patch) \
+    ((((uint32_t)(major)) & 0x3ffu) << 22 | (((uint32_t)(minor)) & 0x3ffu) << 12 | ((uint32_t)(patch) & 0xfffu))
+#define GWE_PLUGIN_API_MAJOR 1u
+#define GWE_PLUGIN_API_MINOR 0u
+#define GWE_PLUGIN_API_PATCH 0u
+#define GWE_PLUGIN_API_VERSION GWE_MAKE_VERSION(GWE_PLUGIN_API_MAJOR, GWE_PLUGIN_API_MINOR, GWE_PLUGIN_API_PATCH)
+
+/* Exported symbols of a plugin library. */
+#define GWE_PLUGIN_INIT_SYMBOL "gwe_plugin_init"
+#define GWE_PLUGIN_API_BUILT_SYMBOL "gwe_plugin_api_built"
+
+/* Result codes (GweResult = int32_t). */
+typedef int32_t GweResult;
+#define GWE_OK 0
+#define GWE_ERROR -1
+#define GWE_ERROR_VERSION_MISMATCH -2
+#define GWE_ERROR_NOT_MAIN_THREAD -3
+#define GWE_ERROR_INVALID_ARGUMENT -4
+#define GWE_ERROR_ACCESS_DENIED -5
+#define GWE_ERROR_NOT_FOUND -6
+#define GWE_ERROR_NOT_SUPPORTED -7
+#define GWE_ERROR_INVALID_STATE -8
+#define GWE_ERROR_CRASHED -9
+#define GWE_ERROR_BUDGET_EXCEEDED -10
+#define GWE_ERROR_UNTRUSTED -11
+
+/* Handles and ids. */
+typedef struct GwePlugin GwePlugin; /* opaque plugin instance */
+typedef struct GweEngineApi GweEngineApi; /* host function table, defined below */
+typedef uint64_t GweAddonId;         /* interned addon id */
+typedef uint32_t GweObjectId;        /* entity/object id of the world */
+typedef uint32_t GweEventId;         /* declared event id */
+typedef uint64_t GweHookId;          /* registered hook handle */
+typedef uint64_t GweSubscriptionId;  /* event subscription handle */
+
+/* GweValue.type */
+#define GWE_VALUE_NIL 0u
+#define GWE_VALUE_BOOL 1u
+#define GWE_VALUE_INT 2u
+#define GWE_VALUE_FLOAT 3u
+#define GWE_VALUE_STR 4u
+#define GWE_VALUE_BYTES 5u
+#define GWE_VALUE_ARRAY 6u
+#define GWE_VALUE_MAP 7u
+#define GWE_VALUE_ENTITY 8u
+#define GWE_VALUE_VEC3 9u
+
+/* Event flags (event_declare, GweEventSchema). */
+#define GWE_EVENT_FLAG_HAS_RESULT (1u << 0)
+#define GWE_EVENT_FLAG_BATCH (1u << 1)
+#define GWE_EVENT_FLAG_CRITICAL (1u << 2)
+
+/* Hook kinds (hook_register, GweHookCallback kind argument). */
+#define GWE_HOOK_BEFORE 0u
+#define GWE_HOOK_AFTER 1u
+#define GWE_HOOK_AROUND 2u
+#define GWE_HOOK_REPLACE 3u
+
+/* Sides (GweSubscribeOpts.side). */
+#define GWE_SIDE_SHARED 0u
+#define GWE_SIDE_CLIENT 1u
+#define GWE_SIDE_SERVER 2u
+
+/* GweSubscribeOpts.flags */
+#define GWE_SUB_FLAG_ONCE (1u << 0)
+#define GWE_SUB_FLAG_BATCH (1u << 1)
+
+/* Capability bits (GwePluginDesc.flags high half, host capability queries). */
+#define GWE_CAP_FS_WRITE (1u << 0)
+#define GWE_CAP_FS_OUTSIDE (1u << 1)
+#define GWE_CAP_NET (1u << 2)
+#define GWE_CAP_PROCESS (1u << 3)
+#define GWE_CAP_FFI (1u << 4)
+#define GWE_CAP_INPUT (1u << 5)
+#define GWE_CAP_UI (1u << 6)
+#define GWE_CAP_CONSOLE (1u << 7)
+#define GWE_CAP_SAVE (1u << 8)
+#define GWE_CAP_THREADS (1u << 9)
+#define GWE_CAP_NATIVE (1u << 10)
+#define GWE_CAP_RENDER (1u << 11)
+#define GWE_CAP_TOOLS (1u << 12)
+
+/* registry_patch operation codes */
+#define GWE_PATCH_SET 0u
+#define GWE_PATCH_MERGE 1u
+#define GWE_PATCH_APPEND 2u
+#define GWE_PATCH_PREPEND 3u
+#define GWE_PATCH_REMOVE 4u
+#define GWE_PATCH_REPLACE 5u
+
+/* addon_dir scopes */
+#define GWE_DIR_ADDON 0u
+#define GWE_DIR_ADDON_DATA 1u
+#define GWE_DIR_PROFILE 2u
+
+/* Byte slice: pointer plus byte length (not NUL-terminated). */
+typedef struct GweSlice {
+    const uint8_t* ptr;
+    uint32_t len;
+    uint32_t reserved; /* must be 0 */
+} GweSlice;
+
+/* 3D vector. */
+typedef struct GweVec3 {
+    float x;
+    float y;
+    float z;
+} GweVec3;
+
+/* Entity reference. */
+typedef struct GweEntityRef {
+    GweObjectId id;
+    uint32_t generation;
+} GweEntityRef;
+
+/* Payload of GweValue. */
+typedef union GweValueData {
+    int64_t i;
+    double f;
+    GweSlice s;
+    GweVec3 v3;
+    GweEntityRef entity;
+} GweValueData;
+
+/* POD value crossing the API boundary; borrowed data is valid until return. */
+typedef struct GweValue {
+    uint32_t type;     /* GWE_VALUE_* */
+    uint32_t reserved; /* must be 0 */
+    GweValueData u;
+} GweValue;
+
+/* Event payload passed to event callbacks. */
+typedef struct GweEvent {
+    uint32_t size;          /* sizeof(GweEvent) */
+    uint32_t event_id;
+    GweObjectId subject;
+    uint32_t reserved;      /* must be 0 */
+    const GweValue* args;
+    uint32_t argc;
+    GweResult result;
+} GweEvent;
+
+/* Options of event_subscribe_ex (size-first struct). */
+typedef struct GweSubscribeOpts {
+    uint32_t size;     /* sizeof(GweSubscribeOpts) */
+    int32_t priority;  /* higher runs earlier */
+    uint32_t flags;    /* GWE_SUB_FLAG_* */
+    uint32_t side;     /* GWE_SIDE_* */
+    uint32_t once;     /* non-zero: unsubscribe after the first delivery */
+    uint32_t reserved; /* must be 0 */
+} GweSubscribeOpts;
+
+typedef void (GWE_CALL *GweOnUnloadFn)(GwePlugin* self, const GweEngineApi* api);
+typedef GweResult (GWE_CALL *GweOnSimStartFn)(GwePlugin* self, const GweEngineApi* api);
+typedef GweResult (GWE_CALL *GweOnSimTickFn)(GwePlugin* self, const GweEngineApi* api, uint64_t tick);
+typedef GweResult (GWE_CALL *GweOnSaveFn)(GwePlugin* self, const GweEngineApi* api);
+typedef GweResult (GWE_CALL *GweOnLoadFn)(GwePlugin* self, const GweEngineApi* api);
+typedef GweResult (GWE_CALL *GweOnEventFn)(GwePlugin* self, const GweEngineApi* api, const GweEvent* event);
+
+/* Plugin descriptor filled by gwe_plugin_init (size-first struct). */
+typedef struct GwePluginDesc {
+    uint32_t abi_major;  /* must equal GWE_PLUGIN_API_MAJOR */
+    uint32_t size;       /* sizeof(GwePluginDesc) */
+    uint32_t api_min;    /* minimum Plugin API version required */
+    uint32_t api_built;  /* packed version of the plugin headers */
+    uint32_t flags;      /* low 16 bits: side, high bits: GWE_CAP_* */
+    uint32_t reserved;   /* must be 0 */
+    const char* name;    /* UTF-8, NUL-terminated */
+    const char* version; /* UTF-8, NUL-terminated */
+    GweOnUnloadFn on_unload;
+    GweOnSimStartFn on_sim_start;
+    GweOnSimTickFn on_sim_tick;
+    GweOnSaveFn on_save;
+    GweOnLoadFn on_load;
+    GweOnEventFn on_event;
+} GwePluginDesc;
+
+/* Plugin entry point. Returns GWE_OK or a GweResult error code. */
+typedef GweResult (GWE_CALL *GwePluginInitFn)(const GweEngineApi* api, GwePluginDesc* desc);
+
+/* Callback prototypes used by the engine function table. */
+typedef void (GWE_CALL *GweFnLog)(GwePlugin* self, uint32_t level, const char* msg, uint32_t len);
+typedef GweResult (GWE_CALL *GweFnLogSetLevel)(uint32_t level);
+typedef GweAddonId (GWE_CALL *GweFnAddonId)(GwePlugin* self);
+typedef GweResult (GWE_CALL *GweFnAddonVersion)(GwePlugin* self, char* buf, uint32_t cap, uint32_t* out_len);
+typedef GweResult (GWE_CALL *GweFnAddonDir)(GwePlugin* self, uint32_t scope, char* buf, uint32_t cap, uint32_t* out_len);
+typedef uint64_t (GWE_CALL *GweFnEngineBuildId)(void);
+typedef uint32_t (GWE_CALL *GweFnPluginApiVersion)(void);
+typedef uint32_t (GWE_CALL *GweFnIsMainThread)(void);
+typedef uint32_t (GWE_CALL *GweFnIsDebugLog)(void);
+
+typedef GweResult (GWE_CALL *GweEventCallback)(GwePlugin* self, const GweEvent* event, void* user);
+typedef uint32_t (GWE_CALL *GweFnEventId)(const char* name, uint32_t len);
+typedef GweResult (GWE_CALL *GweFnEventDeclare)(const char* name, uint32_t len, const uint32_t* arg_types, uint32_t argc, uint32_t flags);
+typedef GweSubscriptionId (GWE_CALL *GweFnEventSubscribe)(GwePlugin* self, GweEventId event, int32_t priority, GweEventCallback cb, void* user);
+typedef GweSubscriptionId (GWE_CALL *GweFnEventSubscribeEx)(GwePlugin* self, GweEventId event, const GweSubscribeOpts* opts, GweEventCallback cb, void* user);
+typedef GweResult (GWE_CALL *GweFnEventUnsubscribe)(GwePlugin* self, GweSubscriptionId subscription);
+typedef GweResult (GWE_CALL *GweFnEventEmit)(GwePlugin* self, GweEventId event, GweObjectId subject, const GweValue* args, uint32_t argc, GweValue* out_result);
+typedef uint32_t (GWE_CALL *GweFnEventHasSubscribers)(GweEventId event);
+
+typedef GweResult (GWE_CALL *GweHookCallback)(GwePlugin* self, uint32_t kind, GweObjectId subject, GweValue* args, uint32_t argc, GweValue* result, void* user);
+typedef GweHookId (GWE_CALL *GweFnHookRegister)(GwePlugin* self, const char* point, uint32_t len, uint32_t kind, int32_t priority, GweHookCallback cb, void* user);
+typedef GweResult (GWE_CALL *GweFnHookUnregister)(GwePlugin* self, GweHookId hook);
+typedef uint32_t (GWE_CALL *GweFnHookPointExists)(const char* point, uint32_t len);
+
+typedef GweResult (GWE_CALL *GweFnRegistryGet)(GwePlugin* self, const char* registry, uint32_t reg_len, const char* id, uint32_t id_len, GweValue* out_value);
+typedef GweResult (GWE_CALL *GweFnRegistryList)(GwePlugin* self, const char* registry, uint32_t reg_len, uint32_t* out_count);
+typedef GweResult (GWE_CALL *GweFnRegistryRegister)(GwePlugin* self, const char* registry, uint32_t reg_len, const char* id, uint32_t id_len, const GweValue* value);
+typedef GweResult (GWE_CALL *GweFnRegistryPatch)(GwePlugin* self, const char* registry, uint32_t reg_len, const char* id, uint32_t id_len, uint32_t op, const GweValue* value);
+typedef GweResult (GWE_CALL *GweFnRegistryRemove)(GwePlugin* self, const char* registry, uint32_t reg_len, const char* id, uint32_t id_len);
+typedef GweResult (GWE_CALL *GweFnRegistryDefine)(GwePlugin* self, const char* registry, uint32_t reg_len, const char* schema_json, uint32_t schema_len);
+typedef GweResult (GWE_CALL *GweFnRegistrySchema)(GwePlugin* self, const char* registry, uint32_t reg_len, char* buf, uint32_t cap, uint32_t* out_len);
+typedef GweResult (GWE_CALL *GweRegistryChangeCallback)(GwePlugin* self, const char* id, uint32_t id_len, void* user);
+typedef GweResult (GWE_CALL *GweFnRegistryOnChange)(GwePlugin* self, const char* registry, uint32_t reg_len, GweRegistryChangeCallback cb, void* user);
+
+/* Host function table (v1 frozen prefix: core/log, events/hooks, registries).
+ * Functions are only appended; check optional fields with GWE_API_HAS. */
+struct GweEngineApi {
+    uint32_t abi_major;    /* GWE_PLUGIN_API_MAJOR */
+    uint32_t size;         /* sizeof(GweEngineApi) of the host */
+    uint32_t api_version;  /* packed Plugin API version of the host */
+    uint32_t reserved;     /* must be 0 */
+
+    /* core / log */
+    GweFnLog log;
+    GweFnLogSetLevel log_set_level;
+    GweFnAddonId addon_id;
+    GweFnAddonVersion addon_version;
+    GweFnAddonDir addon_dir;
+    GweFnEngineBuildId engine_build_id;
+    GweFnPluginApiVersion plugin_api_version;
+    GweFnIsMainThread is_main_thread;
+    GweFnIsDebugLog is_debug_log;
+
+    /* events */
+    GweFnEventId event_id;
+    GweFnEventDeclare event_declare;
+    GweFnEventSubscribe event_subscribe;
+    GweFnEventSubscribeEx event_subscribe_ex;
+    GweFnEventUnsubscribe event_unsubscribe;
+    GweFnEventEmit event_emit;
+    GweFnEventHasSubscribers event_has_subscribers;
+
+    /* hooks */
+    GweFnHookRegister hook_register;
+    GweFnHookUnregister hook_unregister;
+    GweFnHookPointExists hook_point_exists;
+
+    /* registries / extension points */
+    GweFnRegistryGet registry_get;
+    GweFnRegistryList registry_list;
+    GweFnRegistryRegister registry_register;
+    GweFnRegistryPatch registry_patch;
+    GweFnRegistryRemove registry_remove;
+    GweFnRegistryDefine registry_define;
+    GweFnRegistrySchema registry_schema;
+    GweFnRegistryOnChange registry_on_change;
+};
+
+/* Non-zero when the host table provides `field` (by offset + size). */
+#define GWE_API_HAS(api, field) \
+    ((api) != 0 && (api)->size >= (uint32_t)(offsetof(GweEngineApi, field) + sizeof(((const GweEngineApi*)0)->field)))
+
+/* @@GENERATED_LAYOUT_ASSERTS@@ */
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* GWE_PLUGIN_API_H */

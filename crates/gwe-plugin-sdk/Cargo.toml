@@ -1,0 +1,8 @@
+[package]
+name = "gwe-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE native plugin SDK (plan 45 API-0): C ABI v1 types, canonical gwe_plugin_api.h generator, Rust Plugin trait skeleton"
+
+[dependencies]

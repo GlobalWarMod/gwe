@@ -1,0 +1,8 @@
+[package]
+name = "gwe-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GWE extension-point primitives (plan 45, API-0): owners, ordered registries, provider slots, data patches, event bus and hook points"
+
+[dependencies]

@@ -1,0 +1,80 @@
+schema = 1
+
+[addon]
+id = "demo_addon"
+name = "Demo Addon"            # или loc-id "st_demo_addon_name"
+version = "1.2.0"
+kind = "script"                # content|graphics|audio|script|ui|localization|library|location|total_conversion|custom
+description = "st_demo_addon_desc"
+authors = ["someone"]
+license = "MIT"
+api_min = "1.0.0"              # версия Addon API (мажор совпадает с движком)
+engine = ">=1.0 <2"            # semver range движка GWE
+sides = "shared"               # shared|client|server
+priority = 0
+save_compat = 1
+
+[dependencies]
+required = ["demo_lib >=1.2.0", "gw_weather >=2 <3"]
+optional = ["demo_hd"]
+conflicts = ["other_demo <2.0.0"]
+load_after = ["gw_weather"]
+provides = ["demo.api@1"]
+
+[[content]]
+path = "content"
+private = ["textures/demo_addon/secret_*.dds"]
+
+[capabilities]
+fs_write = true               # писать только в $addon_data$/demo_addon
+net = true
+console = true
+save = true
+
+[lua]
+entry = "demo_addon_main"
+modules = ["demo_addon_sub"]
+
+# отдельные точки входа на стороны (если sides = shared)
+# [[lua.context]]
+# side = "server"
+# entry = "demo_addon_server"
+
+[plugin]
+name = "demo_addon_native"
+abi = 1
+api_min = "1.0.0"
+required = false
+
+[[settings]]
+id = "hits_enabled"
+type = "bool"
+default = true
+label = "st_demo_hits_enabled"
+description = "st_demo_hits_enabled_desc"
+tab = "gameplay"
+order = 50
+scope = "saved"                # saved|session|profile
+
+[[settings]]
+id = "hits_multiplier"
+type = "float"
+default = 1.0
+min = 0.1
+max = 5.0
+label = "st_demo_hits_mult"
+
+[save]
+sections = ["state", "timers"]
+
+[locales]
+languages = ["rus", "eng"]
+
+[catalog]
+tags = ["gameplay", "demo"]
+homepage = "https://example.invalid/demo_addon"
+preview = "ui/demo_addon_preview"
+
+[integrity]
+algorithm = "sha256"           # content_hash (заполняется gwe-addon pack)
+content_hash = ""

@@ -40,7 +40,7 @@ use std::time::Instant;
 
 use gwe_items::{
     slot_name, EquipError, EquipOutcome, EquippedItem, EquipmentDb, EquipmentState,
-    EquipmentStats, Protection, UpgradeReceipt, UpgradeSpec,
+    EquipmentStats, Inventory, Protection, UpgradeReceipt, UpgradeSpec,
 };
 use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 
@@ -287,6 +287,124 @@ impl SharedEquipment {
         self.bump();
         Ok(receipt)
     }
+
+    /// Writes the runtime equipment state (equipped slots + installed upgrade
+    /// nodes) to a save section payload (plan 44A). The equipment database
+    /// (outfits / upgrade catalog) is derived from level configs and is not
+    /// stored.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        let inner = self.lock();
+        let slots = inner.state.slots();
+        w.u32(slots.len().min(u32::MAX as usize) as u32);
+        for (slot, section) in slots {
+            w.u8(*slot);
+            w.str(section);
+        }
+        let upgrades = inner.state.upgrades();
+        w.u32(upgrades.len().min(u32::MAX as usize) as u32);
+        for (item, nodes) in upgrades {
+            w.str(item);
+            w.u32(nodes.len().min(u32::MAX as usize) as u32);
+            for node in nodes {
+                w.str(node);
+            }
+        }
+    }
+
+    /// Restores the runtime equipment state from a save section payload
+    /// written by [`Self::encode_state`]. The state is rebuilt into a
+    /// temporary [`EquipmentState`] against the loaded equipment database and
+    /// only committed when every slot / upgrade validates: an error leaves the
+    /// current equipment untouched. The shared inventory is not modified (the
+    /// rebuild uses a scratch inventory).
+    pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let slot_count = r.u32().map_err(|e| format!("equipment: slots: {e}"))? as usize;
+        if slot_count > MAX_SAVE_SLOTS {
+            return Err(format!(
+                "equipment: {slot_count} equipped slots exceed the limit of {MAX_SAVE_SLOTS}"
+            ));
+        }
+        let mut slots: Vec<(u8, String)> = Vec::with_capacity(slot_count.min(32));
+        for index in 0..slot_count {
+            let slot = r.u8().map_err(|e| format!("equipment: slot {index}: {e}"))?;
+            let section = read_equip_str(r, &format!("equipment: slot {slot} item"))?;
+            slots.push((slot, section));
+        }
+        let item_count = r.u32().map_err(|e| format!("equipment: upgrades: {e}"))? as usize;
+        if item_count > MAX_SAVE_UPGRADE_ITEMS {
+            return Err(format!(
+                "equipment: {item_count} upgraded items exceed the limit of {MAX_SAVE_UPGRADE_ITEMS}"
+            ));
+        }
+        let mut upgrades: Vec<(String, Vec<String>)> = Vec::with_capacity(item_count.min(1024));
+        for index in 0..item_count {
+            let item = read_equip_str(r, &format!("equipment: upgraded item {index}"))?;
+            let node_count = r.u32().map_err(|e| format!("equipment: {item}: nodes: {e}"))? as usize;
+            if node_count > MAX_SAVE_UPGRADE_NODES {
+                return Err(format!(
+                    "equipment: item '{item}' has {node_count} upgrades (limit {MAX_SAVE_UPGRADE_NODES})"
+                ));
+            }
+            let mut nodes = Vec::with_capacity(node_count.min(64));
+            for node_index in 0..node_count {
+                nodes.push(read_equip_str(
+                    r,
+                    &format!("equipment: {item}: upgrade {node_index}"),
+                )?);
+            }
+            upgrades.push((item, nodes));
+        }
+        let mut inner = self.lock_loaded();
+        let db = &inner.db;
+        let mut state = EquipmentState::new();
+        let mut scratch = Inventory::new();
+        scratch.set_money(i64::MAX);
+        for (slot, section) in &slots {
+            scratch.add(section, 1);
+            let outcome = state.equip(&mut scratch, db, section).map_err(|e| {
+                format!("equipment: cannot equip '{section}' into slot {slot}: {e}")
+            })?;
+            if outcome.slot != *slot {
+                return Err(format!(
+                    "equipment: item '{section}' belongs to slot {}, save says slot {slot}",
+                    outcome.slot
+                ));
+            }
+        }
+        for (item, nodes) in &upgrades {
+            scratch.add(item, 1);
+            for node in nodes {
+                state
+                    .apply_upgrade(&mut scratch, db, item, node)
+                    .map_err(|e| {
+                        format!("equipment: cannot restore upgrade '{node}' on '{item}': {e}")
+                    })?;
+            }
+        }
+        inner.state = state;
+        drop(inner);
+        self.bump();
+        Ok(())
+    }
+}
+
+/// Maximum equipped slots in a save payload.
+const MAX_SAVE_SLOTS: usize = 64;
+/// Maximum upgraded items in a save payload.
+const MAX_SAVE_UPGRADE_ITEMS: usize = 65_536;
+/// Maximum upgrade nodes per item in a save payload.
+const MAX_SAVE_UPGRADE_NODES: usize = 1_024;
+/// Maximum byte length of an equipment item / node section string.
+const MAX_EQUIP_STRING_BYTES: usize = 256;
+
+fn read_equip_str(r: &mut gwe_save::Reader<'_>, what: &str) -> Result<String, String> {
+    let text = r
+        .str_limited(MAX_EQUIP_STRING_BYTES, "equipment string")
+        .map_err(|e| format!("{what}: {e}"))?;
+    if text.is_empty() {
+        return Err(format!("{what}: empty section name"));
+    }
+    Ok(text.to_owned())
 }
 
 fn native<F>(function: F) -> NativeFn

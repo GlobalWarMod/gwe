@@ -1,0 +1,221 @@
+use gwe_net::{
+    Channel, DeltaHeader, DeltaWriter, NetFieldMask, NetMessage, ObjectState, PeerId,
+    SnapshotDelta, SpawnRecord, Tick,
+};
+
+use super::config::{FLAG_MOVING, KIND_ITEM, KIND_NPC};
+
+/// One message the host has to send to a peer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outgoing {
+    /// Target peer.
+    pub peer: PeerId,
+    /// Transport channel (`ReliableUnordered` for full snapshots, `Unreliable` for deltas).
+    pub channel: Channel,
+    /// Protocol message (`NetMessage::Delta`).
+    pub message: NetMessage,
+}
+/// Priority class of one entity record for the per-client snapshot budget (wave 23B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SendPriority {
+    /// Players, near entities, recently changed entities and gameplay-critical fields
+    /// (`HP` / `FLAGS`) — selected first under a tight budget.
+    High = 0,
+    /// Far moving entities.
+    Normal = 1,
+    /// Far idle/static entities (rarely changing) — deferred first.
+    Low = 2,
+}
+
+/// Per-client outbound replication statistics (wave 23B diagnostics / benchmarks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientTrafficStats {
+    /// Snapshots emitted (full + delta).
+    pub snapshots_sent: u64,
+    /// Full snapshots emitted.
+    pub full_snapshots_sent: u64,
+    /// Estimated wire bytes emitted (encoded delta + envelope).
+    pub bytes_sent: u64,
+    /// Spawn records sent.
+    pub spawns_sent: u64,
+    /// Despawn records sent.
+    pub despawns_sent: u64,
+    /// Object delta records sent.
+    pub objects_sent: u64,
+    /// Records deferred because the per-snapshot budget was exhausted (cumulative: they stay
+    /// pending against the acknowledged baseline and are sent in a later snapshot).
+    pub dropped_records: u64,
+    /// Far entity records skipped this publish by the cadence divisor.
+    pub rate_skipped: u64,
+    /// Far position-only changes skipped below the epsilon.
+    pub epsilon_skipped: u64,
+    /// Identical unacknowledged deltas coalesced (not re-sent).
+    pub coalesced: u64,
+    /// Sent-history entries evicted at the bounded history cap.
+    pub history_evictions: u64,
+    /// Sent records per priority class.
+    pub high_records: u64,
+    pub normal_records: u64,
+    pub low_records: u64,
+    /// Visible entities per priority class (last publish).
+    pub visible_entities: usize,
+    pub high_entities: usize,
+    pub normal_entities: usize,
+    pub low_entities: usize,
+    /// Visible entities per cadence tier (last publish).
+    pub full_rate_entities: usize,
+    pub far_rate_entities: usize,
+    pub idle_rate_entities: usize,
+}
+
+/// One pending record of a client delta before budget selection.
+pub(super) struct PendingRecord {
+    pub(super) kind: PendingKind,
+    pub(super) priority: SendPriority,
+    /// Critical records (despawns, player spawns) sort before ordinary ones in their class.
+    pub(super) critical: bool,
+    pub(super) last_sent: u64,
+    pub(super) distance_sq: f32,
+    pub(super) object_id: u32,
+    pub(super) cost: usize,
+}
+
+pub(super) enum PendingKind {
+    Spawn(SpawnRecord),
+    Despawn,
+    /// Object delta record: the state is re-read from the current snapshot and encoded only if
+    /// the record survives the budget selection (no payload allocations for deferred records).
+    Object(NetFieldMask),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SendCounts {
+    pub(super) high: u64,
+    pub(super) normal: u64,
+    pub(super) low: u64,
+}
+
+impl SendCounts {
+    pub(super) fn add(&mut self, priority: SendPriority) {
+        match priority {
+            SendPriority::High => self.high += 1,
+            SendPriority::Normal => self.normal += 1,
+            SendPriority::Low => self.low += 1,
+        }
+    }
+}
+
+pub(super) fn varint_len_u64(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+pub(super) fn varint_len_u32(value: u32) -> usize {
+    varint_len_u64(u64::from(value))
+}
+
+/// Fixed envelope + tick + delta header + three count prefixes (conservative 2 bytes per
+/// count; the budget test uses this as reserved overhead).
+pub(super) fn delta_fixed_overhead(tick: Tick, header: &DeltaHeader) -> usize {
+    2 + varint_len_u64(tick.raw())
+        + varint_len_u64(header.base_tick.raw())
+        + varint_len_u64(header.acked_tick.raw())
+        + varint_len_u32(header.ack_bits)
+        + 6
+}
+
+/// `SpawnRecord::encode` length in bytes using a reusable scratch writer.
+pub(super) fn spawn_record_cost_with(scratch: &mut DeltaWriter, record: &SpawnRecord) -> usize {
+    scratch.clear();
+    scratch.write(&record.state, NetFieldMask::ALL);
+    varint_len_u32(record.object_id)
+        + 2
+        + varint_len_u32(u32::from(NetFieldMask::ALL.bits()))
+        + scratch.len()
+}
+
+/// `SpawnRecord::encode` length in bytes (test/helper convenience).
+#[allow(dead_code)]
+pub(super) fn spawn_record_cost(record: &SpawnRecord) -> usize {
+    let mut scratch = DeltaWriter::new();
+    spawn_record_cost_with(&mut scratch, record)
+}
+
+pub(super) fn distance_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    let sq = dx * dx + dy * dy + dz * dz;
+    if sq.is_finite() {
+        sq
+    } else {
+        f32::INFINITY
+    }
+}
+
+pub(super) fn is_moving(state: &ObjectState) -> bool {
+    if state.flags & FLAG_MOVING != 0 {
+        return true;
+    }
+    let v = state.velocity;
+    let speed_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    speed_sq.is_finite() && speed_sq > 0.05 * 0.05
+}
+
+/// Player-like replicated kinds (not NPC, item or unknown kind `0`) get top priority.
+pub(super) fn is_player_kind(kind: u16) -> bool {
+    kind != 0 && kind != KIND_NPC && kind != KIND_ITEM
+}
+
+pub(super) fn is_position_only(mask: NetFieldMask) -> bool {
+    mask.bits() & !NetFieldMask::POSITION.bits() == 0
+}
+
+pub(super) fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+pub(super) fn hash_state(hash: &mut u64, state: &ObjectState) {
+    for value in state.position {
+        hash_bytes(hash, &value.to_bits().to_le_bytes());
+    }
+    hash_bytes(hash, &state.yaw.to_bits().to_le_bytes());
+    hash_bytes(hash, &state.pitch.to_bits().to_le_bytes());
+    for value in state.velocity {
+        hash_bytes(hash, &value.to_bits().to_le_bytes());
+    }
+    hash_bytes(hash, &state.anim_clip.to_le_bytes());
+    hash_bytes(hash, &state.anim_phase.to_bits().to_le_bytes());
+    hash_bytes(hash, &state.hp.to_bits().to_le_bytes());
+    hash_bytes(hash, &state.flags.to_le_bytes());
+}
+
+/// Content fingerprint of a delta ignoring `tick` (for stale-delta coalescing).
+pub(super) fn delta_fingerprint(delta: &SnapshotDelta) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash_bytes(&mut hash, &delta.header.base_tick.raw().to_le_bytes());
+    hash_bytes(&mut hash, &[u8::from(delta.is_full())]);
+    hash_bytes(&mut hash, &(delta.objects.len() as u32).to_le_bytes());
+    for object in &delta.objects {
+        hash_bytes(&mut hash, &object.object_id.to_le_bytes());
+        hash_bytes(&mut hash, &object.payload);
+    }
+    hash_bytes(&mut hash, &(delta.spawns.len() as u32).to_le_bytes());
+    for spawn in &delta.spawns {
+        hash_bytes(&mut hash, &spawn.object_id.to_le_bytes());
+        hash_bytes(&mut hash, &spawn.kind.to_le_bytes());
+        hash_state(&mut hash, &spawn.state);
+    }
+    hash_bytes(&mut hash, &(delta.despawns.len() as u32).to_le_bytes());
+    for object_id in &delta.despawns {
+        hash_bytes(&mut hash, &object_id.to_le_bytes());
+    }
+    hash
+}

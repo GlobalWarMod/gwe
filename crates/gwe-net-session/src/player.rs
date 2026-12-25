@@ -584,6 +584,21 @@ impl PlayerController {
         (d.x * d.x + d.z * d.z).sqrt()
     }
 
+    /// Remaining jump input buffer (seconds) — plan 44A save state accessor.
+    pub fn jump_buffer(&self) -> f32 {
+        self.jump_buffer
+    }
+
+    /// Restores the jump input buffer (seconds) from a save (sanitised:
+    /// non-finite / negative values become `0`).
+    pub fn set_jump_buffer(&mut self, seconds: f32) {
+        self.jump_buffer = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Advances the player by one fixed step: the stored horizontal velocity
     /// is accelerated toward the input (on the ground), kept with limited air
     /// control (in the air) or slowed by friction (no input on the ground),
@@ -1281,6 +1296,27 @@ impl PlayerSystem {
         } else {
             1.0
         };
+    }
+
+    /// Fixed 60 Hz step clock of the player (plan 44A save state accessor).
+    pub fn player_clock(&self) -> &crate::player_clock::FixedClock {
+        &self.clock
+    }
+
+    /// Fixed 60 Hz step clock of the player (plan 44A save state restore).
+    pub fn player_clock_mut(&mut self) -> &mut crate::player_clock::FixedClock {
+        &mut self.clock
+    }
+
+    /// Jump press latched across render frames that ran zero physics steps
+    /// (plan 44A save state accessor).
+    pub fn pending_jump(&self) -> bool {
+        self.pending_jump
+    }
+
+    /// Restores the latched jump press flag from a save.
+    pub fn set_pending_jump(&mut self, pending: bool) {
+        self.pending_jump = pending;
     }
 
     /// Teleports the capsule to an authoritative player state (additive, wave

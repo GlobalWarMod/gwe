@@ -1,0 +1,8 @@
+schema = 1
+
+[addon]
+id = "Demo-Addon"
+name = "Bad Id"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"

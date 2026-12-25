@@ -1,0 +1,25 @@
+schema = 1
+
+[addon]
+id = "big_pack"
+name = "Big Pack"
+version = "2.0.0"
+kind = "location"
+engine = "^1.0"
+sides = "server"
+priority = -5
+pack = true
+
+[dependencies]
+load_before = ["other_pack"]
+provides = ["world.big_pack@2"]
+
+[pack]
+name = "st_big_pack_name"
+description = "st_big_pack_desc"
+preview = "ui/big_pack_preview"
+
+[[content]]
+path = "content"
+priority = 10
+exclude = ["configs/levels/menu.ltx"]

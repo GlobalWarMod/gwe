@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://globalwar.example/schemas/addon.schema.json",
+  "title": "GWE addon.toml manifest (schema 1)",
+  "description": "Manifest of a GWE addon package (plan 45, API-0). Companion artifact of the Rust validator in crates/gwe-addon. Unknown fields are warnings in relaxed mode and errors in strict mode (--addon-strict). There is no `wasm` section and no `wasm/` directory: Wasm is excluded by decision Q4 (native C ABI v1 only). `trust` is never declared in the manifest. The package layout is: addon.toml, content/, patches/, scripts/, native/<os>/<arch>/, loc/, docs/.",
+  "type": "object",
+  "required": ["schema", "addon"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": 1, "type": "integer" },
+    "addon": { "$ref": "#/$defs/addon" },
+    "dependencies": { "$ref": "#/$defs/dependencies" },
+    "content": { "type": "array", "items": { "$ref": "#/$defs/contentLayer" } },
+    "lua": { "$ref": "#/$defs/lua" },
+    "plugin": { "$ref": "#/$defs/plugin" },
+    "capabilities": { "$ref": "#/$defs/capabilities" },
+    "settings": { "type": "array", "items": { "$ref": "#/$defs/setting" } },
+    "save": { "$ref": "#/$defs/save" },
+    "config": { "$ref": "#/$defs/config" },
+    "locales": {
+      "oneOf": [
+        { "type": "array", "items": { "$ref": "#/$defs/language" } },
+        {
+          "type": "object",
+          "required": ["languages"],
+          "additionalProperties": false,
+          "properties": {
+            "languages": { "type": "array", "items": { "$ref": "#/$defs/language" } }
+          }
+        }
+      ]
+    },
+    "catalog": { "$ref": "#/$defs/catalog" },
+    "integrity": { "$ref": "#/$defs/integrity" },
+    "pack": { "$ref": "#/$defs/pack" }
+  },
+  "$defs": {
+    "addonId": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "semverRange": {
+      "type": "string",
+      "pattern": "^\\s*[<>=^~]?[0-9]+(\\.[0-9]+){0,2}(\\s+[<>=^~]?[0-9]+(\\.[0-9]+){0,2})*\\s*$"
+    },
+    "relativePath": { "type": "string", "minLength": 1 },
+    "addon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "version", "kind", "engine"],
+      "properties": {
+        "id": { "$ref": "#/$defs/addonId" },
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "$ref": "#/$defs/semver" },
+        "kind": {
+          "type": "string",
+          "description": "Known kinds; any other non-empty string is accepted as a custom kind with a warning.",
+          "examples": ["content", "graphics", "audio", "script", "ui", "localization", "library", "location", "total_conversion", "custom"]
+        },
+        "description": { "type": "string" },
+        "authors": { "type": "array", "items": { "type": "string" } },
+        "license": { "type": "string" },
+        "api_min": { "$ref": "#/$defs/semver", "description": "Required when [lua] or [plugin] is present." },
+        "engine": { "$ref": "#/$defs/semverRange" },
+        "sides": { "type": "string", "enum": ["shared", "client", "server"], "default": "shared" },
+        "priority": { "type": "integer", "default": 0 },
+        "save_compat": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1 },
+        "pack": {
+          "oneOf": [
+            { "type": "boolean" },
+            { "$ref": "#/$defs/pack" }
+          ]
+        }
+      }
+    },
+    "pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "preview": { "type": "string" }
+      }
+    },
+    "dependencySpec": {
+      "type": "string",
+      "pattern": "^[a-z0-9_.-]{1,64}(\\s+[<>=^~]?[0-9]+(\\.[0-9]+){0,2}(\\s+[<>=^~]?[0-9]+(\\.[0-9]+){0,2})*)?$"
+    },
+    "providesSpec": {
+      "type": "string",
+      "pattern": "^[a-z0-9_.-]{1,64}(@[A-Za-z0-9_.+-]{1,32})?$"
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": { "type": "array", "items": { "$ref": "#/$defs/dependencySpec" } },
+        "optional": { "type": "array", "items": { "$ref": "#/$defs/dependencySpec" } },
+        "conflicts": { "type": "array", "items": { "$ref": "#/$defs/dependencySpec" } },
+        "load_after": { "type": "array", "items": { "$ref": "#/$defs/addonId" } },
+        "load_before": { "type": "array", "items": { "$ref": "#/$defs/addonId" } },
+        "provides": { "type": "array", "items": { "$ref": "#/$defs/providesSpec" } }
+      }
+    },
+    "contentLayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "$ref": "#/$defs/relativePath", "default": "content" },
+        "priority": { "type": "integer", "default": 0 },
+        "private": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "exclude": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "lua": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entry": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+        "modules": { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" } },
+        "context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["side", "entry"],
+            "properties": {
+              "side": { "type": "string", "enum": ["client", "server"] },
+              "entry": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
+            }
+          }
+        }
+      }
+    },
+    "plugin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+        "abi": { "const": 1 },
+        "api_min": { "$ref": "#/$defs/semver" },
+        "required": { "type": "boolean", "default": false },
+        "entry": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$", "default": "gwe_plugin_init" }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declared capabilities; the actual grant is decided by the trust/profile policy.",
+      "properties": {
+        "fs_write": { "type": "boolean" },
+        "fs_outside": { "type": "boolean" },
+        "net": { "type": "boolean" },
+        "process": { "type": "boolean" },
+        "ffi": { "type": "boolean" },
+        "input": { "type": "boolean" },
+        "ui": { "type": "boolean" },
+        "console": { "type": "boolean" },
+        "save": { "type": "boolean" },
+        "threads": { "type": "boolean" },
+        "native": { "type": "boolean" },
+        "render": { "type": "boolean" },
+        "tools": { "type": "boolean" }
+      }
+    },
+    "setting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+        "type": { "type": "string", "enum": ["bool", "int", "float", "string", "enum"] },
+        "default": {},
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "enum": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "tab": { "type": "string" },
+        "order": { "type": "integer", "default": 0 },
+        "scope": { "type": "string", "enum": ["saved", "session", "profile"], "default": "saved" },
+        "requires": { "type": "array", "items": { "$ref": "#/$defs/addonId" } }
+      }
+    },
+    "save": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sections": { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" } }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "patches": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "schema": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }
+      }
+    },
+    "language": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "homepage": { "type": "string", "pattern": "^https?://" },
+        "preview": { "type": "string" },
+        "changelog": { "type": "string" },
+        "released": { "type": "string" },
+        "game": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": { "type": "string", "examples": ["sha256", "blake3"], "default": "sha256" },
+        "content_hash": { "type": "string" },
+        "signature": { "type": "string" },
+        "signed_by": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+schema = 1
+
+[addon]
+id = "side_mod"
+name = "Side Mod"
+version = "1.0.0"
+kind = "script"
+api_min = "1.0.0"
+engine = ">=1.0 <2"
+sides = "shared"
+
+[lua]
+entry = "side_mod_main"
+modules = ["side_mod_util", "side_mod_net"]
+
+[[lua.context]]
+side = "client"
+entry = "side_mod_client"
+
+[[lua.context]]
+side = "server"
+entry = "side_mod_server"

@@ -1782,6 +1782,225 @@ impl SharedDialogs {
     }
 }
 
+impl SharedDialogs {
+    /// Writes the mutable dialogue state to a save section payload (plan
+    /// 44A): the active session (dialog id, phrase, step counter, replies,
+    /// finished / finish reason, script text), the actor dialogue state
+    /// (info portions, facts, relation, faction) and the event log. The
+    /// dialogue database and the script predicate / action registries are
+    /// derived from the level configs and the Lua modules and are not stored.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        let inner = self.lock();
+        match &inner.active {
+            Some(active) => {
+                w.bool(true);
+                w.str(&active.id);
+                w.str(&active.phrase);
+                w.u64(active.steps as u64);
+                w.bool(active.finished);
+                write_dialog_opt_str(w, active.finish_reason.as_deref());
+                w.u32(active.replies.len().min(u32::MAX as usize) as u32);
+                for reply in &active.replies {
+                    w.u32(reply.index.min(u32::MAX as usize) as u32);
+                    w.str(&reply.phrase);
+                    write_dialog_opt_str(w, reply.to_dialog.as_deref());
+                    w.str(&reply.text);
+                    write_dialog_opt_str(w, reply.script_text.as_deref());
+                    w.bool(reply.is_final);
+                    w.bool(reply.is_dummy);
+                    w.bool(reply.available);
+                    w.u32(reply.blocked_by.len().min(u32::MAX as usize) as u32);
+                    for reason in &reply.blocked_by {
+                        w.str(reason);
+                    }
+                }
+                write_dialog_opt_str(w, active.script_text.as_deref());
+            }
+            None => w.bool(false),
+        }
+        write_dialog_str_list(w, &inner.events);
+        let infos: Vec<&str> = inner.infos.iter().map(String::as_str).collect();
+        write_dialog_str_refs(w, &infos);
+        let facts: Vec<&str> = inner.facts.iter().map(String::as_str).collect();
+        write_dialog_str_refs(w, &facts);
+        w.i32(inner.relation);
+        write_dialog_opt_str(w, inner.faction.as_deref());
+    }
+
+    /// Restores the mutable dialogue state from a save section payload
+    /// written by [`Self::encode_state`]. The whole payload is validated
+    /// before the live state is replaced, so a decode error leaves the current
+    /// dialogue state untouched.
+    pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let active_flag = r.bool().map_err(|e| format!("dialogs: active flag: {e}"))?;
+        let active = if active_flag {
+            Some(read_dialog_active(r)?)
+        } else {
+            None
+        };
+        let events = read_dialog_str_list(r, "dialogs: events")?;
+        let infos = read_dialog_str_list(r, "dialogs: infos")?;
+        let facts = read_dialog_str_list(r, "dialogs: facts")?;
+        let relation = r.i32().map_err(|e| format!("dialogs: relation: {e}"))?;
+        let faction = read_dialog_opt_str(r, "dialogs: faction")?;
+        let mut inner = self.lock();
+        inner.active = active;
+        inner.events = events;
+        inner.infos = infos.into_iter().collect();
+        inner.facts = facts.into_iter().collect();
+        inner.relation = relation;
+        inner.faction = faction.filter(|f| !f.is_empty());
+        Ok(())
+    }
+}
+
+/// Maximum dialog replies in one saved active session.
+const MAX_SAVE_REPLIES: usize = 4_096;
+/// Maximum blocked-by reasons per reply.
+const MAX_SAVE_BLOCKED_BY: usize = 256;
+/// Maximum dialogue strings (events / infos / facts) in one save payload.
+const MAX_SAVE_DIALOG_LIST: usize = 65_536;
+/// Maximum byte length of a dialogue id / phrase / reason string.
+const MAX_DIALOG_ID_BYTES: usize = 256;
+/// Maximum byte length of a dialogue text / script text string.
+const MAX_DIALOG_TEXT_BYTES: usize = 65_536;
+
+fn write_dialog_opt_str(w: &mut gwe_save::Writer, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            w.bool(true);
+            w.str(text);
+        }
+        None => w.bool(false),
+    }
+}
+
+fn read_dialog_opt_str(
+    r: &mut gwe_save::Reader<'_>,
+    what: &str,
+) -> Result<Option<String>, String> {
+    let present = r.bool().map_err(|e| format!("{what}: {e}"))?;
+    if !present {
+        return Ok(None);
+    }
+    let text = r
+        .str_limited(MAX_DIALOG_TEXT_BYTES, "dialog text")
+        .map_err(|e| format!("{what}: {e}"))?;
+    Ok(Some(text.to_owned()))
+}
+
+fn write_dialog_str_list(w: &mut gwe_save::Writer, values: &[String]) {
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    write_dialog_str_refs(w, &refs);
+}
+
+fn write_dialog_str_refs(w: &mut gwe_save::Writer, values: &[&str]) {
+    w.u32(values.len().min(u32::MAX as usize) as u32);
+    for value in values {
+        w.str(value);
+    }
+}
+
+fn read_dialog_str_list(
+    r: &mut gwe_save::Reader<'_>,
+    what: &str,
+) -> Result<Vec<String>, String> {
+    let count = r.u32().map_err(|e| format!("{what}: {e}"))? as usize;
+    if count > MAX_SAVE_DIALOG_LIST {
+        return Err(format!(
+            "{what}: {count} entries exceed the limit of {MAX_SAVE_DIALOG_LIST}"
+        ));
+    }
+    let mut out = Vec::with_capacity(count.min(256));
+    for index in 0..count {
+        let value = r
+            .str_limited(MAX_DIALOG_TEXT_BYTES, "dialogue string")
+            .map_err(|e| format!("{what}[{index}]: {e}"))?;
+        out.push(value.to_owned());
+    }
+    Ok(out)
+}
+
+fn read_dialog_active(r: &mut gwe_save::Reader<'_>) -> Result<ActiveDialog, String> {
+    let id = r
+        .str_limited(MAX_DIALOG_ID_BYTES, "dialogs: active id")
+        .map_err(|e| format!("dialogs: active id: {e}"))?
+        .to_owned();
+    if id.is_empty() {
+        return Err("dialogs: active dialog has an empty id".to_owned());
+    }
+    let phrase = r
+        .str_limited(MAX_DIALOG_ID_BYTES, "dialogs: active phrase")
+        .map_err(|e| format!("dialogs: active phrase: {e}"))?
+        .to_owned();
+    let steps_raw = r.u64().map_err(|e| format!("dialogs: active steps: {e}"))?;
+    let steps = usize::try_from(steps_raw)
+        .map_err(|_| format!("dialogs: active steps {steps_raw} out of range"))?;
+    let finished = r.bool().map_err(|e| format!("dialogs: active finished: {e}"))?;
+    let finish_reason = read_dialog_opt_str(r, "dialogs: active finish_reason")?;
+    let reply_count = r.u32().map_err(|e| format!("dialogs: replies: {e}"))? as usize;
+    if reply_count > MAX_SAVE_REPLIES {
+        return Err(format!(
+            "dialogs: {reply_count} replies exceed the limit of {MAX_SAVE_REPLIES}"
+        ));
+    }
+    let mut replies = Vec::with_capacity(reply_count.min(64));
+    for i in 0..reply_count {
+        let what = format!("dialogs: reply {i}");
+        let index = r.u32().map_err(|e| format!("{what} index: {e}"))? as usize;
+        let phrase = r
+            .str_limited(MAX_DIALOG_ID_BYTES, "dialog reply phrase")
+            .map_err(|e| format!("{what} phrase: {e}"))?
+            .to_owned();
+        let to_dialog = read_dialog_opt_str(r, &format!("{what} to_dialog"))?;
+        let text = r
+            .str_limited(MAX_DIALOG_TEXT_BYTES, "dialog reply text")
+            .map_err(|e| format!("{what} text: {e}"))?
+            .to_owned();
+        let script_text = read_dialog_opt_str(r, &format!("{what} script_text"))?;
+        let is_final = r.bool().map_err(|e| format!("{what} is_final: {e}"))?;
+        let is_dummy = r.bool().map_err(|e| format!("{what} is_dummy: {e}"))?;
+        let available = r.bool().map_err(|e| format!("{what} available: {e}"))?;
+        let blocked_count = r
+            .u32()
+            .map_err(|e| format!("{what} blocked_by: {e}"))? as usize;
+        if blocked_count > MAX_SAVE_BLOCKED_BY {
+            return Err(format!(
+                "{what}: {blocked_count} blocked_by reasons exceed the limit of {MAX_SAVE_BLOCKED_BY}"
+            ));
+        }
+        let mut blocked_by = Vec::with_capacity(blocked_count.min(16));
+        for j in 0..blocked_count {
+            let reason = r
+                .str_limited(MAX_DIALOG_ID_BYTES, "dialog blocked_by reason")
+                .map_err(|e| format!("{what} blocked_by[{j}]: {e}"))?
+                .to_owned();
+            blocked_by.push(reason);
+        }
+        replies.push(DialogReplyInfo {
+            index,
+            phrase,
+            to_dialog,
+            text,
+            script_text,
+            is_final,
+            is_dummy,
+            available,
+            blocked_by,
+        });
+    }
+    let script_text = read_dialog_opt_str(r, "dialogs: active script_text")?;
+    Ok(ActiveDialog {
+        id,
+        phrase,
+        steps,
+        finished,
+        finish_reason,
+        replies,
+        script_text,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,8 @@
+schema = 2
+
+[addon]
+id = "future"
+name = "Future"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"

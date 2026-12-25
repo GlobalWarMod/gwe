@@ -1,0 +1,15 @@
+schema = 1
+
+[addon]
+id = "cat"
+name = "Cat"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"
+
+[catalog]
+homepage = "example.com"
+
+[integrity]
+algorithm = "md5"
+content_hash = "xyz"

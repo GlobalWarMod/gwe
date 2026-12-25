@@ -507,6 +507,16 @@ impl ConsoleApp {
                 }
             }
             "save" => {
+                // With a slot argument: world save (plan 44A, handled by the
+                // application host); without arguments: cvar archive.
+                if !args.is_empty() {
+                    return match host.execute_external("save", args) {
+                        Some(result) => result,
+                        None => Err(
+                            "save: world saves are not available in this session (no host)".to_owned()
+                        ),
+                    };
+                }
                 let Some(path) = self.settings_path.clone() else {
                     return Err("save: no settings file configured for this session".to_owned());
                 };

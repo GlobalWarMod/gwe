@@ -8,8 +8,15 @@
 writer/reader, формат чистых таблиц, секция `Lua`) и **Lua-слой** `gwe.save.*`
 (`crates/gwe-lua-api/src/save/`): хуки `on_save`/`on_load`, бинарный writer/reader,
 сериализация таблиц, вызов хуков из Rust-хелперов `collect_save_sections` /
-`invoke_load_hooks`. Это библиотека: в `gwe-app` (команды `save`/`load`/`saves`,
-меню, автосейв), `gwe-headless` и сеть она **ещё не подключена** — см. разделы 6–8.
+`invoke_load_hooks`.
+
+**Волна 44A (2026-12-27)**: единая модель состояния и конвейер сейвов подключены к
+приложению `gwe-app` (окно `--play`/`--sim`, `--headless`, `--exec`): секции
+`World/Sim`, `Player`, `Actor`, `Inventory`, `Equipment`, `Trade`, `Dialogs`, `Items`,
+`HUD`, `Weather/Time`, `Lua`, `LuaMeta`, слоты `appdata/saves/<slot>.gwesave`,
+консольные команды `save <slot>` / `load <slot>` / `saves`, CLI `--save <slot>` /
+`--load <slot>`, вызов Lua-хуков. Подробно — **§10**. 44D (UI слотов/F5/F9/автосейв)
+и 44E (сеть/ObjectId/dedicated на `GWESAVE`) остаются на следующие этапы.
 
 ## 1. Что есть сейчас
 
@@ -29,9 +36,11 @@ writer/reader, формат чистых таблиц, секция `Lua`) и **
   seed (зарезервирован), имя уровня для проверки совместимости, root — информационно),
   таблица секций (≤ `MAX_SECTIONS = 64`), CRC32 (IEEE) в конце; парсер не доверяет длинам из
   файла (все чтения с проверкой границ, строки ≤ 4096 байт, typed `SnapshotError` вместо паник).
-- **Меню/консоли сохранения в `gwe.exe` нет**: оконное приложение (`--play`, `--sim`) сейвы не
-  пишет и не читает. Команда консоли `save` пишет только архив cvar'ов
-  `appdata/gwe_settings.ltx`, а не состояние мира.
+- **Меню/консоли сохранения в `gwe.exe` нет** (актуально до 44A; с 44A
+  консольные `save <slot>`/`load <slot>`/`saves` и CLI `--save`/`--load`
+  подключены — см. §10; UI-меню слотов — 44D). Команда консоли `save` без
+  аргумента по-прежнему пишет только архив cvar'ов `appdata/gwe_settings.ltx`,
+  а не состояние мира.
 
 Замер (2026-12-25, `gwe-headless --level factory --agents 1000 --combat --alife --ticks 600`,
 24 потока ECS): файл **469 309 Б (0.45 МБ)**, encode 1.06 мс + запись 0.49 мс = 1.55 мс;
@@ -399,3 +408,187 @@ r:table() r:remaining() r:eof()`.
 подключённые клиенты, состояние Lua VM (модуль открывается заново при старте). Периодическое
 сохранение и вызов Lua-хуков `gwe.save.on_save`/`on_load` сервером не выполняются — это
 часть 44E/23C (полноценные серверные сейвы с игроками и предметами).
+
+## 10. Волна 44A: состояние мира и конвейер сейвов в `gwe-app`
+
+Реализация: `crates/gwe-app/src/save_app.rs` (секции, метаданные, слоты, загрузка),
+`crates/gwe-app/src/main.rs` (CLI `--save`/`--load`, `--exec`, окно/headless),
+`crates/gwe-app/src/console_host.rs` (команды `save`/`load`/`saves`),
+`crates/gwe-app/src/sim_app.rs` (`SimRuntime` clock/accumulator),
+`crates/gwe-app/src/items_app.rs` (`ItemsApp` секция `Items`),
+`crates/gwe-app/src/hud_app.rs` (UI-состояние HUD),
+`crates/gwe-net-session/src/{player.rs,player_clock.rs}` (аддитивные
+аксессоры состояния игрока/часов), `crates/gwe-lua-api/src/{gameplay/**,trade,dialogs}`
+(`encode_state`/`decode_state` общих ручек).
+
+### 10.1. Формат и секции (`GWESAVE\0` v1, `SaveFile`/`Section`)
+
+Имя слота — `appdata/saves/<slot>.gwesave` (`SlotManager::for_appdata(root)`,
+`<root>/appdata/saves`). Все секции — `Section { name, version = 1, flags, bytes }`;
+`SECTION_FLAG_REQUIRED` стоит на обязательных/записанных секциях. Числа —
+little-endian, `string` = `u32` длина + UTF-8, `bytes` = `u32` длина + байты,
+`f32`/`f64` — сырые биты IEEE-754. Каждая секция читается с проверкой границ и
+хвоста (`trailing bytes` → ошибка), без паник.
+
+| секция | версия | обязательна | payload |
+|---|---|---|---|
+| `World/Sim` | 1 | если есть `--sim` | `level` string, `agents` u32, `hz` u32, `dt` f32, `ticks` (счётчик `SimRuntime`) u64, `accumulator` f64, `snapshot` bytes — детерминированный `WorldSim::save_snapshot()` (`GWESNAP\0` v2: агенты/ECS/физика, nav, ALife, Lua-мета, бой, логика, счётчики); см. §2 |
+| `Player` | 1 | если `present` | `present` bool; при `true`: `PlayerConfig` (19 f32: walk/run/sprint speed, ground accel/friction, air control, gravity, jump speed, eye height, capsule half height/radius, max slope, max step height, step rise speed, snap to ground, mouse sensitivity, max pitch, fov, start yaw), `position`/`velocity`/`horizontal_velocity`/`spawn`/`prev_position` (по 3 f32), `yaw`, `pitch`, `grounded`, `jump_buffer`, `pending_jump`, `alpha`, clock `acc` f64 + `alpha` f32 |
+| `Actor` | 1 | да | `hp`, `max_hp`, `stamina`, `max_stamina` (f32), `ammo`, `max_ammo` (u32) |
+| `Inventory` | 1 | да | `count` u32, пары `section` string + `count` u32 (в порядке вставки), `money` i64 |
+| `Equipment` | 1 | если есть Lua-пас | `slots` (u32 count, `slot` u8 + `section` string), `upgrades` (u32 count, `item` string + u32 count узлов + `node` string); пересобирается на загруженном `EquipmentDb` (конфиги уровня) |
+| `Trade` | 1 | если есть Lua-пас | флаг/значение `max_weight_override`, `market.max_weight`, число торговцев; на торговца — полный `TraderDef` (id, file, опциональные buy/sell_condition, buy_supplies, price_profile, condition_factor, discounts, discount_section/buy/sell, buy/sell whitelist, goods) + текущий stock (пары section/u32) |
+| `Dialogs` | 1 | если есть Lua-пас | активный диалог (`present` + id, phrase, steps u64, finished, finish_reason, replies[`DialogReplyInfo`], script_text), `events`, `infos`, `facts`, `relation` i32, `faction` |
+| `Items` | 1 | да | `present` bool; при `true`: число мировых предметов, на предмет — `spawn_id` u32, `section` string, `count` u32, позиция (3 f32), `visual_index` (`Option<u32>`), `taken` bool; скрытые визуалы (`u32` count + id), счётчик `taken` (сверяется с флагами) |
+| `HUD` | 1 | нет | `present` bool; при `true`: `inventory_open` bool, `selected` u32, `scroll` f32 |
+| `Weather/Time` | 1 | да | `count` u32 + пары `name`/`value` для `r_weather`, `r_weather_hour`, `r_weather_fx`, `r_lightning`, `r_flares`, `r_sky`, `r_rain`, `r_clouds`, `r_clouds_mode`, `r_cloud_density`, `r_cloud_opacity`, `r_cloud_shadow`, `r_cloud_shadow_strength`, `r_cloud_speed`, `r_cloud_scale`, `r_clouds_quality`, `r_water`, `r_water_mode`, `r_fixed_time` (неизвестное имя/дубликат → ошибка) |
+| `Lua` | 1 | да | `LuaSection` (44C): блоки `on_save`-хуков + сырые блоки `gwe.save.write`; пустая секция = `8` байт (0 hooks, 0 raw) |
+| `LuaMeta` | 1 | нет | `present` bool; при `true`: `count` u32 + имена загруженных модулей (диагностика) |
+
+Метаданные контейнера: `slot`/`display_name` (= имя слота), `level` (имя уровня),
+`fingerprint` `[u8;16]`, `tick` (`WorldSim.tick`, 0 без `--sim`), `game_time_ms =
+tick * 1000 / hz`, `hours = game_time_ms / 3 600 000`, `saved_at_ms` (Unix мс),
+`engine_version` (`CARGO_PKG_VERSION`). Календаря/игровых суток в GWE нет:
+`game_time_ms`/`hours` — производные от тика симуляции.
+
+**Отпечаток уровня**: `SaveIdentity::from_identity(net_app::LevelIdentity)` —
+`[0..8]` = `combined_hash()` (FNV-1a по `configs_hash`/`geom_hash`/`cform_hash`),
+`[8..16]` = FNV-1a по имени уровня + трём хешам с солью `"GWESAVE level
+fingerprint v1"`. Файлы хешируются тем же `net_app::level_identity`, что и
+рукопожатие сети (`level.geom`, `level.cform`, `level.ltx`, `system.ltx`).
+
+**Неизвестные секции**: при загрузке секция без флага `REQUIRED` игнорируется
+(лог `info`) и сохраняется в `SaveStore`; следующий `save` записывает её обратно
+(байты и версия как были, кроме коллизии имени с текущей секцией — тогда
+предупреждение и drop). Неизвестная секция с `SECTION_FLAG_REQUIRED` → отказ
+(`unknown required section`). Известная секция с другой версией payload → отказ
+(`section 'X' has payload version N (supported M)`).
+
+### 10.2. Конвейер сохранения/загрузки
+
+**Сохранение** (`save_to_slot`): сборка секций из живых подсистем → `SaveFile::encode`
+(сортировка секций по имени, CRC32) → `SlotManager::save` (атомарная запись:
+временный `.part`, fsync, rename; при ошибке старый слот не тронут). Ошибка
+кодирования/записи не оставляет частичный файл.
+
+**Загрузка** (`load_slot`) — сначала проверки, потом изменения:
+1. `SlotManager::load` — `SaveFile::parse`: magic, версия формата, флаги, CRC32,
+   границы секций (битый/усечённый/чужой файл → ошибка без изменений мира).
+2. Метаданные: имя уровня и `fingerprint` текущего уровня (смена
+   `level.geom`/`level.cform`/`level.ltx`/`system.ltx` → `fingerprint mismatch`;
+   другой уровень → `save is for level ...`).
+3. Таблица секций: известность/версии, обязательные секции (`Player`, `Actor`,
+   `Inventory`, `Items`, `Weather/Time`, `Lua`), неизвестные (см. §10.1).
+4. Декодирование/валидация payload до мутаций: `World/Sim` (сверка
+   level/agents/hz/dt с текущим `SimRuntime`), `Player` (все float finite,
+   капсула/глаз > 0), `Weather/Time` (имена из списка), `HUD`, `LuaMeta`,
+   `Lua` (`LuaSection::from_section`; непустые хуки без Lua VM → ошибка).
+   Проверки применимости: `World/Sim` требует `--sim`, `Player` с `present=true`
+   требует `--play`, секции `Equipment`/`Trade`/`Dialogs` требуют Lua-пас,
+   непустая `Lua` — Lua VM (`--ui-lua`).
+5. Применение: `World/Sim` → `WorldSim::load_snapshot` (валидирует снапшот до
+   мутации) + часы `SimRuntime`; `Player` → `restore_state` + конфиг/буфер
+   прыжка/часы/интерполяция; `Actor`/`Inventory` (при отсутствии ручек payload
+   всё равно валидируется на временном состоянии); `Equipment` (сборка во
+   временном `EquipmentState`, коммит только при успехе), `Trade` (регистрация
+   сохранённых `TraderDef`, stock, лимит), `Dialogs` (валидация до замены);
+   `Items` (мир/скрытые визуалы/счётчик; куллер получает `clear_hidden_visuals`
+   + скрытие); `HUD` (если HUD есть, иначе WARN); `Weather/Time` (`reg.set` —
+   рантайм-слой cvars применит погоду/время на следующем кадре; при старте
+   `--load` `cfg` синхронизируется до создания рендерера); Lua-хуки
+   `invoke_load_hooks` в порядке регистрации (`load`-ошибки хуков — WARN и
+   `LoadSummary::lua_failures`, не отказ); `LuaMeta` — сравнение списка модулей
+   (информационно).
+6. Неизвестные секции → в `SaveStore`.
+
+**Границы транзакции**: ошибки контейнера/метаданных/версий/применимости и
+ошибки декодирования проверяемых на этапе 4 секций не меняют живое состояние.
+`World/Sim` валидируется целиком до мутации. Ошибка в применении более поздней
+секции после успешного восстановления мира (например, кастомный payload с
+валидным CRC, несовместимый с текущей БД экипировки) может оставить уже
+применённые секции применёнными — межсекционного отката нет. Ошибки Lua-хуков
+не прерывают загрузку.
+
+**Детеминизм симуляции**: `SimRuntime::new_with_combat` теперь задаёт
+`plan_budget_us = 0`, `nav_budget_us = 0` (счётные лимиты `plan_budget`/`nav_budget`
+по 32 остаются): тик не зависит от загрузки машины, и продолжение после
+`save → load` бит-в-бит совпадает с прогоном без сохранения.
+
+**Что НЕ сохраняется** (осознанно/пока нет):
+- GPU-ресурсы, текстуры, шейдеры, рендер-пайплайны, окно, звук — не состояние мира.
+- Lua VM целиком: переменные модулей/замыкания/таймеры/очереди событий VM —
+  только через `gwe.save.on_save/on_load` (`Lua` секция) и `gwe.save.write/read`;
+  модуль без хуков стартует заново (предупреждение/`missing_blocks` в логе).
+  Реестры `gwe.dialogs` предикатов/действий и `LuaMeta`-модули — из конфигов/скриптов.
+- Погода `weather_dynamic` (парсер `weathers/weather_dynamic_sections.ltx` есть в
+  `gwe-render`, но в рантайм приложения/рендерера не подключён), `weather_cycle`
+  (только CLI/`cfg`, не cvar) — не сохраняются; сохраняются перечисленные
+  weather/sky/cloud/water/rain/fixed-time cvar'ы.
+- Навигационный граф/статика уровня, `foliage`/`water` поля — выводятся из
+  уровня, проверяются отпечатком.
+- `--sim` рендер-агенты/`NpcSystem` (декоративный ринг), диагностические
+  сэмплы времени тиков, статистика/оверлеи, кнопки/выделение диалогового окна
+  (выделение активного диалога — UI-состояние, не сохраняется; сам диалог — в
+  `Dialogs`), торговые/диалоговые UI-панели.
+- Сетевые `ObjectId`/сессия/`ServerPlayers`/`ServerItems` — 44E; dedicated-сервер
+  (`gwe-headless --dedicated --save/--load`) остаётся на `GWESNAP\0` (§9).
+- Состояние `--free-cam` (поза/скорость), `--ui`/`--ui-lua` экраны, cvar'ы вне
+  `Weather/Time` (они уже в архиве `gwe_settings.ltx`).
+
+### 10.3. Интеграция в приложение
+
+- **Окно (`--play`/`--sim`)**: `--load <slot>` применяется в `main()` после
+  загрузки уровня/сима/игрока/предметов/Lua и до `--exec`, сети и первого кадра
+  (ошибка → `error: --load <slot>: ...`, код выхода 2); `--save <slot>` пишется
+  в `finish` окна при штатном закрытии/`--frames`/Ctrl+C (до уничтожения
+  состояния). Консольные `save <slot>` / `load <slot>` работают в рантайме
+  (`load` обновляет куллер скрытых визуалов; при следующем кадре
+  `RuntimeCvars::apply` применяет загруженные weather-кары к рендереру).
+- **Headless (`--headless`, `--play --sim --headless`, `--frames`)**: `--load`
+  работает как в окне; `--save` пишется в конце `run_headless`; `--exec`-хост
+  тоже поддерживает `save/load/saves` (до старта цикла).
+- **`--exec "save quick; load quick"` / `--exec "saves"`**: выполняются до
+  первого кадра; `--exec` с `save` и `--save` используют один и тот же стор.
+- **Куда пишется**: `<root>/appdata/saves/<slot>.gwesave` (каталог создаётся при
+  первой записи). Неизвестные секции живут в `SaveStore` на протяжении сессии.
+
+### 10.4. Тесты и замеры (2026-12-27, `cargo test -p gwe-app`)
+
+- `save_app::tests`: контейнер/секции/неизвестные секции/битые файлы
+  (CRC/усечение/magic/версия секции/отсутствующая обязательная секция/
+  несовпадение уровня и отпечатка/имена слотов `../evil` и `a/b`), roundtrip
+  ручек `Inventory`/`Actor`/`Equipment`/`Trade`/`Dialogs`, `ItemsApp`
+  (подбор → save → load, `encode(decode(x)) == x`, усечение), Lua-хуки
+  (`on_save` c ошибкой + `gwe.save.write`/`read` + `is_loading`, чистый VM на
+  `on_load`), погода/время, `Player` payload (конфиг/позиция/скорость/взгляд/
+  буфер прыжка/часы; отказ на NaN/усечении).
+- Реальные уровни (`D:\Games\GlobalWarRust`, тесты пропускаются, если файлов
+  нет): `labx8` 4 агента — save/load + 8 тиков: состояние симуляции (секции
+  `Sim`/`Nav`/`Alife`/`Lua`/`Combat`/`Logic` и счётчики) бит-в-бит равно
+  эталону без сохранения; в секции `Counters` байты `PhaseTimes` (wall-clock
+  тайминги фаз, 11 f64) отличаются — это диагностика, а не состояние мира;
+  `labx8` `--play`-состояние (игрок + предметы + инвентарь/актёр + погода) —
+  восстановление позиции/взгляда/денег/HP/патронов/подобранного предмета/
+  скрытых визуалов/погодных cvar'ов.
+- Замеры (2026-12-27, `dev` профиль воркспейса с `opt-level=2` у зависимостей):
+  - `labx8` 4 агента (`World/Sim` + все секции): слот **4 434 Б**, encode
+    **0.01 мс**, `save` (encode+fsync+rename) **~1.5–11 мс** (fsync), load
+    **0.4 мс** (идентичность уровня уже в кэше стора);
+  - `labx8` игрок+предметы+погода (без `--sim`): слот **4 425 Б**, encode
+    **0.01 мс**, save **~2 мс**, load **0.11 мс**;
+  - 1000 агентов `factory` (тест `real_level_factory_1000_agents_timing`,
+    `--ignored --nocapture`): слот **459 556 Б (0.44 МБ)**, encode **0.64 мс**,
+    `save` **11.68 мс** (с fsync), load **5.27 мс** — в бюджете плана
+    (encode ≤ 20 мс, load ≤ 50 мс). Оговорка: первый вызов
+    `SaveStore::identity()` в процессе хеширует файлы уровня тем же
+    `net_app::level_identity`, что и сеть: `labx8` ~16 мс; для `factory`
+    (`level.cform` 63 МБ) это добавляет время к первому `--save`/`--load`
+    вне замеров encode/load (кэшируется на сессию).
+
+### 10.5. Осталось (44D/44E)
+
+- **44D**: экран/меню сохранений в GWE UI (слоты, превью-скриншот), быстрые
+  F5/F9, автосейв по таймеру/событию, фоновая запись.
+- **44E**: `ObjectId`/сетевое состояние в сейвах, dedicated-сервер на
+  `GWESAVE` (`gwe-headless --dedicated --save/--load`), миграции формата,
+  серверные игроки/предметы.

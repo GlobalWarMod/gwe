@@ -1,0 +1,483 @@
+//! Save slot loading: container/metadata validation followed by applying the
+//! decoded sections to the live app state.
+
+use std::time::Instant;
+
+use gwe_save::{validate_slot_name, Limits, LuaSection, Reader, Section};
+
+use crate::cvars_app;
+
+use super::gameplay::{decode_hud, decode_player};
+use super::meta::{decode_lua_meta, decode_weather};
+use super::sections::{
+    decode_world, find_section, KNOWN_SECTIONS, REQUIRED_SECTIONS,
+};
+use super::{
+    LoadSummary, LoadTargets, SaveStore, SECTION_ACTOR, SECTION_DIALOGS, SECTION_EQUIPMENT,
+    SECTION_HUD, SECTION_INVENTORY, SECTION_ITEMS, SECTION_LUA_META, SECTION_PLAYER,
+    SECTION_TRADE, SECTION_WEATHER, SECTION_WORLD,
+};
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Loads `slot` and applies it to `targets`. Validation happens before any
+/// live state changes (see the module docs for the transaction limits).
+pub fn load_slot(
+    store: &mut SaveStore,
+    slot: &str,
+    targets: &mut LoadTargets<'_>,
+) -> Result<LoadSummary, String> {
+    validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
+    let started = Instant::now();
+    let manager = store.slot_manager();
+    let file = manager
+        .load(slot)
+        .map_err(|e| format!("load slot '{slot}': {e}"))?;
+    let bytes = manager
+        .path_for(slot)
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    // ---- metadata: level + fingerprint ------------------------------------
+    let identity = store.identity()?;
+    let meta = &file.metadata;
+    if meta.level != identity.level {
+        return Err(format!(
+            "save '{slot}' is for level '{}', current level is '{}'",
+            meta.level, identity.level
+        ));
+    }
+    if meta.fingerprint != identity.fingerprint {
+        return Err(format!(
+            "save '{slot}' level fingerprint mismatch for '{}' (saved {}, current {}): level.geom / level.cform / level.ltx / system.ltx changed since the save",
+            meta.level,
+            hex16(&meta.fingerprint),
+            hex16(&identity.fingerprint)
+        ));
+    }
+
+    // ---- section table validation -----------------------------------------
+    let mut known: Vec<&Section> = Vec::new();
+    let mut unknown: Vec<Section> = Vec::new();
+    for section in file.sections() {
+        match KNOWN_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == section.name.as_str())
+        {
+            Some((_, version)) => {
+                if section.version != *version {
+                    return Err(format!(
+                        "save '{slot}': section '{}' has payload version {} (supported {})",
+                        section.name, section.version, version
+                    ));
+                }
+                known.push(section);
+            }
+            None => {
+                if section.is_required() {
+                    return Err(format!(
+                        "save '{slot}': unknown required section '{}' (written by a newer engine?)",
+                        section.name
+                    ));
+                }
+                unknown.push(section.clone());
+            }
+        }
+    }
+    macro_rules! find_sec {
+        ($name:expr) => {
+            find_section(&known, $name)
+        };
+    }
+    for required in REQUIRED_SECTIONS {
+        if find_sec!(required).is_none() {
+            return Err(format!(
+                "save '{slot}': missing required section '{required}'"
+            ));
+        }
+    }
+
+    // ---- decode / validate section payloads before mutating --------------
+    let world_data = match find_sec!(SECTION_WORLD) {
+        Some(section) => {
+            if targets.sim.is_none() {
+                return Err(format!(
+                    "save '{slot}' contains a world simulation (World/Sim) but this run has no --sim world"
+                ));
+            }
+            Some(decode_world(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?)
+        }
+        None => {
+            if targets.sim.is_some() {
+                return Err(format!(
+                    "save '{slot}' has no World/Sim section (written without --sim); cannot load it into a run with a world simulation"
+                ));
+            }
+            None
+        }
+    };
+    if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref()) {
+        if rt.level != world.level || rt.agents != world.agents as usize || rt.hz != world.hz {
+            return Err(format!(
+                "save '{slot}': World/Sim is for level '{}' with {} agents at {} Hz; current world is '{}' with {} agents at {} Hz",
+                world.level, world.agents, world.hz, rt.level, rt.agents, rt.hz
+            ));
+        }
+        if (rt.dt - world.dt).abs() > 1.0e-9 {
+            return Err(format!(
+                "save '{slot}': World/Sim step {} s does not match the current world step {} s",
+                world.dt, rt.dt
+            ));
+        }
+    }
+    let player_data = {
+        let section = find_sec!(SECTION_PLAYER).expect("required section checked above");
+        decode_player(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
+    };
+    if player_data.is_some() && targets.player.is_none() {
+        return Err(format!(
+            "save '{slot}' contains first-person player state but this run has no player (start with --play)"
+        ));
+    }
+    let weather_pairs = {
+        let section = find_sec!(SECTION_WEATHER).expect("required section checked above");
+        decode_weather(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
+    };
+    let hud_data = match find_sec!(SECTION_HUD) {
+        Some(section) => decode_hud(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?,
+        None => None,
+    };
+    let lua_meta = match find_sec!(SECTION_LUA_META) {
+        Some(section) => {
+            decode_lua_meta(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
+        }
+        None => None,
+    };
+    let lua_section = {
+        let section = find_sec!(gwe_save::LUA_SECTION_NAME).expect("required section checked above");
+        let limits = match targets.ui_lua.as_deref() {
+            Some(ui) => ui.api().save().limits(),
+            None => Limits::default(),
+        };
+        let parsed = LuaSection::from_section(section, &limits)
+            .map_err(|e| format!("save '{slot}': Lua section: {e}"))?;
+        if targets.ui_lua.is_none() && !parsed.is_empty() {
+            return Err(format!(
+                "save '{slot}' contains Lua hook data but no Lua VM is loaded (start with --ui-lua)"
+            ));
+        }
+        if targets.ui_lua.is_none() && parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    };
+    // Section applicability for the shared gameplay handles.
+    for name in [SECTION_EQUIPMENT, SECTION_TRADE, SECTION_DIALOGS] {
+        if find_sec!(name).is_some() && targets.ui_lua.is_none() {
+            return Err(format!(
+                "save '{slot}' contains section '{name}' but this run has no Lua UI pass (--ui-lua)"
+            ));
+        }
+    }
+
+    // ---- apply: World/Sim -------------------------------------------------
+    let mut summary = LoadSummary {
+        slot: slot.to_owned(),
+        bytes,
+        sections: known.iter().map(|s| s.name.clone()).collect(),
+        unknown_sections: unknown.iter().map(|s| s.name.clone()).collect(),
+        ..LoadSummary::default()
+    };
+    if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
+        rt.sim
+            .load_snapshot(&world.snapshot)
+            .map_err(|e| format!("World/Sim restore: {e}"))?;
+        rt.restore_clock_state(world.ticks, world.accumulator);
+        summary.sim_restored = true;
+    }
+
+    // ---- apply: Player ----------------------------------------------------
+    if let Some(data) = &player_data {
+        let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
+        let player = targets.player.as_deref_mut().ok_or_else(|| {
+            format!("save '{slot}' contains player state but this run has no player")
+        })?;
+        player.controller.cfg = data.cfg.clone();
+        player
+            .restore_state(
+                glam::Vec3::from_array(data.position),
+                glam::Vec3::from_array(data.horizontal_velocity),
+                data.velocity[1],
+                data.grounded,
+                data.yaw,
+                data.pitch,
+                shared,
+            )
+            .map_err(|e| format!("Player restore: {e}"))?;
+        player.controller.player.velocity = glam::Vec3::from_array(data.velocity);
+        player.controller.player.horizontal_velocity =
+            glam::Vec3::from_array(data.horizontal_velocity);
+        player.controller.player.grounded = data.grounded;
+        player.controller.player.spawn = glam::Vec3::from_array(data.spawn);
+        player.controller.prev_position = glam::Vec3::from_array(data.prev_position);
+        player.controller.set_jump_buffer(data.jump_buffer);
+        player.set_pending_jump(data.pending_jump);
+        player.set_alpha(data.alpha);
+        player
+            .player_clock_mut()
+            .restore_state(data.clock_acc, data.clock_alpha);
+        summary.player_restored = true;
+    }
+
+    // ---- shared gameplay handles (cloned Arcs) ----------------------------
+    let (inventory, actor, equipment, trade, dialogs) = match targets.ui_lua.as_deref() {
+        Some(ui) => {
+            let api = ui.api();
+            (
+                Some(api.inventory().clone()),
+                Some(api.actor().clone()),
+                Some(api.equipment().clone()),
+                Some(api.trade().clone()),
+                Some(api.dialogs().clone()),
+            )
+        }
+        None => (
+            targets.items.as_deref().map(|app| app.shared_inventory()),
+            targets.items.as_deref().map(|app| app.shared_actor()),
+            None,
+            None,
+            None,
+        ),
+    };
+    for (name, payload) in [
+        (SECTION_ACTOR, find_sec!(SECTION_ACTOR).map(|s| s.bytes.as_slice())),
+        (
+            SECTION_INVENTORY,
+            find_sec!(SECTION_INVENTORY).map(|s| s.bytes.as_slice()),
+        ),
+        (
+            SECTION_EQUIPMENT,
+            find_sec!(SECTION_EQUIPMENT).map(|s| s.bytes.as_slice()),
+        ),
+        (SECTION_TRADE, find_sec!(SECTION_TRADE).map(|s| s.bytes.as_slice())),
+        (
+            SECTION_DIALOGS,
+            find_sec!(SECTION_DIALOGS).map(|s| s.bytes.as_slice()),
+        ),
+    ] {
+        let Some(bytes) = payload else { continue };
+        let mut reader = Reader::new(bytes);
+        match name {
+            SECTION_ACTOR => match actor.as_ref() {
+                Some(handle) => handle
+                    .decode_state(&mut reader)
+                    .map_err(|e| format!("save '{slot}': {e}"))?,
+                None => {
+                    // No actor handle in this run: still validate the payload
+                    // into a detached state so a corrupt section is rejected.
+                    let probe = gwe_lua_api::SharedActor::new(
+                        gwe_lua_api::ActorState::default(),
+                        gwe_lua_api::SharedInventory::empty(),
+                    );
+                    probe
+                        .decode_state(&mut reader)
+                        .map_err(|e| format!("save '{slot}': {e}"))?;
+                }
+            },
+            SECTION_INVENTORY => match inventory.as_ref() {
+                Some(handle) => handle
+                    .decode_state(&mut reader)
+                    .map_err(|e| format!("save '{slot}': {e}"))?,
+                None => {
+                    let probe = gwe_lua_api::SharedInventory::empty();
+                    probe
+                        .decode_state(&mut reader)
+                        .map_err(|e| format!("save '{slot}': {e}"))?;
+                }
+            },
+            SECTION_EQUIPMENT => {
+                let handle = equipment
+                    .as_ref()
+                    .ok_or_else(|| format!("save '{slot}': no equipment handle in this run"))?;
+                handle
+                    .decode_state(&mut reader)
+                    .map_err(|e| format!("save '{slot}': {e}"))?;
+            }
+            SECTION_TRADE => {
+                let handle = trade
+                    .as_ref()
+                    .ok_or_else(|| format!("save '{slot}': no trade handle in this run"))?;
+                handle
+                    .decode_state(&mut reader)
+                    .map_err(|e| format!("save '{slot}': {e}"))?;
+            }
+            SECTION_DIALOGS => {
+                let handle = dialogs
+                    .as_ref()
+                    .ok_or_else(|| format!("save '{slot}': no dialog handle in this run"))?;
+                handle
+                    .decode_state(&mut reader)
+                    .map_err(|e| format!("save '{slot}': {e}"))?;
+            }
+            _ => {}
+        }
+        if !reader.is_empty() {
+            return Err(format!(
+                "save '{slot}': section '{name}' has {} trailing byte(s)",
+                reader.remaining()
+            ));
+        }
+    }
+
+    // ---- apply: Items -----------------------------------------------------
+    {
+        let section = find_sec!(SECTION_ITEMS).expect("required section checked above");
+        let mut reader = Reader::new(&section.bytes);
+        let present = reader
+            .bool()
+            .map_err(|e| format!("save '{slot}': Items: {e}"))?;
+        if present {
+            let items = targets.items.as_deref_mut().ok_or_else(|| {
+                format!("save '{slot}' contains world items but this run has no items app")
+            })?;
+            items
+                .decode_state(&mut reader)
+                .map_err(|e| format!("save '{slot}': {e}"))?;
+            summary.items_restored = true;
+        }
+        if !reader.is_empty() {
+            return Err(format!(
+                "save '{slot}': Items has {} trailing byte(s)",
+                reader.remaining()
+            ));
+        }
+    }
+    if let (Some(cull), Some(items)) = (targets.cull.as_deref_mut(), targets.items.as_deref()) {
+        cull.clear_hidden_visuals();
+        cull.hide_visuals(items.hidden_visuals().iter().copied());
+    }
+
+    // ---- apply: HUD -------------------------------------------------------
+    if let Some(hud) = hud_data {
+        match targets.ui_lua.as_deref_mut().and_then(|ui| ui.hud_mut()) {
+            Some(app) => app.restore_ui_state(hud.open, hud.selected, hud.scroll),
+            None => log::warn!(
+                target: "gwe_save",
+                "save '{slot}': HUD state present but no HUD panel in this run (skipped)"
+            ),
+        }
+    }
+
+    // ---- apply: Weather/Time ---------------------------------------------
+    {
+        let mut reg = cvars_app::lock(targets.cvars);
+        for (name, value) in &weather_pairs {
+            reg.set(name, value)
+                .map_err(|e| format!("save '{slot}': Weather/Time '{name}': {e}"))?;
+        }
+    }
+
+    // ---- apply: Lua hooks + module diagnostics ----------------------------
+    if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref_mut()) {
+        let api = ui.api();
+        let save = api.save();
+        save.set_slot(Some(slot));
+        match save.invoke_load_hooks(parsed) {
+            Ok(report) => {
+                summary.lua_hooks = report.hooks_called;
+                summary.lua_failures = report.failures.len();
+                for failure in &report.failures {
+                    log::warn!(
+                        target: "gwe_save",
+                        "load '{slot}': on_load hook '{}' failed: {}",
+                        failure.hook,
+                        failure.error
+                    );
+                }
+                for orphan in &report.orphan_blocks {
+                    log::warn!(
+                        target: "gwe_save",
+                        "load '{slot}': saved Lua block '{orphan}' has no matching on_load hook"
+                    );
+                }
+                for unconsumed in &report.unconsumed {
+                    log::warn!(
+                        target: "gwe_save",
+                        "load '{slot}': on_load hook '{}' left {} byte(s) unread",
+                        unconsumed.hook,
+                        unconsumed.remaining
+                    );
+                }
+                if !report.missing_blocks.is_empty() {
+                    log::info!(
+                        target: "gwe_save",
+                        "load '{slot}': {} on_load hook(s) had no saved block (module starts fresh): {}",
+                        report.missing_blocks.len(),
+                        report.missing_blocks.join(", ")
+                    );
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    target: "gwe_save",
+                    "load '{slot}': Lua on_load hooks could not run: {e}"
+                );
+            }
+        }
+        if let Some(saved_modules) = &lua_meta {
+            let current = api.module_names().unwrap_or_default();
+            for module in saved_modules {
+                if !current.iter().any(|m| m == module) {
+                    summary.lua_missing_modules.push(module.clone());
+                }
+            }
+            for module in &current {
+                if !saved_modules.iter().any(|m| m == module) {
+                    summary.lua_extra_modules.push(module.clone());
+                }
+            }
+            if !summary.lua_missing_modules.is_empty() || !summary.lua_extra_modules.is_empty() {
+                log::info!(
+                    target: "gwe_save",
+                    "load '{slot}': Lua modules differ from the save (saved missing now: [{}], extra now: [{}])",
+                    summary.lua_missing_modules.join(", "),
+                    summary.lua_extra_modules.join(", ")
+                );
+            }
+        }
+    } else if let (Some(parsed), Some(ui)) = (lua_section.as_ref(), targets.ui_lua.as_deref()) {
+        // Empty Lua section or no mutable handle: report parsed modules only.
+        let api = ui.api();
+        if parsed.is_empty() {
+            api.save().set_slot(Some(slot));
+        }
+    }
+
+    // ---- preserved unknown sections ---------------------------------------
+    store.set_unknown_sections(unknown);
+
+    summary.load_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let line = format!(
+        "load: slot '{slot}' ({} bytes, {:.2} ms, level '{}', tick {}, {} section(s), {} unknown, {} lua hook(s), {} lua failure(s))",
+        summary.bytes,
+        summary.load_ms,
+        file.metadata.level,
+        file.metadata.tick,
+        summary.sections.len(),
+        summary.unknown_sections.len(),
+        summary.lua_hooks,
+        summary.lua_failures
+    );
+    println!("{line}");
+    log::info!(target: "gwe_save", "{line}");
+    Ok(summary)
+}

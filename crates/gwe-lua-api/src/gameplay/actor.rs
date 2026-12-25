@@ -193,6 +193,62 @@ impl SharedActor {
     pub fn reload_ammo(&self) -> u32 {
         self.lock().reload_ammo()
     }
+
+    /// Writes the actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`,
+    /// `ammo`, `max_ammo`) to a save section payload (plan 44A).
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        let s = self.lock();
+        w.f32(s.hp);
+        w.f32(s.max_hp);
+        w.f32(s.stamina);
+        w.f32(s.max_stamina);
+        w.u32(s.ammo);
+        w.u32(s.max_ammo);
+    }
+
+    /// Restores the actor vitals from a save section payload written by
+    /// [`Self::encode_state`]. Non-finite or inconsistent values are rejected
+    /// (the current state stays untouched).
+    pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let hp = r.f32().map_err(|e| format!("actor: hp: {e}"))?;
+        let max_hp = r.f32().map_err(|e| format!("actor: max_hp: {e}"))?;
+        let stamina = r.f32().map_err(|e| format!("actor: stamina: {e}"))?;
+        let max_stamina = r.f32().map_err(|e| format!("actor: max_stamina: {e}"))?;
+        let ammo = r.u32().map_err(|e| format!("actor: ammo: {e}"))?;
+        let max_ammo = r.u32().map_err(|e| format!("actor: max_ammo: {e}"))?;
+        for (what, value) in [
+            ("hp", hp),
+            ("max_hp", max_hp),
+            ("stamina", stamina),
+            ("max_stamina", max_stamina),
+        ] {
+            if !value.is_finite() {
+                return Err(format!("actor: {what} is not finite ({value})"));
+            }
+        }
+        if max_hp <= 0.0 || max_stamina <= 0.0 {
+            return Err(format!(
+                "actor: max_hp {max_hp} / max_stamina {max_stamina} must be positive"
+            ));
+        }
+        if !(0.0..=max_hp).contains(&hp) {
+            return Err(format!("actor: hp {hp} outside 0..={max_hp}"));
+        }
+        if !(0.0..=max_stamina).contains(&stamina) {
+            return Err(format!("actor: stamina {stamina} outside 0..={max_stamina}"));
+        }
+        if ammo > max_ammo {
+            return Err(format!("actor: ammo {ammo} exceeds max_ammo {max_ammo}"));
+        }
+        let mut s = self.lock();
+        s.hp = hp;
+        s.max_hp = max_hp;
+        s.stamina = stamina;
+        s.max_stamina = max_stamina;
+        s.ammo = ammo;
+        s.max_ammo = max_ammo;
+        Ok(())
+    }
 }
 
 fn wrap<F>(host: &Arc<dyn ScriptHost>, name: &str, f: F) -> Result<(), LuaApiError>

@@ -157,7 +157,7 @@
 `--bind`, `--reset-bindings`, `--dump-bindings`, `--items-selftest`,
 `--weather-cycle`, `--host`, `--connect`, `--name`, `--report-shaders`,
 `--metrics-out`, `--log-level`, `--shader-cache-clear`, `--exec`, `--cvar`, `--help`,
-`--cutaway-entity` (см. ниже).
+`--save`, `--load`, `--cutaway-entity` (см. ниже).
 
 Новые флаги:
 
@@ -167,6 +167,13 @@
 - `--exec "<cmd; cmd>"` / `--exec <file>` (повторяемый) — выполнить строки
   консоли после инициализации, до первого кадра; результаты печатаются
   (`echo`) и пишутся в лог (`gwe_console`). Работает в окне и в `--headless`.
+- `--save <slot>` — записать сейв мира `appdata/saves/<slot>.gwesave` при
+  штатном выходе (окно: при закрытии окна; headless: после `--frames` или
+  `--exec quit`); `--load <slot>` — загрузить слот при старте после
+  инициализации мира/игрока/Lua, до первого кадра/тика (ошибки проверки —
+  код выхода 2 с понятным сообщением, мир не меняется). Имя слота проверяется
+  сразу (`a-z A-Z 0-9 _ -`, 1..64 символа, без путей/устройств Windows);
+  см. `docs/saves.md` §10.
 - `--showfps <0|1|2|3|off|compact|detailed|full>` — алиас `r_showfps`.
 - `--fps-cap <0..1000>` — лимит FPS оконного цикла (0 = без лимита), алиас `r_fps_cap`; применяется на лету (сон + короткий спин остатка бюджета кадра).
 - `--resolution <WxH>` — разрешение окна/рендера (алиас `r_resolution`, 320..7680 × 240..4320); `--width`/`--height` побеждают его.
@@ -256,13 +263,20 @@
   `--ui-lua`/`--dialog` создаётся overlay-only Lua-пас, при нажатии
   `` ` ``/`F3` без UI-паса он создаётся лениво.
 - История: `<root>/appdata/gwe_console_history.txt` (последние 100 строк).
-- `save` пишет `<root>/appdata/gwe_settings.ltx`; чистый выход дописывает
-  cvar'ы, изменённые в рантайме (не CLI).
+- `save` без аргумента пишет `<root>/appdata/gwe_settings.ltx` (архив
+  отличающихся от дефолта `archive`-cvar'ов); `save <slot>` — сейв мира в
+  `appdata/saves/<slot>.gwesave`; `saves` — список слотов (размер, уровень,
+  тик, игровое время, часы, дата, версия движка; битые файлы — с ошибкой
+  разбора); `load <slot>` — проверка и загрузка слота в живой мир (ошибка не
+  меняет текущее состояние); см. `docs/saves.md` §10.
+- История: `<root>/appdata/gwe_console_history.txt` (последние 100 строк);
+  чистый выход дописывает cvar'ы, изменённые в рантайме (не CLI).
 
 Команды: `help [cmd|cvar]`, `cvars [фильтр]`, `get <cvar>`,
 `set <cvar> <значение>` (и просто `<cvar> <значение>`), `toggle <cvar>`,
-`reset <cvar>|all`, `save`, `exec <file>` (относительно `--root`),
-`echo <текст>`, `clear`, `quit`/`exit`, `lua <код>`.
+`reset <cvar>|all`, `save [slot]`, `saves`, `load <slot>`,
+`exec <file>` (относительно `--root`), `echo <текст>`, `clear`,
+`quit`/`exit`, `lua <код>`.
 Несколько команд в строке — через `;`, комментарий — `//`.
 
 Команды подсистем (`ConsoleHost` — `gwe-app/src/console_host.rs`):
@@ -281,6 +295,12 @@
 - `water [on|off|xray|high]`.
 - `net` — статус сетевой сессии (`--host`/`--connect`, волна 21C): роль/фаза, пиры joined/max,
   RTT мс, пакеты/с tx/rx, drops, байты, уровень; без сессии — `net: no session ...`.
+- `save <slot>`, `saves`, `load <slot>` — сейвы мира (план 44A, `docs/saves.md`
+  §10): запись/чтение `appdata/saves/<slot>.gwesave`; `load` после проверки
+  контейнера/метаданных/секций применяет мир, игрока, инвентарь/актёра,
+  экипировку/торговлю/диалоги, предметы, HUD, погоду/время и вызывает
+  Lua-хуки `on_load`; скрытые визуалы подобранных предметов обновляются в
+  куллере. `save` без аргумента (builtin) по-прежнему пишет архив cvar'ов.
 - `cutaway` — показать состояние (`cutaway: on=.. mode=.. rays=.. alpha=.. radius=.. recast_ms=.. max_height=.. targets=.. points=.. all_npcs=..`);
   `cutaway on|off`, `cutaway mode dither|hide`, `cutaway alpha F`, `cutaway radius F`,
   `cutaway rays up|camera|both`, `cutaway recast|recast-ms N`, `cutaway max-height F`,

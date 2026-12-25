@@ -75,6 +75,29 @@ impl FixedClock {
         self.acc = 0.0;
         self.alpha = 0.0;
     }
+
+    /// Residual real time accumulated but not yet simulated (seconds, save
+    /// state of plan 44A; additive accessor).
+    pub fn accumulator(&self) -> f64 {
+        self.acc
+    }
+
+    /// Restores the accumulator and interpolation factor from a save
+    /// (additive; NaN / out-of-range values are sanitised instead of
+    /// panicking: `acc` is clamped to `[0, FIXED_DT)` and `alpha` to `[0, 1)`).
+    pub fn restore_state(&mut self, acc: f64, alpha: f32) {
+        let step = f64::from(FIXED_DT);
+        self.acc = if acc.is_finite() {
+            acc.clamp(0.0, step * (1.0 - 1.0e-9))
+        } else {
+            0.0
+        };
+        self.alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0 - f32::EPSILON)
+        } else {
+            0.0
+        };
+    }
 }
 
 #[cfg(test)]

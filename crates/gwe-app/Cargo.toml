@@ -43,6 +43,8 @@ gwe-net-udp = { path = "../gwe-net-udp" }
 # controller/water field) extracted so `gwe-headless --dedicated` drives the same code.
 gwe-net-session = { path = "../gwe-net-session" }
 gwe-world = { path = "../gwe-world" }
+# Plan 44: GWESAVE container, atomic slots, byte writer/reader (44A app save pipeline).
+gwe-save = { path = "../gwe-save" }
 glam = "0.34"
 log = "0.4"
 env_logger = "0.11"

@@ -69,9 +69,9 @@ winit, rapier, mlua) наружу не выходят: контракт опер
   метрики, `gwe-tools` — утилиты (`gwe-asset-dump`, `frame-metrics`), `gwe-contract-tests` —
   placeholder (см. §10), `gwe-app` — приложение (`gwe`).
 
-## 3. Граф workspace (41 крейт)
+## 3. Граф workspace (44 крейта)
 
-Workspace — 41 член (`Cargo.toml:3-45`), edition 2021, `rust-version = "1.97"`,
+Workspace — 44 члена (`Cargo.toml:3-48`), edition 2021, `rust-version = "1.97"`,
 `rust-toolchain.toml` → `1.97.1`. Внутренние зависимости (path-крейты, по `Cargo.toml`):
 
 ```text
@@ -115,6 +115,9 @@ gwe-headless        -> gwe-ai, gwe-alife, gwe-assets, gwe-assets-xray, gwe-core,
                        gwe-script, gwe-world
 gwe-tools           -> gwe-assets, gwe-assets-xray          (два бинаря: gwe-asset-dump, frame-metrics)
 gwe-contract-tests  -> (пусто, placeholder)
+gwe-registry        ->                    (API-0: реестры/события/хуки/патчи/scope, без внешних зависимостей)
+gwe-addon           -> gwe-registry, toml (API-0: манифест addon.toml; загрузчик VFS — API-1)
+gwe-plugin-sdk      ->                    (API-0: C ABI v1 типы/генератор заголовка, без зависимостей)
 gwe-app             -> 24 крейта (см. crates/gwe-app/Cargo.toml) + glam, log, env_logger, png, rayon,
                        windows-sys (только Windows: статистика ОС)
 ```

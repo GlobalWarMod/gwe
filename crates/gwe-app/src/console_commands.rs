@@ -117,7 +117,7 @@ const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("set", "set <cvar> <value...>", "set a cvar value"),
     ("toggle", "toggle <cvar>", "flip a bool cvar"),
     ("reset", "reset <cvar|all>", "restore defaults"),
-    ("save", "save", "write archive cvars to appdata/gwe_settings.ltx"),
+    ("save", "save [slot]", "write archive cvars (no slot) or the world save to <slot>"),
     ("echo", "echo <text...>", "print text"),
     ("clear", "clear", "clear the console log"),
     ("quit", "quit", "exit the game"),
@@ -153,6 +153,8 @@ pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
     ("clouds", "clouds ... â€” cloud layer settings"),
     ("water", "water ... â€” water settings"),
     ("net", "net status - network session (role, peers, RTT, packets/s, drops)"),
+    ("load", "load <slot> - load a world save from appdata/saves/<slot>.gwesave"),
+    ("saves", "saves - list world save slots (metadata or parse error)"),
     ("cutaway", "cutaway ... â€” cutaway / occlusion settings"),
 ];
 

@@ -1,6 +1,6 @@
 # GWE — GlobalWar Engine
 
-**Статус (ревизия `5c76a31`, 2026-12-25): движок работает на реальных ресурсах X-Ray/GlobalWar.**
+**Статус (после волн 44A/23B и этапа API-0, 2026-12-25): движок работает на реальных ресурсах X-Ray/GlobalWar.**
 `gwe` загружает уровень (например `factory`: `level.geom` + `level.cform` + таблица материалов
 `level`), рендерит его мультикамерно (forward/deferred-lite, CSM-тени, погода/небо/облака/вода/
 дождь/молнии), гоняет физику игрока от первого лица (Rapier KCC + шаг по ступеням),
@@ -14,9 +14,9 @@
 9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
-В репозитории **41 крейт**, 36 канонических WGSL-шейдеров, 85 cvar'ов, 69 классов `CSE_*`;
-`#[test]`-функций в исходниках — 1701; полный `cargo test --workspace` зелёный (**1713 passed,
-4 ignored**; см. `docs/changelog.md`).
+В репозитории **44 крейта**, 36 канонических WGSL-шейдеров, 85 cvar'ов, 69 классов `CSE_*`;
+`#[test]`-функций в исходниках — 1898; полный `cargo test --workspace` зелёный (**1908 passed,
+0 failed, 7 ignored**; см. `docs/changelog.md`).
 
 ## 1. Цель и рамочные решения
 
@@ -58,27 +58,21 @@ NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 
 | Симуляция мира | `WorldSim`: ECS + Rapier + бюджетный GOAP, 60 Гц, навигация `level.ai`, ALife-офлайн, Lua-модули, бой (`--combat`), снапшоты с CRC32 | [docs/tools.md](docs/tools.md) §4, [`crates/gwe-sim/src/sim.rs`](crates/gwe-sim/src/sim.rs) |
 | Геймплей | Предметы/инвентарь/экипировка/апгрейды, торговля, диалоги X-Ray, HUD, схемы поведения/селекторы, классы `CSE_*` | [`docs/lua_api.md`](docs/lua_api.md), `crates/gwe-items`, `gwe-dialogs`, `gwe-ai`, `gwe-configs` |
 | UI | Своё retained-ядро `gwe-ui` (taffy + parley/swash), legacy-импорт GW-экранов `gwe-ui-xray`, UI-пас рендера, HUD/инвентарь/диалог/консоль/оверлей, Lua-UI (`--ui-lua`, `gwe.ui.*`) | [`crates/gwe-ui`](crates/gwe-ui/src/lib.rs), [`crates/gwe-ui-xray`](crates/gwe-ui-xray/src/lib.rs) |
-| Lua API | `gwe.input`, `gwe.items`/`inventory`/`actor`/`events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, `gwe.dialogs`, `gwe.cvars`, `gwe.ui`, `gwe.save` (ядро IO/хуков) | [docs/lua_api.md](docs/lua_api.md) / [en](docs/lua_api.en.md) |
+| Lua API | `gwe.input`, `gwe.items`/`inventory`/`actor`/`events`, `gwe.classes`, `gwe.logic`/`gwe.ai`, `gwe.alife`, `gwe.trade`, `gwe.dialogs`, `gwe.cvars`, `gwe.ui`, `gwe.net` (RPC/события), `gwe.save` (IO/хуки, подключены к приложению в 44A) | [docs/lua_api.md](docs/lua_api.md) / [en](docs/lua_api.en.md) |
 | Звук | Контракт + чистый микшер, `cpal` + `symphonia`, банк звуков и `SoundDirector` (шаги, выстрелы, эмбиент), null-фолбэк без устройства | [`crates/gwe-audio`](crates/gwe-audio/src/lib.rs), [`crates/gwe-audio-cpal`](crates/gwe-audio-cpal/src/lib.rs) |
 | Ввод | Действия/контексты/привязки, `appdata/controls.ltx`, `--bind`/`--dump-bindings`/`--reset-bindings`, `gwe.input.*` | [`crates/gwe-input`](crates/gwe-input/src/lib.rs) |
-| Сеть | Контракт `gwe-net` + UDP-транспорт `gwe-net-udp` + общая сессия `gwe-net-session` (`--host`/`--connect` и dedicated): handshake, отпечаток уровня, ping/pong, статус `net`; 22A–22C (репликация, предсказание/реконсиляция/интерполяция игроков, интенты/события, Lua `gwe.net.*`, HUD сети); 23A — выделенный сервер `gwe-headless --dedicated` (`--config`/`mp_server.ltx`) | [docs/net.md](docs/net.md), [`plans/25-network-mp.md`](plans/25-network-mp.md) |
-| Сейвы | Ядро `gwe-save`: контейнер `GWESAVE\0` v1 (CRC32, секции, атомарные слоты), writer/reader, чистые таблицы, `gwe.save.*` в Lua; подключение к `gwe-app` (44A/44D) впереди | [docs/saves.md](docs/saves.md) |
+| Сеть | Контракт `gwe-net` + UDP-транспорт `gwe-net-udp` + общая сессия `gwe-net-session` (`--host`/`--connect` и dedicated): handshake, отпечаток уровня, ping/pong, статус `net`; 22A–22C (репликация, предсказание/реконсиляция/интерполяция игроков, интенты/события, Lua `gwe.net.*`, HUD сети); 23A — выделенный сервер `gwe-headless --dedicated` (`--config`/`mp_server.ltx`); 23B — приоритизация/частоты/бюджет `send_budget_kbps` (52 КиБ/с), viewer по позициям игроков, коалесцинг/история, ключи `[server]`/CLI, замеры 4/8/16 клиентов × 1000 NPC (49.8–61.6 КБ/с на клиента) | [docs/net.md](docs/net.md), [`plans/25-network-mp.md`](plans/25-network-mp.md) |
+| Сейвы | Ядро `gwe-save`: контейнер `GWESAVE\0` v1 (CRC32, секции, атомарные слоты), writer/reader, чистые таблицы, `gwe.save.*` в Lua; 44A — `save_app/` в `gwe-app`: секции `World/Sim`, `Player`, `Actor/Inventory/Equipment/Trade/Dialogs`, `Items`, `HUD`, `Weather/Time`, `Lua`/`LuaMeta`, слоты `appdata/saves/<slot>.gwesave`, `--save`/`--load`, консольные `save`/`load`/`saves`, хуки `on_save`/`on_load`, неизвестные опциональные секции сохраняются (Q6b), формат v1 без ломки (Q7a) | [docs/saves.md](docs/saves.md) |
+| Аддоны и плагины (API-0) | Фундамент плана 45: `gwe-registry` (реестры/списки/слоты провайдеров/патчи с трассировкой/`EventBus`/хуки/scope/`RegistryHub`), `gwe-addon` (манифест `addon.toml` schema 1: парсер/валидатор/диагностика/JSON-schema/фикстуры; Wasm исключён Q4), `gwe-plugin-sdk` (C ABI v1 `gwe_plugin_api.h` + генератор + Rust SDK-каркас, layout-тесты, C-фикстура gcc); загрузчик VFS и интеграция — API-1…API-6 | [docs/addons.md](docs/addons.md), [`plans/45-addon-plugin-api.md`](plans/45-addon-plugin-api.md) |
 | Инструменты | `gwe-headless` (бенчмарки и `--dedicated` сервер), `frame-metrics`, `gwe-asset-dump`, `--report-shaders`, `--screenshot`, `gwe-profiler`/Tracy, `tools/w20_baseline.py`, бенчмарки крейтов | [docs/tools.md](docs/tools.md) |
 
-**Чего ещё нет** (честно): 23B/23C (масштаб/трафик 8–16 клиентов, кооп-сценарий/реконнект/LAN),
-подключения сейвов к приложению (44A/44D/44E), Shot/Bullet Manager (симуляция выстрелов/пуль) и
-связка с трассерами, интеграции динамических переходов погоды
-(`weather_dynamic.rs` разбирает `environment.ltx`/`dynamic_weather_sections.ltx`, но в рендер не
-подключён); SSAO/bloom/GI/MSAA/DOF/частиц/снега/`.seq`-анимаций (не перенесено из X-Ray r3);
-звуковых тем/sound classes X-Ray; контрактных тест-китов (`gwe-contract-tests` — placeholder);
-SDK/редакторов (`gwe-sdk` — только план); CI; полной поддержки L2-контента X-Ray (Lua-скрипты,
-шейдеры `.s`, UI-разметка) — принципиально нет.
+**Чего ещё нет** (честно): 23C (кооп-сценарий/реконнект/LAN), 44D/44E (UI слотов/меню/автосейв, сетевые `ObjectId`/сервер на `GWESAVE`), загрузчика аддонов и остальных этапов API-1…API-6, Shot/Bullet Manager (симуляция выстрелов/пуль) и связка с трассерами, интеграции динамических переходов погоды (`weather_dynamic.rs` разбирает `environment.ltx`/`dynamic_weather_sections.ltx`, но в рендер не подключён); SSAO/bloom/GI/MSAA/DOF/частиц/снега/`.seq`-анимаций (не перенесено из X-Ray r3); звуковых тем/sound classes X-Ray; контрактных тест-китов (`gwe-contract-tests` — placeholder); SDK/редакторов (`gwe-sdk` — только план); CI; полной поддержки L2-контента X-Ray (Lua-скрипты, шейдеры `.s`, UI-разметка) — принципиально нет.
 
 ## 3. Раскладка репозитория
 
 ```text
 gwe/
-├─ crates/        41 крейт (workspace)
+├─ crates/        44 крейта (workspace)
 ├─ docs/          документация движка (индекс — docs/README.md)
 ├─ plans/         планы, спеки, отчёты волн (plans/README.md)
 ├─ shaders/gwe/   36 канонических WGSL-шейдеров (копируются в <root>/gamedata/shaders/gwe/)
@@ -87,7 +81,7 @@ gwe/
 └─ Cargo.toml, rust-toolchain.toml (1.97.1), LICENSE, README.md
 ```
 
-Крейты (все 41):
+Крейты (все 44):
 
 | Крейт | Зачем |
 |---|---|
@@ -132,6 +126,9 @@ gwe/
 | `gwe-net-udp` | UDP-транспорт (неблокирующий, без потоков) |
 | `gwe-net-session` | Общая сетевая сессия хост/клиент (21C–22C): `NetSession`, репликация, игроки/предсказание, интенты, физика уровня |
 | `gwe-save` | Контейнер `GWESAVE\0`, слоты/CRC32, LE writer/reader, чистые таблицы, секция `Lua` |
+| `gwe-registry` | Фундамент API аддонов (API-0): `Owner`/`Order`, `Registry<K,T>`/`ListRegistry`/`ProviderSlot`, `PatchLayer`/`AtomTrace`, `EventBus`, `HookRegistry`, `Scope`/`ScopeHandle`, `RegistryHub` |
+| `gwe-addon` | Манифест `addon.toml` schema 1 (API-0): парсер/валидатор/диагностика, semver-версии/диапазоны, JSON-schema, фикстуры (загрузчик — API-1) |
+| `gwe-plugin-sdk` | Нативный C ABI v1 (API-0): `gwe_plugin_api.h` + генератор из Rust-типов, layout-тесты, `Plugin` trait/контексты Rust SDK, C-фикстура для gcc |
 
 Граф зависимостей — [`docs/architecture.md`](docs/architecture.md) §3.
 
@@ -235,7 +232,8 @@ gwe-headless --root D:/Games/GlobalWarRust --level factory --agents 1000 --ticks
 | [docs/console.md](docs/console.md) | CVars, консоль, окно лога, оверлей ФПС, headless-конфиг |
 | [docs/tools.md](docs/tools.md) | Инструменты, профилировщик, отчёты, A/B-скриншоты, бенчмарки, автотесты |
 | [docs/lua_api.md](docs/lua_api.md) / [docs/lua_api.en.md](docs/lua_api.en.md) | Lua API движка для модов (ru/en) |
-| [docs/net.md](docs/net.md) | Сеть: сессия хост/клиент волны 21C |
+| [docs/net.md](docs/net.md) | Сеть: сессия хост/клиент (21C), репликация/игроки/интенты (22A–22C), dedicated/масштаб/бюджет (23A–23B) |
+| [docs/addons.md](docs/addons.md) | Аддоны и плагины: фундамент API-0 (`gwe-registry`, манифест `addon.toml`, C ABI v1/SDK) |
 | [docs/changelog.md](docs/changelog.md) | Хронология изменений движка с проверочными числами |
 | [plans/README.md](plans/README.md) | Планы и отчёты волн (`plans/01`…`plans/43`) — история решений и замеров |
 | [gameplay.md](docs/gameplay.md), [player.md](docs/player.md), [input.md](docs/input.md), [audio.md](docs/audio.md), [ui.md](docs/ui.md), [saves.md](docs/saves.md) | Подсистемы: мир/ИИ/ALife/предметы/диалоги/физика, игрок, ввод, звук, UI, снапшоты и сейвы |

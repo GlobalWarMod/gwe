@@ -1,0 +1,13 @@
+schema = 1
+
+[addon]
+id = "weird_mod"
+name = "Weird Mod"
+version = "0.0.1"
+kind = "my_custom_kind"
+engine = ">=1.0 <2"
+
+[capabilities]
+ui = true
+console = false
+render = true

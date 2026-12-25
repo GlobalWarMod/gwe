@@ -1,0 +1,14 @@
+schema = 1
+
+[addon]
+id = "deps"
+name = "Deps"
+version = "1.0.0"
+kind = "content"
+engine = ">=1.0"
+
+[dependencies]
+required = ["GoodId >=1"]
+conflicts = ["ok >="]
+load_after = ["Bad Id"]
+provides = ["Bad Name@1"]

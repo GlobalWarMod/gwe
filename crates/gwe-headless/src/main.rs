@@ -128,6 +128,9 @@ struct Config {
     port: Option<u16>,
     /// `--max-clients N` override of the `[server]` config (`--dedicated`).
     max_clients: Option<usize>,
+    /// `--send-budget-kbps <kbps>` override of the `[server]` config (`--dedicated`,
+    /// `0` = unlimited; wave 23B).
+    send_budget_kbps: Option<f32>,
     /// `--name <server name>` override (`--dedicated`).
     name: Option<String>,
     /// `--config <ltx>`: dedicated server config (default `<root>/appdata/mp_server.ltx`).
@@ -182,6 +185,7 @@ impl Default for Config {
             frames: 0,
             port: None,
             max_clients: None,
+            send_budget_kbps: None,
             name: None,
             config_file: None,
             save: None,
@@ -237,6 +241,7 @@ fn usage() -> String {
         \x20 --dedicated         Wave 23A dedicated server (no renderer): WorldSim + host session at 60 Hz\n\
         \x20 --port N            Dedicated: UDP port (overrides [server] port, default 27015, 0 = ephemeral)\n\
         \x20 --max-clients N     Dedicated: client slots 1..64 (overrides [server] max_clients, default 8)\n\
+        \x20 --send-budget-kbps K Dedicated: per-client snapshot budget KiB/s, 0 = unlimited (default 52; wave 23B)\n\
         \x20 --name <text>       Dedicated: server name (overrides [server] name, default gwe-dedicated)\n\
         \x20 --config <ltx>      Dedicated: config file (default <root>/appdata/mp_server.ltx, [server] section)\n\
         \x20 --frames N          Dedicated: run N ticks at 60 Hz then exit cleanly (0 = until Ctrl+C)\n\
@@ -474,6 +479,15 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
                     .map_err(|_| "invalid value for --max-clients (1..64)".to_owned())?;
                 config.max_clients = Some(value);
             }
+            "--send-budget-kbps" => {
+                let value: f32 = next_value(args, &mut index, "--send-budget-kbps")?
+                    .parse()
+                    .map_err(|_| "invalid value for --send-budget-kbps (0..=100000)".to_owned())?;
+                if !value.is_finite() || value < 0.0 || value > 100_000.0 {
+                    return Err("--send-budget-kbps out of range 0..=100000".to_owned());
+                }
+                config.send_budget_kbps = Some(value);
+            }
             "--name" => {
                 let value = next_value(args, &mut index, "--name")?;
                 config.name = Some(value.trim().to_owned());
@@ -511,6 +525,7 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
         let dedicated_only = [
             (config.port.is_some(), "--port"),
             (config.max_clients.is_some(), "--max-clients"),
+            (config.send_budget_kbps.is_some(), "--send-budget-kbps"),
             (config.name.is_some(), "--name"),
             (config.config_file.is_some(), "--config"),
             (config.save.is_some(), "--save"),
@@ -1453,6 +1468,7 @@ fn run_dedicated(config: &Config) -> ExitCode {
         cli: gwe_headless::dedicated::CliOverrides {
             port: config.port,
             max_clients: config.max_clients,
+            send_budget_kbps: config.send_budget_kbps,
             name: config.name.clone(),
             level: config.level.clone(),
             config: config.config_file.clone(),
@@ -1581,6 +1597,7 @@ mod tests {
                 frames: 0,
                 port: None,
                 max_clients: None,
+            send_budget_kbps: None,
                 name: None,
                 config_file: None,
                 save: None,
@@ -1919,6 +1936,7 @@ mod tests {
         assert_eq!(defaults.frames, 0);
         assert_eq!(defaults.port, None);
         assert_eq!(defaults.max_clients, None);
+        assert_eq!(defaults.send_budget_kbps, None);
         assert_eq!(defaults.name, None);
         assert_eq!(defaults.config_file, None);
         assert_eq!(defaults.save, None);
@@ -1937,6 +1955,8 @@ mod tests {
             "27160",
             "--max-clients",
             "4",
+            "--send-budget-kbps",
+            "32.5",
             "--name",
             "  Factory Server  ",
             "--config",
@@ -1958,6 +1978,7 @@ mod tests {
         assert_eq!(config.agents, 64);
         assert_eq!(config.port, Some(27160));
         assert_eq!(config.max_clients, Some(4));
+        assert_eq!(config.send_budget_kbps, Some(32.5));
         assert_eq!(config.name.as_deref(), Some("Factory Server"));
         assert_eq!(config.config_file.as_deref(), Some("appdata/mp_server.ltx"));
         assert_eq!(config.frames, 300);
@@ -1974,6 +1995,7 @@ mod tests {
         for bad in [
             vec!["--port", "27015"],
             vec!["--max-clients", "4"],
+            vec!["--send-budget-kbps", "32"],
             vec!["--name", "x"],
             vec!["--config", "a.ltx"],
             vec!["--frames", "10"],
@@ -1994,6 +2016,9 @@ mod tests {
             vec!["--dedicated", "--save", ""],
             vec!["--dedicated", "--load"],
             vec!["--dedicated", "--sim-agents", "x"],
+            vec!["--dedicated", "--send-budget-kbps", "-1"],
+            vec!["--dedicated", "--send-budget-kbps", "abc"],
+            vec!["--dedicated", "--send-budget-kbps", "999999"],
         ] {
             assert!(parse_args(&args(&bad)).is_err(), "{bad:?} must be rejected");
         }

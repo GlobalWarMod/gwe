@@ -1,4 +1,4 @@
-//! Items gameplay layer for the app (wave 15B): item registry, live inventory
+﻿//! Items gameplay layer for the app (wave 15B): item registry, live inventory
 //! / actor state shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
 //! `gwe.actor.*`), the `level.spawn` item list and nearest-item pickup.
 //!
@@ -373,7 +373,118 @@ impl ItemsApp {
             .map(|item| item.position)?;
         self.try_pickup([target[0], target[1] + 1.0, target[2] + 1.2], 0.0)
     }
+
+    /// Writes the mutable item gameplay state to a save section payload (plan
+    /// 44A): the world item list (spawn id, section, count, position, visual
+    /// index, taken flag), the hidden visual ids of picked-up items and the
+    /// taken counter. The item registry and `visuals_by_spawn` map are
+    /// derived from the level and are not stored.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        w.u32(self.world.len().min(u32::MAX as usize) as u32);
+        for item in &self.world {
+            w.u32(item.spawn_id);
+            w.str(&item.section);
+            w.u32(item.count);
+            w.f32(item.position[0]);
+            w.f32(item.position[1]);
+            w.f32(item.position[2]);
+            match item.visual_index {
+                Some(index) => {
+                    w.bool(true);
+                    w.u32(index);
+                }
+                None => w.bool(false),
+            }
+            w.bool(item.taken);
+        }
+        w.u32(self.hidden_visuals.len().min(u32::MAX as usize) as u32);
+        for visual in &self.hidden_visuals {
+            w.u32(*visual);
+        }
+        w.u32(self.taken.min(u32::MAX as usize) as u32);
+    }
+
+    /// Restores the mutable item gameplay state from a save section payload
+    /// written by [`Self::encode_state`]. The payload is fully decoded and
+    /// validated into locals before the live state is replaced; an error
+    /// leaves the current items untouched.
+    pub fn decode_state(&mut self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let item_count = r.u32().map_err(|e| format!("items: world: {e}"))? as usize;
+        if item_count > MAX_SAVE_WORLD_ITEMS {
+            return Err(format!(
+                "items: {item_count} world items exceed the limit of {MAX_SAVE_WORLD_ITEMS}"
+            ));
+        }
+        let mut world: Vec<WorldItem> = Vec::with_capacity(item_count.min(256));
+        for index in 0..item_count {
+            let what = format!("items: world item {index}");
+            let spawn_id = r.u32().map_err(|e| format!("{what} spawn_id: {e}"))?;
+            let section = r
+                .str_limited(MAX_ITEM_SECTION_BYTES, "item section name")
+                .map_err(|e| format!("{what} section: {e}"))?
+                .to_owned();
+            if section.is_empty() {
+                return Err(format!("{what} has an empty section"));
+            }
+            let count = r.u32().map_err(|e| format!("{what} count: {e}"))?;
+            let x = r.f32().map_err(|e| format!("{what} position x: {e}"))?;
+            let y = r.f32().map_err(|e| format!("{what} position y: {e}"))?;
+            let z = r.f32().map_err(|e| format!("{what} position z: {e}"))?;
+            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                return Err(format!("{what} position is not finite ({x}, {y}, {z})"));
+            }
+            let has_visual = r.bool().map_err(|e| format!("{what} visual flag: {e}"))?;
+            let visual_index = if has_visual {
+                Some(r.u32().map_err(|e| format!("{what} visual_index: {e}"))?)
+            } else {
+                None
+            };
+            let taken = r.bool().map_err(|e| format!("{what} taken: {e}"))?;
+            world.push(WorldItem {
+                spawn_id,
+                section,
+                count,
+                position: [x, y, z],
+                visual_index,
+                taken,
+            });
+        }
+        let hidden_count = r
+            .u32()
+            .map_err(|e| format!("items: hidden visuals: {e}"))? as usize;
+        if hidden_count > MAX_SAVE_HIDDEN_VISUALS {
+            return Err(format!(
+                "items: {hidden_count} hidden visuals exceed the limit of {MAX_SAVE_HIDDEN_VISUALS}"
+            ));
+        }
+        let mut hidden_visuals = BTreeSet::new();
+        for index in 0..hidden_count {
+            let visual = r
+                .u32()
+                .map_err(|e| format!("items: hidden visual {index}: {e}"))?;
+            hidden_visuals.insert(visual);
+        }
+        let taken = r.u32().map_err(|e| format!("items: taken counter: {e}"))? as usize;
+        let flagged = world.iter().filter(|item| item.taken).count();
+        if taken != flagged {
+            return Err(format!(
+                "items: taken counter {taken} does not match {flagged} taken world items"
+            ));
+        }
+        self.world = world;
+        self.hidden_visuals = hidden_visuals;
+        self.taken = taken;
+        self.spawn_items = self.world.len();
+        Ok(())
+    }
 }
+
+/// Maximum world items in a save payload.
+const MAX_SAVE_WORLD_ITEMS: usize = 1_000_000;
+/// Maximum hidden visual ids in a save payload.
+const MAX_SAVE_HIDDEN_VISUALS: usize = 1_000_000;
+/// Maximum byte length of an item section string in a save payload.
+const MAX_ITEM_SECTION_BYTES: usize = 256;
 
 /// Scripted `--items-selftest`: picks the first world item (when the level
 /// has one) and exercises the Lua event pipeline (`item_picked` from Rust,

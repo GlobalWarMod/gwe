@@ -44,7 +44,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use gwe_items::{TradeError, TradeMarket, TradeReceipt, TradeSide, TraderDef};
+use gwe_items::{TradeError, TradeGood, TradeMarket, TradeReceipt, TradeSide, TraderDef};
 use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 
 use crate::configs::LazyConfigs;
@@ -314,6 +314,279 @@ impl SharedTrade {
         let registry = items.registry();
         inventory.with_lock(|inv| inner.market.sell(inv, registry, trader, item, count))
     }
+
+    /// Writes the mutable trade state (explicit carry-limit override, market
+    /// carry limit, every trader definition with its current stock) to a save
+    /// section payload (plan 44A). Trader configs are derived from the level
+    /// root but synthetic `register_trader` entries and stock mutations are
+    /// runtime state, so the full trader table travels with the save.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+        let inner = self.lock_loaded();
+        match inner.max_weight_override {
+            Some(value) => {
+                w.bool(true);
+                w.f32(value);
+            }
+            None => w.bool(false),
+        }
+        w.f32(inner.market.max_weight());
+        let ids = inner.market.trader_ids();
+        w.u32(ids.len().min(u32::MAX as usize) as u32);
+        for id in ids {
+            let Some(def) = inner.market.trader(id) else {
+                continue;
+            };
+            write_trader_def(w, def);
+            let stock = inner.market.stock_list(id);
+            w.u32(stock.len().min(u32::MAX as usize) as u32);
+            for (section, count) in stock {
+                w.str(&section);
+                w.u32(count);
+            }
+        }
+    }
+
+    /// Restores the mutable trade state from a save section payload written
+    /// by [`Self::encode_state`]. The whole payload is decoded and validated
+    /// first; the live market is only touched for traders present in the save
+    /// (fresh default traders not in the save stay as loaded from the level
+    /// configs).
+    pub fn decode_state(&self, r: &mut gwe_save::Reader<'_>) -> Result<(), String> {
+        let override_flag = r.bool().map_err(|e| format!("trade: max_weight override: {e}"))?;
+        let max_weight_override = if override_flag {
+            let value = r.f32().map_err(|e| format!("trade: max_weight override: {e}"))?;
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("trade: invalid max_weight override {value}"));
+            }
+            Some(value)
+        } else {
+            None
+        };
+        let market_max = r.f32().map_err(|e| format!("trade: market max_weight: {e}"))?;
+        if !market_max.is_finite() || market_max < 0.0 {
+            return Err(format!("trade: invalid market max_weight {market_max}"));
+        }
+        let trader_count = r.u32().map_err(|e| format!("trade: traders: {e}"))? as usize;
+        if trader_count > MAX_SAVE_TRADERS {
+            return Err(format!(
+                "trade: {trader_count} traders exceed the limit of {MAX_SAVE_TRADERS}"
+            ));
+        }
+        let mut traders: Vec<(TraderDef, Vec<(String, u32)>)> =
+            Vec::with_capacity(trader_count.min(64));
+        for index in 0..trader_count {
+            let def = read_trader_def(r, index)?;
+            let stock_count = r
+                .u32()
+                .map_err(|e| format!("trade: trader '{}' stock: {e}", def.id))?
+                as usize;
+            if stock_count > MAX_SAVE_STOCK_ENTRIES {
+                return Err(format!(
+                    "trade: trader '{}' stock has {stock_count} entries (limit {MAX_SAVE_STOCK_ENTRIES})",
+                    def.id
+                ));
+            }
+            let mut stock = Vec::with_capacity(stock_count.min(256));
+            for stock_index in 0..stock_count {
+                let section = read_trade_str(
+                    r,
+                    &format!("trade: trader '{}' stock item {stock_index}", def.id),
+                )?;
+                let count = r
+                    .u32()
+                    .map_err(|e| format!("trade: trader '{}' stock '{section}': {e}", def.id))?;
+                stock.push((section, count));
+            }
+            traders.push((def, stock));
+        }
+        let mut inner = self.lock_loaded();
+        for (def, stock) in traders {
+            let id = def.id.clone();
+            if id.is_empty() {
+                return Err("trade: trader definition with an empty id".to_owned());
+            }
+            if !inner.market.register_trader(def) {
+                return Err(format!("trade: cannot restore trader '{id}'"));
+            }
+            let saved: BTreeMap<&str, u32> =
+                stock.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+            for (section, _) in inner.market.stock_list(&id) {
+                if !saved.contains_key(section.as_str()) {
+                    let _ = inner.market.set_stock(&id, &section, 0);
+                }
+            }
+            for (section, count) in stock {
+                inner
+                    .market
+                    .set_stock(&id, &section, count)
+                    .map_err(|e| format!("trade: trader '{id}' stock '{section}': {e}"))?;
+            }
+        }
+        inner.market.set_max_weight(market_max);
+        inner.max_weight_override = max_weight_override;
+        Ok(())
+    }
+}
+
+/// Maximum traders in a save payload.
+const MAX_SAVE_TRADERS: usize = 4_096;
+/// Maximum stock entries per trader in a save payload.
+const MAX_SAVE_STOCK_ENTRIES: usize = 65_536;
+/// Maximum goods / whitelist entries per trader definition in a save payload.
+const MAX_SAVE_TRADER_LIST: usize = 65_536;
+/// Maximum byte length of a trade string field.
+const MAX_TRADE_STR: usize = 256;
+
+fn read_trade_str(r: &mut gwe_save::Reader<'_>, what: &str) -> Result<String, String> {
+    Ok(r.str_limited(MAX_TRADE_STR, "trade string")
+        .map_err(|e| format!("{what}: {e}"))?
+        .to_owned())
+}
+
+fn write_opt_str(w: &mut gwe_save::Writer, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            w.bool(true);
+            w.str(text);
+        }
+        None => w.bool(false),
+    }
+}
+
+fn read_opt_str(r: &mut gwe_save::Reader<'_>, what: &str) -> Result<Option<String>, String> {
+    let present = r.bool().map_err(|e| format!("{what}: {e}"))?;
+    if present {
+        Ok(Some(read_trade_str(r, what)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_factor(w: &mut gwe_save::Writer, value: f32) {
+    w.f32(value);
+}
+
+fn read_factor(r: &mut gwe_save::Reader<'_>, what: &str, allow_negative: bool) -> Result<f32, String> {
+    let value = r.f32().map_err(|e| format!("{what}: {e}"))?;
+    if !value.is_finite() || (!allow_negative && value < 0.0) {
+        return Err(format!("{what}: invalid value {value}"));
+    }
+    Ok(value)
+}
+
+fn write_factor_map(w: &mut gwe_save::Writer, map: &BTreeMap<String, f32>) {
+    w.u32(map.len().min(u32::MAX as usize) as u32);
+    for (section, value) in map {
+        w.str(section);
+        write_factor(w, *value);
+    }
+}
+
+fn read_factor_map(
+    r: &mut gwe_save::Reader<'_>,
+    what: &str,
+) -> Result<BTreeMap<String, f32>, String> {
+    let count = r.u32().map_err(|e| format!("{what}: {e}"))? as usize;
+    if count > MAX_SAVE_TRADER_LIST {
+        return Err(format!("{what}: {count} entries exceed the limit of {MAX_SAVE_TRADER_LIST}"));
+    }
+    let mut map = BTreeMap::new();
+    for index in 0..count {
+        let section = read_trade_str(r, &format!("{what}[{index}] section"))?;
+        if section.is_empty() {
+            return Err(format!("{what}: entry {index} has an empty section"));
+        }
+        let factor = read_factor(r, &format!("{what}[{index}] factor"), false)?;
+        map.insert(section, factor);
+    }
+    Ok(map)
+}
+
+fn write_trader_def(w: &mut gwe_save::Writer, def: &TraderDef) {
+    w.str(&def.id);
+    w.str(&def.file);
+    write_opt_str(w, def.buy_condition.as_deref());
+    write_opt_str(w, def.sell_condition.as_deref());
+    write_opt_str(w, def.buy_supplies.as_deref());
+    write_opt_str(w, def.price_profile.as_deref());
+    w.f32(def.condition_factor);
+    w.u32(def.discounts.len().min(u32::MAX as usize) as u32);
+    for discount in &def.discounts {
+        w.str(discount);
+    }
+    write_opt_str(w, def.discount_section.as_deref());
+    w.f32(def.discount_buy);
+    w.f32(def.discount_sell);
+    write_factor_map(w, &def.buy_whitelist);
+    write_factor_map(w, &def.sell_whitelist);
+    w.u32(def.goods.len().min(u32::MAX as usize) as u32);
+    for good in &def.goods {
+        w.str(&good.section);
+        w.u32(good.count);
+        w.f32(good.probability);
+    }
+}
+
+fn read_trader_def(r: &mut gwe_save::Reader<'_>, index: usize) -> Result<TraderDef, String> {
+    let what = format!("trade: trader {index}");
+    let id = read_trade_str(r, &format!("{what} id"))?;
+    let file = read_trade_str(r, &format!("{what} file"))?;
+    let buy_condition = read_opt_str(r, &format!("{what} buy_condition"))?;
+    let sell_condition = read_opt_str(r, &format!("{what} sell_condition"))?;
+    let buy_supplies = read_opt_str(r, &format!("{what} buy_supplies"))?;
+    let price_profile = read_opt_str(r, &format!("{what} price_profile"))?;
+    let condition_factor = read_factor(r, &format!("{what} condition_factor"), false)?;
+    let discount_count = r.u32().map_err(|e| format!("{what} discounts: {e}"))? as usize;
+    if discount_count > MAX_SAVE_TRADER_LIST {
+        return Err(format!(
+            "{what}: {discount_count} discounts exceed the limit of {MAX_SAVE_TRADER_LIST}"
+        ));
+    }
+    let mut discounts = Vec::with_capacity(discount_count.min(32));
+    for i in 0..discount_count {
+        discounts.push(read_trade_str(r, &format!("{what} discount {i}"))?);
+    }
+    let discount_section = read_opt_str(r, &format!("{what} discount_section"))?;
+    let discount_buy = read_factor(r, &format!("{what} discount_buy"), false)?;
+    let discount_sell = read_factor(r, &format!("{what} discount_sell"), false)?;
+    let buy_whitelist = read_factor_map(r, &format!("{what} buy_whitelist"))?;
+    let sell_whitelist = read_factor_map(r, &format!("{what} sell_whitelist"))?;
+    let goods_count = r.u32().map_err(|e| format!("{what} goods: {e}"))? as usize;
+    if goods_count > MAX_SAVE_TRADER_LIST {
+        return Err(format!(
+            "{what}: {goods_count} goods exceed the limit of {MAX_SAVE_TRADER_LIST}"
+        ));
+    }
+    let mut goods = Vec::with_capacity(goods_count.min(64));
+    for i in 0..goods_count {
+        let section = read_trade_str(r, &format!("{what} good {i} section"))?;
+        if section.is_empty() {
+            return Err(format!("{what}: good {i} has an empty section"));
+        }
+        let count = r.u32().map_err(|e| format!("{what} good '{section}': {e}"))?;
+        let probability = read_factor(r, &format!("{what} good '{section}' probability"), true)?;
+        goods.push(TradeGood {
+            section,
+            count,
+            probability,
+        });
+    }
+    Ok(TraderDef {
+        id,
+        file,
+        buy_condition,
+        sell_condition,
+        buy_supplies,
+        price_profile,
+        condition_factor,
+        discounts,
+        discount_section,
+        discount_buy,
+        discount_sell,
+        buy_whitelist,
+        sell_whitelist,
+        goods,
+    })
 }
 
 fn native<F>(function: F) -> NativeFn

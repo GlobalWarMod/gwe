@@ -538,6 +538,12 @@ impl LuaUiApp {
         &self.stats.module
     }
 
+    /// Lua API handle of the UI pass (plan 44A: `gwe.save` hooks, shared
+    /// gameplay handles, module list).
+    pub fn api(&self) -> &LuaApi {
+        &self.api
+    }
+
     /// Counters of the host layer.
     #[allow(dead_code)]
     pub fn stats(&self) -> &LuaUiStats {

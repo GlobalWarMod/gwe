@@ -1,0 +1,182 @@
+//! Structured diagnostics of the `addon.toml` manifest validator (plan 45 §3.1).
+//!
+//! Every problem is reported as a [`Diagnostic`] with a stable code, the path
+//! of the offending field (`addon.id`, `settings[0].type`, ...) and a
+//! human-readable message. Errors make the manifest `failed`; warnings are
+//! informational (unknown fields in relaxed mode, custom `kind`, unknown
+//! capabilities, ...). In strict mode (`--addon-strict`) unknown fields become
+//! errors.
+
+use std::fmt;
+
+/// Severity of a manifest diagnostic.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Severity {
+    /// The manifest is invalid and the addon must be marked `failed`.
+    Error,
+    /// Informational; the manifest is still accepted.
+    Warning,
+}
+
+/// Stable diagnostic codes produced by the manifest validator.
+pub mod codes {
+    /// TOML syntax error.
+    pub const TOML_SYNTAX: &str = "E_TOML_SYNTAX";
+    /// `schema` is missing or has the wrong type.
+    pub const SCHEMA_MISSING: &str = "E_SCHEMA_MISSING";
+    /// `schema` is not 1 (unsupported schema version).
+    pub const SCHEMA_VERSION: &str = "E_SCHEMA_VERSION";
+    /// Unknown field in strict mode.
+    pub const UNKNOWN_FIELD: &str = "E_UNKNOWN_FIELD";
+    /// Unknown field in relaxed mode.
+    pub const UNKNOWN_FIELD_WARNING: &str = "W_UNKNOWN_FIELD";
+    /// `[addon]` table is missing or not a table.
+    pub const ADDON_SECTION: &str = "E_ADDON_SECTION";
+    /// `[addon] id` is invalid (`[a-z0-9_]{1,64}`).
+    pub const ADDON_ID: &str = "E_ADDON_ID";
+    /// `[addon] name` is missing or empty.
+    pub const ADDON_NAME: &str = "E_ADDON_NAME";
+    /// `[addon] version` is not a semver `MAJOR.MINOR.PATCH`.
+    pub const ADDON_VERSION: &str = "E_ADDON_VERSION";
+    /// `[addon] kind` is missing, not a string or empty.
+    pub const ADDON_KIND: &str = "E_ADDON_KIND";
+    /// `[addon] kind` is a custom value outside the known list.
+    pub const KIND_CUSTOM: &str = "W_KIND_CUSTOM";
+    /// `[addon] api_min` is missing while `[lua]` or `[plugin]` is present.
+    pub const API_MIN_REQUIRED: &str = "E_API_MIN_REQUIRED";
+    /// `[addon] engine` is missing or is not a valid semver range.
+    pub const ADDON_ENGINE: &str = "E_ADDON_ENGINE";
+    /// `[addon] sides` is not `shared|client|server`.
+    pub const ADDON_SIDES: &str = "E_ADDON_SIDES";
+    /// A field has the wrong TOML type.
+    pub const FIELD_TYPE: &str = "E_FIELD_TYPE";
+    /// An integer field is out of range.
+    pub const FIELD_RANGE: &str = "E_FIELD_RANGE";
+    /// An array field contains a non-string element.
+    pub const ARRAY_ELEMENT: &str = "E_ARRAY_ELEMENT";
+    /// A dependency string is invalid (`id[ range]`).
+    pub const DEPENDENCY: &str = "E_DEPENDENCY";
+    /// A `provides` string is invalid (`name[@tag]`).
+    pub const PROVIDES: &str = "E_PROVIDES";
+    /// A content layer path is invalid (absolute, `..`, empty).
+    pub const CONTENT_PATH: &str = "E_CONTENT_PATH";
+    /// `[lua] entry` / `[[lua.context]] entry` violates the `<id>_*` rule.
+    pub const LUA_ENTRY: &str = "E_LUA_ENTRY";
+    /// A Lua module name is invalid.
+    pub const LUA_MODULE: &str = "E_LUA_MODULE";
+    /// `[[lua.context]] side` must be `client` or `server`.
+    pub const LUA_CONTEXT_SIDE: &str = "E_LUA_CONTEXT_SIDE";
+    /// `[plugin] name` is missing or invalid.
+    pub const PLUGIN_NAME: &str = "E_PLUGIN_NAME";
+    /// `[plugin] abi` is not the supported ABI version.
+    pub const PLUGIN_ABI: &str = "E_PLUGIN_ABI";
+    /// `[plugin] entry` is not a C identifier.
+    pub const PLUGIN_ENTRY: &str = "E_PLUGIN_ENTRY";
+    /// A capability value is not a boolean.
+    pub const CAPABILITY_TYPE: &str = "E_CAPABILITY_TYPE";
+    /// Unknown capability name.
+    pub const CAPABILITY_UNKNOWN: &str = "W_UNKNOWN_CAPABILITY";
+    /// `native` capability declared without a `[plugin]` section.
+    pub const NATIVE_WITHOUT_PLUGIN: &str = "W_NATIVE_WITHOUT_PLUGIN";
+    /// A setting id is missing or invalid.
+    pub const SETTING_ID: &str = "E_SETTING_ID";
+    /// Duplicate setting id.
+    pub const SETTING_DUPLICATE: &str = "E_SETTING_DUPLICATE";
+    /// A setting type is missing or unknown.
+    pub const SETTING_TYPE: &str = "E_SETTING_TYPE";
+    /// A setting default does not match its type.
+    pub const SETTING_DEFAULT: &str = "E_SETTING_DEFAULT";
+    /// A setting min/max is invalid or `min > max`.
+    pub const SETTING_RANGE: &str = "E_SETTING_RANGE";
+    /// `enum` values of a setting are missing or invalid.
+    pub const SETTING_ENUM: &str = "E_SETTING_ENUM";
+    /// A setting scope is not `saved|session|profile`.
+    pub const SETTING_SCOPE: &str = "E_SETTING_SCOPE";
+    /// A save section name is invalid.
+    pub const SAVE_SECTION: &str = "E_SAVE_SECTION";
+    /// Duplicate save section name.
+    pub const SAVE_SECTION_DUPLICATE: &str = "E_SAVE_SECTION_DUPLICATE";
+    /// A locale tag is invalid.
+    pub const LOCALE: &str = "E_LOCALE";
+    /// `catalog.homepage` is not an `http(s)://` URL.
+    pub const CATALOG_HOMEPAGE: &str = "E_CATALOG_HOMEPAGE";
+    /// Unknown integrity algorithm.
+    pub const INTEGRITY_ALGORITHM: &str = "W_INTEGRITY_ALGORITHM";
+    /// `integrity.content_hash` is not valid hex of the expected length.
+    pub const INTEGRITY_HASH: &str = "E_INTEGRITY_HASH";
+}
+
+/// One validator diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Error or warning.
+    pub severity: Severity,
+    /// Stable code (see [`codes`]).
+    pub code: &'static str,
+    /// Path of the offending field (`addon.id`, `settings[0].type`, `<root>`).
+    pub path: String,
+    /// Human-readable message.
+    pub message: String,
+}
+
+impl Diagnostic {
+    /// Build an error diagnostic.
+    pub fn error(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Error,
+            code,
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Build a warning diagnostic.
+    pub fn warning(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code,
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    /// True for errors.
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+
+    /// True for warnings.
+    pub fn is_warning(&self) -> bool {
+        self.severity == Severity::Warning
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let level = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        write!(f, "{level}[{}] at {}: {}", self.code, self.path, self.message)
+    }
+}
+
+/// Validation options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ValidateOptions {
+    /// Strict mode (`--addon-strict`): unknown fields and unknown
+    /// capabilities are errors instead of warnings.
+    pub strict: bool,
+}
+
+impl ValidateOptions {
+    /// Relaxed defaults (unknown fields become warnings, plan 45 §3.1).
+    pub fn relaxed() -> Self {
+        Self { strict: false }
+    }
+
+    /// Strict mode.
+    pub fn strict() -> Self {
+        Self { strict: true }
+    }
+}
