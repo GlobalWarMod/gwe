@@ -2,11 +2,28 @@
 
 use gwe_save::{Reader, Writer};
 
-use crate::player::{PlayerConfig, PlayerSystem};
+use crate::player::{PlayerConfig, PlayerSystem, ProfileSource};
 
 use super::LuaUiApp;
 
 // ---- Player payload -------------------------------------------------------
+
+/// Profile the `Player` section writes (plan 71 M1): the one shared profile
+/// check decides whether the live profile may be written, so a save can
+/// never contain a profile the reader rejects. A rejected live profile
+/// (a bug: the controller only applies validated profiles) writes the
+/// default profile instead and logs the error naming the field.
+pub(super) fn save_profile(cfg: &PlayerConfig) -> PlayerConfig {
+    match cfg.validated(ProfileSource::Save) {
+        Ok(valid) => valid,
+        Err(e) => {
+            log::error!(
+                "save: Player section: {e}; writing the default player profile instead"
+            );
+            PlayerConfig::default()
+        }
+    }
+}
 
 pub(super) fn encode_player(player: Option<&PlayerSystem>) -> Vec<u8> {
     let mut w = Writer::new();
@@ -15,7 +32,8 @@ pub(super) fn encode_player(player: Option<&PlayerSystem>) -> Vec<u8> {
         return w.into_vec();
     };
     w.bool(true);
-    let cfg = &pl.controller.cfg;
+    // Plan 71 M1: validate the profile before writing it (the shared check).
+    let cfg = save_profile(&pl.controller.cfg);
     for value in [
         cfg.walk_speed,
         cfg.run_speed,
@@ -50,7 +68,16 @@ pub(super) fn encode_player(player: Option<&PlayerSystem>) -> Vec<u8> {
     w.f32(prev.y);
     w.f32(prev.z);
     w.f32(p.yaw);
-    w.f32(p.pitch);
+    // Plan 71 M1: the written pitch must satisfy the clamp of the profile
+    // that is actually written (the reader rejects a pitch outside it); a
+    // profile replaced by the default on an invalid live config must not
+    // leave an unreadable pitch behind.
+    let pitch = if p.pitch.is_finite() {
+        p.pitch.clamp(-cfg.max_pitch, cfg.max_pitch)
+    } else {
+        0.0
+    };
+    w.f32(pitch);
     w.bool(p.grounded);
     w.f32(pl.controller.jump_buffer());
     w.bool(pl.pending_jump());
@@ -127,8 +154,10 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     cfg.start_yaw = cfg_values[18];
     // Plan 67 T3: the whole controller profile is validated by the one
     // shared check the live controller is defined for (a negative
-    // `max_pitch` used to pass here and invert the pitch clamp).
-    cfg.validate().map_err(|e| format!("Player: {e}"))?;
+    // `max_pitch` used to pass here and invert the pitch clamp). Plan 71 M1:
+    // the error names the profile source and the violated field.
+    cfg.validate_from(ProfileSource::Save)
+        .map_err(|e| format!("Player: {e}"))?;
     let mut read_vec3 = |what: &str| -> Result<[f32; 3], String> {
         let x = r.f32().map_err(|e| format!("Player: {what}.x: {e}"))?;
         let y = r.f32().map_err(|e| format!("Player: {what}.y: {e}"))?;
@@ -352,6 +381,35 @@ mod t3_player_tests {
         fn decode(&self) -> Result<Option<PlayerData>, String> {
             decode_player(&self.encode())
         }
+
+        /// Payload whose 19 config slots come from `cfg` (plan 71 M1 tests:
+        /// the same bytes `encode_player` writes go through the reader).
+        fn with_cfg(cfg: &PlayerConfig) -> Self {
+            let mut p = Self::valid();
+            p.cfg = [
+                cfg.walk_speed,
+                cfg.run_speed,
+                cfg.sprint_speed,
+                cfg.ground_accel,
+                cfg.ground_friction,
+                cfg.air_control,
+                cfg.gravity,
+                cfg.jump_speed,
+                cfg.eye_height,
+                cfg.capsule_half_height,
+                cfg.capsule_radius,
+                cfg.max_slope_deg,
+                cfg.max_step_height,
+                cfg.step_rise_speed,
+                cfg.snap_to_ground,
+                cfg.mouse_sensitivity,
+                cfg.max_pitch,
+                cfg.fov_y_deg,
+                cfg.start_yaw,
+            ];
+            p.pitch = 0.0;
+            p
+        }
     }
 
     #[test]
@@ -404,6 +462,18 @@ mod t3_player_tests {
             ("snap_to_ground", 14, -0.25),
             ("fov_y_deg", 17, 180.0),
             ("fov_y_deg", 17, f32::NAN),
+            // Plan 71 M1 boundaries: step rise near zero, oversized capsule,
+            // eye/step height and speed/acceleration consistency.
+            ("step_rise_speed", 13, 0.0),
+            ("step_rise_speed", 13, -1.0),
+            ("step_rise_speed", 13, 0.001),
+            ("capsule_radius", 10, 5.0),
+            ("capsule_half_height", 9, 5.0),
+            ("eye_height", 8, 5.0),
+            ("max_step_height", 12, 2.0),
+            ("run_speed", 1, 1.0),
+            ("sprint_speed", 2, 1.0),
+            ("ground_accel", 3, 0.01),
         ];
         for (name, index, value) in cases {
             let mut p = Payload::valid();
@@ -466,5 +536,67 @@ mod t3_player_tests {
         let mut bad = Payload::valid();
         bad.clock_alpha = f32::NAN;
         assert!(bad.decode().unwrap_err().contains("non-finite"));
+    }
+
+    #[test]
+    fn rejected_profile_names_its_source_in_the_save_reader() {
+        // Plan 71 M1: the reader validates with the one shared check and
+        // names the source (`save`) and the violated field.
+        let mut bad = Payload::valid();
+        bad.cfg[5] = 1.5; // air_control
+        let err = bad.decode().expect_err("air_control 1.5 is rejected");
+        assert!(err.contains("air_control"), "{err}");
+        assert!(err.contains("save"), "{err}");
+    }
+
+    #[test]
+    fn ltx_air_control_1_5_roundtrips_through_save_and_load_consistently() {
+        // Plan 71 M1: LTX `air_control_param = 1.5` used to be parsed as 1.5
+        // and written to a save the reader refuses. With the shared policy
+        // the LTX profile is normalised when parsed, accepted at start
+        // (`validated(Session)`), written as-is by `save_profile` and read
+        // back unchanged: the whole LTX -> start -> save -> load cycle agrees.
+        let parsed =
+            PlayerConfig::from_actor_ltx("[actor]\nair_control_param = 1.5\njump_speed = 6\n");
+        let started = parsed
+            .validated(ProfileSource::Session)
+            .expect("LTX profile is accepted at session start");
+        assert!(
+            (0.0..=1.0).contains(&started.air_control),
+            "air_control {}",
+            started.air_control
+        );
+        let written = save_profile(&started);
+        assert_eq!(written.air_control, started.air_control);
+        let loaded = Payload::with_cfg(&written)
+            .decode()
+            .expect("the written profile loads")
+            .expect("player present");
+        assert_eq!(loaded.cfg.air_control.to_bits(), written.air_control.to_bits());
+        assert_eq!(loaded.cfg.jump_speed.to_bits(), written.jump_speed.to_bits());
+    }
+
+    #[test]
+    fn invalid_live_profile_is_never_written_unreadable() {
+        // Plan 71 M1: `encode_player` validates the profile before writing; a
+        // profile the reader would reject is never written to a slot. The
+        // default profile replaces it, so the slot stays readable.
+        let mut bad = PlayerConfig::default();
+        bad.air_control = 1.5;
+        let err = bad
+            .validated(ProfileSource::Save)
+            .expect_err("air_control 1.5 is rejected");
+        assert!(err.contains("air_control") && err.contains("save"), "{err}");
+        let written = save_profile(&bad);
+        assert!(written.validated(ProfileSource::Save).is_ok());
+        assert_eq!(written, PlayerConfig::default());
+        let loaded = Payload::with_cfg(&written)
+            .decode()
+            .expect("the written profile is readable")
+            .expect("player present");
+        assert_eq!(
+            loaded.cfg.air_control,
+            PlayerConfig::default().air_control
+        );
     }
 }

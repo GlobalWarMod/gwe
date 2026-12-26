@@ -117,6 +117,50 @@ pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
 /// the blocked-move fallback handles creeping up a step from a standstill.
 pub const MIN_PRELIFT_SPEED: f32 = 0.05;
 
+// ---- Validated profile ranges (plan 71 M1) --------------------------------
+
+/// Smallest `step_rise_speed` (m/s) a profile may have: one 60 Hz tick must
+/// be able to lift at least 0.02 m (the smallest obstacle the step assist
+/// treats as a step, `player_step::MIN_STEP_RISE`), otherwise a low kerb can
+/// never be climbed within the per-tick rise budget and the look-ahead
+/// horizon saturates. Stock: 3.4 m/s.
+pub const MIN_STEP_RISE_SPEED: f32 = 1.2;
+/// Smallest ground acceleration (m/s^2) of a profile: a lower value cannot
+/// move the capsule in a sane time and leaves the look-ahead acceleration
+/// forecast meaningless. Stock: 18 m/s^2 (`actor.ltx` `walk_accel`).
+pub const MIN_GROUND_ACCEL: f32 = 0.1;
+/// Accepted capsule radius range (m): outside it the capsule no longer fits
+/// the level geometry and the step profile's lateral lines do not cover its
+/// footprint. Stock: 0.35 m.
+pub const MIN_CAPSULE_RADIUS: f32 = 0.05;
+pub const MAX_CAPSULE_RADIUS: f32 = 0.6;
+/// Accepted capsule cylinder half-height range (m). Stock: 0.55 m.
+pub const MIN_CAPSULE_HALF_HEIGHT: f32 = 0.1;
+pub const MAX_CAPSULE_HALF_HEIGHT: f32 = 1.5;
+
+/// Where a [`PlayerConfig`] came from when its one shared validation runs
+/// (plan 71 M1): every rejection names the source and the violated field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileSource {
+    /// `gamedata/configs/creatures/actor.ltx`, `[actor]` section.
+    ActorLtx,
+    /// `Player` section of a save file.
+    Save,
+    /// A profile of the running session (controller creation).
+    Session,
+}
+
+impl ProfileSource {
+    /// Source name printed in a validation error.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActorLtx => "actor.ltx",
+            Self::Save => "save",
+            Self::Session => "session",
+        }
+    }
+}
+
 /// Field names of [`PlayerConfig`] in the order the save section writes them
 /// (plan 70 B3): one list for diagnostics, so a rejected profile names the
 /// field instead of only its index.
@@ -231,13 +275,35 @@ impl PlayerConfig {
         self.capsule_half_height + self.capsule_radius
     }
 
-    /// Validates the whole controller profile (plan 67 T3): every value must
-    /// be finite and inside the range the controller math is defined for.
-    /// A profile accepted here is safe for `apply`, `look` and the save
-    /// round-trip (one profile check for the live world and the reader). An
-    /// inverted or negative `max_pitch` would invert the pitch clamp, a
-    /// non-positive capsule/eye size or speed breaks the movement math.
+    /// Validates the whole controller profile (plan 67 T3, extended by plan
+    /// 71 M1): every value must be finite and inside the range the controller
+    /// math is defined for. A profile accepted here is safe for `apply`,
+    /// `look` and the save round-trip (one profile check for the live world
+    /// and the reader). An inverted or negative `max_pitch` would invert the
+    /// pitch clamp, a non-positive capsule/eye size or speed breaks the
+    /// movement math; the capsule size, the speed tiers, the acceleration and
+    /// the step height must also be consistent with each other so a profile
+    /// written to a save always passes the reader.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_from(ProfileSource::Session)
+    }
+
+    /// [`Self::validate`] naming the source the values came from (`actor.ltx`,
+    /// `save` or `session`) in front of the violated field (plan 71 M1).
+    pub fn validate_from(&self, source: ProfileSource) -> Result<(), String> {
+        self.check().map_err(|e| format!("{}: {e}", source.label()))
+    }
+
+    /// One constructor of a checked profile after every LTX, save and session
+    /// coefficient has been applied (plan 71 M1): returns the profile only
+    /// when [`Self::validate_from`] accepts it, otherwise an error naming the
+    /// source and the violated field.
+    pub fn validated(self, source: ProfileSource) -> Result<Self, String> {
+        self.validate_from(source)?;
+        Ok(self)
+    }
+
+    fn check(&self) -> Result<(), String> {
         let finite = |name: &str, v: f32| -> Result<f32, String> {
             if v.is_finite() {
                 Ok(v)
@@ -272,7 +338,27 @@ impl PlayerConfig {
         positive("walk_speed", self.walk_speed)?;
         positive("run_speed", self.run_speed)?;
         positive("sprint_speed", self.sprint_speed)?;
+        // Speed tiers: the run and sprint multipliers of `actor.ltx` must not
+        // make the capsule slower than a walking start.
+        if self.run_speed < self.walk_speed {
+            return Err(format!(
+                "Player config run_speed {} is below walk_speed {}",
+                self.run_speed, self.walk_speed
+            ));
+        }
+        if self.sprint_speed < self.walk_speed {
+            return Err(format!(
+                "Player config sprint_speed {} is below walk_speed {}",
+                self.sprint_speed, self.walk_speed
+            ));
+        }
         positive("ground_accel", self.ground_accel)?;
+        if self.ground_accel < MIN_GROUND_ACCEL {
+            return Err(format!(
+                "Player config ground_accel {} is below the minimum {MIN_GROUND_ACCEL} m/s^2",
+                self.ground_accel
+            ));
+        }
         non_negative("ground_friction", self.ground_friction)?;
         unit("air_control", self.air_control)?;
         let gravity = finite("gravity", self.gravity)?;
@@ -285,12 +371,63 @@ impl PlayerConfig {
         positive("eye_height", self.eye_height)?;
         positive("capsule_half_height", self.capsule_half_height)?;
         positive("capsule_radius", self.capsule_radius)?;
+        let half_height = finite("capsule_half_height", self.capsule_half_height)?;
+        if !(MIN_CAPSULE_HALF_HEIGHT..=MAX_CAPSULE_HALF_HEIGHT).contains(&half_height) {
+            return Err(format!(
+                "Player config capsule_half_height {half_height} is outside \
+                 {MIN_CAPSULE_HALF_HEIGHT}..={MAX_CAPSULE_HALF_HEIGHT} m"
+            ));
+        }
+        let radius = finite("capsule_radius", self.capsule_radius)?;
+        if !(MIN_CAPSULE_RADIUS..=MAX_CAPSULE_RADIUS).contains(&radius) {
+            return Err(format!(
+                "Player config capsule_radius {radius} is outside \
+                 {MIN_CAPSULE_RADIUS}..={MAX_CAPSULE_RADIUS} m"
+            ));
+        }
+        // Finite derived geometry: the capsule centre offset and the total
+        // capsule height must stay representable, and the eye must sit inside
+        // the capsule it belongs to.
+        let center_offset = half_height + radius;
+        if !center_offset.is_finite() || center_offset <= 0.0 {
+            return Err(format!(
+                "Player config capsule_half_height + capsule_radius offset is not finite ({center_offset})"
+            ));
+        }
+        let capsule_height = 2.0 * center_offset;
+        if !capsule_height.is_finite() {
+            return Err(format!(
+                "Player config capsule height from capsule_half_height + capsule_radius is not finite ({capsule_height})"
+            ));
+        }
+        if self.eye_height > capsule_height {
+            return Err(format!(
+                "Player config eye_height {} is above the capsule height {capsule_height}",
+                self.eye_height
+            ));
+        }
         let slope = finite("max_slope_deg", self.max_slope_deg)?;
         if !(0.0..=90.0).contains(&slope) {
             return Err(format!("Player config max_slope_deg is outside 0..=90 ({slope})"));
         }
         non_negative("max_step_height", self.max_step_height)?;
+        // Step height consistency: the assist lifts the capsule by the step
+        // height with the bottom-sphere arc, so the step cannot exceed the
+        // capsule centre offset (stock 0.35 m of 0.90 m).
+        if self.max_step_height > center_offset {
+            return Err(format!(
+                "Player config max_step_height {} exceeds the capsule centre offset {center_offset}",
+                self.max_step_height
+            ));
+        }
         positive("step_rise_speed", self.step_rise_speed)?;
+        if self.step_rise_speed < MIN_STEP_RISE_SPEED {
+            return Err(format!(
+                "Player config step_rise_speed {} is below the minimum {MIN_STEP_RISE_SPEED} m/s \
+                 (a 60 Hz tick must lift at least 0.02 m)",
+                self.step_rise_speed
+            ));
+        }
         non_negative("snap_to_ground", self.snap_to_ground)?;
         non_negative("mouse_sensitivity", self.mouse_sensitivity)?;
         let max_pitch = finite("max_pitch", self.max_pitch)?;
@@ -335,7 +472,13 @@ impl PlayerConfig {
     ///
     /// Gravity is not in `actor.ltx`: it is the X-Ray engine constant
     /// [`XRAY_GRAVITY`] (19.62 m/s^2) kept by [`Self::default`]. Keys that are
-    /// missing or malformed keep their default.
+    /// missing, malformed or outside the accepted profile policy keep their
+    /// default with a warning naming the source and the field (plan 71 M1):
+    /// `air_control_param` outside `0..=1`, a scaled speed outside the
+    /// controller policy (`run_speed`/`sprint_speed` below `walk_speed`), and
+    /// the final profile always goes through the one shared
+    /// [`Self::validated`] check, so a profile parsed here passes
+    /// [`Self::validate`] and the save round-trip.
     pub fn from_actor_ltx(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut in_actor = false;
@@ -373,19 +516,64 @@ impl PlayerConfig {
             match key.as_str() {
                 "jump_speed" if num > 0.0 => cfg.jump_speed = num,
                 "walk_accel" if num > 0.0 => cfg.ground_accel = num,
-                "air_control_param" if num >= 0.0 => cfg.air_control = num,
+                // Plan 71 M1: the same 0..=1 policy the shared profile check
+                // and the save reader enforce; an out-of-range value keeps the
+                // default (like any malformed key) and is named in a warning
+                // instead of producing a profile the reader would reject.
+                "air_control_param" => {
+                    if (0.0..=1.0).contains(&num) {
+                        cfg.air_control = num;
+                    } else {
+                        log::warn!(
+                            "actor.ltx: Player config air_control is outside 0..=1 ({num}); \
+                             keeping the default {}",
+                            cfg.air_control
+                        );
+                    }
+                }
                 "run_coef" if num > 0.0 => run_coef = Some(num),
                 "sprint_koef" if num > 0.0 => sprint_koef = Some(num),
                 _ => {}
             }
         }
         if let Some(k) = run_coef {
-            cfg.run_speed = DEFAULT_RUN_SPEED * (k / XRAY_RUN_COEF);
+            let speed = DEFAULT_RUN_SPEED * (k / XRAY_RUN_COEF);
+            if speed.is_finite() && speed >= cfg.walk_speed {
+                cfg.run_speed = speed;
+            } else {
+                log::warn!(
+                    "actor.ltx: Player config run_speed {} derived from run_coef = {k} is not \
+                     accepted (finite and not below walk_speed {}); keeping the default {}",
+                    speed,
+                    cfg.walk_speed,
+                    cfg.run_speed
+                );
+            }
         }
         if let Some(k) = sprint_koef {
-            cfg.sprint_speed = DEFAULT_SPRINT_SPEED * (k / XRAY_SPRINT_KOEF);
+            let speed = DEFAULT_SPRINT_SPEED * (k / XRAY_SPRINT_KOEF);
+            if speed.is_finite() && speed >= cfg.walk_speed {
+                cfg.sprint_speed = speed;
+            } else {
+                log::warn!(
+                    "actor.ltx: Player config sprint_speed {} derived from sprint_koef = {k} is \
+                     not accepted (finite and not below walk_speed {}); keeping the default {}",
+                    speed,
+                    cfg.walk_speed,
+                    cfg.sprint_speed
+                );
+            }
         }
-        cfg
+        // Plan 71 M1: one shared check of the final profile after every LTX
+        // coefficient; a profile the controller/reader would refuse never
+        // leaves this constructor (the defaults are used with a diagnostic).
+        match cfg.validated(ProfileSource::ActorLtx) {
+            Ok(valid) => valid,
+            Err(e) => {
+                log::warn!("{e}; using the default player profile");
+                Self::default()
+            }
+        }
     }
 }
 
@@ -902,6 +1090,15 @@ impl PlayerController {
         let adv = hv.length() * dt;
         let dir = hv.normalize_or_zero();
         let rise_budget = (self.cfg.step_rise_speed * dt).max(0.0);
+        // Plan 71 M1: the look-ahead plans the *reachable* advance, not the
+        // wish speed. Over the look-ahead horizon the horizontal speed can
+        // grow by at most `ground_accel * horizon`, so a profile with an
+        // extreme speed/acceleration cannot ask for a grid of unbounded
+        // length; `step_assist` bounds the rest with its sample/ray budget.
+        let horizon_ticks = player_step::lookahead_ticks(self.cfg.max_step_height, rise_budget);
+        let horizon = horizon_ticks as f32 * dt;
+        let reachable_speed = (hv.length() + self.cfg.ground_accel * horizon).min(wish.length());
+        let plan_advance = adv.max(reachable_speed * dt);
         let assist_on = was_grounded
             && !jumped
             && self.cfg.max_step_height > 0.0
@@ -923,7 +1120,7 @@ impl PlayerController {
                 center: before_center,
                 dir,
                 advance: adv,
-                plan_advance: adv.max(wish.length() * dt),
+                plan_advance,
                 half_height: self.cfg.capsule_half_height,
                 radius: self.cfg.capsule_radius,
                 feet_y: self.player.position.y,
@@ -1841,6 +2038,9 @@ impl PlayerSystem {
         focus: ViewFocus,
         water: WaterField,
     ) -> Result<Self, String> {
+        // Plan 71 M1: the session applies only a profile the one shared check
+        // accepts (the error names the source and the violated field).
+        let cfg = cfg.validated(ProfileSource::Session)?;
         let (mut world, foliage) = load_level_physics_with_foliage(root_path, level, &cfg)?;
         let mut sys = spawn_player(&mut world, &cfg, focus)?;
         sys.own_world = Some(world);
@@ -1860,6 +2060,7 @@ impl PlayerSystem {
         foliage: FoliageField,
         water: WaterField,
     ) -> Result<Self, String> {
+        let cfg = cfg.validated(ProfileSource::Session)?;
         let mut sys = spawn_player(world, &cfg, focus)?;
         sys.foliage = foliage;
         sys.water = water;
@@ -1879,6 +2080,7 @@ impl PlayerSystem {
         reserve: &mut SpawnReserve,
         owner: u64,
     ) -> Result<Self, String> {
+        let cfg = cfg.validated(ProfileSource::Session)?;
         let (mut sys, _pose) = spawn_player_with(
             world,
             &cfg,
@@ -1905,6 +2107,7 @@ impl PlayerSystem {
         water: WaterField,
     ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("player/spawn_at");
+        let cfg = cfg.validated(ProfileSource::Session)?;
         if !center.is_finite() {
             return Err(format!("restore player: non-finite capsule centre {center:?}"));
         }
@@ -2344,6 +2547,9 @@ pub fn spawn_player_with(
     options: SpawnOptions,
 ) -> Result<(PlayerSystem, SpawnPose), String> {
     let _z = gwe_profiler::zone!("player/spawn");
+    // Plan 71 M1: only a profile accepted by the one shared check is applied
+    // to the session; the error names the source and the violated field.
+    cfg.validate_from(ProfileSource::Session)?;
     let pose = find_spawn_pose(world, focus, cfg, reserve.as_deref(), options)?;
     let system = create_player_system(
         world,
@@ -2367,6 +2573,7 @@ fn create_player_system(
     foliage: FoliageField,
     water: WaterField,
 ) -> Result<PlayerSystem, String> {
+    cfg.validate_from(ProfileSource::Session)?;
     let mut desc = player_character_desc(cfg, center);
     // The player always falls with the X-Ray gravity (19.62 m/s^2): in the
     // shared `--sim` world the world gravity is 9.81 (NPC simulation), so scale
@@ -2675,6 +2882,223 @@ mod tests {
             let err = cfg.validate().expect_err("damaged profile must be refused");
             assert!(err.contains(name), "{name}: unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn profile_validation_rejects_inconsistent_values_with_source_and_field() {
+        // Plan 71 M1: one validated constructor names the source and the
+        // violated field for the ranges, the derived geometry and the
+        // speed/acceleration/step consistency.
+        let ok = PlayerConfig::default();
+        for source in [
+            ProfileSource::ActorLtx,
+            ProfileSource::Save,
+            ProfileSource::Session,
+        ] {
+            assert!(
+                ok.validated(source).is_ok(),
+                "default profile must be valid ({source:?})"
+            );
+        }
+        let cases: Vec<(&str, ProfileSource, Box<dyn Fn(&mut PlayerConfig)>)> = vec![
+            // Negative, zero and almost zero step rise: a 60 Hz tick cannot
+            // lift the smallest step (0.02 m) and the horizon saturates.
+            (
+                "step_rise_speed",
+                ProfileSource::ActorLtx,
+                Box::new(|c| c.step_rise_speed = -1.0),
+            ),
+            (
+                "step_rise_speed",
+                ProfileSource::ActorLtx,
+                Box::new(|c| c.step_rise_speed = 0.0),
+            ),
+            (
+                "step_rise_speed",
+                ProfileSource::ActorLtx,
+                Box::new(|c| c.step_rise_speed = 1.0e-3),
+            ),
+            (
+                "step_rise_speed",
+                ProfileSource::Save,
+                Box::new(|c| c.step_rise_speed = MIN_STEP_RISE_SPEED - 1.0e-3),
+            ),
+            // Capsule radius / half height out of their accepted ranges.
+            (
+                "capsule_radius",
+                ProfileSource::Save,
+                Box::new(|c| c.capsule_radius = MAX_CAPSULE_RADIUS + 1.0),
+            ),
+            (
+                "capsule_radius",
+                ProfileSource::Session,
+                Box::new(|c| c.capsule_radius = 25.0),
+            ),
+            (
+                "capsule_radius",
+                ProfileSource::Session,
+                Box::new(|c| c.capsule_radius = MIN_CAPSULE_RADIUS * 0.5),
+            ),
+            (
+                "capsule_half_height",
+                ProfileSource::Session,
+                Box::new(|c| c.capsule_half_height = MAX_CAPSULE_HALF_HEIGHT + 0.5),
+            ),
+            // Height consistency: eye above the capsule, a step taller than
+            // the capsule centre offset.
+            (
+                "eye_height",
+                ProfileSource::Session,
+                Box::new(|c| {
+                    c.eye_height = 2.0 * (c.capsule_half_height + c.capsule_radius) + 0.1;
+                }),
+            ),
+            (
+                "max_step_height",
+                ProfileSource::Session,
+                Box::new(|c| {
+                    c.max_step_height = c.capsule_half_height + c.capsule_radius + 0.01;
+                }),
+            ),
+            // Speed tiers below walking, acceleration too small.
+            (
+                "run_speed",
+                ProfileSource::Session,
+                Box::new(|c| {
+                    let walk = c.walk_speed;
+                    c.run_speed = walk - 0.1;
+                }),
+            ),
+            (
+                "sprint_speed",
+                ProfileSource::Session,
+                Box::new(|c| {
+                    let walk = c.walk_speed;
+                    c.sprint_speed = walk - 0.1;
+                }),
+            ),
+            (
+                "ground_accel",
+                ProfileSource::Session,
+                Box::new(|c| c.ground_accel = MIN_GROUND_ACCEL * 0.5),
+            ),
+            // Non-finite values still name their field.
+            (
+                "capsule_radius",
+                ProfileSource::Session,
+                Box::new(|c| c.capsule_radius = f32::NAN),
+            ),
+            (
+                "ground_accel",
+                ProfileSource::ActorLtx,
+                Box::new(|c| c.ground_accel = f32::INFINITY),
+            ),
+        ];
+        for (name, source, mutate) in cases {
+            let mut cfg = PlayerConfig::default();
+            mutate(&mut cfg);
+            let err = cfg
+                .validated(source)
+                .expect_err("invalid profile must be rejected");
+            assert!(
+                err.contains(name),
+                "{name} ({source:?}): unexpected error: {err}"
+            );
+            assert!(
+                err.contains(source.label()),
+                "{name} ({source:?}): error must name the source: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_ltx_out_of_range_air_control_is_named_and_keeps_default() {
+        // Plan 71 M1: LTX `air_control_param = 1.5` is outside the 0..=1
+        // policy the shared check and the save reader enforce. The parser
+        // keeps the default (naming the source and the field in a warning)
+        // instead of producing a profile the reader would reject, so the
+        // LTX -> save -> load cycle stays consistent.
+        let cfg =
+            PlayerConfig::from_actor_ltx("[actor]\nair_control_param = 1.5\njump_speed = 6\n");
+        assert_eq!(cfg.air_control, PlayerConfig::default().air_control);
+        assert!(
+            approx(cfg.jump_speed, 6.0, 1e-6),
+            "other keys still apply: {}",
+            cfg.jump_speed
+        );
+        assert!(
+            cfg.validated(ProfileSource::ActorLtx).is_ok(),
+            "{:?}",
+            cfg.validate()
+        );
+        // Both ends of the interval are accepted as written.
+        assert_eq!(
+            PlayerConfig::from_actor_ltx("[actor]\nair_control_param = 0\n").air_control,
+            0.0
+        );
+        assert_eq!(
+            PlayerConfig::from_actor_ltx("[actor]\nair_control_param = 1\n").air_control,
+            1.0
+        );
+        // Negative values are ignored like any malformed key.
+        assert_eq!(
+            PlayerConfig::from_actor_ltx("[actor]\nair_control_param = -0.2\n").air_control,
+            PlayerConfig::default().air_control
+        );
+        // A run/sprint coefficient that would make the tier slower than
+        // walking is ignored (field named) and the default speed is kept.
+        let slow_run = PlayerConfig::from_actor_ltx("[actor]\nrun_coef = 1.0\n");
+        assert_eq!(slow_run.run_speed, PlayerConfig::default().run_speed);
+        let slow_sprint = PlayerConfig::from_actor_ltx("[actor]\nsprint_koef = 1.0\n");
+        assert_eq!(slow_sprint.sprint_speed, PlayerConfig::default().sprint_speed);
+        // Every parsed profile passes the one shared check.
+        assert!(slow_run.validated(ProfileSource::ActorLtx).is_ok());
+        assert!(slow_sprint.validated(ProfileSource::ActorLtx).is_ok());
+        let stock = PlayerConfig::from_actor_ltx(
+            "[actor]\njump_speed = 6\nair_control_param = 0.02\nrun_coef = 1.9\nsprint_koef = 2.2\n",
+        );
+        assert!(
+            stock.validated(ProfileSource::ActorLtx).is_ok(),
+            "{:?}",
+            stock.validate()
+        );
+    }
+
+    #[test]
+    fn invalid_profile_is_refused_at_session_start() {
+        // Plan 71 M1: the LTX 1.5 profile (or any invalid profile) must be
+        // rejected before the session applies it, naming source and field.
+        let mut cfg = PlayerConfig::default();
+        cfg.air_control = 1.5;
+        let mut world = test_world();
+        let focus = spawn_focus(Vec3::new(0.0, 0.5, 0.0), 4.0);
+        let err = match spawn_player(&mut world, &cfg, focus) {
+            Err(e) => e,
+            Ok(_) => panic!("an invalid profile must not spawn a player"),
+        };
+        assert!(
+            err.contains("air_control"),
+            "the error must name the field: {err}"
+        );
+        assert!(
+            err.contains("session"),
+            "the error must name the source: {err}"
+        );
+        // The same profile is refused when a shared-world player is created.
+        let err = match PlayerSystem::new_shared(
+            &mut world,
+            cfg,
+            focus,
+            FoliageField::empty(),
+            WaterField::default(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("an invalid profile must not create a player"),
+        };
+        assert!(
+            err.contains("air_control") && err.contains("session"),
+            "{err}"
+        );
     }
 
     #[test]

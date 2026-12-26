@@ -34,6 +34,8 @@
 //!   riser): it advances along the corner arc as far as the remaining lift
 //!   budget of the tick allows.
 
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
 use glam::Vec3;
 
 use crate::player::PlayerPhysics;
@@ -56,6 +58,207 @@ const MAX_LOOKAHEAD_TICKS: usize = 10;
 /// Descent allowance under which the capsule counts as supported by the
 /// terrain profile below it (m).
 const SUPPORT_EPS: f32 = 0.01;
+/// Largest number of terrain-profile samples (all lateral lines together) one
+/// profile request may take (plan 71 M1). The stock profile (0.35 m capsule,
+/// 8-tick look-ahead: 238 samples walking, 280 running) fits with ~3.5x
+/// headroom for a wider capsule or a taller step, while an extreme speed or
+/// acceleration can no longer grow the grid without bound. One tick may issue
+/// two profiles (the pre-move assist and the blocked-move fallback), so the
+/// per-tick total is bounded by twice this limit.
+pub const MAX_PROFILE_SAMPLES: usize = 1024;
+/// Largest worst-case ray count of one profile request: one ray per sample,
+/// `RISER_REFINE` bisection rays per adjacent sample pair (a riser) and one
+/// headroom ray (plan 71 M1). Bounds the query cost together with the memory.
+pub const MAX_PROFILE_RAYS: usize = 4096;
+
+/// Bounded size of one terrain profile (plan 71 M1), evaluated before any
+/// grid, vector or physics query is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileBudget {
+    /// Lateral sample lines inside the capsule footprint.
+    pub lines: usize,
+    /// Samples along the movement direction on one line (fine contact zone
+    /// plus the coarse look-ahead).
+    pub samples_per_line: usize,
+    /// Total samples over all lateral lines.
+    pub samples: usize,
+    /// Worst-case physics rays: one per sample, [`RISER_REFINE`] per adjacent
+    /// sample pair and one headroom ray.
+    pub rays: usize,
+}
+
+/// Why a profile request was refused by the profile budget (plan 71 M1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProfileBudgetError {
+    /// A span/radius value is not finite, or the sample count would not be
+    /// representable.
+    InvalidRange,
+    /// The request needs more samples than [`MAX_PROFILE_SAMPLES`].
+    TooManySamples { requested: f32 },
+    /// The worst-case ray count exceeds [`MAX_PROFILE_RAYS`].
+    TooManyRays { requested: usize },
+}
+
+impl ProfileBudgetError {
+    /// Single-line diagnostic naming the violated limit.
+    pub fn message(self) -> String {
+        match self {
+            Self::InvalidRange => "the requested profile range is not finite".to_owned(),
+            Self::TooManySamples { requested } => format!(
+                "the step profile needs {requested:.0} samples (limit {MAX_PROFILE_SAMPLES})"
+            ),
+            Self::TooManyRays { requested } => format!(
+                "the step profile needs up to {requested} rays (limit {MAX_PROFILE_RAYS})"
+            ),
+        }
+    }
+}
+
+/// Sample count of one zone of `len` metres at `spacing` metres (at least
+/// one), rejecting non-finite input and overflowed values (plan 71 M1).
+fn zone_samples(len: f32, spacing: f32) -> Result<f32, ProfileBudgetError> {
+    if !(len.is_finite() && spacing.is_finite() && len >= 0.0 && spacing > 0.0) {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    let n = (len / spacing).ceil().max(1.0);
+    if !n.is_finite() {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    Ok(n)
+}
+
+/// Evaluates the bounded sample and ray budget of a terrain profile with the
+/// capsule `radius` along `u` in `[u_min, u_max]`, fine up to `contact_max`,
+/// without allocating or querying physics (plan 71 M1). The one place that
+/// decides how much work a profile may take; [`sample_profile`] sizes its
+/// grids from the result.
+pub fn profile_budget(
+    radius: f32,
+    u_min: f32,
+    u_max: f32,
+    contact_max: f32,
+) -> Result<ProfileBudget, ProfileBudgetError> {
+    if !(radius.is_finite() && u_min.is_finite() && u_max.is_finite() && contact_max.is_finite())
+        || radius <= 0.0
+        || u_max <= u_min
+    {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    let r2 = radius * radius;
+    if !r2.is_finite() {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    let lines = LATERAL.iter().filter(|&&v| v * v < r2).count();
+    if lines == 0 {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    let fine_end = contact_max.clamp(u_min, u_max);
+    let fine = if fine_end > u_min {
+        zone_samples(fine_end - u_min, ALONG_SPACING)? + 1.0
+    } else {
+        0.0
+    };
+    let look = if u_max > fine_end {
+        zone_samples(u_max - fine_end, LOOKAHEAD_SPACING)?
+    } else {
+        0.0
+    };
+    let per_line_f = fine + look;
+    let samples_f = per_line_f * lines as f32;
+    if !samples_f.is_finite() || samples_f > MAX_PROFILE_SAMPLES as f32 {
+        return Err(ProfileBudgetError::TooManySamples {
+            requested: samples_f,
+        });
+    }
+    let per_line = per_line_f as usize;
+    if per_line == 0 {
+        return Err(ProfileBudgetError::InvalidRange);
+    }
+    let samples = per_line
+        .checked_mul(lines)
+        .ok_or(ProfileBudgetError::InvalidRange)?;
+    // Worst-case rays: every sample, `RISER_REFINE` bisection rays for every
+    // adjacent sample pair (the refinement loop) and one headroom ray.
+    let risers = per_line.saturating_sub(1);
+    let rays_per_line = per_line
+        .checked_add(RISER_REFINE as usize * risers)
+        .ok_or(ProfileBudgetError::InvalidRange)?;
+    let rays = rays_per_line
+        .checked_mul(lines)
+        .and_then(|r| r.checked_add(1))
+        .ok_or(ProfileBudgetError::InvalidRange)?;
+    if rays > MAX_PROFILE_RAYS {
+        return Err(ProfileBudgetError::TooManyRays { requested: rays });
+    }
+    Ok(ProfileBudget {
+        lines,
+        samples_per_line: per_line,
+        samples,
+        rays,
+    })
+}
+
+/// Number of ticks the step assist looks ahead: enough to climb
+/// `max_step_height` at the per-tick rise budget, clamped to
+/// `2..=MAX_LOOKAHEAD_TICKS` (plan 71 M1: the quotient is never converted to
+/// `usize` while it is not finite or would overflow). An invalid input
+/// returns the minimum horizon.
+pub fn lookahead_ticks(max_step_height: f32, max_rise: f32) -> usize {
+    if !(max_step_height.is_finite() && max_rise.is_finite())
+        || max_step_height <= 0.0
+        || max_rise <= 0.0
+    {
+        return 2;
+    }
+    let ratio = (max_step_height / max_rise).ceil();
+    if !ratio.is_finite() || ratio >= (MAX_LOOKAHEAD_TICKS - 1) as f32 {
+        return MAX_LOOKAHEAD_TICKS;
+    }
+    (ratio.max(1.0) as usize + 1).clamp(2, MAX_LOOKAHEAD_TICKS)
+}
+
+/// Profile requests refused because the sample/ray budget was exceeded
+/// (plan 71 M1 diagnostics counter).
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+/// Last refusal reason code: 0 = none, 1 = invalid range, 2 = samples,
+/// 3 = rays (plan 71 M1 diagnostics).
+static LAST_BUDGET_REFUSAL: AtomicU8 = AtomicU8::new(0);
+
+/// Number of step-assist/profile requests refused by the sample/ray budget
+/// since process start (plan 71 M1).
+pub fn budget_refusals() -> u64 {
+    BUDGET_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Last reason a profile request was refused by the budget, `None` when no
+/// request has been refused yet (plan 71 M1).
+pub fn last_budget_refusal() -> Option<&'static str> {
+    match LAST_BUDGET_REFUSAL.load(Ordering::Relaxed) {
+        1 => Some("profile range is not finite"),
+        2 => Some("profile sample limit exceeded"),
+        3 => Some("profile ray limit exceeded"),
+        _ => None,
+    }
+}
+
+/// Records a budget refusal: counter, last reason and a single warning line
+/// on the first refusal (plan 71 M1). The caller then keeps the normal
+/// capsule-controller move instead of planning through the unchecked span.
+fn record_budget_refusal(err: ProfileBudgetError) {
+    let count = BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    let code = match err {
+        ProfileBudgetError::InvalidRange => 1,
+        ProfileBudgetError::TooManySamples { .. } => 2,
+        ProfileBudgetError::TooManyRays { .. } => 3,
+    };
+    LAST_BUDGET_REFUSAL.store(code, Ordering::Relaxed);
+    if count == 1 {
+        log::warn!(
+            "step profile budget exceeded: {}; using the normal capsule-controller move",
+            err.message()
+        );
+    }
+}
 
 /// Parameters of one step-assist query.
 pub struct StepQuery {
@@ -164,19 +367,23 @@ struct Profile {
 /// in `[u_min, u_max]`: fine (`ALONG_SPACING`) up to `contact_max`, coarse
 /// (`LOOKAHEAD_SPACING`) beyond, on the lateral lines. Riser and drop edges
 /// are bisected to ~2 mm; a riser followed by a flat tread marks a step top.
+/// `budget` is the [`profile_budget`] of the same span: it sizes the vectors
+/// and guarantees the evaluated sample/ray counts are not exceeded (plan 71
+/// M1) — the caller evaluates the budget before calling this function.
 fn sample_profile(
     probe: &mut Probe<'_>,
     q: &StepQuery,
     u_min: f32,
     u_max: f32,
     contact_max: f32,
+    budget: &ProfileBudget,
 ) -> Profile {
     let feet = q.feet_y;
     let step_lo = feet + MIN_STEP_RISE;
     let step_hi = feet + q.max_step_height + STEP_HEIGHT_EPS;
     let r2 = q.radius * q.radius;
     let mut prof = Profile {
-        all: Vec::with_capacity(256),
+        all: Vec::with_capacity(budget.samples),
         tops: Vec::with_capacity(64),
         stepped: Vec::with_capacity(64),
         too_high: false,
@@ -188,8 +395,9 @@ fn sample_profile(
             continue;
         }
         let mut edges: Vec<(f32, f32)> = Vec::new();
-        let mut us: Vec<f32> = Vec::new();
-        let fine_end = contact_max.min(u_max);
+        let mut us: Vec<f32> = Vec::with_capacity(budget.samples_per_line);
+        // Same `clamp` as `profile_budget`, so the sample counts agree.
+        let fine_end = contact_max.clamp(u_min, u_max);
         if u_min < fine_end {
             let n = ((fine_end - u_min) / ALONG_SPACING).ceil().max(1.0) as usize;
             for k in 0..=n {
@@ -365,14 +573,48 @@ pub fn step_assist(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Option<Ste
     let _z = gwe_profiler::zone!("player/step_assist");
     let r = q.radius;
     let rose = q.max_rise;
-    if r <= 0.0 || q.dir.length_squared() < 1.0e-8 || q.advance <= 0.0 || rose <= 0.0 {
+    // Plan 71 M1: an invalid (non-finite or non-positive) query is refused
+    // before any arithmetic, so a profile can never turn into a NaN range or
+    // an overflowing grid length.
+    if !r.is_finite()
+        || r <= 0.0
+        || !q.dir.is_finite()
+        || q.dir.length_squared() < 1.0e-8
+        || !q.advance.is_finite()
+        || q.advance <= 0.0
+        || !rose.is_finite()
+        || rose <= 0.0
+        || !q.max_step_height.is_finite()
+        || q.max_step_height < 0.0
+        || !q.feet_y.is_finite()
+        || !q.center.is_finite()
+    {
         return None;
     }
     let plan = q.plan_advance.max(q.advance);
-    let ticks = ((q.max_step_height / rose).ceil() as usize + 1).clamp(2, MAX_LOOKAHEAD_TICKS);
+    if !plan.is_finite() || plan <= 0.0 {
+        return None;
+    }
+    let ticks = lookahead_ticks(q.max_step_height, rose);
     let look = ticks as f32 * plan;
     let reach = look + r;
     let contact = r + q.advance;
+    if !look.is_finite() || !reach.is_finite() || !contact.is_finite() {
+        record_budget_refusal(ProfileBudgetError::InvalidRange);
+        return None;
+    }
+    // Plan 71 M1: the bounded grid size and query count are evaluated
+    // *before* the probe grid and its vectors are built. When the request
+    // exceeds the budget the assist is skipped: the capsule keeps the normal
+    // controller move (which still validates every contact) and never gets
+    // pushed through an unchecked span.
+    let budget = match profile_budget(r, -r, reach, contact) {
+        Ok(budget) => budget,
+        Err(e) => {
+            record_budget_refusal(e);
+            return None;
+        }
+    };
     // Probe from just above the maximum step height instead of from the
     // capsule top: ceilings, porch roofs and upper stair flights over the
     // capsule must not hide the terrain tread, while every reachable step top
@@ -389,7 +631,7 @@ pub fn step_assist(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Option<Ste
         origin_y,
         drop,
     };
-    let prof = sample_profile(&mut probe, q, -r, reach, contact);
+    let prof = sample_profile(&mut probe, q, -r, reach, contact, &budget);
     if prof.all.is_empty() {
         return None;
     }
@@ -453,11 +695,37 @@ pub fn step_assist(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Option<Ste
 pub fn step_translation(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Option<Vec3> {
     let _z = gwe_profiler::zone!("player/step");
     let r = q.radius;
-    if r <= 0.0 || q.dir.length_squared() < 1.0e-8 || q.advance <= 0.0 {
+    if !r.is_finite()
+        || r <= 0.0
+        || !q.dir.is_finite()
+        || q.dir.length_squared() < 1.0e-8
+        || !q.advance.is_finite()
+        || q.advance <= 0.0
+        || !q.max_rise.is_finite()
+        || !q.max_step_height.is_finite()
+        || q.max_step_height < 0.0
+        || !q.feet_y.is_finite()
+        || !q.center.is_finite()
+    {
         return None;
     }
     let remaining = q.advance;
     let contact = r + remaining;
+    if !contact.is_finite() {
+        record_budget_refusal(ProfileBudgetError::InvalidRange);
+        return None;
+    }
+    // Plan 71 M1: the repeated (fallback) profile is bounded like the
+    // pre-move assist before any vector is built; over budget the capsule
+    // stays at the controller pose instead of being pushed onto an
+    // unchecked step.
+    let budget = match profile_budget(r, 0.0, contact, contact) {
+        Ok(budget) => budget,
+        Err(e) => {
+            record_budget_refusal(e);
+            return None;
+        }
+    };
     // Same low probe origin as `step_assist`: reachable treads only.
     let origin_y = q.feet_y + q.max_step_height + 0.05;
     let drop = q.max_step_height + 0.45;
@@ -470,7 +738,7 @@ pub fn step_translation(physics: &mut dyn PlayerPhysics, q: &StepQuery) -> Optio
         origin_y,
         drop,
     };
-    let prof = sample_profile(&mut probe, q, 0.0, contact, contact);
+    let prof = sample_profile(&mut probe, q, 0.0, contact, contact, &budget);
     if prof.all.is_empty() || prof.too_high {
         return None;
     }
@@ -1892,17 +2160,20 @@ mod tests {
 
     /// Cost of the full-volume validation (plan 55/C1): how many
     /// `capsule_clear` sweeps, profile rays and capsule repositions one tick
-    /// costs on flat ground, at a curb and on a staircase.
+    /// costs on flat ground, at a curb and on a staircase. Plan 71 M1: the
+    /// profile ray counts are also checked against the baseline of plan 71
+    /// §2.2 (flat 238 rays/tick, 35 679 over 150 ticks): the bounded profile
+    /// budget and the reachable look-ahead forecast must not add rays.
     #[test]
     fn step_assist_volume_query_cost_per_tick() {
-        let cfg = PlayerConfig::default();
-        let cases: [(&str, Option<Vec<(f32, f32)>>, f32); 3] = [
-            ("flat", None, 0.0),
-            ("curb 0.18", Some(curb_profile(4.0, 0.18)), 0.0),
-            ("stairs 0.18/0.28", Some(stairs_profile(0.18, 0.28, 8)), -1.5),
+        // (label, profile, spawn_x, baseline (total rays, peak rays/tick))
+        let cases: [(&str, Option<Vec<(f32, f32)>>, f32, (usize, usize)); 3] = [
+            ("flat", None, 0.0, (35_679, 238)),
+            ("curb 0.18", Some(curb_profile(4.0, 0.18)), 0.0, (36_159, 267)),
+            ("stairs 0.18/0.28", Some(stairs_profile(0.18, 0.28, 8)), -1.5, (39_077, 351)),
         ];
         const TICKS: usize = 150;
-        for (label, profile, spawn_x) in cases {
+        for (label, profile, spawn_x, base_rays) in cases {
             let mut world = world_with_ground();
             if let Some(p) = &profile {
                 add_profile(&mut world, p);
@@ -1950,6 +2221,23 @@ mod tests {
                 peak.0 <= 6,
                 "{label}: {} clearance sweeps in one tick",
                 peak.0
+            );
+            assert!(
+                total.1 <= base_rays.0,
+                "{label}: profile rays grew to {} over {TICKS} ticks (baseline {})",
+                total.1,
+                base_rays.0
+            );
+            assert!(
+                peak.1 <= base_rays.1,
+                "{label}: profile rays per tick grew to {} (baseline {})",
+                peak.1,
+                base_rays.1
+            );
+            assert!(
+                peak.1 <= MAX_PROFILE_RAYS,
+                "{label}: {} profile rays in one tick exceed the budget",
+                peak.1
             );
         }
     }
@@ -2738,10 +3026,11 @@ mod tests {
         let drop = cfg.max_step_height + 0.45;
         let side = Vec3::new(-dir.z, 0.0, dir.x);
         let plan = q.plan_advance.max(q.advance);
-        let ticks = ((q.max_step_height / q.max_rise).ceil() as usize + 1)
-            .clamp(2, MAX_LOOKAHEAD_TICKS);
+        let ticks = lookahead_ticks(q.max_step_height, q.max_rise);
         let reach = ticks as f32 * plan + cfg.capsule_radius;
         let contact = cfg.capsule_radius + adv;
+        let budget = profile_budget(cfg.capsule_radius, -cfg.capsule_radius, reach, contact)
+            .expect("diagnostic query fits the profile budget");
         let (prof, assist, above) = {
             let mut back = RapierPlayerPhysics {
                 world: &mut *world,
@@ -2755,7 +3044,8 @@ mod tests {
                 origin_y,
                 drop,
             };
-            let prof = sample_profile(&mut probe, &q, -cfg.capsule_radius, reach, contact);
+            let prof =
+                sample_profile(&mut probe, &q, -cfg.capsule_radius, reach, contact, &budget);
             let assist = step_assist(&mut back, &q);
             let head = center + Vec3::new(0.0, cfg.capsule_half_height + cfg.capsule_radius, 0.0);
             let above = back.obstacle_above(head, cfg.max_step_height + 0.1);
@@ -3082,6 +3372,322 @@ mod tests {
         assert_eq!(
             failures, 0,
             "{failures} real-level step pass(es) stumbled (see FAIL lines above)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 71 M1: bounded profile grid and request budget
+    // -----------------------------------------------------------------------
+
+    /// Physics mock for the profile budget tests: counts the rays the profile
+    /// asks for and fails the test as soon as more than `max_rays` are
+    /// requested (plan 71 M1: the budget is checked before any query).
+    struct RayCountingPhysics {
+        rays: usize,
+        max_rays: usize,
+    }
+
+    impl PlayerPhysics for RayCountingPhysics {
+        fn move_character(&mut self, _desired: Vec3, _dt: f32) -> Result<MoveOutcome, String> {
+            unreachable!("profile budget test does not move the capsule")
+        }
+
+        fn jump(&mut self) -> Result<bool, String> {
+            unreachable!("profile budget test does not jump")
+        }
+
+        fn surface_below(&mut self, _origin: Vec3, _max_distance: f32) -> Option<f32> {
+            self.rays += 1;
+            assert!(
+                self.rays <= self.max_rays,
+                "profile requested {} rays (budget {})",
+                self.rays,
+                self.max_rays
+            );
+            Some(0.0)
+        }
+
+        fn obstacle_above(&mut self, _origin: Vec3, _max_distance: f32) -> Option<f32> {
+            self.rays += 1;
+            assert!(
+                self.rays <= self.max_rays,
+                "profile requested {} rays (budget {})",
+                self.rays,
+                self.max_rays
+            );
+            None
+        }
+    }
+
+    fn stock_query(cfg: &PlayerConfig) -> StepQuery {
+        let plan = cfg.walk_speed * DT;
+        StepQuery {
+            center: Vec3::new(0.0, cfg.capsule_center_offset(), 0.0),
+            dir: Vec3::new(1.0, 0.0, 0.0),
+            advance: plan,
+            plan_advance: plan,
+            half_height: cfg.capsule_half_height,
+            radius: cfg.capsule_radius,
+            feet_y: 0.0,
+            max_step_height: cfg.max_step_height,
+            max_rise: cfg.step_rise_speed * DT,
+            clearance: PLAYER_CONTROLLER_OFFSET,
+        }
+    }
+
+    /// Boundary evaluation of the profile budget without allocating a grid or
+    /// querying physics (plan 71 M1): the stock profile fits without
+    /// truncation, extreme spans and non-finite ranges are refused before any
+    /// sample can be built.
+    #[test]
+    fn profile_budget_bounds_samples_and_rays_without_allocation() {
+        // Stock walking profile: radius 0.35, 8-tick look-ahead at 4.4 m/s.
+        let walk = profile_budget(0.35, -0.35, 0.9367, 0.4233).expect("stock walk profile fits");
+        assert_eq!(walk.lines, 7);
+        assert_eq!(walk.samples_per_line, 34);
+        assert_eq!(walk.samples, 34 * 7);
+        assert_eq!(walk.rays, 7 * (34 + RISER_REFINE as usize * 33) + 1);
+        assert!(walk.samples <= MAX_PROFILE_SAMPLES);
+        assert!(walk.rays >= 238 && walk.rays <= MAX_PROFILE_RAYS);
+        // Stock running profile (wish speed 7.2 m/s, same 8-tick horizon).
+        let run = profile_budget(0.35, -0.35, 1.31, 0.47).expect("stock run profile fits");
+        assert_eq!(run.samples, 280);
+        assert!(run.rays <= MAX_PROFILE_RAYS);
+        // A taller step (10-tick horizon, 0.7 m) still fits the budget.
+        assert!(profile_budget(0.35, -0.35, 1.55, 0.47).is_ok());
+        // A narrow capsule keeps fewer lateral sample lines.
+        let narrow = profile_budget(0.1, -0.1, 0.5, 0.2).expect("narrow capsule fits");
+        assert!(narrow.lines < 7 && narrow.samples <= MAX_PROFILE_SAMPLES);
+        // Extreme speed/acceleration: the span is finite but the sample
+        // request is refused (1e6 m look-ahead would be millions of samples).
+        let huge = profile_budget(0.35, -0.35, 1.0e6, 1.0e5).expect_err("huge span must fail");
+        assert!(
+            matches!(huge, ProfileBudgetError::TooManySamples { .. }),
+            "{huge:?}"
+        );
+        assert!(huge.message().contains("samples"), "{}", huge.message());
+        // Samples still fit, but the worst-case ray count (every pair a
+        // refined riser) exceeds the ray budget.
+        let rays = profile_budget(0.35, -0.35, 7.02, 1.183).expect_err("ray limit");
+        assert!(
+            matches!(rays, ProfileBudgetError::TooManyRays { .. }),
+            "{rays:?}"
+        );
+        assert!(rays.message().contains("rays"), "{}", rays.message());
+        // Non-finite and degenerate ranges are refused, never converted.
+        for (r, lo, hi, contact) in [
+            (0.35, -0.35, f32::INFINITY, 0.4),
+            (0.35, -0.35, f32::NAN, 0.4),
+            (0.35, -0.35, 0.5, f32::INFINITY),
+            (0.35, -0.35, 0.5, f32::NAN),
+            (0.0, -0.35, 0.5, 0.4),
+            (f32::NAN, -0.35, 0.5, 0.4),
+            (0.35, 0.5, 0.5, 0.5),
+            (0.35, 0.5, 0.4, 0.45),
+        ] {
+            assert_eq!(
+                profile_budget(r, lo, hi, contact),
+                Err(ProfileBudgetError::InvalidRange),
+                "budget({r}, {lo}, {hi}, {contact})"
+            );
+        }
+    }
+
+    /// The look-ahead horizon is clamped for extreme rise budgets without
+    /// converting a non-finite or overflowing quotient to `usize` (plan 71
+    /// M1): a near-zero `step_rise_speed` cannot panic or saturate.
+    #[test]
+    fn lookahead_ticks_is_bounded_for_extreme_inputs() {
+        let cfg = PlayerConfig::default();
+        let rise = cfg.step_rise_speed * DT;
+        assert_eq!(lookahead_ticks(cfg.max_step_height, rise), 8);
+        assert_eq!(lookahead_ticks(0.35, rise * 20.0), 2);
+        assert_eq!(lookahead_ticks(0.35, 0.2), 3);
+        assert_eq!(lookahead_ticks(0.35, rise * 0.1), MAX_LOOKAHEAD_TICKS);
+        assert_eq!(lookahead_ticks(0.35, f32::MIN_POSITIVE), MAX_LOOKAHEAD_TICKS);
+        assert_eq!(lookahead_ticks(0.35, 0.0), 2);
+        assert_eq!(lookahead_ticks(0.35, -1.0), 2);
+        assert_eq!(lookahead_ticks(0.35, f32::NAN), 2);
+        assert_eq!(lookahead_ticks(f32::INFINITY, rise), 2);
+    }
+
+    /// An over-budget (extreme profile) request is refused before any sample
+    /// vector is built or any ray is cast, records the reason in the
+    /// diagnostics counter and falls back to the normal controller move (plan
+    /// 71 M1); a stock profile still passes within the budget.
+    #[test]
+    fn step_assist_refuses_extreme_profile_before_any_ray() {
+        let cfg = PlayerConfig::default();
+        let base = stock_query(&cfg);
+        // Extreme look-ahead (a synthetic huge speed/acceleration profile).
+        let huge = StepQuery {
+            plan_advance: 1.0e5,
+            ..base
+        };
+        let before = budget_refusals();
+        let mut phys = RayCountingPhysics {
+            rays: 0,
+            max_rays: MAX_PROFILE_RAYS,
+        };
+        assert!(
+            step_assist(&mut phys, &huge).is_none(),
+            "over-budget assist must be skipped"
+        );
+        assert_eq!(phys.rays, 0, "the budget must be checked before any ray");
+        assert!(budget_refusals() > before, "refusal counter must increase");
+        assert!(last_budget_refusal().is_some(), "refusal reason must be kept");
+
+        // The repeated (blocked-move) fallback obeys the same budget.
+        let before = budget_refusals();
+        let huge_move = StepQuery {
+            advance: 1.0e5,
+            plan_advance: 1.0e5,
+            ..base
+        };
+        assert!(
+            step_translation(&mut phys, &huge_move).is_none(),
+            "over-budget fallback must be skipped"
+        );
+        assert_eq!(phys.rays, 0, "the fallback budget must precede any ray");
+        assert!(budget_refusals() > before, "fallback refusal must be counted");
+
+        // Non-finite queries are refused before the budget, without a ray.
+        let nan = StepQuery {
+            advance: f32::NAN,
+            plan_advance: f32::NAN,
+            ..base
+        };
+        assert!(step_assist(&mut phys, &nan).is_none());
+        assert!(step_translation(&mut phys, &nan).is_none());
+        assert_eq!(phys.rays, 0);
+
+        // A stock profile is not truncated: within the ray budget.
+        let before = budget_refusals();
+        let mut phys = RayCountingPhysics {
+            rays: 0,
+            max_rays: MAX_PROFILE_RAYS,
+        };
+        assert!(
+            step_assist(&mut phys, &base).is_some(),
+            "stock profile must pass the budget"
+        );
+        assert!(
+            phys.rays > 0 && phys.rays <= MAX_PROFILE_RAYS,
+            "stock profile rays {}",
+            phys.rays
+        );
+        assert_eq!(budget_refusals(), before);
+    }
+
+    /// An extreme but valid profile (huge speed and acceleration) running in
+    /// the real controller: the reachable look-ahead forecast and the profile
+    /// budget keep every tick bounded, the capsule stays on the normal
+    /// controller path (no direct placement through an unchecked span) and
+    /// never passes a solid wall (plan 71 M1).
+    #[test]
+    fn extreme_profile_stays_bounded_and_does_not_pass_a_wall() {
+        let mut cfg = PlayerConfig::default();
+        cfg.walk_speed = 100.0;
+        cfg.run_speed = 100.0;
+        cfg.sprint_speed = 100.0;
+        cfg.ground_accel = 1.0e9;
+        // The profile itself is inside the shared validation ranges: the
+        // step budget is what protects the tick.
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+
+        let mut world = world_with_ground();
+        let (wall_center, wall_half) =
+            box_between(Vec3::new(1.5, 0.0, -4.0), Vec3::new(2.0, 3.0, 4.0));
+        add_box(&mut world, wall_center, wall_half);
+        let (mut ctrl, ch) = player_at_pos(&mut world, &cfg, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        settle(&mut ctrl, &mut world, ch);
+        let input = PlayerInput {
+            strafe: 1.0,
+            ..Default::default()
+        };
+        let before = budget_refusals();
+        let mut peak_rays = 0usize;
+        let mut placed = 0usize;
+        for _ in 0..20 {
+            let (rays, places) = {
+                let mut counting = CountingPhysics {
+                    inner: RapierPlayerPhysics {
+                        world: &mut world,
+                        character: ch,
+                    },
+                    clears: 0,
+                    rays: 0,
+                    places: 0,
+                };
+                let out = ctrl
+                    .apply(&input, DT, &mut counting)
+                    .expect("extreme profile apply stays Ok");
+                assert!(out.position.is_finite(), "non-finite position {:?}", out.position);
+                (counting.rays, counting.places)
+            };
+            world.step(DT);
+            peak_rays = peak_rays.max(rays);
+            placed += places;
+            assert!(
+                peak_rays <= MAX_PROFILE_RAYS,
+                "a tick requested {peak_rays} profile rays"
+            );
+            assert!(
+                ctrl.player.position.x < 1.5,
+                "capsule passed through the wall: x = {:.3}",
+                ctrl.player.position.x
+            );
+        }
+        assert!(
+            budget_refusals() > before,
+            "the extreme profile must hit the profile budget"
+        );
+        assert!(ctrl.player.position.is_finite());
+        println!(
+            "extreme profile: {} budget refusal(s), peak profile rays/tick {peak_rays}, direct placements {placed}",
+            budget_refusals() - before
+        );
+    }
+
+    /// The look-ahead forecast uses the *reachable* speed, not the wish speed
+    /// (plan 71 M1): a huge speed with the stock acceleration from a
+    /// standstill cannot demand an unbounded look-ahead on the first tick.
+    #[test]
+    fn lookahead_forecast_limits_plan_by_reachable_acceleration() {
+        let mut cfg = PlayerConfig::default();
+        cfg.walk_speed = 100.0;
+        cfg.run_speed = 100.0;
+        cfg.sprint_speed = 100.0;
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        let mut world = world_with_ground();
+        let (mut ctrl, ch) = player_at_pos(&mut world, &cfg, Vec3::new(0.0, 0.0, 0.0), 0.0);
+        settle(&mut ctrl, &mut world, ch);
+        let input = PlayerInput {
+            strafe: 1.0,
+            ..Default::default()
+        };
+        let before = budget_refusals();
+        let rays = {
+            let mut counting = CountingPhysics {
+                inner: RapierPlayerPhysics {
+                    world: &mut world,
+                    character: ch,
+                },
+                clears: 0,
+                rays: 0,
+                places: 0,
+            };
+            ctrl.apply(&input, DT, &mut counting).expect("apply");
+            counting.rays
+        };
+        assert_eq!(
+            budget_refusals(),
+            before,
+            "a reachable first-tick forecast must fit the profile budget"
+        );
+        assert!(
+            rays > 0 && rays <= MAX_PROFILE_RAYS,
+            "first tick requested {rays} profile rays"
         );
     }
 }
