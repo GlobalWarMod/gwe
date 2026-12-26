@@ -966,6 +966,9 @@ pub struct ZoneStat {
     pub id: u32,
     pub name: &'static str,
     pub calls: u64,
+    /// Samples retained for the percentiles (`<= max_samples_per_zone`,
+    /// halved on overflow by `thin`).
+    pub samples: usize,
     pub total_ns: u64,
     pub min_ns: u64,
     pub max_ns: u64,
@@ -1001,6 +1004,8 @@ pub struct GpuPassStat {
     pub view: String,
     pub pass: &'static str,
     pub count: u64,
+    /// Samples retained for the percentiles (`<= max_samples_per_zone`).
+    pub samples: usize,
     pub total_ms: f64,
     pub avg_ms: f64,
     pub p95_ms: f64,
@@ -1015,6 +1020,9 @@ pub struct SummaryMeta {
     pub frames: u64,
     pub zones: usize,
     pub gpu_passes: usize,
+    /// Cap of retained samples per zone / GPU pass (`max_samples_per_zone`):
+    /// the saved sample length of every series is bounded by this value.
+    pub max_samples: usize,
     pub tracy_feature: bool,
     pub tracy_running: bool,
     pub uptime_s: f64,
@@ -1068,6 +1076,7 @@ pub fn snapshot() -> Summary {
                 id: z.id,
                 name,
                 calls: z.calls,
+                samples: z.samples.len(),
                 total_ns: z.total_ns,
                 min_ns: if z.min_ns == u64::MAX { 0 } else { z.min_ns },
                 max_ns: z.max_ns,
@@ -1092,6 +1101,7 @@ pub fn snapshot() -> Summary {
                 view: view.clone(),
                 pass,
                 count: g.count,
+                samples: g.samples.len(),
                 total_ms: g.total_ms,
                 avg_ms: g.total_ms / count as f64,
                 p95_ms: percentile(&sorted, 0.95),
@@ -1108,6 +1118,7 @@ pub fn snapshot() -> Summary {
             frames: agg.frames,
             zones: cpu.len(),
             gpu_passes: gpu.len(),
+            max_samples: MAX_SAMPLES.load(Ordering::Relaxed),
             tracy_feature: cfg!(feature = "tracy"),
             tracy_running: tracy_running(),
             uptime_s: EPOCH
@@ -1149,11 +1160,12 @@ pub fn to_json(summary: &Summary) -> String {
     let _ = write!(
         s,
         "\"mode\": \"{}\", \"frames\": {}, \"zones\": {}, \"gpu_passes\": {}, \
-         \"tracy_feature\": {}, \"tracy_running\": {}, \"uptime_s\": {:.3}",
+         \"max_samples\": {}, \"tracy_feature\": {}, \"tracy_running\": {}, \"uptime_s\": {:.3}",
         summary.meta.mode,
         summary.meta.frames,
         summary.meta.zones,
         summary.meta.gpu_passes,
+        summary.meta.max_samples,
         summary.meta.tracy_feature,
         summary.meta.tracy_running,
         summary.meta.uptime_s
@@ -1165,10 +1177,11 @@ pub fn to_json(summary: &Summary) -> String {
         }
         let _ = write!(
             s,
-            "\n    {{\"name\": \"{}\", \"calls\": {}, \"total_ms\": {:.4}, \"avg_ms\": {:.4}, \
+            "\n    {{\"name\": \"{}\", \"calls\": {}, \"samples\": {}, \"total_ms\": {:.4}, \"avg_ms\": {:.4}, \
              \"p50_ms\": {:.4}, \"p95_ms\": {:.4}, \"max_ms\": {:.4}, \"min_ms\": {:.4}}}",
             json_escape(z.name),
             z.calls,
+            z.samples,
             z.total_ms(),
             z.avg_ms(),
             z.p50_ms(),
@@ -1187,11 +1200,12 @@ pub fn to_json(summary: &Summary) -> String {
         }
         let _ = write!(
             s,
-            "\n    {{\"view\": \"{}\", \"name\": \"{}\", \"count\": {}, \"avg_ms\": {:.4}, \
+            "\n    {{\"view\": \"{}\", \"name\": \"{}\", \"count\": {}, \"samples\": {}, \"avg_ms\": {:.4}, \
              \"p95_ms\": {:.4}, \"max_ms\": {:.4}, \"min_ms\": {:.4}}}",
             json_escape(&g.view),
             json_escape(g.pass),
             g.count,
+            g.samples,
             g.avg_ms,
             g.p95_ms,
             g.max_ms,
@@ -1265,16 +1279,17 @@ pub fn format_table(summary: &Summary, top: usize) -> String {
     } else {
         let _ = writeln!(
             s,
-            "CPU zones (sorted by total):\n  {:<36} {:>8} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9}",
-            "zone", "calls", "total ms", "avg ms", "p50 ms", "p95 ms", "max ms", "min ms"
+            "CPU zones (sorted by total):\n  {:<36} {:>8} {:>8} {:>10} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "zone", "calls", "samples", "total ms", "avg ms", "p50 ms", "p95 ms", "max ms", "min ms"
         );
         let limit = if top == 0 { summary.cpu.len() } else { top.min(summary.cpu.len()) };
         for z in summary.cpu.iter().take(limit) {
             let _ = writeln!(
                 s,
-                "  {:<36} {:>8} {:>10.3} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
+                "  {:<36} {:>8} {:>8} {:>10.3} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
                 z.name,
                 z.calls,
+                z.samples,
                 z.total_ms(),
                 z.avg_ms(),
                 z.p50_ms(),
@@ -1292,16 +1307,17 @@ pub fn format_table(summary: &Summary, top: usize) -> String {
     } else {
         let _ = writeln!(
             s,
-            "GPU passes:\n  {:<12} {:<14} {:>8} {:>10} {:>9} {:>9} {:>9} {:>9}",
-            "view", "pass", "count", "total ms", "avg ms", "p95 ms", "max ms", "min ms"
+            "GPU passes:\n  {:<12} {:<14} {:>8} {:>8} {:>10} {:>9} {:>9} {:>9} {:>9}",
+            "view", "pass", "count", "samples", "total ms", "avg ms", "p95 ms", "max ms", "min ms"
         );
         for g in &summary.gpu {
             let _ = writeln!(
                 s,
-                "  {:<12} {:<14} {:>8} {:>10.3} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
+                "  {:<12} {:<14} {:>8} {:>8} {:>10.3} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
                 g.view,
                 g.pass,
                 g.count,
+                g.samples,
                 g.total_ms,
                 g.avg_ms,
                 g.p95_ms,
@@ -1668,6 +1684,7 @@ mod tests {
                 frames: 0,
                 zones: 0,
                 gpu_passes: 0,
+                max_samples: 0,
                 tracy_feature: false,
                 tracy_running: false,
                 uptime_s: 0.0,
@@ -1677,6 +1694,60 @@ mod tests {
         }, 10);
         assert!(empty.contains("CPU zones: (empty)"));
         assert!(empty.contains("GPU passes: (empty)"));
+    }
+
+    #[test]
+    fn saved_sample_length_is_reported_per_zone_and_gpu_pass() {
+        let _lock = guard();
+        init(ProfileConfig {
+            mode: ProfileMode::Metrics,
+            max_samples_per_zone: 64,
+            ..ProfileConfig::default()
+        });
+        for i in 1..=10u64 {
+            record_ns("kept/small", i);
+        }
+        for i in 1..=1000u64 {
+            record_ns("kept/thinned", i);
+        }
+        for i in 1..=20 {
+            record_gpu_pass("Primary", "Scene", i as f64 * 0.1);
+        }
+        let s = snapshot();
+        assert_eq!(s.meta.max_samples, 64);
+        let small = s.cpu.iter().find(|z| z.name == "kept/small").unwrap();
+        assert_eq!(small.calls, 10);
+        assert_eq!(small.samples, 10, "all samples kept below the cap");
+        let thinned = s.cpu.iter().find(|z| z.name == "kept/thinned").unwrap();
+        assert_eq!(thinned.calls, 1000, "calls stay exact after thinning");
+        assert!(
+            thinned.samples <= 64 && thinned.samples >= 33,
+            "thinned samples {} must stay within the cap",
+            thinned.samples
+        );
+        let pass = s.gpu.iter().find(|g| g.view == "Primary").unwrap();
+        assert_eq!(pass.count, 20);
+        assert_eq!(pass.samples, 20);
+        let text = to_json(&s);
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(parsed["meta"]["max_samples"], 64);
+        let zone = parsed["cpu"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|z| z["name"] == "kept/thinned")
+            .unwrap();
+        assert_eq!(zone["samples"].as_u64().unwrap(), thinned.samples as u64);
+        let gpu = parsed["gpu"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["view"] == "Primary")
+            .unwrap();
+        assert_eq!(gpu["samples"], 20);
+        let table = format_table(&s, 10);
+        assert!(table.contains("samples"), "{table}");
+        assert!(table.contains("kept/thinned"), "{table}");
     }
 
     #[test]

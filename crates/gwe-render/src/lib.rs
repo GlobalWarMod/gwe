@@ -11,6 +11,7 @@ pub mod details_render;
 pub mod clouds_wgsl;
 pub mod frame_bits;
 pub mod framegraph;
+pub mod gpu_marks;
 pub mod hud_skinned;
 pub mod laser_dot;
 pub mod shader_cache;
@@ -83,6 +84,10 @@ pub use shadow::{
     SHADOW_UNIFORM_BYTES,
 };
 pub use framegraph::{FrameGraph, PassNode, Schedule, TransientPool};
+pub use gpu_marks::{
+    GpuMarkAccounting, GpuMarksReport, HarvestOutcome, MarkSlot, PendingMarkFrame,
+    GPU_MAX_SAMPLES, GPU_MIN_PASS_MS,
+};
 pub use hud_skinned::{
     HudLayer, HudSkinnedStats, HUD_INSTANCE_UNIFORM_BYTES, HUD_LAYER_COUNT, HUD_SCENE_UNIFORM_BYTES,
 };

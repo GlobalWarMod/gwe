@@ -1,7 +1,7 @@
 //! Multi-view renderer: builds a `FrameGraph` per view, encodes views in
 //! parallel (rayon) into separate `CommandEncoder`s and submits them together.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -12,7 +12,7 @@ use gwe_rhi::{
     BindGroup, BindGroupDesc, BindGroupEntry, BindGroupLayout, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendMode, Buffer, BufferDesc, BufferUsage,
     ColorAttachment, ColorTargetState, CommandEncoder, CompareFunction, CullMode, DepthAttachment,
-    DepthStencilDesc, Device, Format, FragmentState, GpuTimers, GpuTimingFrame, IndexFormat,
+    DepthStencilDesc, Device, Format, FragmentState, GpuTimers, IndexFormat,
     LoadOpColor, LoadOpDepth, PipelineDesc, PrimitiveDesc, RenderPassDesc, RenderPassEncoder,
     RenderPipeline as Pipeline, RhiError, Sampler, SamplerDesc, Shader, ShaderDesc,
     ShaderStages, StoreOp, SurfaceFrame, TextureDesc, TextureMipData, TextureResource,
@@ -21,6 +21,7 @@ use gwe_rhi::{
 };
 
 use crate::frame_bits::ActiveMask;
+use crate::gpu_marks::{GpuMarkAccounting, GpuMarksReport, MarkSlot};
 use crate::framegraph::{
     AttachmentLoad, FrameGraph, PassAttachment, PassNode, PassStore, ResourceKind, TransientPool,
 };
@@ -366,11 +367,6 @@ const GBUFFER_DEPTH_BYTES_PER_PIXEL: u64 = 4;
 
 /// GPU timestamp slots reserved for the present blit pass.
 const GPU_PRESENT_SLOTS: u32 = 4;
-/// Mark spans at or below this (ms) are treated as "no GPU work" (an unwritten
-/// slot or a pass that was skipped) and are not counted as samples.
-const GPU_MIN_PASS_MS: f64 = 1e-6;
-/// Upper bound of retained GPU samples per pass (percentile estimation).
-const GPU_MAX_SAMPLES: usize = 1 << 16;
 
 /// Payload of a FrameGraph pass (interpreted by [`Renderer`]).
 #[derive(Clone, Debug)]
@@ -422,6 +418,9 @@ pub struct FrameReport {
     pub cpu_ms: f64,
     pub encode_cpu_ms: f64,
     pub submit_ms: f64,
+    /// Time spent inside `Device::present` for this frame (ms; `0.0` when the
+    /// frame was rendered without a swapchain present or metrics are off).
+    pub present_ms: f64,
     pub views: Vec<ViewFrameStat>,
     /// Sum of the GPU pass durations of the last completed timestamped frame
     /// (`0.0` when GPU timings are off).
@@ -461,22 +460,12 @@ pub struct GpuPassStat {
     /// Pass name (`"Scene"`, `"Composite"`, `"PresentBlit"`).
     pub pass: &'static str,
     pub count: u64,
+    /// Samples retained for the percentiles (`<= GPU_MAX_SAMPLES`).
+    pub samples: usize,
     pub avg_ms: f64,
     pub p95_ms: f64,
     pub max_ms: f64,
     pub min_ms: f64,
-}
-
-/// One GPU pass described by a pair of timestamp marks (`start_mark` ..
-/// `end_mark`, inclusive start, exclusive end mark index).
-struct GpuPassSlot {
-    view: String,
-    pass: &'static str,
-    start_mark: u32,
-    end_mark: u32,
-    /// Index in the per-frame active mask: the view index, or `views.len()`
-    /// for the present blit pass.
-    mask_slot: usize,
 }
 
 /// Per-frame shadow counters (exposed via [`Renderer::shadow_frame_stat`], the
@@ -537,35 +526,7 @@ pub struct TestSceneFrameStat {
     pub shadow_draws: u32,
 }
 
-/// Accumulator of one [`GpuPassSlot`].
-struct GpuPassAcc {
-    count: u64,
-    total_ms: f64,
-    min_ms: f64,
-    max_ms: f64,
-    samples: Vec<f64>,
-}
-
-impl GpuPassAcc {
-    fn new() -> Self {
-        Self {
-            count: 0,
-            total_ms: 0.0,
-            min_ms: f64::MAX,
-            max_ms: 0.0,
-            samples: Vec::new(),
-        }
-    }
-}
-
-fn nearest_rank(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
-    sorted[idx.min(sorted.len() - 1)]
-}
-
+/// Accumulator of one GPU pass slot lives in [`crate::gpu_marks`].
 struct ViewAcc {
     id: ViewId,
     name: String,
@@ -1376,21 +1337,15 @@ pub struct Renderer {
     /// GPU timestamp timers; `None` when the profiler is off, the mode has no
     /// metrics, or the device lacks timestamp support.
     gpu_timers: Option<GpuTimers>,
-    /// Static mark layout (parallel to `gpu_acc`).
-    gpu_slots: Vec<GpuPassSlot>,
-    gpu_acc: Vec<GpuPassAcc>,
+    /// Deferred mark accounting: slot layout, lag queue (originating frame
+    /// index + active-view mask per pending frame), per-pass samples and
+    /// coverage counters (`crate::gpu_marks`).
+    gpu_marks: GpuMarkAccounting,
     /// Leaked `'static` zone names: `render/view/<Name>/build|encode`.
     view_build_zones: Vec<&'static str>,
     view_encode_zones: Vec<&'static str>,
     /// Mark base of the present blit pass.
     present_mark_base: u32,
-    /// Active-view masks of the frames awaiting their GPU marks (one per
-    /// in-flight timestamp frame; `gpu_lag` frames of delay). A fixed-size
-    /// bitset (`ActiveMask`) instead of a `Vec<bool>`: no per-frame heap
-    /// allocation.
-    gpu_masks: VecDeque<ActiveMask>,
-    /// Frames between `resolve_gpu_timers` and the marks we get back.
-    gpu_lag: usize,
     /// Draw calls recorded in the previous frame; used by the adaptive
     /// parallel-encoding heuristic (parallel pays off only for heavy scenes).
     last_draw_hint: u32,
@@ -3899,12 +3854,12 @@ impl Renderer {
         } else {
             None
         };
-        let gpu_acc: Vec<GpuPassAcc> = Vec::new();
         let gpu_lag = if gpu_timers.is_some() {
             device.gpu_timer_lag().max(1) as usize
         } else {
             0
         };
+        let gpu_marks = GpuMarkAccounting::new(gpu_lag);
 
         log::info!(
             "renderer: {} views, primary {}x{}, surface format {:?}",
@@ -4062,13 +4017,10 @@ impl Renderer {
             last_draw_hint: 0,
             last_gpu_passes: Vec::new(),
             gpu_timers,
-            gpu_slots: Vec::new(),
-            gpu_acc,
+            gpu_marks,
             view_build_zones,
             view_encode_zones,
             present_mark_base,
-            gpu_masks: VecDeque::new(),
-            gpu_lag,
             scratch_active: Vec::new(),
             scratch_results: Vec::new(),
             present_fg: None,
@@ -7322,20 +7274,22 @@ impl Renderer {
         // `high` water adds the linear depth copy pass (and, in forward mode,
         // the separate water surface pass).
         let water_high = self.water_high_active();
-        let mut slots: Vec<GpuPassSlot> = Vec::with_capacity(self.views.len() * 8 + 1);
+        let mut slots: Vec<MarkSlot> = Vec::with_capacity(self.views.len() * 8 + 1);
         for (i, view) in self.views.iter().enumerate() {
             let base = i as u32 * GPU_SLOTS_PER_VIEW;
             let mut mark = base;
-            let mut push = |slots: &mut Vec<GpuPassSlot>, pass: &'static str, marks: u32| {
+            let mut push = |slots: &mut Vec<MarkSlot>, pass: &'static str, marks: u32| {
                 if marks == 0 {
                     return;
                 }
-                slots.push(GpuPassSlot {
+                slots.push(MarkSlot {
                     view: view.name.clone(),
                     pass,
                     start_mark: mark,
                     end_mark: mark + marks,
                     mask_slot: i,
+                    // `Ui` is encoded only when the UI layer has draws.
+                    optional: pass == "Ui",
                 });
                 mark += marks;
             };
@@ -7363,16 +7317,15 @@ impl Renderer {
             }
             debug_assert!(mark <= base + GPU_SLOTS_PER_VIEW);
         }
-        slots.push(GpuPassSlot {
+        slots.push(MarkSlot {
             view: "Present".to_string(),
             pass: "PresentBlit",
             start_mark: self.present_mark_base,
             end_mark: self.present_mark_base + 1,
             mask_slot: self.views.len(),
+            optional: false,
         });
-        self.gpu_slots = slots;
-        self.gpu_acc = self.gpu_slots.iter().map(|_| GpuPassAcc::new()).collect();
-        self.gpu_masks.clear();
+        self.gpu_marks.set_slots(slots);
     }
 
     /// Enables/disables parallel encoding of active views (default: enabled
@@ -7874,30 +7827,37 @@ impl Renderer {
         let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
 
         let had_surface = surface_frame.is_some();
-        // Present the acquired swapchain frame after submission.
+        // Present the acquired swapchain frame after submission. The present
+        // duration is measured only while metrics are collected (telemetry);
+        // the default path does not read the clock here.
+        let mut present_ms = 0.0f64;
         if let Some(frame) = surface_frame {
             let _zpresent = gwe_profiler::zone!("render/present");
+            let t_present = if gwe_profiler::mode().collects_metrics() {
+                Some(Instant::now())
+            } else {
+                None
+            };
             self.device.present(frame)?;
+            if let Some(t) = t_present {
+                present_ms = t.elapsed().as_secs_f64() * 1000.0;
+            }
         }
 
         // GPU timestamps: resolve the marks of the frame that was just
         // submitted and read back the frame resolved `gpu_lag` frames earlier
         // (non-blocking; a still-pending mapping is skipped, not waited for).
+        // The accounting attributes every harvested mark to its originating
+        // frame index and active views and counts missing marks as coverage.
         let gpu_frame_ms = if let Some(timers) = self.gpu_timers.clone() {
             let _zgpu = gwe_profiler::zone!("render/gpu_timers");
             if let Err(e) = self.device.resolve_gpu_timers(&timers) {
                 log::warn!("gpu timer resolve failed: {e}");
             }
             let marks = self.device.poll_gpu_frame(&timers);
-            // The marks belong to the frame whose active mask sits at the
-            // front of the lag queue.
-            let mask = if self.gpu_masks.len() >= self.gpu_lag.max(1) {
-                self.gpu_masks.pop_front()
-            } else {
-                None
-            };
-            // Record this frame's mask: which views were rendered and whether
-            // the present blit was encoded.
+            let outcome = self.gpu_marks.harvest(frame_index, &marks.marks_ms);
+            // Record this frame's originating index + mask: which views were
+            // rendered and whether the present blit was encoded.
             let mut this_mask = ActiveMask::new();
             for vi in &active {
                 this_mask.set(*vi);
@@ -7905,13 +7865,20 @@ impl Renderer {
             if had_surface {
                 this_mask.set(self.views.len());
             }
-            self.gpu_masks.push_back(this_mask);
-            match mask {
-                Some(mask) if !marks.marks_ms.is_empty() => {
-                    self.collect_gpu_timings(&marks, mask)
+            self.gpu_marks.submit(frame_index, this_mask, had_surface);
+            if outcome.frame_index.is_some() {
+                // Marks were harvested for their originating frame: refresh
+                // the profiler GPU table and the overlay pass list.
+                self.last_gpu_passes.clear();
+                for (view, pass, ms) in self.gpu_marks.last_measured() {
+                    gwe_profiler::gpu_plot(view, pass, ms);
+                    self.last_gpu_passes.push((pass, ms as f32));
                 }
-                _ => 0.0,
             }
+            if outcome.measured_ms > 0.0 {
+                gwe_profiler::plot("gpu/frame_total", outcome.measured_ms);
+            }
+            outcome.measured_ms
         } else {
             0.0
         };
@@ -7939,6 +7906,7 @@ impl Renderer {
             cpu_ms,
             encode_cpu_ms,
             submit_ms,
+            present_ms,
             views: view_stats,
             gpu_frame_ms,
             draw_calls,
@@ -7991,24 +7959,19 @@ impl Renderer {
     /// GPU pass timing statistics accumulated since [`Renderer::new`]
     /// (empty unless GPU timestamps are active).
     pub fn gpu_stats(&self) -> Vec<GpuPassStat> {
-        self.gpu_slots
-            .iter()
-            .zip(self.gpu_acc.iter())
-            .filter(|(_, acc)| acc.count > 0)
-            .map(|(slot, acc)| {
-                let mut sorted = acc.samples.clone();
-                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                GpuPassStat {
-                    view: slot.view.clone(),
-                    pass: slot.pass,
-                    count: acc.count,
-                    avg_ms: acc.total_ms / acc.count as f64,
-                    p95_ms: nearest_rank(&sorted, 0.95),
-                    max_ms: acc.max_ms,
-                    min_ms: if acc.min_ms == f64::MAX { 0.0 } else { acc.min_ms },
-                }
-            })
-            .collect()
+        self.gpu_marks.stats()
+    }
+
+    /// Cumulative coverage / timing report of the deferred GPU marks
+    /// (`None` while GPU timestamps are off). Every harvested mark is tied to
+    /// its originating frame index and active view; the measured pass sum is
+    /// reported per harvested frame and is not the OS present interval.
+    pub fn gpu_marks_report(&self) -> Option<GpuMarksReport> {
+        if self.gpu_timers.is_some() {
+            Some(self.gpu_marks.report())
+        } else {
+            None
+        }
     }
 
     /// `true` when GPU timestamp marks are active for this renderer.
@@ -8056,40 +8019,6 @@ impl Renderer {
     /// Device adapter description (overlay / diagnostics).
     pub fn adapter_info(&self) -> gwe_rhi::AdapterInfo {
         self.device.adapter_info()
-    }
-
-    /// Aggregates the harvested GPU marks: one sample per pass that was active
-    /// in the frame the marks belong to (`mask`) and whose two marks span a
-    /// non-zero duration. Returns the sum of the pass durations of that frame
-    /// (ms).
-    fn collect_gpu_timings(&mut self, frame: &GpuTimingFrame, mask: ActiveMask) -> f64 {
-        let mut frame_ms = 0.0f64;
-        self.last_gpu_passes.clear();
-        for (slot, acc) in self.gpu_slots.iter().zip(self.gpu_acc.iter_mut()) {
-            if !mask.get(slot.mask_slot) {
-                continue;
-            }
-            let Some(ms) = frame.span_ms(slot.start_mark, slot.end_mark) else {
-                continue;
-            };
-            if ms <= GPU_MIN_PASS_MS || !ms.is_finite() {
-                continue;
-            }
-            acc.count += 1;
-            acc.total_ms += ms;
-            acc.min_ms = acc.min_ms.min(ms);
-            acc.max_ms = acc.max_ms.max(ms);
-            if acc.samples.len() < GPU_MAX_SAMPLES {
-                acc.samples.push(ms);
-            }
-            gwe_profiler::gpu_plot(&slot.view, slot.pass, ms);
-            self.last_gpu_passes.push((slot.pass, ms as f32));
-            frame_ms += ms;
-        }
-        if frame_ms > 0.0 {
-            gwe_profiler::plot("gpu/frame_total", frame_ms);
-        }
-        frame_ms
     }
 
     /// Builds the FrameGraph of one view, records its encoder and returns
@@ -11750,7 +11679,8 @@ pub(crate) mod tests {
             return;
         };
         let names = |r: &Renderer, view: &str| -> Vec<&'static str> {
-            r.gpu_slots
+            r.gpu_marks
+                .slots()
                 .iter()
                 .filter(|s| s.view == view)
                 .map(|s| s.pass)
@@ -11790,7 +11720,7 @@ pub(crate) mod tests {
             expect_scope.extend_from_slice(&["GBuffer", "Lighting", "Sky", "Transparent"]);
             assert_eq!(scope, expect_scope, "secondary view slots");
             // Every slot lies inside the per-view mark window.
-            for slot in &r.gpu_slots {
+            for slot in r.gpu_marks.slots() {
                 if slot.view == "Present" {
                     continue;
                 }

@@ -117,6 +117,14 @@ RE_FRAMES = re.compile(
 RE_GPU_PASS = re.compile(
     r"gpu pass (\w+)\s+/ (\w+)\s+(\d+) samples \| avg ([\d.]+) ms \| p95 ([\d.]+) ms \| max ([\d.]+) ms"
 )
+# Plan 53 §2 M2: deferred GPU mark accounting line — measured pass sum per
+# harvested frame (a view with a frame interval such as RearView every 2nd
+# frame is already accounted) plus coverage counters.
+RE_GPU_MARKS = re.compile(
+    r"gpu marks: frames expected (\d+) \| harvested (\d+) \(([\d.]+)%\) \| empty (\d+) "
+    r"\| late (\d+) \| lost (\d+) \| slots measured (\d+) / missing (\d+) \(([\d.]+)%\) "
+    r"\| measured passes sum avg ([\d.]+) ms/frame over (\d+) harvested frames \| lag (\d+)"
+)
 RE_DEFERRED_MEM = re.compile(r"deferred: (on|off) \| G-buffer ([\d.]+) MB")
 RE_SIM_TICK = re.compile(
     r"sim: level=(\S+) \| (\d+) agents online \((\d+) spawned\) \| (\d+) ticks @ \d+ Hz "
@@ -164,11 +172,45 @@ def parse_output(text):
             "p95_ms": float(m.group(5)),
             "max_ms": float(m.group(6)),
         })
+    # Deferred GPU marks coverage (plan 53 §2 M2): per-frame sum of measured
+    # passes and how many frames/slots actually produced marks. Logs from
+    # builds without this line keep the legacy naive sums (no key).
+    m = RE_GPU_MARKS.search(text)
+    harvested = 0
+    if m:
+        harvested = int(m.group(2))
+        out["gpu_marks"] = {
+            "frames_expected": int(m.group(1)),
+            "frames_harvested": harvested,
+            "frame_coverage_pct": float(m.group(3)),
+            "harvests_empty": int(m.group(4)),
+            "frames_late": int(m.group(5)),
+            "frames_lost": int(m.group(6)),
+            "slots_measured": int(m.group(7)),
+            "slots_missing": int(m.group(8)),
+            "slot_coverage_pct": float(m.group(9)),
+            "measured_sum_avg_ms_per_frame": float(m.group(10)),
+            "lag": int(m.group(12)),
+        }
     if passes:
         out["gpu_passes"] = passes
-        out["sum_gpu_ms"] = round(sum(p["avg_ms"] for p in passes), 4)
-        out["sum_gpu_primary_ms"] = round(
-            sum(p["avg_ms"] for p in passes if p["view"] == "Primary"), 4)
+        naive = round(sum(p["avg_ms"] for p in passes), 4)
+        naive_primary = round(sum(p["avg_ms"] for p in passes if p["view"] == "Primary"), 4)
+        out["sum_gpu_ms_naive"] = naive
+        out["sum_gpu_primary_ms_naive"] = naive_primary
+        if harvested > 0:
+            # Frequency-aware per-frame sum: a view rendered every 2nd frame
+            # (RearView) contributes avg * count / harvested frames, not its
+            # full average on every frame.
+            out["sum_gpu_ms"] = round(
+                sum(p["avg_ms"] * p["samples"] for p in passes) / harvested, 4)
+            out["sum_gpu_primary_ms"] = round(
+                sum(p["avg_ms"] * p["samples"] for p in passes
+                    if p["view"] == "Primary") / harvested, 4)
+        else:
+            # Legacy logs without the gpu marks line: keep the old sums.
+            out["sum_gpu_ms"] = naive
+            out["sum_gpu_primary_ms"] = naive_primary
     m = RE_DEFERRED_MEM.search(text)
     if m:
         out["deferred"] = m.group(1) == "on"
