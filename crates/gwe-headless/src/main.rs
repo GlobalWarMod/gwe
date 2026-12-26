@@ -1427,6 +1427,31 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         sim.agent_count() - sim.agents_without_goal(),
         sim.agents_without_goal()
     );
+    // Workload counters of the last measured tick (plan 53, M3): what the
+    // simulation actually did, unique by agent `(id, generation)`. Own line with
+    // a distinct prefix so the `tools/perf_bench.py` regexes (`^load`, `^spawn`,
+    // `^goap`, `^nav-path`, `^counters`) keep parsing the other lines unchanged.
+    let w = sim.workload();
+    println!(
+        "workload : tick={} | agents={} alive={} online={} bodies={} | planned_ever={} with_plan={} plan_processed={} plan_backlog={} plan_age_max={} | nav_waiting={} nav_age_max={} nav_processed={} | in_combat={} moved={} | unique_agents={} unique_planned_ever={}",
+        w.tick,
+        w.agents_total,
+        w.agents_alive,
+        w.agents_online,
+        w.active_bodies,
+        w.planned_ever,
+        w.with_plan,
+        w.plan_processed,
+        w.plan_backlog,
+        w.plan_backlog_age_max,
+        w.nav_waiting,
+        w.nav_pending_age_max,
+        w.nav_processed,
+        w.in_combat,
+        w.moved,
+        w.unique_agents,
+        w.unique_planned_ever
+    );
     println!(
         "events: alerts {} | wounds {} | heals {} | kills {} | raycasts/tick {:.1} (hit {:.1}%) | collisions/move {:.2} | move errors {}",
         c.alerts,

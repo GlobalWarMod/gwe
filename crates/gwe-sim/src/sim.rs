@@ -814,8 +814,21 @@ struct AgentSim {
     cur_steps: u32,
     /// Real-combat state (wave 12; defaults when `--combat` is off).
     combat: combat::AgentCombat,
+    /// Stable gameplay id of the slot (survives a respawn, plan 53 M3).
+    id: u32,
+    /// Spawn generation of the slot (`1` at build, `+1` on every respawn): the
+    /// workload identity of an agent is the pair `(id, generation)`.
+    generation: u32,
+    /// Slot was removed by [`WorldSim::remove_agent`]: not simulated and not
+    /// counted by [`WorldSim::workload`] until [`WorldSim::respawn_agent`].
+    removed: bool,
+    /// Tick the current path request was first observed waiting for a route
+    /// (`u64::MAX` = not waiting). Initialised lazily by the workload pass.
+    nav_queued_tick: u64,
+    /// Tick the agent was first observed dirty and waiting for GOAP planning
+    /// (`u64::MAX` = not waiting).
+    plan_wait_since: u64,
 }
-
 /// Outcome of an external movement order (Lua command or ALife squad order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderOutcome {
@@ -938,6 +951,29 @@ pub struct WorldSim {
     lua_selector_scratch: [ScriptValue; 2],
     /// Last tick the logic snapshot was published to Lua (`u64::MAX` = never).
     logic_published_tick: u64,
+    /// Per-tick workload snapshot of the last tick (plan 53, M3); read through
+    /// [`WorldSim::workload`].
+    workload: Workload,
+    /// Monotonic stamp of the workload pass (`seen_stamp` entries of older
+    /// passes no longer match; wraps with a table reset).
+    workload_stamp: u64,
+    /// One bit per slot: the agent of the current generation got at least one
+    /// GOAP planning attempt (cleared for a slot by `remove_agent` /
+    /// `respawn_agent`, never by `reset_stats`).
+    planned_once: BitSet,
+    /// Scratch bitset: brains that were dirty before the planning phase of the
+    /// current tick (reused, cleared every tick).
+    dirty_before: BitSet,
+    /// Distinct `(id, generation)` identities that ever got a planning attempt
+    /// since the world was built (monotonic; see [`Workload::unique_planned_ever`]).
+    unique_planned_ever: u64,
+    /// Live agents whose committed position changed this tick (set by `commit`).
+    moved_this_tick: u64,
+    /// Dedup stamps of the workload pass: `seen_stamp[id] == stamp` marks the
+    /// `(id, generation)` identity as already counted this tick.
+    seen_stamp: Vec<u64>,
+    /// Generation stored with [`Self::seen_stamp`] (the second half of the key).
+    seen_generation: Vec<u32>,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1335,6 +1371,11 @@ impl WorldSim {
                 speed: travel_speed,
                 cur_steps: 0,
                 combat: combat::AgentCombat::new(i),
+                id: i as u32,
+                generation: 1,
+                removed: false,
+                nav_queued_tick: u64::MAX,
+                plan_wait_since: u64::MAX,
             });
         }
         build.spawned = agents.len();
@@ -1443,10 +1484,21 @@ impl WorldSim {
             lua_selector_cache: Vec::new(),
             lua_selector_scratch: [ScriptValue::Nil, ScriptValue::Nil],
             logic_published_tick: u64::MAX,
+            workload: Workload::default(),
+            planned_once: BitSet::new(config.agents),
+            dirty_before: BitSet::new(config.agents),
+            unique_planned_ever: 0,
+            moved_this_tick: 0,
+            seen_stamp: vec![0u64; config.agents],
+            seen_generation: vec![0u32; config.agents],
+            workload_stamp: 0,
         };
         // Prime the dense position mirror read by the tick phases (kept in sync by the
         // commit phase and refreshed after a snapshot restore).
         sim.pull_positions();
+        // First workload snapshot (before the first tick: nothing planned or moved yet).
+        let w = sim.workload_sample(0, (0, 0, 0), 0);
+        sim.workload = w;
         Ok(sim)
     }
 
@@ -1580,6 +1632,327 @@ impl WorldSim {
             .unwrap_or(false)
     }
 
+    /// Per-tick workload snapshot of the last tick (plan 53, M3): what the
+    /// simulation actually did (roster, GOAP first pass and plan coverage,
+    /// planning/navigation queue backlog and age, combat, real movement).
+    ///
+    /// Written once per [`WorldSim::tick`]; the returned [`Workload`] is `Copy`
+    /// and reading it is free. See the [`Workload`] field docs for the exact
+    /// rules (identity by `(id, generation)`, [`MOVE_EPSILON_M`] movement
+    /// tolerance, `reset_stats` semantics).
+    #[inline]
+    pub fn workload(&self) -> Workload {
+        self.workload
+    }
+
+    /// `(id, generation)` identity of agent `index` (`None` for an invalid index).
+    ///
+    /// The `id` is stable across a respawn of the slot, the `generation` grows
+    /// by one on every [`WorldSim::respawn_agent`].
+    #[inline]
+    pub fn agent_identity(&self, index: usize) -> Option<(u32, u32)> {
+        self.agents.get(index).map(|a| (a.id, a.generation))
+    }
+
+    /// Whether agent `index` was removed by [`WorldSim::remove_agent`] and not
+    /// respawned since.
+    #[inline]
+    pub fn agent_removed(&self, index: usize) -> bool {
+        self.agents.get(index).map_or(true, |a| a.removed)
+    }
+
+    /// Removes NPC `index` from the simulation (plan 53 M3).
+    ///
+    /// The ECS entity is despawned, the physics character capsule is removed,
+    /// the GOAP brain is silenced (`Tier::Offline`, no plan, no goal) and the
+    /// slot stops being simulated and counted by [`WorldSim::workload`]. The
+    /// slot keeps its `id`; [`WorldSim::respawn_agent`] brings it back with the
+    /// next `generation`. Returns `false` for an invalid index or an already
+    /// removed slot.
+    pub fn remove_agent(&mut self, index: usize) -> bool {
+        let Some(agent) = self.agents.get_mut(index) else {
+            return false;
+        };
+        if agent.removed {
+            return false;
+        }
+        let entity = agent.entity;
+        let character = agent.character;
+        agent.removed = true;
+        agent.moving = false;
+        agent.stuck_ticks = 0;
+        agent.idle_ticks = 0;
+        agent.path.clear();
+        agent.path_cursor = 0;
+        agent.dest_node = None;
+        agent.nav_pending = false;
+        agent.nav_attempts = 0;
+        agent.nav_retry_tick = 0;
+        agent.nav_queued_tick = u64::MAX;
+        agent.plan_wait_since = u64::MAX;
+        agent.steer_target = agent.point;
+        agent.heading = Vec3::ZERO;
+        agent.cur_steps = 0;
+        agent.combat.alive = false;
+        agent.combat.target = None;
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.goal = None;
+            brain.plan.clear();
+            brain.step = 0;
+            brain.dirty = false;
+        }
+        let _ = self.brains.set_tier(index, Tier::Offline);
+        let _ = self.world.despawn(entity);
+        let _ = self.physics.remove_character(character);
+        self.planned_once.clear_bit(index);
+        if let Some(valid) = self.pos_valid.get_mut(index) {
+            *valid = 0;
+        }
+        true
+    }
+
+    /// Respawns the removed slot `index` as a new NPC generation (plan 53 M3).
+    ///
+    /// A fresh ECS entity (`Position`, `Velocity`, `Goal`, `Agent`) and physics
+    /// character capsule are created at `pos` (the agent's last destination
+    /// point when `None`), the brain is reset to the initial dirty state, the
+    /// tier goes back to `Tier::Full`, the scheme runtime restarts as a walker
+    /// and the slot gets `generation + 1`. The per-identity workload state
+    /// (`planned_ever`) is cleared, so the new generation is planned and counted
+    /// again; [`Workload::unique_planned_ever`] counts it as a new identity.
+    /// Returns `false` for an invalid index, a non-finite position, a slot that
+    /// is still alive (remove it first) or a physics failure.
+    pub fn respawn_agent(&mut self, index: usize, pos: Option<Vec3>) -> bool {
+        let Some(agent) = self.agents.get(index) else {
+            return false;
+        };
+        if !agent.removed {
+            return false;
+        }
+        let spawn_pos = pos.unwrap_or(agent.point);
+        if !spawn_pos.x.is_finite() || !spawn_pos.y.is_finite() || !spawn_pos.z.is_finite() {
+            return false;
+        }
+        let id = agent.id;
+        let mut desc = CharacterControllerDesc::human(spawn_pos);
+        desc.max_step_height = 0.35;
+        desc.snap_to_ground = 0.25;
+        desc.mode = ControllerMode::Fast;
+        let Ok(character) = self.physics.create_character(&desc) else {
+            return false;
+        };
+        let entity = self
+            .world
+            .spawn((
+                Position(cv(spawn_pos)),
+                Velocity(CVEC_ZERO),
+                Goal(cv(spawn_pos)),
+                Agent::new(EntityId::new(id as u64), 100.0),
+                PhysCharacter(character.0),
+            ))
+            .id();
+        let section = self.logic.default_section(Scheme::Walker).unwrap_or(0);
+        let travel_speed = self.speeds.travel_speed();
+        let agent = &mut self.agents[index];
+        agent.entity = entity;
+        agent.character = character;
+        agent.point = spawn_pos;
+        agent.moving = false;
+        agent.stuck_ticks = 0;
+        agent.idle_ticks = 0;
+        agent.goals_reached = 0;
+        agent.path.clear();
+        agent.path_cursor = 0;
+        agent.dest_node = None;
+        agent.nav_pending = false;
+        agent.nav_attempts = 0;
+        agent.nav_retry_tick = 0;
+        agent.nav_queued_tick = u64::MAX;
+        agent.plan_wait_since = u64::MAX;
+        agent.steer_target = spawn_pos;
+        agent.heading = Vec3::ZERO;
+        agent.squad = None;
+        agent.speed = travel_speed;
+        agent.cur_steps = 0;
+        agent.combat = combat::AgentCombat::new(index);
+        agent.generation = agent.generation.wrapping_add(1).max(1);
+        agent.removed = false;
+        if let Some(brain) = self.brains.brain_mut(index) {
+            *brain = AgentBrain::new(npc::ws(100.0));
+        }
+        let _ = self.brains.set_tier(index, Tier::Full);
+        if let Some(rt) = self.scheme_rt.get_mut(index) {
+            *rt = SchemeRuntime::new(
+                Scheme::Walker,
+                section,
+                0,
+                [spawn_pos.x, spawn_pos.y, spawn_pos.z],
+            );
+        }
+        self.planned_once.clear_bit(index);
+        if index < self.pos_buf.len() && index < self.pos_valid.len() {
+            self.pos_buf[index] = cv(spawn_pos);
+            self.pos_valid[index] = 1;
+        }
+        true
+    }
+
+    /// Captures the planning queue state before the planning phase (plan 53, M3).
+    ///
+    /// Records which brains are dirty (for the attempt detection after
+    /// `plan_tick`), stamps every newly waiting agent with the current tick and
+    /// re-seeds `planned_ever` for agents whose brain is already clean with a
+    /// goal or a plan (a state a snapshot restore can bring back without the
+    /// per-tick bitset).
+    fn workload_before_planning(&mut self, tick: u64) {
+        self.dirty_before.clear();
+        for i in 0..self.agents.len() {
+            if self.agents[i].removed {
+                continue;
+            }
+            let Some(brain) = self.brains.brain(i) else {
+                continue;
+            };
+            let dirty = brain.dirty;
+            let planned_state = brain.has_plan() || brain.goal.is_some();
+            if dirty {
+                self.dirty_before.set(i);
+                if self.agents[i].plan_wait_since == u64::MAX {
+                    self.agents[i].plan_wait_since = tick;
+                }
+            } else {
+                self.agents[i].plan_wait_since = u64::MAX;
+                if planned_state && self.planned_once.set(i) {
+                    self.unique_planned_ever += 1;
+                }
+            }
+        }
+    }
+
+    /// Finishes the planning-phase workload counters after `BrainSet::plan_tick`.
+    ///
+    /// An agent got a planning attempt when its brain was dirty before the
+    /// phase and is clean after it with a goal or a plan: `plan_tick` installs
+    /// the goal on both the solved and the failed branch, while a brain that
+    /// only ran the goal selector has no goal and is not counted. Returns
+    /// `(processed, backlog, backlog_age_max)` of this tick.
+    fn workload_after_planning(&mut self, tick: u64, processed: u64) -> (u64, u64, u64) {
+        let mut backlog = 0u64;
+        let mut age_max = 0u64;
+        for i in 0..self.agents.len() {
+            if self.agents[i].removed {
+                continue;
+            }
+            let Some(brain) = self.brains.brain(i) else {
+                continue;
+            };
+            let was_dirty = self.dirty_before.get(i);
+            if brain.dirty {
+                backlog += 1;
+                let since = self.agents[i].plan_wait_since;
+                if since != u64::MAX {
+                    age_max = age_max.max(tick.saturating_sub(since));
+                }
+            } else {
+                self.agents[i].plan_wait_since = u64::MAX;
+                if was_dirty
+                    && (brain.has_plan() || brain.goal.is_some())
+                    && self.planned_once.set(i)
+                {
+                    self.unique_planned_ever += 1;
+                }
+            }
+        }
+        (processed, backlog, age_max)
+    }
+
+    /// Builds the per-tick workload snapshot from the state after the commit
+    /// phase (plan 53, M3). One pass over the agent slots, no allocation: the
+    /// `(id, generation)` dedup uses the reusable stamp arrays.
+    fn workload_sample(
+        &mut self,
+        tick: u64,
+        plan: (u64, u64, u64),
+        nav_processed: u64,
+    ) -> Workload {
+        let mut w = Workload {
+            tick,
+            plan_processed: plan.0,
+            plan_backlog: plan.1,
+            plan_backlog_age_max: plan.2,
+            nav_processed,
+            moved: self.moved_this_tick,
+            unique_planned_ever: self.unique_planned_ever,
+            ..Workload::default()
+        };
+        self.workload_stamp = self.workload_stamp.wrapping_add(1);
+        if self.workload_stamp == 0 {
+            for slot in &mut self.seen_stamp {
+                *slot = 0;
+            }
+            self.workload_stamp = 1;
+        }
+        let stamp = self.workload_stamp;
+        let alife_on = self.alife.is_some();
+        for i in 0..self.agents.len() {
+            let agent = &mut self.agents[i];
+            if agent.removed {
+                continue;
+            }
+            // Identity `(id, generation)`: the stamp table counts every pair once.
+            let id = agent.id as usize;
+            let generation = agent.generation;
+            let seen = self.seen_stamp.get(id).copied() == Some(stamp)
+                && self.seen_generation.get(id).copied() == Some(generation);
+            if !seen {
+                if let Some(slot) = self.seen_stamp.get_mut(id) {
+                    *slot = stamp;
+                }
+                if let Some(slot) = self.seen_generation.get_mut(id) {
+                    *slot = generation;
+                }
+                w.unique_agents += 1;
+            }
+            w.agents_total += 1;
+            let entity = agent.entity;
+            let hp = self.world.get::<Agent>(entity).map(|a| a.hp);
+            if matches!(hp, Some(hp) if hp > 0.0) && agent.combat.alive {
+                w.agents_alive += 1;
+            }
+            if self.physics.character_position(agent.character).is_some() {
+                w.active_bodies += 1;
+            }
+            if !alife_on || agent.squad.is_some() {
+                w.agents_online += 1;
+            }
+            if self.planned_once.get(i) {
+                w.planned_ever += 1;
+            }
+            let (has_plan, goal) = match self.brains.brain(i) {
+                Some(brain) => (brain.has_plan(), brain.goal),
+                None => (false, None),
+            };
+            if has_plan {
+                w.with_plan += 1;
+            }
+            if agent.combat.target.is_some() || goal == Some(npc::GOAL_COMBAT) {
+                w.in_combat += 1;
+            }
+            if agent.nav_pending {
+                w.nav_waiting += 1;
+                if agent.nav_queued_tick == u64::MAX {
+                    agent.nav_queued_tick = tick;
+                }
+                w.nav_pending_age_max = w
+                    .nav_pending_age_max
+                    .max(tick.saturating_sub(agent.nav_queued_tick));
+            } else {
+                agent.nav_queued_tick = u64::MAX;
+            }
+        }
+        w
+    }
+
 
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
@@ -1588,6 +1961,7 @@ impl WorldSim {
         let tick = self.tick;
         let dt = self.dt;
         let mut counters = TickCounters::default();
+        self.moved_this_tick = 0;
         // The per-tick Lua event budget is shared by every event of the tick
         // (typed events, named combat events and `scheme_switched`): reset it
         // here, before the combat/logic phases queue named events, and never
@@ -1636,6 +2010,10 @@ impl WorldSim {
         let schemes_ns = t.elapsed().as_nanos() as u64;
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
+        // Workload counters (plan 53, M3): the dirty mask and the queue stamps
+        // are captured before the planning phase, the attempts and the backlog
+        // are classified right after it.
+        self.workload_before_planning(tick);
         let t = Instant::now();
         let report = {
             let _z = gwe_profiler::zone!("sim/planning");
@@ -1649,6 +2027,7 @@ impl WorldSim {
         counters.no_goal = report.no_goal as u64;
         counters.expansions = report.batch.total_expansions;
         let planning_ns = t.elapsed().as_nanos() as u64;
+        let plan_phase = self.workload_after_planning(tick, report.planned as u64);
 
         // c) navigation: collect path requests and solve them in budgeted A* batches -----
         let mut nav_request_ns = 0u64;
@@ -1747,6 +2126,11 @@ impl WorldSim {
         };
         self.times.add(&times);
         counters.moving_last = self.moving_count() as u64;
+        // Workload snapshot of this tick (plan 53, M3): roster, GOAP coverage,
+        // planning/navigation queue state and real movement after the commit phase.
+        let nav_processed = counters.nav_queries;
+        let w = self.workload_sample(tick, plan_phase, nav_processed);
+        self.workload = w;
         self.counters.add(&counters);
         // Publish after the counters absorbed this tick's scheme switches /
         // evaluations / arrivals, so the Lua snapshot never lags by one tick.
@@ -1952,7 +2336,7 @@ impl WorldSim {
                     // Steering direction toward the current target (unit XZ).
                     let mut dir = (0.0f32, 0.0f32);
                     let mut wants_move = false;
-                    if ag.moving && valid[i] != 0 {
+                    if ag.moving && valid[i] != 0 && !ag.removed {
                         if let Some(brain) = br_chunk.get(k) {
                             if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT)
                             {
@@ -2018,7 +2402,7 @@ impl WorldSim {
         for i in 0..self.agents.len() {
             let mut dir = (0.0f32, 0.0f32);
             let mut wants_move = false;
-            if self.agents[i].moving {
+            if self.agents[i].moving && !self.agents[i].removed {
                 if let Some(brain) = self.brains.brain(i) {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_GO_TO_POINT) {
                         if let Some(position) = self.world.get::<Position>(self.agents[i].entity) {
@@ -2097,12 +2481,27 @@ impl WorldSim {
         for i in 0..n {
             let out = &outcomes[i];
             if out.error.is_some() {
-                counters.move_errors += 1;
+                // A removed agent has no physics capsule any more: its failed
+                // move outcome is expected and is not a simulation error.
+                if !self.agents[i].removed {
+                    counters.move_errors += 1;
+                }
                 continue;
             }
             let entity = self.agents[i].entity;
             let pos = out.position;
             if let Some(mut position) = self.world.get_mut::<Position>(entity) {
+                // Workload `moved` (plan 53 M3): real committed displacement of
+                // this tick above the documented epsilon (`MOVE_EPSILON_M`).
+                // The `moving` walk flag is not consulted: a blocked or
+                // zero-speed walker whose position did not change is not counted.
+                let old = position.0;
+                let dx = pos.x - old.x;
+                let dy = pos.y - old.y;
+                let dz = pos.z - old.z;
+                if (dx * dx + dy * dy + dz * dz).sqrt() > MOVE_EPSILON_M {
+                    self.moved_this_tick += 1;
+                }
                 position.0 = cv(pos);
                 if i < self.pos_buf.len() {
                     self.pos_buf[i] = cv(pos);
@@ -3545,7 +3944,7 @@ impl WorldSim {
         let mut events = std::mem::take(&mut self.scheme_events);
         let mut i = offset;
         while i < n {
-            if self.combat.enabled && !self.agents[i].combat.alive {
+            if self.agents[i].removed || (self.combat.enabled && !self.agents[i].combat.alive) {
                 i += SCHEME_EVAL_STRIDE;
                 continue;
             }
@@ -3987,6 +4386,12 @@ pub use shots::{
 };
 #[path = "sim_snapshot.rs"]
 mod sim_snapshot;
+/// Per-tick workload counters of the world simulation (plan 53, M3).
+#[path = "workload.rs"]
+mod workload;
+/// Public workload snapshot types (see [`WorldSim::workload`]).
+pub use workload::{Workload, MOVE_EPSILON_M};
+use workload::BitSet;
 
 #[cfg(test)]
 mod tests {
@@ -5579,5 +5984,327 @@ return mod
         assert!(saw_ramp, "expected a speed ramp below the target {target} m/s");
         assert!(saw_full, "expected agents to reach the target {target} m/s");
         assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    /// Distance (m) between two committed positions.
+    fn pos_delta(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let dz = b[2] - a[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    #[test]
+    fn workload_first_goap_pass_and_planning_queue() {
+        if !level_available() {
+            return;
+        }
+        // 64 agents, 8 planning attempts per tick: the first pass needs at least 8 ticks.
+        let config = small_config(64, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let w0 = sim.workload();
+        assert_eq!(w0.tick, 0);
+        assert_eq!(w0.agents_total, 64);
+        assert_eq!(w0.agents_alive, 64);
+        assert_eq!(w0.agents_online, 64, "without ALife every agent is online");
+        assert_eq!(w0.active_bodies, 64);
+        assert_eq!(w0.planned_ever, 0);
+        assert_eq!(w0.with_plan, 0);
+        assert_eq!(w0.plan_processed, 0);
+        assert_eq!(w0.moved, 0);
+        assert_eq!(w0.unique_agents, 64);
+        assert_eq!(w0.unique_planned_ever, 0);
+
+        let mut planned_total = 0u64;
+        let mut prev_planned_ever = 0u64;
+        let mut first_pass_tick = None;
+        let mut saw_backlog = false;
+        let mut saw_age = false;
+        let mut saw_zero_backlog = false;
+        for tick in 0..24u64 {
+            let c = sim.tick();
+            let w = sim.workload();
+            planned_total += c.planned;
+            assert_eq!(w.tick, tick);
+            assert_eq!(w.plan_processed, c.planned, "tick {tick}: processed vs planned");
+            assert!(
+                c.planned <= 8,
+                "tick {tick}: {} planning attempts exceed the budget 8",
+                c.planned
+            );
+            assert_eq!(w.agents_total, 64);
+            assert_eq!(w.unique_agents, 64);
+            assert_eq!(w.agents_alive, 64);
+            assert!(
+                w.planned_ever >= prev_planned_ever,
+                "tick {tick}: planned_ever must not shrink ({} -> {})",
+                prev_planned_ever,
+                w.planned_ever
+            );
+            assert!(
+                w.planned_ever <= planned_total,
+                "tick {tick}: planned_ever {} exceeds the attempts made {}",
+                w.planned_ever,
+                planned_total
+            );
+            assert!(w.unique_planned_ever >= w.planned_ever);
+            assert!(w.unique_planned_ever <= planned_total);
+            assert!(w.with_plan <= w.planned_ever);
+            let brains_with_plan = (0..64)
+                .filter(|&i| sim.brains.brain(i).map_or(false, |b| b.has_plan()))
+                .count() as u64;
+            assert_eq!(w.with_plan, brains_with_plan, "tick {tick}: with_plan");
+            if w.plan_backlog > 0 {
+                saw_backlog = true;
+            } else {
+                saw_zero_backlog = true;
+            }
+            if w.plan_backlog_age_max > 0 {
+                saw_age = true;
+            }
+            if w.plan_backlog == 0 {
+                assert_eq!(w.plan_backlog_age_max, 0, "tick {tick}: no backlog, no age");
+            }
+            if first_pass_tick.is_none() && w.planned_ever == 64 {
+                first_pass_tick = Some(tick);
+            }
+            prev_planned_ever = w.planned_ever;
+        }
+        let fp = first_pass_tick.expect("all 64 agents must be planned within 24 ticks");
+        assert!(
+            fp >= 7,
+            "8 attempts per tick over 64 agents need at least 8 ticks, first pass at tick {fp}"
+        );
+        assert!(fp <= 9, "the first GOAP pass took too long: tick {fp}");
+        assert!(saw_backlog, "the budget must leave a planning backlog");
+        assert!(saw_age, "waiting agents must accumulate queue age");
+        assert!(saw_zero_backlog, "the backlog must drain after the first pass");
+        let w = sim.workload();
+        assert_eq!(w.planned_ever, 64);
+        assert_eq!(w.unique_planned_ever, 64);
+    }
+
+    #[test]
+    fn workload_moved_counts_real_displacement_only() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(24, 24);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Warm up until agents walk along their plans.
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert!(sim.moving_count() > 0, "agents must be walking");
+
+        // Freeze a grounded walker: the `moving` flag stays set (the plan step
+        // is still `go_to_point`), but the speed is zero, so the committed
+        // position does not change any more.
+        let pick_frozen_walker = |sim: &mut WorldSim| -> Option<usize> {
+            let index = (0..sim.agent_count()).find(|&i| {
+                let a = &sim.agents[i];
+                if !a.moving || a.cur_steps == 0 || a.removed {
+                    return false;
+                }
+                if sim.brains.brain(i).map_or(true, |b| b.dirty) {
+                    return false;
+                }
+                if sim.physics.character_grounded(a.character) != Some(true) {
+                    return false;
+                }
+                match sim.agent_position(i) {
+                    Some(p) => {
+                        let dx = a.point.x - p.x;
+                        let dz = a.point.z - p.z;
+                        (dx * dx + dz * dz).sqrt() > 2.0
+                    }
+                    None => false,
+                }
+            })?;
+            sim.agents[index].speed = 0.0;
+            sim.agents[index].cur_steps = 0;
+            Some(index)
+        };
+
+        let mut checked = 0usize;
+        for attempt in 0..10 {
+            let Some(frozen) = pick_frozen_walker(&mut sim) else {
+                break;
+            };
+            let before = sim.snapshot();
+            sim.tick();
+            let after = sim.snapshot();
+            let w = sim.workload();
+            // The counter must equal the number of agents whose committed
+            // position changed by more than the documented epsilon.
+            let expected = before
+                .iter()
+                .zip(after.iter())
+                .filter(|(b, a)| pos_delta(b, a) > MOVE_EPSILON_M)
+                .count() as u64;
+            assert_eq!(
+                w.moved, expected,
+                "attempt {attempt}: moved must match the committed displacement > {MOVE_EPSILON_M} m"
+            );
+            if !sim.agents[frozen].moving {
+                // The staggered sensor slice interrupted this walker (alert /
+                // wound replan): try another one.
+                continue;
+            }
+            let delta = pos_delta(&before[frozen], &after[frozen]);
+            assert!(
+                delta <= MOVE_EPSILON_M,
+                "attempt {attempt}: the zero-speed walker {frozen} moved {delta} m"
+            );
+            assert!(
+                w.moved < sim.moving_count() as u64,
+                "attempt {attempt}: the moving flag alone must not count as moved (moved {}, walking {})",
+                w.moved,
+                sim.moving_count()
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 3,
+            "zero-speed walkers with an unchanged position checked: {checked}"
+        );
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn workload_nav_queue_waiting_and_age() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(100, 16);
+        config.nav_budget = 8;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let mut saw_waiting = false;
+        let mut saw_age = false;
+        for tick in 0..60u64 {
+            let c = sim.tick();
+            let w = sim.workload();
+            assert_eq!(w.nav_processed, c.nav_queries, "tick {tick}: nav processed");
+            let pending = sim.agents.iter().filter(|a| a.nav_pending).count() as u64;
+            assert_eq!(w.nav_waiting, pending, "tick {tick}: nav waiting");
+            if w.nav_waiting > 0 {
+                saw_waiting = true;
+                assert!(
+                    w.nav_pending_age_max < tick + 1,
+                    "tick {tick}: nav age {}",
+                    w.nav_pending_age_max
+                );
+            } else {
+                assert_eq!(w.nav_pending_age_max, 0, "tick {tick}: no waiter, no age");
+            }
+            if w.nav_pending_age_max >= 1 {
+                saw_age = true;
+            }
+        }
+        assert!(saw_waiting, "the nav budget must leave agents waiting for a path");
+        assert!(saw_age, "a waiting path request must accumulate age");
+    }
+
+    #[test]
+    fn workload_removed_and_respawned_agent_identity() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(24, 24);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..12 {
+            sim.tick();
+        }
+        let w = sim.workload();
+        assert_eq!(w.agents_total, 24);
+        assert_eq!(w.unique_agents, 24);
+        assert_eq!(w.planned_ever, 24, "all 24 agents pass the first GOAP pass");
+        assert_eq!(w.unique_planned_ever, 24);
+        assert_eq!(sim.agent_identity(5), Some((5, 1)));
+        assert!(!sim.agent_removed(5));
+
+        // Remove NPC 5: the slot is no longer simulated or counted.
+        assert!(sim.remove_agent(5));
+        assert!(!sim.remove_agent(5), "a second remove is rejected");
+        assert!(sim.agent_removed(5));
+        assert!(sim.agent_position(5).is_none(), "the ECS entity is despawned");
+        assert!(
+            sim.character_position(5).is_none(),
+            "the physics capsule is removed"
+        );
+        let c = sim.tick();
+        assert_eq!(c.move_errors, 0, "a removed agent is not a move error");
+        let w = sim.workload();
+        assert_eq!(w.agents_total, 23);
+        assert_eq!(w.agents_alive, 23);
+        assert_eq!(w.active_bodies, 23);
+        assert_eq!(w.unique_agents, 23);
+        assert_eq!(w.planned_ever, 23, "the removed slot is not counted");
+        assert!(w.with_plan <= 23);
+        assert_eq!(w.unique_planned_ever, 24, "its old identity was planned before");
+
+        // Respawn the slot: same id, next generation, a fresh identity.
+        assert!(sim.respawn_agent(5, None));
+        assert!(!sim.respawn_agent(5, None), "a live slot cannot be respawned");
+        assert!(!sim.agent_removed(5));
+        assert_eq!(sim.agent_identity(5), Some((5, 2)));
+        assert!(sim.agent_position(5).is_some());
+        assert!(sim.character_position(5).is_some());
+        let mut replanned = false;
+        for _ in 0..12 {
+            sim.tick();
+            let w = sim.workload();
+            assert_eq!(w.agents_total, 24);
+            assert_eq!(w.unique_agents, 24);
+            if w.planned_ever == 24 {
+                replanned = true;
+                break;
+            }
+        }
+        assert!(replanned, "the respawned agent must be planned");
+        assert_eq!(
+            sim.workload().unique_planned_ever,
+            25,
+            "a new generation is a new (id, generation) identity"
+        );
+        // Later ticks do not count the same identity twice.
+        for _ in 0..10 {
+            sim.tick();
+        }
+        let w = sim.workload();
+        assert_eq!(w.unique_planned_ever, 25);
+        assert_eq!(w.planned_ever, 24);
+        assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn workload_stats_reset_keeps_planned_ever() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(32, 32);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..12 {
+            sim.tick();
+        }
+        let before = sim.workload();
+        assert_eq!(before.planned_ever, 32);
+        assert_eq!(before.unique_planned_ever, 32);
+        sim.reset_stats();
+        assert_eq!(
+            sim.counters.planned, 0,
+            "reset_stats clears the tick accumulators"
+        );
+        let w = sim.workload();
+        assert_eq!(
+            w.planned_ever, before.planned_ever,
+            "planned_ever is world state, not a measured stat"
+        );
+        assert_eq!(w.unique_planned_ever, before.unique_planned_ever);
+        let c = sim.tick();
+        let w = sim.workload();
+        assert_eq!(w.plan_processed, c.planned);
+        assert!(w.planned_ever >= before.planned_ever);
+        assert!(w.unique_planned_ever >= before.unique_planned_ever);
     }
 }
