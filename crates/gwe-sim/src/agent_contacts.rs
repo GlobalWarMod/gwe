@@ -11,10 +11,19 @@
 //! # Rules
 //!
 //! * **Candidates.** One uniform XZ grid over the combined (`old ∪ proposed`, grown
-//!   by [`MAX_CORRECTION_M`]) AABB of every capsule: never `O(N^2)`. Agents and
-//!   buckets are enumerated in the logical identity order `(id, generation)`, so the
-//!   outcome is independent of the request order and of the number of threads. An
-//!   idle tick (nothing moved) returns immediately without touching the grid.
+//!   by the conservative reach [`GRID_REACH`]) AABB of every capsule: never
+//!   `O(N^2)`. Agents and buckets are enumerated in the logical identity order
+//!   `(id, generation)`, so the outcome is independent of the request order and of
+//!   the number of threads. An idle tick (nothing moved) returns immediately
+//!   without touching the grid.
+//! * **Watched pairs (plan 62 §5 D3).** A candidate pair is watched when its
+//!   capsules along the requested sweeps come within
+//!   `MIN_SEPARATION + MAX_CORRECTION_M`, *or* when its proposed capsules are
+//!   within `MIN_SEPARATION + 2 * MAX_CORRECTION_M`: after the projections each
+//!   side may still be shifted by its per-tick correction budget, so a pair that
+//!   is not close along its own motion can still be pressed together by other
+//!   agents' corrections. Such a pair is projected and, when the budget / walls
+//!   keep it overlapping, reported as a residual — never silently dropped.
 //! * **Conflict.** A pair conflicts when its capsule distance along the tick
 //!   (`old -> proposed`, linear motion) drops below [`MIN_SEPARATION`]
 //!   (`2 * radius + offset = 0.72 m`). Upright capsules use the distance between
@@ -86,6 +95,17 @@ const BUDGET_EPS: f32 = 1.0e-4;
 const SUPPORT_PROBE_SLACK: f32 = 0.18;
 /// Uniform horizontal grid cell size (m); larger than one capsule diameter.
 const GRID_CELL: f32 = 1.5;
+/// Conservative horizontal reach (m) of one agent's grown swept rectangle in
+/// the grid (plan 62 §5 D3).
+///
+/// The pair filter watches pairs whose *proposals* come within
+/// `MIN_SEPARATION + 2 * MAX_CORRECTION_M` (both sides may still be shifted by
+/// the full per-tick correction budget during the projections), so the two
+/// grown rectangles of such a pair must overlap: half of that reach on each
+/// side. (`MIN_SEPARATION / 2 = AGENT_RADIUS + AGENT_OFFSET / 2` covers the
+/// capsule radius and the separation offset, `MAX_CORRECTION_M` the correction
+/// budget of one side.)
+const GRID_REACH: f32 = MIN_SEPARATION * 0.5 + MAX_CORRECTION_M;
 /// Absolute coordinate ceiling (m) of a grid cell index: coordinates that are
 /// non-finite or beyond this range are excluded from contact resolution and
 /// counted in [`ContactReport::invalid_inputs`] (plan 63/W2).
@@ -226,6 +246,34 @@ impl ContactTotals {
     }
 }
 
+/// Reusable-scratch diagnostics of [`AgentContacts`] (plan 62 §5 D3).
+///
+/// The solver keeps its grid map (`cells`) and the watched-pair list (`watch`)
+/// between ticks; the cells of visited buckets and the `watch` capacity are
+/// retained even when the next tick uses fewer, so a memory report has to show
+/// both the active and the retained numbers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContactScratchStats {
+    /// Grid buckets holding at least one agent after the last pass.
+    pub active_cells: usize,
+    /// Grid keys kept in the map (including buckets emptied by the next pass).
+    pub stored_cells: usize,
+    /// Sum of `capacity()` over the stored buckets (reserved `u32` slots).
+    pub bucket_capacity: usize,
+    /// Watched pairs of the last pass (`watch.len()`).
+    pub watch_len: usize,
+    /// `watch.capacity()` — retained between ticks.
+    pub watch_capacity: usize,
+    /// Number of agents in the largest connected component of the watched-pair
+    /// graph (an agent with no watched neighbour counts as a component of 1).
+    pub max_component: usize,
+    /// Largest number of watched neighbours of one agent.
+    pub max_neighbors: usize,
+    /// Neighbour distribution: `neighbor_histogram[d]` is the number of agents
+    /// with exactly `d` watched neighbours (`d = 0..=max_neighbors`).
+    pub neighbor_histogram: Vec<usize>,
+}
+
 /// Reusable scratch of the contact solver (one per world, no per-tick allocation
 /// once warm).
 #[derive(Default)]
@@ -259,6 +307,12 @@ pub struct AgentContacts {
     cand: Vec<u32>,
     /// Watched pairs (agent indices, ordered by identity rank) for the iterations.
     watch: Vec<(u32, u32)>,
+    /// Conservative pair candidates of this tick (plan 62 §5 D3): pairs that are
+    /// not close along their requested motion but whose proposals are within
+    /// `MIN_SEPARATION + 2 * MAX_CORRECTION_M`. After the per-agent budgets are
+    /// known they join [`Self::watch`] when those budgets can still bring the
+    /// pair into contact.
+    watch_extra: Vec<(u32, u32)>,
     /// Per-agent `old` and proposed positions are finite and in coordinate range.
     valid: Vec<bool>,
     /// Per-agent flag: the agent is handled by the exact fallback path.
@@ -347,7 +401,7 @@ impl AgentContacts {
         if self.stamp.len() < n {
             self.stamp.resize(n, 0);
         }
-        let reach = AGENT_RADIUS + MAX_CORRECTION_M;
+        let reach = GRID_REACH;
         let mut grid_entries: u64 = 0;
         for &i in &self.order {
             let idx = i as usize;
@@ -398,6 +452,7 @@ impl AgentContacts {
         // budget the resolution is refused deterministically with every position
         // unchanged (`budget_rejected = 1`), never a silently truncated list.
         self.watch.clear();
+        self.watch_extra.clear();
         if self.long_agents.len() > MAX_LONG_AGENTS {
             report.budget_rejected = 1;
             return report;
@@ -464,6 +519,7 @@ impl AgentContacts {
                     &mut self.allowance,
                     &mut self.in_pair,
                     &mut self.watch,
+                    &mut self.watch_extra,
                     &mut report,
                 );
             }
@@ -491,6 +547,7 @@ impl AgentContacts {
                     &mut self.allowance,
                     &mut self.in_pair,
                     &mut self.watch,
+                    &mut self.watch_extra,
                     &mut report,
                 );
             }
@@ -502,6 +559,25 @@ impl AgentContacts {
         for i in 0..n {
             self.budget[i] =
                 (self.disp[i].length() + self.allowance[i] + BUDGET_EPS).min(MAX_CORRECTION_M);
+        }
+        // Plan 62 §5 D3: a pair whose proposals are apart along its own motion can
+        // still be pressed together by the projections of other pairs — each side
+        // may be shifted by at most its remaining budget, so the pair is watched
+        // when `distance(proposals) < MIN_SEPARATION + budget_i + budget_j`
+        // (conservative: both sides pushed by their full budget). The filter uses
+        // the real budgets, so an ordinary crowd keeps the previous watch list;
+        // the appended pairs keep the identity order of `watch_extra`.
+        if !self.watch_extra.is_empty() {
+            let mut extra = std::mem::take(&mut self.watch_extra);
+            for &(i, j) in &extra {
+                let (ii, jj) = (i as usize, j as usize);
+                let reach_pair = MIN_SEPARATION + self.budget[ii] + self.budget[jj];
+                if capsule_distance(positions[ii], positions[jj]) < reach_pair {
+                    self.watch.push((i, j));
+                }
+            }
+            extra.clear();
+            self.watch_extra = extra;
         }
         report.active = self.in_pair.iter().filter(|&&v| v).count() as u64;
         if self.watch.is_empty() {
@@ -727,6 +803,60 @@ impl AgentContacts {
         report
     }
 
+    /// Snapshot of the reusable scratch after the last [`Self::resolve`] (plan
+    /// 62 §5 D3): active/retained grid cells, `watch` length and capacity, the
+    /// largest watched-pair component and the neighbour distribution.
+    pub fn scratch_stats(&self) -> ContactScratchStats {
+        let mut stats = ContactScratchStats {
+            stored_cells: self.cells.len(),
+            watch_len: self.watch.len(),
+            watch_capacity: self.watch.capacity(),
+            ..ContactScratchStats::default()
+        };
+        for bucket in self.cells.values() {
+            if !bucket.is_empty() {
+                stats.active_cells += 1;
+            }
+            stats.bucket_capacity += bucket.capacity();
+        }
+        let n = self.moved.len();
+        let mut degree = vec![0usize; n];
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut node: usize) -> usize {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        }
+        for &(i, j) in &self.watch {
+            let (a, b) = (i as usize, j as usize);
+            if a >= n || b >= n {
+                continue;
+            }
+            degree[a] += 1;
+            degree[b] += 1;
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+        let mut component = vec![0usize; n];
+        for node in 0..n {
+            let root = find(&mut parent, node);
+            component[root] += 1;
+            if component[root] > stats.max_component {
+                stats.max_component = component[root];
+            }
+        }
+        stats.max_neighbors = degree.iter().copied().max().unwrap_or(0);
+        stats.neighbor_histogram = vec![0usize; stats.max_neighbors + 1];
+        for count in degree {
+            stats.neighbor_histogram[count] += 1;
+        }
+        stats
+    }
+
     /// Correction shares `(w_i, w_j)` of a pair with contact normal `n` pointing from
     /// `j` to `i` (`i` has the smaller identity rank).
     fn shares(&self, i: usize, j: usize, nx: f32, nz: f32) -> (f32, f32) {
@@ -889,6 +1019,7 @@ fn evaluate_pair(
     allowance: &mut [f32],
     in_pair: &mut [bool],
     watch: &mut Vec<(u32, u32)>,
+    watch_extra: &mut Vec<(u32, u32)>,
     report: &mut ContactReport,
 ) {
     let idx = i as usize;
@@ -933,6 +1064,15 @@ fn evaluate_pair(
     // contact.
     if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
         watch.push((i, j));
+    } else if capsule_distance(a_new, b_new) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
+        // Plan 62 §5 D3: the pair is not close along its own requested motion,
+        // but each side may still be shifted by up to its per-tick correction
+        // budget during the projections, so other agents' corrections can press
+        // the two together. Kept as a candidate here; it joins `watch` only if
+        // the actual per-agent budgets (computed after the candidate pass) can
+        // still bring them into contact. Without this a pair pressed together
+        // by other corrections was neither resolved nor reported as residual.
+        watch_extra.push((i, j));
     }
 }
 

@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 use crate::error::HookError;
 use crate::ids::Owner;
 use crate::patch::Value;
-use crate::scope::ScopeHandle;
+use crate::scope::{detach_matching, discard_isolated, ScopeHandle};
 
 /// Maximum length of a hook point name in bytes.
 pub const MAX_HOOK_POINT_LEN: usize = 128;
@@ -352,33 +352,45 @@ impl HookRegistry {
 
     /// Unregister a hook by handle. Idempotent: returns true only when a hook
     /// was actually removed.
+    ///
+    /// The removed entry is detached under the write lock and destroyed only
+    /// after the lock is released, so a callback owning the last [`ScopeHandle`]
+    /// of another hook on this same registry can re-enter it from its
+    /// destructor (plan 62 §7 Q3.1).
     pub fn unregister(&self, id: HookId) -> bool {
-        let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
-        for subs in points.values_mut() {
-            let before = subs.len();
-            subs.retain(|entry| entry.id != id);
-            let removed = before - subs.len();
-            if removed > 0 {
-                self.total.fetch_sub(removed, Ordering::Relaxed);
-                return true;
+        let mut detached: Vec<HookEntry> = Vec::new();
+        {
+            let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
+            for entries in points.values_mut() {
+                if detach_matching(entries, &mut detached, |entry| entry.id == id) > 0 {
+                    break;
+                }
             }
         }
-        false
-    }
-
-    /// Remove every hook owned by `owner` (scope cleanup). Returns the number
-    /// of removed hooks.
-    pub fn unregister_owner(&self, owner: &Owner) -> usize {
-        let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        for subs in points.values_mut() {
-            let before = subs.len();
-            subs.retain(|entry| &entry.owner != owner);
-            removed += before - subs.len();
-        }
+        let removed = detached.len();
         if removed > 0 {
             self.total.fetch_sub(removed, Ordering::Relaxed);
         }
+        discard_isolated(detached, &self.errors);
+        removed > 0
+    }
+
+    /// Remove every hook owned by `owner` (scope cleanup). Returns the number
+    /// of removed hooks. Destructors run outside the lock (see
+    /// [`HookRegistry::unregister`]).
+    pub fn unregister_owner(&self, owner: &Owner) -> usize {
+        let mut detached: Vec<HookEntry> = Vec::new();
+        {
+            let mut points = self.points.write().unwrap_or_else(|e| e.into_inner());
+            for entries in points.values_mut() {
+                detach_matching(entries, &mut detached, |entry| &entry.owner == owner);
+            }
+        }
+        let removed = detached.len();
+        if removed > 0 {
+            self.total.fetch_sub(removed, Ordering::Relaxed);
+        }
+        discard_isolated(detached, &self.errors);
         removed
     }
 
@@ -426,7 +438,8 @@ impl HookRegistry {
         entries.iter().map(|entry| entry.info()).collect()
     }
 
-    /// Number of callbacks that panicked (isolated) across all runs.
+    /// Number of callbacks that panicked (isolated) across all runs, plus
+    /// panicking destructors of removed hooks.
     pub fn error_count(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
     }

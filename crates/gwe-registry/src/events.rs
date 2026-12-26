@@ -29,7 +29,7 @@ use std::sync::{Arc, RwLock};
 use crate::error::EventError;
 use crate::ids::Owner;
 use crate::patch::Value;
-use crate::scope::ScopeHandle;
+use crate::scope::{detach_matching, discard_isolated, ScopeHandle};
 
 /// Maximum length of an event name in bytes.
 pub const MAX_EVENT_NAME_LEN: usize = 128;
@@ -502,45 +502,54 @@ impl EventBus {
 
     /// Unsubscribe by handle. Idempotent: returns true only when a
     /// subscription was actually removed.
+    ///
+    /// The removed subscriptions are detached (and the index updated) under the
+    /// write lock, but their destructors run only after the lock is released:
+    /// a handler may own the last [`ScopeHandle`] of another subscription on
+    /// this same bus, whose release re-enters [`EventBus::unsubscribe`]
+    /// (plan 62 §7 Q3.1).
     pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        for subs in state.named.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| sub.id != id);
-            removed += before - subs.len();
+        let mut named: Vec<NamedSub> = Vec::new();
+        let mut typed: Vec<TypedSub> = Vec::new();
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            for subs in state.named.values_mut() {
+                detach_matching(subs, &mut named, |sub| sub.id == id);
+            }
+            for subs in state.typed.values_mut() {
+                detach_matching(subs, &mut typed, |sub| sub.id == id);
+            }
         }
-        for subs in state.typed.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| sub.id != id);
-            removed += before - subs.len();
-        }
+        let removed = named.len() + typed.len();
         if removed > 0 {
             self.subscribers.fetch_sub(removed, Ordering::Relaxed);
-            true
-        } else {
-            false
         }
+        discard_isolated(named, &self.errors);
+        discard_isolated(typed, &self.errors);
+        removed > 0
     }
 
     /// Remove every subscription owned by `owner` (scope cleanup). Returns the
-    /// number of removed subscriptions.
+    /// number of removed subscriptions. Destructors run outside the lock (see
+    /// [`EventBus::unsubscribe`]).
     pub fn unsubscribe_owner(&self, owner: &Owner) -> usize {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        for subs in state.named.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| &sub.owner != owner);
-            removed += before - subs.len();
+        let mut named: Vec<NamedSub> = Vec::new();
+        let mut typed: Vec<TypedSub> = Vec::new();
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            for subs in state.named.values_mut() {
+                detach_matching(subs, &mut named, |sub| &sub.owner == owner);
+            }
+            for subs in state.typed.values_mut() {
+                detach_matching(subs, &mut typed, |sub| &sub.owner == owner);
+            }
         }
-        for subs in state.typed.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| &sub.owner != owner);
-            removed += before - subs.len();
-        }
+        let removed = named.len() + typed.len();
         if removed > 0 {
             self.subscribers.fetch_sub(removed, Ordering::Relaxed);
         }
+        discard_isolated(named, &self.errors);
+        discard_isolated(typed, &self.errors);
         removed
     }
 
@@ -557,7 +566,8 @@ impl EventBus {
         self.subscribers.load(Ordering::Relaxed)
     }
 
-    /// Number of handler panics isolated by the bus.
+    /// Number of handler panics isolated by the bus (a panicking handler or a
+    /// panicking destructor of a removed subscription).
     pub fn error_count(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
     }
@@ -699,21 +709,27 @@ impl EventBus {
         if once_ids.is_empty() {
             return;
         }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        for subs in state.named.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| !(sub.once && once_ids.contains(&sub.id)));
-            removed += before - subs.len();
+        let mut named: Vec<NamedSub> = Vec::new();
+        let mut typed: Vec<TypedSub> = Vec::new();
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            for subs in state.named.values_mut() {
+                detach_matching(subs, &mut named, |sub| {
+                    sub.once && once_ids.contains(&sub.id)
+                });
+            }
+            for subs in state.typed.values_mut() {
+                detach_matching(subs, &mut typed, |sub| {
+                    sub.once && once_ids.contains(&sub.id)
+                });
+            }
         }
-        for subs in state.typed.values_mut() {
-            let before = subs.len();
-            subs.retain(|sub| !(sub.once && once_ids.contains(&sub.id)));
-            removed += before - subs.len();
-        }
+        let removed = named.len() + typed.len();
         if removed > 0 {
             self.subscribers.fetch_sub(removed, Ordering::Relaxed);
         }
+        discard_isolated(named, &self.errors);
+        discard_isolated(typed, &self.errors);
     }
 }
 

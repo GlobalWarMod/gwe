@@ -12,6 +12,7 @@
 //! `ProviderSlot::remove_owner`); a scope combines the per-handle ones.
 
 use std::fmt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ids::Owner;
@@ -19,6 +20,39 @@ use crate::ids::Owner;
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 type ReleaseFn = Box<dyn FnOnce() + Send + Sync>;
+
+/// Moves every element of `items` matching `pred` into `detached`, keeping the
+/// relative order of the rest. The moved elements are only moved, never
+/// dropped, so their destructors run after the caller releases its lock.
+///
+/// Returns the number of elements moved.
+pub(crate) fn detach_matching<T>(
+    items: &mut Vec<T>,
+    detached: &mut Vec<T>,
+    mut pred: impl FnMut(&T) -> bool,
+) -> usize {
+    let mut index = 0;
+    while index < items.len() {
+        if pred(&items[index]) {
+            detached.push(items.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    detached.len()
+}
+
+/// Drops detached entries one by one outside of any registry lock. A panic in a
+/// destructor is isolated (counted in the registry error counter) so it neither
+/// poisons the lock nor skips the destruction of the remaining entries
+/// (plan 62 §7 Q3.1).
+pub(crate) fn discard_isolated<T>(items: Vec<T>, errors: &AtomicU64) {
+    for item in items {
+        if catch_unwind(AssertUnwindSafe(move || drop(item))).is_err() {
+            errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Handle of one scoped registration. Runs its release closure on
 /// [`ScopeHandle::release`] or on drop, whichever comes first, and never twice.
@@ -133,13 +167,25 @@ impl Scope {
     }
 
     /// Release every attached handle in reverse registration order. Idempotent.
+    ///
+    /// Every handle is released even when one release closure panics; the first
+    /// panic is resumed afterwards, so a broken registration never leaves the
+    /// rest of the addon registered (plan 62 §7 Q3.1).
     pub fn release(&mut self) {
         if self.released && self.handles.is_empty() {
             return;
         }
         self.released = true;
+        let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
         while let Some(mut handle) = self.handles.pop() {
-            handle.release();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || handle.release())) {
+                if panic.is_none() {
+                    panic = Some(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic {
+            resume_unwind(payload);
         }
     }
 }

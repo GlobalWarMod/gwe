@@ -14,7 +14,7 @@ use gwe_physics::{
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_sim::agent_contacts::{
     capsule_distance, AgentContacts, ContactAgent, ContactReport, AGENT_HALF_HEIGHT, AGENT_RADIUS,
-    MIN_SEPARATION,
+    MIN_SEPARATION, RESIDUAL_EPS,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -763,5 +763,521 @@ fn grid_candidates_scale_for_10k_agents() {
         moving.candidates,
         moving.candidates as f64 / n as f64,
         pairs as f64 / n as f64
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Plan 62 §5 D3: conservative watched pairs, honest residuals, scratch memory.
+// ---------------------------------------------------------------------------
+
+/// Flat static floor with its top at `y = 0`, flushed into the broad phase.
+fn flat_ground(half_x: f32) -> RapierPhysicsWorld {
+    let mut world = RapierPhysicsWorld::new();
+    add_ground(&mut world);
+    let _ = half_x;
+    world.step(DT);
+    world
+}
+
+fn contact_agent(i: usize, id: u32, old: Vec3, proposed: Vec3) -> ContactAgent {
+    ContactAgent {
+        agent: i,
+        id,
+        generation: 1,
+        character: CharacterId(id),
+        old,
+        proposed,
+    }
+}
+
+/// Independent full enumeration over *all* pairs of the final positions: the
+/// solver may leave an overlap only if it reports it, and the reported residual
+/// counters must match the enumeration exactly (plan 62 §5 D3).
+fn assert_residuals_match_full_enumeration(
+    ctx: &str,
+    positions: &[Vec3],
+    report: &ContactReport,
+) {
+    let mut residual_pairs = 0u64;
+    let mut max_pen = 0.0f32;
+    let mut worst = (0usize, 0usize, 0.0f32);
+    for i in 0..positions.len() {
+        for j in i + 1..positions.len() {
+            let dist = capsule_distance(positions[i], positions[j]);
+            if dist < MIN_SEPARATION {
+                let pen = MIN_SEPARATION - dist;
+                if pen > max_pen {
+                    max_pen = pen;
+                    worst = (i, j, dist);
+                }
+                if pen > RESIDUAL_EPS {
+                    residual_pairs += 1;
+                }
+            }
+        }
+    }
+    let from_world = format!(
+        "full enumeration sees {residual_pairs} residual pair(s), deepest {max_pen:.5} \
+         (agents {} and {} at {:.4} m); solver reported {} pair(s), deepest {:.5}",
+        worst.0, worst.1, worst.2, report.residual_pairs, report.max_pen_after
+    );
+    assert_eq!(
+        residual_pairs, report.residual_pairs,
+        "{ctx}: {from_world}"
+    );
+    assert!(
+        (max_pen - report.max_pen_after).abs() <= 1.0e-4,
+        "{ctx}: {from_world}"
+    );
+}
+
+/// The review scenario of plan 62 §5 D3: flat support, equal Y/Z, centres along
+/// X at `[-0.20, 0, 1.50, 1.70]` m, the outer agents stand, the inner ones shift
+/// by `-0.01` / `+0.01` m. The two inner agents are pushed into each other by
+/// the projections against the outer ones (0.52 and 0.98 m); the remaining
+/// 0.26 m cannot be removed (both budgets are spent, the outer sides stand), so
+/// it must be *detected and reported* instead of silently disappearing.
+#[test]
+fn review_scene_pinned_inner_pair_reports_honest_residual_026() {
+    let world = flat_ground(60.0);
+    let agents = [
+        contact_agent(0, 0, Vec3::new(-0.20, 0.92, 0.0), Vec3::new(-0.20, 0.92, 0.0)),
+        contact_agent(1, 1, Vec3::new(0.0, 0.92, 0.0), Vec3::new(-0.01, 0.92, 0.0)),
+        contact_agent(2, 2, Vec3::new(1.50, 0.92, 0.0), Vec3::new(1.51, 0.92, 0.0)),
+        contact_agent(3, 3, Vec3::new(1.70, 0.92, 0.0), Vec3::new(1.70, 0.92, 0.0)),
+    ];
+    let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+    let mut solver = AgentContacts::new();
+    let report = solver.resolve(&world, &agents, &mut positions);
+
+    // Both pre-existing overlaps with the standing outer agents are projected,
+    // the standing sides never move.
+    assert_eq!(report.colliding, 2, "the two outer overlaps");
+    assert_eq!(report.crossing, 0);
+    assert_eq!(report.corrections, 2, "one correction per inner agent");
+    assert!((positions[0].x + 0.20).abs() < 1.0e-4, "{:?}", positions[0]);
+    assert!((positions[3].x - 1.70).abs() < 1.0e-4, "{:?}", positions[3]);
+    // The inner agents are pushed to 0.52 and 0.98 m: 0.46 m between them.
+    assert!(
+        (positions[1].x - 0.52).abs() < 2.0e-3,
+        "inner left at {:?}",
+        positions[1]
+    );
+    assert!(
+        (positions[2].x - 0.98).abs() < 2.0e-3,
+        "inner right at {:?}",
+        positions[2]
+    );
+    let inner_gap = capsule_distance(positions[1], positions[2]);
+    assert!(
+        (inner_gap - 0.46).abs() < 4.0e-3,
+        "inner gap {inner_gap} (expected 0.46)"
+    );
+    // Honest discovery of the 0.26 m residual: the pair is watched, projected
+    // (both budgets are spent so nothing moves) and reported.
+    assert_eq!(report.residual_pairs, 1, "the inner pair must be reported");
+    assert!(
+        (report.max_pen_after - 0.26).abs() < 4.0e-3,
+        "reported residual {} (expected 0.26)",
+        report.max_pen_after
+    );
+    assert!(
+        report.iterations >= 2,
+        "a second pass must look at the pushed pair (iterations {})",
+        report.iterations
+    );
+    assert_residuals_match_full_enumeration("review scene", &positions, &report);
+    println!(
+        "D3 review: inner at {:.3} / {:.3} m (gap {inner_gap:.3}), residual {:.3} m, iterations {}, corrections {}",
+        positions[1].x, positions[2].x, report.max_pen_after, report.iterations, report.corrections
+    );
+}
+
+/// Two queues, a pass-by, a wall and different floors, each checked against an
+/// independent full enumeration of all pairs (plan 62 §5 D3).
+#[test]
+fn small_scenes_match_independent_full_enumeration() {
+    // --- Two parallel queues with two movers pressed into each line ---------
+    {
+        let world = flat_ground(60.0);
+        let mut agents = Vec::new();
+        let mut id = 0u32;
+        // Queues at z = 0 and z = 1.0 (1.0 m apart: the queues never touch).
+        for &z in &[0.0f32, 1.0] {
+            for &x in &[0.40f32, 1.15, 1.90] {
+                agents.push(contact_agent(
+                    agents.len(),
+                    id,
+                    Vec3::new(x, 0.92, z),
+                    Vec3::new(x, 0.92, z),
+                ));
+                id += 1;
+            }
+            // Two movers walking into the queue: the first one's proposal
+            // already overlaps the back of the queue, the second one's overlaps
+            // the first one's proposal (a two-step cascade).
+            agents.push(contact_agent(
+                agents.len(),
+                id,
+                Vec3::new(2.62, 0.92, z),
+                Vec3::new(2.55, 0.92, z),
+            ));
+            id += 1;
+            agents.push(contact_agent(
+                agents.len(),
+                id,
+                Vec3::new(3.34, 0.92, z),
+                Vec3::new(3.25, 0.92, z),
+            ));
+            id += 1;
+        }
+        let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+        let mut solver = AgentContacts::new();
+        let report = solver.resolve(&world, &agents, &mut positions);
+        assert_eq!(report.budget_rejected, 0);
+        assert_eq!(report.colliding, 4, "two overlapping movers per queue");
+        // The standing queue members keep their positions.
+        for k in 0..agents.len() {
+            if k % 5 < 3 {
+                assert!(
+                    (positions[k].x - agents[k].old.x).abs() < 1.0e-4,
+                    "standing queue member {k} moved to {:?}",
+                    positions[k]
+                );
+            }
+        }
+        // Full separation: the movers stop at the contact distance.
+        assert_eq!(report.residual_pairs, 0, "queues must fully separate");
+        let mut min_gap = f32::MAX;
+        for i in 0..positions.len() {
+            for j in i + 1..positions.len() {
+                min_gap = min_gap.min(capsule_distance(positions[i], positions[j]));
+            }
+        }
+        assert!(
+            min_gap >= MIN_SEPARATION - 2.0e-3,
+            "two queues: min gap {min_gap}"
+        );
+        assert_residuals_match_full_enumeration("two queues", &positions, &report);
+        println!(
+            "D3 two queues: candidates {}, corrections {}, min gap {min_gap:.4}",
+            report.candidates, report.corrections
+        );
+    }
+
+    // --- Pass-by: two movers crossing with a 0.8 m lateral offset -----------
+    {
+        let world = flat_ground(60.0);
+        let agents = [
+            contact_agent(0, 0, Vec3::new(-0.5, 0.92, 0.0), Vec3::new(0.5, 0.92, 0.0)),
+            contact_agent(1, 1, Vec3::new(0.5, 0.92, 0.8), Vec3::new(-0.5, 0.92, 0.8)),
+        ];
+        let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+        let mut solver = AgentContacts::new();
+        let report = solver.resolve(&world, &agents, &mut positions);
+        assert_eq!(report.colliding, 0, "0.8 m offset stays clear");
+        assert_eq!(report.crossing, 0);
+        assert_eq!(report.corrections, 0, "a clear pass-by is not pushed");
+        assert_eq!(positions, agents.iter().map(|a| a.proposed).collect::<Vec<_>>());
+        assert_eq!(report.residual_pairs, 0);
+        assert_residuals_match_full_enumeration("pass-by", &positions, &report);
+        println!(
+            "D3 pass-by: candidates {}, watched pairs kept the clear outcome",
+            report.candidates
+        );
+    }
+
+    // --- Wall: a mover pinned against a wall, followed by a standing side ---
+    {
+        let mut world = RapierPhysicsWorld::new();
+        add_ground(&mut world);
+        // Wall face at x = 0 (occupies x <= 0).
+        add_box(
+            &mut world,
+            Vec3::new(-0.5, 2.0, 0.0),
+            Vec3::new(0.5, 2.0, 8.0),
+        );
+        world.step(DT);
+        let agents = [
+            contact_agent(0, 0, Vec3::new(0.38, 0.92, 0.5), Vec3::new(0.40, 0.92, 0.5)),
+            contact_agent(1, 1, Vec3::new(0.80, 0.92, 0.5), Vec3::new(0.76, 0.92, 0.5)),
+            contact_agent(2, 2, Vec3::new(1.20, 0.92, 0.5), Vec3::new(1.20, 0.92, 0.5)),
+        ];
+        let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+        let mut solver = AgentContacts::new();
+        let report = solver.resolve(&world, &agents, &mut positions);
+        assert_eq!(report.budget_rejected, 0);
+        assert!(
+            report.wall_rejected >= 1,
+            "pushing the wall-side agent must be rejected (wall_rejected {})",
+            report.wall_rejected
+        );
+        for (k, p) in positions.iter().enumerate() {
+            assert!(
+                !world.capsule_blocked(*p, AGENT_HALF_HEIGHT, AGENT_RADIUS),
+                "agent {k} ended inside static geometry at {p:?}"
+            );
+        }
+        // The standing side is not moved and the wall side keeps a wall-valid
+        // position; whatever does not fit is reported, not hidden.
+        assert!((positions[2].x - 1.20).abs() < 1.0e-4, "{:?}", positions[2]);
+        assert!(positions[0].x >= 0.35 - 1.0e-4, "{:?}", positions[0]);
+        assert_residuals_match_full_enumeration("wall", &positions, &report);
+        println!(
+            "D3 wall: a={:.3} b={:.3} c={:.3}, wall_rejected {}, residual {:.3} ({} pair(s))",
+            positions[0].x,
+            positions[1].x,
+            positions[2].x,
+            report.wall_rejected,
+            report.max_pen_after,
+            report.residual_pairs
+        );
+    }
+
+    // --- Different floors: same XZ, a slab in between ------------------------
+    {
+        let mut world = RapierPhysicsWorld::new();
+        add_ground(&mut world);
+        // Slab with its top at y = 3.1.
+        add_box(
+            &mut world,
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(6.0, 0.1, 6.0),
+        );
+        world.step(DT);
+        let agents = [
+            contact_agent(0, 0, Vec3::new(-0.5, 0.92, 0.0), Vec3::new(0.5, 0.92, 0.0)),
+            contact_agent(1, 1, Vec3::new(0.5, 4.02, 0.0), Vec3::new(-0.5, 4.02, 0.0)),
+        ];
+        let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+        let mut solver = AgentContacts::new();
+        let report = solver.resolve(&world, &agents, &mut positions);
+        assert_eq!(report.colliding, 0, "floors are 3.1 m apart");
+        assert_eq!(report.crossing, 0);
+        assert_eq!(report.corrections, 0);
+        assert_eq!(report.residual_pairs, 0);
+        assert_eq!(positions, agents.iter().map(|a| a.proposed).collect::<Vec<_>>());
+        assert_residuals_match_full_enumeration("different floors", &positions, &report);
+        println!("D3 floors: capsule distance stays vertical-only");
+    }
+}
+
+/// Plan 62 §5 D3 memory: measure the active and retained grid cells, the
+/// `watch` length and capacity, the largest watched component and the
+/// neighbour distribution on a long level walk and a dense crowd.
+#[test]
+fn scratch_diagnostics_report_cells_watch_components_and_neighbors() {
+    // --- Long corridor walk: 400 agents in a line, all stepping forward ------
+    let world = flat_ground(600.0);
+    let n = 400usize;
+    let spacing = 0.90f32;
+    let mut agents = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = i as f32 * spacing;
+        let old = Vec3::new(x, 0.92, 0.0);
+        agents.push(contact_agent(i, i as u32, old, Vec3::new(x + 0.03, 0.92, 0.0)));
+    }
+    let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+    let mut solver = AgentContacts::new();
+    let started = Instant::now();
+    let corridor = solver.resolve(&world, &agents, &mut positions);
+    let corridor_ms = started.elapsed().as_secs_f64() * 1.0e3;
+    let stats = solver.scratch_stats();
+    assert_eq!(report_sum(&stats), n, "histogram covers every agent");
+    assert_eq!(
+        report_degree_sum(&stats),
+        2 * stats.watch_len,
+        "every watched pair contributes two neighbour degrees"
+    );
+    assert!(
+        stats.watch_capacity >= stats.watch_len,
+        "capacity {} < len {}",
+        stats.watch_capacity,
+        stats.watch_len
+    );
+    assert!(stats.active_cells <= stats.stored_cells);
+    assert!(stats.max_component <= n);
+    assert!(stats.max_neighbors < n);
+    // A line of 0.90 m spacing links the whole corridor into one component.
+    assert_eq!(stats.max_component, n, "the corridor is one watched chain");
+    assert_eq!(corridor.residual_pairs, 0);
+    println!(
+        "D3 corridor (n={n}, {} ms): candidates {} | cells active {} stored {} bucket_capacity {} \
+         | watch len {} cap {} | max component {} | max neighbors {} | histogram {:?}",
+        format_args!("{corridor_ms:.3}"),
+        corridor.candidates,
+        stats.active_cells,
+        stats.stored_cells,
+        stats.bucket_capacity,
+        stats.watch_len,
+        stats.watch_capacity,
+        stats.max_component,
+        stats.max_neighbors,
+        stats.neighbor_histogram
+    );
+
+    // --- Dense crowd: 30 x 30 agents on a 0.80 m lattice, half of them move --
+    let side = 30usize;
+    let crowd_n = side * side;
+    let mut crowd = Vec::with_capacity(crowd_n);
+    for i in 0..crowd_n {
+        let x = (i % side) as f32 * 0.80;
+        let z = (i / side) as f32 * 0.80;
+        let old = Vec3::new(x, 0.92, z);
+        let moved = if i % 2 == 0 {
+            Vec3::new(x + 0.02, 0.92, z)
+        } else {
+            old
+        };
+        crowd.push(contact_agent(i, i as u32, old, moved));
+    }
+    let mut crowd_positions: Vec<Vec3> = crowd.iter().map(|a| a.proposed).collect();
+    let mut crowd_solver = AgentContacts::new();
+    let started = Instant::now();
+    let crowd_report = crowd_solver.resolve(&world, &crowd, &mut crowd_positions);
+    let crowd_ms = started.elapsed().as_secs_f64() * 1.0e3;
+    let crowd_stats = crowd_solver.scratch_stats();
+    assert_eq!(report_sum(&crowd_stats), crowd_n);
+    assert_eq!(report_degree_sum(&crowd_stats), 2 * crowd_stats.watch_len);
+    assert_eq!(crowd_report.colliding, 0, "0.80 m lattice stays clear");
+    assert_eq!(crowd_report.corrections, 0);
+    assert_eq!(crowd_report.residual_pairs, 0);
+    assert!(
+        crowd_stats.watch_len < crowd_n * crowd_n / 4,
+        "watch {} must stay local",
+        crowd_stats.watch_len
+    );
+    println!(
+        "D3 crowd (n={crowd_n}, {} ms): candidates {} | cells active {} stored {} bucket_capacity {} \
+         | watch len {} cap {} | max component {} | max neighbors {} | histogram {:?}",
+        format_args!("{crowd_ms:.3}"),
+        crowd_report.candidates,
+        crowd_stats.active_cells,
+        crowd_stats.stored_cells,
+        crowd_stats.bucket_capacity,
+        crowd_stats.watch_len,
+        crowd_stats.watch_capacity,
+        crowd_stats.max_component,
+        crowd_stats.max_neighbors,
+        crowd_stats.neighbor_histogram
+    );
+
+    // --- Retention: moving the crowd far away adds cells to the map ---------
+    let shift = 500.0f32;
+    let mut far = Vec::with_capacity(crowd_n);
+    for (i, agent) in crowd.iter().enumerate() {
+        let old = Vec3::new(agent.proposed.x + shift, 0.92, agent.proposed.z + shift);
+        let proposed = if i % 2 == 0 {
+            Vec3::new(old.x + 0.02, 0.92, old.z)
+        } else {
+            old
+        };
+        far.push(contact_agent(i, i as u32, old, proposed));
+    }
+    let mut far_positions: Vec<Vec3> = far.iter().map(|a| a.proposed).collect();
+    let far_report = crowd_solver.resolve(&world, &far, &mut far_positions);
+    let far_stats = crowd_solver.scratch_stats();
+    // The grid is not translation invariant (cells of 1.5 m), so the same
+    // lattice shifted by 500 m may cover a couple of buckets/pairs more or
+    // less; it must stay of the same order.
+    assert!(
+        far_report.candidates.abs_diff(crowd_report.candidates) <= 32,
+        "candidates {} vs {}",
+        crowd_report.candidates,
+        far_report.candidates
+    );
+    assert!(
+        far_stats.active_cells.abs_diff(crowd_stats.active_cells) <= 8,
+        "active cells {} vs {}",
+        crowd_stats.active_cells,
+        far_stats.active_cells
+    );
+    assert!(
+        far_stats.stored_cells >= crowd_stats.stored_cells + crowd_stats.active_cells / 2,
+        "visited buckets stay in the map ({} -> {})",
+        crowd_stats.stored_cells,
+        far_stats.stored_cells
+    );
+    assert!(
+        far_stats.watch_capacity >= crowd_stats.watch_len,
+        "watch capacity is reused"
+    );
+    println!(
+        "D3 retention: stored cells {} -> {} (active {}), watch len {} cap {}",
+        crowd_stats.stored_cells,
+        far_stats.stored_cells,
+        far_stats.active_cells,
+        far_stats.watch_len,
+        far_stats.watch_capacity
+    );
+}
+
+fn report_sum(stats: &gwe_sim::agent_contacts::ContactScratchStats) -> usize {
+    stats.neighbor_histogram.iter().sum()
+}
+
+fn report_degree_sum(stats: &gwe_sim::agent_contacts::ContactScratchStats) -> usize {
+    stats
+        .neighbor_histogram
+        .iter()
+        .enumerate()
+        .map(|(degree, count)| degree * count)
+        .sum()
+}
+
+/// Plan 63/W2 slow path under D3: an agent whose swept rectangle exceeds the
+/// grid cell budget is resolved by the exact pair fallback, which also applies
+/// the conservative watch rule — no pair of the slow path is dropped silently.
+#[test]
+fn long_move_fallback_keeps_the_conservative_watch_without_tail_loss() {
+    let mut world = RapierPhysicsWorld::new();
+    add_ground(&mut world);
+    world.step(DT);
+    // The long agent jumps 4 km along Z (its swept rectangle is over
+    // `MAX_CELLS_PER_AGENT`) and lands 0.5 m from a standing agent; a second
+    // standing agent sits 1.0 m from the landing spot (inside the conservative
+    // watch reach of the long agent's budget).
+    let agents = [
+        contact_agent(
+            0,
+            0,
+            Vec3::new(10.5, 0.92, -4000.0),
+            Vec3::new(10.5, 0.92, 0.0),
+        ),
+        contact_agent(1, 1, Vec3::new(10.0, 0.92, 0.0), Vec3::new(10.0, 0.92, 0.0)),
+        contact_agent(2, 2, Vec3::new(11.5, 0.92, 0.0), Vec3::new(11.5, 0.92, 0.0)),
+    ];
+    let mut positions: Vec<Vec3> = agents.iter().map(|a| a.proposed).collect();
+    let mut solver = AgentContacts::new();
+    let t = Instant::now();
+    let report = solver.resolve(&world, &agents, &mut positions);
+    assert!(t.elapsed().as_secs_f64() < 2.0, "long step resolved fast");
+    assert_eq!(report.long_moves, 1, "the 4 km step uses the slow path");
+    assert_eq!(report.budget_rejected, 0);
+    assert_eq!(
+        report.candidates, 3,
+        "the exact fallback tested every pair of the long agent (2) plus the pair of the two standing agents (1)"
+    );
+    assert_eq!(report.colliding, 1, "the 0.5 m landing overlaps agent 1");
+    assert_eq!(report.residual_pairs, 0, "the overlap is fully resolved");
+    for (i, j) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        let gap = capsule_distance(positions[i], positions[j]);
+        assert!(
+            gap >= MIN_SEPARATION - 2.0e-3,
+            "pair ({i},{j}) left at {gap} m after the slow path"
+        );
+    }
+    // The standing agents never yield.
+    assert!((positions[1].x - 10.0).abs() < 1.0e-4, "{:?}", positions[1]);
+    assert!((positions[2].x - 11.5).abs() < 1.0e-4, "{:?}", positions[2]);
+    assert!(
+        (positions[0].x - 10.72).abs() < 5.0e-3,
+        "the long agent is pushed away from agent 1: {:?}",
+        positions[0]
+    );
+    assert_residuals_match_full_enumeration("long fallback", &positions, &report);
+    println!(
+        "D3 long fallback: long at ({:.3}, {:.3}), candidates {}, corrections {}, residual {}",
+        positions[0].x, positions[0].z, report.candidates, report.corrections, report.residual_pairs
     );
 }

@@ -4,14 +4,14 @@
 //! commands and event batches over channels, so Lua state is never touched
 //! from engine worker threads.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
 
 use gwe_script::{
@@ -112,6 +112,11 @@ pub struct LuaHost {
     events: Sender<EventBatch>,
     join: Mutex<Option<JoinHandle<()>>>,
     shutdown: AtomicBool,
+    /// Thread that owns the Lua state (the VM thread). Every blocking host
+    /// request waits for a reply from it, so a request issued *by* that thread
+    /// (a native callback calling back into the host) would wait for itself
+    /// (plan 62 §7 Q3.2).
+    thread: ThreadId,
 }
 
 impl LuaHost {
@@ -141,6 +146,7 @@ impl LuaHost {
                 )
             })
             .map_err(|error| ScriptError::native(format!("failed to spawn Lua thread: {error}")))?;
+        let vm_thread = handle.thread().id();
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 id,
@@ -149,6 +155,7 @@ impl LuaHost {
                 events: event_tx,
                 join: Mutex::new(Some(handle)),
                 shutdown: AtomicBool::new(false),
+                thread: vm_thread,
             }),
             Ok(Err(error)) => {
                 let _ = handle.join();
@@ -163,7 +170,43 @@ impl LuaHost {
         }
     }
 
-    fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> ScriptResult<T> {
+    /// Why a synchronous host request cannot be issued from `thread`, if it
+    /// cannot (plan 62 §7 Q3.2).
+    ///
+    /// Every command waits for a reply from a VM thread; a native callback that
+    /// reaches back into a host synchronously runs on a VM thread that is
+    /// already busy with that very callback. Two shapes are refused:
+    /// * the request targets the VM thread it is issued from (waiting for its
+    ///   own queue);
+    /// * the request is issued from *any* thread that is currently executing a
+    ///   VM command — a cross-VM cycle `A -> B -> A` closes the same way.
+    fn reentry_refusal(&self, what: &str) -> Option<ScriptError> {
+        let message = if std::thread::current().id() == self.thread {
+            format!(
+                "re-entrant Lua host call `{what}` refused: issued on the VM thread `{}` itself, \
+                 it would wait for the command queue that is running the caller (plan 62 Q3.2)",
+                self.id.0
+            )
+        } else if inside_vm_execution() {
+            format!(
+                "re-entrant Lua host call `{what}` refused: a synchronous host call from inside \
+                 script execution would wait for another VM command queue (cycle across VMs, \
+                 plan 62 Q3.2)"
+            )
+        } else {
+            return None;
+        };
+        Some(ScriptError::native(message))
+    }
+
+    fn request<T>(
+        &self,
+        what: &str,
+        build: impl FnOnce(Reply<T>) -> Command,
+    ) -> ScriptResult<T> {
+        if let Some(refusal) = self.reentry_refusal(what) {
+            return Err(refusal);
+        }
         if self.shutdown.load(Ordering::Acquire) {
             return Err(ScriptError::closed("VM has been shut down"));
         }
@@ -179,7 +222,7 @@ impl LuaHost {
     /// Last error raised by an event handler (a failing handler never aborts
     /// the drain).
     pub fn last_error(&self) -> ScriptResult<Option<String>> {
-        self.request(|reply| Command::LastError { reply })
+        self.request("last_error", |reply| Command::LastError { reply })
     }
 
     /// Loads the X-Ray script namespace `<name>` from the attached script file
@@ -192,7 +235,10 @@ impl LuaHost {
     /// `scripts/<name>/main.lua` is a GWE module, never a namespace.
     pub fn load_script_namespace(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
-        self.request(|reply| Command::LoadScriptNamespace { name, reply })
+        self.request("load_script_namespace", |reply| Command::LoadScriptNamespace {
+            name,
+            reply,
+        })
     }
 
     /// Loads the global-namespace script `<name>` (`gamedata/scripts/_g.script`,
@@ -200,7 +246,10 @@ impl LuaHost {
     /// `global`) directly into the Lua globals.
     pub fn load_script_global(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
-        self.request(|reply| Command::LoadScriptGlobal { name, reply })
+        self.request("load_script_global", |reply| Command::LoadScriptGlobal {
+            name,
+            reply,
+        })
     }
 
     /// Runs Lua `require(name)` through the VFS loader of this VM (the module
@@ -209,7 +258,7 @@ impl LuaHost {
     /// as that X-Ray script instead of an ordinary GWE module.
     pub fn require_script(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
-        self.request(|reply| Command::RequireScript { name, reply })
+        self.request("require_script", |reply| Command::RequireScript { name, reply })
     }
 
     /// Drops the script loader's memoised state: namespace states (loaded,
@@ -218,13 +267,15 @@ impl LuaHost {
     /// manifest): the next lookup re-reads the VFS instead of trusting the
     /// negative cache. Already published Lua globals stay until the next load.
     pub fn invalidate_script_cache(&self) -> ScriptResult<()> {
-        self.request(|reply| Command::InvalidateScriptCache { reply })
+        self.request("invalidate_script_cache", |reply| {
+            Command::InvalidateScriptCache { reply }
+        })
     }
 
     /// Errors recorded by the script loader: a lazy `.script` load that failed
     /// and a failing `<name>_initialize` hook (both never abort the VM).
     pub fn script_errors(&self) -> ScriptResult<Vec<String>> {
-        self.request(|reply| Command::ScriptErrors { reply })
+        self.request("script_errors", |reply| Command::ScriptErrors { reply })
     }
 
     fn module_name_from_path(path: &Path) -> ScriptResult<String> {
@@ -258,12 +309,12 @@ impl ScriptHost for LuaHost {
 
     fn eval(&self, source: &str) -> ScriptResult<ScriptValue> {
         let source = source.to_owned();
-        self.request(|reply| Command::Eval { source, reply })
+        self.request("eval", |reply| Command::Eval { source, reply })
     }
 
     fn load_module(&self, name: &str, source: &str) -> ScriptResult<()> {
         let (name, source) = (name.to_owned(), source.to_owned());
-        self.request(|reply| Command::LoadModule {
+        self.request("load_module", |reply| Command::LoadModule {
             name,
             source,
             reply,
@@ -280,7 +331,7 @@ impl ScriptHost for LuaHost {
     fn reload_module(&self, name: &str, source: &str) -> ScriptResult<ReloadReport> {
         let _z = gwe_profiler::zone!("script/reload");
         let (name, source) = (name.to_owned(), source.to_owned());
-        self.request(|reply| Command::ReloadModule {
+        self.request("reload_module", |reply| Command::ReloadModule {
             name,
             source,
             reply,
@@ -295,16 +346,19 @@ impl ScriptHost for LuaHost {
 
     fn unload_module(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
-        self.request(|reply| Command::UnloadModule { name, reply })
+        self.request("unload_module", |reply| Command::UnloadModule {
+            name,
+            reply,
+        })
     }
 
     fn module_names(&self) -> ScriptResult<Vec<String>> {
-        self.request(|reply| Command::ModuleNames { reply })
+        self.request("module_names", |reply| Command::ModuleNames { reply })
     }
 
     fn register_fn(&self, name: &str, function: NativeFn) -> ScriptResult<()> {
         let name = name.to_owned();
-        self.request(|reply| Command::RegisterFn {
+        self.request("register_fn", |reply| Command::RegisterFn {
             name,
             function,
             reply,
@@ -315,7 +369,7 @@ impl ScriptHost for LuaHost {
         let _z = gwe_profiler::zone!("script/call");
         let function = function.to_owned();
         let args = args.to_vec();
-        self.request(|reply| Command::Call {
+        self.request("call", |reply| Command::Call {
             function,
             args,
             reply,
@@ -324,7 +378,7 @@ impl ScriptHost for LuaHost {
 
     fn subscribe(&self, event: &str, function: &str) -> ScriptResult<()> {
         let (event, function) = (event.to_owned(), function.to_owned());
-        self.request(|reply| Command::Subscribe {
+        self.request("subscribe", |reply| Command::Subscribe {
             event,
             function,
             reply,
@@ -333,7 +387,10 @@ impl ScriptHost for LuaHost {
 
     fn subscriber_count(&self, event: &str) -> ScriptResult<usize> {
         let event = event.to_owned();
-        self.request(|reply| Command::SubscriberCount { event, reply })
+        self.request("subscriber_count", |reply| Command::SubscriberCount {
+            event,
+            reply,
+        })
     }
 
     fn emit(&self, batch: EventBatch) -> ScriptResult<()> {
@@ -350,10 +407,18 @@ impl ScriptHost for LuaHost {
 
     fn drain_events(&self, budget: DrainBudget) -> ScriptResult<DrainStats> {
         let _z = gwe_profiler::zone!("script/drain_events");
-        self.request(|reply| Command::DrainEvents { budget, reply })
+        self.request("drain_events", |reply| Command::DrainEvents {
+            budget,
+            reply,
+        })
     }
 
     fn shutdown(&self) -> ScriptResult<()> {
+        // The thread check comes before the flag: a refused re-entrant shutdown
+        // must leave the VM alive (plan 62 §7 Q3.2).
+        if let Some(refusal) = self.reentry_refusal("shutdown") {
+            return Err(refusal);
+        }
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return Err(ScriptError::closed("VM was already shut down"));
         }
@@ -394,6 +459,38 @@ impl Drop for LuaHost {
     }
 }
 
+// Depth of Lua VM command execution on this thread (across all VMs).
+//
+// A native callback that synchronously calls back into a scripting host runs
+// on a VM thread that is already busy executing a command; waiting for a host
+// reply would wait for that very callback (`A -> A`) or close a cycle across
+// two VMs (`A -> B -> A`, plan 62 §7 Q3.2). Host requests are refused while
+// this counter is non-zero.
+thread_local! {
+    static VM_EXECUTION: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Marks the current thread as executing a VM command for its lifetime.
+struct VmExecutionGuard;
+
+impl VmExecutionGuard {
+    fn enter() -> Self {
+        VM_EXECUTION.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for VmExecutionGuard {
+    fn drop(&mut self) {
+        VM_EXECUTION.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// True while the current thread is inside a VM command (any VM).
+fn inside_vm_execution() -> bool {
+    VM_EXECUTION.with(|depth| depth.get() > 0)
+}
+
 /// Entry point of the VM thread: owns the `Lua` state for its whole lifetime.
 fn vm_main(
     config: VmConfig,
@@ -418,7 +515,10 @@ fn vm_main(
                 let _ = reply.send(Ok(()));
                 break;
             }
-            command => runtime.execute(command),
+            command => {
+                let _execution = VmExecutionGuard::enter();
+                runtime.execute(command);
+            }
         }
     }
 }

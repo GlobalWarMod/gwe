@@ -86,9 +86,11 @@
 //! the new version's hooks replace the old ones.
 
 mod io;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gwe_save::lua::{LuaBlock, LuaSection, BLOCK_FORMAT_VERSION};
@@ -159,29 +161,79 @@ struct HookInfo {
     module: Option<String>,
 }
 
+/// Kind of one save/load transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TxKind {
+    /// `collect_save_sections`: `on_save` hooks write blocks.
+    Save,
+    /// `invoke_load_hooks`: `on_load` hooks read blocks.
+    Load,
+}
+
+/// Build context of exactly one transaction (plan 62 §7 Q3.4): the captured
+/// raw blocks and the pending writer handles belong to the transaction that
+/// created them, keyed by its id, so two interleaved transactions (two `LuaApi`
+/// clones sharing one VM) never share, overwrite or clear each other's state.
+struct SaveTx {
+    kind: TxKind,
+    /// Raw blocks captured by `gwe.save.write` (save) / blocks visible to
+    /// `gwe.save.read` (load).
+    blocks: Vec<LuaBlock>,
+    /// Writer handles created by `gwe.save.write` inside this transaction.
+    writers: HashMap<u32, Arc<WriterHandle>>,
+}
+
+impl SaveTx {
+    fn new(kind: TxKind, blocks: Vec<LuaBlock>) -> Self {
+        Self {
+            kind,
+            blocks,
+            writers: HashMap::new(),
+        }
+    }
+}
+
+/// Removes the transaction context when the host call leaves (normal return,
+/// error or unwind), so a failed/cancelled transaction leaves no state behind
+/// and a retry starts clean.
+struct TxGuard<'a> {
+    inner: &'a Arc<SaveInner>,
+    id: u64,
+}
+
+impl TxGuard<'_> {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.end_tx(self.id);
+    }
+}
+
 /// State shared by the natives, the Lua prelude and [`LuaSave`].
 struct SaveInner {
     slot: Mutex<Option<String>>,
-    loading: AtomicBool,
+    /// Number of load transactions currently running (`gwe.save.is_loading()`).
+    active_loads: AtomicUsize,
     limits: Mutex<Limits>,
     next_writer_id: AtomicU32,
-    pending_writers: Mutex<HashMap<u32, Arc<WriterHandle>>>,
-    /// Raw blocks captured by `gwe.save.write` during `collect_save_sections`.
-    collect: Mutex<Option<Vec<LuaBlock>>>,
-    /// Blocks visible to `gwe.save.read` during `invoke_load_hooks`.
-    load: Mutex<Option<Vec<LuaBlock>>>,
+    next_tx_id: AtomicU64,
+    /// Active transaction contexts by transaction id.
+    txs: Mutex<HashMap<u64, SaveTx>>,
 }
 
 impl SaveInner {
     fn new() -> Self {
         Self {
             slot: Mutex::new(None),
-            loading: AtomicBool::new(false),
+            active_loads: AtomicUsize::new(0),
             limits: Mutex::new(Limits::default()),
             next_writer_id: AtomicU32::new(1),
-            pending_writers: Mutex::new(HashMap::new()),
-            collect: Mutex::new(None),
-            load: Mutex::new(None),
+            next_tx_id: AtomicU64::new(1),
+            txs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -190,6 +242,51 @@ impl SaveInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn txs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, SaveTx>> {
+        self.txs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts a transaction context; the returned guard removes it on drop.
+    fn begin_tx(self: &Arc<Self>, kind: TxKind, blocks: Vec<LuaBlock>) -> TxGuard<'_> {
+        let id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        if kind == TxKind::Load {
+            self.active_loads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.txs().insert(id, SaveTx::new(kind, blocks));
+        TxGuard {
+            inner: self,
+            id,
+        }
+    }
+
+    fn end_tx(&self, id: u64) {
+        let removed = self.txs().remove(&id);
+        if matches!(removed, Some(tx) if tx.kind == TxKind::Load) {
+            self.active_loads.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Takes the blocks captured by a save transaction (leaving it empty).
+    fn take_tx_blocks(&self, id: u64) -> Vec<LuaBlock> {
+        self.txs()
+            .get_mut(&id)
+            .map(|tx| std::mem::take(&mut tx.blocks))
+            .unwrap_or_default()
+    }
+
+    fn tx_block_count(&self, id: u64) -> usize {
+        self.txs().get(&id).map(|tx| tx.blocks.len()).unwrap_or(0)
+    }
+
+    /// Drops the raw blocks a failed hook wrote.
+    fn rollback_tx(&self, id: u64, blocks_len: usize) {
+        if let Some(tx) = self.txs().get_mut(&id) {
+            tx.blocks.truncate(blocks_len);
+        }
     }
 }
 
@@ -208,6 +305,18 @@ where
     F: Fn(&[ScriptValue]) -> ScriptResult<ScriptValue> + Send + Sync + 'static,
 {
     Arc::new(function)
+}
+
+/// Error text of `gwe.save.write` called outside a save transaction.
+const NO_SAVE_IN_PROGRESS: &str =
+    "gwe.save.write: no save is in progress (call it from an on_save hook)";
+
+/// Transaction id argument passed by the Lua prelude (`nil` outside a hook).
+fn tx_id_arg(args: &[ScriptValue], index: usize) -> Option<u64> {
+    match args.get(index) {
+        Some(ScriptValue::Int(id)) if *id >= 0 => Some(*id as u64),
+        _ => None,
+    }
 }
 
 fn limits_table(limits: &Limits) -> ScriptValue {
@@ -267,7 +376,15 @@ fn register_natives(
         let inner = inner.clone();
         host.register_fn(
             "gwe.save._is_loading",
-            native(move |_args| Ok(ScriptValue::Bool(inner.loading.load(Ordering::SeqCst)))),
+            native(move |args| {
+                let loading = tx_id_arg(args, 0).is_some_and(|id| {
+                    inner
+                        .txs()
+                        .get(&id)
+                        .is_some_and(|tx| tx.kind == TxKind::Load)
+                });
+                Ok(ScriptValue::Bool(loading))
+            }),
         )?;
     }
     {
@@ -281,18 +398,26 @@ fn register_natives(
         let inner = inner.clone();
         host.register_fn(
             "gwe.save._new_writer",
-            native(move |_args| {
+            native(move |args| {
+                let Some(tx_id) = tx_id_arg(args, 0) else {
+                    return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                };
                 let limits = inner.limits();
                 let id = inner.next_writer_id.fetch_add(1, Ordering::SeqCst);
                 let handle = Arc::new(WriterHandle::new(
                     limits.max_block_bytes,
                     limits.max_string_bytes,
                 ));
-                inner
-                    .pending_writers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(id, handle.clone());
+                {
+                    let mut txs = inner.txs();
+                    let Some(tx) = txs.get_mut(&tx_id) else {
+                        return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                    };
+                    if tx.kind != TxKind::Save {
+                        return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                    }
+                    tx.writers.insert(id, handle.clone());
+                }
                 Ok(ScriptValue::Table(vec![
                     (ScriptValue::Str("id".into()), ScriptValue::Int(i64::from(id))),
                     (ScriptValue::Str("handle".into()), ScriptValue::Object(handle)),
@@ -321,16 +446,21 @@ fn register_natives(
                 };
                 gwe_save::lua::validate_block_name(&name)
                     .map_err(|error| ScriptError::native(format!("gwe.save.write: {error}")))?;
-                let handle = inner
-                    .pending_writers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&id)
-                    .ok_or_else(|| {
-                        ScriptError::native("gwe.save.write: writer handle is no longer valid")
-                    })?;
-                let data = handle.bytes();
                 let limits = inner.limits();
+                let mut txs = inner.txs();
+                let Some(tx_id) = tx_id_arg(args, 2) else {
+                    return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                };
+                let Some(tx) = txs.get_mut(&tx_id) else {
+                    return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                };
+                if tx.kind != TxKind::Save {
+                    return Err(ScriptError::native(NO_SAVE_IN_PROGRESS));
+                }
+                let handle = tx.writers.remove(&id).ok_or_else(|| {
+                    ScriptError::native("gwe.save.write: writer handle is no longer valid")
+                })?;
+                let data = handle.bytes();
                 if data.len() > limits.max_block_bytes {
                     return Err(ScriptError::native(format!(
                         "gwe.save.write: block `{name}` is {} bytes (limit {})",
@@ -338,21 +468,12 @@ fn register_natives(
                         limits.max_block_bytes
                     )));
                 }
-                let mut collect = inner
-                    .collect
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(blocks) = collect.as_mut() else {
-                    return Err(ScriptError::native(
-                        "gwe.save.write: no save is in progress (call it from an on_save hook)",
-                    ));
-                };
-                if blocks.iter().any(|block| block.name == name) {
+                if tx.blocks.iter().any(|block| block.name == name) {
                     return Err(ScriptError::native(format!(
                         "gwe.save.write: duplicate raw block name `{name}`"
                     )));
                 }
-                blocks.push(LuaBlock::new(name, data));
+                tx.blocks.push(LuaBlock::new(name, data));
                 Ok(ScriptValue::Bool(true))
             }),
         )?;
@@ -367,14 +488,17 @@ fn register_natives(
                         "gwe.save.read: name must be a string",
                     ));
                 };
-                let load = inner
-                    .load
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(blocks) = load.as_ref() else {
+                let Some(tx_id) = tx_id_arg(args, 1) else {
                     return Ok(ScriptValue::Nil);
                 };
-                Ok(match blocks.iter().find(|block| block.name == *name) {
+                let txs = inner.txs();
+                let Some(tx) = txs.get(&tx_id) else {
+                    return Ok(ScriptValue::Nil);
+                };
+                if tx.kind != TxKind::Load {
+                    return Ok(ScriptValue::Nil);
+                }
+                Ok(match tx.blocks.iter().find(|block| block.name == *name) {
                     Some(block) => ScriptValue::Str(latin1_from_bytes(&block.data)),
                     None => ScriptValue::Nil,
                 })
@@ -416,7 +540,7 @@ impl LuaSave {
 
     /// `true` while `on_load` hooks are running (`gwe.save.is_loading()`).
     pub fn is_loading(&self) -> bool {
-        self.inner.loading.load(Ordering::SeqCst)
+        self.inner.active_loads.load(Ordering::SeqCst) > 0
     }
 
     /// Limits currently enforced by the Lua writer/reader and table codec.
@@ -482,17 +606,16 @@ impl LuaSave {
     /// hook stores no bytes (its block and any raw blocks it wrote are
     /// dropped). A failure of the scripting host itself (VM closed) is
     /// returned as an error.
+    ///
+    /// The whole call owns one transaction context keyed by its id (plan 62 §7
+    /// Q3.4): the raw blocks and writer handles of this save never mix with an
+    /// interleaved save on another [`LuaSave`] clone, and the context is removed
+    /// on every exit (result or error) so a retry starts clean.
     pub fn collect_save_sections(&self) -> Result<SaveCollection, LuaApiError> {
         let limits = self.limits();
+        let tx = self.inner.begin_tx(TxKind::Save, Vec::new());
+        let tx_id = tx.id();
         let count = self.hook_count("save")?;
-        {
-            let mut collect = self
-                .inner
-                .collect
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *collect = Some(Vec::new());
-        }
         let mut hooks_called = 0usize;
         let mut failures: Vec<SaveHookFailure> = Vec::new();
         let mut hooks: Vec<LuaBlock> = Vec::new();
@@ -505,14 +628,7 @@ impl LuaSave {
                     break;
                 }
             };
-            let raw_before = self
-                .inner
-                .collect
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-                .map(Vec::len)
-                .unwrap_or(0);
+            let raw_before = self.inner.tx_block_count(tx_id);
             let writer = Arc::new(WriterHandle::new(
                 limits.max_block_bytes,
                 limits.max_string_bytes,
@@ -520,7 +636,11 @@ impl LuaSave {
             let object: ObjectRef = writer.clone();
             let call = self.host.call(
                 "gwe.save._invoke_save",
-                &[ScriptValue::Int(index as i64), ScriptValue::Object(object)],
+                &[
+                    ScriptValue::Int(index as i64),
+                    ScriptValue::Object(object),
+                    ScriptValue::Int(tx_id as i64),
+                ],
             );
             match call {
                 Ok(value) => {
@@ -574,15 +694,7 @@ impl LuaSave {
                             error,
                         });
                         // Drop raw blocks written by the failed hook.
-                        if let Some(blocks) = self
-                            .inner
-                            .collect
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .as_mut()
-                        {
-                            blocks.truncate(raw_before);
-                        }
+                        self.inner.rollback_tx(tx_id, raw_before);
                     }
                 }
                 Err(error) => {
@@ -591,18 +703,8 @@ impl LuaSave {
                 }
             }
         }
-        let raw = self
-            .inner
-            .collect
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .unwrap_or_default();
-        self.inner
-            .pending_writers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        let raw = self.inner.take_tx_blocks(tx_id);
+        drop(tx);
         if let Some(error) = host_error {
             return Err(error);
         }
@@ -620,19 +722,17 @@ impl LuaSave {
     /// `gwe.save.read(name)` returns any block of `section` by name. Hook
     /// errors are logged (`WARN`) and collected in [`LoadReport::failures`];
     /// the remaining hooks still run.
+    ///
+    /// The visible blocks belong to this call's transaction context keyed by its
+    /// id (plan 62 §7 Q3.4): an interleaved load or save on another clone never
+    /// sees or replaces them, and the context is removed on every exit.
     pub fn invoke_load_hooks(&self, section: &LuaSection) -> Result<LoadReport, LuaApiError> {
         let limits = self.limits();
+        let mut blocks: Vec<LuaBlock> = section.hooks.clone();
+        blocks.extend(section.raw.iter().cloned());
+        let tx = self.inner.begin_tx(TxKind::Load, blocks);
+        let tx_id = tx.id();
         let count = self.hook_count("load")?;
-        {
-            let mut blocks: Vec<LuaBlock> = section.hooks.clone();
-            blocks.extend(section.raw.iter().cloned());
-            let mut load = self
-                .inner
-                .load
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *load = Some(blocks);
-        }
         let mut hooks_called = 0usize;
         let mut failures: Vec<SaveHookFailure> = Vec::new();
         let mut missing_blocks: Vec<String> = Vec::new();
@@ -658,12 +758,14 @@ impl LuaSave {
             }
             let reader = Arc::new(ReaderHandle::new(block.data.clone(), limits.max_string_bytes));
             let object: ObjectRef = reader.clone();
-            self.inner.loading.store(true, Ordering::SeqCst);
             let call = self.host.call(
                 "gwe.save._invoke_load",
-                &[ScriptValue::Int(index as i64), ScriptValue::Object(object)],
+                &[
+                    ScriptValue::Int(index as i64),
+                    ScriptValue::Object(object),
+                    ScriptValue::Int(tx_id as i64),
+                ],
             );
-            self.inner.loading.store(false, Ordering::SeqCst);
             match call {
                 Ok(value) => {
                     let ok = value
@@ -715,12 +817,7 @@ impl LuaSave {
                 }
             }
         }
-        self.inner.loading.store(false, Ordering::SeqCst);
-        *self
-            .inner
-            .load
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        drop(tx);
         if let Some(error) = host_error {
             return Err(error);
         }
@@ -1190,7 +1287,7 @@ function save.slot()
 end
 
 function save.is_loading()
-    return native_is_loading()
+    return native_is_loading(save._active_tx)
 end
 
 function save.write(name, fn)
@@ -1200,10 +1297,11 @@ function save.write(name, fn)
     if type(fn) ~= "function" then
         error("gwe.save.write: expected a function, got " .. type(fn), 2)
     end
-    local bundle = native_new_writer()
+    local tx = save._active_tx
+    local bundle = native_new_writer(tx)
     local w = make_writer(bundle.handle)
     fn(w)
-    native_capture_raw(name, bundle.id)
+    native_capture_raw(name, bundle.id, tx)
     return true
 end
 
@@ -1211,7 +1309,7 @@ function save.read(name)
     if type(name) ~= "string" then
         error("gwe.save.read: name must be a string", 2)
     end
-    local data = native_read_raw(name)
+    local data = native_read_raw(name, save._active_tx)
     if data == nil then
         return nil
     end
@@ -1286,24 +1384,35 @@ function save._finish_reload(module, commit)
     return dropped
 end
 
-function save._invoke_save(index, raw)
+-- Transaction id of the hook currently running (nil outside a hook). Set for
+-- the duration of one hook invocation only, so two interleaved save/load
+-- transactions on the same VM never share their raw blocks (plan 62 §7 Q3.4).
+save._active_tx = save._active_tx or nil
+
+function save._invoke_save(index, raw, tx)
     local hook = save._save_hooks[index]
     if hook == nil then
         return { ok = false, err = "no on_save hook at index " .. tostring(index) }
     end
+    local previous_tx = save._active_tx
+    save._active_tx = tx
     local ok, err = pcall(hook.fn, make_writer(raw))
+    save._active_tx = previous_tx
     if ok then
         return { ok = true }
     end
     return { ok = false, err = tostring(err) }
 end
 
-function save._invoke_load(index, raw)
+function save._invoke_load(index, raw, tx)
     local hook = save._load_hooks[index]
     if hook == nil then
         return { ok = false, err = "no on_load hook at index " .. tostring(index) }
     end
+    local previous_tx = save._active_tx
+    save._active_tx = tx
     local ok, err = pcall(hook.fn, make_reader(raw))
+    save._active_tx = previous_tx
     if ok then
         return { ok = true }
     end
