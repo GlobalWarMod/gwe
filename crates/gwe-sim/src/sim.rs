@@ -197,6 +197,21 @@ fn speed_steps(speed: f32, step: f32) -> u32 {
         (speed / step).round().max(1.0) as u32
     }
 }
+/// Maximum plausible horizontal speed of one actor between two ticks (m/s).
+/// Above the `move_to` order cap ([`ORDER_MAX_SPEED`] = 20) so a real move is
+/// never mistaken for a teleport (plan 57 L2).
+const MAX_PLAUSIBLE_SPEED: f32 = 24.0;
+/// Below this requested speed the plausible-step clamp uses this floor (m/s),
+/// so a standing actor pushed by contacts still counts as real movement.
+const MIN_PLAUSIBLE_SPEED: f32 = 0.5;
+/// Slack (m) added to the plausible step of the trajectory clamp.
+const PATH_CORRECTION_SLACK: f32 = 0.02;
+/// Time constant (s) of the short actual-speed filter (plan 57 L2).
+const ACTUAL_SPEED_TAU: f32 = 0.08;
+/// Minimum horizontal displacement of one tick (m) that updates the facing.
+const MIN_FACING_STEP: f32 = 1.0e-4;
+/// Turn rate (rad/s) of the model facing toward the actual movement direction.
+const FACING_TURN_RATE: f32 = 8.0;
 /// Horizontal distance at which an agent stands on its destination point.
 const ARRIVE_RADIUS: f32 = 0.7;
 /// Consecutive blocked ticks after which the destination point is abandoned.
@@ -788,6 +803,216 @@ struct NavQuery {
     to: NodeId,
 }
 
+/// One completed-tick snapshot of a simulated agent (plan 57 T1).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AgentTickSnapshot {
+    /// Number of completed ticks when this state was committed
+    /// (`WorldSim::tick` after the tick).
+    pub tick: u64,
+    /// Capsule-centre position (m), same frame as `character_position`.
+    pub position: Vec3,
+    /// Cumulative horizontal path distance (m) used for the animation phase.
+    pub path: f32,
+    /// Model yaw (radians, model forward `+Z`) from the actual movement
+    /// direction; the previous value is kept while standing still.
+    pub yaw: f32,
+}
+
+/// Two consecutive completed snapshots plus the motion readouts of one agent
+/// (plan 57 L2/T1): render interpolation uses `prev..curr` with one `alpha`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AgentSnapshotPair {
+    /// Previous completed tick.
+    pub prev: AgentTickSnapshot,
+    /// Current (most recent) completed tick.
+    pub curr: AgentTickSnapshot,
+    /// Short-filtered actual horizontal speed (m/s): start/stop decisions.
+    pub actual_speed: f32,
+    /// Intended travel speed of the acceleration ramp (m/s, diagnostics).
+    pub intent_speed: f32,
+    /// Steering wanted to move on the last completed tick.
+    pub intent: bool,
+    /// Discontinuity epoch (bumped on teleport / recovery / respawn / load).
+    pub epoch: u32,
+    /// One-off trajectory corrections clamped since the world was built.
+    pub corrections: u32,
+}
+/// Committed horizontal motion of one agent (plan 57 L2/T1).
+/// `path` accumulates only the horizontal displacement the character actually
+/// achieved after the combat override and collisions: teleports, recovery
+/// snaps, loads and one-off corrections (teleport-like jumps, Fast step over a
+/// ledge) are excluded or clamped. `actual_speed` is the short-filtered
+/// achieved speed for start/stop; the requested ramp is kept separately in
+/// `intent_speed` and `AgentSim::cur_steps`.
+#[derive(Clone, Copy, Debug, Default)]
+struct MotionTrack {
+    /// Current completed snapshot.
+    curr: AgentTickSnapshot,
+    /// Previous completed snapshot (identical to `curr` after a break).
+    prev: AgentTickSnapshot,
+    actual_speed: f32,
+    intent_speed: f32,
+    intent: bool,
+    epoch: u32,
+    corrections: u32,
+    /// A discontinuity was requested before the next commit (recovery).
+    cut: bool,
+    /// At least one committed snapshot exists.
+    primed: bool,
+}
+
+impl MotionTrack {
+    /// First snapshot of a fresh agent at `position` (tick `tick`, path `0`).
+    fn spawn(position: Vec3, tick: u64, yaw: f32) -> Self {
+        let snapshot = AgentTickSnapshot {
+            tick,
+            position,
+            path: 0.0,
+            yaw,
+        };
+        Self {
+            curr: snapshot,
+            prev: snapshot,
+            actual_speed: 0.0,
+            intent_speed: 0.0,
+            intent: false,
+            epoch: 0,
+            corrections: 0,
+            cut: false,
+            primed: true,
+        }
+    }
+
+    /// Integrates one completed tick: horizontal displacement from the
+    /// previously committed ECS position `old` to the new committed `new`
+    /// (plan 57 L2).
+    fn commit(
+        &mut self,
+        old: Vec3,
+        new: Vec3,
+        completed_tick: u64,
+        dt: f32,
+        requested_speed: f32,
+        intent: bool,
+    ) {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 1.0 / 60.0 };
+        let dx = new.x - old.x;
+        let dz = new.z - old.z;
+        let dist = if dx.is_finite() && dz.is_finite() {
+            (dx * dx + dz * dz).sqrt()
+        } else {
+            0.0
+        };
+        let req = if requested_speed.is_finite() {
+            requested_speed.max(0.0)
+        } else {
+            0.0
+        };
+        self.intent = intent;
+        self.intent_speed = req;
+        let prev = self.curr;
+        let max_step = MAX_PLAUSIBLE_SPEED * dt;
+        let break_now = !self.primed
+            || self.cut
+            || dist > max_step
+            || !new.x.is_finite()
+            || !new.z.is_finite();
+        if break_now {
+            if self.primed {
+                self.epoch = self.epoch.wrapping_add(1);
+                self.corrections = self.corrections.saturating_add(1);
+            }
+            self.actual_speed = 0.0;
+            let snapshot = AgentTickSnapshot {
+                tick: completed_tick,
+                position: new,
+                path: self.curr.path,
+                yaw: self.curr.yaw,
+            };
+            self.curr = snapshot;
+            self.prev = snapshot;
+            self.cut = false;
+            self.primed = true;
+            return;
+        }
+        // Plausible step of this tick from the request (post combat override):
+        // anything above it is a one-off correction (Fast step over a ledge,
+        // contact push): its contribution is clamped instead of teleporting
+        // the animation phase.
+        let cap = (req.max(MIN_PLAUSIBLE_SPEED) * dt * 1.5 + PATH_CORRECTION_SLACK).min(max_step);
+        let (contribution, clipped) = if dist > cap { (cap, true) } else { (dist, false) };
+        if clipped {
+            self.corrections = self.corrections.saturating_add(1);
+        }
+        let mut yaw = self.curr.yaw;
+        if dist > MIN_FACING_STEP && dx.is_finite() && dz.is_finite() {
+            let target = dx.atan2(dz);
+            yaw = turn_towards(yaw, target, FACING_TURN_RATE * dt);
+        }
+        let path = self.curr.path + contribution;
+        let inst = contribution / dt;
+        let blend = 1.0 - (-dt / ACTUAL_SPEED_TAU).exp();
+        self.actual_speed += (inst - self.actual_speed) * blend;
+        self.curr = AgentTickSnapshot {
+            tick: completed_tick,
+            position: new,
+            path,
+            yaw,
+        };
+        self.prev = prev;
+        self.cut = false;
+    }
+
+    /// Marks a discontinuity (recovery teleport) for the next commit.
+    fn cut(&mut self) {
+        self.cut = true;
+    }
+
+    /// Re-seeds the history after a snapshot restore (F9): two identical
+    /// snapshots at the restored position, path and speed reset, epoch bumped.
+    fn restore(&mut self, position: Vec3, tick: u64, live: bool) {
+        if !live {
+            self.primed = false;
+            self.actual_speed = 0.0;
+            self.prev = self.curr;
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.actual_speed = 0.0;
+        self.intent_speed = 0.0;
+        self.intent = false;
+        self.cut = false;
+        let snapshot = AgentTickSnapshot {
+            tick,
+            position,
+            path: 0.0,
+            yaw: self.curr.yaw,
+        };
+        self.curr = snapshot;
+        self.prev = snapshot;
+        self.primed = true;
+    }
+}
+
+/// Shortest turn from `from` to `to` limited to `max_step` radians.
+fn turn_towards(from: f32, to: f32, max_step: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let mut delta = (to - from) % TAU;
+    if delta > PI {
+        delta -= TAU;
+    } else if delta < -PI {
+        delta += TAU;
+    }
+    if !delta.is_finite() || !max_step.is_finite() {
+        return from;
+    }
+    if delta.abs() <= max_step {
+        from + delta
+    } else {
+        from + delta.signum() * max_step
+    }
+}
+
 /// Per-agent simulation state that is not an ECS component.
 struct AgentSim {
     entity: Entity,
@@ -842,6 +1067,9 @@ struct AgentSim {
     /// Tick the agent was first observed dirty and waiting for GOAP planning
     /// (`u64::MAX` = not waiting).
     plan_wait_since: u64,
+    /// Committed horizontal motion and completed-tick snapshots (plan 57
+    /// L2/T1): actual path, filtered speed, facing, snapshot pair.
+    motion: MotionTrack,
 }
 /// Outcome of an external movement order (Lua command or ALife squad order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1456,6 +1684,8 @@ impl WorldSim {
                 0,
                 [pos.x, pos.y, pos.z],
             ));
+            let initial_yaw = ((i as f32) * 2.399_963) % std::f32::consts::TAU;
+            let motion = MotionTrack::spawn(*pos, 0, initial_yaw);
             agents.push(AgentSim {
                 entity,
                 character,
@@ -1482,6 +1712,7 @@ impl WorldSim {
                 removed: false,
                 nav_queued_tick: u64::MAX,
                 plan_wait_since: u64::MAX,
+                motion,
             });
         }
         build.spawned = agents.len();
@@ -1718,6 +1949,75 @@ impl WorldSim {
         Some(agent.cur_steps as f32 * speed_step(self.dt))
     }
 
+    /// Two consecutive completed-tick snapshots and the motion readouts of
+    /// agent `index` (plan 57 L2/T1): render interpolation uses `prev..curr`
+    /// with one `alpha`; `actual_speed` is the short-filtered achieved speed
+    /// for start/stop and `curr.path` the accumulated horizontal path for the
+    /// animation phase. `intent_speed`/`intent` stay separate from what the
+    /// body actually achieved.
+    pub fn agent_snapshot_pair(&self, index: usize) -> Option<AgentSnapshotPair> {
+        let agent = self.agents.get(index)?;
+        let m = &agent.motion;
+        Some(AgentSnapshotPair {
+            prev: m.prev,
+            curr: m.curr,
+            actual_speed: m.actual_speed,
+            intent_speed: agent.cur_steps as f32 * speed_step(self.dt),
+            intent: m.intent,
+            epoch: m.epoch,
+            corrections: m.corrections,
+        })
+    }
+
+    /// Cumulative horizontal path distance (m) actually achieved by agent
+    /// `index` (teleports, recovery snaps and loads excluded; plan 57 L2).
+    pub fn agent_path_distance(&self, index: usize) -> Option<f32> {
+        self.agents.get(index).map(|a| a.motion.curr.path)
+    }
+
+    /// Short-filtered actual horizontal speed (m/s) of agent `index`
+    /// (start/stop decisions; `0` while blocked or standing; plan 57 L2).
+    pub fn agent_actual_speed(&self, index: usize) -> Option<f32> {
+        self.agents.get(index).map(|a| a.motion.actual_speed)
+    }
+
+    /// Whether the steering of agent `index` wanted to move on the last
+    /// completed tick (intent, separate from the achieved speed).
+    pub fn agent_move_intent(&self, index: usize) -> Option<bool> {
+        self.agents.get(index).map(|a| a.motion.intent)
+    }
+
+    /// Motion discontinuity epoch of agent `index` (bumped on teleport,
+    /// recovery snap, respawn and snapshot restore).
+    pub fn agent_motion_epoch(&self, index: usize) -> Option<u32> {
+        self.agents.get(index).map(|a| a.motion.epoch)
+    }
+
+    /// Current model yaw (radians, model forward `+Z`) of agent `index` from
+    /// its actual movement direction.
+    pub fn agent_yaw(&self, index: usize) -> Option<f32> {
+        self.agents.get(index).map(|a| a.motion.curr.yaw)
+    }
+
+    /// Re-seeds the motion snapshots after a snapshot restore (plan 57 T1):
+    /// two identical snapshots at the restored position, path and speed reset,
+    /// epoch bumped so the presentation snaps its interpolation history.
+    pub(crate) fn reset_motion_tracking(&mut self) {
+        let tick = self.tick;
+        for i in 0..self.agents.len() {
+            let entity = self.agents[i].entity;
+            let removed = self.agents[i].removed;
+            let pos = self
+                .world
+                .get::<Position>(entity)
+                .map(|p| Vec3::new(p.0.x, p.0.y, p.0.z));
+            match (removed, pos) {
+                (false, Some(p)) => self.agents[i].motion.restore(p, tick, true),
+                _ => self.agents[i].motion.restore(Vec3::ZERO, tick, false),
+            }
+        }
+    }
+
     /// Stalker movement speeds (`m_stalker.ltx`) used by this sim.
     pub fn movement_speeds(&self) -> MovementSpeeds {
         self.speeds
@@ -1864,6 +2164,10 @@ impl WorldSim {
         agent.steer_target = agent.point;
         agent.heading = Vec3::ZERO;
         agent.cur_steps = 0;
+        agent.motion.primed = false;
+        agent.motion.actual_speed = 0.0;
+        agent.motion.intent = false;
+        agent.motion.epoch = agent.motion.epoch.wrapping_add(1);
         agent.combat.alive = false;
         agent.combat.target = None;
         if let Some(brain) = self.brains.brain_mut(index) {
@@ -1946,6 +2250,11 @@ impl WorldSim {
         agent.squad = None;
         agent.speed = travel_speed;
         agent.cur_steps = 0;
+        let yaw = agent.motion.curr.yaw;
+        let epoch = agent.motion.epoch.wrapping_add(1);
+        agent.motion = MotionTrack::spawn(spawn_pos, self.tick, yaw);
+        agent.motion.epoch = epoch;
+        agent.motion.intent_speed = travel_speed;
         agent.combat = combat::AgentCombat::new(index);
         agent.generation = agent.generation.wrapping_add(1).max(1);
         agent.removed = false;
@@ -2601,6 +2910,7 @@ impl WorldSim {
                         cur
                     };
                     ag.cur_steps = next;
+                    ag.motion.intent = wants_move;
                     let velocity = if wants_move && next > 0 {
                         let speed = next as f32 * step;
                         Vec3::new(dir.0 * speed, 0.0, dir.1 * speed)
@@ -2675,6 +2985,7 @@ impl WorldSim {
                 cur
             };
             self.agents[i].cur_steps = next;
+            self.agents[i].motion.intent = wants_move;
             let mut velocity = if wants_move && next > 0 {
                 let speed = next as f32 * step;
                 Vec3::new(dir.0 * speed, 0.0, dir.1 * speed)
@@ -2751,6 +3062,7 @@ impl WorldSim {
 
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
     fn commit(&mut self, outcomes: &[CharacterMoveOutcome], counters: &mut TickCounters) {
+        let completed_tick = self.tick + 1;
         let n = self.agents.len().min(outcomes.len());
         let stuck_limit = if self.nav.is_some() {
             NAV_STUCK_TICKS
@@ -2764,6 +3076,11 @@ impl WorldSim {
                 // move outcome is expected and is not a simulation error.
                 if !self.agents[i].removed {
                     counters.move_errors += 1;
+                    // Keep the completed-tick snapshot moving without a
+                    // displacement: the failed tick added no path (plan 57 T1).
+                    let m = &mut self.agents[i].motion;
+                    m.prev = m.curr;
+                    m.curr.tick = completed_tick;
                 }
                 continue;
             }
@@ -2787,6 +3104,27 @@ impl WorldSim {
                     self.pos_buf[i] = cv(pos);
                     self.pos_valid[i] = 1;
                 }
+                // Plan 57 L2: the achieved horizontal displacement of this tick
+                // (after the combat override and collisions) drives the
+                // animation path and start/stop speed.
+                let requested_speed = self
+                    .requests
+                    .get(i)
+                    .map(|r| {
+                        let v = r.desired_velocity;
+                        (v.x * v.x + v.z * v.z).sqrt()
+                    })
+                    .filter(|s| s.is_finite())
+                    .unwrap_or(0.0);
+                let intent = self.agents[i].motion.intent;
+                self.agents[i].motion.commit(
+                    Vec3::new(old.x, old.y, old.z),
+                    pos,
+                    completed_tick,
+                    self.dt,
+                    requested_speed,
+                    intent,
+                );
             }
             if let Some(mut velocity) = self.world.get_mut::<Velocity>(entity) {
                 velocity.0 = cv(out.velocity);
@@ -3070,6 +3408,9 @@ impl WorldSim {
         };
         if teleported {
             out.translation = Vec3::ZERO;
+            // Recovery teleport: exclude the jump from the animation path and
+            // release the stale snapshot history (plan 57 L2).
+            self.agents[index].motion.cut();
         }
         out.grounded = true;
         out.sliding_down_slope = false;
@@ -7172,5 +7513,442 @@ return mod
         );
         assert!(t0.max_penetration > 0.0);
         eprintln!("fake_start stress: T0={t0:?}");
+    }
+
+    // ---- plan 57 L2: actual movement path and speed ----------------------
+
+    const SIM_DT: f32 = 1.0 / 60.0;
+
+    /// Runs `ticks` steps of `MotionTrack` moving along `step` per tick at
+    /// `requested` m/s (synthetic replacement of the physics outcome).
+    fn run_track(
+        track: &mut MotionTrack,
+        start: Vec3,
+        step: Vec3,
+        ticks: u32,
+        requested: f32,
+    ) -> Vec3 {
+        let mut pos = start;
+        let base_tick = track.curr.tick;
+        for k in 1..=ticks as u64 {
+            let next = pos + step;
+            track.commit(pos, next, base_tick + k, SIM_DT, requested, requested > 0.0);
+            pos = next;
+        }
+        pos
+    }
+
+    #[test]
+    fn motion_track_straight_line_accumulates_path_and_actual_speed() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        let step = Vec3::new(3.0 * SIM_DT, 0.0, 0.0);
+        run_track(&mut track, Vec3::ZERO, step, 120, 3.0);
+        assert!(
+            (track.curr.path - 120.0 * step.x).abs() < 1.0e-3,
+            "path {} vs {}",
+            track.curr.path,
+            120.0 * step.x
+        );
+        assert!(
+            (track.actual_speed - 3.0).abs() < 0.05,
+            "actual speed {}",
+            track.actual_speed
+        );
+        assert_eq!(track.epoch, 0, "no discontinuity on a clear run");
+        assert_eq!(track.corrections, 0, "no corrections on a clear run");
+        assert_eq!(track.curr.tick, 120);
+        assert_eq!(track.prev.tick, 119);
+        assert!(
+            (track.curr.position.x - track.prev.position.x - step.x).abs() < 1.0e-5,
+            "snapshot pair shifts by one tick"
+        );
+        // +X movement turns the +Z model forward toward atan2(1, 0) = pi/2.
+        assert!(
+            (track.curr.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.05,
+            "yaw {}",
+            track.curr.yaw
+        );
+        // The same tick sequence produces bit-identical snapshots.
+        let mut twin = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        run_track(&mut twin, Vec3::ZERO, step, 120, 3.0);
+        assert_eq!(track.curr.position.x.to_bits(), twin.curr.position.x.to_bits());
+        assert_eq!(track.curr.path.to_bits(), twin.curr.path.to_bits());
+        assert_eq!(track.actual_speed.to_bits(), twin.actual_speed.to_bits());
+    }
+
+    #[test]
+    fn motion_track_wall_stop_decays_speed_and_adds_no_path() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        let step = Vec3::new(3.0 * SIM_DT, 0.0, 0.0);
+        let wall = run_track(&mut track, Vec3::ZERO, step, 30, 3.0);
+        assert!(track.actual_speed > 2.5, "approach speed {}", track.actual_speed);
+        let path_before = track.curr.path;
+        // Pushing into the wall: request still 3 m/s, actual displacement 0.
+        let after = run_track(&mut track, wall, Vec3::ZERO, 60, 3.0);
+        assert_eq!(after, wall);
+        assert!(
+            track.curr.path == path_before,
+            "blocked ticks must add no path: {} vs {path_before}",
+            track.curr.path
+        );
+        assert!(
+            track.actual_speed < 0.01,
+            "tempo speed against a wall must decay to ~0, got {}",
+            track.actual_speed
+        );
+        assert_eq!(track.epoch, 0, "a wall is not a teleport");
+        assert_eq!(
+            track.curr.position, track.prev.position,
+            "blocked snapshot pair stays at the same position"
+        );
+    }
+
+    #[test]
+    fn motion_track_wall_slide_counts_only_actual_slide() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        // Intended diagonal request of 3 m/s; physics only achieves the slide
+        // component along +Z at 2.4 m/s.
+        let step = Vec3::new(0.0, 0.0, 2.4 * SIM_DT);
+        run_track(&mut track, Vec3::ZERO, step, 30, 3.0);
+        assert!(
+            (track.curr.path - 30.0 * step.z).abs() < 1.0e-3,
+            "slide path {} vs {}",
+            track.curr.path,
+            30.0 * step.z
+        );
+        assert!(
+            (track.actual_speed - 2.4).abs() < 0.05,
+            "slide speed {}",
+            track.actual_speed
+        );
+        assert!(
+            track.curr.yaw.abs() < 0.05,
+            "facing follows the actual slide (+Z): {}",
+            track.curr.yaw
+        );
+    }
+
+    #[test]
+    fn motion_track_exit_wall_resumes_phase_and_speed() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        run_track(&mut track, Vec3::ZERO, Vec3::ZERO, 60, 3.0);
+        assert!(track.actual_speed < 0.01, "starts blocked: {}", track.actual_speed);
+        let start = track.curr.position;
+        let path_before = track.curr.path;
+        let step = Vec3::new(3.0 * SIM_DT, 0.0, 0.0);
+        run_track(&mut track, start, step, 30, 3.0);
+        assert!(
+            track.actual_speed > 2.5,
+            "speed recovers after leaving the wall: {}",
+            track.actual_speed
+        );
+        assert!(
+            track.curr.path - path_before > 1.4,
+            "path recovers after leaving the wall: {}",
+            track.curr.path - path_before
+        );
+    }
+
+    #[test]
+    fn motion_track_stairs_count_horizontal_path_only() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        // Each stair tick rises 0.30 m and advances 5 cm horizontally
+        // (3-4-5 triangle: dx 0.03, dz 0.04, dy 0.30).
+        let step = Vec3::new(0.03, 0.30, 0.04);
+        run_track(&mut track, Vec3::ZERO, step, 60, 3.0);
+        assert!(
+            (track.curr.path - 60.0 * 0.05).abs() < 1.0e-3,
+            "stairs path must be horizontal: {} vs 3.0",
+            track.curr.path
+        );
+        assert!(
+            (track.actual_speed - 3.0).abs() < 0.05,
+            "stairs speed {}",
+            track.actual_speed
+        );
+        assert_eq!(track.epoch, 0, "climbing stairs is not a teleport");
+        let expected_yaw = 0.03_f32.atan2(0.04);
+        assert!(
+            (track.curr.yaw - expected_yaw).abs() < 0.05,
+            "stairs yaw {} vs {expected_yaw}",
+            track.curr.yaw
+        );
+        assert!(
+            track.curr.position.y - track.prev.position.y > 0.29,
+            "vertical movement stays in the snapshot position"
+        );
+    }
+
+    #[test]
+    fn motion_track_teleport_and_recovery_are_excluded_and_bump_epoch() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        let step = Vec3::new(3.0 * SIM_DT, 0.0, 0.0);
+        let pos = run_track(&mut track, Vec3::ZERO, step, 30, 3.0);
+        let path_before = track.curr.path;
+        // Teleport 5 m in one tick: no path, speed reset, snapshots identical.
+        let teleport = pos + Vec3::new(5.0, 0.0, 0.0);
+        track.commit(pos, teleport, 31, SIM_DT, 3.0, true);
+        assert_eq!(track.curr.path, path_before, "teleport must add no path");
+        assert_eq!(track.epoch, 1, "teleport bumps the epoch");
+        assert_eq!(track.actual_speed, 0.0, "teleport resets the actual speed");
+        assert_eq!(track.prev, track.curr, "two identical snapshots on a break");
+        assert_eq!(track.curr.position, teleport);
+        // Recovery marker (place_grounded teleported): same treatment.
+        track.cut();
+        track.commit(teleport, teleport + step, 32, SIM_DT, 3.0, true);
+        assert_eq!(track.curr.path, path_before, "cut adds no path");
+        assert_eq!(track.epoch, 2, "cut bumps the epoch");
+        assert_eq!(track.prev, track.curr);
+        // A one-off correction (Fast step over a ledge: 0.2 m in one tick with
+        // a 3 m/s request) is clamped, not treated as a teleport.
+        let before = track.curr;
+        let jump = before.position + Vec3::new(0.2, 0.0, 0.0);
+        let corrections = track.corrections;
+        track.commit(before.position, jump, 33, SIM_DT, 3.0, true);
+        let cap = (3.0_f32 * SIM_DT * 1.5 + PATH_CORRECTION_SLACK)
+            .min(MAX_PLAUSIBLE_SPEED * SIM_DT);
+        assert!(
+            (track.curr.path - before.path - cap).abs() < 1.0e-5,
+            "correction contribution clamped to {cap}, got {}",
+            track.curr.path - before.path
+        );
+        assert_eq!(track.epoch, 2, "a clamped correction keeps the epoch");
+        assert_eq!(track.corrections, corrections + 1);
+        assert_ne!(track.prev.position, track.curr.position, "correction keeps the pair");
+    }
+
+    #[test]
+    fn motion_track_restore_reseeds_history_and_bumps_epoch() {
+        let mut track = MotionTrack::spawn(Vec3::ZERO, 0, 0.0);
+        let step = Vec3::new(3.0 * SIM_DT, 0.0, 0.0);
+        run_track(&mut track, Vec3::ZERO, step, 20, 3.0);
+        let restored = Vec3::new(7.0, 1.0, -3.0);
+        track.restore(restored, 500, true);
+        assert_eq!(track.epoch, 1, "restore bumps the epoch");
+        assert_eq!(track.curr.path, 0.0, "restore resets the path");
+        assert_eq!(track.actual_speed, 0.0, "restore resets the speed");
+        assert_eq!(track.prev, track.curr, "restored pair is identical");
+        assert_eq!(track.curr.position, restored);
+        assert_eq!(track.curr.tick, 500);
+    }
+
+    /// Test-only motion helper (does not run the GOAP/nav phases): moves every
+    /// agent with the same desired velocity through physics + commit.
+    fn drive_agents(sim: &mut WorldSim, velocity: Vec3, ticks: u32) {
+        let mut counters = TickCounters::default();
+        for _ in 0..ticks {
+            for i in 0..sim.agents.len() {
+                if let Some(brain) = sim.brains.brain_mut(i) {
+                    brain.dirty = true;
+                }
+            }
+            sim.requests = sim
+                .agents
+                .iter()
+                .map(|a| CharacterMoveRequest::new(a.character, velocity))
+                .collect();
+            let mut outcomes = sim
+                .physics
+                .move_characters_batch(&sim.requests, sim.dt)
+                .expect("character batch");
+            sim.physics.step(sim.dt);
+            sim.resnap_grounded(&mut outcomes, &mut counters);
+            sim.commit(&outcomes, &mut counters);
+            sim.tick += 1;
+            for i in 0..sim.agents.len() {
+                sim.agents[i].motion.intent = velocity.x != 0.0 || velocity.z != 0.0;
+            }
+        }
+    }
+
+    #[test]
+    fn real_sim_motion_tracker_matches_committed_displacement() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(1, 4);
+        config.no_nav = true;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let mut accumulated = 0.0f32;
+        let mut last = sim.character_position(0).expect("character");
+        let mut last_epoch = sim.agent_motion_epoch(0).unwrap_or(0);
+        let mut moved_ticks = 0u32;
+        for _ in 0..180 {
+            sim.tick();
+            let p = sim.character_position(0).expect("character");
+            let epoch = sim.agent_motion_epoch(0).ok_or("agent").unwrap_or(0);
+            if epoch == last_epoch {
+                let dx = p.x - last.x;
+                let dz = p.z - last.z;
+                let d = (dx * dx + dz * dz).sqrt();
+                if d <= MAX_PLAUSIBLE_SPEED * sim.dt {
+                    accumulated += d;
+                }
+                if d > 1.0e-3 {
+                    moved_ticks += 1;
+                }
+            }
+            last = p;
+            last_epoch = epoch;
+        }
+        assert!(moved_ticks > 20, "the agent must walk on the level: {moved_ticks}");
+        let reported = sim.agent_path_distance(0).expect("path");
+        assert!(
+            (reported - accumulated).abs() < 2.0e-2,
+            "tracked path {reported} vs committed displacement {accumulated}"
+        );
+        let actual = sim.agent_actual_speed(0).expect("actual speed");
+        assert!(actual.is_finite() && actual >= 0.0, "actual speed {actual}");
+        let pair = sim.agent_snapshot_pair(0).expect("snapshot pair");
+        assert_eq!(pair.curr.tick, sim.tick, "snapshot carries the completed tick");
+        assert!(pair.curr.path >= pair.prev.path, "path is monotonic");
+        assert_eq!(pair.curr.position.x, last.x, "snapshot is the committed position");
+    }
+
+    #[test]
+    fn real_sim_wall_stop_slide_and_exit_follow_actual_displacement() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(1, 4);
+        config.no_nav = true;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let spawn = sim.character_position(0).expect("character");
+        // Pick a horizontal direction with clear space for the approach and a
+        // wall placed 0.75 m ahead of the capsule centre.
+        let dirs = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ];
+        let clear = |sim: &WorldSim, dir: Vec3| {
+            let hit = sim.physics.cast_ray_world(spawn, dir, 1.4);
+            !hit.hit
+        };
+        let Some(dir) = dirs.iter().copied().find(|&d| clear(&sim, d)) else {
+            eprintln!("skip: no clear direction around the spawn for the wall test");
+            return;
+        };
+        let wall = if dir.x != 0.0 {
+            ColliderShape::cuboid(0.2, 1.2, 1.0)
+        } else {
+            ColliderShape::cuboid(1.0, 1.2, 0.2)
+        };
+        let wall_pos = spawn + dir * 0.75;
+        sim.physics
+            .add_body(&BodyDesc::static_body(wall).at(wall_pos))
+            .expect("add wall body");
+        sim.physics.step(sim.dt);
+        let start = sim.character_position(0).expect("character");
+        let path0 = sim.agent_path_distance(0).expect("path");
+        // 1) Push into the wall for 90 ticks at ~3 m/s (intent still 3 m/s).
+        drive_agents(&mut sim, dir * 3.0, 90);
+        let blocked = sim.character_position(0).expect("character");
+        let path_blocked = sim.agent_path_distance(0).expect("path");
+        let actual_blocked = sim.agent_actual_speed(0).expect("actual speed");
+        let travelled = path_blocked - path0;
+        assert!(
+            travelled < 0.75,
+            "blocked by the wall: path travelled {travelled} m (start {start:?} blocked {blocked:?})"
+        );
+        assert!(
+            actual_blocked < 0.1,
+            "actual speed against the wall must be ~0, got {actual_blocked}"
+        );
+        assert!(
+            sim.agent_move_intent(0) == Some(true),
+            "intent stays separate from the achieved speed"
+        );
+        // 2) Slide along the wall (perpendicular to the blocked direction).
+        let perp = Vec3::new(dir.z, 0.0, -dir.x);
+        let along = if !sim.physics.cast_ray_world(blocked, perp, 2.5).hit {
+            perp
+        } else if !sim.physics.cast_ray_world(blocked, -perp, 2.5).hit {
+            -perp
+        } else {
+            eprintln!("skip slide: no clear perpendicular direction");
+            return;
+        };
+        drive_agents(&mut sim, along * 3.0, 60);
+        let path_slide = sim.agent_path_distance(0).expect("path");
+        let slide = path_slide - path_blocked;
+        let actual_slide = sim.agent_actual_speed(0).expect("actual speed");
+        assert!(
+            slide > 0.5,
+            "sliding along the wall must advance the path: {slide} m"
+        );
+        assert!(
+            actual_slide > 0.5,
+            "actual slide speed must be non-zero: {actual_slide}"
+        );
+        // 3) Step away from the wall: movement resumes at full speed.
+        let path_exit = sim.agent_path_distance(0).expect("path");
+        drive_agents(&mut sim, -dir * 3.0, 30);
+        let exit = sim.agent_path_distance(0).expect("path") - path_exit;
+        let actual_exit = sim.agent_actual_speed(0).expect("actual speed");
+        assert!(exit > 0.3, "leaving the wall resumes the path: {exit} m");
+        assert!(
+            actual_exit > 1.0,
+            "leaving the wall resumes the actual speed: {actual_exit}"
+        );
+        assert_eq!(sim.agent_motion_epoch(0), Some(0), "no teleport on the wall run");
+    }
+
+    #[test]
+    fn real_sim_combat_panic_override_moves_without_ramp() {
+        if !level_available() {
+            return;
+        }
+        let mut config = combat_config(2, 4);
+        config.combat = true;
+        config.no_nav = true;
+        let mut sim = WorldSim::new(&config).expect("combat world sim must build");
+        // Force the panic reaction of agent 0 (flee from agent 1): the combat
+        // override writes a 3.5 m/s request while the acceleration ramp
+        // (`cur_steps`) stays at zero (no route).
+        let mut max_actual = 0.0f32;
+        let mut max_path = 0.0f32;
+        for _ in 0..4 {
+            let until = sim.tick + 600;
+            for i in 0..2 {
+                sim.agents[i].combat.alive = true;
+                if let Some(mut ag) = sim.world.get_mut::<Agent>(sim.agents[i].entity) {
+                    ag.hp = 100.0;
+                }
+            }
+            sim.agents[0].combat.panic = true;
+            sim.agents[0].combat.panic_until_tick = until;
+            sim.agents[0].combat.last_attacker = Some(1);
+            sim.agents[0].combat.retreating = false;
+            sim.agents[0].combat.target = None;
+            // No route and no ramp: the brain is dirty, the walk flag is off
+            // and only the combat override produces velocity this tick.
+            sim.agents[0].moving = false;
+            sim.agents[0].heading = Vec3::ZERO;
+            sim.agents[0].cur_steps = 0;
+            if let Some(brain) = sim.brains.brain_mut(0) {
+                brain.dirty = true;
+            }
+            sim.tick();
+            let actual = sim.agent_actual_speed(0).unwrap_or(0.0);
+            let path = sim.agent_path_distance(0).unwrap_or(0.0);
+            max_actual = max_actual.max(actual);
+            max_path = max_path.max(path);
+            assert_eq!(
+                sim.agent_travel_speed(0),
+                Some(0.0),
+                "panic walks without the acceleration ramp (intent speed 0)"
+            );
+            assert_eq!(sim.agent_move_intent(0), Some(false));
+        }
+        assert!(
+            max_actual > 1.0,
+            "the panic override must show up as actual speed, got {max_actual}"
+        );
+        assert!(
+            max_path > 0.1,
+            "the panic override must advance the path, got {max_path}"
+        );
     }
 }

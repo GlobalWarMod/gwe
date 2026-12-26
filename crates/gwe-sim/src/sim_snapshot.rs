@@ -1690,6 +1690,10 @@ impl WorldSim {
 
         // ---- apply: tick, counters, nav policy --------------------------------
         self.tick = sim.tick;
+        // Plan 57 T1/L2: the restored positions are a fresh motion baseline;
+        // the epoch bump makes the presentation snap its interpolation pair
+        // instead of interpolating across the load (F9).
+        self.reset_motion_tracking();
         self.measured_ticks = measured_ticks;
         self.counters = counters;
         self.times = times;

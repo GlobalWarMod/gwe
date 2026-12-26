@@ -5135,6 +5135,7 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
+                                rt.alpha(),
                                 Some(&rt.sim),
                                 &remote_actors,
                                 cull,
@@ -5158,6 +5159,7 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
+                                1.0,
                                 None,
                                 &remote_actors,
                                 cull,
