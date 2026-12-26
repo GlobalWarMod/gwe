@@ -286,14 +286,24 @@ const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
 /// Index of the Primary view in `Renderer::views` (its Composite pass
 /// samples the colour targets of the secondary views).
 const PRIMARY_VIEW_INDEX: usize = 0;
+/// Minimum interval between periodic pipeline cache snapshots (`frame` only
+/// copies the blob; the file write runs on the background writer thread).
+const PIPELINE_CACHE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Uploads one [`WorldTexture`] (RGBA8 or block-compressed, with its whole
 /// mip chain) to the device in its native format — no CPU decode/copy.
+///
+/// Block-compressed formats are gated by the device capabilities: an adapter
+/// without BC texture support (`Capabilities::bc_textures == false`) gets a
+/// named [`RhiError::Unsupported`] error before any GPU resource is created.
 pub(crate) fn upload_world_texture(
     device: &dyn Device,
     label: &str,
     t: &WorldTexture,
 ) -> Result<TextureResource, RhiError> {
+    device
+        .capabilities()
+        .check_texture_format(label, t.format.rhi_format())?;
     let mips_count = t.mips.max(1);
     let desc = TextureDesc {
         label: label.to_string(),
@@ -1216,8 +1226,16 @@ pub struct Renderer {
     sky_cube_bound: bool,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
-    /// Last time the Vulkan `PipelineCache` blob was persisted to disk.
+    /// Last time a pipeline cache snapshot was taken (`pipeline_cache.bin`
+    /// is written asynchronously by `pipeline_cache_writer`).
     last_pipeline_cache_save: std::time::Instant,
+    /// Background writer of `pipeline_cache.bin`; `None` when the PSO cache
+    /// is disabled (`--shader-cache off` / `--pipeline-cache off`), no cache
+    /// directory is known or the adapter has no backend pipeline cache.
+    pipeline_cache_writer: Option<crate::shader_cache::PipelineCacheWriter>,
+    /// Content hash of the last snapshot handed to the writer: an unchanged
+    /// blob is not queued/written again.
+    last_pipeline_cache_hash: Option<u64>,
 
     // --- clouds (wave 21, `clouds.rs`) --------------------------------------
     /// Cloud noise tile + per-view `CloudUniform` buffers.
@@ -1579,16 +1597,28 @@ impl Renderer {
     /// object uniform buffers.
     pub fn new(device: Arc<dyn Device>, config: RendererConfig) -> Result<Self, RhiError> {
         crate::shader_cache::reset_stats();
-        // Feed the persisted Vulkan pipeline cache (if any) before any
-        // pipeline is created so the driver can reuse compiled PSOs.
-        let pipeline_cache_blob =
-            crate::shader_files::pipeline_cache_path().and_then(|p| std::fs::read(p).ok());
-        if device.set_pipeline_cache(pipeline_cache_blob.as_deref()) {
-            log::debug!(
-                "renderer: pipeline cache installed ({} bytes)",
-                pipeline_cache_blob.as_ref().map(|b| b.len()).unwrap_or(0)
-            );
-        }
+        // Backend pipeline cache: feed the persisted blob (if any) before any
+        // pipeline is created so the driver can reuse compiled PSOs. The PSO
+        // cache is gated by the shader cache options: `--shader-cache off`
+        // (or an explicit `--pipeline-cache off`) means no read, no backend
+        // cache creation and no write.
+        let pipeline_cache_writer = if crate::shader_files::pipeline_cache_enabled() {
+            let path = crate::shader_files::pipeline_cache_path();
+            let blob = path.as_ref().and_then(|p| std::fs::read(p).ok());
+            if device.set_pipeline_cache(blob.as_deref()) {
+                log::debug!(
+                    "renderer: pipeline cache installed ({} bytes)",
+                    blob.as_ref().map(|b| b.len()).unwrap_or(0)
+                );
+                path.map(crate::shader_cache::PipelineCacheWriter::new)
+            } else {
+                log::debug!("renderer: adapter has no backend pipeline cache");
+                None
+            }
+        } else {
+            log::info!("renderer: pipeline cache disabled by shader cache options (no read, no write)");
+            None
+        };
         let primary_size = (config.width.max(1), config.height.max(1));
         let hdr = config.hdr;
         let scene_color_format = if hdr {
@@ -3991,6 +4021,8 @@ impl Renderer {
         sky_cube_bound: false,
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
+        pipeline_cache_writer,
+        last_pipeline_cache_hash: None,
         clouds_gpu: CloudsGpu {
             noise: clouds_noise,
             uniforms: clouds_uniforms,
@@ -4050,9 +4082,10 @@ impl Renderer {
         };
         me.rebuild_gpu_slots();
         me.last_pipeline_cache_save = std::time::Instant::now();
-        me.persist_pipeline_cache();
-        let blob = me.device.pipeline_cache_data().map(|b| b.len()).unwrap_or(0);
-        log::info!("renderer: {}", crate::shader_cache::stats_line(blob));
+        // One extraction of the backend pipeline cache blob serves both the
+        // asynchronous write and the startup log size.
+        let blob_len = me.submit_pipeline_cache_snapshot();
+        log::info!("renderer: {}", crate::shader_cache::stats_line(blob_len));
         Ok(me)
     }
 
@@ -7279,34 +7312,50 @@ impl Renderer {
         Ok(())
     }
 
-    /// Persists the Vulkan `PipelineCache` blob into the shader cache
-    /// directory (atomic replace through a `.tmp` file).
-    fn persist_pipeline_cache(&self) {
-        let Some(path) = crate::shader_files::pipeline_cache_path() else {
-            return;
+    /// Extracts the backend pipeline cache blob once and hands it to the
+    /// background writer (`pipeline_cache.bin` is written off the frame
+    /// thread). Deduplicated by content hash: an unchanged blob is not
+    /// queued again. Returns the blob size for the startup log; never
+    /// performs file I/O on the caller's thread.
+    fn submit_pipeline_cache_snapshot(&mut self) -> usize {
+        let Some(writer) = self.pipeline_cache_writer.as_mut() else {
+            return 0;
         };
         let Some(blob) = self.device.pipeline_cache_data() else {
-            return;
+            return 0;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let len = blob.len();
+        let hash = crate::shader_cache::blob_hash(&blob);
+        if self.last_pipeline_cache_hash == Some(hash) {
+            return len;
         }
-        let tmp = path.with_extension("bin.tmp");
-        if std::fs::write(&tmp, &blob).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::write(&path, &blob);
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+        self.last_pipeline_cache_hash = Some(hash);
+        writer.submit(blob);
+        len
     }
 
-    /// Flushes the pipeline cache blob at most every 30 seconds.
+    /// Takes a pipeline cache snapshot at most every
+    /// [`PIPELINE_CACHE_SAVE_INTERVAL`]; the file write itself runs on the
+    /// background writer thread, so the frame only copies the blob.
     fn maybe_persist_pipeline_cache(&mut self) {
-        if self.last_pipeline_cache_save.elapsed() < std::time::Duration::from_secs(30) {
+        if self.pipeline_cache_writer.is_none() {
             return;
         }
-        self.last_pipeline_cache_save = std::time::Instant::now();
-        self.persist_pipeline_cache();
+        self.maybe_persist_pipeline_cache_at(std::time::Instant::now());
+    }
+
+    /// Testable variant of [`Self::maybe_persist_pipeline_cache`] with an
+    /// explicit clock reading.
+    fn maybe_persist_pipeline_cache_at(&mut self, now: std::time::Instant) {
+        if !crate::shader_cache::pipeline_cache_save_due(
+            self.last_pipeline_cache_save,
+            now,
+            PIPELINE_CACHE_SAVE_INTERVAL,
+        ) {
+            return;
+        }
+        self.last_pipeline_cache_save = now;
+        let _ = self.submit_pipeline_cache_snapshot();
     }
 
     /// Rebuilds the GPU timestamp slot table for the current settings
@@ -9960,7 +10009,15 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
-        self.persist_pipeline_cache();
+        // Queue the final snapshot (off-thread write) and wait for it with a
+        // bounded timeout; the previous `pipeline_cache.bin` stays intact
+        // when the write fails.
+        if self.pipeline_cache_writer.is_some() {
+            let _ = self.submit_pipeline_cache_snapshot();
+            if let Some(writer) = self.pipeline_cache_writer.as_mut() {
+                writer.shutdown(crate::shader_cache::PIPELINE_CACHE_SHUTDOWN_WAIT);
+            }
+        }
     }
 }
 
@@ -11215,6 +11272,7 @@ pub(crate) mod tests {
         let opts = crate::shader_files::ShaderFileOptions {
             dir: None,
             cache: true,
+            pipeline_cache: None,
             cache_clear: false,
             sync: true,
             force_sync: false,
@@ -11283,6 +11341,326 @@ pub(crate) mod tests {
         );
         drop(warm);
 
+        crate::shader_files::init_shader_files(
+            None,
+            &crate::shader_files::ShaderFileOptions::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "gwe-render-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Stub RHI device for capability tests: counts texture creations and
+    /// returns a dummy texture without touching a GPU.
+    struct StubGpu;
+
+    struct StubDevice {
+        caps: gwe_rhi::Capabilities,
+        texture_creations: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubDevice {
+        fn new(bc_textures: bool) -> Self {
+            Self {
+                caps: gwe_rhi::Capabilities {
+                    bc_textures,
+                    ..Default::default()
+                },
+                texture_creations: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn texture_creations(&self) -> usize {
+            self.texture_creations.load(Ordering::SeqCst)
+        }
+
+        fn dummy_texture(&self, desc: &TextureDesc) -> TextureResource {
+            self.texture_creations.fetch_add(1, Ordering::SeqCst);
+            TextureResource::new(
+                gwe_rhi::Texture::new(StubGpu),
+                TextureView::new(StubGpu),
+                desc.width,
+                desc.height,
+                desc.format,
+            )
+        }
+    }
+
+    impl Device for StubDevice {
+        fn adapter_info(&self) -> gwe_rhi::AdapterInfo {
+            gwe_rhi::AdapterInfo::default()
+        }
+
+        fn capabilities(&self) -> gwe_rhi::Capabilities {
+            self.caps.clone()
+        }
+
+        fn create_buffer(&self, _desc: &BufferDesc) -> Result<Buffer, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn write_buffer(&self, _buffer: &Buffer, _offset: u64, _data: &[u8]) {}
+
+        fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
+            Ok(self.dummy_texture(desc))
+        }
+
+        fn create_texture_with_data(
+            &self,
+            desc: &TextureDesc,
+            _data: &[u8],
+        ) -> Result<TextureResource, RhiError> {
+            Ok(self.dummy_texture(desc))
+        }
+
+        fn create_texture_with_mips(
+            &self,
+            desc: &TextureDesc,
+            _mips: &[TextureMipData<'_>],
+        ) -> Result<TextureResource, RhiError> {
+            Ok(self.dummy_texture(desc))
+        }
+
+        fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Sampler, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn create_shader(&self, _desc: &ShaderDesc) -> Result<Shader, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn create_bind_group_layout(
+            &self,
+            _desc: &BindGroupLayoutDesc,
+        ) -> Result<BindGroupLayout, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn create_bind_group(&self, _desc: &BindGroupDesc) -> Result<BindGroup, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn create_pipeline(&self, _desc: &PipelineDesc) -> Result<Pipeline, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn begin_encoder(&self, _label: &str) -> Result<Box<dyn CommandEncoder>, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn submit(&self, _commands: Vec<gwe_rhi::FinishedCommands>) -> Result<(), RhiError> {
+            Ok(())
+        }
+
+        fn poll(&self, _wait: bool) {}
+
+        fn read_texture(&self, _texture: &gwe_rhi::Texture) -> Result<gwe_rhi::TextureData, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn configure_surface(
+            &self,
+            _surface: &gwe_rhi::Surface,
+            _width: u32,
+            _height: u32,
+            _vsync: bool,
+        ) -> Result<Format, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn acquire_frame(&self, _surface: &gwe_rhi::Surface) -> Result<SurfaceFrame, RhiError> {
+            Err(RhiError::Unsupported("stub device".into()))
+        }
+
+        fn present(&self, _frame: SurfaceFrame) -> Result<(), RhiError> {
+            Ok(())
+        }
+    }
+
+    /// T3: an adapter without BC support gets a named error before any
+    /// texture is created; RGBA8 still uploads and an adapter with BC support
+    /// uploads BC as before.
+    #[test]
+    fn bc_texture_upload_requires_device_bc_capability() {
+        use crate::world::WorldTextureFormat as Wf;
+        let bc_cases = [
+            (WorldTexture::compressed(8, 8, Wf::Bc1, 1, vec![0u8; 32]), "bc1"),
+            (WorldTexture::compressed(8, 8, Wf::Bc2, 1, vec![0u8; 64]), "bc2"),
+            (WorldTexture::compressed(8, 8, Wf::Bc3, 1, vec![0u8; 64]), "bc3"),
+            (WorldTexture::compressed(8, 8, Wf::Bc4, 1, vec![0u8; 32]), "bc4"),
+            (WorldTexture::compressed(8, 8, Wf::Bc5, 1, vec![0u8; 64]), "bc5"),
+            (
+                WorldTexture::compressed(12, 20, Wf::Bc1, 1, vec![0u8; 3 * 5 * 8]),
+                "bc1-12x20",
+            ),
+        ];
+        let no_bc = StubDevice::new(false);
+        for (texture, label) in &bc_cases {
+            let label = *label;
+            let err = upload_world_texture(&no_bc, label, texture).expect_err("BC must be refused");
+            assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(label), "{msg}");
+            assert_eq!(
+                no_bc.texture_creations(),
+                0,
+                "no BC texture may reach the RHI without BC support"
+            );
+        }
+        // Uncompressed textures are unaffected on the same adapter.
+        upload_world_texture(&no_bc, "rgba", &solid_texture([255, 0, 0, 255])).unwrap();
+        assert_eq!(no_bc.texture_creations(), 1);
+        // With BC support every BC format uploads as before.
+        let with_bc = StubDevice::new(true);
+        for (texture, label) in &bc_cases {
+            upload_world_texture(&with_bc, label, texture).expect("BC upload with support");
+        }
+        assert_eq!(with_bc.texture_creations(), bc_cases.len());
+    }
+
+    /// K1: `--shader-cache off` disables both engine caches — no SPIR-V
+    /// entries and no `pipeline_cache.bin`; the separate `--pipeline-cache
+    /// on` re-enables only the PSO cache.
+    #[test]
+    fn shader_cache_off_disables_pipeline_cache_writes() {
+        let _gpu = gpu_test_lock();
+        let root = temp_root("cache-off");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = || RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        };
+        let Some(device) = test_device() else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let off = crate::shader_files::ShaderFileOptions {
+            cache: false,
+            ..Default::default()
+        };
+        crate::shader_files::init_shader_files(Some(&root), &off).unwrap();
+        assert!(!crate::shader_files::pipeline_cache_enabled());
+        let r = Renderer::new(device.clone(), config()).expect("renderer with caches off");
+        assert!(
+            r.pipeline_cache_writer.is_none(),
+            "no PSO writer with --shader-cache off"
+        );
+        drop(r);
+        let cache_dir = root.join(crate::shader_files::CACHE_SUBDIR);
+        assert!(
+            !cache_dir.join("pipeline_cache.bin").exists(),
+            "no PSO cache write when --shader-cache off"
+        );
+        let entries = std::fs::read_dir(&cache_dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(entries, 0, "no shader cache entries when --shader-cache off");
+
+        // Explicit PSO cache re-enable (SPIR-V cache stays off).
+        let pso_only = crate::shader_files::ShaderFileOptions {
+            cache: false,
+            pipeline_cache: Some(true),
+            ..Default::default()
+        };
+        crate::shader_files::init_shader_files(Some(&root), &pso_only).unwrap();
+        let r = Renderer::new(device, config()).expect("renderer with PSO cache only");
+        assert!(r.pipeline_cache_writer.is_some());
+        drop(r);
+        assert!(
+            cache_dir.join("pipeline_cache.bin").is_file(),
+            "pipeline_cache.bin must be written on shutdown"
+        );
+        let spv_files = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref().unwrap().path().extension().and_then(|x| x.to_str()) == Some("spv")
+            })
+            .count();
+        assert_eq!(spv_files, 0, "SPIR-V cache stays off");
+        crate::shader_files::init_shader_files(
+            None,
+            &crate::shader_files::ShaderFileOptions::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// K2: periodic snapshots are rate limited by the 30 s schedule, an
+    /// unchanged blob is not re-queued and the frame only hands the blob to
+    /// the background writer (no synchronous file write in the frame).
+    #[test]
+    fn pipeline_cache_snapshots_are_async_and_deduplicated() {
+        let _gpu = gpu_test_lock();
+        let root = temp_root("pso-async");
+        std::fs::create_dir_all(&root).unwrap();
+        let Some(device) = test_device() else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        crate::shader_files::init_shader_files(
+            Some(&root),
+            &crate::shader_files::ShaderFileOptions::default(),
+        )
+        .unwrap();
+        let mut r = Renderer::new(
+            device,
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .expect("renderer");
+        let submitted_init = {
+            let writer = r.pipeline_cache_writer.as_ref().expect("PSO writer");
+            let submitted = writer.submitted();
+            assert!(submitted <= 1, "init queues at most one snapshot");
+            submitted
+        };
+        // Not due before 30 s.
+        r.maybe_persist_pipeline_cache_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(29),
+        );
+        assert_eq!(
+            r.pipeline_cache_writer.as_ref().unwrap().submitted(),
+            submitted_init
+        );
+        // Due after 30 s, but the blob is unchanged → no new snapshot.
+        r.maybe_persist_pipeline_cache_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(31),
+        );
+        assert_eq!(
+            r.pipeline_cache_writer.as_ref().unwrap().submitted(),
+            submitted_init,
+            "unchanged PSOs are not rewritten"
+        );
+        // A normal frame stays off the file I/O path: it only reaches the
+        // (rate limited) snapshot scheduler and the background writer.
+        let _ = r.frame(None).expect("frame");
+        assert_eq!(
+            r.pipeline_cache_writer.as_ref().unwrap().errors(),
+            0,
+            "no write errors"
+        );
+        drop(r);
+        let pc_path = root
+            .join(crate::shader_files::CACHE_SUBDIR)
+            .join("pipeline_cache.bin");
+        assert!(
+            pc_path.is_file(),
+            "pipeline_cache.bin must exist after shutdown"
+        );
         crate::shader_files::init_shader_files(
             None,
             &crate::shader_files::ShaderFileOptions::default(),

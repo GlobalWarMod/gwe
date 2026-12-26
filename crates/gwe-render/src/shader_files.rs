@@ -51,8 +51,15 @@ pub const VARS_SHADOW_2: &[(&str, &str)] = &[
 pub struct ShaderFileOptions {
     /// `--shader-dir <path>`: extra directory searched first.
     pub dir: Option<PathBuf>,
-    /// `--shader-cache on|off` (default `on`).
+    /// `--shader-cache on|off` (default `on`): disk SPIR-V compilation cache
+    /// (`<stem>-<hash>.spv/.json`). Also the default for the PSO cache.
     pub cache: bool,
+    /// `--pipeline-cache on|off` (default: follows `cache`): disk Vulkan
+    /// pipeline cache (`pipeline_cache.bin`). `None` means "same as
+    /// `cache`", so `--shader-cache off` disables both engine caches unless
+    /// the PSO cache is explicitly re-enabled. Kept separate for
+    /// diagnostics and benchmarks.
+    pub pipeline_cache: Option<bool>,
     /// `--shader-cache-clear`: wipe the cache directory before starting.
     pub cache_clear: bool,
     /// `--sync-shaders` / `--no-sync-shaders` (default `on`): copy canonical
@@ -71,6 +78,7 @@ impl Default for ShaderFileOptions {
         Self {
             dir: None,
             cache: true,
+            pipeline_cache: None,
             cache_clear: false,
             sync: true,
             force_sync: false,
@@ -78,7 +86,21 @@ impl Default for ShaderFileOptions {
     }
 }
 
+fn parse_on_off(flag: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(format!("{flag} expects `on` or `off`, got `{other}`")),
+    }
+}
+
 impl ShaderFileOptions {
+    /// Effective PSO cache setting: explicit `--pipeline-cache` when given,
+    /// otherwise it follows `--shader-cache`.
+    pub fn pipeline_cache_enabled(&self) -> bool {
+        self.pipeline_cache.unwrap_or(self.cache)
+    }
+
     /// Parses the shader-related flags out of a CLI argument list; unknown
     /// arguments are ignored. Accepts both `--flag value` and `--flag=value`.
     pub fn from_args(args: &[String]) -> Result<Self, String> {
@@ -103,15 +125,11 @@ impl ShaderFileOptions {
                 "--shader-dir" => opts.dir = Some(PathBuf::from(take_value("--shader-dir")?)),
                 "--shader-cache" => {
                     let value = take_value("--shader-cache")?;
-                    opts.cache = match value.trim().to_ascii_lowercase().as_str() {
-                        "on" | "true" | "1" | "yes" => true,
-                        "off" | "false" | "0" | "no" => false,
-                        other => {
-                            return Err(format!(
-                                "--shader-cache expects `on` or `off`, got `{other}`"
-                            ))
-                        }
-                    };
+                    opts.cache = parse_on_off("--shader-cache", &value)?;
+                }
+                "--pipeline-cache" => {
+                    let value = take_value("--pipeline-cache")?;
+                    opts.pipeline_cache = Some(parse_on_off("--pipeline-cache", &value)?);
                 }
                 "--shader-cache-clear" => opts.cache_clear = true,
                 "--sync-shaders" => opts.sync = true,
@@ -197,6 +215,9 @@ pub struct ShaderResolver {
     dirs: Vec<PathBuf>,
     cache_dir: Option<PathBuf>,
     cache_enabled: bool,
+    /// Effective PSO cache setting (`pipeline_cache.bin`); requires a known
+    /// cache directory.
+    pipeline_cache_enabled: bool,
 }
 
 impl ShaderResolver {
@@ -231,11 +252,27 @@ impl ShaderResolver {
                 }
             }
         }
+        let spirv_enabled = opts.cache && cache_dir.is_some();
+        let pipeline_enabled = opts.pipeline_cache_enabled() && cache_dir.is_some();
+        log::info!(
+            "shaders: disk SPIR-V cache {}, pipeline cache {} ({}), dir {}",
+            if spirv_enabled { "on" } else { "off" },
+            if pipeline_enabled { "on" } else { "off" },
+            match opts.pipeline_cache {
+                None => "follows --shader-cache",
+                Some(_) => "explicit --pipeline-cache",
+            },
+            cache_dir
+                .as_ref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "no game root".to_string())
+        );
         Ok(Self {
             dirs,
             cache_dir,
             cache_enabled: opts.cache,
-            })
+            pipeline_cache_enabled: pipeline_enabled,
+        })
     }
 
     /// Cache directory when the game root is known.
@@ -245,6 +282,21 @@ impl ShaderResolver {
 
     pub fn cache_enabled(&self) -> bool {
         self.cache_enabled
+    }
+
+    /// `true` when the disk PSO cache (`pipeline_cache.bin`) is enabled and a
+    /// cache directory is known.
+    pub fn pipeline_cache_enabled(&self) -> bool {
+        self.pipeline_cache_enabled
+    }
+
+    /// Path of `pipeline_cache.bin`, or `None` when the PSO cache is
+    /// disabled or no cache directory is configured (no read, no write).
+    pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        if !self.pipeline_cache_enabled {
+            return None;
+        }
+        self.cache_dir.as_ref().map(|d| d.join("pipeline_cache.bin"))
     }
 
     /// Finds a shader file by name in the search directories.
@@ -507,12 +559,17 @@ pub fn try_load_shader(file: &str, hdr: bool, vars: &[(&str, &str)]) -> Result<S
     active_resolver().load(file, hdr, vars)
 }
 
-/// Path of the persisted Vulkan pipeline cache blob, when a cache directory is
-/// configured (`<root>/appdata/shaders_cache/gwe/pipeline_cache.bin`).
+/// Path of the persisted Vulkan pipeline cache blob, when the PSO cache is
+/// enabled and a cache directory is configured
+/// (`<root>/appdata/shaders_cache/gwe/pipeline_cache.bin`). `None` means the
+/// PSO cache is off: neither read nor write it.
 pub fn pipeline_cache_path() -> Option<PathBuf> {
-    active_resolver()
-        .cache_dir()
-        .map(|d| d.join("pipeline_cache.bin"))
+    active_resolver().pipeline_cache_path()
+}
+
+/// `true` when the disk PSO cache (`pipeline_cache.bin`) is enabled.
+pub fn pipeline_cache_enabled() -> bool {
+    active_resolver().pipeline_cache_enabled()
 }
 
 /// Entry point names declared by a shader module (vertex / fragment).
@@ -569,4 +626,107 @@ pub fn shader_source(
         }
     }
     Ok(ShaderSource::Wgsl(src))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn shader_options_defaults_enable_both_caches() {
+        let opts = ShaderFileOptions::default();
+        assert!(opts.cache);
+        assert_eq!(opts.pipeline_cache, None);
+        assert!(opts.pipeline_cache_enabled());
+    }
+
+    #[test]
+    fn shader_cache_off_disables_both_caches_unless_pipeline_cache_is_explicit() {
+        let off = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache", "off"])).unwrap();
+        assert!(!off.cache);
+        assert!(!off.pipeline_cache_enabled());
+
+        let on = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache=on"])).unwrap();
+        assert!(on.cache);
+        assert!(on.pipeline_cache_enabled());
+
+        let split = ShaderFileOptions::from_args(&args(&[
+            "gwe",
+            "--shader-cache",
+            "off",
+            "--pipeline-cache",
+            "on",
+        ]))
+        .unwrap();
+        assert!(!split.cache);
+        assert!(split.pipeline_cache_enabled());
+
+        let pso_off =
+            ShaderFileOptions::from_args(&args(&["gwe", "--pipeline-cache=off"])).unwrap();
+        assert!(pso_off.cache);
+        assert!(!pso_off.pipeline_cache_enabled());
+    }
+
+    #[test]
+    fn invalid_cache_values_are_reported() {
+        let err = ShaderFileOptions::from_args(&args(&["gwe", "--shader-cache", "maybe"]))
+            .unwrap_err();
+        assert!(err.contains("--shader-cache"), "{err}");
+        let err = ShaderFileOptions::from_args(&args(&["gwe", "--pipeline-cache", "maybe"]))
+            .unwrap_err();
+        assert!(err.contains("--pipeline-cache"), "{err}");
+    }
+
+    #[test]
+    fn resolver_pipeline_cache_path_follows_the_options() {
+        let root = std::env::temp_dir().join(format!(
+            "gwe-shader-files-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let no_sync = |cache: bool, pipeline_cache: Option<bool>| ShaderFileOptions {
+            dir: None,
+            cache,
+            pipeline_cache,
+            cache_clear: false,
+            sync: false,
+            force_sync: false,
+        };
+        // `--shader-cache off`: no SPIR-V cache and no PSO cache path.
+        let r = ShaderResolver::new(Some(&root), &no_sync(false, None)).unwrap();
+        assert!(!r.cache_enabled());
+        assert!(!r.pipeline_cache_enabled());
+        assert_eq!(r.pipeline_cache_path(), None);
+        // Explicit `--pipeline-cache on` keeps only the PSO cache.
+        let r = ShaderResolver::new(Some(&root), &no_sync(false, Some(true))).unwrap();
+        assert!(!r.cache_enabled());
+        assert!(r.pipeline_cache_enabled());
+        assert_eq!(
+            r.pipeline_cache_path(),
+            Some(root.join(CACHE_SUBDIR).join("pipeline_cache.bin"))
+        );
+        // Explicit `--pipeline-cache off` keeps only the SPIR-V cache.
+        let r = ShaderResolver::new(Some(&root), &no_sync(true, Some(false))).unwrap();
+        assert!(r.cache_enabled());
+        assert!(!r.pipeline_cache_enabled());
+        assert_eq!(r.pipeline_cache_path(), None);
+        // Default: both on.
+        let r = ShaderResolver::new(Some(&root), &no_sync(true, None)).unwrap();
+        assert!(r.cache_enabled());
+        assert!(r.pipeline_cache_enabled());
+        assert!(r.pipeline_cache_path().is_some());
+        // No game root: nothing can be persisted.
+        let r = ShaderResolver::new(None, &no_sync(true, None)).unwrap();
+        assert!(!r.pipeline_cache_enabled());
+        assert_eq!(r.pipeline_cache_path(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

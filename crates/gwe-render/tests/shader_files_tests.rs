@@ -26,6 +26,7 @@ fn resolver_with(dir: &Path) -> ShaderResolver {
     let opts = ShaderFileOptions {
         dir: Some(dir.to_path_buf()),
         cache: false,
+        pipeline_cache: None,
         cache_clear: false,
         sync: false,
         force_sync: false,
@@ -178,6 +179,7 @@ fn search_order_prefers_explicit_then_root_then_repo() {
     let opts = ShaderFileOptions {
         dir: Some(explicit.clone()),
         cache: false,
+        pipeline_cache: None,
         cache_clear: false,
         sync: false,
         force_sync: false,
@@ -211,6 +213,7 @@ fn sync_copies_only_missing_files() {
     let opts = ShaderFileOptions {
         dir: None,
         cache: false,
+        pipeline_cache: None,
         cache_clear: false,
         sync: true,
         force_sync: false,
@@ -300,6 +303,7 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
     let opts = ShaderFileOptions {
         dir: None,
         cache: true,
+        pipeline_cache: None,
         cache_clear: true,
         sync: false,
         force_sync: false,
@@ -316,6 +320,7 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
         &ShaderFileOptions {
             dir: None,
             cache: false,
+        pipeline_cache: None,
             cache_clear: false,
             sync: false,
             force_sync: false,
@@ -323,5 +328,7 @@ fn cache_clear_wipes_the_cache_directory_and_sync_respects_options() {
     )
     .unwrap();
     assert!(!off.cache_enabled());
+    assert!(!off.pipeline_cache_enabled());
+    assert_eq!(off.pipeline_cache_path(), None);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -649,6 +649,28 @@ pub struct Capabilities {
     pub bc_textures: bool,
 }
 
+impl Capabilities {
+    /// `true` when `format` can be used as a texture format on this adapter:
+    /// uncompressed formats always, block-compressed (BC1..BC5) only when
+    /// [`Capabilities::bc_textures`] is set.
+    pub fn supports_texture_format(&self, format: Format) -> bool {
+        !format.is_block_compressed() || self.bc_textures
+    }
+
+    /// Validates a texture format before any backend resource is created.
+    /// Returns a named [`RhiError::Unsupported`] error for a block-compressed
+    /// format on an adapter without BC support (`bc_textures == false`).
+    pub fn check_texture_format(&self, label: &str, format: Format) -> Result<(), RhiError> {
+        if self.supports_texture_format(format) {
+            return Ok(());
+        }
+        Err(RhiError::Unsupported(format!(
+            "texture '{label}': format {format:?} is block-compressed (BC1-BC5) but the adapter \
+             does not support BC textures (capabilities.bc_textures = false)"
+        )))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdapterInfo {
     pub name: String,
@@ -1237,6 +1259,53 @@ mod tests {
         assert_eq!(d.mipmap_filter, FilterMode::Nearest);
         assert_eq!(d.anisotropy, None);
         assert_eq!(d.address_u, AddressMode::ClampToEdge);
+    }
+
+    #[test]
+    fn bc_texture_capability_gate() {
+        let no_bc = Capabilities {
+            bc_textures: false,
+            ..Default::default()
+        };
+        let with_bc = Capabilities {
+            bc_textures: true,
+            ..Default::default()
+        };
+        let bc_formats = [
+            Format::Bc1RgbaUnorm,
+            Format::Bc1RgbaUnormSrgb,
+            Format::Bc2RgbaUnorm,
+            Format::Bc2RgbaUnormSrgb,
+            Format::Bc3RgbaUnorm,
+            Format::Bc3RgbaUnormSrgb,
+            Format::Bc4Unorm,
+            Format::Bc5Unorm,
+        ];
+        for f in bc_formats {
+            assert!(!no_bc.supports_texture_format(f), "{f:?} must be gated");
+            let err = no_bc.check_texture_format("bc-tex", f).unwrap_err();
+            assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("bc-tex"), "{msg}");
+            assert!(msg.contains("BC"), "{msg}");
+            assert!(with_bc.supports_texture_format(f));
+            assert!(with_bc.check_texture_format("bc-tex", f).is_ok());
+            // The gate does not depend on the texture dimensions.
+            for (w, h) in [(1u32, 1u32), (12, 20)] {
+                assert!(f.level_size(w, h) > 0);
+                assert!(no_bc.check_texture_format("bc-size", f).is_err());
+            }
+        }
+        for f in [
+            Format::Rgba8Unorm,
+            Format::Rgba8UnormSrgb,
+            Format::Rgba16Float,
+            Format::R8Unorm,
+            Format::Depth32Float,
+        ] {
+            assert!(no_bc.supports_texture_format(f), "{f:?} is uncompressed");
+            assert!(no_bc.check_texture_format("plain", f).is_ok());
+        }
     }
 
     #[test]

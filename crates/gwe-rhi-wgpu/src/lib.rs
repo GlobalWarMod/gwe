@@ -436,9 +436,18 @@ fn poll_device(device: &wgpu::Device, wait: bool) {
     }
 }
 
+/// Validates a texture descriptor against the adapter capabilities before any
+/// backend resource is created: block-compressed formats (BC1..BC5) are
+/// refused with a named error when the adapter has no BC texture support
+/// (`Capabilities::bc_textures == false`).
+fn validate_texture_desc(caps: &Capabilities, desc: &TextureDesc) -> Result<(), RhiError> {
+    caps.check_texture_format(desc.label.as_str(), desc.format)
+}
+
 impl WgpuDevice {
     fn make_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
         let _z = gwe_profiler::zone!("rhi/create_texture");
+        validate_texture_desc(&self.caps, desc)?;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(desc.label.as_str()),
             size: wgpu::Extent3d {
@@ -1873,5 +1882,62 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ] {
             assert_eq!(from_wgpu_format(to_wgpu_format(f)), Some(f), "{f:?}");
         }
+    }
+
+    /// Stub adapter without BC support: every BC1..BC5 descriptor is refused
+    /// with a named error before the backend creates a texture; with BC
+    /// support the same descriptors pass. Sizes 1x1 and 12x20 included.
+    #[test]
+    fn bc_texture_desc_rejected_without_bc_capability() {
+        let no_bc = Capabilities {
+            bc_textures: false,
+            ..Default::default()
+        };
+        let with_bc = Capabilities {
+            bc_textures: true,
+            ..Default::default()
+        };
+        let bc_formats = [
+            rhi::Format::Bc1RgbaUnorm,
+            rhi::Format::Bc1RgbaUnormSrgb,
+            rhi::Format::Bc2RgbaUnorm,
+            rhi::Format::Bc2RgbaUnormSrgb,
+            rhi::Format::Bc3RgbaUnorm,
+            rhi::Format::Bc3RgbaUnormSrgb,
+            rhi::Format::Bc4Unorm,
+            rhi::Format::Bc5Unorm,
+        ];
+        for f in bc_formats {
+            for (w, h) in [(1u32, 1u32), (12, 20), (8, 8)] {
+                let desc = TextureDesc {
+                    label: format!("bc-{w}x{h}"),
+                    width: w,
+                    height: h,
+                    format: f,
+                    usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+                    sample_count: 1,
+                    mip_levels: 1,
+                };
+                let err = validate_texture_desc(&no_bc, &desc).expect_err("BC must be refused");
+                assert!(matches!(err, RhiError::Unsupported(_)), "{err:?}");
+                let msg = err.to_string();
+                assert!(msg.contains("bc-"), "{msg}");
+                assert!(msg.contains("BC1-BC5"), "{msg}");
+                assert!(
+                    validate_texture_desc(&with_bc, &desc).is_ok(),
+                    "{f:?} must pass with BC support"
+                );
+            }
+        }
+        let rgba = TextureDesc {
+            label: "rgba".into(),
+            width: 1,
+            height: 1,
+            format: rhi::Format::Rgba8Unorm,
+            usage: TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            sample_count: 1,
+            mip_levels: 1,
+        };
+        assert!(validate_texture_desc(&no_bc, &rgba).is_ok());
     }
 }
