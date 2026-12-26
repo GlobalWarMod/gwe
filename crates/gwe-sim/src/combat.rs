@@ -65,7 +65,8 @@
 //!   position/scan buffers and the damage-event buffer are reused; no
 //!   allocation in `combat_sensors` / `combat_fire` / `combat_velocity`.
 
-use gwe_goap::ActionId;
+use gwe_goap::{ActionId, GoalId};
+use gwe_ai::ReplanReason;
 use gwe_world::snapshot::{Reader, SnapshotError, Writer};
 use crate::lua_bridge::SimNamedEvent;
 
@@ -84,8 +85,20 @@ pub(crate) const NO_ACTION: u32 = u32::MAX;
 pub(crate) const COMBAT_SENSE_STRIDE: usize = 10;
 /// Radius (3D, m) in which an agent looks for an enemy.
 pub(crate) const COMBAT_SENSE_RANGE: f32 = 45.0;
-/// Shared per-tick LOS raycast budget (acquisition + shots).
+/// Shared per-tick LOS raycast budget (target search + fire confirmation).
 pub(crate) const COMBAT_LOS_BUDGET: usize = 64;
+/// Fire-confirmation reserve of [`COMBAT_LOS_BUDGET`]: target search never
+/// spends rays below this reserve, so a stream of candidates behind a wall
+/// cannot starve ready shots (plan 58, C2).
+pub(crate) const COMBAT_LOS_FIRE_RESERVE: usize = 32;
+/// Target-search LOS quota per tick (the rest of [`COMBAT_LOS_BUDGET`] is the
+/// fire reserve; unused search rays transfer to fire in the same tick).
+pub(crate) const COMBAT_LOS_ACQUIRE_QUOTA: usize = COMBAT_LOS_BUDGET - COMBAT_LOS_FIRE_RESERVE;
+/// Stale-contact validations (cheap: no raycast) processed per tick.
+pub(crate) const COMBAT_STALE_CHECK_QUOTA: usize = 512;
+/// Ready fire requests processed per tick (under overload detailed combat is
+/// bounded; the oldest ready shot is served first).
+pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 256;
 /// Magazine size (rounds).
 pub(crate) const COMBAT_MAGAZINE: u32 = 30;
 /// Eye height above the agent's ECS `Position` (capsule centre + 0.6 m),
@@ -191,6 +204,13 @@ pub(crate) struct AgentCombat {
     pub cover_side: i8,
     /// Tick until which the cover sidestep runs.
     pub cover_until_tick: u64,
+    /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
+    /// priority of the target-search queue; not serialized — a restored
+    /// candidate starts a fresh age).
+    pub candidate_since_tick: u64,
+    /// Tick of the last cheap stale-contact validation of the current target
+    /// (plan 58, C2: age priority of the stale-contact queue; not serialized).
+    pub contact_checked_tick: u64,
 }
 
 impl AgentCombat {
@@ -212,6 +232,8 @@ impl AgentCombat {
             panic_until_tick: 0,
             cover_side: 0,
             cover_until_tick: 0,
+            candidate_since_tick: 0,
+            contact_checked_tick: 0,
         }
     }
 }
@@ -238,8 +260,44 @@ pub(crate) struct CombatCtx {
     pub heal_threshold: f32,
     /// Per-agent weapons (index order).
     pub weapons: Vec<Weapon>,
-    /// Remaining LOS raycasts of the current tick.
+    /// Remaining LOS raycasts of the current tick (sensor rays spent are
+    /// already subtracted; what remains is the fire allowance).
     pub los_budget: usize,
+    /// Search-phase LOS quota per tick (unused rays transfer to fire in the
+    /// same tick; tests may override).
+    pub los_acquire_quota: usize,
+    /// Fire-confirmation reserve of `COMBAT_LOS_BUDGET` (tests may override).
+    pub los_fire_reserve: usize,
+    /// Cheap stale-contact validations per tick (tests may override).
+    pub stale_check_quota: usize,
+    /// Ready fire requests entering detailed combat per tick (tests may override).
+    pub fire_detail_limit: usize,
+    /// Reused target-search queue `(candidate since tick, agent index)`.
+    acquire_reqs: Vec<(u64, u32)>,
+    /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
+    fire_reqs: Vec<(u64, u32)>,
+    /// Reused stale-contact queue `(last validation tick, agent index)`.
+    stale_reqs: Vec<(u64, u32)>,
+    /// LOS rays requested / granted / rejected by the target-search queue.
+    pub los_requests_acquire: u64,
+    pub los_granted_acquire: u64,
+    pub los_rejected_acquire: u64,
+    /// LOS rays requested / granted / rejected by the fire-confirmation queue.
+    pub los_requests_fire: u64,
+    pub los_granted_fire: u64,
+    pub los_rejected_fire: u64,
+    /// Stale-contact validations processed / deferred by the check quota.
+    pub stale_checked: u64,
+    pub stale_deferred: u64,
+    /// Ready fire requests deferred by the detailed-combat limit.
+    pub fire_detail_deferred: u64,
+    /// Ticks between weapon readiness and the shot attempt (sum / max).
+    pub fire_ready_wait_sum: u64,
+    pub fire_ready_wait_max: u64,
+    /// Combat-caused replans split by cause (plan 58, C1).
+    pub replan_precondition: u64,
+    pub replan_goal_not_reached: u64,
+    pub replan_other: u64,
     /// Damage events of the current tick (`(victim agent index, damage)`), reused buffer.
     pub events: Vec<(u64, f64)>,
     /// ECS position copy of the current tick (scan buffer, reused).
@@ -311,6 +369,34 @@ pub struct CombatSummary {
     pub panics: u64,
     /// Cover seeks started.
     pub covers: u64,
+    /// Target-search LOS rays requested / granted / rejected (plan 58, C2).
+    pub los_requests_acquire: u64,
+    /// Granted target-search rays.
+    pub los_granted_acquire: u64,
+    /// Target-search requests left waiting for the quota.
+    pub los_rejected_acquire: u64,
+    /// Fire-confirmation LOS rays requested / granted / rejected (plan 58, C2).
+    pub los_requests_fire: u64,
+    /// Granted fire-confirmation rays.
+    pub los_granted_fire: u64,
+    /// Ready shots left waiting for the fire reserve / detail limit.
+    pub los_rejected_fire: u64,
+    /// Stale-contact validations processed / deferred (plan 58, C2).
+    pub stale_checked: u64,
+    /// Stale-contact validations deferred by the check quota.
+    pub stale_deferred: u64,
+    /// Ready fire requests deferred by the detailed-combat limit.
+    pub fire_detail_deferred: u64,
+    /// Ticks between weapon readiness and the shot attempt (sum / max).
+    pub fire_ready_wait_sum: u64,
+    /// Longest wait from weapon readiness to a shot attempt (ticks).
+    pub fire_ready_wait_max: u64,
+    /// Combat-caused replans split by cause (plan 58, C1).
+    pub replan_precondition: u64,
+    /// Combat-caused replans after a plan ended without reaching its goal.
+    pub replan_goal_not_reached: u64,
+    /// Combat-caused replans for target/range/contact changes.
+    pub replan_other: u64,
 }
 
 /// SplitMix64 finalizer.
@@ -410,6 +496,27 @@ impl CombatCtx {
             heal_threshold: config.heal_threshold,
             weapons,
             los_budget: COMBAT_LOS_BUDGET,
+            los_acquire_quota: COMBAT_LOS_ACQUIRE_QUOTA,
+            los_fire_reserve: COMBAT_LOS_FIRE_RESERVE,
+            stale_check_quota: COMBAT_STALE_CHECK_QUOTA,
+            fire_detail_limit: COMBAT_FIRE_DETAIL_LIMIT,
+            acquire_reqs: Vec::new(),
+            fire_reqs: Vec::new(),
+            stale_reqs: Vec::new(),
+            los_requests_acquire: 0,
+            los_granted_acquire: 0,
+            los_rejected_acquire: 0,
+            los_requests_fire: 0,
+            los_granted_fire: 0,
+            los_rejected_fire: 0,
+            stale_checked: 0,
+            stale_deferred: 0,
+            fire_detail_deferred: 0,
+            fire_ready_wait_sum: 0,
+            fire_ready_wait_max: 0,
+            replan_precondition: 0,
+            replan_goal_not_reached: 0,
+            replan_other: 0,
             events: Vec::with_capacity(64),
             pos: vec![Vec3::ZERO; n],
             scan_alive: vec![0u8; n],
@@ -437,6 +544,21 @@ impl CombatCtx {
         self.hear = 0;
         self.panics = 0;
         self.covers = 0;
+        // Plan 58 C2/C1 diagnostics reset with the other combat counters.
+        self.los_requests_acquire = 0;
+        self.los_granted_acquire = 0;
+        self.los_rejected_acquire = 0;
+        self.los_requests_fire = 0;
+        self.los_granted_fire = 0;
+        self.los_rejected_fire = 0;
+        self.stale_checked = 0;
+        self.stale_deferred = 0;
+        self.fire_detail_deferred = 0;
+        self.fire_ready_wait_sum = 0;
+        self.fire_ready_wait_max = 0;
+        self.replan_precondition = 0;
+        self.replan_goal_not_reached = 0;
+        self.replan_other = 0;
     }
     /// Records one measured tick's combat phase times (nanoseconds).
     pub(crate) fn record_times(&mut self, sensors_ns: u64, fire_ns: u64) {
@@ -559,6 +681,20 @@ impl WorldSim {
         s.hear = self.combat.hear;
         s.panics = self.combat.panics;
         s.covers = self.combat.covers;
+        s.los_requests_acquire = self.combat.los_requests_acquire;
+        s.los_granted_acquire = self.combat.los_granted_acquire;
+        s.los_rejected_acquire = self.combat.los_rejected_acquire;
+        s.los_requests_fire = self.combat.los_requests_fire;
+        s.los_granted_fire = self.combat.los_granted_fire;
+        s.los_rejected_fire = self.combat.los_rejected_fire;
+        s.stale_checked = self.combat.stale_checked;
+        s.stale_deferred = self.combat.stale_deferred;
+        s.fire_detail_deferred = self.combat.fire_detail_deferred;
+        s.fire_ready_wait_sum = self.combat.fire_ready_wait_sum;
+        s.fire_ready_wait_max = self.combat.fire_ready_wait_max;
+        s.replan_precondition = self.combat.replan_precondition;
+        s.replan_goal_not_reached = self.combat.replan_goal_not_reached;
+        s.replan_other = self.combat.replan_other;
         s
     }
 
@@ -1069,11 +1205,13 @@ impl WorldSim {
             }
         }
 
-        // 2) staggered sensing: validate the current target / look for a candidate.
+        // 2) staggered sensing (plan 58, C2): queue the current target for a
+        //    cheap stale-contact validation, or look for a new candidate.
+        let mut stale = std::mem::take(&mut self.combat.stale_reqs);
+        stale.clear();
         let slot = (tick as usize) % COMBAT_SENSE_STRIDE;
         let offset = ((tick as usize / COMBAT_SENSE_STRIDE).wrapping_mul(41)) % n;
         let sense_sq = COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE;
-        let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
         for k in 0..n {
             let i = (k + offset) % n;
             if i % COMBAT_SENSE_STRIDE != slot {
@@ -1082,51 +1220,10 @@ impl WorldSim {
             if self.combat.scan_alive[i] == 0 {
                 continue;
             }
-            if let Some(t32) = self.agents[i].combat.target {
-                let t = t32 as usize;
-                let valid = t < n
-                    && self.combat.scan_alive[t] != 0
-                    && self.agents[t].combat.team != self.agents[i].combat.team;
-                let d2 = if valid {
-                    let a = self.combat.pos[i];
-                    let b = self.combat.pos[t];
-                    let dx = b.x - a.x;
-                    let dy = b.y - a.y;
-                    let dz = b.z - a.z;
-                    dx * dx + dy * dy + dz * dz
-                } else {
-                    f32::INFINITY
-                };
-                if !valid || d2 > lose_sq {
-                    self.combat_drop_target(i, true);
-                } else {
-                    let dist = d2.sqrt();
-                    let wpn = self.combat.weapons[i];
-                    let out = dist > wpn.range;
-                    let t_hp = self.combat_hp(t);
-                    let ammo = self.agents[i].combat.ammo as f32;
-                    let hp = self.combat_hp(i);
-                    let healing = self.combat_is_healing(i);
-                    let mut replan = false;
-                    if let Some(brain) = self.brains.brain_mut(i) {
-                        let was_out = brain.ws.get_fact(npc::F_OUT_OF_RANGE);
-                        brain.ws.set_fact(npc::F_ALERT);
-                        brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
-                        brain.ws.set_num(npc::N_AMMO, ammo);
-                        if !healing {
-                            brain.ws.set_num(npc::N_HP, hp);
-                        }
-                        brain.ws.set_fact_to(npc::F_OUT_OF_RANGE, out);
-                        if out != was_out && !brain.dirty && !healing {
-                            replan = true;
-                        }
-                    }
-                    if replan {
-                        if let Some(brain) = self.brains.brain_mut(i) {
-                            brain.mark_dirty();
-                        }
-                    }
-                }
+            if self.agents[i].combat.target.is_some() {
+                // Target validation goes through the stale-contact queue with
+                // its own check quota (oldest checked contact first).
+                stale.push((self.agents[i].combat.contact_checked_tick, i as u32));
             } else if self.agents[i].combat.los_candidate.is_none()
                 && !self.combat_is_healing(i)
                 && self.combat.alive_counts[(1 - self.agents[i].combat.team) as usize] > 0
@@ -1152,29 +1249,47 @@ impl WorldSim {
                     j += 2;
                 }
                 self.agents[i].combat.los_candidate = best;
+                if best.is_some() {
+                    self.agents[i].combat.candidate_since_tick = tick;
+                }
             }
         }
 
-        // 3) budgeted LOS pass for pending candidates (rotated by tick).
-        let los_offset = (tick as usize).wrapping_mul(29) % n;
-        for k in 0..n {
-            if self.combat.los_budget == 0 {
-                break;
+        // 2a) stale-contact queue: cheap target validation (alive, team,
+        //     distance, facts), oldest contact first, bounded by its own quota.
+        stale.sort_unstable();
+        let stale_quota = self.combat.stale_check_quota;
+        let mut checked = 0usize;
+        for &(_checked_at, iu) in stale.iter() {
+            let i = iu as usize;
+            if checked >= stale_quota {
+                self.combat.stale_deferred += 1;
+                continue;
             }
-            let i = (k + los_offset) % n;
+            checked += 1;
+            self.combat.stale_checked += 1;
+            self.agents[i].combat.contact_checked_tick = tick;
+            self.combat_refresh_target_contact(i, counters);
+        }
+        self.combat.stale_reqs = stale;
+
+        // 3) target-search queue (plan 58, C2): pending candidates, oldest
+        //    first, bounded by the search quota; unused rays stay for fire.
+        let mut acq = std::mem::take(&mut self.combat.acquire_reqs);
+        acq.clear();
+        for i in 0..n {
             let Some(c32) = self.agents[i].combat.los_candidate else {
                 continue;
             };
-            if self.combat.scan_alive[i] == 0 || self.combat_is_healing(i) {
-                self.agents[i].combat.los_candidate = None;
-                continue;
-            }
             let t = c32 as usize;
-            let valid = t < n
+            let valid = self.combat.scan_alive[i] != 0
+                && !self.combat_is_healing(i)
+                && t < n
                 && self.combat.scan_alive[t] != 0
                 && self.agents[t].combat.team != self.agents[i].combat.team;
             if !valid {
                 self.agents[i].combat.los_candidate = None;
+                self.agents[i].combat.candidate_since_tick = 0;
                 continue;
             }
             let d2 = {
@@ -1187,17 +1302,102 @@ impl WorldSim {
             };
             if d2 > sense_sq * 1.1025 {
                 self.agents[i].combat.los_candidate = None;
+                self.agents[i].combat.candidate_since_tick = 0;
                 continue;
             }
-            self.combat.los_budget -= 1;
+            acq.push((self.agents[i].combat.candidate_since_tick, i as u32));
+        }
+        acq.sort_unstable();
+        // The search phase never touches the fire reserve: at most
+        // `los_acquire_quota` rays and never below `los_fire_reserve`.
+        let budget_after_reserve = self
+            .combat
+            .los_budget
+            .saturating_sub(self.combat.los_fire_reserve);
+        let quota = self.combat.los_acquire_quota.min(budget_after_reserve);
+        let mut used = 0usize;
+        for &(_since, iu) in acq.iter() {
+            let i = iu as usize;
+            self.combat.los_requests_acquire += 1;
+            if used >= quota {
+                self.combat.los_rejected_acquire += 1;
+                continue;
+            }
+            let Some(c32) = self.agents[i].combat.los_candidate else {
+                continue;
+            };
+            let t = c32 as usize;
+            used += 1;
+            self.combat.los_granted_acquire += 1;
             if self.combat_los_cast(i, t, counters) {
                 self.combat_acquire(i, t, tick, counters);
             } else {
                 self.agents[i].combat.los_candidate = None;
+                self.agents[i].combat.candidate_since_tick = 0;
             }
         }
+        self.combat.los_budget = self.combat.los_budget.saturating_sub(used);
+        self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
         self.combat_publish_alife();
+    }
+
+    /// Stale-contact validation of agent `i`'s current target (plan 58, C2:
+    /// own cheap queue, no raycasts): alive, team, distance and fact sync,
+    /// replanning when the target enters/leaves weapon range.
+    fn combat_refresh_target_contact(&mut self, i: usize, counters: &mut TickCounters) {
+        let _ = counters;
+        let n = self.agents.len();
+        let Some(t32) = self.agents[i].combat.target else {
+            return;
+        };
+        let t = t32 as usize;
+        let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
+        let valid = t < n
+            && self.combat.scan_alive[t] != 0
+            && self.agents[t].combat.team != self.agents[i].combat.team;
+        let d2 = if valid {
+            let a = self.combat.pos[i];
+            let b = self.combat.pos[t];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let dz = b.z - a.z;
+            dx * dx + dy * dy + dz * dz
+        } else {
+            f32::INFINITY
+        };
+        if !valid || d2 > lose_sq {
+            self.combat_drop_target(i, true);
+            self.combat.replan_other += 1;
+            return;
+        }
+        let dist = d2.sqrt();
+        let wpn = self.combat.weapons[i];
+        let out = dist > wpn.range;
+        let t_hp = self.combat_hp(t);
+        let ammo = self.agents[i].combat.ammo as f32;
+        let hp = self.combat_hp(i);
+        let healing = self.combat_is_healing(i);
+        let mut replan = false;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            let was_out = brain.ws.get_fact(npc::F_OUT_OF_RANGE);
+            brain.ws.set_fact(npc::F_ALERT);
+            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+            brain.ws.set_num(npc::N_AMMO, ammo);
+            if !healing {
+                brain.ws.set_num(npc::N_HP, hp);
+            }
+            brain.ws.set_fact_to(npc::F_OUT_OF_RANGE, out);
+            if out != was_out && !brain.dirty && !healing {
+                replan = true;
+            }
+        }
+        if replan {
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.mark_dirty();
+            }
+            self.combat.replan_other += 1;
+        }
     }
 
     // ---- combat executor (`sim/combat_fire`) --------------------------------
@@ -1298,8 +1498,16 @@ impl WorldSim {
         counters.deaths += 1;
     }
 
-    /// `ACT_FIRE` step: cooldown, LOS, hit roll, damage, plan advance.
-    fn combat_step_fire(&mut self, i: usize, tick: u64, counters: &mut TickCounters) {
+    /// Per-agent `ACT_FIRE` pass before the fire queue (plan 58, C1/C2):
+    /// cheap target/range/ammo transitions that need no ray, and enqueueing of
+    /// a ready shot with its weapon-ready tick (age priority in the queue).
+    fn combat_prepare_fire(
+        &mut self,
+        i: usize,
+        tick: u64,
+        counters: &mut TickCounters,
+        fire_reqs: &mut Vec<(u64, u32)>,
+    ) {
         let n = self.agents.len();
         let t = match self.agents[i].combat.target {
             Some(t32) => {
@@ -1311,11 +1519,13 @@ impl WorldSim {
                     t
                 } else {
                     self.combat_drop_target(i, true);
+                    self.combat.replan_other += 1;
                     return;
                 }
             }
             None => {
                 self.combat_drop_target(i, true);
+                self.combat.replan_other += 1;
                 return;
             }
         };
@@ -1332,28 +1542,131 @@ impl WorldSim {
                 brain.ws.set_num(npc::N_AMMO, ammo);
                 brain.mark_dirty();
             }
+            self.combat.replan_other += 1;
             return;
         }
         if self.agents[i].combat.ammo == 0 {
-            // Out of ammo: let the fire precondition fail and replan (reload).
+            // Out of ammo: the fire precondition genuinely fails on the
+            // pre-action state (no shot is performed) and the brain replans
+            // to reload (plan 58, C1).
             if let Some(brain) = self.brains.brain_mut(i) {
                 brain.ws.set_num(npc::N_AMMO, 0.0);
             }
+            self.combat.replan_precondition += 1;
             self.step_brain(i, counters);
             return;
         }
-        let last = self.agents[i].combat.last_shot_tick;
-        if tick < last.saturating_add(wpn.interval_ticks) {
+        let ready_tick = self.agents[i]
+            .combat
+            .last_shot_tick
+            .saturating_add(wpn.interval_ticks);
+        if tick < ready_tick {
             return;
         }
-        if self.combat.los_budget == 0 {
+        // Plan 58 C1: pre-action applicability is checked on the synced state
+        // before the action; a genuinely inapplicable ready step replans
+        // right away instead of entering the fire queue.
+        let t_hp = self.combat_hp(t);
+        let ammo = self.agents[i].combat.ammo as f32;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.set_num(npc::N_AMMO, ammo);
+            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+        }
+        let applicable = self
+            .brains
+            .brain(i)
+            .map_or(false, |b| b.current_step_applicable(&self.domain));
+        if !applicable {
+            self.combat.replan_precondition += 1;
+            self.step_brain(i, counters);
             return;
         }
-        self.combat.los_budget -= 1;
+        fire_reqs.push((ready_tick, i as u32));
+    }
+
+    /// Attempts one queued ready shot (fire-confirmation queue, plan 58 C1/C2).
+    ///
+    /// Returns `true` when an authoritative LOS ray was consumed. Damage is
+    /// only applied after the *current* raycast of this shot; a positive
+    /// earlier contact never replaces it.
+    fn combat_fire_attempt(
+        &mut self,
+        i: usize,
+        ready_tick: u64,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) -> bool {
+        let n = self.agents.len();
+        let t = match self.agents[i].combat.target {
+            Some(t32) => {
+                let t = t32 as usize;
+                if t < n
+                    && self.agents[t].combat.alive
+                    && self.agents[t].combat.team != self.agents[i].combat.team
+                {
+                    t
+                } else {
+                    // Target died / became invalid after queueing (e.g. another
+                    // shooter in this tick): drop the contact without a shot.
+                    self.combat_drop_target(i, true);
+                    self.combat.replan_other += 1;
+                    return false;
+                }
+            }
+            None => {
+                self.combat_drop_target(i, true);
+                self.combat.replan_other += 1;
+                return false;
+            }
+        };
+        let wpn = self.combat.weapons[i];
+        let dist = self.combat_pos_dist(i, t);
+        if dist > wpn.range {
+            let t_hp = self.combat_hp(t);
+            let ammo = self.agents[i].combat.ammo as f32;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_fact(npc::F_ALERT);
+                brain.ws.set_fact(npc::F_OUT_OF_RANGE);
+                brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+                brain.ws.set_num(npc::N_AMMO, ammo);
+                brain.mark_dirty();
+            }
+            self.combat.replan_other += 1;
+            return false;
+        }
+        if self.agents[i].combat.ammo == 0 {
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_AMMO, 0.0);
+            }
+            self.combat.replan_precondition += 1;
+            self.step_brain(i, counters);
+            return false;
+        }
+        // Plan 58 C1: check applicability on the state *before* the shot
+        // (ammo / enemy hp synced from reality, facts as planned).
+        let t_hp = self.combat_hp(t);
+        let ammo = self.agents[i].combat.ammo as f32;
+        if let Some(brain) = self.brains.brain_mut(i) {
+            brain.ws.set_num(npc::N_AMMO, ammo);
+            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+        }
+        let applicable = self
+            .brains
+            .brain(i)
+            .map_or(false, |b| b.current_step_applicable(&self.domain));
+        if !applicable {
+            // Genuine precondition failure (e.g. the target died by another
+            // shooter): the action is not performed and the brain replans.
+            self.combat.replan_precondition += 1;
+            self.step_brain(i, counters);
+            return false;
+        }
+        // Authoritative ray of this shot (its own quota / reserve).
         if !self.combat_los_cast(i, t, counters) {
             // Lost line of sight: give up this target.
             self.combat_drop_target(i, true);
-            return;
+            self.combat.replan_other += 1;
+            return true;
         }
         // Shoot.
         self.agents[i].combat.last_shot_tick = tick;
@@ -1391,8 +1704,10 @@ impl WorldSim {
             }
             self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
         }
-        // Advance the GOAP plan, then restore the real enemy hp/ammo into the WS:
-        // the nominal `FIRE_DAMAGE` effect of the domain is not the real hit.
+        // Plan 58 C1: the actual result (`hit / miss / target killed`) is
+        // synced into the WS with priority over the nominal effect, then the
+        // cursor is confirmed without re-validating the precondition on the
+        // post-shot state.
         let target_hp = self.combat_hp(t);
         let ammo_f = self.agents[i].combat.ammo as f32;
         if let Some(brain) = self.brains.brain_mut(i) {
@@ -1400,9 +1715,17 @@ impl WorldSim {
             brain.ws.set_num(npc::N_ENEMY_HP, target_hp);
             brain.ws.set_num(npc::N_AMMO, ammo_f);
         }
-        self.step_brain(i, counters);
+        let goal_before = self.brains.brain(i).and_then(|b| b.goal);
+        let outcome = self
+            .brains
+            .brain_mut(i)
+            .map(|b| b.confirm_step(&self.domain));
+        if let Some(outcome) = outcome {
+            self.combat_confirm_outcome(i, npc::ACT_FIRE, goal_before, outcome, counters);
+        }
         if !self.agents[t].combat.alive {
             self.combat_drop_target(i, true);
+            self.combat.replan_other += 1;
         } else {
             let t_hp = self.combat_hp(t);
             let ammo_f = self.agents[i].combat.ammo as f32;
@@ -1410,6 +1733,73 @@ impl WorldSim {
                 brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
                 brain.ws.set_num(npc::N_AMMO, ammo_f);
             }
+        }
+        // Plan 58 C2: time from weapon readiness to the actual attempt.
+        let wait = tick.saturating_sub(ready_tick);
+        self.combat.fire_ready_wait_sum += wait;
+        if wait > self.combat.fire_ready_wait_max {
+            self.combat.fire_ready_wait_max = wait;
+        }
+        true
+    }
+
+    /// Bookkeeping of a confirmed timed action with the same counters / goal
+    /// events as [`WorldSim::step_brain`] (plan 58, C1).
+    fn combat_confirm_outcome(
+        &mut self,
+        index: usize,
+        action: ActionId,
+        goal_before: Option<GoalId>,
+        outcome: StepOutcome,
+        counters: &mut TickCounters,
+    ) {
+        match outcome {
+            StepOutcome::Executed { .. } | StepOutcome::GoalReached => {
+                let finished = matches!(outcome, StepOutcome::GoalReached);
+                if action == npc::ACT_HEAL {
+                    counters.heals += 1;
+                    if !self.combat.enabled {
+                        let entity = self.agents[index].entity;
+                        if let Some(mut agent) = self.world.get_mut::<Agent>(entity) {
+                            agent.hp = npc::HEAL_TO;
+                        }
+                    }
+                } else if action == npc::ACT_FINISH_COMBAT && !self.combat.enabled {
+                    counters.kills += 1;
+                }
+                if finished {
+                    counters.reached += 1;
+                    self.goal_events
+                        .push((index as u64, Self::goal_label(goal_before)));
+                    self.agents[index].goals_reached += 1;
+                    self.agents[index].moving = false;
+                    if let Some(brain) = self.brains.brain_mut(index) {
+                        // Start a new cycle: clear the facts so a goal can be
+                        // selected again.
+                        brain.ws.clear_fact(npc::F_AT_POINT);
+                        brain.ws.clear_fact(npc::F_HAS_POINT);
+                        brain.ws.clear_fact(npc::F_ENEMY_DEAD);
+                        brain.mark_dirty();
+                    }
+                    if self.combat.enabled {
+                        self.combat_on_goal_reached(index);
+                    }
+                } else {
+                    counters.executed += 1;
+                }
+            }
+            StepOutcome::Replan(reason) => {
+                counters.replans += 1;
+                self.agents[index].moving = false;
+                match reason {
+                    ReplanReason::PreconditionFailed => self.combat.replan_precondition += 1,
+                    ReplanReason::GoalNotReached => self.combat.replan_goal_not_reached += 1,
+                    ReplanReason::UnknownGoal | ReplanReason::UnknownAction => {
+                        self.combat.replan_other += 1
+                    }
+                }
+            }
+            StepOutcome::NeedsPlan => {}
         }
     }
 
@@ -1426,11 +1816,13 @@ impl WorldSim {
                     t
                 } else {
                     self.combat_drop_target(i, true);
+                    self.combat.replan_other += 1;
                     return;
                 }
             }
             None => {
                 self.combat_drop_target(i, true);
+                self.combat.replan_other += 1;
                 return;
             }
         };
@@ -1440,18 +1832,45 @@ impl WorldSim {
             let t_hp = self.combat_hp(t);
             let ammo = self.agents[i].combat.ammo as f32;
             let hp = self.combat_hp(i);
+            // Plan 58 C1: applicability is checked on the state before the
+            // action (the planned target was out of range).
+            let mut applicable = false;
             if let Some(brain) = self.brains.brain_mut(i) {
                 brain.ws.set_fact(npc::F_ALERT);
                 brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
                 brain.ws.set_num(npc::N_AMMO, ammo);
                 brain.ws.set_num(npc::N_HP, hp);
+                applicable = brain.current_step_applicable(&self.domain);
             }
-            self.step_brain(i, counters);
+            if !applicable {
+                self.combat.replan_precondition += 1;
+                self.step_brain(i, counters);
+                return;
+            }
+            // Real result: the target is inside weapon range now.
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.clear_fact(npc::F_OUT_OF_RANGE);
+            }
+            let goal_before = self.brains.brain(i).and_then(|b| b.goal);
+            let outcome = self
+                .brains
+                .brain_mut(i)
+                .map(|b| b.confirm_step(&self.domain));
+            if let Some(outcome) = outcome {
+                self.combat_confirm_outcome(
+                    i,
+                    npc::ACT_CLOSE_DISTANCE,
+                    goal_before,
+                    outcome,
+                    counters,
+                );
+            }
         } else if tick.saturating_sub(self.agents[i].combat.action_start_tick)
             >= self.combat.timing.approach_timeout_ticks
         {
             // Cannot close the distance: give up this target.
             self.combat_drop_target(i, true);
+            self.combat.replan_other += 1;
         }
     }
 
@@ -1460,11 +1879,34 @@ impl WorldSim {
         if tick.saturating_sub(self.agents[i].combat.action_start_tick)
             >= self.combat.timing.reload_ticks
         {
+            // Plan 58 C1: the pre-action state still has the old magazine
+            // (`ammo < 30`), which is what the reload precondition checks.
+            let ammo = self.agents[i].combat.ammo as f32;
+            if let Some(brain) = self.brains.brain_mut(i) {
+                brain.ws.set_num(npc::N_AMMO, ammo);
+            }
+            let applicable = self
+                .brains
+                .brain(i)
+                .map_or(false, |b| b.current_step_applicable(&self.domain));
+            if !applicable {
+                self.combat.replan_precondition += 1;
+                self.step_brain(i, counters);
+                return;
+            }
+            // Real result: the magazine is refilled, then the cursor confirms.
             self.agents[i].combat.ammo = COMBAT_MAGAZINE;
             if let Some(brain) = self.brains.brain_mut(i) {
                 brain.ws.set_num(npc::N_AMMO, COMBAT_MAGAZINE as f32);
             }
-            self.step_brain(i, counters);
+            let goal_before = self.brains.brain(i).and_then(|b| b.goal);
+            let outcome = self
+                .brains
+                .brain_mut(i)
+                .map(|b| b.confirm_step(&self.domain));
+            if let Some(outcome) = outcome {
+                self.combat_confirm_outcome(i, npc::ACT_RELOAD, goal_before, outcome, counters);
+            }
         }
     }
 
@@ -1542,16 +1984,44 @@ impl WorldSim {
             let new_hp = (hp + COMBAT_HEAL_RATE * self.dt).min(max_hp);
             self.combat_set_hp(i, new_hp);
             if new_hp >= npc::HEAL_GOAL_HP {
-                // The WS `N_HP` stays below the heal precondition until the step
-                // effect runs; the step raises it to `HEAL_TO` and finishes the goal.
-                self.step_brain(i, counters);
+                // Plan 58 C1: the pre-action WS still holds the wounded state
+                // (`F_LOW_HP`, `N_HP < 40`); the real healed hp and the cleared
+                // trigger are confirmed afterwards on the actual result.
+                let applicable = self
+                    .brains
+                    .brain(i)
+                    .map_or(false, |b| b.current_step_applicable(&self.domain));
+                if !applicable {
+                    self.combat.replan_precondition += 1;
+                    self.step_brain(i, counters);
+                    return;
+                }
+                if let Some(brain) = self.brains.brain_mut(i) {
+                    brain.ws.set_num(npc::N_HP, new_hp);
+                    brain.ws.clear_fact(npc::F_LOW_HP);
+                }
+                let goal_before = self.brains.brain(i).and_then(|b| b.goal);
+                let outcome = self
+                    .brains
+                    .brain_mut(i)
+                    .map(|b| b.confirm_step(&self.domain));
+                if let Some(outcome) = outcome {
+                    self.combat_confirm_outcome(i, npc::ACT_HEAL, goal_before, outcome, counters);
+                }
             }
         }
     }
 
     /// Executor phase of the timed combat actions (`sim/combat_fire`).
+    ///
+    /// Plan 58, C2: ready shots go through the fire-confirmation queue (oldest
+    /// weapon-ready tick first, bounded by the fire reserve plus every ray the
+    /// target search left unused in this tick); the other timed actions keep
+    /// their own passes. The search phase never spends the fire reserve.
     pub(crate) fn combat_fire(&mut self, tick: u64, counters: &mut TickCounters) {
         let n = self.agents.len();
+        let mut fire_reqs = std::mem::take(&mut self.combat.fire_reqs);
+        fire_reqs.clear();
         for i in 0..n {
             if self.combat.scan_alive[i] == 0 {
                 continue;
@@ -1597,13 +2067,39 @@ impl WorldSim {
                 }
             }
             match action {
-                npc::ACT_FIRE => self.combat_step_fire(i, tick, counters),
+                npc::ACT_FIRE => self.combat_prepare_fire(i, tick, counters, &mut fire_reqs),
                 npc::ACT_CLOSE_DISTANCE => self.combat_step_close(i, tick, counters),
                 npc::ACT_RELOAD => self.combat_step_reload(i, tick, counters),
                 npc::ACT_HEAL => self.combat_step_heal(i, tick, counters),
                 _ => {}
             }
         }
+        // Fire-confirmation queue: age order (earliest ready shot first),
+        // deterministic tie-break by agent index, bounded by the detailed
+        // combat limit and by the remaining rays of this tick.
+        fire_reqs.sort_unstable();
+        let allowance = self.combat.los_budget;
+        let detail_limit = self.combat.fire_detail_limit;
+        let mut granted = 0usize;
+        let mut detailed = 0usize;
+        for &(ready_tick, iu) in fire_reqs.iter() {
+            let i = iu as usize;
+            self.combat.los_requests_fire += 1;
+            if detailed >= detail_limit || granted >= allowance {
+                self.combat.los_rejected_fire += 1;
+                if detailed >= detail_limit {
+                    self.combat.fire_detail_deferred += 1;
+                }
+                continue;
+            }
+            detailed += 1;
+            if self.combat_fire_attempt(i, ready_tick, tick, counters) {
+                granted += 1;
+                self.combat.los_granted_fire += 1;
+            }
+        }
+        self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
+        self.combat.fire_reqs = fire_reqs;
     }
 
     // ---- snapshot section (`Combat`, id 6) ----------------------------------
@@ -1796,6 +2292,10 @@ impl WorldSim {
                 panic_until_tick,
                 cover_side,
                 cover_until_tick,
+                // Plan 58 C2 scheduling hints are transient and not serialized:
+                // a restored candidate / contact starts with a fresh age.
+                candidate_since_tick: 0,
+                contact_checked_tick: 0,
             });
         }
         let shots = r.u64().map_err(err)?;
@@ -1837,6 +2337,15 @@ impl WorldSim {
         self.combat.alive_counts = counts;
         self.combat.los_budget = COMBAT_LOS_BUDGET;
         self.combat.events.clear();
+        // Plan 58 C2: queues are rebuilt per tick; age hints start fresh.
+        self.combat.acquire_reqs.clear();
+        self.combat.fire_reqs.clear();
+        self.combat.stale_reqs.clear();
+        let tick = self.tick;
+        for a in &mut self.agents {
+            a.combat.candidate_since_tick = tick;
+            a.combat.contact_checked_tick = tick;
+        }
         self.combat.sensors_ns_sum = sensors_ns;
         self.combat.fire_ns_sum = fire_ns;
         self.combat.measured_ticks = measured_ticks;
@@ -2095,5 +2604,461 @@ mod tests {
         let goal = Vec3::new(20.0, 1.0, 0.0);
         let (hit, blocked) = los_ray_blocked(&world, eye, goal);
         assert!(hit && blocked, "the wall alone must block the line");
+    }
+
+    // ---- plan 58 C1/C2: combat confirmation and LOS queues -----------------
+
+    const TEST_ROOT: &str = r"D:\Games\GlobalWarRust";
+    const TEST_Y: f32 = 10000.0;
+    /// Shooter plan used by the manual executor tests.
+    const TEST_FIRE_PLAN: [ActionId; 4] = [
+        npc::ACT_FIRE,
+        npc::ACT_FIRE,
+        npc::ACT_FIRE,
+        npc::ACT_FINISH_COMBAT,
+    ];
+
+    fn combat_assets_available() -> bool {
+        let ok = std::path::Path::new(TEST_ROOT)
+            .join("gamedata")
+            .join("levels")
+            .exists();
+        if !ok {
+            eprintln!("skipping: no game assets at {TEST_ROOT}");
+        }
+        ok
+    }
+
+    /// Real-level world for the combat executor tests (labx8, 60 Hz, real
+    /// combat on, unlimited planning, no navigation, overlapping stress spawn
+    /// so every requested agent index exists).
+    fn combat_test_world(agents: usize) -> WorldSim {
+        let config = SimConfig {
+            root: TEST_ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 0,
+            plan_budget_us: 0,
+            nav_budget: 0,
+            nav_budget_us: 0,
+            no_nav: true,
+            combat: true,
+            allow_overlap_spawn: true,
+            ..SimConfig::default()
+        };
+        WorldSim::new(&config).expect("combat test world must build")
+    }
+
+    fn place_agent(sim: &mut WorldSim, i: usize, x: f32, y: f32, z: f32) {
+        let entity = sim.agents[i].entity;
+        if let Some(mut pos) = sim.world.get_mut::<Position>(entity) {
+            pos.0 = crate::sim::cv(Vec3::new(x, y, z));
+        }
+    }
+
+    /// Per-tick scan buffers and a full LOS budget without the sensor phase.
+    fn begin_combat_tick(sim: &mut WorldSim, tick: u64) {
+        sim.tick = tick;
+        sim.combat.los_budget = COMBAT_LOS_BUDGET;
+        sim.combat_prepare_scan();
+    }
+
+    fn test_weapon(range: f32, damage: f32, hit_chance: f32, interval_ticks: u64) -> Weapon {
+        Weapon {
+            range,
+            damage,
+            interval_ticks,
+            interval_s: interval_ticks as f32 / 60.0,
+            hit_chance,
+        }
+    }
+
+    /// Gives agent `i` a ready fire step at target `t`.
+    fn arm_fire_step(sim: &mut WorldSim, i: usize, t: usize, ammo: u32, wpn: Weapon) {
+        let t_hp = sim.combat_hp(t);
+        sim.combat.weapons[i] = wpn;
+        {
+            let c = &mut sim.agents[i].combat;
+            c.alive = true;
+            c.target = Some(t as u32);
+            c.ammo = ammo;
+            c.last_shot_tick = 0;
+            c.timed_action = NO_ACTION;
+            c.los_candidate = None;
+        }
+        let brain = sim.brains.brain_mut(i).expect("brain");
+        brain.ws.set_fact(npc::F_ALERT);
+        brain.ws.set_fact(npc::F_IN_COMBAT);
+        brain.ws.set_num(npc::N_AMMO, ammo as f32);
+        brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+        brain.apply_plan(npc::GOAL_COMBAT, TEST_FIRE_PLAN.to_vec());
+    }
+
+    fn place_pair(sim: &mut WorldSim, a: usize, b: usize, z: f32) {
+        place_agent(sim, a, 0.0, TEST_Y, z);
+        place_agent(sim, b, 10.0, TEST_Y, z);
+    }
+
+    /// C1: last cartridge with a miss. The shot is confirmed on the fired
+    /// step without a false `PreconditionFailed`; the empty magazine fails the
+    /// *next* step legitimately.
+    #[test]
+    fn c1_last_cartridge_miss_confirms_without_false_replan() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        arm_fire_step(&mut sim, 0, 1, 1, test_weapon(45.0, 10.0, 0.0, 1));
+
+        begin_combat_tick(&mut sim, 1);
+        let mut c = TickCounters::default();
+        sim.combat_fire(1, &mut c);
+        assert_eq!(c.shots, 1, "one shot attempted");
+        assert_eq!(c.hits, 0, "forced miss");
+        assert_eq!(sim.agent_ammo(0), 0, "last round consumed");
+        assert_eq!(c.replans, 0, "no false replan on the performed shot");
+        assert_eq!(sim.combat.replan_precondition, 0);
+        {
+            let brain = sim.brains.brain(0).unwrap();
+            assert!(!brain.dirty, "cursor confirmed, brain stays clean");
+            assert_eq!(brain.current_action(), Some(npc::ACT_FIRE));
+            assert_eq!(
+                brain.ws.num(npc::N_ENEMY_HP),
+                100.0,
+                "nominal FIRE_DAMAGE must not overwrite the real miss"
+            );
+        }
+        // Next tick: the empty magazine genuinely fails the next fire step.
+        begin_combat_tick(&mut sim, 2);
+        let mut c2 = TickCounters::default();
+        sim.combat_fire(2, &mut c2);
+        assert_eq!(c2.shots, 0);
+        assert_eq!(c2.replans, 1, "empty magazine triggers a legitimate replan");
+        assert_eq!(sim.combat.replan_precondition, 1);
+        assert!(sim.brains.brain(0).unwrap().dirty);
+    }
+
+    /// C1: last cartridge kills the target — confirmed without a false failure
+    /// and without duplicated damage.
+    #[test]
+    fn c1_last_cartridge_kill_confirms_without_false_replan() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        sim.combat_set_hp(1, 10.0);
+        arm_fire_step(&mut sim, 0, 1, 1, test_weapon(45.0, 10.0, 1.0, 1));
+
+        begin_combat_tick(&mut sim, 1);
+        let mut c = TickCounters::default();
+        sim.combat_fire(1, &mut c);
+        assert_eq!(c.shots, 1);
+        assert_eq!(c.hits, 1);
+        assert_eq!(c.deaths, 1, "target killed");
+        assert_eq!(c.damage_total, 10.0, "damage applied exactly once");
+        assert_eq!(c.replans, 0, "no false precondition failure on the kill");
+        assert_eq!(sim.combat.replan_precondition, 0);
+        assert_eq!(sim.agent_ammo(0), 0);
+        assert_eq!(sim.agent_hp(1), 0.0);
+        assert!(sim.agent_combat_target(0).is_none(), "contact dropped after death");
+    }
+
+    /// C1: kill with a full magazine — previously the post-shot
+    /// `enemy_hp == 0` broke `enemy_hp > 0` and caused a false replan.
+    #[test]
+    fn c1_full_magazine_kill_has_no_false_precondition_failure() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        sim.combat_set_hp(1, 10.0);
+        arm_fire_step(&mut sim, 0, 1, 30, test_weapon(45.0, 10.0, 1.0, 1));
+
+        begin_combat_tick(&mut sim, 1);
+        let mut c = TickCounters::default();
+        sim.combat_fire(1, &mut c);
+        assert_eq!(c.shots, 1);
+        assert_eq!(c.hits, 1);
+        assert_eq!(c.deaths, 1);
+        assert_eq!(sim.agent_ammo(0), 29, "one round spent");
+        assert_eq!(c.damage_total, 10.0);
+        assert_eq!(c.replans, 0, "no false precondition failure on the kill");
+        assert_eq!(sim.combat.replan_precondition, 0);
+        assert!(!sim.agent_alive(1));
+    }
+
+    /// C1: reload 0 -> 30 — previously the WS was refilled before the
+    /// `ammo < 30` check, so every completed reload replanned falsely.
+    #[test]
+    fn c1_reload_zero_to_thirty_confirms_without_false_replan() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_pair(&mut sim, 0, 1, 0.0);
+        sim.combat_set_hp(1, 50.0);
+        sim.combat.weapons[0] = test_weapon(45.0, 10.0, 0.0, 1);
+        {
+            let c = &mut sim.agents[0].combat;
+            c.target = Some(1);
+            c.ammo = 0;
+            c.last_shot_tick = 0;
+            c.timed_action = NO_ACTION;
+        }
+        {
+            let brain = sim.brains.brain_mut(0).unwrap();
+            brain.ws.set_fact(npc::F_ALERT);
+            brain.ws.set_fact(npc::F_IN_COMBAT);
+            brain.ws.set_num(npc::N_AMMO, 0.0);
+            brain.ws.set_num(npc::N_ENEMY_HP, 50.0);
+            brain.apply_plan(
+                npc::GOAL_COMBAT,
+                vec![
+                    npc::ACT_RELOAD,
+                    npc::ACT_FIRE,
+                    npc::ACT_FIRE,
+                    npc::ACT_FINISH_COMBAT,
+                ],
+            );
+        }
+
+        // Reload takes 2 s = 120 ticks at 60 Hz after the action start tick.
+        let mut total_replans = 0u64;
+        let mut total_shots = 0u64;
+        for tick in 1..=121u64 {
+            begin_combat_tick(&mut sim, tick);
+            let mut c = TickCounters::default();
+            sim.combat_fire(tick, &mut c);
+            total_replans += c.replans;
+            total_shots += c.shots;
+        }
+        assert_eq!(sim.agent_ammo(0), 30, "magazine refilled to 30");
+        assert_eq!(total_replans, 0, "completed reload must not replan");
+        assert_eq!(sim.combat.replan_precondition, 0);
+        assert_eq!(total_shots, 0, "no shot before the reload completes");
+        let brain = sim.brains.brain(0).unwrap();
+        assert!(!brain.dirty);
+        assert_eq!(brain.current_action(), Some(npc::ACT_FIRE));
+        assert_eq!(brain.ws.num(npc::N_AMMO), 30.0);
+    }
+
+    /// C1: the target dies by another shooter earlier in the same tick — the
+    /// second shooter must not fire, not damage and not report a false
+    /// precondition failure; every damage unit has a single author.
+    #[test]
+    fn c1_target_killed_by_another_shooter_takes_no_second_shot() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(3);
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 0.0, TEST_Y, 5.0);
+        place_agent(&mut sim, 1, 10.0, TEST_Y, 0.0);
+        arm_fire_step(&mut sim, 0, 1, 30, test_weapon(45.0, 100.0, 1.0, 1));
+        arm_fire_step(&mut sim, 2, 1, 30, test_weapon(45.0, 100.0, 1.0, 1));
+
+        begin_combat_tick(&mut sim, 1);
+        let mut c = TickCounters::default();
+        sim.combat_fire(1, &mut c);
+        assert_eq!(c.shots, 1, "only the first shooter fires");
+        assert_eq!(c.hits, 1);
+        assert_eq!(c.deaths, 1);
+        assert_eq!(c.damage_total, 100.0, "no second damage application");
+        assert_eq!(c.replans, 0, "target loss is a contact drop, not a precondition failure");
+        assert_eq!(sim.combat.replan_precondition, 0);
+        assert_eq!(sim.agent_ammo(0), 29);
+        assert_eq!(sim.agent_ammo(2), 30, "second shooter kept its round");
+        assert!(sim.agent_combat_target(2).is_none());
+        assert!(sim.brains.brain(2).unwrap().dirty);
+    }
+
+    /// C2: a closed queue of K ready shooters with the fire reserve B gets
+    /// every eligible request checked within `ceil(K / B)` ticks while the
+    /// target-search stream is saturating its own quota behind a wall.
+    #[test]
+    fn c2_closed_fire_queue_serves_k_in_ceil_k_over_b_ticks() {
+        if !combat_assets_available() {
+            return;
+        }
+        // 64 shooters (even IDs 0..126) + their enemies + 32 blocked pairs.
+        let mut sim = combat_test_world(192);
+        for k in 0..64usize {
+            let z = 200.0 * k as f32;
+            place_agent(&mut sim, 2 * k, 0.0, TEST_Y, z);
+            place_agent(&mut sim, 2 * k + 1, 10.0, TEST_Y, z);
+            arm_fire_step(&mut sim, 2 * k, 2 * k + 1, 30, test_weapon(45.0, 1.0, 1.0, 1));
+        }
+        // Blocked search stream: 32 pairs behind a wall at x = 510.
+        sim.physics
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.5, 20.0, 60.0))
+                    .at(Vec3::new(510.0, TEST_Y, 20031.0)),
+            )
+            .expect("wall body");
+        sim.physics.step(1.0 / 60.0);
+        for k in 0..32usize {
+            let even = 128 + 2 * k;
+            let odd = 129 + 2 * k;
+            let z = 20000.0 + k as f32;
+            place_agent(&mut sim, even, 500.0, TEST_Y, z);
+            place_agent(&mut sim, odd, 520.0, TEST_Y, z);
+        }
+        let mut total_shots = 0u64;
+        for tick in 1..=2u64 {
+            // Keep the target-search queue saturated every tick.
+            for k in 0..32usize {
+                let even = 128 + 2 * k;
+                let c = &mut sim.agents[even].combat;
+                c.los_candidate = Some((129 + 2 * k) as u32);
+                c.candidate_since_tick = 0;
+            }
+            let mut c = TickCounters::default();
+            sim.combat_sensors(tick, &mut c);
+            sim.combat_fire(tick, &mut c);
+            total_shots += c.shots;
+            if tick == 1 {
+                assert_eq!(c.shots, 32, "fire reserve B = 32 shots in tick 1");
+            } else {
+                assert_eq!(c.shots, 32, "remaining 32 shots in tick 2");
+            }
+        }
+        assert_eq!(total_shots, 64, "ceil(K/B) = ceil(64/32) = 2 ticks");
+        for k in 0..64usize {
+            assert_eq!(
+                sim.agent_ammo(2 * k),
+                29,
+                "shooter {} fired exactly once",
+                2 * k
+            );
+        }
+        assert_eq!(sim.combat.los_granted_acquire, 64, "search quota spent each tick");
+        assert!(
+            sim.combat.los_rejected_acquire > 0,
+            "search queue overloaded: {} rejected",
+            sim.combat.los_rejected_acquire
+        );
+        assert_eq!(sim.combat.los_granted_fire, 64);
+        assert_eq!(sim.combat.los_rejected_fire, 64, "32 waiting shots per tick");
+        assert_eq!(sim.combat.fire_ready_wait_max, 1, "second half waited one tick");
+        assert_eq!(sim.combat.fire_ready_wait_sum, 32);
+    }
+
+    /// C2: without any capture demand, fire may take the whole free remainder
+    /// of the tick instead of only its 32-ray reserve.
+    #[test]
+    fn c2_fire_takes_the_whole_remainder_without_capture() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(128);
+        for k in 0..64usize {
+            let z = 200.0 * k as f32;
+            place_agent(&mut sim, 2 * k, 0.0, TEST_Y, z);
+            place_agent(&mut sim, 2 * k + 1, 10.0, TEST_Y, z);
+            arm_fire_step(&mut sim, 2 * k, 2 * k + 1, 30, test_weapon(45.0, 1.0, 1.0, 1));
+        }
+        // Tick 10: slot 0 only has even shooters (with targets); no agent
+        // searches for a candidate, so the sensor phase spends zero rays.
+        let mut c = TickCounters::default();
+        sim.combat_sensors(10, &mut c);
+        assert_eq!(sim.combat.los_granted_acquire, 0, "no capture demand");
+        sim.combat_fire(10, &mut c);
+        assert_eq!(c.shots, 64, "all 64 ready shots in one tick");
+        assert_eq!(sim.combat.los_granted_fire, 64);
+        assert_eq!(sim.combat.los_rejected_fire, 0);
+        assert_eq!(sim.combat.fire_ready_wait_max, 9, "ready at tick 1, fired at 10");
+    }
+
+    /// C2: a stream of new candidates behind a wall cannot starve a pair of
+    /// high-ID agents that see each other.
+    #[test]
+    fn c2_blocked_candidate_stream_does_not_starve_visible_high_id_pair() {
+        if !combat_assets_available() {
+            return;
+        }
+        // IDs 0..95: 48 pairs behind a wall; IDs 126/127: visible high pair.
+        let mut sim = combat_test_world(128);
+        sim.physics
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.5, 20.0, 40.0))
+                    .at(Vec3::new(510.0, TEST_Y, 20024.0)),
+            )
+            .expect("wall body");
+        sim.physics.step(1.0 / 60.0);
+        for k in 0..48usize {
+            let z = 20000.0 + k as f32;
+            place_agent(&mut sim, 2 * k, 500.0, TEST_Y, z);
+            place_agent(&mut sim, 2 * k + 1, 520.0, TEST_Y, z);
+        }
+        place_agent(&mut sim, 126, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 127, 10.0, TEST_Y, 0.0);
+        arm_fire_step(&mut sim, 126, 127, 30, test_weapon(45.0, 1.0, 1.0, 1));
+        arm_fire_step(&mut sim, 127, 126, 30, test_weapon(45.0, 1.0, 1.0, 1));
+
+        // Tick 1: the search phase saturates its quota on blocked candidates.
+        for k in 0..32usize {
+            let even = 2 * k;
+            let c = &mut sim.agents[even].combat;
+            c.los_candidate = Some((2 * k + 1) as u32);
+            c.candidate_since_tick = 0;
+        }
+        let mut c = TickCounters::default();
+        sim.combat_sensors(1, &mut c);
+        assert_eq!(
+            sim.combat.los_granted_acquire, 32,
+            "search quota is fully spent on blocked candidates"
+        );
+        sim.combat_fire(1, &mut c);
+        assert_eq!(c.shots, 2, "the visible high-ID pair fires in the same tick");
+        assert_eq!(sim.agent_ammo(126), 29);
+        assert_eq!(sim.agent_ammo(127), 29);
+        assert_eq!(sim.combat.los_granted_fire, 2);
+        assert!(
+            sim.combat.los_rejected_acquire > 0,
+            "stream overloaded the search queue: {} rejected",
+            sim.combat.los_rejected_acquire
+        );
+    }
+
+    /// C2: under overload the detailed-combat limit bounds ready shots per
+    /// tick; the oldest ready shot is served first, so every shooter fires
+    /// once within `ceil(K / limit)` ticks.
+    #[test]
+    fn c2_detail_limit_serves_ready_shots_by_age_without_starvation() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(128);
+        for k in 0..64usize {
+            let z = 200.0 * k as f32;
+            place_agent(&mut sim, 2 * k, 0.0, TEST_Y, z);
+            place_agent(&mut sim, 2 * k + 1, 10.0, TEST_Y, z);
+            arm_fire_step(&mut sim, 2 * k, 2 * k + 1, 30, test_weapon(45.0, 1.0, 1.0, 1));
+        }
+        sim.combat.fire_detail_limit = 8;
+        let mut total_shots = 0u64;
+        let mut wait_max_seen = 0u64;
+        for tick in 1..=8u64 {
+            begin_combat_tick(&mut sim, tick);
+            let mut c = TickCounters::default();
+            sim.combat_fire(tick, &mut c);
+            total_shots += c.shots;
+            wait_max_seen = wait_max_seen.max(sim.combat.fire_ready_wait_max);
+        }
+        assert_eq!(total_shots, 64, "every ready shot served within ceil(64/8) ticks");
+        assert_eq!(wait_max_seen, 7, "oldest waiting shot served last");
+        assert_eq!(sim.combat.fire_detail_deferred, 56 * 8);
+        for k in 0..64usize {
+            assert_eq!(
+                sim.agent_ammo(2 * k),
+                29,
+                "shooter {} fired exactly once",
+                2 * k
+            );
+        }
     }
 }

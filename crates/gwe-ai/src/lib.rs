@@ -183,6 +183,22 @@ impl AgentBrain {
         self.dirty = false;
     }
 
+    /// Returns whether the current plan step exists in `domain` and its
+    /// precondition holds on the brain's current world state.
+    ///
+    /// Plan 58, C1: a native executor verifies applicability on the state
+    /// *before* performing a timed action whose real outcome is synced into
+    /// [`AgentBrain::ws`] afterwards; a `true` result arms
+    /// [`AgentBrain::confirm_step`] for that step.
+    pub fn current_step_applicable(&self, domain: &Domain) -> bool {
+        match self.current_action() {
+            Some(id) => domain
+                .action(id)
+                .map_or(false, |action| action.precondition.is_satisfied(&self.ws)),
+            None => false,
+        }
+    }
+
     /// Executes at most one step of the current plan, applying its effect to
     /// [`AgentBrain::ws`] after validating the precondition.
     ///
@@ -244,6 +260,64 @@ impl AgentBrain {
         }
         StepOutcome::Executed { action: action_id }
     }
+
+    /// Confirms the current plan step after a native executor performed the
+    /// step's real action (plan 58, C1).
+    ///
+    /// The caller must have verified the precondition on the state *before* the
+    /// action ([`AgentBrain::current_step_applicable`]) and synced the actual
+    /// outcome into [`AgentBrain::ws`]. Unlike [`AgentBrain::step`] this neither
+    /// re-validates the precondition on the post-action state nor applies the
+    /// nominal action effect over the real result: the cursor simply advances
+    /// and plan/goal completion is evaluated on the actual `ws`.
+    pub fn confirm_step(&mut self, domain: &Domain) -> StepOutcome {
+        let Some(goal_id) = self.goal else {
+            return StepOutcome::NeedsPlan;
+        };
+        let Some(goal) = domain.goal(goal_id) else {
+            self.goal = None;
+            self.plan.clear();
+            self.step = 0;
+            self.dirty = true;
+            return StepOutcome::Replan(ReplanReason::UnknownGoal);
+        };
+        if self.plan.is_empty() {
+            if goal.condition.is_satisfied(&self.ws) {
+                self.goal = None;
+                self.step = 0;
+                self.dirty = false;
+                return StepOutcome::GoalReached;
+            }
+            return StepOutcome::NeedsPlan;
+        }
+        let Some(&action_id) = self.plan.get(self.step) else {
+            self.plan.clear();
+            self.step = 0;
+            self.dirty = true;
+            return StepOutcome::Replan(ReplanReason::GoalNotReached);
+        };
+        if domain.action(action_id).is_none() {
+            self.plan.clear();
+            self.step = 0;
+            self.dirty = true;
+            return StepOutcome::Replan(ReplanReason::UnknownAction);
+        }
+
+        self.step += 1;
+
+        if self.step >= self.plan.len() {
+            self.plan.clear();
+            self.step = 0;
+            if goal.condition.is_satisfied(&self.ws) {
+                self.goal = None;
+                self.dirty = false;
+                return StepOutcome::GoalReached;
+            }
+            self.dirty = true;
+            return StepOutcome::Replan(ReplanReason::GoalNotReached);
+        }
+        StepOutcome::Executed { action: action_id }
+    }
 }
 
 /// Counters of one [`BrainSet::tick_batch`] call.
@@ -265,6 +339,13 @@ pub struct TickReport {
     pub reached: usize,
     /// Agents that had to drop a plan and schedule replanning.
     pub replans: usize,
+    /// Replans dropped because an action precondition failed on the current
+    /// world state (plan 58, C1: split by cause).
+    pub replans_precondition: usize,
+    /// Replans dropped because the plan ended without reaching the goal.
+    pub replans_goal_not_reached: usize,
+    /// Replans dropped for an unknown goal or action id.
+    pub replans_unknown: usize,
     /// Aggregate planner counters for this tick's batch.
     pub batch: BatchStats,
     /// Time spent inside `plan_batch` (nanoseconds).
@@ -730,8 +811,15 @@ impl BrainSet {
                     report.reached += 1;
                     self.exec_last_tick[i] = tick;
                 }
-                StepOutcome::Replan(_) => {
+                StepOutcome::Replan(reason) => {
                     report.replans += 1;
+                    match reason {
+                        ReplanReason::PreconditionFailed => report.replans_precondition += 1,
+                        ReplanReason::GoalNotReached => report.replans_goal_not_reached += 1,
+                        ReplanReason::UnknownGoal | ReplanReason::UnknownAction => {
+                            report.replans_unknown += 1
+                        }
+                    }
                     self.exec_last_tick[i] = tick;
                 }
                 StepOutcome::NeedsPlan => {}
