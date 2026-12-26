@@ -3,10 +3,14 @@
 
 use std::time::{Duration, Instant};
 
+use gwe_physics::PhysicsWorld;
 use gwe_save::io::{container_digest, SlotOutcomeKind};
-use gwe_save::{validate_slot_name, Limits, LuaSection, Reader, SaveFile, Section};
+use gwe_save::{
+    validate_slot_name, Limits, LuaSection, Reader, SaveFile, Section, Writer,
+};
 
 use crate::cvars_app;
+use crate::items_app::ItemsApp;
 
 use super::gameplay::{decode_hud, decode_player};
 use super::meta::{decode_lua_meta, decode_weather};
@@ -143,8 +147,75 @@ fn read_slot_version(store: &mut SaveStore, slot: &str) -> Result<Vec<u8>, Strin
     }
 }
 
-/// Loads `slot` and applies it to `targets`. Validation happens before any
-/// live state changes (see the module docs for the transaction limits).
+/// Ensures a section reader consumed the whole payload.
+fn ensure_consumed(slot: &str, name: &str, reader: &Reader<'_>) -> Result<(), String> {
+    if !reader.is_empty() {
+        return Err(format!(
+            "save '{slot}': section '{name}' has {} trailing byte(s)",
+            reader.remaining()
+        ));
+    }
+    Ok(())
+}
+
+/// Restores the pre-load equipment state from the `encode_state` snapshot
+/// taken right before the tentative `Equipment` decode. `EquipmentState`
+/// consists only of the equipped slots and the installed upgrade nodes and
+/// both are written by `encode_state`, so the snapshot covers every mutable
+/// field of the equipment handle.
+fn restore_equipment_snapshot(handle: &gwe_lua_api::SharedEquipment, snapshot: &[u8]) {
+    let mut reader = Reader::new(snapshot);
+    if let Err(e) = handle.decode_state(&mut reader) {
+        debug_assert!(false, "equipment rollback decode rejected: {e}");
+        log::error!(
+            target: "gwe_save",
+            "equipment rollback after a rejected load failed: {e}"
+        );
+    } else if !reader.is_empty() {
+        debug_assert!(
+            false,
+            "equipment rollback left {} byte(s)",
+            reader.remaining()
+        );
+    }
+}
+
+fn rollback_equipment(rollback: &mut Option<(gwe_lua_api::SharedEquipment, Vec<u8>)>) {
+    if let Some((handle, snapshot)) = rollback.take() {
+        restore_equipment_snapshot(&handle, &snapshot);
+    }
+}
+
+/// Restores the pre-load item state from the `encode_state` snapshot taken
+/// right before the tentative `Items` decode. The payload carries every
+/// mutable field of the items app (world items, hidden visuals, taken
+/// counter); `spawn_items` is derived from the restored world list.
+fn restore_items_snapshot(items: &mut ItemsApp, snapshot: &[u8]) {
+    let mut reader = Reader::new(snapshot);
+    if let Err(e) = items.decode_state(&mut reader) {
+        debug_assert!(false, "items rollback decode rejected: {e}");
+        log::error!(
+            target: "gwe_save",
+            "items rollback after a rejected load failed: {e}"
+        );
+    } else if !reader.is_empty() {
+        debug_assert!(false, "items rollback left {} byte(s)", reader.remaining());
+    }
+}
+
+/// Loads `slot` and applies it to `targets` as one transaction (plan 67 T1).
+///
+/// The container, metadata, section table and every section payload —
+/// including the late gameplay sections (`Actor`, `Inventory`, `Equipment`,
+/// `Trade`, `Dialogs`, `Items`, HUD, `Weather/Time`, Lua, cvars) — are
+/// decoded and validated before any live state changes. The late payloads
+/// whose validation needs the live recipient (`Equipment` against the loaded
+/// equipment database, `Items` against the live item state) are decoded
+/// tentatively right before the world swap with a full `encode_state`
+/// snapshot and restored if the world restore itself is rejected. Every
+/// other late section is validated into detached throwaway handles, so the
+/// commit after the world swap cannot fail: a rejected load leaves the live
+/// world (sim/ticks, player, inventory, items, cvars) unchanged.
 ///
 /// A pending background write of `slot` is waited for first (bounded by
 /// [`super::LOAD_WAIT_PENDING_MS`]) **by revision** (plan 62 Q1): the load
@@ -266,10 +337,38 @@ pub fn load_slot(
             "save '{slot}' contains first-person player state but this run has no player (start with --play)"
         ));
     }
+    // Player restore preconditions: `restore_state` only fails on a missing
+    // physics world or an unknown character, both checked before any mutation
+    // so the later restore cannot return an error.
+    if player_data.is_some() {
+        let player = targets.player.as_deref().expect("checked above");
+        let shared = targets.sim.as_deref().map(|rt| &rt.sim.physics);
+        let Some(world) = player.physics_world(shared) else {
+            return Err("Player restore: player has no physics world".to_owned());
+        };
+        if world.character_state(player.character).is_none() {
+            return Err(format!(
+                "Player restore: set_character_state: unknown character {}",
+                player.character.0
+            ));
+        }
+    }
     let weather_pairs = {
         let section = find_sec!(SECTION_WEATHER).expect("required section checked above");
         decode_weather(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
     };
+    // Validate the Weather/Time values against a copy of the live registry
+    // (same definitions and flags): an out-of-range value is rejected before
+    // any live state changes, and the commit below cannot fail.
+    {
+        let reg = cvars_app::lock(targets.cvars);
+        let mut probe = reg.clone();
+        for (name, value) in &weather_pairs {
+            probe
+                .set(name, value)
+                .map_err(|e| format!("save '{slot}': Weather/Time '{name}': {e}"))?;
+        }
+    }
     let hud_data = match find_sec!(SECTION_HUD) {
         Some(section) => decode_hud(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?,
         None => None,
@@ -313,56 +412,10 @@ pub fn load_slot(
         }
     }
 
-    // ---- apply: World/Sim -------------------------------------------------
-    let mut summary = LoadSummary {
-        slot: slot.to_owned(),
-        bytes,
-        sections: known.iter().map(|s| s.name.clone()).collect(),
-        unknown_sections: unknown.iter().map(|s| s.name.clone()).collect(),
-        ..LoadSummary::default()
-    };
-    if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
-        rt.sim
-            .load_snapshot(&world.snapshot)
-            .map_err(|e| format!("World/Sim restore: {e}"))?;
-        rt.restore_clock_state(world.ticks, world.accumulator);
-        summary.sim_restored = true;
-    }
-
-    // ---- apply: Player ----------------------------------------------------
-    if let Some(data) = &player_data {
-        let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
-        let player = targets.player.as_deref_mut().ok_or_else(|| {
-            format!("save '{slot}' contains player state but this run has no player")
-        })?;
-        player.controller.cfg = data.cfg.clone();
-        player
-            .restore_state(
-                glam::Vec3::from_array(data.position),
-                glam::Vec3::from_array(data.horizontal_velocity),
-                data.velocity[1],
-                data.grounded,
-                data.yaw,
-                data.pitch,
-                shared,
-            )
-            .map_err(|e| format!("Player restore: {e}"))?;
-        player.controller.player.velocity = glam::Vec3::from_array(data.velocity);
-        player.controller.player.horizontal_velocity =
-            glam::Vec3::from_array(data.horizontal_velocity);
-        player.controller.player.grounded = data.grounded;
-        player.controller.player.spawn = glam::Vec3::from_array(data.spawn);
-        player.controller.prev_position = glam::Vec3::from_array(data.prev_position);
-        player.controller.set_jump_buffer(data.jump_buffer);
-        player.set_pending_jump(data.pending_jump);
-        player.set_alpha(data.alpha);
-        player
-            .player_clock_mut()
-            .restore_state(data.clock_acc, data.clock_alpha);
-        summary.player_restored = true;
-    }
-
-    // ---- shared gameplay handles (cloned Arcs) ----------------------------
+    // ---- validate the late gameplay sections before mutating --------------
+    // Cloned Arcs of the live shared handles: the detached probes below never
+    // touch the live objects, and the commits after the world swap reuse
+    // these handles.
     let (inventory, actor, equipment, trade, dialogs) = match targets.ui_lua.as_deref() {
         Some(ui) => {
             let api = ui.api();
@@ -382,107 +435,226 @@ pub fn load_slot(
             None,
         ),
     };
-    for (name, payload) in [
-        (SECTION_ACTOR, find_sec!(SECTION_ACTOR).map(|s| s.bytes.as_slice())),
-        (
-            SECTION_INVENTORY,
-            find_sec!(SECTION_INVENTORY).map(|s| s.bytes.as_slice()),
-        ),
-        (
-            SECTION_EQUIPMENT,
-            find_sec!(SECTION_EQUIPMENT).map(|s| s.bytes.as_slice()),
-        ),
-        (SECTION_TRADE, find_sec!(SECTION_TRADE).map(|s| s.bytes.as_slice())),
-        (
-            SECTION_DIALOGS,
-            find_sec!(SECTION_DIALOGS).map(|s| s.bytes.as_slice()),
-        ),
-    ] {
-        let Some(bytes) = payload else { continue };
-        let mut reader = Reader::new(bytes);
-        match name {
-            SECTION_ACTOR => match actor.as_ref() {
-                Some(handle) => handle
-                    .decode_state(&mut reader)
-                    .map_err(|e| format!("save '{slot}': {e}"))?,
-                None => {
-                    // No actor handle in this run: still validate the payload
-                    // into a detached state so a corrupt section is rejected.
-                    let probe = gwe_lua_api::SharedActor::new(
-                        gwe_lua_api::ActorState::default(),
-                        gwe_lua_api::SharedInventory::empty(),
-                    );
-                    probe
-                        .decode_state(&mut reader)
-                        .map_err(|e| format!("save '{slot}': {e}"))?;
-                }
-            },
-            SECTION_INVENTORY => match inventory.as_ref() {
-                Some(handle) => handle
-                    .decode_state(&mut reader)
-                    .map_err(|e| format!("save '{slot}': {e}"))?,
-                None => {
-                    let probe = gwe_lua_api::SharedInventory::empty();
-                    probe
-                        .decode_state(&mut reader)
-                        .map_err(|e| format!("save '{slot}': {e}"))?;
-                }
-            },
-            SECTION_EQUIPMENT => {
-                let handle = equipment
-                    .as_ref()
-                    .ok_or_else(|| format!("save '{slot}': no equipment handle in this run"))?;
-                handle
-                    .decode_state(&mut reader)
-                    .map_err(|e| format!("save '{slot}': {e}"))?;
-            }
-            SECTION_TRADE => {
-                let handle = trade
-                    .as_ref()
-                    .ok_or_else(|| format!("save '{slot}': no trade handle in this run"))?;
-                handle
-                    .decode_state(&mut reader)
-                    .map_err(|e| format!("save '{slot}': {e}"))?;
-            }
-            SECTION_DIALOGS => {
-                let handle = dialogs
-                    .as_ref()
-                    .ok_or_else(|| format!("save '{slot}': no dialog handle in this run"))?;
-                handle
-                    .decode_state(&mut reader)
-                    .map_err(|e| format!("save '{slot}': {e}"))?;
-            }
-            _ => {}
-        }
-        if !reader.is_empty() {
-            return Err(format!(
-                "save '{slot}': section '{name}' has {} trailing byte(s)",
-                reader.remaining()
-            ));
-        }
+    // Actor / Inventory: the payload is decoded into a throwaway handle (the
+    // validation does not depend on the live state), so the commit below is
+    // guaranteed to accept the same bytes.
+    if let Some(section) = find_sec!(SECTION_ACTOR) {
+        let mut reader = Reader::new(&section.bytes);
+        let probe = gwe_lua_api::SharedActor::new(
+            gwe_lua_api::ActorState::default(),
+            gwe_lua_api::SharedInventory::empty(),
+        );
+        probe
+            .decode_state(&mut reader)
+            .map_err(|e| format!("save '{slot}': {e}"))?;
+        ensure_consumed(slot, SECTION_ACTOR, &reader)?;
     }
-
-    // ---- apply: Items -----------------------------------------------------
-    {
+    if let Some(section) = find_sec!(SECTION_INVENTORY) {
+        let mut reader = Reader::new(&section.bytes);
+        let probe = gwe_lua_api::SharedInventory::empty();
+        probe
+            .decode_state(&mut reader)
+            .map_err(|e| format!("save '{slot}': {e}"))?;
+        ensure_consumed(slot, SECTION_INVENTORY, &reader)?;
+    }
+    if find_sec!(SECTION_EQUIPMENT).is_some() && equipment.is_none() {
+        return Err(format!("save '{slot}': no equipment handle in this run"));
+    }
+    if let Some(section) = find_sec!(SECTION_TRADE) {
+        if trade.is_none() {
+            return Err(format!("save '{slot}': no trade handle in this run"));
+        }
+        let mut reader = Reader::new(&section.bytes);
+        let probe = gwe_lua_api::SharedTrade::empty();
+        probe
+            .decode_state(&mut reader)
+            .map_err(|e| format!("save '{slot}': {e}"))?;
+        ensure_consumed(slot, SECTION_TRADE, &reader)?;
+    }
+    if let Some(section) = find_sec!(SECTION_DIALOGS) {
+        if dialogs.is_none() {
+            return Err(format!("save '{slot}': no dialog handle in this run"));
+        }
+        let mut reader = Reader::new(&section.bytes);
+        let probe = gwe_lua_api::SharedDialogs::empty();
+        probe
+            .decode_state(&mut reader)
+            .map_err(|e| format!("save '{slot}': {e}"))?;
+        ensure_consumed(slot, SECTION_DIALOGS, &reader)?;
+    }
+    // Items: the present flag and the recipient are checked now, plus the
+    // trailing bytes of an absent payload. A present payload is decoded into
+    // the live app tentatively below (its validation does not depend on the
+    // current item state and a decode error leaves it untouched).
+    let items_present = {
         let section = find_sec!(SECTION_ITEMS).expect("required section checked above");
         let mut reader = Reader::new(&section.bytes);
         let present = reader
             .bool()
             .map_err(|e| format!("save '{slot}': Items: {e}"))?;
-        if present {
-            let items = targets.items.as_deref_mut().ok_or_else(|| {
-                format!("save '{slot}' contains world items but this run has no items app")
-            })?;
-            items
-                .decode_state(&mut reader)
-                .map_err(|e| format!("save '{slot}': {e}"))?;
-            summary.items_restored = true;
+        if present && targets.items.is_none() {
+            return Err(format!(
+                "save '{slot}' contains world items but this run has no items app"
+            ));
         }
-        if !reader.is_empty() {
+        if !present && !reader.is_empty() {
             return Err(format!(
                 "save '{slot}': Items has {} trailing byte(s)",
                 reader.remaining()
             ));
+        }
+        present
+    };
+
+    // ---- apply -------------------------------------------------------------
+    let mut summary = LoadSummary {
+        slot: slot.to_owned(),
+        bytes,
+        sections: known.iter().map(|s| s.name.clone()).collect(),
+        unknown_sections: unknown.iter().map(|s| s.name.clone()).collect(),
+        ..LoadSummary::default()
+    };
+
+    // Late sections whose validation needs the live recipient: decode now
+    // (`decode_state` validates the whole payload before committing, so a
+    // rejected payload leaves the recipient unchanged) and remember an
+    // `encode_state` snapshot in case the world restore itself is rejected.
+    let mut equipment_rollback: Option<(gwe_lua_api::SharedEquipment, Vec<u8>)> = None;
+    if let (Some(handle), Some(section)) = (equipment.as_ref(), find_sec!(SECTION_EQUIPMENT)) {
+        let mut w = Writer::new();
+        handle.encode_state(&mut w);
+        let snapshot = w.into_vec();
+        let mut reader = Reader::new(&section.bytes);
+        if let Err(e) = handle.decode_state(&mut reader) {
+            return Err(format!("save '{slot}': {e}"));
+        }
+        if !reader.is_empty() {
+            restore_equipment_snapshot(handle, &snapshot);
+            return Err(format!(
+                "save '{slot}': section '{SECTION_EQUIPMENT}' has {} trailing byte(s)",
+                reader.remaining()
+            ));
+        }
+        equipment_rollback = Some((handle.clone(), snapshot));
+    }
+    let mut items_rollback: Option<Vec<u8>> = None;
+    if items_present {
+        let section = find_sec!(SECTION_ITEMS).expect("required section checked above");
+        let items = targets.items.as_deref_mut().expect("checked above");
+        let mut w = Writer::new();
+        items.encode_state(&mut w);
+        let snapshot = w.into_vec();
+        let mut reader = Reader::new(&section.bytes);
+        // Skip the present flag validated above.
+        let _present = reader.bool().expect("present flag validated above");
+        if let Err(e) = items.decode_state(&mut reader) {
+            restore_items_snapshot(items, &snapshot);
+            rollback_equipment(&mut equipment_rollback);
+            return Err(format!("save '{slot}': {e}"));
+        }
+        if !reader.is_empty() {
+            restore_items_snapshot(items, &snapshot);
+            rollback_equipment(&mut equipment_rollback);
+            return Err(format!(
+                "save '{slot}': Items has {} trailing byte(s)",
+                reader.remaining()
+            ));
+        }
+        summary.items_restored = true;
+        items_rollback = Some(snapshot);
+    }
+
+    // ---- apply: World/Sim -------------------------------------------------
+    if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref_mut()) {
+        if let Err(e) = rt.sim.load_snapshot(&world.snapshot) {
+            // The rejected snapshot did not replace the world; undo the
+            // tentative late sections so the load leaves no partial result.
+            if let Some(snapshot) = items_rollback.take() {
+                if let Some(items) = targets.items.as_deref_mut() {
+                    restore_items_snapshot(items, &snapshot);
+                }
+            }
+            rollback_equipment(&mut equipment_rollback);
+            return Err(format!("World/Sim restore: {e}"));
+        }
+        rt.restore_clock_state(world.ticks, world.accumulator);
+        summary.sim_restored = true;
+    }
+    // The world was restored: the tentative snapshots are no longer needed.
+    let _ = items_rollback.take();
+    let _ = equipment_rollback.take();
+
+    // ---- apply: Player ----------------------------------------------------
+    if let Some(data) = &player_data {
+        let shared = targets.sim.as_deref_mut().map(|rt| &mut rt.sim.physics);
+        let player = targets
+            .player
+            .as_deref_mut()
+            .expect("player recipient checked above");
+        player.controller.cfg = data.cfg.clone();
+        if let Err(e) = player.restore_state(
+            glam::Vec3::from_array(data.position),
+            glam::Vec3::from_array(data.horizontal_velocity),
+            data.velocity[1],
+            data.grounded,
+            data.yaw,
+            data.pitch,
+            shared,
+        ) {
+            // Preconditions were validated before any mutation: unreachable.
+            debug_assert!(false, "validated player restore rejected: {e}");
+            log::error!(target: "gwe_save", "save '{slot}': Player restore: {e}");
+        }
+        player.controller.player.velocity = glam::Vec3::from_array(data.velocity);
+        player.controller.player.horizontal_velocity =
+            glam::Vec3::from_array(data.horizontal_velocity);
+        player.controller.player.grounded = data.grounded;
+        player.controller.player.spawn = glam::Vec3::from_array(data.spawn);
+        player.controller.prev_position = glam::Vec3::from_array(data.prev_position);
+        player.controller.set_jump_buffer(data.jump_buffer);
+        player.set_pending_jump(data.pending_jump);
+        player.set_alpha(data.alpha);
+        player
+            .player_clock_mut()
+            .restore_state(data.clock_acc, data.clock_alpha);
+        summary.player_restored = true;
+    }
+
+    // ---- apply: shared gameplay handles -----------------------------------
+    // Actor / Inventory / Trade / Dialogs were validated into detached probes
+    // above: the same bytes are accepted here without a possible error.
+    if let (Some(handle), Some(section)) = (actor.as_ref(), find_sec!(SECTION_ACTOR)) {
+        let mut reader = Reader::new(&section.bytes);
+        if let Err(e) = handle.decode_state(&mut reader) {
+            debug_assert!(false, "validated Actor section rejected on commit: {e}");
+            log::error!(target: "gwe_save", "save '{slot}': Actor commit failed: {e}");
+        }
+    }
+    if let (Some(handle), Some(section)) = (inventory.as_ref(), find_sec!(SECTION_INVENTORY)) {
+        let mut reader = Reader::new(&section.bytes);
+        if let Err(e) = handle.decode_state(&mut reader) {
+            debug_assert!(false, "validated Inventory section rejected on commit: {e}");
+            log::error!(
+                target: "gwe_save",
+                "save '{slot}': Inventory commit failed: {e}"
+            );
+        }
+    }
+    if let (Some(handle), Some(section)) = (trade.as_ref(), find_sec!(SECTION_TRADE)) {
+        let mut reader = Reader::new(&section.bytes);
+        if let Err(e) = handle.decode_state(&mut reader) {
+            debug_assert!(false, "validated Trade section rejected on commit: {e}");
+            log::error!(target: "gwe_save", "save '{slot}': Trade commit failed: {e}");
+        }
+    }
+    if let (Some(handle), Some(section)) = (dialogs.as_ref(), find_sec!(SECTION_DIALOGS)) {
+        let mut reader = Reader::new(&section.bytes);
+        if let Err(e) = handle.decode_state(&mut reader) {
+            debug_assert!(false, "validated Dialogs section rejected on commit: {e}");
+            log::error!(
+                target: "gwe_save",
+                "save '{slot}': Dialogs commit failed: {e}"
+            );
         }
     }
     if let (Some(cull), Some(items)) = (targets.cull.as_deref_mut(), targets.items.as_deref()) {
@@ -505,8 +677,14 @@ pub fn load_slot(
     {
         let mut reg = cvars_app::lock(targets.cvars);
         for (name, value) in &weather_pairs {
-            reg.set(name, value)
-                .map_err(|e| format!("save '{slot}': Weather/Time '{name}': {e}"))?;
+            if let Err(e) = reg.set(name, value) {
+                // Values were validated against a copy of this registry above.
+                debug_assert!(false, "validated Weather/Time cvar rejected on commit: {e}");
+                log::warn!(
+                    target: "gwe_save",
+                    "save '{slot}': Weather/Time '{name}': {e}"
+                );
+            }
         }
     }
 

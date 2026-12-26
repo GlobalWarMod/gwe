@@ -583,6 +583,16 @@ pub fn save_to_slot(
 
 /// Console `save <slot>` implementation over the host state: saves into
 /// `slot` when given (otherwise the [`QUICK_SLOT`]).
+///
+/// Plan 67 Q3: the console save goes through the same ordered background
+/// writer as F5 and the autosave ([`submit_save`] with a manual barrier,
+/// then [`SaveJob::wait`] for its own outcome): the bytes are queued behind
+/// any accepted operation of the slot, the revision journal records the
+/// committed size/digest and the view cache is dropped with the finished
+/// event. Only the low-level [`save_to_slot`] writes directly (for tests and
+/// tools without an active writer). The wait happens after the snapshot is
+/// built, so no UI / Lua VM state is needed while waiting for the disk; no
+/// global queue flush is issued per command.
 pub fn console_save(
     store: &mut SaveStore,
     slot: Option<&str>,
@@ -600,7 +610,17 @@ pub fn console_save(
         ui_lua,
         cvars,
     };
-    let report = save_to_slot(store, slot, &inputs)?;
+    let job = submit_save(store, slot, &inputs, gwe_save::SaveKind::Mandatory)
+        .map_err(|e| e.to_string())?;
+    let report = job.wait(store);
+    // The completion sink of the IO thread already published the finished
+    // write as the same [`SaveEvent`] F5 / the autosave produce (slot view
+    // invalidation and the save-menu "Saved" / "Save failed: ..." status stay
+    // on that single publication; the failed revision is in the journal too).
+    // The cache entry of the slot is also dropped right away so a list open
+    // in front of the finished write reads the new file immediately.
+    store.invalidate_view(slot);
+    let report = report?;
     Ok(format!(
         "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s), {} lua failure(s))",
         report.slot,
