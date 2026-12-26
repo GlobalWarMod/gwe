@@ -24,7 +24,8 @@
 //!   (`gwe.ui.set_text(screen, id, ...)`, ...) resolve by name, and
 //!   [`LuaUi::send_event`] maps the `NodeId`s in [`UiAction`]s back to names.
 //! * Callbacks (`on_click`, `on_change`, `on_checked`, `on_tab`, `on_select`,
-//!   `on_dismiss`) never cross the scripting boundary as values (the contract
+//!   `on_dismiss`, `on_submit`, `on_cancel`, `on_open`) never cross the
+//!   scripting boundary as values (the contract
 //!   [`ScriptValue`] cannot carry functions); they live in a Lua-side table
 //!   (`gwe.ui._callbacks[screen][node][prop]`) managed by the prelude
 //!   (`crate::ui::prelude`). Rust invokes them through the global helper
@@ -51,6 +52,7 @@
 //! changed). Convenience `clone`-returning helpers ([`LuaUi::layout`],
 //! [`LuaUi::draw_list`], [`LuaUi::tree`]) exist for tooling and tests.
 
+mod fields;
 pub(crate) mod natives;
 pub(crate) mod prelude;
 mod props;
@@ -529,7 +531,9 @@ impl LuaUi {
     /// [`LuaUi::layout`] / [`UiScreenRef::layout`] first — the host does this
     /// every frame), resolves emitted actions to node names and invokes the
     /// matching Lua callbacks (`on_click`, `on_change`, `on_checked`, `on_tab`,
-    /// `on_select`, `on_dismiss`).
+    /// `on_select`, `on_dismiss`, plus the widget-event callbacks `on_change`
+    /// (edit text), `on_submit`, `on_cancel`, `on_select` (combo index) and
+    /// `on_open` drained from [`UiTree::take_widget_events`]).
     ///
     /// A failing callback is logged, counted in [`UiStats::callback_errors`]
     /// and reported in [`UiActionResult::callback_errors`]; it never aborts
@@ -562,6 +566,20 @@ impl LuaUi {
                         name: node_name,
                         action,
                     });
+                }
+                // Widget events (`EditBox` text edits/submit/cancel,
+                // `ComboBox` selection/popup) carry payloads that do not fit
+                // `UiAction`; they are drained in the same call so their Lua
+                // callbacks run with the action callbacks of this input.
+                for widget_event in tree.take_widget_events() {
+                    let node = widget_event.node();
+                    let node_name = node_names.get(&node).cloned();
+                    if let (Some(node_name), Some((prop, value))) = (
+                        &node_name,
+                        fields::widget_callback(&widget_event),
+                    ) {
+                        dispatches.push((name.to_owned(), node_name.clone(), prop, value));
+                    }
                 }
                 result = Some((named, dispatches));
             }

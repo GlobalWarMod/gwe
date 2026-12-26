@@ -1256,6 +1256,9 @@ return mod
 | `v:checkbox(props)` | флажок | — |
 | `v:tabs(props)` | вкладки | — |
 | `v:tooltip(props)` | всплывающая подсказка | пропс `visible` управляет самой подсказкой, узел остаётся видимым |
+| `v:edit_box(a, b)` | поле ввода (`edit_box`) | `a` строкой — начальный `text`, `b` — пропсы; без строки `a` — таблица пропсов (`text` и остальное) |
+| `v:combo_box(props)` | выпадающий список (`combo_box`) | — |
+| `v:progress_bar(props)` | полоса прогресса (`progress_bar`) | — |
 
 Пропсы — одна таблица; не таблица — ошибка Lua `gwe.ui: props must be a table, got <тип>`. Цвета: строка `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` или таблица `{r, g, b[, a]}` (компоненты `0..1`), в том числе позиционным массивом `{r, g, b [, a]}`. Размеры: число (`dp`) или строка `"50%"`, `"100vw"`, `"50vh"`, `"12dp"`, `"auto"`.
 
@@ -1296,6 +1299,9 @@ return mod
 | `tabs` | `tabs` (массив строк), `active` (0), `tab_height` |
 | `modal` | `open` (`false`), `backdrop` (цвет), `animated` (`bool`), `close_on_backdrop` (`bool`) |
 | `tooltip` | `text` или `lines` (массив строк, склеивается через `\n`), `visible` (`bool`), `delay` (число) |
+| `edit_box` | `text` (строка, `""`), `placeholder` (строка, `""`), `max_chars` (неотрицательное целое, `0` — без предела), `allowed` (строка допустимых символов; пустая — любые печатные), `blink_period` (секунды мигания каретки, `1.0`; `0` — каретка не мигает) |
+| `combo_box` | `items` (массив строк), `selected` (индекс пункта с нуля; `nil` или вне списка — без выбора), `row_height` (28), `max_visible_rows` (`8`; `0` — показывать все пункты), `font_size` (14) |
+| `progress_bar` | `min` (0), `max` (1), `value` (`min`; зажимается в `min..=max`), `thickness` (8), `label` (строка, `""`), `fill` (цвет; без него — `primary` темы) |
 
 ### Колбэки
 
@@ -1304,16 +1310,21 @@ return mod
 | Пропс | Сигнатура | Когда |
 |---|---|---|
 | `on_click` | `fn(screen, id)` | клик по кнопке |
-| `on_change` | `fn(screen, id, value)` | изменилось значение ползунка |
+| `on_change` | `fn(screen, id, value)` | изменилось значение ползунка или текст `edit_box` (`value` — новая строка) |
 | `on_checked` | `fn(screen, id, checked)` | переключился флажок; если своего `on_checked` нет, вызывается `on_change` |
 | `on_tab` | `fn(screen, id, index)` | сменилась вкладка |
-| `on_select` | `fn(screen, id, row)` | выбрана строка списка |
+| `on_select` | `fn(screen, id, row)` | выбрана строка списка или пункт `combo_box` (`row` — индекс с нуля) |
 | `on_dismiss` | `fn(screen, id)` | закрытие модального окна (Escape или клик по фону) |
+| `on_submit` | `fn(screen, id, text)` | `Enter` в сфокусированном `edit_box` |
+| `on_cancel` | `fn(screen, id)` | `Escape` в сфокусированном `edit_box` (`value` — `nil`, как у `on_click`) |
+| `on_open` | `fn(screen, id, open)` | список `combo_box` открыт (`true`) или закрыт (`false`) |
 
 `screen` — имя экрана строкой, `id` — имя узла. Колбэк-пропс без `id`/`name` — ошибка Lua ``gwe.ui: callback `<ключ>` requires a node `id` or `name` ``; функция в неизвестном пропсе — ``gwe.ui: unknown callback prop `<ключ>` ``.
 
 - Ручная регистрация: `gwe.ui.on(screen, id, kind, fn)` → `true`; `kind` — `"click"`, `"change"`, `"checked"`, `"tab"`, `"select"`, `"dismiss"` (можно с префиксом `on_`). Ошибки: `gwe.ui.on: expected (screen, node_id, kind, fn)`, ``gwe.ui.on: unknown callback kind `<kind>` ``.
 - На хэндле: `screen:on(kind, id, fn)` и сокращения `screen:on_click(id, fn)`, `screen:on_change(id, fn)`, `screen:on_checked(id, fn)`, `screen:on_tab(id, fn)`, `screen:on_select(id, fn)`, `screen:on_dismiss(id, fn)`.
+- Колбэки полей ввода: `on_change(screen, id, text)`, `on_submit(screen, id, text)`, `on_cancel(screen, id)` у `edit_box`; `on_select(screen, id, index)`, `on_open(screen, id, open)` у `combo_box`; `progress_bar` событий не даёт. `on_change`/`on_select` уже перечислены выше и работают у полей ввода так же.
+- Виды колбэков для `gwe.ui.on(screen, id, kind, fn)` и `screen:on(kind, id, fn)` дополнены: `submit`, `cancel`, `open`; сокращения — `screen:on_submit(id, fn)`, `screen:on_cancel(id, fn)`, `screen:on_open(id, fn)`.
 - Колбэки зовёт хост, когда дерево экрана выдаёт действие (`LuaUi::send_event`), — то есть из обработки ввода приложения, а не из Lua. Ошибка в колбэке ловится хостом, пишется в лог сообщением ``gwe.ui callback `on_click` failed: ...`` и считается в статистике; остальные действия продолжаются.
 - Один узел — один колбэк на вид: повторная регистрация заменяет функцию.
 
@@ -1336,6 +1347,13 @@ return mod
 | `gwe.ui.set_tabs_active(screen, id, active)` | неотрицательное целое (`tabs`) | `bool` |
 | `gwe.ui.set_modal_open(screen, id, open)` | `bool` (`modal`) | `bool` |
 | `gwe.ui.set_tooltip_visible(screen, id, visible)` | `bool` (`tooltip`) | `bool` |
+| `gwe.ui.set_edit_text(screen, id, text)` | строка (`edit_box`; текст обрезается по `max_chars`, курсор подтягивается в текст) | `bool` |
+| `gwe.ui.edit_insert(screen, id, text)` | строка (`edit_box`; вставка в позицию курсора, символы фильтруются `allowed` и `max_chars`) | `bool` |
+| `gwe.ui.set_edit_cursor(screen, id, cursor)` | неотрицательное целое — байтовое смещение в тексте (`edit_box`) | `bool` |
+| `gwe.ui.set_combo_items(screen, id, items)` | массив строк (`combo_box`) | `bool` |
+| `gwe.ui.set_combo_selected(screen, id, index)` | целое с нуля или `nil` — снять выбор (`combo_box`) | `bool` |
+| `gwe.ui.set_combo_open(screen, id, open)` | `bool` (`combo_box`) | `bool` |
+| `gwe.ui.set_progress(screen, id, value)` | число (`progress_bar`; зажимается в `min..=max`) | `bool` |
 | `gwe.ui.get_text(screen, id)` | — | строка или `nil` |
 | `gwe.ui.get_value(screen, id)` | — | число или `nil` |
 | `gwe.ui.get_checked(screen, id)` | — | `bool` или `nil` |
@@ -1346,8 +1364,18 @@ return mod
 | `gwe.ui.get_tabs_active(screen, id)` | — | целое или `nil` |
 | `gwe.ui.get_modal_open(screen, id)` | — | `bool` или `nil` |
 | `gwe.ui.get_tooltip_visible(screen, id)` | — | `bool` или `nil` |
+| `gwe.ui.get_edit_text(screen, id)` | — | строка или `nil` |
+| `gwe.ui.get_edit_cursor(screen, id)` | — | целое (байтовое смещение) или `nil` |
+| `gwe.ui.get_combo_selected(screen, id)` | — | целое (с нуля) или `nil` |
+| `gwe.ui.get_combo_selected_text(screen, id)` | — | строка или `nil` |
+| `gwe.ui.get_combo_open(screen, id)` | — | `bool` или `nil` |
+| `gwe.ui.get_progress(screen, id)` | — | число или `nil` |
 
 Те же операции есть методами хэндла (имя экрана подставляется само): `screen:set_text(id, text)`, `screen:set_runs(id, runs)`, `screen:set_value(id, value)`, `screen:set_checked(id, checked)`, `screen:set_enabled(id, enabled)`, `screen:set_visible(id, visible)`, `screen:set_list_items(id, items)`, `screen:set_list_len(id, len)`, `screen:set_offset(id, offset)`, `screen:set_offset_x(id, offset)`, `screen:set_tabs_active(id, active)`, `screen:set_modal_open(id, open)`, `screen:set_tooltip_visible(id, visible)`, `screen:get_text(id)`, `screen:get_value(id)`, `screen:get_checked(id)`, `screen:get_enabled(id)`, `screen:get_visible(id)`, `screen:get_offset(id)`, `screen:get_offset_x(id)`, `screen:get_tabs_active(id)`, `screen:get_modal_open(id)`, `screen:get_tooltip_visible(id)`.
+
+Методы хэндла для полей ввода (имя экрана подставляется само): `screen:set_edit_text(id, text)`, `screen:edit_insert(id, text)`, `screen:set_edit_cursor(id, cursor)`, `screen:set_combo_items(id, items)`, `screen:set_combo_selected(id, index)`, `screen:set_combo_open(id, open)`, `screen:set_progress(id, value)`, `screen:get_edit_text(id)`, `screen:get_edit_cursor(id)`, `screen:get_combo_selected(id)`, `screen:get_combo_selected_text(id)`, `screen:get_combo_open(id)`, `screen:get_progress(id)`.
+
+`get_text` для `edit_box` по-прежнему возвращает `nil` (он читает `text`/`button`/`checkbox`/`tooltip`) — текст поля ввода читается `get_edit_text`.
 
 Ошибки типов поднимает натив:
 
@@ -1456,6 +1484,9 @@ return mod
 - Тексты узлов не локализуются автоматически — передавайте `gwe.loc("id", "fallback")`; шрифты берутся из `gamedata/fonts` (их набор задаёт приложение).
 - HUD, инвентарный оверлей и панель диалога приложения рисуются Rust-кодом, а не через `gwe.ui`: из Lua они недоступны, но читают то же состояние `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*`. Строки самого `gwe-ui` (`Choose`, `Close`, `[locked]`, `(final)`) английские — локализации у него нет.
 - Для отладки из консоли приложения доступна команда `lua <код>` (работает в VM UI-прохода); `print` в VM нет — используйте `gwe.log(...)`, возвращаемое значение команда выводит сама.
+- Поля ввода (`edit_box`, `combo_box`, `progress_bar`) — только состояние в дереве. Символы в `edit_box` приходят из события хоста `UiEvent::Text(TextInput::...)` (у `UiEvent::Text` есть `Insert(char)`, `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End`, `Clear`), его передаёт `LuaUi::send_event`; из Lua доступны сеттеры `set_edit_text`, `edit_insert`, `set_edit_cursor` — они колбэки не вызывают. Приложение (`--ui-lua`) пока шлёт в экран только клавиши (`UiEvent::Key`), без символьного ввода, поэтому набрать текст в `edit_box` в игре нельзя: работают фокус по клику, `Enter` (`on_submit`), `Escape` (`on_cancel`) и сеттеры из Lua.
+- `gwe.ui.set_edit_cursor` возвращает `true`, когда курсор действительно сдвинулся (запрошенное смещение зажато в длину текста и выровнено на границу символа UTF-8); повтор того же смещения — `false`. Позиция курсора — байтовое смещение в UTF-8, а не номер символа.
+- Индексы `selected`, `set_combo_selected`, `get_combo_selected` и значения `row`/`index` в `on_select` — с нуля (0 = первый пункт), хотя массивы в Lua нумеруются с единицы: пункт `selected + 1`.
 
 ## `gwe.net` — сеть
 

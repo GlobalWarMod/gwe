@@ -11,6 +11,7 @@ use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 use gwe_ui::{NodeId, State, Theme, UiTree};
 
 use crate::error::LuaApiError;
+use crate::ui::fields;
 use crate::ui::props;
 use crate::ui::{LuaScreen, UiBuild, UiInner};
 
@@ -22,19 +23,19 @@ where
     Arc::new(function)
 }
 
-fn str_arg<'a>(args: &'a [ScriptValue], index: usize, what: &str) -> ScriptResult<&'a str> {
+pub(super) fn str_arg<'a>(args: &'a [ScriptValue], index: usize, what: &str) -> ScriptResult<&'a str> {
     args.get(index)
         .and_then(ScriptValue::as_str)
         .ok_or_else(|| ScriptError::native(format!("gwe.ui: expected a string for `{what}`")))
 }
 
-fn int_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<i64> {
+pub(super) fn int_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<i64> {
     args.get(index)
         .and_then(ScriptValue::as_i64)
         .ok_or_else(|| ScriptError::native(format!("gwe.ui: expected an integer for `{what}`")))
 }
 
-fn number_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<f64> {
+pub(super) fn number_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<f64> {
     let value = args
         .get(index)
         .and_then(ScriptValue::as_f64)
@@ -47,7 +48,7 @@ fn number_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<f6
     Ok(value)
 }
 
-fn bool_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<bool> {
+pub(super) fn bool_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<bool> {
     args.get(index)
         .and_then(ScriptValue::as_bool)
         .ok_or_else(|| ScriptError::native(format!("gwe.ui: expected a boolean for `{what}`")))
@@ -56,7 +57,7 @@ fn bool_arg(args: &[ScriptValue], index: usize, what: &str) -> ScriptResult<bool
 /// Registers every `gwe.ui.*` native function on the VM.
 pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Result<(), LuaApiError> {
     macro_rules! reg {
-        ($name:literal, $func:ident) => {{
+        ($name:literal, $func:path) => {{
             let inner = inner.clone();
             host.register_fn($name, native(move |args| $func(&inner, args)))?;
         }};
@@ -82,6 +83,13 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Resu
     reg!("gwe.ui.set_tabs_active", set_tabs_active);
     reg!("gwe.ui.set_modal_open", set_modal_open);
     reg!("gwe.ui.set_tooltip_visible", set_tooltip_visible);
+    reg!("gwe.ui.set_edit_text", fields::set_edit_text);
+    reg!("gwe.ui.edit_insert", fields::edit_insert);
+    reg!("gwe.ui.set_edit_cursor", fields::set_edit_cursor);
+    reg!("gwe.ui.set_combo_items", fields::set_combo_items);
+    reg!("gwe.ui.set_combo_selected", fields::set_combo_selected);
+    reg!("gwe.ui.set_combo_open", fields::set_combo_open);
+    reg!("gwe.ui.set_progress", fields::set_progress);
 
     reg!("gwe.ui.get_text", get_text);
     reg!("gwe.ui.get_value", get_value);
@@ -93,6 +101,12 @@ pub(crate) fn register(host: &Arc<dyn ScriptHost>, inner: &Arc<UiInner>) -> Resu
     reg!("gwe.ui.get_tabs_active", get_tabs_active);
     reg!("gwe.ui.get_modal_open", get_modal_open);
     reg!("gwe.ui.get_tooltip_visible", get_tooltip_visible);
+    reg!("gwe.ui.get_edit_text", fields::get_edit_text);
+    reg!("gwe.ui.get_edit_cursor", fields::get_edit_cursor);
+    reg!("gwe.ui.get_combo_selected", fields::get_combo_selected);
+    reg!("gwe.ui.get_combo_selected_text", fields::get_combo_selected_text);
+    reg!("gwe.ui.get_combo_open", fields::get_combo_open);
+    reg!("gwe.ui.get_progress", fields::get_progress);
     Ok(())
 }
 
@@ -250,9 +264,21 @@ fn node_add(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptVa
             prepared.props.visible = true;
             build.tree.tooltip(parent, data, prepared.props)
         }
+        "edit_box" => {
+            let data = fields::parse_edit_box(&raw).map_err(ScriptError::native)?;
+            build.tree.edit_box(parent, data, prepared.props)
+        }
+        "combo_box" => {
+            let data = fields::parse_combo_box(&raw).map_err(ScriptError::native)?;
+            build.tree.combo_box(parent, data, prepared.props)
+        }
+        "progress_bar" => {
+            let data = fields::parse_progress_bar(&raw).map_err(ScriptError::native)?;
+            build.tree.progress_bar(parent, data, prepared.props)
+        }
         other => {
             return Err(ScriptError::native(format!(
-                "gwe.ui: unknown node kind `{other}` (expected view/text/image/button/spacer/scroll/virtual_list/slider/checkbox/tabs/modal/tooltip)"
+                "gwe.ui: unknown node kind `{other}` (expected view/text/image/button/spacer/scroll/virtual_list/slider/checkbox/tabs/modal/tooltip/edit_box/combo_box/progress_bar)"
             )))
         }
     };
@@ -317,7 +343,7 @@ fn advance(inner: &Arc<UiInner>, args: &[ScriptValue]) -> ScriptResult<ScriptVal
 // ---- runtime setters / getters ---------------------------------------------
 
 /// Resolves `(screen, node name)` from args 0/1 and runs `f` on the screen.
-fn with_node<R>(
+pub(super) fn with_node<R>(
     inner: &Arc<UiInner>,
     args: &[ScriptValue],
     f: impl FnOnce(&mut LuaScreen, NodeId) -> R,
@@ -335,7 +361,7 @@ fn with_node<R>(
 }
 
 /// Resolves `(screen, node name)` from args 0/1 for read-only accessors.
-fn read_node<R>(
+pub(super) fn read_node<R>(
     inner: &Arc<UiInner>,
     args: &[ScriptValue],
     f: impl FnOnce(&LuaScreen, NodeId) -> R,

@@ -1262,11 +1262,14 @@ impl UiTree {
     pub fn set_edit_cursor(&mut self, id: NodeId, cursor: usize) -> bool {
         let changed = match &mut self.nodes[id.index()].kind {
             NodeKind::EditBox(d) => {
+                // `before` is the caret already clamped into the current text, `after`
+                // the requested offset clamped into it: the caret changed only when they
+                // differ (an in-text request always moves it and reports `true`).
+                let before = d.clamped_cursor();
                 d.cursor = cursor;
-                let clamped = d.clamped_cursor();
-                let moved = clamped != cursor || d.cursor != clamped;
-                d.cursor = clamped;
-                moved
+                let after = d.clamped_cursor();
+                d.cursor = after;
+                before != after
             }
             _ => return false,
         };

@@ -3,7 +3,8 @@
 //!
 //! Responsibilities:
 //! * declarative builders (`v:view/text/image/button/spacer/scroll/
-//!   virtual_list/slider/checkbox/tabs/modal/tooltip`), which strip Lua
+//!   virtual_list/slider/checkbox/tabs/modal/tooltip/edit_box/combo_box/
+//!   progress_bar`), which strip Lua
 //!   function props into `gwe.ui._callbacks[screen][node]` and forward the
 //!   remaining data table to the native `gwe.ui._node_add`;
 //! * screen build transactions (`gwe.ui.screen`, `screen:build`,
@@ -26,7 +27,8 @@
 //! Callback signatures: `on_click(screen, id)`, `on_change(screen, id, value)`,
 //! `on_checked(screen, id, checked)` (falls back to `on_change`),
 //! `on_tab(screen, id, index)`, `on_select(screen, id, row)`,
-//! `on_dismiss(screen, id)`.
+//! `on_dismiss(screen, id)`, `on_submit(screen, id, text)`,
+//! `on_cancel(screen, id)`, `on_open(screen, id, open)`.
 
 pub(crate) const UI_PRELUDE: &str = r#"
 gwe = gwe or {}
@@ -44,6 +46,9 @@ local CALLBACK_PROPS = {
     on_tab = true,
     on_select = true,
     on_dismiss = true,
+    on_submit = true,
+    on_cancel = true,
+    on_open = true,
 }
 
 -- ---- builders ---------------------------------------------------------------
@@ -180,6 +185,18 @@ function Builder:tooltip(props)
     return add_node(self, "tooltip", props)
 end
 
+function Builder:edit_box(a, b)
+    return add_node(self, "edit_box", labeled_props(a, b, "text"))
+end
+
+function Builder:combo_box(props)
+    return add_node(self, "combo_box", props)
+end
+
+function Builder:progress_bar(props)
+    return add_node(self, "progress_bar", props)
+end
+
 -- ---- screen handles / build transactions ------------------------------------
 
 local Screen = {}
@@ -287,7 +304,7 @@ function Screen:on(kind, id, fn)
     return ui.on(self.name, id, kind, fn)
 end
 
-for _, kind in ipairs({ "click", "change", "checked", "tab", "select", "dismiss" }) do
+for _, kind in ipairs({ "click", "change", "checked", "tab", "select", "dismiss", "submit", "cancel", "open" }) do
     Screen["on_" .. kind] = function(self, id, fn)
         return ui.on(self.name, id, kind, fn)
     end
@@ -405,4 +422,17 @@ function Screen:get_tabs_active(id) return ui.get_tabs_active(self.name, id) end
 function Screen:get_modal_open(id) return ui.get_modal_open(self.name, id) end
 function Screen:get_tooltip_visible(id) return ui.get_tooltip_visible(self.name, id) end
 function Screen:unload() return ui.unload(self.name) end
+function Screen:set_edit_text(id, text) return ui.set_edit_text(self.name, id, text) end
+function Screen:edit_insert(id, text) return ui.edit_insert(self.name, id, text) end
+function Screen:set_edit_cursor(id, cursor) return ui.set_edit_cursor(self.name, id, cursor) end
+function Screen:set_combo_items(id, items) return ui.set_combo_items(self.name, id, items) end
+function Screen:set_combo_selected(id, index) return ui.set_combo_selected(self.name, id, index) end
+function Screen:set_combo_open(id, open) return ui.set_combo_open(self.name, id, open) end
+function Screen:set_progress(id, value) return ui.set_progress(self.name, id, value) end
+function Screen:get_edit_text(id) return ui.get_edit_text(self.name, id) end
+function Screen:get_edit_cursor(id) return ui.get_edit_cursor(self.name, id) end
+function Screen:get_combo_selected(id) return ui.get_combo_selected(self.name, id) end
+function Screen:get_combo_selected_text(id) return ui.get_combo_selected_text(self.name, id) end
+function Screen:get_combo_open(id) return ui.get_combo_open(self.name, id) end
+function Screen:get_progress(id) return ui.get_progress(self.name, id) end
 "#;

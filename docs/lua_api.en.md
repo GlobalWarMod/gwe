@@ -1255,6 +1255,9 @@ The build function receives the builder `v` (the tree root). Its node methods re
 | `v:checkbox(props)` | checkbox | — |
 | `v:tabs(props)` | tabs | — |
 | `v:tooltip(props)` | tooltip | the `visible` prop drives the tooltip itself, the node itself stays visible |
+| `v:edit_box(a, b)` | text box (`edit_box`) | a string `a` is the initial `text`, `b` is the props table; without a string `a` it is the props table (`text` and the rest) |
+| `v:combo_box(props)` | drop-down list (`combo_box`) | — |
+| `v:progress_bar(props)` | progress bar (`progress_bar`) | — |
 
 Props are one table; a non-table gives the Lua error `gwe.ui: props must be a table, got <type>`. Colours: the string `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or a table `{r, g, b[, a]}` (components `0..1`), including the positional array `{r, g, b [, a]}`. Dimensions: a number (`dp`) or the string `"50%"`, `"100vw"`, `"50vh"`, `"12dp"`, `"auto"`.
 
@@ -1295,6 +1298,9 @@ Props of specific nodes:
 | `tabs` | `tabs` (string array), `active` (0), `tab_height` |
 | `modal` | `open` (`false`), `backdrop` (colour), `animated` (`bool`), `close_on_backdrop` (`bool`) |
 | `tooltip` | `text` or `lines` (string array joined with `\n`), `visible` (`bool`), `delay` (number) |
+| `edit_box` | `text` (string, `""`), `placeholder` (string, `""`), `max_chars` (non-negative integer, `0` — no limit), `allowed` (string of accepted characters; empty — any printable), `blink_period` (caret blink seconds, `1.0`; `0` — steady caret) |
+| `combo_box` | `items` (string array), `selected` (0-based item index; `nil` or out of range — no selection), `row_height` (28), `max_visible_rows` (`8`; `0` — show every item), `font_size` (14) |
+| `progress_bar` | `min` (0), `max` (1), `value` (`min`; clamped into `min..=max`), `thickness` (8), `label` (string, `""`), `fill` (colour; without it — the theme `primary`) |
 
 ### Callbacks
 
@@ -1303,11 +1309,14 @@ A callback is a function prop on a node that has an `id`/`name`:
 | Prop | Signature | When |
 |---|---|---|
 | `on_click` | `fn(screen, id)` | a button was clicked |
-| `on_change` | `fn(screen, id, value)` | the slider value changed |
+| `on_change` | `fn(screen, id, value)` | the slider value or the `edit_box` text changed (`value` is the new string) |
 | `on_checked` | `fn(screen, id, checked)` | the checkbox was toggled; when there is no `on_checked` of its own, `on_change` is called |
 | `on_tab` | `fn(screen, id, index)` | the tab changed |
-| `on_select` | `fn(screen, id, row)` | a list row was selected |
+| `on_select` | `fn(screen, id, row)` | a list row or a `combo_box` item was selected (`row` is a 0-based index) |
 | `on_dismiss` | `fn(screen, id)` | the modal was dismissed (Escape or a backdrop click) |
+| `on_submit` | `fn(screen, id, text)` | `Enter` in a focused `edit_box` |
+| `on_cancel` | `fn(screen, id)` | `Escape` in a focused `edit_box` (`value` is `nil`, like `on_click`) |
+| `on_open` | `fn(screen, id, open)` | the `combo_box` popup opened (`true`) or closed (`false`) |
 
 `screen` is the screen name as a string, `id` is the node name. A callback prop without an `id`/`name` raises the Lua error ``gwe.ui: callback `<key>` requires a node `id` or `name` ``; a function in an unknown prop raises ``gwe.ui: unknown callback prop `<key>` ``.
 
@@ -1315,6 +1324,8 @@ A callback is a function prop on a node that has an `id`/`name`:
 - On the handle: `screen:on(kind, id, fn)` and the shorthands `screen:on_click(id, fn)`, `screen:on_change(id, fn)`, `screen:on_checked(id, fn)`, `screen:on_tab(id, fn)`, `screen:on_select(id, fn)`, `screen:on_dismiss(id, fn)`.
 - The host invokes callbacks when the screen tree emits an action (`LuaUi::send_event`) — that is, from the application input handling, not from Lua. A callback error is caught by the host, logged as ``gwe.ui callback `on_click` failed: ...`` and counted in the statistics; the remaining actions continue.
 - One node holds one callback per kind: registering again replaces the function.
+- Form-field callbacks: `on_change(screen, id, text)`, `on_submit(screen, id, text)` and `on_cancel(screen, id)` on an `edit_box`; `on_select(screen, id, index)` and `on_open(screen, id, open)` on a `combo_box`; a `progress_bar` emits no events. `on_change`/`on_select` are listed above and behave the same on form fields.
+- Callback kinds of `gwe.ui.on(screen, id, kind, fn)` and `screen:on(kind, id, fn)` are extended with `submit`, `cancel`, `open`; the shorthands are `screen:on_submit(id, fn)`, `screen:on_cancel(id, fn)`, `screen:on_open(id, fn)`.
 
 ### Live tree setters and getters
 
@@ -1335,6 +1346,13 @@ A callback is a function prop on a node that has an `id`/`name`:
 | `gwe.ui.set_tabs_active(screen, id, active)` | non-negative integer (`tabs`) | `bool` |
 | `gwe.ui.set_modal_open(screen, id, open)` | `bool` (`modal`) | `bool` |
 | `gwe.ui.set_tooltip_visible(screen, id, visible)` | `bool` (`tooltip`) | `bool` |
+| `gwe.ui.set_edit_text(screen, id, text)` | string (`edit_box`; truncated to `max_chars`, the caret is clamped into the text) | `bool` |
+| `gwe.ui.edit_insert(screen, id, text)` | string (`edit_box`; inserted at the caret, characters filtered by `allowed` and `max_chars`) | `bool` |
+| `gwe.ui.set_edit_cursor(screen, id, cursor)` | non-negative integer — byte offset into the text (`edit_box`) | `bool` |
+| `gwe.ui.set_combo_items(screen, id, items)` | string array (`combo_box`) | `bool` |
+| `gwe.ui.set_combo_selected(screen, id, index)` | 0-based integer or `nil` to clear the selection (`combo_box`) | `bool` |
+| `gwe.ui.set_combo_open(screen, id, open)` | `bool` (`combo_box`) | `bool` |
+| `gwe.ui.set_progress(screen, id, value)` | number (`progress_bar`; clamped into `min..=max`) | `bool` |
 | `gwe.ui.get_text(screen, id)` | — | string or `nil` |
 | `gwe.ui.get_value(screen, id)` | — | number or `nil` |
 | `gwe.ui.get_checked(screen, id)` | — | `bool` or `nil` |
@@ -1345,8 +1363,18 @@ A callback is a function prop on a node that has an `id`/`name`:
 | `gwe.ui.get_tabs_active(screen, id)` | — | integer or `nil` |
 | `gwe.ui.get_modal_open(screen, id)` | — | `bool` or `nil` |
 | `gwe.ui.get_tooltip_visible(screen, id)` | — | `bool` or `nil` |
+| `gwe.ui.get_edit_text(screen, id)` | — | string or `nil` |
+| `gwe.ui.get_edit_cursor(screen, id)` | — | integer (byte offset) or `nil` |
+| `gwe.ui.get_combo_selected(screen, id)` | — | integer (0-based) or `nil` |
+| `gwe.ui.get_combo_selected_text(screen, id)` | — | string or `nil` |
+| `gwe.ui.get_combo_open(screen, id)` | — | `bool` or `nil` |
+| `gwe.ui.get_progress(screen, id)` | — | number or `nil` |
 
 The same operations exist as handle methods (the screen name is filled in automatically): `screen:set_text(id, text)`, `screen:set_runs(id, runs)`, `screen:set_value(id, value)`, `screen:set_checked(id, checked)`, `screen:set_enabled(id, enabled)`, `screen:set_visible(id, visible)`, `screen:set_list_items(id, items)`, `screen:set_list_len(id, len)`, `screen:set_offset(id, offset)`, `screen:set_offset_x(id, offset)`, `screen:set_tabs_active(id, active)`, `screen:set_modal_open(id, open)`, `screen:set_tooltip_visible(id, visible)`, `screen:get_text(id)`, `screen:get_value(id)`, `screen:get_checked(id)`, `screen:get_enabled(id)`, `screen:get_visible(id)`, `screen:get_offset(id)`, `screen:get_offset_x(id)`, `screen:get_tabs_active(id)`, `screen:get_modal_open(id)`, `screen:get_tooltip_visible(id)`.
+
+Handle methods for form fields (the screen name is filled in automatically): `screen:set_edit_text(id, text)`, `screen:edit_insert(id, text)`, `screen:set_edit_cursor(id, cursor)`, `screen:set_combo_items(id, items)`, `screen:set_combo_selected(id, index)`, `screen:set_combo_open(id, open)`, `screen:set_progress(id, value)`, `screen:get_edit_text(id)`, `screen:get_edit_cursor(id)`, `screen:get_combo_selected(id)`, `screen:get_combo_selected_text(id)`, `screen:get_combo_open(id)`, `screen:get_progress(id)`.
+
+`get_text` still returns `nil` for an `edit_box` (it reads `text`/`button`/`checkbox`/`tooltip`) — the text of an edit box is read with `get_edit_text`.
 
 Type errors are raised by the native layer:
 
@@ -1455,6 +1483,9 @@ Application run: `gwe.exe --root <game folder> --level factory --ui-lua ui_demo 
 - Node texts are not localized automatically — pass `gwe.loc("id", "fallback")`; fonts come from `gamedata/fonts` (the set is chosen by the application).
 - The application HUD, inventory overlay and dialog panel are drawn by Rust code, not through `gwe.ui`: they are not reachable from Lua, but they read the same `gwe.actor.*` / `gwe.inventory.*` / `gwe.dialogs.*` state. The `gwe-ui` strings themselves (`Choose`, `Close`, `[locked]`, `(final)`) are English — it has no localization.
 - For debugging, the application console has the `lua <code>` command (it runs in the UI pass VM); the VM has no `print` — use `gwe.log(...)`, the command prints the return value itself.
+- Form fields (`edit_box`, `combo_box`, `progress_bar`) are tree state only. Characters reach an `edit_box` through the host event `UiEvent::Text(TextInput::...)` (`Insert(char)`, `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End`, `Clear`), fed by `LuaUi::send_event`; from Lua there are the setters `set_edit_text`, `edit_insert`, `set_edit_cursor`, and they never invoke callbacks. The application (`--ui-lua`) currently forwards only keys (`UiEvent::Key`) into the screen, not character input, so text cannot be typed into an `edit_box` in game yet: click focus, `Enter` (`on_submit`), `Escape` (`on_cancel`) and the Lua setters work.
+- `gwe.ui.set_edit_cursor` returns `true` when the caret actually moved (the requested offset is clamped into the text length and snapped to a UTF-8 char boundary); repeating the same offset returns `false`. The caret position is a byte offset in UTF-8, not a character index.
+- Indices in `selected`, `set_combo_selected`, `get_combo_selected` and the `row`/`index` payload of `on_select` are 0-based (0 = first item) even though Lua arrays are 1-based: item `selected + 1`.
 
 ## `gwe.net` — network
 
