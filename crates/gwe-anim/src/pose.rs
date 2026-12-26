@@ -110,10 +110,19 @@ impl LocalPose {
         }
     }
 
-    /// Reset every bone to the bind pose of `skeleton`.
+    /// Reset every bone to the bind pose of `skeleton` (in place once the
+    /// pose has the skeleton's bone count; no allocation in a hot loop).
     pub fn reset_to_bind(&mut self, skeleton: &Skeleton) {
-        self.bones.clear();
-        self.resize_to(skeleton);
+        let bind = skeleton.bones();
+        if self.bones.len() != bind.len() {
+            self.bones.clear();
+            self.resize_to(skeleton);
+            return;
+        }
+        for (dst, b) in self.bones.iter_mut().zip(bind.iter()) {
+            dst.rotation = b.bind_rotation;
+            dst.translation = b.bind_translation;
+        }
     }
 
     /// Local transform of bone `index`.
@@ -145,6 +154,9 @@ fn frame_pair(time: f32, clip: &AnimationClip, wrap: TimeWrap) -> (usize, usize,
     if count == 0 {
         return (0, 0, 0.0);
     }
+    // Authored speed multiplier (`MotionDef::speed`) scales the clip timeline
+    // once, here; callers never apply it a second time (plan 57/A4).
+    let time = time * clip.speed;
     let duration = clip.duration;
     let t = if duration > 0.0 {
         match wrap {
@@ -256,6 +268,73 @@ pub fn blend(pose: &mut LocalPose, other: &LocalPose, weight: f32) {
     for (a, b) in pose.bones.iter_mut().zip(other.bones.iter()) {
         a.rotation = slerp(a.rotation, b.rotation, w);
         a.translation = a.translation.lerp(b.translation, w);
+    }
+}
+
+/// Blend one local transform `a` towards `b` by `weight` (same shortest-arc
+/// slerp and linear translation as [`blend`]).
+#[inline]
+pub fn blend_transform(a: &mut Transform, b: &Transform, weight: f32) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return;
+    }
+    a.rotation = slerp(a.rotation, b.rotation, w);
+    a.translation = a.translation.lerp(b.translation, w);
+}
+
+/// Per-bone masked cross-fade: `pose[i]` is blended towards `other[i]` by
+/// `weight * mask[i]` (`mask` shorter than the pose leaves the tail
+/// untouched). Used by the layered player (plan 57/L3): the mask marks the
+/// bones an upper-body layer owns (`1.0`) and the ones the base layer keeps
+/// (`0.0`).
+pub fn blend_masked(pose: &mut LocalPose, other: &LocalPose, weight: f32, mask: &[f32]) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return;
+    }
+    for (i, (a, b)) in pose.bones.iter_mut().zip(other.bones.iter()).enumerate() {
+        let mi = mask.get(i).copied().unwrap_or(0.0);
+        let wi = w * mi;
+        if wi > 0.0 {
+            blend_transform(a, b, wi);
+        }
+    }
+}
+
+/// Additive masked correction: `base[i] *= (target[i] * reference[i]^-1)`
+/// scaled by `weight * mask[i]` in local space, rotation by slerp from
+/// identity and translation by lerp. The rest of `base` keeps animating
+/// underneath (plan 57/L3: static `esmFX` flinch poses such as
+/// `norm_damage_0` are a reaction relative to the reference pose, not a
+/// whole-body replacement that freezes the legs).
+pub fn apply_additive_masked(
+    base: &mut LocalPose,
+    target: &LocalPose,
+    reference: &LocalPose,
+    weight: f32,
+    mask: &[f32],
+) {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return;
+    }
+    for (i, ((a, t), r)) in base
+        .bones
+        .iter_mut()
+        .zip(target.bones.iter())
+        .zip(reference.bones.iter())
+        .enumerate()
+    {
+        let mi = mask.get(i).copied().unwrap_or(0.0);
+        let wi = w * mi;
+        if wi <= 0.0 {
+            continue;
+        }
+        let delta = t.rotation * r.rotation.conjugate();
+        let scaled = slerp(Quat::IDENTITY, delta, wi);
+        a.rotation = a.rotation * scaled;
+        a.translation += (t.translation - r.translation) * wi;
     }
 }
 

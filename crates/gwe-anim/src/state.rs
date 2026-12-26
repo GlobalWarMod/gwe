@@ -30,12 +30,12 @@
 
 use glam::Mat4;
 use gwe_assets_xray::omf::OmfFile;
-use gwe_assets_xray::skeleton::{MotionChunk, MotionDef, MotionSet};
+use gwe_assets_xray::skeleton::{MotionChunk, MotionSet, SmParams};
 
 use crate::batch::{sample_skinning_actor, ActorAnim, PoseScratch};
-use crate::clip::AnimationClip;
+use crate::clip::{AnimationClip, ClipEventRange};
 use crate::error::AnimError;
-use crate::pose::{blend, sample_clip_into, LocalPose};
+use crate::pose::{blend, sample_clip_into, LocalPose, TimeWrap};
 use crate::skeleton::Skeleton;
 use crate::SAMPLE_FPS;
 
@@ -587,6 +587,7 @@ pub struct AnimLibrary {
     motions_total: usize,
     profile: LocomotionProfile,
     rejections: Vec<String>,
+    diagnostics: Vec<String>,
 }
 
 impl AnimLibrary {
@@ -598,17 +599,21 @@ impl AnimLibrary {
     /// [`Self::from_omf`] with an explicit clip table.
     ///
     /// The skeleton must have its motion parameters applied
-    /// ([`Skeleton::apply_smparams`]) for the `.omf` slot mapping.
+    /// ([`Skeleton::apply_smparams`]) for the `.omf` slot mapping. Motion
+    /// definitions are resolved by their `motion` reference and checked
+    /// against the motion names; conflicts are reported through
+    /// [`Self::diagnostics`] (plan 57/A4).
     pub fn from_omf_with(
         omf: &OmfFile,
         skeleton: &Skeleton,
         set: &AnimClipSet,
     ) -> Result<Self, AnimError> {
         let motions = omf.motions.as_ref().ok_or(AnimError::NoMotions)?;
-        let defs = omf.smparams.as_ref().map(|s| s.motion_defs.as_slice());
+        let params = omf.smparams.as_ref();
         let mut clips: Vec<AnimationClip> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut rejections: Vec<String> = Vec::new();
+        let mut diagnostics: Vec<String> = Vec::new();
         // Idle candidates first; the generic idle fallback (any decodable
         // motion whose name mentions "idle", else the first decodable motion)
         // is only decoded when no idle candidate exists.
@@ -616,12 +621,13 @@ impl AnimLibrary {
         for &cand in set.candidates(AnimState::Idle) {
             if let Some(i) = omf_lookup(
                 motions,
-                defs,
+                params,
                 skeleton,
                 cand,
                 &mut clips,
                 &mut names,
                 &mut rejections,
+                &mut diagnostics,
             ) {
                 idle_clip = Some(i);
                 break;
@@ -631,21 +637,23 @@ impl AnimLibrary {
             Some(i) => i,
             None => omf_find_containing(
                 motions,
-                defs,
+                params,
                 skeleton,
                 "idle",
                 &mut clips,
                 &mut names,
                 &mut rejections,
+                &mut diagnostics,
             )
             .or_else(|| {
                 omf_find_first(
                     motions,
-                    defs,
+                    params,
                     skeleton,
                     &mut clips,
                     &mut names,
                     &mut rejections,
+                    &mut diagnostics,
                 )
             })
             .ok_or(AnimError::NoClips)?,
@@ -655,12 +663,13 @@ impl AnimLibrary {
             |name| {
                 omf_lookup(
                     motions,
-                    defs,
+                    params,
                     skeleton,
                     name,
                     &mut clips,
                     &mut names,
                     &mut rejections,
+                    &mut diagnostics,
                 )
             },
             Some(idle_fallback),
@@ -673,6 +682,7 @@ impl AnimLibrary {
             motions_total: motions.motions.len(),
             profile: set.profile(),
             rejections,
+            diagnostics,
         })
     }
 
@@ -693,6 +703,10 @@ impl AnimLibrary {
             idle_fallback,
         )?;
         let motions_total = clips.len();
+        let diagnostics: Vec<String> = clips
+            .iter()
+            .flat_map(|c| c.diagnostics.iter().cloned())
+            .collect();
         Ok(Self {
             clips,
             clip_index,
@@ -701,6 +715,7 @@ impl AnimLibrary {
             motions_total,
             profile: set.profile(),
             rejections: Vec::new(),
+            diagnostics,
         })
     }
 
@@ -717,9 +732,17 @@ impl AnimLibrary {
     }
 
     /// Candidate motions rejected while the library was resolved (one entry
-    /// per resource, with the decode diagnostic).
     pub fn rejections(&self) -> &[String] {
         &self.rejections
+    }
+
+    /// Motion-definition conflicts collected while the clips were resolved
+    /// (a definition whose `motion` reference has no matching name, several
+    /// definitions referencing the same motion, a motion without a
+    /// definition). Kept apart from [`Self::rejections`], which lists
+    /// undecodable candidates.
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     /// Clip played for `state` (the fallback clip when the state has no own
@@ -810,25 +833,35 @@ impl AnimLibrary {
 /// Finds a motion by name (`motion.name`, else the motion definition name) and
 /// decodes it into `clips`/`names`, returning its index in `clips`.
 ///
+/// The definition is resolved by the `motion` reference inside
+/// [`AnimationClip::from_motion_chunk_with_params`]; its name is checked
+/// against the motion chunk and conflicts are collected in `diagnostics`.
+///
 /// A motion that is found but fails to decode (incomplete/truncated record,
 /// slot map mismatch) is recorded once in `rejections` with the diagnostic so
 /// the next candidate can be chosen.
 fn omf_lookup(
     motions: &MotionSet,
-    defs: Option<&[MotionDef]>,
+    params: Option<&SmParams>,
     skeleton: &Skeleton,
     name: &str,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
     rejections: &mut Vec<String>,
+    diagnostics: &mut Vec<String>,
 ) -> Option<usize> {
     let lower = name.to_ascii_lowercase();
     if let Some(i) = names.iter().position(|n| *n == lower) {
         return Some(i);
     }
-    let (motion, def) = motion_for(motions, defs, name)?;
-    match AnimationClip::from_motion_chunk_with_def(motion, def, skeleton) {
+    let motion = motion_for(motions, params, name)?;
+    match AnimationClip::from_motion_chunk_with_params(motion, params, skeleton) {
         Ok(clip) => {
+            for d in &clip.diagnostics {
+                if !diagnostics.iter().any(|x| x == d) {
+                    diagnostics.push(d.clone());
+                }
+            }
             let idx = clips.len();
             clips.push(clip);
             names.push(lower);
@@ -847,12 +880,13 @@ fn omf_lookup(
 /// Decodes the first motion whose name contains `needle`.
 fn omf_find_containing(
     motions: &MotionSet,
-    defs: Option<&[MotionDef]>,
+    params: Option<&SmParams>,
     skeleton: &Skeleton,
     needle: &str,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
     rejections: &mut Vec<String>,
+    diagnostics: &mut Vec<String>,
 ) -> Option<usize> {
     let candidates: Vec<String> = motions
         .motions
@@ -861,7 +895,16 @@ fn omf_find_containing(
         .filter(|n| !n.is_empty() && n.contains(needle))
         .collect();
     for name in candidates {
-        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names, rejections) {
+        if let Some(i) = omf_lookup(
+            motions,
+            params,
+            skeleton,
+            &name,
+            clips,
+            names,
+            rejections,
+            diagnostics,
+        ) {
             return Some(i);
         }
     }
@@ -871,11 +914,12 @@ fn omf_find_containing(
 /// Decodes the first motion of the set that decodes at all.
 fn omf_find_first(
     motions: &MotionSet,
-    defs: Option<&[MotionDef]>,
+    params: Option<&SmParams>,
     skeleton: &Skeleton,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
     rejections: &mut Vec<String>,
+    diagnostics: &mut Vec<String>,
 ) -> Option<usize> {
     let candidates: Vec<String> = motions
         .motions
@@ -884,33 +928,40 @@ fn omf_find_first(
         .filter(|n| !n.is_empty())
         .collect();
     for name in candidates {
-        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names, rejections) {
+        if let Some(i) = omf_lookup(
+            motions,
+            params,
+            skeleton,
+            &name,
+            clips,
+            names,
+            rejections,
+            diagnostics,
+        ) {
             return Some(i);
         }
     }
     None
 }
 
-/// Motion chunk (and its definition, when present) for a motion name: first the
-/// chunk name, then the `S_SMPARAMS` definition name (`def.motion` indexes the
-/// chunks).
-fn motion_for<'a, 'b>(
+/// Motion chunk for a motion name: first the chunk name, then the
+/// `S_SMPARAMS` definition name (`def.motion` references the chunk index).
+/// Definitions are matched by that reference, never by array position.
+fn motion_for<'a>(
     motions: &'a MotionSet,
-    defs: Option<&'b [MotionDef]>,
+    params: Option<&SmParams>,
     name: &str,
-) -> Option<(&'a MotionChunk, Option<&'b MotionDef>)> {
+) -> Option<&'a MotionChunk> {
     if let Some(m) = motions
         .motions
         .iter()
         .find(|m| m.name.eq_ignore_ascii_case(name))
     {
-        let def = defs.and_then(|d| d.get(m.index as usize));
-        return Some((m, def));
+        return Some(m);
     }
-    let defs = defs?;
+    let defs = params?.motion_defs.as_slice();
     let def = defs.iter().find(|d| d.name.eq_ignore_ascii_case(name))?;
-    let m = motions.motions.iter().find(|m| m.index == def.motion as u32)?;
-    Some((m, Some(def)))
+    motions.motions.iter().find(|m| m.index == def.motion as u32)
 }
 
 /// Resolves the clip index and resolved state of every [`AnimState`] from a
@@ -972,6 +1023,11 @@ fn resolve_states(
 
 /// State machine of one animated actor: current [`AnimState`], clip time,
 /// cross-fade to the previous clip and clip-timeline events.
+///
+/// Transitions preserve the clip phase (`plan 57/L4`): the outgoing side is
+/// frozen as a brief mixed source when a fade is interrupted, keeps its own
+/// stride rate and end rule while fading, and a state change that resolves
+/// to the same clip keeps the local time (only a one-shot action restarts).
 #[derive(Clone, Debug)]
 pub struct AnimationStateMachine {
     state: AnimState,
@@ -979,6 +1035,14 @@ pub struct AnimationStateMachine {
     prev_clip_state: AnimState,
     time: f32,
     prev_time: f32,
+    /// Stride rate the outgoing clip was advancing at when the fade began.
+    prev_rate: f32,
+    /// `true` when the outgoing side was advanced at its stride rate.
+    prev_striding: bool,
+    /// `true` when the outgoing clip holds its last key.
+    prev_holds: bool,
+    /// Older component of an interrupted cross-fade (frozen brief source).
+    prev_aux: Option<PrevAux>,
     fade_duration: f32,
     fade_elapsed: f32,
     fading: bool,
@@ -990,6 +1054,18 @@ pub struct AnimationStateMachine {
     rate: f32,
 }
 
+/// Frozen older component of an interrupted cross-fade: the outgoing source
+/// is `mix(prev, aux, weight)` evaluated at the captured times (plan 57/L4).
+#[derive(Clone, Copy, Debug)]
+struct PrevAux {
+    clip_state: AnimState,
+    time: f32,
+    holds: bool,
+    /// Weight of this clip inside the outgoing source mixture (`0..=1`); the
+    /// main previous side keeps `1 - weight`.
+    weight: f32,
+}
+
 impl AnimationStateMachine {
     /// New machine in [`AnimState::Idle`] with the library's idle clip.
     pub fn new(lib: &AnimLibrary) -> Self {
@@ -999,12 +1075,17 @@ impl AnimationStateMachine {
     /// New machine already in `state` (no fade, time `0`).
     pub fn with_state(lib: &AnimLibrary, state: AnimState) -> Self {
         let clip_state = lib.clip_state(state);
+        let holds = state.is_oneshot() || lib.clip(clip_state).holds_last_key();
         Self {
             state,
             clip_state,
             prev_clip_state: clip_state,
             time: 0.0,
             prev_time: 0.0,
+            prev_rate: 1.0,
+            prev_striding: false,
+            prev_holds: holds,
+            prev_aux: None,
             fade_duration: DEFAULT_FADE_TIME,
             fade_elapsed: 0.0,
             fading: false,
@@ -1030,6 +1111,33 @@ impl AnimationStateMachine {
     /// Time inside the current clip (seconds).
     pub fn time(&self) -> f32 {
         self.time
+    }
+
+    /// Resolved state of the outgoing clip of the current cross-fade.
+    pub fn prev_clip_state(&self) -> AnimState {
+        self.prev_clip_state
+    }
+
+    /// Time inside the outgoing clip of the current cross-fade (seconds).
+    pub fn prev_time(&self) -> f32 {
+        self.prev_time
+    }
+
+    /// Stride rate the outgoing clip of the current cross-fade is advancing
+    /// at (its own rate captured when the transition began).
+    pub fn prev_rate(&self) -> f32 {
+        self.prev_rate
+    }
+
+    /// `true` when the outgoing clip holds its last key instead of looping.
+    pub fn prev_holds_last_key(&self) -> bool {
+        self.prev_holds
+    }
+
+    /// `true` while the fade-out side is a frozen mixture of an interrupted
+    /// cross-fade (two clips blended into one brief source).
+    pub fn has_interrupted_source(&self) -> bool {
+        self.fading && self.prev_aux.is_some()
     }
 
     /// Cross-fade duration of the next state change (seconds, `0` = instant).
@@ -1101,7 +1209,8 @@ impl AnimationStateMachine {
     /// duration), keeping the state and dropping any fade; used to
     /// decorrelate actors seeded with a phase offset.
     pub fn seek(&mut self, lib: &AnimLibrary, time: f32) {
-        let dur = lib.clip(self.clip_state).duration.max(0.0);
+        let clip = lib.clip(self.clip_state);
+        let dur = clip.duration.max(0.0);
         self.time = if dur > 0.0 && time.is_finite() {
             time.rem_euclid(dur)
         } else {
@@ -1110,6 +1219,12 @@ impl AnimationStateMachine {
         self.fading = false;
         self.fade_elapsed = 0.0;
         self.end_emitted = false;
+        self.prev_clip_state = self.clip_state;
+        self.prev_time = self.time;
+        self.prev_rate = self.rate;
+        self.prev_striding = false;
+        self.prev_holds = self.state.is_oneshot() || clip.holds_last_key();
+        self.prev_aux = None;
     }
 
     /// Switches to `state` immediately (no fade) and resets the clip time and
@@ -1120,6 +1235,10 @@ impl AnimationStateMachine {
         self.prev_clip_state = self.clip_state;
         self.time = 0.0;
         self.prev_time = 0.0;
+        self.prev_striding = false;
+        self.prev_holds =
+            state.is_oneshot() || lib.clip(self.clip_state).holds_last_key();
+        self.prev_aux = None;
         self.fading = false;
         self.fade_elapsed = 0.0;
         self.end_emitted = false;
@@ -1129,17 +1248,21 @@ impl AnimationStateMachine {
     /// Advances the machine by `dt` seconds under `signals` at the stored
     /// stride rate ([`Self::rate`], `1.0` by default).
     ///
-    /// Returns `Some(transition)` when the state changed in this call (the new
-    /// clip starts from `0` and cross-fades in from the previous clip over
-    /// [`Self::fade_time`]). Emitted events of this call are available from
-    /// [`Self::events`] afterwards. Allocation-free.
+    /// Returns `Some(transition)` when the state changed in this call (the
+    /// new clip cross-fades in from the previous clip over
+    /// [`Self::fade_time`]; its phase is transferred from the previous clip
+    /// when both are locomotion states, otherwise it starts at `0` or is
+    /// kept when the resolved clip did not change). Emitted events of this
+    /// call are available from [`Self::events`] afterwards. Allocation-free.
     pub fn update(
         &mut self,
         lib: &AnimLibrary,
         signals: &AnimSignals,
         dt: f32,
     ) -> Option<AnimTransition> {
-        self.update_core(lib, signals, dt, self.rate)
+        let target = signals.target_state();
+        let rate = self.rate;
+        self.update_target(lib, target, dt, rate)
     }
 
     /// [`Self::update`] with an explicit stride `rate` for this call (e.g.
@@ -1147,7 +1270,9 @@ impl AnimationStateMachine {
     ///
     /// The rate is stored ([`Self::rate`] reflects it afterwards) and only
     /// applied to the locomotion states: one-shot `Fire`/`Reload`/`Hit`/
-    /// `Death`, `Jump`, `Idle` and `Crouch` always advance at real time.
+    /// `Death`, `Jump`, `Idle` and `Crouch` always advance at real time. The
+    /// outgoing side of a cross-fade keeps the rate it had before the
+    /// transition.
     pub fn update_with_rate(
         &mut self,
         lib: &AnimLibrary,
@@ -1155,15 +1280,27 @@ impl AnimationStateMachine {
         dt: f32,
         rate: f32,
     ) -> Option<AnimTransition> {
-        self.rate = sanitize_rate(rate);
-        let rate = self.rate;
-        self.update_core(lib, signals, dt, rate)
+        let target = signals.target_state();
+        self.update_target(lib, target, dt, rate)
     }
 
-    fn update_core(
+    /// Advances the machine towards an explicit logical `target` state (used
+    /// by the layered player, plan 57/L3, and by scripted playback). Same
+    /// transition, phase and rate rules as [`Self::update_with_rate`].
+    pub fn update_state(
         &mut self,
         lib: &AnimLibrary,
-        signals: &AnimSignals,
+        target: AnimState,
+        dt: f32,
+        rate: f32,
+    ) -> Option<AnimTransition> {
+        self.update_target(lib, target, dt, rate)
+    }
+
+    fn update_target(
+        &mut self,
+        lib: &AnimLibrary,
+        target: AnimState,
         dt: f32,
         rate: f32,
     ) -> Option<AnimTransition> {
@@ -1173,33 +1310,93 @@ impl AnimationStateMachine {
             0.0
         };
         self.event_len = 0;
-        let target = signals.target_state();
+        let new_rate = sanitize_rate(rate);
+        // Rate the outgoing clip was advancing at until this call.
+        let outgoing_rate = self.rate;
+        self.rate = new_rate;
         let mut transition = None;
         if target != self.state {
             let from = self.state;
             let clip_from = self.clip_state;
             let clip_to = lib.clip_state(target);
-            self.prev_clip_state = clip_from;
-            self.prev_time = self.time;
-            self.state = target;
-            self.clip_state = clip_to;
-            self.time = 0.0;
-            self.end_emitted = false;
+            let old_time = self.time;
+            let same_clip = clip_from == clip_to;
+            let restart_action = target.is_oneshot();
             self.transitions += 1;
-            self.fading = clip_from != clip_to && self.fade_duration > 0.0;
-            self.fade_elapsed = 0.0;
+            if same_clip && !restart_action {
+                // Logical state change on the same resolved clip: keep the
+                // local phase; a one-shot action is the explicit restart.
+                self.state = target;
+                self.clip_state = clip_to;
+                self.prev_clip_state = clip_to;
+                self.prev_time = old_time;
+                self.prev_rate = outgoing_rate;
+                self.prev_striding = from.is_locomotion() && clip_from == from;
+                self.prev_holds = lib.clip(clip_to).holds_last_key();
+                self.prev_aux = None;
+                self.fading = false;
+                self.fade_elapsed = 0.0;
+                self.end_emitted = false;
+                transition = Some(AnimTransition {
+                    from,
+                    to: target,
+                    clip_from,
+                    clip_to,
+                    fade_time: 0.0,
+                });
+            } else {
+                let src_holds =
+                    from.is_oneshot() || lib.clip(clip_from).holds_last_key();
+                // Interrupting an active fade: freeze the mixed pose as the
+                // brief outgoing source of the new transition.
+                let was_fading = self.fading
+                    && self.fade_duration > 0.0
+                    && self.prev_clip_state != clip_from;
+                let aux = if was_fading {
+                    Some(PrevAux {
+                        clip_state: self.prev_clip_state,
+                        time: self.prev_time,
+                        holds: self.prev_holds,
+                        weight: 1.0 - self.fade_weight(),
+                    })
+                } else {
+                    None
+                };
+                self.prev_clip_state = clip_from;
+                self.prev_time = old_time;
+                self.prev_rate = outgoing_rate;
+                self.prev_striding = from.is_locomotion() && clip_from == from;
+                self.prev_holds = src_holds;
+                self.prev_aux = aux;
+                self.state = target;
+                self.clip_state = clip_to;
+                self.time = if restart_action {
+                    0.0
+                } else if from.is_locomotion() && target.is_locomotion() {
+                    transfer_clip_phase(
+                        lib.clip(clip_from),
+                        old_time,
+                        lib.clip(clip_to),
+                    )
+                } else {
+                    0.0
+                };
+                self.end_emitted = false;
+                self.fading = clip_from != clip_to && self.fade_duration > 0.0;
+                self.fade_elapsed = 0.0;
+                transition = Some(AnimTransition {
+                    from,
+                    to: target,
+                    clip_from,
+                    clip_to,
+                    fade_time: if self.fading { self.fade_duration } else { 0.0 },
+                });
+            }
             if target == AnimState::Fire {
                 self.push_event(AnimEvent::Shot);
             }
-            transition = Some(AnimTransition {
-                from,
-                to: target,
-                clip_from,
-                clip_to,
-                fade_time: if self.fading { self.fade_duration } else { 0.0 },
-            });
         }
-        self.advance(lib, dt, rate);
+        self.advance(lib, dt, new_rate);
         transition
     }
 
@@ -1209,12 +1406,15 @@ impl AnimationStateMachine {
     /// [`stride_rate`]): their clip time advances by `dt * rate`, every other
     /// state (one-shot `Fire`/`Reload`/`Hit`/`Death`, `Jump`, `Idle`,
     /// `Crouch`, and locomotion states that fell back to a foreign clip)
-    /// advances by the real `dt`. The cross-fade itself always runs in real
-    /// time.
+    /// advances by the real `dt`. The one-shot end rule is the clip's own
+    /// [`ClipEndMode`] (`esmStopAtEnd` or `esmFX`) or the state being a
+    /// one-shot action; both sides of a cross-fade use the same time rule,
+    /// each at its own captured pace and end mode. The cross-fade itself
+    /// always runs in real time.
     fn advance(&mut self, lib: &AnimLibrary, dt: f32, rate: f32) {
-        let oneshot = self.state.is_oneshot();
-        let duration = lib.clip(self.clip_state).duration.max(0.0);
-        let is_fx = lib.clip(self.clip_state).is_fx;
+        let clip = lib.clip(self.clip_state);
+        let duration = clip.duration.max(0.0);
+        let holds = self.state.is_oneshot() || clip.holds_last_key();
         let hold_end = (duration - 1.0 / SAMPLE_FPS).max(0.0);
         // Stride-matched time step: only a locomotion state playing its own
         // clip follows the actor's horizontal speed.
@@ -1223,7 +1423,7 @@ impl AnimationStateMachine {
         let start = self.time;
         if duration <= 0.0 {
             self.time = 0.0;
-        } else if oneshot || is_fx {
+        } else if holds {
             self.time = (start + clip_dt).min(hold_end);
         } else {
             self.time = (start + clip_dt).rem_euclid(duration);
@@ -1267,23 +1467,30 @@ impl AnimationStateMachine {
                 _ => {}
             }
         }
-        // Cross-fade progress (real time); the previous clip keeps running
-        // meanwhile at its own (locomotion or real-time) pace.
+        // Cross-fade progress (real time); the outgoing clip keeps running
+        // meanwhile at its own captured stride rate and end rule, unless it
+        // is a frozen interrupted source.
         if self.fading {
-            let pdur = lib.clip(self.prev_clip_state).duration.max(0.0);
-            if pdur > 0.0 {
-                let prev_dt = if self.prev_clip_state.is_locomotion()
-                    && !lib.is_fallback(self.prev_clip_state)
-                {
-                    dt * rate
-                } else {
-                    dt
-                };
-                self.prev_time = (self.prev_time + prev_dt).rem_euclid(pdur);
+            if self.prev_aux.is_none() {
+                let pdur = lib.clip(self.prev_clip_state).duration.max(0.0);
+                if pdur > 0.0 {
+                    let prev_dt = if self.prev_striding {
+                        dt * self.prev_rate
+                    } else {
+                        dt
+                    };
+                    if self.prev_holds {
+                        let pend = (pdur - 1.0 / SAMPLE_FPS).max(0.0);
+                        self.prev_time = (self.prev_time + prev_dt).min(pend);
+                    } else {
+                        self.prev_time = (self.prev_time + prev_dt).rem_euclid(pdur);
+                    }
+                }
             }
             self.fade_elapsed += dt;
             if self.fade_elapsed >= self.fade_duration {
                 self.fading = false;
+                self.prev_aux = None;
             }
         }
     }
@@ -1296,10 +1503,23 @@ impl AnimationStateMachine {
         }
     }
 
+    /// Time wrap used for the current clip (its own end rule, tightened by
+    /// the state being a one-shot action).
+    fn current_wrap(&self, lib: &AnimLibrary) -> TimeWrap {
+        let clip = lib.clip(self.clip_state);
+        if self.state.is_oneshot() || clip.holds_last_key() {
+            TimeWrap::Clamp
+        } else {
+            clip.wrap()
+        }
+    }
+
     /// View of this machine for the parallel skinning batch
     /// ([`crate::sample_skinning_batch`]): while fading, the previous clip is
     /// the primary clip and the current clip is the cross-fade target with
-    /// weight [`Self::fade_weight`].
+    /// weight [`Self::fade_weight`]. A frozen interrupted source uses the
+    /// main outgoing clip (the older component is only visible through
+    /// [`Self::sample_pose_into`] / [`Self::sample_skinning`]).
     pub fn actor_anim<'a>(
         &'a self,
         lib: &'a AnimLibrary,
@@ -1340,15 +1560,43 @@ impl AnimationStateMachine {
         out: &mut LocalPose,
     ) {
         let clip = lib.clip(self.clip_state);
-        sample_clip_into(skeleton, clip, self.time, clip.wrap(), out);
+        sample_clip_into(skeleton, clip, self.time, self.current_wrap(lib), out);
         if self.fading
             && self.fade_duration > 0.0
             && self.prev_clip_state != self.clip_state
         {
             let prev = lib.clip(self.prev_clip_state);
-            sample_clip_into(skeleton, prev, self.prev_time, prev.wrap(), &mut scratch.pose);
-            // `out` holds the target clip: blend towards the previous clip by
-            // the complement of the fade weight.
+            let prev_wrap = if self.prev_holds {
+                TimeWrap::Clamp
+            } else {
+                prev.wrap()
+            };
+            sample_clip_into(
+                skeleton,
+                prev,
+                self.prev_time,
+                prev_wrap,
+                &mut scratch.pose,
+            );
+            if let Some(aux) = self.prev_aux {
+                let aux_clip = lib.clip(aux.clip_state);
+                let aux_wrap = if aux.holds {
+                    TimeWrap::Clamp
+                } else {
+                    aux_clip.wrap()
+                };
+                sample_clip_into(
+                    skeleton,
+                    aux_clip,
+                    aux.time,
+                    aux_wrap,
+                    &mut scratch.fade,
+                );
+                // Outgoing source = mix(main prev, older aux, aux.weight).
+                blend(&mut scratch.pose, &scratch.fade, aux.weight);
+            }
+            // `out` holds the target clip: blend towards the outgoing source
+            // by the complement of the fade weight.
             blend(out, &scratch.pose, 1.0 - self.fade_weight());
         }
     }
@@ -1371,6 +1619,89 @@ impl AnimationStateMachine {
     ) {
         sample_skinning_actor(&self.actor_anim(lib, skeleton), scratch, out);
     }
+}
+
+/// Transfers a clip-local time from one clip to another (plan 57/L4).
+///
+/// Foot marks (`Left foot` / `Right foot`) are matched by side: when `time`
+/// lies inside a stance interval of `from`, the result is the time at the
+/// same progress inside the matching side's stance interval of `to` (the
+/// interval of the same side with the closest length). This keeps the
+/// planted foot on the same side when the clip changes, for example
+/// `norm_walk_fwd_0` → `norm_walk_fwd_1`. When either clip has no matching
+/// side mark or `time` lies outside a stance interval, the normalised phase
+/// `time / from.duration` is mapped onto `to.duration`.
+pub fn transfer_clip_phase(from: &AnimationClip, time: f32, to: &AnimationClip) -> f32 {
+    let fdur = from.duration.max(0.0);
+    let tdur = to.duration.max(0.0);
+    if fdur <= 0.0 || tdur <= 0.0 || !time.is_finite() {
+        return 0.0;
+    }
+    let t = time.rem_euclid(fdur);
+    for side in ["left", "right"] {
+        if let (Some(fm), Some(tm)) = (
+            find_side_mark(&from.events, side),
+            find_side_mark(&to.events, side),
+        ) {
+            if let Some((progress, len)) = stance_progress(fm, t, fdur) {
+                if let Some(dst) = time_at_stance_progress(tm, progress, tdur, len) {
+                    return dst;
+                }
+            }
+        }
+    }
+    let phase = (t / fdur).rem_euclid(1.0);
+    (phase * tdur).rem_euclid(tdur)
+}
+
+/// Event range whose name mentions `side` (lower case) and a foot/step/leg.
+fn find_side_mark<'a>(events: &'a [ClipEventRange], side: &str) -> Option<&'a ClipEventRange> {
+    events.iter().find(|e| {
+        let n = e.name.to_ascii_lowercase();
+        n.contains(side) && (n.contains("foot") || n.contains("step") || n.contains("leg"))
+    })
+}
+
+/// `(progress, interval_length)` of `t` inside one of the mark's intervals,
+/// or `None` when `t` is outside every interval.
+fn stance_progress(mark: &ClipEventRange, t: f32, dur: f32) -> Option<(f32, f32)> {
+    for &(a, b) in &mark.intervals {
+        let len = b - a;
+        if len <= 1e-6 {
+            continue;
+        }
+        for k in [-1.0f32, 0.0, 1.0] {
+            let local = t + k * dur;
+            if local >= a - 1e-4 && local <= b + 1e-4 {
+                let progress = ((local - a) / len).clamp(0.0, 1.0);
+                return Some((progress, len));
+            }
+        }
+    }
+    None
+}
+
+/// Time inside the mark's interval with the length closest to `prefer_len`
+/// at `progress`.
+fn time_at_stance_progress(
+    mark: &ClipEventRange,
+    progress: f32,
+    dur: f32,
+    prefer_len: f32,
+) -> Option<f32> {
+    let mut best: Option<(f32, f32, f32)> = None;
+    for &(a, b) in &mark.intervals {
+        let len = b - a;
+        if len <= 1e-6 {
+            continue;
+        }
+        let diff = (len - prefer_len).abs();
+        if best.map_or(true, |(d, _, _)| diff < d) {
+            best = Some((diff, len, a));
+        }
+    }
+    let (_, len, a) = best?;
+    Some((a + progress * len).rem_euclid(dur))
 }
 
 #[cfg(test)]

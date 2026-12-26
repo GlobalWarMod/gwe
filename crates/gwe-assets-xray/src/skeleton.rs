@@ -15,6 +15,20 @@ use crate::error::{XrayError, XrayResult};
 
 /// Motion flag: effect (non-looping) motion (`esmFX`).
 pub const ESM_FX: u32 = 1 << 0;
+/// Motion flag: hold the last key instead of looping (`esmStopAtEnd`).
+pub const ESM_STOP_AT_END: u32 = 1 << 1;
+/// Motion flag: do not mix with other motions (`esmNoMix`).
+pub const ESM_NO_MIX: u32 = 1 << 2;
+/// Motion flag: synchronise by partition (`esmSyncPart`).
+pub const ESM_SYNC_PART: u32 = 1 << 3;
+/// Motion flag: the motion carries footstep marks (`esmUseFootSteps`).
+pub const ESM_USE_FOOTSTEPS: u32 = 1 << 4;
+/// Motion flag: the motion moves the actor root (`esmRootMover`).
+pub const ESM_ROOT_MOVER: u32 = 1 << 5;
+/// Motion flag: idle motion (`esmIdle`).
+pub const ESM_IDLE: u32 = 1 << 6;
+/// Motion flag: the motion uses the weapon bone (`esmUseWeaponBone`).
+pub const ESM_USE_WEAPON_BONE: u32 = 1 << 7;
 /// `flTKeyPresent`: translation keys are present.
 pub const FL_TKEY_PRESENT: u8 = 1 << 0;
 /// `flRKeyAbsent`: rotation is a single constant key.
@@ -64,8 +78,21 @@ pub struct MotionDef {
 }
 
 impl MotionDef {
+    /// `true` for effect motions (`esmFX`).
     pub fn is_fx(&self) -> bool {
         self.flags & ESM_FX != 0
+    }
+
+    /// `true` when the motion holds its last key (`esmStopAtEnd`),
+    /// independent of [`Self::is_fx`].
+    pub fn is_stop_at_end(&self) -> bool {
+        self.flags & ESM_STOP_AT_END != 0
+    }
+
+    /// `true` when the definition is authored as a body partition
+    /// (`bone_or_part` is an index below `parts.len()`).
+    pub fn is_part(&self, part_count: usize) -> bool {
+        (self.bone_or_part as usize) < part_count
     }
 }
 
@@ -78,6 +105,25 @@ pub struct SmParams {
     /// Number of motion slots (`max slot + 1` over all bones), i.e. the bone
     /// count of the model this motion set belongs to.
     pub slot_count: usize,
+}
+
+impl SmParams {
+    /// Name of the partition a `bone_or_part` field refers to (`None` for a
+    /// whole-body reference: a bone id or `0xffff`).
+    pub fn part_name(&self, bone_or_part: u16) -> Option<&str> {
+        self.parts
+            .get(bone_or_part as usize)
+            .map(|p| p.name.as_str())
+    }
+
+    /// Definition whose `motion` reference points at motion chunk `index`
+    /// (the `CMotionDef::motion` chunk id), `None` when no definition
+    /// references that chunk.
+    pub fn def_for_motion(&self, index: u32) -> Option<&MotionDef> {
+        self.motion_defs
+            .iter()
+            .find(|d| d.motion as u32 == index)
+    }
 }
 
 /// Parse the `S_SMPARAMS` chunk payload.

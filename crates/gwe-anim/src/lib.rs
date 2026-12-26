@@ -29,8 +29,10 @@
 
 pub mod batch;
 pub mod clip;
+pub mod direction;
 pub mod error;
 pub mod ik;
+pub mod layers;
 pub mod pose;
 pub mod skeleton;
 pub mod state;
@@ -42,18 +44,30 @@ pub use batch::{
     sample_skinning_batch_with_threshold, uses_parallel_path, ActorAnim, PoseScratch,
     PARALLEL_THRESHOLD,
 };
-pub use clip::{quat_from_key, AnimationClip, BoneTrack};
+pub use clip::{
+    quat_from_key, resolve_motion_def, AnimationClip, BoneTrack, ClipEndMode, ClipEventRange,
+    ClipLayer,
+};
+pub use direction::{
+    check_directional_clips, measure_stance_travel, DirectionCheck, DirectionSelector,
+    DirectionalClipSet, LocomotionDirection, LocomotionGait, StanceTravel,
+};
 pub use error::AnimError;
 pub use ik::{solve_two_bone_ik, solve_two_bone_ik_with};
+pub use layers::{
+    transform_rotation_delta, transform_translation_delta, LayerMask, LayerProfile,
+    LayeredAnimator, LayeredScratch,
+};
 pub use pose::{
-    blend, compute_global_matrices, compute_skin_matrices, sample_clip, sample_clip_into,
-    sample_clip_with, LocalPose, TimeWrap, Transform,
+    apply_additive_masked, blend, blend_masked, blend_transform, compute_global_matrices,
+    compute_skin_matrices, sample_clip, sample_clip_into, sample_clip_with, LocalPose, TimeWrap,
+    Transform,
 };
 pub use skeleton::{bind_local_from_ik, BindPoseSource, Skeleton, SkeletonBone};
 pub use state::{
-    stride_rate, AnimClipSet, AnimEvent, AnimLibrary, AnimSignals, AnimState, AnimTransition,
-    AnimTrigger, AnimationStateMachine, LocomotionProfile, DEFAULT_FADE_TIME, MAX_EVENTS,
-    MAX_STRIDE_RATE, MIN_STRIDE_RATE, RUN_ALT_STRIDE_SPEED, RUN_STRIDE_SPEED,
+    stride_rate, transfer_clip_phase, AnimClipSet, AnimEvent, AnimLibrary, AnimSignals, AnimState,
+    AnimTransition, AnimTrigger, AnimationStateMachine, LocomotionProfile, DEFAULT_FADE_TIME,
+    MAX_EVENTS, MAX_STRIDE_RATE, MIN_STRIDE_RATE, RUN_ALT_STRIDE_SPEED, RUN_STRIDE_SPEED,
     WALK_ALT_STRIDE_SPEED, WALK_STRIDE_SPEED,
 };
 
