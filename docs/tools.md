@@ -15,6 +15,7 @@
 | `gwe-asset-dump` | `crates/gwe-tools/src/main.rs` | Дамп того, что читают `gwe-assets`/`gwe-assets-xray` из корня ресурсов |
 | `gwe-headless` | `crates/gwe-headless/src/main.rs` | Headless-бенчмарк симуляции: demo bench и world sim на реальном уровне, снапшоты |
 | `tools/w20_baseline.py` | `tools/w20_baseline.py` | Раннер набора сценариев (`baseline`/`final`): скриншоты + метрики + A/B-диффы → `baseline.json`, `summary.md` |
+| `tools/perf_bench.py` | `tools/perf_bench.py` | Перф-бенч масштабирования `gwe-headless`: матрица агенты × потоки × повторы → `perf_results.{json,csv}`, `perf_table.md` (§12) |
 | `gwe-profiler` | `crates/gwe-profiler/src/lib.rs` | Зоны CPU, метрики, GPU-пассы, опционально Tracy (feature `tracy`) |
 | `--report-shaders` | `crates/gwe-app/src/shader_report.rs` | Инвентарь blender-имён уровня и покрытие семействами GWE без GPU |
 | `--screenshot` | `main.rs:1874-1938` | PNG последнего кадра + пиксельная статистика в stdout/лог |
@@ -374,3 +375,77 @@ cargo test --offline -p gwe-tools -p gwe-save
 Объём: `main.rs` 199, `report.rs` 407, `render.rs` 194, `json.rs` 204, тесты 384 строки (все
 файлы ≤ 600 строк). Зависимость `gwe-save` добавлена в `crates/gwe-tools/Cargo.toml` путём
 `path = "../gwe-save"`, новых внешних крейтов нет.
+
+## 12. Перф-бенч масштабирования (`tools/perf_bench.py`)
+
+Воспроизводимый замер того, как `gwe-headless` (§4) масштабируется по `--threads`: прогоняет
+матрицу «режим/уровень × агенты × потоки × повторы», парсит **фактический** вывод бинаря и пишет
+сводные таблицы, CSV и JSON. Python 3.8+, только stdlib, Windows/Linux/macOS. Ничего в
+`crates/**` не меняет и в репозиторий не пишет (результаты — в `--outdir`, по умолчанию
+`$PI_SCRATCH_DIR/perf-bench`, иначе `./perf_out`). Подробные замеры и выводы — план
+[../plans/51-perf-bench.md](../plans/51-perf-bench.md).
+
+```bash
+# быстрый набор: 1000/5000 агентов × потоки 1,4,16 × 1 повтор, 100 тиков, warmup 10, factory
+python tools/perf_bench.py --quick
+
+# полная матрица (world sim): 1000/5000/10000 × 1,2,4,8,16,0 × 5 повторов, 300 тиков, warmup 30
+python tools/perf_bench.py --mode world --levels factory,labx8 \
+    --agents 1000,5000,10000 --threads 1,2,4,8,16,0 --ticks 300 --warmup 30 --repeats 5
+
+# demo bench (без --level) + world factory, свои флаги и каталог результатов
+python tools/perf_bench.py --mode both --levels factory --flags "--alife --combat" \
+    --outdir "$PI_SCRATCH_DIR/perf-bench/combat"
+
+# только показать команды матрицы / пересчитать отчёты из сохранённого JSON
+python tools/perf_bench.py --mode world --list
+python tools/perf_bench.py --from-json "$PI_SCRATCH_DIR/perf-bench/factory/perf_results.json"
+```
+
+Опции: `--binary <path>` (по умолчанию `$GWE_HEADLESS` → `D:/Games/gwe-targets/main/release/gwe-headless.exe`
+→ `target/release/gwe-headless` → `PATH`), `--root <path>` (`D:/Games/GlobalWarRust`), `--mode demo|world|both`,
+`--levels factory,labx8`, `--agents 1000,5000,10000`, `--threads 1,2,4,8,16,0` (`0` = все логические ядра),
+`--ticks N` (300), `--warmup W` (30), `--repeats R` (2), `--profile off|metrics|tracy|all` (`metrics` —
+включает зоны и `--metrics-out`), `--flags "..."` (доп. флаги `gwe-headless`, напр. `--alife --combat`,
+`--no-nav`, `--plan-budget 128`), `--outdir <dir>`, `--timeout S` (на прогон, 900 с),
+`--json/--csv/--markdown` (по умолчанию пишутся все три формата), `--dry-run`, `--list`,
+`--from-json <perf_results.json>` (переагрегация без запуска бинаря), `--quick`.
+
+Как идут прогоны: каждый — отдельный процесс `gwe-headless --agents A --ticks N --warmup W --threads T
+--profile metrics --metrics-out <runs/<tag>/metrics.json>` (для world ещё `--root … --level …`);
+переменные `RAYON_NUM_THREADS`/`GWE_PROFILE` из окружения вычищаются, чтобы `--threads` был
+единственной ручкой. Таймаут, ненулевой код, отсутствие строки `tick time` → прогон помечается
+`failed` (пишутся `stdout.txt`/`stderr.txt`), матрица продолжается; код возврата 1 — если были
+неудачные прогоны.
+
+Что парсится (форматы — `crates/gwe-headless/src/main.rs:929-965` demo, `1223-1276` world):
+`tick time (ms): avg | p50 | p95 | max | min`, `total: … ms for … ticks (… ticks/s)`, `budget: … %
+… headroom …x`, `phases (avg ms/tick): …`, `combat-phases (avg ms/tick): …`, `load : read=… body=…
+spawn=…`, `spawn : agents=…`, `counters : …`, шапка `… N ECS worker threads` и JSON зон
+`gwe-profiler` (`meta`, `cpu[]`: name/calls/total_ms/avg_ms/p50_ms/p95_ms/max_ms/min_ms). **p99
+бинарь не печатает** (`TickStats` — `main.rs:615-643`: min/avg/p50/p95/max), поэтому `p99_ms`
+в результатах всегда `null`.
+
+Что считается на ячейку `(mode, level, agents, threads)`: mean/min/max/median по повторам для
+`tick avg/p50/p95/max/min`, `total`, `ticks/s`, `budget %`, `headroom x`; throughput (`ticks/s`,
+`agents/s = agents × ticks/s`, `µs/агент-тик`); фазы (mean мс/тик); зоны (mean `avg_ms` по вызовам);
+масштабирование относительно `--threads 1`: `speedup = t(1)/t(T)`, `efficiency = speedup / T`
+(T — фактическое число потоков пула из шапки бинаря; `--threads 0` подписывается «all logical cores»),
+`overhead = t(T) − t(1)` в мс и %; доля сериального по Amdahl: свободная МНК `1/speedup = a + b·T`
+(a, 1−b, R²) и однопараметрическая `1/speedup = s + (1−s)/T` (`s_fit`, `R² fit`).
+
+Выходы в `--outdir`:
+
+| Файл | Что внутри |
+|---|---|
+| `perf_results.json` | `meta` (бинарь, его SHA-256 и mtime, CPU, ядра, версия Python, `ticks/warmup/repeats/profile/flags`), `groups[]` (агрегаты), `scaling[]`, `amdahl[]`, `runs[]` (сырые прогоны) |
+| `perf_results.csv` | одна строка на ячейку: метрики + speedup/efficiency/overhead (mean, median, min) |
+| `perf_runs.csv` | одна строка на процесс: `ok`, код возврата, `wall_s`, `tick_*`, пути к `stdout`/`stderr`/`metrics` |
+| `perf_table.md` | таблицы: агрегат по ячейкам, масштабирование, Amdahl, фазы world sim, зоны профилировщика, неудачные прогоны |
+| `runs/<mode>_<level>_a<agents>_t<threads>_r<repeat>/` | `stdout.txt`, `stderr.txt`, `metrics.json` (JSON зон `--metrics-out`) |
+
+Замечания: `--threads 0` (дефолт `gwe-headless`) = все логические ядра, и это не всегда быстрее
+(в demo bench `--threads 1` быстрее в разы). Машина может быть общей: смотрите `min`/`median`
+(в `perf_table.md` есть и диапазон `[min–max]`), `--repeats ≥ 3`, а прогон, выбившийся из соседей
+больше чем на ~10 %, перезапускайте; при фиксации результатов сохраняйте SHA-256 бинаря (он в
+`perf_results.json`).
