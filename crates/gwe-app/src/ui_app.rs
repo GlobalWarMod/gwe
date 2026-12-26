@@ -34,6 +34,9 @@ use gwe_ui_xray::{
 
 /// Maximum image side accepted by the renderer's RGBA8 texture upload.
 pub(crate) const MAX_TEXTURE_DIM: u32 = 4096;
+/// Bytes of a DDS prefix read for the early header / size check (plan 63 L4):
+/// the fixed 128-byte header plus a possible 20-byte DX10 extension.
+pub(crate) const DDS_PREFIX_BYTES: usize = 148;
 
 /// One built-but-not-yet-uploaded UI frame.
 struct PendingFrame {
@@ -163,6 +166,30 @@ impl UiScreen {
     #[allow(dead_code)]
     pub fn stats(&self) -> &UiStats {
         &self.stats
+    }
+
+    /// Application-layer memory snapshot for the unified memory report
+    /// (plan 63 M2). The legacy `gwe-ui-xray` text shaper does not expose its
+    /// cache counters yet, so text fields stay `None` (`unavailable`); the
+    /// pending decoded textures / atlas pages are reported.
+    pub fn memory_snapshot(&self) -> crate::stats_app::AppMemorySnapshot {
+        let (textures, texture_bytes) = match self.pending.as_ref() {
+            Some(p) => (
+                p.textures.len() as u32,
+                p.textures
+                    .iter()
+                    .map(|t| t.data.len() as u64)
+                    .sum::<u64>(),
+            ),
+            None => (0, self.stats.rgba_bytes),
+        };
+        crate::stats_app::AppMemorySnapshot {
+            ui_present: true,
+            ui_atlas_pages: Some(self.stats.atlas_pages.min(u32::MAX as usize) as u32),
+            ui_textures: Some(textures),
+            ui_texture_bytes: Some(texture_bytes),
+            ..crate::stats_app::AppMemorySnapshot::default()
+        }
     }
 
     pub fn report_lines(&self) -> Vec<String> {
@@ -485,12 +512,121 @@ fn probe_dds_size(gamedata: &Path, name: &str) -> Option<[f32; 2]> {
     }
 }
 
+/// `DDS_HEADER::dwSize` value of a valid header.
+const DDS_HEADER_SIZE: u32 = 124;
+/// Upper bound of one decoded RGBA8 UI texture (4096x4096x4 = 64 MiB).
+pub(crate) const MAX_TEXTURE_RGBA_BYTES: u64 =
+    (MAX_TEXTURE_DIM as u64) * (MAX_TEXTURE_DIM as u64) * 4;
+/// Upper bound of a UI DDS input read into memory: one 4096x4096 RGBA8 image
+/// plus a full mip chain (4/3) and header slack. Anything larger cannot be a
+/// valid 4096-limited UI texture and is rejected before it is read (plan
+/// 63 L4).
+pub(crate) const MAX_DDS_INPUT_BYTES: u64 =
+    MAX_TEXTURE_RGBA_BYTES * 4 / 3 + 4096;
+
+/// Validates the DDS magic / header size / dimensions from a prefix (plan 63
+/// L4) so an oversized or malformed file is rejected before the whole input
+/// is read or parsed. Returns `(width, height)`.
+fn validate_ui_dds_header(prefix: &[u8]) -> Result<(u32, u32), String> {
+    if prefix.len() < 20 {
+        return Err(format!(
+            "dds header: file too short ({} bytes, need at least 20)",
+            prefix.len()
+        ));
+    }
+    if &prefix[0..4] != b"DDS " {
+        return Err("dds header: bad magic (expected 'DDS ')".to_owned());
+    }
+    let header_size = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+    if header_size != DDS_HEADER_SIZE {
+        return Err(format!(
+            "dds header: DDS_HEADER size {header_size}, expected {DDS_HEADER_SIZE}"
+        ));
+    }
+    let height = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]);
+    let width = u32::from_le_bytes([prefix[16], prefix[17], prefix[18], prefix[19]]);
+    if width == 0 || height == 0 {
+        return Err(format!("unusable image {width}x{height}"));
+    }
+    if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+        return Err(format!(
+            "unusable image {width}x{height} (limit {MAX_TEXTURE_DIM})"
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Checked RGBA8 byte size of `w` x `h`; rejects dimensions over the texture
+/// limit (plan 63 L4: post-transform size check before allocation/return).
+pub(crate) fn checked_rgba_bytes(w: u32, h: u32) -> Result<usize, String> {
+    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        return Err(format!(
+            "unusable image {w}x{h} (limit {MAX_TEXTURE_DIM})"
+        ));
+    }
+    let bytes = (w as u64)
+        .checked_mul(h as u64)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| format!("image size overflow {w}x{h}"))?;
+    if bytes > MAX_TEXTURE_RGBA_BYTES {
+        return Err(format!(
+            "image {w}x{h} needs {bytes} bytes (limit {MAX_TEXTURE_RGBA_BYTES})"
+        ));
+    }
+    usize::try_from(bytes).map_err(|_| format!("image {w}x{h} size does not fit usize"))
+}
+
 /// Decodes one UI DDS texture (`<gamedata>/textures/<name>.dds`) into RGBA8.
 pub(crate) fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTexture, String), String> {
     let rel = name.replace('\\', "/");
     let rel = rel.trim_start_matches('/');
     let path = gamedata.join("textures").join(format!("{rel}.dds"));
-    let bytes = fs::read(&path).map_err(|e| format!("read: {e}"))?;
+    let mut file = fs::File::open(&path).map_err(|e| format!("read: {e}"))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len > MAX_DDS_INPUT_BYTES {
+        return Err(format!(
+            "dds input {file_len} bytes exceeds limit {MAX_DDS_INPUT_BYTES}"
+        ));
+    }
+    // Early header check before the rest of the file is read / decoded
+    // (plan 63 L4): magic, header size, dimensions and the parseable header.
+    let mut prefix = [0u8; DDS_PREFIX_BYTES];
+    let mut have = 0usize;
+    while have < prefix.len() {
+        match file.read(&mut prefix[have..]) {
+            Ok(0) => break,
+            Ok(n) => have += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read header: {e}")),
+        }
+    }
+    let (hdr_w, hdr_h) = validate_ui_dds_header(&prefix[..have])?;
+    let expected_rgba = checked_rgba_bytes(hdr_w, hdr_h)?;
+    let header = DdsFile::parse_header(&prefix[..have])
+        .map_err(|e| format!("parse header: {e}"))?;
+    if (header.width(), header.height()) != (hdr_w, hdr_h) {
+        return Err(format!(
+            "dds header mismatch {}x{} vs {hdr_w}x{hdr_h}",
+            header.width(),
+            header.height()
+        ));
+    }
+    // Read the rest with a hard cap (guards against the file growing after
+    // the metadata check) into a fallibly reserved buffer.
+    let remaining_cap = MAX_DDS_INPUT_BYTES.saturating_sub(have as u64) as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(file_len.min(MAX_DDS_INPUT_BYTES) as usize)
+        .map_err(|_| format!("dds input allocation failed ({file_len} bytes)"))?;
+    bytes.extend_from_slice(&prefix[..have]);
+    let mut rest = (&mut file).take(remaining_cap as u64 + 1);
+    rest.read_to_end(&mut bytes)
+        .map_err(|e| format!("read: {e}"))?;
+    if bytes.len() as u64 > MAX_DDS_INPUT_BYTES {
+        return Err(format!(
+            "dds input exceeds limit {MAX_DDS_INPUT_BYTES} bytes while reading"
+        ));
+    }
     let mut dds = DdsFile::parse(&bytes).map_err(|e| format!("parse: {e}"))?;
     let (w, h) = (dds.width(), dds.height());
     let format_desc = dds.format_desc.clone();
@@ -503,14 +639,17 @@ pub(crate) fn decode_ui_texture(gamedata: &Path, name: &str) -> Result<(WorldTex
                 .unwrap_or_default()
         ));
     };
-    if w == 0
-        || h == 0
-        || w > MAX_TEXTURE_DIM
-        || h > MAX_TEXTURE_DIM
-        || rgba8.len() != (w as usize) * (h as usize) * 4
-    {
+    // Post-transform checks: dimensions must not have changed, decoded bytes
+    // must equal the checked RGBA8 size of the header dimensions.
+    let expected = checked_rgba_bytes(w, h)?;
+    if (w, h) != (hdr_w, hdr_h) || expected != expected_rgba {
         return Err(format!(
-            "unusable image {w}x{h} ({} bytes, {format_desc})",
+            "dds decoded dimensions changed {hdr_w}x{hdr_h} -> {w}x{h}"
+        ));
+    }
+    if rgba8.len() != expected {
+        return Err(format!(
+            "unusable image {w}x{h} ({} bytes, expected {expected}, {format_desc})",
             rgba8.len()
         ));
     }
@@ -577,5 +716,73 @@ mod tests {
         let err = UiScreen::load(ROOT, "__no_such_screen__", "rus", 640, 480).err();
         assert!(err.is_some());
         assert!(err.unwrap().contains("not found"));
+    }
+
+    /// Synthetic DDS header (magic + 124-byte header size + dimensions).
+    fn dds_header(w: u32, h: u32) -> Vec<u8> {
+        let mut hdr = vec![0u8; 148];
+        hdr[0..4].copy_from_slice(b"DDS ");
+        hdr[4..8].copy_from_slice(&124u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&0x1u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&h.to_le_bytes());
+        hdr[16..20].copy_from_slice(&w.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn dds_header_is_checked_before_parsing_pixels() {
+        // Valid dimensions inside the 4096 limit.
+        assert_eq!(
+            validate_ui_dds_header(&dds_header(1024, 512)).unwrap(),
+            (1024, 512)
+        );
+        assert_eq!(
+            validate_ui_dds_header(&dds_header(4096, 4096)).unwrap(),
+            (4096, 4096)
+        );
+        // Bad magic / short prefix / zero / oversized dimensions.
+        let mut bad = dds_header(64, 64);
+        bad[0] = b'X';
+        assert!(validate_ui_dds_header(&bad).unwrap_err().contains("magic"));
+        assert!(validate_ui_dds_header(&dds_header(64, 64)[..8]).is_err());
+        assert!(validate_ui_dds_header(&dds_header(0, 64)).is_err());
+        let err = validate_ui_dds_header(&dds_header(8192, 8192)).unwrap_err();
+        assert!(err.contains("8192x8192") && err.contains("limit 4096"), "{err}");
+        // One pixel over the limit is rejected too.
+        assert!(validate_ui_dds_header(&dds_header(4097, 1)).is_err());
+    }
+
+    #[test]
+    fn dds_size_limits_and_checked_rgba_boundaries() {
+        assert_eq!(
+            checked_rgba_bytes(4096, 4096).unwrap(),
+            4096 * 4096 * 4
+        );
+        assert!(checked_rgba_bytes(4097, 1).is_err());
+        assert!(checked_rgba_bytes(u32::MAX, u32::MAX).is_err());
+        // The input cap admits a 4096x4096 RGBA8 image plus a mip chain and
+        // header slack, and stays well below a 128 MiB doubled buffer.
+        assert!(MAX_DDS_INPUT_BYTES >= MAX_TEXTURE_RGBA_BYTES + 128);
+        assert!(MAX_DDS_INPUT_BYTES < 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn decode_rejects_oversized_dds_from_its_header_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-ui-app-dds-l4-{}",
+            std::process::id()
+        ));
+        let tex_dir = dir.join("gamedata").join("textures");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&tex_dir).expect("create temp textures");
+        // Only the 148-byte header of an 8192x8192 image: a decoder that
+        // parsed/allocated before checking would need 256 MiB for the pixels.
+        fs::write(tex_dir.join("huge.dds"), dds_header(8192, 8192)).expect("write huge header");
+        let gamedata = dir.join("gamedata");
+        let err = decode_ui_texture(&gamedata, "huge").unwrap_err();
+        assert!(err.contains("8192x8192"), "{err}");
+        // Missing files still give a clean error.
+        assert!(decode_ui_texture(&gamedata, "__nope__").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

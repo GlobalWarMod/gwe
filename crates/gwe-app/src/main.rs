@@ -623,7 +623,8 @@ fn print_help() {
     println!("  --rspec <file>       explicit render preset/spec file (rspec_*.ltx, shaders_new_*.ltx, shaders_vanilla.ltx)");
     println!("  --report-shaders     print the level blender-name inventory + GWE family coverage and exit (no GPU)");
     println!("  --shader-dir <dir>   extra WGSL shader directory (searched first; default <root>/gamedata/shaders/gwe/)");
-    println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache-clear wipes it at start");
+    println!("  --shader-cache on|off  compilation cache in <root>/appdata/shaders_cache/gwe/ (default on); --shader-cache off also disables the PSO cache; --shader-cache-clear wipes it at start");
+    println!("  --pipeline-cache on|off  disk Vulkan pipeline (PSO) cache pipeline_cache.bin (default: follows --shader-cache)");
     println!("  --sync-shaders / --no-sync-shaders  copy missing canonical .wgsl into <root>/gamedata/shaders/gwe/ (default on)");
     println!("  --sync-shaders-force  development: overwrite stale .wgsl copies in <root>/gamedata/shaders/gwe/ with the canonical files (default off)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
@@ -921,6 +922,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--shader-cache" => {
                 let _ = next("--shader-cache")?;
+            }
+            // 64A: parsed by `ShaderFileOptions::from_args` (gwe-render); the
+            // value is consumed here so unknown-flag validation accepts it.
+            "--pipeline-cache" => {
+                let _ = next("--pipeline-cache")?;
             }
             "--shader-cache-clear" | "--sync-shaders" | "--no-sync-shaders"
             | "--sync-shaders-force" | "--force-sync-shaders" => {}
@@ -4410,6 +4416,15 @@ fn run_windowed(
                             if let Some(ui) = st.ui_lua.as_mut() {
                                 let mode = ui.toggle_stats_mode();
                                 log::info!("F3: stats overlay {}", mode.as_str());
+                                // Plan 63 M1: a fresh allocator walk on the next
+                                // sample when the new mode consumes the detailed
+                                // report (explicit request, bypasses the interval).
+                                if matches!(
+                                    mode,
+                                    gwe_ui::OverlayMode::Detailed | gwe_ui::OverlayMode::Full
+                                ) {
+                                    st.stats_sampler.request_gpu_report();
+                                }
                                 wref.request_redraw();
                             }
                         }
@@ -5631,6 +5646,27 @@ fn run_windowed(
                                 batches,
                                 details_instances,
                             };
+                            // Plan 63 M1/M2: only Detailed/Full F3 or the open
+                            // console consume the full GPU allocator report;
+                            // the app snapshot feeds the unified memory report.
+                            let want_gpu_detail = st
+                                .ui_lua
+                                .as_ref()
+                                .map(|ui| {
+                                    matches!(
+                                        ui.overlays().stats().mode(),
+                                        gwe_ui::OverlayMode::Detailed
+                                            | gwe_ui::OverlayMode::Full
+                                    )
+                                })
+                                .unwrap_or(false)
+                                || st.console.visible();
+                            let app_mem = st
+                                .ui_lua
+                                .as_ref()
+                                .map(|ui| ui.memory_snapshot())
+                                .or_else(|| st.ui.as_ref().map(|ui| ui.memory_snapshot()))
+                                .unwrap_or_default();
                             let sample = st.stats_sampler.sample(
                                 now_secs,
                                 frame_ms,
@@ -5638,6 +5674,8 @@ fn run_windowed(
                                 &st.renderer,
                                 sim_snap,
                                 scene,
+                                app_mem,
+                                want_gpu_detail,
                                 &st.stats_summary,
                             );
                             if let Some(ui) = st.ui_lua.as_mut() {

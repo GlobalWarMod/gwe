@@ -183,10 +183,23 @@ pub struct FrameSample {
     pub threads: u32,
     /// GPU allocator bytes in use in MB.
     pub gpu_alloc_mb: f32,
-    /// GPU allocator live block count.
+    /// Legacy field: GPU allocator live allocation count (the reserved block
+    /// count is [`FrameSample::gpu_block_count`]).
     pub gpu_alloc_blocks: u32,
     /// GPU memory budget in MB (`0` when unknown).
     pub gpu_budget_mb: f32,
+    /// GPU allocator live allocation count.
+    pub gpu_allocations: u32,
+    /// GPU allocator reserved block count (`block_count`, `0` when unknown).
+    pub gpu_block_count: u32,
+    /// GPU allocator total reserved block bytes in MB (`0` when unavailable).
+    pub gpu_reserved_mb: f32,
+    /// `true` when the backend returned an allocator report at least once.
+    pub gpu_report_available: bool,
+    /// `true` when [`FrameSample::gpu_budget_mb`] is a real budget.
+    pub gpu_budget_known: bool,
+    /// Age of the cached allocator report in seconds (`< 0` = unknown).
+    pub gpu_report_age_secs: f32,
     /// Texture memory in MB.
     pub textures_mb: f32,
     /// Geometry memory in MB.
@@ -754,8 +767,36 @@ impl StatsOverlay {
         if geom > 0.0 {
             extras.push(format!("geom {geom:.0}"));
         }
-        if s.gpu_alloc_blocks > 0 {
+        // plan 63 M1: reserved blocks and live allocations are separate
+        // counters; a missing budget reports `budget n/a` instead of 0.
+        if s.gpu_block_count > 0 {
+            extras.push(format!("blocks {}", s.gpu_block_count));
+            let allocs = if s.gpu_allocations > 0 {
+                s.gpu_allocations
+            } else {
+                s.gpu_alloc_blocks
+            };
+            if allocs > 0 {
+                extras.push(format!("allocs {allocs}"));
+            }
+        } else if s.gpu_alloc_blocks > 0 {
+            // Legacy field: callers that only fill `gpu_alloc_blocks`.
             extras.push(format!("blocks {}", s.gpu_alloc_blocks));
+            if s.gpu_allocations > 0 && s.gpu_allocations != s.gpu_alloc_blocks {
+                extras.push(format!("allocs {}", s.gpu_allocations));
+            }
+        } else if s.gpu_allocations > 0 {
+            extras.push(format!("allocs {}", s.gpu_allocations));
+        }
+        let reserved = non_neg(s.gpu_reserved_mb);
+        if reserved > 0.0 {
+            extras.push(format!("reserved {reserved:.0}"));
+        }
+        if s.gpu_report_available && !s.gpu_budget_known && budget <= 0.0 {
+            extras.push("budget n/a".to_owned());
+        }
+        if s.gpu_report_available && s.gpu_report_age_secs >= 0.0 {
+            extras.push(format!("age {:.1}s", s.gpu_report_age_secs));
         }
         if !extras.is_empty() {
             out.push_str(&format!(" ({})", extras.join(", ")));

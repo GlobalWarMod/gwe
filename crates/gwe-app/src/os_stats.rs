@@ -37,7 +37,26 @@ pub struct ProcessStats {
     pub cpu_pct: f32,
     /// OS thread count of the process.
     pub threads: u32,
+    /// `true` when the OS memory counters were actually read; `false` means
+    /// the fields above are not measurements (never reported as zero).
+    pub available: bool,
+    /// `true` when [`ProcessStats::peak_mb`] is a real counter.
+    pub peak_available: bool,
+    /// Monotonic clock (`now_secs`) of the read.
+    pub sampled_secs: f64,
+    /// Counter source (`"unavailable"` on unsupported platforms).
+    pub source: &'static str,
 }
+
+/// Source label of the OS counters on the running platform (plan 63 M2:
+/// every reported value names where it comes from).
+pub const OS_SOURCE: &str = if cfg!(windows) {
+    "Win32 GetProcessMemoryInfo/GetProcessTimes/Toolhelp32"
+} else if cfg!(target_os = "linux") {
+    "/proc/self/status (VmRSS, VmHWM, VmData) + /proc/self/stat"
+} else {
+    "unavailable"
+};
 
 /// Raw sample of the OS counters (`bytes`, CPU seconds, threads).
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,6 +66,8 @@ struct Raw {
     peak_bytes: u64,
     cpu_secs: Option<f64>,
     threads: u32,
+    available: bool,
+    peak_available: bool,
 }
 
 /// Throttled OS process sampler (one per application).
@@ -97,6 +118,10 @@ impl OsStats {
             peak_mb: (raw.peak_bytes as f64 / MB) as f32,
             cpu_pct,
             threads: raw.threads,
+            available: raw.available,
+            peak_available: raw.peak_available,
+            sampled_secs: now,
+            source: OS_SOURCE,
         };
         self.last = stats;
         self.last_secs = now;
@@ -131,6 +156,8 @@ fn raw_sample() -> Raw {
             raw.rss_bytes = mem.WorkingSetSize as u64;
             raw.private_bytes = mem.PagefileUsage as u64;
             raw.peak_bytes = mem.PeakWorkingSetSize as u64;
+            raw.available = true;
+            raw.peak_available = mem.PeakWorkingSetSize > 0;
         }
         let (mut creation, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
             (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
@@ -172,10 +199,18 @@ fn raw_sample() -> Raw {
         for line in status.lines() {
             let mut parts = line.split_whitespace();
             let key = parts.next().unwrap_or("");
-            let value: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(value) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
             match key {
-                "VmRSS:" => raw.rss_bytes = value * KB,
-                "VmHWM:" => raw.peak_bytes = value * KB,
+                "VmRSS:" => {
+                    raw.rss_bytes = value * KB;
+                    raw.available = true;
+                }
+                "VmHWM:" => {
+                    raw.peak_bytes = value * KB;
+                    raw.peak_available = true;
+                }
                 "VmData:" => raw.private_bytes = value * KB,
                 "Threads:" => raw.threads = value as u32,
                 _ => {}

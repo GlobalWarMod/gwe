@@ -793,3 +793,96 @@ fn built_overlay_draws_vertices_without_touching_input() {
     assert!(!list.vertices.is_empty(), "overlay emits vertices");
     assert!(!list.indices.is_empty(), "overlay emits indices");
 }
+
+// ---- plan 63 M1: GPU allocator fields --------------------------------
+
+#[test]
+fn vram_line_reports_blocks_allocations_reserved_and_unavailable_budget() {
+    let mut sample = rich_sample();
+    sample.gpu_alloc_blocks = 200;
+    sample.gpu_allocations = 200;
+    sample.gpu_block_count = 3;
+    sample.gpu_reserved_mb = 800.0;
+    sample.gpu_report_available = true;
+    sample.gpu_budget_known = false;
+    sample.gpu_budget_mb = 0.0;
+    sample.gpu_report_age_secs = 0.4;
+    let mut overlay = StatsOverlay::with_mode(OverlayMode::Detailed);
+    overlay.sample(&sample, 1.0);
+    let text = joined(&overlay);
+    assert!(
+        text.contains(
+            "VRAM 612 MB (tex 362, geom 235, blocks 3, allocs 200, reserved 800, budget n/a, age 0.4s)"
+        ),
+        "{text}"
+    );
+    // A known budget keeps the `used / budget` form with both counters.
+    let mut sample = rich_sample();
+    sample.gpu_allocations = 1234;
+    sample.gpu_block_count = 3;
+    sample.gpu_budget_known = true;
+    let mut overlay = StatsOverlay::with_mode(OverlayMode::Detailed);
+    overlay.sample(&sample, 1.0);
+    let text = joined(&overlay);
+    assert!(
+        text.contains("VRAM 612 / 12288 MB (tex 362, geom 235, blocks 3, allocs 1234)"),
+        "{text}"
+    );
+}
+
+// ---- plan 63 U1: bounded F3 text cache -------------------------------
+
+#[test]
+fn thousand_unique_f3_updates_keep_text_caches_bounded_and_display_correct() {
+    let mut overlay = StatsOverlay::with_mode(OverlayMode::Detailed);
+    let mut engine = LayoutEngine::new();
+    let mut shaper = test_shaper();
+    let mut last_header = String::new();
+    for i in 0..1000u64 {
+        let mut sample = rich_sample();
+        sample.frame_index = i;
+        // 4 Hz refresh: every sample is a unique `frame #N` header line.
+        overlay.sample(&sample, 100.0 + i as f64 * 0.26);
+        let mut tree = UiTree::new(test_theme());
+        let root = tree.root();
+        let nodes = build_stats_overlay(&mut tree, root, (1280, 720), &overlay)
+            .unwrap_or_else(|| panic!("iter {i}: overlay must build"));
+        let layout = engine
+            .layout(&tree, &mut shaper, [1280.0, 720.0], 1.0)
+            .clone();
+        let mut draw = UiDrawList::default();
+        draw.build_into(&tree, &layout, &mut shaper);
+        assert!(!draw.text_batches.is_empty(), "iter {i}: no text batches");
+        if i == 999 {
+            last_header = tree
+                .node(nodes.lines[0])
+                .text()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(last_header.contains("frame #999"), "{last_header}");
+            assert!(draw.glyph_quads > 0, "latest text was drawn");
+        }
+    }
+    let stats = shaper.cache_stats();
+    assert_eq!(stats.shaped_capacity, MAX_SHAPED_ENTRIES);
+    assert!(stats.shaped_entries <= MAX_SHAPED_ENTRIES, "{stats:?}");
+    assert!(stats.shape_cache <= MAX_SHAPED_ENTRIES, "{stats:?}");
+    assert!(stats.text_interned <= MAX_INTERNED_TEXTS, "{stats:?}");
+    assert!(stats.text_bytes <= MAX_INTERNED_TEXT_BYTES, "{stats:?}");
+    assert!(stats.run_interned <= MAX_RUN_SIGNATURES, "{stats:?}");
+    assert!(stats.evictions > 0, "old shapes were evicted: {stats:?}");
+    assert!(stats.shaped_glyphs > 0, "{stats:?}");
+    // The newest header still shapes correctly after older entries were
+    // evicted (a cache miss re-shapes instead of returning stale text).
+    let id = shaper.shape(&ShapeRequest {
+        text: &last_header,
+        family: "DroidSans",
+        px: 14.0,
+        weight: 400,
+        wrap: false,
+        max_width: None,
+        ellipsis: true,
+        max_lines: 1,
+    });
+    assert!(!shaper.shaped(id).glyphs.is_empty());
+}

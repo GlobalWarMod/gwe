@@ -1049,6 +1049,35 @@ impl LuaUiApp {
         self.overlays.feed_stats(sample, now_secs);
     }
 
+    /// Application-layer memory snapshot for the unified memory report
+    /// (plan 63 M2): text shaper caches + cached screen / atlas textures.
+    pub fn memory_snapshot(&self) -> crate::stats_app::AppMemorySnapshot {
+        let c = self.shaper.cache_stats();
+        let screen_bytes: u64 = self.textures.iter().map(|t| t.data.len() as u64).sum();
+        let atlas_bytes: u64 = self
+            .atlas_textures
+            .iter()
+            .map(|t| t.data.len() as u64)
+            .sum();
+        crate::stats_app::AppMemorySnapshot {
+            ui_present: true,
+            ui_text_interned: Some(c.text_interned.min(u32::MAX as usize) as u32),
+            ui_text_bytes: Some(c.text_bytes as u64),
+            ui_shaped_entries: Some(c.shaped_entries.min(u32::MAX as usize) as u32),
+            ui_shaped_glyphs: Some(c.shaped_glyphs as u64),
+            ui_shape_cache: Some(c.shape_cache.min(u32::MAX as usize) as u32),
+            ui_glyph_cache: Some(c.glyph_cache.min(u32::MAX as usize) as u32),
+            ui_cache_evictions: Some(c.evictions),
+            ui_atlas_pages: Some(c.atlas_pages.min(u32::MAX as usize) as u32),
+            ui_atlas_bytes: Some(c.atlas_bytes as u64),
+            ui_textures: Some(
+                (self.textures.len() + self.atlas_textures.len()).min(u32::MAX as usize) as u32,
+            ),
+            ui_texture_bytes: Some(screen_bytes.saturating_add(atlas_bytes)),
+            ..crate::stats_app::AppMemorySnapshot::default()
+        }
+    }
+
     /// Applies the `r_showfps` cvar to the overlay and syncs the console and
     /// statistics panels of the host UI pass with `console` (the console is
     /// optional: headless / overlay-only setups pass `None`). Call once per
@@ -1526,6 +1555,40 @@ fn decode_lua_texture(gamedata: &Path, name: &str) -> Result<WorldTexture, Strin
     }
 }
 
+/// Upper bound of one decoded/expanded RGBA8 UI texture (4096x4096x4).
+const MAX_PNG_RGBA_BYTES: usize =
+    crate::ui_app::MAX_TEXTURE_DIM as usize * crate::ui_app::MAX_TEXTURE_DIM as usize * 4;
+/// Maximum logical sum of temporary PNG buffers (decoded frame + expanded
+/// RGBA8). Expansion is done in place, so a 4096x4096 image peaks at 64 MiB.
+pub(crate) const MAX_PNG_TEMP_BYTES: usize = MAX_PNG_RGBA_BYTES;
+
+/// Validates PNG dimensions against the renderer limit before any pixel
+/// buffer is sized or allocated (plan 63 L4).
+pub(crate) fn check_png_dims(w: u32, h: u32) -> Result<(), String> {
+    if w == 0
+        || h == 0
+        || w > crate::ui_app::MAX_TEXTURE_DIM
+        || h > crate::ui_app::MAX_TEXTURE_DIM
+    {
+        return Err(format!(
+            "unusable png image {w}x{h} (limit {})",
+            crate::ui_app::MAX_TEXTURE_DIM
+        ));
+    }
+    Ok(())
+}
+
+/// Channels per pixel of the post-transform PNG output colour type.
+fn png_channels(color: png::ColorType) -> Option<usize> {
+    match color {
+        png::ColorType::Rgba => Some(4),
+        png::ColorType::Rgb => Some(3),
+        png::ColorType::Grayscale => Some(1),
+        png::ColorType::GrayscaleAlpha => Some(2),
+        _ => None,
+    }
+}
+
 /// Decodes `<gamedata>/textures/<name>.png` into RGBA8.
 fn decode_png_texture(gamedata: &Path, name: &str) -> Result<WorldTexture, String> {
     let rel = name.replace('\\', "/");
@@ -1537,51 +1600,147 @@ fn decode_png_texture(gamedata: &Path, name: &str) -> Result<WorldTexture, Strin
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png header: {e}"))?;
+    // Early dimension check BEFORE the decoded buffer is sized/allocated: an
+    // 8192x8192 RGBA8 image would otherwise ask for 256 MiB (plan 63 L4).
+    let (w, h) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    check_png_dims(w, h)?;
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "png: image too large".to_owned())?;
-    let mut buf = vec![0u8; size];
+    let expected_rgba = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| format!("png size overflow {w}x{h}"))?;
+    if expected_rgba > MAX_PNG_RGBA_BYTES || size > MAX_PNG_TEMP_BYTES {
+        return Err(format!(
+            "png {w}x{h} needs decoded buffer {size} B / RGBA8 {expected_rgba} B (limit {MAX_PNG_TEMP_BYTES} B)"
+        ));
+    }
+    // Fallible reservation of the decoded frame buffer.
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(size)
+        .map_err(|_| format!("png buffer allocation failed ({size} bytes)"))?;
+    buf.resize(size, 0);
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("png data: {e}"))?;
-    let (w, h) = (info.width, info.height);
-    if w == 0
-        || h == 0
-        || w > crate::ui_app::MAX_TEXTURE_DIM
-        || h > crate::ui_app::MAX_TEXTURE_DIM
-    {
-        return Err(format!("unusable png image {w}x{h}"));
+    check_png_dims(info.width, info.height)?;
+    let channels = png_channels(info.color_type)
+        .ok_or_else(|| format!("unsupported png color type {:?}", info.color_type))?;
+    let buffer_size = info.buffer_size();
+    let expected_input = expected_rgba / 4 * channels;
+    if buffer_size != expected_input || buffer_size > buf.len() {
+        return Err(format!(
+            "png decoded {} bytes for {w}x{h} (expected {expected_input})",
+            buffer_size
+        ));
     }
-    let bytes = &buf[..info.buffer_size()];
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => bytes.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for px in bytes.chunks_exact(3) {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    buf.truncate(buffer_size);
+    // Sum of temporary buffers: decoded frame + in-place expansion slack.
+    let temp_sum = buffer_size
+        .checked_add(expected_rgba.saturating_sub(buffer_size))
+        .ok_or_else(|| format!("png temp size overflow {w}x{h}"))?;
+    if temp_sum > MAX_PNG_TEMP_BYTES {
+        return Err(format!(
+            "png {w}x{h} needs {temp_sum} B of temporary buffers (limit {MAX_PNG_TEMP_BYTES} B)"
+        ));
+    }
+    expand_png_to_rgba(&mut buf, w, h, info.color_type)?;
+    if buf.len() != expected_rgba {
+        return Err(format!(
+            "png decoded {} bytes for {w}x{h} (expected {expected_rgba})",
+            buf.len()
+        ));
+    }
+    Ok(WorldTexture::rgba8(w, h, buf))
+}
+
+/// Expands a tightly packed decoded PNG frame to RGBA8 in place (plan 63 L4:
+/// no second full-size buffer; the RGBA case moves the buffer as is).
+fn expand_png_to_rgba(
+    buf: &mut Vec<u8>,
+    w: u32,
+    h: u32,
+    color: png::ColorType,
+) -> Result<(), String> {
+    let pixels = (w as usize) * (h as usize);
+    let expected_rgba = pixels * 4;
+    match color {
+        png::ColorType::Rgba => {
+            if buf.len() != expected_rgba {
+                return Err(format!(
+                    "png decoded {} bytes for {w}x{h} (expected {expected_rgba})",
+                    buf.len()
+                ));
             }
-            out
+            Ok(())
+        }
+        png::ColorType::Rgb => {
+            if buf.len() != pixels * 3 {
+                return Err(format!(
+                    "png decoded {} bytes for {w}x{h} (expected {})",
+                    buf.len(),
+                    pixels * 3
+                ));
+            }
+            let extra = expected_rgba - buf.len();
+            buf.try_reserve(extra)
+                .map_err(|_| format!("png expand allocation failed ({expected_rgba} bytes)"))?;
+            buf.resize(expected_rgba, 0);
+            for i in (0..pixels).rev() {
+                let src = i * 3;
+                let dst = i * 4;
+                let px = [buf[src], buf[src + 1], buf[src + 2], 255];
+                buf[dst..dst + 4].copy_from_slice(&px);
+            }
+            Ok(())
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for &g in bytes {
-                out.extend_from_slice(&[g, g, g, 255]);
+            if buf.len() != pixels {
+                return Err(format!(
+                    "png decoded {} bytes for {w}x{h} (expected {pixels})",
+                    buf.len()
+                ));
             }
-            out
+            let extra = expected_rgba - buf.len();
+            buf.try_reserve(extra)
+                .map_err(|_| format!("png expand allocation failed ({expected_rgba} bytes)"))?;
+            buf.resize(expected_rgba, 0);
+            for i in (0..pixels).rev() {
+                let g = buf[i];
+                let dst = i * 4;
+                let px = [g, g, g, 255];
+                buf[dst..dst + 4].copy_from_slice(&px);
+            }
+            Ok(())
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((w * h * 4) as usize);
-            for px in bytes.chunks_exact(2) {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            if buf.len() != pixels * 2 {
+                return Err(format!(
+                    "png decoded {} bytes for {w}x{h} (expected {})",
+                    buf.len(),
+                    pixels * 2
+                ));
             }
-            out
+            let extra = expected_rgba - buf.len();
+            buf.try_reserve(extra)
+                .map_err(|_| format!("png expand allocation failed ({expected_rgba} bytes)"))?;
+            buf.resize(expected_rgba, 0);
+            for i in (0..pixels).rev() {
+                let src = i * 2;
+                let g = buf[src];
+                let a = buf[src + 1];
+                let dst = i * 4;
+                let px = [g, g, g, a];
+                buf[dst..dst + 4].copy_from_slice(&px);
+            }
+            Ok(())
         }
-        other => return Err(format!("unsupported png color type {other:?}")),
-    };
-    if rgba.len() != (w as usize) * (h as usize) * 4 {
-        return Err(format!("png decoded {} bytes for {w}x{h}", rgba.len()));
+        other => Err(format!("unsupported png color type {other:?}")),
     }
-    Ok(WorldTexture::rgba8(w, h, rgba))
 }
 
 #[cfg(test)]
@@ -1821,5 +1980,114 @@ mod tests {
         assert!(app.sync_panels(None, [1280.0, 720.0]));
         assert!(app.overlays().stats_draw().vertices.is_empty());
         let _ = cvars;
+    }
+
+    #[test]
+    fn png_dimension_check_boundaries() {
+        assert!(check_png_dims(0, 1).is_err());
+        assert!(check_png_dims(1, 0).is_err());
+        assert!(check_png_dims(4096, 4096).is_ok());
+        let err = check_png_dims(4097, 1).unwrap_err();
+        assert!(err.contains("4097x1") && err.contains("limit 4096"), "{err}");
+        assert!(check_png_dims(8192, 8192).is_err());
+        // One RGBA8 4096x4096 image: the in-place expansion never needs more.
+        assert_eq!(MAX_PNG_TEMP_BYTES, 4096 * 4096 * 4);
+    }
+
+    #[test]
+    fn png_expansion_is_in_place_and_checks_sizes() {
+        // 2x2 RGB -> RGBA in place.
+        let mut rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        expand_png_to_rgba(&mut rgb, 2, 2, png::ColorType::Rgb).expect("rgb");
+        assert_eq!(
+            rgb,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
+            ]
+        );
+        // Wrong decoded size is a clean error, not a panic.
+        let mut bad = vec![0u8; 5];
+        assert!(expand_png_to_rgba(&mut bad, 2, 2, png::ColorType::Rgb).is_err());
+        // 2x2 grayscale -> RGBA.
+        let mut gray = vec![10, 20, 30, 40];
+        expand_png_to_rgba(&mut gray, 2, 2, png::ColorType::Grayscale).expect("gray");
+        assert_eq!(
+            gray,
+            vec![
+                10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255, 40, 40, 40, 255
+            ]
+        );
+        // 2x2 grayscale+alpha -> RGBA.
+        let mut ga = vec![10, 1, 20, 2, 30, 3, 40, 4];
+        expand_png_to_rgba(&mut ga, 2, 2, png::ColorType::GrayscaleAlpha).expect("ga");
+        assert_eq!(
+            ga,
+            vec![10, 10, 10, 1, 20, 20, 20, 2, 30, 30, 30, 3, 40, 40, 40, 4]
+        );
+        // RGBA stays untouched.
+        let mut rgba = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        expand_png_to_rgba(&mut rgba, 2, 2, png::ColorType::Rgba).expect("rgba");
+        assert_eq!(
+            rgba,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Valid 1x1 RGBA PNG with a patched IHDR size and recomputed CRC.
+    fn png_with_ihdr(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer
+                .write_image_data(&[10, 20, 30, 255])
+                .expect("png data");
+        }
+        bytes[16..20].copy_from_slice(&w.to_be_bytes());
+        bytes[20..24].copy_from_slice(&h.to_be_bytes());
+        let crc = crc32(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn oversized_png_is_rejected_before_decode_and_buffer_allocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-ui-lua-png-l4-{}",
+            std::process::id()
+        ));
+        let tex_dir = dir.join("gamedata").join("textures");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&tex_dir).expect("create temp textures");
+        let gamedata = dir.join("gamedata");
+        // 8192x8192 RGBA8 would need 256 MiB if decoded before the check.
+        fs::write(tex_dir.join("huge.png"), png_with_ihdr(8192, 8192))
+            .expect("write huge png");
+        let err = decode_png_texture(&gamedata, "huge").unwrap_err();
+        assert!(err.contains("8192x8192") && err.contains("limit 4096"), "{err}");
+        // One pixel over the limit is rejected as well.
+        fs::write(tex_dir.join("over.png"), png_with_ihdr(4097, 1)).expect("write over png");
+        let err = decode_png_texture(&gamedata, "over").unwrap_err();
+        assert!(err.contains("4097x1"), "{err}");
+        // A valid small RGBA PNG still decodes (buffer moved, no extra copy).
+        fs::write(tex_dir.join("ok.png"), png_with_ihdr(1, 1)).expect("write ok png");
+        let tex = decode_png_texture(&gamedata, "ok").expect("decode ok png");
+        assert_eq!((tex.width, tex.height), (1, 1));
+        assert_eq!(tex.data, vec![10, 20, 30, 255]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

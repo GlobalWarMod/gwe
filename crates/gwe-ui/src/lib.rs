@@ -50,7 +50,9 @@ pub use style::{
 };
 pub use text::{
     AtlasInfo, AtlasPage, AtlasPageUpdate, FontBook, GlyphInfo, ShapeRequest, ShapedGlyph,
-    ShapedLine, ShapedText, TextRun, TextShaper, ATLAS_LARGE_PAGE_SIZE, ATLAS_PAGE_SIZE,
+    ShapedLine, ShapedText, TextCacheStats, TextRun, TextShaper, ATLAS_LARGE_PAGE_SIZE,
+    ATLAS_PAGE_SIZE, MAX_INTERNED_TEXTS, MAX_INTERNED_TEXT_BYTES, MAX_RUN_SIGNATURES,
+    MAX_SHAPED_ENTRIES,
 };
 pub use tree::{
     AlignItems, Anchor, AnchorH, AnchorV, Display, FlexDirection, FlexProps, ImageData,

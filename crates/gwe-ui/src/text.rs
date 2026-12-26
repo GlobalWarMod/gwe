@@ -332,6 +332,64 @@ const FLAG_WRAP: u32 = 1;
 const FLAG_ELLIPSIS: u32 = 2;
 const FLAG_HAS_WIDTH: u32 = 4;
 
+/// Maximum number of shaped texts kept by the bounded cache (plan 63 U1).
+/// When full, the oldest slot is evicted round-robin and its cache key is
+/// dropped, so a later use simply reshapes it.
+pub const MAX_SHAPED_ENTRIES: usize = 512;
+/// Maximum number of unique interned text strings kept.
+pub const MAX_INTERNED_TEXTS: usize = 512;
+/// Maximum total bytes of the interned text strings.
+pub const MAX_INTERNED_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum number of interned run-style signatures kept (id 0 is the plain
+/// sentinel).
+pub const MAX_RUN_SIGNATURES: usize = 512;
+/// Low bits of a packed shaped id: the slot index inside the bounded table.
+const SHAPED_SLOT_BITS: u32 = 16;
+const SHAPED_SLOT_MASK: u32 = (1 << SHAPED_SLOT_BITS) - 1;
+const SHAPED_GEN_MASK: u32 = u32::MAX >> SHAPED_SLOT_BITS;
+
+fn pack_shaped_id(slot: usize, gen: u32) -> u32 {
+    ((gen & SHAPED_GEN_MASK) << SHAPED_SLOT_BITS) | (slot as u32 & SHAPED_SLOT_MASK)
+}
+
+fn next_shaped_gen(old: u32) -> u32 {
+    let mut gen = (old & SHAPED_GEN_MASK).wrapping_add(1) & SHAPED_GEN_MASK;
+    if gen == 0 {
+        gen = 1;
+    }
+    gen
+}
+
+/// Snapshot of the bounded text caches (`TextShaper::cache_stats`, plan 63
+/// U1 / M2). All sizes are bounded even under an endless stream of unique
+/// strings (e.g. the F3 overlay frame counter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextCacheStats {
+    /// Live shaped entries (`<= shaped_capacity`).
+    pub shaped_entries: usize,
+    /// Capacity of the bounded shaped table ([`MAX_SHAPED_ENTRIES`]).
+    pub shaped_capacity: usize,
+    /// Total glyphs inside the live shaped entries.
+    pub shaped_glyphs: usize,
+    /// `ShapeKey -> shaped id` cache entries.
+    pub shape_cache: usize,
+    /// Cached glyph placements (`(font, size, glyph)`).
+    pub glyph_cache: usize,
+    /// Unique interned text strings (`<= MAX_INTERNED_TEXTS`).
+    pub text_interned: usize,
+    /// Bytes of the interned text strings (`<= MAX_INTERNED_TEXT_BYTES`
+    /// except a single oversized string).
+    pub text_bytes: usize,
+    /// Interned run-style signatures (`<= MAX_RUN_SIGNATURES`).
+    pub run_interned: usize,
+    /// Evicted shaped / interned entries since creation (each reshapes on
+    /// reuse).
+    pub evictions: u64,
+    /// Allocated glyph atlas pages.
+    pub atlas_pages: usize,
+    /// RGBA8 bytes of the glyph atlas pages.
+    pub atlas_bytes: usize,
+}
 #[derive(Default)]
 struct PagePack {
     next_x: u32,
@@ -407,13 +465,33 @@ pub struct TextShaper {
     raster_fonts: Vec<parley::FontData>,
     raster_font_ids: HashMap<(u64, u32), u32>,
     text_intern: HashMap<String, u32>,
-    text_values: Vec<String>,
+    /// Bounded interned text slots (id = slot index, `None` = evicted).
+    text_values: Vec<Option<String>>,
+    text_bytes: usize,
+    text_live: usize,
+    text_next_evict: usize,
+    text_free: Vec<u32>,
     family_intern: HashMap<String, u32>,
     family_values: Vec<String>,
     run_intern: HashMap<String, u32>,
-    run_values: Vec<String>,
+    /// Bounded run-style signatures (`id = slot + 1`).
+    run_values: Vec<Option<String>>,
+    run_live: usize,
+    run_next_evict: usize,
+    run_free: Vec<u32>,
     shape_cache: HashMap<ShapeKey, u32>,
+    /// Bounded shaped-text slot table (plan 63 U1).
     shaped: Vec<ShapedText>,
+    /// Generation of the entry in each `shaped` slot (0 = never used).
+    shaped_gen: Vec<u32>,
+    /// Cache key owning each `shaped` slot.
+    shaped_keys: Vec<Option<ShapeKey>>,
+    /// Round-robin victim slot once the table is full.
+    shaped_next: usize,
+    /// Returned for stale packed ids (never wrong text).
+    empty_shaped: ShapedText,
+    /// Evicted shaped / interned entries since creation.
+    cache_evictions: u64,
     /// Per-page last-mutation revision (parallel to `atlas.pages`).
     page_revisions: Vec<u64>,
     pub warnings: Vec<String>,
@@ -474,12 +552,24 @@ impl TextShaper {
             raster_font_ids: HashMap::new(),
             text_intern: HashMap::new(),
             text_values: Vec::new(),
+            text_bytes: 0,
+            text_live: 0,
+            text_next_evict: 0,
+            text_free: Vec::new(),
             family_intern: HashMap::new(),
             family_values: Vec::new(),
             run_intern: HashMap::new(),
             run_values: Vec::new(),
+            run_live: 0,
+            run_next_evict: 0,
+            run_free: Vec::new(),
             shape_cache: HashMap::new(),
             shaped: Vec::new(),
+            shaped_gen: Vec::new(),
+            shaped_keys: Vec::new(),
+            shaped_next: 0,
+            empty_shaped: ShapedText::default(),
+            cache_evictions: 0,
             page_revisions: Vec::new(),
             warnings: Vec::new(),
             rasterized_glyphs: 0,
@@ -617,12 +707,64 @@ impl TextShaper {
         self.glyph_cache.len()
     }
 
+    /// Live shaped entries in the bounded table (`<= MAX_SHAPED_ENTRIES`).
     pub fn shaped_count(&self) -> usize {
         self.shaped.len()
     }
 
     pub fn shape_cache_len(&self) -> usize {
         self.shape_cache.len()
+    }
+
+    /// Snapshot of the bounded text caches (plan 63 U1 / M2).
+    pub fn cache_stats(&self) -> TextCacheStats {
+        TextCacheStats {
+            shaped_entries: self.shaped.len(),
+            shaped_capacity: MAX_SHAPED_ENTRIES,
+            shaped_glyphs: self.shaped.iter().map(|s| s.glyphs.len()).sum(),
+            shape_cache: self.shape_cache.len(),
+            glyph_cache: self.glyph_cache.len(),
+            text_interned: self.text_live,
+            text_bytes: self.text_bytes,
+            run_interned: self.run_live,
+            evictions: self.cache_evictions,
+            atlas_pages: self.atlas.pages.len(),
+            atlas_bytes: self.atlas_bytes(),
+        }
+    }
+
+    /// Stores one shaped result in the bounded slot table (plan 63 U1).
+    ///
+    /// Slots fill up to [`MAX_SHAPED_ENTRIES`], then the oldest is evicted
+    /// round-robin: its cache key leaves `shape_cache` (so the next request
+    /// reshapes it) and the slot generation is bumped so stale packed ids
+    /// never alias the new occupant.
+    fn store_shaped(&mut self, key: ShapeKey, shaped: ShapedText) -> u32 {
+        let slot = if self.shaped.len() < MAX_SHAPED_ENTRIES {
+            let slot = self.shaped.len();
+            self.shaped.push(shaped);
+            self.shaped_gen.push(0);
+            self.shaped_keys.push(None);
+            slot
+        } else {
+            let slot = self.shaped_next % MAX_SHAPED_ENTRIES;
+            self.shaped_next = (slot + 1) % MAX_SHAPED_ENTRIES;
+            if let Some(old_key) = self.shaped_keys[slot].take() {
+                let old_id = pack_shaped_id(slot, self.shaped_gen[slot]);
+                if self.shape_cache.get(&old_key).copied() == Some(old_id) {
+                    self.shape_cache.remove(&old_key);
+                }
+                self.cache_evictions = self.cache_evictions.saturating_add(1);
+            }
+            self.shaped[slot] = shaped;
+            slot
+        };
+        let gen = next_shaped_gen(self.shaped_gen[slot]);
+        self.shaped_gen[slot] = gen;
+        self.shaped_keys[slot] = Some(key);
+        let id = pack_shaped_id(slot, gen);
+        self.shape_cache.insert(key, id);
+        id
     }
 
     /// Shape (or fetch from cache) a text run. Returns an index into the
@@ -666,7 +808,7 @@ impl TextShaper {
             Some(max_width_q as f32 / 4.0)
         };
         let family = self.family_values[family_id as usize].clone();
-        let text = self.text_values[text_id as usize].clone();
+        let text = self.text_values[text_id as usize].clone().unwrap_or_default();
 
         // Initial shaping pass.
         let mut truncated = false;
@@ -711,9 +853,7 @@ impl TextShaper {
         }
 
         let shaped = self.extract(&layout, truncated);
-        let id = self.shaped.len() as u32;
-        self.shaped.push(shaped);
-        self.shape_cache.insert(key, id);
+        let id = self.store_shaped(key, shaped);
         self.shape_passes += 1;
         id
     }
@@ -770,7 +910,7 @@ impl TextShaper {
             Some(max_width_q as f32 / 4.0)
         };
         let family = self.family_values[family_id as usize].clone();
-        let text = self.text_values[text_id as usize].clone();
+        let text = self.text_values[text_id as usize].clone().unwrap_or_default();
 
         let mut truncated = false;
         let mut effective = text.clone();
@@ -849,9 +989,7 @@ impl TextShaper {
         }
 
         let shaped = self.extract(&layout, truncated);
-        let id = self.shaped.len() as u32;
-        self.shaped.push(shaped);
-        self.shape_cache.insert(key, id);
+        let id = self.store_shaped(key, shaped);
         self.shape_passes += 1;
         id
     }
@@ -887,10 +1025,46 @@ impl TextShaper {
         if let Some(&id) = self.run_intern.get(&sig) {
             return id;
         }
-        let id = self.run_values.len() as u32 + 1;
-        self.run_values.push(sig.clone());
+        // Bound the run-signature table (id 0 is the plain-style sentinel).
+        while self.run_live >= MAX_RUN_SIGNATURES {
+            self.evict_one_run();
+        }
+        let slot = match self.run_free.pop() {
+            Some(slot) => slot as usize,
+            None => {
+                self.run_values.push(None);
+                self.run_values.len() - 1
+            }
+        };
+        let id = slot as u32 + 1;
+        self.run_values[slot] = Some(sig.clone());
         self.run_intern.insert(sig, id);
+        self.run_live += 1;
         id
+    }
+
+    /// Evicts the oldest run-style signature and drops the cached shapes
+    /// referencing its id.
+    fn evict_one_run(&mut self) {
+        let n = self.run_values.len();
+        if n == 0 {
+            return;
+        }
+        let mut scanned = 0usize;
+        while scanned < n {
+            let slot = self.run_next_evict % n;
+            self.run_next_evict = (slot + 1) % n;
+            scanned += 1;
+            if let Some(old) = self.run_values[slot].take() {
+                self.run_intern.remove(&old);
+                let id = slot as u32 + 1;
+                self.run_free.push(slot as u32);
+                self.shape_cache.retain(|k, _| k.runs != id);
+                self.run_live = self.run_live.saturating_sub(1);
+                self.cache_evictions = self.cache_evictions.saturating_add(1);
+                return;
+            }
+        }
     }
 
     /// Build a parley layout with ranged run styles. `style_limit` bounds the
@@ -977,17 +1151,69 @@ impl TextShaper {
     }
 
     pub fn shaped(&self, id: u32) -> &ShapedText {
-        &self.shaped[id as usize]
+        let slot = (id & SHAPED_SLOT_MASK) as usize;
+        let gen = id >> SHAPED_SLOT_BITS;
+        if gen != 0 && slot < self.shaped.len() && self.shaped_gen.get(slot) == Some(&gen) {
+            &self.shaped[slot]
+        } else {
+            // Stale id (its entry was evicted by the bounded cache): an
+            // empty shaped text is safe and never aliases another entry.
+            &self.empty_shaped
+        }
     }
 
     fn intern_text(&mut self, text: &str) -> u32 {
         if let Some(&id) = self.text_intern.get(text) {
             return id;
         }
-        let id = self.text_values.len() as u32;
-        self.text_values.push(text.to_string());
+        let new_bytes = text.len();
+        // Bound the interned text table (plan 63 U1): evict the oldest
+        // strings until the new one fits the entry / byte limits. A single
+        // string larger than the byte budget is still admitted once.
+        while self.text_live > 0
+            && (self.text_live >= MAX_INTERNED_TEXTS
+                || self.text_bytes.saturating_add(new_bytes) > MAX_INTERNED_TEXT_BYTES)
+        {
+            self.evict_one_text();
+        }
+        let slot = match self.text_free.pop() {
+            Some(slot) => slot as usize,
+            None => {
+                self.text_values.push(None);
+                self.text_values.len() - 1
+            }
+        };
+        let id = slot as u32;
+        self.text_values[slot] = Some(text.to_string());
         self.text_intern.insert(text.to_string(), id);
+        self.text_bytes += new_bytes;
+        self.text_live += 1;
         id
+    }
+
+    /// Evicts the oldest interned text string and drops every cached shape
+    /// that referenced its id (the id is then free for reuse).
+    fn evict_one_text(&mut self) {
+        let n = self.text_values.len();
+        if n == 0 {
+            return;
+        }
+        let mut scanned = 0usize;
+        while scanned < n {
+            let slot = self.text_next_evict % n;
+            self.text_next_evict = (slot + 1) % n;
+            scanned += 1;
+            if let Some(old) = self.text_values[slot].take() {
+                self.text_bytes = self.text_bytes.saturating_sub(old.len());
+                self.text_intern.remove(&old);
+                let id = slot as u32;
+                self.text_free.push(id);
+                self.shape_cache.retain(|k, _| k.text != id);
+                self.text_live = self.text_live.saturating_sub(1);
+                self.cache_evictions = self.cache_evictions.saturating_add(1);
+                return;
+            }
+        }
     }
 
     fn intern_family(&mut self, family: &str) -> u32 {
@@ -1182,5 +1408,99 @@ impl TextShaper {
         }
         self.glyph_cache.insert(key, info);
         info
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    const FONT_BYTES: &[u8] = include_bytes!("../tests/fixtures/DroidSans.ttf");
+
+    fn shaper() -> TextShaper {
+        let mut book = FontBook::new();
+        book.add("DroidSans", FONT_BYTES.to_vec());
+        TextShaper::new(book)
+    }
+
+    fn req(text: &str) -> ShapeRequest<'_> {
+        ShapeRequest {
+            text,
+            family: "DroidSans",
+            px: 14.0,
+            weight: 400,
+            wrap: false,
+            max_width: None,
+            ellipsis: false,
+            max_lines: 0,
+        }
+    }
+
+    #[test]
+    fn unique_texts_keep_shaped_and_intern_caches_bounded() {
+        let mut s = shaper();
+        assert_eq!(s.cache_stats().shaped_capacity, MAX_SHAPED_ENTRIES);
+        let first = s.shape(&req("frame #0"));
+        let first_width = s.shaped(first).width;
+        assert!(!s.shaped(first).glyphs.is_empty());
+        let total = MAX_SHAPED_ENTRIES + 300;
+        for i in 1..total {
+            let text = format!("frame #{i}");
+            let id = s.shape(&req(&text));
+            assert!(!s.shaped(id).glyphs.is_empty(), "iter {i}");
+        }
+        let stats = s.cache_stats();
+        assert_eq!(stats.shaped_entries, MAX_SHAPED_ENTRIES, "{stats:?}");
+        assert!(stats.shape_cache <= MAX_SHAPED_ENTRIES, "{stats:?}");
+        assert!(stats.text_interned <= MAX_INTERNED_TEXTS, "{stats:?}");
+        assert!(stats.text_bytes <= MAX_INTERNED_TEXT_BYTES, "{stats:?}");
+        assert!(stats.evictions > 0, "{stats:?}");
+        // The first text was evicted: its stale packed id must yield an
+        // empty shaped entry (never another text's glyphs), and asking for
+        // the text again reshapes it correctly.
+        assert!(s.shaped(first).glyphs.is_empty());
+        let again = s.shape(&req("frame #0"));
+        assert!(!s.shaped(again).glyphs.is_empty());
+        assert_eq!(s.shaped(again).width, first_width);
+        // A repeated request is a cache hit with the same id.
+        let again2 = s.shape(&req("frame #0"));
+        assert_eq!(again, again2);
+        assert!(s.shape_cache_hits > 0);
+    }
+
+    #[test]
+    fn long_unique_strings_are_bounded_by_bytes_and_reshape_on_reuse() {
+        let mut s = shaper();
+        // ~610 bytes per unique text: 600 of them exceed the byte budget and
+        // force text / run / shaped eviction.
+        let filler = "x".repeat(600);
+        for i in 0..600u32 {
+            let runs = vec![
+                TextRun::new(format!("L{i:04} {filler}"))
+                    .color(Color::from_rgba8(200, 200, 200, 255))
+                    .weight(400),
+                TextRun::new(format!("R{i:04}")).color(Color::from_rgba8(100, 200, 100, 255)),
+            ];
+            let text = TextRun::concat_text(&runs);
+            let id = s.shape_runs(&req(&text), &runs);
+            assert!(!s.shaped(id).glyphs.is_empty(), "iter {i}");
+        }
+        let stats = s.cache_stats();
+        assert!(stats.text_bytes <= MAX_INTERNED_TEXT_BYTES, "{stats:?}");
+        assert!(stats.text_interned <= MAX_INTERNED_TEXTS, "{stats:?}");
+        assert!(stats.run_interned <= MAX_RUN_SIGNATURES, "{stats:?}");
+        assert!(stats.shaped_entries <= MAX_SHAPED_ENTRIES, "{stats:?}");
+        assert!(stats.evictions > 0, "{stats:?}");
+        // Re-shaping after eviction works and yields a fresh valid layout.
+        let i = 0u32;
+        let runs = vec![
+            TextRun::new(format!("L{i:04} {filler}"))
+                .color(Color::from_rgba8(200, 200, 200, 255))
+                .weight(400),
+            TextRun::new(format!("R{i:04}")).color(Color::from_rgba8(100, 200, 100, 255)),
+        ];
+        let text = TextRun::concat_text(&runs);
+        let id = s.shape_runs(&req(&text), &runs);
+        assert!(!s.shaped(id).glyphs.is_empty());
     }
 }

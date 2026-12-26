@@ -843,7 +843,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             // is never mistaken for a flag).
             "--root" | "--level" | "--frames" | "--width" | "--height" | "--screenshot"
             | "--metrics-out" | "--log-level" | "--camera" | "--dialog" | "--dialog-profile"
-            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--weather-cycle"
+            | "--bind" | "--cvar" | "--exec" | "--shader-cache-clear" | "--pipeline-cache" | "--weather-cycle"
             | "--cutaway-entity" | "--autosave"
             | "--connect" | "--name" => {
                 let _ = take(&mut i, arg)?;
@@ -1121,6 +1121,13 @@ mod tests {
                 "{args:?}"
             );
         }
+        // 64A: `--pipeline-cache <on|off>` is consumed without a cvar
+        // mapping, so the following `--shader-cache off` still maps (its
+        // value is not mistaken for a flag).
+        assert_eq!(
+            mapped(&["--pipeline-cache", "on", "--shader-cache", "off"]),
+            vec![("r_shader_cache".to_owned(), "0".to_owned())]
+        );
         assert_eq!(mapped_one(&["--sim-agents", "300"]), ("g_sim_agents".into(), "300".into()));
         assert_eq!(mapped_one(&["--sim-render", "10"]), ("g_sim_render".into(), "10".into()));
         assert_eq!(mapped_one(&["--sim-distance", "50"]), ("g_sim_distance".into(), "50".into()));
