@@ -394,14 +394,15 @@ impl WorldSim {
         Some(w.finish())
     }
 
-    /// Restores the `Shots` section. A snapshot without the section resets the
-    /// manager to the fresh empty state (old `GWESNAP` v2 snapshots still
-    /// load); a version 1 payload (before wear/misfire/reload stages) loads
-    /// with default condition/misfire/repair/reload settings.
-    pub(crate) fn restore_shots_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
+    /// Decodes the optional `Shots` section into an owned manager without
+    /// touching the live world (plan 67, T2): the commit phase swaps the
+    /// manager in only after every section validated, so a late failure keeps
+    /// the queue of shot commands, the undrained events, the bullet ring and
+    /// the per-shooter RNG of the receiving world. A snapshot without the
+    /// section yields the fresh empty manager.
+    pub(crate) fn decode_shots_section(&self, data: Option<&[u8]>) -> Result<ShotManager, String> {
         let Some(data) = data else {
-            self.shots = ShotManager::new(self.hz);
-            return Ok(());
+            return Ok(ShotManager::new(self.hz));
         };
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore shot state: {e}");
@@ -640,12 +641,33 @@ impl WorldSim {
                 r.remaining()
             ));
         }
-        self.shots = ShotManager::new(self.hz);
-        self.shots.shooters = shooters;
-        self.shots.reloading = reloading;
-        self.shots.next_bullet_id = next_bullet_id;
-        self.shots.stats = stats;
-        self.shots.dirty = true;
+        let mut manager = ShotManager::new(self.hz);
+        manager.shooters = shooters;
+        manager.reloading = reloading;
+        manager.next_bullet_id = next_bullet_id;
+        manager.stats = stats;
+        manager.dirty = true;
+        Ok(manager)
+    }
+
+    /// Applies a decoded `Shots` manager (plan 67, T2): an infallible swap in
+    /// the commit phase. The queue of pending shot commands, the undrained
+    /// events, the bullet ring and the per-shooter RNG of the previous world
+    /// are replaced only here, after every section validated.
+    pub(crate) fn apply_shots_manager(&mut self, manager: ShotManager) {
+        self.shots = manager;
+    }
+
+    /// Restores the `Shots` section directly (decode + swap). A snapshot
+    /// without the section resets the manager to the fresh empty state; a
+    /// version 1 payload (before wear/misfire/reload stages) loads with
+    /// default condition/misfire/repair/reload settings. Used by the direct
+    /// section tests; the world loader decodes in the preparation phase and
+    /// swaps the manager in the commit phase (plan 67, T2).
+    #[cfg(test)]
+    pub(crate) fn restore_shots_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
+        let manager = self.decode_shots_section(data)?;
+        self.apply_shots_manager(manager);
         Ok(())
     }
 }

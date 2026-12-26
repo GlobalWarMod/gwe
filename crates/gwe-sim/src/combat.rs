@@ -74,10 +74,13 @@ use super::*;
 
 /// Section id of the optional combat snapshot section (wave 12).
 pub(crate) const SECTION_COMBAT: u32 = 6;
-/// Version of the `Combat` section payload.
-/// Version of the `Combat` section payload (2 added the wave-18C panic and
-/// cover fields; version 1 payloads are still accepted with default fields).
-const COMBAT_SECTION_VERSION: u32 = 2;
+/// Version of the `Combat` section payload. Version 2 added the wave-18C
+/// panic and cover fields; version 3 (plan 67, W2) stores the scheduling age
+/// marks `candidate_since_tick` / `contact_checked_tick` so restored combat
+/// queues keep the exact age priority. Older versions are rejected: their
+/// age marks cannot be reconstructed, which changed the outcome of loaded
+/// worlds under quota pressure.
+const COMBAT_SECTION_VERSION: u32 = 3;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -205,11 +208,12 @@ pub(crate) struct AgentCombat {
     /// Tick until which the cover sidestep runs.
     pub cover_until_tick: u64,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
-    /// priority of the target-search queue; not serialized — a restored
-    /// candidate starts a fresh age).
+    /// priority of the target-search queue; serialized since Combat section
+    /// version 3, plan 67 W2).
     pub candidate_since_tick: u64,
     /// Tick of the last cheap stale-contact validation of the current target
-    /// (plan 58, C2: age priority of the stale-contact queue; not serialized).
+    /// (plan 58, C2: age priority of the stale-contact queue; serialized
+    /// since Combat section version 3, plan 67 W2).
     pub contact_checked_tick: u64,
 }
 
@@ -236,6 +240,29 @@ impl AgentCombat {
             contact_checked_tick: 0,
         }
     }
+}
+
+/// Decoded `Combat` section payload (plan 67, W2/T2): owned state fully
+/// validated against the live world before anything is mutated. The commit
+/// phase swaps it in without any fallible operation, so a rejected section
+/// never touches the live combat or shot state.
+pub(crate) struct CombatSnapshot {
+    states: Vec<AgentCombat>,
+    alive_counts: [u32; 2],
+    shots: u64,
+    hits: u64,
+    damage_total: f64,
+    deaths: u64,
+    combat_los: u64,
+    combat_los_blocked: u64,
+    retreats: u64,
+    squad_alerts: u64,
+    hear: u64,
+    panics: u64,
+    covers: u64,
+    sensors_ns_sum: u64,
+    fire_ns_sum: u64,
+    measured_ticks: u64,
 }
 
 /// Timeline constants of the combat executor in ticks (derived from `hz`).
@@ -1257,20 +1284,7 @@ impl WorldSim {
 
         // 2a) stale-contact queue: cheap target validation (alive, team,
         //     distance, facts), oldest contact first, bounded by its own quota.
-        stale.sort_unstable();
-        let stale_quota = self.combat.stale_check_quota;
-        let mut checked = 0usize;
-        for &(_checked_at, iu) in stale.iter() {
-            let i = iu as usize;
-            if checked >= stale_quota {
-                self.combat.stale_deferred += 1;
-                continue;
-            }
-            checked += 1;
-            self.combat.stale_checked += 1;
-            self.agents[i].combat.contact_checked_tick = tick;
-            self.combat_refresh_target_contact(i, counters);
-        }
+        self.combat_process_stale_queue(tick, &mut stale, counters);
         self.combat.stale_reqs = stale;
 
         // 3) target-search queue (plan 58, C2): pending candidates, oldest
@@ -1340,6 +1354,33 @@ impl WorldSim {
         self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
         self.combat_publish_alife();
+    }
+
+    /// Processes the stale-contact queue with its own per-tick quota (plan 58,
+    /// C2; plan 67, W2): the oldest contact validation first, deterministic
+    /// index tie-break. The age marks restored from the snapshot
+    /// (`contact_checked_tick`) drive this priority exactly as in the
+    /// continuous run.
+    fn combat_process_stale_queue(
+        &mut self,
+        tick: u64,
+        stale: &mut [(u64, u32)],
+        counters: &mut TickCounters,
+    ) {
+        stale.sort_unstable();
+        let stale_quota = self.combat.stale_check_quota;
+        let mut checked = 0usize;
+        for &(_checked_at, iu) in stale.iter() {
+            let i = iu as usize;
+            if checked >= stale_quota {
+                self.combat.stale_deferred += 1;
+                continue;
+            }
+            checked += 1;
+            self.combat.stale_checked += 1;
+            self.agents[i].combat.contact_checked_tick = tick;
+            self.combat_refresh_target_contact(i, counters);
+        }
     }
 
     /// Stale-contact validation of agent `i`'s current target (plan 58, C2:
@@ -2135,6 +2176,10 @@ impl WorldSim {
             w.u64(c.panic_until_tick);
             w.u8(c.cover_side as u8);
             w.u64(c.cover_until_tick);
+            // Plan 67 W2 (section version 3): scheduling age marks of the
+            // bounded combat queues.
+            w.u64(c.candidate_since_tick);
+            w.u64(c.contact_checked_tick);
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -2154,10 +2199,17 @@ impl WorldSim {
         Ok(w.finish())
     }
 
-    /// Restores the `Combat` snapshot section. A snapshot without the section
-    /// (written by an older build) is accepted only by a world without combat;
-    /// a mismatch between the snapshot and the running config is an error.
-    pub(crate) fn restore_combat_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
+    /// Decodes and validates the `Combat` snapshot section (plan 67, W2/T2)
+    /// without touching the live world. `tick` is the snapshot tick the
+    /// restored scheduling marks are checked against. Returns `Ok(None)` when
+    /// the snapshot has no section and the world runs without combat; a
+    /// snapshot written with combat into a world without it (or the other way
+    /// round) is a mismatch error.
+    pub(crate) fn decode_combat_section(
+        &self,
+        data: Option<&[u8]>,
+        tick: u64,
+    ) -> Result<Option<CombatSnapshot>, String> {
         let Some(data) = data else {
             if self.combat.enabled {
                 return Err(
@@ -2165,12 +2217,12 @@ impl WorldSim {
                         .to_owned(),
                 );
             }
-            return Ok(());
+            return Ok(None);
         };
         let mut r = Reader::new(data);
         let err = |e: SnapshotError| format!("cannot restore combat state: {e}");
         let version = r.u32().map_err(err)?;
-        if version != 1 && version != COMBAT_SECTION_VERSION {
+        if version != COMBAT_SECTION_VERSION {
             return Err(format!(
                 "cannot restore combat state: unsupported Combat section version {version} (expected {COMBAT_SECTION_VERSION})"
             ));
@@ -2261,21 +2313,30 @@ impl WorldSim {
             let action_start_tick = r.u64().map_err(err)?;
             let timed_action = r.u32().map_err(err)?;
             let retreating = r.bool().map_err(err)?;
-            // Wave 18C fields (Combat section version 2).
-            let (panic, panic_until_tick, cover_side, cover_until_tick) = if version >= 2 {
-                let panic = r.bool().map_err(err)?;
-                let panic_until_tick = r.u64().map_err(err)?;
-                let side = r.u8().map_err(err)? as i8;
-                if side < -1 || side > 1 {
-                    return Err(format!(
-                        "Combat section agent {i} has invalid cover side {side}"
-                    ));
-                }
-                let cover_until_tick = r.u64().map_err(err)?;
-                (panic, panic_until_tick, side, cover_until_tick)
-            } else {
-                (false, 0, 0, 0)
-            };
+            // Wave 18C fields (section version 2).
+            let panic = r.bool().map_err(err)?;
+            let panic_until_tick = r.u64().map_err(err)?;
+            let side = r.u8().map_err(err)? as i8;
+            if side < -1 || side > 1 {
+                return Err(format!(
+                    "Combat section agent {i} has invalid cover side {side}"
+                ));
+            }
+            let cover_until_tick = r.u64().map_err(err)?;
+            // Plan 67 W2 (section version 3): scheduling age marks of the
+            // bounded target-search and stale-contact queues.
+            let candidate_since_tick = r.u64().map_err(err)?;
+            let contact_checked_tick = r.u64().map_err(err)?;
+            if candidate_since_tick > tick {
+                return Err(format!(
+                    "Combat section agent {i} candidate_since_tick {candidate_since_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
+            if contact_checked_tick > tick {
+                return Err(format!(
+                    "Combat section agent {i} contact_checked_tick {contact_checked_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
             states.push(AgentCombat {
                 alive,
                 team,
@@ -2290,12 +2351,10 @@ impl WorldSim {
                 retreating,
                 panic,
                 panic_until_tick,
-                cover_side,
+                cover_side: side,
                 cover_until_tick,
-                // Plan 58 C2 scheduling hints are transient and not serialized:
-                // a restored candidate / contact starts with a fresh age.
-                candidate_since_tick: 0,
-                contact_checked_tick: 0,
+                candidate_since_tick,
+                contact_checked_tick,
             });
         }
         let shots = r.u64().map_err(err)?;
@@ -2305,19 +2364,12 @@ impl WorldSim {
         let combat_los = r.u64().map_err(err)?;
         let combat_los_blocked = r.u64().map_err(err)?;
         let retreats = r.u64().map_err(err)?;
-        // Wave 18C counters (Combat section version 2).
-        let (squad_alerts, hear, panics, covers) = if version >= 2 {
-            (
-                r.u64().map_err(err)?,
-                r.u64().map_err(err)?,
-                r.u64().map_err(err)?,
-                r.u64().map_err(err)?,
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
-        let sensors_ns = r.u64().map_err(err)?;
-        let fire_ns = r.u64().map_err(err)?;
+        let squad_alerts = r.u64().map_err(err)?;
+        let hear = r.u64().map_err(err)?;
+        let panics = r.u64().map_err(err)?;
+        let covers = r.u64().map_err(err)?;
+        let sensors_ns_sum = r.u64().map_err(err)?;
+        let fire_ns_sum = r.u64().map_err(err)?;
         let measured_ticks = r.u64().map_err(err)?;
         if !r.is_empty() {
             return Err(format!(
@@ -2325,42 +2377,61 @@ impl WorldSim {
                 r.remaining()
             ));
         }
-        for (i, s) in states.into_iter().enumerate() {
-            self.agents[i].combat = s;
-        }
-        let mut counts = [0u32; 2];
-        for a in &self.agents {
-            if a.combat.alive {
-                counts[(a.combat.team & 1) as usize] += 1;
+        let mut alive_counts = [0u32; 2];
+        for s in &states {
+            if s.alive {
+                alive_counts[(s.team & 1) as usize] += 1;
             }
         }
-        self.combat.alive_counts = counts;
+        Ok(Some(CombatSnapshot {
+            states,
+            alive_counts,
+            shots,
+            hits,
+            damage_total,
+            deaths,
+            combat_los,
+            combat_los_blocked,
+            retreats,
+            squad_alerts,
+            hear,
+            panics,
+            covers,
+            sensors_ns_sum,
+            fire_ns_sum,
+            measured_ticks,
+        }))
+    }
+
+    /// Applies a validated `Combat` snapshot (plan 67, T2): an infallible
+    /// swap in the commit phase, so no rollback path exists. The restored age
+    /// marks keep the exact `(age, index)` priority of both bounded queues
+    /// (plan 67, W2); the per-tick queue buffers are rebuilt from the agent
+    /// states on the next tick.
+    pub(crate) fn apply_combat_snapshot(&mut self, snap: CombatSnapshot) {
+        for (i, s) in snap.states.into_iter().enumerate() {
+            self.agents[i].combat = s;
+        }
+        self.combat.alive_counts = snap.alive_counts;
         self.combat.los_budget = COMBAT_LOS_BUDGET;
         self.combat.events.clear();
-        // Plan 58 C2: queues are rebuilt per tick; age hints start fresh.
         self.combat.acquire_reqs.clear();
         self.combat.fire_reqs.clear();
         self.combat.stale_reqs.clear();
-        let tick = self.tick;
-        for a in &mut self.agents {
-            a.combat.candidate_since_tick = tick;
-            a.combat.contact_checked_tick = tick;
-        }
-        self.combat.sensors_ns_sum = sensors_ns;
-        self.combat.fire_ns_sum = fire_ns;
-        self.combat.measured_ticks = measured_ticks;
-        self.combat.squad_alerts = squad_alerts;
-        self.combat.hear = hear;
-        self.combat.panics = panics;
-        self.combat.covers = covers;
-        self.counters.shots = shots;
-        self.counters.hits = hits;
-        self.counters.damage_total = damage_total;
-        self.counters.deaths = deaths;
-        self.counters.combat_los = combat_los;
-        self.counters.combat_los_blocked = combat_los_blocked;
-        self.counters.retreats = retreats;
-        Ok(())
+        self.combat.sensors_ns_sum = snap.sensors_ns_sum;
+        self.combat.fire_ns_sum = snap.fire_ns_sum;
+        self.combat.measured_ticks = snap.measured_ticks;
+        self.combat.squad_alerts = snap.squad_alerts;
+        self.combat.hear = snap.hear;
+        self.combat.panics = snap.panics;
+        self.combat.covers = snap.covers;
+        self.counters.shots = snap.shots;
+        self.counters.hits = snap.hits;
+        self.counters.damage_total = snap.damage_total;
+        self.counters.deaths = snap.deaths;
+        self.counters.combat_los = snap.combat_los;
+        self.counters.combat_los_blocked = snap.combat_los_blocked;
+        self.counters.retreats = snap.retreats;
     }
 }
 
@@ -3060,5 +3131,301 @@ mod tests {
                 2 * k
             );
         }
+    }
+
+    // ---- plan 67 W2: restored combat age priority ---------------------------
+
+    /// Plan 67 W2: the target-search queue (quota 32) grants exactly 31/32/33
+    /// requests with 31/32/33 candidates; ages are ordered ascending and a
+    /// tie is broken by agent index, so an older request of a greater ID is
+    /// served before a younger one of a lower ID.
+    #[test]
+    fn plan67_w2_candidate_quota_31_32_33_and_older_high_id() {
+        if !combat_assets_available() {
+            return;
+        }
+        let n = 68usize;
+        let mut sim = combat_test_world(n);
+        for i in 0..n {
+            place_agent(
+                &mut sim,
+                i,
+                1000.0 + (i % 8) as f32 * 2.0,
+                TEST_Y,
+                20000.0 + (i / 8) as f32 * 2.0,
+            );
+        }
+        for k in 0..33usize {
+            let even = 2 * k;
+            sim.agents[even].combat = AgentCombat::new(even);
+            sim.agents[even].combat.target = Some((even + 1) as u32);
+        }
+        for k in 31..=33usize {
+            for i in 0..n {
+                sim.agents[i].combat = AgentCombat::new(i);
+                sim.agents[i].combat.target = Some((i ^ 1) as u32);
+            }
+            for j in 0..k {
+                let even = 2 * j;
+                let c = &mut sim.agents[even].combat;
+                c.los_candidate = Some((even + 1) as u32);
+                // Lower index = younger request; the greatest ID is the oldest.
+                c.candidate_since_tick = 1000 - j as u64;
+            }
+            sim.combat.alive_counts = [(n / 2) as u32, (n / 2) as u32];
+            sim.combat.los_granted_acquire = 0;
+            sim.combat.los_rejected_acquire = 0;
+            sim.combat.los_requests_acquire = 0;
+            begin_combat_tick(&mut sim, 5);
+            let mut c = TickCounters::default();
+            sim.combat_sensors(5, &mut c);
+            let expected_granted = k.min(COMBAT_LOS_ACQUIRE_QUOTA);
+            let expected_rejected = k - expected_granted;
+            assert_eq!(
+                sim.combat.los_granted_acquire as usize, expected_granted,
+                "k={k}: granted search rays"
+            );
+            assert_eq!(
+                sim.combat.los_rejected_acquire as usize, expected_rejected,
+                "k={k}: rejected search requests"
+            );
+            let deferred: Vec<usize> = (0..k)
+                .map(|j| 2 * j)
+                .filter(|&i| sim.agents[i].combat.los_candidate.is_some())
+                .collect();
+            assert_eq!(
+                deferred.len(),
+                expected_rejected,
+                "k={k}: pending candidates left after the quota"
+            );
+            if k == 33 {
+                // Agent 64 (highest ID) carries the oldest request (age 968)
+                // and is served; agent 0 (lowest ID) is the youngest (1000)
+                // and stays pending with its original age.
+                assert_eq!(sim.agents[64].combat.candidate_since_tick, 968);
+                assert!(
+                    sim.agents[64].combat.los_candidate.is_none(),
+                    "the older request of the greater ID must be served first"
+                );
+                assert_eq!(
+                    sim.agents[0].combat.los_candidate,
+                    Some(1),
+                    "the younger request of the lower ID is deferred"
+                );
+                assert_eq!(
+                    sim.agents[0].combat.candidate_since_tick, 1000,
+                    "a deferred candidate keeps its age"
+                );
+                assert_eq!(deferred, vec![0], "only the youngest request waits");
+            } else {
+                assert!(deferred.is_empty(), "k={k}: every request fits the quota");
+            }
+        }
+    }
+
+    /// Plan 67 W2: the stale-contact queue (quota 512) validates exactly
+    /// 511/512/513 contacts for 511/512/513 requests, oldest validation first,
+    /// so an older request of a greater ID wins over a younger lower ID.
+    #[test]
+    fn plan67_w2_stale_quota_511_512_513_and_older_high_id() {
+        if !combat_assets_available() {
+            return;
+        }
+        let n = 1026usize;
+        let mut sim = combat_test_world(n);
+        for i in 0..n {
+            place_agent(
+                &mut sim,
+                i,
+                1000.0 + (i % 100) as f32 * 0.1,
+                TEST_Y,
+                20000.0 + (i / 100) as f32 * 0.1,
+            );
+            sim.agents[i].combat = AgentCombat::new(i);
+        }
+        for k in 0..513usize {
+            sim.agents[2 * k].combat.target = Some(1);
+        }
+        begin_combat_tick(&mut sim, 6000);
+        for k in 511..=513usize {
+            for j in 0..513 {
+                sim.agents[2 * j].combat.contact_checked_tick = 0;
+            }
+            sim.combat.stale_checked = 0;
+            sim.combat.stale_deferred = 0;
+            // Lower index = younger validation; the greatest ID is the oldest.
+            let mut stale: Vec<(u64, u32)> = (0..k)
+                .map(|j| (5000 - j as u64, (2 * j) as u32))
+                .collect();
+            let mut c = TickCounters::default();
+            sim.combat_process_stale_queue(6000, &mut stale, &mut c);
+            let expected_checked = k.min(COMBAT_STALE_CHECK_QUOTA);
+            let expected_deferred = k - expected_checked;
+            assert_eq!(
+                sim.combat.stale_checked as usize, expected_checked,
+                "k={k}: stale validations performed"
+            );
+            assert_eq!(
+                sim.combat.stale_deferred as usize, expected_deferred,
+                "k={k}: stale validations deferred"
+            );
+            let checked: Vec<usize> = (0..k)
+                .map(|j| 2 * j)
+                .filter(|&i| sim.agents[i].combat.contact_checked_tick == 6000)
+                .collect();
+            assert_eq!(checked.len(), expected_checked, "k={k}: checked contacts");
+            if k == 513 {
+                // Agent 1024 (highest ID, oldest validation 4488) and agent 2
+                // (older validation 4999 than agent 0's 5000) are checked;
+                // agent 0 (lowest ID, youngest) is deferred.
+                assert!(checked.contains(&1024), "the oldest high-ID contact is checked");
+                assert!(checked.contains(&2), "an older request at a greater ID wins");
+                assert_eq!(
+                    sim.agents[0].combat.contact_checked_tick, 0,
+                    "the youngest low-ID contact is deferred"
+                );
+                assert!(!checked.contains(&0));
+            } else {
+                assert_eq!(expected_deferred, 0, "k={k}: all contacts fit the quota");
+            }
+        }
+    }
+
+    /// Seeds up to 40 blocked candidate requests for the pairs behind the
+    /// wall: only agents without a candidate or target get a request, so a
+    /// pending candidate keeps its original age across ticks.
+    fn plan67_seed_candidates(sim: &mut WorldSim, tick: u64, pairs: usize) {
+        let mut created = 0usize;
+        for k in 0..pairs {
+            let even = 2 * k;
+            if created >= 40 {
+                break;
+            }
+            if sim.agents[even].combat.los_candidate.is_none()
+                && sim.agents[even].combat.target.is_none()
+            {
+                let c = &mut sim.agents[even].combat;
+                c.los_candidate = Some((even + 1) as u32);
+                // Stagger the request ages a little so a saturated queue
+                // orders by age, not only by the tick of creation.
+                c.candidate_since_tick = tick.saturating_sub((created % 4) as u64);
+                created += 1;
+            }
+        }
+    }
+
+    /// Plan 67 W2: with the candidate queue over its 32-ray quota, a restored
+    /// world serves the same candidates in the same order as the continuous
+    /// run. Before the fix the restored age marks were all reset to the
+    /// snapshot tick, which reordered the queue by index.
+    #[test]
+    fn plan67_w2_restored_combat_quotas_match_continuous_run() {
+        if !combat_assets_available() {
+            return;
+        }
+        let config = SimConfig {
+            root: TEST_ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 96,
+            hz: 60,
+            plan_budget: 0,
+            plan_budget_us: 0,
+            nav_budget: 0,
+            nav_budget_us: 0,
+            no_nav: true,
+            combat: true,
+            allow_overlap_spawn: true,
+            ..SimConfig::default()
+        };
+        let mut a = WorldSim::new(&config).expect("combat world must build");
+        a.physics
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.5, 20.0, 60.0))
+                    .at(Vec3::new(510.0, TEST_Y, 20024.0)),
+            )
+            .expect("wall body");
+        a.physics.step(1.0 / 60.0);
+        for k in 0..48usize {
+            let z = 20000.0 + k as f32;
+            place_agent(&mut a, 2 * k, 500.0, TEST_Y, z);
+            place_agent(&mut a, 2 * k + 1, 520.0, TEST_Y, z);
+        }
+        for tick in 0..30u64 {
+            plan67_seed_candidates(&mut a, tick, 48);
+            a.tick();
+        }
+        let pending: Vec<(usize, u64)> = (0..48)
+            .map(|k| 2 * k)
+            .filter(|&i| a.agents[i].combat.los_candidate.is_some())
+            .map(|i| (i, a.agents[i].combat.candidate_since_tick))
+            .collect();
+        assert!(
+            pending.len() >= 2,
+            "the candidate queue must hold pending requests at save time: {pending:?}"
+        );
+        assert!(
+            pending.iter().any(|&(_, t)| t != pending[0].1),
+            "pending candidates must carry distinct ages: {pending:?}"
+        );
+        let bytes = a.save_snapshot().expect("combat snapshot must save");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("combat snapshot must load");
+        for i in 0..a.agents.len() {
+            assert_eq!(
+                a.agents[i].combat.candidate_since_tick,
+                b.agents[i].combat.candidate_since_tick,
+                "agent {i}: restored candidate age"
+            );
+            assert_eq!(
+                a.agents[i].combat.contact_checked_tick,
+                b.agents[i].combat.contact_checked_tick,
+                "agent {i}: restored contact age"
+            );
+        }
+        for tick in 30..70u64 {
+            plan67_seed_candidates(&mut a, tick, 48);
+            plan67_seed_candidates(&mut b, tick, 48);
+            a.tick();
+            b.tick();
+        }
+        let sa = a.snapshot();
+        let sb = b.snapshot();
+        for i in 0..sa.len() {
+            for k in 0..3 {
+                assert_eq!(
+                    sa[i][k].to_bits(),
+                    sb[i][k].to_bits(),
+                    "agent {i} axis {k} after the continuation"
+                );
+            }
+        }
+        for i in 0..a.agents.len() {
+            let (ca, cb) = (&a.agents[i].combat, &b.agents[i].combat);
+            assert_eq!(ca.alive, cb.alive, "agent {i} alive");
+            assert_eq!(ca.target, cb.target, "agent {i} target");
+            assert_eq!(ca.los_candidate, cb.los_candidate, "agent {i} candidate");
+            assert_eq!(
+                ca.candidate_since_tick, cb.candidate_since_tick,
+                "agent {i} candidate age"
+            );
+            assert_eq!(
+                ca.contact_checked_tick, cb.contact_checked_tick,
+                "agent {i} contact age"
+            );
+            assert_eq!(ca.ammo, cb.ammo, "agent {i} ammo");
+            assert_eq!(ca.last_shot_tick, cb.last_shot_tick, "agent {i} last shot");
+            assert_eq!(
+                a.agent_hp(i).to_bits(),
+                b.agent_hp(i).to_bits(),
+                "agent {i} hp"
+            );
+        }
+        assert_eq!(a.counters.shots, b.counters.shots, "shots");
+        assert_eq!(a.counters.hits, b.counters.hits, "hits");
+        assert_eq!(a.counters.deaths, b.counters.deaths, "deaths");
+        assert_eq!(
+            a.counters.damage_total.to_bits(),
+            b.counters.damage_total.to_bits(),
+            "damage"
+        );
     }
 }

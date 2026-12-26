@@ -14,7 +14,7 @@
 //! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions`, ticket counter, graph revision and the age-ordered ticket queue (plan 58 D3) |
 //! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state, member bindings and squad order keys (plan 58 A1/A2) |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
-//! | 6 | `Combat` | real-combat state (`--combat`, wave 12) |
+//! | 6 | `Combat` | real-combat state (`--combat`, wave 12); payload version 3 (plan 67 W2) stores the per-agent scheduling age marks `candidate_since_tick` / `contact_checked_tick`; older versions are rejected |
 //! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
 //! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
 //! | 9 | `Script` | script store index + mirror fields (`gwe-sim::script_store::ScriptStore`, plan 50 §3.5): optional, written only when the store has records; Lua record tables (`db.storage[id]`, `pstor`) are still not serialised |
@@ -23,15 +23,23 @@
 //!
 //! # Decode, validate, commit (plan 58, R3)
 //!
-//! Loading is split into three phases: every section is decoded into owned
+//! Loading is split into four phases: every section is decoded into owned
 //! structures, the complete decoded state is validated against the live world
 //! (graph nodes and edges, squad FSM and occupancy sums, unique members,
 //! cursor/goal/nav-pending/budget consistency, GOAP goal/action ids, finite
-//! numbers, navigation profile and ticket queue ordering) and only then is the
-//! state committed. Every fallible operation (fresh Lua bridge open and script
-//! store restore, fresh ALife world import, section decodes) runs before the
-//! commit, so a rejected snapshot never changes the tick, ECS, physics, brains,
-//! counters or the navigation/ALife/Lua state of the existing world.
+//! numbers, navigation profile and ticket queue ordering), every fallible
+//! preparation runs (fresh Lua bridge open and script store restore, fresh
+//! ALife world import, the optional `Shots` manager and `Combat` payload
+//! decode — plan 67 T2) and only then is the state committed by infallible
+//! swaps, so a rejected snapshot never changes the tick, ECS, physics, brains,
+//! counters, navigation/ALife/Lua state, queued shot commands, undrained shot
+//! events, bullet ring or shooter RNG of the existing world.
+//!
+//! Plan 67 W1: the route invariants of one agent live in
+//! [`validate_route_state`], used by both the reader (`validate_agents`) and
+//! the writer (`validate_route_save_state`): the writer refuses to encode a
+//! route state the reader would reject (error names the agent id, the tick,
+//! the phase and the reason) and the reader keeps the strict check.
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
 //! `Goal`, `Agent`), the physics character id and full
@@ -229,6 +237,16 @@ struct DecodedSnapshot {
     schedule: ScheduleSection,
 }
 
+/// Everything a validated snapshot prepared before the commit phase (plan
+/// 67, T2): the fresh Lua bridge and offline ALife world, plus the decoded
+/// `Shots` manager and `Combat` payload. The commit only swaps these in.
+struct PreparedSnapshot {
+    lua: Option<LuaBridge>,
+    alife_world: Option<gwe_alife::AlifeWorld>,
+    shots: ShotManager,
+    combat: Option<combat::CombatSnapshot>,
+}
+
 /// Decoded `Nav` section.
 struct NavSection {
     nav_loaded: bool,
@@ -275,6 +293,111 @@ struct LuaSection {
     event_budget: u64,
     tick_interval: u64,
     command_budget: u64,
+}
+
+/// Route state of one agent for the shared writer/reader invariant check
+/// (plan 67, W1). The reader builds it from a decoded [`AgentRecord`], the
+/// writer from the live [`AgentSim`](crate::sim::AgentSim); both call
+/// [`validate_route_state`], so a snapshot the reader rejects is never
+/// produced by the writer.
+pub(crate) struct RouteView<'a> {
+    /// Agent index used in error messages.
+    pub agent: usize,
+    /// `go_to_point` plan step is walking right now.
+    pub moving: bool,
+    /// A path request is queued for the agent.
+    pub nav_pending: bool,
+    /// Ticket of the pending request in the age-ordered queue.
+    pub nav_ticket: u64,
+    /// Destination node of the current navigation goal.
+    pub dest_node: Option<NodeId>,
+    /// Followed path nodes.
+    pub path: &'a [NodeId],
+    /// Index of the path node the agent steers to.
+    pub path_cursor: usize,
+    /// The cached navigation start is valid.
+    pub nav_start_valid: bool,
+    /// The cached navigation start node.
+    pub nav_start_node: Option<NodeId>,
+    /// Navigation graph of the world (`None` without `level.ai`).
+    pub graph: Option<&'a NavGraph>,
+}
+
+/// Shared route consistency invariant (plan 67, W1): every field that makes a
+/// saved navigation route self-consistent. Used by the writer
+/// (`validate_route_save_state`) and by the reader (`validate_agents`); the
+/// strict check is never relaxed.
+pub(crate) fn validate_route_state(v: &RouteView<'_>) -> Result<(), String> {
+    let i = v.agent;
+    if v.path.is_empty() {
+        if v.path_cursor != 0 {
+            return Err(format!(
+                "agent {i} has path cursor {} with an empty path",
+                v.path_cursor
+            ));
+        }
+    } else {
+        if v.path_cursor >= v.path.len() {
+            return Err(format!(
+                "agent {i} path cursor {} reaches past path length {}",
+                v.path_cursor,
+                v.path.len()
+            ));
+        }
+        let Some(g) = v.graph else {
+            return Err(format!(
+                "agent {i} has a navigation path but the world has no navigation graph"
+            ));
+        };
+        for pair in v.path.windows(2) {
+            let (u, w) = (pair[0], pair[1]);
+            if !g.iter_links(u).any(|link| link == w) {
+                return Err(format!(
+                    "agent {i} path uses a missing navigation edge {u} -> {w}"
+                ));
+            }
+        }
+        if v.dest_node != v.path.last().copied() {
+            return Err(format!(
+                "agent {i} path ends at {:?}, not at its destination node {:?}",
+                v.path.last(),
+                v.dest_node
+            ));
+        }
+    }
+    if v.moving && v.dest_node.is_some() && v.path.is_empty() && !v.nav_pending {
+        return Err(format!(
+            "agent {i} is moving to a graph destination with an empty path and no pending request"
+        ));
+    }
+    if v.nav_pending {
+        if v.graph.is_none() {
+            return Err(format!(
+                "agent {i} has a pending navigation request without a navigation graph"
+            ));
+        }
+        if v.dest_node.is_none() {
+            return Err(format!(
+                "agent {i} has a pending navigation request without a destination node"
+            ));
+        }
+        if v.nav_ticket == 0 {
+            return Err(format!(
+                "agent {i} has a pending navigation request without a queue ticket"
+            ));
+        }
+    }
+    if v.nav_start_valid && v.nav_start_node.is_none() {
+        return Err(format!(
+            "agent {i} has a valid cached navigation start without a node"
+        ));
+    }
+    if v.nav_start_node.is_some() && v.graph.is_none() {
+        return Err(format!(
+            "agent {i} has a cached navigation start but the world has no navigation graph"
+        ));
+    }
+    Ok(())
 }
 
 fn onoff(v: bool) -> &'static str {
@@ -1445,6 +1568,11 @@ impl WorldSim {
     /// This is an explicit call, not part of the tick: the hot path stays
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
+        // a route state the snapshot reader would reject: the shared
+        // invariant runs on every agent before anything is serialised. The
+        // error names the agent id, the tick, the phase and the reason.
+        self.validate_route_save_state()?;
         // Plan 65 B1: refuse to encode (and therefore publish) a snapshot of
         // an inconsistent ALife binding before the live world or the previous
         // save slot is touched.
@@ -1641,6 +1769,36 @@ impl WorldSim {
             graph_revision: self.nav_graph_revision,
             tickets: self.nav_tickets.clone(),
         })
+    }
+
+    /// Plan 67 W1: runs the shared route invariant on every live agent before
+    /// a snapshot is encoded. A broken route (for example a walking agent with
+    /// a graph destination and an empty path and no pending request) is
+    /// refused with the agent id, the tick, the phase and the reason; the
+    /// file or slot is never touched.
+    fn validate_route_save_state(&self) -> Result<(), String> {
+        let graph = self.nav.as_ref();
+        for (i, agent) in self.agents.iter().enumerate() {
+            let view = RouteView {
+                agent: i,
+                moving: agent.moving,
+                nav_pending: agent.nav_pending,
+                nav_ticket: agent.nav_ticket,
+                dest_node: agent.dest_node,
+                path: &agent.path,
+                path_cursor: agent.path_cursor,
+                nav_start_valid: agent.nav_start.valid,
+                nav_start_node: agent.nav_start.node,
+                graph,
+            };
+            validate_route_state(&view).map_err(|reason| {
+                format!(
+                    "cannot save snapshot at tick {} (phase route): agent id {} (index {i}): {reason}",
+                    self.tick, agent.id
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Plan 65 B1: validates the live ALife binding before a snapshot is
@@ -2616,7 +2774,8 @@ impl WorldSim {
         // A rejected snapshot in phases 1-3 never mutates this world: neither
         // the tick, ECS, physics, brains, counters nor the navigation, ALife
         // or Lua state changes.
-        self.apply_decoded(&decoded, parsed, prepared)
+        self.apply_decoded(&decoded, prepared);
+        Ok(())
     }
 
     /// Full semantic validation of a decoded snapshot against the live world
@@ -2867,74 +3026,21 @@ impl WorldSim {
             if let Some(pending) = rec.pending_order.as_ref() {
                 Self::validate_order_intent(pending, i, "pending order")?;
             }
-            if rec.path.is_empty() {
-                if rec.path_cursor != 0 {
-                    return Err(format!(
-                        "agent {i} has path cursor {} with an empty path",
-                        rec.path_cursor
-                    ));
-                }
-            } else {
-                if rec.path_cursor >= rec.path.len() {
-                    return Err(format!(
-                        "agent {i} path cursor {} reaches past path length {}",
-                        rec.path_cursor,
-                        rec.path.len()
-                    ));
-                }
-                let Some(g) = graph else {
-                    return Err(format!(
-                        "agent {i} has a navigation path but the world has no navigation graph"
-                    ));
-                };
-                for pair in rec.path.windows(2) {
-                    let (u, v) = (pair[0], pair[1]);
-                    if !g.iter_links(u).any(|link| link == v) {
-                        return Err(format!(
-                            "agent {i} path uses a missing navigation edge {u} -> {v}"
-                        ));
-                    }
-                }
-                if rec.dest_node != rec.path.last().copied() {
-                    return Err(format!(
-                        "agent {i} path ends at {:?}, not at its destination node {:?}",
-                        rec.path.last(),
-                        rec.dest_node
-                    ));
-                }
-            }
-            if rec.moving && rec.dest_node.is_some() && rec.path.is_empty() && !rec.nav_pending {
-                return Err(format!(
-                    "agent {i} is moving to a graph destination with an empty path and no pending request"
-                ));
-            }
-            if rec.nav_pending {
-                if graph.is_none() {
-                    return Err(format!(
-                        "agent {i} has a pending navigation request without a navigation graph"
-                    ));
-                }
-                if rec.dest_node.is_none() {
-                    return Err(format!(
-                        "agent {i} has a pending navigation request without a destination node"
-                    ));
-                }
-                if rec.nav_ticket == 0 {
-                    return Err(format!(
-                        "agent {i} has a pending navigation request without a queue ticket"
-                    ));
-                }
-            }
-            if rec.nav_start.valid && rec.nav_start.node.is_none() {
-                return Err(format!(
-                    "agent {i} has a valid cached navigation start without a node"
-                ));
-            }
-            if rec.nav_start.node.is_some() && graph.is_none() {
-                return Err(format!(
-                    "agent {i} has a cached navigation start but the world has no navigation graph"
-                ));
-            }
+            // Plan 67 W1: the same route invariant the writer checks before
+            // a snapshot is encoded (one shared function).
+            let route = RouteView {
+                agent: i,
+                moving: rec.moving,
+                nav_pending: rec.nav_pending,
+                nav_ticket: rec.nav_ticket,
+                dest_node: rec.dest_node,
+                path: &rec.path,
+                path_cursor: rec.path_cursor,
+                nav_start_valid: rec.nav_start.valid,
+                nav_start_node: rec.nav_start.node,
+                graph,
+            };
+            validate_route_state(&route)?;
         }
         Ok(())
     }
@@ -3144,14 +3250,18 @@ impl WorldSim {
         Ok(())
     }
 
-    /// Prepares every fallible application of a validated snapshot before the
-    /// live world is touched (fresh ALife world import, fresh Lua bridge +
-    /// script store). Any failure here leaves the live world untouched.
+    /// Fallible preparations completed before the commit phase (plan 67,
+    /// T2): fresh ALife world, fresh Lua bridge + script store, the decoded
+    /// `Shots` manager and the decoded `Combat` payload. Every section that
+    /// can reject its own payload is decoded here, so the commit phase has
+    /// no fallible step left and the receiving world keeps its full state
+    /// (including queued shot commands, undrained events, bullet ring and
+    /// RNG) when any section is rejected.
     fn prepare_decoded(
         &self,
         d: &DecodedSnapshot,
         parsed: &ParsedSnapshot<'_>,
-    ) -> Result<(Option<LuaBridge>, Option<gwe_alife::AlifeWorld>), String> {
+    ) -> Result<PreparedSnapshot, String> {
         let mut prepared_lua = None;
         let mut prepared_world = None;
         if let Some(bridge) = self.alife.as_ref() {
@@ -3185,49 +3295,44 @@ impl WorldSim {
             }
             prepared_lua = Some(fresh);
         }
-        Ok((prepared_lua, prepared_world))
+        // Plan 67 T2: the optional `Shots` and `Combat` sections are decoded
+        // and validated here, before the commit touches anything.
+        let shots = self.decode_shots_section(parsed.section(shots::SECTION_SHOTS))?;
+        let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick)?;
+        Ok(PreparedSnapshot {
+            lua: prepared_lua,
+            alife_world: prepared_world,
+            shots,
+            combat,
+        })
     }
 
-    /// Commits a validated and prepared snapshot. The optional `Shots` and
-    /// `Combat` sections validate their own payloads; they run first and the
-    /// shots manager is rolled back if the combat section is rejected. Every
-    /// later step was validated in phases 2-3 and cannot fail.
+    /// Commits a validated and prepared snapshot (plan 67, T2). Every
+    /// fallible section decode (including `Shots` and `Combat`) happened in
+    /// the preparation phase, so the commit is infallible and needs no
+    /// rollback: a rejected snapshot never reaches this function and the
+    /// receiving world keeps its queued shot commands, undrained events,
+    /// bullet ring and RNG intact.
     fn apply_decoded(
         &mut self,
         d: &DecodedSnapshot,
-        parsed: &ParsedSnapshot<'_>,
-        prepared: (Option<LuaBridge>, Option<gwe_alife::AlifeWorld>),
-    ) -> Result<(), String> {
-        let (prepared_lua, prepared_world) = prepared;
-        let prev_tick = self.tick;
-        let prev_counters = self.counters;
-        let prev_times = self.times;
-        let prev_measured = self.measured_ticks;
-        let prev_shots = self.encode_shots_section();
-
+        prepared: PreparedSnapshot,
+    ) {
+        let PreparedSnapshot {
+            lua: prepared_lua,
+            alife_world: prepared_world,
+            shots: prepared_shots,
+            combat: prepared_combat,
+        } = prepared;
         self.tick = d.sim.tick;
         self.counters = d.counters;
         self.times = d.times;
         self.measured_ticks = d.measured_ticks;
-        if let Err(e) = self.restore_shots_section(parsed.section(shots::SECTION_SHOTS)) {
-            self.tick = prev_tick;
-            self.counters = prev_counters;
-            self.times = prev_times;
-            self.measured_ticks = prev_measured;
-            return Err(e);
-        }
-        if let Err(e) = self.restore_combat_section(parsed.section(combat::SECTION_COMBAT)) {
-            if let Err(rollback) = self.restore_shots_section(prev_shots.as_deref()) {
-                debug_assert!(
-                    false,
-                    "shots rollback after a rejected combat section failed: {rollback}"
-                );
-            }
-            self.tick = prev_tick;
-            self.counters = prev_counters;
-            self.times = prev_times;
-            self.measured_ticks = prev_measured;
-            return Err(e);
+        // Plan 67 T2: apply the decoded shot manager and combat payload by an
+        // infallible swap; both were validated before the commit.
+        self.apply_shots_manager(prepared_shots);
+        if let Some(snapshot) = prepared_combat {
+            self.apply_combat_snapshot(snapshot);
         }
 
         // ---- ECS components, agent state, physics characters ----------------
@@ -3441,7 +3546,6 @@ impl WorldSim {
         self.lua_selector_cache.clear();
         self.lua_rules_version = 0;
         self.logic_published_tick = u64::MAX;
-        Ok(())
     }
 
 }
@@ -5502,5 +5606,420 @@ return mod
         assert_live_binding_invariants(&sim, "after rejected fixtures");
         let ok = WorldSim::from_snapshot(&config, &valid).expect("baseline still loads");
         assert_eq!(ok.tick, sim.tick);
+    }
+
+    /// Plan 67 W1 reproduction profile: `labx8`, 256 NPC, no ALife, no Lua,
+    /// no combat, unlimited time budgets (wall-clock independent).
+    fn plan67_labx8_config(agents: usize) -> SimConfig {
+        SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 32,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            no_nav: false,
+            alife: false,
+            lua_module: None,
+            combat: false,
+            ..SimConfig::default()
+        }
+    }
+
+    /// Plan 67 W1: on `labx8` with 256 free-roaming agents the snapshot of
+    /// every tick 58..=74 must load in a fresh world and through
+    /// `load_snapshot`, take one more step and stay saveable; 120 ticks after
+    /// a restore match the continuous run and the world never idles forever.
+    #[test]
+    fn plan67_w1_labx8_256_window_58_74_loads_and_continues() {
+        if !level_available() {
+            return;
+        }
+        let config = plan67_labx8_config(256);
+        let mut sim = WorldSim::new(&config).expect("labx8 world must build");
+        while sim.tick < 58 {
+            sim.tick();
+        }
+        let mut runner = WorldSim::new(&config).expect("second labx8 world must build");
+        for _ in 0..3 {
+            runner.tick();
+        }
+        let mut saved_ticks = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        let mut restored_at_74: Option<WorldSim> = None;
+        while sim.tick <= 74 {
+            let tick = sim.tick;
+            let bytes = sim
+                .save_snapshot()
+                .unwrap_or_else(|e| panic!("tick {tick}: consistent route must save: {e}"));
+            let mut fresh = match WorldSim::from_snapshot(&config, &bytes) {
+                Ok(world) => world,
+                Err(e) => {
+                    failures.push(format!("tick {tick} from_snapshot: {e}"));
+                    sim.tick();
+                    continue;
+                }
+            };
+            assert_eq!(fresh.tick, tick);
+            fresh.tick();
+            if let Err(e) = fresh.save_snapshot() {
+                failures.push(format!("tick {tick} from_snapshot after one step: {e}"));
+            }
+            if let Err(e) = runner.load_snapshot(&bytes) {
+                failures.push(format!("tick {tick} load_snapshot: {e}"));
+                sim.tick();
+                continue;
+            }
+            assert_eq!(runner.tick, tick);
+            runner.tick();
+            if let Err(e) = runner.save_snapshot() {
+                failures.push(format!("tick {tick} load_snapshot after one step: {e}"));
+            }
+            saved_ticks += 1;
+            if tick == 74 {
+                restored_at_74 = Some(
+                    WorldSim::from_snapshot(&config, &bytes).expect("restore at tick 74"),
+                );
+            }
+            sim.tick();
+        }
+        assert!(
+            failures.is_empty(),
+            "ticks of the 58..=74 window failed to reload: {failures:#?}"
+        );
+        assert_eq!(saved_ticks, 17, "ticks 58..=74 saved and reloaded");
+        // 120 ticks after the restore against the continuous run. The loop
+        // above already stepped the continuous world from 74 to 75, so the
+        // restored world takes that same step first.
+        let mut restored = restored_at_74.expect("restored world at tick 74");
+        restored.tick();
+        assert_eq!(restored.tick, sim.tick, "both worlds start at tick 75");
+        let starts_before = restored.counters.starts;
+        let mut moving_seen = 0u64;
+        for _ in 0..120 {
+            sim.tick();
+            restored.tick();
+            moving_seen += restored.counters.moving_last;
+        }
+        assert_eq!(sim.tick, 195);
+        assert_eq!(restored.tick, 195);
+        assert!(
+            restored.counters.starts > starts_before,
+            "the restored world must keep starting walks, not idle forever"
+        );
+        assert!(
+            moving_seen > 0,
+            "some agents must be walking during the 120 ticks after the restore"
+        );
+        assert_counters_eq(&sim.counters, &restored.counters, "W1 120 ticks after restore");
+        let sp = sim.snapshot();
+        let rp = restored.snapshot();
+        for i in 0..sp.len() {
+            for k in 0..3 {
+                assert_eq!(
+                    sp[i][k].to_bits(),
+                    rp[i][k].to_bits(),
+                    "agent {i} axis {k} after 120 ticks"
+                );
+            }
+        }
+        for i in 0..sim.agents.len() {
+            let (a, b) = (&sim.agents[i], &restored.agents[i]);
+            assert_eq!(a.moving, b.moving, "agent {i} moving");
+            assert_eq!(a.dest_node, b.dest_node, "agent {i} dest_node");
+            assert_eq!(a.path, b.path, "agent {i} path");
+            assert_eq!(a.nav_pending, b.nav_pending, "agent {i} nav_pending");
+            assert_eq!(a.nav_ticket, b.nav_ticket, "agent {i} nav_ticket");
+            assert_eq!(a.rng, b.rng, "agent {i} rng");
+        }
+    }
+
+    /// Plan 67 combat profile: `labx8`, small agent count, combat on, no
+    /// navigation (straight-line walkers), unlimited time budgets.
+    fn plan67_combat_config(agents: usize, range: f32) -> SimConfig {
+        SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 0,
+            plan_budget_us: 0,
+            nav_budget: 0,
+            nav_budget_us: 0,
+            no_nav: true,
+            combat: true,
+            combat_range: range,
+            allow_overlap_spawn: true,
+            ..SimConfig::default()
+        }
+    }
+
+    /// Plan 67 W1: the reader keeps the strict shared route invariant;
+    /// corrupted route payloads in a valid container are rejected without
+    /// mutating the live world.
+    #[test]
+    fn plan67_w1_reader_rejects_corrupt_route_states() {
+        if !level_available() {
+            return;
+        }
+        let config = plan67_labx8_config(4);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..6 {
+            sim.tick();
+        }
+        let valid = sim.save_snapshot().expect("valid snapshot");
+        WorldSim::from_snapshot(&config, &valid).expect("baseline must load");
+        // 1) Pending request without a queue ticket.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            let rec = &mut sec.agents[0];
+            rec.moving = false;
+            rec.path.clear();
+            rec.path_cursor = 0;
+            rec.dest_node = Some(0);
+            rec.nav_pending = true;
+            rec.nav_ticket = 0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(
+                &mut sim,
+                &bad,
+                "pending without ticket",
+                "without a queue ticket",
+            );
+        }
+        // 2) Moving to a graph destination with an empty path and no request.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            let rec = &mut sec.agents[0];
+            rec.moving = true;
+            rec.path.clear();
+            rec.path_cursor = 0;
+            rec.dest_node = Some(0);
+            rec.nav_pending = false;
+            rec.nav_ticket = 0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "empty moving path", "empty path");
+        }
+        // 3) Valid cached start without a node.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            let rec = &mut sec.agents[0];
+            rec.moving = false;
+            rec.path.clear();
+            rec.path_cursor = 0;
+            rec.dest_node = None;
+            rec.nav_pending = false;
+            rec.nav_ticket = 0;
+            let mut start = NavStartCache::invalid();
+            start.valid = true;
+            rec.nav_start = start;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(
+                &mut sim,
+                &bad,
+                "valid cached start without node",
+                "valid cached navigation start without a node",
+            );
+        }
+    }
+
+    /// Plan 67 W2: the Combat section carries both scheduling age marks
+    /// (`candidate_since_tick`, `contact_checked_tick`) with the section
+    /// version 3; they round-trip through both load paths, the old version 2
+    /// payload is rejected and an age beyond the snapshot tick is rejected
+    /// without mutating the live world.
+    #[test]
+    fn plan67_w2_combat_ages_roundtrip_and_are_range_checked() {
+        if !level_available() {
+            return;
+        }
+        let config = plan67_combat_config(8, 0.0);
+        let mut sim = WorldSim::new(&config).expect("combat world must build");
+        for _ in 0..8 {
+            sim.tick();
+        }
+        sim.agents[0].combat.candidate_since_tick = 2;
+        sim.agents[1].combat.contact_checked_tick = 3;
+        let valid = sim.save_snapshot().expect("save_snapshot");
+        let fresh = WorldSim::from_snapshot(&config, &valid).expect("from_snapshot");
+        for i in 0..8 {
+            assert_eq!(
+                fresh.agents[i].combat.candidate_since_tick,
+                sim.agents[i].combat.candidate_since_tick,
+                "fresh load agent {i}: candidate age"
+            );
+            assert_eq!(
+                fresh.agents[i].combat.contact_checked_tick,
+                sim.agents[i].combat.contact_checked_tick,
+                "fresh load agent {i}: contact age"
+            );
+        }
+        let mut running = WorldSim::new(&config).expect("running world must build");
+        for _ in 0..3 {
+            running.tick();
+        }
+        running.load_snapshot(&valid).expect("load_snapshot");
+        for i in 0..8 {
+            assert_eq!(
+                running.agents[i].combat.candidate_since_tick,
+                sim.agents[i].combat.candidate_since_tick,
+                "load_snapshot agent {i}: candidate age"
+            );
+            assert_eq!(
+                running.agents[i].combat.contact_checked_tick,
+                sim.agents[i].combat.contact_checked_tick,
+                "load_snapshot agent {i}: contact age"
+            );
+        }
+        // The old Combat section version 2 is no longer accepted.
+        let mut payload = section_bytes(&valid, combat::SECTION_COMBAT).to_vec();
+        payload[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let bad = rewrite_section(&valid, combat::SECTION_COMBAT, &payload);
+        assert_rejected_unchanged(
+            &mut running,
+            &bad,
+            "combat section version 2",
+            "unsupported Combat section version 2",
+        );
+        // An age beyond the snapshot tick is rejected.
+        let saved_candidate = sim.agents[0].combat.candidate_since_tick;
+        sim.agents[0].combat.candidate_since_tick = sim.tick + 1;
+        let over_candidate = sim
+            .save_snapshot()
+            .expect("writer encodes the payload for the reader test");
+        assert_rejected_unchanged(
+            &mut running,
+            &over_candidate,
+            "candidate age beyond tick",
+            "candidate_since_tick",
+        );
+        sim.agents[0].combat.candidate_since_tick = saved_candidate;
+        let saved_contact = sim.agents[1].combat.contact_checked_tick;
+        sim.agents[1].combat.contact_checked_tick = sim.tick + 1;
+        let over_contact = sim
+            .save_snapshot()
+            .expect("writer encodes the payload for the reader test");
+        assert_rejected_unchanged(
+            &mut running,
+            &over_contact,
+            "contact age beyond tick",
+            "contact_checked_tick",
+        );
+        sim.agents[1].combat.contact_checked_tick = saved_contact;
+        // The valid baseline still loads after the rejected fixtures.
+        let _ = WorldSim::from_snapshot(&config, &valid).expect("baseline still loads");
+    }
+
+    /// Plan 67 T2: a rejected late `Combat` section leaves the receiving
+    /// world completely intact, including the queue of shot commands, the
+    /// undrained shot events, the bullet ring and the per-shooter RNG; the
+    /// next ticks match an untouched control world.
+    #[test]
+    fn plan67_t2_rejected_combat_section_keeps_shot_state_and_next_tick() {
+        if !level_available() {
+            return;
+        }
+        let config = plan67_combat_config(4, 0.0);
+        let mut sim = WorldSim::new(&config).expect("combat world must build");
+        let mut control = WorldSim::new(&config).expect("control world must build");
+        let setup = |s: &mut WorldSim| {
+            assert_eq!(s.add_shooter(1, 7, Some(0), 0xABCD), 0, "shooter slot");
+            assert!(s.queue_fire(0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+            s.tick();
+            assert!(
+                s.shots().bullet_count() >= 1,
+                "a bullet record must be left by the first tick"
+            );
+            assert!(
+                !s.shot_events().is_empty(),
+                "undrained shot events must be left by the first tick"
+            );
+            assert!(
+                s.queue_fire(0, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+                "a queued shot command must be left pending"
+            );
+        };
+        setup(&mut sim);
+        setup(&mut control);
+        // Snapshot with an incompatible `combat.range` in the Combat section.
+        let other_config = plan67_combat_config(4, 33.0);
+        let other = WorldSim::new(&other_config).expect("other combat world must build");
+        let bad = other.save_snapshot().expect("incompatible snapshot");
+        let before_tick = sim.tick;
+        let before_shooters = sim.shots().shooters.clone();
+        let before_stats = sim.shots().stats;
+        let before_pending = sim.shots().pending_commands();
+        let before_events = sim.shot_events().to_vec();
+        let before_bullets: Vec<BulletRecord> = sim.shots().bullets().copied().collect();
+        let before_positions = sim.snapshot();
+        let before_hp: Vec<u32> = (0..sim.agents.len())
+            .map(|i| sim.agent_hp(i).to_bits())
+            .collect();
+        let before_ammo: Vec<u32> = (0..sim.agents.len()).map(|i| sim.agent_ammo(i)).collect();
+        let err = sim
+            .load_snapshot(&bad)
+            .expect_err("incompatible combat range must fail the load");
+        assert!(
+            err.contains("snapshot combat config mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(sim.tick, before_tick, "tick preserved");
+        assert_eq!(sim.shots().shooters, before_shooters, "shooter RNG/state preserved");
+        assert_eq!(sim.shots().stats, before_stats, "shot statistics preserved");
+        assert_eq!(sim.shots().pending_commands(), before_pending, "commands preserved");
+        assert_eq!(sim.shot_events(), before_events.as_slice(), "events preserved");
+        let after_bullets: Vec<BulletRecord> = sim.shots().bullets().copied().collect();
+        assert_eq!(after_bullets, before_bullets, "bullet ring preserved");
+        assert_eq!(sim.snapshot(), before_positions, "positions preserved");
+        for i in 0..sim.agents.len() {
+            assert_eq!(sim.agent_hp(i).to_bits(), before_hp[i], "agent {i} hp preserved");
+            assert_eq!(sim.agent_ammo(i), before_ammo[i], "agent {i} ammo preserved");
+        }
+        // Next ticks: the receiving world matches the untouched control.
+        for step in 0..3 {
+            sim.tick();
+            control.tick();
+            assert_eq!(sim.tick, control.tick, "step {step}: tick");
+            assert_eq!(sim.shot_events(), control.shot_events(), "step {step}: events");
+            let sb: Vec<BulletRecord> = sim.shots().bullets().copied().collect();
+            let cb: Vec<BulletRecord> = control.shots().bullets().copied().collect();
+            assert_eq!(sb, cb, "step {step}: bullet ring");
+            assert_eq!(sim.shots().shooters, control.shots().shooters, "step {step}: shooters");
+            // Wall-clock phase timing is diagnostic; every other statistic
+            // field must match the untouched control.
+            let mut ss = sim.shots().stats;
+            ss.phase_ns_sum = 0;
+            let mut cs = control.shots().stats;
+            cs.phase_ns_sum = 0;
+            assert_eq!(ss, cs, "step {step}: stats");
+            assert_eq!(sim.snapshot(), control.snapshot(), "step {step}: positions");
+            assert_eq!(sim.counters.shots, control.counters.shots, "step {step}: shots");
+            assert_eq!(sim.counters.hits, control.counters.hits, "step {step}: hits");
+            assert_eq!(
+                sim.counters.damage_total.to_bits(),
+                control.counters.damage_total.to_bits(),
+                "step {step}: damage"
+            );
+            for i in 0..sim.agents.len() {
+                assert_eq!(
+                    sim.agent_hp(i).to_bits(),
+                    control.agent_hp(i).to_bits(),
+                    "step {step}: agent {i} hp"
+                );
+                assert_eq!(
+                    sim.agent_ammo(i),
+                    control.agent_ammo(i),
+                    "step {step}: agent {i} ammo"
+                );
+            }
+        }
     }
 }
