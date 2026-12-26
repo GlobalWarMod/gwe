@@ -31,11 +31,13 @@
 //! * The client starts in `Connecting` and retries `Connect []` every
 //!   [`TransportConfig::connect_retry_ms`]; a valid `ConnectAck` (tail: exactly 2 bytes with an
 //!   assigned id in `1..=MAX_CLIENTS`) stores [`UdpTransport::local_peer`] and moves it to
-//!   `Confirming`, where it retries `Connect [assigned]` until the server answers with another
-//!   `ConnectAck`. `Connected { peer: PeerId::SERVER }` is emitted only after that round trip,
-//!   so a lost or reordered `ConnectAck` still yields a valid connection without ever reporting a
-//!   peer id-less client. `Data`/`KeepAlive` datagrams from the server address are ignored until
-//!   the handshake completes.
+//!   `Confirming`, where it retries `Connect [assigned]` until a `ConnectAck` whose `ack`
+//!   field actually names one of those `Connect [assigned]` datagrams arrives (a real server
+//!   sets it when it promotes the peer). `Connected { peer: PeerId::SERVER }` is emitted only
+//!   after that round trip, so a lost `ConnectAck` still yields a valid connection, while a
+//!   duplicate or late *preliminary* `ConnectAck` (`ack == 0`) can never complete the handshake
+//!   from the client side alone. `Data`/`KeepAlive` datagrams from the server address are
+//!   ignored until the handshake completes.
 //! * The server never creates a peer from a bare `Connect`: it records a **half-open** entry
 //!   (capped by [`TransportConfig::max_half_open`], sharing [`TransportConfig::max_peers`]
 //!   capacity, expiring after [`TransportConfig::half_open_timeout_ms`], created only while the
@@ -81,38 +83,56 @@
 //! * `UnreliableSequenced` — as above, but a message whose `message_id` is older than the last
 //!   delivered one is dropped.
 //! * `ReliableUnordered` — retransmitted until acked; duplicates removed with a 256-entry sliding
-//!   dedup window; delivered as soon as complete.
+//!   dedup window; delivered as soon as complete. The sender bounds the span of unacknowledged
+//!   `message_id`s to 255 ids ahead of the oldest unacknowledged one (`DEDUP_WINDOW - 1`), so a
+//!   delayed message can never fall out of the receiver's window before its retransmission
+//!   arrives; a send beyond that window fails with [`SEND_QUEUE_FULL`].
 //! * `ReliableOrdered` — retransmitted until acked; delivered strictly in `message_id` order via a
 //!   bounded reorder buffer (`TransportConfig::max_ordered_messages` **and**
 //!   `TransportConfig::max_ordered_bytes`; exceeding either disconnects the peer with
-//!   `reason: "ordered buffer overflow"`).
+//!   `reason: "ordered buffer overflow"`). The same reliable message window applies.
 //!
 //! All sequence comparisons (datagram `seq`, channel `message_id`) use unsigned wrapping
 //! arithmetic: distances of half the `u32` range (`0x8000_0000`) are ambiguous and treated as old
 //! / duplicate. No input can overflow or panic.
 //!
 //! Reliable delivery is packet-level: every sent datagram carries a `seq`; the peer acknowledges
-//! it with `ack`/`ack_bits` (one `ack` number plus a 32-datagram bitmap). Unacknowledged
-//! reliable datagrams are retransmitted under the **same** `seq` after
-//! `max(retransmit_ms, 2 * rtt_estimate)` (multiplied by `INITIAL_RTO_FACTOR` while no RTT
-//! sample exists yet, and doubled per timeout up to `2^RTO_BACKOFF_MAX_SHIFT` times the base),
-//! so an acknowledgement of any attempt closes the frames; only when the peer's 32-datagram
-//! bitmap can no longer name the old `seq` are the frames resent under a fresh number. A frame
-//! exceeding `max_retransmits` attempts disconnects the peer with
-//! `Disconnected { reason: "retransmit limit" }`. Datagrams that were retransmitted do not
-//! provide RTT samples (Karn), and stale/duplicate acknowledgements only confirm the datagram
-//! numbers they actually name. Fragmented messages are split at the frame level and
-//! reassembled per peer with a TTL, count and byte budget (the oldest incomplete assembly is
-//! evicted first).
+//! it with `ack`/`ack_bits` (one `ack` number plus a 32-datagram bitmap). No more than
+//! [`TransportConfig::send_window_datagrams`] reliable datagrams (default 32) are kept in flight,
+//! so every outstanding reliable datagram fits the peer's 33-number bitmap; the receiver also
+//! sends an intermediate `KeepAlive` acknowledgement before a received-but-not-yet-reported
+//! datagram number would fall out of that bitmap (reliable frames beyond the window stay queued
+//! while unreliable input/control frames keep flowing). Unacknowledged reliable datagrams are
+//! retransmitted under the **same** `seq` after `max(retransmit_ms, 2 * rtt_estimate)`
+//! (multiplied by `INITIAL_RTO_FACTOR` while no RTT sample exists yet, and doubled per timeout
+//! up to `2^RTO_BACKOFF_MAX_SHIFT` times the base), so an acknowledgement of any attempt closes
+//! the frames; only when the peer's 32-datagram bitmap can no longer name the old `seq` are the
+//! frames resent under a fresh number. A frame exceeding `max_retransmits` attempts disconnects
+//! the peer with `Disconnected { reason: "retransmit limit" }`. Datagrams that were
+//! retransmitted do not provide RTT samples (Karn), and stale/duplicate acknowledgements only
+//! confirm the datagram numbers they actually name.
+//!
+//! Fragmented messages are split at the frame level and reassembled per peer with a TTL, count
+//! and byte budget. A datagram acknowledgement only proves that one fragment arrived, so the
+//! reassembly table reserves the worst-case size of a message (`frag_count * 1170` bytes) at
+//! admission, re-checks the bytes before every unique fragment, pins the assemblies of reliable
+//! channels (they are never evicted; only unreliable assemblies are evicted, oldest first) and
+//! releases the reservation on completion, eviction, expiry or when the peer leaves. A reliable
+//! assembly that cannot be admitted or continued within the budget, or that makes no progress
+//! within `reassembly_ttl_ms`, disconnects the peer with an explicit channel error
+//! (`"fragment reassembly failed"` / `"fragment reassembly timeout"`) instead of silently losing
+//! confirmed fragments and stalling an ordered stream.
 //!
 //! # Limits, backpressure and accounting
 //!
 //! * `rate_limit_pps` plays two roles: incoming datagrams above the per-peer limit are dropped
-//!   (counted in `dropped`, the peer stays connected), and outgoing datagrams are paced. While
-//!   outgoing pacing stalls the queue, `send` keeps accepting frames up to
-//!   `TransportConfig::max_pending_bytes`; a send that would exceed it returns
-//!   `TransportError::Other("send queue is full")` ([`SEND_QUEUE_FULL`]) without consuming the
-//!   message id or counters.
+//!   (counted in `dropped`, the peer stays connected), and outgoing datagrams are paced. The
+//!   total outgoing queue (`pending + in_flight`, including frames waiting for a retransmit) is
+//!   bounded by `TransportConfig::max_pending_bytes`; reliable messages may only use the part
+//!   above `reserved_send_bytes` (default 32 KiB, at most half the budget), leaving room for
+//!   unreliable input/control traffic. A send that would exceed the budget (or the reliable
+//!   message window) returns `TransportError::Other("send queue is full")` ([`SEND_QUEUE_FULL`])
+//!   without consuming the message id or counters.
 //! * `send` validates the payload size and queue budget **before** consuming a `message_id`,
 //!   incrementing `messages_sent` or touching the frame queue.
 //! * Duplicate/stale datagrams are counted in `dropped`; they never refresh the peer's liveness

@@ -6,9 +6,10 @@
 //!   `Connect [id]` confirmation, and ignores datagrams from unknown addresses.
 //! * [`UdpTransport::connect`] starts a **client**: it binds `0.0.0.0:0` (or `[::]:0`), remembers
 //!   the server address, retries `Connect` every `connect_retry_ms` until a valid `ConnectAck`
-//!   arrives, then retries `Connect [assigned]` until the server answers with another
-//!   `ConnectAck`, and only then reports `Connected { peer: PeerId::SERVER }`. The client sees
-//!   exactly one peer: [`PeerId::SERVER`].
+//!   arrives, then retries `Connect [assigned]` until a `ConnectAck` whose `ack` field names one
+//!   of those confirmation datagrams arrives (a duplicate or late preliminary `ConnectAck` with
+//!   `ack == 0` never completes the handshake), and only then reports
+//!   `Connected { peer: PeerId::SERVER }`. The client sees exactly one peer: [`PeerId::SERVER`].
 //!
 //! # Half-open server handshakes
 //!
@@ -504,6 +505,11 @@ impl UdpTransport {
                     );
                     return;
                 }
+                if state.needs_intermediate_ack(packet.header.seq) {
+                    // Plan 66 T3: acknowledge what was received before this datagram pushes a
+                    // received-but-unreported number out of the 33-number ack window.
+                    state.send_control(PacketKind::KeepAlive, &[], &mut self.socket, now_ms);
+                }
                 let fresh = state.observe_seq(packet.header.seq);
                 if !fresh {
                     // Duplicate/replayed datagram: it does not refresh liveness or counters,
@@ -621,6 +627,9 @@ impl UdpTransport {
                     Handshake::Connecting => {
                         self.local_peer = Some(assigned_peer);
                         state.handshake = Handshake::Confirming(assigned);
+                        // The next datagrams are `Connect [assigned]` confirmations; a confirming
+                        // `ConnectAck` must acknowledge one of them (plan 66 T2).
+                        state.begin_confirm();
                         // Prove liveness immediately; retries follow every `connect_retry_ms`.
                         state.send_control(
                             PacketKind::Connect,
@@ -634,8 +643,14 @@ impl UdpTransport {
                             state.stats.dropped += 1;
                             return;
                         }
-                        state.handshake = Handshake::Done;
-                        connected_now = true;
+                        // Only a `ConnectAck` that names one of our `Connect [assigned]`
+                        // datagrams proves the server promoted us. A duplicate or late
+                        // preliminary `ConnectAck` (its `ack` is 0) is ignored: the client
+                        // keeps retrying `Connect [assigned]` until the server confirms.
+                        if state.ack_confirms_connect(packet.header.ack) {
+                            state.handshake = Handshake::Done;
+                            connected_now = true;
+                        }
                     }
                     Handshake::Done => {
                         // Late/duplicate ConnectAck after the handshake completed: the assigned
@@ -658,6 +673,11 @@ impl UdpTransport {
                     // Data/KeepAlive/Connect/Disconnect before the handshake completed: ignore.
                     state.stats.dropped += 1;
                     return;
+                }
+                if state.needs_intermediate_ack(packet.header.seq) {
+                    // Plan 66 T3: acknowledge what was received before this datagram pushes a
+                    // received-but-unreported number out of the 33-number ack window.
+                    state.send_control(PacketKind::KeepAlive, &[], &mut self.socket, now_ms);
                 }
                 let fresh = state.observe_seq(packet.header.seq);
                 if !fresh {
@@ -721,7 +741,12 @@ impl UdpTransport {
             let Some(state) = peers.get_mut(&peer_id) else {
                 continue;
             };
-            state.expire_reassemblies(now_ms);
+            if let Err(reason) = state.expire_reassemblies(now_ms) {
+                // A reliable fragment assembly timed out: its confirmed fragments can no longer
+                // be completed (plan 66 T4), so report an explicit channel error.
+                disconnects.push((peer_id, reason));
+                continue;
+            }
             if let PeerTimer::Disconnect(reason) = state.poll_timers(socket, config, now_ms) {
                 disconnects.push((peer_id, reason));
             }

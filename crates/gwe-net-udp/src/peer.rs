@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use gwe_net::{Channel, PeerId, TransportError};
 
-use crate::channels::{ChannelRecv, PushOutcome};
+use crate::channels::{ChannelRecv, PushOutcome, DEDUP_WINDOW};
 use crate::config::{
     TransportConfig, FRAGMENT_HEADER_EXTRA, FRAME_HEADER_LEN, INITIAL_RTO_FACTOR,
     MAX_DATAGRAM_LEN, MAX_FRAGMENT_PAYLOAD, MAX_FRAME_PAYLOAD, RTO_BACKOFF_MAX_SHIFT,
@@ -23,8 +23,15 @@ pub const REASON_RETRANSMIT_LIMIT: &str = "retransmit limit";
 /// Disconnect reason: the `ReliableOrdered` reorder buffer overflowed (`max_ordered_messages` or
 /// `max_ordered_bytes`).
 pub const REASON_ORDERED_OVERFLOW: &str = "ordered buffer overflow";
+/// Disconnect reason: confirmed fragments of a reliable message cannot be completed any more
+/// (the reassembly memory budget is exhausted or a fragment conflicts with the open assembly).
+/// Plan 66 T4: an explicit channel error instead of silently losing acknowledged fragments.
+pub const REASON_REASSEMBLY_FAILED: &str = "fragment reassembly failed";
+/// Disconnect reason: a reliable fragment assembly made no progress within the reassembly TTL.
+pub const REASON_REASSEMBLY_TIMEOUT: &str = "fragment reassembly timeout";
 /// Text of the `TransportError::Other` returned by `send` when the outgoing frame queue (stalled
-/// by `rate_limit_pps`) would exceed `TransportConfig::max_pending_bytes`.
+/// by `rate_limit_pps`, by the reliable datagram window or by the total queue budget) would
+/// exceed `TransportConfig::max_pending_bytes` (or the reliable message window).
 pub const SEND_QUEUE_FULL: &str = "send queue is full";
 
 /// Half of the `u32` range: distances at or beyond it are not "newer".
@@ -39,8 +46,10 @@ pub enum Handshake {
     /// with a valid assigned peer id arrives.
     Connecting,
     /// Client: `ConnectAck { assigned }` arrived; `Connect [assigned]` is retried every
-    /// `connect_retry_ms` (proof of liveness) until the server answers with another
-    /// `ConnectAck`. `Connected` has not been emitted yet.
+    /// `connect_retry_ms` (proof of liveness). `Connected` has not been emitted yet: the
+    /// handshake completes only on a `ConnectAck` whose `ack` field names one of those
+    /// `Connect [assigned]` datagrams (plan 66 T2), so a duplicate or late preliminary
+    /// `ConnectAck` can never finish the handshake from this side alone.
     Confirming(u16),
 }
 
@@ -128,12 +137,20 @@ pub struct PeerState {
     pub next_packet_seq: u32,
     /// Next per-channel `message_id`.
     next_message_id: [u32; 4],
+    /// Reliable messages not fully acknowledged yet per channel: `message_id` -> frames still
+    /// waiting for an acknowledgement. Bounds the reliable message window so the receiver's
+    /// `DEDUP_WINDOW` always covers every outstanding message (plan 66 T5).
+    outstanding: [BTreeMap<u32, u32>; 4],
+    /// Oldest reliable message id per channel that is still in `outstanding`.
+    oldest_unacked: [u32; 4],
     /// Frames waiting to be packed into datagrams.
     pending: VecDeque<OutgoingFrame>,
     /// Wire bytes currently queued in `pending`.
     pending_bytes: usize,
     /// Reliable frames waiting for acknowledgement, keyed by datagram `seq`.
     in_flight: BTreeMap<u32, SentPacket>,
+    /// Wire bytes of the reliable frames stored in `in_flight`.
+    in_flight_bytes: usize,
     /// Highest datagram `seq` received from the peer.
     pub recv_ack: u32,
     /// Bit `i` set = datagram `recv_ack - 1 - i` was received.
@@ -149,6 +166,8 @@ pub struct PeerState {
     pub last_send_ms: u64,
     /// Time of the last handshake (`Connect`) datagram.
     pub last_handshake_ms: u64,
+    /// First datagram `seq` sent as `Connect [assigned]` after entering [`Handshake::Confirming`].
+    confirm_first_seq: u32,
     /// A new datagram was received since the last packet sent: an acknowledgement is due.
     ack_due: bool,
     /// Per-peer statistics.
@@ -158,6 +177,12 @@ pub struct PeerState {
     /// `None` until any acknowledgement arrives. Bounds which numbers can still be re-acked
     /// through the 32-datagram bitmap.
     remote_ack: Option<u32>,
+    /// `recv_ack` value carried by the most recently sent datagram (`None` before the first
+    /// send). Numbers received since then are "unreported"; an intermediate acknowledgement is
+    /// sent before one of them would fall out of the 33-number window (plan 66 T3).
+    reported_ack: Option<u32>,
+    /// `recv_ack_bits` value carried by the most recently sent datagram.
+    reported_bits: u32,
     rate_window_start_ms: u64,
     rate_window_count: u32,
     send_window_start_ms: u64,
@@ -180,9 +205,12 @@ impl PeerState {
             handshake,
             next_packet_seq: 0,
             next_message_id: [0; 4],
+            outstanding: std::array::from_fn(|_| BTreeMap::new()),
+            oldest_unacked: [0; 4],
             pending: VecDeque::new(),
             pending_bytes: 0,
             in_flight: BTreeMap::new(),
+            in_flight_bytes: 0,
             recv_ack: 0,
             recv_ack_bits: 0,
             recv_any: false,
@@ -196,10 +224,13 @@ impl PeerState {
             last_recv_ms: now_ms,
             last_send_ms: now_ms,
             last_handshake_ms: now_ms,
+            confirm_first_seq: 0,
             ack_due: false,
             stats: PeerStats::default(),
             rtt_valid: false,
             remote_ack: None,
+            reported_ack: None,
+            reported_bits: 0,
             rate_window_start_ms: now_ms,
             rate_window_count: 0,
             send_window_start_ms: now_ms,
@@ -240,6 +271,76 @@ impl PeerState {
     /// ping-pong acknowledgements.
     pub fn mark_ack_due(&mut self) {
         self.ack_due = true;
+    }
+
+    /// Records the acknowledgement state carried by a datagram that was just sent.
+    fn note_ack_reported(&mut self) {
+        self.reported_ack = Some(self.recv_ack);
+        self.reported_bits = self.recv_ack_bits;
+    }
+
+    /// Marks the transition into [`Handshake::Confirming`]: the datagrams sent from now on are
+    /// `Connect [assigned]` confirmations.
+    pub fn begin_confirm(&mut self) {
+        self.confirm_first_seq = self.next_packet_seq;
+    }
+
+    /// `true` when `ack` names a `Connect [assigned]` datagram sent since
+    /// [`PeerState::begin_confirm`]. Preliminary `ConnectAck`s carry `ack == 0` and never match
+    /// (the first confirmation is at least seq 1 because the initial bare `Connect` used seq 0),
+    /// so a duplicate or late preliminary answer can never complete the handshake from the
+    /// client side alone (plan 66 T2).
+    pub fn ack_confirms_connect(&self, ack: u32) -> bool {
+        let sent = self.next_packet_seq.wrapping_sub(self.confirm_first_seq);
+        if sent == 0 || sent >= HALF_RANGE {
+            return false;
+        }
+        let offset = ack.wrapping_sub(self.confirm_first_seq);
+        offset < sent
+    }
+
+    /// `true` when observing `seq` would let a received-but-not-yet-reported datagram number
+    /// fall out of the 33-number acknowledgement window (`recv_ack` plus `recv_ack_bits`). The
+    /// caller sends an intermediate acknowledgement carrying the current state before processing
+    /// the datagram, so the peer can still confirm every reliable datagram it sent (plan 66 T3).
+    pub fn needs_intermediate_ack(&self, seq: u32) -> bool {
+        if !self.recv_any {
+            return false;
+        }
+        let ahead = seq.wrapping_sub(self.recv_ack);
+        if ahead == 0 || ahead >= HALF_RANGE {
+            return false; // duplicate or behind: the bitmap does not move
+        }
+        let reported = |number: u32| -> bool {
+            match self.reported_ack {
+                None => false,
+                Some(ack) => {
+                    if number == ack {
+                        true
+                    } else {
+                        let back = ack.wrapping_sub(number);
+                        back >= 1 && back <= 32 && self.reported_bits & (1u32 << (back - 1)) != 0
+                    }
+                }
+            }
+        };
+        // A received number falls out of the post-observation bitmap [seq - 32, seq] when it is
+        // more than 32 behind `seq`.
+        let falls_out_unreported =
+            |number: u32| -> bool { !reported(number) && seq.wrapping_sub(number) > 32 };
+        if falls_out_unreported(self.recv_ack) {
+            return true;
+        }
+        let mut bits = self.recv_ack_bits;
+        while bits != 0 {
+            let offset = bits.trailing_zeros();
+            bits &= bits - 1;
+            let number = self.recv_ack.wrapping_sub(offset + 1);
+            if falls_out_unreported(number) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Per-peer receive rate limit. Returns `false` when the datagram must be dropped.
@@ -326,6 +427,12 @@ impl PeerState {
         if confirmed.is_empty() {
             return;
         }
+        for sent in &confirmed {
+            for frame in &sent.frames {
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(frame.wire_len());
+                self.ack_frame_message(frame.channel, frame.message_id);
+            }
+        }
         let mut sample: Option<u64> = None;
         for sent in &confirmed {
             if !sent.retransmitted {
@@ -342,6 +449,33 @@ impl PeerState {
                 self.stats.rtt_ms_estimate = value;
             }
         }
+    }
+
+    /// Accounts one acknowledged frame of a reliable message and advances `oldest_unacked` once
+    /// the oldest outstanding message of the channel is fully acknowledged.
+    fn ack_frame_message(&mut self, channel: Channel, message_id: u32) {
+        let slot = channel.as_u8() as usize;
+        let done = match self.outstanding[slot].get_mut(&message_id) {
+            Some(remaining) => {
+                *remaining = remaining.saturating_sub(1);
+                *remaining == 0
+            }
+            None => false,
+        };
+        if !done {
+            return;
+        }
+        self.outstanding[slot].remove(&message_id);
+        let next = self.next_message_id[slot];
+        if self.outstanding[slot].is_empty() {
+            self.oldest_unacked[slot] = next;
+            return;
+        }
+        let mut oldest = self.oldest_unacked[slot];
+        while oldest != next && !self.outstanding[slot].contains_key(&oldest) {
+            oldest = oldest.wrapping_add(1);
+        }
+        self.oldest_unacked[slot] = oldest;
     }
 
     /// Records the highest sequence number the peer acknowledged having received. Values
@@ -408,6 +542,7 @@ impl PeerState {
         let delivered = socket.send(self.addr, bytes, now_ms);
         self.last_send_ms = now_ms;
         self.ack_due = false;
+        self.note_ack_reported();
         if kind == PacketKind::Connect {
             self.last_handshake_ms = now_ms;
         }
@@ -423,9 +558,15 @@ impl PeerState {
     ///
     /// Everything is validated **before** the channel `message_id`, `messages_sent` or the frame
     /// queue are touched: a message is either fully accepted or rejected without side effects.
-    /// While `rate_limit_pps` paces outgoing datagrams, queued frames are bounded by
-    /// `TransportConfig::max_pending_bytes`; a send that would exceed it fails with
-    /// [`TransportError::Other`] and [`SEND_QUEUE_FULL`].
+    /// The total outgoing queue (`pending + in_flight`, including frames waiting for a
+    /// retransmission) is bounded by `TransportConfig::max_pending_bytes`; reliable messages may
+    /// only use the part above `reserved_send_bytes` (unless a single message does not fit that
+    /// smaller budget at all), leaving room for unreliable input/control traffic. A send that
+    /// would exceed the budget fails with [`TransportError::Other`] and [`SEND_QUEUE_FULL`].
+    ///
+    /// Reliable channels additionally bound the span of unacknowledged `message_id`s to
+    /// `DEDUP_WINDOW - 1` so the receiver's dedup window always covers every outstanding
+    /// message (plan 66 T5); a send beyond that span fails with [`SEND_QUEUE_FULL`] as well.
     pub fn queue_send(
         &mut self,
         channel: Channel,
@@ -459,15 +600,33 @@ impl PeerState {
         } else {
             payload.len() + frag_count as usize * (FRAME_HEADER_LEN + FRAGMENT_HEADER_EXTRA)
         };
-        let pending_limit = config.max_pending_bytes.max(1);
-        if self.pending_bytes.saturating_add(wire_cost) > pending_limit {
+        let slot = channel.as_u8() as usize;
+        if channel.is_reliable() {
+            let span = self.next_message_id[slot].wrapping_sub(self.oldest_unacked[slot]);
+            if span >= DEDUP_WINDOW {
+                return Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()));
+            }
+        }
+        let budget = config.max_pending_bytes.max(1);
+        let limit = if channel.is_reliable() {
+            // Keep `reserved_send_bytes` free for unreliable input/control frames, but always
+            // accept a single reliable message into an otherwise empty queue.
+            let reserved = config.reserved_send_bytes_clamped();
+            budget.saturating_sub(reserved).max(wire_cost)
+        } else {
+            budget
+        };
+        let queued = self.pending_bytes.saturating_add(self.in_flight_bytes);
+        if queued.saturating_add(wire_cost) > limit {
             return Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()));
         }
 
         // Commit: consume the message id and account the message only now.
-        let slot = channel.as_u8() as usize;
         let message_id = self.next_message_id[slot];
         self.next_message_id[slot] = message_id.wrapping_add(1);
+        if channel.is_reliable() {
+            self.outstanding[slot].insert(message_id, frag_count as u32);
+        }
         self.stats.messages_sent += 1;
         self.pending_bytes += wire_cost;
         if frag_count == 1 {
@@ -508,9 +667,14 @@ impl PeerState {
     }
 
     /// Packs pending frames into datagrams (coalescing frames up to [`MAX_DATAGRAM_LEN`]) and
-    /// sends them. Reliable frames are remembered until acknowledged. When `rate_limit_pps`
-    /// stops the flush, the remaining frames stay in `pending` (still bounded by
-    /// `max_pending_bytes`) and are retried on the next timer tick.
+    /// sends them. Reliable frames are remembered until acknowledged.
+    ///
+    /// At most `send_window_datagrams` reliable datagrams are kept in flight: reliable frames
+    /// beyond the window stay in `pending` in their original order, while unreliable frames keep
+    /// flowing (they are pulled out of `pending` around the stalled reliable ones), so input and
+    /// control traffic is not blocked behind a large reliable backlog or a full window. When
+    /// `rate_limit_pps` stops the flush, the remaining frames stay in `pending` (still bounded
+    /// by `max_pending_bytes`) and are retried on the next timer tick.
     pub fn flush(
         &mut self,
         socket: &mut DatagramSocket,
@@ -520,29 +684,44 @@ impl PeerState {
         if self.pending.is_empty() {
             return;
         }
+        let window = config.send_window_clamped();
+        let mut reliable_in_flight = self.in_flight.len();
+        let mut remaining = std::mem::take(&mut self.pending);
+        let mut deferred: VecDeque<OutgoingFrame> = VecDeque::new();
         let mut current: Option<(PacketWriter, Vec<OutgoingFrame>)> = None;
-        loop {
-            let Some(front) = self.pending.front() else {
-                break;
-            };
-            let fits = current
-                .as_ref()
-                .is_some_and(|(writer, _)| writer.len() + front.wire_len() <= MAX_DATAGRAM_LEN);
+        let mut rate_stopped = false;
+        while let Some(frame) = remaining.pop_front() {
+            if rate_stopped {
+                deferred.push_back(frame);
+                continue;
+            }
+            if frame.channel.is_reliable() && reliable_in_flight >= window {
+                // Reliable datagram window is full: keep the frame queued for later.
+                deferred.push_back(frame);
+                continue;
+            }
+            let fits = current.as_ref().is_some_and(|(writer, _)| {
+                writer.len() + frame.wire_len() <= MAX_DATAGRAM_LEN
+            });
             if !fits {
                 if let Some((writer, frames)) = current.take() {
-                    self.emit_packet(writer, frames, socket, now_ms);
+                    if self.emit_packet(writer, frames, socket, now_ms) {
+                        reliable_in_flight += 1;
+                    }
                 }
                 if !self.send_window_allows(config, now_ms) {
-                    break;
+                    rate_stopped = true;
+                    deferred.push_back(frame);
+                    continue;
                 }
                 current = Some((PacketWriter::new(), Vec::new()));
             }
-            let Some(frame) = self.pending.pop_front() else {
-                break;
+            let Some((writer, frames)) = current.as_mut() else {
+                deferred.push_back(frame);
+                continue;
             };
             self.pending_bytes = self.pending_bytes.saturating_sub(frame.wire_len());
             let reliable = frame.channel.is_reliable();
-            let (writer, frames) = current.as_mut().expect("packet started above");
             writer.push_frame(&frame.as_slice());
             if reliable {
                 frames.push(frame);
@@ -551,15 +730,19 @@ impl PeerState {
         if let Some((writer, frames)) = current.take() {
             self.emit_packet(writer, frames, socket, now_ms);
         }
+        deferred.append(&mut remaining);
+        self.pending = deferred;
     }
 
+    /// Sends one Data datagram and remembers its reliable frames. Returns `true` when the
+    /// datagram occupies a slot of the reliable datagram window (`in_flight`).
     fn emit_packet(
         &mut self,
         writer: PacketWriter,
         frames: Vec<OutgoingFrame>,
         socket: &mut DatagramSocket,
         now_ms: u64,
-    ) {
+    ) -> bool {
         let seq = self.next_packet_seq;
         self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
         let bytes = writer.finish(PacketKind::Data, seq, self.recv_ack, self.recv_ack_bits);
@@ -568,6 +751,7 @@ impl PeerState {
         let delivered = socket.send(self.addr, bytes, now_ms);
         self.last_send_ms = now_ms;
         self.ack_due = false;
+        self.note_ack_reported();
         self.send_window_packets += 1;
         self.stats.packets_sent += 1;
         self.stats.bytes_sent += len as u64;
@@ -577,18 +761,24 @@ impl PeerState {
         if !delivered {
             self.stats.dropped += 1;
         }
-        if !frames.is_empty() {
-            self.in_flight.insert(
-                seq,
-                SentPacket {
-                    sent_at_ms: now_ms,
-                    last_sent_at_ms: now_ms,
-                    timeouts: 0,
-                    retransmitted,
-                    frames,
-                },
-            );
+        if frames.is_empty() {
+            return false;
         }
+        self.in_flight_bytes += frames
+            .iter()
+            .map(OutgoingFrame::wire_len)
+            .sum::<usize>();
+        self.in_flight.insert(
+            seq,
+            SentPacket {
+                sent_at_ms: now_ms,
+                last_sent_at_ms: now_ms,
+                timeouts: 0,
+                retransmitted,
+                frames,
+            },
+        );
+        true
     }
 
     /// Runs per-peer timers and then flushes whatever was queued:
@@ -648,6 +838,7 @@ impl PeerState {
                 let delivered = socket.send(self.addr, bytes, now_ms);
                 self.last_send_ms = now_ms;
                 self.ack_due = false;
+                self.note_ack_reported();
                 self.send_window_packets += 1;
                 self.stats.packets_sent += 1;
                 self.stats.bytes_sent += len as u64;
@@ -666,12 +857,16 @@ impl PeerState {
             } else {
                 // The peer has acknowledged more than 32 newer datagrams, so its bitmap can
                 // no longer name this sequence number: resend the frames under a fresh one.
+                // The frames move from `in_flight` back to `pending`, so the total outgoing
+                // queue (`pending + in_flight`) is unchanged and its budget still holds.
                 let Some(sent) = self.in_flight.remove(&seq) else {
                     continue;
                 };
                 for mut frame in sent.frames.into_iter().rev() {
                     frame.attempts += 1;
-                    self.pending_bytes = self.pending_bytes.saturating_add(frame.wire_len());
+                    let bytes = frame.wire_len();
+                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+                    self.pending_bytes = self.pending_bytes.saturating_add(bytes);
                     self.pending.push_front(frame);
                 }
             }
@@ -755,8 +950,17 @@ impl PeerState {
                     ReassemblyOutcome::Partial => {
                         self.stats.fragments_recv += 1;
                     }
-                    ReassemblyOutcome::Duplicate | ReassemblyOutcome::Rejected => {
+                    ReassemblyOutcome::Duplicate => {
                         self.stats.dropped += 1;
+                    }
+                    ReassemblyOutcome::Rejected | ReassemblyOutcome::OverBudget => {
+                        self.stats.dropped += 1;
+                        if frame.channel.is_reliable() {
+                            // Plan 66 T4: confirmed fragments of a reliable message can no
+                            // longer be completed; report an explicit channel error instead of
+                            // silently stalling the stream (the session reconnects).
+                            return Err(REASON_REASSEMBLY_FAILED);
+                        }
                     }
                 }
             } else {
@@ -806,11 +1010,18 @@ impl PeerState {
         Ok(())
     }
 
-    /// Drops incomplete reassemblies older than the configured TTL. Returns how many expired.
-    pub fn expire_reassemblies(&mut self, now_ms: u64) -> usize {
+    /// Drops incomplete reassemblies that made no progress within the configured TTL. Unreliable
+    /// assemblies expire silently (counted in `dropped`); a reliable assembly that timed out
+    /// returns [`REASON_REASSEMBLY_TIMEOUT`] because its confirmed fragments can no longer be
+    /// completed (plan 66 T4).
+    pub fn expire_reassemblies(&mut self, now_ms: u64) -> Result<usize, &'static str> {
         let expired = self.reassembly.expire(now_ms);
-        self.stats.dropped += expired as u64;
-        expired
+        self.stats.dropped += expired.dropped as u64;
+        self.stats.dropped += self.reassembly.take_evicted();
+        if expired.reliable {
+            return Err(REASON_REASSEMBLY_TIMEOUT);
+        }
+        Ok(expired.dropped)
     }
 }
 
@@ -1244,5 +1455,170 @@ mod tests {
         peer.poll_timers(&mut socket, &config, 70);
         assert_eq!(peer.stats.packets_sent, 3);
         assert!(peer.is_connected());
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Plan 66 T3/T5: sender windows and the intermediate acknowledgement.
+    // -------------------------------------------------------------------------------------
+
+    #[test]
+    fn reliable_message_window_bounds_the_outstanding_span() {
+        let config = TransportConfig::new().with_timeouts(20, 5_000, 5_000);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        let channel = Channel::ReliableUnordered;
+        let slot = channel.as_u8() as usize;
+        // 256 outstanding messages (ids 0..=255) are accepted; reliable datagrams beyond the
+        // 32-datagram window stay queued in `pending` but their ids count as outstanding.
+        for id in 0..256u32 {
+            peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0)
+                .unwrap_or_else(|error| panic!("message {id} must be accepted: {error}"));
+        }
+        assert_eq!(peer.outstanding[slot].len(), 256);
+        assert_eq!(peer.in_flight.len(), 32, "reliable datagram window");
+        assert_eq!(peer.oldest_unacked[slot], 0);
+        // The 257th message (id 256) would be 256 ahead of message 0: refused.
+        assert_eq!(
+            peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0),
+            Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()))
+        );
+        assert_eq!(peer.next_message_id[slot], 256, "rejected send consumed no id");
+        // Acknowledging message 0 (datagram seq 0) advances the oldest unacked to 1 → 256 - 1 =
+        // 255 < DEDUP_WINDOW → the next message is accepted.
+        peer.apply_ack(0, 0, 10);
+        assert_eq!(peer.oldest_unacked[slot], 1);
+        peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0)
+            .expect("message 256 must be accepted after message 0 was acknowledged");
+        assert_eq!(peer.next_message_id[slot], 257);
+    }
+
+    #[test]
+    fn reliable_message_window_wraps_with_the_message_ids() {
+        let config = TransportConfig::new().with_timeouts(20, 5_000, 5_000);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        let channel = Channel::ReliableOrdered;
+        let slot = channel.as_u8() as usize;
+        let start = u32::MAX - 1;
+        peer.next_message_id[slot] = start;
+        peer.oldest_unacked[slot] = start;
+        for step in 0..256u32 {
+            peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0)
+                .unwrap_or_else(|error| panic!("message at step {step} must be accepted: {error}"));
+        }
+        assert_eq!(peer.next_message_id[slot], start.wrapping_add(256));
+        assert_eq!(
+            peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0),
+            Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()))
+        );
+        // Datagram 0 carries message `u32::MAX - 1`; datagram 1 carries `u32::MAX`.
+        peer.apply_ack(0, 0, 10);
+        assert_eq!(peer.oldest_unacked[slot], u32::MAX);
+        peer.queue_send(channel, &[0u8; 8], &config, &mut socket, 0)
+            .expect("the wrapped window admits one more message");
+        peer.apply_ack(1, 0, 20);
+        assert_eq!(
+            peer.oldest_unacked[slot],
+            0,
+            "oldest unacked advances across the u32 wrap"
+        );
+    }
+
+    #[test]
+    fn intermediate_ack_is_requested_before_a_received_number_falls_out() {
+        let config = TransportConfig::default();
+        let mut peer = peer_state(&config);
+        // Nothing received yet: never needed.
+        assert!(!peer.needs_intermediate_ack(0));
+        // Receive seqs 0..=31 (contiguous): the whole range fits the 33-number bitmap.
+        for seq in 0..=31u32 {
+            assert!(peer.observe_seq(seq));
+        }
+        assert_eq!(peer.recv_ack, 31);
+        assert!(peer.recv_ack_bits != 0);
+        // Observing 32 would drop nothing yet: the bitmap [32..0] still names 0.
+        assert!(!peer.needs_intermediate_ack(32));
+        assert!(peer.observe_seq(32));
+        // Observing 33 would drop number 0 from the bitmap, and 0 was never reported.
+        assert!(peer.needs_intermediate_ack(33));
+        // After reporting (what a send does), the same observation is safe: 0 is named.
+        peer.note_ack_reported();
+        assert!(!peer.needs_intermediate_ack(33));
+        assert!(peer.observe_seq(33));
+        // Continuing: the next intermediate ack is due when the oldest received number of the
+        // post-report batch (number 1) would fall out, i.e. at seq 34 + 32 = 66.
+        for seq in 34..=66u32 {
+            if seq < 66 {
+                assert!(!peer.needs_intermediate_ack(seq), "seq {seq} must not trigger");
+                assert!(peer.observe_seq(seq));
+            }
+        }
+        assert!(peer.needs_intermediate_ack(66));
+    }
+
+    #[test]
+    fn full_reliable_window_does_not_block_unreliable_traffic() {
+        // Two reliable datagrams in flight; further reliable frames wait in `pending`, while
+        // unreliable frames are still flushed into their own datagrams.
+        let config = TransportConfig::new()
+            .with_timeouts(20, 5_000, 5_000)
+            .with_send_window_datagrams(2);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        for tag in 0..3u8 {
+            peer.queue_send(
+                Channel::ReliableOrdered,
+                &vec![tag; 1000],
+                &config,
+                &mut socket,
+                0,
+            )
+            .expect("reliable send");
+        }
+        assert_eq!(peer.in_flight.len(), 2, "reliable datagram window is 2");
+        assert_eq!(peer.pending.len(), 1, "the third reliable datagram waits");
+        let packets_before = peer.stats.packets_sent;
+        peer.queue_send(Channel::Unreliable, b"input", &config, &mut socket, 0)
+            .expect("unreliable input must still be accepted");
+        assert_eq!(
+            peer.stats.packets_sent,
+            packets_before + 1,
+            "the unreliable frame is sent while the reliable window is full"
+        );
+        assert_eq!(peer.pending.len(), 1, "only the reliable frame stays queued");
+        assert!(
+            peer.pending.front().is_some_and(|frame| frame.channel.is_reliable()),
+            "the deferred frame is the reliable one"
+        );
+        // Acknowledging one reliable datagram opens a slot: the deferred frame goes out.
+        peer.apply_ack(0, 0, 10);
+        peer.poll_timers(&mut socket, &config, 10);
+        assert_eq!(peer.pending.len(), 0, "flush on the timer tick sends the frame");
+        assert_eq!(peer.in_flight.len(), 2);
+    }
+
+    #[test]
+    fn reliable_backlog_keeps_the_reserved_budget_for_unreliable_input() {
+        // Budget 4096 bytes, 1024 reserved for unreliable traffic -> reliable limit 3072.
+        let config = TransportConfig::new()
+            .with_timeouts(20, 5_000, 5_000)
+            .with_max_pending_bytes(4096)
+            .with_reserved_send_bytes(1024);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        // Each 1000-byte reliable message costs 1008 wire bytes (in flight or pending).
+        for _ in 0..3 {
+            peer.queue_send(Channel::ReliableOrdered, &[0u8; 1000], &config, &mut socket, 0)
+                .expect("three reliable messages fit 3 * 1008 <= 3072");
+        }
+        assert_eq!(peer.in_flight_bytes, 3 * 1008);
+        // A fourth reliable message would exceed the reliable limit: backpressure.
+        assert_eq!(
+            peer.queue_send(Channel::ReliableOrdered, &[0u8; 1000], &config, &mut socket, 0),
+            Err(TransportError::Other(SEND_QUEUE_FULL.to_owned()))
+        );
+        // The reserved part still accepts unreliable/input frames (total 3024 + 48 <= 4096).
+        peer.queue_send(Channel::Unreliable, &[7u8; 40], &config, &mut socket, 0)
+            .expect("input must fit into the reserved part of the budget");
     }
 }

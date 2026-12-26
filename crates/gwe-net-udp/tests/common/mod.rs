@@ -4,6 +4,11 @@
 
 #![allow(dead_code)]
 
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gwe_net::{Channel, NetEvent, PeerId, Transport};
@@ -356,4 +361,126 @@ pub fn poll_after(server: &mut UdpTransport, wait_ms: u64) -> Vec<NetEvent> {
     let mut events = Vec::new();
     server.poll(&mut events);
     events
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controllable UDP relay for the plan 66 T2/T3/T5 scenarios (handshake stages, ACK withholding).
+// ---------------------------------------------------------------------------------------------
+
+/// Controllable one-hop UDP relay between a client and the server address: forwards both
+/// directions, can drop the next datagram of a specific kind/shape once, and can hold every
+/// server-to-client datagram until released.
+pub struct TestRelay {
+    /// Address the client connects to.
+    pub addr: SocketAddr,
+    pub drop_bare_connect_once: Arc<AtomicBool>,
+    pub drop_confirm_once: Arc<AtomicBool>,
+    pub drop_preliminary_ack_once: Arc<AtomicBool>,
+    pub drop_confirm_ack_once: Arc<AtomicBool>,
+    pub hold_s2c: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestRelay {
+    /// Starts a relay in front of `server` (its socket address).
+    pub fn start(server: SocketAddr) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("relay bind");
+        socket.set_nonblocking(true).expect("relay nonblocking");
+        let addr = socket.local_addr().expect("relay address");
+        let drop_bare_connect_once = Arc::new(AtomicBool::new(false));
+        let drop_confirm_once = Arc::new(AtomicBool::new(false));
+        let drop_preliminary_ack_once = Arc::new(AtomicBool::new(false));
+        let drop_confirm_ack_once = Arc::new(AtomicBool::new(false));
+        let hold_s2c = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let drop_bare_connect_once = Arc::clone(&drop_bare_connect_once);
+            let drop_confirm_once = Arc::clone(&drop_confirm_once);
+            let drop_preliminary_ack_once = Arc::clone(&drop_preliminary_ack_once);
+            let drop_confirm_ack_once = Arc::clone(&drop_confirm_ack_once);
+            let hold_s2c = Arc::clone(&hold_s2c);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut client: Option<SocketAddr> = None;
+                let mut held: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+                let mut buf = [0u8; 2048];
+                let take_once =
+                    |flag: &AtomicBool| flag.swap(false, Ordering::SeqCst);
+                while !stop.load(Ordering::Relaxed) {
+                    if !hold_s2c.load(Ordering::Relaxed) {
+                        for (dest, bytes) in held.drain(..) {
+                            let _ = socket.send_to(&bytes, dest);
+                        }
+                    }
+                    loop {
+                        match socket.recv_from(&mut buf) {
+                            Ok((len, from)) => {
+                                let bytes = buf[..len].to_vec();
+                                if from == server {
+                                    let kind = bytes.get(3).map(|b| b & 0x0F);
+                                    let ack = bytes
+                                        .get(8..12)
+                                        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                        .unwrap_or(0);
+                                    if kind == Some(2) {
+                                        if ack == 0 {
+                                            if take_once(&drop_preliminary_ack_once) {
+                                                continue;
+                                            }
+                                        } else if take_once(&drop_confirm_ack_once) {
+                                            continue;
+                                        }
+                                    }
+                                    let Some(client_addr) = client else {
+                                        continue;
+                                    };
+                                    if hold_s2c.load(Ordering::Relaxed) {
+                                        held.push((client_addr, bytes));
+                                        continue;
+                                    }
+                                    let _ = socket.send_to(&bytes, client_addr);
+                                } else {
+                                    client = Some(from);
+                                    let kind = bytes.get(3).map(|b| b & 0x0F);
+                                    if kind == Some(1) {
+                                        if bytes.len() == 18 && take_once(&drop_bare_connect_once)
+                                        {
+                                            continue;
+                                        }
+                                        if bytes.len() == 20 && take_once(&drop_confirm_once) {
+                                            continue;
+                                        }
+                                    }
+                                    let _ = socket.send_to(&bytes, server);
+                                }
+                            }
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        Self {
+            addr,
+            drop_bare_connect_once,
+            drop_confirm_once,
+            drop_preliminary_ack_once,
+            drop_confirm_ack_once,
+            hold_s2c,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TestRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }

@@ -14,6 +14,7 @@ use common::*;
 use gwe_net::{Channel, NetEvent, PeerId, Transport, TransportError};
 use gwe_net_udp::{LinkFaults, TransportConfig, UdpTransport, SEND_QUEUE_FULL};
 
+const CH_UNRELIABLE: u8 = 0;
 const CH_RELIABLE_UNORDERED: u8 = 2;
 const CH_RELIABLE_ORDERED: u8 = 3;
 
@@ -25,6 +26,19 @@ fn raw_connect_ack(seq: u32, assigned: u16) -> Vec<u8> {
     let mut bytes = raw_header(2, seq, 0);
     bytes.extend_from_slice(&assigned.to_le_bytes());
     bytes
+}
+
+/// `ConnectAck` whose `ack` field names `acked` (the client's `Connect [assigned]` datagram
+/// seq a real server echoes after promoting the peer).
+fn raw_confirm_ack(seq: u32, acked: u32, assigned: u16) -> Vec<u8> {
+    let mut bytes = raw_connect_ack(seq, assigned);
+    bytes[8..12].copy_from_slice(&acked.to_le_bytes());
+    bytes
+}
+
+/// Sequence number of a raw datagram sent by the peer under test.
+fn raw_seq(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
 }
 
 fn send_to(socket: &UdpSocket, target: SocketAddr, bytes: &[u8]) {
@@ -280,9 +294,49 @@ fn client_requires_valid_connect_ack_and_ignores_pre_handshake_traffic() {
     })
     .expect("client must send Connect [assigned]");
     assert_eq!(confirm.1, target);
+    let confirm_seq = raw_seq(&confirm.0);
 
-    // The confirm-ack completes the handshake exactly once.
+    // Plan 66 T2: a duplicate/late preliminary ConnectAck (its `ack` is 0) must not complete the
+    // handshake even though the assigned id matches: the server has not confirmed that it
+    // promoted us.
     send_to(&fake_server, target, &raw_connect_ack(7, 5));
+    std::thread::sleep(Duration::from_millis(15));
+    client.poll(&mut events);
+    assert!(
+        events.is_empty(),
+        "a preliminary ConnectAck must not complete the handshake: {events:?}"
+    );
+    assert_eq!(client.peers(), Vec::<PeerId>::new());
+    // The client keeps retrying Connect [5] with fresh sequence numbers.
+    let started = Instant::now();
+    let mut retry_seq = None;
+    while started.elapsed().as_millis() < 1000 && retry_seq.is_none() {
+        client.poll(&mut events);
+        assert!(
+            events.is_empty(),
+            "a preliminary ConnectAck must not complete the handshake: {events:?}"
+        );
+        while let Some((bytes, _from)) = wait_raw(&fake_server, 2) {
+            if bytes.len() == 20
+                && bytes[3] & 0x0F == 1
+                && u16::from_le_bytes([bytes[18], bytes[19]]) == 5
+                && raw_seq(&bytes) != confirm_seq
+            {
+                retry_seq = Some(raw_seq(&bytes));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let retry_seq = retry_seq.expect("client must keep retrying Connect [assigned]");
+
+    // The confirm-ack completes the handshake exactly once: it names one of our Connect [5]
+    // datagrams in its `ack` field (the server acknowledges the request it promoted).
+    send_to(
+        &fake_server,
+        target,
+        &raw_confirm_ack(8, retry_seq, 5),
+    );
     std::thread::sleep(Duration::from_millis(15));
     client.poll(&mut events);
     assert_eq!(events, vec![NetEvent::Connected { peer: PeerId::SERVER }]);
@@ -291,12 +345,12 @@ fn client_requires_valid_connect_ack_and_ignores_pre_handshake_traffic() {
 
     // A late/duplicate ConnectAck with the same id must not emit a second Connected.
     events.clear();
-    send_to(&fake_server, target, &raw_connect_ack(8, 5));
+    send_to(&fake_server, target, &raw_confirm_ack(9, confirm_seq, 5));
     std::thread::sleep(Duration::from_millis(10));
     client.poll(&mut events);
     assert!(events.is_empty(), "late ConnectAck must be silent: {events:?}");
     // A ConnectAck with a different id after the handshake is rejected.
-    send_to(&fake_server, target, &raw_connect_ack(9, 6));
+    send_to(&fake_server, target, &raw_confirm_ack(10, confirm_seq, 6));
     std::thread::sleep(Duration::from_millis(10));
     client.poll(&mut events);
     assert!(events.is_empty());
@@ -720,11 +774,12 @@ fn rate_limited_send_queue_backpressures_and_delivers_later() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Minor 9: reassembly count/byte budget evicts the oldest assembly.
+// Minor 9 / plan 66 T4: unreliable reassembly still evicts the oldest assembly; reliable
+// assemblies are pinned and an impossible continuation is an explicit channel error.
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
+fn unreliable_reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
     let mut config = timed_config(20, 100, 3000);
     config.max_reassemblies = 1;
     let (mut server, addr) = bind_server(config);
@@ -733,26 +788,26 @@ fn reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
     assert_eq!(raw_handshake(&mut server, &raw, &addr, &mut events), 1);
     events.clear();
 
-    // Fragment 0 of message 1 (2 fragments expected).
+    // Fragment 0 of message 1 (2 fragments expected) on a best-effort channel.
     send_raw(
         &raw,
         &addr,
         &raw_data(
             2,
-            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 1, 0, 2, b"aaaa")],
+            &[raw_frame(CH_UNRELIABLE, 0x01, 1, 0, 2, b"aaaa")],
         ),
     );
     std::thread::sleep(Duration::from_millis(10));
     server.poll(&mut events);
     assert!(events.is_empty(), "incomplete message must not deliver: {events:?}");
 
-    // Fragment 0 of message 2 evicts the incomplete message 1 (max_reassemblies = 1).
+    // Fragment 0 of message 2 evicts the incomplete unreliable message 1 (max_reassemblies = 1).
     send_raw(
         &raw,
         &addr,
         &raw_data(
             3,
-            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 2, 0, 2, b"bbbb")],
+            &[raw_frame(CH_UNRELIABLE, 0x01, 2, 0, 2, b"bbbb")],
         ),
     );
     std::thread::sleep(Duration::from_millis(10));
@@ -765,14 +820,14 @@ fn reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
         &addr,
         &raw_data(
             4,
-            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 2, 1, 2, b"BBBB")],
+            &[raw_frame(CH_UNRELIABLE, 0x01, 2, 1, 2, b"BBBB")],
         ),
     );
     std::thread::sleep(Duration::from_millis(10));
     server.poll(&mut events);
     let delivered = data_events(&events);
     assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].1, Channel::ReliableUnordered);
+    assert_eq!(delivered[0].1, Channel::Unreliable);
     assert_eq!(delivered[0].2, b"bbbbBBBB".to_vec());
     events.clear();
     let peer_stats = server.peer_stats(PeerId::new(1)).expect("peer alive");
@@ -787,7 +842,7 @@ fn reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
         &addr,
         &raw_data(
             5,
-            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 1, 1, 2, b"AAAA")],
+            &[raw_frame(CH_UNRELIABLE, 0x01, 1, 1, 2, b"AAAA")],
         ),
     );
     std::thread::sleep(Duration::from_millis(10));
@@ -797,6 +852,53 @@ fn reassembly_evicts_the_oldest_incomplete_message_over_the_wire() {
         "the evicted message must not be deliverable: {events:?}"
     );
     assert_eq!(server.peers(), vec![PeerId::new(1)]);
+}
+
+#[test]
+fn reliable_reassembly_is_pinned_and_reports_an_explicit_error_over_the_wire() {
+    let mut config = timed_config(20, 100, 3000);
+    config.max_reassemblies = 1;
+    let (mut server, addr) = bind_server(config);
+    let raw = UdpSocket::bind("127.0.0.1:0").expect("raw socket");
+    let mut events = Vec::new();
+    assert_eq!(raw_handshake(&mut server, &raw, &addr, &mut events), 1);
+    events.clear();
+
+    // Fragment 0 of reliable message 1: stored, its datagram is acknowledged.
+    send_raw(
+        &raw,
+        &addr,
+        &raw_data(
+            2,
+            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 1, 0, 2, b"aaaa")],
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(10));
+    server.poll(&mut events);
+    assert!(events.is_empty(), "incomplete message must not deliver: {events:?}");
+
+    // Plan 66 T4: the confirmed fragment of message 1 must not be evicted for message 2. With
+    // `max_reassemblies = 1` the reliable assembly cannot be admitted any more, so the peer is
+    // disconnected with an explicit channel error instead of silently stalling the stream.
+    send_raw(
+        &raw,
+        &addr,
+        &raw_data(
+            3,
+            &[raw_frame(CH_RELIABLE_UNORDERED, 0x01, 2, 0, 2, b"bbbb")],
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(10));
+    server.poll(&mut events);
+    assert_eq!(
+        events,
+        vec![NetEvent::Disconnected {
+            peer: PeerId::new(1),
+            reason: "fragment reassembly failed".to_owned(),
+        }],
+        "an impossible reliable reassembly must be an explicit channel error"
+    );
+    assert!(server.peers().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

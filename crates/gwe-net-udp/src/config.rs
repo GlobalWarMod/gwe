@@ -50,6 +50,14 @@ pub const INITIAL_RTO_FACTOR: u64 = 5;
 pub const RTO_BACKOFF_MAX_SHIFT: u32 = 2;
 /// Default maximum number of retransmission attempts of one frame before the peer is dropped.
 pub const DEFAULT_MAX_RETRANSMITS: u32 = 32;
+/// Default upper bound of reliable datagrams in flight per peer. The peer acknowledges one
+/// `ack` datagram number plus a 32-bit `ack_bits` bitmap (33 numbers), and this window (32)
+/// keeps every outstanding reliable datagram inside that bitmap; the receiver also sends an
+/// intermediate acknowledgement before a received-but-unreported number would fall out.
+pub const DEFAULT_SEND_WINDOW_DATAGRAMS: usize = 32;
+/// Portion of [`TransportConfig::max_pending_bytes`] kept free for unreliable/input traffic so
+/// a large reliable backlog cannot take the whole outgoing queue.
+pub const DEFAULT_RESERVED_SEND_BYTES: usize = 32 * 1024;
 /// Default keep-alive interval, in milliseconds.
 pub const DEFAULT_HEARTBEAT_MS: u64 = 500;
 /// Default peer timeout (no datagrams received), in milliseconds.
@@ -219,6 +227,16 @@ pub struct TransportConfig {
     /// Global limit of **new** server handshakes accepted per second (`0` = disabled, default
     /// 32). Repeated `Connect` datagrams for an existing half-open entry do not consume budget.
     pub connect_rate_limit_pps: u32,
+    /// Maximum number of reliable datagrams in flight per peer (default 32). Further reliable
+    /// frames stay queued in `pending` until acknowledgements free a slot; unreliable frames
+    /// keep flowing even while the window is full. The peer's acknowledgement bitmap names 33
+    /// datagram numbers (`ack` plus 32 `ack_bits`), so a full window always fits it.
+    pub send_window_datagrams: usize,
+    /// Part of [`TransportConfig::max_pending_bytes`] reserved for unreliable/input frames: the
+    /// reliable+in-flight queue may only grow up to `max_pending_bytes - reserved_send_bytes`
+    /// (unless a single reliable message does not fit that smaller limit at all), so a large
+    /// reliable backlog cannot block input. Default 32 KiB.
+    pub reserved_send_bytes: usize,
     /// Simulated outgoing link faults (default: clean link).
     pub faults: LinkFaults,
 }
@@ -243,6 +261,8 @@ impl Default for TransportConfig {
             max_half_open: DEFAULT_MAX_HALF_OPEN,
             half_open_timeout_ms: DEFAULT_HALF_OPEN_TIMEOUT_MS,
             connect_rate_limit_pps: DEFAULT_CONNECT_RATE_LIMIT_PPS,
+            send_window_datagrams: DEFAULT_SEND_WINDOW_DATAGRAMS,
+            reserved_send_bytes: DEFAULT_RESERVED_SEND_BYTES,
             faults: LinkFaults::default(),
         }
     }
@@ -311,6 +331,18 @@ impl TransportConfig {
         self
     }
 
+    /// Sets the maximum number of reliable datagrams in flight per peer.
+    pub fn with_send_window_datagrams(mut self, send_window_datagrams: usize) -> Self {
+        self.send_window_datagrams = send_window_datagrams;
+        self
+    }
+
+    /// Sets the part of `max_pending_bytes` reserved for unreliable/input frames.
+    pub fn with_reserved_send_bytes(mut self, reserved_send_bytes: usize) -> Self {
+        self.reserved_send_bytes = reserved_send_bytes;
+        self
+    }
+
     /// Maximum number of fragments per message, clamped to `1..=255`.
     pub fn max_fragments_clamped(&self) -> usize {
         self.max_fragments.clamp(1, MAX_FRAGMENTS_LIMIT)
@@ -324,6 +356,19 @@ impl TransportConfig {
     /// Maximum number of half-open handshakes, clamped to `1..=max_peers_clamped()`.
     pub fn max_half_open_clamped(&self) -> usize {
         self.max_half_open.clamp(1, self.max_peers_clamped())
+    }
+
+    /// Maximum number of reliable datagrams in flight, clamped to `1..=32` (the peer's
+    /// acknowledgement bitmap names at most 33 datagram numbers).
+    pub fn send_window_clamped(&self) -> usize {
+        self.send_window_datagrams.clamp(1, 32)
+    }
+
+    /// Bytes of [`TransportConfig::max_pending_bytes`] kept for unreliable frames: at most half
+    /// of the budget.
+    pub fn reserved_send_bytes_clamped(&self) -> usize {
+        self.reserved_send_bytes
+            .min(self.max_pending_bytes.max(1) / 2)
     }
 
     /// Maximum message payload accepted by [`gwe_net::Transport::send`], in bytes:
@@ -369,6 +414,10 @@ mod tests {
         assert_eq!(config.half_open_timeout_ms, 1000);
         assert_eq!(config.connect_rate_limit_pps, 32);
         assert_eq!(config.max_half_open_clamped(), 8);
+        assert_eq!(config.send_window_datagrams, 32);
+        assert_eq!(config.send_window_clamped(), 32);
+        assert_eq!(config.reserved_send_bytes, 32 * 1024);
+        assert_eq!(config.reserved_send_bytes_clamped(), 32 * 1024);
         assert!(config.faults.is_clean());
         assert!(config.faults.duplicate_delay_ms > 0);
     }
@@ -394,7 +443,17 @@ mod tests {
         assert_eq!(config.max_ordered_bytes, 1234);
         assert_eq!(config.max_reassembly_bytes, 4321);
         assert_eq!(config.max_pending_bytes, 999);
-        assert_eq!(config.max_peers_clamped(), 1);
+        assert_eq!(config.send_window_clamped(), 32);
+        assert_eq!(config.reserved_send_bytes_clamped(), 999 / 2);
+        config.send_window_datagrams = 0;
+        config.reserved_send_bytes = usize::MAX;
+        assert_eq!(config.send_window_clamped(), 1);
+        assert_eq!(config.reserved_send_bytes_clamped(), 999 / 2);
+        let mut config = config
+            .with_send_window_datagrams(64)
+            .with_reserved_send_bytes(25);
+        assert_eq!(config.send_window_clamped(), 32);
+        assert_eq!(config.reserved_send_bytes_clamped(), 25);
 
         config.max_peers = 4;
         config.max_half_open = 100;

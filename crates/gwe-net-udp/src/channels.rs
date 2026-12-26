@@ -16,6 +16,11 @@ use std::collections::BTreeMap;
 use gwe_net::Channel;
 
 /// Width of the sliding dedup window of `ReliableUnordered` (messages).
+///
+/// Plan 66 T5: the sender's reliable message window is aligned with this width — a sender never
+/// has a message more than `DEDUP_WINDOW - 1` ids behind its newest assigned `message_id`
+/// unless that message was acknowledged — so a message that is merely delayed (not lost) can
+/// never fall out of the receiver's window before its retransmission arrives.
 pub const DEDUP_WINDOW: u32 = 256;
 /// Half of the `u32` range: distances at or beyond it are not "newer".
 const HALF_RANGE: u32 = 0x8000_0000;
@@ -591,5 +596,62 @@ mod tests {
             sequenced.push(u32::MAX, payload(2), &mut out, 8, 1024),
             PushOutcome::Stale
         );
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Plan 66 T5: dedup window boundary against a delayed (not lost) message.
+    // -------------------------------------------------------------------------------------
+
+    #[test]
+    fn dedup_window_covers_255_messages_behind_a_delayed_zero() {
+        // The delayed message 0 was lost: messages 1..=255 arrive first. Message 0 sits at
+        // age 255, the oldest slot of the 256-entry window, and is still deliverable.
+        let mut window = DedupWindow::new();
+        for id in 1..=255u32 {
+            assert!(window.mark(id), "id {id} must be new");
+        }
+        assert!(!window.contains(0), "255 behind: message 0 is still deliverable");
+        assert!(window.mark(0), "message 0 is accepted after 255 newer ones");
+
+        // 256 newer messages: message 0 would need age 256, which is outside the 256-entry
+        // window and looks like a duplicate. The sender-side message window (a new id is
+        // refused once `next_message_id - oldest_unacked >= DEDUP_WINDOW`, i.e. at most 255 ids
+        // ahead of the oldest unacknowledged one) prevents a conforming sender from producing
+        // this ordering while message 0 is still unacknowledged.
+        let mut window = DedupWindow::new();
+        for id in 1..=256u32 {
+            assert!(window.mark(id), "id {id} must be new");
+        }
+        assert!(window.contains(0), "256 behind: out of the window");
+        assert!(!window.mark(0), "out-of-window ids count as duplicates");
+
+        // 257 newer messages are stale as well.
+        let mut window = DedupWindow::new();
+        for id in 1..=257u32 {
+            assert!(window.mark(id), "id {id} must be new");
+        }
+        assert!(window.contains(0), "257 behind: out of the window");
+        assert!(!window.mark(0));
+    }
+
+    #[test]
+    fn dedup_window_boundary_across_wraparound() {
+        let missing = u32::MAX - 100;
+        let mut window = DedupWindow::new();
+        for step in 1..=255u32 {
+            let id = missing.wrapping_add(step);
+            assert!(window.mark(id), "id {id} (step {step}) must be new");
+        }
+        // `missing` sits 255 ids behind the newest one, which is across the u32 wrap.
+        assert_eq!(window.newest, missing.wrapping_add(255));
+        assert!(!window.contains(missing));
+        assert!(window.mark(missing), "delayed message across the wrap is accepted");
+        // 256 newer messages push `missing` out of the window, exactly as without the wrap.
+        let mut window = DedupWindow::new();
+        for step in 1..=256u32 {
+            assert!(window.mark(missing.wrapping_add(step)));
+        }
+        assert!(window.contains(missing), "256 behind across the wrap is out of window");
+        assert!(!window.mark(missing));
     }
 }
