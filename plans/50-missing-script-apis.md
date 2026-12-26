@@ -1227,3 +1227,22 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 имени класса, включая комментарии/строки). Длины файлов: `xr_logic.script` — 1 524 строки (в плане 49 — 1 342),
 `alife_storage_manager.script` — 558 (в плане 49 — 496); расхождение, вероятно, из-за способа подсчёта строк.
 `db.script` — 160 строк (в плане 49 — 159).
+
+## 9. Решения владельца (2026-12-26) и запущенные потоки
+
+1. **`db`:** утверждён **гибрид C+D** (Lua-запись на сущности + Rust `ScriptStore`/
+   `ScriptFields` с детерминированным индексом + `db`-фасад; `db.storage` — настоящая таблица;
+   `db.actor` — прокси-таблица; `marshal = nil` + свой адаптер сейвов позже). Белый список
+   mirror-полей утверждён (реализуется в `ScriptFields`, документируется в `docs/scripting.md`).
+2. **`marshal`:** не эмулировать `.scoc`, `USE_MARSHAL=false`; старый GW-сейв-путь отключён до
+   собственного адаптера на `gwe.save`-секциях.
+3. **Параллельные потоки запущены 2026-12-26:**
+   - `996d4363…` — 2C-2: руки/offhand/HUD-профили (`gwe-app`, `gwe-render` — новый слот левой руки,
+     `HudRegistries`/`HudRigState`/`HudMeasures`, флаги `--viewmodel-left`/`--hud-suit`/`--hud-item`);
+   - `4a8fd42d…` — `db` гибрид C+D (`gwe-sim` `ScriptStore`/`ScriptFields` + `gwe-lua-api`
+     `db`-фасад/`db.storage`/`db.actor`, тесты на реальных GW `_g/utils/db`);
+   - `4f985199…` — LTX writer/editor в `gwe-assets` (line-preserving правки/сериализация,
+     кодировки/комментарии/include, write-target/appdata) — заготовка для `system_ini`/`ini_file`.
+4. **Следом (после освобождения крейтов):** W1/W2 `ini_file`/`gwe.level`/время/события-колбэки/
+   `alife.object`/`audio`/`get_hud`→`gwe.ui`; интеграция API-2b в `gwe-app`/`gwe-headless` и Lua
+   `gwe.registry`; интеграция оружейного ядра; `lfs`/`getFS():update_path`; `ui_*` порт.
