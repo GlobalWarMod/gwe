@@ -497,12 +497,33 @@ impl AppConsoleHost<'_> {
         self.set_cvar(cvar, value)
     }
 
+    /// Effective/reason suffix of the `water` status line (plan 68 §7 W1):
+    /// the renderer publishes its [`gwe_render::water::WaterStatus`] on this
+    /// thread, so the console reports the mode that is really active and,
+    /// after a failed `high` preparation, why it fell back.
+    fn water_status_suffix() -> String {
+        match gwe_render::water::last_water_status() {
+            Some(status) => {
+                let mut out = format!(" effective={}", status.effective.as_str());
+                if status.is_preparing() {
+                    out.push_str(" (preparing)");
+                }
+                if let Some(reason) = &status.error {
+                    out.push_str(&format!(" failed: {reason}"));
+                }
+                out
+            }
+            None => String::new(),
+        }
+    }
+
     fn external_water(&mut self, args: &[String]) -> Result<String, String> {
         let Some(first) = args.first() else {
             return Ok(format!(
-                "water: on={} mode={}",
+                "water: on={} mode={}{}",
                 self.get_cvar("r_water"),
-                self.get_cvar("r_water_mode")
+                self.get_cvar("r_water_mode"),
+                Self::water_status_suffix()
             ));
         };
         match first.to_ascii_lowercase().as_str() {
@@ -1078,5 +1099,81 @@ mod tests {
             .map(|l| l.text.clone())
             .unwrap_or_default();
         assert!(text.contains("registry hub is not available"), "{text}");
+    }
+
+    #[test]
+    fn water_status_reports_the_effective_mode_and_failure_reason() {
+        use gwe_render::water::{publish_water_status, WaterMode, WaterStatus};
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
+            registries: None,
+        };
+        let last = |console: &ConsoleApp| -> String {
+            console
+                .log()
+                .last()
+                .map(|l| l.text.clone())
+                .unwrap_or_default()
+        };
+        // `water high` requests the mode through the cvar; the status line
+        // shows the requested mode from the cvar.
+        console.execute_line("water high", &mut host);
+        console.execute_line("water", &mut host);
+        assert!(
+            last(&console).contains("water: on=1 mode=high"),
+            "{}",
+            last(&console)
+        );
+        // Failed preparation: the effective mode (xray) and the reason are
+        // shown, not only the requested `high`.
+        publish_water_status(WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::Xray,
+            preparing: None,
+            error: Some("water-depth-copy-v1: out of memory".to_owned()),
+        });
+        console.execute_line("water", &mut host);
+        let text = last(&console);
+        assert!(
+            text.contains("water: on=1 mode=high effective=xray failed: water-depth-copy-v1"),
+            "{text}"
+        );
+        // Pending rebuild: the status flags the preparation.
+        publish_water_status(WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::High,
+            preparing: Some(WaterMode::High),
+            error: None,
+        });
+        console.execute_line("water", &mut host);
+        let text = last(&console);
+        assert!(
+            text.contains("water: on=1 mode=high effective=high (preparing)"),
+            "{text}"
+        );
+        // Active high: effective equals the request, no reason.
+        publish_water_status(WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::High,
+            preparing: None,
+            error: None,
+        });
+        console.execute_line("water", &mut host);
+        let text = last(&console);
+        assert!(text.contains("effective=high"), "{text}");
+        assert!(!text.contains("failed") && !text.contains("preparing"), "{text}");
     }
 }

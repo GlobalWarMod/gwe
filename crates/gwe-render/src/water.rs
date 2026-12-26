@@ -53,6 +53,81 @@ impl WaterMode {
     }
 }
 
+/// Effective state of the water shader mode (plan 68 §7 W1): separates the
+/// mode the user requested, the preparation phase (a `high` set being built
+/// or awaiting its frame-boundary swap) and the mode the render path really
+/// uses. `High` is effective only while a complete GPU set is installed;
+/// otherwise the working `Xray` configuration stays active and `error` holds
+/// the reason of the last failed preparation.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct WaterStatus {
+    /// Mode requested by CLI / cvars / console (`--water`, `r_water_mode`).
+    pub requested: WaterMode,
+    /// Mode actually used by the render path.
+    pub effective: WaterMode,
+    /// Mode being prepared for the next frame boundary (`None` = idle).
+    pub preparing: Option<WaterMode>,
+    /// Reason of the last failed preparation (cleared on success / `xray`).
+    pub error: Option<String>,
+}
+
+impl WaterStatus {
+    /// `true` while a preparation or rebuild is pending for the next frame
+    /// boundary.
+    pub fn is_preparing(&self) -> bool {
+        self.preparing.is_some()
+    }
+
+    /// `true` when the last preparation failed: the effective mode is the
+    /// working fallback (normally `xray`) and [`WaterStatus::error`] explains
+    /// why.
+    pub fn is_failed(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// One-line status for logs / the console (`requested high, effective
+    /// xray, preparing high, failed: ...`).
+    pub fn summary(&self) -> String {
+        let mut out = format!(
+            "requested {}, effective {}",
+            self.requested.as_str(),
+            self.effective.as_str()
+        );
+        if let Some(p) = self.preparing {
+            out.push_str(&format!(", preparing {}", p.as_str()));
+        }
+        if let Some(err) = &self.error {
+            out.push_str(&format!(", failed: {err}"));
+        }
+        out
+    }
+}
+
+thread_local! {
+    /// Mirror of the last [`WaterStatus`] published on this thread by the
+    /// renderer: the console / status host runs on the same thread and has no
+    /// direct handle on the `Renderer`.
+    static LAST_WATER_STATUS: std::cell::RefCell<Option<WaterStatus>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Publishes the water status of the calling thread for the console / status
+/// output (written by the renderer, read by the application console host).
+pub fn publish_water_status(status: WaterStatus) {
+    LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = Some(status));
+}
+
+/// Last water status published on this thread (`None` before a renderer
+/// reported one).
+pub fn last_water_status() -> Option<WaterStatus> {
+    LAST_WATER_STATUS.with(|cell| cell.borrow().clone())
+}
+
+/// Forgets the published water status of this thread (tests / shutdown).
+pub fn clear_water_status() {
+    LAST_WATER_STATUS.with(|cell| *cell.borrow_mut() = None);
+}
+
 /// Floats of the per-frame `WaterUniform` (8 `vec4` = 128 bytes ≤ 256 budget).
 pub const WATER_UNIFORM_FLOATS: usize = 32;
 /// Size in bytes of the per-frame `WaterUniform`.
@@ -335,6 +410,66 @@ mod tests {
         // Negative / NaN thickness is clamped to zero absorption.
         assert_eq!(water_transmittance(-5.0, 1.0), [1.0, 1.0, 1.0]);
         assert_eq!(water_depth_opacity(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn water_status_separates_requested_effective_preparing_and_failure() {
+        // Default: nothing requested, xray effective, nothing preparing.
+        let idle = WaterStatus::default();
+        assert_eq!(idle.requested, WaterMode::Xray);
+        assert_eq!(idle.effective, WaterMode::Xray);
+        assert!(!idle.is_preparing() && !idle.is_failed());
+        assert_eq!(idle.summary(), "requested xray, effective xray");
+        // Requested high while still xray (preparing).
+        let preparing = WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::Xray,
+            preparing: Some(WaterMode::High),
+            error: None,
+        };
+        assert!(preparing.is_preparing() && !preparing.is_failed());
+        assert_eq!(
+            preparing.summary(),
+            "requested high, effective xray, preparing high"
+        );
+        // Failed preparation: effective is the xray fallback, reason kept.
+        let failed = WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::Xray,
+            preparing: None,
+            error: Some("water-depth-copy-v1: injected".to_owned()),
+        };
+        assert!(failed.is_failed() && !failed.is_preparing());
+        assert_eq!(
+            failed.summary(),
+            "requested high, effective xray, failed: water-depth-copy-v1: injected"
+        );
+        // Successful high: effective matches the request.
+        let active = WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::High,
+            preparing: None,
+            error: None,
+        };
+        assert!(!active.is_preparing() && !active.is_failed());
+        assert_eq!(active.summary(), "requested high, effective high");
+    }
+
+    #[test]
+    fn published_water_status_is_readable_on_the_same_thread() {
+        // The console mirror is per-thread; tests run on their own threads.
+        clear_water_status();
+        assert_eq!(last_water_status(), None);
+        let status = WaterStatus {
+            requested: WaterMode::High,
+            effective: WaterMode::Xray,
+            preparing: None,
+            error: Some("injected".to_owned()),
+        };
+        publish_water_status(status.clone());
+        assert_eq!(last_water_status(), Some(status));
+        clear_water_status();
+        assert_eq!(last_water_status(), None);
     }
 }
 

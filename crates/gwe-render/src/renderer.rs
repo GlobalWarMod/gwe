@@ -65,7 +65,8 @@ use crate::weather_visual::{
     ENV_UNIFORM_BYTES,
 };
 use crate::water::{
-    water_wave_params, WaterMode, WATER_DEPTH_UNIFORM_BYTES, WATER_UNIFORM_FLOATS,
+    publish_water_status, water_wave_params, WaterMode, WaterStatus, WATER_DEPTH_UNIFORM_BYTES,
+    WATER_UNIFORM_FLOATS,
 };
 use crate::world::{
     MaterialBatch, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh, WorldStats,
@@ -1001,24 +1002,37 @@ impl GbTargetGpu {
     }
 }
 
-/// GPU side of the `high` ("GWE water v2") water branch: created lazily by
-/// [`Renderer::set_water_mode`] and dropped again when switching back to
-/// `xray`. Everything is allocated once (no per-frame allocation); the bind
-/// groups are rebuilt only when the mode / deferred flag / sky / normal map
-/// changes (`water_high_dirty`).
+/// Inputs a complete `high` water set is built for: the per-view target
+/// sizes, the scene depth source (`deferred` G-buffer depth vs. the persistent
+/// forward depth) and a counter bumped whenever the shared sky atlas /
+/// `water_normal` binding changes. A built set records its generation; a
+/// mismatch with the current one triggers a rebuild at the next frame
+/// boundary (plan 68 §7 W1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaterGeneration {
+    /// `(width, height)` of every view target the set has resources for.
+    sizes: Vec<(u32, u32)>,
+    /// `true` = deferred-lite scene depth (G-buffer depth), `false` = forward
+    /// persistent scene depth target.
+    deferred: bool,
+    /// Shared binding counter (`set_sky_textures` / `set_water_normal`).
+    bindings: u64,
+}
+
+/// GPU side of the `high` ("GWE water v2") water branch: one complete set of
+/// shaders / pipelines / per-view depth copies / forward depths / bind groups
+/// for one [`WaterGeneration`]. Built in a temporary object and installed at
+/// the frame boundary by [`Renderer::prepare_water_high`]; a failed build
+/// leaves the working configuration active. Replaced sets are retired until
+/// the frame boundary after next so in-flight GPU work never references freed
+/// objects.
 struct WaterHighGpu {
     /// Water surface pipeline (`fs_main` of `water_high_wgsl`): group 0 =
     /// world view + environment, 1 = level material, 2 = shadow group
     /// (unused, bound by the pass), 3 = `water_high_layout`.
     pipeline: Pipeline,
-    /// Group 3 layout of `pipeline`: uniform + sky atlas + sampler + normal
-    /// map + repeat sampler + linear depth copy (`R32Float`, unfilterable).
-    layout: BindGroupLayout,
     /// Full-screen linear-depth copy pipeline (`R32Float` output).
     depth_copy_pipeline: Pipeline,
-    /// Group 0 layout of `depth_copy_pipeline`: `DepthCopyUniform` + scene
-    /// depth (`texture_depth_2d`).
-    depth_copy_layout: BindGroupLayout,
     /// Per-view `DepthCopyUniform` (`view_proj` + `inv_view_proj`, 128 B).
     depth_copy_uniforms: Vec<Buffer>,
     /// Per-view group 0 of the depth-copy pass.
@@ -1028,9 +1042,11 @@ struct WaterHighGpu {
     /// Per-view linear depth copies (`R32Float`, scene view depth in metres).
     depth_copies: Vec<TextureResource>,
     /// Persistent forward-mode scene depth (`Depth32Float`, sampled by the
-    /// depth-copy pass); `None` in deferred mode (the G-buffer depth is used)
-    /// and while never needed.
+    /// depth-copy pass); `None` in deferred mode (the G-buffer depth is used).
     forward_depths: Vec<Option<TextureResource>>,
+    /// Generation this set was built for (view sizes, deferred flag, shared
+    /// binding counter).
+    generation: WaterGeneration,
 }
 impl WaterHighGpu {
     /// GPU bytes of the persistent water targets of all views.
@@ -1271,15 +1287,31 @@ pub struct Renderer {
     water_fallback: TextureResource,
     /// 1x1 neutral-normal (`128,128,255`) fallback of the `water_normal` slot.
     water_normal_fallback: TextureResource,
-    /// Water shader mode (`--water xray|high`; default `Xray` = Wave 20B
-    /// port, `High` = GWE water v2 allocated in `water_high`).
+    /// Water mode requested by CLI / cvars / console (`--water xray|high`,
+    /// `r_water_mode`). May differ from the effective mode while a `high`
+    /// set is being prepared or after a failed preparation.
+    water_mode_requested: WaterMode,
+    /// Effective water mode the render path actually uses (`High` only while
+    /// a complete [`WaterHighGpu`] set is installed; `Xray` otherwise).
     water_mode: WaterMode,
-    /// `high` water GPU state (`Some` only while `water_mode == High`).
+    /// Mode whose preparation is in progress (plan 68 §7 W1); `Some(High)`
+    /// only while a build / rebuild is pending for the frame boundary.
+    water_preparing: Option<WaterMode>,
+    /// `high` water GPU set (`Some` only while `water_mode == High`).
     water_high: Option<WaterHighGpu>,
-    /// `true` = the `high` bind groups / forward depth targets must be
-    /// rebuilt before the next frame (mode switch, deferred switch, sky or
-    /// normal map upload). Never set per frame.
-    water_high_dirty: bool,
+    /// Replaced `high` sets retired at an earlier boundary: kept alive until
+    /// the frame boundary after next so in-flight GPU work never references
+    /// freed objects (`(retired_at_frame_index, set)`).
+    water_high_retired: Vec<(u64, WaterHighGpu)>,
+    /// Reason of the last failed `high` preparation (`None` after success /
+    /// `xray`); the effective mode is the working fallback meanwhile.
+    water_high_error: Option<String>,
+    /// Generation of the failed preparation: a changed generation (size,
+    /// deferred switch, binding change) retries it at the next boundary.
+    water_high_failed_gen: Option<WaterGeneration>,
+    /// Counter bumped whenever the shared sky atlas / `water_normal` binding
+    /// of the water groups changes (`set_sky_textures`, `set_water_normal`).
+    water_bindings_gen: u64,
     /// Weather `water_intensity` (absorption scale of the `high` water).
     water_intensity: f32,
 
@@ -4039,9 +4071,14 @@ impl Renderer {
         water_normal_tex: None,
         water_fallback,
         water_normal_fallback,
+        water_mode_requested: WaterMode::Xray,
         water_mode: WaterMode::Xray,
+        water_preparing: None,
         water_high: None,
-        water_high_dirty: false,
+        water_high_retired: Vec::new(),
+        water_high_error: None,
+        water_high_failed_gen: None,
+        water_bindings_gen: 0,
         water_intensity: 1.0,
         rain_pipeline,
         rain_layout,
@@ -5652,9 +5689,62 @@ impl Renderer {
         self.water_enabled
     }
 
-    /// Water shader mode currently selected (`--water xray|high`).
+    /// Water shader mode the render path actually uses (`--water xray|high`) —
+    /// the effective mode, not the requested one (see [`Self::water_status`]).
     pub fn water_mode(&self) -> WaterMode {
         self.water_mode
+    }
+
+    /// Water mode requested by CLI / cvars / console (`--water`, `r_water_mode`).
+    pub fn water_mode_requested(&self) -> WaterMode {
+        self.water_mode_requested
+    }
+
+    /// Complete water mode status: requested, preparing and effective mode
+    /// plus the reason of the last failed preparation (plan 68 §7 W1). Also
+    /// publishes the snapshot to the console mirror of the calling thread.
+    pub fn water_status(&self) -> WaterStatus {
+        let status = self.water_status_snapshot();
+        publish_water_status(status.clone());
+        status
+    }
+
+    /// `true` when the frame boundary must (re)build the `high` set for the
+    /// requested mode: an effective `high` set is stale / missing, or `high`
+    /// is requested while not effective (pending first attempt, or a previous
+    /// failure whose view / deferred / binding generation changed since).
+    fn water_retry_pending(&self) -> bool {
+        if !self.water_mode_requested.is_high() {
+            return false;
+        }
+        if self.water_mode.is_high() {
+            return self.water_high_needs_rebuild();
+        }
+        match (&self.water_high_error, &self.water_high_failed_gen) {
+            (None, _) => true,
+            (Some(_), Some(failed)) => !self.water_generation_matches(failed),
+            (Some(_), None) => true,
+        }
+    }
+
+    /// Snapshot of the water status without publishing it.
+    fn water_status_snapshot(&self) -> WaterStatus {
+        let preparing = if self.water_preparing.is_some() || self.water_retry_pending() {
+            Some(WaterMode::High)
+        } else {
+            None
+        };
+        WaterStatus {
+            requested: self.water_mode_requested,
+            effective: self.water_mode,
+            preparing,
+            error: self.water_high_error.clone(),
+        }
+    }
+
+    /// Publishes the current water status to the console mirror.
+    fn publish_status(&self) {
+        publish_water_status(self.water_status_snapshot());
     }
 
     /// `true` while the `high` water branch actually runs: water enabled,
@@ -5684,26 +5774,139 @@ impl Renderer {
         self.water_high.as_ref().map(|w| w.bytes()).unwrap_or(0)
     }
 
-    /// Selects the water shader (`--water xray|high`).
-    ///
-    /// `Xray` (default) keeps the Wave 20B X-Ray port untouched. `High`
-    /// allocates the GWE water v2 shader pipelines, the per-view `R32Float`
-    /// linear scene-depth copies and (forward mode) the persistent scene
-    /// depth targets once; switching back to `Xray` drops them and restores
-    /// the old path pixel for pixel.
-    pub fn set_water_mode(&mut self, mode: WaterMode) -> Result<(), RhiError> {
-        if mode == self.water_mode {
-            return Ok(());
+    /// Water generation the `high` set must match right now: per-view target
+    /// sizes, deferred flag and the shared binding counter.
+    fn water_generation(&self) -> WaterGeneration {
+        WaterGeneration {
+            sizes: self
+                .view_targets
+                .iter()
+                .map(|t| (t.width.max(1), t.height.max(1)))
+                .collect(),
+            deferred: self.deferred,
+            bindings: self.water_bindings_gen,
         }
-        if !mode.is_high() {
-            self.water_mode = WaterMode::Xray;
-            self.water_high = None;
-            self.water_high_dirty = false;
+    }
+
+    /// `true` when `generation` matches the current view sizes / deferred flag
+    /// / binding counter (allocation-free).
+    fn water_generation_matches(&self, generation: &WaterGeneration) -> bool {
+        generation.deferred == self.deferred
+            && generation.bindings == self.water_bindings_gen
+            && generation.sizes.len() == self.view_targets.len()
+            && generation
+                .sizes
+                .iter()
+                .zip(self.view_targets.iter())
+                .all(|(&(w, h), t)| (w, h) == (t.width.max(1), t.height.max(1)))
+    }
+
+    /// `true` while the effective `high` set is missing or built for a stale
+    /// generation (view resized, deferred toggled, sky / normal re-bound).
+    /// Allocation-free: compared per frame at the frame boundary.
+    fn water_high_needs_rebuild(&self) -> bool {
+        if !self.water_mode.is_high() {
+            return false;
+        }
+        match self.water_high.as_ref() {
+            Some(wh) => !self.water_generation_matches(&wh.generation),
+            None => true,
+        }
+    }
+
+    /// GPU bytes of the persistent targets a `high` set of `generation` needs
+    /// (linear depth copies + forward-mode scene depth targets).
+    fn water_high_need_bytes(generation: &WaterGeneration) -> u64 {
+        let mut total = 0u64;
+        for &(w, h) in &generation.sizes {
+            let px = w.max(1) as u64 * h.max(1) as u64;
+            total += px * 4;
+            if !generation.deferred {
+                total += px * 4;
+            }
+        }
+        total
+    }
+
+    /// `true` when the device reports a memory budget that can hold the
+    /// already allocated bytes plus `need` more (`true` without a budget).
+    fn water_budget_allows(&self, need: u64) -> bool {
+        match self.device.allocator_report() {
+            Some(report) => match report.budget_bytes {
+                Some(budget) => report.allocated_bytes.saturating_add(need) <= budget,
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    /// Drops the effective `high` set for real and returns to the cheap `xray`
+    /// configuration (memory-pressure path before rebuilding `high`).
+    fn drop_water_high_now(&mut self) {
+        let had = self.water_high.take().is_some();
+        self.water_mode = WaterMode::Xray;
+        self.water_preparing = None;
+        if had {
             self.rebuild_gpu_slots();
-            log::info!("renderer: water mode xray (Wave 20B water_soft port)");
-            return Ok(());
         }
-        let _z = gwe_profiler::zone!("render/set_water_mode");
+        self.publish_status();
+    }
+
+    /// Records a failed `high` preparation: restores the working `xray`
+    /// configuration (the old set is retired, never half-installed) and keeps
+    /// the reason (plan 68 §7 W1).
+    fn water_high_fail(&mut self, generation: &WaterGeneration, reason: String) {
+        self.water_preparing = None;
+        if let Some(old) = self.water_high.take() {
+            self.water_high_retired.push((self.frame_index, old));
+        }
+        let was_high = self.water_mode.is_high();
+        self.water_mode = WaterMode::Xray;
+        self.water_high_error = Some(reason.clone());
+        self.water_high_failed_gen = Some(generation.clone());
+        if was_high {
+            self.rebuild_gpu_slots();
+        }
+        log::warn!("renderer: water mode high failed, keeping xray: {reason}");
+        self.publish_status();
+    }
+
+    /// Installs a completely built `high` set at the frame boundary and
+    /// retires the replaced one (released only after a later frame boundary).
+    fn install_water_high(&mut self, set: WaterHighGpu) {
+        let bytes = set.bytes();
+        let views = set.generation.sizes.len();
+        if let Some(old) = self.water_high.replace(set) {
+            self.water_high_retired.push((self.frame_index, old));
+        }
+        self.water_mode = WaterMode::High;
+        self.water_preparing = None;
+        self.water_high_error = None;
+        self.water_high_failed_gen = None;
+        self.rebuild_gpu_slots();
+        log::info!(
+            "renderer: water mode high (GWE water v2: {} views, {:.2} MB depth targets)",
+            views,
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+        self.publish_status();
+    }
+
+    /// Releases `high` sets retired at an earlier frame boundary: a replaced
+    /// set is kept through the frame that replaced it and the next submitted
+    /// frame (two boundaries), never freed while in-flight GPU work may use it.
+    fn release_retired_water_high(&mut self) {
+        let now = self.frame_index;
+        self.water_high_retired
+            .retain(|(retired_at, _)| *retired_at + 2 > now);
+    }
+
+    /// Builds the complete `high` water set for `generation` in a temporary
+    /// object: shaders, pipelines, per-view linear depth copies / uniforms /
+    /// forward depth targets and both bind group families. Nothing is
+    /// installed here; an error drops the temporary objects and leaves `self`
+    /// untouched.
+    fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
         let device = self.device.clone();
         let scene_color_format = if self.hdr {
             Format::Rgba16Float
@@ -5853,117 +6056,14 @@ impl Renderer {
             },
             depth: None,
         })?;
-        // --- per-view resources --------------------------------------------
-        let views = self.view_targets.len();
+        // --- per-view resources + bind groups for this generation ----------
+        let views = generation.sizes.len();
         let mut depth_copies = Vec::with_capacity(views);
         let mut depth_copy_uniforms = Vec::with_capacity(views);
+        let mut depth_copy_bind_groups = Vec::with_capacity(views);
+        let mut water_bind_groups = Vec::with_capacity(views);
         let mut forward_depths = Vec::with_capacity(views);
-        let mut total_bytes = 0u64;
         let usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
-        for (vi, target) in self.view_targets.iter().enumerate() {
-            let (w, h) = (target.width.max(1), target.height.max(1));
-            let copy = device.create_texture(&TextureDesc::new(
-                &format!("water-depth-copy-v{vi}"),
-                w,
-                h,
-                Format::R32Float,
-                usage,
-            ))?;
-            total_bytes += w as u64 * h as u64 * 4;
-            depth_copies.push(copy);
-            let uniform = device.create_buffer(&BufferDesc::new(
-                &format!("water-depth-uniform-v{vi}"),
-                WATER_DEPTH_UNIFORM_BYTES,
-                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
-            ))?;
-            device.write_buffer(&uniform, 0, &[0u8; WATER_DEPTH_UNIFORM_BYTES as usize]);
-            depth_copy_uniforms.push(uniform);
-            // Forward mode needs a persistent, sampleable scene depth target:
-            // the transient Scene depth is render-attachment only.
-            let forward = if self.deferred {
-                None
-            } else {
-                let depth = device.create_texture(&TextureDesc::new(
-                    &format!("water-forward-depth-v{vi}"),
-                    w,
-                    h,
-                    DEPTH_FORMAT,
-                    usage,
-                ))?;
-                total_bytes += w as u64 * h as u64 * 4;
-                Some(depth)
-            };
-            forward_depths.push(forward);
-        }
-        self.water_mode = WaterMode::High;
-        self.water_high = Some(WaterHighGpu {
-            pipeline,
-            layout,
-            depth_copy_pipeline,
-            depth_copy_layout,
-            depth_copy_uniforms,
-            depth_copy_bind_groups: Vec::new(),
-            water_bind_groups: Vec::new(),
-            depth_copies,
-            forward_depths,
-        });
-        self.water_high_dirty = true;
-        self.rebuild_gpu_slots();
-        log::info!(
-            "renderer: water mode high (GWE water v2: {} views, {:.2} MB depth targets)",
-            views,
-            total_bytes as f64 / (1024.0 * 1024.0)
-        );
-        Ok(())
-    }
-
-    /// Lazily (re)builds the `high` water bind groups when mode inputs
-    /// changed (mode switch, deferred switch, sky / normal map upload) and
-    /// allocates the forward depth targets the first time they are needed.
-    /// Called once per frame before the views are encoded; a no-op otherwise
-    /// (no per-frame allocation).
-    fn ensure_water_high_ready(&mut self) -> Result<(), RhiError> {
-        if !self.water_high_active() || !self.water_high_dirty {
-            return Ok(());
-        }
-        let device = self.device.clone();
-        let sizes: Vec<(u32, u32)> = self
-            .view_targets
-            .iter()
-            .map(|t| (t.width.max(1), t.height.max(1)))
-            .collect();
-        if !self.deferred {
-            if let Some(wh) = self.water_high.as_mut() {
-                for (vi, (w, h)) in sizes.iter().enumerate() {
-                    if wh.forward_depths.get(vi).is_some_and(|d| d.is_some()) {
-                        continue;
-                    }
-                    if vi >= wh.forward_depths.len() {
-                        wh.forward_depths.resize(vi + 1, None);
-                    }
-                    let depth = device.create_texture(&TextureDesc::new(
-                        &format!("water-forward-depth-v{vi}"),
-                        *w,
-                        *h,
-                        DEPTH_FORMAT,
-                        TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING,
-                    ))?;
-                    wh.forward_depths[vi] = Some(depth);
-                }
-            }
-        }
-        // Views of the scene depth the copy pass samples.
-        let scene_depths: Vec<Option<TextureResource>> = if self.deferred {
-            self.gbuffer
-                .iter()
-                .map(|g| Some(g.depth.clone()))
-                .collect()
-        } else {
-            self.water_high
-                .as_ref()
-                .map(|wh| wh.forward_depths.iter().map(|d| d.clone()).collect())
-                .unwrap_or_default()
-        };
         let sky_tex = self
             .sky_gpu
             .sky_texture
@@ -5973,50 +6073,78 @@ impl Renderer {
             .water_normal_tex
             .clone()
             .unwrap_or_else(|| self.water_normal_fallback.clone());
-        let Some(wh) = self.water_high.as_mut() else {
-            return Ok(());
-        };
-        let mut depth_bgs = Vec::with_capacity(sizes.len());
-        let mut water_bgs = Vec::with_capacity(sizes.len());
-        for vi in 0..sizes.len() {
-            let depth_view = match scene_depths.get(vi).and_then(|v| v.as_ref()) {
-                Some(v) => v.clone(),
-                None => {
-                    return Err(RhiError::Backend(format!(
-                        "water high: scene depth view of view {vi} is missing"
-                    )))
-                }
+        for (vi, &(w, h)) in generation.sizes.iter().enumerate() {
+            let w = w.max(1);
+            let h = h.max(1);
+            let copy = device.create_texture(&TextureDesc::new(
+                &format!("water-depth-copy-v{vi}"),
+                w,
+                h,
+                Format::R32Float,
+                usage,
+            ))?;
+            let uniform = device.create_buffer(&BufferDesc::new(
+                &format!("water-depth-uniform-v{vi}"),
+                WATER_DEPTH_UNIFORM_BYTES,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&uniform, 0, &[0u8; WATER_DEPTH_UNIFORM_BYTES as usize]);
+            // Forward mode needs a persistent, sampleable scene depth target:
+            // the transient Scene depth is render-attachment only.
+            let forward = if generation.deferred {
+                None
+            } else {
+                let depth = device.create_texture(&TextureDesc::new(
+                    &format!("water-forward-depth-v{vi}"),
+                    w,
+                    h,
+                    DEPTH_FORMAT,
+                    usage,
+                ))?;
+                Some(depth)
             };
-            let uniform = match wh.depth_copy_uniforms.get(vi) {
-                Some(u) => u.clone(),
-                None => return Err(RhiError::Backend(format!("water high: no depth uniform for view {vi}"))),
+            // Scene depth the copy pass samples: the G-buffer depth in
+            // deferred mode, the fresh forward depth target otherwise.
+            let scene_depth = if generation.deferred {
+                match self.gbuffer.get(vi) {
+                    Some(gb) => gb.depth.clone(),
+                    None => {
+                        return Err(RhiError::Backend(format!(
+                            "water high: scene depth view of view {vi} is missing"
+                        )))
+                    }
+                }
+            } else {
+                match forward.as_ref() {
+                    Some(depth) => depth.clone(),
+                    None => {
+                        return Err(RhiError::Backend(format!(
+                            "water high: forward depth target of view {vi} is missing"
+                        )))
+                    }
+                }
             };
             let depth_bg = device.create_bind_group(&BindGroupDesc {
                 label: format!("water-depth-bg-{vi}"),
-                layout: wh.depth_copy_layout.clone(),
+                layout: depth_copy_layout.clone(),
                 entries: vec![
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::UniformBuffer {
-                            buffer: uniform,
+                            buffer: uniform.clone(),
                             offset: 0,
                             size: WATER_DEPTH_UNIFORM_BYTES,
                         },
                     },
                     BindGroupEntry {
                         binding: 1,
-                        resource: BindingResource::Texture(depth_view),
+                        resource: BindingResource::Texture(scene_depth),
                     },
                 ],
             })?;
-            depth_bgs.push(depth_bg);
-            let copy = match wh.depth_copies.get(vi) {
-                Some(t) => t.clone(),
-                None => return Err(RhiError::Backend(format!("water high: no depth copy for view {vi}"))),
-            };
             let water_bg = device.create_bind_group(&BindGroupDesc {
                 label: format!("water-high-bg-{vi}"),
-                layout: wh.layout.clone(),
+                layout: layout.clone(),
                 entries: vec![
                     BindGroupEntry {
                         binding: 0,
@@ -6044,16 +6172,129 @@ impl Renderer {
                     },
                     BindGroupEntry {
                         binding: 5,
-                        resource: BindingResource::Texture(copy),
+                        resource: BindingResource::Texture(copy.clone()),
                     },
                 ],
             })?;
-            water_bgs.push(water_bg);
+            depth_copies.push(copy);
+            depth_copy_uniforms.push(uniform);
+            depth_copy_bind_groups.push(depth_bg);
+            water_bind_groups.push(water_bg);
+            forward_depths.push(forward);
         }
-        wh.depth_copy_bind_groups = depth_bgs;
-        wh.water_bind_groups = water_bgs;
-        self.water_high_dirty = false;
+        Ok(WaterHighGpu {
+            pipeline,
+            depth_copy_pipeline,
+            depth_copy_uniforms,
+            depth_copy_bind_groups,
+            water_bind_groups,
+            depth_copies,
+            forward_depths,
+            generation: generation.clone(),
+        })
+    }
+
+    /// Attempts to build and install the `high` set for the current
+    /// generation. On a recoverable failure the effective mode stays / falls
+    /// back to `xray` with the reason recorded; a half-built set is never
+    /// installed and the previous working set is retired, not mutated.
+    fn prepare_water_high(&mut self) -> Result<(), RhiError> {
+        let _z = gwe_profiler::zone!("render/set_water_mode");
+        self.water_preparing = Some(WaterMode::High);
+        self.publish_status();
+        for attempt in 0..2 {
+            let generation = self.water_generation();
+            let need = Self::water_high_need_bytes(&generation);
+            // Weak GPU: the old `high` set and the new one may not fit
+            // together. Switch to the cheap `xray` configuration first (drop
+            // the old set for real), then try to build `high` alone.
+            if self.water_high.is_some() && !self.water_budget_allows(need) {
+                log::info!(
+                    "renderer: water high: memory budget is tight for two sets, dropping high before rebuild"
+                );
+                self.drop_water_high_now();
+            }
+            let built = match self.build_water_high(&generation) {
+                Ok(set) => set,
+                Err(e) => {
+                    self.water_high_fail(&generation, e.to_string());
+                    return Err(e);
+                }
+            };
+            // The generation must still be current at the commit: a size /
+            // deferred / binding change while the temporary set was assembled
+            // discards it and rebuilds for the new generation.
+            if !self.water_generation_matches(&generation) {
+                drop(built);
+                if attempt == 0 {
+                    continue;
+                }
+                // Still changing every attempt: stay in the preparing state
+                // and retry at the next frame boundary instead of committing
+                // a stale set.
+                self.water_preparing = Some(WaterMode::High);
+                self.publish_status();
+                return Ok(());
+            }
+            self.install_water_high(built);
+            return Ok(());
+        }
         Ok(())
+    }
+
+    /// Frame-boundary step (plan 68 §7 W1): releases retired sets, then
+    /// commits / rebuilds / retries the `high` water set for the current
+    /// generation. A recoverable build failure falls back to the working
+    /// `xray` configuration with the reason recorded — the frame still
+    /// renders.
+    fn water_frame_boundary(&mut self) {
+        self.release_retired_water_high();
+        if self.water_retry_pending() {
+            let _ = self.prepare_water_high();
+        }
+    }
+
+    /// Selects the water shader (`--water xray|high`).
+    ///
+    /// `Xray` (default) keeps the Wave 20B X-Ray port untouched. `High`
+    /// builds the complete GWE water v2 set (shaders, pipelines, per-view
+    /// `R32Float` linear scene-depth copies, forward-mode scene depth targets
+    /// and every bind group) in a temporary object and installs it at the
+    /// frame boundary; switching back to `Xray` retires the set and restores
+    /// the old path pixel for pixel. A failed preparation leaves the working
+    /// `xray` configuration effective, records the reason
+    /// ([`Renderer::water_status`]) and is retried by the next call with the
+    /// same request or when the view generation changes.
+    pub fn set_water_mode(&mut self, mode: WaterMode) -> Result<(), RhiError> {
+        self.water_mode_requested = mode;
+        if !mode.is_high() {
+            let was_high = self.water_mode.is_high() || self.water_high.is_some();
+            self.water_preparing = None;
+            self.water_high_error = None;
+            self.water_high_failed_gen = None;
+            if let Some(old) = self.water_high.take() {
+                self.water_high_retired.push((self.frame_index, old));
+            }
+            self.water_mode = WaterMode::Xray;
+            if was_high {
+                self.rebuild_gpu_slots();
+                log::info!("renderer: water mode xray (Wave 20B water_soft port)");
+            }
+            self.publish_status();
+            return Ok(());
+        }
+        // `high` already effective and current: idempotent no-op. A repeated
+        // request after a failure (or for a stale generation) retries below.
+        if self.water_mode.is_high()
+            && self.water_high.is_some()
+            && self.water_high_error.is_none()
+            && !self.water_high_needs_rebuild()
+        {
+            self.water_preparing = None;
+            self.publish_status();
+            return Ok(());
+        }
+        self.prepare_water_high()
     }
 
     /// Sets the `water_normal` map of the water shader (`None` = flat).
@@ -6089,9 +6330,11 @@ impl Renderer {
             &sky_tex,
             &normal_tex,
         )?;
-        // The `high` water group shares the sky atlas / normal map: rebuild
-        // it lazily before the next frame when the `high` mode is active.
-        self.water_high_dirty = true;
+        // The `high` water group shares the sky atlas / normal map: bump the
+        // binding generation so a complete set is rebuilt (temporary object,
+        // frame-boundary swap) before the next frame.
+        self.water_bindings_gen = self.water_bindings_gen.wrapping_add(1);
+        self.publish_status();
         Ok(())
     }
 
@@ -6774,9 +7017,10 @@ impl Renderer {
             self.gbuffer_pipelines = None;
             self.gbuffer.clear();
             // `high` water: the depth copy pass must sample the (transient)
-            // forward scene depth again instead of the G-buffer depth.
-            self.water_high_dirty = true;
+            // forward scene depth again instead of the G-buffer depth; the
+            // generation change triggers the frame-boundary rebuild.
             self.rebuild_gpu_slots();
+            self.publish_status();
             log::info!("renderer: deferred-lite disabled (forward scene pass)");
             return Ok(());
         }
@@ -7161,9 +7405,10 @@ impl Renderer {
             lighting,
         });
         self.gbuffer = gbuffer;
-        self.water_high_dirty = true;
+        // `high` water: the generation (deferred flag / G-buffer depth source)
+        // changed; the frame-boundary step rebuilds the complete set.
         self.rebuild_gpu_slots();
-        self.rebuild_gpu_slots();
+        self.publish_status();
         log::info!(
             "renderer: deferred-lite enabled ({} views, G-buffer {:.2} MB: G0 Rgba8UnormSrgb + G1/G2 Rgba16Float + Depth32Float)",
             view_count,
@@ -7742,9 +7987,11 @@ impl Renderer {
         self.prepare_bullet_fx();
         self.prepare_laser_dot();
         self.prepare_cutaway();
-        // `high` water: rebuild its bind groups (mode / deferred / sky
-        // changes) before any view is encoded; no-op on steady frames.
-        self.ensure_water_high_ready()?;
+        // `high` water: frame-boundary commit / rebuild / retry of the
+        // complete set for the current view / deferred / binding generation;
+        // a recoverable failure falls back to `xray` with the reason recorded
+        // instead of failing the frame.
+        self.water_frame_boundary();
         // Reused active-view scratch: `take` leaves an empty Vec in the field
         // so `self` can be borrowed immutably by `encode_view` below; the
         // buffer is put back (with its capacity) before this function returns.
@@ -15005,5 +15252,513 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Delegating RHI device for the plan 68 §7 W1 failure-injection tests:
+    /// forwards everything to a real device, fails one `create_texture` /
+    /// `create_bind_group` whose label contains the armed substring (one
+    /// shot) and can report a synthetic allocator budget.
+    struct FaultDevice {
+        inner: Arc<dyn Device>,
+        fail_texture: std::sync::Mutex<Option<String>>,
+        fail_bind_group: std::sync::Mutex<Option<String>>,
+        texture_calls: std::sync::atomic::AtomicUsize,
+        bind_group_calls: std::sync::atomic::AtomicUsize,
+        report: std::sync::Mutex<Option<gwe_rhi::MemoryReport>>,
+    }
+
+    impl FaultDevice {
+        fn new(inner: Arc<dyn Device>) -> Self {
+            Self {
+                inner,
+                fail_texture: std::sync::Mutex::new(None),
+                fail_bind_group: std::sync::Mutex::new(None),
+                texture_calls: std::sync::atomic::AtomicUsize::new(0),
+                bind_group_calls: std::sync::atomic::AtomicUsize::new(0),
+                report: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn arm_texture_failure(&self, label_part: &str) {
+            *self.fail_texture.lock().unwrap() = Some(label_part.to_owned());
+        }
+
+        fn arm_bind_group_failure(&self, label_part: &str) {
+            *self.fail_bind_group.lock().unwrap() = Some(label_part.to_owned());
+        }
+
+        fn set_report(&self, report: Option<gwe_rhi::MemoryReport>) {
+            *self.report.lock().unwrap() = report;
+        }
+
+        fn texture_calls(&self) -> usize {
+            self.texture_calls.load(Ordering::SeqCst)
+        }
+
+        fn bind_group_calls(&self) -> usize {
+            self.bind_group_calls.load(Ordering::SeqCst)
+        }
+
+        fn take_fault(slot: &std::sync::Mutex<Option<String>>, label: &str) -> bool {
+            let mut guard = slot.lock().unwrap();
+            match guard.as_ref() {
+                Some(part) if label.contains(part.as_str()) => {
+                    *guard = None;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    impl Device for FaultDevice {
+        fn adapter_info(&self) -> gwe_rhi::AdapterInfo {
+            self.inner.adapter_info()
+        }
+
+        fn capabilities(&self) -> gwe_rhi::Capabilities {
+            self.inner.capabilities()
+        }
+
+        fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, RhiError> {
+            self.inner.create_buffer(desc)
+        }
+
+        fn write_buffer(&self, buffer: &Buffer, offset: u64, data: &[u8]) {
+            self.inner.write_buffer(buffer, offset, data)
+        }
+
+        fn create_texture(&self, desc: &TextureDesc) -> Result<TextureResource, RhiError> {
+            self.texture_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_fault(&self.fail_texture, &desc.label) {
+                return Err(RhiError::Backend(format!(
+                    "injected texture failure: {}",
+                    desc.label
+                )));
+            }
+            self.inner.create_texture(desc)
+        }
+
+        fn create_texture_with_data(
+            &self,
+            desc: &TextureDesc,
+            data: &[u8],
+        ) -> Result<TextureResource, RhiError> {
+            self.texture_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_fault(&self.fail_texture, &desc.label) {
+                return Err(RhiError::Backend(format!(
+                    "injected texture failure: {}",
+                    desc.label
+                )));
+            }
+            self.inner.create_texture_with_data(desc, data)
+        }
+
+        fn create_texture_with_mips(
+            &self,
+            desc: &TextureDesc,
+            mips: &[TextureMipData<'_>],
+        ) -> Result<TextureResource, RhiError> {
+            self.texture_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_fault(&self.fail_texture, &desc.label) {
+                return Err(RhiError::Backend(format!(
+                    "injected texture failure: {}",
+                    desc.label
+                )));
+            }
+            self.inner.create_texture_with_mips(desc, mips)
+        }
+
+        fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError> {
+            self.inner.create_sampler(desc)
+        }
+
+        fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader, RhiError> {
+            self.inner.create_shader(desc)
+        }
+
+        fn create_bind_group_layout(
+            &self,
+            desc: &BindGroupLayoutDesc,
+        ) -> Result<BindGroupLayout, RhiError> {
+            self.inner.create_bind_group_layout(desc)
+        }
+
+        fn create_bind_group(&self, desc: &BindGroupDesc) -> Result<BindGroup, RhiError> {
+            self.bind_group_calls.fetch_add(1, Ordering::SeqCst);
+            if Self::take_fault(&self.fail_bind_group, &desc.label) {
+                return Err(RhiError::Backend(format!(
+                    "injected bind group failure: {}",
+                    desc.label
+                )));
+            }
+            self.inner.create_bind_group(desc)
+        }
+
+        fn create_pipeline(&self, desc: &PipelineDesc) -> Result<Pipeline, RhiError> {
+            self.inner.create_pipeline(desc)
+        }
+
+        fn begin_encoder(&self, label: &str) -> Result<Box<dyn CommandEncoder>, RhiError> {
+            self.inner.begin_encoder(label)
+        }
+
+        fn submit(&self, commands: Vec<gwe_rhi::FinishedCommands>) -> Result<(), RhiError> {
+            self.inner.submit(commands)
+        }
+
+        fn poll(&self, wait: bool) {
+            self.inner.poll(wait)
+        }
+
+        fn allocator_report(&self) -> Option<gwe_rhi::MemoryReport> {
+            if let Some(report) = self.report.lock().unwrap().as_ref() {
+                return Some(*report);
+            }
+            self.inner.allocator_report()
+        }
+
+        fn read_texture(&self, texture: &gwe_rhi::Texture) -> Result<gwe_rhi::TextureData, RhiError> {
+            self.inner.read_texture(texture)
+        }
+
+        fn configure_surface(
+            &self,
+            surface: &gwe_rhi::Surface,
+            width: u32,
+            height: u32,
+            vsync: bool,
+        ) -> Result<Format, RhiError> {
+            self.inner.configure_surface(surface, width, height, vsync)
+        }
+
+        fn acquire_frame(&self, surface: &gwe_rhi::Surface) -> Result<SurfaceFrame, RhiError> {
+            self.inner.acquire_frame(surface)
+        }
+
+        fn present(&self, frame: SurfaceFrame) -> Result<(), RhiError> {
+            self.inner.present(frame)
+        }
+
+        fn set_pipeline_cache(&self, blob: Option<&[u8]>) -> bool {
+            self.inner.set_pipeline_cache(blob)
+        }
+
+        fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+            self.inner.pipeline_cache_data()
+        }
+    }
+
+    fn fault_test_renderer() -> Option<(Arc<FaultDevice>, Arc<dyn Device>, Renderer)> {
+        let device = test_device()?;
+        let fault = Arc::new(FaultDevice::new(device));
+        let handle: Arc<dyn Device> = fault.clone();
+        let renderer = Renderer::new(
+            handle.clone(),
+            RendererConfig {
+                width: 128,
+                height: 72,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .ok()?;
+        Some((fault, handle, renderer))
+    }
+
+    /// Plan 68 §7 W1: a texture creation failure for the second view keeps
+    /// the working `xray` configuration effective (no half-built `high` set),
+    /// the frame still renders, the status carries the reason and repeating
+    /// the same command retries and succeeds.
+    #[test]
+    fn w1_high_texture_failure_keeps_xray_and_repeat_retries() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_water(true);
+        let xray = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_mode(), WaterMode::Xray);
+        // Fail the depth-copy texture of the second view (v1).
+        fault.arm_texture_failure("water-depth-copy-v1");
+        let err = r
+            .set_water_mode(WaterMode::High)
+            .expect_err("injected texture failure must surface");
+        assert!(
+            err.to_string().contains("water-depth-copy-v1"),
+            "unexpected error: {err}"
+        );
+        let st = r.water_status();
+        assert_eq!(st.requested, WaterMode::High, "request is recorded");
+        assert_eq!(st.effective, WaterMode::Xray, "xray stays effective");
+        assert!(st.is_failed(), "failure reason recorded");
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("water-depth-copy-v1")),
+            "reason: {:?}",
+            st.error
+        );
+        assert!(!r.water_high_active(), "no half-built high set is active");
+        assert_eq!(r.water_high_bytes(), 0);
+        // Frames keep rendering through the working xray path, pixel-identical.
+        let after_fail = render_bytes(&mut r, &device, 2);
+        assert_eq!(after_fail, xray, "fallback renders the xray water path");
+        // The same command again retries the preparation and succeeds.
+        let textures_before = fault.texture_calls();
+        r.set_water_mode(WaterMode::High)
+            .expect("repeat after failure retries");
+        assert!(
+            fault.texture_calls() > textures_before,
+            "retry must rebuild the resources"
+        );
+        let st = r.water_status();
+        assert_eq!(st.requested, WaterMode::High);
+        assert_eq!(st.effective, WaterMode::High);
+        assert!(!st.is_failed(), "reason cleared on success");
+        assert!(r.water_high_active());
+        assert!(r.water_high_bytes() > 0);
+        // An idempotent repeat allocates nothing and changes nothing.
+        let tex = fault.texture_calls();
+        let bg = fault.bind_group_calls();
+        r.set_water_mode(WaterMode::High).expect("idempotent high");
+        assert_eq!(fault.texture_calls(), tex, "no texture recreated");
+        assert_eq!(fault.bind_group_calls(), bg, "no bind group recreated");
+        let high = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&xray, &high) > 100, "high water draws");
+        // Back to xray: effective xray, no high resources.
+        r.set_water_mode(WaterMode::Xray).expect("xray");
+        let st = r.water_status();
+        assert_eq!(st.effective, WaterMode::Xray);
+        assert!(!st.is_failed());
+        assert!(!r.water_high_active() && r.water_high_bytes() == 0);
+        assert_eq!(render_bytes(&mut r, &device, 2), xray);
+    }
+
+    /// Plan 68 §7 W1: a bind-group creation failure for the second view
+    /// leaves no partial set active and never fails the frame.
+    #[test]
+    fn w1_high_bind_group_failure_keeps_xray_and_repeat_retries() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_water(true);
+        let xray = render_bytes(&mut r, &device, 2);
+        fault.arm_bind_group_failure("water-high-bg-1");
+        let err = r
+            .set_water_mode(WaterMode::High)
+            .expect_err("injected bind group failure must surface");
+        assert!(
+            err.to_string().contains("water-high-bg-1"),
+            "unexpected error: {err}"
+        );
+        let st = r.water_status();
+        assert_eq!(st.requested, WaterMode::High);
+        assert_eq!(st.effective, WaterMode::Xray);
+        assert!(st.is_failed());
+        assert!(!r.water_high_active() && r.water_high_bytes() == 0);
+        // The frame after the failed preparation still renders in xray.
+        let frame = r.frame(None);
+        assert!(frame.is_ok(), "recoverable failure must not fail the frame: {:?}", frame.err());
+        assert_eq!(render_bytes(&mut r, &device, 2), xray);
+        // Repeat retries: high becomes effective.
+        r.set_water_mode(WaterMode::High)
+            .expect("repeat after bind group failure retries");
+        assert_eq!(r.water_mode(), WaterMode::High);
+        assert!(r.water_high_active());
+        assert!(r.water_status().error.is_none());
+        let high = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&xray, &high) > 100);
+    }
+
+    /// Plan 68 §7 W1: deferred <-> forward switches rebuild the complete set
+    /// at the frame boundary; a failed forward-depth allocation falls back to
+    /// xray with the reason instead of failing the frame, and repeating the
+    /// command restores high.
+    #[test]
+    fn w1_high_deferred_switch_rebuilds_and_failure_falls_back() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).expect("high forward");
+        let high_fwd = render_bytes(&mut r, &device, 2);
+        assert!(r.water_high_active());
+        let fwd_bytes = r.water_high_bytes();
+        // Deferred switch: the installed forward set is stale until the next
+        // frame boundary (preparing), the old set stays effective until then.
+        r.set_deferred(true).expect("deferred on");
+        let st = r.water_status();
+        assert_eq!(st.effective, WaterMode::High, "old set stays until boundary");
+        assert_eq!(st.preparing, Some(WaterMode::High), "rebuild pending");
+        assert!(st.is_preparing());
+        let high_def = render_bytes(&mut r, &device, 2);
+        assert_eq!(r.water_mode(), WaterMode::High);
+        assert!(r.water_high_active());
+        let def_bytes = r.water_high_bytes();
+        assert!(
+            def_bytes < fwd_bytes,
+            "deferred set has no forward depth targets: {def_bytes} vs {fwd_bytes}"
+        );
+        assert!(r.water_status().preparing.is_none(), "rebuild done");
+        assert!(
+            changed_pixels(&high_fwd, &high_def) > 0,
+            "deferred and forward high water differ"
+        );
+        // Forward switch with an injected forward-depth failure for view 1.
+        fault.arm_texture_failure("water-forward-depth-v1");
+        r.set_deferred(false).expect("forward again");
+        let st = r.water_status();
+        assert_eq!(st.effective, WaterMode::High, "old set stays until boundary");
+        assert_eq!(st.preparing, Some(WaterMode::High));
+        let frame = r.frame(None);
+        assert!(
+            frame.is_ok(),
+            "recoverable forward depth failure must not fail the frame: {:?}",
+            frame.err()
+        );
+        let st = r.water_status();
+        assert_eq!(st.requested, WaterMode::High);
+        assert_eq!(st.effective, WaterMode::Xray, "fell back to xray");
+        assert!(st.is_failed());
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("water-forward-depth-v1")),
+            "reason: {:?}",
+            st.error
+        );
+        assert!(!r.water_high_active() && r.water_high_bytes() == 0);
+        assert!(!r.water_status().is_preparing() || r.water_status().is_failed());
+        let xray = render_bytes(&mut r, &device, 2);
+        assert!(!xray.is_empty());
+        // Repeat the same command: retries the forward set and succeeds.
+        r.set_water_mode(WaterMode::High)
+            .expect("repeat after switch failure");
+        assert_eq!(r.water_mode(), WaterMode::High);
+        assert!(r.water_high_active());
+        assert_eq!(r.water_high_bytes(), fwd_bytes, "forward set restored");
+        let high_fwd_again = render_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&xray, &high_fwd_again) > 100);
+    }
+
+    /// Plan 68 §7 W1: a view-size change while a rebuild is pending discards
+    /// the stale generation and builds the set for the current sizes; the old
+    /// set is retired (not dropped while a frame may still use it).
+    #[test]
+    fn w1_high_view_size_change_rebuilds_for_the_current_generation() {
+        let _gpu = gpu_test_lock();
+        let Some((_fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).expect("high");
+        let _ = render_bytes(&mut r, &device, 2);
+        let original_sizes = r.water_generation().sizes;
+        let original_bytes = r.water_high_bytes();
+        assert!(original_bytes > 0);
+        // Simulate a target resize of the second view while high is active:
+        // the installed set is stale and the status reports preparing.
+        let old_size = original_sizes[1];
+        let new_size = (old_size.0 / 2, old_size.1 / 2);
+        r.view_targets[1].width = new_size.0;
+        r.view_targets[1].height = new_size.1;
+        let st = r.water_status();
+        assert_eq!(st.effective, WaterMode::High);
+        assert_eq!(st.preparing, Some(WaterMode::High), "stale set -> preparing");
+        assert!(!st.is_failed());
+        // The boundary step rebuilds the complete set for the new sizes.
+        r.water_frame_boundary();
+        let wh = r.water_high.as_ref().expect("high set rebuilt");
+        assert_eq!(wh.generation.sizes, r.water_generation().sizes);
+        assert_eq!(wh.generation.sizes[1], new_size, "built for the current size");
+        assert_eq!(wh.depth_copies.len(), original_sizes.len());
+        assert_eq!(wh.water_bind_groups.len(), original_sizes.len());
+        assert_eq!(wh.depth_copy_bind_groups.len(), original_sizes.len());
+        assert_eq!(r.water_mode(), WaterMode::High);
+        assert!(!r.water_status().is_preparing(), "rebuild committed");
+        let expected_delta = 2 * 4
+            * ((old_size.0 as u64 * old_size.1 as u64)
+                - (new_size.0 as u64 * new_size.1 as u64));
+        assert_eq!(
+            r.water_high_bytes(),
+            original_bytes - expected_delta,
+            "depth copy + forward depth follow the new size"
+        );
+        // The replaced set is retired, not dropped at the boundary that
+        // replaced it (one frame of in-flight GPU work).
+        assert!(
+            !r.water_high_retired.is_empty(),
+            "old set retired until a later frame boundary"
+        );
+        // Restore the size: the next boundary rebuilds back.
+        r.view_targets[1].width = old_size.0;
+        r.view_targets[1].height = old_size.1;
+        r.water_frame_boundary();
+        assert_eq!(r.water_high.as_ref().unwrap().generation.sizes, original_sizes);
+        assert_eq!(r.water_high_bytes(), original_bytes);
+        let _ = render_bytes(&mut r, &device, 2);
+    }
+
+    /// Plan 68 §7 W1: with a tight memory budget (old + new set do not fit)
+    /// the old high set is dropped for real first (cheap xray configuration)
+    /// and the new high set is then built alone.
+    #[test]
+    fn w1_high_budget_shortage_drops_old_set_before_rebuild() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("upload world");
+        r.set_water(true);
+        r.set_water_mode(WaterMode::High).expect("high");
+        let _ = render_bytes(&mut r, &device, 2);
+        assert!(r.water_high_active());
+        r.water_high_retired.clear();
+        // Budget can hold the existing allocations plus one new set, but not
+        // the old and the new set together. The rebuild target is the deferred
+        // generation (`deferred: true`), so size the budget for that need.
+        let forward_gen = r.water_generation();
+        assert!(!forward_gen.deferred);
+        let deferred_gen = WaterGeneration {
+            deferred: true,
+            ..forward_gen.clone()
+        };
+        let need = Renderer::water_high_need_bytes(&deferred_gen);
+        let base = 1_000_000u64;
+        fault.set_report(Some(gwe_rhi::MemoryReport {
+            allocated_bytes: base,
+            allocation_count: 1,
+            block_count: 1,
+            budget_bytes: Some(base + need - 1),
+        }));
+        assert!(!r.water_budget_allows(need), "budget is tight for two sets");
+        // Deferred switch forces a rebuild of the set.
+        r.set_deferred(true).expect("deferred on");
+        r.water_frame_boundary();
+        assert_eq!(r.water_mode(), WaterMode::High, "high rebuilt after drop");
+        assert!(r.water_high_active());
+        assert!(
+            r.water_high_retired.is_empty(),
+            "budget path drops the old set immediately instead of retiring it"
+        );
+        fault.set_report(None);
+        let _ = render_bytes(&mut r, &device, 2);
     }
 }

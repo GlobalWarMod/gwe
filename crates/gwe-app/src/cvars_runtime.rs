@@ -528,12 +528,27 @@ impl RuntimeCvars {
         if water_mode {
             let mode = values.water_mode;
             match renderer.set_water_mode(mode) {
-                Ok(()) => log::info!("cvars: water mode {}", mode.as_str()),
-                Err(e) => log::warn!(
-                    "cvars: water mode {} failed, keeping {}: {e}",
-                    mode.as_str(),
-                    renderer.water_mode().as_str()
-                ),
+                Ok(()) => {
+                    let status = renderer.water_status();
+                    log::info!(
+                        "cvars: water mode {} (requested {}, effective {})",
+                        mode.as_str(),
+                        status.requested.as_str(),
+                        status.effective.as_str()
+                    );
+                }
+                Err(e) => {
+                    // `set_water_mode` keeps the working configuration
+                    // (xray) on a recoverable failure; report what is really
+                    // active, not only the requested mode.
+                    let status = renderer.water_status();
+                    log::warn!(
+                        "cvars: water mode {} failed (requested {}, effective {}): {e}",
+                        mode.as_str(),
+                        status.requested.as_str(),
+                        status.effective.as_str()
+                    );
+                }
             }
         }
         if detail_live {
@@ -854,5 +869,35 @@ mod tests {
         assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
         assert_eq!((rt.builds, rt.applies), (2, 2));
         assert_eq!(rt.applied_changes, 1 + 3);
+
+        // Plan 68 §7 W1: the water mode cvar goes through the atomic mode
+        // switch; the log/status report the effective mode, and the repeated
+        // value is idempotent.
+        assert_eq!(renderer.water_mode(), WaterMode::Xray);
+        assert_eq!(renderer.water_status().effective, WaterMode::Xray);
+        // `water_high_active` also requires the water branch itself.
+        renderer.set_water(true);
+        {
+            let mut reg = cvars_app::lock(&registry);
+            reg.set("r_water_mode", "high").unwrap();
+        }
+        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        let high = renderer.water_status();
+        assert_eq!(high.requested, WaterMode::High);
+        assert_eq!(high.effective, WaterMode::High, "high became effective");
+        assert!(renderer.water_high_active());
+        assert!(high.error.is_none());
+        assert!(!rt.apply(&registry, &mut renderer, None, None, &cfg));
+        assert_eq!(renderer.water_mode(), WaterMode::High, "repeat is idempotent");
+        {
+            let mut reg = cvars_app::lock(&registry);
+            reg.set("r_water_mode", "xray").unwrap();
+        }
+        assert!(rt.apply(&registry, &mut renderer, None, None, &cfg));
+        let xray = renderer.water_status();
+        assert_eq!(xray.requested, WaterMode::Xray);
+        assert_eq!(xray.effective, WaterMode::Xray);
+        assert!(!renderer.water_high_active());
+        assert_eq!(renderer.water_high_bytes(), 0);
     }
 }
