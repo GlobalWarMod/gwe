@@ -100,6 +100,9 @@ mod classes;
 mod command;
 mod configs;
 mod cvars;
+mod db_compat;
+mod db_lua_a;
+mod db_lua_b;
 mod dialogs;
 mod error;
 mod event;
@@ -107,6 +110,7 @@ mod gameplay;
 mod input;
 mod logic;
 mod save;
+mod script_store;
 mod scripts;
 mod trade;
 mod net;
@@ -151,6 +155,7 @@ pub use ui::{
     LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,
 };
 pub use scripts::AssetFs;
+pub use script_store::{ScriptScalar, ScriptStoreHost, ScriptStoreRef};
 pub use world::{EntityInfo, WorldView};
 pub use xray_compat::XrayCompat;
 

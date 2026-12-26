@@ -60,6 +60,7 @@ use gwe_ui_xray::StringTable;
 
 use crate::classes::transform_class_syntax;
 use crate::scripts::AssetFs;
+use crate::script_store::{ScriptScalar, ScriptStoreRef};
 use crate::xray_compat::{self, XrayCompat};
 use crate::logic::{self, LogicShared};
 use crate::dialogs::{self, SharedDialogs};
@@ -184,6 +185,12 @@ pub struct LuaApiConfig {
     /// X-Ray compatibility layer (plan 49, W0/W1): shim globals, `_g.script`
     /// load, eager namespaces. Default: off. See [`XrayCompat`].
     pub xray: XrayCompat,
+    /// Host script store behind `gwe.script.*` / the `db.storage` mirror
+    /// (plan 50 §3.5, hybrid C+D): `gwe-sim::script_store::SharedScriptStore`
+    /// implements [`crate::ScriptStoreHost`]. Default: `None` — no Rust mirror,
+    /// the Lua `db.storage` records stay plain Lua tables (`gwe.script.*`
+    /// answers `false`/`nil`).
+    pub script_store: Option<ScriptStoreRef>,
     /// Shared cvar registry (`gwe.cvars.*`, [`gwe_core::SharedCVars`]).
     /// Default: a fresh registry with the built-in engine cvars
     /// (`gwe_core::register_engine_cvars`). Pass the application's registry
@@ -221,6 +228,7 @@ impl Default for LuaApiConfig {
             level_name: String::new(),
             script_write_dir: None,
             xray: XrayCompat::default(),
+            script_store: None,
             cvars: default_cvars(),
         }
     }
@@ -369,6 +377,11 @@ impl LuaApiConfig {
         self
     }
 
+    /// Attaches the host script store (`gwe.script.*`, `db.storage` mirror).
+    pub fn with_script_store(mut self, store: ScriptStoreRef) -> Self {
+        self.script_store = Some(store);
+        self
+    }
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -422,6 +435,7 @@ pub struct LuaApi {
     save: save::LuaSave,
     net: SharedNet,
     level_name: Arc<RwLock<String>>,
+    script_store: Option<ScriptStoreRef>,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -545,7 +559,7 @@ impl LuaApi {
         crate::classes::register_all(&host, root)?;
         // X-Ray compatibility layer (plan 49, W0/W1): the shim needs the
         // `gwe.classes` `class` it wraps, so it is installed last.
-        xray_compat::install(&host, &config.xray)?;
+        xray_compat::install(&host, &config.xray, config.script_store.as_ref())?;
         if let Some(global) = &config.xray.global_script {
             host.eval(&format!(
                 "return __gwe_script_load_global({})",
@@ -582,6 +596,7 @@ impl LuaApi {
             strings,
             loc_missing,
             level_name,
+            script_store: config.script_store,
         })
     }
 
@@ -603,6 +618,52 @@ impl LuaApi {
             .clone()
     }
 
+
+    /// Host script store behind `gwe.script.*` / the `db.storage` mirror
+    /// (`None` when [`LuaApiConfig::with_script_store`] was not called).
+    pub fn script_store(&self) -> Option<&ScriptStoreRef> {
+        self.script_store.as_ref()
+    }
+
+    /// Pushes a native mirror field write into the Lua record backing
+    /// (`__gwe_script_store_push(id, key, value)`): `db.storage[id].<key>` (or
+    /// `db.actor.<key>` for actor vitals) sees the value immediately. `None`
+    /// clears the field. No-op when the shim / Lua facade is not installed.
+    pub fn script_store_push(
+        &self,
+        id: u32,
+        key: &str,
+        value: Option<&ScriptScalar>,
+    ) -> Result<(), LuaApiError> {
+        let literal = match value {
+            Some(scalar) => scalar.lua_literal(),
+            None => "nil".to_owned(),
+        };
+        self.eval(&format!(
+            "if __gwe_script_store_push then return __gwe_script_store_push({id}, {}, {literal}) end return false",
+            crate::scripts::lua_literal(key)
+        ))?;
+        Ok(())
+    }
+
+    /// Drops the Lua record `db.storage[id]` (native `net_destroy` / entity
+    /// removal path; the Rust record is released by the store itself).
+    pub fn script_store_drop(&self, id: u32) -> Result<(), LuaApiError> {
+        self.eval(&format!(
+            "if __gwe_db_drop_record then return __gwe_db_drop_record({id}) end return false"
+        ))?;
+        Ok(())
+    }
+
+    /// Reconciles the Rust store with the Lua `db.storage` map: records whose
+    /// Lua entry was removed with `db.storage[id] = nil` (which bypasses
+    /// `__newindex` in LuaJIT) are released. Returns the number released.
+    pub fn script_store_sync(&self) -> Result<usize, LuaApiError> {
+        let value = self.eval(
+            "if __gwe_script_store_sync then return __gwe_script_store_sync() end return 0",
+        )?;
+        Ok(value.as_i64().unwrap_or(0).max(0) as usize)
+    }
     /// Scheme/selector Lua layer shared state (`gwe.logic.*`, `gwe.ai.*`):
     /// the host publishes logic snapshots and drains queued logic commands.
     pub fn logic(&self) -> &LogicShared {

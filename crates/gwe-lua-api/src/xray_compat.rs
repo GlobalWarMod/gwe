@@ -14,23 +14,26 @@
 //! | `get_console():execute(cmd)` | `gwe.cvars.set` for `name value`, otherwise logged |
 //! | `class "name"(base)` | `gwe.classes` classes + the X-Ray `this[name]` placement, callable as a constructor |
 //! | `axr_main.*` (`callback_set` / `callback_unset` / `make_callback` / `is_declared`) | Lua callback registry used by `_g.script`'s `RegisterScriptCallback` / `SendScriptCallback` |
-//! | `db.actor` | proxy over `gwe.actor` / `gwe.dialogs` (`id()`, `money()`, `has_info()`, ...); `db.add_actor(obj)` replaces it like in GW |
+//! | `db` | facade (plan 50 §3.5, hybrid C+D): `db.storage` real Lua map with proxy records + Rust mirror (`gwe.script.*`), `db.actor` proxy table over `gwe.actor` / `gwe.inventory` / `gwe.dialogs`, `_gw_internal.npc_storage` bridge; see `docs/scripting.md` and [`crate::db_compat`] |
 //! | `level.*` | `level.name()` is real (`gwe.level.name()`); every other field is `nil`, so GW guard patterns (`if level.get_target_obj then`) stay false |
 //! | `sound_object` | callable stub class (`s2d`/`s3d`/`looped` flags, no-op playback methods) |
 //! | `alife()`, `getFS()`, `system_ini()`, `ini_file`, `device()`, `get_hud()` | explicit stubs: known methods answer `nil`/`false`, unknown fields stay `nil` (see `docs/scripting.md`, limitations) |
-//! | `utils.*`, `db` when the script file is missing | stub tables through `__gwe_xray_stub_global` |
+//! | `utils.*` when the script file is missing | stub table through `__gwe_xray_stub_global`; `db` falls back to `__gwe_xray_make_db` (same surface as `db.script`) |
 //!
 //! The shim also provides `package.preload` entries for `lua_extensions` and
 //! `marshal` (the GW `gamedata` has no such files; `_g.script:322-324` requires
 //! them at load time): both resolve to `nil`, so `USE_MARSHAL` is false, the GW
 //! marshal save path stays off and `gwe.save` is the serialization path. `lfs`
 //! is a minimal stub (`dir` iterates nothing, `attributes` returns `nil`).
+//! `clsid` is a nil-yielding table when the engine does not provide one.
 
 use std::sync::Arc;
 
 use gwe_script::ScriptHost;
 
+use crate::db_compat;
 use crate::error::LuaApiError;
+use crate::script_store::ScriptStoreRef;
 
 /// X-Ray compatibility options of [`crate::LuaApiConfig`] (plan 49, W0/W1).
 ///
@@ -96,7 +99,15 @@ impl XrayCompat {
 }
 
 /// Evaluates the shim prelude (and its configuration) in the VM.
-pub(crate) fn install(host: &Arc<dyn ScriptHost>, compat: &XrayCompat) -> Result<(), LuaApiError> {
+///
+/// `script_store` is the host script store behind `gwe.script.*` / the
+/// `db.storage` mirror ([`crate::script_store::ScriptStoreHost`]); `None`
+/// keeps the Lua records pure Lua (no mirror).
+pub(crate) fn install(
+    host: &Arc<dyn ScriptHost>,
+    compat: &XrayCompat,
+    script_store: Option<&ScriptStoreRef>,
+) -> Result<(), LuaApiError> {
     if !compat.shim {
         return Ok(());
     }
@@ -108,6 +119,7 @@ pub(crate) fn install(host: &Arc<dyn ScriptHost>, compat: &XrayCompat) -> Result
         "__gwe_xray_config = {{ actor_id = {}, command_line = \"{command_line}\" }}",
         compat.actor_id
     );
+    db_compat::register_natives(host, script_store)?;
     host.eval(&config)?;
     // Monotonic milliseconds from the first VM of the process: `time_global()`
     // of the shim. Deliberately independent from `gwe.time()` (seconds since
@@ -122,6 +134,7 @@ pub(crate) fn install(host: &Arc<dyn ScriptHost>, compat: &XrayCompat) -> Result
         }),
     )?;
     host.eval(SHIM_PRELUDE)?;
+    host.eval(&db_compat::prelude())?;
     Ok(())
 }
 
@@ -247,45 +260,7 @@ function class(a, b)
   return cls
 end
 
--- db.actor proxy -----------------------------------------------------------
-local actor = {}
-function actor:id() return config.actor_id or 0 end
-function actor:name() return "actor" end
-function actor:alive() return true end
-function actor:position() return gwe.vector(0, 0, 0) end
-function actor:level_vertex_id() return 0 end
-function actor:game_vertex_id() return 0 end
-function actor:money()
-  if gwe.actor and gwe.actor.state then
-    local state = gwe.actor.state()
-    return (state and state.money) or 0
-  end
-  return 0
-end
-function actor:has_info(id)
-  if gwe.dialogs and gwe.dialogs.has_info then
-    return gwe.dialogs.has_info(tostring(id))
-  end
-  return false
-end
-function actor:give_info_portion(id)
-  if gwe.dialogs and gwe.dialogs.set_info then
-    gwe.dialogs.set_info(tostring(id), true)
-  end
-end
-function actor:disable_info_portion(id)
-  if gwe.dialogs and gwe.dialogs.set_info then
-    gwe.dialogs.set_info(tostring(id), false)
-  end
-end
-function actor:is_talking() return false end
-function actor:object() return nil end
-function actor:iterate_inventory() end
-function actor:transfer_item() return false end
-function actor:active_item() return nil end
-function actor:active_slot() return 0 end
-function actor:give_money() end
-function actor:give_game_news() end
+-- `db.actor` and the `db` facade live in `db_compat::DB_PRELUDE`.
 
 -- Callback registry (`axr_main` stub used by `_g.script`) ------------------
 local callbacks = {}
@@ -393,6 +368,14 @@ function axr_main.make_callback(name, ...)
 end
 _G.axr_main = axr_main
 
+-- `clsid` engine enum table: GW scripts compare `obj:clsid() == clsid.script_stalker`.
+-- The engine does not provide one in GWE yet, so unknown names stay `nil`
+-- (comparisons are false, no "index nil" error). A real `clsid` table from the
+-- host or a script is left untouched.
+if rawget(_G, "clsid") == nil then
+  rawset(_G, "clsid", setmetatable({}, { __index = function() return nil end }))
+end
+
 -- Stub tables --------------------------------------------------------------
 local utils_stub = {}
 local function format_message(msg, ...)
@@ -498,37 +481,17 @@ function get_story_object() return nil end
 function get_story_object_id() return nil end
 
 -- Missing-script stubs (called by the loader when no .script exists) ------
-local db_stub = nil
-local function make_db_stub()
-  if db_stub ~= nil then
-    return db_stub
-  end
-  db_stub = { actor = actor, storage = {}, OnlineStalkers = {}, offline_objects = {} }
-  -- `db.add_actor(obj)` replaces the proxy with the real actor object, as
-  -- `db.script` does; `db.del_actor()` puts the proxy back.
-  function db_stub.add_actor(obj)
-    if obj ~= nil then
-      db_stub.actor = obj
-      db_stub.storage[obj:id()] = { object = obj }
-    end
-  end
-  function db_stub.del_actor()
-    db_stub.actor = actor
-  end
-  return db_stub
-end
-
 function __gwe_xray_stub_global(name)
   if name == "utils" then return utils_stub end
-  if name == "db" then return make_db_stub() end
+  if name == "db" then return __gwe_xray_make_db() end
   if name == "level" then return level_stub end
   return nil
 end
 
 -- Namespace hook: runs after a `gamedata/scripts/<name>.script` was loaded --
 function __gwe_xray_on_namespace(name, table)
-  if name == "db" and rawget(table, "actor") == nil then
-    rawset(table, "actor", actor)
+  if name == "db" then
+    return __gwe_xray_db_on_namespace(table)
   end
 end
 
@@ -552,6 +515,21 @@ if type(package) == "table" and type(package.preload) == "table" then
       rmdir = function() return nil, "lfs.rmdir is not available in GWE" end,
       remove = function() return nil, "lfs.remove is not available in GWE" end,
     }
+  end
+end
+
+-- The loader's `require` only maps the optional sentinel when it was defined
+-- before the loader prelude; the shim defines it later, so the optional
+-- modules are answered `nil` here directly: `_g.script` sets
+-- `marshal = require "marshal"` → `USE_MARSHAL = false` (the GW `.scoc` save
+-- path stays off; serialization is `gwe.save`'s job).
+if type(require) == "function" then
+  local base_require = require
+  require = function(name)
+    if name == "marshal" or name == "lua_extensions" then
+      return nil
+    end
+    return base_require(name)
   end
 end
 "##;

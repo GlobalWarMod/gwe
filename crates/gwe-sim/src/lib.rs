@@ -14,3 +14,5 @@ pub mod sim;
 pub mod alife_bridge;
 /// Wave 6: Lua mod scripting layer integrated into the unified tick.
 pub mod lua_bridge;
+/// Plan 50 §3.5: deterministic `db.storage[id]` index + mirror fields (hybrid C+D).
+pub mod script_store;

@@ -27,6 +27,7 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 | `gwe.ui` | декларативные экраны, колбэки, темы | `ui/{prelude,natives,props,mod}.rs` | «`gwe.ui`» |
 | `gwe.net` | сеть: роль, пиры, статистика, RPC (`rpc`/`rpc_to`/`on_rpc`) и именованные сетевые события | `net.rs` | «`gwe.net` — сеть» |
 | `gwe.level` | имя текущего уровня: `gwe.level.name()` (задаётся хостом) | `api.rs`, `scripts.rs` | «`gwe.level` — имя текущего уровня» |
+| `gwe.script` | хранилище записей скриптов (`db.storage`): индекс, зеркало белого списка полей, `store_*` / `field_*` | `script_store.rs`, `db_compat.rs`, `db_lua_a.rs`, `db_lua_b.rs` | «`gwe.script` — хранилище записей скриптов (зеркало `db.storage`)» |
 | `package`, `require`, `dofile`, `loadfile`, `io` | VFS-загрузчик X-Ray-скриптов: `gamedata/scripts/<name>.script`/`.lua`, `require`, `io` (запись только в `appdata/...`) | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | «Загрузчик скриптов и X-Ray-совместимость», `docs/scripting.md` |
 | нет | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray-callbacks | — | «Чего в Lua API ещё нет» |
 
@@ -891,6 +892,29 @@ return mod
 | Функция | Возвращает | Примечания |
 |---|---|---|
 | `gwe.level.name()` | строка | имя уровня, заданное хостом (`LuaApiConfig::with_level_name` / `LuaApi::set_level_name`); по умолчанию `""`. В X-Ray-режиме на неё смотрит глобальная `level.name()` шима |
+
+## `gwe.script` — хранилище записей скриптов (зеркало `db.storage`)
+
+Ядро `db`-совместимости (план 50 §3.5, гибрид C+D): Lua-запись `db.storage[id]` остаётся таблицей Lua, а индекс `id → запись`, привязка `id ↔ сущность` и зеркало белого списка скалярных полей живут в Rust (`gwe-sim::script_store::{ScriptStore, ScriptFields, MirrorField}`). Хост подключает хранилище через `LuaApiConfig::with_script_store(Arc<dyn ScriptStoreHost>)`; без него нативы безопасны (`false`/`nil`), а записи остаются обычными таблицами Lua. Таблица `gwe.script` создаётся только при включённом X-Ray-шиме (`XrayCompat { shim: true, .. }`); фасад `db` (`db.storage`, `db.actor`, `_gw_internal.npc_storage`) описан в `docs/scripting.md`.
+
+| Функция | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `gwe.script.store_acquire(id)` | id объекта (`u32`) | `true`, если запись создана | создаёт запись в Rust-индексе; повторный вызов — `false` |
+| `gwe.script.store_release(id)` | id | `true`, если запись была | снимает запись в Rust и удаляет `db.storage[id]` |
+| `gwe.script.store_has(id)` | id | `boolean` | сверяется с `db.storage`: запись, удалённая через `db.storage[id] = nil`, освобождается |
+| `gwe.script.store_ids()` | — | массив id по возрастанию | детерминированный порядок (`BTreeMap`) |
+| `gwe.script.store_count()` | — | число записей | |
+| `gwe.script.store_handle(id)` | id | число или `nil` | `generation << 32 \| id` |
+| `gwe.script.store_entity(id)` | id | entity (число) или `nil` | привязка `id → сущность` (`net_spawn`) |
+| `gwe.script.store_release_entity(entity)` | entity (число) | удалённый id или `nil` | `net_destroy`/удаление сущности: снимает запись и `db.storage[id]` |
+| `gwe.script.store_clear()` | — | число удалённых | полная чистка (и `db.storage`) |
+| `gwe.script.field_set(id, key, value)` | id, ключ строкой, скаляр (`boolean`/число/строка) или `nil` | `boolean` | только ключи белого списка; `nil` очищает поле; таблица/объект — `false` |
+| `gwe.script.field_get(id, key)` | id, ключ | скаляр или `nil` | |
+| `gwe.script.field_keys()` | — | массив ключей белого списка | тот же список отдаёт `_gw_internal.npc_storage.keys()` |
+
+Белый список зеркала (`MirrorField`): `db.actor` — `health`, `radiation`, `bleeding`, `power`, `satiety`, `psy_health`; поля записи — `active_scheme`, `active_section`, `section_logic`, `gulag_name`, `stype`, `activation_time`, `enemy_id`, `danger_flag`, `heli_enemy_flag`, `death_by_id`, `script_combat_type`, `__update_lane`, `victim_surrender`, `corpse_already_selected`, `wounded_already_selected`, `rx_dont_shoot`, `plugin_note`, `panicked`, `heli_dead`, `state_target`, `state_mgr_skip_until`, `monster_kick`, `monster_enemy_release`, `monster_follow_mode`, `monster_follow_x/y/z`, `monster_follow_lvid/gvid/squad`, `ini_filename`, `show_health`, `need_sleep`, `check_sleep`, `surge_timer`, `hitted_by`, `old_aim_time`, `registred_camp`, `debug_state`; подтаблицы схем — `meet.{meet_set,gtfo,dtimer,commander_threat,commander_threat_active,contact_distance,use,__last_update}`, `danger.{danger_time,inertion,type,danger_result,script_danger_result,__danger_eval_expire,__script_danger_eval_expire,last_danger_type,last_danger_time,last_danger_object_id,last_eval_time,last_eval_result,last_script_candidate,last_script_danger_type,last_script_danger_time,last_script_danger_object_id,last_script_eval_time,last_script_eval_result}`, `help_wounded.{selected_id,help_wounded_enabled,scan_enabled}`, `gather_items.{selected_id,items_enabled,cstackprevent}`, `corpse_detection.{selected_corpse_id,analse_mode,enabled,cstackprevent}`, `kill_wounded.{selected_id,scan_enabled,vertex_id,timer}`, `turn_on_campfire.selected_id`, `overrides.{min_post_combat_time,max_post_combat_time}`, `smartcover.{cover_name,loophole_name}`, `combat.{enabled,script_combat_type}`, `wounded.{wound_state,wound_fight,wounded_set,not_for_help,enable_talk,__hp_gate,__psy_gate}`, `rx_ff.{__result,__enemy_id}`, `post_combat_wait.{timer,anim_active}`, `abuse.abused_until`, `camper.{radius,locked}`, `patrol.patrol_commander`, `animpoint.{am_i_reached,reach_distance,point_x,point_y,point_z,current_action,point_gen,started}`, `facer.{target_id,check_time,abtime}`, `fight_from_cover.fight_from_point`, `script_danger.{danger_time,danger_inertion,who_id,pos_x,pos_y,pos_z`. Точные типы и значения по умолчанию — `MirrorField::kind()` / `MirrorField::default_value()`; полный список и жизненный цикл — `docs/scripting.md`.
+
+Rust: `LuaApi::script_store()` (подключённое хранилище), `LuaApi::script_store_push(id, key, value)` (записать зеркало и протолкнуть в Lua-запись), `LuaApi::script_store_drop(id)`, `LuaApi::script_store_sync()` (сверка с `db.storage` после `db.storage[id] = nil`); `gwe_sim::lua_bridge::LuaBridge::{script_field_set, script_release, script_remove_entity, sync_script_store}`; `gwe_sim::script_store::{ScriptStore, ScriptFields, MirrorField, SharedScriptStore, mirror_keys}` (снимок — аддитивная секция 9 `Script` снапшота `WorldSim`).
 
 ## Загрузчик скриптов и X-Ray-совместимость
 

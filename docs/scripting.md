@@ -176,8 +176,10 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 | `ini_file` | пустая таблица (в неё пишет `_g.script` свои `r_string_ex`/`r_bool_ex`/`r_float_ex`/`r_line_ex`); вызов `ini_file(path)` → `nil` + предупреждение |
 | `sound_object` | вызываемая заглушка-класс: флаги `s2d = 0`, `s3d = 1`, `looped = 2`; экземпляр (`sound_object(path)`) отвечает на `play` / `play_at_pos` / `play_no_feedback` (`false`), `stop`, `playing` (`false`), `length` (`0`), `volume` / `set_volume` / `set_position` / `set_frequency` / `set_looped` / `attach_tail`; звука нет (W2: `gwe.audio.*`) |
 | `level.*` | `level.name()` — настоящий (`gwe.level.name()`); остальных полей нет (`nil`), поэтому guard-паттерны GW (`if level.get_target_obj then`, `if level.evolution_end then`) остаются ложными |
-| `db.actor` | прокси: `id()` (значение `XrayCompat::actor_id`), `name()`, `alive()`, `position()` (нулевой вектор), `level_vertex_id()`, `game_vertex_id()`, `money()` (`gwe.actor.state().money`), `has_info()` / `give_info_portion()` / `disable_info_portion()` (`gwe.dialogs.*`), `is_talking()`, `object()`, `iterate_inventory()`, `transfer_item()`, `active_item()`, `active_slot()`, `give_money()`, `give_game_news()`. `db.add_actor(obj)` из `db.script` заменяет прокси настоящим объектом актора (как в GW); хук шима ставит прокси только когда `db.actor` ещё `nil`. Зеркало `storage` в движке (`npc_storage_bridge` → `_gw_internal.npc_storage`) не заведено — W2 |
-| `utils.*`, `db` при отсутствии файла скрипта | заглушки через `__gwe_xray_stub_global(name)`: `utils.debug/warn/error/debug_stack/addon_quiet_call/addon_protected_call/clamp`; `db = { actor, storage = {}, OnlineStalkers = {}, offline_objects = {} }`. Если `scripts/utils.script` / `scripts/db.script` есть в VFS — грузятся настоящие |
+| `db` | фасад (план 50 §3.5, гибрид C+D; `crates/gwe-lua-api/src/{db_compat,db_lua_a,db_lua_b}.rs`): `db.storage` — настоящая таблица Lua (работает `pairs`), записи — прокси с backing-таблицей (модель GW `npc_storage_bridge.script`), поля белого списка зеркалируются в Rust (`gwe.script.*`); `db.actor` — прокси-таблица (не userdata), `db.add_actor` её не затирает; `_gw_internal.npc_storage` (`keys`/`set`/`get`/`acquire`/`release`/`handle`/`push`); подробно — §6.1 |
+| `db.actor` | прокси-таблица `__index`/`__newindex`: `id()`, `object()`, `name()`, `alive()`, `position()`, `level_vertex_id()`, `game_vertex_id()`, `money()`, `give_money()`, `has_info()` / `give_info_portion()` / `disable_info_portion()` (`gwe.dialogs.*`), `is_talking()`, `item_in_slot()`, `active_item()`, `active_slot()`, `activate_slot()`, `iterate_inventory()`, `transfer_item()`, `give_game_news()`, `clsid()`, `set_actor_position()`, `direction()`; свойства `health`/`power`/`radiation`/`bleeding`/`satiety`/`psy_health` с записью (зеркало + `gwe.actor` для `health`/`power`); динамические поля (`deimos_intensity`, `afterFirstUpdate`) — обычные поля таблицы; неизвестное поле — `nil`, вызов неизвестного метода — ошибка Lua (как в GW), без паники |
+| `db` при отсутствии файла скрипта | `__gwe_xray_make_db()`: та же поверхность, что `scripts/db.script` — 31 поле (`storage`, `OnlineStalkers`, `offline_objects`, `used_level_vertex_ids`, `zone_by_name`, `actor_binder`, `spawned_vertex_by_id`, `sound`, `anomaly_by_name`, `campfire_table_by_smart_names`, `signal_light`, `camp_storage`, `heli`, `dynamic_ltx`, `goodwill`, `smart_terrain_by_id`, `heli_enemies`, `anim_obj_by_name`, `no_weap_zones`, `script_ids`, `level_doors`, `plastin`, `info_restr`, `story_object`, `story_by_id`, `cc_npc`, `cc_vrb`, `cc_icc`, `trader`, `gameover_credits_started`, `vehicle`; `campfire_by_name`/`actor_binder`/`vehicle` — `nil`) и 19 функций (`add_obj`/`del_obj`/`add_actor`/`del_actor`/`add_stalker`/`del_stalker`/`del_stalker_by_id`/`add_zone`/`del_zone`/`add_anomaly`/`del_anomaly`/`add_heli`/`del_heli`/`add_smart_terrain`/`del_smart_terrain`/`add_anim_obj`/`del_anim_obj`/`add_enemy`/`delete_enemy`). Если `scripts/db.script` есть — грузится настоящий (§6.1) |
+| `utils.*` при отсутствии файла скрипта | заглушка через `__gwe_xray_stub_global(name)`; `clsid` — таблица, отдающая `nil` на любое имя (сравнения `obj:clsid() == clsid.script_stalker` ложны, ошибки индексации нет; настоящую таблицу хоста/скрипта шим не трогает) |
 
 ### Реестр колбэков (`axr_main`)
 
@@ -223,7 +225,158 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 
 `lfs` — минимальная заглушка (`attributes` / `symlinkattributes` → `nil`, `dir` → пустой итератор, `currentdir` → `"."`, `mkdir` / `rmdir` / `remove` → `nil, сообщение`): X-Ray `lfs` тоже не регистрирует, GW зовёт его только в отладочном меню.
 
-`marshal` в W0 не эмулируется (`.scoc` и маршал-путь сейвов GW отключены): `USE_MARSHAL = false`, сериализация — `gwe.save`; собственный адаптер `gwe.save` под формат GW-сейвов появится в W5.
+`marshal` в W0 не эмулируется (`.scoc` и маршал-путь сейвов GW отключены): `require("marshal")` и `require("lua_extensions")` возвращают `nil` (обёртка `require` в шиме — загрузчик не видит `__gwe_optional_module`, объявленный позже его прелюдии), поэтому `_g.script:323-324` даёт `marshal = nil`, `USE_MARSHAL = false`, сериализация — `gwe.save`; собственный адаптер `gwe.save` под формат GW-сейвов появится в W5.
+
+## 6.1. `db` — гибрид C+D: `db.storage`, зеркало полей, `db.actor`
+
+Решение владельца (2026-12-26, план 50 §3.5/§9): данные скриптов — на сущности/в Rust-индексе,
+`db` — тонкий метатабличный фасад. Единой глобальной таблицы-копии X-Ray нет; при выключенном
+шиме (`XrayCompat::default()`) `db`, `gwe.script` и `_gw_internal` в VM не создаются вовсе
+(нулевая цена). При включённом шиме таблицы строятся лениво: `db` — по первому обращению
+(`__gwe_xray_make_db` или namespace `scripts/db.script`), `_gw_internal.npc_storage` — по первому
+чтению `_gw_internal.npc_storage`, `db.storage[id]` — только при первом `db.storage[id] = {}`.
+
+### Слои
+
+| Что | Где живёт | Владелец |
+|---|---|---|
+| Запись `db.storage[id]` (таблицы `pstor`, `pstor_ctime`, `overrides`, `object`, …) | Lua: backing-таблица прокси (модель GW `npc_storage_bridge.script`); сама карта `db.storage` — **настоящая таблица Lua** (`pairs(db.storage)` работает; `pairs(db.storage[id])` пуст, как в GW) | сущность/слот (id) |
+| Индекс `id → запись`, обратная привязка `entity → id`, зеркало скаляров | Rust: `gwe-sim::script_store::ScriptStore` (`BTreeMap`, детерминированный порядок по id; `ScriptFields` на запись) | сущность |
+| `db.actor` | Lua-прокси-таблица (одна на VM), делегирует в `gwe.actor` / `gwe.inventory` / `gwe.dialogs` и в объект, переданный `db.add_actor` | синглтон VM |
+| `db.actor_binder` и малые реестры (`zone_by_name`, `heli`, `OnlineStalkers`, `goodwill`, …) | Lua-таблицы (как в GW); `OnlineStalkers`/`heli_enemies` — массивы | модуль-писатель |
+| Связь Lua ↔ Rust | `gwe-lua-api::script_store::ScriptStoreHost` (`ScriptStoreRef = Arc<dyn ScriptStoreHost>`), `LuaApiConfig::with_script_store(...)`; в `gwe-sim` реализация — `SharedScriptStore` | хост |
+
+### Жизненный цикл записи
+
+* `db.storage[id] = {}` (или `= self.st`, `= empty_table(old)` — таблица с метатаблицей
+  возвращается как есть) → `ScriptStore::acquire(id)`; запись получает backing и прокси;
+  поля белого списка из исходной таблицы сразу уходят в зеркало;
+* `db.add_obj(obj)` — обёртка гарантирует запись `db.storage[id]` (создаёт `{}` при отсутствии)
+  и вызывает настоящий `db.script:add_obj`; `db.del_obj(obj)` → `npc_storage_bridge.release` →
+  `_gw_internal.npc_storage.release(id)` → `store_release` + удаление `db.storage[id]`;
+* `db.storage[id] = nil` — в LuaJIT/Lua 5.1 присваивание существующему ключу обходит
+  `__newindex`, поэтому запись исчезает из `pairs(db.storage)` сразу, а Rust-запись освобождается
+  при сверке: `gwe.script.store_has(id)` / `gwe.script.store_ids()` / `gwe.script.store_count()`
+  (Lua-обёртки), `__gwe_script_store_sync()` (глобал), `LuaApi::script_store_sync()`,
+  `LuaBridge::sync_script_store()`. Записи без backing (созданные `gwe.script.store_acquire` или
+  витальные поля `db.actor`) сверка не трогает;
+* `net_destroy`/удаление сущности: `ScriptStore::bind_entity(id, entity)` (`net_spawn`),
+  `remove_entity(entity)` / `release_entity` (снимает запись и `db.storage[id]`),
+  `release_missing(|entity| ...)` (чистка по отсутствующим сущностям);
+* владелец/аддон: `ScriptStore::set_owner(id, Some(owner))` / `drop_owner(owner)` (чистка по
+  владельцу при выгрузке); `gwe.script.store_clear()` / `ScriptStore::clear()` — новая игра/смена
+  уровня; `_gw_internal.npc_storage.release(id)` — то же, что `db.del_obj`;
+* `scripts/db.script` при загрузке: namespace-хук `__gwe_xray_db_on_namespace(table)` сохраняет
+  настоящие поля и мутаторы `db.script`, ставит GWE-метатаблицу на `db.storage` (install/release),
+  подменяет `db.actor_proxy` безопасным объектом (без `alife():actor().id`) и вешает на таблицу
+  `db` метатаблицу, которая отдаёт `db.actor`-прокси и перехватывает присваивание `db.actor`
+  (объект актора хранится рядом с прокси; `db.add_actor`/`db.del_actor` прокси не затирают).
+  Таблица `db` и карта `storage` не пересоздаются; без файла `db.script` используется заглушка с
+  той же поверхностью (§6). Порядок: шим → нативы `gwe.script.*` → `SHIM_PRELUDE` → `db`-прелюдия
+  → `_g.script` → preload-namespace (`db` и др.).
+
+### Зеркало полей (`MirrorField`, белый список)
+
+Ключи повторяют зеркало GW-движка `xray-16/src/xrGame/addon_storage.cpp` (список
+`_gw_internal.npc_storage.keys()`, который читает `npc_storage_bridge.script`), плюс витальные поля
+`db.actor` и скалярные поля записи, которые реально пишут GW-скрипты. У каждого поля есть тип
+(`MirrorKind`: `Bool`/`Int`/`Float`/`Str`) и значение по умолчанию (`MirrorField::default_value()`);
+в хранилище кладётся фактически записанный скаляр (число принимается для `Int`/`Float`), чужие
+типы и ключи вне списка отвергаются (`false`), запись при этом не создаётся.
+
+* `db.actor`: `health` (Float, 1.0), `radiation` (0.0), `bleeding` (0.0), `power` (1.0),
+  `satiety` (1.0), `psy_health` (1.0);
+* поля записи: `active_scheme`, `active_section`, `section_logic`, `gulag_name` (Str),
+  `stype`, `activation_time`, `enemy_id`, `death_by_id`, `victim_surrender`,
+  `corpse_already_selected`, `wounded_already_selected`, `state_target`, `state_mgr_skip_until`,
+  `monster_follow_lvid`, `monster_follow_gvid`, `monster_follow_squad`, `check_sleep`,
+  `surge_timer`, `hitted_by`, `old_aim_time`, `registred_camp` (Int), `danger_flag`,
+  `heli_enemy_flag`, `rx_dont_shoot`, `panicked`, `heli_dead`, `monster_kick`,
+  `monster_enemy_release`, `show_health`, `need_sleep` (Bool), `script_combat_type`,
+  `__update_lane`, `plugin_note`, `monster_follow_mode`, `ini_filename`, `debug_state` (Str),
+  `monster_follow_x`, `monster_follow_y`, `monster_follow_z` (Float);
+* подтаблицы схем (`db.storage[id].sub.field`): `meet.meet_set`, `meet.gtfo`,
+  `meet.dtimer`, `meet.commander_threat`, `meet.commander_threat_active`,
+  `meet.contact_distance`, `meet.use`, `meet.__last_update`; `danger.danger_time`,
+  `danger.inertion`, `danger.type`, `danger.danger_result`, `danger.script_danger_result`,
+  `danger.__danger_eval_expire`, `danger.__script_danger_eval_expire`,
+  `danger.last_danger_type`, `danger.last_danger_time`, `danger.last_danger_object_id`,
+  `danger.last_eval_time`, `danger.last_eval_result`, `danger.last_script_candidate`,
+  `danger.last_script_danger_type`, `danger.last_script_danger_time`,
+  `danger.last_script_danger_object_id`, `danger.last_script_eval_time`,
+  `danger.last_script_eval_result`; `help_wounded.selected_id`,
+  `help_wounded.help_wounded_enabled`, `help_wounded.scan_enabled`;
+  `gather_items.selected_id`, `gather_items.items_enabled`, `gather_items.cstackprevent`;
+  `corpse_detection.selected_corpse_id`, `corpse_detection.analse_mode`,
+  `corpse_detection.enabled`, `corpse_detection.cstackprevent`;
+  `kill_wounded.selected_id`, `kill_wounded.scan_enabled`, `kill_wounded.vertex_id`,
+  `kill_wounded.timer`; `turn_on_campfire.selected_id`;
+  `overrides.min_post_combat_time`, `overrides.max_post_combat_time`;
+  `smartcover.cover_name`, `smartcover.loophole_name`; `combat.enabled`,
+  `combat.script_combat_type`; `wounded.wound_state`, `wounded.wound_fight`,
+  `wounded.wounded_set`, `wounded.not_for_help`, `wounded.enable_talk`,
+  `wounded.__hp_gate`, `wounded.__psy_gate`; `rx_ff.__result`, `rx_ff.__enemy_id`;
+  `post_combat_wait.timer`, `post_combat_wait.anim_active`; `abuse.abused_until`;
+  `camper.radius`, `camper.locked`; `patrol.patrol_commander`;
+  `animpoint.am_i_reached`, `animpoint.reach_distance`, `animpoint.point_x`,
+  `animpoint.point_y`, `animpoint.point_z`, `animpoint.current_action`,
+  `animpoint.point_gen`, `animpoint.started`; `facer.target_id`, `facer.check_time`,
+  `facer.abtime`; `fight_from_cover.fight_from_point`; `script_danger.danger_time`,
+  `script_danger.danger_inertion`, `script_danger.who_id`, `script_danger.pos_x`,
+  `script_danger.pos_y`, `script_danger.pos_z`.
+
+Запись поля из Lua (`st.enemy_id = 7`, `st.meet = { gtfo = true }`, `db.actor.health = 0.5`)
+идёт в backing и в `gwe.script.field_set`; чтение — backing (O(1)), при отсутствии в backing —
+`field_get` (значение, записанное из Rust). Нативная запись: `ScriptStore::set_field` /
+`LuaBridge::script_field_set` + `LuaApi::script_store_push` (кладёт значение в backing записи или
+подтаблицы; `nil` очищает). Строковые подтаблицы (`st.meet`, `st.danger`, …) оборачиваются в
+прокси при присваивании и при установке; `st.meet = nil`/замена сбрасывает зеркало подтаблицы
+(`clear_sub`/`send_sub`). `pairs(record)` не поддерживается (в GW не используется);
+`empty_table(record)` из `_g.script` работает через `npc_storage_bridge.backing_of` (метатаблица
+прокси хранит `backing`/`npc_storage_id`/`prefix`).
+
+### `db.actor`
+
+`db.actor` — таблица с метатаблицей (`__index`/`__newindex`), не userdata; `db.add_actor(obj)`
+запоминает объект рядом с прокси и вызывает `add_obj(obj)` (настоящий `db.script:add_actor` или
+заглушка), `db.del_actor()` снимает запись и очищает объект — прокси остаётся. Методы прокси:
+`id`, `object`, `name`, `alive`, `position`, `level_vertex_id`, `game_vertex_id`, `money`,
+`give_money`, `has_info`, `give_info_portion`, `disable_info_portion`, `is_talking`,
+`item_in_slot`, `active_item`, `active_slot`, `activate_slot`, `iterate_inventory`,
+`transfer_item`, `give_game_news`, `clsid`, `set_actor_position`, `direction` — с делегированием
+объекту актора (если он есть) и фолбэками на `gwe.actor`/`gwe.inventory`/`gwe.dialogs`.
+Свойства-витали: `health` (чтение: зеркало → `gwe.actor.state().hp/max_hp` → 1.0; запись:
+clamp 0..1 → зеркало + `gwe.actor.set_hp`), `power` (то же для stamina), `radiation`/`bleeding`
+(0.0), `satiety`/`psy_health` (1.0) — зеркало без clamp. Динамические поля (`deimos_intensity`,
+`afterFirstUpdate`) — обычные поля прокси. Неизвестное поле — `nil`; вызов неизвестного метода —
+ошибка Lua `attempt to call a nil value` (как в GW), без паники VM.
+
+### `_gw_internal.npc_storage`
+
+Ленивый объект (создаётся при первом обращении): `keys()` — белый список; `set(id, key, value)` /
+`get(id, key)` — зеркало (`nil` очищает); `acquire(id, backing)` — создать запись и запомнить
+backing для `push`; `release(id)` — снять запись и `db.storage[id]`; `handle(id)` — `generation << 32 | id` или `nil`; `push(id, key, value)` — то же, что `__gwe_script_store_push`. Настоящий
+`npc_storage_bridge.script` из GW работает поверх этого объекта без изменений.
+
+### Тесты
+
+* `crates/gwe-lua-api/tests/db_lua.rs` (6 тестов): выключенный шим (`db == nil`, `gwe.script == nil`,
+  `_gw_internal == nil`), заглушка `db` (31 поле / 19 функций, `OnlineStalkers`, `pairs(db.storage)`,
+  отсутствие хранилища), записи/`pairs`/зеркало/подтаблицы/`db.storage[id] = nil`/`del_obj`/
+  `store_acquire`/`store_release`/`store_clear`/`_gw_internal.npc_storage`, зеркало в обе стороны
+  (`field_set`/`field_get`/`script_store_push`/отказ чужих ключей и таблиц), `db.actor`
+  (методы/свойства/динамические поля/неизвестные/`add_actor` без затирания), smoke на реальных
+  `_g.script`/`utils.script`/`db.script`/`npc_storage_bridge.script` (`db.add_obj`/`db.storage`/
+  `pairs`/`empty_table`/`db.add_actor`/`USE_MARSHAL == false`, `script_errors` пуст);
+* `crates/gwe-sim/src/script_store/tests.rs` (5 unit): белый список/типы/дефолты, `ScriptFields`,
+  детерминированный индекс и привязка к сущности/`release_missing`/`drop_owner`, снимок/восстановление
+  (детерминизм, отказ битого payload без порчи), `ScriptStoreHost` у `SharedScriptStore`;
+* `crates/gwe-sim/tests/script_store.rs` (2): полный белый список в `LuaApi` + `SharedScriptStore`
+  (зеркало в обе стороны, `db.actor`, привязка/снятие сущности, `script_store_sync`, снимок),
+  `LuaBridge` (`script_field_set`/`script_release`/`script_remove_entity`/`sync_script_store`,
+  пустое хранилище — нулевая цена);
+* `sim_snapshot.rs::script_store_section_roundtrips_mirror_fields`: аддитивная секция 9 `Script`
+  в снапшоте `WorldSim` (поля и привязка к сущности восстанавливаются; Lua-записи — нет).
 
 ## 7. Публичный API
 
@@ -261,6 +414,7 @@ impl LuaApiConfig {
     pub fn with_script_write_dir(self, dir: impl Into<PathBuf>) -> Self;
     pub fn without_script_writes(self) -> Self;
     pub fn with_xray_compat(self, compat: XrayCompat) -> Self;
+    pub fn with_script_store(self, store: ScriptStoreRef) -> Self;  // Arc<dyn ScriptStoreHost>
 }
 pub struct XrayCompat { pub shim: bool, pub global_script: Option<String>, pub preload: Vec<String>,
                         pub actor_id: u32, pub command_line: String }
@@ -279,11 +433,52 @@ impl LuaApi {
     pub fn script_namespace_loaded(&self, name: &str) -> Result<bool, LuaApiError>;
     pub fn set_level_name(&self, name: impl Into<String>);
     pub fn level_name(&self) -> String;
+    pub fn script_store(&self) -> Option<&ScriptStoreRef>;
+    pub fn script_store_push(&self, id: u32, key: &str, value: Option<&ScriptScalar>) -> Result<(), LuaApiError>;
+    pub fn script_store_drop(&self, id: u32) -> Result<(), LuaApiError>;
+    pub fn script_store_sync(&self) -> Result<usize, LuaApiError>;
 }
+pub enum ScriptScalar { Bool(bool), Int(i64), Float(f64), Str(String) }
+pub trait ScriptStoreHost: Send + Sync + fmt::Debug {
+    fn acquire(&self, id: u32) -> bool;
+    fn release(&self, id: u32) -> bool;
+    fn has(&self, id: u32) -> bool;
+    fn ids(&self) -> Vec<u32>;
+    fn count(&self) -> usize;
+    fn handle(&self, id: u32) -> Option<u64>;
+    fn set_field(&self, id: u32, key: &str, value: Option<ScriptScalar>) -> bool;
+    fn get_field(&self, id: u32, key: &str) -> Option<ScriptScalar>;
+    fn field_keys(&self) -> Vec<&'static str>;
+    fn clear(&self) -> usize;
+    fn entity(&self, id: u32) -> Option<u64>;
+    fn release_entity(&self, entity: u64) -> Option<u32>;
+}
+pub type ScriptStoreRef = Arc<dyn ScriptStoreHost>;
 ```
 
-Из Lua: `gwe.level.name()` (см. `docs/lua_api.md`, раздел «Загрузчик скриптов и
-X-Ray-совместимость»).
+`gwe-sim` (`crates/gwe-sim/src/script_store/`):
+
+```rust
+pub enum MirrorKind { Bool, Int, Float, Str }
+pub struct MirrorField;                    // белый список: MirrorField::parse/key/kind/default_value/all, mirror_keys()
+pub struct ScriptFields;                   // get/get_or_default/set/set_by_key/get_by_key/iter/clear
+pub struct ScriptRecord { pub id: u32, pub generation: u32, pub entity: Option<EntityId>,
+                          pub owner: Option<u64>, pub fields: ScriptFields }
+pub struct ScriptStore;                    // acquire/release/has/ids/iter/bind_entity/unbind_entity/
+                                           // entity_of/id_of_entity/remove_entity/release_missing/
+                                           // set_owner/drop_owner/handle/set_field/get_field/clear/
+                                           // snapshot/restore
+pub struct SharedScriptStore;              // SharedScriptStore::new/with_store/lock/as_host/snapshot/restore;
+                                           // impl ScriptStoreHost
+```
+
+`gwe-sim::lua_bridge::LuaBridge`: `pub script_store: SharedScriptStore`, `script_field_set(id, key, value)`,
+`script_release(id)`, `script_remove_entity(entity)`, `sync_script_store()`; `LuaBridge::open` включает
+X-Ray-шим (`shim: true`, без `_g.script`) и подключает хранилище. `WorldSim` пишет его в аддитивную
+секцию 9 `Script` снапшота (только когда хранилище не пусто).
+
+Из Lua: `gwe.level.name()`, `gwe.script.*`, `db.*` (см. `docs/lua_api.md`, разделы «Загрузчик
+скриптов и X-Ray-совместимость», «`gwe.script`» и §6.1 выше).
 
 Пример запуска на эталонном корне GW:
 
@@ -302,6 +497,7 @@ let _ = api.eval("printf('hello from GW')")?;
 
 ```
 cargo test --offline -p gwe-script-lua -p gwe-lua-api
+cargo test --offline -p gwe-sim
 ```
 
 * `crates/gwe-script-lua/tests/loader.rs` (11 тестов): `require` для всех
@@ -320,6 +516,8 @@ cargo test --offline -p gwe-script-lua -p gwe-lua-api
   `utils.protect_addon_fn`, `db.add_obj` (доказывает, что загружены настоящие
   файлы), `printf`/`strformat`/`time_global`/`vector`/`db.actor:id()`/
   `RegisterScriptCallback` + `SendScriptCallback`/`level.name()`.
+* `crates/gwe-lua-api/tests/db_lua.rs` (6 тестов) и `crates/gwe-sim/tests/script_store.rs` (2):
+  `db`-фасад, зеркало, `db.actor`, `_gw_internal.npc_storage`, снимок/восстановление хранилища — §6.1.
 
 ## 9. Ограничения и что дальше (W1/W2)
 
@@ -342,9 +540,15 @@ cargo test --offline -p gwe-script-lua -p gwe-lua-api
 * `game.time()` / `game.get_game_time()` / `game.CTime()` — стоят на `0`
   (игровое время — W2); `time_global()` — монотонные мс процесса, не игровое
   время и не `gwe.time()`;
-* `_gw_internal.npc_storage` (зеркало `db.storage` в движке для
-  `npc_storage_bridge`) не заведено — присваивание `db.storage[id]` работает как
-  обычная Lua-таблица;
+* `db.storage`-записи (таблицы `pstor`/`pstor_ctime`/…) в сейв **не** пишутся: `marshal = nil`
+  (`USE_MARSHAL = false`), старый путь `alife_storage_manager`/`.scoc` отключён; в снапшот `WorldSim`
+  попадает только Rust-хранилище (индекс + зеркало, секция 9 `Script`), Lua-таблицы записей не
+  сериализуются. Свой адаптер `gwe.save` (блоки `db.objects.<n>` с `pstor`/`pstor_ctime`) — W5;
+* `pairs(db.storage[id])` пуст (как в GW): запись — прокси с backing-таблицей; перебирать нужно
+  `pairs(db.storage)` или `npc_storage_bridge.backing_of(record)`; H2/MP-репликация `pstor` и
+  очистка по владельцу (`ScriptStore::drop_owner`) на стороне Lua — следующие волны;
+* `clsid` — заглушка с `nil`-полями (настоящие значения `script_clsid` движка — W1); `db.add_obj`
+  не пополняет `db.OnlineStalkers` для сталкеров, пока `clsid.script_stalker` не задан;
 * `get_hud()`, `CScriptXmlInit`, `relation_registry`, `device()` — W2–W3;
 * `axr_main.script` целиком (шина `event_bus`, `xr_logic`) — W2–W4; до этого
   колбэки живут в Lua-реестре шима и не связаны с `gwe.events`;

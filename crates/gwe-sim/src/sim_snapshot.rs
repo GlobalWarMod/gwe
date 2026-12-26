@@ -17,6 +17,7 @@
 //! | 6 | `Combat` | real-combat state (`--combat`, wave 12) |
 //! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
 //! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
+//! | 9 | `Script` | script store index + mirror fields (`gwe-sim::script_store::ScriptStore`, plan 50 §3.5): optional, written only when the store has records; Lua record tables (`db.storage[id]`, `pstor`) are still not serialised |
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
 //! `Goal`, `Agent`), the physics character id and full
@@ -68,6 +69,9 @@ pub const SECTION_NAV: u32 = 3;
 pub const SECTION_ALIFE: u32 = 4;
 /// Section id of the Lua bridge metadata.
 pub const SECTION_LUA: u32 = 5;
+/// Section id of the script store (`db.storage` index + mirror fields, plan 50
+/// §3.5): optional, written only when the store has records.
+pub const SECTION_SCRIPT: u32 = 9;
 /// Section id of the scheme/selector logic state (wave 18A): per-agent scheme
 /// runtimes (scheme, section, activation tick, switches, anchor, home, patrol
 /// cursor, damage/hear ticks) and the logic counters.
@@ -925,6 +929,17 @@ impl WorldSim {
         if let Some(data) = shots_section.as_ref() {
             sections.push((shots::SECTION_SHOTS, data));
         }
+        // Optional `Script` section: the script store (`db.storage` index and
+        // mirror fields); absent when the store is empty (the Lua record tables
+        // are still not serialised — see the module docs).
+        let script_section = self
+            .lua
+            .as_ref()
+            .filter(|lua| !lua.script_store.lock().is_empty())
+            .map(|lua| lua.script_store.snapshot());
+        if let Some(data) = script_section.as_ref() {
+            sections.push((SECTION_SCRIPT, data));
+        }
         container::encode_container(&header, &sections)
             .map_err(|e| format!("cannot encode snapshot container: {e}"))
     }
@@ -1533,6 +1548,7 @@ impl WorldSim {
                 && *id != combat::SECTION_COMBAT
                 && *id != SECTION_LOGIC
                 && *id != shots::SECTION_SHOTS
+                && *id != SECTION_SCRIPT
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -1727,6 +1743,14 @@ impl WorldSim {
             self.lua = Some(fresh);
         }
 
+        // ---- apply: script store (`Script` section, optional) -----------------
+        if let Some(data) = parsed.section(SECTION_SCRIPT) {
+            if let Some(lua) = self.lua.as_ref() {
+                lua.script_store
+                    .restore(data)
+                    .map_err(|e| format!("cannot restore script store: {e}"))?;
+            }
+        }
         // ---- apply: scheme/selector logic state (optional `Logic` section, wave 18A) ----
         if let Some((runtimes, scheme_eval, scheme_switches, scheme_arrivals)) = logic_state {
             self.scheme_rt = runtimes;
@@ -1815,7 +1839,7 @@ impl WorldSim {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use gwe_lua_api::ScriptScalar;
     const ROOT: &str = r"D:\Games\GlobalWarRust";
 
     fn from_snapshot_err(config: &SimConfig, bytes: &[u8]) -> String {
@@ -2464,5 +2488,83 @@ return mod
         let ids: Vec<u32> = parsed.sections().iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
         // 8 fixed fields in the Sim prefix; header is 40+4+4+4 bytes = 52 + strings.
+    }
+
+    #[test]
+    fn script_store_section_roundtrips_mirror_fields() {
+        if !level_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-headless-snap-script-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let module_dir = dir.join("gamedata").join("scripts").join("db_mod");
+        std::fs::create_dir_all(&module_dir).unwrap();
+        std::fs::write(
+            module_dir.join("main.lua"),
+            r#"
+local mod = {}
+function mod.on_load()
+    db.storage[9] = {}
+    db.storage[9].active_scheme = "walker"
+    db.storage[9].enemy_id = 77
+    db.storage[9].meet = { gtfo = true }
+    db.storage[9].meet.gtfo = true
+end
+return mod
+"#,
+        )
+        .unwrap();
+        let lua_root = dir.to_string_lossy().replace('\\', "/");
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 4,
+            hz: 60,
+            plan_budget: 4,
+            plan_budget_us: 0,
+            nav_budget: 16,
+            nav_budget_us: 0,
+            lua_module: Some("db_mod".to_owned()),
+            lua_events: 32,
+            lua_tick_interval: 0,
+            lua_root: Some(lua_root),
+            ..SimConfig::default()
+        };
+        let a = WorldSim::new(&config).expect("world sim with db_mod");
+        let store = &a.lua().expect("lua bridge").script_store;
+        assert_eq!(
+            store.get_field(9, "active_scheme"),
+            Some(ScriptScalar::Str("walker".into()))
+        );
+        assert_eq!(store.get_field(9, "enemy_id"), Some(ScriptScalar::Int(77)));
+        assert_eq!(store.get_field(9, "meet.gtfo"), Some(ScriptScalar::Bool(true)));
+        assert!(store.bind_entity(9, gwe_core::EntityId::new(33)));
+
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let parsed = container::parse_container(&bytes).expect("parse");
+        assert!(parsed.section(SECTION_SCRIPT).is_some(), "Script section 9");
+
+        let b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        let restored = &b.lua().expect("lua bridge").script_store;
+        assert_eq!(
+            restored.get_field(9, "active_scheme"),
+            Some(ScriptScalar::Str("walker".into()))
+        );
+        assert_eq!(restored.get_field(9, "enemy_id"), Some(ScriptScalar::Int(77)));
+        assert_eq!(restored.get_field(9, "meet.gtfo"), Some(ScriptScalar::Bool(true)));
+        assert_eq!(restored.lock().entity_of(9), Some(gwe_core::EntityId::new(33)));
+        // The Lua VM is reopened fresh: the module `on_load` re-creates its Lua
+        // records (enemy_id 77) and the Rust mirror is restored from the
+        // snapshot (77); Lua record tables themselves are not serialised.
+        let value = b
+            .lua()
+            .unwrap()
+            .eval("return tostring(db.storage[9].enemy_id) .. '/' .. tostring(gwe.script.field_get(9, 'enemy_id'))")
+            .expect("eval");
+        assert_eq!(value.as_str(), Some("77/77"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

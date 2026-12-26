@@ -27,6 +27,7 @@ Cross-check against the sources: which tables and globals are actually registere
 | `gwe.net` | network: role, peers, stats, RPC (`rpc`/`rpc_to`/`on_rpc`) and named network events | `net.rs` | "`gwe.net` — network" |
 | `gwe.level` | current level name: `gwe.level.name()` (set by the host) | `api.rs`, `scripts.rs` | "`gwe.level` — current level name" |
 | `package`, `require`, `dofile`, `loadfile`, `io` | VFS loader of X-Ray scripts: `gamedata/scripts/<name>.script`/`.lua`, `require`, `io` (writes go to `appdata/...` only) | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | "Script loader and X-Ray compatibility", `docs/scripting.md` |
+| `gwe.script` | script record store (`db.storage`): index, scalar mirror white list, `store_*` / `field_*` | `script_store.rs`, `db_compat.rs`, `db_lua_a.rs`, `db_lua_b.rs` | "`gwe.script` — script record store (`db.storage` mirror)" |
 | none | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray callbacks | — | "What the Lua API does not have yet" |
 
 ## `gwe.input` — actions and bindings
@@ -890,6 +891,29 @@ Values coming from the command line (`--cvar name=value` and the mapping of the 
 | Function | Returns | Notes |
 |---|---|---|
 | `gwe.level.name()` | string | the level name set by the host (`LuaApiConfig::with_level_name` / `LuaApi::set_level_name`); empty by default. In X-Ray mode the shim global `level.name()` reads it |
+
+## `gwe.script` — script record store (`db.storage` mirror)
+
+Core of the `db` compatibility (plan 50 §3.5, hybrid C+D): the Lua record `db.storage[id]` stays a Lua table, while the `id -> record` index, the `id <-> entity` binding and the white-listed scalar mirror live in Rust (`gwe-sim::script_store::{ScriptStore, ScriptFields, MirrorField}`). The host attaches the store with `LuaApiConfig::with_script_store(Arc<dyn ScriptStoreHost>)`; without it the natives are safe (`false`/`nil`) and the records stay plain Lua tables. The `gwe.script` table is created only when the X-Ray shim is on (`XrayCompat { shim: true, .. }`); the `db` facade (`db.storage`, `db.actor`, `_gw_internal.npc_storage`) is described in `docs/scripting.md` (Russian).
+
+| Function | Arguments | Returns | Notes |
+|---|---|---|---|
+| `gwe.script.store_acquire(id)` | object id (`u32`) | `true` when a record was created | creates the Rust index record; a repeated call answers `false` |
+| `gwe.script.store_release(id)` | id | `true` when a record existed | releases the Rust record and drops `db.storage[id]` |
+| `gwe.script.store_has(id)` | id | `boolean` | reconciled with `db.storage`: a record removed with `db.storage[id] = nil` is released |
+| `gwe.script.store_ids()` | — | ascending array of ids | deterministic order (`BTreeMap`) |
+| `gwe.script.store_count()` | — | number of records | |
+| `gwe.script.store_handle(id)` | id | number or `nil` | `generation << 32 \| id` |
+| `gwe.script.store_entity(id)` | id | entity (number) or `nil` | `id -> entity` binding (`net_spawn`) |
+| `gwe.script.store_release_entity(entity)` | entity (number) | removed id or `nil` | `net_destroy` / entity removal: releases the record and `db.storage[id]` |
+| `gwe.script.store_clear()` | — | number removed | full cleanup (clears `db.storage` too) |
+| `gwe.script.field_set(id, key, value)` | id, string key, scalar (`boolean`/number/string) or `nil` | `boolean` | white-list keys only; `nil` clears the field; a table/object answers `false` |
+| `gwe.script.field_get(id, key)` | id, key | scalar or `nil` | |
+| `gwe.script.field_keys()` | — | array of white-list keys | the same list is returned by `_gw_internal.npc_storage.keys()` |
+
+Mirror white list (`MirrorField`): `db.actor` — `health`, `radiation`, `bleeding`, `power`, `satiety`, `psy_health`; record fields — `active_scheme`, `active_section`, `section_logic`, `gulag_name`, `stype`, `activation_time`, `enemy_id`, `danger_flag`, `heli_enemy_flag`, `death_by_id`, `script_combat_type`, `__update_lane`, `victim_surrender`, `corpse_already_selected`, `wounded_already_selected`, `rx_dont_shoot`, `plugin_note`, `panicked`, `heli_dead`, `state_target`, `state_mgr_skip_until`, `monster_kick`, `monster_enemy_release`, `monster_follow_mode`, `monster_follow_x/y/z`, `monster_follow_lvid/gvid/squad`, `ini_filename`, `show_health`, `need_sleep`, `check_sleep`, `surge_timer`, `hitted_by`, `old_aim_time`, `registred_camp`, `debug_state`; scheme subtables — `meet.{meet_set,gtfo,dtimer,commander_threat,commander_threat_active,contact_distance,use,__last_update}`, `danger.{danger_time,inertion,type,danger_result,script_danger_result,__danger_eval_expire,__script_danger_eval_expire,last_danger_type,last_danger_time,last_danger_object_id,last_eval_time,last_eval_result,last_script_candidate,last_script_danger_type,last_script_danger_time,last_script_danger_object_id,last_script_eval_time,last_script_eval_result}`, `help_wounded.{selected_id,help_wounded_enabled,scan_enabled}`, `gather_items.{selected_id,items_enabled,cstackprevent}`, `corpse_detection.{selected_corpse_id,analse_mode,enabled,cstackprevent}`, `kill_wounded.{selected_id,scan_enabled,vertex_id,timer}`, `turn_on_campfire.selected_id`, `overrides.{min_post_combat_time,max_post_combat_time}`, `smartcover.{cover_name,loophole_name}`, `combat.{enabled,script_combat_type}`, `wounded.{wound_state,wound_fight,wounded_set,not_for_help,enable_talk,__hp_gate,__psy_gate}`, `rx_ff.{__result,__enemy_id}`, `post_combat_wait.{timer,anim_active}`, `abuse.abused_until`, `camper.{radius,locked}`, `patrol.patrol_commander`, `animpoint.{am_i_reached,reach_distance,point_x,point_y,point_z,current_action,point_gen,started}`, `facer.{target_id,check_time,abtime}`, `fight_from_cover.fight_from_point`, `script_danger.{danger_time,danger_inertion,who_id,pos_x,pos_y,pos_z`. Exact kinds and defaults — `MirrorField::kind()` / `MirrorField::default_value()`; the full list and lifecycle — `docs/scripting.md`.
+
+Rust: `LuaApi::script_store()` (the attached store), `LuaApi::script_store_push(id, key, value)` (write the mirror and push it into the Lua record), `LuaApi::script_store_drop(id)`, `LuaApi::script_store_sync()` (reconcile after `db.storage[id] = nil`); `gwe_sim::lua_bridge::LuaBridge::{script_field_set, script_release, script_remove_entity, sync_script_store}`; `gwe_sim::script_store::{ScriptStore, ScriptFields, MirrorField, SharedScriptStore, mirror_keys}` (snapshot — additive section 9 `Script` of the `WorldSim` snapshot).
 
 ## Script loader and X-Ray compatibility
 

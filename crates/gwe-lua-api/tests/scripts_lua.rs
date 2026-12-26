@@ -283,16 +283,17 @@ fn xray_shim_smoke_on_fixtures() {
         "true"
     );
     assert_eq!(eval_str(&api, "return tostring(game.time())"), "0");
-    // `db.add_actor(obj)` replaces the proxy with the real actor object.
+    // `db.add_actor(obj)` keeps the proxy table: `db.actor` is never replaced
+    // by the actor object (the object is delegated to, `del_actor` clears it).
     assert_eq!(
         eval_str(
             &api,
             "db.add_actor({ id = function() return 99 end })\n\
              local id = db.actor:id()\n\
              db.del_actor()\n\
-             return tostring(id) .. '/' .. tostring(db.actor == nil)"
+             return tostring(id) .. '/' .. tostring(db.actor ~= nil) .. '/' .. tostring(db.actor:id())"
         ),
-        "99/true"
+        "99/true/7"
     );
     // Callbacks: register + dispatch reaches the subscriber.
     assert_eq!(

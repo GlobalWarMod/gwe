@@ -17,10 +17,11 @@
 
 use gwe_lua_api::{
     DrainBudget, DrainStats, EventValue, GweCommand, GweEvent, LuaApi, LuaApiConfig, LuaApiError,
-    ScriptValue,
-    Vector,
+    ScriptScalar, ScriptValue, Vector, XrayCompat,
 };
 use gwe_script::EventBatch;
+
+use crate::script_store::SharedScriptStore;
 
 /// Maximum number of host timers armed at once.
 const MAX_TIMERS: usize = 512;
@@ -444,6 +445,9 @@ pub struct LuaBridge {
     pub named_by_kind: [u64; SimNamedEvent::KIND_COUNT],
     /// Last ALife view pushed into the VM (`None` before the first publish).
     last_alife: Option<AlifeLuaView>,
+    /// Rust script store behind `gwe.script.*` / the `db.storage` mirror
+    /// (plan 50 §3.5, hybrid C+D); attached to the Lua API at open.
+    pub script_store: SharedScriptStore,
 }
 
 impl LuaBridge {
@@ -456,7 +460,16 @@ impl LuaBridge {
         tick_interval: u64,
         hz: u32,
     ) -> Result<Self, String> {
-        let api = LuaApi::open(root, LuaApiConfig::new())
+        let script_store = SharedScriptStore::new();
+        let config = LuaApiConfig::new()
+            // X-Ray globals (`db`, `level`, `game`, ...) for GW-compatible mods:
+            // the shim only, the global `_g.script` is not loaded here.
+            .with_xray_compat(XrayCompat {
+                shim: true,
+                ..XrayCompat::default()
+            })
+            .with_script_store(script_store.as_host());
+        let api = LuaApi::open(root, config)
             .map_err(|e| format!("lua api root '{root}': {e}"))?;
         api.eval(ALIFE_PRELUDE)
             .map_err(|e| format!("lua alife prelude: {e}"))?;
@@ -466,6 +479,7 @@ impl LuaBridge {
         let command_budget = event_budget.max(1);
         Ok(Self {
             api,
+            script_store,
             module: module.to_owned(),
             event_budget,
             tick_interval,
@@ -793,6 +807,58 @@ impl LuaBridge {
         eprintln!("gwe-lua: {message}");
     }
 
+    /// Sets a mirror field in the script store and pushes it into the Lua
+    /// record (`db.storage[id].<key>`, or `db.actor.<key>` for actor vitals).
+    /// `None` clears the field. Returns `false` for a key outside the mirror
+    /// white list.
+    pub fn script_field_set(
+        &mut self,
+        id: u32,
+        key: &str,
+        value: Option<ScriptScalar>,
+    ) -> bool {
+        let accepted = self.script_store.set_field(id, key, value.clone());
+        if accepted && self.api.script_store_push(id, key, value.as_ref()).is_err() {
+            self.errors += 1;
+        }
+        accepted
+    }
+
+    /// Releases a script record (`net_destroy` / `db.del_obj`): the Rust
+    /// record and its Lua `db.storage[id]` entry are both dropped.
+    pub fn script_release(&mut self, id: u32) -> bool {
+        let released = self.script_store.lock().release(id);
+        if self.api.script_store_drop(id).is_err() {
+            self.errors += 1;
+        }
+        released
+    }
+
+    /// Releases the script record bound to an ECS entity (entity despawn) and
+    /// drops its Lua entry; returns the removed object id.
+    pub fn script_remove_entity(&mut self, entity: u64) -> Option<u32> {
+        let id = self
+            .script_store
+            .lock()
+            .remove_entity(gwe_core::EntityId::new(entity))?;
+        if self.api.script_store_drop(id).is_err() {
+            self.errors += 1;
+        }
+        Some(id)
+    }
+
+    /// Reconciles the Rust store with the Lua `db.storage` map (`db.storage[id] = nil`
+    /// on an existing key bypasses `__newindex` in LuaJIT): records whose Lua
+    /// entry disappeared are released. Returns how many were released.
+    pub fn sync_script_store(&mut self) -> usize {
+        match self.api.script_store_sync() {
+            Ok(released) => released,
+            Err(_) => {
+                self.errors += 1;
+                0
+            }
+        }
+    }
     /// Evaluates a Lua chunk in the module VM (diagnostics/tests).
     pub fn eval(&self, source: &str) -> Result<ScriptValue, LuaApiError> {
         self.api.eval(source)
