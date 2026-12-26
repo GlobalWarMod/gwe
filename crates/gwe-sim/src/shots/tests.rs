@@ -574,7 +574,7 @@ fn shots_snapshot_roundtrip() {
     assert!(a.shots().stats.shots > 0);
     let bytes = a.save_snapshot().expect("save_snapshot");
     let parsed = container::parse_container(&bytes).expect("valid container");
-    assert_eq!(parsed.section_count(), 8, "used shot manager adds the Shots section");
+    assert_eq!(parsed.section_count(), 10, "used shot manager adds the Shots section");
     assert!(parsed.section(SECTION_SHOTS).is_some());
     let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
     assert_eq!(b.shots().shooters, a.shots().shooters);
@@ -618,7 +618,7 @@ fn shots_snapshot_roundtrip() {
     plain.tick();
     let plain_bytes = plain.save_snapshot().expect("save_snapshot");
     let plain_parsed = container::parse_container(&plain_bytes).expect("valid container");
-    assert_eq!(plain_parsed.section_count(), 7);
+    assert_eq!(plain_parsed.section_count(), 9);
     assert!(plain_parsed.section(SECTION_SHOTS).is_none());
     let restored = WorldSim::from_snapshot(&config, &plain_bytes).expect("from_snapshot");
     assert_eq!(restored.shots().shooters.len(), 0);

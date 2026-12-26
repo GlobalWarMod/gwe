@@ -461,7 +461,7 @@ fn weapon_state_snapshot_roundtrip_and_v1_compat() {
     assert!(a.shots().shooters[0].misfire);
     let bytes = a.save_snapshot().expect("save_snapshot");
     let parsed = gwe_world::snapshot::parse_container(&bytes).expect("valid container");
-    assert_eq!(parsed.section_count(), 8);
+    assert_eq!(parsed.section_count(), 10);
     let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
     assert_eq!(b.shots().shooters, a.shots().shooters);
     assert_eq!(stats_core(&b.shots().stats), stats_core(&a.shots().stats));

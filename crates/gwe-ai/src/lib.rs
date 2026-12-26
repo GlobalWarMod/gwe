@@ -426,6 +426,38 @@ pub struct BrainSet {
     scratch_items: Vec<BatchItem>,
 }
 
+/// Internal scheduling state of a [`BrainSet`] (plan 58, R3): the round-robin
+/// cursor over the permanent agent slots, the per-slot tier cooldown ticks and
+/// the [`Tier::Reduced`] intervals.
+///
+/// Captured and restored without running the planner so snapshots no longer
+/// probe the traversal through a synthetic `plan_tick` call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrainSchedule {
+    /// Round-robin cursor of the next budgeted scan (`< len` for a non-empty set).
+    pub cursor: usize,
+    /// Ticks between planning attempts for [`Tier::Reduced`] (`>= 1`).
+    pub reduced_plan_interval: u64,
+    /// Ticks between executed steps for [`Tier::Reduced`] (`>= 1`).
+    pub reduced_exec_interval: u64,
+    /// Tick of the last planning attempt per agent (index order, `len == len()`).
+    pub plan_last_tick: Vec<u64>,
+    /// Tick of the last executed plan step per agent (index order, `len == len()`).
+    pub exec_last_tick: Vec<u64>,
+}
+
+impl BrainSchedule {
+    /// Returns the agent count this schedule describes.
+    pub fn len(&self) -> usize {
+        self.plan_last_tick.len().min(self.exec_last_tick.len())
+    }
+
+    /// Returns whether the schedule describes an empty set.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 impl Default for BrainSet {
     fn default() -> Self {
         Self {
@@ -489,6 +521,60 @@ impl BrainSet {
     /// Sets the per-tick planning budget (see [`PlanBudget`]).
     pub fn set_plan_budget(&mut self, budget: PlanBudget) {
         self.budget = budget;
+    }
+
+    /// Returns the internal scheduling state without running the planner
+    /// (plan 58, R3: see [`BrainSchedule`]).
+    pub fn schedule(&self) -> BrainSchedule {
+        BrainSchedule {
+            cursor: self.cursor,
+            reduced_plan_interval: self.reduced_plan_interval,
+            reduced_exec_interval: self.reduced_exec_interval,
+            plan_last_tick: self.plan_last_tick.clone(),
+            exec_last_tick: self.exec_last_tick.clone(),
+        }
+    }
+
+    /// Replaces the internal scheduling state (see [`BrainSchedule`]).
+    ///
+    /// The schedule must describe exactly this set (`len == len()`, `cursor <
+    /// len` for a non-empty set, non-zero Reduced intervals); an invalid
+    /// schedule returns a descriptive error and leaves the set untouched.
+    pub fn restore_schedule(&mut self, schedule: &BrainSchedule) -> Result<(), String> {
+        let n = self.brains.len();
+        if schedule.plan_last_tick.len() != n || schedule.exec_last_tick.len() != n {
+            return Err(format!(
+                "brain schedule holds {}/{} cooldown entries, the set has {n} agents",
+                schedule.plan_last_tick.len(),
+                schedule.exec_last_tick.len()
+            ));
+        }
+        if n > 0 && schedule.cursor >= n {
+            return Err(format!(
+                "brain schedule cursor {} is out of range for {n} agents",
+                schedule.cursor
+            ));
+        }
+        if n == 0 && schedule.cursor != 0 {
+            return Err(format!(
+                "brain schedule cursor {} is out of range for an empty set",
+                schedule.cursor
+            ));
+        }
+        if schedule.reduced_plan_interval == 0 || schedule.reduced_exec_interval == 0 {
+            return Err(format!(
+                "brain schedule Reduced intervals must be positive (plan {}, exec {})",
+                schedule.reduced_plan_interval, schedule.reduced_exec_interval
+            ));
+        }
+        self.cursor = schedule.cursor;
+        self.reduced_plan_interval = schedule.reduced_plan_interval;
+        self.reduced_exec_interval = schedule.reduced_exec_interval;
+        self.plan_last_tick.clear();
+        self.plan_last_tick.extend_from_slice(&schedule.plan_last_tick);
+        self.exec_last_tick.clear();
+        self.exec_last_tick.extend_from_slice(&schedule.exec_last_tick);
+        Ok(())
     }
 
     /// Returns the current per-tick planning budget.

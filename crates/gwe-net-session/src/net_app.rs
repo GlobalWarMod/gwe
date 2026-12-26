@@ -255,6 +255,13 @@ pub struct LevelIdentity {
     pub cform_hash: u64,
 }
 
+/// Version of the level data profile the saves and route bindings are tied to
+/// (plan 58, R3). Bumped whenever the set of level data defining a profile
+/// changes (`level.ai`, `level.spawn`, `level.game`, the `all.spawn`
+/// subgraph); the world snapshot carries its own `Profile` section with the
+/// concrete hashes and rejects a mismatch explicitly.
+pub const LEVEL_PROFILE_VERSION: u32 = 1;
+
 impl LevelIdentity {
     /// Constant identity of `--test-scene` sessions (no level assets, deterministic).
     pub fn test_scene() -> Self {

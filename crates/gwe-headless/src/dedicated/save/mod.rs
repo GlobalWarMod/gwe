@@ -9,7 +9,7 @@
 //! | section | version | required | payload |
 //! |---|---|---|---|
 //! | `Meta` | 1 | yes | save kind, level name + 16-byte fingerprint, protocol version, sim tick/hz/agents, server ticks, player/item counts, `[server]` settings summary, ALife/Lua/combat flags, save timestamp, engine version |
-//! | `World` | 1 | yes | the deterministic `WorldSim` snapshot bytes (`GWESNAP\0` v2, `gwe-sim/src/sim_snapshot.rs`) |
+//! | `World` | 2 | yes | the deterministic `WorldSim` snapshot bytes (`GWESNAP\0` v2 with the `Profile`/`Schedule` sections, `gwe-sim/src/sim_snapshot.rs`); version 2 is bound to the level data profile (plan 58 R3) and version 1 world payloads are refused |
 //! | `Players` | 1 | yes | `gwe_net_session::net_app::server_save`: every simulated peer (authoritative state, input watermarks, pending command queue), optional host player, player tick, held reconnect sessions (token/name/peer/remaining grace) |
 //! | `Items` | 1 | yes | authoritative item store: every item (key, spawn id, section, count, position, visual ids, `taken_by`) and per-peer inventories |
 //! | `Intents` | 1 | yes | per-peer intent authority state (alive/armed, ammo, reload deadline, fire cooldown, last intent `seq`, rate-limit tokens) + session clock base |
@@ -47,8 +47,12 @@ pub const SECTION_PLAYERS: &str = "Players";
 pub const SECTION_ITEMS: &str = "Items";
 /// Section holding the intent authority state.
 pub const SECTION_INTENTS: &str = "Intents";
-/// Payload version of every dedicated section written by this build.
+/// Payload version of the non-`World` dedicated sections written by this build.
 pub const SECTION_VERSION: u32 = 1;
+/// Payload version of the `World` section written by this build: `2` marks the
+/// data-profile and planner-schedule bound world snapshot (plan 58 R3). Older
+/// version 1 world payloads are refused instead of being loaded.
+pub const WORLD_SECTION_VERSION: u32 = 2;
 
 /// Known sections of a dedicated save (in table order).
 pub const KNOWN_SECTIONS: [&str; 5] = [
@@ -203,7 +207,8 @@ pub struct LoadedSave {
 /// saves: `[0..8]` = combined hash, `[8..16]` = FNV-1a over the level name and file hashes).
 pub fn save_fingerprint(identity: &net_app::LevelIdentity) -> [u8; 16] {
     let mut hasher = Fnv1a64::new();
-    hasher.update(b"GWESAVE level fingerprint v1");
+    hasher.update(b"GWESAVE level fingerprint v2");
+    hasher.update(&net_app::LEVEL_PROFILE_VERSION.to_le_bytes());
     hasher.update(identity.name.as_bytes());
     hasher.update(&identity.configs_hash.to_le_bytes());
     hasher.update(&identity.geom_hash.to_le_bytes());
@@ -250,9 +255,14 @@ pub fn validate_sections(file: &SaveFile) -> Result<Vec<Section>, String> {
     let mut unknown = Vec::new();
     for section in file.sections() {
         if KNOWN_SECTIONS.contains(&section.name.as_str()) {
-            if section.version != SECTION_VERSION {
+            let supported = if section.name == SECTION_WORLD {
+                WORLD_SECTION_VERSION
+            } else {
+                SECTION_VERSION
+            };
+            if section.version != supported {
                 return Err(format!(
-                    "section '{}' has payload version {} (supported {SECTION_VERSION})",
+                    "section '{}' has payload version {} (supported {supported})",
                     section.name, section.version
                 ));
             }
@@ -524,7 +534,12 @@ pub fn save_save(
         (SECTION_ITEMS, items),
         (SECTION_INTENTS, intents),
     ] {
-        file.set_section(Section::new(name, SECTION_VERSION, bytes).required())
+        let version = if name == SECTION_WORLD {
+            WORLD_SECTION_VERSION
+        } else {
+            SECTION_VERSION
+        };
+        file.set_section(Section::new(name, version, bytes).required())
             .map_err(|e| format!("section '{name}': {e}"))?;
     }
     let mut written_unknown = Vec::new();

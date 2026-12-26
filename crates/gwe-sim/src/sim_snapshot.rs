@@ -9,15 +9,29 @@
 //!
 //! | id | name | payload |
 //! |---|---|---|
-//! | 1 | `Sim` | tick, agent count, hz, dt, GOAP plan budget, brain cursor, per-agent record |
-//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` is optional for readers (older snapshots without it load as 0; older builds cannot read newer snapshots) |
-//! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions` |
-//! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state |
+//! | 1 | `Sim` | section version, tick, agent count, hz, dt, GOAP plan budget, per-agent record |
+//! | 2 | `Counters` | [`TickCounters`], [`PhaseTimes`], `measured_ticks`; the trailing `u64 resnapped` and the navigation counter extension are optional for readers (older snapshots without them load as 0; older builds cannot read newer snapshots) |
+//! | 3 | `Nav` | nav presence, budgets, floor tolerance, picker, y offset, `PathLimits`, `PathOptions`, ticket counter, graph revision and the age-ordered ticket queue (plan 58 D3) |
+//! | 4 | `Alife` | ALife section version, bridge counters, `alife_rate`, full offline ALife world state, member bindings and squad order keys (plan 58 A1/A2) |
 //! | 5 | `Lua` | Lua presence and module name (VM state is not serializable) |
 //! | 6 | `Combat` | real-combat state (`--combat`, wave 12) |
 //! | 7 | `Logic` | scheme/selector logic state (wave 18A): per-agent scheme runtime and logic counters (optional on load: a snapshot without the section keeps the freshly built walker state) |
 //! | 8 | `Shots` | shot/bullet manager state (optional: written only when the manager was used; absent in old snapshots) |
 //! | 9 | `Script` | script store index + mirror fields (`gwe-sim::script_store::ScriptStore`, plan 50 §3.5): optional, written only when the store has records; Lua record tables (`db.storage[id]`, `pstor`) are still not serialised |
+//! | 10 | `Profile` | data profile binding (plan 58 R3): profile version, `level.ai`/`level.spawn`/`level.game` hashes, `all.spawn` subgraph prefix hash and the in-memory navigation graph fingerprint |
+//! | 11 | `Schedule` | planner schedule snapshot (plan 58 R3): planner contract version, ring cursor, per-agent `plan_last_tick`/`exec_last_tick` and the Reduced intervals |
+//!
+//! # Decode, validate, commit (plan 58, R3)
+//!
+//! Loading is split into three phases: every section is decoded into owned
+//! structures, the complete decoded state is validated against the live world
+//! (graph nodes and edges, squad FSM and occupancy sums, unique members,
+//! cursor/goal/nav-pending/budget consistency, GOAP goal/action ids, finite
+//! numbers, navigation profile and ticket queue ordering) and only then is the
+//! state committed. Every fallible operation (fresh Lua bridge open and script
+//! store restore, fresh ALife world import, section decodes) runs before the
+//! commit, so a rejected snapshot never changes the tick, ECS, physics, brains,
+//! counters or the navigation/ALife/Lua state of the existing world.
 //!
 //! A per-agent record holds the ECS components (`Position`, `Velocity`,
 //! `Goal`, `Agent`), the physics character id and full
@@ -46,7 +60,9 @@
 //!   ids, online centre, stats) is stored in the `Alife` section and imported
 //!   into the freshly built `AlifeWorld` (same routing graph from the level
 //!   assets); the bridge build diagnostics are informational and keep the
-//!   values of the freshly built world.
+//!   values of the freshly built world. On load the state is imported into a
+//!   fresh `AlifeWorld` prepared before the commit and swapped in atomically;
+//!   a rejected import leaves the live world untouched.
 
 use gwe_alife::{AlifeConfig, AlifeStats, AlifeWorldState, SmartTerrain, Squad, SquadState};
 use gwe_physics::CharacterState;
@@ -76,14 +92,39 @@ pub const SECTION_SCRIPT: u32 = 9;
 /// runtimes (scheme, section, activation tick, switches, anchor, home, patrol
 /// cursor, damage/hear ticks) and the logic counters.
 pub const SECTION_LOGIC: u32 = 7;
+/// Section id of the data profile binding (plan 58, R3).
+pub const SECTION_PROFILE: u32 = 10;
+/// Section id of the planner schedule snapshot (plan 58, R3).
+pub const SECTION_SCHEDULE: u32 = 11;
 /// Version of the `Alife` section payload (version 2 added the full offline
 /// world state, version 3 the plan 58 A1/A2 member bindings and order keys;
 /// container format version 2).
 pub const ALIFE_SECTION_VERSION: u32 = 3;
+/// Version of the `Sim` section payload (version 2 moved the planner cursor
+/// into the `Schedule` section and versioned the payload).
+pub const SIM_SECTION_VERSION: u32 = 2;
+/// Version of the `Profile` section payload.
+pub const PROFILE_SECTION_VERSION: u32 = 1;
+/// Version of the `Schedule` section payload.
+pub const SCHEDULE_SECTION_VERSION: u32 = 1;
+/// Version of the planner scheduling contract stored in the `Schedule` section
+/// (`1` = ring over permanent slots, plan 58 Q1). A different planner bumps it
+/// so a snapshot is rejected instead of being probed through a synthetic run.
+pub const PLANNER_SCHEDULE_VERSION: u32 = 1;
+/// Version of the level data profile binding (routes, paths and cached starts
+/// are only valid for the exact navigation graph / spawn profile they were
+/// produced on).
+pub const DATA_PROFILE_VERSION: u32 = 1;
+/// Prefix of `all.spawn` hashed for the data profile binding (the subgraph
+/// header + leading chunks; avoids reading the 100+ MB file on every save).
+const ALL_SPAWN_PREFIX_BYTES: u64 = 1 << 20;
+/// FNV-1a 64 offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64 prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Fixed prefix of the `Sim` section (before the per-agent records).
-// Fixed prefix of the `Sim` section: tick u64, count u64, hz u32, dt f32,
-// max_plans_per_tick u64, time_budget_us u64, chunk u64, brain_cursor u64.
+// Fixed prefix of the `Sim` section: version u32, tick u64, count u64, hz u32,
+// dt f32, max_plans_per_tick u64, time_budget_us u64, chunk u64.
 
 /// Decoded per-agent state of one `Sim` record.
 struct AgentRecord {
@@ -140,8 +181,52 @@ struct SimSection {
     budget_max: u64,
     budget_time_us: u64,
     budget_chunk: u64,
-    brain_cursor: u64,
     agents: Vec<AgentRecord>,
+}
+
+/// Decoded `Schedule` section (plan 58, R3): the planner schedule snapshot
+/// captured and restored without running the planner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScheduleSection {
+    planner_version: u32,
+    cursor: usize,
+    reduced_plan_interval: u64,
+    reduced_exec_interval: u64,
+    plan_last_tick: Vec<u64>,
+    exec_last_tick: Vec<u64>,
+}
+
+/// Decoded `Profile` section (plan 58, R3): the level data profile binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DataProfile {
+    profile_version: u32,
+    nav_file_bytes: u64,
+    nav_file_hash: u64,
+    spawn_file_bytes: u64,
+    spawn_file_hash: u64,
+    game_file_bytes: u64,
+    game_file_hash: u64,
+    all_spawn_bytes: u64,
+    all_spawn_hash: u64,
+    graph_nodes: u64,
+    graph_links: u64,
+    graph_fingerprint: u64,
+    geometry_revision: u64,
+}
+
+/// Complete decoded payload of a snapshot, ready for validation before any
+/// mutation of the live world.
+struct DecodedSnapshot {
+    sim: SimSection,
+    counters: TickCounters,
+    times: PhaseTimes,
+    measured_ticks: u64,
+    nav: NavSection,
+    alife: AlifeSection,
+    lua: LuaSection,
+    logic: Option<(Vec<SchemeRuntime>, u64, u64, u64)>,
+    profile: DataProfile,
+    schedule: ScheduleSection,
 }
 
 /// Decoded `Nav` section.
@@ -290,170 +375,189 @@ fn read_order_intent(
 }
 
 impl AgentSim {
-    fn write_snapshot_record(
+    /// Builds the serialisable record of one agent (plan 58, R3: the encoder
+    /// and the validation tests share this structure).
+    fn snapshot_record(
         &self,
-        w: &mut Writer,
         ecs: (CVec3, CVec3, CVec3, u64, f32, f32, AgentState),
         char_state: CharacterState,
         brain: &AgentBrain,
         tier: Tier,
-    ) {
+    ) -> AgentRecord {
         let (position, velocity, goal, agent_id, hp, max_hp, agent_state) = ecs;
-        w.f32(position.x);
-        w.f32(position.y);
-        w.f32(position.z);
-        w.f32(velocity.x);
-        w.f32(velocity.y);
-        w.f32(velocity.z);
-        w.f32(goal.x);
-        w.f32(goal.y);
-        w.f32(goal.z);
-        w.u64(agent_id);
-        w.f32(hp);
-        w.f32(max_hp);
-        w.u8(match agent_state {
-            AgentState::Idle => 0,
-            AgentState::Patrol => 1,
-            AgentState::Combat => 2,
-            AgentState::Flee => 3,
-        });
-        w.u32(self.character.0);
-        write_vec3(w, char_state.position);
-        w.f32(char_state.vertical_velocity);
-        w.bool(char_state.grounded);
-        write_vec3(w, self.point);
-        w.bool(self.moving);
-        w.u32(self.stuck_ticks);
-        w.u32(self.idle_ticks);
-        w.u64(self.rng);
-        w.u32(self.goals_reached);
-        w.u32(self.path.len() as u32);
-        for node in &self.path {
-            w.u32(*node);
+        AgentRecord {
+            position,
+            velocity,
+            goal,
+            agent_id,
+            hp,
+            max_hp,
+            agent_state,
+            character: self.character.0,
+            character_state: char_state,
+            point: self.point,
+            moving: self.moving,
+            stuck_ticks: self.stuck_ticks,
+            idle_ticks: self.idle_ticks,
+            rng: self.rng,
+            goals_reached: self.goals_reached,
+            path: self.path.clone(),
+            path_cursor: self.path_cursor,
+            dest_node: self.dest_node,
+            nav_pending: self.nav_pending,
+            nav_attempts: self.nav_attempts,
+            nav_retry_tick: self.nav_retry_tick,
+            steer_target: self.steer_target,
+            heading: self.heading,
+            squad: self.squad,
+            speed: self.speed,
+            cur_steps: self.cur_steps,
+            brain_goal: brain.goal,
+            brain_plan: brain.plan.clone(),
+            brain_step: brain.step,
+            brain_dirty: brain.dirty,
+            brain_facts: *brain.ws.fact_words(),
+            brain_nums: *brain.ws.num_vals(),
+            tier,
+            order: self.order,
+            pending_order: self.pending_order,
+            pending_goal: self.pending_goal,
+            nav_ticket: self.nav_ticket,
+            nav_start: self.nav_start,
+            nav_search_failures: self.nav_search_failures,
+            nav_exec_failures: self.nav_exec_failures,
+            nav_progress_tick: self.nav_progress_tick,
         }
-        w.u32(self.path_cursor as u32);
-        match self.dest_node {
-            Some(node) => {
-                w.bool(true);
-                w.u32(node);
-            }
-            None => {
-                w.bool(false);
-                w.u32(0);
-            }
-        }
-        w.bool(self.nav_pending);
-        w.u32(self.nav_attempts);
-        w.u64(self.nav_retry_tick);
-        write_vec3(w, self.steer_target);
-        write_vec3(w, self.heading);
-        match self.squad {
-            Some(squad) => {
-                w.bool(true);
-                w.u32(squad);
-            }
-            None => {
-                w.bool(false);
-                w.u32(0);
-            }
-        }
-        w.f32(self.speed);
-        w.u32(self.cur_steps);
-        match brain.goal {
-            Some(g) => {
-                w.bool(true);
-                w.u32(g);
-            }
-            None => {
-                w.bool(false);
-                w.u32(0);
-            }
-        }
-        w.u32(brain.plan.len() as u32);
-        for action in &brain.plan {
-            w.u32(*action);
-        }
-        w.u32(brain.step as u32);
-        w.bool(brain.dirty);
-        for word in brain.ws.fact_words() {
-            w.u64(*word);
-        }
-        for val in brain.ws.num_vals() {
-            w.f32(*val);
-        }
-        w.u8(match tier {
-            Tier::Full => 0,
-            Tier::Reduced => 1,
-            Tier::Offline => 2,
-        });
-        // Plan 58 D1/D2/D3 per-agent order and navigation state.
-        write_order_intent(w, &self.order);
-        let empty_order = OrderIntent::inactive();
-        w.bool(self.pending_order.is_some());
-        write_order_intent(w, self.pending_order.as_ref().unwrap_or(&empty_order));
-        w.bool(self.pending_goal.is_some());
-        w.u32(self.pending_goal.unwrap_or(0));
-        w.u64(self.nav_ticket);
-        {
-            let s = &self.nav_start;
-            w.bool(s.valid);
-            w.bool(s.node.is_some());
-            w.u32(s.node.unwrap_or(0));
-            w.u32(s.generation);
-            w.u32(s.revision);
-            w.u64(s.graph_revision);
-            write_vec3(w, s.pos);
-        }
-        w.u32(self.nav_search_failures);
-        w.u32(self.nav_exec_failures);
-        w.u64(self.nav_progress_tick);
     }
 }
 
-/// Reads the per-agent GOAP brain cursor out of a [`BrainSet`] using only its
-/// public API: a clone with all brains forced to `Tier::Full`, an unlimited
-/// candidate set (every brain dirty with a dummy goal) and a budget of one
-/// plan per tick selects `candidates[cursor % n]` on its `plan_tick` call. The
-/// internal cursor is always `< total <= n`, so the selected index is the exact
-/// cursor.
-fn probe_brain_cursor(brains: &BrainSet) -> Result<usize, String> {
-    let n = brains.len();
-    if n <= 1 {
-        return Ok(0);
-    }
-    let mut clone = brains.clone();
-    for i in 0..n {
-        let _ = clone.set_tier(i, Tier::Full);
-    }
-    clone.set_plan_budget(PlanBudget {
-        max_plans_per_tick: 1,
-        time_budget_us: 0,
-        chunk: 1,
+/// Writes one decoded [`AgentRecord`] back into the `Sim` section layout.
+fn write_agent_record(w: &mut Writer, rec: &AgentRecord) {
+    w.f32(rec.position.x);
+    w.f32(rec.position.y);
+    w.f32(rec.position.z);
+    w.f32(rec.velocity.x);
+    w.f32(rec.velocity.y);
+    w.f32(rec.velocity.z);
+    w.f32(rec.goal.x);
+    w.f32(rec.goal.y);
+    w.f32(rec.goal.z);
+    w.u64(rec.agent_id);
+    w.f32(rec.hp);
+    w.f32(rec.max_hp);
+    w.u8(match rec.agent_state {
+        AgentState::Idle => 0,
+        AgentState::Patrol => 1,
+        AgentState::Combat => 2,
+        AgentState::Flee => 3,
     });
-    let mut domain = gwe_goap::Domain::new();
-    let goal = domain.add_goal(gwe_goap::GoalDef::new("snapshot_cursor_probe"));
-    for brain in clone.brains_mut().iter_mut() {
-        brain.goal = Some(goal);
-        brain.plan.clear();
-        brain.step = 0;
-        brain.dirty = true;
+    w.u32(rec.character);
+    write_vec3(w, rec.character_state.position);
+    w.f32(rec.character_state.vertical_velocity);
+    w.bool(rec.character_state.grounded);
+    write_vec3(w, rec.point);
+    w.bool(rec.moving);
+    w.u32(rec.stuck_ticks);
+    w.u32(rec.idle_ticks);
+    w.u64(rec.rng);
+    w.u32(rec.goals_reached);
+    w.u32(rec.path.len() as u32);
+    for node in &rec.path {
+        w.u32(*node);
     }
-    let limits = gwe_goap::PlanLimits::default();
-    let _ = clone.plan_tick(&domain, &limits, 0);
-    let mut selected: Option<usize> = None;
-    let mut count = 0usize;
-    for (i, brain) in clone.brains().iter().enumerate() {
-        if !brain.dirty {
-            selected = Some(i);
-            count += 1;
+    w.u32(rec.path_cursor as u32);
+    match rec.dest_node {
+        Some(node) => {
+            w.bool(true);
+            w.u32(node);
+        }
+        None => {
+            w.bool(false);
+            w.u32(0);
         }
     }
-    if count != 1 {
-        return Err(format!(
-            "brain cursor probe selected {count} agents (expected exactly 1)"
-        ));
+    w.bool(rec.nav_pending);
+    w.u32(rec.nav_attempts);
+    w.u64(rec.nav_retry_tick);
+    write_vec3(w, rec.steer_target);
+    write_vec3(w, rec.heading);
+    match rec.squad {
+        Some(squad) => {
+            w.bool(true);
+            w.u32(squad);
+        }
+        None => {
+            w.bool(false);
+            w.u32(0);
+        }
     }
-    selected.ok_or_else(|| "brain cursor probe selected no agent".to_owned())
+    w.f32(rec.speed);
+    w.u32(rec.cur_steps);
+    match rec.brain_goal {
+        Some(g) => {
+            w.bool(true);
+            w.u32(g);
+        }
+        None => {
+            w.bool(false);
+            w.u32(0);
+        }
+    }
+    w.u32(rec.brain_plan.len() as u32);
+    for action in &rec.brain_plan {
+        w.u32(*action);
+    }
+    w.u32(rec.brain_step as u32);
+    w.bool(rec.brain_dirty);
+    for word in rec.brain_facts {
+        w.u64(word);
+    }
+    for val in rec.brain_nums {
+        w.f32(val);
+    }
+    w.u8(match rec.tier {
+        Tier::Full => 0,
+        Tier::Reduced => 1,
+        Tier::Offline => 2,
+    });
+    write_order_intent(w, &rec.order);
+    let empty_order = OrderIntent::inactive();
+    w.bool(rec.pending_order.is_some());
+    write_order_intent(w, rec.pending_order.as_ref().unwrap_or(&empty_order));
+    w.bool(rec.pending_goal.is_some());
+    w.u32(rec.pending_goal.unwrap_or(0));
+    w.u64(rec.nav_ticket);
+    {
+        let s = &rec.nav_start;
+        w.bool(s.valid);
+        w.bool(s.node.is_some());
+        w.u32(s.node.unwrap_or(0));
+        w.u32(s.generation);
+        w.u32(s.revision);
+        w.u64(s.graph_revision);
+        write_vec3(w, s.pos);
+    }
+    w.u32(rec.nav_search_failures);
+    w.u32(rec.nav_exec_failures);
+    w.u64(rec.nav_progress_tick);
+}
+
+/// Encodes a decoded [`SimSection`] (used by the save path and by tests that
+/// build semantically corrupted payloads in a valid container).
+fn encode_sim_section_bytes(sec: &SimSection) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96 + sec.agents.len() * 320);
+    w.u32(SIM_SECTION_VERSION);
+    w.u64(sec.tick);
+    w.u64(sec.agents.len() as u64);
+    w.u32(sec.hz);
+    w.f32(sec.dt);
+    w.u64(sec.budget_max);
+    w.u64(sec.budget_time_us);
+    w.u64(sec.budget_chunk);
+    for rec in &sec.agents {
+        write_agent_record(&mut w, rec);
+    }
+    w.finish()
 }
 
 fn decode_world_state(
@@ -544,6 +648,235 @@ fn validate_header_compat(
         ));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Data profile binding (plan 58, R3)
+// ---------------------------------------------------------------------------
+
+/// Updates an FNV-1a 64 hash with `bytes`.
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    let mut h = *hash;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    *hash = h;
+}
+
+/// Feeds one `u64` into an FNV-1a 64 hash.
+fn fnv1a_u64(hash: &mut u64, value: u64) {
+    fnv1a_update(hash, &value.to_le_bytes());
+}
+
+/// Hashes `path` (`prefix_bytes` from the start for huge files) and returns
+/// `(total file size, hash)`; `(0, 0)` when the file is missing or unreadable.
+fn hash_file_binding(path: &std::path::Path, prefix_bytes: u64) -> (u64, u64) {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0);
+    }
+    let total = meta.len();
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, 0);
+    };
+    let mut hash = FNV_OFFSET;
+    fnv1a_u64(&mut hash, total);
+    fnv1a_u64(&mut hash, prefix_bytes);
+    let mut reader = std::io::BufReader::new(file).take(prefix_bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => fnv1a_update(&mut hash, &buf[..n]),
+            Err(_) => return (0, 0),
+        }
+    }
+    (total, hash)
+}
+
+/// Computes the level data profile of a world: versions, level file hashes
+/// (`level.ai`, `level.spawn`, `level.game`), the `all.spawn` subgraph prefix
+/// and the in-memory navigation graph fingerprint.
+fn compute_data_profile(
+    root: &str,
+    level: &str,
+    nav: Option<&NavGraph>,
+    geometry_revision: u64,
+) -> DataProfile {
+    let root_path = std::path::Path::new(root);
+    let gamedata = {
+        let g = root_path.join("gamedata");
+        if g.is_dir() {
+            g
+        } else {
+            root_path.to_path_buf()
+        }
+    };
+    let level_dir = gamedata.join("levels").join(level);
+    let (nav_file_bytes, nav_file_hash) =
+        hash_file_binding(&level_dir.join("level.ai"), u64::MAX);
+    let (spawn_file_bytes, spawn_file_hash) =
+        hash_file_binding(&level_dir.join("level.spawn"), u64::MAX);
+    let (game_file_bytes, game_file_hash) =
+        hash_file_binding(&level_dir.join("level.game"), u64::MAX);
+    let (all_spawn_bytes, all_spawn_hash) = hash_file_binding(
+        &gamedata.join("spawns").join("all.spawn"),
+        ALL_SPAWN_PREFIX_BYTES,
+    );
+    let mut profile = DataProfile {
+        profile_version: DATA_PROFILE_VERSION,
+        nav_file_bytes,
+        nav_file_hash,
+        spawn_file_bytes,
+        spawn_file_hash,
+        game_file_bytes,
+        game_file_hash,
+        all_spawn_bytes,
+        all_spawn_hash,
+        graph_nodes: 0,
+        graph_links: 0,
+        graph_fingerprint: 0,
+        geometry_revision,
+    };
+    if let Some(graph) = nav {
+        let stats = graph.stats();
+        profile.graph_nodes = graph.node_count() as u64;
+        profile.graph_links = stats.links_valid as u64;
+        let mut h = FNV_OFFSET;
+        fnv1a_u64(&mut h, profile.graph_nodes);
+        fnv1a_u64(&mut h, profile.graph_links);
+        fnv1a_u64(&mut h, stats.links_broken as u64);
+        fnv1a_u64(&mut h, stats.isolated_nodes as u64);
+        for id in 0..graph.node_count() as NodeId {
+            let pos = graph.node_position(id);
+            for v in pos {
+                fnv1a_u64(&mut h, u64::from(v.to_bits()));
+            }
+            let mut links = 0u64;
+            for link in graph.iter_links(id) {
+                fnv1a_u64(&mut h, u64::from(link));
+                links += 1;
+            }
+            fnv1a_u64(&mut h, links);
+        }
+        profile.graph_fingerprint = h;
+    }
+    profile
+}
+
+/// Compares the saved data profile with the live one; any difference is an
+/// explicit contract refusal (routes/paths are bound to the exact graph).
+fn validate_data_profile(saved: &DataProfile, live: &DataProfile) -> Result<(), String> {
+    if saved.profile_version != DATA_PROFILE_VERSION {
+        return Err(format!(
+            "unsupported snapshot data profile version {} (this build writes {DATA_PROFILE_VERSION})",
+            saved.profile_version
+        ));
+    }
+    if saved == live {
+        return Ok(());
+    }
+    let mut diffs: Vec<&'static str> = Vec::new();
+    if saved.nav_file_bytes != live.nav_file_bytes || saved.nav_file_hash != live.nav_file_hash {
+        diffs.push("level.ai");
+    }
+    if saved.spawn_file_bytes != live.spawn_file_bytes
+        || saved.spawn_file_hash != live.spawn_file_hash
+    {
+        diffs.push("level.spawn");
+    }
+    if saved.game_file_bytes != live.game_file_bytes
+        || saved.game_file_hash != live.game_file_hash
+    {
+        diffs.push("level.game");
+    }
+    if saved.all_spawn_bytes != live.all_spawn_bytes || saved.all_spawn_hash != live.all_spawn_hash
+    {
+        diffs.push("all.spawn subgraph");
+    }
+    if saved.graph_nodes != live.graph_nodes
+        || saved.graph_links != live.graph_links
+        || saved.graph_fingerprint != live.graph_fingerprint
+    {
+        diffs.push("navigation graph");
+    }
+    if saved.geometry_revision != live.geometry_revision {
+        diffs.push("level.cform");
+    }
+    if diffs.is_empty() {
+        diffs.push("profile fields");
+    }
+    Err(format!(
+        "snapshot data profile mismatch ({}): the saved routes/profile were produced for other level data",
+        diffs.join(", ")
+    ))
+}
+
+/// Writes a [`DataProfile`] into the `Profile` section layout.
+fn write_data_profile(w: &mut Writer, p: &DataProfile) {
+    w.u32(PROFILE_SECTION_VERSION);
+    w.u32(p.profile_version);
+    for v in [
+        p.nav_file_bytes,
+        p.nav_file_hash,
+        p.spawn_file_bytes,
+        p.spawn_file_hash,
+        p.game_file_bytes,
+        p.game_file_hash,
+        p.all_spawn_bytes,
+        p.all_spawn_hash,
+        p.graph_nodes,
+        p.graph_links,
+        p.graph_fingerprint,
+        p.geometry_revision,
+    ] {
+        w.u64(v);
+    }
+}
+
+/// Reads the `Profile` section.
+fn read_data_profile(r: &mut Reader<'_>) -> Result<DataProfile, SnapshotError> {
+    let version = r.u32()?;
+    if version != PROFILE_SECTION_VERSION {
+        return Err(SnapshotError::InvalidData(format!(
+            "unsupported Profile section version {version} (expected {PROFILE_SECTION_VERSION})"
+        )));
+    }
+    let profile_version = r.u32()?;
+    if profile_version != DATA_PROFILE_VERSION {
+        return Err(SnapshotError::InvalidData(format!(
+            "unsupported snapshot data profile version {profile_version} (this build writes {DATA_PROFILE_VERSION})"
+        )));
+    }
+    let mut v = [0u64; 12];
+    for slot in v.iter_mut() {
+        *slot = r.u64()?;
+    }
+    if !r.is_empty() {
+        return Err(SnapshotError::InvalidData(format!(
+            "Profile section has {} trailing bytes",
+            r.remaining()
+        )));
+    }
+    Ok(DataProfile {
+        profile_version,
+        nav_file_bytes: v[0],
+        nav_file_hash: v[1],
+        spawn_file_bytes: v[2],
+        spawn_file_hash: v[3],
+        game_file_bytes: v[4],
+        game_file_hash: v[5],
+        all_spawn_bytes: v[6],
+        all_spawn_hash: v[7],
+        graph_nodes: v[8],
+        graph_links: v[9],
+        graph_fingerprint: v[10],
+        geometry_revision: v[11],
+    })
 }
 
 fn encode_counters(c: &TickCounters, t: &PhaseTimes, measured_ticks: u64) -> Vec<u8> {
@@ -1038,6 +1371,73 @@ fn read_alife_state(r: &mut Reader<'_>) -> Result<AlifeWorldState, SnapshotError
     })
 }
 
+/// Encodes a decoded [`NavSection`] (save path and validation tests).
+fn encode_nav_section_bytes(sec: &NavSection) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96 + sec.tickets.len() * 12);
+    w.bool(sec.nav_loaded);
+    w.u64(sec.nav_budget);
+    w.u64(sec.nav_budget_us);
+    w.f32(sec.nav_floor_tolerance);
+    w.bool(sec.nav_pick_cheap);
+    w.f32(sec.nav_y_offset);
+    w.u32(sec.limits.max_expansions);
+    w.u32(sec.limits.max_path_nodes);
+    w.f32(sec.limits.heuristic_weight);
+    w.f32(sec.limits.snap_distance);
+    w.bool(sec.options.allow_steep);
+    w.f32(sec.options.steep_penalty);
+    w.f32(sec.options.steep.max_dy);
+    w.f32(sec.options.steep.max_angle_deg);
+    w.u64(sec.ticket_next);
+    w.u64(sec.graph_revision);
+    w.u32(sec.tickets.len() as u32);
+    for &(ticket, agent) in &sec.tickets {
+        w.u64(ticket);
+        w.u32(agent as u32);
+    }
+    w.finish()
+}
+
+/// Encodes a decoded [`AlifeSection`] (save path and validation tests).
+fn encode_alife_section_bytes(sec: &AlifeSection) -> Vec<u8> {
+    let mut w = Writer::with_capacity(512);
+    w.u32(ALIFE_SECTION_VERSION);
+    w.bool(sec.enabled);
+    w.u64(sec.steps);
+    w.f64(sec.step_ms_sum);
+    w.f64(sec.step_ms_max);
+    w.u32(sec.online_squads_last);
+    w.u32(sec.online_agents_last);
+    w.u64(sec.orders_issued);
+    w.u32(sec.bound_agents);
+    w.u64(sec.orders_skipped);
+    w.u64(sec.alife_rate);
+    if let Some(world) = sec.world.as_ref() {
+        write_alife_state(&mut w, world);
+    }
+    w.u32(sec.order_cursor);
+    w.u32(sec.member_slots.len() as u32);
+    for (k, slot) in sec.member_slots.iter().enumerate() {
+        w.u32(*slot);
+        w.u32(sec.member_generations.get(k).copied().unwrap_or(0));
+    }
+    w.u32(sec.squad_last_pos.len() as u32);
+    for (k, p) in sec.squad_last_pos.iter().enumerate() {
+        w.f32(p[0]);
+        w.f32(p[1]);
+        w.f32(p[2]);
+        w.u8(sec.squad_last_state.get(k).copied().unwrap_or(0xFF));
+        let (id, gen) = sec
+            .squad_last_leader
+            .get(k)
+            .copied()
+            .unwrap_or((u32::MAX, u32::MAX));
+        w.u32(id);
+        w.u32(gen);
+    }
+    w.finish()
+}
+
 impl WorldSim {
     /// Serialises the complete simulation state into a versioned `GWESNAP`
     /// container (see the module docs for the sections).
@@ -1075,6 +1475,8 @@ impl WorldSim {
             .encode_combat_section()
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
         let logic = self.encode_logic_section();
+        let profile = self.encode_profile_section();
+        let schedule = self.encode_schedule_section();
         let shots_section = self.encode_shots_section();
         let mut sections: Vec<(u32, &[u8])> = vec![
             (SECTION_SIM, &sim),
@@ -1084,6 +1486,8 @@ impl WorldSim {
             (SECTION_LUA, &lua),
             (combat::SECTION_COMBAT, &combat),
             (SECTION_LOGIC, &logic),
+            (SECTION_PROFILE, &profile),
+            (SECTION_SCHEDULE, &schedule),
         ];
         // Optional `Shots` section: written only once the shot manager was used,
         // so worlds without shot commands keep the 7-section snapshot.
@@ -1106,12 +1510,16 @@ impl WorldSim {
     }
 
     /// Restores a snapshot into this world. The world must have been built for
-    /// the same level, agent count, tick rate and ALife/Lua layers as the
-    /// snapshot (a mismatch returns a descriptive error and leaves the world
-    /// untouched).
+    /// the same level, agent count, tick rate, ALife/Lua layers and level data
+    /// profile (`level.ai`, `level.spawn`, `level.game`, `all.spawn` subgraph,
+    /// physics geometry) as the snapshot.
     ///
-    /// The Lua module is re-opened fresh and the offline ALife world keeps its
-    /// current state (see the module docs for the exact limitations).
+    /// Every section is decoded and fully validated before anything is
+    /// mutated; fallible setup (fresh Lua bridge, fresh offline ALife world
+    /// import) happens before the commit, so a rejected snapshot leaves the
+    /// existing world untouched (hash/state unchanged). The Lua module is
+    /// re-opened fresh; the full offline ALife world state is restored from
+    /// the snapshot (see the module docs for the exact limitations).
     pub fn load_snapshot(&mut self, bytes: &[u8]) -> Result<(), String> {
         let parsed = container::parse_container(bytes)
             .map_err(|e| format!("cannot load snapshot: {e}"))?;
@@ -1139,18 +1547,8 @@ impl WorldSim {
 
     fn encode_sim_section(&self) -> Result<Vec<u8>, SnapshotError> {
         let n = self.agents.len();
-        let mut w = Writer::with_capacity(96 + n * 320);
-        w.u64(self.tick);
-        w.u64(n as u64);
-        w.u32(self.hz);
-        w.f32(self.dt);
         let budget = self.brains.plan_budget();
-        w.u64(budget.max_plans_per_tick as u64);
-        w.u64(budget.time_budget_us);
-        w.u64(budget.chunk as u64);
-        let cursor = probe_brain_cursor(&self.brains)
-            .map_err(SnapshotError::InvalidData)?;
-        w.u64(cursor as u64);
+        let mut agents = Vec::with_capacity(n);
         for i in 0..n {
             let agent = &self.agents[i];
             let missing = |what: &str| {
@@ -1189,8 +1587,7 @@ impl WorldSim {
                 .brain(i)
                 .ok_or_else(|| SnapshotError::InvalidData(format!("agent {i} has no brain")))?;
             let tier = self.brains.tier(i).unwrap_or(Tier::Full);
-            agent.write_snapshot_record(
-                &mut w,
+            agents.push(agent.snapshot_record(
                 (
                     pos,
                     vel,
@@ -1203,86 +1600,104 @@ impl WorldSim {
                 char_state,
                 brain,
                 tier,
-            );
+            ));
         }
-        Ok(w.finish())
+        Ok(encode_sim_section_bytes(&SimSection {
+            tick: self.tick,
+            hz: self.hz,
+            dt: self.dt,
+            budget_max: budget.max_plans_per_tick as u64,
+            budget_time_us: budget.time_budget_us,
+            budget_chunk: budget.chunk as u64,
+            agents,
+        }))
     }
 
     fn encode_nav_section(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(96);
-        w.bool(self.nav.is_some());
-        w.u64(self.nav_budget as u64);
-        w.u64(self.nav_budget_us);
-        w.f32(self.nav_floor_tolerance);
-        w.bool(self.nav_pick_cheap);
-        w.f32(self.nav_y_offset);
-        w.u32(self.nav_limits.max_expansions);
-        w.u32(self.nav_limits.max_path_nodes);
-        w.f32(self.nav_limits.heuristic_weight);
-        w.f32(self.nav_limits.snap_distance);
-        w.bool(self.nav_options.allow_steep);
-        w.f32(self.nav_options.steep_penalty);
-        w.f32(self.nav_options.steep.max_dy);
-        w.f32(self.nav_options.steep.max_angle_deg);
-        // Plan 58 D3: ticket counter, graph revision and the live ticket queue.
-        w.u64(self.nav_ticket_next);
-        w.u64(self.nav_graph_revision);
-        w.u32(self.nav_tickets.len() as u32);
-        for &(ticket, agent) in &self.nav_tickets {
-            w.u64(ticket);
-            w.u32(agent as u32);
+        encode_nav_section_bytes(&NavSection {
+            nav_loaded: self.nav.is_some(),
+            nav_budget: self.nav_budget as u64,
+            nav_budget_us: self.nav_budget_us,
+            nav_floor_tolerance: self.nav_floor_tolerance,
+            nav_pick_cheap: self.nav_pick_cheap,
+            nav_y_offset: self.nav_y_offset,
+            limits: PathLimits::default()
+                .max_expansions(self.nav_limits.max_expansions)
+                .max_path_nodes(self.nav_limits.max_path_nodes)
+                .heuristic_weight(self.nav_limits.heuristic_weight)
+                .snap_distance(self.nav_limits.snap_distance),
+            options: PathOptions::new()
+                .allow_steep(self.nav_options.allow_steep)
+                .steep_penalty(self.nav_options.steep_penalty)
+                .steep_threshold(SteepThreshold::new(
+                    self.nav_options.steep.max_dy,
+                    self.nav_options.steep.max_angle_deg,
+                )),
+            ticket_next: self.nav_ticket_next,
+            graph_revision: self.nav_graph_revision,
+            tickets: self.nav_tickets.clone(),
+        })
+    }
+
+    fn encode_alife_section(&self) -> Vec<u8> {
+        let bridge = self.alife.as_ref();
+        encode_alife_section_bytes(&AlifeSection {
+            enabled: bridge.is_some(),
+            steps: bridge.map_or(0, |a| a.steps),
+            step_ms_sum: bridge.map_or(0.0, |a| a.step_ms_sum),
+            step_ms_max: bridge.map_or(0.0, |a| a.step_ms_max),
+            online_squads_last: bridge.map_or(0, |a| a.online_squads_last),
+            online_agents_last: bridge.map_or(0, |a| a.online_agents_last),
+            orders_issued: bridge.map_or(0, |a| a.orders_issued),
+            bound_agents: bridge.map_or(0, |a| a.bound_agents),
+            orders_skipped: bridge.map_or(0, |a| a.orders_skipped),
+            alife_rate: self.alife_rate,
+            world: bridge.map(|b| b.world.export_state()),
+            order_cursor: self.alife_order_cursor.min(u32::MAX as usize) as u32,
+            member_slots: self.alife_member_slot.clone(),
+            member_generations: self.alife_member_generation.clone(),
+            squad_last_pos: self.alife_squad_last_pos.clone(),
+            squad_last_state: self.alife_squad_last_state.clone(),
+            squad_last_leader: self.alife_squad_last_leader.clone(),
+        })
+    }
+
+    /// Encodes the level data profile binding (`Profile` section, plan 58 R3).
+    fn encode_profile_section(&self) -> Vec<u8> {
+        let profile = compute_data_profile(
+            &self.config_root,
+            &self.config_level,
+            self.nav.as_ref(),
+            self.build.geometry_revision,
+        );
+        let mut w = Writer::with_capacity(128);
+        write_data_profile(&mut w, &profile);
+        w.finish()
+    }
+
+    /// Encodes the planner schedule snapshot (`Schedule` section, plan 58 R3)
+    /// without running the planner.
+    fn encode_schedule_section(&self) -> Vec<u8> {
+        let schedule = self.brains.schedule();
+        let mut w = Writer::with_capacity(
+            64 + (schedule.plan_last_tick.len() + schedule.exec_last_tick.len()) * 8,
+        );
+        w.u32(SCHEDULE_SECTION_VERSION);
+        w.u32(PLANNER_SCHEDULE_VERSION);
+        w.u32(schedule.cursor as u32);
+        w.u64(schedule.reduced_plan_interval);
+        w.u64(schedule.reduced_exec_interval);
+        w.u32(schedule.plan_last_tick.len() as u32);
+        for v in &schedule.plan_last_tick {
+            w.u64(*v);
+        }
+        w.u32(schedule.exec_last_tick.len() as u32);
+        for v in &schedule.exec_last_tick {
+            w.u64(*v);
         }
         w.finish()
     }
 
-    fn encode_alife_section(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(512);
-        w.u32(ALIFE_SECTION_VERSION);
-        let bridge = self.alife.as_ref();
-        w.bool(bridge.is_some());
-        w.u64(bridge.map_or(0, |a| a.steps));
-        w.f64(bridge.map_or(0.0, |a| a.step_ms_sum));
-        w.f64(bridge.map_or(0.0, |a| a.step_ms_max));
-        w.u32(bridge.map_or(0, |a| a.online_squads_last));
-        w.u32(bridge.map_or(0, |a| a.online_agents_last));
-        w.u64(bridge.map_or(0, |a| a.orders_issued));
-        w.u32(bridge.map_or(0, |a| a.bound_agents));
-        w.u64(bridge.map_or(0, |a| a.orders_skipped));
-        w.u64(self.alife_rate);
-        if let Some(bridge) = bridge {
-            write_alife_state(&mut w, &bridge.world.export_state());
-        }
-        // Plan 58 A1/A2: member bindings and order dedupe/cursor state.
-        w.u32(self.alife_order_cursor.min(u32::MAX as usize) as u32);
-        let members = self.alife_member_slot.len();
-        w.u32(members as u32);
-        for k in 0..members {
-            w.u32(self.alife_member_slot[k]);
-            w.u32(self.alife_member_generation[k]);
-        }
-        let squads = self.alife_squad_last_pos.len();
-        w.u32(squads as u32);
-        for k in 0..squads {
-            let p = self.alife_squad_last_pos[k];
-            w.f32(p[0]);
-            w.f32(p[1]);
-            w.f32(p[2]);
-            w.u8(
-                self.alife_squad_last_state
-                    .get(k)
-                    .copied()
-                    .unwrap_or(0xFF),
-            );
-            let (id, gen) = self
-                .alife_squad_last_leader
-                .get(k)
-                .copied()
-                .unwrap_or((u32::MAX, u32::MAX));
-            w.u32(id);
-            w.u32(gen);
-        }
-        w.finish()
-    }
 
     fn encode_lua_section(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(64);
@@ -1388,6 +1803,12 @@ impl WorldSim {
 
     fn decode_sim_section(&self, data: &[u8]) -> Result<SimSection, SnapshotError> {
         let mut r = Reader::new(data);
+        let version = r.u32()?;
+        if version != SIM_SECTION_VERSION {
+            return Err(SnapshotError::InvalidData(format!(
+                "unsupported Sim section version {version} (expected {SIM_SECTION_VERSION})"
+            )));
+        }
         let tick = r.u64()?;
         let agent_count = r.u64()? as usize;
         let hz = r.u32()?;
@@ -1395,16 +1816,10 @@ impl WorldSim {
         let budget_max = r.u64()?;
         let budget_time_us = r.u64()?;
         let budget_chunk = r.u64()?;
-        let brain_cursor = r.u64()?;
         if agent_count != self.agents.len() {
             return Err(SnapshotError::InvalidData(format!(
                 "Sim section holds {agent_count} agents, the world has {}",
                 self.agents.len()
-            )));
-        }
-        if brain_cursor >= agent_count as u64 && agent_count > 0 {
-            return Err(SnapshotError::InvalidData(format!(
-                "brain cursor {brain_cursor} is out of range for {agent_count} agents"
             )));
         }
         let nav_nodes = self.nav.as_ref().map(|g| g.node_count());
@@ -1672,7 +2087,6 @@ impl WorldSim {
             budget_max,
             budget_time_us,
             budget_chunk,
-            brain_cursor,
             agents,
         })
     }
@@ -1682,18 +2096,21 @@ impl WorldSim {
         let nav_loaded = r.bool()?;
         let nav_budget = r.u64()?;
         let nav_budget_us = r.u64()?;
-        let nav_floor_tolerance = r.f32()?;
+        let nav_floor_tolerance = read_finite(&mut r, "nav floor tolerance")?;
         let nav_pick_cheap = r.bool()?;
-        let nav_y_offset = r.f32()?;
+        let nav_y_offset = read_finite(&mut r, "nav y offset")?;
         let limits = PathLimits::default()
             .max_expansions(r.u32()?)
             .max_path_nodes(r.u32()?)
-            .heuristic_weight(r.f32()?)
-            .snap_distance(r.f32()?);
+            .heuristic_weight(read_finite(&mut r, "nav heuristic weight")?)
+            .snap_distance(read_finite(&mut r, "nav snap distance")?);
         let options = PathOptions::new()
             .allow_steep(r.bool()?)
-            .steep_penalty(r.f32()?)
-            .steep_threshold(gwe_nav::SteepThreshold::new(r.f32()?, r.f32()?));
+            .steep_penalty(read_finite(&mut r, "nav steep penalty")?)
+            .steep_threshold(gwe_nav::SteepThreshold::new(
+                read_finite(&mut r, "nav steep max_dy")?,
+                read_finite(&mut r, "nav steep max_angle_deg")?,
+            ));
         // Plan 58 D3: ticket counter, graph revision and live ticket queue.
         let ticket_next = r.u64()?;
         let graph_revision = r.u64()?;
@@ -1867,6 +2284,81 @@ impl WorldSim {
         })
     }
 
+    fn decode_profile_section(&self, data: &[u8]) -> Result<DataProfile, SnapshotError> {
+        let mut r = Reader::new(data);
+        read_data_profile(&mut r)
+    }
+
+    fn decode_schedule_section(&self, data: &[u8]) -> Result<ScheduleSection, SnapshotError> {
+        let mut r = Reader::new(data);
+        let version = r.u32()?;
+        if version != SCHEDULE_SECTION_VERSION {
+            return Err(SnapshotError::InvalidData(format!(
+                "unsupported Schedule section version {version} (expected {SCHEDULE_SECTION_VERSION})"
+            )));
+        }
+        let planner_version = r.u32()?;
+        if planner_version != PLANNER_SCHEDULE_VERSION {
+            return Err(SnapshotError::InvalidData(format!(
+                "unsupported planner schedule version {planner_version} (this build restores {PLANNER_SCHEDULE_VERSION})"
+            )));
+        }
+        let cursor = r.u32()? as usize;
+        let reduced_plan_interval = r.u64()?;
+        let reduced_exec_interval = r.u64()?;
+        let plan_len = r.u32()? as usize;
+        if plan_len != self.agents.len() {
+            return Err(SnapshotError::InvalidData(format!(
+                "Schedule section holds {plan_len} plan cooldowns, the world has {} agents",
+                self.agents.len()
+            )));
+        }
+        let mut plan_last_tick = Vec::with_capacity(plan_len);
+        for _ in 0..plan_len {
+            plan_last_tick.push(r.u64()?);
+        }
+        let exec_len = r.u32()? as usize;
+        if exec_len != self.agents.len() {
+            return Err(SnapshotError::InvalidData(format!(
+                "Schedule section holds {exec_len} exec cooldowns, the world has {} agents",
+                self.agents.len()
+            )));
+        }
+        let mut exec_last_tick = Vec::with_capacity(exec_len);
+        for _ in 0..exec_len {
+            exec_last_tick.push(r.u64()?);
+        }
+        if !r.is_empty() {
+            return Err(SnapshotError::InvalidData(format!(
+                "Schedule section has {} trailing bytes",
+                r.remaining()
+            )));
+        }
+        if plan_len > 0 && cursor >= plan_len {
+            return Err(SnapshotError::InvalidData(format!(
+                "planner schedule cursor {cursor} is out of range for {plan_len} agents"
+            )));
+        }
+        if plan_len == 0 && cursor != 0 {
+            return Err(SnapshotError::InvalidData(format!(
+                "planner schedule cursor {cursor} is out of range for an empty set"
+            )));
+        }
+        if reduced_plan_interval == 0 || reduced_exec_interval == 0 {
+            return Err(SnapshotError::InvalidData(format!(
+                "planner schedule Reduced intervals must be positive ({reduced_plan_interval}/{reduced_exec_interval})"
+            )));
+        }
+        Ok(ScheduleSection {
+            planner_version,
+            cursor,
+            reduced_plan_interval,
+            reduced_exec_interval,
+            plan_last_tick,
+            exec_last_tick,
+        })
+    }
+
     fn restore_parsed(&mut self, parsed: &ParsedSnapshot<'_>) -> Result<(), String> {
         let header = &parsed.header;
         validate_header_compat(
@@ -1883,6 +2375,8 @@ impl WorldSim {
                 && *id != SECTION_LOGIC
                 && *id != shots::SECTION_SHOTS
                 && *id != SECTION_SCRIPT
+                && *id != SECTION_PROFILE
+                && *id != SECTION_SCHEDULE
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -1896,6 +2390,8 @@ impl WorldSim {
                 .ok_or_else(|| format!("cannot load snapshot: missing {name} section"))
         };
         let snap_err = |e: SnapshotError| format!("cannot load snapshot: {e}");
+
+        // ---- phase 1: decode every section into owned structures ------------
         let sim = self
             .decode_sim_section(section(SECTION_SIM, "Sim")?)
             .map_err(snap_err)?;
@@ -1910,43 +2406,783 @@ impl WorldSim {
         let lua = self
             .decode_lua_section(section(SECTION_LUA, "Lua")?)
             .map_err(snap_err)?;
-        let logic_state = match parsed.section(SECTION_LOGIC) {
+        let profile = self
+            .decode_profile_section(section(SECTION_PROFILE, "Profile")?)
+            .map_err(snap_err)?;
+        let schedule = self
+            .decode_schedule_section(section(SECTION_SCHEDULE, "Schedule")?)
+            .map_err(snap_err)?;
+        let logic = match parsed.section(SECTION_LOGIC) {
             Some(data) => Some(self.decode_logic_section(data).map_err(snap_err)?),
             None => None,
         };
+        let decoded = DecodedSnapshot {
+            sim,
+            counters,
+            times,
+            measured_ticks,
+            nav,
+            alife,
+            lua,
+            logic,
+            profile,
+            schedule,
+        };
 
-        // Validate the remaining cross-field invariants before mutating self.
-        if sim.hz != self.hz {
+        // ---- phase 2: validate the whole decoded state (no mutation) --------
+        self.validate_decoded(&decoded)?;
+
+        // ---- phase 3: prepare every fallible application (no mutation) ------
+        let prepared = self.prepare_decoded(&decoded, parsed)?;
+
+        // ---- phase 4: commit (validated, prepared, infallible) --------------
+        // A rejected snapshot in phases 1-3 never mutates this world: neither
+        // the tick, ECS, physics, brains, counters nor the navigation, ALife
+        // or Lua state changes.
+        self.apply_decoded(&decoded, parsed, prepared)
+    }
+
+    /// Full semantic validation of a decoded snapshot against the live world
+    /// (plan 58, R3). Runs before any mutation; every failure names the exact
+    /// invariant and leaves the world untouched.
+    fn validate_decoded(&self, d: &DecodedSnapshot) -> Result<(), String> {
+        let n = self.agents.len();
+        if d.sim.agents.len() != n {
             return Err(format!(
-                "snapshot tick rate mismatch inside Sim section: {} Hz vs world {} Hz",
-                sim.hz, self.hz
+                "Sim section holds {} agents, the world has {n}",
+                d.sim.agents.len()
             ));
         }
-        if sim.dt.to_bits() != self.dt.to_bits() {
+        if d.sim.hz != self.hz {
+            return Err(format!(
+                "snapshot tick rate mismatch inside Sim section: {} Hz vs world {} Hz",
+                d.sim.hz, self.hz
+            ));
+        }
+        if d.sim.dt.to_bits() != self.dt.to_bits() {
             return Err(format!(
                 "snapshot step mismatch inside Sim section: dt {} vs world dt {}",
-                sim.dt, self.dt
+                d.sim.dt, self.dt
             ));
         }
         if let Some(existing) = self.lua.as_ref() {
-            if lua.module != existing.module {
+            if d.lua.module != existing.module {
                 return Err(format!(
                     "snapshot Lua module mismatch: snapshot is for module '{}', the world runs '{}'",
-                    lua.module, existing.module
+                    d.lua.module, existing.module
                 ));
             }
         }
         let _ = (
-            lua.event_budget,
-            lua.tick_interval,
-            lua.command_budget,
-            alife.enabled,
-            lua.present,
-            nav.nav_loaded,
+            d.lua.present,
+            d.lua.event_budget,
+            d.lua.tick_interval,
+            d.lua.command_budget,
         );
+        let _ = usize::try_from(d.sim.budget_max)
+            .map_err(|_| "snapshot planning budget overflows usize".to_owned())?;
+        let _ = usize::try_from(d.sim.budget_chunk)
+            .map_err(|_| "snapshot planning chunk overflows usize".to_owned())?;
+        let _ = usize::try_from(d.nav.nav_budget)
+            .map_err(|_| "snapshot navigation budget overflows usize".to_owned())?;
+        if !(d.nav.nav_floor_tolerance.is_finite() && d.nav.nav_floor_tolerance >= 0.0) {
+            return Err(format!(
+                "snapshot nav floor tolerance {} is invalid",
+                d.nav.nav_floor_tolerance
+            ));
+        }
+        if !d.nav.nav_y_offset.is_finite() {
+            return Err("snapshot nav y offset is not finite".to_owned());
+        }
+        if !(d.nav.limits.heuristic_weight.is_finite() && d.nav.limits.heuristic_weight > 0.0) {
+            return Err("snapshot nav heuristic weight is invalid".to_owned());
+        }
+        if !(d.nav.limits.snap_distance.is_finite() && d.nav.limits.snap_distance > 0.0) {
+            return Err("snapshot nav snap distance is invalid".to_owned());
+        }
+        if !(d.nav.options.steep_penalty.is_finite() && d.nav.options.steep_penalty >= 0.0) {
+            return Err("snapshot nav steep penalty is invalid".to_owned());
+        }
+        if !(d.nav.options.steep.max_dy.is_finite() && d.nav.options.steep.max_dy >= 0.0) {
+            return Err("snapshot nav steep max_dy is invalid".to_owned());
+        }
+        if !d.nav.options.steep.max_angle_deg.is_finite() {
+            return Err("snapshot nav steep max angle is not finite".to_owned());
+        }
+        let mut prev_ticket = 0u64;
+        for &(ticket, agent) in &d.nav.tickets {
+            if agent >= n {
+                return Err(format!(
+                    "Nav ticket refers to agent {agent} (world has {n} agents)"
+                ));
+            }
+            if ticket == 0 {
+                return Err("Nav ticket queue holds ticket 0".to_owned());
+            }
+            if ticket <= prev_ticket {
+                return Err(format!(
+                    "Nav ticket queue is not strictly age ordered ({} after {})",
+                    ticket, prev_ticket
+                ));
+            }
+            if ticket >= d.nav.ticket_next {
+                return Err(format!(
+                    "Nav ticket {ticket} is not below the next ticket counter {}",
+                    d.nav.ticket_next
+                ));
+            }
+            prev_ticket = ticket;
+        }
+        let timer_values = [
+            d.times.sensors_ms,
+            d.times.planning_ms,
+            d.times.moves_ms,
+            d.times.move_batch_ms,
+            d.times.world_step_ms,
+            d.times.commit_ms,
+            d.times.nav_request_ms,
+            d.times.nav_paths_ms,
+            d.times.nav_follow_ms,
+            d.times.alife_ms,
+            d.times.lua_ms,
+            d.times.schemes_ms,
+        ];
+        for (k, v) in timer_values.iter().enumerate() {
+            if !v.is_finite() || *v < 0.0 {
+                return Err(format!("snapshot phase time {k} ({v}) is invalid"));
+            }
+        }
+        if !d.counters.nav_path_len_m.is_finite() || d.counters.nav_path_len_m < 0.0 {
+            return Err("snapshot nav_path_len_m is invalid".to_owned());
+        }
+        if !d.counters.damage_total.is_finite() || d.counters.damage_total < 0.0 {
+            return Err("snapshot damage_total is invalid".to_owned());
+        }
+        if let Some((runtimes, _, _, _)) = d.logic.as_ref() {
+            for (i, rt) in runtimes.iter().enumerate() {
+                if !rt.anchor.iter().all(|v| v.is_finite())
+                    || !rt.home.iter().all(|v| v.is_finite())
+                    || !rt.last_hp_pct.is_finite()
+                {
+                    return Err(format!("Logic section agent {i} has non-finite values"));
+                }
+                if self.logic.section(rt.section).is_none() {
+                    return Err(format!(
+                        "Logic section agent {i} scheme section {} is out of range",
+                        rt.section
+                    ));
+                }
+            }
+        }
+        let live_profile = compute_data_profile(
+            &self.config_root,
+            &self.config_level,
+            self.nav.as_ref(),
+            self.build.geometry_revision,
+        );
+        validate_data_profile(&d.profile, &live_profile)?;
+        let schedule = gwe_ai::BrainSchedule {
+            cursor: d.schedule.cursor,
+            reduced_plan_interval: d.schedule.reduced_plan_interval,
+            reduced_exec_interval: d.schedule.reduced_exec_interval,
+            plan_last_tick: d.schedule.plan_last_tick.clone(),
+            exec_last_tick: d.schedule.exec_last_tick.clone(),
+        };
+        let mut probe = self.brains.clone();
+        probe
+            .restore_schedule(&schedule)
+            .map_err(|e| format!("invalid planner schedule: {e}"))?;
+        self.validate_agents(&d.sim)?;
+        self.validate_alife_section(&d.alife)?;
+        if let Some(world) = d.alife.world.as_ref() {
+            for (i, rec) in d.sim.agents.iter().enumerate() {
+                if let Some(squad) = rec.squad {
+                    if squad as usize >= world.squads.len() {
+                        return Err(format!(
+                            "agent {i} is bound to ALife squad {squad} (state has {} squads)",
+                            world.squads.len()
+                        ));
+                    }
+                }
+            }
+        } else if d.sim.agents.iter().any(|rec| rec.squad.is_some()) {
+            return Err("snapshot agents carry ALife squad labels without an ALife world".to_owned());
+        }
+        Ok(())
+    }
 
-        // ---- apply: ECS components, agent state, physics characters ----------
+    /// Validates every decoded per-agent record against the live ECS, physics,
+    /// navigation graph, GOAP domain and order/navigation invariants.
+    fn validate_agents(&self, sim: &SimSection) -> Result<(), String> {
+        let graph = self.nav.as_ref();
+        let max_steps = speed_steps(ORDER_MAX_SPEED, speed_step(self.dt)).saturating_add(2);
+        let max_fact_bit = gwe_goap::FACT_WORDS * 64;
         for (i, rec) in sim.agents.iter().enumerate() {
+            let agent = &self.agents[i];
+            let entity = agent.entity;
+            if self.world.get::<Position>(entity).is_none() {
+                return Err(format!("agent {i} has no Position component"));
+            }
+            if self.world.get::<Velocity>(entity).is_none() {
+                return Err(format!("agent {i} has no Velocity component"));
+            }
+            if self.world.get::<Goal>(entity).is_none() {
+                return Err(format!("agent {i} has no Goal component"));
+            }
+            if self.world.get::<Agent>(entity).is_none() {
+                return Err(format!("agent {i} has no Agent component"));
+            }
+            if rec.character != agent.character.0 {
+                return Err(format!(
+                    "agent {i} character id mismatch: snapshot {}, world {}",
+                    rec.character, agent.character.0
+                ));
+            }
+            if self.physics.character_state(agent.character).is_none() {
+                return Err(format!(
+                    "agent {i} physics character {} does not exist",
+                    agent.character.0
+                ));
+            }
+            if !(rec.hp.is_finite()
+                && rec.max_hp.is_finite()
+                && rec.max_hp > 0.0
+                && rec.hp >= 0.0
+                && rec.hp <= rec.max_hp)
+            {
+                return Err(format!(
+                    "agent {i} has invalid health {}/{}",
+                    rec.hp, rec.max_hp
+                ));
+            }
+            if !(rec.speed.is_finite() && rec.speed > 0.0 && rec.speed <= ORDER_MAX_SPEED) {
+                return Err(format!("agent {i} has invalid speed {}", rec.speed));
+            }
+            if rec.cur_steps > max_steps {
+                return Err(format!(
+                    "agent {i} acceleration step {} exceeds the speed grid limit {max_steps}",
+                    rec.cur_steps
+                ));
+            }
+            if !rec.brain_nums.iter().all(|v| v.is_finite()) {
+                return Err(format!("agent {i} brain has non-finite numbers"));
+            }
+            for fact in gwe_goap::MAX_FACTS..max_fact_bit {
+                if (rec.brain_facts[fact >> 6] >> (fact & 63)) & 1 != 0 {
+                    return Err(format!("agent {i} brain facts set unused fact bit {fact}"));
+                }
+            }
+            if let Some(g) = rec.brain_goal {
+                if self.domain.goal(g).is_none() {
+                    return Err(format!(
+                        "agent {i} brain goal {g} is not present in the GOAP domain"
+                    ));
+                }
+            }
+            for (k, a) in rec.brain_plan.iter().enumerate() {
+                if self.domain.action(*a).is_none() {
+                    return Err(format!(
+                        "agent {i} plan step {k} action {a} is not present in the GOAP domain"
+                    ));
+                }
+            }
+            if rec.brain_step > rec.brain_plan.len() {
+                return Err(format!(
+                    "agent {i} plan step {} exceeds plan length {}",
+                    rec.brain_step,
+                    rec.brain_plan.len()
+                ));
+            }
+            if let Some(g) = rec.pending_goal {
+                if self.domain.goal(g).is_none() {
+                    return Err(format!(
+                        "agent {i} pending goal {g} is not present in the GOAP domain"
+                    ));
+                }
+            }
+            Self::validate_order_intent(&rec.order, i, "order")?;
+            if let Some(pending) = rec.pending_order.as_ref() {
+                Self::validate_order_intent(pending, i, "pending order")?;
+            }
+            if rec.path.is_empty() {
+                if rec.path_cursor != 0 {
+                    return Err(format!(
+                        "agent {i} has path cursor {} with an empty path",
+                        rec.path_cursor
+                    ));
+                }
+            } else {
+                if rec.path_cursor >= rec.path.len() {
+                    return Err(format!(
+                        "agent {i} path cursor {} reaches past path length {}",
+                        rec.path_cursor,
+                        rec.path.len()
+                    ));
+                }
+                let Some(g) = graph else {
+                    return Err(format!(
+                        "agent {i} has a navigation path but the world has no navigation graph"
+                    ));
+                };
+                for pair in rec.path.windows(2) {
+                    let (u, v) = (pair[0], pair[1]);
+                    if !g.iter_links(u).any(|link| link == v) {
+                        return Err(format!(
+                            "agent {i} path uses a missing navigation edge {u} -> {v}"
+                        ));
+                    }
+                }
+                if rec.dest_node != rec.path.last().copied() {
+                    return Err(format!(
+                        "agent {i} path ends at {:?}, not at its destination node {:?}",
+                        rec.path.last(),
+                        rec.dest_node
+                    ));
+                }
+            }
+            if rec.moving && rec.dest_node.is_some() && rec.path.is_empty() && !rec.nav_pending {
+                return Err(format!(
+                    "agent {i} is moving to a graph destination with an empty path and no pending request"
+                ));
+            }
+            if rec.nav_pending {
+                if graph.is_none() {
+                    return Err(format!(
+                        "agent {i} has a pending navigation request without a navigation graph"
+                    ));
+                }
+                if rec.dest_node.is_none() {
+                    return Err(format!(
+                        "agent {i} has a pending navigation request without a destination node"
+                    ));
+                }
+                if rec.nav_ticket == 0 {
+                    return Err(format!(
+                        "agent {i} has a pending navigation request without a queue ticket"
+                    ));
+                }
+            }
+            if rec.nav_start.valid && rec.nav_start.node.is_none() {
+                return Err(format!(
+                    "agent {i} has a valid cached navigation start without a node"
+                ));
+            }
+            if rec.nav_start.node.is_some() && graph.is_none() {
+                return Err(format!(
+                    "agent {i} has a cached navigation start but the world has no navigation graph"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_order_intent(o: &OrderIntent, i: usize, what: &str) -> Result<(), String> {
+        if !o.target.x.is_finite() || !o.target.y.is_finite() || !o.target.z.is_finite() {
+            return Err(format!("agent {i} {what} target is not finite"));
+        }
+        if !(o.tolerance.is_finite() && o.tolerance >= 0.0) {
+            return Err(format!(
+                "agent {i} {what} has invalid tolerance {}",
+                o.tolerance
+            ));
+        }
+        if let Some(s) = o.speed {
+            if !(s.is_finite() && s >= ORDER_MIN_SPEED && s <= ORDER_MAX_SPEED) {
+                return Err(format!("agent {i} {what} has invalid speed {s}"));
+            }
+        }
+        if o.active && o.paused {
+            return Err(format!("agent {i} {what} is both active and paused"));
+        }
+        if o.active && o.failure.is_some() {
+            return Err(format!("agent {i} {what} is active with a failure reason"));
+        }
+        Ok(())
+    }
+
+    /// Validates the decoded ALife section (bindings, squad FSM, current edge
+    /// and progress, unique members and terrain occupancy/reservation sums).
+    fn validate_alife_section(&self, alife: &AlifeSection) -> Result<(), String> {
+        if alife.enabled != self.alife.is_some() {
+            return Err(format!(
+                "snapshot ALife mismatch: snapshot was saved with Alife {}, the world has Alife {}",
+                onoff(alife.enabled),
+                onoff(self.alife.is_some())
+            ));
+        }
+        if alife.alife_rate == 0 {
+            return Err("Alife section has alife_rate 0".to_owned());
+        }
+        if !alife.step_ms_sum.is_finite() || !alife.step_ms_max.is_finite() {
+            return Err("Alife section has non-finite step timings".to_owned());
+        }
+        let expected_members = if alife.enabled {
+            self.alife_member_slot.len()
+        } else {
+            0
+        };
+        if alife.member_slots.len() != expected_members
+            || alife.member_generations.len() != expected_members
+        {
+            return Err(format!(
+                "Alife section holds {}/{} member bindings, the world expects {expected_members}",
+                alife.member_slots.len(),
+                alife.member_generations.len()
+            ));
+        }
+        let mut slot_seen = vec![false; self.agents.len()];
+        for (member, &slot) in alife.member_slots.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            if slot as usize >= self.agents.len() {
+                return Err(format!(
+                    "Alife member {member} is bound to agent slot {slot} (world has {} agents)",
+                    self.agents.len()
+                ));
+            }
+            if slot_seen[slot as usize] {
+                return Err(format!(
+                    "Alife agent slot {slot} is bound to more than one member"
+                ));
+            }
+            slot_seen[slot as usize] = true;
+        }
+        let expected_squads = if alife.enabled {
+            self.alife_squad_last_pos.len()
+        } else {
+            0
+        };
+        if alife.squad_last_pos.len() != expected_squads
+            || alife.squad_last_state.len() != expected_squads
+            || alife.squad_last_leader.len() != expected_squads
+        {
+            return Err(format!(
+                "Alife section holds {}/{}/{} squad order keys, the world expects {expected_squads}",
+                alife.squad_last_pos.len(),
+                alife.squad_last_state.len(),
+                alife.squad_last_leader.len()
+            ));
+        }
+        if let Some(state) = alife.world.as_ref() {
+            let graph = self.alife.as_ref().map(|b| b.world.graph());
+            Self::validate_alife_world_state(state, graph)?;
+        } else if alife.enabled {
+            return Err("Alife section is enabled without world state".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Validates the offline ALife world state: squad FSM, current edge and
+    /// progress, unique members and the terrain occupancy/reservation sums.
+    fn validate_alife_world_state(
+        state: &AlifeWorldState,
+        graph: Option<&gwe_alife::GameGraph>,
+    ) -> Result<(), String> {
+        let cfg = &state.config;
+        if !(cfg.dwell_time.is_finite() && cfg.dwell_time >= 0.0)
+            || !(cfg.idle_retry_time.is_finite() && cfg.idle_retry_time >= 0.0)
+            || !(cfg.default_speed.is_finite() && cfg.default_speed >= 0.0)
+            || !(cfg.online_radius.is_finite() && cfg.online_radius >= 0.0)
+        {
+            return Err("Alife state has invalid configuration values".to_owned());
+        }
+        if let Some(c) = state.online_center {
+            if !c.iter().all(|v| v.is_finite()) {
+                return Err("Alife state has a non-finite online centre".to_owned());
+            }
+        }
+        let terrain_count = state.terrains.len();
+        for (i, t) in state.terrains.iter().enumerate() {
+            if t.id != i as u32 {
+                return Err(format!("Alife terrain {i} has id {}", t.id));
+            }
+            if !t.position.iter().all(|v| v.is_finite()) {
+                return Err(format!("Alife terrain {i} has a non-finite position"));
+            }
+            for &sid in &t.squads {
+                if sid as usize >= state.squads.len() {
+                    return Err(format!(
+                        "Alife terrain {i} references squad {sid} (state has {} squads)",
+                        state.squads.len()
+                    ));
+                }
+            }
+            for (a, &ia) in t.squads.iter().enumerate() {
+                if t.squads[..a].contains(&ia) {
+                    return Err(format!("Alife terrain {i} lists squad {ia} twice"));
+                }
+            }
+        }
+        let mut occupants = vec![0u64; terrain_count];
+        let mut reserved = vec![0u64; terrain_count];
+        let mut occupying = vec![0u64; terrain_count];
+        let mut seen_members: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut members_total = 0u64;
+        for (i, s) in state.squads.iter().enumerate() {
+            if s.id != i as u32 {
+                return Err(format!("Alife squad {i} has id {}", s.id));
+            }
+            if s.member_count == 0 || s.members.len() != s.member_count as usize {
+                return Err(format!(
+                    "Alife squad {i} member list has {} ids for member_count {}",
+                    s.members.len(),
+                    s.member_count
+                ));
+            }
+            for &m in &s.members {
+                if !seen_members.insert(m) {
+                    return Err(format!(
+                        "Alife squad {i} member {m} is listed more than once"
+                    ));
+                }
+            }
+            if !(s.speed.is_finite() && s.speed >= 0.0) {
+                return Err(format!("Alife squad {i} has invalid speed {}", s.speed));
+            }
+            if !s.position.iter().all(|v| v.is_finite()) {
+                return Err(format!("Alife squad {i} has a non-finite position"));
+            }
+            if !(s.edge_progress.is_finite() && s.edge_progress >= 0.0) {
+                return Err(format!(
+                    "Alife squad {i} has invalid edge progress {}",
+                    s.edge_progress
+                ));
+            }
+            if !(s.dwell_remaining.is_finite() && s.dwell_remaining >= 0.0) {
+                return Err(format!(
+                    "Alife squad {i} has invalid dwell remaining {}",
+                    s.dwell_remaining
+                ));
+            }
+            if s.path_index > s.path.len() {
+                return Err(format!(
+                    "Alife squad {i} path_index {} exceeds path length {}",
+                    s.path_index,
+                    s.path.len()
+                ));
+            }
+            if let Some(t) = s.terrain {
+                if t as usize >= terrain_count {
+                    return Err(format!(
+                        "Alife squad {i} terrain {t} is out of range ({terrain_count} terrains)"
+                    ));
+                }
+            }
+            if let Some(t) = s.target {
+                if t as usize >= terrain_count {
+                    return Err(format!(
+                        "Alife squad {i} target {t} is out of range ({terrain_count} terrains)"
+                    ));
+                }
+            }
+            match s.state {
+                SquadState::Idle => {
+                    if s.target.is_some() {
+                        return Err(format!("Alife idle squad {i} keeps a target"));
+                    }
+                    if s.terrain.is_some() {
+                        return Err(format!("Alife idle squad {i} keeps an occupied terrain"));
+                    }
+                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
+                        return Err(format!("Alife idle squad {i} keeps a route"));
+                    }
+                }
+                SquadState::Occupying => {
+                    let Some(tid) = s.terrain else {
+                        return Err(format!("Alife occupying squad {i} has no terrain"));
+                    };
+                    if s.target.is_some() {
+                        return Err(format!("Alife occupying squad {i} keeps a target"));
+                    }
+                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
+                        return Err(format!("Alife occupying squad {i} keeps a route"));
+                    }
+                    occupants[tid as usize] += u64::from(s.member_count);
+                    occupying[tid as usize] += 1;
+                }
+                SquadState::Moving => {
+                    let Some(tid) = s.target else {
+                        return Err(format!("Alife moving squad {i} has no target"));
+                    };
+                    if s.terrain.is_some() {
+                        return Err(format!("Alife moving squad {i} keeps an occupied terrain"));
+                    }
+                    if s.path.is_empty() || s.path_index >= s.path.len() {
+                        return Err(format!(
+                            "Alife moving squad {i} has an empty/finished route ({} vertices, index {})",
+                            s.path.len(),
+                            s.path_index
+                        ));
+                    }
+                    if s.path[s.path_index] != s.vertex {
+                        return Err(format!(
+                            "Alife moving squad {i} vertex {} does not match route vertex {}",
+                            s.vertex, s.path[s.path_index]
+                        ));
+                    }
+                    if s.path_index + 1 < s.path.len() {
+                        let (u, v) = (s.path[s.path_index], s.path[s.path_index + 1]);
+                        let Some(g) = graph else {
+                            return Err(format!(
+                                "Alife moving squad {i} has a route but the world has no routing graph"
+                            ));
+                        };
+                        let Some(len) = g.edge_distance(u, v) else {
+                            return Err(format!(
+                                "Alife moving squad {i} current edge {u} -> {v} does not exist"
+                            ));
+                        };
+                        if s.edge_progress > len + 1.0e-3 {
+                            return Err(format!(
+                                "Alife moving squad {i} edge progress {} exceeds edge length {len}",
+                                s.edge_progress
+                            ));
+                        }
+                    }
+                    reserved[tid as usize] += u64::from(s.member_count);
+                }
+            }
+            members_total += u64::from(s.member_count);
+        }
+        if members_total != u64::from(state.total_agents) {
+            return Err(format!(
+                "Alife total_agents {} does not match squad member sum {members_total}",
+                state.total_agents
+            ));
+        }
+        if state.next_member < state.total_agents {
+            return Err(format!(
+                "Alife next_member {} is below total_agents {}",
+                state.next_member, state.total_agents
+            ));
+        }
+        for (i, t) in state.terrains.iter().enumerate() {
+            if u64::from(t.occupants) != occupants[i] {
+                return Err(format!(
+                    "Alife terrain {i} occupants {} do not match occupying squads {}",
+                    t.occupants, occupants[i]
+                ));
+            }
+            if u64::from(t.reserved) != reserved[i] {
+                return Err(format!(
+                    "Alife terrain {i} reserved {} do not match moving squads {}",
+                    t.reserved, reserved[i]
+                ));
+            }
+            if u64::from(t.occupants) + u64::from(t.reserved) > u64::from(t.capacity) {
+                return Err(format!(
+                    "Alife terrain {i} occupancy {} + reservations {} exceed capacity {}",
+                    t.occupants, t.reserved, t.capacity
+                ));
+            }
+            if t.squads.len() as u64 != occupying[i] {
+                return Err(format!(
+                    "Alife terrain {i} lists {} occupying squads, {} squads occupy it",
+                    t.squads.len(),
+                    occupying[i]
+                ));
+            }
+            for &sid in &t.squads {
+                let sq = &state.squads[sid as usize];
+                if sq.state != SquadState::Occupying || sq.terrain != Some(t.id) {
+                    return Err(format!(
+                        "Alife terrain {i} lists squad {sid} which does not occupy it"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepares every fallible application of a validated snapshot before the
+    /// live world is touched (fresh ALife world import, fresh Lua bridge +
+    /// script store). Any failure here leaves the live world untouched.
+    fn prepare_decoded(
+        &self,
+        d: &DecodedSnapshot,
+        parsed: &ParsedSnapshot<'_>,
+    ) -> Result<(Option<LuaBridge>, Option<gwe_alife::AlifeWorld>), String> {
+        let mut prepared_lua = None;
+        let mut prepared_world = None;
+        if let Some(bridge) = self.alife.as_ref() {
+            let state = d.alife.world.as_ref().ok_or_else(|| {
+                "cannot restore ALife world state: Alife section has no state".to_owned()
+            })?;
+            let jobs_enabled = bridge.world.jobs_enabled();
+            let mut fresh =
+                gwe_alife::AlifeWorld::new(bridge.world.graph().clone(), state.config.clone());
+            fresh.set_jobs_enabled(jobs_enabled);
+            fresh
+                .import_state(state)
+                .map_err(|e| format!("cannot restore ALife world state: {e}"))?;
+            prepared_world = Some(fresh);
+        }
+        if let Some(existing) = self.lua.as_ref() {
+            let module = existing.module.clone();
+            let event_budget = existing.event_budget;
+            let tick_interval = existing.tick_interval;
+            let root = self
+                .config_lua_root
+                .clone()
+                .unwrap_or_else(|| self.config_root.clone());
+            let fresh = LuaBridge::open(&root, &module, event_budget, tick_interval, self.hz)
+                .map_err(|e| format!("cannot reopen Lua module '{module}': {e}"))?;
+            if let Some(data) = parsed.section(SECTION_SCRIPT) {
+                fresh
+                    .script_store
+                    .restore(data)
+                    .map_err(|e| format!("cannot restore script store: {e}"))?;
+            }
+            prepared_lua = Some(fresh);
+        }
+        Ok((prepared_lua, prepared_world))
+    }
+
+    /// Commits a validated and prepared snapshot. The optional `Shots` and
+    /// `Combat` sections validate their own payloads; they run first and the
+    /// shots manager is rolled back if the combat section is rejected. Every
+    /// later step was validated in phases 2-3 and cannot fail.
+    fn apply_decoded(
+        &mut self,
+        d: &DecodedSnapshot,
+        parsed: &ParsedSnapshot<'_>,
+        prepared: (Option<LuaBridge>, Option<gwe_alife::AlifeWorld>),
+    ) -> Result<(), String> {
+        let (prepared_lua, prepared_world) = prepared;
+        let prev_tick = self.tick;
+        let prev_counters = self.counters;
+        let prev_times = self.times;
+        let prev_measured = self.measured_ticks;
+        let prev_shots = self.encode_shots_section();
+
+        self.tick = d.sim.tick;
+        self.counters = d.counters;
+        self.times = d.times;
+        self.measured_ticks = d.measured_ticks;
+        if let Err(e) = self.restore_shots_section(parsed.section(shots::SECTION_SHOTS)) {
+            self.tick = prev_tick;
+            self.counters = prev_counters;
+            self.times = prev_times;
+            self.measured_ticks = prev_measured;
+            return Err(e);
+        }
+        if let Err(e) = self.restore_combat_section(parsed.section(combat::SECTION_COMBAT)) {
+            if let Err(rollback) = self.restore_shots_section(prev_shots.as_deref()) {
+                debug_assert!(
+                    false,
+                    "shots rollback after a rejected combat section failed: {rollback}"
+                );
+            }
+            self.tick = prev_tick;
+            self.counters = prev_counters;
+            self.times = prev_times;
+            self.measured_ticks = prev_measured;
+            return Err(e);
+        }
+
+        // ---- ECS components, agent state, physics characters ----------------
+        for (i, rec) in d.sim.agents.iter().enumerate() {
             let agent = &mut self.agents[i];
             let entity = agent.entity;
             if let Some(mut p) = self.world.get_mut::<Position>(entity) {
@@ -1990,27 +3226,30 @@ impl WorldSim {
             agent.nav_search_failures = rec.nav_search_failures;
             agent.nav_exec_failures = rec.nav_exec_failures;
             agent.nav_progress_tick = rec.nav_progress_tick;
-            if rec.character != agent.character.0 {
-                return Err(format!(
-                    "cannot restore agent {i}: character id {} vs {}",
-                    rec.character, agent.character.0
-                ));
+            if let Err(e) = self.physics.set_character_state(agent.character, &rec.character_state)
+            {
+                debug_assert!(false, "validated physics character state rejected: {e}");
             }
-            self.physics
-                .set_character_state(agent.character, &rec.character_state)
-                .map_err(|e| format!("cannot restore physics character {i}: {e}"))?;
         }
-        // Refresh the dense position mirror right after the agent/ECS restore
-        // loop: a later error in this function must not leave a stale mirror.
+        // Refresh the dense position mirror right after the agent/ECS restore.
         self.pull_positions();
         // Propagate the re-positioned kinematic capsules into the query
         // broad-phase so the very next tick's ray casts / character moves see
         // the restored positions (the static trimesh is untouched).
         self.physics.step(self.dt);
 
-        // ---- apply: brains (cursor, tiers, plans, world states) --------------
-        self.set_brain_cursor(sim.brain_cursor as usize)?;
-        for (i, rec) in sim.agents.iter().enumerate() {
+        // ---- brains (schedule, tiers, plans, world states) ------------------
+        let schedule = gwe_ai::BrainSchedule {
+            cursor: d.schedule.cursor,
+            reduced_plan_interval: d.schedule.reduced_plan_interval,
+            reduced_exec_interval: d.schedule.reduced_exec_interval,
+            plan_last_tick: d.schedule.plan_last_tick.clone(),
+            exec_last_tick: d.schedule.exec_last_tick.clone(),
+        };
+        if let Err(e) = self.brains.restore_schedule(&schedule) {
+            debug_assert!(false, "validated planner schedule rejected: {e}");
+        }
+        for (i, rec) in d.sim.agents.iter().enumerate() {
             let brain = AgentBrain {
                 goal: rec.brain_goal,
                 plan: rec.brain_plan.clone(),
@@ -2024,58 +3263,42 @@ impl WorldSim {
             let _ = self.brains.set_tier(i, rec.tier);
         }
         self.brains.set_plan_budget(PlanBudget {
-            max_plans_per_tick: sim.budget_max as usize,
-            time_budget_us: sim.budget_time_us,
-            chunk: sim.budget_chunk as usize,
+            max_plans_per_tick: d.sim.budget_max as usize,
+            time_budget_us: d.sim.budget_time_us,
+            chunk: d.sim.budget_chunk as usize,
         });
 
-        // ---- apply: tick, counters, nav policy --------------------------------
-        self.tick = sim.tick;
-        // Plan 57 T1/L2: the restored positions are a fresh motion baseline;
-        // the epoch bump makes the presentation snap its interpolation pair
-        // instead of interpolating across the load (F9).
+        // ---- motion baseline, nav policy ------------------------------------
         self.reset_motion_tracking();
-        self.measured_ticks = measured_ticks;
-        self.counters = counters;
-        self.times = times;
-        // ---- apply: real-combat state (optional `Combat` section, wave 12) ----
-        // After the counters: the combat counters live in that section, not in `Counters`.
-        self.restore_combat_section(parsed.section(combat::SECTION_COMBAT))?;
-        // Optional `Shots` section (shot/bullet manager): absent in old snapshots.
-        self.restore_shots_section(parsed.section(shots::SECTION_SHOTS))?;
-        self.nav_budget = nav.nav_budget as usize;
-        self.nav_budget_us = nav.nav_budget_us;
-        self.nav_floor_tolerance = nav.nav_floor_tolerance;
-        self.nav_pick_cheap = nav.nav_pick_cheap;
-        self.nav_y_offset = nav.nav_y_offset;
-        self.nav_limits = nav.limits;
-        self.nav_options = nav.options;
-        self.nav_ticket_next = nav.ticket_next.max(1);
-        self.nav_graph_revision = nav.graph_revision;
+        self.nav_budget = d.nav.nav_budget as usize;
+        self.nav_budget_us = d.nav.nav_budget_us;
+        self.nav_floor_tolerance = d.nav.nav_floor_tolerance;
+        self.nav_pick_cheap = d.nav.nav_pick_cheap;
+        self.nav_y_offset = d.nav.nav_y_offset;
+        self.nav_limits = d.nav.limits;
+        self.nav_options = d.nav.options;
+        self.nav_ticket_next = d.nav.ticket_next.max(1);
+        self.nav_graph_revision = d.nav.graph_revision;
         self.nav_tickets.clear();
-        self.nav_tickets.extend_from_slice(&nav.tickets);
+        self.nav_tickets.extend_from_slice(&d.nav.tickets);
         self.nav_tickets_work.clear();
         self.nav_batch.clear();
         self.nav_ring.clear();
 
-        // ---- apply: ALife counters and full offline world state --------------
-        self.alife_rate = alife.alife_rate;
+        // ---- ALife counters and the prepared offline world ------------------
+        self.alife_rate = d.alife.alife_rate;
         if let Some(bridge) = self.alife.as_mut() {
-            bridge.steps = alife.steps;
-            bridge.step_ms_sum = alife.step_ms_sum;
-            bridge.step_ms_max = alife.step_ms_max;
-            bridge.online_squads_last = alife.online_squads_last;
-            bridge.online_agents_last = alife.online_agents_last;
-            bridge.orders_issued = alife.orders_issued;
-            bridge.bound_agents = alife.bound_agents;
-            bridge.orders_skipped = alife.orders_skipped;
-            let state = alife.world.as_ref().ok_or_else(|| {
-                "cannot restore ALife world state: Alife section has no state".to_owned()
-            })?;
-            bridge
-                .world
-                .import_state(state)
-                .map_err(|e| format!("cannot restore ALife world state: {e}"))?;
+            bridge.steps = d.alife.steps;
+            bridge.step_ms_sum = d.alife.step_ms_sum;
+            bridge.step_ms_max = d.alife.step_ms_max;
+            bridge.online_squads_last = d.alife.online_squads_last;
+            bridge.online_agents_last = d.alife.online_agents_last;
+            bridge.orders_issued = d.alife.orders_issued;
+            bridge.bound_agents = d.alife.bound_agents;
+            bridge.orders_skipped = d.alife.orders_skipped;
+            if let Some(world) = prepared_world {
+                bridge.world = world;
+            }
             // The comparison markers of the previous step belong to the world
             // before the load: clear them so the first restored step does not
             // report fake arrivals / moves / job or online deltas.
@@ -2083,12 +3306,12 @@ impl WorldSim {
             bridge.reset_review_counters();
         }
         // Plan 58 A1/A2: restore the member bindings and the squad order keys.
-        self.alife_order_cursor = alife.order_cursor as usize;
-        self.alife_member_slot = alife.member_slots;
-        self.alife_member_generation = alife.member_generations;
-        self.alife_squad_last_pos = alife.squad_last_pos;
-        self.alife_squad_last_state = alife.squad_last_state;
-        self.alife_squad_last_leader = alife.squad_last_leader;
+        self.alife_order_cursor = d.alife.order_cursor as usize;
+        self.alife_member_slot = d.alife.member_slots.clone();
+        self.alife_member_generation = d.alife.member_generations.clone();
+        self.alife_squad_last_pos = d.alife.squad_last_pos.clone();
+        self.alife_squad_last_state = d.alife.squad_last_state.clone();
+        self.alife_squad_last_leader = d.alife.squad_last_leader.clone();
         self.alife_slot_member.clear();
         self.alife_slot_member.resize(self.agents.len(), u32::MAX);
         for (member_id, &slot) in self.alife_member_slot.iter().enumerate() {
@@ -2103,37 +3326,18 @@ impl WorldSim {
             self.alife_squad_bound_step.resize(squad_keys, 0);
         }
 
-        // ---- apply: Lua bridge (re-opened fresh: VM state is not serialisable) -
-        if let Some(existing) = self.lua.as_ref() {
-            let module = existing.module.clone();
-            let event_budget = existing.event_budget;
-            let tick_interval = existing.tick_interval;
-            let root = self
-                .config_lua_root
-                .clone()
-                .unwrap_or_else(|| self.config_root.clone());
-            let fresh = LuaBridge::open(&root, &module, event_budget, tick_interval, self.hz)
-                .map_err(|e| format!("cannot reopen Lua module '{module}': {e}"))?;
+        // ---- Lua bridge (re-opened fresh: VM state is not serialisable) -----
+        if let Some(fresh) = prepared_lua {
             self.lua = Some(fresh);
         }
-
-        // ---- apply: script store (`Script` section, optional) -----------------
-        if let Some(data) = parsed.section(SECTION_SCRIPT) {
-            if let Some(lua) = self.lua.as_ref() {
-                lua.script_store
-                    .restore(data)
-                    .map_err(|e| format!("cannot restore script store: {e}"))?;
-            }
-        }
-        // ---- apply: scheme/selector logic state (optional `Logic` section, wave 18A) ----
-        if let Some((runtimes, scheme_eval, scheme_switches, scheme_arrivals)) = logic_state {
-            self.scheme_rt = runtimes;
-            self.counters.scheme_eval = scheme_eval;
-            self.counters.scheme_switches = scheme_switches;
-            self.counters.scheme_arrivals = scheme_arrivals;
+        // ---- scheme/selector logic state (optional `Logic` section) ---------
+        if let Some((runtimes, scheme_eval, scheme_switches, scheme_arrivals)) = d.logic.as_ref() {
+            self.scheme_rt = runtimes.clone();
+            self.counters.scheme_eval = *scheme_eval;
+            self.counters.scheme_switches = *scheme_switches;
+            self.counters.scheme_arrivals = *scheme_arrivals;
         }
         // Transient per-tick buffers never survive a tick boundary.
-        // The dense position mirror is re-primed from the restored ECS components.
         self.pull_positions();
         self.requests.clear();
         self.pick_candidates.clear();
@@ -2146,8 +3350,6 @@ impl WorldSim {
         self.goal_events.clear();
         self.alife_online.clear();
         self.alife_members_scratch.clear();
-        // Scheme logic state is restored from the optional `Logic` section below when
-        // present; the transient buffers are always reset.
         self.scheme_events.clear();
         self.lua_rules.clear();
         self.lua_selector_names.clear();
@@ -2157,61 +3359,6 @@ impl WorldSim {
         Ok(())
     }
 
-    /// Forces the internal GOAP plan cursor of [`BrainSet`] to `target`.
-    ///
-    /// `BrainSet` keeps its round-robin `cursor` private with no setter, so the
-    /// cursor is restored through the public planning API: with every brain
-    /// dirty, holding the same dummy goal and `max_plans_per_tick = delta`, one
-    /// `plan_tick` advances the cursor by `delta (mod n)`. `delta` is chosen so
-    /// the result equals `target`; the restored brains overwrite the dummy
-    /// state right afterwards.
-    fn set_brain_cursor(&mut self, target: usize) -> Result<(), String> {
-        let n = self.brains.len();
-        if n <= 1 {
-            return if target == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "snapshot brain cursor {target} is out of range for {n} agents"
-                ))
-            };
-        }
-        if target >= n {
-            return Err(format!(
-                "snapshot brain cursor {target} is out of range for {n} agents"
-            ));
-        }
-        let current = probe_brain_cursor(&self.brains)?;
-        let delta = (target + n - current) % n;
-        if delta == 0 {
-            return Ok(());
-        }
-        for i in 0..n {
-            let _ = self.brains.set_tier(i, Tier::Full);
-        }
-        let mut domain = gwe_goap::Domain::new();
-        let goal = domain.add_goal(gwe_goap::GoalDef::new("snapshot_cursor_restore"));
-        self.brains.set_plan_budget(PlanBudget {
-            max_plans_per_tick: delta,
-            time_budget_us: 0,
-            chunk: 1,
-        });
-        for brain in self.brains.brains_mut().iter_mut() {
-            brain.goal = Some(goal);
-            brain.plan.clear();
-            brain.step = 0;
-            brain.dirty = true;
-        }
-        let limits = gwe_goap::PlanLimits::default();
-        let _ = self.brains.plan_tick(&domain, &limits, 0);
-        let reached = probe_brain_cursor(&self.brains)?;
-        if reached != target {
-            return Err(format!(
-                "internal error: brain cursor restore reached {reached}, expected {target}"
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -2847,7 +3994,7 @@ return mod
         assert!(parsed.section(SECTION_ALIFE).is_some());
         assert!(parsed.section(SECTION_LUA).is_some());
         assert!(parsed.section(SECTION_LOGIC).is_some());
-        assert_eq!(parsed.section_count(), 7);
+        assert_eq!(parsed.section_count(), 9);
         assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
         assert_eq!(parsed.version, gwe_world::snapshot::FORMAT_VERSION);
         assert_eq!(parsed.version, 2);
@@ -2864,7 +4011,7 @@ return mod
         );
         // Section ids are unique.
         let ids: Vec<u32> = parsed.sections().iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 10, 11]);
         // 8 fixed fields in the Sim prefix; header is 40+4+4+4 bytes = 52 + strings.
     }
 
@@ -3016,5 +4163,529 @@ return mod
                 );
             }
         }
+    }
+
+    // ---- plan 58 R3: atomic validation, schedule snapshot, profile binding ----
+
+    /// State digest of a world with the diagnostic timers masked out: phase
+    /// times, the measured tick counter, combat nanosecond accumulators and
+    /// the ALife step timings are zeroed before hashing, the optional `Shots`
+    /// section (diagnostic phase counters) is skipped.
+    fn test_digest(sim: &WorldSim) -> u64 {
+        let bytes = sim.save_snapshot().expect("save_snapshot for digest");
+        let parsed = container::parse_container(&bytes).expect("digest container");
+        let mut h = FNV_OFFSET;
+        fnv1a_u64(&mut h, parsed.header.tick);
+        fnv1a_u64(&mut h, u64::from(parsed.header.hz));
+        fnv1a_u64(&mut h, u64::from(parsed.header.agents));
+        fnv1a_u64(&mut h, u64::from(parsed.header.flags));
+        fnv1a_update(&mut h, parsed.header.level.as_bytes());
+        for (id, data) in parsed.sections().iter() {
+            if *id == shots::SECTION_SHOTS {
+                continue;
+            }
+            let masked: Vec<u8> = match *id {
+                SECTION_COUNTERS => {
+                    let mut v = data.to_vec();
+                    if v.len() >= 424 {
+                        for b in &mut v[328..424] {
+                            *b = 0;
+                        }
+                    }
+                    v
+                }
+                combat::SECTION_COMBAT => {
+                    let mut v = data.to_vec();
+                    let len = v.len();
+                    if len >= 24 {
+                        for b in &mut v[len - 24..] {
+                            *b = 0;
+                        }
+                    }
+                    v
+                }
+                SECTION_ALIFE => {
+                    let mut sec = sim
+                        .decode_alife_section(data)
+                        .expect("alife section decode in digest");
+                    sec.step_ms_sum = 0.0;
+                    sec.step_ms_max = 0.0;
+                    encode_alife_section_bytes(&sec)
+                }
+                _ => data.to_vec(),
+            };
+            fnv1a_u64(&mut h, u64::from(*id));
+            fnv1a_u64(&mut h, masked.len() as u64);
+            fnv1a_update(&mut h, &masked);
+        }
+        h
+    }
+
+    /// Replaces one section of a valid container with `payload` and re-encodes
+    /// the container (valid container, semantically corrupted payload).
+    fn rewrite_section(bytes: &[u8], id: u32, payload: &[u8]) -> Vec<u8> {
+        let parsed = container::parse_container(bytes).expect("parse valid snapshot");
+        let header = SnapshotHeader {
+            flags: parsed.header.flags,
+            tick: parsed.header.tick,
+            hz: parsed.header.hz,
+            agents: parsed.header.agents,
+            seed: parsed.header.seed,
+            level: parsed.header.level.clone(),
+            root: parsed.header.root.clone(),
+        };
+        let mut owned: Vec<(u32, Vec<u8>)> = parsed
+            .sections()
+            .iter()
+            .map(|(sid, data)| {
+                let body = if *sid == id {
+                    payload.to_vec()
+                } else {
+                    data.to_vec()
+                };
+                (*sid, body)
+            })
+            .collect();
+        if !owned.iter().any(|(sid, _)| *sid == id) {
+            owned.push((id, payload.to_vec()));
+        }
+        let refs: Vec<(u32, &[u8])> = owned
+            .iter()
+            .map(|(sid, data)| (*sid, data.as_slice()))
+            .collect();
+        container::encode_container(&header, &refs).expect("re-encode corrupt container")
+    }
+
+    fn section_bytes<'a>(bytes: &'a [u8], id: u32) -> &'a [u8] {
+        container::parse_container(bytes)
+            .expect("parse valid snapshot")
+            .section(id)
+            .expect("section present")
+    }
+
+    fn assert_rejected_unchanged(sim: &mut WorldSim, bytes: &[u8], label: &str, expect: &str) {
+        let before_digest = test_digest(sim);
+        let before_tick = sim.tick;
+        let before_positions = sim.snapshot();
+        let err = sim
+            .load_snapshot(bytes)
+            .expect_err(&format!("{label}: corrupt snapshot must be rejected"));
+        assert!(err.contains(expect), "{label}: unexpected error: {err}");
+        assert_eq!(sim.tick, before_tick, "{label}: tick changed");
+        assert_eq!(
+            test_digest(sim),
+            before_digest,
+            "{label}: state digest changed after a rejected load"
+        );
+        let after = sim.snapshot();
+        for i in 0..after.len() {
+            for k in 0..3 {
+                assert_eq!(
+                    after[i][k].to_bits(),
+                    before_positions[i][k].to_bits(),
+                    "{label}: agent {i} axis {k} changed"
+                );
+            }
+        }
+    }
+
+    /// Plan 58 R3: semantically corrupted payloads inside a valid container
+    /// are rejected before any mutation; the live world keeps its digest,
+    /// tick and positions.
+    #[test]
+    fn corrupt_semantic_snapshots_leave_the_world_unchanged() {
+        if !level_available() {
+            return;
+        }
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 16,
+            hz: 60,
+            plan_budget: 8,
+            plan_budget_us: 0,
+            nav_budget: 4,
+            nav_budget_us: 0,
+            alife: true,
+            alife_squads: 12,
+            alife_rate: 15,
+            ..SimConfig::default()
+        };
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for i in 0..16 {
+            let p = sim.agent_position((i + 5) % 16).expect("agent position");
+            let target = Vec3::new(p.x, p.y, p.z);
+            let _ = sim.order_agent_to(i, target, Some(4.0), false, OrderSource::Lua);
+        }
+        for _ in 0..60 {
+            sim.tick();
+        }
+        let valid = sim.save_snapshot().expect("save_snapshot");
+        // The untouched snapshot loads in a fresh world (baseline sanity).
+        let ok = WorldSim::from_snapshot(&config, &valid).expect("valid snapshot loads");
+        assert_eq!(ok.tick, sim.tick);
+        drop(ok);
+
+        // 1) Invalid ALife terrain vertex (late import_state failure before the fix).
+        {
+            let mut sec = sim
+                .decode_alife_section(section_bytes(&valid, SECTION_ALIFE))
+                .expect("alife section");
+            if let Some(world) = sec.world.as_mut() {
+                world.terrains[0].vertex = 999_999;
+            }
+            let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "alife terrain vertex", "out of range");
+        }
+        // 2) Duplicate ALife squad member ids.
+        {
+            let mut sec = sim
+                .decode_alife_section(section_bytes(&valid, SECTION_ALIFE))
+                .expect("alife section");
+            if let Some(world) = sec.world.as_mut() {
+                let dup = world.squads[0].members[0];
+                world.squads[1].members[0] = dup;
+            }
+            let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "duplicate squad member", "listed more than once");
+        }
+        // 3) Terrain occupancy sum no longer matches the occupying squads.
+        {
+            let mut sec = sim
+                .decode_alife_section(section_bytes(&valid, SECTION_ALIFE))
+                .expect("alife section");
+            if let Some(world) = sec.world.as_mut() {
+                world.terrains[0].occupants = world.terrains[0].occupants.saturating_add(1);
+            }
+            let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "terrain occupancy", "occupants");
+        }
+        // 4) Moving agent with a graph destination and an empty, unrequested path.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            let rec = &mut sec.agents[0];
+            rec.moving = true;
+            rec.dest_node = Some(0);
+            rec.nav_pending = false;
+            rec.nav_ticket = 0;
+            rec.path.clear();
+            rec.path_cursor = 0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "empty moving path", "empty path");
+        }
+        // 5) Path with a navigation edge that does not exist in the graph.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            let (u, v) = {
+                let graph = sim.nav.as_ref().expect("labx8 nav graph");
+                let nodes = graph.node_count() as u32;
+                let mut pair = None;
+                'outer: for a in 0..nodes.min(4096) {
+                    for b in 0..nodes.min(4096) {
+                        if a != b && !graph.iter_links(a).any(|l| l == b) {
+                            pair = Some((a, b));
+                            break 'outer;
+                        }
+                    }
+                }
+                pair.expect("graph must miss some directed edge")
+            };
+            let rec = &mut sec.agents[0];
+            rec.moving = true;
+            rec.dest_node = Some(v);
+            rec.nav_pending = false;
+            rec.nav_ticket = 0;
+            rec.path = vec![u, v];
+            rec.path_cursor = 0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "missing nav edge", "missing navigation edge");
+        }
+        // 6) NaN in the GOAP brain numbers.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            sec.agents[0].brain_nums[0] = f32::NAN;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "nan brain number", "non-finite");
+        }
+        // 7) Unknown GOAP action id in a plan.
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            sec.agents[0].brain_plan.push(999_999);
+            sec.agents[0].brain_step = 0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(
+                &mut sim,
+                &bad,
+                "unknown goap action",
+                "not present in the GOAP domain",
+            );
+        }
+        // 8) Navigation ticket queue out of age order.
+        {
+            let mut sec = sim
+                .decode_nav_section(section_bytes(&valid, SECTION_NAV))
+                .expect("nav section");
+            sec.ticket_next = sec.ticket_next.max(10);
+            sec.tickets = vec![(5, 0), (4, 1)];
+            let bad = rewrite_section(&valid, SECTION_NAV, &encode_nav_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "ticket queue order", "not strictly age ordered");
+        }
+        // 9) Data profile mismatch (route binding to another level.ai).
+        {
+            let mut profile = sim
+                .decode_profile_section(section_bytes(&valid, SECTION_PROFILE))
+                .expect("profile section");
+            profile.nav_file_hash ^= 1;
+            let mut w = Writer::with_capacity(128);
+            write_data_profile(&mut w, &profile);
+            let bad = rewrite_section(&valid, SECTION_PROFILE, &w.finish());
+            assert_rejected_unchanged(&mut sim, &bad, "profile mismatch", "data profile mismatch");
+        }
+        // 10) Unsupported planner schedule version.
+        {
+            let mut w = Writer::with_capacity(64);
+            w.u32(SCHEDULE_SECTION_VERSION);
+            w.u32(PLANNER_SCHEDULE_VERSION + 1);
+            let bad = rewrite_section(&valid, SECTION_SCHEDULE, &w.finish());
+            assert_rejected_unchanged(&mut sim, &bad, "planner version", "planner schedule version");
+        }
+        // 11) Out-of-range planner schedule cursor.
+        {
+            let mut sec = sim
+                .decode_schedule_section(section_bytes(&valid, SECTION_SCHEDULE))
+                .expect("schedule section");
+            sec.cursor = 10_000;
+            let mut w = Writer::with_capacity(64 + sec.plan_last_tick.len() * 16);
+            w.u32(SCHEDULE_SECTION_VERSION);
+            w.u32(PLANNER_SCHEDULE_VERSION);
+            w.u32(sec.cursor as u32);
+            w.u64(sec.reduced_plan_interval);
+            w.u64(sec.reduced_exec_interval);
+            w.u32(sec.plan_last_tick.len() as u32);
+            for v in &sec.plan_last_tick {
+                w.u64(*v);
+            }
+            w.u32(sec.exec_last_tick.len() as u32);
+            for v in &sec.exec_last_tick {
+                w.u64(*v);
+            }
+            let bad = rewrite_section(&valid, SECTION_SCHEDULE, &w.finish());
+            assert_rejected_unchanged(&mut sim, &bad, "schedule cursor", "cursor");
+        }
+    }
+
+    /// Plan 58 R3: non-empty navigation queue and aged planner schedule
+    /// survive a save/load without probing the planner, and the continuation
+    /// order of decisions is identical across 1/2/8 rayon threads.
+    #[test]
+    fn snapshot_restores_schedule_and_queues_across_thread_counts() {
+        if !level_available() {
+            return;
+        }
+        let run = |threads: usize| -> (u64, u64) {
+            let config = SimConfig {
+                root: ROOT.to_owned(),
+                level: "labx8".to_owned(),
+                agents: 16,
+                hz: 60,
+                plan_budget: 2,
+                plan_budget_us: 0,
+                nav_budget: 1,
+                nav_budget_us: 0,
+                ..SimConfig::default()
+            };
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("rayon pool");
+            pool.install(|| {
+                let mut a = WorldSim::new(&config).expect("world sim must build");
+                for i in 0..16 {
+                    let p = a.agent_position((i + 7) % 16).expect("agent position");
+                    let target = Vec3::new(p.x, p.y, p.z);
+                    let _ = a.order_agent_to(i, target, Some(4.0), false, OrderSource::Lua);
+                }
+                for brain in a.brains.brains_mut().iter_mut() {
+                    brain.mark_dirty();
+                }
+                for _ in 0..6 {
+                    a.tick();
+                }
+                assert!(
+                    !a.nav_tickets.is_empty(),
+                    "ticket queue must be non-empty at save time"
+                );
+                let sched = a.brains.schedule();
+                assert_eq!(sched.len(), 16);
+                assert!(
+                    sched.cursor != 0 || sched.plan_last_tick.iter().any(|&t| t > 0),
+                    "planner schedule must carry age state"
+                );
+                let bytes = a.save_snapshot().expect("save_snapshot");
+                let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+                assert_eq!(
+                    a.brains.schedule(),
+                    b.brains.schedule(),
+                    "schedule restored without running the planner"
+                );
+                assert_eq!(a.nav_tickets, b.nav_tickets, "ticket queue restored");
+                assert_eq!(
+                    test_digest(&a),
+                    test_digest(&b),
+                    "loaded world equals the saved state"
+                );
+                for _ in 0..30 {
+                    a.tick();
+                    b.tick();
+                }
+                let sa = a.snapshot();
+                let sb = b.snapshot();
+                for i in 0..sa.len() {
+                    for k in 0..3 {
+                        assert_eq!(
+                            sa[i][k].to_bits(),
+                            sb[i][k].to_bits(),
+                            "agent {i} axis {k}"
+                        );
+                    }
+                }
+                assert_counters_eq(&a.counters, &b.counters, "schedule continuation");
+                let da = test_digest(&a);
+                let db = test_digest(&b);
+                assert_eq!(da, db, "decision order after continuation");
+                (da, db)
+            })
+        };
+        let one = run(1);
+        let two = run(2);
+        let eight = run(8);
+        assert_eq!(one.0, one.1, "1 thread run/load digest");
+        assert_eq!(two.0, two.1, "2 thread run/load digest");
+        assert_eq!(eight.0, eight.1, "8 thread run/load digest");
+        assert_eq!(one.0, two.0, "1 vs 2 threads");
+        assert_eq!(one.0, eight.0, "1 vs 8 threads");
+    }
+
+    /// Plan 58 R3: active combat, Reduced/Offline LOD tiers, Reduced intervals
+    /// and their cooldown ticks survive the snapshot; diagnostic timers do
+    /// not enter the state digest.
+    #[test]
+    fn snapshot_continues_active_combat_and_lod_tiers() {
+        if !level_available() {
+            return;
+        }
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 24,
+            hz: 60,
+            plan_budget: 6,
+            plan_budget_us: 0,
+            nav_budget: 4,
+            nav_budget_us: 0,
+            combat: true,
+            ..SimConfig::default()
+        };
+        let mut a = WorldSim::new(&config).expect("world sim must build");
+        assert!(a.combat_enabled(), "combat must be enabled");
+        a.brains.set_reduced_intervals(3, 5);
+        for i in (0..24).step_by(5) {
+            let _ = a.brains.set_tier(i, Tier::Reduced);
+        }
+        for i in (1..24).step_by(11) {
+            let _ = a.brains.set_tier(i, Tier::Offline);
+        }
+        for _ in 0..70 {
+            a.tick();
+        }
+        let sched = a.brains.schedule();
+        assert_eq!(sched.reduced_plan_interval, 3);
+        assert_eq!(sched.reduced_exec_interval, 5);
+        assert!(
+            sched.plan_last_tick.iter().any(|&t| t > 0),
+            "Reduced/Full cooldown ticks must have aged"
+        );
+        // Diagnostic timers must not affect the state digest.
+        let digest_before = test_digest(&a);
+        let saved_times = a.times;
+        let saved_measured = a.measured_ticks;
+        a.times.sensors_ms += 1234.5;
+        a.measured_ticks += 99;
+        assert_eq!(
+            test_digest(&a),
+            digest_before,
+            "diagnostic timers must not enter the state hash"
+        );
+        a.times = saved_times;
+        a.measured_ticks = saved_measured;
+
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert_eq!(
+            a.brains.schedule(),
+            b.brains.schedule(),
+            "schedule (cursor, cooldowns, Reduced intervals) restored exactly"
+        );
+        for i in 0..24 {
+            assert_eq!(a.brains.tier(i), b.brains.tier(i), "agent {i} tier");
+        }
+        assert_eq!(a.counters.shots, b.counters.shots);
+        assert_eq!(a.counters.deaths, b.counters.deaths);
+        for _ in 0..60 {
+            a.tick();
+            b.tick();
+        }
+        assert_counters_eq(&a.counters, &b.counters, "combat continuation");
+        assert_eq!(
+            test_digest(&a),
+            test_digest(&b),
+            "active combat decision order after load"
+        );
+        let sa = a.snapshot();
+        let sb = b.snapshot();
+        for i in 0..sa.len() {
+            for k in 0..3 {
+                assert_eq!(
+                    sa[i][k].to_bits(),
+                    sb[i][k].to_bits(),
+                    "agent {i} axis {k} after combat continuation"
+                );
+            }
+        }
+    }
+
+    /// Plan 58 R3: the schedule round-trips with empty queues/plans too (a
+    /// fresh world: no pending navigation tickets, no planned steps) and the
+    /// continuation stays identical.
+    #[test]
+    fn snapshot_restores_empty_schedule_and_queue() {
+        if !level_available() {
+            return;
+        }
+        let config = determinism_config(8, 8);
+        let mut a = WorldSim::new(&config).expect("world sim must build");
+        assert!(a.nav_tickets.is_empty(), "fresh world has no queued tickets");
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert!(b.nav_tickets.is_empty());
+        assert_eq!(a.brains.schedule(), b.brains.schedule());
+        assert_eq!(test_digest(&a), test_digest(&b));
+        for _ in 0..12 {
+            a.tick();
+            b.tick();
+        }
+        assert_eq!(
+            test_digest(&a),
+            test_digest(&b),
+            "decision order with an initially empty schedule"
+        );
     }
 }

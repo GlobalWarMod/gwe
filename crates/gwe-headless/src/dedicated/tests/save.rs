@@ -71,7 +71,12 @@ fn valid_container() -> SaveFile {
         ..SaveMetadata::default()
     });
     for name in KNOWN_SECTIONS {
-        file.set_section(Section::new(name, SECTION_VERSION, Vec::new()).required())
+        let version = if name == "World" {
+            2
+        } else {
+            SECTION_VERSION
+        };
+        file.set_section(Section::new(name, version, Vec::new()).required())
             .expect("section");
     }
     file
@@ -176,10 +181,10 @@ fn section_policy_preserves_unknown_optional_and_refuses_required() {
     assert!(err.contains("unknown required section 'Future'"), "{err}");
     // Known section with a different payload version is refused.
     let mut file = valid_container();
-    file.set_section(Section::new("World", 2, Vec::new()).required())
+    file.set_section(Section::new("World", 3, Vec::new()).required())
         .unwrap();
     let err = validate_sections(&file).unwrap_err();
-    assert!(err.contains("section 'World' has payload version 2"), "{err}");
+    assert!(err.contains("section 'World' has payload version 3"), "{err}");
     // Missing required section is refused.
     let mut file = valid_container();
     assert!(file.remove_section("Items").is_some());
