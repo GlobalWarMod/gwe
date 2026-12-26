@@ -25,10 +25,12 @@ impl LuaEngine {
     }
 
     /// Spawns a VM that loads scripts through `fs` (X-Ray-compatible namespaces,
-    /// `require` / `dofile` / `loadfile` / `io`). The handle is the concrete
-    /// [`LuaHost`], so the host can drive the script loader commands
-    /// ([`LuaHost::load_script_namespace`], [`LuaHost::load_script_global`],
-    /// [`LuaHost::require_script`], [`LuaHost::script_errors`]).
+    /// `require` / `dofile` / `loadfile` / `io`, plus the optional layout
+    /// manifest `scripts/gwe_layout.txt` for the migrated `<name>/main.lua`
+    /// tree). The handle is the concrete [`LuaHost`], so the host can drive the
+    /// script loader commands ([`LuaHost::load_script_namespace`],
+    /// [`LuaHost::load_script_global`], [`LuaHost::require_script`],
+    /// [`LuaHost::script_errors`], [`LuaHost::invalidate_script_cache`]).
     pub fn spawn_host_with_fs(
         &self,
         config: VmConfig,

@@ -8,7 +8,8 @@
 //!
 //! The same module exposes the loader entry points of [`LuaApi`]:
 //! [`LuaApi::load_script_namespace`], [`LuaApi::load_global_script`],
-//! [`LuaApi::require_script`] and [`LuaApi::script_errors`].
+//! [`LuaApi::require_script`], [`LuaApi::script_errors`] and
+//! [`LuaApi::invalidate_script_cache`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -233,10 +234,14 @@ pub(crate) fn lua_literal(name: &str) -> String {
 }
 
 impl LuaApi {
-    /// Loads the X-Ray script namespace `<name>`: `gamedata/scripts/<name>.script`
-    /// (or `<name>.lua`, `<name>/main.lua`) runs with a fresh namespace table
+    /// Loads the X-Ray script namespace `<name>`: flat
+    /// `gamedata/scripts/<name>.script` / `.lua`, or `scripts/<name>/main.lua`
+    /// when the layout manifest `scripts/gwe_layout.txt` classifies the name
+    /// (migrated GW layout). The chunk runs with a fresh namespace table
     /// (`__index = _G`) published as the global `<name>`, then
-    /// `<name>_initialize` runs when the script defines it (plan 49, W0).
+    /// `<name>_initialize` runs when the script defines it (plan 49, W0). An
+    /// unlisted `scripts/<name>/main.lua` is a GWE module and stays out of the
+    /// namespace path.
     ///
     /// Cached: a namespace that is already loaded is not executed again. The
     /// error keeps the Lua message and its traceback.
@@ -250,8 +255,9 @@ impl LuaApi {
             .map_err(LuaApiError::from)
     }
 
-    /// Loads the global-namespace script `<name>` (`gamedata/scripts/_g.script`)
-    /// straight into the Lua globals — the X-Ray `_g.script` step of
+    /// Loads the global-namespace script `<name>` (`gamedata/scripts/_g.script`,
+    /// or `scripts/<name>/main.lua` when the layout manifest classifies it
+    /// `global`) straight into the Lua globals — the X-Ray `_g.script` step of
     /// `CScriptEngine::init` (`script_engine.cpp:1144-1150`).
     pub fn load_global_script(&self, name: &str) -> Result<(), LuaApiError> {
         self.host
@@ -264,10 +270,23 @@ impl LuaApi {
     }
 
     /// Runs `require(name)` through the VFS loader of the VM (the module value
-    /// stays in Lua `package.loaded`; the host only learns that it loaded).
+    /// stays in Lua `package.loaded`; the host only learns that it loaded). A
+    /// root name the layout manifest classifies loads as that X-Ray script.
     pub fn require_script(&self, name: &str) -> Result<(), LuaApiError> {
         self.host
             .eval(&format!("return require({})", lua_literal(name)))
+            .map(|_| ())
+            .map_err(LuaApiError::from)
+    }
+
+    /// Drops the script loader's memoised state: namespace states (loaded,
+    /// missing and failed) and the parsed layout manifest `scripts/gwe_layout.txt`.
+    /// Call it when the VFS layers change (new/removed scripts or a new
+    /// manifest): the next lookup re-reads the file system instead of trusting
+    /// the negative cache. Already published Lua globals stay until the next load.
+    pub fn invalidate_script_cache(&self) -> Result<(), LuaApiError> {
+        self.host
+            .eval("return __gwe_script_invalidate()")
             .map(|_| ())
             .map_err(LuaApiError::from)
     }

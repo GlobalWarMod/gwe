@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gwe_script::{SandboxLevel, ScriptEngine, ScriptHost, ScriptValue, VmConfig};
-use gwe_script_lua::{LuaEngine, LuaHost, MemoryFs};
+use gwe_script_lua::{FsResult, LuaEngine, LuaHost, MemoryFs, ScriptFs};
 
 fn standard_host(fs: &Arc<MemoryFs>) -> Arc<LuaHost> {
     LuaEngine::new()
@@ -464,4 +464,332 @@ fn a_vm_without_a_file_system_keeps_the_old_sandbox() {
         host.eval("return dofile == nil and loadfile == nil").unwrap(),
         ScriptValue::Bool(true)
     );
+}
+
+fn standard_host_with(fs: Arc<dyn ScriptFs>) -> Arc<LuaHost> {
+    LuaEngine::new()
+        .spawn_host_with_fs(
+            VmConfig::new("loader").with_sandbox(SandboxLevel::Standard),
+            fs,
+        )
+        .expect("spawn loader VM")
+}
+
+const G_SOURCE: &str = r#"
+_G.loads = (_G.loads or 0) + 1
+VERSION = "fixture-1"
+function printf(fmt, ...) return string.format(fmt, ...) end
+function ping(v) return utils.greet(v) .. "/" .. db.kind end
+"#;
+
+const UTILS_SOURCE: &str = r#"
+_G.loads = (_G.loads or 0) + 1
+value = 5
+function greet(v) return "hi " .. tostring(v) end
+function helper(n) return n * 2 end
+function utils_initialize() _G.inits = (_G.inits or 0) + 1 end
+"#;
+
+const DB_SOURCE: &str = r#"
+_G.loads = (_G.loads or 0) + 1
+kind = "store"
+function db_initialize() _G.inits = (_G.inits or 0) + 1 end
+"#;
+
+const KIT_SOURCE: &str = r#"
+_G.loads = (_G.loads or 0) + 1
+_G.kit_runs = (_G.kit_runs or 0) + 1
+return { tag = "kit", id = 9 }
+"#;
+
+/// Same scripts in the flat layout (`<name>.script`, no manifest) and in the
+/// migrated GW layout (`<name>/main.lua` + `scripts/gwe_layout.txt`): every
+/// probe (globals of `_g`, lazy `utils`/`db` namespaces, `<name>_initialize`,
+/// callbacks crossing scripts, the nested `gw_ui.kit` library and execution
+/// counters) must answer identically.
+fn run_parity_sequence(host: &Arc<LuaHost>) -> Vec<String> {
+    host.load_script_global("_g").expect("load _g");
+    let probes = [
+        "return VERSION .. ':' .. tostring(loads)",
+        "return utils.greet('a') .. '/' .. tostring(utils.value)",
+        "return tostring(utils.helper(3))",
+        "return tostring(db.kind)",
+        "return tostring(inits)",
+        "return ping('p')",
+        "return tostring(loads)",
+        "return require('gw_ui.kit').tag .. '/' .. tostring(loads)",
+        "return require('scripts.gw_ui.kit').id .. '/' .. tostring(kit_runs)",
+        "return tostring(inits) .. '/' .. tostring(loads)",
+        "return type(printf('x %d', 2)) .. '/' .. printf('%s', 'z')",
+        "return tostring(rawget(_G, 'greet') == nil and rawget(_G, 'value') == nil)",
+    ];
+    let out: Vec<String> = probes
+        .iter()
+        .map(|probe| eval_str(host, probe))
+        .collect();
+    assert!(
+        host.script_errors().unwrap().is_empty(),
+        "loader diagnostics: {:?}",
+        host.script_errors().unwrap()
+    );
+    out
+}
+
+#[test]
+fn migrated_layout_with_manifest_matches_the_flat_layout() {
+    let flat = Arc::new(MemoryFs::new());
+    flat.insert_str("scripts/_g.script", G_SOURCE)
+        .insert_str("scripts/utils.script", UTILS_SOURCE)
+        .insert_str("scripts/db.script", DB_SOURCE)
+        .insert_str("scripts/gw_ui/kit.script", KIT_SOURCE);
+    let flat_host = standard_host(&flat);
+    let flat_out = run_parity_sequence(&flat_host);
+
+    let migrated = Arc::new(MemoryFs::new());
+    migrated
+        .insert_str("scripts/_g/main.lua", G_SOURCE)
+        .insert_str("scripts/utils/main.lua", UTILS_SOURCE)
+        .insert_str("scripts/db/main.lua", DB_SOURCE)
+        .insert_str("scripts/gw_ui/kit/main.lua", KIT_SOURCE)
+        .insert_str(
+            "scripts/gwe_layout.txt",
+            "# migrated fixture\nglobal _g\nnamespace utils\nnamespace db\nnamespace gw_ui/kit\n",
+        );
+    let migrated_host = standard_host(&migrated);
+    let migrated_out = run_parity_sequence(&migrated_host);
+
+    assert_eq!(flat_out, migrated_out, "flat and migrated layouts diverged");
+    assert_eq!(
+        migrated_out,
+        vec![
+            "fixture-1:1",
+            "hi a/5",
+            "6",
+            "store",
+            "2",
+            "hi p/store",
+            "3",
+            "kit/4",
+            "9/2",
+            "2/5",
+            "string/z",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn manifest_absent_keeps_main_lua_a_gwe_module() {
+    let fs = Arc::new(MemoryFs::new());
+    fs.insert_str(
+        "scripts/gwe_mod/main.lua",
+        "_G.gwe_mod_runs = (_G.gwe_mod_runs or 0) + 1\nreturn { tag = 'module' }",
+    );
+    let host = standard_host(&fs);
+
+    // A `<name>/main.lua` without a manifest entry is not a lazy namespace ...
+    assert_eq!(eval_str(&host, "return tostring(gwe_mod == nil)"), "true");
+    let error = host.load_script_namespace("gwe_mod").unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+    assert!(
+        host.script_errors().unwrap().is_empty(),
+        "unlisted main.lua is not a diagnostic: {:?}",
+        host.script_errors().unwrap()
+    );
+
+    // ... only an ordinary GWE module loaded explicitly (`require`).
+    assert_eq!(eval_str(&host, "return require('gwe_mod').tag"), "module");
+    assert_eq!(eval_str(&host, "return tostring(gwe_mod_runs)"), "1");
+    // `require` never publishes the export table as a global.
+    assert_eq!(eval_str(&host, "return tostring(gwe_mod == nil)"), "true");
+}
+
+#[test]
+fn removed_module_is_not_resurrected_by_a_global_read() {
+    let mut memory = MemoryFs::new();
+    memory.set_writable_prefix("");
+    memory.insert_str("scripts/ghost/main.lua", "return { tag = 'ghost' }");
+    let fs = Arc::new(memory);
+    let host = standard_host(&fs);
+
+    host.load_module("ghost", "return { tag = 'ghost' }")
+        .expect("load GWE module");
+    assert_eq!(eval_str(&host, "return ghost.tag"), "ghost");
+    host.unload_module("ghost").expect("unload GWE module");
+    // The module file (`scripts/ghost/main.lua`) is still in the VFS, but it
+    // is not listed in a layout manifest: reading the freed global must not
+    // reload it as an X-Ray namespace.
+    assert_eq!(eval_str(&host, "return tostring(ghost == nil)"), "true");
+    assert!(host.script_errors().unwrap().is_empty());
+
+    // Removing the file and invalidating the cache keeps it gone.
+    fs.remove("scripts/ghost/main.lua").expect("remove module file");
+    host.invalidate_script_cache().expect("invalidate loader cache");
+    assert_eq!(eval_str(&host, "return tostring(ghost == nil)"), "true");
+    assert!(host.script_errors().unwrap().is_empty());
+}
+
+#[test]
+fn manifest_classifies_global_and_namespace_entries() {
+    let fs = Arc::new(MemoryFs::new());
+    fs.insert_str(
+        "scripts/gwe_layout.txt",
+        "# fixture\nglobal _g\nnamespace utils\nnamespace data\n",
+    )
+    .insert_str(
+        "scripts/_g/main.lua",
+        "VERSION = 'migrated'\nfunction printf(fmt, ...) return string.format(fmt, ...) end",
+    )
+    .insert_str(
+        "scripts/utils/main.lua",
+        "value = 7\nfunction utils_initialize() _G.inits = (_G.inits or 0) + 1 end\n\
+         function twice(n) return n * 2 end",
+    )
+    .insert_str("scripts/data/main.lua", "return { keys = 3 }");
+    let host = standard_host(&fs);
+
+    // `global _g` runs straight into `_G`, not into a namespace table.
+    host.load_script_global("_g").expect("load global _g");
+    assert_eq!(eval_str(&host, "return VERSION"), "migrated");
+    assert_eq!(eval_str(&host, "return printf('%s', 'ok')"), "ok");
+    let error = host.load_script_namespace("_g").unwrap_err();
+    assert!(error.to_string().contains("classified as global"), "{error}");
+
+    // `namespace utils` loads lazily like a flat `.script`: fresh table with
+    // `__index = _G`, published as the global, `<name>_initialize` once.
+    assert_eq!(eval_str(&host, "return tostring(utils.value)"), "7");
+    assert_eq!(eval_str(&host, "return tostring(inits)"), "1");
+    assert_eq!(eval_str(&host, "return tostring(utils.twice(4))"), "8");
+    assert_eq!(eval_str(&host, "return tostring(rawget(_G, 'twice') == nil)"), "true");
+    let error = host.load_script_global("utils").unwrap_err();
+    assert!(error.to_string().contains("classified as namespace"), "{error}");
+
+    // `require` of a marked name answers its namespace table; aliases
+    // (`scripts.utils`) resolve to the same key and the chunk still ran once.
+    assert_eq!(
+        eval_str(
+            &host,
+            "local a = require('utils') local b = require('scripts.utils') \
+             return tostring(a == b and a == utils and a.value == 7)"
+        ),
+        "true"
+    );
+    assert_eq!(eval_str(&host, "return tostring(inits)"), "1");
+
+    // A marked script that returns a table keeps it as the `require` result
+    // (GW data modules: `require("scripts.gw_keybinding_data").keys`); the
+    // namespace table is still created, published and initialized.
+    assert_eq!(eval_str(&host, "return tostring(require('data').keys)"), "3");
+    assert_eq!(
+        eval_str(&host, "return tostring(type(data) == 'table' and data.keys == nil)"),
+        "true"
+    );
+    // `require("_g")` answers the globals table the global script ran in.
+    assert_eq!(eval_str(&host, "return tostring(require('_g') == _G)"), "true");
+    assert!(host.script_errors().unwrap().is_empty());
+}
+
+#[test]
+fn manifest_problems_and_read_errors_are_reported() {
+    let fs = Arc::new(MemoryFs::new());
+    fs.insert_str(
+        "scripts/gwe_layout.txt",
+        "global _g\nmodule legacy\nnamespace utils\nnamespace\nnamespace utils\n",
+    )
+    .insert_str("scripts/utils/main.lua", "value = 3");
+    let host = standard_host(&fs);
+    assert_eq!(eval_str(&host, "return tostring(utils.value)"), "3");
+    let errors = host.script_errors().unwrap();
+    assert!(
+        errors.iter().any(|e| e.contains("unknown kind 'module'")),
+        "errors: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("missing script name")),
+        "errors: {errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("duplicate entry for 'utils'")),
+        "errors: {errors:?}"
+    );
+
+    // A manifest that exists but cannot be read is a diagnostic, not a
+    // silent fallback, and the flat layout keeps working.
+    struct BrokenManifestFs {
+        inner: MemoryFs,
+    }
+    impl ScriptFs for BrokenManifestFs {
+        fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+            if path == "scripts/gwe_layout.txt" {
+                return Err("disk error".to_owned());
+            }
+            self.inner.read(path)
+        }
+        fn exists(&self, path: &str) -> bool {
+            path == "scripts/gwe_layout.txt" || self.inner.exists(path)
+        }
+        fn write(&self, path: &str, data: &[u8]) -> FsResult<()> {
+            self.inner.write(path, data)
+        }
+        fn list_dir(&self, path: &str) -> FsResult<Vec<String>> {
+            self.inner.list_dir(path)
+        }
+    }
+    let inner = MemoryFs::new();
+    inner.insert_str("scripts/db.script", "kind = 'flat'");
+    let host = standard_host_with(Arc::new(BrokenManifestFs { inner }));
+    assert_eq!(eval_str(&host, "return tostring(db.kind)"), "flat");
+    let errors = host.script_errors().unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("gwe_layout.txt") && e.contains("disk error")),
+        "errors: {errors:?}"
+    );
+}
+
+#[test]
+fn invalidating_the_cache_rechecks_the_script_layers() {
+    let fs = Arc::new(MemoryFs::new());
+    let host = standard_host(&fs);
+
+    // Negative cache: a missing flat script is remembered as missing ...
+    assert_eq!(eval_str(&host, "return tostring(later == nil)"), "true");
+    fs.insert_str("scripts/later.script", "value = 11");
+    assert_eq!(eval_str(&host, "return tostring(later == nil)"), "true");
+    // ... until the cache is invalidated after the layer changed.
+    host.invalidate_script_cache().expect("invalidate");
+    assert_eq!(eval_str(&host, "return tostring(later.value)"), "11");
+
+    // The parsed layout manifest is cached too: `<name>/main.lua` stays a GWE
+    // module until the manifest lists it and the cache is invalidated.
+    fs.insert_str("scripts/mig/main.lua", "value = 22");
+    assert_eq!(eval_str(&host, "return tostring(mig == nil)"), "true");
+    fs.insert_str("scripts/gwe_layout.txt", "namespace mig\n");
+    assert_eq!(eval_str(&host, "return tostring(mig == nil)"), "true");
+    host.invalidate_script_cache().expect("invalidate");
+    assert_eq!(eval_str(&host, "return tostring(mig.value)"), "22");
+    assert!(host.script_errors().unwrap().is_empty());
+}
+
+#[test]
+fn trusted_sandbox_require_honours_the_layout_manifest() {
+    let fs = Arc::new(MemoryFs::new());
+    fs.insert_str("scripts/gwe_layout.txt", "namespace utils\n")
+        .insert_str("scripts/utils/main.lua", "value = 9");
+    let host = LuaEngine::new()
+        .spawn_host_with_fs(
+            VmConfig::new("trusted-layout").with_sandbox(SandboxLevel::Trusted),
+            fs,
+        )
+        .expect("spawn trusted VM");
+    assert_eq!(
+        eval_str(&host, "return tostring(require('utils').value)"),
+        "9"
+    );
+    assert_eq!(
+        eval_str(&host, "return tostring(require('utils') == utils)"),
+        "true"
+    );
+    assert_eq!(eval_str(&host, "return tostring(utils.value)"), "9");
 }

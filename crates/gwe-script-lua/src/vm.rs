@@ -96,6 +96,9 @@ enum Command {
     ScriptErrors {
         reply: Reply<Vec<String>>,
     },
+    InvalidateScriptCache {
+        reply: Reply<()>,
+    },
     Shutdown {
         reply: Reply<()>,
     },
@@ -180,18 +183,21 @@ impl LuaHost {
     }
 
     /// Loads the X-Ray script namespace `<name>` from the attached script file
-    /// system (`gamedata/scripts/<name>.script`, `<name>.lua` or
-    /// `<name>/main.lua`): the chunk runs with a fresh namespace table
-    /// (`__index = _G`) published as the global `<name>`, then
+    /// system: flat `gamedata/scripts/<name>.script` / `<name>.lua`, or
+    /// `<name>/main.lua` when the layout manifest `scripts/gwe_layout.txt`
+    /// classifies the name (migrated GW layout). The chunk runs with a fresh
+    /// namespace table (`__index = _G`) published as the global `<name>`, then
     /// `<name>_initialize` runs when the script defines it. Cached: a second
-    /// call returns the already loaded namespace.
+    /// call returns the already loaded namespace. An unlisted
+    /// `scripts/<name>/main.lua` is a GWE module, never a namespace.
     pub fn load_script_namespace(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
         self.request(|reply| Command::LoadScriptNamespace { name, reply })
     }
 
-    /// Loads the global-namespace script `<name>` (`gamedata/scripts/<name>.script`,
-    /// X-Ray `_g.script`) directly into the Lua globals.
+    /// Loads the global-namespace script `<name>` (`gamedata/scripts/_g.script`,
+    /// or `scripts/<name>/main.lua` when the layout manifest classifies it
+    /// `global`) directly into the Lua globals.
     pub fn load_script_global(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
         self.request(|reply| Command::LoadScriptGlobal { name, reply })
@@ -199,9 +205,20 @@ impl LuaHost {
 
     /// Runs Lua `require(name)` through the VFS loader of this VM (the module
     /// value stays in `package.loaded`; the host only learns that it loaded).
+    /// A root name classified `namespace`/`global` in the layout manifest loads
+    /// as that X-Ray script instead of an ordinary GWE module.
     pub fn require_script(&self, name: &str) -> ScriptResult<()> {
         let name = name.to_owned();
         self.request(|reply| Command::RequireScript { name, reply })
+    }
+
+    /// Drops the script loader's memoised state: namespace states (loaded,
+    /// missing and failed) and the parsed layout manifest. Call it when the
+    /// script file system or its layers change (new/removed scripts, a new
+    /// manifest): the next lookup re-reads the VFS instead of trusting the
+    /// negative cache. Already published Lua globals stay until the next load.
+    pub fn invalidate_script_cache(&self) -> ScriptResult<()> {
+        self.request(|reply| Command::InvalidateScriptCache { reply })
     }
 
     /// Errors recorded by the script loader: a lazy `.script` load that failed
@@ -639,6 +656,10 @@ impl VmRuntime {
             }
             Command::ScriptErrors { reply } => {
                 let _ = reply.send(Ok(self.script_errors()));
+            }
+            Command::InvalidateScriptCache { reply } => {
+                let result = self.loader().map(|loader| loader.invalidate());
+                let _ = reply.send(result);
             }
             Command::Shutdown { .. } => unreachable!("shutdown is handled by the VM loop"),
         }

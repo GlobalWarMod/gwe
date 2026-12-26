@@ -2,18 +2,27 @@
 //!
 //! Installed into a VM that was given a [`ScriptFs`]:
 //!
-//! * **Namespaces** — `gamedata/scripts/<name>.script` (also `.lua`) is
-//!   loaded into a fresh table `this` whose `__index` is
-//!   `_G`, published as the global `<name>` *before* the body runs and called
-//!   back with `<name>_initialize` when the script defines it — the same model
-//!   as `CScriptEngine::process_file_if_exists` / `load_file`
-//!   (`xray-16/src/xrScriptEngine/script_engine.cpp:1187-1231`) with the
-//!   `file_header` namespace wrapper (`script_engine.cpp:150-168`).
-//! * **Lazy globals** — the `_G` metatable `__index` loads `<name>.script` on
-//!   the first read of a missing global (X-Ray `auto_load`,
+//! * **Layout** — the flat tree (`gamedata/scripts/<name>.script` / `.lua`)
+//!   is auto-detected as before. The migrated GlobalWar tree stores every
+//!   script as `scripts/<name>/main.lua`, which is otherwise a GWE module
+//!   (plan 54 X1); such names are classified by the optional layout manifest
+//!   `scripts/gwe_layout.txt` (`global <name>` / `namespace <name>`,
+//!   [`parse_layout_manifest`]). Only a listed name may use
+//!   `scripts/<name>/main.lua` as an X-Ray script — there is no "any
+//!   `main.lua` is a namespace" fallback, so a removed GWE module is never
+//!   resurrected by a lazy global read.
+//! * **Namespaces** — an X-Ray namespace script is loaded into a fresh table
+//!   `this` whose `__index` is `_G`, published as the global `<name>` *before*
+//!   the body runs and called back with `<name>_initialize` when the script
+//!   defines it — the same model as `CScriptEngine::process_file_if_exists` /
+//!   `load_file` (`xray-16/src/xrScriptEngine/script_engine.cpp:1187-1231`)
+//!   with the `file_header` namespace wrapper (`script_engine.cpp:150-168`).
+//! * **Lazy globals** — the `_G` metatable `__index` loads the script on the
+//!   first read of a missing global (X-Ray `auto_load`,
 //!   `script_engine.cpp:985-1011`), with a negative cache so a missing name is
-//!   looked up once. A failing script is logged and recorded
-//!   ([`ScriptLoader::errors`]) instead of being re-run.
+//!   looked up once ([`ScriptLoader::invalidate`] drops that cache when the
+//!   script file system/layers change). A failing script is logged and
+//!   recorded ([`ScriptLoader::errors`]) instead of being re-run.
 //! * **`require` / `package` / `dofile` / `loadfile` / `io`** — see
 //!   [`crate::loader_lua`]; all of them read and write only through the
 //!   attached [`ScriptFs`], so `..`, absolute paths and drive prefixes never
@@ -30,11 +39,48 @@ use mlua::{Lua, Table, Value};
 use crate::fs::ScriptFs;
 use crate::loader_lua::{IO_PRELUDE, PACKAGE_PRELUDE, PACKAGE_TRUSTED_PRELUDE};
 
-/// File templates tried for an X-Ray namespace script, in order. Only the
-/// legacy flat layout (`gamedata/scripts/<name>.script` / `.lua`) is a
-/// namespace: `scripts/<name>/main.lua` is a GWE module (it returns its export
-/// table and is loaded explicitly, never by a lazy global read).
+/// File templates tried for an X-Ray namespace script in the legacy flat
+/// layout, in order. Only flat `gamedata/scripts/<name>.script` / `.lua`
+/// files are auto-detected namespaces: `scripts/<name>/main.lua` is a GWE
+/// module (it returns its export table and is loaded explicitly, never by a
+/// lazy global read) unless the layout manifest classifies the name.
 const NAMESPACE_TEMPLATES: [&str; 2] = ["scripts/{name}.script", "scripts/{name}.lua"];
+
+/// Templates tried for a name the layout manifest classifies as an X-Ray
+/// script (`global` / `namespace`): the migrated GW tree stores every
+/// `<name>.script` as `scripts/<name>/main.lua`, so that path wins; flat
+/// files stay as a fallback for a partially migrated tree.
+const MARKED_TEMPLATES: [&str; 3] = [
+    "scripts/{name}/main.lua",
+    "scripts/{name}.script",
+    "scripts/{name}.lua",
+];
+
+/// Optional layout manifest in the scripts root (plan 54 X1). One entry per
+/// line: `global <name>` or `namespace <name>` (`#` starts a comment).
+const MANIFEST_PATH: &str = "scripts/gwe_layout.txt";
+
+/// How the layout manifest classifies a script name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutKind {
+    /// X-Ray global-namespace script (`_g`): runs straight in `_G`.
+    Global,
+    /// X-Ray namespace script: runs in a fresh table (`__index = _G`)
+    /// published as the global `<name>`.
+    Namespace,
+}
+
+/// Parsed layout manifest: canonical script key -> kind.
+#[derive(Default)]
+struct LayoutIndex {
+    kinds: HashMap<String, LayoutKind>,
+}
+
+impl LayoutIndex {
+    fn kind(&self, key: &str) -> Option<LayoutKind> {
+        self.kinds.get(key).copied()
+    }
+}
 
 /// Why a namespace script could not be loaded.
 #[derive(Clone, Debug)]
@@ -54,6 +100,9 @@ struct LoaderInner {
     namespaces: RefCell<HashMap<String, NamespaceState>>,
     errors: RefCell<Vec<String>>,
     stubbing: RefCell<HashSet<String>>,
+    /// Parsed layout manifest (`None` until the first classification lookup,
+    /// cleared by [`ScriptLoader::invalidate`]).
+    layout: RefCell<Option<Arc<LayoutIndex>>>,
 }
 
 /// Handle shared by the VM runtime and the Lua callbacks it registers.
@@ -71,8 +120,19 @@ impl ScriptLoader {
                 namespaces: RefCell::new(HashMap::new()),
                 errors: RefCell::new(Vec::new()),
                 stubbing: RefCell::new(HashSet::new()),
+                layout: RefCell::new(None),
             }),
         }
+    }
+
+    /// Drops every memoised loader state: namespace states (loaded, missing
+    /// and failed) and the parsed layout manifest. The next lookup re-reads
+    /// the attached script file system, so a caller reports changed VFS layers
+    /// (new/removed scripts or a new manifest) with this call. Lua globals that
+    /// were already published stay until the next load overwrites them.
+    pub(crate) fn invalidate(&self) {
+        self.inner.namespaces.borrow_mut().clear();
+        *self.inner.layout.borrow_mut() = None;
     }
 
     /// Errors recorded by lazy loads and `<name>_initialize` hooks.
@@ -118,6 +178,52 @@ impl ScriptLoader {
         Ok(())
     }
 
+    /// Classification of canonical `name` in the layout manifest (`None` when
+    /// the manifest is absent or does not list it).
+    fn layout_kind(&self, name: &str) -> Option<LayoutKind> {
+        self.layout().kind(name)
+    }
+
+    /// Parsed layout manifest (cached until [`ScriptLoader::invalidate`]).
+    /// An absent manifest keeps the flat-layout auto-detection; a manifest
+    /// that exists but cannot be read (or has malformed lines) is reported
+    /// through [`ScriptLoader::diagnostic`] and only its valid lines classify.
+    fn layout(&self) -> Arc<LayoutIndex> {
+        let cached = self.inner.layout.borrow().clone();
+        if let Some(index) = cached {
+            return index;
+        }
+        let index = Arc::new(self.load_layout());
+        *self.inner.layout.borrow_mut() = Some(index.clone());
+        index
+    }
+
+    fn load_layout(&self) -> LayoutIndex {
+        if !self.inner.fs.exists(MANIFEST_PATH) {
+            return LayoutIndex::default();
+        }
+        let text = match self.inner.fs.read(MANIFEST_PATH) {
+            Ok(bytes) => decode_source(&bytes),
+            Err(message) => {
+                self.diagnostic(format!(
+                    "{MANIFEST_PATH}: script layout manifest could not be read: {message}"
+                ));
+                return LayoutIndex::default();
+            }
+        };
+        let mut problems = Vec::new();
+        let kinds = parse_layout_manifest(&text, &mut problems);
+        for problem in problems {
+            self.diagnostic(problem);
+        }
+        LayoutIndex { kinds }
+    }
+
+    fn diagnostic(&self, message: String) {
+        log::warn!(target: "gwe_script", "{message}");
+        self.record_error(message);
+    }
+
     /// Loads `<name>` into the namespace table `<name>` (cached). Returns the
     /// namespace table; the error text is the Lua error with its traceback.
     pub(crate) fn load_namespace(&self, lua: &Lua, name: &str) -> Result<Table, String> {
@@ -126,19 +232,33 @@ impl ScriptLoader {
                 "invalid script name '{name}' (expected a Lua identifier)"
             ));
         }
+        let kind = self.layout_kind(name);
+        if matches!(kind, Some(LayoutKind::Global)) {
+            return Err(format!(
+                "script '{name}' is classified as global in {MANIFEST_PATH}; load it with load_global_script"
+            ));
+        }
+        let templates = templates_for(kind);
         match self.state(name) {
             Some(NamespaceState::Loaded) | Some(NamespaceState::Loading) => {
                 if let Ok(Value::Table(table)) = lua.globals().raw_get::<Value>(name) {
                     return Ok(table);
                 }
             }
-            Some(NamespaceState::Missing) => return Err(not_found(name)),
+            Some(NamespaceState::Missing) => return Err(not_found(name, templates)),
             Some(NamespaceState::Failed(message)) => return Err(message),
             None => {}
         }
-        let Some((path, source)) = self.find_script(name) else {
+        let found = match self.resolve_script(name, templates) {
+            Ok(found) => found,
+            Err(message) => {
+                self.set_state(name, NamespaceState::Failed(message.clone()));
+                return Err(message);
+            }
+        };
+        let Some((path, source)) = found else {
             self.set_state(name, NamespaceState::Missing);
-            return Err(not_found(name));
+            return Err(not_found(name, templates));
         };
         let globals = lua.globals();
         let table = lua.create_table().map_err(|error| error.to_string())?;
@@ -155,13 +275,16 @@ impl ScriptLoader {
             .raw_set(name, table.clone())
             .map_err(|error| error.to_string())?;
         self.set_state(name, NamespaceState::Loading);
-        let result = self.run_chunk(lua, &path, &source, Some(&table));
-        if let Err(message) = result {
-            let _ = globals.raw_set(name, Value::Nil);
-            self.set_state(name, NamespaceState::Failed(message.clone()));
-            return Err(message);
-        }
+        let returned = match self.run_chunk(lua, &path, &source, Some(&table)) {
+            Ok(value) => value,
+            Err(message) => {
+                let _ = globals.raw_set(name, Value::Nil);
+                self.set_state(name, NamespaceState::Failed(message.clone()));
+                return Err(message);
+            }
+        };
         self.set_state(name, NamespaceState::Loaded);
+        self.remember_return(lua, name, returned);
         if let Err(message) = self.call_initializer(lua, &table, name) {
             self.record_error(message.clone());
             return Err(message);
@@ -170,24 +293,54 @@ impl ScriptLoader {
         Ok(table)
     }
 
-    /// Loads `<name>` (`gamedata/scripts/<name>.script`) directly into `_G` —
-    /// the X-Ray global namespace (`_g.script`, `script_engine.cpp:1144-1150`).
+    /// Remembers the value returned by the namespace chunk under `name`
+    /// (`__gwe_script_namespace_returns`): X-Ray namespace loading discards it,
+    /// but GW scripts used as modules (`require("scripts.gw_keybinding_data").keys`,
+    /// `require("scripts.gw_ui.kit")`) return their table, so `require` hands
+    /// out that value when the script returned one.
+    fn remember_return(&self, lua: &Lua, name: &str, value: Value) {
+        let Ok(Value::Table(returns)) = lua
+            .globals()
+            .raw_get::<Value>("__gwe_script_namespace_returns")
+        else {
+            return;
+        };
+        let _ = returns.raw_set(name, value);
+    }
+
+    /// Loads `<name>` (`gamedata/scripts/<name>.script`, or `<name>/main.lua`
+    /// when the layout manifest lists it) directly into `_G` — the X-Ray
+    /// global namespace (`_g.script`, `script_engine.cpp:1144-1150`).
     pub(crate) fn load_global(&self, lua: &Lua, name: &str) -> Result<(), String> {
         if !is_script_name(name) {
             return Err(format!(
                 "invalid script name '{name}' (expected a Lua identifier)"
             ));
         }
+        let kind = self.layout_kind(name);
+        if matches!(kind, Some(LayoutKind::Namespace)) {
+            return Err(format!(
+                "script '{name}' is classified as namespace in {MANIFEST_PATH}; load it with load_script_namespace"
+            ));
+        }
+        let templates = templates_for(kind);
         match self.state(name) {
             Some(NamespaceState::Loaded) => return Ok(()),
             Some(NamespaceState::Failed(message)) => return Err(message),
             Some(NamespaceState::Loading) => return Ok(()),
-            Some(NamespaceState::Missing) => return Err(not_found(name)),
+            Some(NamespaceState::Missing) => return Err(not_found(name, templates)),
             None => {}
         }
-        let Some((path, source)) = self.find_script(name) else {
+        let found = match self.resolve_script(name, templates) {
+            Ok(found) => found,
+            Err(message) => {
+                self.set_state(name, NamespaceState::Failed(message.clone()));
+                return Err(message);
+            }
+        };
+        let Some((path, source)) = found else {
             self.set_state(name, NamespaceState::Missing);
-            return Err(not_found(name));
+            return Err(not_found(name, templates));
         };
         self.set_state(name, NamespaceState::Loading);
         if let Err(message) = self.run_chunk(lua, &path, &source, None) {
@@ -215,6 +368,20 @@ impl ScriptLoader {
         if !is_script_name(name) || name.starts_with("__gwe") {
             return Ok(Value::Nil);
         }
+        // A `global`-classified name (`_g`) is not a namespace table: it runs
+        // straight into `_G`; its "namespace" is `_G` itself.
+        if matches!(self.layout_kind(name), Some(LayoutKind::Global)) {
+            return match self.load_global(lua, name) {
+                Ok(()) => Ok(Value::Table(lua.globals())),
+                Err(message) => {
+                    if matches!(self.state(name), Some(NamespaceState::Failed(_))) {
+                        self.record_error(format!("script '{name}' failed to load: {message}"));
+                        log::warn!(target: "gwe_script", "script '{name}' failed to load: {message}");
+                    }
+                    self.stub_global(lua, name)
+                }
+            };
+        }
         match self.state(name) {
             Some(NamespaceState::Loaded) | Some(NamespaceState::Loading) => {
                 return lua.globals().raw_get::<Value>(name);
@@ -231,6 +398,49 @@ impl ScriptLoader {
                     log::warn!(target: "gwe_script", "script '{name}' failed to load: {message}");
                 }
                 self.stub_global(lua, name)
+            }
+        }
+    }
+
+    /// Resolves a `require` module name for a layout-marked root script
+    /// (`None` leaves it to the VFS search path: ordinary GWE modules, nested
+    /// folder modules and unlisted names). Aliases (`scripts.<name>`, dotted
+    /// paths) resolve to the same canonical key as the loader cache.
+    fn require_marked(&self, lua: &Lua, raw: &str) -> Result<Option<Value>, String> {
+        let Some(key) = canonical_key(raw) else {
+            return Ok(None);
+        };
+        // Nested scripts (`gw_ui/kit`, `gw_faction_editor/actions`) are folder
+        // modules that return their table: xray-16 `gw_vfs_require_loader`
+        // runs them as plain chunks, and the VFS search path finds both
+        // `scripts/<group>/<name>/main.lua` and `scripts/<group>/<name>.script`.
+        if key.contains('/') {
+            return Ok(None);
+        }
+        let Some(kind) = self.layout().kind(&key) else {
+            return Ok(None);
+        };
+        match kind {
+            LayoutKind::Global => {
+                self.load_global(lua, &key)?;
+                Ok(Some(Value::Table(lua.globals())))
+            }
+            LayoutKind::Namespace => {
+                let table = self.load_namespace(lua, &key)?;
+                let returned = lua
+                    .globals()
+                    .raw_get::<Value>("__gwe_script_namespace_returns")
+                    .ok()
+                    .and_then(|returns| match returns {
+                        Value::Table(returns) => returns.raw_get::<Value>(key.as_str()).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(Value::Nil);
+                if returned.is_nil() {
+                    Ok(Some(Value::Table(table)))
+                } else {
+                    Ok(Some(returned))
+                }
             }
         }
     }
@@ -252,14 +462,30 @@ impl ScriptLoader {
         result
     }
 
-    fn find_script(&self, name: &str) -> Option<(String, String)> {
-        for template in NAMESPACE_TEMPLATES {
+    /// Finds the source of `name` over `templates`: `Ok(None)` — no candidate
+    /// exists (missing script); `Err` — a candidate exists but could not be
+    /// read (a diagnostic is recorded and the caller keeps the failure instead
+    /// of caching it as missing).
+    fn resolve_script(
+        &self,
+        name: &str,
+        templates: &[&str],
+    ) -> Result<Option<(String, String)>, String> {
+        for template in templates {
             let path = template.replace("{name}", name);
-            if let Ok(bytes) = self.inner.fs.read(&path) {
-                return Some((path, decode_source(&bytes)));
+            if !self.inner.fs.exists(&path) {
+                continue;
+            }
+            match self.inner.fs.read(&path) {
+                Ok(bytes) => return Ok(Some((path, decode_source(&bytes)))),
+                Err(message) => {
+                    let error = format!("failed to read script '{name}' at '{path}': {message}");
+                    self.diagnostic(error.clone());
+                    return Err(error);
+                }
             }
         }
-        None
+        Ok(None)
     }
 
     fn run_chunk(
@@ -268,7 +494,7 @@ impl ScriptLoader {
         path: &str,
         source: &str,
         env: Option<&Table>,
-    ) -> Result<(), String> {
+    ) -> Result<Value, String> {
         let globals = lua.globals();
         // The shim's `class "name"` places the class into the running namespace
         // table (X-Ray: luabind finds the `local this` of the file header).
@@ -282,7 +508,7 @@ impl ScriptLoader {
             Some(table) => chunk.set_environment(table.clone()),
             None => chunk,
         };
-        let result = chunk.exec().map_err(|error| format!("{error}"));
+        let result = chunk.eval::<Value>().map_err(|error| format!("{error}"));
         let _ = globals.raw_set("__gwe_ns_current", previous);
         if let Err(error) = switched {
             return Err(format!("failed to switch namespace: {error}"));
@@ -362,6 +588,9 @@ impl ScriptLoader {
 
     fn register_natives(&self, lua: &Lua) -> mlua::Result<()> {
         let globals = lua.globals();
+        // Values returned by namespace chunks (`require` hands them out when
+        // the script returned one, see `remember_return`).
+        globals.set("__gwe_script_namespace_returns", lua.create_table()?)?;
 
         let reader = self.clone();
         globals.set(
@@ -457,6 +686,27 @@ impl ScriptLoader {
             })?,
         )?;
 
+        let marked = self.clone();
+        globals.set(
+            "__gwe_script_require_namespace",
+            lua.create_function(move |lua, name: String| -> mlua::Result<Value> {
+                match marked.require_marked(lua, &name) {
+                    Ok(Some(value)) => Ok(value),
+                    Ok(None) => Ok(Value::Nil),
+                    Err(message) => Err(mlua::Error::runtime(message)),
+                }
+            })?,
+        )?;
+
+        let reset = self.clone();
+        globals.set(
+            "__gwe_script_invalidate",
+            lua.create_function(move |_, ()| {
+                reset.invalidate();
+                Ok(true)
+            })?,
+        )?;
+
         let errors = self.clone();
         globals.set(
             "__gwe_script_errors",
@@ -479,10 +729,102 @@ impl ScriptLoader {
     }
 }
 
-fn not_found(name: &str) -> String {
-    format!("script '{name}' not found in the game file system (scripts/{name}.script)")
+fn not_found(name: &str, templates: &[&str]) -> String {
+    let tried: Vec<String> = templates.iter().map(|template| template.replace("{name}", name)).collect();
+    format!(
+        "script '{name}' not found in the game file system (tried {})",
+        tried.join(", ")
+    )
 }
 
+/// Templates tried for a script name: the migrated layout first when the
+/// layout manifest classifies it, flat files only otherwise.
+fn templates_for(kind: Option<LayoutKind>) -> &'static [&'static str] {
+    match kind {
+        Some(_) => &MARKED_TEMPLATES,
+        None => &NAMESPACE_TEMPLATES,
+    }
+}
+
+/// Canonical loader key of a script alias: `utils`, `scripts.utils`,
+/// `gw_ui.kit`, `scripts/gw_ui/kit` and `gw_ui/kit` map to `utils` /
+/// `gw_ui/kit`, so classification and the namespace cache key on one name.
+/// `None` for anything that is not a valid script path.
+fn canonical_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("scripts.")
+        .or_else(|| trimmed.strip_prefix("scripts/"))
+        .unwrap_or(trimmed);
+    let normalized = stripped.replace('.', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts.iter().all(|part| is_script_name(part)) {
+        Some(parts.join("/"))
+    } else {
+        None
+    }
+}
+
+/// Parses `scripts/gwe_layout.txt`: `global <name>` / `namespace <name>` per
+/// line, `#` starts a comment. Malformed lines are reported into `problems`
+/// (`<path>:<line>: <reason>`) and skipped; the first entry for a name wins.
+fn parse_layout_manifest(text: &str, problems: &mut Vec<String>) -> HashMap<String, LayoutKind> {
+    let mut kinds: HashMap<String, LayoutKind> = HashMap::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let kind_text = fields.next().unwrap_or("");
+        let Some(name_text) = fields.next() else {
+            problems.push(format!(
+                "{MANIFEST_PATH}:{line_number}: missing script name after '{kind_text}'"
+            ));
+            continue;
+        };
+        let kind = match kind_text {
+            "global" => LayoutKind::Global,
+            "namespace" => LayoutKind::Namespace,
+            other => {
+                problems.push(format!(
+                    "{MANIFEST_PATH}:{line_number}: unknown kind '{other}' (expected 'global' or 'namespace')"
+                ));
+                continue;
+            }
+        };
+        if fields.next().is_some() {
+            problems.push(format!(
+                "{MANIFEST_PATH}:{line_number}: unexpected extra columns after '{kind_text} {name_text}'"
+            ));
+            continue;
+        }
+        let Some(key) = canonical_key(name_text) else {
+            problems.push(format!(
+                "{MANIFEST_PATH}:{line_number}: invalid script name '{name_text}'"
+            ));
+            continue;
+        };
+        if kind == LayoutKind::Global && key.contains('/') {
+            problems.push(format!(
+                "{MANIFEST_PATH}:{line_number}: global '{name_text}' must be a plain Lua identifier"
+            ));
+            continue;
+        }
+        if kinds.contains_key(&key) {
+            problems.push(format!(
+                "{MANIFEST_PATH}:{line_number}: duplicate entry for '{key}' (the first one is kept)"
+            ));
+            continue;
+        }
+        kinds.insert(key, kind);
+    }
+    kinds
+}
 /// A script/namespace name: a plain Lua identifier (`_g`, `utils`, `db`).
 fn is_script_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -526,3 +868,48 @@ mod tests {
         assert_eq!(decode_source(b"return 1"), "return 1");
     }
 }
+
+    #[test]
+    fn aliases_resolve_to_one_canonical_key() {
+        assert_eq!(canonical_key("utils").as_deref(), Some("utils"));
+        assert_eq!(canonical_key("scripts.utils").as_deref(), Some("utils"));
+        assert_eq!(canonical_key("scripts/utils").as_deref(), Some("utils"));
+        assert_eq!(canonical_key("gw_ui.kit").as_deref(), Some("gw_ui/kit"));
+        assert_eq!(canonical_key("scripts.gw_ui.kit").as_deref(), Some("gw_ui/kit"));
+        assert_eq!(canonical_key("gw_ui/kit").as_deref(), Some("gw_ui/kit"));
+        assert_eq!(canonical_key("_g").as_deref(), Some("_g"));
+        assert_eq!(canonical_key(""), None);
+        assert_eq!(canonical_key("../evil"), None);
+        assert_eq!(canonical_key("gw_ui//kit"), None);
+        assert_eq!(canonical_key("2bad"), None);
+    }
+
+    #[test]
+    fn layout_manifest_parses_kinds_comments_and_reports_problems() {
+        let mut problems = Vec::new();
+        let kinds = parse_layout_manifest(
+            "# migrated GW layout\n\
+             global _g\n\
+             namespace utils   # trailing comment\n\
+             namespace gw_ui/kit\n\
+             namespace scripts.db\n\
+             module legacy\n\
+             namespace\n\
+             namespace bad..name\n\
+             global gw_ui/kit\n\
+             namespace utils\n",
+            &mut problems,
+        );
+        assert_eq!(kinds.get("_g"), Some(&LayoutKind::Global));
+        assert_eq!(kinds.get("utils"), Some(&LayoutKind::Namespace));
+        assert_eq!(kinds.get("gw_ui/kit"), Some(&LayoutKind::Namespace));
+        assert_eq!(kinds.get("db"), Some(&LayoutKind::Namespace));
+        assert_eq!(kinds.len(), 4);
+        assert_eq!(problems.len(), 5, "problems: {problems:?}");
+        assert!(problems.iter().any(|p| p.contains("line 6") || p.contains(":6:")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("unknown kind 'module'")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("missing script name")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("invalid script name")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("plain Lua identifier")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("duplicate entry for 'utils'")), "{problems:?}");
+    }

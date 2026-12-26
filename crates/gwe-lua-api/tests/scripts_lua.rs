@@ -582,3 +582,208 @@ fn callback_reregister_throttle_unsubscribe_and_owner_unload() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Migrated GlobalWar tree on D: every GW script lives in `<name>/main.lua`
+/// with a layout manifest (`scripts/gwe_layout.txt`).
+const REAL_D_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+#[test]
+fn layout_manifest_loads_the_migrated_scripts_on_the_lua_api() {
+    let root = temp_root("layout");
+    write_script(
+        &root,
+        "scripts/gwe_layout.txt",
+        "# migrated fixture\nglobal _g\nnamespace utils\nnamespace stored\n",
+    );
+    write_script(
+        &root,
+        "scripts/_g/main.lua",
+        "GAME_VERSION = 'GLOBAL WAR fixture'\n\
+         function printf(fmt, ...) return string.format(fmt, ...) end",
+    );
+    write_script(
+        &root,
+        "scripts/utils/main.lua",
+        "value = 5\n\
+         function utils_initialize() _G.inits = (_G.inits or 0) + 1 end\n\
+         function double(n) return n * 2 end",
+    );
+    write_script(
+        &root,
+        "scripts/stored/main.lua",
+        "return { keys = { a = 1 } }",
+    );
+    write_script(&root, "scripts/gwe_mod/main.lua", "return { tag = 'module' }");
+    write_script(&root, "scripts/gw_ui/kit/main.lua", "return { tag = 'kit' }");
+    write_script(&root, "scripts/late/main.lua", "value = 42");
+
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new()
+            .with_xray_compat(XrayCompat::enabled().with_preload(["utils"]).with_actor_id(0)),
+    )
+    .expect("open LuaApi with the layout manifest");
+
+    // `global _g` runs into `_G`; `namespace utils` becomes its namespace table.
+    assert_eq!(eval_str(&api, "return GAME_VERSION"), "GLOBAL WAR fixture");
+    assert!(api.script_namespace_loaded("utils").unwrap());
+    assert_eq!(eval_str(&api, "return tostring(utils.value)"), "5");
+    assert_eq!(eval_str(&api, "return tostring(utils.double(4))"), "8");
+    assert_eq!(eval_str(&api, "return tostring(inits)"), "1");
+    // `require` of a marked name is that namespace; a marked script that
+    // returns a table keeps it as the `require` result (GW data modules).
+    assert_eq!(
+        eval_str(
+            &api,
+            "return tostring(require('utils') == utils and require('scripts.utils') == utils)"
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval_str(&api, "return tostring(require('scripts.stored').keys.a)"),
+        "1"
+    );
+    // Nested folder modules and unlisted GWE modules keep the module path.
+    assert_eq!(eval_str(&api, "return require('gw_ui.kit').tag"), "kit");
+    assert_eq!(eval_str(&api, "return require('scripts.gwe_mod').tag"), "module");
+    assert_eq!(eval_str(&api, "return tostring(gwe_mod == nil)"), "true");
+    assert!(!api.script_namespace_loaded("gwe_mod").unwrap());
+    let error = api.load_script_namespace("_g").unwrap_err();
+    assert!(error.to_string().contains("classified as global"), "{error}");
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "loader errors: {errors:?}");
+
+    // `scripts/late/main.lua` is not in the manifest yet: the lazy global read
+    // stays nil, and adding the manifest line alone changes nothing until the
+    // loader cache is invalidated after the VFS layers changed.
+    assert_eq!(eval_str(&api, "return tostring(late == nil)"), "true");
+    write_script(
+        &root,
+        "scripts/gwe_layout.txt",
+        "# migrated fixture\nglobal _g\nnamespace utils\nnamespace stored\nnamespace late\n",
+    );
+    assert_eq!(eval_str(&api, "return tostring(late == nil)"), "true");
+    api.invalidate_script_cache().expect("invalidate script cache");
+    assert_eq!(eval_str(&api, "return tostring(late.value)"), "42");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_d_migrated_scripts_load_with_the_layout_manifest() {
+    let root = PathBuf::from(REAL_D_ROOT);
+    let manifest = root.join("gamedata").join("scripts").join("gwe_layout.txt");
+    if !manifest.is_file() {
+        eprintln!(
+            "skip: migrated GlobalWar root with gamedata/scripts/gwe_layout.txt not found at {REAL_D_ROOT}"
+        );
+        return;
+    }
+    let text = std::fs::read_to_string(&manifest).expect("read the D layout manifest");
+    let entries: Vec<&str> = text
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(entries.len(), 569, "the D manifest must list 569 GW scripts");
+    assert!(entries.contains(&"global _g"), "`_g` must be classified global");
+    assert!(
+        entries.contains(&"namespace utils") && entries.contains(&"namespace db"),
+        "utils/db must be classified namespaces"
+    );
+    assert!(!entries.iter().any(|line| line.ends_with(" gwe_demo")));
+    assert!(!entries.iter().any(|line| line.ends_with(" hud_demo")));
+
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new()
+            .with_level_name("l01_escape")
+            .with_xray_compat(
+                XrayCompat::enabled()
+                    .with_preload(["utils", "db"])
+                    .with_actor_id(0),
+            ),
+    )
+    .expect("open LuaApi on the migrated D root");
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "loader errors while opening: {errors:?}");
+    assert!(api.script_namespace_loaded("utils").unwrap());
+    assert!(api.script_namespace_loaded("db").unwrap());
+
+    // Real `_g/main.lua`, `utils/main.lua`, `db/main.lua` (not the shim stubs).
+    assert_eq!(eval_str(&api, "return type(GAME_VERSION)"), "string");
+    assert_eq!(
+        eval_str(&api, "return tostring(string.find(GAME_VERSION, 'GLOBAL WAR') ~= nil)"),
+        "true"
+    );
+    assert_eq!(eval_str(&api, "return type(utils.protect_addon_fn)"), "function");
+    assert_eq!(eval_str(&api, "return type(db.add_obj)"), "function");
+    assert_eq!(eval_str(&api, "return type(_G.db.storage)"), "table");
+    assert_eq!(eval_str(&api, "return strformat('%s=%d', 'a', 3)"), "a=3");
+
+    // A marked namespace loaded lazily from `scripts/<name>/main.lua`.
+    assert_eq!(
+        eval_str(&api, "return type(npc_storage_bridge.install)"),
+        "function"
+    );
+    assert_eq!(
+        eval_str(&api, "return type(npc_storage_bridge.backing_of)"),
+        "function"
+    );
+    // `require` of marked GW data scripts returns the table they return.
+    assert_eq!(
+        eval_str(&api, "return tostring(require('scripts.gw_keybinding_data').keys ~= nil)"),
+        "true"
+    );
+    assert_eq!(
+        eval_str(
+            &api,
+            "return tostring(require('scripts.gw_options_engine_rows')['tab_gameplay:check_crosshair'] ~= nil)"
+        ),
+        "true"
+    );
+    // The unlisted demo GWE modules stay modules, never lazy namespaces.
+
+    // Report how many of the 569 migrated scripts actually executed in this
+    // smoke: the root namespaces published as globals plus the global script.
+    let root_names: Vec<&str> = entries
+        .iter()
+        .filter_map(|line| line.strip_prefix("namespace "))
+        .filter(|name| !name.contains('/'))
+        .collect();
+    let list = root_names
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let loaded = eval_str(
+        &api,
+        &format!(
+            "local out = {{}}\nfor _, name in ipairs({{{list}}}) do\n\
+             if type(rawget(_G, name)) == 'table' then out[#out + 1] = name end\nend\n\
+             return table.concat(out, ', ')"
+        ),
+    );
+    let executed = 1 + loaded.split(", ").filter(|name| !name.is_empty()).count();
+    eprintln!(
+        "real D smoke: manifest entries {}, files executed {} (loaded: _g, {loaded})",
+        entries.len(),
+        executed
+    );
+    for expected in [
+        "utils",
+        "db",
+        "actor_proxy",
+        "npc_storage_bridge",
+        "gw_keybinding_data",
+        "gw_options_engine_rows",
+    ] {
+        assert!(
+            loaded.split(", ").any(|name| name == expected),
+            "expected `{expected}` to run in the D smoke, loaded: {loaded}"
+        );
+    }
+    assert!(!api.script_namespace_loaded("gwe_demo").unwrap());
+    assert_eq!(eval_str(&api, "return tostring(gwe_demo == nil)"), "true");
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
+}

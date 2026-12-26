@@ -14,17 +14,81 @@
 
 | Путь в `gamedata/` | Что это | Как грузится |
 |---|---|---|
-| `scripts/<name>/main.lua` | GWE-модуль (каноническая раскладка): возвращает таблицу экспорта, живёт в своей среде (`__index = _G`), получает `on_load` / `on_unload` | `LuaApi::load_module_vfs("name", "scripts/<name>/main.lua")`, `reload_module_vfs`, `unload_module`; также `require("<name>")` |
-| `scripts/<group>/<name>/main.lua` | вложенный GWE-модуль | `require("<group>.<name>")` (точка = разделитель каталогов) |
-| `scripts/<name>.script` | X-Ray namespace: плоское пространство имён GW (569 файлов) | лениво по первому обращению к глобальной `<name>` (как `script_engine.cpp:1205-1233`), либо `LuaApi::load_script_namespace("name")` |
+| `scripts/<name>/main.lua` | GWE-модуль (каноническая раскладка): возвращает таблицу экспорта, живёт в своей среде (`__index = _G`), получает `on_load` / `on_unload`. **X-Ray namespace только если имя есть в манифесте раскладки** (§1.1) | `LuaApi::load_module_vfs("name", "scripts/<name>/main.lua")`, `reload_module_vfs`, `unload_module`; также `require("<name>")`; для имени из манифеста — ленивое чтение глобальной `<name>`, `LuaApi::load_script_namespace` |
+| `scripts/<group>/<name>/main.lua` | вложенный GWE-модуль; так же лежат папки-библиотеки GW (`gw_ui/kit`, `gw_faction_editor/*`), которые возвращают таблицу | `require("<group>.<name>")` (точка = разделитель каталогов) — как в xray-16 `gw_vfs_require_loader`, без namespace-обёртки |
+| `scripts/<name>.script` | X-Ray namespace: плоское пространство имён GW (569 файлов эталона) | лениво по первому обращению к глобальной `<name>` (как `script_engine.cpp:1205-1233`), либо `LuaApi::load_script_namespace("name")` |
 | `scripts/<name>.lua` | то же самое в `.lua` | так же |
 | `scripts/<group>/<name>.script` / `.lua` | X-Ray namespace во вложенной папке (`gw_ui/kit.script`, `gw_faction_editor/*`) | `require("scripts.gw_ui.kit")` или `require("gw_ui.kit")` — как в xray-16 (`script_engine.cpp:68-147`) |
 | `scripts/_g.script` | глобальное пространство имён X-Ray (грузится **в `_G`**, без таблицы-namespace) | `XrayCompat { global_script: Some("_g") }` при `LuaApi::open` (`LuaApi::load_global_script("_g")` вручную) |
+| `scripts/gwe_layout.txt` | манифест раскладки (необязательный): `global <name>` / `namespace <name>`, `#` — комментарий | читается через `ScriptFs` при первой классификации; сброс кэша — `LuaApi::invalidate_script_cache()` / `LuaHost::invalidate_script_cache()`; подробности — §1.1 |
 
-`scripts/<name>/main.lua` **не** считается X-Ray namespace: ленивое чтение
-глобальной `<name>` его не подхватывает (иначе снятый с загрузки GWE-модуль
-«воскресал» бы при первом чтении глобальной). Такие модули грузятся только
+`scripts/<name>/main.lua` **без записи в манифесте** не считается X-Ray namespace:
+ленивое чтение глобальной `<name>` его не подхватывает (иначе снятый с загрузки
+GWE-модуль «воскресал» бы при первом чтении глобальной), и fallback «любой
+`main.lua` — namespace» намеренно отсутствует. Такие модули грузятся только
 явно — `require` или `load_module_vfs`.
+
+### 1.1. Манифест раскладки `scripts/gwe_layout.txt` (мигрированное дерево GW, план 54 X1)
+
+Эталон GW хранит 569 скриптов плоско (`scripts/<name>.script`, из них 35 во
+вложенных папках), а перенесённое дерево на `D:\Games\GlobalWarRust` — как
+`scripts/<name>/main.lua` (побайтно те же файлы) плюс демо-модули GWE
+(`gwe_demo`, `hud_demo`, ...). Чтобы не путать `<name>/main.lua`-модуль с
+X-Ray-скриптом, в корне скриптов лежит **явный индекс вида записи**:
+
+```
+# scripts/gwe_layout.txt (UTF-8, '#' — комментарий до конца строки)
+global _g                  # глобальный namespace X-Ray (грузится в _G)
+namespace utils            # namespace: таблица __index=_G, глобал utils
+namespace gw_ui/kit        # вложенный скрипт (папка-библиотека, грузится require)
+```
+
+* **Без манифеста** — прежнее поведение: плоские `scripts/<name>.script` /
+  `.lua` автоматически считаются namespace/global, `scripts/<name>/main.lua`
+  — GWE-модуль.
+* **С манифестом** имя из строки `global`/`namespace` получает путь
+  `scripts/<name>/main.lua` (затем плоские `scripts/<name>.script`/`.lua` как
+  запасной вариант для недоперенесённого дерева). Остальные имена — как без
+  манифеста; демо-модули GWE в манифест не входят.
+* **Семантика** имени из манифеста — как у X-Ray-скрипта: `namespace` — новая
+  таблица с `__index = _G`, публикуется глобалом до выполнения тела, затем
+  `<name>_initialize` и хук шима `__gwe_xray_on_namespace`; `global` — тело
+  выполняется прямо в `_G` без таблицы-namespace. Явные вызовы проверяют вид:
+  `load_script_namespace` на `global`-имени (`_g`) и `load_global_script` на
+  `namespace`-имени возвращают ошибку с текстом «classified as global/namespace
+  in scripts/gwe_layout.txt».
+* **`require`**: для корневого имени из манифеста (`utils`, `data`) возвращается
+  таблица-namespace, а если скрипт что-то вернул (`return { ... }`) — это
+  значение (так грузятся data-модули GW: `require("scripts.gw_keybinding_data").keys`,
+  `require("scripts.gw_options_engine_rows")`; namespace-таблица при этом тоже
+  создаётся, публикуется и инициализируется). `require("_g")` отвечает `_G`.
+  Псевдонимы (`scripts.utils`, `scripts/gw_ui/kit`, `gw_ui/kit`, `gw_ui.kit`)
+  сводятся к одному каноническому ключу до классификации и кэширования.
+  Вложенные имена с `/` (`gw_ui/kit`, `gw_faction_editor/actions`) — обычные
+  модули-папки (их находит `package.path`, как `gw_vfs_require_loader` в
+  xray-16), не namespace; обычные GWE-модули без записи в манифесте не
+  меняются.
+* **Диагностика**: отсутствие манифеста — норма (не ошибка). Нечитаемый
+  существующий манифест, строка без имени, неизвестный вид (не `global` /
+  `namespace`), недопустимое имя, `global` с `/` и дубликат (остаётся первая
+  запись) пишутся в лог (`gwe_script`) и в `LuaApi::script_errors()` / `_g`
+  `__gwe_script_errors()`; валидные строки при этом работают. Ошибка чтения
+  найденного файла скрипта тоже отличается от «файла нет»: она попадает в
+  диагностику и в состояние отказа, а не в негативный кэш.
+* **Кэш и инвалидация**: состояния namespace (загружен / нет файла / ошибка) и
+  разобранный манифест кэшируются на жизнь VM. После смены слоёв VFS
+  (добавили/убрали скрипты или манифест) вызывайте
+  `LuaApi::invalidate_script_cache()` (`LuaHost::invalidate_script_cache()`,
+  из Lua — `__gwe_script_invalidate()`): кэш и негативный кэш сбрасываются, и
+  следующее обращение перечитывает ФС; уже опубликованные глобалы остаются до
+  следующей загрузки.
+* **Генерация**: манифест создаёт инструмент миграции, который раскладывает
+  `scripts/<name>.script` → `scripts/<name>/main.lua` (по строке на каждый
+  перенесённый скрипт: `_g` — `global`, остальные — `namespace`; имя — путь
+  относительно `gamedata/scripts` без `.script`; вложенные — через `/`). Для
+  `D:\Games\GlobalWarRust\gamedata\scripts\gwe_layout.txt` он сгенерирован из
+  эталона `GlobalWar/gamedata/scripts`: 569 записей (`global _g` + 568
+  `namespace`), демо-модули (`gwe_demo`, `hud_demo`, ...) не перечислены.
 
 ## 2. Загрузчик X-Ray namespace
 
@@ -36,10 +100,13 @@
   `__gwe_script_log_write`);
 * **ленивый индекс `_G`**: метатаблица глобальной таблицы получает `__index`,
   который на чтение отсутствующего глобального имени `<name>` (обычный Lua
-  идентификатор, не начинающийся с `__gwe`) ищет `scripts/<name>.script`, затем
-  `scripts/<name>.lua`. Найденный файл компилируется с именем чанка
-  `@scripts/<name>.script` (в ошибках — путь и строка файла) и выполняется в
-  новой таблице-namespace;
+  идентификатор, не начинающийся с `__gwe`) ищет скрипт по манифесту раскладки
+  (§1.1): для имени из `scripts/gwe_layout.txt` — `scripts/<name>/main.lua`
+  (затем плоские файлы как запасной вариант), для остальных — только плоские
+  `scripts/<name>.script`, затем `scripts/<name>.lua`. Найденный файл
+  компилируется с именем чанка `@<путь>` (в ошибках — путь и строка файла) и
+  выполняется в новой таблице-namespace; `global`-имя (`_g`) выполняется прямо
+  в `_G` без таблицы-namespace;
 * **таблица-namespace** создаётся с `__index = _G` (аналог `file_header`
   xray-16, `script_engine.cpp:150-168`) и **до** выполнения тела пишется в
   `_G[<name>]` — поэтому `db.OnlineStalkers` внутри `db.script` разрешается через
@@ -49,14 +116,23 @@
 * затем вызывается хук шима `__gwe_xray_on_namespace(name, table)` (если шим
   установлен) — через него `db.actor` получает прокси актора;
 * **кэш**: состояния namespace — «загружается» / «загружен» / «нет файла» /
-  «ошибка». Повторное чтение загруженного namespace ничего не делает; отсутствующее
-  имя запоминается как отсутствующее (одна проверка ФС на имя за жизнь VM);
+  «ошибка» — и разобранный манифест живут на жизнь VM. Повторное чтение
+  загруженного namespace ничего не делает; отсутствующее имя запоминается как
+  отсутствующее (одна проверка ФС на имя); ошибка чтения существующего файла
+  отличается от отсутствия и тоже запоминается как отказ. После смены слоёв VFS
+  кэш сбрасывает `LuaApi::invalidate_script_cache()` / `LuaHost::invalidate_script_cache()`
+  (`__gwe_script_invalidate()` из Lua) — иначе ни новый файл, ни новая строка
+  манифеста не подхватятся;
 * **ошибки**: ленивая загрузка никогда не роняет вызывающий код — как X-Ray
   `auto_load` (`script_engine.cpp:985-997`), она возвращает `nil`, пишет
   `log::warn!` и складывает текст ошибки (со стеком Lua) в
-  `LuaApi::script_errors()`. Явные вызовы (`LuaApi::load_script_namespace`,
-  `load_global_script`, `require`) возвращают ошибку вызывающему Rust-коду:
-  `ScriptError::Runtime { message, traceback }` с Lua traceback.
+  `LuaApi::script_errors()`. Туда же попадают диагностика манифеста (строка без
+  имени, неизвестный вид, недопустимое имя, дубликат, нечитаемый существующий
+  манифест) и ошибки чтения файлов скриптов. Явные вызовы
+  (`LuaApi::load_script_namespace`, `load_global_script`, `require`) возвращают
+  ошибку вызывающему Rust-коду: `ScriptError::Runtime { message, traceback }` с
+  Lua traceback; `load_script_namespace` на `global`-имени и `load_global_script`
+  на `namespace`-имени — ошибка про вид записи в манифесте.
 
 Для `Trusted` в `_G` ставится тот же индекс; для `Strict` загрузчик не
 устанавливается вообще (см. §5).
@@ -77,6 +153,14 @@
 * `package.loaded` — кэш значений модулей; модуль без `return` кэшируется как
   `true`;
 * `package.preload[name] = function(name) ... end` — проверяется до файлов;
+* **имена из манифеста раскладки** (§1.1, `scripts/gwe_layout.txt`) грузятся с
+  семантикой X-Ray до поиска по `package.path`: корневое `namespace`-имя
+  (`require("utils")`, `require("scripts.utils")` — псевдонимы сводятся к одному
+  ключу) возвращает свою таблицу-namespace, а если скрипт вернул значение
+  (`return { ... }`, data-модули GW) — это значение; `global`-имя (`_g`) — `_G`.
+  Вложенные имена с `/` (`gw_ui/kit`, `scripts.gw_ui.kit`) и модули без записи в
+  манифесте идут обычным путём `package.path` (папки-библиотеки возвращают свою
+  таблицу, как `gw_vfs_require_loader` в xray-16);
 * **циклическая загрузка** — понятная ошибка
   `require: circular dependency while loading module '<name>'` (после ошибки
   загрузчик не «залипает»: следующая загрузка работает);
@@ -572,6 +656,7 @@ impl LuaHost {
     pub fn load_script_global(&self, name: &str) -> ScriptResult<()>;
     pub fn require_script(&self, name: &str) -> ScriptResult<()>;
     pub fn script_errors(&self) -> ScriptResult<Vec<String>>;
+    pub fn invalidate_script_cache(&self) -> ScriptResult<()>;  // сброс кэша namespace/негативного/манифеста
 }
 ```
 
@@ -604,6 +689,7 @@ impl LuaApi {
     pub fn require_script(&self, name: &str) -> Result<(), LuaApiError>;
     pub fn script_errors(&self) -> Result<Vec<String>, LuaApiError>;
     pub fn script_namespace_loaded(&self, name: &str) -> Result<bool, LuaApiError>;
+    pub fn invalidate_script_cache(&self) -> Result<(), LuaApiError>;  // после смены слоёв VFS/манифеста
     pub fn set_level_name(&self, name: impl Into<String>);
     pub fn level_name(&self) -> String;
     pub fn script_store(&self) -> Option<&ScriptStoreRef>;
@@ -673,22 +759,40 @@ cargo test --offline -p gwe-script-lua -p gwe-lua-api
 cargo test --offline -p gwe-sim
 ```
 
-* `crates/gwe-script-lua/tests/loader.rs` (11 тестов): `require` для всех
+* `crates/gwe-script-lua/tests/loader.rs` (18 тестов): `require` для всех
   раскладок (включая `scripts.gw_ui.kit`), кэш `package.loaded`, `preload`,
   `package.path`, цикл, попытка побега, ленивые `.script`-глобалы + `<name>_initialize`
   (ровно один раз), ошибки ленивой и явной загрузки, `_g` в глобалы,
   `dofile`/`loadfile`/`load`/`loadstring`, `io` (чтение/запись/строки/seek/типы/
-  лимиты), песочницы `Trusted`/`Standard`/`Strict` и VM без ФС.
-* `crates/gwe-lua-api/tests/scripts_lua.rs` (6 тестов): `require` через
+  лимиты), песочницы `Trusted`/`Standard`/`Strict` и VM без ФС; **манифест
+  раскладки (§1.1)**: паритет двух временных деревьев (плоское и
+  `<name>/main.lua` + манифест — одинаковые `_g`, `utils`, `db`, вложенная
+  `gw_ui.kit`, `<name>_initialize`, вызовы между скриптами и счётчики
+  исполнений), `main.lua` без записи в манифесте остаётся GWE-модулем (ленивое
+  чтение глобала — `nil`, `require` — таблица экспорта), снятый модуль не
+  воскресает после чтения глобала, `global`/`namespace` и их `require`/ошибки
+  неверного вида, диагностика и ошибка чтения манифеста, сброс кэша
+  (`invalidate_script_cache`) после добавления скрипта/строки манифеста.
+* `crates/gwe-lua-api/tests/scripts_lua.rs` (8 тестов): `require` через
   `LuaApi`, ленивые namespace и `script_errors`, запись `io` только в
   `appdata` (и отключённая запись), `gwe.level.name()`, шим на фикстурах
   (`printf`, `time_global`, `vector`, `GetString`, `utils.*`, `db.actor:id()`,
-  `level.name()`, колбэки, `class "name"`), и **smoke на реальных скриптах GW**
-  (`_g.script`, `utils.script`, `db.script` из `C:\Games\stalker\GW\GlobalWar`;
-  если корня нет — тест пропускается): загрузка без ошибок, `GAME_VERSION`,
+  `level.name()`, колбэки, `class \"name\"`), манифест раскладки на `LuaApi`
+  (`_g`/`utils`, `require` из манифеста и возврат таблицы data-скрипта,
+  `invalidate_script_cache`), и **smoke на реальных скриптах GW**:
+  эталон `C:\Games\stalker\GW\GlobalWar` (`_g.script`, `utils.script`,
+  `db.script`; если корня нет — тест печатает `skip: ...` и возвращается, в
+  отчёте считается пропущенным): загрузка без ошибок, `GAME_VERSION`,
   `utils.protect_addon_fn`, `db.add_obj` (доказывает, что загружены настоящие
   файлы), `printf`/`strformat`/`time_global`/`vector`/`db.actor:id()`/
-  `RegisterScriptCallback` + `SendScriptCallback`/`level.name()`.
+  `RegisterScriptCallback` + `SendScriptCallback`/`level.name()`; и
+  мигрированное дерево `D:\Games\GlobalWarRust` с `scripts/gwe_layout.txt`
+  (569 записей, `global _g` + 568 `namespace`, демо-модули не в манифесте; если
+  манифеста нет — `skip: ...` и ранний возврат): `_g`/`utils`/`db` из настоящих
+  `<name>/main.lua`, ленивая загрузка `npc_storage_bridge` из `main.lua`,
+  `require(\"scripts.gw_keybinding_data\")`/`require(\"scripts.gw_options_engine_rows\")`
+  возвращают таблицы, `gwe_demo` остаётся модулем; тест печатает число реально
+  исполненных файлов (`--nocapture`).
 * `crates/gwe-lua-api/tests/db_lua.rs` (6 тестов) и `crates/gwe-sim/tests/script_store.rs` (2):
   `db`-фасад, зеркало, `db.actor`, `_gw_internal.npc_storage`, снимок/восстановление хранилища — §6.1.
 

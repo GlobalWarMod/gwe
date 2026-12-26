@@ -26,6 +26,7 @@ package.loaders = {}
 package.searchers = package.loaders
 
 local optional = __gwe_optional_module
+local require_marked = __gwe_script_require_namespace
 local loading = {}
 
 local function substitute(template, name)
@@ -86,6 +87,15 @@ local function require_module(name)
       end
       if result ~= nil then
         return result, false
+      end
+    end
+    -- A root script the layout manifest classifies (migrated GW layout,
+    -- `scripts/gwe_layout.txt`): loaded with X-Ray namespace/global semantics.
+    -- `nil` here means "not classified" — the ordinary module search below.
+    if require_marked ~= nil then
+      local marked = require_marked(name)
+      if marked ~= nil then
+        return marked, false
       end
     end
     local chunk, where = load_module_chunk(name)
@@ -152,9 +162,18 @@ pub(crate) const PACKAGE_TRUSTED_PRELUDE: &str = r##"
 -- Trusted sandbox: keep the stdlib package/require/io, add the VFS searcher.
 if type(package) == "table" and type(package.loaders) == "table" then
   local fs_read = __gwe_script_fs_read
+  local require_marked = __gwe_script_require_namespace
   local function vfs_searcher(name)
     if type(name) ~= "string" or string.find(name, "[/\\:]") then
       return "\n\tno game file for module '" .. tostring(name) .. "'"
+    end
+    -- A root script classified by the layout manifest (`scripts/gwe_layout.txt`)
+    -- loads with X-Ray namespace/global semantics; the searcher returns its loader.
+    if require_marked ~= nil then
+      local marked = require_marked(name)
+      if marked ~= nil then
+        return function() return marked end
+      end
     end
     local relative = string.gsub(name, "%.", "/")
     local candidates = {
