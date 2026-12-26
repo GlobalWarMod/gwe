@@ -78,6 +78,11 @@ pub const XRAY_JUMP_SPEED: f32 = 6.0;
 /// Jump input buffer / coyote window (s): a jump pressed shortly before landing
 /// fires on the first grounded tick instead of being swallowed.
 pub const JUMP_BUFFER_SECS: f32 = 0.15;
+/// Post-edge jump grace (s): after the capsule walks off a support without
+/// jumping, a jump press is still accepted for this long (coyote time). A
+/// separate timer on the controller — it never affects the grounded flag,
+/// the acceleration or the network state (plan 55/C2).
+pub const EDGE_GRACE_SECS: f32 = 0.10;
 /// Default vertical speed cap of the step assist (m/s): climbing and stepping
 /// down keep the capsule's vertical motion within this rate (`3.4 / 60` =
 /// 0.057 m per 60 Hz tick), so the eye rises/descends smoothly instead of
@@ -441,9 +446,30 @@ pub fn accelerate_air(vel: Vec3, wish: Vec3, air_accel: f32, dt: f32) -> Vec3 {
 /// `yaw`: forward/back along [`forward_xz`], strafe along [`right_xz`].
 /// Diagonal input is normalized to the configured speed.
 pub fn wish_velocity(yaw: f32, input: &PlayerInput, cfg: &PlayerConfig) -> Vec3 {
+    wish_velocity_scaled(yaw, input, cfg, 1.0)
+}
+
+/// Like [`wish_velocity`] with an environment speed factor `speed_scale`
+/// (foliage [`FOLIAGE_SPEED_SCALE`] and/or the water wade factor, which
+/// multiply when the capsule is in both).
+///
+/// The raw input direction is normalized to at most unit length *before* the
+/// factor is applied to the desired speed (plan 55/C4): a diagonal must keep
+/// the medium slowdown (`0.72 * sqrt(2) > 1` used to clamp to full speed).
+/// Analog partial input (`|dir| < 1`) and the direction are kept as they are.
+pub fn wish_velocity_scaled(
+    yaw: f32,
+    input: &PlayerInput,
+    cfg: &PlayerConfig,
+    speed_scale: f32,
+) -> Vec3 {
     let f = input.forward.clamp(-1.0, 1.0);
     let s = input.strafe.clamp(-1.0, 1.0);
-    let dir = forward_xz(yaw) * f + right_xz(yaw) * s;
+    let mut dir = forward_xz(yaw) * f + right_xz(yaw) * s;
+    let len_sq = dir.length_squared();
+    if len_sq > 1.0 {
+        dir = dir * (1.0 / len_sq.sqrt());
+    }
     let speed = if input.sprint {
         cfg.sprint_speed
     } else if input.run {
@@ -451,13 +477,14 @@ pub fn wish_velocity(yaw: f32, input: &PlayerInput, cfg: &PlayerConfig) -> Vec3 
     } else {
         cfg.walk_speed
     };
-    let len_sq = dir.length_squared();
-    if len_sq > 1.0 {
-        dir * (speed / len_sq.sqrt())
+    let scale = if speed_scale.is_finite() {
+        speed_scale.max(0.0)
     } else {
-        dir * speed
-    }
+        1.0
+    };
+    dir * (speed * scale)
 }
+
 // ---------------------------------------------------------------------------
 // Physics backend abstraction
 // ---------------------------------------------------------------------------
@@ -505,6 +532,16 @@ pub trait PlayerPhysics {
         let _ = (center, grounded);
         Err("step assist is not supported by this physics backend".to_string())
     }
+
+    /// Updates only the backend's grounded flag of the character state (no
+    /// position or velocity change). The controller uses it to keep the
+    /// backend flag identical to [`Player::grounded`] — the single agreed
+    /// support result of the tick that the next jump, the acceleration and
+    /// the network state all read (plan 55/C2). Backends that store no flag
+    /// keep the default no-op.
+    fn set_grounded(&mut self, grounded: bool) {
+        let _ = grounded;
+    }
 }
 
 /// Pure player controller: holds the player state and the tuning, applies
@@ -519,6 +556,11 @@ pub struct PlayerController {
     /// Remaining jump buffer time (s): a jump pressed while airborne (or while
     /// the grounded flag flickered) fires on the first grounded tick.
     jump_buffer: f32,
+    /// Post-edge jump grace (s): time left in which a jump is still accepted
+    /// after the capsule left a support without jumping (coyote time). Kept
+    /// apart from [`Player::grounded`] on purpose: it is read only by the
+    /// jump path, never by acceleration, friction or the network state.
+    edge_grace: f32,
 }
 
 impl PlayerController {
@@ -537,6 +579,7 @@ impl PlayerController {
             cfg,
             prev_position: spawn_feet,
             jump_buffer: 0.0,
+            edge_grace: 0.0,
         }
     }
 
@@ -622,12 +665,32 @@ impl PlayerController {
         dt: f32,
         physics: &mut dyn PlayerPhysics,
     ) -> Result<MoveOutcome, String> {
+        self.apply_scaled(input, dt, physics, 1.0)
+    }
+
+    /// Like [`Self::apply`] with an environment speed factor `speed_scale`
+    /// (foliage and water, which multiply). The factor scales the desired
+    /// speed *after* the raw input direction is normalized, so a diagonal
+    /// keeps the medium slowdown (plan 55/C4); network-replayed commands go
+    /// through the same path and are never re-scaled.
+    pub fn apply_scaled(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        physics: &mut dyn PlayerPhysics,
+        speed_scale: f32,
+    ) -> Result<MoveOutcome, String> {
         let _z = gwe_profiler::zone!("player/move");
         if !dt.is_finite() || dt <= 0.0 {
             return Err(format!("invalid player dt {dt}"));
         }
         let was_grounded = self.player.grounded;
-        let wish = horizontal_part(wish_velocity(self.player.yaw, input, &self.cfg));
+        let wish = horizontal_part(wish_velocity_scaled(
+            self.player.yaw,
+            input,
+            &self.cfg,
+            speed_scale,
+        ));
         let mut hv = horizontal_part(self.player.horizontal_velocity);
         if was_grounded {
             hv = if wish.length_squared() > 1.0e-8 {
@@ -643,14 +706,29 @@ impl PlayerController {
         // `JUMP_BUFFER_SECS` and tried on every tick, so a press on a
         // non-grounded frame (or one tick before landing) still jumps; the
         // backend refuses an airborne jump, so there is no double jump.
+        // The post-edge grace (`edge_grace`, coyote time) is a separate timer:
+        // it only lets a jump through right after the capsule walked off a
+        // support, and is cleared as soon as the player jumps.
         if input.jump {
             self.jump_buffer = JUMP_BUFFER_SECS;
         }
         let mut jumped = false;
         if self.jump_buffer > 0.0 {
-            if physics.jump()? {
+            let mut ok = physics.jump()?;
+            if !ok && self.edge_grace > 0.0 {
+                // The backend already reports airborne, but the capsule left
+                // the support less than `edge_grace` ago: mark it supported
+                // for this jump request and restore the flag if it refuses.
+                physics.set_grounded(true);
+                ok = physics.jump()?;
+                if !ok {
+                    physics.set_grounded(false);
+                }
+            }
+            if ok {
                 self.jump_buffer = 0.0;
                 jumped = true;
+                self.edge_grace = 0.0;
             } else {
                 self.jump_buffer = (self.jump_buffer - dt).max(0.0);
             }
@@ -795,10 +873,16 @@ impl PlayerController {
             if left > 1.0e-4 {
                 // Floating above the ground (the controller did not snap):
                 // follow the ground down at the remaining descent budget.
+                // `surface_below` returns the absolute surface height, and the
+                // capsule rests with its feet one controller skin gap
+                // (`PLAYER_CONTROLLER_OFFSET`) above that surface, so the
+                // distance left to descend is `feet - (surface + skin)`: both
+                // terms are feet heights and the capsule centre offset is not
+                // subtracted a second time (plan 55/C2).
                 let feet = center.y - offset;
                 let follow = self.cfg.max_step_height + self.cfg.snap_to_ground;
-                if let Some(ground) = physics.surface_below(center, offset + follow + 0.05) {
-                    let gap = feet - (ground + offset);
+                if let Some(surface) = physics.surface_below(center, offset + follow + 0.05) {
+                    let gap = feet - (surface + PLAYER_CONTROLLER_OFFSET);
                     if gap > 1.0e-3 && gap <= follow {
                         let drop = gap.min(left);
                         if drop > 1.0e-4 {
@@ -823,6 +907,18 @@ impl PlayerController {
             // arc): keep treating it as grounded while the controller has no
             // contact yet.
             outcome.grounded = true;
+        }
+        // One agreed support result for the tick (plan 55/C2): the controller
+        // flag, the backend character state (which the next jump asks) and
+        // the network state all read this single value.
+        physics.set_grounded(outcome.grounded);
+        // Post-edge jump grace: refreshed while the capsule is supported,
+        // counted down once it is airborne without jumping. A separate timer,
+        // never part of the grounded flag above.
+        if outcome.grounded {
+            self.edge_grace = EDGE_GRACE_SECS;
+        } else {
+            self.edge_grace = (self.edge_grace - dt).max(0.0);
         }
         self.player.position =
             Vec3::new(outcome.position.x, outcome.position.y - offset, outcome.position.z);
@@ -854,6 +950,7 @@ impl PlayerController {
         self.player.yaw = yaw;
         self.player.pitch = pitch;
         self.jump_buffer = 0.0;
+        self.edge_grace = 0.0;
     }
 
     /// One-line diagnostics for the run summary.
@@ -994,6 +1091,18 @@ impl PlayerPhysics for RapierPlayerPhysics<'_> {
         self.world
             .set_character_state(self.character, &state)
             .map_err(|e| format!("set_character_state: {e}"))
+    }
+
+    fn set_grounded(&mut self, grounded: bool) {
+        // Only the flag changes: position and vertical velocity stay as the
+        // controller left them, so a jump right after a step-assist hold sees
+        // the same support result the controller reports (plan 55/C2).
+        if let Some(mut state) = self.world.character_state(self.character) {
+            if state.grounded != grounded {
+                state.grounded = grounded;
+                let _ = self.world.set_character_state(self.character, &state);
+            }
+        }
     }
 }
 
@@ -1433,8 +1542,11 @@ impl PlayerSystem {
         // `FOLIAGE_SPEED_SCALE`; water slows it by `wade_speed_scale` (0.72
         // when deep, 1.0 dry / ankle-deep). Both are O(1) lookups per physics
         // tick, allocation-free, and multiply when the player is in both.
+        // The factor scales the desired speed after the raw input direction
+        // is normalized (plan 55/C4), so a diagonal keeps the slowdown; the
+        // same path serves local input, the windowed frame loop and the
+        // network replay of queued commands, so nothing is scaled twice.
         let feet = self.controller.player.position;
-        let mut scaled = *input;
         let mut scale = 1.0f32;
         if self
             .foliage
@@ -1445,15 +1557,10 @@ impl PlayerSystem {
         if !self.water.is_empty() {
             scale *= self.water.wade_speed_scale([feet.x, feet.y, feet.z]);
         }
-        if (scale - 1.0).abs() > 1.0e-6 {
-            scaled.forward *= scale;
-            scaled.strafe *= scale;
-        }
-        let input = &scaled;
         match shared {
             Some(world) => {
                 let mut back = RapierPlayerPhysics { world, character };
-                self.controller.apply(input, dt, &mut back)
+                self.controller.apply_scaled(input, dt, &mut back, scale)
             }
             None => {
                 let world = self
@@ -1461,7 +1568,7 @@ impl PlayerSystem {
                     .as_mut()
                     .ok_or_else(|| "player has no physics world".to_string())?;
                 let mut back = RapierPlayerPhysics { world, character };
-                self.controller.apply(input, dt, &mut back)
+                self.controller.apply_scaled(input, dt, &mut back, scale)
             }
         }
     }
@@ -1700,6 +1807,86 @@ mod tests {
         assert_eq!(v, Vec3::ZERO);
     }
 
+    /// Plan 55/C4: `wish_velocity_scaled` normalizes the raw input direction
+    /// to at most unit length *before* applying the medium factor, so W, D,
+    /// W+D and the backward diagonal all get the same target speed for every
+    /// factor (dry 1.0, bush 0.80, water 0.72, both 0.576); analog partial
+    /// input keeps its smaller magnitude and opposite keys cancel out.
+    #[test]
+    fn wish_velocity_diagonal_keeps_medium_scale() {
+        let cfg = PlayerConfig::default();
+        let sqrt2 = std::f32::consts::SQRT_2;
+        // (label, forward, strafe, run, |raw direction| before clamping)
+        let cases: [(&str, f32, f32, bool, f32); 8] = [
+            ("W", 1.0, 0.0, false, 1.0),
+            ("D", 0.0, 1.0, false, 1.0),
+            ("W+D", 1.0, 1.0, false, 1.0),
+            ("W+A", 1.0, -1.0, false, 1.0),
+            ("S+A", -1.0, -1.0, false, 1.0),
+            ("analog W 0.3", 0.3, 0.0, false, 0.3),
+            ("analog W+D 0.3", 0.3, 0.3, false, 0.3 * sqrt2),
+            ("run W+D", 1.0, 1.0, true, 1.0),
+        ];
+        let scales = [
+            ("dry", 1.0f32),
+            ("bush", FOLIAGE_SPEED_SCALE),
+            ("water", 0.72),
+            ("bush+water", FOLIAGE_SPEED_SCALE * 0.72),
+        ];
+        for (label, scale) in scales {
+            for (name, forward, strafe, run, raw_len) in cases {
+                let input = PlayerInput {
+                    forward,
+                    strafe,
+                    run,
+                    ..Default::default()
+                };
+                let v = wish_velocity_scaled(0.0, &input, &cfg, scale);
+                let tier = if run { cfg.run_speed } else { cfg.walk_speed };
+                let expected = tier * raw_len * scale;
+                assert!(
+                    approx(v.length(), expected, 1.0e-4),
+                    "{label} {name}: |wish| {:.4} m/s, expected {expected:.4} m/s",
+                    v.length()
+                );
+                // Direction: forward at yaw 0 is -Z, strafe right is +X.
+                let raw = Vec3::new(strafe, 0.0, -forward).normalize_or_zero();
+                let dir = v.normalize_or_zero();
+                assert!(
+                    (dir - raw).length() <= 1.0e-5,
+                    "{label} {name}: direction {dir:?} vs {raw:?}"
+                );
+            }
+        }
+        // Single-axis dry input is exactly the old behavior.
+        let w = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            wish_velocity(0.0, &w, &cfg),
+            Vec3::new(0.0, 0.0, -cfg.walk_speed)
+        );
+        // Opposite keys on one axis cancel out (W+S, D+A).
+        let cancel = PlayerInput {
+            forward: 0.0,
+            strafe: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(wish_velocity_scaled(0.0, &cancel, &cfg, 0.72), Vec3::ZERO);
+        // Diagonal dry input equals the single-axis speed (normalized).
+        let wd = PlayerInput {
+            forward: 1.0,
+            strafe: 1.0,
+            ..Default::default()
+        };
+        assert!(approx(
+            wish_velocity(0.0, &wd, &cfg).length(),
+            cfg.walk_speed,
+            1.0e-5
+        ));
+    }
+
     #[test]
     fn mouse_look_turns_right_down_and_clamps_pitch() {
         let cfg = PlayerConfig::default();
@@ -1804,6 +1991,10 @@ mod tests {
             self.vy = self.jump_speed;
             self.grounded = false;
             Ok(true)
+        }
+
+        fn set_grounded(&mut self, grounded: bool) {
+            self.grounded = grounded;
         }
     }
 
@@ -4004,6 +4195,623 @@ jump_speed = 1\n";
         assert!(
             (inside_min - expected).abs() <= 0.12,
             "foliage + water speed {inside_min:.2} vs expected {expected:.2}"
+        );
+    }
+
+    /// Plan 55/C4: W, D and W+D at the same gait must reach the same speed and
+    /// cover the same distance — dry, in a bush, in deep water and in both.
+    /// Before the fix the medium factor multiplied the input axes and the final
+    /// wish length was clamped to 1, so a diagonal cancelled the slowdown
+    /// (`0.72 * sqrt(2) > 1` -> full walk speed).
+    #[test]
+    fn diagonal_input_keeps_medium_slowdown() {
+        let cfg = PlayerConfig::default();
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, 0.5, 0.0),
+            radius: 4.0,
+        };
+        // Foliage covering the whole test area: one horizontal quad at knee
+        // height (the capsule samples knee / waist / chest).
+        let all_bush = || {
+            let tris = [
+                [[-20.0f32, 0.36, -20.0], [20.0, 0.36, -20.0], [20.0, 0.36, 20.0]],
+                [[-20.0f32, 0.36, -20.0], [20.0, 0.36, 20.0], [-20.0, 0.36, 20.0]],
+            ];
+            FoliageField::from_triangles(&tris, FOLIAGE_MARGIN)
+        };
+        let deep_water = || {
+            synthetic_water([
+                [-20.0, 0.02 + 1.5, -20.0],
+                [-20.0, 0.02 + 1.5, 20.0],
+                [20.0, 0.02 + 1.5, 20.0],
+                [20.0, 0.02 + 1.5, -20.0],
+            ])
+        };
+        let ticks = 120;
+        // (label, foliage, water, expected speed factor)
+        let media: [(&str, bool, bool, f32); 4] = [
+            ("dry", false, false, 1.0),
+            ("bush", true, false, FOLIAGE_SPEED_SCALE),
+            ("water", false, true, 0.72),
+            (
+                "bush+water",
+                true,
+                true,
+                FOLIAGE_SPEED_SCALE * 0.72,
+            ),
+        ];
+        let tapes: [(&str, f32, f32); 3] = [("W", 1.0, 0.0), ("D", 0.0, 1.0), ("W+D", 1.0, 1.0)];
+        for (label, bush, water, scale) in media {
+            let expected = cfg.walk_speed * scale;
+            let mut distances: Vec<(&str, f32)> = Vec::new();
+            for (tape, forward, strafe) in tapes {
+                let mut world = test_world();
+                let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+                if bush {
+                    sys.foliage = all_bush();
+                }
+                if water {
+                    sys.water = deep_water();
+                }
+                for _ in 0..30 {
+                    sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world))
+                        .unwrap();
+                }
+                let input = PlayerInput {
+                    forward,
+                    strafe,
+                    ..Default::default()
+                };
+                let start = sys.controller.player.position;
+                for _ in 0..ticks {
+                    sys.apply(&input, FIXED_DT, Some(&mut world)).unwrap();
+                }
+                let end = sys.controller.player.position;
+                let steady = sys.controller.player.horizontal_velocity.length();
+                let dist = xz_dist(start, end);
+                println!(
+                    "diag {label} {tape}: steady {steady:.3} m/s, target {expected:.3} m/s (walk {:.2} x {scale:.3}), {dist:.3} m in {ticks} ticks",
+                    cfg.walk_speed
+                );
+                assert!(
+                    approx(steady, expected, 0.05),
+                    "diag {label} {tape}: steady speed {steady:.3} m/s, expected {expected:.3} m/s (walk {:.2} x {scale:.3})",
+                    cfg.walk_speed
+                );
+                distances.push((tape, dist));
+            }
+            let first = distances[0].1;
+            for (tape, dist) in &distances[1..] {
+                assert!(
+                    (dist - first).abs() <= 0.03,
+                    "diag {label}: {tape} travelled {dist:.3} m vs W {first:.3} m for the same tape length"
+                );
+            }
+        }
+        // Direction change mid-run (W -> W+D): the new diagonal keeps the
+        // medium slowdown and the speed never overshoots the target.
+        for (label, bush, water, scale) in media {
+            let expected = cfg.walk_speed * scale;
+            let mut world = test_world();
+            let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+            if bush {
+                sys.foliage = all_bush();
+            }
+            if water {
+                sys.water = deep_water();
+            }
+            for _ in 0..30 {
+                sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world))
+                    .unwrap();
+            }
+            let w = PlayerInput {
+                forward: 1.0,
+                ..Default::default()
+            };
+            let wd = PlayerInput {
+                forward: 1.0,
+                strafe: 1.0,
+                ..Default::default()
+            };
+            let mut peak = 0.0f32;
+            for i in 0..ticks {
+                let input = if i < ticks / 2 { &w } else { &wd };
+                sys.apply(input, FIXED_DT, Some(&mut world)).unwrap();
+                peak = peak.max(sys.controller.player.horizontal_velocity.length());
+            }
+            let steady = sys.controller.player.horizontal_velocity.length();
+            println!(
+                "diag {label} W->W+D: steady {steady:.3} m/s, target {expected:.3} m/s, peak {peak:.3} m/s"
+            );
+            assert!(
+                approx(steady, expected, 0.05),
+                "diag {label} W->W+D: steady speed {steady:.3} m/s, expected {expected:.3} m/s"
+            );
+            assert!(
+                peak <= expected + cfg.ground_accel * FIXED_DT + 0.02,
+                "diag {label} W->W+D: peak speed {peak:.3} m/s overshot {expected:.3} m/s"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 55/C2: step-down gap units and one agreed grounded flag
+    // -----------------------------------------------------------------------
+
+    /// Physics mock for the step-down: a flat surface `surface_y` under the
+    /// capsule and a controller that never snaps to the ground (it reports
+    /// airborne and leaves the capsule height untouched). `surface_below`
+    /// returns the absolute surface height, `place_center` / `set_grounded`
+    /// update the mock character state.
+    struct StepDownMock {
+        center: Vec3,
+        surface_y: f32,
+        grounded: bool,
+        vy: f32,
+        jump_speed: f32,
+    }
+
+    impl StepDownMock {
+        fn new(center: Vec3, surface_y: f32, cfg: &PlayerConfig) -> Self {
+            Self {
+                center,
+                surface_y,
+                grounded: false,
+                vy: 0.0,
+                jump_speed: cfg.jump_speed,
+            }
+        }
+    }
+
+    impl PlayerPhysics for StepDownMock {
+        fn move_character(
+            &mut self,
+            desired_velocity: Vec3,
+            dt: f32,
+        ) -> Result<MoveOutcome, String> {
+            // Horizontal advance only: no ground snap, no vertical resolution.
+            self.center.x += desired_velocity.x * dt;
+            self.center.z += desired_velocity.z * dt;
+            self.grounded = false;
+            Ok(MoveOutcome {
+                position: self.center,
+                velocity: Vec3::new(desired_velocity.x, self.vy, desired_velocity.z),
+                grounded: false,
+            })
+        }
+
+        fn jump(&mut self) -> Result<bool, String> {
+            if !self.grounded {
+                return Ok(false);
+            }
+            self.vy = self.jump_speed;
+            self.grounded = false;
+            Ok(true)
+        }
+
+        fn surface_below(&mut self, origin: Vec3, max_distance: f32) -> Option<f32> {
+            if origin.y - self.surface_y <= max_distance {
+                Some(self.surface_y)
+            } else {
+                None
+            }
+        }
+
+        fn place_center(&mut self, center: Vec3, grounded: bool) -> Result<(), String> {
+            self.center = center;
+            self.vy = 0.0;
+            self.grounded = grounded;
+            Ok(())
+        }
+
+        fn set_grounded(&mut self, grounded: bool) {
+            self.grounded = grounded;
+        }
+    }
+
+    /// Plan 55/C2: a surface 0.10 m below the feet with no controller snap
+    /// must produce a positive descent within the `3.4 / 60` m per-tick limit
+    /// (the old `feet - (surface + offset)` gap subtracted the 0.90 m capsule
+    /// centre offset a second time and was always negative, so the follow
+    /// branch never ran), and the controller and backend grounded flags must
+    /// agree so the next jump sees the same support.
+    #[test]
+    fn step_down_follows_surface_below_feet_without_kcc_snap() {
+        let cfg = PlayerConfig::default();
+        let dt = 1.0 / 60.0;
+        let offset = cfg.capsule_center_offset();
+        let feet_y = 0.0f32;
+        let surface_y = feet_y - 0.10;
+        let mut phys = StepDownMock::new(Vec3::new(0.0, feet_y + offset, 0.0), surface_y, &cfg);
+        let mut ctrl = PlayerController::new(Vec3::new(0.0, feet_y, 0.0), cfg);
+        ctrl.player.grounded = true; // supported on the previous tick
+        let budget = cfg.step_rise_speed * dt; // 3.4 / 60 = 0.0567 m
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let out = ctrl.apply(&walk, dt, &mut phys).unwrap();
+        let dropped = feet_y - ctrl.player.position.y;
+        println!(
+            "step-down synthetic: feet {feet_y:.3} -> {:.3} (drop {dropped:.4} m, budget {budget:.4} m), grounded {}/{}, surface {surface_y:.2}",
+            ctrl.player.position.y, ctrl.player.grounded, phys.grounded
+        );
+        assert!(
+            dropped > 1.0e-3,
+            "no descent towards the surface 0.10 m below the feet: {dropped:.4} m"
+        );
+        assert!(
+            dropped <= budget + 1.0e-4,
+            "descent {dropped:.4} m exceeds the 3.4/60 budget {budget:.4} m"
+        );
+        assert!(
+            approx(dropped, budget, 1.0e-3),
+            "first tick should use the whole descent budget: {dropped:.4} vs {budget:.4}"
+        );
+        assert!(
+            out.grounded && ctrl.player.grounded && phys.grounded,
+            "grounded flags diverged: outcome {}, controller {}, physics {}",
+            out.grounded,
+            ctrl.player.grounded,
+            phys.grounded
+        );
+        // The descent continues within the budget and stops in the clearance
+        // band above the surface (skin gap 0.02 + step clearance margin).
+        let mut prev_y = ctrl.player.position.y;
+        for i in 0..12 {
+            let out = ctrl.apply(&walk, dt, &mut phys).unwrap();
+            let y = ctrl.player.position.y;
+            let drop = prev_y - y;
+            assert!(drop <= budget + 1.0e-4, "tick {i}: drop {drop:.4} m > budget");
+            assert!(
+                drop >= -1.0e-4,
+                "tick {i}: step-down rose by {:.4} m",
+                -drop
+            );
+            assert!(
+                out.grounded && ctrl.player.grounded && phys.grounded,
+                "tick {i}: grounded flags diverged: outcome {}, controller {}, physics {}",
+                out.grounded,
+                ctrl.player.grounded,
+                phys.grounded
+            );
+            prev_y = y;
+        }
+        let rest = ctrl.player.position.y;
+        println!(
+            "step-down synthetic rest: feet {rest:.3} m = surface + {:.3} m (skin {PLAYER_CONTROLLER_OFFSET:.2})",
+            rest - surface_y
+        );
+        assert!(
+            rest >= surface_y + PLAYER_CONTROLLER_OFFSET - 1.0e-3
+                && rest <= surface_y + 0.045,
+            "resting feet {rest:.4} not in the clearance band above the surface {surface_y:.2}"
+        );
+        // Resting: no further creep and the support stays agreed.
+        for _ in 0..10 {
+            ctrl.apply(&walk, dt, &mut phys).unwrap();
+        }
+        assert!(
+            approx(ctrl.player.position.y, rest, 1.0e-4),
+            "crept at rest: {rest:.4} -> {:.4}",
+            ctrl.player.position.y
+        );
+        assert!(ctrl.player.grounded && phys.grounded);
+        // The next jump asks the backend: it must see the same support.
+        let jump = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+        ctrl.apply(&jump, dt, &mut phys).unwrap();
+        assert!(
+            approx(phys.vy, cfg.jump_speed, 1.0e-4),
+            "jump did not fire through the backend grounded flag: vy {:.3}",
+            phys.vy
+        );
+        assert!(!ctrl.player.grounded && !phys.grounded);
+    }
+
+    /// Builds a flat-floor world with a ledge `height` tall and spawns the
+    /// player on top of it, settled and looking down `-Z` (yaw 0).
+    fn ledge_system(height: f32) -> (RapierPhysicsWorld, PlayerSystem) {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        add_static_box(
+            &mut world,
+            Vec3::new(0.0, 0.5 * height, 0.0),
+            Vec3::new(3.0, 0.5 * height, 3.0),
+        );
+        let focus = ViewFocus {
+            center: Vec3::new(0.0, height + 1.0, 2.0),
+            radius: 3.0,
+        };
+        let mut sys = spawn_player(&mut world, &cfg, focus).unwrap();
+        for _ in 0..30 {
+            sys.apply(&PlayerInput::default(), FIXED_DT, Some(&mut world))
+                .unwrap();
+        }
+        assert!(sys.controller.player.grounded, "must settle on the ledge");
+        assert!(
+            approx(
+                sys.controller.player.position.y,
+                height + PLAYER_CONTROLLER_OFFSET,
+                0.05
+            ),
+            "not on the ledge top: feet {:.3} vs {:.3}",
+            sys.controller.player.position.y,
+            height + PLAYER_CONTROLLER_OFFSET
+        );
+        (world, sys)
+    }
+
+    /// Walks off a 0.40 m ledge (drop below the 0.55 m follow range) and
+    /// checks the smooth step-down: descent rate within `3.4 / 60` m per tick,
+    /// grounded kept, no bounce, controller and backend flags equal on every
+    /// tick; then repeats the walk with a pause, a save/restore at the
+    /// descent midpoint, a jump from the ledge and a release of the keys
+    /// mid-descent (no forward input).
+    #[test]
+    fn ledge_step_down_is_smooth_pauses_and_restores_at_midpoint() {
+        let cfg = PlayerConfig::default();
+        let height = 0.40f32;
+        let budget = cfg.step_rise_speed * FIXED_DT;
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let idle = PlayerInput::default();
+        // ---- reference run --------------------------------------------------
+        let (mut world, mut sys) = ledge_system(height);
+        let character = sys.character;
+        let mut trace: Vec<f32> = Vec::new();
+        let mut descents: Vec<usize> = Vec::new();
+        let mut prev_y = sys.controller.player.position.y;
+        let mut max_drop = 0.0f32;
+        let mut flags_equal = true;
+        for i in 0..150 {
+            sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+            let y = sys.controller.player.position.y;
+            let drop = prev_y - y;
+            max_drop = max_drop.max(drop);
+            if drop > 1.0e-3 {
+                descents.push(i);
+            }
+            flags_equal &= sys.controller.player.grounded
+                == world.character_grounded(character).unwrap_or(false);
+            trace.push(y);
+            prev_y = y;
+        }
+        let reference_end = sys.controller.player.position;
+        println!(
+            "ledge step-down: {} descent ticks {:?}, max drop {max_drop:.4} m/tick (budget {budget:.4}), end feet {:.3}, grounded {}",
+            descents.len(),
+            descents,
+            reference_end.y,
+            sys.controller.player.grounded
+        );
+        assert!(flags_equal, "controller and backend grounded flags diverged");
+        assert!(
+            descents.len() >= 4,
+            "the 0.40 m drop was not followed smoothly: descent ticks {:?}",
+            descents
+        );
+        assert!(
+            max_drop <= budget + 1.0e-4,
+            "per-tick drop {max_drop:.4} m exceeds the 3.4/60 budget {budget:.4} m"
+        );
+        assert!(
+            approx(reference_end.y, PLAYER_CONTROLLER_OFFSET, 0.03),
+            "did not reach the floor: feet {:.3}",
+            reference_end.y
+        );
+        assert!(sys.controller.player.grounded);
+
+        // ---- pause in the middle of the descent -----------------------------
+        let first_descent = *descents.first().expect("no descent tick");
+        let (mut world, mut sys) = ledge_system(height);
+        let mut paused_ok = true;
+        let mut pause_done = false;
+        for i in 0..150 {
+            if i == first_descent + 1 && !pause_done {
+                let before = sys.controller.player.position;
+                let grounded = sys.controller.player.grounded;
+                for _ in 0..3 {
+                    let steps = sys
+                        .apply_frame(&walk, FIXED_DT, true, Some(&mut world))
+                        .unwrap();
+                    assert_eq!(steps, 0, "paused frames must run no physics step");
+                    assert!(
+                        (sys.controller.player.position - before).length() <= 1.0e-6,
+                        "paused player moved"
+                    );
+                    assert_eq!(sys.controller.player.grounded, grounded);
+                }
+                paused_ok = true;
+                pause_done = true;
+                // resume with one exact step so the tick count stays aligned
+                sys.clock.reset();
+                sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+                continue;
+            }
+            sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+        }
+        assert!(pause_done && paused_ok);
+        let pause_end = sys.controller.player.position;
+        println!(
+            "ledge step-down pause: end feet {:.3} (reference {:.3})",
+            pause_end.y, reference_end.y
+        );
+        assert!(
+            (pause_end - reference_end).length() <= 0.05,
+            "paused run diverged: {pause_end:?} vs {reference_end:?}"
+        );
+        assert!(sys.controller.player.grounded);
+
+        // ---- save/restore at the midpoint of the descent --------------------
+        let mid = first_descent + (descents.len() / 2).max(1);
+        let (mut world, mut sys) = ledge_system(height);
+        for i in 0..150 {
+            if i == mid {
+                let p = sys.controller.player;
+                sys.restore_state(
+                    p.position,
+                    p.horizontal_velocity,
+                    p.velocity.y,
+                    p.grounded,
+                    p.yaw,
+                    p.pitch,
+                    Some(&mut world),
+                )
+                .unwrap();
+                assert!(approx(sys.controller.player.position.y, p.position.y, 1.0e-4));
+                assert_eq!(sys.controller.player.grounded, p.grounded);
+            }
+            sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+        }
+        let restore_end = sys.controller.player.position;
+        println!(
+            "ledge step-down restore at tick {mid}: end feet {:.3} (reference {:.3})",
+            restore_end.y, reference_end.y
+        );
+        assert!(
+            approx(restore_end.y, reference_end.y, 0.03),
+            "restored run ended at {:.3} vs reference {:.3}",
+            restore_end.y,
+            reference_end.y
+        );
+        assert!(sys.controller.player.grounded);
+
+        // ---- release the keys mid-descent (no forward input) ----------------
+        let (mut world, mut sys) = ledge_system(height);
+        for i in 0..150 {
+            let input = if i > first_descent { &idle } else { &walk };
+            sys.apply(input, FIXED_DT, Some(&mut world)).unwrap();
+        }
+        let idle_end = sys.controller.player.position;
+        println!(
+            "ledge step-down without input: end feet {:.3}, grounded {}",
+            idle_end.y,
+            sys.controller.player.grounded
+        );
+        assert!(
+            approx(idle_end.y, PLAYER_CONTROLLER_OFFSET, 0.03),
+            "without input the capsule did not settle on the floor: feet {:.3}",
+            idle_end.y
+        );
+        assert!(sys.controller.player.grounded);
+
+        // ---- jump from the ledge top ----------------------------------------
+        let (mut world, mut sys) = ledge_system(height);
+        sys.apply(
+            &PlayerInput {
+                jump: true,
+                ..Default::default()
+            },
+            FIXED_DT,
+            Some(&mut world),
+        )
+        .unwrap();
+        assert!(!sys.controller.player.grounded, "jump did not leave the ledge");
+        let mut landed = false;
+        for _ in 0..180 {
+            sys.apply(&idle, FIXED_DT, Some(&mut world)).unwrap();
+            if sys.controller.player.grounded {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "jump from the ledge never landed");
+        assert!(
+            approx(
+                sys.controller.player.position.y,
+                height + PLAYER_CONTROLLER_OFFSET,
+                0.04
+            ),
+            "landed off the ledge: feet {:.3}",
+            sys.controller.player.position.y
+        );
+    }
+
+    /// Plan 55/C2: walking off a cliff taller than the follow range falls
+    /// freely (grounded false, controller and backend agreed) and lands on the
+    /// floor; the post-edge grace is a separate timer: a jump two ticks after
+    /// leaving the edge still fires, a press after the grace window does not.
+    #[test]
+    fn cliff_edge_falls_and_post_edge_grace_is_a_separate_timer() {
+        let cfg = PlayerConfig::default();
+        let height = 1.0f32;
+        let walk = PlayerInput {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let idle = PlayerInput::default();
+        let jump = PlayerInput {
+            jump: true,
+            ..Default::default()
+        };
+        // ---- free fall off the cliff ----------------------------------------
+        let (mut world, mut sys) = ledge_system(height);
+        let character = sys.character;
+        let mut left_at: Option<usize> = None;
+        let mut airborne = 0usize;
+        let mut flags_equal = true;
+        for i in 0..150 {
+            sys.apply(&walk, FIXED_DT, Some(&mut world)).unwrap();
+            let grounded = sys.controller.player.grounded;
+            flags_equal &= grounded == world.character_grounded(character).unwrap_or(false);
+            if !grounded {
+                airborne += 1;
+                if left_at.is_none() {
+                    left_at = Some(i);
+                }
+            }
+        }
+        let landed = sys.controller.player.position;
+        println!(
+            "cliff edge: left at tick {:?}, airborne {airborne} ticks, end feet {:.3}, grounded {}",
+            left_at,
+            landed.y,
+            sys.controller.player.grounded
+        );
+        assert!(flags_equal, "controller and backend grounded flags diverged");
+        assert!(
+            left_at.is_some() && airborne >= 3,
+            "a 1.0 m drop must fall freely: left at {:?}, airborne {airborne}",
+            left_at
+        );
+        assert!(approx(landed.y, PLAYER_CONTROLLER_OFFSET, 0.03), "did not land: feet {:.3}", landed.y);
+        assert!(sys.controller.player.grounded);
+
+        // ---- jump 2 ticks after leaving the edge (inside the grace) ---------
+        let (mut world, mut sys) = ledge_system(height);
+        let left = left_at.expect("never left the edge");
+        let mut fired = false;
+        for i in 0..150 {
+            let input = if i == left + 2 { &jump } else { &walk };
+            sys.apply(input, FIXED_DT, Some(&mut world)).unwrap();
+            if i == left + 2 {
+                fired = sys.controller.player.velocity.y > 3.0
+                    || !sys.controller.player.grounded;
+            }
+        }
+        println!("cliff edge: jump 2 ticks after leaving fired={fired}");
+        assert!(fired, "post-edge grace did not accept the jump");
+
+        // ---- the same press after the grace window does not fire ------------
+        let late = left + (EDGE_GRACE_SECS / FIXED_DT).ceil() as usize + 2;
+        let (mut world, mut sys) = ledge_system(height);
+        let mut late_fired = false;
+        for i in 0..150 {
+            let input = if i == late { &jump } else if i <= left + 1 { &walk } else { &idle };
+            sys.apply(input, FIXED_DT, Some(&mut world)).unwrap();
+            if i == late && sys.controller.player.velocity.y > 0.0 {
+                late_fired = true;
+            }
+        }
+        println!("cliff edge: jump {late} (left at {left}) fired={late_fired}");
+        assert!(
+            !late_fired,
+            "a press after the post-edge grace must not fire (tick {late}, left at {left})"
         );
     }
 }

@@ -318,9 +318,25 @@ impl ServerPlayers {
         Ok(())
     }
 
-    /// Removes a left client peer; its controller is dropped from the player simulation.
+    /// Removes a left client peer; its controller is dropped from the player simulation and
+    /// its capsule is explicitly released from the shared physics world.
+    ///
+    /// Dropping a `PlayerSystem` does not own the world's character (plan 55 S1), so the
+    /// character must be removed here on final removal (leave, rejected peer, reconnect grace
+    /// expiry, dropped restore peer). Reconnect via [`Self::move_peer`] keeps the peer entry
+    /// and therefore its character/capsule. The release is idempotent: a character that is
+    /// already gone only logs a debug message.
     pub fn remove_peer(&mut self, peer: PeerId) -> bool {
-        self.peers.remove(&peer).is_some()
+        let Some(entry) = self.peers.remove(&peer) else {
+            return false;
+        };
+        if let Err(error) = self.world.remove_character(entry.system.character) {
+            log::debug!(
+                "net: peer {} capsule already released from the shared world: {error}",
+                peer.raw()
+            );
+        }
+        true
     }
 
     /// Wave 23C: re-keys a simulated peer to a new peer id, keeping its controller, queued
@@ -1357,7 +1373,7 @@ mod tests {
     use crate::player::{PlayerConfig, PlayerInput, PlayerSystem};
     use gwe_assets_xray::FoliageField;
     use gwe_net::{NetMessage, SplitMix64, Tick};
-    use gwe_physics::{BodyDesc, ColliderShape, Vec3 as PVec3};
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};
     use std::time::{Duration, Instant};
 
     fn test_focus() -> ViewFocus {
@@ -2253,5 +2269,124 @@ mod tests {
 
         client_a.shutdown();
         host.shutdown();
+    }
+
+    // ---- S1: capsule release on final peer removal ------------------------------------
+
+    /// Release accounting of the shared player world: `(characters, colliders, bodies)`.
+    fn world_counts(server: &ServerPlayers) -> (u32, u32, usize) {
+        let stats = server.world().stats();
+        (
+            stats.characters,
+            stats.colliders,
+            server.world().body_count(),
+        )
+    }
+
+    #[test]
+    fn join_leave_cycles_release_characters_and_colliders() {
+        let mut server = server_players();
+        // Flat floor only: 1 static body, 1 collider, no characters.
+        assert_eq!(world_counts(&server), (0, 1, 1));
+
+        // Sequential join/leave cycles: every leave frees the capsule and its body.
+        for cycle in 0..8u16 {
+            let peer = PeerId::new(cycle + 1);
+            server.add_peer(peer).unwrap();
+            assert!(server.has_peer(peer));
+            assert_eq!(
+                world_counts(&server),
+                (1, 2, 1),
+                "cycle {cycle}: spawned capsule"
+            );
+            server.step_n(3);
+            assert!(server.remove_peer(peer), "cycle {cycle}: first removal");
+            assert!(!server.has_peer(peer));
+            assert_eq!(
+                world_counts(&server),
+                (0, 1, 1),
+                "cycle {cycle}: leaked capsule"
+            );
+            // Repeating removal of the same (already gone) peer is safe and changes nothing.
+            assert!(!server.remove_peer(peer), "cycle {cycle}: second removal");
+            assert_eq!(
+                world_counts(&server),
+                (0, 1, 1),
+                "cycle {cycle}: double removal mutated the world"
+            );
+            assert!(!server.remove_peer(PeerId::new(999)), "unknown peer removal");
+        }
+
+        // Several concurrent peers release all their capsules on leave.
+        let peers = [PeerId::new(1), PeerId::new(2), PeerId::new(3)];
+        for &peer in &peers {
+            server.add_peer(peer).unwrap();
+        }
+        assert_eq!(server.peer_count(), peers.len());
+        assert_eq!(world_counts(&server), (3, 4, 1), "three capsules spawned");
+        for &peer in &peers {
+            assert!(server.remove_peer(peer));
+        }
+        assert_eq!(server.peer_count(), 0);
+        assert_eq!(world_counts(&server), (0, 1, 1), "concurrent peers released");
+    }
+
+    #[test]
+    fn move_peer_preserves_the_character_and_capsule() {
+        let mut server = server_players();
+        let old = PeerId::new(1);
+        let new = PeerId::new(0x8002);
+        server.add_peer(old).unwrap();
+        // Move the capsule forward so the preserved state is distinguishable from spawn.
+        let commands: Vec<InputCommand> = (1..=30u32)
+            .map(|seq| wire_cmd(seq, 1.0, 0.0, false))
+            .collect();
+        assert_eq!(server.handle_input(old, &InputPacket::new(commands)), 30);
+        server.step_n(30);
+        let before_state = server.state_of(old).unwrap();
+        assert_eq!(before_state.acked_seq, 30);
+        let moved_before = before_state.position;
+        assert_eq!(world_counts(&server), (1, 2, 1));
+
+        // Reconnect/resume: the peer entry (controller + capsule) is re-keyed, not dropped.
+        assert!(server.move_peer(old, new), "move_peer to a new peer id");
+        assert!(!server.has_peer(old));
+        assert!(server.has_peer(new));
+        let after_move = server.state_of(new).unwrap();
+        assert_eq!(after_move.peer, new);
+        assert_eq!(after_move.position, moved_before, "state moved with the peer");
+        assert_eq!(
+            world_counts(&server),
+            (1, 2, 1),
+            "move_peer keeps exactly one capsule"
+        );
+
+        // The same capsule keeps simulating under the new peer id.
+        let more: Vec<InputCommand> = (31..=60u32)
+            .map(|seq| wire_cmd(seq, 1.0, 0.0, false))
+            .collect();
+        assert_eq!(server.handle_input(new, &InputPacket::new(more)), 30);
+        server.step_n(30);
+        let after_steps = server.state_of(new).unwrap();
+        assert_eq!(
+            after_steps.acked_seq, 60,
+            "same controller applied commands after move_peer"
+        );
+        assert!(
+            after_steps.position[2] < moved_before[2] - 0.5,
+            "capsule moved forward under the new peer id: {:?} -> {:?}",
+            moved_before,
+            after_steps.position
+        );
+        assert_eq!(
+            world_counts(&server),
+            (1, 2, 1),
+            "still exactly one capsule"
+        );
+
+        // Final removal releases it.
+        assert!(server.remove_peer(new));
+        assert!(!server.has_peer(new));
+        assert_eq!(world_counts(&server), (0, 1, 1), "capsule released on leave");
     }
 }

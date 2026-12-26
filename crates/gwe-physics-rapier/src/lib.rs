@@ -58,18 +58,87 @@ fn from_vec(v: Vector) -> Vec3 {
 }
 
 #[inline]
-fn to_rot(q: Quat) -> Rotation {
-    Rotation::from_xyzw(q.x, q.y, q.z, q.w)
-}
-
-#[inline]
 fn from_rot(q: Rotation) -> Quat {
     Quat::new(q.x, q.y, q.z, q.w)
 }
 
+/// Smallest squared length accepted for a rotation quaternion or a direction axis.
+///
+/// Rejects zero and subnormal/underflowing inputs (`len_sq` of `1e-30` components is `0`);
+/// computing the square in `f32` also rejects finite components large enough to overflow
+/// (`1e30`). Valid scaled values (e.g. a quaternion of length 2) stay well above this bound.
+const MIN_NORM_LEN_SQ: f32 = f32::MIN_POSITIVE;
+
+/// Validates and normalizes an input rotation quaternion (plan 55 R1).
+///
+/// A zero, tiny or overflowing quaternion (or one with non-finite components) is rejected
+/// with a diagnostic instead of reaching Rapier and normalizing to NaN. The normalized
+/// result is checked to be finite and unit-length. Does not touch any world state.
+fn checked_rotation(q: Quat) -> Result<Rotation, PhysicsError> {
+    if !q.is_finite() {
+        return Err(PhysicsError::InvalidArgument("rotation must be finite"));
+    }
+    let len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if !len_sq.is_finite() {
+        return Err(PhysicsError::InvalidArgument("rotation length overflows"));
+    }
+    if len_sq < MIN_NORM_LEN_SQ {
+        return Err(PhysicsError::InvalidArgument(
+            "rotation length is zero or too small",
+        ));
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let rot = Rotation::from_xyzw(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+    if !rot.is_finite() || (rot.length_squared() - 1.0).abs() > 1.0e-3 {
+        return Err(PhysicsError::InvalidArgument(
+            "rotation could not be normalized",
+        ));
+    }
+    Ok(rot)
+}
+
+/// Validates a transform and converts it into a Rapier pose before any mutation (plan 55 R1).
 #[inline]
-fn to_pose(t: Transform) -> Pose {
-    Pose::from_parts(to_vec(t.position), to_rot(t.rotation).normalize())
+fn checked_pose(t: Transform) -> Result<Pose, PhysicsError> {
+    if !t.position.is_finite() {
+        return Err(PhysicsError::InvalidArgument(
+            "transform position must be finite",
+        ));
+    }
+    Ok(Pose::from_parts(to_vec(t.position), checked_rotation(t.rotation)?))
+}
+
+/// Validates and normalizes a revolute joint axis (plan 55 R1).
+fn checked_axis(axis: Vec3) -> Result<Vector, PhysicsError> {
+    if !axis.is_finite() {
+        return Err(PhysicsError::InvalidArgument("revolute axis must be finite"));
+    }
+    let len_sq = axis.length_squared();
+    if !len_sq.is_finite() {
+        return Err(PhysicsError::InvalidArgument(
+            "revolute axis length overflows",
+        ));
+    }
+    if len_sq < MIN_NORM_LEN_SQ {
+        return Err(PhysicsError::InvalidArgument("revolute axis must be non-zero"));
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let unit = to_vec(axis) * inv;
+    if !unit.is_finite() || (unit.length_squared() - 1.0).abs() > 1.0e-3 {
+        return Err(PhysicsError::InvalidArgument(
+            "revolute axis could not be normalized",
+        ));
+    }
+    Ok(unit)
+}
+
+/// Validates a joint anchor (local frame point) before it reaches the solver (plan 55 R1).
+#[inline]
+fn checked_anchor(anchor: Vec3) -> Result<Vector, PhysicsError> {
+    if !anchor.is_finite() {
+        return Err(PhysicsError::InvalidArgument("joint anchors must be finite"));
+    }
+    Ok(to_vec(anchor))
 }
 
 /// Builds a Rapier collider builder from a contract shape and material.
@@ -922,7 +991,43 @@ impl RapierPhysicsWorld {
     }
 
     /// Adds a constraint between two bodies (ragdoll / hinge). Backend extension.
+    ///
+    /// The whole descriptor (non-finite anchors/axis, degenerate axis, limits, self-joint) is
+    /// validated before the joint sets are touched: a rejected call creates no constraint.
     pub fn add_joint(&mut self, desc: &JointDesc) -> Result<JointId, PhysicsError> {
+        if desc.body1 == desc.body2 {
+            return Err(PhysicsError::InvalidArgument(
+                "joint cannot connect a body to itself",
+            ));
+        }
+        // Validate kind arguments up front (local frames, axis, limits) before any insertion.
+        match desc.kind {
+            JointKind::Spherical { anchor1, anchor2 } => {
+                checked_anchor(anchor1)?;
+                checked_anchor(anchor2)?;
+            }
+            JointKind::Revolute {
+                axis,
+                anchor1,
+                anchor2,
+                limits,
+            } => {
+                checked_axis(axis)?;
+                checked_anchor(anchor1)?;
+                checked_anchor(anchor2)?;
+                if let Some([lo, hi]) = limits {
+                    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                        return Err(PhysicsError::InvalidArgument(
+                            "revolute limits must be finite and lo <= hi",
+                        ));
+                    }
+                }
+            }
+            JointKind::Fixed { anchor1, anchor2 } => {
+                checked_anchor(anchor1)?;
+                checked_anchor(anchor2)?;
+            }
+        }
         let b1 = self
             .bodies_by_id
             .get(&desc.body1)
@@ -948,18 +1053,12 @@ impl RapierPhysicsWorld {
                 anchor2,
                 limits,
             } => {
-                let axis = to_vec(axis).normalize_or_zero();
-                if axis == Vector::ZERO {
-                    return Err(PhysicsError::InvalidArgument("revolute axis must be non-zero"));
-                }
+                let axis = checked_axis(axis)?;
                 let mut builder = RevoluteJointBuilder::new(axis)
                     .local_anchor1(to_vec(anchor1))
                     .local_anchor2(to_vec(anchor2))
                     .contacts_enabled(false);
                 if let Some([lo, hi]) = limits {
-                    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-                        return Err(PhysicsError::InvalidArgument("revolute limits must be finite and lo <= hi"));
-                    }
                     builder = builder.limits([lo, hi]);
                 }
                 self.impulse_joints.insert(b1, b2, builder.build(), true)
@@ -1226,6 +1325,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
     fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
         desc.validate()?;
+        // Validate the pose (including quaternion length) before building anything or
+        // touching the world sets.
+        let pose = checked_pose(Transform::new(desc.position, desc.rotation))?;
         // Build the collider first: trimesh conversion may fail before any state is mutated.
         let collider_builder = build_collider(desc)?;
 
@@ -1238,7 +1340,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 .gravity_scale(desc.gravity_scale)
                 .ccd_enabled(desc.ccd),
         };
-        rb = rb.pose(to_pose(Transform::new(desc.position, desc.rotation)));
+        rb = rb.pose(pose);
         if desc.lock_rotations {
             rb = rb.lock_rotations();
         }
@@ -1297,9 +1399,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn set_body_transform(&mut self, id: BodyId, transform: Transform) -> Result<(), PhysicsError> {
-        if !transform.is_finite() {
-            return Err(PhysicsError::InvalidArgument("transform must be finite"));
-        }
+        // Validate position and rotation length before touching any body.
+        let pose = checked_pose(transform)?;
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -1308,7 +1409,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             .bodies
             .get_mut(entry.handle)
             .ok_or(PhysicsError::InvalidBody(id))?;
-        rb.set_position(to_pose(transform), true);
+        rb.set_position(pose, true);
         if entry.kind == BodyKind::Dynamic {
             rb.set_linvel(Vector::ZERO, true);
             rb.set_angvel(Vector::ZERO, true);
@@ -1321,9 +1422,8 @@ impl PhysicsWorld for RapierPhysicsWorld {
         id: BodyId,
         transform: Transform,
     ) -> Result<(), PhysicsError> {
-        if !transform.is_finite() {
-            return Err(PhysicsError::InvalidArgument("transform must be finite"));
-        }
+        // Validate position and rotation length before touching any body.
+        let pose = checked_pose(transform)?;
         let entry = *self
             .bodies_by_id
             .get(&id)
@@ -1334,11 +1434,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             .ok_or(PhysicsError::InvalidBody(id))?;
         match entry.kind {
             BodyKind::Kinematic => {
-                rb.set_next_kinematic_translation(to_vec(transform.position));
-                rb.set_next_kinematic_rotation(to_rot(transform.rotation).normalize());
+                rb.set_next_kinematic_translation(pose.translation);
+                rb.set_next_kinematic_rotation(pose.rotation);
             }
             BodyKind::Dynamic | BodyKind::Static => {
-                rb.set_position(to_pose(transform), true);
+                rb.set_position(pose, true);
                 if entry.kind == BodyKind::Dynamic {
                     rb.set_linvel(Vector::ZERO, true);
                     rb.set_angvel(Vector::ZERO, true);

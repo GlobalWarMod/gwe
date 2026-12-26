@@ -124,6 +124,7 @@ fn join_resumable(
 
 #[test]
 fn resume_within_grace_restores_player_authority_inventory_and_full_snapshot() {
+    use gwe_physics::PhysicsWorld;
     let (mut host, identity) = connect_host(Duration::from_secs(5));
     let addr = loopback_addr(&host);
     let mut alice = join_resumable(&mut host, &addr, &identity, "Alice");
@@ -183,6 +184,10 @@ fn resume_within_grace_restores_player_authority_inventory_and_full_snapshot() {
     let held = host.server_players().unwrap();
     assert!(held.has_peer(peer), "player simulation state is held");
     assert_eq!(held.state_of(peer).unwrap().position, held_pos);
+    // S1: holding a disconnected session keeps exactly its one capsule in the shared world.
+    let held_world = held.world();
+    assert_eq!(held_world.stats().characters, 1, "held capsule still simulated");
+    assert_eq!(held_world.stats().colliders, 2, "floor + held capsule");
     assert!(host.authority().has_peer(peer), "authority state is held");
 
     // Reconnect within grace with the same token.
@@ -209,6 +214,10 @@ fn resume_within_grace_restores_player_authority_inventory_and_full_snapshot() {
         .state_of(new_peer)
         .expect("restored player state");
     assert_eq!(restored.position, held_pos, "player position restored");
+    // S1: resume re-keyed the same capsule (move_peer), it was neither leaked nor doubled.
+    let resumed_world = host.server_players().unwrap().world();
+    assert_eq!(resumed_world.stats().characters, 1, "resume keeps one capsule");
+    assert_eq!(resumed_world.stats().colliders, 2, "floor + resumed capsule");
     assert_eq!(host.authority().peer_ammo(new_peer), Some(29), "ammo restored");
     assert_eq!(
         host.authority().items().peer_inventory(new_peer),
@@ -292,6 +301,7 @@ fn resume_within_grace_restores_player_authority_inventory_and_full_snapshot() {
 
 #[test]
 fn reconnect_after_grace_is_a_fresh_join_with_full_spawn() {
+    use gwe_physics::PhysicsWorld;
     let (mut host, identity) = connect_host(Duration::from_millis(150));
     let addr = loopback_addr(&host);
     let mut alice = join_resumable(&mut host, &addr, &identity, "Alice");
@@ -329,6 +339,16 @@ fn reconnect_after_grace_is_a_fresh_join_with_full_spawn() {
         !host.server_players().unwrap().has_peer(old_peer),
         "expired player state must be removed"
     );
+    // S1: the reconnect-grace timeout path releases the capsule from the shared world.
+    let expired_world = host.server_players().unwrap().world();
+    assert_eq!(
+        expired_world.stats().characters, 0,
+        "expired grace must release the held capsule"
+    );
+    assert_eq!(
+        expired_world.stats().colliders, 1,
+        "only the floor collider remains after expiry"
+    );
 
     // Presenting the expired token joins as a brand new client (full spawn, fresh ammo).
     let mut alice2 = NetSession::client(&addr, "Alice", identity.clone()).expect("client 2");
@@ -343,6 +363,9 @@ fn reconnect_after_grace_is_a_fresh_join_with_full_spawn() {
     assert_eq!(host.reconnect_stats().resumed, 0);
     assert_eq!(host.reconnect_stats().expired, 1);
     let new_peer = alice2.assigned_peer().unwrap();
+    let fresh_world = host.server_players().unwrap().world();
+    assert_eq!(fresh_world.stats().characters, 1, "fresh join spawns one capsule");
+    assert_eq!(fresh_world.stats().colliders, 2, "floor + fresh capsule");
     let spawn_state = host
         .server_players()
         .unwrap()
