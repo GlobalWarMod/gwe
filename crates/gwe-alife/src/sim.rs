@@ -55,6 +55,15 @@ pub type SquadId = u32;
 /// Agent id (member id, assigned sequentially at spawn).
 pub type MemberId = u32;
 
+/// Upper bound of squads in one offline world (plan 63/W4): checked before
+/// synthetic terrain/scenario generation so an oversized input is refused
+/// instead of reserving memory.
+pub const MAX_ALIFE_SQUADS: usize = 1_000_000;
+/// Upper bound of agents (sum of squad member counts) in one world.
+pub const MAX_ALIFE_AGENTS: u32 = 1_000_000;
+/// Upper bound of smart terrains in one world.
+pub const MAX_ALIFE_TERRAINS: usize = 1_000_000;
+
 /// State of a squad in the offline simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SquadState {
@@ -348,7 +357,15 @@ impl AlifeWorld {
     }
 
     /// Add a smart terrain; returns its id.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the terrain limit [`MAX_ALIFE_TERRAINS`] is exceeded.
     pub fn add_terrain(&mut self, spec: TerrainSpec) -> TerrainId {
+        assert!(
+            self.terrains.len() < MAX_ALIFE_TERRAINS,
+            "AlifeWorld::add_terrain: terrain count exceeds the limit of {MAX_ALIFE_TERRAINS}"
+        );
         let id = self.terrains.len() as TerrainId;
         self.terrains.push(SmartTerrain {
             id,
@@ -358,7 +375,11 @@ impl AlifeWorld {
             capacity: spec.capacity,
             occupants: 0,
             reserved: 0,
-            squads: Vec::with_capacity(spec.capacity as usize),
+            // Plan 63/W4: the logical `max_population` capacity must never
+            // reserve physical memory — the occupying-squad list grows lazily
+            // with the squads that actually arrive (an oversized config value
+            // like 1e9 used to request 4 GiB up front).
+            squads: Vec::new(),
             synthetic: spec.synthetic,
         });
         let terrain = &self.terrains[id as usize];
@@ -372,7 +393,9 @@ impl AlifeWorld {
     /// # Panics
     ///
     /// Panics when the graph has no vertices, `start_vertex` is out of range,
-    /// `member_count` is zero or `speed` is not a finite non-negative number.
+    /// `member_count` is zero or `speed` is not a finite non-negative number,
+    /// or when the squad/agent limits ([`MAX_ALIFE_SQUADS`],
+    /// [`MAX_ALIFE_AGENTS`]) or the member id space would overflow.
     pub fn add_squad(&mut self, spec: SquadSpec) -> SquadId {
         let n = self.graph.vertex_count();
         assert!(n > 0, "AlifeWorld::add_squad requires a non-empty game graph");
@@ -386,14 +409,37 @@ impl AlifeWorld {
             spec.speed.is_finite() && spec.speed >= 0.0,
             "squad speed must be finite and non-negative"
         );
+        assert!(
+            self.squads.len() < MAX_ALIFE_SQUADS,
+            "AlifeWorld::add_squad: squad count exceeds the limit of {MAX_ALIFE_SQUADS}"
+        );
+        assert!(
+            spec.member_count <= MAX_ALIFE_AGENTS,
+            "squad member_count {} exceeds the agent limit of {MAX_ALIFE_AGENTS}",
+            spec.member_count
+        );
         let id = self.squads.len() as SquadId;
         let first_member = self.next_member;
-        self.next_member += spec.member_count;
-        let members: Vec<MemberId> = (first_member..self.next_member).collect();
+        let next_member = first_member
+            .checked_add(spec.member_count)
+            .expect("AlifeWorld::add_squad: member id space overflow");
+        let total_agents = self
+            .total_agents
+            .checked_add(spec.member_count)
+            .expect("AlifeWorld::add_squad: total agent sum overflow");
+        assert!(
+            total_agents <= MAX_ALIFE_AGENTS,
+            "AlifeWorld::add_squad: total agents {total_agents} exceed the limit of {MAX_ALIFE_AGENTS}"
+        );
+        self.next_member = next_member;
+        let members: Vec<MemberId> = (first_member..next_member).collect();
+        // Plan 63/W4: a shortest path never has more than one entry per graph
+        // vertex; clamp the configured reservation so a hand-set/huge
+        // `path_capacity` cannot request an oversized buffer per squad.
         let path_capacity = if self.config.path_capacity == 0 {
             n
         } else {
-            self.config.path_capacity
+            self.config.path_capacity.min(n)
         };
         let position = self
             .graph
@@ -417,7 +463,7 @@ impl AlifeWorld {
             vertex: spec.start_vertex,
             dwell_remaining: 0.0,
         });
-        self.total_agents += spec.member_count;
+        self.total_agents = total_agents;
         self.stats.squads_idle += 1;
         self.stats.squads_offline += 1;
         self.stats.agents_offline += spec.member_count;
@@ -474,6 +520,33 @@ impl AlifeWorld {
         if !cfg.online_radius.is_finite() || cfg.online_radius < 0.0 {
             return Err(bad(format!("invalid online_radius {}", cfg.online_radius)));
         }
+        // Plan 63/W4: a restored configuration must not request a per-squad
+        // route reservation beyond the graph (a shortest path never has more
+        // vertices than the graph).
+        if cfg.path_capacity > n as usize {
+            return Err(bad(format!(
+                "path_capacity {} exceeds the routing graph vertex count {n}",
+                cfg.path_capacity
+            )));
+        }
+        if state.terrains.len() > MAX_ALIFE_TERRAINS {
+            return Err(bad(format!(
+                "terrain count {} exceeds the limit of {MAX_ALIFE_TERRAINS}",
+                state.terrains.len()
+            )));
+        }
+        if state.squads.len() > MAX_ALIFE_SQUADS {
+            return Err(bad(format!(
+                "squad count {} exceeds the limit of {MAX_ALIFE_SQUADS}",
+                state.squads.len()
+            )));
+        }
+        if state.total_agents > MAX_ALIFE_AGENTS {
+            return Err(bad(format!(
+                "total_agents {} exceeds the limit of {MAX_ALIFE_AGENTS}",
+                state.total_agents
+            )));
+        }
         if let Some(c) = state.online_center {
             if !c.iter().all(|v| v.is_finite()) {
                 return Err(bad("non-finite online centre".to_owned()));
@@ -491,6 +564,14 @@ impl AlifeWorld {
                 return Err(bad(format!(
                     "terrain {i} vertex {} is out of range ({n} vertices)",
                     t.vertex
+                )));
+            }
+            // Occupancy sums are checked in u64 so a huge logical capacity
+            // cannot be exceeded by wrapped u32 counters (plan 63/W4).
+            if u64::from(t.occupants) + u64::from(t.reserved) > u64::from(t.capacity) {
+                return Err(bad(format!(
+                    "terrain {i} occupancy {} + reservations {} exceed capacity {}",
+                    t.occupants, t.reserved, t.capacity
                 )));
             }
             for &sid in &t.squads {
@@ -574,7 +655,15 @@ impl AlifeWorld {
             if !s.position.iter().all(|v| v.is_finite()) {
                 return Err(bad(format!("squad {i} has a non-finite position")));
             }
-            members_total += s.member_count as u64;
+            if s.member_count > MAX_ALIFE_AGENTS {
+                return Err(bad(format!(
+                    "squad {i} member_count {} exceeds the agent limit of {MAX_ALIFE_AGENTS}",
+                    s.member_count
+                )));
+            }
+            members_total = members_total
+                .checked_add(s.member_count as u64)
+                .ok_or_else(|| bad(format!("squad {i} member sum overflows u64")))?;
         }
         if members_total != state.total_agents as u64 {
             return Err(bad(format!(

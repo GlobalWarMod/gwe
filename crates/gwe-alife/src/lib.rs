@@ -85,7 +85,8 @@ pub use game_graph::{
 pub use loader::{GraphSource, LevelDataset, LoadTimings, ALL_SPAWN_PATH, LOCAL_GRAPH_NEIGHBORS};
 pub use sim::{
     AlifeConfig, AlifeStats, AlifeWorld, AlifeWorldState, MemberId, SmartTerrain, Squad, SquadId,
-    SquadSpec, SquadState, TerrainId, TerrainSpec, VertexId,
+    SquadSpec, SquadState, TerrainId, TerrainSpec, VertexId, MAX_ALIFE_AGENTS, MAX_ALIFE_SQUADS,
+    MAX_ALIFE_TERRAINS,
 };
 pub use smart::{
     load_all_defs, load_level_terrains, LevelTerrainsStats, SmartTerrainDef, DEFAULT_MAX_POPULATION,

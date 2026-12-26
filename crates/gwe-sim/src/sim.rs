@@ -197,6 +197,16 @@ fn speed_steps(speed: f32, step: f32) -> u32 {
         (speed / step).round().max(1.0) as u32
     }
 }
+
+/// Upper bound of the acceleration grid index accepted for a tick (plan 63/W2):
+/// the `ORDER_MAX_SPEED` grid plus the two-step acceleration/deceleration
+/// slack the snapshot validator allows. Runtime code clamps its current grid
+/// index to this bound so a corrupted or hand-restored `cur_steps` can never
+/// request a multi-kilometre step (which used to expand a contact-grid
+/// rectangle over millions of cells).
+fn max_plausible_steps(dt: f32) -> u32 {
+    speed_steps(ORDER_MAX_SPEED, speed_step(dt)).saturating_add(2)
+}
 /// Maximum plausible horizontal speed of one actor between two ticks (m/s).
 /// Above the `move_to` order cap ([`ORDER_MAX_SPEED`] = 20) so a real move is
 /// never mistaken for a teleport (plan 57 L2).
@@ -3438,6 +3448,7 @@ impl WorldSim {
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
         let step = speed_step(self.dt);
+        let max_cur = max_plausible_steps(self.dt);
         self.requests
             .resize(n, CharacterMoveRequest::new(CharacterId(0), Vec3::ZERO));
         let pos = &self.pos_buf[..n];
@@ -3493,7 +3504,11 @@ impl WorldSim {
                     // current speed climbs one grid step per tick and drops
                     // back to zero as soon as there is nothing to walk to.
                     let target_steps = speed_steps(ag.speed, step);
-                    let cur = ag.cur_steps;
+                    // Plan 63/W2: the current grid index is clamped to the
+                    // plausible acceleration-grid bound before it can drive
+                    // the velocity (a restored/corrupted value must not move
+                    // the agent kilometres in one tick).
+                    let cur = ag.cur_steps.min(max_cur);
                     let next = if !wants_move {
                         0
                     } else if cur < target_steps {
@@ -3522,6 +3537,7 @@ impl WorldSim {
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
         let step = speed_step(self.dt);
+        let max_cur = max_plausible_steps(self.dt);
         for i in 0..self.agents.len() {
             let mut dir = (0.0f32, 0.0f32);
             let mut wants_move = false;
@@ -3566,9 +3582,11 @@ impl WorldSim {
                     }
                 }
             }
-            // Accelerate toward the target speed: one grid step per tick.
+            // Accelerate toward the target speed: one grid step per tick. The
+            // current index is clamped to the plausible acceleration-grid
+            // bound (plan 63/W2).
             let target_steps = speed_steps(self.agents[i].speed, step);
-            let cur = self.agents[i].cur_steps;
+            let cur = self.agents[i].cur_steps.min(max_cur);
             let next = if !wants_move {
                 0
             } else if cur < target_steps {
@@ -3787,9 +3805,12 @@ impl WorldSim {
                     let moved =
                         (out.translation.x * out.translation.x + out.translation.z * out.translation.z)
                             .sqrt();
-                    // Expected step of this agent: its current (ramped) speed, so
-                    // the first accelerating ticks do not count as blocked.
-                    let speed_now = self.agents[i].cur_steps as f32 * speed_step(self.dt);
+                    // Expected step of this agent: its current (ramped) speed,
+                    // clamped to the plausible acceleration-grid bound (plan
+                    // 63/W2), so the first accelerating ticks do not count as
+                    // blocked.
+                    let speed_now = self.agents[i].cur_steps.min(max_plausible_steps(self.dt)) as f32
+                        * speed_step(self.dt);
                     let expected_step = speed_now * self.dt;
                     if moved < 0.25 * expected_step {
                         self.agents[i].stuck_ticks += 1;
@@ -8948,6 +8969,14 @@ return mod
         assert_eq!(speed_steps(0.01, step), 1);
         assert_eq!(speed_steps(f32::NAN, step), 0);
         assert_eq!(speed_steps(3.0, 0.0), 0);
+        // Plan 63/W2: the runtime clamp bounds a corrupted/oversized grid index
+        // (6 000 001 steps would be 10 km per tick at 60 Hz) to the plausible
+        // acceleration grid.
+        let cap = max_plausible_steps(1.0 / 60.0);
+        assert_eq!(cap, speed_steps(ORDER_MAX_SPEED, step) + 2);
+        let clamped_speed = 6_000_001u32.min(cap) as f32 * step;
+        assert!(clamped_speed <= 20.3, "clamped speed {clamped_speed}");
+        assert!(clamped_speed * (1.0 / 60.0) < 0.4, "clamped step below 0.4 m");
     }
 
     #[test]

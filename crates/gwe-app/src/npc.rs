@@ -27,9 +27,11 @@
 //! count).
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
+use gwe_anim::layers::LayerMaskCache;
 use gwe_anim::{
     sample_layered_skinning_batch, AnimationClip, AnimLibrary, AnimSignals, AnimState, LayerMask,
     LayerProfile, LayeredAnimator, LayeredPoseView, Skeleton,
@@ -726,8 +728,11 @@ pub struct NpcSystem {
     models: Vec<Mat4>,
     /// Reused captured layered pose views of the actors (plan 57 L3/T1).
     views: Vec<LayeredPoseView>,
-    /// Upper-body mask of [`LayerProfile::UPPER_BODY`] over the model OMF.
-    layer_mask: LayerMask,
+    /// Upper-body mask of [`LayerProfile::UPPER_BODY`] over the model OMF;
+    /// shared by every actor (plan 63/W8).
+    layer_mask: Arc<LayerMask>,
+    /// Immutable masks keyed by `(skeleton, OMF, profile)`.
+    mask_cache: LayerMaskCache,
     elapsed: f32,
     last_sample_ms: f64,
     updates: u64,
@@ -759,19 +764,27 @@ impl NpcSystem {
         let model = NpcModel::load(root_path)?;
         let bone_count = model.skeleton.bone_count();
         let layer_profile = LayerProfile::UPPER_BODY;
-        let layer_mask = match model.sm_params.as_ref() {
-            Some(sm) => LayerMask::from_smparams(&model.skeleton, sm, layer_profile.upper_parts),
-            None => LayerMask::empty(&model.skeleton),
-        };
+        // Plan 63/G4: the actor count is validated against the skinned batch
+        // storage limits (44 620 poses for a 47-bone mesh) before any actor or
+        // palette buffer is allocated. A request past the limit is refused
+        // before the scene starts instead of failing inside the RHI.
+        if count > 0 {
+            crate::sim_view::check_skinned_batch_need(count, bone_count)
+                .map_err(|e| format!("--npcs {count} rejected: {e}"))?;
+        }
+        let mut mask_cache = LayerMaskCache::new();
+        let layer_mask =
+            mask_cache.get_or_build(&model.skeleton, model.sm_params.as_ref(), layer_profile);
         let actors = build_actors(
             count,
             model.has_own_texture(),
             &model.library,
-            &model.skeleton,
-            model.sm_params.as_ref(),
             layer_profile,
+            &layer_mask,
         );
-        let palettes = vec![vec![Mat4::IDENTITY; bone_count]; actors.len()];
+        // Per-slot palettes are grown lazily in `tick` to the actual actor
+        // count instead of reserving per user input up front (plan 63/G4).
+        let palettes = Vec::new();
         Ok(Self {
             model,
             actors,
@@ -791,6 +804,7 @@ impl NpcSystem {
             models: Vec::new(),
             views: Vec::new(),
             layer_mask,
+            mask_cache,
         })
     }
 
@@ -1059,8 +1073,18 @@ impl NpcSystem {
         }
         let t = Instant::now();
         let bone_count = self.model.skeleton.bone_count();
-        if self.palettes.len() != self.actors.len() {
-            self.palettes = vec![vec![Mat4::IDENTITY; bone_count]; self.actors.len()];
+        // Plan 63/G4: grow the per-slot palettes lazily to the actual actor
+        // count (bounded by `load`'s validation) instead of recreating them.
+        if self.palettes.len() < self.actors.len() {
+            let template = vec![Mat4::IDENTITY; bone_count];
+            self.palettes
+                .resize_with(self.actors.len(), || template.clone());
+        }
+        self.palettes.truncate(self.actors.len());
+        for p in &mut self.palettes {
+            if p.len() != bone_count {
+                p.resize(bone_count, Mat4::IDENTITY);
+            }
         }
         {
             let lib = &self.model.library;
@@ -1167,6 +1191,22 @@ impl NpcSystem {
                 self.front_placed = true;
             }
         }
+        // Plan 63/G4: validate the batch need of the actual actor count before
+        // sampling poses; on refusal publish an empty batch generation.
+        let bones = self.model.skeleton.bone_count();
+        if let Err(e) = crate::sim_view::check_skinned_batch_need(self.actors.len(), bones) {
+            if self.placed {
+                let _ = renderer.set_skinned_batch(&[]);
+            }
+            self.palettes.clear();
+            self.last_sample_ms = 0.0;
+            let msg = format!(
+                "npc batch of {} actors ({bones} bones) rejected before sampling: {e}",
+                self.actors.len()
+            );
+            log::warn!("{msg}; published an empty generation");
+            return Err(msg);
+        }
         self.tick(dt);
         let t = Instant::now();
         self.upload(renderer)?;
@@ -1199,14 +1239,14 @@ impl NpcSystem {
 /// Builds `count` actors for the decorative ring: each actor gets its own
 /// animation state machine (decorrelated clip phase) and a demo profile
 /// (`index % 7`: idle, walk, run, aim-walk, fire bursts, hit pulses, dead
-/// after 1.2 s).
+/// after 1.2 s). All actors share the immutable upper-body mask of the model
+/// (plan 63/W8).
 fn build_actors(
     count: usize,
     own_texture: bool,
     lib: &AnimLibrary,
-    skeleton: &Skeleton,
-    sm_params: Option<&SmParams>,
     profile: LayerProfile,
+    mask: &Arc<LayerMask>,
 ) -> Vec<Actor> {
     const TINTS: [[f32; 4]; 8] = [
         [1.35, 0.95, 0.75, 1.0],
@@ -1221,7 +1261,7 @@ fn build_actors(
     let mut actors = Vec::with_capacity(count);
     for i in 0..count {
         let fi = i as f32;
-        let mut sm = LayeredAnimator::new(lib, skeleton, sm_params, profile);
+        let mut sm = gwe_anim::LayeredAnimator::with_mask(lib, profile, Arc::clone(mask));
         sm.seek(lib, 0.37 * fi);
         actors.push(Actor {
             pos: Vec3::ZERO,
@@ -2296,5 +2336,52 @@ mod tests {
             }
         }
         assert!(hits > 100, "too few random ground hits: {hits}");
+    }
+
+    // ---- plan 63/G4 + W8: npc limit checked before actors/palettes, shared mask ----
+
+    #[test]
+    fn g4_npc_system_rejects_over_limit_and_shares_one_mask() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT).exists() {
+            eprintln!("skip: {ROOT} is not present");
+            return;
+        }
+        let limit = crate::sim_view::max_skinned_batch_instances(47);
+        // 1 -> limit+1 -> 0 -> 1 (all after model load, before actor/palette
+        // allocation).
+        let sys = NpcSystem::load(ROOT, 1).expect("load 1");
+        assert_eq!(sys.palettes.len(), 0, "palettes grow lazily in tick");
+        assert_eq!(sys.actors.len(), 1);
+        assert_eq!(sys.mask_cache.builds(), 1, "one shared mask");
+        let left_lookups = sys.mask_cache.name_lookups();
+        let err = match NpcSystem::load(ROOT, limit + 1) {
+            Ok(_) => panic!("limit+1 must be rejected before allocation"),
+            Err(e) => e,
+        };
+        assert!(err.contains("rejected"), "{err}");
+        let zero = NpcSystem::load(ROOT, 0).expect("load 0");
+        assert_eq!(zero.actors.len(), 0);
+        assert_eq!(zero.palettes.len(), 0);
+        let many = NpcSystem::load(ROOT, 8).expect("load 8 again");
+        assert_eq!(many.mask_cache.builds(), 1, "one mask for all actors");
+        assert_eq!(many.mask_cache.len(), 1);
+        assert_eq!(
+            many.mask_cache.name_lookups(),
+            left_lookups,
+            "name lookups independent of actor count"
+        );
+        let shared = many.layer_mask.clone();
+        for a in &many.actors {
+            assert!(
+                Arc::ptr_eq(a.sm.mask_shared(), &shared),
+                "decorative actors share the model mask"
+            );
+        }
+        let mut many = many;
+        many.tick(0.0);
+        assert_eq!(many.palettes.len(), 8, "lazily allocated to actual actors");
+        assert!(many.palettes.iter().all(|p| p.len() == 47));
+        assert!(NpcSystem::load(ROOT, usize::MAX).is_err());
     }
 }

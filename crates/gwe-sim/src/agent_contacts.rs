@@ -86,6 +86,23 @@ const BUDGET_EPS: f32 = 1.0e-4;
 const SUPPORT_PROBE_SLACK: f32 = 0.18;
 /// Uniform horizontal grid cell size (m); larger than one capsule diameter.
 const GRID_CELL: f32 = 1.5;
+/// Absolute coordinate ceiling (m) of a grid cell index: coordinates that are
+/// non-finite or beyond this range are excluded from contact resolution and
+/// counted in [`ContactReport::invalid_inputs`] (plan 63/W2).
+const MAX_COORD_M: f32 = 1.0e6;
+/// Maximum grid cells one agent's swept rectangle may cover before the move is
+/// handled by the exact all-pairs fallback instead of enumerating cells (plan
+/// 63/W2: a 10 km teleport used to ask for ~22 million cells).
+const MAX_CELLS_PER_AGENT: u64 = 4096;
+/// Maximum total grid cell insertions per tick; further agents fall back to
+/// the exact path (bounded by [`MAX_LONG_AGENTS`]).
+const MAX_GRID_ENTRIES: u64 = 4_000_000;
+/// Maximum number of long-fallback agents one tick may resolve; past it the
+/// resolution is refused deterministically (positions stay unchanged, no
+/// silent contact-list truncation).
+const MAX_LONG_AGENTS: usize = 128;
+/// Maximum number of exact fallback pairs one tick may test.
+const MAX_FALLBACK_PAIRS: u64 = 4_000_000;
 
 /// One agent capsule proposed by the character batch (input to [`AgentContacts::resolve`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +152,15 @@ pub struct ContactReport {
     pub max_pen_after: f32,
     /// Position-based iterations actually run.
     pub iterations: u32,
+    /// Agents whose step was resolved by the exact all-pairs fallback (long
+    /// move / cell budget, plan 63/W2).
+    pub long_moves: u64,
+    /// Agents excluded because `old` or the proposed position was non-finite
+    /// or outside the coordinate range (plan 63/W2).
+    pub invalid_inputs: u64,
+    /// `1` when the tick exceeded the grid/fallback budget and the resolution
+    /// was refused with all positions left unchanged (plan 63/W2).
+    pub budget_rejected: u64,
 }
 
 /// Accumulated contact counters over many ticks (headless report line).
@@ -163,6 +189,12 @@ pub struct ContactTotals {
     pub max_pen_after: f32,
     /// Ticks with at least one candidate pair.
     pub ticks_with_contacts: u64,
+    /// Sum of [`ContactReport::long_moves`].
+    pub long_moves: u64,
+    /// Sum of [`ContactReport::invalid_inputs`].
+    pub invalid_inputs: u64,
+    /// Number of ticks refused by the grid/fallback budget.
+    pub budget_rejected: u64,
     /// Wall time spent in [`AgentContacts::resolve`] over the run (ms).
     pub ms_total: f64,
 }
@@ -187,6 +219,9 @@ impl ContactTotals {
         if report.candidates > 0 {
             self.ticks_with_contacts += 1;
         }
+        self.long_moves += report.long_moves;
+        self.invalid_inputs += report.invalid_inputs;
+        self.budget_rejected += report.budget_rejected;
         self.ms_total += ms;
     }
 }
@@ -224,6 +259,12 @@ pub struct AgentContacts {
     cand: Vec<u32>,
     /// Watched pairs (agent indices, ordered by identity rank) for the iterations.
     watch: Vec<(u32, u32)>,
+    /// Per-agent `old` and proposed positions are finite and in coordinate range.
+    valid: Vec<bool>,
+    /// Per-agent flag: the agent is handled by the exact fallback path.
+    in_long: Vec<bool>,
+    /// Agents of this tick resolved by the exact all-pairs fallback (identity order).
+    long_agents: Vec<u32>,
 }
 
 impl AgentContacts {
@@ -254,10 +295,20 @@ impl AgentContacts {
         self.allowance.clear();
         self.budget.clear();
         self.in_pair.clear();
+        self.valid.clear();
+        self.in_long.clear();
+        self.long_agents.clear();
         for i in 0..n {
             let a = &agents[i];
-            let d = positions[i] - a.old;
-            let moved = d.x * d.x + d.y * d.y + d.z * d.z > MOVED_EPS * MOVED_EPS;
+            let pa = positions[i];
+            // Plan 63/W2: non-finite or out-of-range coordinates never index the
+            // grid and never poison pair distances; they are counted, not dropped
+            // silently.
+            let ok = coord_ok(a.old) && coord_ok(pa);
+            let d = if ok { pa - a.old } else { Vec3::ZERO };
+            let moved = ok && d.x * d.x + d.y * d.y + d.z * d.z > MOVED_EPS * MOVED_EPS;
+            self.valid.push(ok);
+            self.in_long.push(false);
             self.moved.push(moved);
             self.disp.push(d);
             self.allowance.push(0.0);
@@ -265,6 +316,9 @@ impl AgentContacts {
             self.in_pair.push(false);
             if moved {
                 report.moved += 1;
+            }
+            if !ok {
+                report.invalid_inputs += 1;
             }
         }
         // An idle tick has nothing to resolve: no sort, no grid, no queries (~zero cost).
@@ -294,8 +348,12 @@ impl AgentContacts {
             self.stamp.resize(n, 0);
         }
         let reach = AGENT_RADIUS + MAX_CORRECTION_M;
+        let mut grid_entries: u64 = 0;
         for &i in &self.order {
             let idx = i as usize;
+            if !self.valid[idx] {
+                continue;
+            }
             let a = &agents[idx];
             let pa = positions[idx];
             let min_x = a.old.x.min(pa.x) - reach;
@@ -304,6 +362,26 @@ impl AgentContacts {
             let max_z = a.old.z.max(pa.z) + reach;
             let (cx0, cx1) = cell_range(min_x, max_x);
             let (cz0, cz1) = cell_range(min_z, max_z);
+            // Plan 63/W2: the swept rectangle size is computed with checked
+            // arithmetic before any double loop; a rectangle past the per-agent
+            // cell budget (or past the tick budget) is resolved by the exact
+            // fallback instead of enumerating cells.
+            let cells = match cell_rect_count(cx0, cx1, cz0, cz1) {
+                Some(c) if c <= MAX_CELLS_PER_AGENT => c,
+                _ => {
+                    self.in_long[idx] = true;
+                    self.long_agents.push(i);
+                    report.long_moves += 1;
+                    continue;
+                }
+            };
+            if grid_entries.saturating_add(cells) > MAX_GRID_ENTRIES {
+                self.in_long[idx] = true;
+                self.long_agents.push(i);
+                report.long_moves += 1;
+                continue;
+            }
+            grid_entries += cells;
             for cx in cx0..=cx1 {
                 for cz in cz0..=cz1 {
                     let key = cell_key(cx, cz);
@@ -316,10 +394,32 @@ impl AgentContacts {
             }
         }
 
-        // --- 3) candidate pairs in stable identity order ---------------------------------
+        // Plan 63/W2: bound the exact fallback before mutating anything. Past the
+        // budget the resolution is refused deterministically with every position
+        // unchanged (`budget_rejected = 1`), never a silently truncated list.
         self.watch.clear();
+        if self.long_agents.len() > MAX_LONG_AGENTS {
+            report.budget_rejected = 1;
+            return report;
+        }
+        let mut fallback_pairs = 0u64;
+        for &l in &self.long_agents {
+            let lr = u64::from(self.rank[l as usize]);
+            fallback_pairs =
+                fallback_pairs.saturating_add((n as u64).saturating_sub(1).saturating_sub(lr));
+        }
+        if fallback_pairs > MAX_FALLBACK_PAIRS {
+            report.budget_rejected = 1;
+            return report;
+        }
+
+        // --- 3) candidate pairs in stable identity order ---------------------------------
+        // Grid pairs (both agents have small swept rectangles).
         for &i in &self.order {
             let idx = i as usize;
+            if !self.valid[idx] || self.in_long[idx] {
+                continue;
+            }
             let a = &agents[idx];
             let pa = positions[idx];
             let min_x = a.old.x.min(pa.x) - reach;
@@ -353,56 +453,46 @@ impl AgentContacts {
                     }
                 }
             }
-            if self.cand.is_empty() {
+            for k in 0..self.cand.len() {
+                let j = self.cand[k];
+                evaluate_pair(
+                    i,
+                    j,
+                    agents,
+                    positions,
+                    &self.disp,
+                    &mut self.allowance,
+                    &mut self.in_pair,
+                    &mut self.watch,
+                    &mut report,
+                );
+            }
+        }
+        // Exact pairs involving a long-move agent: every pair with another
+        // valid agent of higher identity rank is tested against the capsules
+        // directly (`O(long × N)`, bounded above).
+        for &l in &self.long_agents {
+            let li = l as usize;
+            if !self.valid[li] {
                 continue;
             }
-            let a_old = a.old;
-            let a_new = positions[idx];
-            // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
-            // radius: a pair of different floors never interacts.
-            let a_lo = a_old.y.min(a_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
-            let a_hi = a_old.y.max(a_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
-            for k in 0..self.cand.len() {
-                let j = self.cand[k] as usize;
-                report.candidates += 1;
-                self.in_pair[idx] = true;
-                self.in_pair[j] = true;
-                let b = &agents[j];
-                let b_new = positions[j];
-                let b_lo = b.old.y.min(b_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
-                let b_hi = b.old.y.max(b_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
-                if a_hi < b_lo || b_hi < a_lo {
+            let lr = self.rank[li];
+            for &j in &self.order {
+                let jj = j as usize;
+                if self.rank[jj] <= lr || !self.valid[jj] {
                     continue;
                 }
-                let d0 = capsule_distance(a_old, b.old);
-                if d0 < MIN_SEPARATION {
-                    let need = MIN_SEPARATION - d0;
-                    if need > self.allowance[idx] {
-                        self.allowance[idx] = need;
-                    }
-                    if need > self.allowance[j] {
-                        self.allowance[j] = need;
-                    }
-                }
-                let (min_dist, _t) = swept_min_distance(
-                    a_old,
-                    self.disp[idx],
-                    b.old,
-                    self.disp[j],
+                evaluate_pair(
+                    l,
+                    j,
+                    agents,
+                    positions,
+                    &self.disp,
+                    &mut self.allowance,
+                    &mut self.in_pair,
+                    &mut self.watch,
+                    &mut report,
                 );
-                if min_dist < MIN_SEPARATION {
-                    report.colliding += 1;
-                    let pen = MIN_SEPARATION - min_dist;
-                    if pen > report.max_pen_before {
-                        report.max_pen_before = pen;
-                    }
-                }
-                // Pairs that are clear now but within one correction budget of each
-                // other are watched too: a nearby projection may push a third capsule
-                // into contact.
-                if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
-                    self.watch.push((i, self.cand[k]));
-                }
             }
         }
         // Per-agent correction allowance: the motion requested this tick plus any
@@ -760,6 +850,90 @@ fn cell_range(min: f32, max: f32) -> (i32, i32) {
         (min / GRID_CELL).floor() as i32,
         (max / GRID_CELL).floor() as i32,
     )
+}
+
+/// Coordinates accepted by the grid: finite and inside the cell-index range.
+#[inline]
+fn coord_ok(v: Vec3) -> bool {
+    v.x.is_finite()
+        && v.y.is_finite()
+        && v.z.is_finite()
+        && v.x.abs() <= MAX_COORD_M
+        && v.y.abs() <= MAX_COORD_M
+        && v.z.abs() <= MAX_COORD_M
+}
+
+/// Number of cells of the inclusive rectangle `[cx0..=cx1] × [cz0..=cz1]`,
+/// computed in `i64`/`u64` with a checked product (plan 63/W2: never let the
+/// rectangle area wrap or be enumerated before it is bounded).
+#[inline]
+fn cell_rect_count(cx0: i32, cx1: i32, cz0: i32, cz1: i32) -> Option<u64> {
+    if cx1 < cx0 || cz1 < cz0 {
+        return Some(0);
+    }
+    let nx = (i64::from(cx1) - i64::from(cx0) + 1) as u64;
+    let nz = (i64::from(cz1) - i64::from(cz0) + 1) as u64;
+    nx.checked_mul(nz)
+}
+
+/// Tests one candidate pair exactly (vertical bounds, pre-existing overlap
+/// allowance, swept collision report and watch list) — the shared pair rule of
+/// the grid path and the long-move fallback (plan 63/W2).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pair(
+    i: u32,
+    j: u32,
+    agents: &[ContactAgent],
+    positions: &[Vec3],
+    disp: &[Vec3],
+    allowance: &mut [f32],
+    in_pair: &mut [bool],
+    watch: &mut Vec<(u32, u32)>,
+    report: &mut ContactReport,
+) {
+    let idx = i as usize;
+    let jj = j as usize;
+    report.candidates += 1;
+    in_pair[idx] = true;
+    in_pair[jj] = true;
+    let a = &agents[idx];
+    let b = &agents[jj];
+    let a_old = a.old;
+    let a_new = positions[idx];
+    let b_new = positions[jj];
+    // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
+    // radius: a pair of different floors never interacts.
+    let a_lo = a_old.y.min(a_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+    let a_hi = a_old.y.max(a_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+    let b_lo = b.old.y.min(b_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+    let b_hi = b.old.y.max(b_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+    if a_hi < b_lo || b_hi < a_lo {
+        return;
+    }
+    let d0 = capsule_distance(a_old, b.old);
+    if d0 < MIN_SEPARATION {
+        let need = MIN_SEPARATION - d0;
+        if need > allowance[idx] {
+            allowance[idx] = need;
+        }
+        if need > allowance[jj] {
+            allowance[jj] = need;
+        }
+    }
+    let (min_dist, _t) = swept_min_distance(a_old, disp[idx], b.old, disp[jj]);
+    if min_dist < MIN_SEPARATION {
+        report.colliding += 1;
+        let pen = MIN_SEPARATION - min_dist;
+        if pen > report.max_pen_before {
+            report.max_pen_before = pen;
+        }
+    }
+    // Pairs that are clear now but within one correction budget of each other
+    // are watched too: a nearby projection may push a third capsule into
+    // contact.
+    if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
+        watch.push((i, j));
+    }
 }
 
 /// Distance between the volumes of two upright capsules at `a` and `b`.

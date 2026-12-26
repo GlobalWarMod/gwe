@@ -21,9 +21,11 @@
 //! the typical render budget.
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
+use gwe_anim::layers::LayerMaskCache;
 use gwe_anim::{
     interpolate_layered_view, sample_layered_skinning_batch, AnimLibrary, AnimSignals, AnimState,
     DirectionSelector, LayerMask, LayerProfile, LayeredAnimator, LayeredPoseView,
@@ -345,6 +347,22 @@ impl SimActor {
         sm_params: Option<&SmParams>,
         profile: LayerProfile,
     ) -> Self {
+        let mask = match (profile.enabled, sm_params) {
+            (true, Some(sm)) => LayerMask::from_smparams(skeleton, sm, profile.upper_parts),
+            _ => LayerMask::empty(skeleton),
+        };
+        Self::with_mask(agent, own_texture, lib, profile, Arc::new(mask))
+    }
+
+    /// Builds an actor around the shared immutable mask of its model/profile
+    /// combination (plan 63/W8): only the mutable animation state is per actor.
+    fn with_mask(
+        agent: usize,
+        own_texture: bool,
+        lib: &AnimLibrary,
+        profile: LayerProfile,
+        mask: Arc<LayerMask>,
+    ) -> Self {
         let fi = agent as f32;
         let tint = if own_texture {
             const SHADES: [f32; 6] = [1.0, 0.94, 0.90, 0.97, 0.86, 0.93];
@@ -353,7 +371,7 @@ impl SimActor {
         } else {
             TINTS[agent % TINTS.len()]
         };
-        let mut sm = LayeredAnimator::new(lib, skeleton, sm_params, profile);
+        let mut sm = LayeredAnimator::with_mask(lib, profile, mask);
         // Decorrelate the actors: spread them over the idle clip.
         sm.seek(lib, 0.37 * fi);
         Self {
@@ -650,14 +668,59 @@ fn capsule_center(snapshot: &AgentTickSnapshot) -> Vec3 {
 }
 
 
-/// Upper-body bone mask of `profile` over the model's OMF partitions
-/// (plan 57 L3); empty in legacy mode or when the OMF carried no
-/// `S_SMPARAMS`.
-fn layer_mask_for(model: &NpcModel, profile: LayerProfile) -> LayerMask {
-    match (profile.enabled, model.sm_params.as_ref()) {
-        (true, Some(sm)) => LayerMask::from_smparams(&model.skeleton, sm, profile.upper_parts),
-        _ => LayerMask::empty(&model.skeleton),
+/// Maximum number of instances one skinned batch can hold for a mesh with
+/// `bones` bones: both the instance and the palette storage buffers are bound
+/// as single storage buffers limited to 128 MiB (57/R5, plan 63/G4). Pure
+/// checked arithmetic, no allocation — callers validate a requested limit
+/// before creating any per-instance buffers.
+pub(crate) fn max_skinned_batch_instances(bones: usize) -> usize {
+    use gwe_render::skinned::{
+        SKIN_INSTANCE_BYTES, SKIN_MATRIX_BYTES, SKIN_MAX_STORAGE_BINDING_BYTES,
+    };
+    if bones == 0 || bones > gwe_render::SKIN_MAX_BONES {
+        return 0;
     }
+    let per_pose = match (bones as u64).checked_mul(SKIN_MATRIX_BYTES as u64) {
+        Some(v) if v > 0 => v,
+        _ => return 0,
+    };
+    let by_instances = SKIN_MAX_STORAGE_BINDING_BYTES / SKIN_INSTANCE_BYTES;
+    let by_palettes = SKIN_MAX_STORAGE_BINDING_BYTES / per_pose;
+    by_instances.min(by_palettes).min(usize::MAX as u64) as usize
+}
+
+/// Validates that `instances` poses of a `bones`-bone mesh fit the skinned
+/// batch storage-buffer limits (57/R5, plan 63/G4) before any palette
+/// allocation or pose sampling happens.
+pub(crate) fn check_skinned_batch_need(instances: usize, bones: usize) -> Result<(), String> {
+    let bones_u32 = u32::try_from(bones)
+        .map_err(|_| format!("skinned batch: {bones} bones do not fit u32"))?;
+    if bones == 0 || bones > gwe_render::SKIN_MAX_BONES {
+        return Err(format!(
+            "skinned batch: {bones} bones, the limit is {}",
+            gwe_render::SKIN_MAX_BONES
+        ));
+    }
+    gwe_render::skinned::skin_batch_bytes(instances, bones_u32)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "{e} ({} instances requested, {bones} bones, at most {} poses fit)",
+                instances,
+                max_skinned_batch_instances(bones)
+            )
+        })
+}
+
+/// Upper-body bone mask of `profile` over the model's OMF partitions
+/// (plan 57 L3), cached per `(skeleton, OMF, profile)` and shared by every
+/// actor (plan 63/W8).
+fn layer_mask_for(
+    cache: &mut LayerMaskCache,
+    model: &NpcModel,
+    profile: LayerProfile,
+) -> Arc<LayerMask> {
+    cache.get_or_build(&model.skeleton, model.sm_params.as_ref(), profile)
 }
 /// Sim-driven skinned NPC renderer (owns the loaded model + actor states).
 pub struct SimNpcView {
@@ -714,8 +777,11 @@ pub struct SimNpcView {
     /// [`LayerProfile::UPPER_BODY`] by default for `--sim`, switchable to
     /// [`LayerProfile::LEGACY`] with [`Self::set_layer_profile`].
     layer_profile: LayerProfile,
-    /// Upper-body bone mask of `layer_profile` over the model OMF partitions.
-    layer_mask: LayerMask,
+    /// Upper-body bone mask of `layer_profile` over the model OMF partitions;
+    /// shared by every actor (plan 63/W8).
+    layer_mask: Arc<LayerMask>,
+    /// Immutable masks keyed by `(skeleton, OMF, profile)` (plan 63/W8).
+    mask_cache: LayerMaskCache,
 }
 
 impl SimNpcView {
@@ -729,8 +795,22 @@ impl SimNpcView {
             .v_ref(AnimState::Walk)
             .unwrap_or(WALK_STRIDE_SPEED);
         let walk_min_speed = (walk_vref * MIN_STRIDE_RATE).max(0.05);
+        // Plan 63/G4: the requested render limit is validated against the
+        // skinned batch storage limits before any per-instance palette buffer
+        // is created. `palettes` grows lazily to the actually selected count
+        // instead of reserving `max_instances` slots up front.
+        if max_instances > 0 {
+            check_skinned_batch_need(max_instances, model.skeleton.bone_count()).map_err(
+                |e| {
+                    format!(
+                        "sim render limit {max_instances} rejected: {e}"
+                    )
+                },
+            )?;
+        }
         let layer_profile = LayerProfile::UPPER_BODY;
-        let layer_mask = layer_mask_for(&model, layer_profile);
+        let mut mask_cache = LayerMaskCache::new();
+        let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
         Ok(Self {
             model,
             own_texture,
@@ -742,7 +822,7 @@ impl SimNpcView {
             classified: Vec::new(),
             candidates: Vec::new(),
             selected: Vec::new(),
-            palettes: vec![Vec::new(); max_instances],
+            palettes: Vec::new(),
             models: Vec::new(),
             last_select: SelectStats::default(),
             last_distance: DEFAULT_CULL_DISTANCE,
@@ -763,6 +843,7 @@ impl SimNpcView {
             sim_tick_primed: false,
             layer_profile,
             layer_mask,
+            mask_cache,
         })
     }
 
@@ -781,19 +862,53 @@ impl SimNpcView {
             return;
         }
         self.layer_profile = profile;
-        self.layer_mask = layer_mask_for(&self.model, profile);
+        self.layer_mask = layer_mask_for(&mut self.mask_cache, &self.model, profile);
+        // Plan 63/W8: drop the superseded mask versions once no actor holds
+        // them (the actors are rebuilt below with the shared new mask).
+        self.mask_cache.retain_profile(profile);
         let lib = &self.model.library;
-        let skeleton = &self.model.skeleton;
-        let sm = self.model.sm_params.as_ref();
+        let mask = Arc::clone(&self.layer_mask);
         let own_texture = self.own_texture;
         for (i, actor) in self.states.iter_mut().enumerate() {
-            *actor = SimActor::new(i, own_texture, lib, skeleton, sm, profile);
+            *actor = SimActor::with_mask(i, own_texture, lib, profile, Arc::clone(&mask));
         }
     }
 
     /// Number of bones owned by the upper-body layer (`0` in legacy mode).
     pub fn layer_mask_bones(&self) -> usize {
         self.layer_mask.len()
+    }
+
+    /// Number of masks built by the shared mask cache (plan 63/W8 test
+    /// counter: proportional to the unique `(skeleton, OMF, profile)`
+    /// combinations, never to the actor count).
+    #[allow(dead_code)]
+    pub fn layer_mask_builds(&self) -> u64 {
+        self.mask_cache.builds()
+    }
+
+    /// Number of skeleton name lookups performed while building masks
+    /// (plan 63/W8: independent of the actor count).
+    #[allow(dead_code)]
+    pub fn layer_mask_name_lookups(&self) -> u64 {
+        self.mask_cache.name_lookups()
+    }
+
+    /// Number of cached masks currently held (old profiles are released on
+    /// [`Self::set_layer_profile`]).
+    pub fn layer_mask_cache_len(&self) -> usize {
+        self.mask_cache.len()
+    }
+
+    /// Configured render limit (`--sim-render`).
+    pub fn max_instances(&self) -> usize {
+        self.max_instances
+    }
+
+    /// Number of per-slot palette buffers currently materialised (grows with
+    /// the actually selected count, not with the configured limit).
+    pub fn palette_slots(&self) -> usize {
+        self.palettes.len()
     }
 
     /// Number of directional locomotion cycles loaded in the library.
@@ -928,12 +1043,16 @@ impl SimNpcView {
         if self.states.len() < total {
             let own_texture = self.own_texture;
             let lib = &self.model.library;
-            let skeleton = &self.model.skeleton;
-            let sm_params = self.model.sm_params.as_ref();
             let profile = self.layer_profile;
+            let mask = Arc::clone(&self.layer_mask);
             for i in self.states.len()..total {
-                self.states
-                    .push(SimActor::new(i, own_texture, lib, skeleton, sm_params, profile));
+                self.states.push(SimActor::with_mask(
+                    i,
+                    own_texture,
+                    lib,
+                    profile,
+                    Arc::clone(&mask),
+                ));
             }
         }
         self.positions.clear();
@@ -968,7 +1087,7 @@ impl SimNpcView {
         }
 
         // --- distance + frustum cull, nearest-first limit ------------------
-        let select = select_agents(
+        let mut select = select_agents(
             &self.positions,
             &cull,
             self.max_instances,
@@ -978,6 +1097,34 @@ impl SimNpcView {
         self.selected.clear();
         self.selected
             .extend(self.candidates.iter().map(|&(_, agent)| agent));
+        // Plan 63/G4: validate the storage-buffer need of the actually
+        // selected count before any pose is sampled or a palette grows. On
+        // rejection publish an empty batch generation (no stale matrices,
+        // palettes, index count or shadow casters) with diagnostics.
+        let bone_count = self.model.skeleton.bone_count();
+        if let Err(e) = check_skinned_batch_need(select.visible, bone_count) {
+            let rejected = select.visible;
+            select.visible = 0;
+            self.selected.clear();
+            self.last_select = select;
+            self.models.clear();
+            self.render_poses.clear();
+            self.palettes.clear();
+            self.frame_states = [0; AnimState::COUNT];
+            let t_upload = Instant::now();
+            renderer
+                .set_skinned_batch(&[])
+                .map_err(|e2| format!("set_skinned_batch(empty): {e2}"))?;
+            let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
+            self.last_sample_ms = 0.0;
+            log::warn!(
+                "sim npcs: batch of {rejected} selected poses ({bone_count} bones) rejected before sampling: {e}; published an empty generation"
+            );
+            self.record_frame(select, 0, 0.0, upload_ms);
+            return Err(format!(
+                "sim npcs: batch of {rejected} selected poses ({bone_count} bones) rejected: {e}"
+            ));
+        }
         self.last_select = select;
         debug_assert_eq!(self.selected.len(), select.visible);
 
@@ -1219,7 +1366,9 @@ impl SimNpcView {
         }
 
         // --- skinning batch ------------------------------------------------
-        let bone_count = self.model.skeleton.bone_count();
+        if self.palettes.len() < count {
+            self.palettes.resize_with(count, Vec::new);
+        }
         for p in self.palettes.iter_mut().take(count) {
             if p.len() != bone_count {
                 p.resize(bone_count, Mat4::IDENTITY);
@@ -2440,7 +2589,165 @@ mod tests {
         view.set_layer_profile(LayerProfile::LEGACY);
         assert_eq!(view.layer_profile(), LayerProfile::LEGACY);
         assert_eq!(view.layer_mask_bones(), 0);
+        assert_eq!(view.layer_mask_cache_len(), 1, "old mask released");
         view.set_layer_profile(LayerProfile::UPPER_BODY);
         assert_eq!(view.layer_mask_bones(), 34);
+        assert_eq!(view.layer_mask_cache_len(), 1, "only the active mask kept");
+    }
+
+    // ---- plan 63/W8: shared upper-body mask, no per-actor name lookups ----
+
+    fn w8_sm_params() -> SmParams {
+        use gwe_assets_xray::skeleton::{SmBone, SmPart};
+        SmParams {
+            version: 4,
+            parts: vec![
+                SmPart {
+                    name: "legs".to_owned(),
+                    bones: vec![SmBone {
+                        name: "root".to_owned(),
+                        slot: 0,
+                    }],
+                },
+                SmPart {
+                    name: "torso".to_owned(),
+                    bones: vec![SmBone {
+                        name: "ROOT".to_owned(),
+                        slot: 0,
+                    }],
+                },
+            ],
+            motion_defs: Vec::new(),
+            slot_count: 1,
+        }
+    }
+
+    #[test]
+    fn w8_shared_mask_builds_once_and_lookups_do_not_scale_with_actors() {
+        let lib = t1_library();
+        let skel = t1_skeleton();
+        let sm = w8_sm_params();
+        let profile = LayerProfile::UPPER_BODY;
+
+        // N = 1: one build, one name lookup (the torso bone).
+        let mut cache_one = LayerMaskCache::new();
+        let mask_one = cache_one.get_or_build(&skel, Some(&sm), profile);
+        let lookups_one = cache_one.name_lookups();
+        assert_eq!(cache_one.builds(), 1);
+        assert!(lookups_one > 0, "mask construction looked up bones");
+        let actor_one = SimActor::with_mask(0, true, &lib, profile, Arc::clone(&mask_one));
+
+        // N = 256: same single build and the same number of name lookups.
+        let mut cache_many = LayerMaskCache::new();
+        let shared = cache_many.get_or_build(&skel, Some(&sm), profile);
+        let mut actors = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let mask = cache_many.get_or_build(&skel, Some(&sm), profile);
+            assert!(Arc::ptr_eq(&mask, &shared));
+            actors.push(SimActor::with_mask(
+                i,
+                true,
+                &lib,
+                profile,
+                mask,
+            ));
+        }
+        assert_eq!(cache_many.builds(), 1, "one mask per unique combination");
+        assert_eq!(cache_many.len(), 1);
+        assert_eq!(
+            cache_many.name_lookups(),
+            lookups_one,
+            "name lookups independent of the actor count"
+        );
+        assert!(cache_many.name_lookups() < 256);
+        assert_eq!(cache_many.hits(), 256, "one build, every later request a hit");
+        for a in &actors {
+            assert!(
+                Arc::ptr_eq(a.sm.mask_shared(), &shared),
+                "every actor shares the same mask allocation"
+            );
+            assert_eq!(a.sm.mask().weights(), shared.weights());
+        }
+        // The shared mask equals the per-actor construction path (57B).
+        let own = LayerMask::from_smparams(&skel, &sm, profile.upper_parts);
+        assert_eq!(own, *mask_one);
+        assert_eq!(own.weights(), shared.weights());
+
+        // Profile switch builds a new mask and releases the old version.
+        cache_many.retain_profile(LayerProfile::LEGACY);
+        assert_eq!(cache_many.len(), 0, "superseded mask version released");
+        let legacy = cache_many.get_or_build(&skel, Some(&sm), LayerProfile::LEGACY);
+        assert!(legacy.is_empty());
+        assert_eq!(cache_many.builds(), 2);
+
+        // Behaviour parity with the per-actor `LayeredAnimator::new` path:
+        // same transitions, poses, directions and events over a run.
+        let mut legacy_own = SimActor::new(0, true, &lib, &skel, Some(&sm), profile);
+        let mut layered_shared = SimActor::with_mask(0, true, &lib, profile, Arc::clone(&shared));
+        let mut tick = 0u64;
+        let mut x = 0.0f32;
+        let sig = t1_signals(T1_SPEED);
+        for _ in 0..30 {
+            tick += 1;
+            x += T1_STEP;
+            let pair = t1_route_pair(tick, T1_SPEED);
+            legacy_own.advance_sim_pair(&lib, &pair, &sig, T1_DT);
+            layered_shared.advance_sim_pair(&lib, &pair, &sig, T1_DT);
+            assert_eq!(legacy_own.sm.state(), layered_shared.sm.state());
+            assert_eq!(legacy_own.sm.direction(), layered_shared.sm.direction());
+            assert_eq!(legacy_own.sm.transitions(), layered_shared.sm.transitions());
+            assert_eq!(legacy_own.sm.events(), layered_shared.sm.events());
+            assert_eq!(legacy_own.curr_frame.pose, layered_shared.curr_frame.pose);
+        }
+        let _ = (x, actor_one);
+    }
+
+    // ---- plan 63/G4: batch limits checked before sampling/allocating ------
+
+    #[test]
+    fn g4_skinned_batch_limits_are_checked_before_allocation() {
+        // 47-bone hero rig: 128 MiB binding limit -> 44 620 poses.
+        assert_eq!(max_skinned_batch_instances(47), 44_620);
+        assert!(check_skinned_batch_need(44_620, 47).is_ok());
+        let err = check_skinned_batch_need(44_621, 47).unwrap_err();
+        assert!(err.contains("storage") || err.contains("binding"), "{err}");
+        // Enormous input is rejected by checked arithmetic, no allocation.
+        assert!(check_skinned_batch_need(usize::MAX, 47).is_err());
+        assert!(check_skinned_batch_need(1, usize::MAX).is_err());
+        assert_eq!(max_skinned_batch_instances(0), 0);
+        assert_eq!(max_skinned_batch_instances(gwe_render::SKIN_MAX_BONES + 1), 0);
+        // Small counts fit; zero poses are always valid (empty batch).
+        assert!(check_skinned_batch_need(0, 47).is_ok());
+        assert!(check_skinned_batch_need(1, 47).is_ok());
+        assert!(check_skinned_batch_need(256, 47).is_ok());
+        // More bones -> fewer poses.
+        assert!(max_skinned_batch_instances(256) < max_skinned_batch_instances(47));
+    }
+
+    #[test]
+    fn g4_sim_view_load_sequence_rejects_over_limit_without_palettes() {
+        if !std::path::Path::new(REAL_ROOT).exists() {
+            eprintln!("skip: {REAL_ROOT} is not present");
+            return;
+        }
+        let limit = max_skinned_batch_instances(47);
+        // 1 -> limit+1 -> 0 -> 1.
+        let one = SimNpcView::load(REAL_ROOT, 1).expect("limit 1");
+        assert_eq!(one.max_instances(), 1);
+        assert_eq!(one.palette_slots(), 0, "no per-limit palette reserve");
+        let err = match SimNpcView::load(REAL_ROOT, limit + 1) {
+            Ok(_) => panic!("limit+1 must be rejected before the scene starts"),
+            Err(e) => e,
+        };
+        assert!(err.contains("rejected"), "{err}");
+        let zero = SimNpcView::load(REAL_ROOT, 0).expect("limit 0");
+        assert_eq!(zero.max_instances(), 0);
+        assert_eq!(zero.palette_slots(), 0);
+        let again = SimNpcView::load(REAL_ROOT, 1).expect("limit 1 again");
+        assert_eq!(again.palette_slots(), 0);
+        // Huge limit is refused without allocating per-limit buffers.
+        let t = std::time::Instant::now();
+        assert!(SimNpcView::load(REAL_ROOT, usize::MAX).is_err());
+        assert!(t.elapsed().as_secs_f64() < 5.0, "huge limit rejected fast");
     }
 }

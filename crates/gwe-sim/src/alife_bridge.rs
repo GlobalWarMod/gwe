@@ -23,7 +23,8 @@ use std::time::Instant;
 
 use gwe_alife::{
     AlifeConfig, AlifeWorld, GraphSource, LevelDataset, SimBoardStats, SquadId, SquadJob, SquadSpec,
-    SquadState, TerrainSpec, DEFAULT_MAX_POPULATION,
+    SquadState, TerrainSpec, DEFAULT_MAX_POPULATION, MAX_ALIFE_AGENTS, MAX_ALIFE_SQUADS,
+    MAX_ALIFE_TERRAINS,
 };
 use gwe_assets::AssetRoot;
 
@@ -37,6 +38,64 @@ pub const ONLINE_RADIUS_M: f32 = 120.0;
 const SQUAD_SPEED: f32 = 4.0;
 /// Synthetic terrain capacity used when the real terrains are too small.
 const SYNTH_CAPACITY: u32 = 12;
+
+/// Largest number of agents the `squads` synthetic squads (`4 + i % 5`
+/// members each) can contain: checked upper bound computed before any
+/// reservation (plan 63/W4).
+fn synthetic_agent_upper_bound(squads: usize) -> u64 {
+    let s = squads as u64;
+    let full = s / 5;
+    let rem = s % 5;
+    // One full cycle of five squads: 4 + 5 + 6 + 7 + 8 = 30 members.
+    let tail: u64 = (0..rem).map(|i| 4 + i as u64).sum();
+    full.saturating_mul(30).saturating_add(tail)
+}
+
+/// Validates a requested synthetic squad count before any generation or
+/// reservation (plan 63/W4): big CLI input is refused explicitly.
+fn validate_squad_request(squads: usize) -> Result<(), String> {
+    if squads > MAX_ALIFE_SQUADS {
+        return Err(format!(
+            "alife squads {squads} exceeds the limit of {MAX_ALIFE_SQUADS}"
+        ));
+    }
+    let max_agents = synthetic_agent_upper_bound(squads);
+    if max_agents > u64::from(MAX_ALIFE_AGENTS) {
+        return Err(format!(
+            "alife squads {squads} needs up to {max_agents} agents, above the limit of {MAX_ALIFE_AGENTS}"
+        ));
+    }
+    Ok(())
+}
+
+/// Synthetic terrains of [`SYNTH_CAPACITY`] needed for a capacity `deficit`
+/// (`None` on overflow of the needed count).
+fn synthetic_terrain_count(deficit: u64) -> Option<usize> {
+    let step = u64::from(SYNTH_CAPACITY);
+    let count = deficit.checked_add(step - 1)? / step;
+    usize::try_from(count).ok()
+}
+
+/// Upper bound of the total per-squad route reservation of one session
+/// (`4 bytes × squads × graph vertices`, plan 63/W4): bounded before the
+/// synthetic squads and their path buffers are generated.
+const MAX_PATH_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Checked route reservation in bytes of `squads` squads on a
+/// `vertices`-vertex routing graph (plan 63/W4).
+fn path_reserve_bytes(squads: usize, vertices: usize) -> Option<u64> {
+    (squads as u64)
+        .checked_mul(vertices as u64)?
+        .checked_mul(4)
+}
+
+/// Checked `u64` sum of the logical capacities of `specs` (plan 63/W4:
+/// logical `max_population` values never size a physical reservation).
+fn capacity_sum(specs: &[TerrainSpec]) -> Option<u64> {
+    specs
+        .iter()
+        .try_fold(0u64, |acc, t| acc.checked_add(u64::from(t.capacity)))
+}
 
 /// One online squad exported from the offline world to the online simulation.
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +220,9 @@ impl AlifeBridge {
     /// Loads the level dataset and builds an [`AlifeWorld`] with `squads`
     /// synthetic squads (same layout as `alife_bench`).
     pub fn build(assets: &AssetRoot, level: &str, squads: usize) -> Result<Self, String> {
+        // Plan 63/W4: refuse an oversized synthetic squad count before any
+        // data load, generation or reservation.
+        validate_squad_request(squads)?;
         let t = Instant::now();
         let dataset = LevelDataset::load(assets, level)
             .map_err(|e| format!("alife dataset '{level}': {e}"))?;
@@ -172,6 +234,15 @@ impl AlifeBridge {
         let n_vertices = dataset.graph.vertex_count();
         if n_vertices == 0 {
             return Err(format!("alife routing graph of '{level}' has no vertices"));
+        }
+        // Plan 63/W4: bound the session route reservation before creating the
+        // synthetic squads (`4 × squads × vertices` bytes).
+        let path_reserve = path_reserve_bytes(squads, n_vertices)
+            .ok_or_else(|| "alife squad route reservation overflows u64".to_string())?;
+        if path_reserve > MAX_PATH_RESERVE_BYTES {
+            return Err(format!(
+                "alife squads {squads} on {n_vertices} graph vertices would reserve {path_reserve} bytes of routes, the limit is {MAX_PATH_RESERVE_BYTES}"
+            ));
         }
 
         // Real smart terrains mapped onto the routing graph by nearest vertex.
@@ -192,7 +263,16 @@ impl AlifeBridge {
             });
         }
         let real_terrains = terrain_specs.len();
-        let real_capacity: u32 = terrain_specs.iter().map(|t| t.capacity).sum();
+        if real_terrains > MAX_ALIFE_TERRAINS {
+            return Err(format!(
+                "alife smart terrains {real_terrains} exceed the limit of {MAX_ALIFE_TERRAINS}"
+            ));
+        }
+        // Plan 63/W4: logical capacities are summed in u64 with a checked add;
+        // a huge `max_population` is a logical number, never a physical size.
+        let real_capacity = capacity_sum(&terrain_specs).ok_or_else(|| {
+            "alife smart terrain capacity sum overflows u64".to_string()
+        })?;
 
         // Synthetic squads: 4..=8 members, factions from the real templates.
         let mut rng = Rng(ALIFE_SEED | 1);
@@ -202,12 +282,19 @@ impl AlifeBridge {
             dataset.squad_defs.factions.clone()
         };
         let mut squad_specs: Vec<SquadSpec> = Vec::with_capacity(squads);
-        let mut total_agents = 0u32;
+        let mut total_agents = 0u64;
         for i in 0..squads {
             let member_count = 4 + (i as u32 % 5);
             let start_vertex = ((rng.next_u64() % n_vertices as u64) as u32).min(n_vertices as u32 - 1);
             let faction = factions[(i * 13 + 3) % factions.len()].clone();
-            total_agents += member_count;
+            total_agents = total_agents
+                .checked_add(u64::from(member_count))
+                .ok_or_else(|| "alife synthetic agent sum overflows u64".to_string())?;
+            if total_agents > u64::from(MAX_ALIFE_AGENTS) {
+                return Err(format!(
+                    "alife squads {squads} exceed the agent limit of {MAX_ALIFE_AGENTS}"
+                ));
+            }
             squad_specs.push(SquadSpec {
                 faction,
                 member_count,
@@ -218,12 +305,20 @@ impl AlifeBridge {
 
         // Synthetic terrains when the real terrains cannot hold the squads
         // (target total capacity ~ 1.2x the agent count).
-        let needed_capacity = total_agents + total_agents / 5;
+        let needed_capacity = total_agents
+            .checked_add(total_agents / 5)
+            .ok_or_else(|| "alife required capacity overflows u64".to_string())?;
         let mut synthetic_terrains = 0usize;
         if needed_capacity > real_capacity {
             let deficit = needed_capacity - real_capacity;
-            let count = (deficit + SYNTH_CAPACITY - 1) / SYNTH_CAPACITY;
-            for i in 0..count as usize {
+            let count = synthetic_terrain_count(deficit)
+                .ok_or_else(|| format!("alife capacity deficit {deficit} needs too many terrains"))?;
+            if count > MAX_ALIFE_TERRAINS.saturating_sub(terrain_specs.len()) {
+                return Err(format!(
+                    "alife synthetic terrains {count} exceed the terrain limit of {MAX_ALIFE_TERRAINS}"
+                ));
+            }
+            for i in 0..count {
                 let vertex = ((i * 37 + 11) % n_vertices) as u32;
                 let position = dataset
                     .graph
@@ -242,7 +337,11 @@ impl AlifeBridge {
         }
 
         let terrains = terrain_specs.len();
-        let capacity: u32 = terrain_specs.iter().map(|t| t.capacity).sum();
+        let total_capacity = capacity_sum(&terrain_specs).ok_or_else(|| {
+            "alife smart terrain capacity sum overflows u64".to_string()
+        })?;
+        // Reported only; the world stores each terrain's own u32 capacity.
+        let capacity: u32 = u32::try_from(total_capacity).unwrap_or(u32::MAX);
         let graph_vertices = n_vertices;
         let graph_edges = dataset.graph.edge_count();
 
@@ -460,5 +559,118 @@ impl AlifeBridge {
             purpose_generic: b.generic as u32,
             jobs: self.world.squad_job_counts(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terrain(capacity: u32) -> TerrainSpec {
+        TerrainSpec {
+            name: "t".to_owned(),
+            position: [0.0; 3],
+            vertex: 0,
+            capacity,
+            synthetic: false,
+        }
+    }
+
+    #[test]
+    fn w4_synthetic_squad_request_is_bounded_and_big_cli_rejected() {
+        // One cycle of five squads has 4+5+6+7+8 = 30 agents.
+        assert_eq!(synthetic_agent_upper_bound(0), 0);
+        assert_eq!(synthetic_agent_upper_bound(1), 4);
+        assert_eq!(synthetic_agent_upper_bound(5), 30);
+        assert_eq!(synthetic_agent_upper_bound(6), 34);
+        // Huge arithmetic saturates instead of wrapping.
+        assert!(synthetic_agent_upper_bound(usize::MAX) > u64::from(MAX_ALIFE_AGENTS));
+        // Big CLI input is refused before any load/generation.
+        assert!(validate_squad_request(0).is_ok());
+        assert!(validate_squad_request(8).is_ok());
+        assert!(validate_squad_request(200).is_ok());
+        let err = validate_squad_request(usize::MAX).unwrap_err();
+        assert!(err.contains("exceeds") || err.contains("above"), "{err}");
+        assert!(validate_squad_request(MAX_ALIFE_SQUADS + 1).is_err());
+        // Within the squad limit but above the agent limit is also refused.
+        assert!(validate_squad_request(MAX_ALIFE_SQUADS).is_err());
+        // The largest valid request fits comfortably.
+        assert!(validate_squad_request(166_666).is_ok());
+    }
+
+    #[test]
+    fn w4_capacity_sums_and_synthetic_count_are_checked_u64() {
+        // Logical capacity sum never wraps u32 and never allocates: two huge
+        // smart terrains sum in u64.
+        let huge = [terrain(u32::MAX), terrain(u32::MAX)];
+        assert_eq!(
+            capacity_sum(&huge),
+            Some(2 * u64::from(u32::MAX)),
+            "logical capacity summed in u64"
+        );
+        assert_eq!(capacity_sum(&[]), Some(0));
+        // Synthetic terrain count is ceil(deficit / 12) with a checked add.
+        assert_eq!(synthetic_terrain_count(0), Some(0));
+        assert_eq!(synthetic_terrain_count(1), Some(1));
+        assert_eq!(synthetic_terrain_count(12), Some(1));
+        assert_eq!(synthetic_terrain_count(13), Some(2));
+        assert_eq!(synthetic_terrain_count(u64::MAX), None, "overflow refused");
+        // Huge logical capacity needs no synthetic terrain when it covers the
+        // needed capacity (the real bridge compares u64 sums).
+        let needed = 1_000_000u64 + 1_000_000 / 5;
+        assert!(capacity_sum(&[terrain(u32::MAX)]).unwrap() > needed);
+        // Session route reservations are checked before generation.
+        assert_eq!(path_reserve_bytes(200, 5999), Some(200 * 5999 * 4));
+        assert!(path_reserve_bytes(200, 5999).unwrap() <= MAX_PATH_RESERVE_BYTES);
+        assert!(path_reserve_bytes(166_666, 5999).unwrap() > MAX_PATH_RESERVE_BYTES);
+        assert_eq!(path_reserve_bytes(usize::MAX, 6000), None);
+    }
+
+    #[test]
+    fn w4_bridge_construction_uses_lazy_terrain_squad_lists() {
+        // The bridge's own world construction reserves nothing for a huge
+        // logical capacity: adding a terrain with u32::MAX capacity keeps the
+        // occupying-squad list empty (0 bytes reserved) and two squads still
+        // tick normally.
+        let graph = gwe_alife::GameGraph::from_edges(
+            0,
+            "test",
+            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [30.0, 0.0, 0.0]],
+            &[(0, 1, 10.0), (1, 2, 10.0), (2, 3, 10.0), (3, 0, 10.0)],
+        )
+        .expect("test graph");
+        let mut world = AlifeWorld::new(graph, AlifeConfig::default());
+        let tid = world.add_terrain(TerrainSpec {
+            name: "huge".to_owned(),
+            position: [0.0; 3],
+            vertex: 0,
+            capacity: u32::MAX,
+            synthetic: false,
+        });
+        let t = world.terrain(tid).expect("terrain");
+        assert_eq!(t.capacity, u32::MAX);
+        assert_eq!(t.squads.capacity(), 0, "no reserve from logical capacity");
+        world.add_squad(SquadSpec {
+            faction: "stalker".to_owned(),
+            member_count: 4,
+            start_vertex: 0,
+            speed: 4.0,
+        });
+        world.add_squad(SquadSpec {
+            faction: "bandit".to_owned(),
+            member_count: 4,
+            start_vertex: 2,
+            speed: 4.0,
+        });
+        for _ in 0..600 {
+            world.tick(1.0 / 30.0);
+        }
+        let t = world.terrain(tid).expect("terrain");
+        assert!(
+            t.squads.capacity() <= 4,
+            "grew lazily to the occupying squads only (capacity {})",
+            t.squads.capacity()
+        );
+        assert!(t.occupants <= t.capacity);
     }
 }

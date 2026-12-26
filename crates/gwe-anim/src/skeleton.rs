@@ -54,6 +54,9 @@ pub struct Skeleton {
     bind_source: BindPoseSource,
     repaired: bool,
     warnings: Vec<String>,
+    /// Stable hash of the bone count and bone names: identifies the skeleton
+    /// for the shared animation-mask cache (plan 63/W8). Computed once here.
+    fingerprint: u64,
 }
 
 /// Convert an `OGF_S_IKDATA` record into the bone's local bind transform.
@@ -122,6 +125,26 @@ fn find_parent_cycle(parents: &[Option<usize>]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// FNV-1a hash of the bone count and the lower-case bone names in file order
+/// (skeleton identity for the shared mask cache, plan 63/W8).
+fn skeleton_fingerprint(bones: &[SkeletonBone]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&(bones.len() as u64).to_le_bytes());
+    for b in bones {
+        mix(b.name.as_bytes());
+        mix(&[0]);
+    }
+    h
 }
 
 impl Skeleton {
@@ -323,6 +346,7 @@ impl Skeleton {
             inv_bind[i] = global.inverse();
         }
 
+        let fingerprint = skeleton_fingerprint(&bones);
         let mut skeleton = Skeleton {
             bones,
             bind_global,
@@ -332,6 +356,7 @@ impl Skeleton {
             bind_source,
             repaired,
             warnings,
+            fingerprint,
         };
         if let Some(sm) = &ogf.smparams {
             skeleton.apply_smparams(sm);
@@ -455,12 +480,22 @@ impl Skeleton {
         self.slot_to_bone.get(slot).copied().flatten()
     }
 
-    /// Find a bone by name (case insensitive).
+    /// Find a bone by name (case insensitive), first occurrence wins.
+    ///
+    /// Compares ASCII-case-insensitively without allocating temporary strings
+    /// (plan 63/W8: the previous lower-case round trip built a `String` per
+    /// lookup and per candidate bone).
     pub fn find_bone(&self, name: &str) -> Option<usize> {
-        let name = name.to_ascii_lowercase();
         self.bones
             .iter()
-            .position(|b| b.name.to_ascii_lowercase() == name)
+            .position(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Stable fingerprint of the bone count and bone names (key of the shared
+    /// animation-mask cache, plan 63/W8). Two skeletons with the same ordered
+    /// bone names hash to the same value.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Where the bind pose came from.

@@ -21,6 +21,7 @@
 //!   previous behaviour is preserved unless the layers are switched on.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use rayon::prelude::*;
@@ -98,15 +99,29 @@ impl LayerMask {
     /// Build the mask from `sm.parts`: every bone listed in a partition whose
     /// lower-case name is in `upper_parts` gets weight `1.0`.
     pub fn from_smparams(skeleton: &Skeleton, sm: &SmParams, upper_parts: &[&str]) -> Self {
+        Self::from_smparams_counted(skeleton, sm, upper_parts).0
+    }
+
+    /// [`Self::from_smparams`] plus the number of skeleton name lookups it
+    /// performed (test/diagnostic counter of plan 63/W8).
+    pub fn from_smparams_counted(
+        skeleton: &Skeleton,
+        sm: &SmParams,
+        upper_parts: &[&str],
+    ) -> (Self, u64) {
         let mut weights = vec![0.0f32; skeleton.bone_count()];
         let mut parts = Vec::new();
+        let mut lookups = 0u64;
         for part in &sm.parts {
-            let pname = part.name.to_ascii_lowercase();
-            if !upper_parts.iter().any(|u| pname.eq_ignore_ascii_case(u)) {
+            if !upper_parts
+                .iter()
+                .any(|u| part.name.eq_ignore_ascii_case(u))
+            {
                 continue;
             }
-            parts.push(pname);
+            parts.push(part.name.to_ascii_lowercase());
             for b in &part.bones {
+                lookups += 1;
                 if let Some(idx) = skeleton.find_bone(&b.name) {
                     if let Some(w) = weights.get_mut(idx) {
                         *w = 1.0;
@@ -114,7 +129,7 @@ impl LayerMask {
                 }
             }
         }
-        Self { weights, parts }
+        (Self { weights, parts }, lookups)
     }
 
     /// Upper-body mask of `sm` with the partitions of
@@ -157,6 +172,144 @@ impl LayerMask {
     }
 }
 
+/// Key of one immutable upper-body mask: the skeleton identity, the OMF
+/// (`S_SMPARAMS`) identity and the profile's upper partitions (plan 63/W8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LayerMaskKey {
+    skeleton: u64,
+    omf_version: u16,
+    sm_fingerprint: u64,
+    enabled: bool,
+    upper_parts: &'static [&'static str],
+}
+
+impl LayerMaskKey {
+    fn new(skeleton: &Skeleton, sm: Option<&SmParams>, profile: LayerProfile) -> Self {
+        Self {
+            skeleton: skeleton.fingerprint(),
+            omf_version: sm.map_or(0, |s| s.version),
+            sm_fingerprint: sm.map_or(0, sm_fingerprint),
+            enabled: profile.enabled,
+            upper_parts: profile.upper_parts,
+        }
+    }
+}
+
+/// FNV-1a hash of the partitions of an OMF (`S_SMPARAMS`): version, partition
+/// names and their bone names in order. Only the mask inputs are hashed.
+fn sm_fingerprint(sm: &SmParams) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(&sm.version.to_le_bytes());
+    mix(&(sm.parts.len() as u64).to_le_bytes());
+    for part in &sm.parts {
+        mix(part.name.as_bytes());
+        mix(&[0]);
+        mix(&(part.bones.len() as u64).to_le_bytes());
+        for b in &part.bones {
+            mix(b.name.as_bytes());
+            mix(&[0]);
+        }
+    }
+    h
+}
+
+/// Cache of immutable upper-body masks shared by every actor of one model
+/// (plan 63/W8).
+///
+/// A mask depends only on the skeleton bone names, the OMF `S_SMPARAMS` and
+/// the profile's upper partitions. Building it once per unique combination and
+/// handing out `Arc<LayerMask>` removes the per-actor mask construction and the
+/// per-bone name lookups (previously `O(actors × parts × bones × skeleton)`
+/// lower-case string comparisons). Entries keep the model refreshable: a
+/// profile switch builds the new mask and [`Self::retain_profile`] drops the
+/// superseded versions.
+#[derive(Debug, Default)]
+pub struct LayerMaskCache {
+    entries: Vec<(LayerMaskKey, Arc<LayerMask>)>,
+    builds: u64,
+    hits: u64,
+    name_lookups: u64,
+}
+
+impl LayerMaskCache {
+    /// Empty cache (no mask built yet).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the shared mask for `(skeleton, sm, profile)`, building it once
+    /// on the first request of that combination.
+    pub fn get_or_build(
+        &mut self,
+        skeleton: &Skeleton,
+        sm: Option<&SmParams>,
+        profile: LayerProfile,
+    ) -> Arc<LayerMask> {
+        let key = LayerMaskKey::new(skeleton, sm, profile);
+        if let Some((_, mask)) = self.entries.iter().find(|(k, _)| *k == key) {
+            self.hits += 1;
+            return Arc::clone(mask);
+        }
+        let (mask, lookups) = match (profile.enabled, sm) {
+            (true, Some(sm)) => {
+                LayerMask::from_smparams_counted(skeleton, sm, profile.upper_parts)
+            }
+            _ => (LayerMask::empty(skeleton), 0),
+        };
+        self.builds += 1;
+        self.name_lookups += lookups;
+        let mask = Arc::new(mask);
+        self.entries.push((key, Arc::clone(&mask)));
+        mask
+    }
+
+    /// Number of masks actually built (cache misses).
+    pub fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    /// Number of cache hits (shared masks handed out).
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Number of skeleton name lookups performed while building masks.
+    pub fn name_lookups(&self) -> u64 {
+        self.name_lookups
+    }
+
+    /// Number of masks currently held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `true` when no mask is held.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Drops the cached masks of every profile except `profile`, releasing the
+    /// superseded versions once no actor shares them.
+    pub fn retain_profile(&mut self, profile: LayerProfile) {
+        self.entries.retain(|(k, _)| {
+            k.enabled == profile.enabled && k.upper_parts == profile.upper_parts
+        });
+    }
+
+    /// Drops every cached mask.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Reusable buffers of the layered player (no per-frame allocation once the
 /// poses are sized).
 #[derive(Debug, Clone, Default)]
@@ -185,7 +338,9 @@ impl LayeredScratch {
 #[derive(Clone, Debug)]
 pub struct LayeredAnimator {
     profile: LayerProfile,
-    mask: LayerMask,
+    /// Immutable upper-body mask; shared through [`LayerMaskCache`] by every
+    /// actor of the same model/profile combination (plan 63/W8).
+    mask: Arc<LayerMask>,
     /// Legacy machine (profile disabled) or the base locomotion layer.
     base: AnimationStateMachine,
     /// Upper overlay machine while an upper action is active or fading out.
@@ -217,6 +372,18 @@ impl LayeredAnimator {
             (true, Some(sm)) => LayerMask::from_smparams(skeleton, sm, profile.upper_parts),
             _ => LayerMask::empty(skeleton),
         };
+        Self::with_mask(lib, profile, Arc::new(mask))
+    }
+
+    /// Build a layered player around an already built shared mask (plan
+    /// 63/W8): the ordinary path used by the presentation so that one mask is
+    /// built per unique `(skeleton, OMF, profile)` combination instead of per
+    /// actor. Use [`LayerMaskCache::get_or_build`] to obtain `mask`.
+    pub fn with_mask(
+        lib: &AnimLibrary,
+        profile: LayerProfile,
+        mask: Arc<LayerMask>,
+    ) -> Self {
         let base = AnimationStateMachine::with_state(lib, AnimState::Idle);
         Self {
             profile,
@@ -239,6 +406,12 @@ impl LayeredAnimator {
 
     /// Upper-body mask (empty in legacy mode).
     pub fn mask(&self) -> &LayerMask {
+        &self.mask
+    }
+
+    /// Shared handle of the upper-body mask (same allocation for every actor
+    /// built from the same cache entry).
+    pub fn mask_shared(&self) -> &Arc<LayerMask> {
         &self.mask
     }
 
