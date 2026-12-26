@@ -1,0 +1,904 @@
+//! Plan 55 N3: inter-character capsule contact resolution for [`ControllerMode::Fast`].
+//!
+//! The Fast character controller resolves every move against static world geometry
+//! only (plan 55 N2): the parallel character batch computes all proposals from the
+//! frozen world, so two capsules walking into each other both succeed and the
+//! kinematic bodies pass through one another (two `r = 0.35` capsules at `0.78 m`
+//! moving `0.05 m` each end up `0.68 m` apart instead of `>= 0.70 m`). This module
+//! restores the missing inter-character constraint *after* the proposals are
+//! computed and *before* they are applied.
+//!
+//! # Rules
+//!
+//! * **Candidates.** One uniform XZ grid over the combined (`old ∪ proposed`, grown
+//!   by [`MAX_CORRECTION_M`]) AABB of every capsule: never `O(N^2)`. Agents and
+//!   buckets are enumerated in the logical identity order `(id, generation)`, so the
+//!   outcome is independent of the request order and of the number of threads. An
+//!   idle tick (nothing moved) returns immediately without touching the grid.
+//! * **Conflict.** A pair conflicts when its capsule distance along the tick
+//!   (`old -> proposed`, linear motion) drops below [`MIN_SEPARATION`]
+//!   (`2 * radius + offset = 0.72 m`). Upright capsules use the distance between
+//!   their vertical axis segments, so capsules on different floors never interact.
+//! * **Crossing (pass-through).** A pair that is clear at the start of the tick,
+//!   enters contact during it and ends clear or on the other side (a high-speed
+//!   head-on exchange) is stopped at its first contact time along both motions:
+//!   capsules cannot tunnel through each other.
+//! * **Separation.** Overlapping pairs are projected apart by position-based
+//!   iterations in stable pair order. A stationary side never yields (a queue or a
+//!   wall is not pushed). Two movers share the correction by their closing speed
+//!   along the contact normal, and each agent's correction is capped at the motion
+//!   it asked for this tick (plus any overlap it already had at the start): a
+//!   clear-at-start pair therefore never shoves a side behind its old (wall-valid)
+//!   position — a head-on pair simply stops at the contact distance. Coincident
+//!   centres get a separation direction derived from the pair's identity hash, so
+//!   the split is deterministic.
+//! * **Walls and floor.** Every shift is re-checked against static geometry
+//!   ([`PhysicsWorld::capsule_blocked`], which ignores character capsules and
+//!   sensors) and for a floor below the corrected position (a downward
+//!   world-only ray within the Fast snap distance, [`SUPPORT_PROBE_SLACK`]).
+//!   A shift that would push the capsule into a wall or off a ledge is rejected
+//!   (the valid position is kept) and the remaining separation is shifted to the
+//!   other side; when neither side can take it, the residual penetration is
+//!   reported, not hidden.
+//! * **Budget.** At most [`MAX_CORRECTION_M`] per agent per tick (one full
+//!   separation, enough to pull coincident capsules apart) and at most
+//!   [`MAX_ITERATIONS`] passes over the watched pair list.
+//!
+//! Dynamic rigid bodies are not part of the pair set: the Fast controller does not
+//! push crates either, only the character capsules resolve against each other.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use gwe_physics::{CharacterId, PhysicsWorld, Vec3};
+
+/// Capsule radius of a simulated human NPC (metres).
+pub const AGENT_RADIUS: f32 = 0.35;
+/// Capsule half height (cylinder half-length) of a 1.8 m human capsule.
+pub const AGENT_HALF_HEIGHT: f32 = 0.55;
+/// Total capsule height (`2 * (AGENT_HALF_HEIGHT + AGENT_RADIUS)`).
+pub const AGENT_HEIGHT: f32 = 1.8;
+/// Controller skin offset: two capsules keep this extra clearance instead of grazing.
+pub const AGENT_OFFSET: f32 = 0.02;
+/// Minimum centre distance of two capsules on the same floor (`2 * r + offset = 0.72 m`).
+pub const MIN_SEPARATION: f32 = 2.0 * AGENT_RADIUS + AGENT_OFFSET;
+/// Largest displacement the contact solver may apply to one agent in one tick (m):
+/// one full capsule separation ([`MIN_SEPARATION`]), enough to pull two coincident
+/// capsules apart in one tick while still bounding a dense-crowd push cascade.
+pub const MAX_CORRECTION_M: f32 = 0.75;
+/// Position-based passes over the watched pair list.
+pub const MAX_ITERATIONS: u32 = 4;
+/// Displacement (m) above which an agent counts as moving for the pair rules.
+pub const MOVED_EPS: f32 = 1.0e-5;
+/// Penetration (m) below which a pair counts as separated (numerical slack).
+pub const PENETRATION_EPS: f32 = 1.0e-5;
+/// Penetration (m) above which a remaining overlap is reported as a residual pair.
+pub const RESIDUAL_EPS: f32 = 1.0e-3;
+/// Numerical slack (m) of the per-agent correction budget: the closing share of a
+/// pair equals the agent's own motion up to rounding, so without it a pair that
+/// only just touches would reject its own correction.
+const BUDGET_EPS: f32 = 1.0e-4;
+/// Vertical slack (m) of the support probe of a correction target: a corrected
+/// position must still have floor below it (capsule foot + the Fast snap
+/// distance), so the crowd never pushes an agent over a ledge or down a hole (it
+/// would lose its grounded state next tick). A step down within the snap
+/// distance stays valid.
+const SUPPORT_PROBE_SLACK: f32 = 0.18;
+/// Uniform horizontal grid cell size (m); larger than one capsule diameter.
+const GRID_CELL: f32 = 1.5;
+
+/// One agent capsule proposed by the character batch (input to [`AgentContacts::resolve`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactAgent {
+    /// Caller index (the simulation agent index), echoed back for applying the result.
+    pub agent: usize,
+    /// Stable gameplay id of the slot (survives a respawn).
+    pub id: u32,
+    /// Spawn generation of the slot: the logical identity is `(id, generation)`.
+    pub generation: u32,
+    /// Physics character capsule moved by the batch.
+    pub character: CharacterId,
+    /// Capsule centre before this tick's move.
+    pub old: Vec3,
+    /// Capsule centre proposed by the batch (not yet applied to the physics world).
+    pub proposed: Vec3,
+}
+
+/// Diagnostics of one contact-resolution pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContactReport {
+    /// Agents that belong to at least one candidate pair.
+    pub active: u64,
+    /// Agents that moved more than [`MOVED_EPS`] this tick.
+    pub moved: u64,
+    /// Candidate pairs tested (from the spatial grid).
+    pub candidates: u64,
+    /// Pairs whose swept capsule distance dropped below [`MIN_SEPARATION`].
+    pub colliding: u64,
+    /// Pairs stopped at their contact time before passing through each other.
+    pub crossing: u64,
+    /// Accepted per-side correction shifts.
+    pub corrections: u64,
+    /// Shifts rejected because the corrected position overlaps static geometry.
+    /// Shifts rejected because the corrected position overlaps static geometry.
+    pub wall_rejected: u64,
+    /// Shifts rejected because the corrected position has no floor below it
+    /// (would push the capsule off a ledge / into a hole).
+    pub ground_rejected: u64,
+    /// Static-geometry queries issued for shifts.
+    pub wall_checks: u64,
+    /// Pairs still overlapping by more than [`RESIDUAL_EPS`] after the iterations.
+    pub residual_pairs: u64,
+    /// Deepest interpenetration before correction (m).
+    pub max_pen_before: f32,
+    /// Deepest residual interpenetration after correction (m).
+    pub max_pen_after: f32,
+    /// Position-based iterations actually run.
+    pub iterations: u32,
+}
+
+/// Accumulated contact counters over many ticks (headless report line).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContactTotals {
+    /// Sum of [`ContactReport::candidates`].
+    pub candidates: u64,
+    /// Sum of [`ContactReport::colliding`].
+    pub colliding: u64,
+    /// Sum of [`ContactReport::crossing`].
+    pub crossing: u64,
+    /// Sum of [`ContactReport::corrections`].
+    pub corrections: u64,
+    /// Sum of [`ContactReport::wall_rejected`].
+    /// Sum of [`ContactReport::wall_rejected`].
+    pub wall_rejected: u64,
+    /// Sum of [`ContactReport::ground_rejected`].
+    pub ground_rejected: u64,
+    /// Sum of [`ContactReport::wall_checks`].
+    pub wall_checks: u64,
+    /// Sum of [`ContactReport::residual_pairs`].
+    pub residual_pairs: u64,
+    /// Deepest pre-correction penetration over the run (m).
+    pub max_pen_before: f32,
+    /// Deepest post-correction residual over the run (m).
+    pub max_pen_after: f32,
+    /// Ticks with at least one candidate pair.
+    pub ticks_with_contacts: u64,
+    /// Wall time spent in [`AgentContacts::resolve`] over the run (ms).
+    pub ms_total: f64,
+}
+
+impl ContactTotals {
+    /// Folds one tick's report into the totals.
+    pub fn add(&mut self, report: &ContactReport, ms: f64) {
+        self.candidates += report.candidates;
+        self.colliding += report.colliding;
+        self.crossing += report.crossing;
+        self.corrections += report.corrections;
+        self.wall_rejected += report.wall_rejected;
+        self.wall_checks += report.wall_checks;
+        self.ground_rejected += report.ground_rejected;
+        self.residual_pairs += report.residual_pairs;
+        if report.max_pen_before > self.max_pen_before {
+            self.max_pen_before = report.max_pen_before;
+        }
+        if report.max_pen_after > self.max_pen_after {
+            self.max_pen_after = report.max_pen_after;
+        }
+        if report.candidates > 0 {
+            self.ticks_with_contacts += 1;
+        }
+        self.ms_total += ms;
+    }
+}
+
+/// Reusable scratch of the contact solver (one per world, no per-tick allocation
+/// once warm).
+#[derive(Default)]
+pub struct AgentContacts {
+    /// Agent indices sorted by the logical identity `(id, generation, agent)`.
+    order: Vec<u32>,
+    /// Position of an agent index in [`Self::order`].
+    rank: Vec<u32>,
+    /// Per-agent "moved this tick" flag.
+    moved: Vec<bool>,
+    /// Per-agent requested displacement (`proposed - old`).
+    disp: Vec<Vec3>,
+    /// Pre-existing overlap of the agent at the start of the tick (max
+    /// `MIN_SEPARATION - start distance` over its candidate pairs): the only
+    /// correction allowed to move the agent behind its old position.
+    allowance: Vec<f32>,
+    /// Per-agent remaining correction allowance this tick: the requested motion plus
+    /// [`Self::allowance`], capped at [`MAX_CORRECTION_M`].
+    budget: Vec<f32>,
+    /// Grid cell -> agent indices (in identity order) whose grown AABB covers it.
+    cells: CellMap,
+    /// Cells touched this pass, so the next pass can clear them without reallocating.
+    used_cells: Vec<u64>,
+    /// Dedup stamps for candidate enumeration.
+    stamp: Vec<u32>,
+    /// Stamp epoch of the current pass (0 is never valid after the first use).
+    stamp_epoch: u32,
+    /// Per-agent "participates in a candidate pair" flag.
+    in_pair: Vec<bool>,
+    /// Candidate scratch of one agent.
+    cand: Vec<u32>,
+    /// Watched pairs (agent indices, ordered by identity rank) for the iterations.
+    watch: Vec<(u32, u32)>,
+}
+
+impl AgentContacts {
+    /// Creates an empty solver with reusable scratch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolves the inter-character contacts of one tick.
+    ///
+    /// `agents` and `positions` are parallel slices: `positions[i]` holds the
+    /// proposed capsule centre of `agents[i]` on entry and the corrected centre on
+    /// exit (unchanged when no correction was applied). The physics world is only
+    /// queried for static geometry (never mutated): the caller applies the changed
+    /// positions through [`PhysicsWorld::translate_character`].
+    pub fn resolve<P: PhysicsWorld + ?Sized>(
+        &mut self,
+        physics: &P,
+        agents: &[ContactAgent],
+        positions: &mut [Vec3],
+    ) -> ContactReport {
+        let n = agents.len().min(positions.len());
+        let mut report = ContactReport::default();
+
+        // --- 1) motion flags and displacements (idle tick exits here) ------------------
+        self.moved.clear();
+        self.disp.clear();
+        self.allowance.clear();
+        self.budget.clear();
+        self.in_pair.clear();
+        for i in 0..n {
+            let a = &agents[i];
+            let d = positions[i] - a.old;
+            let moved = d.x * d.x + d.y * d.y + d.z * d.z > MOVED_EPS * MOVED_EPS;
+            self.moved.push(moved);
+            self.disp.push(d);
+            self.allowance.push(0.0);
+            self.budget.push(0.0);
+            self.in_pair.push(false);
+            if moved {
+                report.moved += 1;
+            }
+        }
+        // An idle tick has nothing to resolve: no sort, no grid, no queries (~zero cost).
+        if report.moved == 0 {
+            return report;
+        }
+
+        // --- 1b) identity order: the result never depends on the request order ----------
+        self.order.clear();
+        self.order.extend(0..n as u32);
+        self.order.sort_unstable_by_key(|&i| {
+            let a = &agents[i as usize];
+            (a.id, a.generation, a.agent)
+        });
+        self.rank.resize(n, 0);
+        for (r, &i) in self.order.iter().enumerate() {
+            self.rank[i as usize] = r as u32;
+        }
+
+        // --- 2) spatial grid over the grown combined bounds -----------------------------
+        for key in self.used_cells.drain(..) {
+            if let Some(bucket) = self.cells.get_mut(&key) {
+                bucket.clear();
+            }
+        }
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+        }
+        let reach = AGENT_RADIUS + MAX_CORRECTION_M;
+        for &i in &self.order {
+            let idx = i as usize;
+            let a = &agents[idx];
+            let pa = positions[idx];
+            let min_x = a.old.x.min(pa.x) - reach;
+            let max_x = a.old.x.max(pa.x) + reach;
+            let min_z = a.old.z.min(pa.z) - reach;
+            let max_z = a.old.z.max(pa.z) + reach;
+            let (cx0, cx1) = cell_range(min_x, max_x);
+            let (cz0, cz1) = cell_range(min_z, max_z);
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    let key = cell_key(cx, cz);
+                    let bucket = self.cells.entry(key).or_default();
+                    if bucket.is_empty() {
+                        self.used_cells.push(key);
+                    }
+                    bucket.push(i);
+                }
+            }
+        }
+
+        // --- 3) candidate pairs in stable identity order ---------------------------------
+        self.watch.clear();
+        for &i in &self.order {
+            let idx = i as usize;
+            let a = &agents[idx];
+            let pa = positions[idx];
+            let min_x = a.old.x.min(pa.x) - reach;
+            let max_x = a.old.x.max(pa.x) + reach;
+            let min_z = a.old.z.min(pa.z) - reach;
+            let max_z = a.old.z.max(pa.z) + reach;
+            let (cx0, cx1) = cell_range(min_x, max_x);
+            let (cz0, cz1) = cell_range(min_z, max_z);
+            self.stamp_epoch = self.stamp_epoch.wrapping_add(1);
+            if self.stamp_epoch == 0 {
+                self.stamp.fill(0);
+                self.stamp_epoch = 1;
+            }
+            let epoch = self.stamp_epoch;
+            self.cand.clear();
+            for cx in cx0..=cx1 {
+                for cz in cz0..=cz1 {
+                    let Some(bucket) = self.cells.get(&cell_key(cx, cz)) else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        if j == i || self.rank[j as usize] <= self.rank[idx] {
+                            continue;
+                        }
+                        let slot = &mut self.stamp[j as usize];
+                        if *slot == epoch {
+                            continue;
+                        }
+                        *slot = epoch;
+                        self.cand.push(j);
+                    }
+                }
+            }
+            if self.cand.is_empty() {
+                continue;
+            }
+            let a_old = a.old;
+            let a_new = positions[idx];
+            // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
+            // radius: a pair of different floors never interacts.
+            let a_lo = a_old.y.min(a_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+            let a_hi = a_old.y.max(a_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+            for k in 0..self.cand.len() {
+                let j = self.cand[k] as usize;
+                report.candidates += 1;
+                self.in_pair[idx] = true;
+                self.in_pair[j] = true;
+                let b = &agents[j];
+                let b_new = positions[j];
+                let b_lo = b.old.y.min(b_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+                let b_hi = b.old.y.max(b_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
+                if a_hi < b_lo || b_hi < a_lo {
+                    continue;
+                }
+                let d0 = capsule_distance(a_old, b.old);
+                if d0 < MIN_SEPARATION {
+                    let need = MIN_SEPARATION - d0;
+                    if need > self.allowance[idx] {
+                        self.allowance[idx] = need;
+                    }
+                    if need > self.allowance[j] {
+                        self.allowance[j] = need;
+                    }
+                }
+                let (min_dist, _t) = swept_min_distance(
+                    a_old,
+                    self.disp[idx],
+                    b.old,
+                    self.disp[j],
+                );
+                if min_dist < MIN_SEPARATION {
+                    report.colliding += 1;
+                    let pen = MIN_SEPARATION - min_dist;
+                    if pen > report.max_pen_before {
+                        report.max_pen_before = pen;
+                    }
+                }
+                // Pairs that are clear now but within one correction budget of each
+                // other are watched too: a nearby projection may push a third capsule
+                // into contact.
+                if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
+                    self.watch.push((i, self.cand[k]));
+                }
+            }
+        }
+        // Per-agent correction allowance: the motion requested this tick plus any
+        // pre-existing overlap, capped at [`MAX_CORRECTION_M`]. A pair that was clear at
+        // the start can therefore never push a side behind its old (wall-valid)
+        // position; only separating a spawn / previous-tick overlap goes beyond it.
+        for i in 0..n {
+            self.budget[i] =
+                (self.disp[i].length() + self.allowance[i] + BUDGET_EPS).min(MAX_CORRECTION_M);
+        }
+        report.active = self.in_pair.iter().filter(|&&v| v).count() as u64;
+        if self.watch.is_empty() {
+            return report;
+        }
+
+        // --- 4) crossing pairs: stop both sides at first contact time ---------------------
+        let watch_len = self.watch.len();
+        for w in 0..watch_len {
+            let (i, j) = self.watch[w];
+            let (ii, jj) = (i as usize, j as usize);
+            let (a_old, b_old) = (agents[ii].old, agents[jj].old);
+            let (a_new, b_new) = (positions[ii], positions[jj]);
+            let start_dist = capsule_distance(a_old, b_old);
+            if start_dist < MIN_SEPARATION - PENETRATION_EPS {
+                continue; // already overlapping at the start: resolved by the projections
+            }
+            let da = self.disp[ii];
+            let db = self.disp[jj];
+            let (min_dist, t_min) = swept_min_distance(a_old, da, b_old, db);
+            if min_dist >= MIN_SEPARATION - PENETRATION_EPS {
+                continue;
+            }
+            let end_dist = capsule_distance(a_new, b_new);
+            let swapped = horizontal_dot(a_old, b_old, a_new, b_new) < 0.0;
+            if end_dist < MIN_SEPARATION - PENETRATION_EPS && !swapped {
+                continue; // ends in overlap on the same side: projections handle it
+            }
+            // First contact time `t_c` in `[0, t_min]` (bisection on the monotone branch).
+            let mut lo = 0.0f32;
+            let mut hi = t_min;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                let d = capsule_distance(a_old + da * mid, b_old + db * mid);
+                if d >= MIN_SEPARATION {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mut t_c = lo;
+            // Respect the per-agent correction budget: retreating from `t` to the end
+            // costs `(1 - t) * |d|` on each side.
+            let ma = da.length();
+            let mb = db.length();
+            if ma > 0.0 && (1.0 - t_c) * ma > self.budget[ii] {
+                t_c = 1.0 - self.budget[ii] / ma;
+            }
+            if mb > 0.0 && (1.0 - t_c) * mb > self.budget[jj] {
+                t_c = t_c.max(1.0 - self.budget[jj] / mb);
+            }
+            let target_a = a_old + da * t_c;
+            let target_b = b_old + db * t_c;
+            let a_moves = self.moved[ii] && t_c < 1.0;
+            let b_moves = self.moved[jj] && t_c < 1.0;
+            if !a_moves && !b_moves {
+                continue;
+            }
+            // Both sides stop at the same contact time; validate both against the walls
+            // and for floor below the corrected position.
+            let mut a_ok = !a_moves;
+            let mut b_ok = !b_moves;
+            if a_moves {
+                report.wall_checks += 1;
+                if physics.capsule_blocked(target_a, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
+                    report.wall_rejected += 1;
+                } else if !has_support(physics, target_a) {
+                    report.ground_rejected += 1;
+                } else {
+                    a_ok = true;
+                }
+            }
+            if b_moves {
+                report.wall_checks += 1;
+                if physics.capsule_blocked(target_b, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
+                    report.wall_rejected += 1;
+                } else if !has_support(physics, target_b) {
+                    report.ground_rejected += 1;
+                } else {
+                    b_ok = true;
+                }
+            }
+            if a_ok && b_ok {
+                if a_moves {
+                    self.budget[ii] -= (target_a - a_new).length();
+                    positions[ii] = target_a;
+                    report.corrections += 1;
+                }
+                if b_moves {
+                    self.budget[jj] -= (target_b - b_new).length();
+                    positions[jj] = target_b;
+                    report.corrections += 1;
+                }
+                report.crossing += 1;
+            }
+        }
+
+        // --- 5) position-based separation in stable pair order ---------------------------
+        for iter in 0..MAX_ITERATIONS {
+            let mut changed = false;
+            for w in 0..watch_len {
+                let (i, j) = self.watch[w];
+                let (ii, jj) = (i as usize, j as usize);
+                let pa = positions[ii];
+                let pb = positions[jj];
+                let dy = ((pa.y - pb.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
+                if dy >= MIN_SEPARATION {
+                    continue;
+                }
+                // Horizontal separation required to reach the capsule distance target.
+                let req_h = (MIN_SEPARATION * MIN_SEPARATION - dy * dy).sqrt();
+                let dx = pa.x - pb.x;
+                let dz = pa.z - pb.z;
+                let dist_h = (dx * dx + dz * dz).sqrt();
+                if dist_h >= req_h - PENETRATION_EPS {
+                    continue;
+                }
+                let pen = req_h - dist_h;
+                let (nx, nz) = if dist_h > 1.0e-4 {
+                    (dx / dist_h, dz / dist_h)
+                } else {
+                    coincident_normal(&agents[ii], &agents[jj])
+                };
+                let (wi, wj) = self.shares(ii, jj, nx, nz);
+                if wi == 0.0 && wj == 0.0 {
+                    continue;
+                }
+                let share_i = pen * wi;
+                let share_j = pen * wj;
+                let mut rem = pen;
+                let mut i_failed = false;
+                if share_i > 0.0 {
+                    if Self::try_shift(
+                        physics,
+                        positions,
+                        &mut self.budget,
+                        ii,
+                        nx * share_i,
+                        nz * share_i,
+                        &mut report,
+                    ) {
+                        rem -= share_i;
+                        changed = true;
+                    } else {
+                        i_failed = true;
+                    }
+                }
+                // `j` takes its own share plus whatever `i` could not shift: a
+                // wall-blocked or over-budget side hands the rest over. A stationary
+                // side never takes a shift (a queue or a wall is not pushed).
+                if rem > 0.0 && self.moved[jj] {
+                    if Self::try_shift(
+                        physics,
+                        positions,
+                        &mut self.budget,
+                        jj,
+                        -nx * rem,
+                        -nz * rem,
+                        &mut report,
+                    ) {
+                        changed = true;
+                    } else {
+                        // `j` refused the whole amount: let it take at least its own
+                        // share (a full-take shift can touch a wall the smaller one
+                        // clears) ...
+                        if share_i > 0.0
+                            && share_j > 0.0
+                            && share_j + PENETRATION_EPS < rem
+                            && Self::try_shift(
+                                physics,
+                                positions,
+                                &mut self.budget,
+                                jj,
+                                -nx * share_j,
+                                -nz * share_j,
+                                &mut report,
+                            )
+                        {
+                            rem -= share_j;
+                            changed = true;
+                        }
+                        // ... and hand the refused part to `i`: a mover that yielded by
+                        // identity priority may still take it when `j` is pinned
+                        // against a wall (a stationary side holds its ground).
+                        if rem > 0.0
+                            && !i_failed
+                            && self.moved[ii]
+                            && Self::try_shift(
+                                physics,
+                                positions,
+                                &mut self.budget,
+                                ii,
+                                nx * rem,
+                                nz * rem,
+                                &mut report,
+                            )
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            report.iterations = iter + 1;
+            if !changed {
+                break;
+            }
+        }
+
+        // --- 6) residual diagnostics -----------------------------------------------------
+        for w in 0..watch_len {
+            let (i, j) = self.watch[w];
+            let dist = capsule_distance(positions[i as usize], positions[j as usize]);
+            if dist < MIN_SEPARATION {
+                let pen = MIN_SEPARATION - dist;
+                if pen > report.max_pen_after {
+                    report.max_pen_after = pen;
+                }
+                if pen > RESIDUAL_EPS {
+                    report.residual_pairs += 1;
+                }
+            }
+        }
+        report
+    }
+
+    /// Correction shares `(w_i, w_j)` of a pair with contact normal `n` pointing from
+    /// `j` to `i` (`i` has the smaller identity rank).
+    fn shares(&self, i: usize, j: usize, nx: f32, nz: f32) -> (f32, f32) {
+        let mi = self.moved[i];
+        let mj = self.moved[j];
+        if !mi && !mj {
+            return (0.0, 0.0);
+        }
+        if mi && !mj {
+            return (1.0, 0.0);
+        }
+        if mj && !mi {
+            return (0.0, 1.0);
+        }
+        let vi = self.disp[i];
+        let vj = self.disp[j];
+        // Closing speed along the contact normal: `i` approaches `j` moving along `-n`,
+        // `j` approaches `i` moving along `+n`.
+        let ci = (-(vi.x * nx + vi.z * nz)).max(0.0);
+        let cj = (vj.x * nx + vj.z * nz).max(0.0);
+        let sum = ci + cj;
+        if sum > 1.0e-6 {
+            // Each side gives back at most the motion it asked for (see the per-agent
+            // allowance): a head-on pair stops at the contact distance, a queue's
+            // follower gives back its closing motion while its leader keeps walking.
+            return (ci / sum, cj / sum);
+        }
+        // Converging without a closing-speed signal (e.g. already overlapping from a
+        // previous tick): split evenly.
+        (0.5, 0.5)
+    }
+
+    /// Applies one horizontal shift to agent `idx` if the remaining budget allows it
+    /// and the shifted capsule does not overlap static geometry.
+    fn try_shift<P: PhysicsWorld + ?Sized>(
+        physics: &P,
+        positions: &mut [Vec3],
+        budget: &mut [f32],
+        idx: usize,
+        dx: f32,
+        dz: f32,
+        report: &mut ContactReport,
+    ) -> bool {
+        let mag = (dx * dx + dz * dz).sqrt();
+        if !(mag > 0.0) || !mag.is_finite() {
+            return false;
+        }
+        if mag > budget[idx] + 1.0e-9 {
+            return false;
+        }
+        let p = positions[idx];
+        let target = Vec3::new(p.x + dx, p.y, p.z + dz);
+        report.wall_checks += 1;
+        if physics.capsule_blocked(target, AGENT_HALF_HEIGHT, AGENT_RADIUS) {
+            report.wall_rejected += 1;
+            return false;
+        }
+        if !has_support(physics, target) {
+            report.ground_rejected += 1;
+            return false;
+        }
+        positions[idx] = target;
+        budget[idx] = (budget[idx] - mag).max(0.0);
+        report.corrections += 1;
+        true
+    }
+}
+
+/// True when an upright capsule centred at `target` still has floor below it
+/// within the Fast snap distance: a positional correction may never push an agent
+/// off a ledge or over a hole (its grounded state would drop next tick).
+fn has_support<P: PhysicsWorld + ?Sized>(physics: &P, target: Vec3) -> bool {
+    physics
+        .cast_ray_world(
+            target,
+            Vec3::new(0.0, -1.0, 0.0),
+            AGENT_HALF_HEIGHT + AGENT_RADIUS + SUPPORT_PROBE_SLACK,
+        )
+        .hit
+}
+
+/// Single-u64 grid cell key: `(cx, cz)` packed without collisions.
+#[inline]
+fn cell_key(cx: i32, cz: i32) -> u64 {
+    ((cx as u32 as u64) << 32) | (cz as u32 as u64)
+}
+
+/// Minimal multiplicative hasher for the `u64` grid cell keys: the standard
+/// SipHash dominates the grid cost at 10 000 agents, and the keys are dense
+/// integers produced by this module, not attacker-controlled input.
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 ^= self.0 >> 32;
+    }
+}
+
+/// Grid map: `u64` cell key -> bucket of agent indices.
+type CellMap = HashMap<u64, Vec<u32>, BuildHasherDefault<CellHasher>>;
+
+/// Cell index range covered by `[min, max]` on one axis.
+#[inline]
+fn cell_range(min: f32, max: f32) -> (i32, i32) {
+    (
+        (min / GRID_CELL).floor() as i32,
+        (max / GRID_CELL).floor() as i32,
+    )
+}
+
+/// Distance between the volumes of two upright capsules at `a` and `b`.
+#[inline]
+pub fn capsule_distance(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    let dh2 = dx * dx + dz * dz;
+    let dy = ((a.y - b.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
+    (dh2 + dy * dy).sqrt()
+}
+
+/// Horizontal dot product of the relative positions of `a` and `b` before and after.
+#[inline]
+fn horizontal_dot(a0: Vec3, b0: Vec3, a1: Vec3, b1: Vec3) -> f32 {
+    (a0.x - b0.x) * (a1.x - b1.x) + (a0.z - b0.z) * (a1.z - b1.z)
+}
+
+/// Minimum capsule distance along the linear motion `a0 -> a0 + da`,
+/// `b0 -> b0 + db` for `t` in `[0, 1]`, and the time it occurs.
+///
+/// The distance is not squared-distance linear in `t` near vertical transitions, so
+/// the minimum is taken over the endpoints, the horizontal closest-approach time and
+/// the vertical closest-approach time.
+pub fn swept_min_distance(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> (f32, f32) {
+    let q0x = a0.x - b0.x;
+    let q0z = a0.z - b0.z;
+    let q0y = a0.y - b0.y;
+    let vx = da.x - db.x;
+    let vz = da.z - db.z;
+    let vy = da.y - db.y;
+    let vv = vx * vx + vz * vz;
+    let mut times = [0.0f32, 1.0, 0.0];
+    let mut picks = 2usize;
+    if vv > 1.0e-12 {
+        let th = (-(q0x * vx + q0z * vz) / vv).clamp(0.0, 1.0);
+        times[picks] = th;
+        picks += 1;
+    }
+    if vy.abs() > 1.0e-6 {
+        let tv = (-(q0y / vy)).clamp(0.0, 1.0);
+        if picks < times.len() {
+            times[picks] = tv;
+            picks += 1;
+        }
+    }
+    let mut best_d = f32::MAX;
+    let mut best_t = 0.0;
+    for &t in &times[..picks] {
+        let d = capsule_distance(a0 + da * t, b0 + db * t);
+        if d < best_d {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    (best_d, best_t)
+}
+
+/// Deterministic unit XZ separation direction for two capsules at the same centre,
+/// derived from the ordered identity pair `(i, j)` (`i` has the smaller rank).
+fn coincident_normal(i: &ContactAgent, j: &ContactAgent) -> (f32, f32) {
+    let mut h = ((i.id as u64) << 32) ^ (i.generation as u64);
+    h = splitmix64(
+        h ^ ((j.id as u64).rotate_left(17))
+            ^ ((j.generation as u64).rotate_left(49))
+            ^ 0x9E37_79B9_7F4A_7C15,
+    );
+    let u = ((h >> 40) as u32 as f32) / (1u32 << 24) as f32;
+    let angle = u * std::f32::consts::TAU;
+    let (s, c) = angle.sin_cos();
+    (c, s)
+}
+
+/// SplitMix64 finaliser.
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(i: usize, id: u32, old: Vec3, proposed: Vec3) -> ContactAgent {
+        ContactAgent {
+            agent: i,
+            id,
+            generation: 1,
+            character: CharacterId(id),
+            old,
+            proposed,
+        }
+    }
+
+    #[test]
+    fn capsule_distance_uses_vertical_gap() {
+        let a = Vec3::new(0.0, 0.9, 0.0);
+        let b = Vec3::new(0.5, 0.9, 0.0);
+        assert!((capsule_distance(a, b) - 0.5).abs() < 1e-6);
+        // Same XZ on a floor 3 m higher: vertical gap 3.0 - 1.1 = 1.9 m.
+        let c = Vec3::new(0.0, 3.9, 0.0);
+        assert!((capsule_distance(a, c) - 1.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn swept_min_finds_head_on_contact() {
+        let a0 = Vec3::new(0.0, 0.9, 0.0);
+        let b0 = Vec3::new(0.78, 0.9, 0.0);
+        let (d, t) = swept_min_distance(
+            a0,
+            Vec3::new(0.05, 0.0, 0.0),
+            b0,
+            Vec3::new(-0.05, 0.0, 0.0),
+        );
+        assert!((d - 0.68).abs() < 1e-5);
+        assert!((t - 1.0).abs() < 1e-6);
+        // High-speed exchange: the closest approach is in the middle of the step.
+        let (d, t) = swept_min_distance(
+            a0,
+            Vec3::new(0.5, 0.0, 0.0),
+            b0,
+            Vec3::new(-0.5, 0.0, 0.0),
+        );
+        assert!(d.abs() < 1e-5);
+        assert!((t - 0.78).abs() < 1e-4);
+    }
+
+    #[test]
+    fn coincident_normal_is_deterministic_and_unit() {
+        let a = agent(0, 3, Vec3::ZERO, Vec3::ZERO);
+        let b = agent(1, 7, Vec3::ZERO, Vec3::ZERO);
+        let (x, z) = coincident_normal(&a, &b);
+        assert!((x * x + z * z - 1.0).abs() < 1e-5);
+        let (x2, z2) = coincident_normal(&a, &b);
+        assert_eq!((x, z), (x2, z2));
+        // Identity order matters: the direction is tied to the ordered pair.
+        let (xr, zr) = coincident_normal(&b, &a);
+        assert!((xr * xr + zr * zr - 1.0).abs() < 1e-5);
+    }
+}

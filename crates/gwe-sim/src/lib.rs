@@ -18,3 +18,5 @@ pub mod lua_bridge;
 pub mod script_store;
 /// Plan 55 N1: non-overlapping spawn placement and overlap diagnostics.
 pub mod spawn_layout;
+/// Plan 55 N3: inter-character capsule contact resolution for Fast moves.
+pub mod agent_contacts;

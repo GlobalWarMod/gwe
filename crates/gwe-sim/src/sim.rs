@@ -45,6 +45,7 @@ use gwe_physics::{
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_world::{Agent, Goal, Position, Velocity};
+use crate::agent_contacts;
 use crate::alife_bridge::{AlifeBridge, OnlineSquad};
 use crate::lua_bridge::{CommandKind, LuaBridge, SimNamedEvent};
 use crate::spawn_layout;
@@ -1054,6 +1055,16 @@ pub struct WorldSim {
     spawn_checks: SpawnCheckpoints,
     /// Plan 55 M1: physics query participation of the current tick.
     phys_tick: PhysicsTick,
+    /// Plan 55 N3: inter-character capsule contact solver (reusable scratch).
+    contacts: agent_contacts::AgentContacts,
+    /// Plan 55 N3: reusable input buffer of the contact solver (one per live agent).
+    contact_agents: Vec<agent_contacts::ContactAgent>,
+    /// Plan 55 N3: reusable corrected-position buffer parallel to `contact_agents`.
+    contact_positions: Vec<Vec3>,
+    /// Plan 55 N3: accumulated contact counters over the whole run.
+    contact_totals: agent_contacts::ContactTotals,
+    /// Plan 55 N3: report of the last tick's contact resolution.
+    contact_last: agent_contacts::ContactReport,
 }
 
 /// Wall time in milliseconds since `start`.
@@ -1593,6 +1604,11 @@ impl WorldSim {
                 t30: None,
             },
             phys_tick: PhysicsTick::default(),
+            contacts: agent_contacts::AgentContacts::new(),
+            contact_agents: Vec::new(),
+            contact_positions: Vec::new(),
+            contact_totals: agent_contacts::ContactTotals::default(),
+            contact_last: agent_contacts::ContactReport::default(),
             workload_stamp: 0,
         };
         // Prime the dense position mirror read by the tick phases (kept in sync by the
@@ -1785,6 +1801,19 @@ impl WorldSim {
     #[inline]
     pub fn workload(&self) -> Workload {
         self.workload
+    }
+    /// Plan 55 N3: accumulated inter-character contact counters of the run
+    /// (headless report line: candidates, colliding pairs, penetration, corrections,
+    /// wall-rejected corrections, residual pairs, wall time).
+    #[inline]
+    pub fn contact_totals(&self) -> agent_contacts::ContactTotals {
+        self.contact_totals
+    }
+
+    /// Plan 55 N3: contact-resolution diagnostics of the last tick.
+    #[inline]
+    pub fn last_contact_report(&self) -> agent_contacts::ContactReport {
+        self.contact_last
     }
 
     /// `(id, generation)` identity of agent `index` (`None` for an invalid index).
@@ -2227,6 +2256,11 @@ impl WorldSim {
             }
         };
         let move_batch_ns = t.elapsed().as_nanos() as u64;
+        // Plan 55 N3: the Fast proposals were computed against the frozen world, so
+        // two capsules walking into each other both succeeded. Resolve the
+        // inter-character contacts now, before the proposals are applied to the
+        // physics world (the corrected positions replace the proposals below).
+        self.resolve_agent_contacts(&mut outcomes, dt);
         // Plan 55 M1: actual query participation of this tick (what the batch
         // really did, not how many capsule slots exist in the world).
         {
@@ -2652,6 +2686,66 @@ impl WorldSim {
             }
             self.requests
                 .push(CharacterMoveRequest::new(self.agents[i].character, velocity));
+        }
+    }
+
+    /// Plan 55 N3: resolves the inter-character capsule contacts of the tick's
+    /// proposals and applies the corrections to the physics characters.
+    ///
+    /// Every live outcome is fed to [`agent_contacts::AgentContacts::resolve`]
+    /// (ordered by the logical `(id, generation)` identity, never by the request
+    /// order), and each agent whose proposed centre changed is teleported to the
+    /// corrected one with [`PhysicsWorld::translate_character`], keeping the
+    /// vertical state of the move; the outcome's translation and velocity are
+    /// rewritten so the commit phase and the workload counters see the real
+    /// displacement of the tick.
+    fn resolve_agent_contacts(&mut self, outcomes: &mut [CharacterMoveOutcome], dt: f32) {
+        let n = self.agents.len().min(outcomes.len());
+        self.contact_agents.clear();
+        self.contact_positions.clear();
+        self.contact_agents.reserve(n);
+        self.contact_positions.reserve(n);
+        for i in 0..n {
+            let agent = &self.agents[i];
+            if agent.removed {
+                continue;
+            }
+            let out = &outcomes[i];
+            if out.error.is_some() {
+                continue;
+            }
+            self.contact_agents.push(agent_contacts::ContactAgent {
+                agent: i,
+                id: agent.id,
+                generation: agent.generation,
+                character: out.character,
+                old: out.position - out.translation,
+                proposed: out.position,
+            });
+            self.contact_positions.push(out.position);
+        }
+        let t = Instant::now();
+        let report = self.contacts.resolve(
+            &self.physics,
+            &self.contact_agents,
+            &mut self.contact_positions,
+        );
+        let elapsed_ms = ms(t);
+        self.contact_totals.add(&report, elapsed_ms);
+        self.contact_last = report;
+        for (k, ca) in self.contact_agents.iter().enumerate() {
+            let new_pos = self.contact_positions[k];
+            let out = &mut outcomes[ca.agent];
+            if new_pos.x == out.position.x
+                && new_pos.y == out.position.y
+                && new_pos.z == out.position.z
+            {
+                continue;
+            }
+            out.position = new_pos;
+            out.translation = new_pos - ca.old;
+            out.velocity = out.translation / dt;
+            let _ = self.physics.translate_character(ca.character, new_pos);
         }
     }
 

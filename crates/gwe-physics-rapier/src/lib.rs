@@ -1566,6 +1566,34 @@ impl RapierPhysicsWorld {
         let (handle, hit) = queries.cast_shape(&pose, to_vec(motion), &shape, options)?;
         Some(contact(handle, hit.time_of_impact))
     }
+    /// True when an upright capsule (`half_height`, `radius`, centred at `center`)
+    /// overlaps world rigid geometry (static, kinematic and dynamic bodies) —
+    /// every character capsule and every sensor collider is ignored.
+    ///
+    /// Additive helper of the inter-character contact resolution (plan 55 N3):
+    /// a corrected capsule position is validated with this query before it is
+    /// applied, so contact corrections can never push an NPC into a wall. A
+    /// degenerate argument reports `false` (no obstacle).
+    pub fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
+        if !center.is_finite()
+            || !radius.is_finite()
+            || !half_height.is_finite()
+            || radius <= 0.0
+            || half_height < 0.0
+        {
+            return false;
+        }
+        let _zone = gwe_profiler::zone!("phys/capsule_blocked");
+        let world_only = |handle: ColliderHandle, collider: &Collider| {
+            !collider.is_sensor() && !self.collider_character.contains_key(&handle)
+        };
+        let queries = self.query_pipeline(QueryFilter::default().predicate(&world_only));
+        let shape = Capsule::new_y(half_height, radius);
+        let pose = Pose::from_translation(to_vec(center));
+        let blocked = queries.intersect_shape(pose, &shape).next().is_some();
+        blocked
+    }
+
 
     /// Removes a body entry and its Rapier objects; shared by `remove_body` and `remove_character`.
     fn remove_character_internal(&mut self, id: CharacterId) -> Result<CharacterEntry, PhysicsError> {
@@ -2068,6 +2096,32 @@ impl PhysicsWorld for RapierPhysicsWorld {
         Ok(())
     }
 
+    fn translate_character(
+        &mut self,
+        id: CharacterId,
+        position: Vec3,
+    ) -> Result<(), PhysicsError> {
+        if !position.is_finite() {
+            return Err(PhysicsError::InvalidArgument("character position must be finite"));
+        }
+        let ch = self
+            .characters
+            .get_mut(id.0 as usize)
+            .and_then(|slot| slot.as_mut())
+            .ok_or(PhysicsError::InvalidCharacter(id))?;
+        // Keep the movement state of the last move: the capsule stays grounded and
+        // keeps its accumulated vertical speed and support height (plan 55 N4).
+        ch.position = to_vec(position);
+        ch.velocity = Vector::ZERO;
+        let body_handle = ch.body;
+        if let Some(rb) = self.bodies.get_mut(body_handle) {
+            // Updates the current and the next kinematic pose (see
+            // `set_character_state`): the following `step` keeps the query body here.
+            rb.set_position(Pose::from_translation(ch.position), true);
+        }
+        Ok(())
+    }
+
     fn move_character(
         &mut self,
         id: CharacterId,
@@ -2310,6 +2364,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
             max_distance,
             QueryFilter::default().predicate(&skip_characters),
         )
+    }
+
+    fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
+        // The inherent helper holds the implementation (plan 55 N3).
+        RapierPhysicsWorld::capsule_blocked(self, center, half_height, radius)
     }
 
     fn overlap_sphere(&self, center: Vec3, radius: f32) -> Vec<BodyId> {

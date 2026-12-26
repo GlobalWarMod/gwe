@@ -1758,6 +1758,30 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             end.inside_static
         );
     }
+    // Plan 55 N3: inter-character capsule contact resolution of the Fast
+    // controller. Own line with a distinct `contacts` prefix so the
+    // `tools/perf_bench.py` regexes (`^load`, `^spawn`, `^goap`, `^nav-path`,
+    // `^workload`, `^counters`, `^phases`) keep parsing the other lines unchanged.
+    {
+        let ct = sim.contact_totals();
+        println!(
+            "contacts : candidates={} pairs_colliding={} crossing={} max_pen_before={:.3} max_pen_after={:.4} corrections={} wall_rejected={} ground_rejected={} wall_checks={} residual_pairs={} | avg/tick candidates={:.1} pairs_colliding={:.2} corrections={:.2} | {:.3} ms/tick",
+            ct.candidates,
+            ct.colliding,
+            ct.crossing,
+            ct.max_pen_before,
+            ct.max_pen_after,
+            ct.corrections,
+            ct.wall_rejected,
+            ct.ground_rejected,
+            ct.wall_checks,
+            ct.residual_pairs,
+            ct.candidates as f64 / ticks,
+            ct.colliding as f64 / ticks,
+            ct.corrections as f64 / ticks,
+            ct.ms_total / ticks
+        );
+    }
     report_metrics(config);
     ExitCode::SUCCESS
 }

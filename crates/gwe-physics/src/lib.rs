@@ -959,6 +959,21 @@ pub trait PhysicsWorld {
         id: CharacterId,
         position: Vec3,
     ) -> Result<(), PhysicsError>;
+    /// Teleports a character to `position` keeping the movement state of its last
+    /// move (vertical velocity, grounded flag and support height). Used by the
+    /// inter-character contact resolution (plan 55 N3) to apply a positional
+    /// correction that is not a new move: unlike [`Self::set_character_position`]
+    /// the capsule stays grounded and keeps its accumulated fall speed.
+    ///
+    /// The default fallback delegates to [`Self::set_character_position`], which
+    /// resets the vertical state; backends that track it should override.
+    fn translate_character(
+        &mut self,
+        id: CharacterId,
+        position: Vec3,
+    ) -> Result<(), PhysicsError> {
+        self.set_character_position(id, position)
+    }
 
     /// Moves a character with the desired velocity (m/s) for `dt` seconds.
     ///
@@ -1062,6 +1077,21 @@ pub trait PhysicsWorld {
     /// should override it.
     fn cast_ray_world(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> RaycastResult {
         self.cast_ray(origin, direction, max_distance)
+    }
+
+    /// True when an upright capsule (`half_height`, `radius`, centred at `center`)
+    /// overlaps static/world rigid geometry. Character capsules and sensors are
+    /// ignored on purpose: this is the query the inter-character contact
+    /// resolution (plan 55 N3) runs on a corrected position before applying it, so
+    /// a contact correction can never push a capsule into a wall.
+    ///
+    /// The default implementation cannot tell character colliders apart and
+    /// reports `false` (no evidence of static overlap), so a backend that does
+    /// not override it applies every contact correction unvalidated; backends
+    /// that own the collider sets should override it.
+    fn capsule_blocked(&self, center: Vec3, half_height: f32, radius: f32) -> bool {
+        let _ = (center, half_height, radius);
+        false
     }
 
     /// Returns all rigid bodies whose collider overlaps the given sphere.
