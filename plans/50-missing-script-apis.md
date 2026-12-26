@@ -1297,3 +1297,22 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 обоими ключами (386 объектов с story id); 37 `level.spawn`: 381 имя, 43 числовых ида. Документация —
 `docs/gameplay.md` §14. Остаётся по §10.8: фолбэк `system_ini()`-ключа `story_id` и динамические
 стори-иды (`axr_dynamic_spawn.dynamic_story_id`) — Lua/рантайм W1/W2, связка `alife():story_object(id)`.
+
+**Сделано (2026-12-26, W1 Lua API: §10 п.1, 2, 6, 7 + `gwe.configs`):** `gwe-lua-api` —
+`xray_vfs.rs` (716; `XrayVfs`: пути `Config`/`Asset`/`AppData`, алиасы, `update_path`, чтение/запись/
+копирование/удаление/листинг `FS_List*`, разбор LTX с `#include`/`[section]:base`),
+`xray_fs_lua.rs` (508; `getFS()`, `FS`, `lfs`, `bit_*`), `xray_ini.rs` (681; `IniStore`, кэш, лимит
+4096 хэндлов с LRU), `xray_ini_lua.rs` (263; класс-таблица `ini_file`, `system_ini()`/`game_ini()`/
+`openxray_ini()`, `create_ini_file`, `reload_system_ini`, `gwe.configs.*`). Запись по умолчанию —
+**в `gamedata/configs` как в GW** (`XrayCompat::ini_save_mode = LtxSaveMode::GamedataConfigs`),
+режимы `AppData`/`Both` доступны; чтение всегда видит запись. `time_global_async()` = `time_global()`,
+`gwe.level.get_time_hours/minutes/days` = 0 (календаря в Lua API нет). Тесты: новый
+`tests/xray_ini_lua.rs` (663) — 10 тестов (в т.ч. запись по умолчанию в `gamedata/configs`,
+`AppData`/`Both`, path-safety, `getFS`/`lfs`), реальный GW smoke без ошибок (запись только в temp);
+`cargo test --offline -p gwe-lua-api -p gwe-script-lua -p gwe-sim` — 0 failed. Документация —
+`docs/scripting.md` §6.2/§7/§8/§9, `docs/lua_api.md`/`.en.md` (1:1, 70=70 заголовков, новый раздел
+`gwe.configs`). Ограничения: см. `docs/scripting.md` §9 (только VFS-пути, `#include` при записи не
+раскрывается, `save_at_end`/`set_override_names` — флаги, `r_clsid`/`r_token` → nil и др.).
+Остаётся по W1/W2: `gwe.level.object_by_id`/`vertex_*`/`present`, `gwe.time`/`game.CTime`/
+`get_time_factor`, колбэки движка, `alife():object/story_object`, `gwe.audio`/`sound_object`,
+`get_hud`→`gwe.ui`; журнал активных потоков — ниже.

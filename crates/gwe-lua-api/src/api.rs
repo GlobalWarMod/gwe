@@ -107,6 +107,12 @@ function gwe.entity_pos(id)
 end
 gwe.level = gwe.level or {}
 function gwe.level.name() return gwe._level_name() end
+-- Game clock: GWE has no game time in the Lua API yet (W2: `gwe.time`), so the
+-- queries answer 0 instead of failing; `level.get_time_*` of the X-Ray shim
+-- forwards here.
+function gwe.level.get_time_hours() return 0 end
+function gwe.level.get_time_minutes() return 0 end
+function gwe.level.get_time_days() return 0 end
 "#;
 
 /// Configuration of [`LuaApi::open`].
@@ -454,7 +460,7 @@ impl LuaApi {
             Some(dir) => Some(dir.clone()),
             None => default_write_root(&assets),
         };
-        let fs = Arc::new(AssetFs::new(assets.clone(), write_root));
+        let fs = Arc::new(AssetFs::new(assets.clone(), write_root.clone()));
         let host = engine.spawn_vm_with_fs(config.vm_config(), fs)?;
         let opened_at = Instant::now();
         let level_name: Arc<RwLock<String>> = Arc::new(RwLock::new(config.level_name.clone()));
@@ -558,8 +564,17 @@ impl LuaApi {
         host.eval(net::NET_PRELUDE)?;
         crate::classes::register_all(&host, root)?;
         // X-Ray compatibility layer (plan 49, W0/W1): the shim needs the
-        // `gwe.classes` `class` it wraps, so it is installed last.
-        xray_compat::install(&host, &config.xray, config.script_store.as_ref())?;
+        // `gwe.classes` `class` it wraps, so it is installed last. The
+        // `getFS()` / `ini_file` facades read the same asset root and write
+        // through the `appdata` overlay (`write_root`) / the game root.
+        xray_compat::install(
+            &host,
+            &config.xray,
+            config.script_store.as_ref(),
+            &assets,
+            write_root.as_deref(),
+            root,
+        )?;
         if let Some(global) = &config.xray.global_script {
             host.eval(&format!(
                 "return __gwe_script_load_global({})",

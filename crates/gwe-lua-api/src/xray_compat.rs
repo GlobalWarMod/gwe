@@ -15,30 +15,39 @@
 //! | `class "name"(base)` | `gwe.classes` classes + the X-Ray `this[name]` placement, callable as a constructor |
 //! | `axr_main.*` (`callback_set` / `callback_unset` / `make_callback` / `is_declared`) | Lua callback registry used by `_g.script`'s `RegisterScriptCallback` / `SendScriptCallback` |
 //! | `db` | facade (plan 50 §3.5, hybrid C+D): `db.storage` real Lua map with proxy records + Rust mirror (`gwe.script.*`), `db.actor` proxy table over `gwe.actor` / `gwe.inventory` / `gwe.dialogs`, `_gw_internal.npc_storage` bridge; see `docs/scripting.md` and [`crate::db_compat`] |
-//! | `level.*` | `level.name()` is real (`gwe.level.name()`); every other field is `nil`, so GW guard patterns (`if level.get_target_obj then`) stay false |
+//! | `level.*` | `level.name()`, `get_time_hours/minutes/days` are real (`gwe.level.*`; the game clock is 0 until `gwe.time` exists, W2); every other field is `nil`, so GW guard patterns (`if level.get_target_obj then`) stay false |
 //! | `sound_object` | callable stub class (`s2d`/`s3d`/`looped` flags, no-op playback methods) |
-//! | `alife()`, `getFS()`, `system_ini()`, `ini_file`, `device()`, `get_hud()` | explicit stubs: known methods answer `nil`/`false`, unknown fields stay `nil` (see `docs/scripting.md`, limitations) |
+//! | `getFS()`, `FS`, `lfs`, `bit_or`/`bit_and`/... | X-Ray VFS facade over the asset root + `appdata` overlay: `update_path`, `exist`, `physical_path`, `file_copy`, `file_delete`, `file_list_open(_ex)`; `lfs` mini-VFS (`dir`/`attributes`/`currentdir`/`mkdir`/`touch`/`remove`/`rmdir`); see [`crate::xray_vfs`] and [`crate::xray_fs_lua`] |
+//! | `system_ini()`, `ini_file`, `game_ini()`, `openxray_ini()`, `create_ini_file`, `reload_system_ini()`, `reload_faction_editor_config()` | real LTX access over `gwe-assets` (`LtxEditor`): reads with `#include`/`[section]:base`, line-preserving writes through the `LtxSaveMode` targets (`gamedata/configs` by default, as GW, or the `appdata` overlay / both); see [`crate::xray_ini`] |
+//! | `alife()`, `device()`, `get_hud()` | explicit stubs: known methods answer `nil`/`false`, unknown fields stay `nil` (see `docs/scripting.md`, limitations) |
 //! | `utils.*` when the script file is missing | stub table through `__gwe_xray_stub_global`; `db` falls back to `__gwe_xray_make_db` (same surface as `db.script`) |
 //!
 //! The shim also provides `package.preload` entries for `lua_extensions` and
 //! `marshal` (the GW `gamedata` has no such files; `_g.script:322-324` requires
 //! them at load time): both resolve to `nil`, so `USE_MARSHAL` is false, the GW
 //! marshal save path stays off and `gwe.save` is the serialization path. `lfs`
-//! is a minimal stub (`dir` iterates nothing, `attributes` returns `nil`).
-//! `clsid` is a nil-yielding table when the engine does not provide one.
+//! is the VFS-backed mini library of `xray_fs_lua.rs` (`require("lfs")` and the
+//! global `lfs`). `clsid` is a nil-yielding table when the engine does not
+//! provide one.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use gwe_assets::{AssetRoot, LtxSaveMode};
 use gwe_script::ScriptHost;
 
 use crate::db_compat;
 use crate::error::LuaApiError;
 use crate::script_store::ScriptStoreRef;
+use crate::xray_fs_lua;
+use crate::xray_ini;
+use crate::xray_ini_lua;
+use crate::xray_vfs::XrayVfs;
 
 /// X-Ray compatibility options of [`crate::LuaApiConfig`] (plan 49, W0/W1).
 ///
 /// Default: everything off (a plain GWE session: no shim globals, no `_g.script`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XrayCompat {
     /// Install the `gwe`-backed shim (`printf`-support globals, `axr_main`
     /// callback registry, `db.actor` proxy, `level.*` / `alife()` / `game.*`
@@ -54,19 +63,45 @@ pub struct XrayCompat {
     /// String returned by `command_line()` (`_g.script` reads `-logs`, `-dbg`,
     /// `-dbgdev`, `-fatal`, `-npc_update_profile`, ... from it).
     pub command_line: String,
+    /// Where `ini_file` / `getFS` writes of config paths (`configs/...`,
+    /// `system.ltx`) go (plan 50 §10 п.6-7): [`LtxSaveMode::GamedataConfigs`]
+    /// (default — `gamedata/configs` next to the game configs, as GW),
+    /// [`LtxSaveMode::AppData`] (the `appdata` overlay only) or
+    /// [`LtxSaveMode::Both`]. Reads always check the overlay first, then the
+    /// game tree. `appdata/...` paths always write the overlay.
+    pub ini_save_mode: LtxSaveMode,
+}
+
+impl Default for XrayCompat {
+    fn default() -> Self {
+        Self {
+            shim: false,
+            global_script: None,
+            preload: Vec::new(),
+            actor_id: 0,
+            command_line: String::new(),
+            ini_save_mode: LtxSaveMode::GamedataConfigs,
+        }
+    }
 }
 
 impl XrayCompat {
     /// The W0 compatibility profile: shim on, `_g.script` loaded as the global
-    /// namespace script, nothing preloaded, actor id `0`, empty command line.
+    /// namespace script, nothing preloaded, actor id `0`, empty command line,
+    /// config writes to `gamedata/configs` as GW.
     pub fn enabled() -> Self {
         Self {
             shim: true,
             global_script: Some("_g".to_owned()),
-            preload: Vec::new(),
-            actor_id: 0,
-            command_line: String::new(),
+            ..Self::default()
         }
+    }
+
+    /// Sets where `ini_file` / `getFS` writes of config paths go
+    /// ([`LtxSaveMode`]).
+    pub fn with_ini_save_mode(mut self, mode: LtxSaveMode) -> Self {
+        self.ini_save_mode = mode;
+        self
     }
 
     /// Sets the value returned by `command_line()` (e.g. `"-logs"`).
@@ -98,8 +133,12 @@ impl XrayCompat {
     }
 }
 
-/// Evaluates the shim prelude (and its configuration) in the VM.
+/// Evaluates the shim prelude (and its configuration) in the VM and installs
+/// the `getFS()` / `lfs` / `ini_file` natives.
 ///
+/// `assets`, `write_root` and `game_root` are the opened game root of the VM:
+/// reads come from `assets` (plus the `appdata` overlay), writes go through
+/// `write_root` / `game_root` following `compat.ini_save_mode`.
 /// `script_store` is the host script store behind `gwe.script.*` / the
 /// `db.storage` mirror ([`crate::script_store::ScriptStoreHost`]); `None`
 /// keeps the Lua records pure Lua (no mirror).
@@ -107,6 +146,9 @@ pub(crate) fn install(
     host: &Arc<dyn ScriptHost>,
     compat: &XrayCompat,
     script_store: Option<&ScriptStoreRef>,
+    assets: &AssetRoot,
+    write_root: Option<&Path>,
+    game_root: &Path,
 ) -> Result<(), LuaApiError> {
     if !compat.shim {
         return Ok(());
@@ -120,6 +162,16 @@ pub(crate) fn install(
         compat.actor_id
     );
     db_compat::register_natives(host, script_store)?;
+    // X-Ray file system: `getFS()`, `FS`, `lfs` and the ini store share one
+    // path model (asset root + appdata overlay + save mode).
+    let vfs = XrayVfs::new(
+        assets.clone(),
+        write_root.map(Path::to_path_buf),
+        game_root.to_path_buf(),
+        compat.ini_save_mode,
+    );
+    xray_fs_lua::register_natives(host, &vfs)?;
+    xray_ini::register_natives(host, &vfs)?;
     host.eval(&config)?;
     // Monotonic milliseconds from the first VM of the process: `time_global()`
     // of the shim. Deliberately independent from `gwe.time()` (seconds since
@@ -134,6 +186,8 @@ pub(crate) fn install(
         }),
     )?;
     host.eval(SHIM_PRELUDE)?;
+    host.eval(xray_fs_lua::FS_PRELUDE)?;
+    host.eval(xray_ini_lua::INI_PRELUDE)?;
     host.eval(&db_compat::prelude())?;
     Ok(())
 }
@@ -408,21 +462,13 @@ end
 -- `if level.evolution_end then`) stay false and fall back to their defaults.
 local level_stub = {}
 function level_stub.name() return gwe.level.name() end
+-- The game clock does not exist in the Lua API yet (W2: `gwe.time`): the
+-- `level.get_time_*` queries answer the `gwe.level` defaults (0), so GW
+-- guards like `if level.get_time_hours() >= 2` stay valid Lua.
+function level_stub.get_time_hours() return gwe.level.get_time_hours() end
+function level_stub.get_time_minutes() return gwe.level.get_time_minutes() end
+function level_stub.get_time_days() return gwe.level.get_time_days() end
 
-local fs_stub = {}
-function fs_stub.update_path(_, alias, relative) return relative or "" end
-function fs_stub.exist() return false end
-function fs_stub.file_list_open() return nil end
-function fs_stub.file_list_open_ex() return nil end
-
-local ini_stub = {}
-function ini_stub.section_exist() return false end
-function ini_stub.line_exist() return false end
-function ini_stub.r_string() return nil end
-function ini_stub.r_bool() return false end
-function ini_stub.r_float() return 0 end
-function ini_stub.r_line() return nil end
-function system_ini() return ini_stub end
 
 -- `sound_object` is a luabind class in X-Ray: a callable factory with the
 -- `s2d` / `s3d` / `looped` flags and a sound instance with the play/stop API.
@@ -453,13 +499,6 @@ sound_object = setmetatable({
   end,
 })
 
-ini_file = setmetatable({}, {
-  __call = function(_, path)
-    warn_once("ini_file", "ini_file('" .. tostring(path) ..
-      "') is not available in GWE yet (W0 shim returns nil)")
-    return nil
-  end,
-})
 
 -- `alife()` is an engine export in X-Ray; the ALife object/registry bindings are
 -- a W2 item (`gwe.alife.object(id)`, `spawn`, `release`), so the stub answers
@@ -473,7 +512,6 @@ function alife_stub:level_name() return nil end
 function alife_stub:level_id() return nil end
 function alife_stub:objects() return nil end
 function alife() return alife_stub end
-function getFS() return fs_stub end
 function get_hud() return nil end
 function game_graph() return nil end
 function patrol() return nil end
@@ -501,21 +539,6 @@ end
 if type(package) == "table" and type(package.preload) == "table" then
   package.preload["lua_extensions"] = function() return __gwe_optional_module end
   package.preload["marshal"] = function() return __gwe_optional_module end
-  -- `lfs` is not built into X-Ray either (the engine never registers it); GW
-  -- only uses it in the debug menu. A minimal VFS-less stub keeps `require("lfs")`
-  -- from raising and makes `for f in lfs.dir(p)` iterate nothing.
-  package.preload["lfs"] = function()
-    return {
-      _VERSION = "LuaFileSystem (GWE stub)",
-      attributes = function() return nil end,
-      symlinkattributes = function() return nil end,
-      dir = function() return function() return nil end end,
-      currentdir = function() return "." end,
-      mkdir = function() return nil, "lfs.mkdir is not available in GWE" end,
-      rmdir = function() return nil, "lfs.rmdir is not available in GWE" end,
-      remove = function() return nil, "lfs.remove is not available in GWE" end,
-    }
-  end
 end
 
 -- The loader's `require` only maps the optional sentinel when it was defined

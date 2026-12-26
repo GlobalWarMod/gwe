@@ -268,14 +268,19 @@ fn xray_shim_smoke_on_fixtures() {
         ),
         "0:false:false:3"
     );
-    // `lfs` is a minimal stub (GW uses it only in the debug menu).
+    // `lfs` is the VFS mini library over the opened root (plan 50 §10 п.1).
     assert_eq!(
         eval_str(
             &api,
-            "local lfs = require('lfs') local n = 0 for f in lfs.dir('.') do n = n + 1 end \
-             return tostring(lfs.attributes('x') == nil) .. ':' .. tostring(n)"
+            "local lfs = require('lfs') local names = {} \
+             for f in lfs.dir('scripts') do names[f] = true end \
+             return tostring(lfs.attributes('scripts/utils.script', 'mode')) \
+               .. ':' .. tostring(lfs.attributes('nope', 'mode') == nil) \
+               .. ':' .. tostring(names['utils.script'] == true) \
+               .. ':' .. tostring(names['.'] == true and names['..'] == true) \
+               .. ':' .. tostring(lfs.attributes('scripts', 'mode'))"
         ),
-        "true:0"
+        "file:true:true:true:directory"
     );
     // `time_global()` is monotonic milliseconds (process clock, not game time).
     assert_eq!(

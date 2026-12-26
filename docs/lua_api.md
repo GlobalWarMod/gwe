@@ -887,12 +887,30 @@ return mod
 - `set` меняет значение в реестре сразу; применение к подсистемам (рендерер, симуляция, звук) выполняет приложение по `revision()` — часть cvar'ов пока только хранится и будет подключена по мере переноса подсистем.
 - Изменения `cheat`-cvar'ов по сети не синхронизируются (локальные настройки клиента/хоста).
 
-## `gwe.level` — имя текущего уровня
+## `gwe.level` — имя текущего уровня и игровое время
 
 | Функция | Возвращает | Примечания |
 |---|---|---|
 | `gwe.level.name()` | строка | имя уровня, заданное хостом (`LuaApiConfig::with_level_name` / `LuaApi::set_level_name`); по умолчанию `""`. В X-Ray-режиме на неё смотрит глобальная `level.name()` шима |
+| `gwe.level.get_time_hours()` / `get_time_minutes()` / `get_time_days()` | число | игровое время суток: игровых часов в Lua API ещё нет (`gwe.time`, W2), поэтому все три отвечают `0` — документированный дефолт, а не ошибка; `level.get_time_hours/minutes/days` X-Ray-шима переадресуют сюда |
 
+## `gwe.configs` — чтение и запись LTX (`ini_file` / `system_ini()`)
+
+Тонкий фасад над тем же хранилищем, что и X-Ray `ini_file` (план 50 §4, W1; `crates/gwe-lua-api/src/xray_ini.rs`): чтение идёт через `gwe-assets` (`LtxEditor`/`LtxDocument`, с `#include` и `[section]:base`), запись — построчные правки (`LtxEditor`) через цели записи `gwe-assets`. Раздел доступен всегда (таблица `gwe.configs` создаётся прелюдией шима; без шима её нет).
+
+| Функция | Аргументы | Возвращает | Примечания |
+|---|---|---|---|
+| `gwe.configs.system()` | — | объект `ini_file` | то же, что `system_ini()` (синглтон на VM: `rawequal(gwe.configs.system(), system_ini())`) |
+| `gwe.configs.open(path)` | виртуальный путь | объект `ini_file` | то же, что `ini_file(path)`: новый хэндл (по умолчанию только чтение), разобранный текст общий из кэша |
+| `gwe.configs.from_string(text)` | текст LTX | объект `ini_file` | то же, что `create_ini_file(text)`: документ в памяти, только чтение |
+| `gwe.configs.read(path, section, key)` | путь, секция, ключ | строка или `nil` | значение `key` (кавычки сохраняются, как у `r_string`); нет секции/ключа — `nil` |
+| `gwe.configs.section(path, section)` | путь, секция | таблица `{key = value}` или `nil` | копия секции (`r_line` по всем строкам); нет секции — `nil` |
+| `gwe.configs.sections(path)` | путь | массив имён секций | порядок файла |
+| `gwe.configs.write(path, section, key, value)` | путь, секция, ключ, значение | `true` | пишет в собственный хэндл пути (создаётся при первом вызове, `set_readonly(false)`); на диск — только `gwe.configs.save(path)` |
+| `gwe.configs.save(path)` | путь | `true` или `nil, сообщение` | запись хэндла по цели, выбранной `XrayCompat::ini_save_mode` |
+| `gwe.configs.invalidate(path\|nil)` | путь или `nil` | число сброшенных документов | сбрасывает кэш разбора пути (или всего кэша) — после правки конфигов на диске |
+
+**Куда пишется (`XrayCompat::ini_save_mode`, `LtxSaveMode`):** `GamedataConfigs` (по умолчанию — `gamedata/configs`, как в GW), `AppData` (оверлей `appdata`), `Both` (оба; путь обязан быть в форме `configs/...`). Пути `appdata/...` всегда пишутся в оверлей. Чтение всегда проверяет оверлей первым, затем игровое дерево, поэтому запись видна сразу. Цели записи — `gwe-assets` (`GamedataConfigsTarget` / `AppDataTarget` / `LtxSaveTarget`): атомарная запись (временный файл + переименование), лимит 8 МиБ, отклонение `..`, абсолютов, дисков, NUL и `$alias$`. Подробности и ограничения — `docs/scripting.md` §6.2.
 ## `gwe.script` — хранилище записей скриптов (зеркало `db.storage`)
 
 Ядро `db`-совместимости (план 50 §3.5, гибрид C+D): Lua-запись `db.storage[id]` остаётся таблицей Lua, а индекс `id → запись`, привязка `id ↔ сущность` и зеркало белого списка скалярных полей живут в Rust (`gwe-sim::script_store::{ScriptStore, ScriptFields, MirrorField}`). Хост подключает хранилище через `LuaApiConfig::with_script_store(Arc<dyn ScriptStoreHost>)`; без него нативы безопасны (`false`/`nil`), а записи остаются обычными таблицами Lua. Таблица `gwe.script` создаётся только при включённом X-Ray-шиме (`XrayCompat { shim: true, .. }`); фасад `db` (`db.storage`, `db.actor`, `_gw_internal.npc_storage`) описан в `docs/scripting.md`.
@@ -925,7 +943,9 @@ Lua-машина `gwe-lua-api` открывается с файловой сис
 | `package`, `require`, `dofile`, `loadfile` | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | `Standard`: только VFS (`scripts/<name>/main.lua`, `scripts/<name>.lua`, `scripts/<name>.script`, `scripts/<group>/<name>/main.lua`; `require("scripts.gw_ui.kit")` тоже работает), `package.loaded` / `package.preload` / `package.path`, понятная ошибка на циклическую загрузку; `Trusted`: stdlib + VFS-искатель в `package.loaders`; `Strict`: загрузчика нет |
 | `io` | `loader_lua.rs` (`IO_PRELUDE`) | `io.open/read/write/lines/close/flush/type`, `file:read("*a"/"*l"/"*L"/"*n"/N)`, `file:write`, `file:lines`, `file:seek`, `file:close`, `io.lines`, `io.input/output`, `io.stdout/stderr/stdin`; чтение из VFS, запись только в `appdata/...` (`<game>/appdata`), лимиты 4 MiB на файл и 16 MiB на VM; `io.popen` и `io.tmpfile` недоступны |
 | `LuaApi::load_script_namespace` / `load_global_script` / `require_script` / `script_errors` / `script_namespace_loaded` | `gwe-lua-api/src/scripts.rs` | загрузка X-Ray namespace, `_g.script` в глобалы, `require`, ошибки ленивых загрузок |
-| `XrayCompat` (`LuaApiConfig::with_xray_compat`) | `gwe-lua-api/src/xray_compat.rs` | шим X-Ray: `log`/`error_log`/`command_line`/`get_console`, `time_global`, `class "name"`, `axr_main` (реестр `RegisterScriptCallback` / `SendScriptCallback` / `UnregisterScriptCallback`), прокси `db.actor`, заглушки `level.*` / `alife()` / `game.*` / `system_ini()` / `getFS()`, автозагрузка `_g.script` |
+| `XrayCompat` (`LuaApiConfig::with_xray_compat`) | `gwe-lua-api/src/xray_compat.rs` | шим X-Ray: `log`/`error_log`/`command_line`/`get_console`, `time_global`/`time_global_async`, `class "name"`, `axr_main` (реестр `RegisterScriptCallback` / `SendScriptCallback` / `UnregisterScriptCallback`), прокси `db.actor`, `level.name()`/`get_time_*`, заглушки `alife()` / `game.*` / `sound_object`, автозагрузка `_g.script` |
+| `ini_file`, `system_ini()`, `game_ini()`, `openxray_ini()`, `create_ini_file`, `reload_system_ini()`, `reload_faction_editor_config()` | `gwe-lua-api/src/{xray_ini,xray_ini_lua}.rs` | настоящее чтение и запись LTX (`gwe-assets`: `LtxEditor`/`LtxDocument`, `#include`, `[section]:base`); `system_ini()` — синглтон на VM; запись по `XrayCompat::ini_save_mode` (`LtxSaveMode::GamedataConfigs` по умолчанию, `AppData`, `Both`); подробности — `docs/scripting.md` §6.2 |
+| `getFS()`, `FS`, `lfs`, `bit_or`/`bit_and`/`bit_xor`/`bit_not` | `gwe-lua-api/src/{xray_vfs,xray_fs_lua}.rs` | VFS-фасад: `update_path`, `exist`, `physical_path`, `file_copy`, `file_delete`, `file_list_open(_ex)`, `rescan_path`; `lfs` (`dir`/`attributes`/`currentdir`/`mkdir`/`touch`/`remove`/`rmdir`) на том же дереве (`gamedata` + оверлей `appdata`); запись — только `appdata/...` и `gamedata/configs` (по режиму) |
 | `LuaEngine::spawn_vm_with_fs` / `spawn_host_with_fs`, `ScriptFs`, `MemoryFs` | `gwe-script-lua` | VM с файловой системой скриптов; `LuaHost::load_script_namespace` / `load_script_global` / `require_script` / `script_errors` |
 
 ## `gwe.save` — сохранение и загрузка состояния Lua

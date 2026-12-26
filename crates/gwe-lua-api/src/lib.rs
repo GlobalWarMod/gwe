@@ -115,6 +115,10 @@ mod scripts;
 mod trade;
 mod net;
 mod xray_compat;
+mod xray_fs_lua;
+mod xray_ini;
+mod xray_ini_lua;
+mod xray_vfs;
 pub use net::{
     NetIncomingRpc, NetNamedEvent, NetOutgoingRpc, NetPeerInfo, NetRpcValue, NetStats, SharedNet,
     MAX_INCOMING_EVENTS, MAX_INCOMING_RPC, MAX_OUTGOING_RPC, MAX_RPC_ARGS, MAX_RPC_NAME_BYTES,
@@ -158,6 +162,9 @@ pub use scripts::AssetFs;
 pub use script_store::{ScriptScalar, ScriptStoreHost, ScriptStoreRef};
 pub use world::{EntityInfo, WorldView};
 pub use xray_compat::XrayCompat;
+/// Where `ini_file` / `getFS` writes of config paths go
+/// ([`XrayCompat::ini_save_mode`], `gwe_assets::LtxSaveMode`).
+pub use gwe_assets::LtxSaveMode;
 
 /// Re-exported contract items used by the API surface (events, commands,
 /// drain budget, script errors).

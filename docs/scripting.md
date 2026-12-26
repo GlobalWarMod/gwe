@@ -171,11 +171,11 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 | `vector`, `Vector`, `Entity`, `class(parent)` | из адаптера (`gwe-script-lua`) — без изменений |
 | `alife()` | таблица с явным списком методов (`object`, `actor`, `release`, `create`, `level_name`, `level_id`, `objects`), все отвечают `nil` |
 | `get_hud()`, `game_graph()`, `patrol()`, `get_story_object(_id)`, `get_story_object_id(_id)` | `nil` |
-| `getFS()` | минимальная заглушка: `update_path(alias, rel)` → `rel`, `exist()` → `false`, `file_list_open` / `file_list_open_ex` → `nil` |
-| `system_ini()` | минимальная заглушка: `section_exist` / `line_exist` → `false`, `r_string` / `r_line` → `nil`, `r_bool` → `false`, `r_float` → `0` |
-| `ini_file` | пустая таблица (в неё пишет `_g.script` свои `r_string_ex`/`r_bool_ex`/`r_float_ex`/`r_line_ex`); вызов `ini_file(path)` → `nil` + предупреждение |
+| `getFS()`, `FS`, `lfs`, `bit_or`/`bit_and`/`bit_xor`/`bit_not` | настоящий VFS-фасад (`crates/gwe-lua-api/src/{xray_vfs,xray_fs_lua}.rs`): `update_path`, `exist`, `physical_path`, `file_copy`, `file_delete`, `file_list_open(_ex)`, `path_exist`, `rescan_path`; `FS` — таблица перечислений (`FS_ListFiles = 1`, `FS_ListFolders = 2`, `FS_ClampExt = 4`, `FS_RootOnly = 8`, `FS_sort_*`); `lfs` — мини-VFS (`dir`/`attributes`/`currentdir`/`mkdir`/`touch`/`remove`/`rmdir`); подробно — §6.2 |
+| `system_ini()`, `ini_file`, `game_ini()`, `openxray_ini()`, `create_ini_file`, `reload_system_ini()`, `reload_faction_editor_config()` | настоящее чтение и запись LTX (`crates/gwe-lua-api/src/{xray_ini,xray_ini_lua}.rs`): `gwe-assets` `LtxEditor`/`LtxDocument` (с `#include` и `[section]:base`), запись построчная, цели — `gamedata/configs` (по умолчанию, как GW) / `appdata` / оба (`XrayCompat::ini_save_mode`); подробно — §6.2 |
+| `gwe.configs.*` | фасад над тем же хранилищем: `system`/`open`/`from_string`/`read`/`section`/`sections`/`write`/`save`/`invalidate` (`docs/lua_api.md`) |
 | `sound_object` | вызываемая заглушка-класс: флаги `s2d = 0`, `s3d = 1`, `looped = 2`; экземпляр (`sound_object(path)`) отвечает на `play` / `play_at_pos` / `play_no_feedback` (`false`), `stop`, `playing` (`false`), `length` (`0`), `volume` / `set_volume` / `set_position` / `set_frequency` / `set_looped` / `attach_tail`; звука нет (W2: `gwe.audio.*`) |
-| `level.*` | `level.name()` — настоящий (`gwe.level.name()`); остальных полей нет (`nil`), поэтому guard-паттерны GW (`if level.get_target_obj then`, `if level.evolution_end then`) остаются ложными |
+| `level.*` | `level.name()`, `level.get_time_hours/minutes/days` — настоящие (`gwe.level.*`; игрового времени в Lua API ещё нет, `get_time_*` отвечают `0`); остальных полей нет (`nil`), поэтому guard-паттерны GW (`if level.get_target_obj then`, `if level.evolution_end then`) остаются ложными |
 | `db` | фасад (план 50 §3.5, гибрид C+D; `crates/gwe-lua-api/src/{db_compat,db_lua_a,db_lua_b}.rs`): `db.storage` — настоящая таблица Lua (работает `pairs`), записи — прокси с backing-таблицей (модель GW `npc_storage_bridge.script`), поля белого списка зеркалируются в Rust (`gwe.script.*`); `db.actor` — прокси-таблица (не userdata), `db.add_actor` её не затирает; `_gw_internal.npc_storage` (`keys`/`set`/`get`/`acquire`/`release`/`handle`/`push`); подробно — §6.1 |
 | `db.actor` | прокси-таблица `__index`/`__newindex`: `id()`, `object()`, `name()`, `alive()`, `position()`, `level_vertex_id()`, `game_vertex_id()`, `money()`, `give_money()`, `has_info()` / `give_info_portion()` / `disable_info_portion()` (`gwe.dialogs.*`), `is_talking()`, `item_in_slot()`, `active_item()`, `active_slot()`, `activate_slot()`, `iterate_inventory()`, `transfer_item()`, `give_game_news()`, `clsid()`, `set_actor_position()`, `direction()`; свойства `health`/`power`/`radiation`/`bleeding`/`satiety`/`psy_health` с записью (зеркало + `gwe.actor` для `health`/`power`); динамические поля (`deimos_intensity`, `afterFirstUpdate`) — обычные поля таблицы; неизвестное поле — `nil`, вызов неизвестного метода — ошибка Lua (как в GW), без паники |
 | `db` при отсутствии файла скрипта | `__gwe_xray_make_db()`: та же поверхность, что `scripts/db.script` — 31 поле (`storage`, `OnlineStalkers`, `offline_objects`, `used_level_vertex_ids`, `zone_by_name`, `actor_binder`, `spawned_vertex_by_id`, `sound`, `anomaly_by_name`, `campfire_table_by_smart_names`, `signal_light`, `camp_storage`, `heli`, `dynamic_ltx`, `goodwill`, `smart_terrain_by_id`, `heli_enemies`, `anim_obj_by_name`, `no_weap_zones`, `script_ids`, `level_doors`, `plastin`, `info_restr`, `story_object`, `story_by_id`, `cc_npc`, `cc_vrb`, `cc_icc`, `trader`, `gameover_credits_started`, `vehicle`; `campfire_by_name`/`actor_binder`/`vehicle` — `nil`) и 19 функций (`add_obj`/`del_obj`/`add_actor`/`del_actor`/`add_stalker`/`del_stalker`/`del_stalker_by_id`/`add_zone`/`del_zone`/`add_anomaly`/`del_anomaly`/`add_heli`/`del_heli`/`add_smart_terrain`/`del_smart_terrain`/`add_anim_obj`/`del_anim_obj`/`add_enemy`/`delete_enemy`). Если `scripts/db.script` есть — грузится настоящий (§6.1) |
@@ -223,7 +223,7 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 (без ошибки), поэтому `USE_MARSHAL` остаётся `false`, а сериализация — за
 `gwe.save`.
 
-`lfs` — минимальная заглушка (`attributes` / `symlinkattributes` → `nil`, `dir` → пустой итератор, `currentdir` → `"."`, `mkdir` / `rmdir` / `remove` → `nil, сообщение`): X-Ray `lfs` тоже не регистрирует, GW зовёт его только в отладочном меню.
+`lfs` — мини-VFS на том же дереве (`xray_fs_lua.rs`, §6.2): `dir` (итератор + объект с `close`), `attributes(path[, name])` (`mode`/`size`/`modification`), `currentdir` → `"."`, `mkdir`/`touch`/`remove`/`rmdir` — только в `appdata/...` (`nil, сообщение` вне оверлея). `lua_extensions` в GW даёт ещё битовые функции `bit_or`/`bit_and`/`bit_xor`/`bit_not`/`bit_lshift`/`bit_rshift` — шим определяет их поверх LuaJIT `bit`, если их ещё нет.
 
 `marshal` в W0 не эмулируется (`.scoc` и маршал-путь сейвов GW отключены): `require("marshal")` и `require("lua_extensions")` возвращают `nil` (обёртка `require` в шиме — загрузчик не видит `__gwe_optional_module`, объявленный позже его прелюдии), поэтому `_g.script:323-324` даёт `marshal = nil`, `USE_MARSHAL = false`, сериализация — `gwe.save`; собственный адаптер `gwe.save` под формат GW-сейвов появится в W5.
 
@@ -378,8 +378,164 @@ backing для `push`; `release(id)` — снять запись и `db.storage[
 * `sim_snapshot.rs::script_store_section_roundtrips_mirror_fields`: аддитивная секция 9 `Script`
   в снапшоте `WorldSim` (поля и привязка к сущности восстанавливаются; Lua-записи — нет).
 
-## 7. Публичный API
+## 6.2. `ini_file`, `system_ini()`, `getFS()`, `lfs` (план 50 §4/§6.3/§10, W1)
 
+Исходники: `crates/gwe-lua-api/src/xray_vfs.rs` (модель путей, чтение/запись/листинг/stat),
+`xray_fs_lua.rs` (нативы `__gwe_fs_*` + прелюдия `FS_PRELUDE`: `getFS()`, `FS`, `lfs`, `bit_*`),
+`xray_ini.rs` (хранилище `ini_file`, нативы `__gwe_ini_*`, диспетчер операций),
+`xray_ini_lua.rs` (прелюдия `INI_PRELUDE`: класс `ini_file`, `system_ini()`, `gwe.configs.*`).
+Тесты: `crates/gwe-lua-api/tests/xray_ini_lua.rs`.
+
+### Пути
+
+Виртуальные пути — как у ассетов: `/` или `\\`, относительно корня `gamedata`. Разрешение
+(`XrayVfs::resolve`):
+
+| Путь | Куда ведёт | Запись |
+|---|---|---|
+| `appdata/...`, `configs/appdata/...` | оверлей `<appdata>/...` (последнее — то, что собирает `ini_file_ex` из `update_path("$app_data_root$", name)` с префиксом `$game_config$`) | всегда оверлей |
+| `configs/...`, `gamedata/configs/...`, голое имя GW (`system.ltx`, `misc/trade/x.ltx`) | `gamedata/configs` | по `XrayCompat::ini_save_mode` |
+| `gamedata/...` вне `configs`, голое имя верхнего каталога `gamedata` (`scripts/...`, `levels/...`) | игровое дерево | только чтение |
+| `$alias$` / `$alias$/rel` | таблица алиасов: `$game_config$` → `configs/`, `$game_data$` → корень, `$app_data_root$` → `appdata/`, `$game_saves$` → `appdata/saves/`, `$logs$`, `$game_sounds$`, `$game_textures$`, `$textures_ui$`, `$game_anims$`, `$game_scripts$`, `$game_meshes$`, `$game_levels$`, `$game_ai$`, `$game_spawns$` | по месту |
+
+`..`, абсолютные пути (`/…`, `C:…`), NUL и пустое имя отклоняются (`AssetRoot::normalize`); неизвестный
+`$alias$` — ошибка Lua (`unknown file system alias`). Голое имя, чей первый компонент совпадает с
+каталогом `gamedata` (`scripts`, `levels`, …), считается конфигом, если файл есть в `configs` (GW:
+`ini_file("scripts\\camp.ltx")` → `configs/scripts/camp.ltx`), иначе — файлом `gamedata` (GW:
+`ini_file("$game_levels$", file)` → `levels/<file>`). Для листинга и `lfs` (`list`, `list_ex`, `stat`,
+`isdir`) голое имя каталога `gamedata` всегда означает этот каталог (`lfs.dir("scripts")` —
+`gamedata/scripts`, а не `configs/scripts`). `update_path(alias, rel)` возвращает **виртуальный** путь
+(`$game_config$` + `""` → `configs/`, `$game_meshes$` + `actors` → `meshes/actors`); неизвестный алиас
+склеивается буквально. Абсолютных путей ОС шим не отдаёт (их не понимает VFS `io`/`loadfile`).
+
+### Чтение и запись LTX
+
+Чтение — `LtxDocument::parse_with_root` (`gwe-assets`): `#include` резолвится относительно каталога
+файла по игровому дереву, `[section]:base` раскрывается парсером. Запись — `LtxEditor`
+(построчные правки: комментарии, выравнивание, `#include`, `[section]:base` и кодировка файла
+сохраняются; CP1251/UTF-8 BOM/CRLF поддерживаются `gwe-assets`). Хэндл держит **два** представления:
+`LtxEditor` (правки) и разобранный `LtxDocument` (чтение, пересобирается после каждой правки), поэтому
+`r_string` видит и ключи из `#include`.
+
+Семантика xray-16, которую шим сохраняет:
+
+* `ini_file(path)` / `ini_file(alias, name)` — новый хэндл, **только чтение** (как `CInifile` с
+  `ReadOnly = true`); `set_readonly(false)` разрешает правки, запись на чтение-only хэндле — ошибка Lua
+  (`ltx document is read-only`, как `R_ASSERT(!eReadOnly)`). Разобранный документ общий из кэша по
+  каноническому ключу (`configs/x.ltx`, `appdata/x.ltx`, `scripts/x.ltx`);
+* отсутствующий файл — не ошибка: хэндл пустой, чтения дают `false`/`nil` (как пустой `CInifile`);
+* `system_ini()` — синглтон `system.ltx` (один и тот же Lua-объект на VM: `rawequal(system_ini(), system_ini())`,
+  поэтому `ini_cache[ini]` из `_g.script` попадает); `game_ini()` / `openxray_ini()` — такие же
+  синглтоны `game.ltx` / `openxray.ltx`; `reload_system_ini()` сбрасывает кэш и перечитывает файл,
+  возвращая тот же объект; `reload_faction_editor_config()` сбрасывает кэш `faction_editor_config.ltx`
+  и возвращает новый хэндл; `create_ini_file(text)` — документ в памяти (только чтение, `#include`
+  относительно `$game_config$`, как в движке);
+* класс `ini_file` — **таблица**: `function ini_file.r_string_ex(ini, s, k, def)` из `_g.script:2601-2658`
+  дописывается в неё, экземпляры находят методы через `__index = ini_file` (как luabind-класс);
+* чтение: `section_exist`, `line_exist`, `line_count`, `section_count`, `section_for_each(fn)`,
+  `r_string` (кавычки сохраняются, как в движке), `r_string_wq` (снимает обрамляющие кавычки),
+  `r_string_wb`, `r_float`, `r_s32`, `r_u32` (`atoi`-семантика: `12abc` → 12), `r_bool`
+  (`on`/`yes`/`true`/`1`, как `isBool`), `r_vector` (`vector`), `r_color`, `r_line(section, i, "", "")`
+  → `true, key, value` (индекс с 0; нет строки — `false, "", ""`), `fname()`; `r_clsid`/`r_token` — `nil`;
+  на отсутствующем ключе `r_string`/`r_float`/`r_s32`/`r_u32`/`r_vector` возвращают `nil` (движок в
+  этом месте падает), `r_bool` — `false`;
+* запись: `w_string(section, key, value)` (4-й аргумент-комментарий игнорируется — движок его тоже
+  игнорирует), `w_bool` (`on`/`off`), `w_float` (`%f`), `w_s32`/`w_u32`/`w_s16`/`w_u16`/`w_s8`/`w_u8`/
+  `w_s64`/`w_u64` (`%d`), `w_vector`/`w_fvector3`/`w_fvector2`/`w_fvector4`, `w_color` (`r,g,b,a`),
+  `remove_line`, `truncate` (весь документ), `truncate_section(section)` (расширение), `add_section(section)`
+  (расширение), `set_readonly`, `is_readonly` (расширение), `save_at_end(bool)`, `set_override_names(bool)`;
+* **пустой ключ** `w_string(section, "", value)` (визуалы редактора фракций, `state_config.script:171`)
+  пишется как строка `value =` — та форма, что лежит в GW-конфигах на диске (`r_line` вернёт
+  `key = value, value = ""`); пустое значение при пустом ключе — no-op;
+* `save()` пишет по своему пути, `save_as(path)` — по указанному пути и **перепривязывает** хэндл
+  (`fname()` меняется), `save_as_direct(path)` — прямо в конкретное дерево пути в обход режима
+  (configs → `gamedata/configs`, appdata → оверлей); результат — `true` или `nil, сообщение`
+  (плюс `WARNING` в лог через `gwe.log`);
+* `save_at_end` и `set_override_names` — только флаги: C++-деструктора, который автосохраняет, нет,
+  каждая запись идёт явным `save`/`save_as`/`save_as_direct` (GW и так ставит `save_at_end(false)`,
+  `_g.script:2692`); `set_override_names` не нужен — writer всегда перезаписывает ключ;
+* после сохранения запись кэша пути заменяется, поэтому любой хэндл и `ini_file(path)`, открытый
+  позже, видит новое значение сразу; `reload()`/`reload_system_ini()`/`gwe.configs.invalidate(path|nil)`
+  сбрасывают кэш (нужно после правки файлов на диске вне Lua).
+
+### Куда пишется: `XrayCompat::ini_save_mode` (`LtxSaveMode`)
+
+Решение владельца (план 50 §10 п.6-7): запись должна уметь и в `gamedata/configs` как в GW, и в
+`appdata`-оверлей. Режим задаётся явно:
+
+| Режим | `configs/...` пишется в | Кто использует |
+|---|---|---|
+| `LtxSaveMode::GamedataConfigs` (**по умолчанию**, как GW) | `<game root>/gamedata/configs/...` (`GamedataConfigsTarget`) | `XrayCompat::enabled()`; редактор фракций, опции, квиксейв-конфиги GW — `ini_file_ex:save()` → `save_as("configs/…")` |
+| `LtxSaveMode::AppData` | `<appdata>/configs/...` (`AppDataTarget`) | сессия, которая не хочет трогать `gamedata` |
+| `LtxSaveMode::Both` | в оба (`LtxSaveTarget`; сначала `gamedata/configs`, затем оверлей; путь обязан быть `configs/...`) | отладка/миграция |
+
+`XrayCompat::with_ini_save_mode(mode)` (тип реэкспортирован как `gwe_lua_api::LtxSaveMode`).
+`appdata/...` всегда пишется в оверлей (независимо от режима). Чтение всегда проверяет оверлей
+первым, затем игровое дерево: запись в `gamedata/configs` видна сразу (у `AssetRoot` нет кэша), запись
+в оверлей — тоже (оверлей перекрывает `gamedata`). `gamedata`-файлы вне `configs` — только чтение.
+Цели — `gwe-assets` (`GamedataConfigsTarget`/`AppDataTarget`/`LtxSaveTarget`): атомарная запись
+(временный файл + переименование), лимит 8 МиБ (`MAX_LTX_WRITE_BYTES`), проверка путей (нет `..`,
+абсолютов, дисков, NUL, зарезервированных имён Windows; запись только под `<root>/gamedata/configs`).
+Реальные `gamedata` и `appdata` эталонного корня GW тестами не пишутся — только временные копии.
+
+### `getFS()` и `FS`
+
+`getFS()` возвращает одну таблицу на VM:
+
+| Метод | Поведение |
+|---|---|
+| `update_path(alias, rel)` | виртуальный путь (см. «Пути»); `rel` нормализуется (`\\` → `/`), пустой `rel` оставляет завершающий `/` |
+| `exist(alias, name)` / `exist(path)` | `true` или **`nil`** (как указатель движка: GW проверяет `~= nil`); файл или каталог, оверлей или `gamedata` |
+| `physical_path(alias, name)` | виртуальный путь файла или `""`, если файла нет (в GWE — не путь ОС) |
+| `path_exist(alias)` | есть ли каталог алиаса |
+| `file_copy(src, dst)` | копия байтов (чтение — оверлей → `gamedata`; запись — по режиму для `dst`); `true`/`false` + `WARNING` в лог |
+| `file_delete(alias, name)` / `file_delete(path)` | удаляет копию в оверлее (если есть) и файл `gamedata/configs` (если режим не `AppData`); `true`, если что-то удалено |
+| `file_list_open_ex(path, flags, mask)` | `FS_file_list_ex`: `Size()`, `GetAt(i)` → объект с `NameShort()`/`NameFull()`/`Size()`/`Modif()`/`ModifDigitOnly()`, `Sort()` (no-op); `flags` — `FS_ListFiles` (1), `FS_ListFolders` (2), `FS_ClampExt` (4), `FS_RootOnly` (8); `mask` — `*`/`?`, через запятую; без `FS_RootOnly` — рекурсивно, имена относительно каталога через `\\` |
+| `file_list_open(alias, [folder,] flags)` | `FS_file_list`: `GetAt(i)` → строка, `Size()`; `nil`, если каталога нет |
+| `rescan_path(alias)` | no-op (`AssetRoot` не кэширует) |
+| `append_path(alias, path)` | не поддерживается: `WARNING` в лог |
+
+Глобальная таблица `FS` (если её ещё нет) — перечисления `FS_ListFiles`/`FS_ListFolders`/`FS_ClampExt`/
+`FS_RootOnly`, `FS_sort_*`, `FSType_*` и функции `update_path`/`exist`/`physical_path`/`file_copy`/
+`file_delete`/`file_list_open(_ex)`/`append_path`/`rescan_path`. Каталоги в листинге — без
+завершающего `/`.
+
+### `lfs`
+
+Мини-VFS на том же дереве (решение владельца, план 50 §10 п.1): `require("lfs")` и глобал `lfs`.
+`lfs.dir(path)` → `итератор, объект` (итератор отдаёт `"."`, `".."` и имена; нет каталога — ошибка Lua
+`'…': no such directory`); `lfs.attributes(path[, name])` → `{mode = "file"|"directory", size,
+modification}` или только поле, `nil, сообщение` если нет; `lfs.currentdir()` → `"."`;
+`lfs.mkdir`/`touch`/`remove`/`rmdir` — только в `appdata/...`, иначе `nil, сообщение` (`touch`
+создаёт пустой файл или обновляет mtime; `rmdir` — только пустой каталог). `lfs.dir("scripts")` и
+`lfs.attributes("scripts/_g.script")` смотрят в `gamedata/scripts` (см. «Пути»).
+
+### `time_global_async()` и `level.get_time_*`
+
+`time_global()` и `time_global_async()` — один и тот же монотонный счётчик миллисекунд от первого
+открытия VM в процессе (`__gwe_xray_time_ms`, `OnceLock<Instant>`; решение владельца, план 50 §10 п.2),
+без отдельного таймера и не игровое время. `level.get_time_hours/minutes/days` переадресуют в
+`gwe.level.get_time_*`, которые отвечают `0`: игрового времени в Lua API ещё нет (W2).
+
+### Ограничения
+
+* абсолютные пути ОС не поддерживаются (только виртуальные пути VFS): файл пака локаций вне
+  `gamedata` (`ini_file_ex` с абсолютным путём) прочитать/записать нельзя — ошибка `drive prefix`/
+  `absolute paths are not allowed`; `physical_path` возвращает виртуальный путь;
+* `save_at_end` не автосохраняет (только флаг), `r_clsid`/`r_token` — `nil`, `FS.Sort()` — no-op;
+* `#include` в `LtxEditor` не раскрывается при записи: правка идёт в тот файл, где строка записана
+  (включающий файл не меняется) — как в движке; `w_string` в секцию, пришедшую из `#include`, добавит
+  ключ в файл хэндла (движок правит общий `CInifile` в памяти);
+* `lfs` не умеет `symlinkattributes` (синоним `attributes`), `lfs.dir` держит список в памяти (файл,
+  созданный во время обхода, не появится);
+* `ini_file_ex` из `_g.script` работает как есть (его `save()` → `save_as(fname)`, где `fname` —
+  `configs/...` или `configs/appdata/...` → оверлей); `gw_spawner`-хранилище `$app_data_root$`
+  оказывается в `<appdata>/spawner.ltx`;
+* хэндлы `ini_file` в LuaJIT не собираются GC (`__gc` для таблиц недоступен): шим держит до 4096
+  хэндлов и вытесняет самые старые без правок (`owned`), поэтому «долгие» объекты (`utils.ini_cached`,
+  `db.dynamic_ltx`) не страдают; число `ini_file(...)` в кадр лучше не гонять (`utils.ini_cached`).
+
+## 7. Публичный API
 `gwe-script-lua`:
 
 ```rust
@@ -417,14 +573,17 @@ impl LuaApiConfig {
     pub fn with_script_store(self, store: ScriptStoreRef) -> Self;  // Arc<dyn ScriptStoreHost>
 }
 pub struct XrayCompat { pub shim: bool, pub global_script: Option<String>, pub preload: Vec<String>,
-                        pub actor_id: u32, pub command_line: String }
+                        pub actor_id: u32, pub command_line: String,
+                        pub ini_save_mode: LtxSaveMode }  // default: GamedataConfigs (as GW)
 impl XrayCompat {
-    pub fn enabled() -> Self;              // shim + _g.script
+    pub fn enabled() -> Self;              // shim + _g.script + GamedataConfigs
     pub fn with_command_line(self, s: impl Into<String>) -> Self;
     pub fn with_actor_id(self, id: u32) -> Self;
     pub fn with_preload<I: IntoIterator<Item = S>, S: Into<String>>(self, names: I) -> Self;
     pub fn with_global_script(self, name: Option<&str>) -> Self;
+    pub fn with_ini_save_mode(self, mode: LtxSaveMode) -> Self;  // AppData | GamedataConfigs | Both
 }
+pub use gwe_assets::LtxSaveMode;  // re-exported by gwe-lua-api
 impl LuaApi {
     pub fn load_script_namespace(&self, name: &str) -> Result<(), LuaApiError>;
     pub fn load_global_script(&self, name: &str) -> Result<(), LuaApiError>;
@@ -477,8 +636,8 @@ pub struct SharedScriptStore;              // SharedScriptStore::new/with_store/
 X-Ray-шим (`shim: true`, без `_g.script`) и подключает хранилище. `WorldSim` пишет его в аддитивную
 секцию 9 `Script` снапшота (только когда хранилище не пусто).
 
-Из Lua: `gwe.level.name()`, `gwe.script.*`, `db.*` (см. `docs/lua_api.md`, разделы «Загрузчик
-скриптов и X-Ray-совместимость», «`gwe.script`» и §6.1 выше).
+Из Lua: `gwe.level.name()`, `gwe.level.get_time_*` (пока `0`), `gwe.configs.*`, `gwe.script.*`, `db.*` (см. `docs/lua_api.md`, разделы «Загрузчик
+скриптов и X-Ray-совместимость», «`gwe.script`», «`gwe.configs`» и §6.1–6.2 выше).
 
 Пример запуска на эталонном корне GW:
 
@@ -519,23 +678,38 @@ cargo test --offline -p gwe-sim
 * `crates/gwe-lua-api/tests/db_lua.rs` (6 тестов) и `crates/gwe-sim/tests/script_store.rs` (2):
   `db`-фасад, зеркало, `db.actor`, `_gw_internal.npc_storage`, снимок/восстановление хранилища — §6.1.
 
+* `crates/gwe-lua-api/tests/xray_ini_lua.rs` (10 тестов, §6.2): чтение `ini_file` (`#include`,
+  `[section]:base`, типы, `r_line`, `section_for_each`, `_ex`-обёртки фрагментом `_g.script`,
+  `ini_cache`); синглтон `system_ini()` + `reload_system_ini()` после правки файла на диске;
+  запись в `gamedata/configs` (по умолчанию: комментарии/`#include`/`[section]:base` целы,
+  `w_string`, пустой ключ, `remove_line`, `truncate`, `truncate_section`, `add_section`, новый файл,
+  `save_as`, `save_as_direct`, чтение видит запись); режимы `AppData` (оверлей, `gamedata` не тронут,
+  `save_as_direct` пишет `gamedata`, `appdata/...` и `configs/appdata/...` → оверлей) и `Both`;
+  read-only по умолчанию, флаги `save_at_end`/`set_override_names`, `create_ini_file`, path-safety
+  (`..`, `C:`, `$unknown$`, пустой путь, `save_as` за пределы); `getFS()` (`update_path` всех
+  алиасов, `exist` → `true`/`nil`, `physical_path`, `file_copy`, `file_delete`,
+  `file_list_open(_ex)`, `FS.*`, `bit_or`, `rescan_path`); `lfs` (`dir`/`attributes`/`mkdir`/`touch`/
+  `remove`, ошибки вне `appdata`); `time_global_async` == `time_global`, `gwe.level.get_time_*` = 0;
+  `gwe.configs.*`; **smoke на реальном корне GW** (только чтение): `system_ini()` с `#include`
+  (`actor.class = S_ACTOR`), `r_float_ex`, `utils.ini_cached`, `ini_file_ex("axr_options.ltx", true)`
+  (`r_line`, `collect_section`, `get_sections`, `r_value`), `file_list_open_ex`, `lfs.dir("scripts")`
+
 ## 9. Ограничения и что дальше (W1/W2)
 
 Что осталось заглушкой (неизвестные поля — `nil`, чтобы guard-паттерны GW
 `if level.get_target_obj then` / `if level.evolution_end then` оставались
 ложными; где нужен вызов — явный список методов, отвечающий `nil`/`false`):
 
-* `level.*`, кроме `name()`: полей `object_by_id`, `get_time_hours/minutes/factor`,
-  `vertex_id/vertex_position`, карта (`map_*_spot`), эффекторы, `ray_pick`,
-  `present`, `show_weapon` нет (`nil`) — нужны движковые экспорты `gwe.level.*`
-  (план 49 §5, W1/W2);
+* `level.*`, кроме `name()` и `get_time_hours/minutes/days` (они отвечают `0` — игрового времени в Lua
+  API ещё нет): полей `object_by_id`, `get_time_factor`, `vertex_id/vertex_position`, карта
+  (`map_*_spot`), эффекторы, `ray_pick`, `present`, `show_weapon` нет (`nil`) — нужны движковые
+  экспорты `gwe.level.*` (план 49 §5, W1/W2);
 * `alife()` и `alife_object`-зависимости: `alife():object/actor/release/create/level_name/level_id/objects`
   отвечают `nil`; `gwe.alife.object(id)`, `spawn`, `release`, стори-ид,
   `game_graph()`, `patrol()` — W2–W4;
-* `system_ini()` / `ini_file` (чтение и запись LTX из Lua) — `gwe.configs.*` (W1:
-  редактор фракций);
-* `getFS()`: `update_path(alias, rel)` → `rel`, `exist()` → `false`, листинга
-  файлов нет — VFS-листинг в W1;
+* `ini_file`/`system_ini()`/`getFS()`/`lfs` — сделаны в W1 (§6.2); остаток: абсолютные пути ОС
+  (файл пака локаций вне `gamedata`) не поддерживаются, `save_at_end` не автосохраняет,
+  `r_clsid`/`r_token` — `nil`, `getFS():append_path` не поддерживается;
 * `sound_object` — no-op заглушка (звука из Lua нет до `gwe.audio.*`, W2);
 * `game.time()` / `game.get_game_time()` / `game.CTime()` — стоят на `0`
   (игровое время — W2); `time_global()` — монотонные мс процесса, не игровое
@@ -552,7 +726,8 @@ cargo test --offline -p gwe-sim
 * `get_hud()`, `CScriptXmlInit`, `relation_registry`, `device()` — W2–W3;
 * `axr_main.script` целиком (шина `event_bus`, `xr_logic`) — W2–W4; до этого
   колбэки живут в Lua-реестре шима и не связаны с `gwe.events`;
-* `lfs` — минимальная заглушка (`require("lfs")` возвращает таблицу, см. §6);
+* `lfs` — мини-VFS (§6.2): без `symlinkattributes` и без слежения за файлами, созданными во время
+  обхода `lfs.dir`;
 * `marshal` / `lua_extensions` — «необязательные» модули `package.preload`
   (`USE_MARSHAL = false`, `.scoc`/маршал-путь сейвов GW не эмулируется — свой
   адаптер `gwe.save` в W5);
@@ -565,11 +740,9 @@ cargo test --offline -p gwe-sim
 
 Рекомендации на следующие волны:
 
-1. **W1**: `gwe.configs.*` (чтение секций/строк LTX и запись для
-   `faction_editor_config.ltx`) → снять заглушки `system_ini()` / `ini_file`;
-   загрузка `gw_ui/*` через `require("scripts.gw_ui.*")` (уже работает, нужен
-   адаптер `native`) и `gw_faction_editor/*`; `gwe.level.*` (`name` уже есть,
-   добавить `object_by_id`, `get_time_*`, `vertex_*`).
+1. **W1 (сделано)**: `ini_file` / `system_ini()` / `getFS()` / `lfs` / `gwe.configs.*` (§6.2);
+   дальше — `gwe.level.*` (`object_by_id`, `vertex_*`, `present`), `gwe.time` (игровое время и
+   `game.CTime`/`get_time_factor`), адаптер `native` для `gw_ui/*` и перенос `gw_faction_editor/*`.
 2. **W2**: `gwe.alife.object(id)` / `spawn` / `release`; события движка →
    `SendScriptCallback` (связать Lua-реестр шима с `gwe.events`/шиной, чтобы
    `actor_on_first_update`, `on_game_load`, `save_state`/`load_state` приходили из
