@@ -283,6 +283,9 @@ const TONEMAP_QUAD_UNIFORM_BYTES: u64 = 32;
 const SKIN_BATCH_UNIFORM_BYTES: u64 = 96;
 /// Clear colour of every view (near-black blue).
 const CLEAR_BG: [f64; 4] = [0.045, 0.06, 0.09, 1.0];
+/// Index of the Primary view in `Renderer::views` (its Composite pass
+/// samples the colour targets of the secondary views).
+const PRIMARY_VIEW_INDEX: usize = 0;
 
 /// Uploads one [`WorldTexture`] (RGBA8 or block-compressed, with its whole
 /// mip chain) to the device in its native format — no CPU decode/copy.
@@ -1366,6 +1369,24 @@ pub struct Renderer {
     present_dst: crate::framegraph::ResourceId,
     /// Surface format the cached present graph was built for.
     present_format: Option<Format>,
+}
+
+/// Order in which the command buffers of the views rendered on one frame
+/// are submitted (`active` is the list of active view indices in view-list
+/// order).
+///
+/// The Primary view's Composite pass samples the colour targets of the
+/// secondary views (`ScopeLens`, `RearView`), and a view that was updated on
+/// this frame must be read by this frame's composite rather than on the next
+/// one. The command buffers therefore execute the secondary views first and
+/// Primary last inside the single frame submit. View indices, per-view
+/// uniforms, transient lifetimes and GPU timestamp slots are untouched; the
+/// present blit is appended after every view.
+fn view_submit_order(active: &[usize]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(active.len());
+    order.extend(active.iter().copied().filter(|&vi| vi != PRIMARY_VIEW_INDEX));
+    order.extend(active.iter().copied().filter(|&vi| vi == PRIMARY_VIEW_INDEX));
+    order
 }
 
 fn px_rect_ndc(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32) -> [f32; 4] {
@@ -7721,7 +7742,11 @@ impl Renderer {
             }
         }
 
-        let mut commands = Vec::with_capacity(results.len() + 1);
+        // Per-view command buffers indexed by view index: they are pushed
+        // into `commands` in `view_submit_order` below (secondary views
+        // before Primary), not in the encode/active order.
+        let mut pending: Vec<Option<gwe_rhi::FinishedCommands>> =
+            (0..self.views.len()).map(|_| None).collect();
         let mut view_stats: Vec<ViewFrameStat> = Vec::with_capacity(self.views.len());
         let mut encode_cpu_ms = 0.0f64;
         let mut draw_calls: u32 = 0;
@@ -7749,10 +7774,21 @@ impl Renderer {
                 acc.encode_ms_sum += encoded.encode_ms;
                 acc.frames_rendered += 1;
             }
-            commands.push(encoded.commands);
+            pending[encoded.view_index] = Some(encoded.commands);
         }
         self.scratch_results = results;
         self.last_draw_hint = draw_calls;
+        // Single ordered submit: the secondary views execute before Primary
+        // so its Composite pass reads the colour targets written in this
+        // same frame (a view skipped by its `frame_interval` keeps its last
+        // published image). View indices, uniforms and GPU mark slots do not
+        // change; the present blit is appended after all views below.
+        let mut commands = Vec::with_capacity(active.len() + 1);
+        for vi in view_submit_order(&active) {
+            if let Some(cmd) = pending.get_mut(vi).and_then(Option::take) {
+                commands.push(cmd);
+            }
+        }
         // Shadow depth-pass counters of this frame (active views x cascades).
         self.shadow_last = if self.shadow_settings.enabled && self.shadow_gpu.alloc.is_some() {
             let casc = self.shadow_settings.cascades.clamp(1, MAX_SHADOW_CASCADES);
@@ -14336,5 +14372,260 @@ pub(crate) mod tests {
             rep_clear.draw_calls, rep_test.draw_calls,
             "clearing the world restores the original test-scene frame"
         );
+    }
+
+    // --- plan 62/G1 (62A): Composite reads the secondary views updated in
+    //     the same frame ---------------------------------------------------
+
+    /// Submit order of the per-view command buffers for the default views
+    /// (`Primary` interval 1, `ScopeLens` 1, `RearView` 2) on frames 0..=3:
+    /// every due secondary view runs before Primary, so the Primary Composite
+    /// pass samples the image rendered in the same frame (a skipped RearView
+    /// keeps its last even-frame image). The present blit stays after all
+    /// views and the view indices / GPU mark slots are not permuted.
+    #[test]
+    fn view_submit_order_puts_secondary_views_before_primary_on_frames_0_to_3() {
+        let views = crate::view::default_views((128, 72));
+        let active = |f: u64| -> Vec<usize> {
+            views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_due(f))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        assert_eq!(active(0), vec![0, 1, 2], "frame 0: every view is due");
+        assert_eq!(active(1), vec![0, 1], "frame 1: RearView (interval 2) skipped");
+        assert_eq!(active(2), vec![0, 1, 2]);
+        assert_eq!(active(3), vec![0, 1]);
+        for f in 0..4u64 {
+            let a = active(f);
+            let order = view_submit_order(&a);
+            let expected: Vec<usize> = a
+                .iter()
+                .copied()
+                .filter(|&vi| vi != 0)
+                .chain(a.iter().copied().filter(|&vi| vi == 0))
+                .collect();
+            assert_eq!(order, expected, "frame {f}");
+            assert_eq!(order.len(), a.len(), "frame {f}: every active view once");
+            assert_eq!(order.last(), Some(&0), "frame {f}: Primary submitted last");
+        }
+        // Degenerate active sets: nothing due / Primary only / secondaries only.
+        assert_eq!(view_submit_order(&[]), Vec::<usize>::new());
+        assert_eq!(view_submit_order(&[0]), vec![0]);
+        assert_eq!(view_submit_order(&[1, 2]), vec![1, 2]);
+    }
+
+    /// Frame-number colour of the solid world quads ([`solid_quad_world`]):
+    /// frames 0..3 render Red / Green / Blue / Yellow into a view.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QuadColor {
+        Red,
+        Green,
+        Blue,
+        Yellow,
+    }
+
+    impl QuadColor {
+        fn of_frame(f: u64) -> Self {
+            match f % 4 {
+                0 => QuadColor::Red,
+                1 => QuadColor::Green,
+                2 => QuadColor::Blue,
+                _ => QuadColor::Yellow,
+            }
+        }
+
+        /// `true` when `px` is this pure colour: only the albedo channels are
+        /// set (the default environment light is achromatic).
+        fn shows_in(self, px: [u8; 3]) -> bool {
+            let [r, g, b] = px;
+            match self {
+                QuadColor::Red => r >= 20 && g <= 8 && b <= 8,
+                QuadColor::Green => g >= 20 && r <= 8 && b <= 8,
+                QuadColor::Blue => b >= 20 && r <= 8 && g <= 8,
+                QuadColor::Yellow => r >= 20 && g >= 20 && b <= 8,
+            }
+        }
+    }
+
+    /// Five coplanar huge quads in the `z = 0` plane, each with its own solid
+    /// colour texture, covering the whole view of a camera on the +Z axis:
+    /// batches 0..=3 are the frame colours Red / Green / Blue / Yellow,
+    /// batch 4 is Cyan (Primary's own scene). A view changes its entire image
+    /// by switching its draw range to another batch.
+    fn solid_quad_world() -> (WorldMesh, Vec<WorldTexture>, Vec<MaterialBatch>) {
+        let colors: [[u8; 4]; 5] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+        ];
+        let mut vertices: Vec<f32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        for bi in 0..colors.len() {
+            let base = (bi * 4) as u32;
+            for (x, y, u, v) in [
+                (-40.0f32, -40.0f32, 0.0f32, 0.0f32),
+                (40.0, -40.0, 1.0, 0.0),
+                (40.0, 40.0, 1.0, 1.0),
+                (-40.0, 40.0, 0.0, 1.0),
+            ] {
+                vertices.extend_from_slice(&[
+                    x, y, 0.0, // position
+                    u, v, // uv
+                    0.0, 0.0, 1.0, // normal (faces the +Z camera)
+                    0.0, 0.0, // lightmap uv
+                ]);
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let textures: Vec<WorldTexture> = colors.iter().map(|&c| solid_texture(c)).collect();
+        let batches: Vec<MaterialBatch> = (0..colors.len())
+            .map(|bi| MaterialBatch {
+                index_start: (bi as u32) * 6,
+                index_count: 6,
+                texture: bi as u32,
+                ..Default::default()
+            })
+            .collect();
+        (WorldMesh { vertices, indices }, textures, batches)
+    }
+
+    /// Plan 62/G1: the Primary Composite pass reads the secondary view colour
+    /// targets updated in the *same* frame. Every frame switches the
+    /// ScopeLens (interval 1) and RearView (interval 2) draw ranges to the
+    /// solid-colour batch of its frame number and checks frames 0..=3:
+    /// * ScopeLens shows frame `f`'s colour on frame `f` (same-frame update,
+    ///   not the previous frame's image);
+    /// * RearView shows the last even frame's colour, is skipped on odd
+    ///   frames (`rendered == false`) and its target is not rewritten there;
+    /// * frame 0 already composites the images rendered in frame 0 (the old
+    ///   submit order read the never-written targets and showed black);
+    /// * frames without a swapchain present (`frame(None)`, headless / present
+    ///   skipped) behave the same.
+    /// Matrix: HDR + legacy, forward + deferred, sequential + parallel encode.
+    #[test]
+    fn composite_reads_secondary_views_updated_in_the_same_frame() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let (mesh, textures, batches) = solid_quad_world();
+        let range = |bi: u32| WorldDrawRange {
+            index_start: bi * 6,
+            index_count: 6,
+            texture: bi,
+        };
+        for hdr in [true, false] {
+            for deferred in [false, true] {
+                for parallel in [false, true] {
+                    let mode = format!("hdr={hdr} deferred={deferred} parallel={parallel}");
+                    let mut r = Renderer::new(
+                        device.clone(),
+                        RendererConfig {
+                            width: 128,
+                            height: 72,
+                            surface_format: None,
+                            hdr,
+                        },
+                    )
+                    .expect("renderer");
+                    // Same +Z camera for every view: the solid quads cover
+                    // each view target completely.
+                    for v in r.views_mut() {
+                        v.camera.position = Vec3::new(0.0, 1.0, 6.0);
+                        v.camera.target = Vec3::new(0.0, 1.0, 0.0);
+                        v.camera.fov_y_deg = 60.0;
+                        v.camera.near = 0.05;
+                        v.camera.far = 100.0;
+                    }
+                    r.set_world_batches(&mesh, &textures, &batches)
+                        .expect("upload world");
+                    // Primary draws Cyan (batch 4) everywhere: distinct from
+                    // every frame colour, so an unwritten secondary target
+                    // cannot accidentally match the expected inset colour
+                    // (legacy composite blends over the Primary image).
+                    r.set_world_view_ranges(0, &[range(4)])
+                        .expect("primary range");
+                    if deferred {
+                        r.set_deferred(true).expect("deferred");
+                    }
+                    r.set_parallel_encoding(parallel);
+                    for f in 0..4u64 {
+                        let scope_color = QuadColor::of_frame(f);
+                        let rear_color = QuadColor::of_frame(f & !1);
+                        r.set_world_view_ranges(1, &[range(f as u32 % 4)])
+                            .expect("scope range");
+                        r.set_world_view_ranges(2, &[range((f & !1) as u32 % 4)])
+                            .expect("rear range");
+                        if parallel {
+                            // Start above the adaptive encode threshold so
+                            // the parallel branch runs.
+                            r.last_draw_hint = 700;
+                        }
+                        let rep = r.frame(None).expect("frame");
+                        let rendered = |id: ViewId| {
+                            rep.views
+                                .iter()
+                                .find(|s| s.id == id)
+                                .expect("view stat")
+                                .rendered
+                        };
+                        assert!(rendered(ViewId::PRIMARY), "{mode} f{f}: Primary");
+                        assert!(
+                            rendered(ViewId::SCOPE_LENS),
+                            "{mode} f{f}: ScopeLens (interval 1) every frame"
+                        );
+                        assert_eq!(
+                            rendered(ViewId::REAR_VIEW),
+                            f % 2 == 0,
+                            "{mode} f{f}: RearView (interval 2) only on even frames"
+                        );
+
+                        device.poll(true);
+                        let primary = device
+                            .read_texture(r.primary_texture())
+                            .expect("read primary")
+                            .data;
+                        assert_eq!(primary.len(), 128 * 72 * 4, "{mode} f{f}");
+                        let at = |img: &[u8], w: usize, x: usize, y: usize| -> [u8; 3] {
+                            let i = (y * w + x) * 4;
+                            [img[i], img[i + 1], img[i + 2]]
+                        };
+                        // Inset-only pixels of the 128x72 Primary image:
+                        // ScopeLens covers x<100 && y>=28, RearView covers
+                        // x>=28 && y<44 and is composited after ScopeLens.
+                        let scope_px = at(&primary, 128, 12, 55);
+                        assert!(
+                            scope_color.shows_in(scope_px),
+                            "{mode} f{f}: scope inset {scope_px:?} must show {scope_color:?} (same frame)"
+                        );
+                        let rear_px = at(&primary, 128, 114, 15);
+                        assert!(
+                            rear_color.shows_in(rear_px),
+                            "{mode} f{f}: rear inset {rear_px:?} must show {rear_color:?} (last even frame)"
+                        );
+                        // Raw view targets: ScopeLens is rewritten every
+                        // frame, RearView only on even frames (a rewrite on
+                        // an odd frame shows up in its target here).
+                        let scope_img = read_view_bytes(&mut r, &device, 1, 0);
+                        let scope_tpx = at(&scope_img, 320, 160, 160);
+                        assert!(
+                            scope_color.shows_in(scope_tpx),
+                            "{mode} f{f}: ScopeLens target {scope_tpx:?} must be {scope_color:?}"
+                        );
+                        let rear_img = read_view_bytes(&mut r, &device, 2, 0);
+                        let rear_tpx = at(&rear_img, 320, 160, 90);
+                        assert!(
+                            rear_color.shows_in(rear_tpx),
+                            "{mode} f{f}: RearView target {rear_tpx:?} must stay {rear_color:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
