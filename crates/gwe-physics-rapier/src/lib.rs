@@ -860,11 +860,15 @@ pub struct RapierPhysicsWorld {
     /// monotonic, so the table only grows; removed characters leave `None`).
     characters: Vec<Option<CharacterEntry>>,
     collider_character: HashMap<ColliderHandle, CharacterId>,
-    /// Reusable batch scratch: per-request resolved move (`None` between calls).
+    /// Reusable batch scratch: per-request resolved move, rewritten for `[..n]` on every call.
     batch_computed: Vec<Option<MoveComputation>>,
     /// Per-character epoch stamps for the O(1) duplicate check of a batch.
     batch_seen: Vec<u32>,
     batch_epoch: u32,
+    /// Request index per slot stamped in `batch_seen` (maps a slot to its request in the
+    /// parallel apply of a batch).
+    #[cfg(feature = "parallel")]
+    batch_pos: Vec<u32>,
 
     next_body_id: u32,
     next_character_id: u32,
@@ -908,6 +912,8 @@ impl RapierPhysicsWorld {
             batch_computed: Vec::new(),
             batch_seen: Vec::new(),
             batch_epoch: 0,
+            #[cfg(feature = "parallel")]
+            batch_pos: Vec::new(),
             next_body_id: 0,
             next_character_id: 0,
             next_joint_id: 0,
@@ -1089,6 +1095,117 @@ impl RapierPhysicsWorld {
             true,
         );
         Ok(entry)
+    }
+}
+
+/// Minimum batch size for the parallel apply tail of `move_characters_batch` (only used
+/// with the `parallel` feature, on a multi-threaded rayon pool; smaller batches and
+/// single-threaded pools keep the sequential loop).
+///
+/// Measured on this repo's benchmark (5 000 / 10 000 characters on flat ground, release
+/// build, 8 rayon threads, min of 5, machine shared with other builds):
+///
+/// * step 2 costs ~54 ns per character of which `entry.apply` is ~19 ns, the kinematic body
+///   write ~20 ns and the outcome copy ~35 ns — the last two are memory bound;
+/// * the parallel pass speeds up only the first part: 0.19 ms → 0.05 ms at 10 000, but the
+///   entries it writes then sit in other cores' caches, so the sequential body pass that
+///   has to follow (`RigidBodySet` is not splittable) gets slower;
+/// * net effect at 10 000 characters: 0.82 ms → 0.74–0.77 ms (≈ 7–10 %, within the
+///   run-to-run noise); at 5 000 characters the parallel tail is *slower*
+///   (0.39 ms → 0.48 ms). The threshold therefore sits between the two measured sizes:
+///   8 192 keeps the 5 000-agent world sim on the sequential path and only splits the
+///   largest batches.
+#[cfg(feature = "parallel")]
+const BATCH_APPLY_PARALLEL_THRESHOLD: usize = 8192;
+
+/// Outcome of one applied batch move, built from its resolved computation.
+#[inline]
+fn applied_outcome(
+    req: &CharacterMoveRequest,
+    computed: &MoveComputation,
+    dt: f32,
+) -> CharacterMoveOutcome {
+    CharacterMoveOutcome {
+        character: req.character,
+        position: from_vec(computed.position),
+        translation: from_vec(computed.translation),
+        velocity: from_vec(computed.translation) / dt,
+        grounded: computed.grounded,
+        sliding_down_slope: computed.sliding_down_slope,
+        collision_count: computed.log.count,
+        collisions: computed.log.inline,
+        error: None,
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl RapierPhysicsWorld {
+    /// Parallel apply tail (step 2) of [`PhysicsWorld::move_characters_batch`], used for
+    /// batches of at least [`BATCH_APPLY_PARALLEL_THRESHOLD`] characters on a multi-threaded
+    /// rayon pool. Requires the epoch stamps of step 0, hence two or more requests.
+    fn apply_moves_parallel(
+        &mut self,
+        requests: &[CharacterMoveRequest],
+        dt: f32,
+    ) -> Vec<CharacterMoveOutcome> {
+        use rayon::prelude::*;
+        let n = requests.len();
+        debug_assert!(n > 1, "the parallel apply needs the epoch stamps of step 0");
+        let Self {
+            characters,
+            batch_computed,
+            batch_seen,
+            batch_pos,
+            batch_epoch,
+            bodies,
+            ..
+        } = self;
+        let (epoch, moves) = (*batch_epoch, &batch_computed[..n]);
+        let (seen, pos) = (&batch_seen[..], &batch_pos[..]);
+        // 2a) Entry updates over disjoint chunks of the slot table: a slot belongs to this
+        // batch iff its epoch stamp matches, and `pos` maps it to its request. A stamped
+        // slot without a live entry (a removed character) has no computed move and is
+        // reported as failed in 2b.
+        characters
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(idx, slot)| {
+                if seen.get(idx) != Some(&epoch) {
+                    return;
+                }
+                let (Some(entry), Some(move_computed)) =
+                    (slot.as_mut(), moves[pos[idx] as usize].as_ref())
+                else {
+                    return;
+                };
+                entry.apply(move_computed);
+            });
+        // 2b) Kinematic bodies and outcomes, in request order and in one pass: the body pass
+        // has to stay sequential (`RigidBodySet` is not splittable), and building the
+        // outcome vector in the same loop keeps `moves` and `outcomes` to one sequential
+        // stream each.
+        let mut outcomes = Vec::with_capacity(n);
+        for (i, req) in requests.iter().enumerate() {
+            let Some(entry) = characters
+                .get(req.character.0 as usize)
+                .and_then(|slot| slot.as_ref())
+            else {
+                outcomes.push(CharacterMoveOutcome::failed(
+                    req.character,
+                    Vec3::ZERO,
+                    PhysicsError::InvalidCharacter(req.character),
+                ));
+                continue;
+            };
+            if let Some(rb) = bodies.get_mut(entry.body) {
+                rb.set_next_kinematic_translation(entry.position);
+            }
+            let move_computed = moves[i]
+                .as_ref()
+                .expect("entry present implies a computed move");
+            outcomes.push(applied_outcome(req, move_computed, dt));
+        }
+        outcomes
     }
 }
 
@@ -1529,7 +1646,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 self.batch_epoch = 1;
             }
             let epoch = self.batch_epoch;
-            for req in requests {
+            for (i, req) in requests.iter().enumerate() {
+                #[cfg(not(feature = "parallel"))]
+                let _ = i; // only the parallel apply tail needs the request index
                 let idx = req.character.0 as usize;
                 if idx >= self.characters.len() {
                     // Unknown ids fail individually in step 2; never grow the
@@ -1538,6 +1657,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 }
                 if self.batch_seen.len() <= idx {
                     self.batch_seen.resize(idx + 1, 0);
+                    // `batch_pos` maps a stamped slot back to its request (parallel step 2).
+                    #[cfg(feature = "parallel")]
+                    self.batch_pos.resize(idx + 1, 0);
                 }
                 if self.batch_seen[idx] == epoch {
                     return Err(PhysicsError::InvalidArgument(
@@ -1545,6 +1667,10 @@ impl PhysicsWorld for RapierPhysicsWorld {
                     ));
                 }
                 self.batch_seen[idx] = epoch;
+                #[cfg(feature = "parallel")]
+                {
+                    self.batch_pos[idx] = i as u32;
+                }
             }
         }
 
@@ -1598,12 +1724,28 @@ impl PhysicsWorld for RapierPhysicsWorld {
             }
         }
 
-        // 2) Apply the results sequentially: write each entry back into its slot and
-        // advance the kinematic query body.
+        // 2) Apply the resolved moves: update each character entry in place and advance its
+        // kinematic query body. A character appears at most once in a batch (checked above),
+        // so every request owns its slot: `characters`, `batch_computed` and `bodies` are
+        // borrowed as disjoint fields, which lets `apply` write into the entry directly
+        // instead of detaching it and copying it back. `outcomes` keeps the request order
+        // in both paths.
+        #[cfg(feature = "parallel")]
+        if n >= BATCH_APPLY_PARALLEL_THRESHOLD && rayon::current_num_threads() > 1 {
+            return Ok(self.apply_moves_parallel(requests, dt));
+        }
+
+        // Sequential path: small batches, or builds without the `parallel` feature.
+        let Self {
+            characters,
+            batch_computed,
+            bodies,
+            ..
+        } = self;
         let mut outcomes = Vec::with_capacity(n);
         for (i, req) in requests.iter().enumerate() {
             let idx = req.character.0 as usize;
-            let Some(mut entry) = self.characters.get_mut(idx).and_then(|slot| slot.take()) else {
+            let Some(entry) = characters.get_mut(idx).and_then(|slot| slot.as_mut()) else {
                 outcomes.push(CharacterMoveOutcome::failed(
                     req.character,
                     Vec3::ZERO,
@@ -1611,25 +1753,14 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 ));
                 continue;
             };
-            let computed = self.batch_computed[i]
-                .take()
+            let computed = batch_computed[i]
+                .as_ref()
                 .expect("entry present implies a computed move");
-            entry.apply(&computed);
-            if let Some(rb) = self.bodies.get_mut(entry.body) {
+            entry.apply(computed);
+            if let Some(rb) = bodies.get_mut(entry.body) {
                 rb.set_next_kinematic_translation(entry.position);
             }
-            outcomes.push(CharacterMoveOutcome {
-                character: req.character,
-                position: from_vec(computed.position),
-                translation: from_vec(computed.translation),
-                velocity: from_vec(computed.translation) / dt,
-                grounded: computed.grounded,
-                sliding_down_slope: computed.sliding_down_slope,
-                collision_count: computed.log.count,
-                collisions: computed.log.inline,
-                error: None,
-            });
-            self.characters[idx] = Some(entry);
+            outcomes.push(applied_outcome(req, computed, dt));
         }
         Ok(outcomes)
     }
