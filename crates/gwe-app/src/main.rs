@@ -3069,6 +3069,25 @@ fn run_headless(
             } else {
                 frames_done + 1
             };
+            // Plan 68 D1: a save captures the weather machine state of the
+            // completed tick from the runtime owner (`sync_state`), not the
+            // throttled cvar publication. Only the ticks the autosave timer
+            // can fire on pay for it.
+            let sync_state_due = if sim.is_some() {
+                autosave_timer.interval_ticks() > 0
+                    && autosave_timer.phase().map_or(false, |last| {
+                        tick >= last && tick - last >= autosave_timer.interval_ticks()
+                    })
+            } else {
+                let now_ms = autosave_timer.now_ms();
+                autosave_timer.interval_ms() > 0
+                    && autosave_timer.phase_ms().map_or(false, |last| {
+                        now_ms >= last && now_ms - last >= autosave_timer.interval_ms()
+                    })
+            };
+            if sync_state_due {
+                weather_rt.sync_state(&cvars);
+            }
             let inputs = save_app::SaveInputs {
                 sim: sim.as_ref(),
                 player: player.as_ref(),
@@ -4486,6 +4505,9 @@ fn run_windowed(
                     if let Some(st) = state.as_mut() {
                         if crate::save_ui::menu_is_open(st) {
                             let mut store = save_store_for_handler.borrow_mut();
+                            // Explicit save origin (plan 68 D1): the state
+                            // of the completed tick goes into the cvar first.
+                            st.weather.sync_state(&cvars_for_handler);
                             crate::save_ui::handle_menu_key(
                                 st,
                                 key,
@@ -4774,6 +4796,7 @@ fn run_windowed(
                                     UiEvent::PointerUp { button: ui_button }
                                 };
                                 let mut store = save_store_for_handler.borrow_mut();
+                                st.weather.sync_state(&cvars_for_handler);
                                 crate::save_ui::handle_menu_event(
                                     st,
                                     event,
@@ -5156,6 +5179,7 @@ fn run_windowed(
                         ) {
                             if quick.save {
                                 let mut store = save_store_for_handler.borrow_mut();
+                                st.weather.sync_state(&cvars_for_handler);
                                 crate::save_ui::quick_save(st, &mut store, &cvars_for_handler);
                             }
                             if quick.load {

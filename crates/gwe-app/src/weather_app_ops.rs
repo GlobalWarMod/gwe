@@ -92,23 +92,28 @@ impl WeatherRuntime {
         let unchanged = self.last_fx_key.0.to_bits() == bp.to_bits()
             && self.last_fx_key.1.to_bits() == bd.to_bits()
             && self.last_fx_key.2.to_bits() == fp.to_bits()
-            && self.last_fx_key.3 == weather.flares;
+            && self.last_fx_key.3 == weather.flares
+            && self.last_fx_key.4 == weather.thunderbolt;
         if unchanged {
             return;
         }
         let flare = self.flare_for(&weather.flares);
         let mut fx = renderer.weather_fx();
-        // Mode / lightning / flares switches and the thunderbolt settings stay
-        // as configured (`--weather-fx`, `r_lightning`, `r_flares`); only the
-        // weather-derived keys follow the sampled weather.
-        fx.bolt_period = bp;
-        fx.bolt_duration = bd;
-        if weather.far_plane > 0.0 {
-            fx.far_plane = weather.far_plane;
-        }
+        // Mode / lightning / flares switches and the parsed `thunderbolt.ltx`
+        // settings stay as configured (`--weather-fx`, `r_lightning`,
+        // `r_flares`); the weather-derived keys — including the `thunderbolt`
+        // collection (plan 68 L1: empty / unknown disables lightning) — follow
+        // the sampled weather through the shared helper.
+        gwe_render::weather_fx::apply_weather_fx_keys(&mut fx, weather, None);
         fx.flare = flare;
         renderer.set_weather_fx(fx);
-        self.last_fx_key = (weather.bolt_period, weather.bolt_duration, fp, weather.flares.clone());
+        self.last_fx_key = (
+            weather.bolt_period,
+            weather.bolt_duration,
+            fp,
+            weather.flares.clone(),
+            weather.thunderbolt.clone(),
+        );
     }
 
     /// Applies a sampled weather to the renderer's sky / rain / fog / water
@@ -173,10 +178,17 @@ impl WeatherRuntime {
         let mut fx = renderer.weather_fx();
         fx.bolt_period = 0.0;
         fx.bolt_duration = 0.0;
+        fx.thunderbolt_collection.clear();
         fx.far_plane = 350.0;
         fx.flare = None;
         renderer.set_weather_fx(fx);
-        self.last_fx_key = (f32::NAN, f32::NAN, f32::NAN, String::new());
+        self.last_fx_key = (
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+            String::new(),
+            String::new(),
+        );
         self.samples_applied += 1;
     }
 
@@ -260,7 +272,53 @@ impl WeatherRuntime {
     }
 
 
-    pub(super) fn ensure_dynamic(&mut self, opts: &WeatherRuntimeCvars) -> bool {
+    /// Applies the pending one-shot load restore to the live machine, once.
+    /// The load generation is marked accepted whether the state fits the
+    /// machine or not (a rejected state is diagnosed, never retried). With no
+    /// machine yet the pending event is kept until dynamic weather starts.
+    pub(super) fn apply_pending_load(&mut self) -> bool {
+        let Some((gen, text)) = self.pending_load.take() else {
+            return false;
+        };
+        if self.dynamic.is_none() {
+            self.pending_load = Some((gen, text));
+            return false;
+        }
+        self.last_applied_load_gen = gen;
+        let Some(state) = decode_dynamic_state(&text) else {
+            log::warn!("weather dynamic: load state #{gen} is not a decodable state string; ignored");
+            return false;
+        };
+        let Some(machine) = self.dynamic.as_mut() else {
+            return false;
+        };
+        match machine.restore_state(&state) {
+            Ok(()) => {
+                assign_str(&mut self.last_state_string, &text);
+                self.last_state_sync_time = machine.time();
+                self.last_state_transitions = machine.transitions_started();
+                self.last_logged_transitions = u64::MAX;
+                self.prev_transitioning = false;
+                self.force_apply = true;
+                log::info!(
+                    "weather dynamic: load state #{} restored ('{}' -> '{}', transition {}, {:.1} s, transitions {})",
+                    gen,
+                    machine.current_name(),
+                    machine.target_name(),
+                    machine.is_transitioning(),
+                    machine.time(),
+                    machine.transitions_started()
+                );
+                true
+            }
+            Err(e) => {
+                log::warn!("weather dynamic: load state #{gen} ignored ({e})");
+                false
+            }
+        }
+    }
+
+    pub(super) fn ensure_dynamic(&mut self, opts: &WeatherRuntimeCvars, opts_changed: bool) -> bool {
         // Seed change: fresh machine from the baseline class.
         if self.dynamic.is_some() && opts.dynamic.seed != self.dynamic_seed {
             self.dynamic = None;
@@ -280,20 +338,34 @@ impl WeatherRuntime {
                         self.ensure_class_day(name);
                     }
                     self.last_state_string.clear();
-                    if let Some(state) = decode_dynamic_state(&opts.state) {
-                        match machine.restore_state(&state) {
-                            Ok(()) => {
-                                assign_str(&mut self.last_state_string, &opts.state);
-                                log::info!(
-                                    "weather dynamic: restored state '{}' -> '{}' (transition {}, {:.1} s, transitions {})",
-                                    machine.current_name(),
-                                    machine.target_name(),
-                                    machine.is_transitioning(),
-                                    machine.time(),
-                                    machine.transitions_started()
-                                );
+                    // Start-up restore: a one-shot load event recorded before
+                    // this runtime existed (or the initial cvar snapshot of a
+                    // `--load`) restores the saved state once; the published
+                    // cvar string alone never re-triggers a restore.
+                    let initial_state = match self.pending_load.take() {
+                        Some(pending) => Some(pending),
+                        None if !opts.state.is_empty() => {
+                            Some((self.created_load_gen, opts.state.clone()))
+                        }
+                        None => None,
+                    };
+                    if let Some((gen, text)) = initial_state {
+                        self.last_applied_load_gen = self.last_applied_load_gen.max(gen);
+                        if let Some(state) = decode_dynamic_state(&text) {
+                            match machine.restore_state(&state) {
+                                Ok(()) => {
+                                    assign_str(&mut self.last_state_string, &text);
+                                    log::info!(
+                                        "weather dynamic: restored state '{}' -> '{}' (transition {}, {:.1} s, transitions {})",
+                                        machine.current_name(),
+                                        machine.target_name(),
+                                        machine.is_transitioning(),
+                                        machine.time(),
+                                        machine.transitions_started()
+                                    );
+                                }
+                                Err(e) => log::warn!("weather dynamic: saved state ignored ({e})"),
                             }
-                            Err(e) => log::warn!("weather dynamic: saved state ignored ({e})"),
                         }
                     }
                     log::info!(
@@ -319,6 +391,12 @@ impl WeatherRuntime {
                 }
             }
         }
+        // One-shot load restore event: applied once before the tick and
+        // marked accepted (a repeated load of a byte-identical slot carries a
+        // new generation and applies again).
+        if self.apply_pending_load() {
+            return true;
+        }
         let Some(machine) = self.dynamic.as_mut() else {
             return false;
         };
@@ -328,13 +406,19 @@ impl WeatherRuntime {
             machine.set_timings(opts.dynamic.hold_secs, opts.dynamic.blend_secs);
             self.dynamic_timings = (opts.dynamic.hold_secs, opts.dynamic.blend_secs);
         }
-        // State restored from a save into a running machine (console load).
-        if !opts.state.is_empty() && opts.state != self.last_state_string {
+        // External command: `r_weather_dynamic_state` written from the console
+        // / `--exec` shows up as a *new* weather cvar snapshot (`opts_changed`)
+        // whose string differs from the last publication of the machine. The
+        // machine's own publications keep `last_state_string` equal to the
+        // cvar, so they never re-trigger a restore (plan 68 D1).
+        if opts_changed && !opts.state.is_empty() && opts.state != self.last_state_string {
             if let Some(state) = decode_dynamic_state(&opts.state) {
                 if machine.restore_state(&state).is_ok() {
                     assign_str(&mut self.last_state_string, &opts.state);
                     self.last_state_sync_time = machine.time();
                     self.last_state_transitions = machine.transitions_started();
+                    self.last_logged_transitions = u64::MAX;
+                    self.prev_transitioning = false;
                     self.force_apply = true;
                     log::info!(
                         "weather dynamic: state restored from {DYNAMIC_STATE_CVAR} ('{}' -> '{}')",
@@ -438,7 +522,7 @@ impl WeatherRuntime {
         generation_changed: bool,
     ) {
         let entering = !self.dynamic_active;
-        let reconfigured = self.ensure_dynamic(opts);
+        let reconfigured = self.ensure_dynamic(opts, opts_changed);
         if entering {
             self.dynamic_active = true;
             if self.renderer_cycle_on {

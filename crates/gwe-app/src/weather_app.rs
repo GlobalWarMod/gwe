@@ -35,6 +35,8 @@
 //! is enabled.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use gwe_core::{CVars, SharedCVars};
 use gwe_render::weather_dynamic::DynamicWeather;
@@ -56,6 +58,45 @@ pub const DYNAMIC_STATE_CVAR: &str = "r_weather_dynamic_state";
 /// Machine state is written back to the cvar at most once per this many
 /// simulated seconds (and immediately on every transition change).
 pub const STATE_SYNC_SECS: f64 = 1.0;
+/// Monotonic counter of committed load restores (plan 68 D1): every load
+/// that carries a saved dynamic-weather state publishes a new generation.
+/// The saved state string is a *one-shot command* keyed by this generation;
+/// it is never re-derived from the cvar snapshot (the cvar string itself is
+/// only the diagnostic / compatibility publication of the machine).
+static LOAD_EVENT_GEN: AtomicU64 = AtomicU64::new(0);
+/// Pending one-shot load restores keyed by the shared cvar registry identity
+/// (`Arc` pointer): `(generation, saved state string)`. Bounded to the most
+/// recent [`MAX_PENDING_LOADS`] registries.
+static LOAD_EVENTS: OnceLock<Mutex<HashMap<usize, (u64, String)>>> = OnceLock::new();
+const MAX_PENDING_LOADS: usize = 16;
+fn registry_key(cvars: &SharedCVars) -> usize {
+    std::sync::Arc::as_ptr(cvars) as usize
+}
+/// Records a committed load's saved dynamic-weather state as a one-shot
+/// restore event (plan 68 D1). Called by `save_app::load` after the
+/// `Weather/Time` cvars were written; the world owner ([`WeatherRuntime`])
+/// applies it once before its next tick and marks the generation accepted.
+/// A repeated load of the same slot (even with a byte-identical state
+/// string) gets a new generation and is applied again.
+pub(crate) fn note_load_state(cvars: &SharedCVars, state: &str) {
+    if state.is_empty() {
+        return;
+    }
+    let gen = LOAD_EVENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
+    let key = registry_key(cvars);
+    if map.len() >= MAX_PENDING_LOADS && !map.contains_key(&key) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (entry_gen, _))| *entry_gen)
+            .map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (gen, state.to_owned()));
+}
 
 /// Visual v2 cvar values (`r_weather_visual` + tuning).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,7 +263,7 @@ pub struct WeatherRuntime {
     sky_cache: HashMap<String, Option<WorldTexture>>,
     clouds_cache: HashMap<String, Option<WorldTexture>>,
     flare_cache: HashMap<String, Option<FlareSettings>>,
-    last_fx_key: (f32, f32, f32, String),
+    last_fx_key: (f32, f32, f32, String, String),
     profile_class: String,
     force_apply: bool,
     touched: bool,
@@ -232,6 +273,14 @@ pub struct WeatherRuntime {
     last_state_transitions: u64,
     last_state_string: String,
     last_logged_transitions: u64,
+    // One-shot load restores (plan 68 D1): the saved state string is an
+    // input command keyed by a load generation, never a trigger derived from
+    // the `r_weather_dynamic_state` cvar publication.
+    created_load_gen: u64,
+    seen_load_gen: u64,
+    last_applied_load_gen: u64,
+    pending_load: Option<(u64, String)>,
+    // Dynamic weather publication + apply (plan 68 D1).
     // Diagnostics.
     samples_applied: u64,
     visual_updates: u64,
@@ -249,6 +298,7 @@ impl WeatherRuntime {
         } else {
             0.0
         };
+        let created_load_gen = LOAD_EVENT_GEN.load(Ordering::Acquire);
         let mut rt = Self {
             root: cfg.root.clone(),
             cycle_secs,
@@ -279,7 +329,7 @@ impl WeatherRuntime {
             sky_cache: HashMap::new(),
             clouds_cache: HashMap::new(),
             flare_cache: HashMap::new(),
-            last_fx_key: (f32::NAN, f32::NAN, f32::NAN, String::new()),
+            last_fx_key: (f32::NAN, f32::NAN, f32::NAN, String::new(), String::new()),
             profile_class: String::new(),
             force_apply: false,
             touched: false,
@@ -288,6 +338,10 @@ impl WeatherRuntime {
             last_state_transitions: u64::MAX,
             last_state_string: String::new(),
             last_logged_transitions: u64::MAX,
+            created_load_gen,
+            seen_load_gen: created_load_gen,
+            last_applied_load_gen: created_load_gen,
+            pending_load: None,
             samples_applied: 0,
             visual_updates: 0,
             texture_reloads: 0,
@@ -333,6 +387,14 @@ impl WeatherRuntime {
         self.sample_valid.then_some(&self.sample)
     }
 
+    /// Test hook: applies the weather-derived FX keys (`bolt_period`,
+    /// `bolt_duration`, `thunderbolt` collection, `far_plane`, flare) of one
+    /// sampled weather through the runtime's cached `apply_fx` path.
+    #[cfg(test)]
+    pub(crate) fn apply_fx_for_test(&mut self, renderer: &mut Renderer, weather: &Weather) {
+        self.apply_fx(renderer, weather);
+    }
+
     fn set_visuals(&mut self, renderer: &mut Renderer, opts: &WeatherVisualOpts) {
         let visual = if opts.enabled {
             let sample = self.sample_valid.then_some(&self.sample);
@@ -347,8 +409,15 @@ impl WeatherRuntime {
     }
 
     /// Writes the current dynamic machine state into `r_weather_dynamic_state`
-    /// immediately (used on clean exit before `--save`).
+    /// immediately (used on clean exit before `--save` and before explicit
+    /// saves so the `Weather/Time` section carries the state of the completed
+    /// tick). The cvar string is the diagnostic / compatibility publication of
+    /// the machine, not a restore command.
     pub fn sync_state(&mut self, cvars: &SharedCVars) {
+        // A load committed after the last frame: restore it first so a save
+        // in the same tick captures the loaded state.
+        self.consume_pending_load(cvars);
+        let _ = self.apply_pending_load();
         let Some(m) = self.dynamic.as_ref() else {
             return;
         };
@@ -364,6 +433,26 @@ impl WeatherRuntime {
         }
         self.last_state_sync_time = time;
         self.last_state_transitions = transitions;
+    }
+
+    /// Collects a one-shot load restore published by `save_app::load` for this
+    /// runtime's cvar registry since the last frame. Loads that happened
+    /// before this runtime was created are covered by the initial cvar
+    /// snapshot (`opts.state`) instead, so an older generation never leaks
+    /// into a fresh world (plan 68 D1).
+    fn consume_pending_load(&mut self, cvars: &SharedCVars) {
+        let gen = LOAD_EVENT_GEN.load(Ordering::Acquire);
+        if gen == self.seen_load_gen {
+            return;
+        }
+        self.seen_load_gen = gen;
+        let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some((entry_gen, state)) = map.remove(&registry_key(cvars)) {
+            if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
+                self.pending_load = Some((entry_gen, state));
+            }
+        }
     }
 
     /// Per-frame entry point. `t` is the animation clock (seconds), `dt` the
@@ -395,6 +484,9 @@ impl WeatherRuntime {
             self.last_generation = generation;
             return false;
         }
+        // One-shot load restores recorded by `save_app::load` since the last
+        // frame (default-off runs returned above: no cost there).
+        self.consume_pending_load(cvars);
         let first = !self.touched;
         let opts_changed = opts_rev != self.last_opts_rev;
         let generation_changed = generation != self.last_generation;

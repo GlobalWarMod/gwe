@@ -682,6 +682,7 @@ pub fn load_slot(
     // ---- apply: Weather/Time ---------------------------------------------
     {
         let mut reg = cvars_app::lock(targets.cvars);
+        let mut loaded_state: Option<String> = None;
         for (name, value) in &weather_pairs {
             if let Err(e) = reg.set(name, value) {
                 // Values were validated against a copy of this registry above.
@@ -690,7 +691,17 @@ pub fn load_slot(
                     target: "gwe_save",
                     "save '{slot}': Weather/Time '{name}': {e}"
                 );
+            } else if name == crate::weather_app::DYNAMIC_STATE_CVAR {
+                loaded_state = Some(value.clone());
             }
+        }
+        drop(reg);
+        // Plan 68 D1: the saved dynamic-weather machine state is a one-shot
+        // restore command with its own load generation — the weather world
+        // owner applies it once before its next tick, never from the cvar
+        // string publication (a repeated load of the same slot works too).
+        if let Some(state) = loaded_state {
+            crate::weather_app::note_load_state(targets.cvars, &state);
         }
     }
 

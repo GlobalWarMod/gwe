@@ -454,3 +454,535 @@ fn dynamic_weather_class_files_and_blend_sample_stay_in_sync() {
     assert_eq!(got.sky_texture, expected.sky_texture);
     assert_eq!(got.flares, expected.flares);
 }
+
+/// Plan 68 D1: the dynamic-weather restore from a save is a one-shot event
+/// with its own load generation, separate from the `r_weather_dynamic_state`
+/// cvar publication. The saved state of the completed tick goes into
+/// `Weather/Time` through `WeatherRuntime::sync_state`.
+mod d1_load_state {
+    use super::*;
+    use crate::weather_app::{note_load_state, WeatherRuntime};
+    use gwe_core::SharedCVars;
+    use gwe_render::weather_dynamic::DynamicWeatherState;
+    use gwe_render::{
+        Renderer, RendererConfig, ThunderboltSettings, WeatherFxMode, WeatherFxSettings,
+    };
+    use std::path::Path;
+
+    /// Headless fixed step (`--fixed-time 0` freezes only the animation clock,
+    /// which is passed as `t = 0.0`; the weather machine advances by this dt).
+    const DT: f32 = 1.0 / 60.0;
+
+    fn test_renderer() -> Option<Renderer> {
+        use gwe_rhi::{DeviceDesc, RhiInstance};
+        let instance = gwe_rhi_wgpu::WgpuInstance::new().ok()?;
+        let device = instance.open_device(None, &DeviceDesc::default()).ok()?;
+        let device: std::sync::Arc<dyn gwe_rhi::Device> = std::sync::Arc::from(device);
+        Renderer::new(
+            device,
+            RendererConfig {
+                width: 320,
+                height: 180,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .ok()
+    }
+
+    /// Application loop harness: dynamic weather enabled in the registry and
+    /// a real `WeatherRuntime` driven exactly like the headless loop
+    /// (`t = 0.0`, fixed 1/60 s dt) or like the windowed loop (`sync_opts`
+    /// rebuilds the cvar snapshot + bumps its revision when the registry
+    /// revision moved, as `cvars_runtime::RuntimeCvars::apply` does).
+    struct Harness {
+        rt: WeatherRuntime,
+        cvars: SharedCVars,
+        opts: WeatherRuntimeCvars,
+        opts_rev: u64,
+        cvar_rev: u64,
+    }
+
+    impl Harness {
+        fn new_with_state(
+            root: &str,
+            hold: f32,
+            blend: f32,
+            seed: i32,
+            loaded_state: Option<&str>,
+        ) -> Self {
+            let cvars = cvars_app::new_registry();
+            {
+                let mut reg = cvars_app::lock(&cvars);
+                reg.set("r_weather_dynamic", "1").expect("dynamic on");
+                reg.set("r_weather_dynamic_seed", &seed.to_string())
+                    .expect("seed");
+                reg.set("r_weather_dynamic_hold", &hold.to_string())
+                    .expect("hold");
+                reg.set("r_weather_dynamic_blend", &blend.to_string())
+                    .expect("blend");
+                if let Some(state) = loaded_state {
+                    reg.set(DYNAMIC_STATE_CVAR, state).expect("state");
+                }
+            }
+            let mut cfg = crate::Config::default();
+            cfg.root = root.to_owned();
+            let rt = WeatherRuntime::new(&cfg);
+            let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
+            let cvar_rev = cvars_app::lock(&cvars).revision();
+            Self {
+                rt,
+                cvars,
+                opts,
+                opts_rev: 1,
+                cvar_rev,
+            }
+        }
+
+        fn new(root: &str, hold: f32, blend: f32, seed: i32) -> Self {
+            Self::new_with_state(root, hold, blend, seed, None)
+        }
+
+        fn refresh_opts(&mut self) {
+            let rev = cvars_app::lock(&self.cvars).revision();
+            if rev == self.cvar_rev {
+                return;
+            }
+            self.cvar_rev = rev;
+            self.opts = cvars_app::weather_from_cvars(&cvars_app::lock(&self.cvars));
+            self.opts_rev = self.opts_rev.wrapping_add(1);
+        }
+
+        fn step_dt(&mut self, renderer: &mut Renderer, dt: f32, sync_opts: bool) {
+            if sync_opts {
+                self.refresh_opts();
+            }
+            self.rt
+                .frame(renderer, &self.cvars, 0.0, dt, &self.opts, self.opts_rev, 0);
+        }
+
+        fn step(&mut self, renderer: &mut Renderer, sync_opts: bool) {
+            self.step_dt(renderer, DT, sync_opts);
+        }
+
+        fn run(&mut self, renderer: &mut Renderer, frames: usize, sync_opts: bool) {
+            for _ in 0..frames {
+                self.step(renderer, sync_opts);
+            }
+        }
+
+        fn state(&self) -> DynamicWeatherState {
+            self.rt.dynamic().expect("dynamic machine").state()
+        }
+
+        /// Save: the runtime owner writes the state of the completed tick into
+        /// `r_weather_dynamic_state` (the value the `Weather/Time` encoder
+        /// reads) and returns that string.
+        fn save_state(&mut self) -> String {
+            self.rt.sync_state(&self.cvars);
+            cvars_app::lock(&self.cvars)
+                .get(DYNAMIC_STATE_CVAR)
+                .unwrap_or("")
+                .to_owned()
+        }
+
+        /// Load commit (`save_app::load`): the Weather/Time cvars are written
+        /// and the one-shot load event is published.
+        fn load_in_place(&mut self, state: &str) {
+            {
+                let mut reg = cvars_app::lock(&self.cvars);
+                reg.set(DYNAMIC_STATE_CVAR, state).expect("state cvar");
+            }
+            note_load_state(&self.cvars, state);
+        }
+
+        /// External cvar write (console `set`, `--exec`): no load event.
+        fn set_cvar(&mut self, value: &str) {
+            cvars_app::lock(&self.cvars)
+                .set(DYNAMIC_STATE_CVAR, value)
+                .expect("state cvar");
+        }
+    }
+
+    fn near(actual: f64, expected: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() < 1.0e-5,
+            "{label}: {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn d1_load_once_matches_continuous_runs() {
+        let Some(root) = real_root() else {
+            eprintln!("no game root with weather configs; skipping D1 load scenario");
+            return;
+        };
+        let Some(mut renderer) = test_renderer() else {
+            eprintln!("no GPU renderer; skipping D1 load scenario");
+            return;
+        };
+
+        // ---- Scenario 1: hold 30 s, blend 2 s, seed 7 ----------------------
+        let mut cont = Harness::new(&root, 30.0, 2.0, 7);
+        cont.run(&mut renderer, 125, true);
+        let cont_state = cont.state();
+        near(cont_state.time, 125.0 * f64::from(DT), "continuous 125 frames t");
+        near(cont_state.time, 2.083333, "continuous 125 frames t (review)");
+        assert_eq!(cont_state.current, "clear");
+        assert_eq!(cont_state.target, "clear");
+        assert_eq!(cont_state.transitions, 0);
+        assert_eq!(cont_state.rng, 7);
+
+        // 2 frames, save (exit save: the owner's state of the completed tick),
+        // then a fresh `--load` process and 123 more frames with the *stale*
+        // cvar snapshot (headless loop keeps the start-up `weather_opts`).
+        let mut first = Harness::new(&root, 30.0, 2.0, 7);
+        first.run(&mut renderer, 2, true);
+        let saved = first.save_state();
+        assert!(!saved.is_empty(), "save wrote the dynamic state");
+        let mut loaded = Harness::new_with_state(&root, 30.0, 2.0, 7, Some(&saved));
+        loaded.run(&mut renderer, 123, false);
+        let loaded_state = loaded.state();
+        assert_eq!(loaded_state, cont_state, "load + 123 == continuous 125");
+        near(loaded_state.time, 2.083333, "load + 123 frames t (review)");
+        assert_eq!(loaded_state.current, "clear");
+        assert_eq!(loaded_state.target, "clear");
+        assert_eq!(loaded_state.transitions, 0);
+        assert_eq!(loaded_state.rng, 7);
+
+        // Same scenario, load in place (same process) after the machine moved
+        // on: the restore happens once before the next tick.
+        let mut live = Harness::new(&root, 30.0, 2.0, 7);
+        live.run(&mut renderer, 2, false);
+        let saved_live = live.save_state();
+        live.run(&mut renderer, 17, false);
+        assert!(live.state().time > 0.25, "machine advanced before the load");
+        live.load_in_place(&saved_live);
+        live.run(&mut renderer, 123, false);
+        assert_eq!(live.state(), cont_state, "in-place load + 123 == continuous");
+
+        // ---- Scenario 2: hold 1 s, blend 0.5 s, seed 7 ---------------------
+        let mut cont = Harness::new(&root, 1.0, 0.5, 7);
+        cont.run(&mut renderer, 330, true);
+        let cont_b = cont.state();
+        near(cont_b.time, 330.0 * f64::from(DT), "continuous 330 frames t");
+        near(cont_b.time, 5.5, "continuous 330 frames t (review)");
+        assert_eq!(cont_b.transitions, 2, "two transitions in 5.5 s");
+        assert_eq!(cont_b.current, "pasmurno");
+        assert_eq!(cont_b.target, "pasmurno");
+        assert!(!cont_b.transitioning);
+        assert_eq!(cont_b.rng, 8709371129873690715);
+
+        let mut first_b = Harness::new(&root, 1.0, 0.5, 7);
+        first_b.run(&mut renderer, 195, true);
+        let saved_b = first_b.save_state();
+        let mut loaded_b = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved_b));
+        loaded_b.run(&mut renderer, 135, false);
+        let st_b = loaded_b.state();
+        assert_eq!(st_b, cont_b, "195 frames + load + 135 == continuous 330");
+        near(st_b.time, 5.5, "load + 135 frames t (review)");
+        assert_eq!(st_b.current, "pasmurno");
+        assert_eq!(st_b.target, "pasmurno");
+        assert_eq!(st_b.transitions, 2);
+        assert_eq!(st_b.rng, 8709371129873690715);
+
+        // In place: 195 frames, save, drift 20 frames, load, 135 frames.
+        let mut live_b = Harness::new(&root, 1.0, 0.5, 7);
+        live_b.run(&mut renderer, 195, false);
+        let saved_live_b = live_b.save_state();
+        live_b.run(&mut renderer, 20, false);
+        live_b.load_in_place(&saved_live_b);
+        live_b.run(&mut renderer, 135, false);
+        assert_eq!(live_b.state(), cont_b, "in-place 195/20/load/135 == continuous");
+    }
+
+    #[test]
+    fn d1_boundaries_mid_blend_and_long_series_match_continuous() {
+        let Some(root) = real_root() else {
+            eprintln!("no game root with weather configs; skipping D1 boundary scenario");
+            return;
+        };
+        let Some(mut renderer) = test_renderer() else {
+            eprintln!("no GPU renderer; skipping D1 boundary scenario");
+            return;
+        };
+
+        // 59 / 60 / 61 frames: right at the hold expiry of the 1 s dwell.
+        for at in [59usize, 60, 61] {
+            let mut cont = Harness::new(&root, 1.0, 0.5, 7);
+            cont.run(&mut renderer, 130, true);
+            let cont_state = cont.state();
+            let mut split = Harness::new(&root, 1.0, 0.5, 7);
+            split.run(&mut renderer, at, true);
+            let saved = split.save_state();
+            let mut loaded = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved));
+            loaded.run(&mut renderer, 130 - at, false);
+            assert_eq!(
+                loaded.state(),
+                cont_state,
+                "save/load at frame {at} == continuous 130"
+            );
+        }
+
+        // Load in the middle of a blend.
+        let mut cont = Harness::new(&root, 1.0, 0.5, 7);
+        let mut mid_at = None;
+        for frame in 1..=400 {
+            cont.step(&mut renderer, true);
+            let st = cont.state();
+            if st.transitioning && st.blend_elapsed > 0.2 && st.blend_elapsed < 0.3 {
+                mid_at = Some((frame, st));
+                break;
+            }
+        }
+        let (frame, mid_state) =
+            mid_at.expect("a transition mid-blend exists within 400 frames");
+        assert!(mid_state.transitioning);
+        cont.run(&mut renderer, 140, true);
+        let cont_state = cont.state();
+        let mut split = Harness::new(&root, 1.0, 0.5, 7);
+        split.run(&mut renderer, frame, true);
+        assert_eq!(split.state(), mid_state, "harness at frame {frame}");
+        let saved = split.save_state();
+        let mut loaded = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved));
+        loaded.run(&mut renderer, 140, false);
+        assert_eq!(
+            loaded.state(),
+            cont_state,
+            "mid-blend load at frame {frame} == continuous"
+        );
+
+        // A longer series: ten transitions (ten+ dwell/blend cycles).
+        let mut cont = Harness::new(&root, 1.0, 0.5, 7);
+        let mut frames = 0usize;
+        loop {
+            cont.step(&mut renderer, true);
+            frames += 1;
+            if cont.state().transitions >= 10 || frames >= 5000 {
+                break;
+            }
+        }
+        assert!(cont.state().transitions >= 10, "ten transitions within 5000 frames");
+        // Move into the hold after the tenth transition, save, then compare.
+        cont.run(&mut renderer, 12, true);
+        frames += 12;
+        let saved = cont.save_state();
+        let at_ten = cont.state();
+        cont.run(&mut renderer, 120, true);
+        let cont_state = cont.state();
+        let mut loaded = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved));
+        loaded.run(&mut renderer, 120, false);
+        assert_eq!(
+            loaded.state(),
+            cont_state,
+            "load after ten transitions ({} transitions, t {:.3}) + 120 frames == continuous (saved at frame {frames})",
+            at_ten.transitions,
+            at_ten.time
+        );
+        assert!(cont_state.transitions >= 10);
+    }
+
+    #[test]
+    fn d1_repeated_load_same_slot_save_same_tick_and_console_command() {
+        let Some(root) = real_root() else {
+            eprintln!("no game root with weather configs; skipping D1 load-event scenario");
+            return;
+        };
+        let Some(mut renderer) = test_renderer() else {
+            eprintln!("no GPU renderer; skipping D1 load-event scenario");
+            return;
+        };
+
+        // Reference: continuous 21 frames.
+        let mut reference = Harness::new(&root, 1.0, 0.5, 7);
+        reference.run(&mut renderer, 21, true);
+        let reference_state = reference.state();
+
+        // Repeat load of the same slot with byte-identical input (two F9 in a
+        // row): every load is a new generation and applies again even though
+        // the cvar string did not change.
+        let mut h = Harness::new(&root, 1.0, 0.5, 7);
+        h.run(&mut renderer, 20, false);
+        let saved = h.save_state();
+        h.run(&mut renderer, 14, false);
+        h.load_in_place(&saved);
+        h.step(&mut renderer, false);
+        let after_first = h.state();
+        assert_eq!(
+            after_first, reference_state,
+            "first load: saved state + one tick == continuous 21"
+        );
+        h.load_in_place(&saved);
+        h.step(&mut renderer, false);
+        let after_second = h.state();
+        assert_eq!(
+            after_second, after_first,
+            "second identical load applies again (same saved state + one tick)"
+        );
+        // Without a load the machine keeps running (no spurious rollback).
+        h.step(&mut renderer, false);
+        near(
+            h.state().time,
+            after_first.time + f64::from(DT),
+            "no load: time advances",
+        );
+
+        // Save in the same tick as a load (no frame in between): the pending
+        // load is applied before encoding, so the save captures the loaded
+        // state.
+        let mut same_tick = Harness::new(&root, 1.0, 0.5, 7);
+        same_tick.run(&mut renderer, 20, false);
+        let saved_st = same_tick.save_state();
+        let st20 = same_tick.state();
+        same_tick.run(&mut renderer, 9, false);
+        same_tick.load_in_place(&saved_st);
+        let save_now = same_tick.save_state();
+        assert_eq!(
+            save_now, saved_st,
+            "save right after the load captures the loaded state"
+        );
+        same_tick.step(&mut renderer, false);
+        assert_eq!(
+            same_tick.state(),
+            reference_state,
+            "loaded state + one tick == continuous 21"
+        );
+        // Paused (dt = 0): the load still applies before the tick, time stays.
+        let mut paused = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved_st));
+        paused.step_dt(&mut renderer, 0.0, false);
+        assert_eq!(paused.state(), st20, "paused frame restores without advancing");
+
+        // Manual console command `set r_weather_dynamic_state ...`: a new cvar
+        // snapshot is an external command and restores once (windowed cvar
+        // layer rebuilds `weather_opts` on the revision bump).
+        let mut console = Harness::new(&root, 1.0, 0.5, 7);
+        console.run(&mut renderer, 30, true);
+        let mid = encode_dynamic_state(&console.state());
+        console.run(&mut renderer, 90, true);
+        assert!(console.state().time > 1.9, "machine advanced before the command");
+        console.set_cvar(&mid);
+        console.step(&mut renderer, true);
+        let mut reference31 = Harness::new(&root, 1.0, 0.5, 7);
+        reference31.run(&mut renderer, 31, true);
+        assert_eq!(
+            console.state(),
+            reference31.state(),
+            "console state restored once (frame 30 state + one tick)"
+        );
+        // And it never loops: 180 more frames == continuous 211.
+        console.run(&mut renderer, 180, true);
+        reference31.run(&mut renderer, 180, true);
+        assert_eq!(
+            console.state(),
+            reference31.state(),
+            "console restore does not loop (continuous 211)"
+        );
+
+        // Same no-loop guarantee with a stale headless snapshot: initial
+        // opts.state stays the loaded string while the machine publishes new
+        // states to the cvar.
+        let mut headless = Harness::new_with_state(&root, 1.0, 0.5, 7, Some(&saved_st));
+        headless.run(&mut renderer, 181, false);
+        let mut cont = Harness::new(&root, 1.0, 0.5, 7);
+        cont.run(&mut renderer, 20, true);
+        let cont_loaded = {
+            // 20 frames state == saved_st (st20); + 181 frames.
+            cont.run(&mut renderer, 181, true);
+            cont.state()
+        };
+        assert_eq!(
+            headless.state(),
+            cont_loaded,
+            "stale snapshot never re-applies the loaded state (181 frames)"
+        );
+
+        // Old save / foreign string: an undecodable state is ignored once and
+        // never rolls the machine back.
+        let mut old_save = Harness::new_with_state(&root, 1.0, 0.5, 7, Some("v1;garbage"));
+        old_save.run(&mut renderer, 120, false);
+        let mut plain = Harness::new(&root, 1.0, 0.5, 7);
+        plain.run(&mut renderer, 120, false);
+        assert_eq!(old_save.state(), plain.state(), "junk state ignored");
+        near(plain.state().time, 120.0 * f64::from(DT), "plain 120 frames t");
+    }
+
+    #[test]
+    fn d1_runtime_apply_fx_tracks_thunderbolt_collection() {
+        let Some(root) = real_root() else {
+            eprintln!("no game root with weather configs; skipping thunderbolt FX test");
+            return;
+        };
+        let Some(mut renderer) = test_renderer() else {
+            eprintln!("no GPU renderer; skipping thunderbolt FX test");
+            return;
+        };
+        let read = |name: &str| {
+            std::fs::read_to_string(Path::new(&root).join("gamedata/configs/weathers").join(name))
+                .ok()
+        };
+        let Some(tb_text) = read("thunderbolt.ltx") else {
+            eprintln!("thunderbolt.ltx missing; skipping thunderbolt FX test");
+            return;
+        };
+        let Some(clear_text) = read("weather_default_clear.ltx") else {
+            eprintln!("weather_default_clear.ltx missing; skipping thunderbolt FX test");
+            return;
+        };
+        let Some(groza_text) = read("weather_default_groza.ltx") else {
+            eprintln!("weather_default_groza.ltx missing; skipping thunderbolt FX test");
+            return;
+        };
+        let clear = Weather::parse_at_hour("weather_default_clear", &clear_text, 12)
+            .expect("clear hour 12");
+        let groza = Weather::parse_at_hour("weather_default_groza", &groza_text, 12)
+            .expect("groza hour 12");
+        assert_eq!(clear.thunderbolt, "", "shipped clear has an empty thunderbolt key");
+        assert_eq!(
+            groza.thunderbolt.to_ascii_lowercase(),
+            "thunderbolt_collection_default"
+        );
+        let thunderbolt = ThunderboltSettings::parse_ltx(&tb_text);
+        assert!(thunderbolt.has_collection("thunderbolt_collection_default"));
+        renderer.set_weather_fx(WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            thunderbolt,
+            ..WeatherFxSettings::default()
+        });
+        let mut cfg = crate::Config::default();
+        cfg.root = root.clone();
+        let mut rt = WeatherRuntime::new(&cfg);
+
+        // Start in clear: the empty collection disables lightning even though
+        // `bolt_period` / `bolt_duration` are positive.
+        rt.apply_fx_for_test(&mut renderer, &clear);
+        let fx = renderer.weather_fx();
+        assert_eq!(fx.thunderbolt_collection, "");
+        assert_eq!(fx.bolt_period.to_bits(), clear.bolt_period.max(0.0).to_bits());
+        assert_eq!(fx.bolt_duration.to_bits(), clear.bolt_duration.max(0.0).to_bits());
+        assert!(!fx.lightning_enabled(), "empty collection: no lightning in clear");
+
+        // Clear -> groza: the runtime path adopts the collection.
+        rt.apply_fx_for_test(&mut renderer, &groza);
+        let fx = renderer.weather_fx();
+        assert_eq!(
+            fx.thunderbolt_collection.to_ascii_lowercase(),
+            "thunderbolt_collection_default"
+        );
+        assert!(fx.lightning_enabled(), "groza collection enables lightning");
+
+        // Back to clear: lightning is disabled again.
+        rt.apply_fx_for_test(&mut renderer, &clear);
+        let fx = renderer.weather_fx();
+        assert_eq!(fx.thunderbolt_collection, "");
+        assert!(!fx.lightning_enabled(), "clear after groza: no lightning");
+
+        // The FX cache key includes the collection: changing only the
+        // `thunderbolt` key (same numbers / flares) still applies.
+        let mut stancia = clear.clone();
+        stancia.thunderbolt = "thunderbolt_collection_stancia".to_owned();
+        rt.apply_fx_for_test(&mut renderer, &stancia);
+        let fx = renderer.weather_fx();
+        assert_eq!(fx.thunderbolt_collection, "thunderbolt_collection_stancia");
+        assert!(fx.lightning_enabled());
+    }
+}
