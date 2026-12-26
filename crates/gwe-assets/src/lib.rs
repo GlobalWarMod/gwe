@@ -2,12 +2,18 @@
 //!
 //! * [`AssetRoot`] — virtual file system root over a `gamedata` directory tree.
 //! * [`ltx`] — X-Ray / GlobalWar `.ltx` parser (sections, inheritance, `#include`).
+//! * [`ltx_edit`] — line-preserving LTX editor (in-place value edits, line and
+//!   section removal, append of new keys/sections).
+//! * [`ltx_write`] — LTX writer: encodings, line endings, full serialisation
+//!   and write targets (`MemorySink`, `AppDataTarget`).
 //!
 //! Format-specific readers (DDS, OGF, OMF, THM, level containers, ...) live in
 //! `gwe-assets-xray` and are built on top of the contract defined here.
 
 pub mod layers;
 pub mod ltx;
+pub mod ltx_edit;
+pub mod ltx_write;
 pub mod vfs_layered;
 pub mod vfs;
 
@@ -16,5 +22,10 @@ pub use layers::{
     VfsMeta,
 };
 pub use ltx::{LtxDocument, LtxSection};
+pub use ltx_edit::{LtxEditError, LtxEditor};
+pub use ltx_write::{
+    decode_ltx_bytes, detect_line_ending, encode_ltx_text, AppDataTarget, LtxEncoding, LtxFile,
+    LtxLineEnding, LtxTextStyle, LtxWriteError, LtxWriteTarget, MemorySink, MAX_LTX_WRITE_BYTES,
+};
 pub use vfs::{decode_text, AssetError, AssetRoot};
 pub use vfs_layered::Vfs;

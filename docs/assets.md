@@ -32,7 +32,7 @@ X-Ray) — нет.
 
 | Формат / файлы | Где разбирается | Что читается |
 |---|---|---|
-| `.ltx` (конфиги X-Ray) | `gwe-assets/src/ltx.rs` (505 стр.) | `[section]` (имя к нижнему регистру), наследование `[section]:base1,base2`, `key = value` с сохранением порядка, дубликат ключа заменяет значение, комментарии `;` и `//`, многострочные значения с непарной кавычкой, `#include` относительно включающего файла (включая маски `*.ltx`), защита от циклов; отсутствующие include и диагностики копятся, а не роняют разбор |
+| `.ltx` (конфиги X-Ray) | `gwe-assets/src/ltx.rs` (505 стр.); запись — `ltx_edit.rs` + `ltx_write.rs` (§7) | `[section]` (имя к нижнему регистру), наследование `[section]:base1,base2`, `key = value` с сохранением порядка, дубликат ключа заменяет значение, комментарии `;` и `//`, многострочные значения с непарной кавычкой, `#include` относительно включающего файла (включая маски `*.ltx`), защита от циклов; отсутствующие include и диагностики копятся, а не роняют разбор |
 | `level` | `gwe-assets-xray/src/level.rs` | Контейнер чанков `fsL_HEADER`, `fsL_SHADERS` (таблица материалов `<blender>/<texture>[,lmap#..,extra]`), `fsL_VISUALS`, `fsL_PORTALS`, `fsL_LIGHT_DYNAMIC`, `fsL_GLOWS`, `fsL_SECTORS`; визуалы — OGF-потоки, ссылающиеся на общие VB/IB по id |
 | `level.geom` | `level.rs` | `fsL_*` контейнер: вершинные буферы (D3D9 vertex declaration + сырые вершины), индексные буферы, slide windows (SWI, `fsL_SWIS`) |
 | `level.cform` | `level.rs` | `hdrCFORM` + вершины + треугольники `CDB::TRI` — коллизия уровня (идёт в Rapier как статический тримеш) |
@@ -146,3 +146,125 @@ GWE пишет только в `<root>/appdata/` (не в `gamedata/`):
 * Все парсеры ресурсов собирают диагностики и **не паникуют** на битых файлах: уровни/конфиги
   возвращают `Result`/предупреждения, а приложение при сбое загрузки уровня откатывается на
   процедурную сцену (`--test-scene`).
+
+## 7. Запись LTX: writer и line-preserving редактор (план 50 §4, W1)
+
+Заготовка под будущий Lua `ini_file`/`system_ini`/`getFS():update_path` (сам Lua-слой — отдельная
+задача). Крейт `gwe-assets`, зависимости не добавлялись. Парсер (`ltx.rs`) и `LtxDocument` не
+менялись: единственная правка — `strip_comment` стал `pub(crate)`, плюс новый `impl LtxDocument`
+в `ltx_write.rs`.
+
+### 7.1. Модули и API
+
+| Модуль | Что даёт |
+|---|---|
+| `gwe-assets/src/ltx_edit.rs` | `LtxEditor` — редактор, правящий **строки файла на месте** (см. 7.2) |
+| `gwe-assets/src/ltx_write.rs` | `LtxTextStyle`/`LtxEncoding`/`LtxLineEnding`, `decode_ltx_bytes`, `encode_ltx_text`, `detect_line_ending`, `LtxDocument::to_ltx`/`to_ltx_bytes` (полная сериализация), `LtxWriteTarget`, `MemorySink`, `AppDataTarget`, `LtxFile`, `LtxWriteError`, `MAX_LTX_WRITE_BYTES` |
+
+Всё реэкспортировано из корня `gwe_assets`. Имена не повторяют xray 1:1 (`set_value`/`remove_line`/
+`contains_line`/`truncate_section`/`truncate_all`/`add_section`/`insert_section`/`set_section_base`/
+`line_at`/`section_for_each`/`line_count`/`section_count`) — маппинг на `ini_file` делает Lua-адаптер.
+
+### 7.2. `LtxEditor`: line-preserving правка
+
+`LtxDocument` после разбора теряет комментарии, пустые строки, отступы, выравнивание `key<pad>=`,
+`#include` и `[section]:base`. `LtxEditor` хранит **исходные строки** (`Vec<String>`) + стиль
+(кодировка, перевод строк, наличие завершающего перевода), а разобранный вид
+(`editor.document()`) переразбирается после каждой правки — чтение всегда совпадает с тем, что
+увидит `LtxDocument::parse` после перезагрузки.
+
+* Нетронутый файл возвращается **байт в байт** (`LtxEditor::from_bytes` → `to_bytes`).
+* `set_value(section, key, value)` — заменяет только значение в строке `key = value`: отступ,
+  выравнивание, регистр ключа и хвостовой комментарий (`; ...`) сохраняются; у многострочного
+  значения удаляются строки-продолжения. Ключа нет (в т.ч. он пришёл по `[section]:base`) — новая
+  строка дописывается в конец секции с отступом её ключей; нет секции — блок `[section]`
+  дописывается в конец файла (имя секции пишется в нижнем регистре, как в движке).
+  `set_value_with_comment(..., Some("текст"))` пишет `; текст`, `Some("")` снимает комментарий,
+  `None` — оставляет как было.
+* `remove_line(section, key)` — удаляет строки ключа (все дубликаты); `truncate_section` — все
+  ключи секции, оставляя заголовок и комментарии; `remove_section` — заголовок и тело до
+  следующего заголовка; `truncate_all` — весь документ (`ini_file:truncate()` движка стирает
+  `DATA` целиком); `add_section`/`insert_section(name, bases)`/`set_section_base` — новые секции
+  и правка `[section]:base`.
+* Чтение: `get`, `contains_line` (`line_exist`), `contains_section`, `section`, `sections`,
+  `section_names`, `section_for_each`, `section_count`, `line_count`, `line_at(section, i)` (`r_line`).
+* `set_readonly(true)` запрещает любые правки (`LtxEditError::ReadOnly`), но `save`/`to_bytes`
+  разрешены — как `CInifile::save_as` в движке.
+* Ошибки ввода: `LtxEditError::{ReadOnly, InvalidSection, InvalidKey, InvalidValue, InvalidComment}`
+  (пустое имя секции, `[`/`]`/`;`/`#`, `=` в ключе, перевод строки в значении/комменте).
+* `is_dirty()` — была ли правка; `style()`/`set_style()` — кодировка и переводы строк.
+
+### 7.3. Кодировки, переводы строк, комментарии, include/base
+
+* **Кодировки** (`LtxEncoding`): `Utf8`, `Utf8Bom`, `Cp1251`. В GW-конфигах
+  (`GlobalWar/gamedata/configs`, 3030 `.ltx`, 26 МБ) — UTF-8 CRLF без BOM, один файл с BOM
+  (`plugins/xr_sound.ltx`) и один в CP1251 (`misc/trade/trade_zat_vnz.ltx`, невалидный UTF-8).
+  Декодирование — как в `decode_text`: UTF-8, иначе байт-в-байт `U+0000..=U+00FF`, поэтому
+  нетронутый CP1251 возвращается точно. Новые символы > `U+00FF` пишутся через таблицу CP1251
+  (кириллица, `Ё/ё`, `№`, тире, кавычки, многоточие), непредставимые — `?`.
+* **Переводы строк** (`LtxLineEnding`): определяются по исходнику (`CrLf`/`Lf`), по умолчанию
+  `CrLf`; можно задать вручную через `LtxTextStyle`/`set_style`.
+* **Комментарии** `;` и `//` сохраняются как текст строки (правка значения их не трогает).
+* **`#include` и `[section]:base`** в `LtxEditor` не теряются (строки не переписываются), но и не
+  резолвятся: `editor.document()` — это `LtxDocument::parse`, без раскрытия include. Полная
+  сериализация `LtxDocument::to_ltx(style)` пишет `#include "..."` из `includes()` первыми, затем
+  секции в порядке документа (`key = value`, `key =` для пустого значения, пустая строка после
+  секции — как `CInifile::save_as`). Оговорка: парсер копирует элементы базовых секций внутрь
+  секции, поэтому полная перезапись «сплющивает» наследование (значения те же) — существующие
+  файлы править через `LtxEditor`.
+* Пустой ключ (`w_string(section, "", value)` из `state_config.script:171`) **отклоняется**:
+  парсер не умеет хранить «безымянную» строку (читает её как ключ с пустым значением). Решение —
+  за Lua-адаптером (пропустить или отобразить на синтетический ключ).
+
+### 7.4. Куда пишем: `LtxWriteTarget`, `MemorySink`, `AppDataTarget`, `LtxFile`
+
+`gamedata` остаётся read-only — запись идёт только в переданный target:
+
+| Target | Назначение |
+|---|---|
+| `MemorySink` | в памяти (тесты, `create_ini_file`, dry-run): `get`/`get_text`/`contains`/`paths`/`len` |
+| `AppDataTarget::new(<appdata root>)` | оверлей на диске: `configs/x.ltx` → `<root>/configs/x.ltx`, `$profile$/x` → `<root>/x`, `$addon_data$/<id>/x` → `<root>/addons/<id>/x` |
+
+Безопасность и лимиты (`LtxWriteError::{ReadOnly, InvalidPath, TooLarge, Io}`):
+`..`, абсолютные пути (`/`, `\`, диск `C:`), NUL, пустой путь, `$game_config$`/`$game_data$`/
+`$addon$` и любые неизвестные `$alias$`, компонент `gamedata` — отклоняются; корень-`gamedata`
+не принимается как overlay (`AppDataTarget::new`). Лимит размера — `MAX_LTX_WRITE_BYTES` (8 МиБ;
+самый большой GW-конфиг ~350 КБ) проверяется до любой записи. Запись в файл атомарная:
+временный файл рядом + `rename`, так что неудачный `save` не обрежет предыдущий файл.
+
+`LtxFile` — обвязка «прочитать → править → записать» для Lua-хендла: `LtxFile::read(&root,
+vpath)` / `from_bytes` / `from_editor`, `path()`, `editor()`/`editor_mut()`, `save(&target)`,
+`save_as(&target, vpath)`, `with_path(vpath)` (перепривязка после `save_as`, как у движка).
+Автосохранения «на деструкторе» (`save_at_end`) нет — только явный `save`; флаги
+`save_at_end`/`set_override_names` остаются хендлу Lua-адаптера.
+
+### 7.5. Покрытие операций `ini_file` (план 50 §4.1)
+
+| `ini_file` | Чем закрывается |
+|---|---|
+| `section_exist`, `line_exist`, `line_count`, `r_line`, `section_for_each`, `section_count` | `contains_section`, `contains_line`, `line_count`, `line_at`, `section_for_each`, `section_count` |
+| `r_string`/`r_float`/`r_s32`/`r_u32`/`r_bool` | `get(section, key)` + конверсия в адаптере (`LtxSection::get` уже даёт строку) |
+| `w_string(s, k, v, comment)` | `set_value` / `set_value_with_comment` |
+| `remove_line` | `remove_line` |
+| `truncate` | `truncate_all` (весь файл); `truncate_section` — очистка одной секции |
+| `save_as`, `save_as_direct` | `LtxFile::save`/`save_as`/`with_path`; `save_as_direct` = `to_bytes()` в свой target в обход оверлея |
+| `set_readonly` | `set_readonly`/`is_readonly` |
+| `set_override_names`, `save_at_end`, `fname` | не writer: флаги/путь хендла Lua-адаптера |
+| `system_ini()`/`game_ini()`/`create_ini_file` | кэш и синглтоны — `gwe-configs`/Lua-адаптер; `LtxEditor::from_document`/`empty` — для новых документов |
+| `getFS():update_path("$game_config$", …)` | отдаёт виртуальный путь `configs/...`, который принимает `AppDataTarget` (сам FS — `gwe-lua-api`) |
+
+### 7.6. Тесты и ограничения
+
+* `crates/gwe-assets/tests/ltx_write.rs` (16 тестов) + 5 unit в `ltx_write.rs`:
+  round-trip (байты и семантика, комментарии/порядок/include/base), правка/вставка/удаление/
+  truncate/`section_for_each`/`line_exist`, новые секции и ключи, CP1251/UTF-8/BOM и переводы
+  строк, отклонение `..`/абсолютов/`readonly`/переполнения, атомарная запись в overlay,
+  `LtxFile`, большой синтетический документ (2000 секций), smoke на реальных конфигах
+  (`faction_editor_config.ltx`, `axr_options.ltx`, `fonts.ltx`, CP1251 `misc/trade/trade_zat_vnz.ltx`,
+  BOM `plugins/xr_sound.ltx`, `D:\Games\GlobalWarRust`: `system.ltx`, `fonts.ltx`; без данных — skip)
+  и сплошной round-trip всех 3030 `.ltx` из `GlobalWar/gamedata/configs` (26 МБ, ~0.3 с в debug).
+* Ограничения: полная сериализация не сохраняет комментарии и «сплющивает» `[section]:base`
+  (для существующих файлов — `LtxEditor`); `#include` в редакторе не резолвится (правки идут в
+  файл, где строка записана, а не в включающий); многострочные значения при правке становятся
+  однострочными; пустой ключ отклоняется; `save_at_end`-автосохранения нет; многопоточного
+  доступа к одному `LtxEditor` нет (как и у `LtxDocument`).

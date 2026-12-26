@@ -242,7 +242,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Strip a `;` or `//` comment, ignoring separators inside double quotes.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_quotes = false;
     let mut i = 0;
