@@ -122,7 +122,8 @@ X-Ray) — нет.
 
 ## 5. Записываемые файлы (appdata)
 
-GWE пишет только в `<root>/appdata/` (не в `gamedata/`):
+GWE по умолчанию пишет только в `<root>/appdata/` (не в `gamedata/`). Единственное исключение —
+явный `GamedataConfigsTarget` для `<root>/gamedata/configs` (план 50 §10 п.6–7, см. §7.4):
 
 | Путь | Что | Кто пишет |
 |---|---|---|
@@ -151,15 +152,18 @@ GWE пишет только в `<root>/appdata/` (не в `gamedata/`):
 
 Заготовка под будущий Lua `ini_file`/`system_ini`/`getFS():update_path` (сам Lua-слой — отдельная
 задача). Крейт `gwe-assets`, зависимости не добавлялись. Парсер (`ltx.rs`) и `LtxDocument` не
-менялись: единственная правка — `strip_comment` стал `pub(crate)`, плюс новый `impl LtxDocument`
-в `ltx_write.rs`.
+менялись: единственная правка в `ltx.rs` — `strip_comment` стал `pub(crate)`, плюс новый
+`impl LtxDocument` в `ltx_write.rs`. По решению владельца (план 50 §10 п.6–7) добавлен явный
+write-target в `gamedata/configs` и выбор цели/оверлея (`GamedataConfigsTarget`,
+`LtxSaveMode`/`LtxSaveTarget` — §7.4).
 
 ### 7.1. Модули и API
 
 | Модуль | Что даёт |
 |---|---|
 | `gwe-assets/src/ltx_edit.rs` | `LtxEditor` — редактор, правящий **строки файла на месте** (см. 7.2) |
-| `gwe-assets/src/ltx_write.rs` | `LtxTextStyle`/`LtxEncoding`/`LtxLineEnding`, `decode_ltx_bytes`, `encode_ltx_text`, `detect_line_ending`, `LtxDocument::to_ltx`/`to_ltx_bytes` (полная сериализация), `LtxWriteTarget`, `MemorySink`, `AppDataTarget`, `LtxFile`, `LtxWriteError`, `MAX_LTX_WRITE_BYTES` |
+| `gwe-assets/src/ltx_write.rs` | `LtxTextStyle`/`LtxEncoding`/`LtxLineEnding`, `decode_ltx_bytes`, `encode_ltx_text`, `detect_line_ending`, `LtxDocument::to_ltx`/`to_ltx_bytes` (полная сериализация), `LtxWriteTarget`, `LtxFile`, `LtxWriteError`, `MAX_LTX_WRITE_BYTES`; реэкспортирует типы из `ltx_targets` |
+| `gwe-assets/src/ltx_targets.rs` | target'ы записи: `MemorySink`, `AppDataTarget`, `GamedataConfigsTarget`, `LtxSaveMode`/`LtxSaveTarget` (реэкспортированы из `ltx_write` и корня `gwe_assets`) |
 
 Всё реэкспортировано из корня `gwe_assets`. Имена не повторяют xray 1:1 (`set_value`/`remove_line`/
 `contains_line`/`truncate_section`/`truncate_all`/`add_section`/`insert_section`/`set_section_base`/
@@ -216,21 +220,70 @@ GWE пишет только в `<root>/appdata/` (не в `gamedata/`):
   парсер не умеет хранить «безымянную» строку (читает её как ключ с пустым значением). Решение —
   за Lua-адаптером (пропустить или отобразить на синтетический ключ).
 
-### 7.4. Куда пишем: `LtxWriteTarget`, `MemorySink`, `AppDataTarget`, `LtxFile`
+### 7.4. Куда пишем: `LtxWriteTarget`, `MemorySink`, `AppDataTarget`, `GamedataConfigsTarget`, `LtxFile`
 
-`gamedata` остаётся read-only — запись идёт только в переданный target:
+`gamedata` по умолчанию read-only: запись идёт только в переданный target. В `gamedata` пишет
+единственный явный target — `GamedataConfigsTarget`, и только под `<root>/gamedata/configs`
+(план 50 §10 п.6–7):
 
 | Target | Назначение |
 |---|---|
 | `MemorySink` | в памяти (тесты, `create_ini_file`, dry-run): `get`/`get_text`/`contains`/`paths`/`len` |
 | `AppDataTarget::new(<appdata root>)` | оверлей на диске: `configs/x.ltx` → `<root>/configs/x.ltx`, `$profile$/x` → `<root>/x`, `$addon_data$/<id>/x` → `<root>/addons/<id>/x` |
+| `GamedataConfigsTarget::new(<game root>)` | запись в игровые конфиги (как GW): `system.ltx` → `<root>/gamedata/configs/system.ltx`, `misc/trade/x.ltx` → `<root>/gamedata/configs/misc/trade/x.ltx`, `configs/x.ltx` и `gamedata/configs/x.ltx` → туда же |
 
-Безопасность и лимиты (`LtxWriteError::{ReadOnly, InvalidPath, TooLarge, Io}`):
+**`GamedataConfigsTarget`.** `new(root)` принимает корень игры (каталог с `gamedata/`, напр.
+`D:\Games\GlobalWarRust` или тестовый корень) либо сам каталог `gamedata/`; методы: `root()`,
+`configs_dir()`, `resolve(vpath)` (без I/O), `label()` = `gamedata-configs:<configs_dir>`. Корень,
+который сам является `configs`, отклоняется. Виртуальные пути:
+
+* `system.ltx`, `misc/trade/trade_zat_vnz.ltx` — GW-путь относительно `gamedata/configs` (то, во
+  что резолвится движковый `$game_config$`);
+* `configs/...` — относительно `gamedata/` (та же форма, что у `AppDataTarget`);
+* `gamedata/configs/...` — относительно корня игры.
+
+Префиксы `configs`/`gamedata/configs` сравниваются без учёта регистра ASCII, `\` допускается.
+Остальные пути отклоняются (`InvalidPath`): `..`, абсолютные пути (`/`, `\`), диск `C:`, NUL,
+пустой путь, `$game_config$`/`$game_data$`/`$addon$`/`$addon_data$`/`$profile$` и любые другие
+`$alias$` (алиас в `configs/...` резолвит вызывающий адаптер), любой `gamedata/...` вне
+`gamedata/configs` (`gamedata/plugins/...`, `gamedata/scripts/...`, `gamedata/x.ltx`), а также
+недопустимые в Windows имена файлов (`:`, `*`, `?`, `"`, `<`, `>`, `|`, управляющие символы,
+хвостовые точка/пробел, зарезервированные `CON`/`NUL`/`COM1`…). Отсутствующие подкаталоги внутри
+`configs` создаются по требованию. После создания каталога назначения его канонический путь
+сверяется с каноническим `gamedata/configs`, поэтому запись сквозь символическую ссылку наружу
+отклоняется (`InvalidPath`); это best effort — сама `configs` может быть ссылкой/джункшном.
+Лимит `MAX_LTX_WRITE_BYTES` (8 МиБ; самый большой GW-конфиг ~350 КБ) проверяется до любой записи;
+запись атомарная (временный файл рядом + `rename`, при ошибке временный файл удаляется, прежний
+файл не обрезается).
+
+**Безопасность `AppDataTarget`** (`LtxWriteError::{ReadOnly, InvalidPath, TooLarge, Io}`):
 `..`, абсолютные пути (`/`, `\`, диск `C:`), NUL, пустой путь, `$game_config$`/`$game_data$`/
 `$addon$` и любые неизвестные `$alias$`, компонент `gamedata` — отклоняются; корень-`gamedata`
-не принимается как overlay (`AppDataTarget::new`). Лимит размера — `MAX_LTX_WRITE_BYTES` (8 МиБ;
-самый большой GW-конфиг ~350 КБ) проверяется до любой записи. Запись в файл атомарная:
-временный файл рядом + `rename`, так что неудачный `save` не обрежет предыдущий файл.
+не принимается как overlay (`AppDataTarget::new`). Лимит размера и атомарность — те же
+(`write_atomic` общий для обоих дисковых target'ов).
+
+**Выбор цели/оверлея (`LtxSaveMode`, `LtxSaveTarget`).** Для будущего `ini_file`/`getFS` есть
+явный селектор:
+
+* `LtxSaveMode::{AppData, GamedataConfigs, Both}` (+ `as_str()`);
+* `LtxSaveTarget::new(appdata_root, game_root, mode)` — держит оба target'а (`appdata()`,
+  `gamedata_configs()`), `mode()`/`set_mode(mode)` и сам реализует `LtxWriteTarget`, поэтому
+  работает с `LtxFile::save`/`save_as`/`LtxEditor::save` без изменений; `label()` —
+  `appdata:<root>` / `gamedata-configs:<configs>` / `both(<...>, <...>)`.
+
+`AppData` пишет только в оверлей, `GamedataConfigs` — только в `gamedata/configs` (GW-путь
+допустим), `Both` — в оба: сначала `gamedata/configs`, затем оверлей; это не одна транзакция
+(при ошибке второй записи первая остаётся), а путь обязан быть в форме `configs/...` (иначе
+`InvalidPath`: в двух деревьях один виртуальный путь разошёлся бы). Молчаливого выбора между
+`appdata` и `gamedata` нет — режим задаёт вызывающий код; запись в конкретный target
+(`target.appdata()`/`target.gamedata_configs()`) идёт в обход другого.
+
+**Чтение после записи.** `AssetRoot` не кэширует файлы: `AssetRoot::find`/`read` каждый раз идут
+на диск (точное совпадение, затем case-insensitive обход), поэтому после `save` через
+`GamedataConfigsTarget` (или `LtxSaveTarget`) `LtxFile::read(&root, "configs/...")` и
+`AssetRoot::read_text` сразу видят новый файл и новые значения — перезагрузка/`reload` не нужны;
+кэш и инвалидация остаются за `gwe-configs`/Lua-адаптером (`gwe.configs.invalidate`). Для
+`appdata`-оверлея поведение прежнее: его читает слоистый VFS, а не `AssetRoot`.
 
 `LtxFile` — обвязка «прочитать → править → записать» для Lua-хендла: `LtxFile::read(&root,
 vpath)` / `from_bytes` / `from_editor`, `path()`, `editor()`/`editor_mut()`, `save(&target)`,
@@ -247,11 +300,11 @@ vpath)` / `from_bytes` / `from_editor`, `path()`, `editor()`/`editor_mut()`, `sa
 | `w_string(s, k, v, comment)` | `set_value` / `set_value_with_comment` |
 | `remove_line` | `remove_line` |
 | `truncate` | `truncate_all` (весь файл); `truncate_section` — очистка одной секции |
-| `save_as`, `save_as_direct` | `LtxFile::save`/`save_as`/`with_path`; `save_as_direct` = `to_bytes()` в свой target в обход оверлея |
+| `save_as`, `save_as_direct` | `LtxFile::save`/`save_as`/`with_path` + target (`AppDataTarget` / `GamedataConfigsTarget` / `LtxSaveTarget` с `LtxSaveMode`); `save_as_direct` = `to_bytes()` в конкретный target в обход другого |
 | `set_readonly` | `set_readonly`/`is_readonly` |
 | `set_override_names`, `save_at_end`, `fname` | не writer: флаги/путь хендла Lua-адаптера |
 | `system_ini()`/`game_ini()`/`create_ini_file` | кэш и синглтоны — `gwe-configs`/Lua-адаптер; `LtxEditor::from_document`/`empty` — для новых документов |
-| `getFS():update_path("$game_config$", …)` | отдаёт виртуальный путь `configs/...`, который принимает `AppDataTarget` (сам FS — `gwe-lua-api`) |
+| `getFS():update_path("$game_config$", …)` | алиас резолвится в виртуальный путь `configs/...` (или `gamedata/configs/...`); его принимают оба target'а — `AppDataTarget` и `GamedataConfigsTarget`, а куда реально писать, задаёт `LtxSaveMode` (сам FS — `gwe-lua-api`) |
 
 ### 7.6. Тесты и ограничения
 
@@ -263,8 +316,25 @@ vpath)` / `from_bytes` / `from_editor`, `path()`, `editor()`/`editor_mut()`, `sa
   (`faction_editor_config.ltx`, `axr_options.ltx`, `fonts.ltx`, CP1251 `misc/trade/trade_zat_vnz.ltx`,
   BOM `plugins/xr_sound.ltx`, `D:\Games\GlobalWarRust`: `system.ltx`, `fonts.ltx`; без данных — skip)
   и сплошной round-trip всех 3030 `.ltx` из `GlobalWar/gamedata/configs` (26 МБ, ~0.3 с в debug).
+* `crates/gwe-assets/tests/ltx_write_gamedata.rs` (9 тестов) + 2 unit в `ltx_write.rs` (маппинг
+  путей и режимы `LtxSaveTarget`): запись `GamedataConfigsTarget` только в temp-корень
+  `<root>/gamedata/configs` (GW-пути, `configs/...`, `gamedata/configs/...`, создание
+  подкаталогов, корень-`gamedata`), отклонение `..`/абсолютов/`C:`/алиасов/
+  `gamedata/plugins|scripts`/NUL/пустых/запрещённых Windows-символов без следов на диске,
+  атомарность и отсутствие `.tmp-*`, лимит 8 МиБ (ровно лимит — ок, +1 байт — `TooLarge`),
+  IO-ошибка (каталог на месте файла; readonly-файл под Windows) с сохранением прежнего
+  содержимого, CP1251/UTF-8 BOM/CRLF/LF, read→edit→save→read через `AssetRoot`/`LtxFile`
+  (кэша нет — правка видна сразу), выбор `LtxSaveMode::{AppData, GamedataConfigs, Both}` и
+  `LtxSaveTarget`, symlink-escape наружу из `configs` (best effort: без привилегии на symlink в
+  Windows — skip), копия реального GW-конфига (`axr_options.ltx` или
+  `D:\Games\GlobalWarRust\gamedata\configs\system.ltx`) в temp-корне: правка и обратное чтение,
+  реальное дерево не пишется (без данных — skip).
 * Ограничения: полная сериализация не сохраняет комментарии и «сплющивает» `[section]:base`
   (для существующих файлов — `LtxEditor`); `#include` в редакторе не резолвится (правки идут в
   файл, где строка записана, а не в включающий); многострочные значения при правке становятся
   однострочными; пустой ключ отклоняется; `save_at_end`-автосохранения нет; многопоточного
-  доступа к одному `LtxEditor` нет (как и у `LtxDocument`).
+  доступа к одному `LtxEditor` нет (как и у `LtxDocument`); `GamedataConfigsTarget` пишет только
+  под `<root>/gamedata/configs` (каталог создаётся при первой записи), `$alias$` не резолвит
+  (это делает FS-адаптер), `Both` не транзакционен, проверка ссылок — best effort; выбор
+  режима (`AppData`/`GamedataConfigs`/`Both`) и политика для скриптов (когда писать в
+  `gamedata/configs`, а когда в оверлей) — за Lua-адаптером `ini_file`/`getFS`.

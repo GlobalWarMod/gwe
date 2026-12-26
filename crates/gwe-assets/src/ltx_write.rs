@@ -8,29 +8,32 @@
 //! * [`LtxDocument::to_ltx`] — full serialisation of a parsed document
 //!   (`#include` directives first, then sections in document order);
 //! * [`LtxWriteTarget`] — where a save may go: [`MemorySink`] (tests,
-//!   `create_ini_file`) or [`AppDataTarget`] (the writable `appdata` overlay);
+//!   `create_ini_file`), [`AppDataTarget`] (the writable `appdata` overlay) or
+//!   [`GamedataConfigsTarget`] (the game's own `gamedata/configs` tree, as the
+//!   GW scripts write it — plan 50 §10 п.7);
+//! * [`LtxSaveMode`] / [`LtxSaveTarget`] — explicit choice between the
+//!   `appdata` overlay, `gamedata/configs` or both;
 //! * [`LtxFile`] — a document bound to a virtual path: read → edit
 //!   ([`crate::LtxEditor`]) → write.
 //!
-//! The game `gamedata` tree stays **read-only**: [`AppDataTarget`] refuses to
-//! write outside its overlay root and rejects `..`, drive prefixes, NUL and
-//! `$game_config$`-style aliases (the caller resolves the engine alias to a
-//! virtual `configs/...` path first). Existing files are edited line by line
-//! through [`crate::LtxEditor`]; a full rewrite through
+//! The game `gamedata` tree is **read-only by default**: [`AppDataTarget`]
+//! refuses to write outside its overlay root, and the only way into `gamedata`
+//! is the explicit [`GamedataConfigsTarget`], which accepts nothing outside
+//! `<root>/gamedata/configs`. Both targets reject `..`, absolute paths, drive
+//! prefixes, NUL and `$game_config$`-style aliases (the caller resolves the
+//! engine alias to a virtual `configs/...` path first). Existing files are
+//! edited line by line through [`crate::LtxEditor`]; a full rewrite through
 //! [`LtxDocument::to_ltx`] is meant for new or rebuilt documents.
-
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use thiserror::Error;
 
-use crate::layers::validate_scope_id;
 use crate::ltx::LtxDocument;
 use crate::ltx_edit::LtxEditor;
 use crate::vfs::{AssetError, AssetRoot};
+
+pub use crate::ltx_targets::{
+    AppDataTarget, GamedataConfigsTarget, LtxSaveMode, LtxSaveTarget, MemorySink,
+};
 
 /// Maximum size in bytes of an LTX document accepted by a write target (8 MiB).
 ///
@@ -288,10 +291,13 @@ pub enum LtxWriteError {
 
 /// Destination of an LTX write (`save` / `save_as`, plan 50 §4.4).
 ///
-/// The game `gamedata` root is read-only: an implementation must only accept
-/// paths inside its own writable area (the `appdata` overlay or memory).
+/// The game `gamedata` root is read-only except for the explicit
+/// [`GamedataConfigsTarget`]: an implementation must only accept paths inside
+/// its own writable area (the `appdata` overlay, `gamedata/configs` or
+/// memory).
 pub trait LtxWriteTarget {
-    /// Short label for diagnostics (`memory`, `appdata:<path>`).
+    /// Short label for diagnostics (`memory`, `appdata:<path>`,
+    /// `gamedata-configs:<path>`).
     fn label(&self) -> String;
 
     /// Write `bytes` to the virtual path `vpath`.
@@ -300,7 +306,7 @@ pub trait LtxWriteTarget {
 
 /// Normalise a write path: `/`-separated components, no `..`, no drive
 /// prefix, no absolute path, no NUL, at least one component (a file name).
-fn normalize_write_path(vpath: &str) -> Result<Vec<String>, LtxWriteError> {
+pub(crate) fn normalize_write_path(vpath: &str) -> Result<Vec<String>, LtxWriteError> {
     if vpath.starts_with('/') || vpath.starts_with('\\') {
         return Err(LtxWriteError::InvalidPath {
             path: vpath.to_owned(),
@@ -324,225 +330,6 @@ fn normalize_write_path(vpath: &str) -> Result<Vec<String>, LtxWriteError> {
         });
     }
     Ok(comps)
-}
-
-/// In-memory write target: keeps written files in a map keyed by the
-/// normalised virtual path (tests, `create_ini_file`, dry runs).
-#[derive(Debug, Default)]
-pub struct MemorySink {
-    files: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl MemorySink {
-    /// An empty sink.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Bytes written to `vpath`, if any.
-    pub fn get(&self, vpath: &str) -> Option<Vec<u8>> {
-        let key = AssetRoot::normalize(vpath).ok()?.join("/");
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
-    }
-
-    /// Text written to `vpath` (decoded like the reader, see
-    /// [`crate::decode_text`]).
-    pub fn get_text(&self, vpath: &str) -> Option<String> {
-        self.get(vpath).map(|b| crate::decode_text(&b))
-    }
-
-    /// Whether anything was written to `vpath`.
-    pub fn contains(&self, vpath: &str) -> bool {
-        let Ok(comps) = AssetRoot::normalize(vpath) else {
-            return false;
-        };
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&comps.join("/"))
-    }
-
-    /// Normalised paths of every written file, sorted.
-    pub fn paths(&self) -> Vec<String> {
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    /// Number of files written.
-    pub fn len(&self) -> usize {
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// Whether nothing was written yet.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl LtxWriteTarget for MemorySink {
-    fn label(&self) -> String {
-        "memory".to_string()
-    }
-
-    fn write(&self, vpath: &str, bytes: &[u8]) -> Result<(), LtxWriteError> {
-        let key = normalize_write_path(vpath)?.join("/");
-        if bytes.len() > MAX_LTX_WRITE_BYTES {
-            return Err(LtxWriteError::TooLarge {
-                size: bytes.len(),
-                limit: MAX_LTX_WRITE_BYTES,
-            });
-        }
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, bytes.to_vec());
-        Ok(())
-    }
-}
-
-/// Writable `appdata` overlay: the only on-disk target for LTX saves.
-///
-/// Virtual paths are mapped inside the overlay root:
-///
-/// | virtual path | physical path |
-/// |---|---|
-/// | `configs/x.ltx` | `<root>/configs/x.ltx` |
-/// | `$profile$/configs/x.ltx` | `<root>/configs/x.ltx` |
-/// | `$addon_data$/<id>/x.ltx` | `<root>/addons/<id>/x.ltx` |
-///
-/// `$addon$`/`$game_config$`/any other `$alias$` and anything starting with a
-/// `gamedata` component are rejected, as is a root that *is* a `gamedata`
-/// directory. Writes are atomic: the bytes go to a temporary file next to the
-/// destination and are renamed over it, so a failed save never truncates the
-/// previous file.
-#[derive(Debug, Clone)]
-pub struct AppDataTarget {
-    root: PathBuf,
-}
-
-impl AppDataTarget {
-    /// Open a writable overlay root (the directory is created on demand).
-    ///
-    /// A root whose last path component is `gamedata` is refused: the game
-    /// data tree is read-only.
-    pub fn new(root: impl Into<PathBuf>) -> Result<Self, LtxWriteError> {
-        let root = root.into();
-        let last = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        if last.eq_ignore_ascii_case("gamedata") {
-            return Err(LtxWriteError::InvalidPath {
-                path: root.display().to_string(),
-                reason: "the gamedata tree is read-only, use an appdata overlay root".to_owned(),
-            });
-        }
-        Ok(Self { root })
-    }
-
-    /// The overlay root on disk.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Physical path of `vpath` inside the overlay (no I/O, no directory
-    /// creation).
-    pub fn resolve(&self, vpath: &str) -> Result<PathBuf, LtxWriteError> {
-        let comps = normalize_write_path(vpath)?;
-        let first = comps[0].as_str();
-        let rel: Vec<String> = match first {
-            "$profile$" => comps[1..].to_vec(),
-            "$addon_data$" => {
-                let id = comps.get(1).ok_or_else(|| LtxWriteError::InvalidPath {
-                    path: vpath.to_owned(),
-                    reason: "$addon_data$ requires an addon id".to_owned(),
-                })?;
-                validate_scope_id(id, "addon data").map_err(|e| LtxWriteError::InvalidPath {
-                    path: vpath.to_owned(),
-                    reason: e.to_string(),
-                })?;
-                let mut out = vec!["addons".to_owned(), id.clone()];
-                out.extend_from_slice(&comps[2..]);
-                out
-            }
-            "$addon$" => {
-                return Err(LtxWriteError::InvalidPath {
-                    path: vpath.to_owned(),
-                    reason: "addon content is read-only".to_owned(),
-                })
-            }
-            other if other.starts_with('$') => {
-                return Err(LtxWriteError::InvalidPath {
-                    path: vpath.to_owned(),
-                    reason: format!("alias '{other}' is not writable (resolve it to a virtual path)"),
-                })
-            }
-            other if other.eq_ignore_ascii_case("gamedata") => {
-                return Err(LtxWriteError::InvalidPath {
-                    path: vpath.to_owned(),
-                    reason: "the gamedata tree is read-only".to_owned(),
-                })
-            }
-            _ => comps.clone(),
-        };
-        if rel.is_empty() || rel.iter().all(|c| c.is_empty()) {
-            return Err(LtxWriteError::InvalidPath {
-                path: vpath.to_owned(),
-                reason: "a file name is required".to_owned(),
-            });
-        }
-        let mut path = self.root.clone();
-        for c in rel {
-            path.push(c);
-        }
-        Ok(path)
-    }
-
-    /// Write `bytes` atomically to the physical path of `vpath`.
-    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LtxWriteError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let io_err = |e: std::io::Error| LtxWriteError::Io {
-            path: path.display().to_string(),
-            source: e,
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io_err)?;
-        }
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), seq));
-        let tmp = path.with_file_name(tmp_name);
-        if let Err(e) = fs::write(&tmp, bytes) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(e));
-        }
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(e));
-        }
-        Ok(())
-    }
-}
-
-impl LtxWriteTarget for AppDataTarget {
-    fn label(&self) -> String {
-        format!("appdata:{}", self.root.display())
-    }
-
-    fn write(&self, vpath: &str, bytes: &[u8]) -> Result<(), LtxWriteError> {
-        if bytes.len() > MAX_LTX_WRITE_BYTES {
-            return Err(LtxWriteError::TooLarge {
-                size: bytes.len(),
-                limit: MAX_LTX_WRITE_BYTES,
-            });
-        }
-        let path = self.resolve(vpath)?;
-        Self::write_atomic(&path, bytes)
-    }
 }
 
 /// An LTX file bound to a virtual path: read → edit → write.
@@ -633,6 +420,7 @@ impl LtxFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn cp1251_table_round_trips_latin1_and_maps_cyrillic() {
@@ -731,4 +519,120 @@ mod tests {
         }
         assert!(matches!(AppDataTarget::new("root/GAMEDATA"), Err(LtxWriteError::InvalidPath { .. })));
     }
+
+    #[test]
+    fn gamedata_configs_target_maps_and_rejects_paths() {
+        let target = GamedataConfigsTarget::new("game-root").unwrap();
+        let configs = PathBuf::from("game-root").join("gamedata").join("configs");
+        assert_eq!(target.root(), Path::new("game-root"));
+        assert_eq!(target.configs_dir(), configs.as_path());
+        assert_eq!(
+            target.resolve("system.ltx").unwrap(),
+            configs.join("system.ltx")
+        );
+        assert_eq!(
+            target.resolve("misc/trade/trade_zat_vnz.ltx").unwrap(),
+            configs.join("misc/trade/trade_zat_vnz.ltx")
+        );
+        assert_eq!(
+            target.resolve("configs/fonts.ltx").unwrap(),
+            configs.join("fonts.ltx")
+        );
+        assert_eq!(
+            target.resolve("gamedata/configs/fonts.ltx").unwrap(),
+            configs.join("fonts.ltx")
+        );
+        assert_eq!(
+            target.resolve("GAMEDATA\\Configs\\plugins\\xr_sound.ltx").unwrap(),
+            configs.join("plugins/xr_sound.ltx")
+        );
+        assert_eq!(
+            target.label(),
+            format!("gamedata-configs:{}", configs.display())
+        );
+        for bad in [
+            "",
+            "/",
+            "/etc/x.ltx",
+            "\\abs.ltx",
+            "C:/x.ltx",
+            "C:\\x.ltx",
+            "../x.ltx",
+            "configs/../../x.ltx",
+            "gamedata/../x.ltx",
+            "gamedata/plugins/x.ltx",
+            "gamedata/scripts/x.ltx",
+            "gamedata/x.ltx",
+            "gamedata",
+            "gamedata/configs",
+            "gamedata/configs/",
+            "configs",
+            "configs/",
+            "$game_config$/x.ltx",
+            "$game_data$/x.ltx",
+            "$addon$/my_addon/x.ltx",
+            "$addon_data$/my_addon/x.ltx",
+            "$profile$/x.ltx",
+            "a\0b.ltx",
+            "configs/a:b.ltx",
+            "configs/a*b.ltx",
+            "configs/CON.ltx",
+            "configs/trailing.",
+        ] {
+            assert!(
+                matches!(target.resolve(bad), Err(LtxWriteError::InvalidPath { .. })),
+                "{bad} must be rejected"
+            );
+        }
+        // The gamedata directory itself is accepted as the root.
+        let inside = GamedataConfigsTarget::new("game-root/gamedata").unwrap();
+        assert_eq!(inside.configs_dir(), configs.as_path());
+        assert_eq!(
+            inside.resolve("system.ltx").unwrap(),
+            configs.join("system.ltx")
+        );
+        assert!(matches!(
+            GamedataConfigsTarget::new("game-root/gamedata/configs"),
+            Err(LtxWriteError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            GamedataConfigsTarget::new(""),
+            Err(LtxWriteError::InvalidPath { .. })
+        ));
+    }
+
+    #[test]
+    fn save_target_mode_routes_and_rejects_non_configs_for_both() {
+        let mut target =
+            LtxSaveTarget::new("overlay-root", "game-root", LtxSaveMode::AppData).unwrap();
+        let configs = PathBuf::from("game-root").join("gamedata").join("configs");
+        assert_eq!(target.mode(), LtxSaveMode::AppData);
+        assert_eq!(target.label(), "appdata:overlay-root");
+        target.set_mode(LtxSaveMode::GamedataConfigs);
+        assert_eq!(target.label(), format!("gamedata-configs:{}", configs.display()));
+        target.set_mode(LtxSaveMode::Both);
+        assert_eq!(
+            target.label(),
+            format!(
+                "both(gamedata-configs:{}, appdata:overlay-root)",
+                configs.display()
+            )
+        );
+        // Both needs a `configs/...` path: both targets map it the same way.
+        for bad in [
+            "system.ltx",
+            "gamedata/configs/x.ltx",
+            "$profile$/x.ltx",
+            "../x.ltx",
+        ] {
+            assert!(
+                matches!(target.write(bad, b"[s]\n"), Err(LtxWriteError::InvalidPath { .. })),
+                "{bad} must be rejected in Both mode"
+            );
+        }
+        assert_eq!(LtxSaveMode::AppData.as_str(), "appdata");
+        assert_eq!(LtxSaveMode::GamedataConfigs.as_str(), "gamedata-configs");
+        assert_eq!(LtxSaveMode::Both.as_str(), "both");
+    }
+
 }

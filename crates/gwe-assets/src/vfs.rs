@@ -17,24 +17,36 @@ use thiserror::Error;
 /// Errors returned by the asset layer.
 #[derive(Debug, Error)]
 pub enum AssetError {
+    /// The asset root does not exist or is not a directory.
     #[error("asset root '{0}' does not exist or is not a directory")]
     RootNotFound(String),
 
+    /// A virtual path was rejected (`..`, drive prefix, NUL, ...).
     #[error("virtual path '{0}' is invalid: {1}")]
     InvalidPath(String, &'static str),
 
+    /// No file or directory exists at the virtual path.
     #[error("asset not found: '{0}'")]
     NotFound(String),
 
+    /// A filesystem error with the physical path.
     #[error("i/o error on '{path}': {source}")]
     Io {
+        /// Physical path.
         path: String,
+        /// Underlying error.
         #[source]
         source: std::io::Error,
     },
 
+    /// The file was found but is not valid LTX.
     #[error("ltx error in '{path}': {message}")]
-    Ltx { path: String, message: String },
+    Ltx {
+        /// Virtual or physical path.
+        path: String,
+        /// Parser message.
+        message: String,
+    },
 }
 
 /// Decode raw text bytes into a `String`.
