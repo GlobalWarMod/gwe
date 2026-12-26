@@ -26,7 +26,8 @@ use std::time::Instant;
 
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::details::{
-    decompress_slot, DecompressOptions, DetailInstance, DetailsFile, DetailsHeader,
+    decompress_slot, DecompressOptions, DetailInstance, DetailModel, DetailsFile, DetailsHeader,
+    DetailsLimits,
 };
 use gwe_render::{
     DetailDraw, DetailInstanceGpu, DetailMesh, DetailModelRange, Renderer,
@@ -161,6 +162,66 @@ pub fn detail_visible_scale(
     Some(scale)
 }
 
+/// Merges the parsed detail models into the combined GPU mesh payload
+/// ([`DetailMesh`]): vertices are appended in model order and each model's
+/// index list stays local to its own `base_vertex` range (indices of the
+/// other models are never rebased).
+///
+/// T2: every model is validated with [`DetailModel::validate_geometry`]
+/// **before** its geometry is appended — an index `>= vertices.len()` (for
+/// example exactly `nv`, or across a neighbour's first vertex) would
+/// otherwise address the next model's vertices after the merge. The parser
+/// already skips such models together with their slot sub-details; this is
+/// the final gate for a directly constructed [`DetailsFile`], and reports
+/// the offending model index strictly.
+pub(crate) fn build_detail_mesh(models: &[DetailModel]) -> Result<DetailMesh, String> {
+    let mut vertex_total: usize = 0;
+    let mut index_total: usize = 0;
+    for (i, m) in models.iter().enumerate() {
+        m.validate_geometry()
+            .map_err(|e| format!("detail model {i}: {e}"))?;
+        vertex_total = vertex_total
+            .checked_add(m.vertices.len())
+            .ok_or_else(|| format!("detail model {i}: vertex total overflows"))?;
+        index_total = index_total
+            .checked_add(m.indices.len())
+            .ok_or_else(|| format!("detail model {i}: index total overflows"))?;
+        if vertex_total > i32::MAX as usize || index_total > u32::MAX as usize {
+            return Err(format!(
+                "detail model {i}: combined mesh too large ({vertex_total} vertices, {index_total} indices)"
+            ));
+        }
+    }
+    let vertex_floats = vertex_total
+        .checked_mul(5)
+        .ok_or_else(|| format!("detail mesh vertex data ({vertex_total} vertices) overflows"))?;
+    let mut mesh = DetailMesh::default();
+    mesh.vertices
+        .try_reserve_exact(vertex_floats)
+        .map_err(|e| format!("details mesh vertices ({vertex_floats} floats): {e}"))?;
+    mesh.indices
+        .try_reserve_exact(index_total)
+        .map_err(|e| format!("details mesh indices ({index_total}): {e}"))?;
+    mesh.models
+        .try_reserve_exact(models.len())
+        .map_err(|e| format!("details mesh models ({}): {e}", models.len()))?;
+    for m in models {
+        let base_vertex = mesh.vertex_count() as i32;
+        for v in &m.vertices {
+            mesh.vertices
+                .extend_from_slice(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]);
+        }
+        let index_start = mesh.indices.len() as u32;
+        mesh.indices.extend(m.indices.iter().map(|&i| i as u32));
+        mesh.models.push(DetailModelRange {
+            index_start,
+            index_count: m.indices.len() as u32,
+            base_vertex,
+        });
+    }
+    Ok(mesh)
+}
+
 /// Per-view numbers of the last [`DetailsGather::gather`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewGatherStats {
@@ -205,40 +266,128 @@ impl DetailsGather {
     /// field: detail bases rooted under the water surface are skipped in
     /// [`Self::gather`] (pass `WaterField::default()` to disable). Returns
     /// the gather state and the total instance count.
+    ///
+    /// The grid, model table and decompressed instance count are checked
+    /// against [`DetailsLimits::DEFAULT`] **before** any allocation or
+    /// decompression loop (T1); an exceeded limit is an error naming the
+    /// limit. A grid with a zero side (`size_x == 0` or `size_z == 0`,
+    /// including the parser-normalised `0 × 0`) is an empty grid: zero cells,
+    /// zero instances, no allocation. Before T1 each axis was raised to ≥ 1
+    /// separately (`cell_count_*.max(1)`), so `(0, u32::MAX)` requested
+    /// `1 × 1 073 741 824` cell headers (~24 GiB on x64).
     pub fn from_file(
         file: &DetailsFile,
         opts: DecompressOptions,
         radius: f32,
         scale: f32,
         water: WaterField,
-    ) -> (Self, usize) {
+    ) -> Result<(Self, usize), String> {
+        Self::from_file_with_limits(file, opts, radius, scale, water, &DetailsLimits::DEFAULT)
+    }
+
+    /// [`Self::from_file`] with an explicit limit set (small artificial
+    /// budgets in tests / callers with a known art budget).
+    pub fn from_file_with_limits(
+        file: &DetailsFile,
+        opts: DecompressOptions,
+        radius: f32,
+        scale: f32,
+        water: WaterField,
+        limits: &DetailsLimits,
+    ) -> Result<(Self, usize), String> {
         let header = file.header;
-        let cells_x = header.cell_count_x().max(1);
-        let cells_z = header.cell_count_z().max(1);
-        let mut cells: Vec<Vec<DetailInstance>> = vec![Vec::new(); (cells_x * cells_z) as usize];
+        // T1: a zero side is an empty grid — no cells, no loop over the
+        // declared extent (the other side may be u32::MAX on a damaged file).
+        let empty_grid = header.has_empty_axis();
+        let cells_x = header.cell_count_x();
+        let cells_z = header.cell_count_z();
+        let cell_count: usize = if empty_grid || cells_x == 0 || cells_z == 0 {
+            0
+        } else {
+            let cells = (cells_x as u64)
+                .checked_mul(cells_z as u64)
+                .ok_or_else(|| {
+                    format!(
+                        "details grid {} x {} cell count overflows",
+                        header.size_x, header.size_z
+                    )
+                })?;
+            if cells > limits.max_cells {
+                return Err(format!(
+                    "details grid {} x {} = {cells} cells exceeds the limit of {} (DetailsLimits::max_cells)",
+                    header.size_x, header.size_z, limits.max_cells
+                ));
+            }
+            let slots = header.slot_count_u64();
+            if slots > limits.max_grid_slots {
+                return Err(format!(
+                    "details grid {} x {} = {slots} slots exceeds the limit of {} (DetailsLimits::max_grid_slots)",
+                    header.size_x, header.size_z, limits.max_grid_slots
+                ));
+            }
+            usize::try_from(cells)
+                .map_err(|_| format!("details cell count {cells} does not fit in usize"))?
+        };
+        if file.models.len() as u64 > limits.max_models as u64 {
+            return Err(format!(
+                "details model table holds {} models, limit is {} (DetailsLimits::max_models)",
+                file.models.len(),
+                limits.max_models
+            ));
+        }
+        let mut cells: Vec<Vec<DetailInstance>> = Vec::new();
+        cells
+            .try_reserve_exact(cell_count)
+            .map_err(|e| format!("details cells ({cell_count}): {e}"))?;
+        cells.resize_with(cell_count, Vec::new);
         let mut total = 0usize;
-        for sz in 0..header.size_z {
-            for sx in 0..header.size_x {
-                let Some(slot) = file.slot_at(sx, sz) else {
-                    continue;
-                };
+        if !empty_grid && !file.slots.is_empty() {
+            // `file.slots` is in row-major grid order (`sz * size_x + sx`);
+            // iterating it (instead of the declared `size_x × size_z` extent)
+            // also keeps a short slot array from looping over the grid.
+            for (idx, slot) in file.slots.iter().enumerate() {
                 if slot.is_empty() {
                     continue;
                 }
+                let Some((sx, sz)) = header.slot_x_z(idx) else {
+                    continue;
+                };
                 let (cx, cz) = header.cell_of_slot(sx, sz);
-                let cell = &mut cells[(cz * cells_x + cx) as usize];
+                let cell_idx = (cz as usize) * (cells_x as usize) + cx as usize;
+                let Some(cell) = cells.get_mut(cell_idx) else {
+                    continue;
+                };
                 let before = cell.len();
                 decompress_slot(&header, sx, sz, slot, &file.models, opts, cell);
-                total += cell.len() - before;
+                let added = cell.len() - before;
+                total = total
+                    .checked_add(added)
+                    .ok_or_else(|| "details instance count overflows".to_string())?;
+                if total as u64 > limits.max_instances {
+                    return Err(format!(
+                        "decompressed detail instances exceed the limit of {} (DetailsLimits::max_instances) at slot ({sx}, {sz})",
+                        limits.max_instances
+                    ));
+                }
             }
         }
         let model_radius: Vec<f32> = file
             .models
             .iter()
-            .map(|m| if m.radius.is_finite() && m.radius > 0.0 { m.radius } else { 0.05 })
+            .map(|m| {
+                if m.radius.is_finite() && m.radius > 0.0 {
+                    m.radius
+                } else {
+                    0.05
+                }
+            })
             .collect();
-        let buckets = vec![Vec::new(); model_radius.len()];
-        (
+        let mut buckets: Vec<Vec<DetailInstanceGpu>> = Vec::new();
+        buckets
+            .try_reserve_exact(model_radius.len())
+            .map_err(|e| format!("details buckets ({}): {e}", model_radius.len()))?;
+        buckets.resize_with(model_radius.len(), Vec::new);
+        Ok((
             Self {
                 water,
                 header,
@@ -251,7 +400,7 @@ impl DetailsGather {
                 draws: Vec::new(),
             },
             total,
-        )
+        ))
     }
 
     /// Number of decompressed instances over all cells.
@@ -280,7 +429,15 @@ impl DetailsGather {
         let header = &self.header;
         let cells_x = header.cell_count_x();
         let cells_z = header.cell_count_z();
-        if cells_x == 0 || cells_z == 0 || self.buckets.is_empty() {
+        // Empty grid / empty model table: nothing to gather. The i32 cast
+        // below needs both counts to fit (T1: `from_file` limits already cap
+        // them; this also covers a directly constructed header).
+        if cells_x == 0
+            || cells_z == 0
+            || cells_x > i32::MAX as u32
+            || cells_z > i32::MAX as u32
+            || self.buckets.is_empty()
+        {
             return stats;
         }
         let fade = self.radius;
@@ -314,7 +471,12 @@ impl DetailsGather {
                 if dxc * dxc + dzc * dzc > fade2 {
                     continue;
                 }
-                let cell_idx = (cz as u32 * cells_x + cx as u32) as usize;
+                let Some(cell_idx) = (cz as usize)
+                    .checked_mul(cells_x as usize)
+                    .and_then(|base| base.checked_add(cx as usize))
+                else {
+                    continue;
+                };
                 let Some(cell) = self.cells.get(cell_idx) else {
                     continue;
                 };
@@ -462,23 +624,33 @@ impl DetailsSystem {
         }
         drop(bytes);
         let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
-
-        // --- static model geometry -------------------------------------------
-        let mut mesh = DetailMesh::default();
-        for m in &file.models {
-            let base_vertex = mesh.vertex_count() as i32;
-            for v in &m.vertices {
-                mesh.vertices
-                    .extend_from_slice(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]);
-            }
-            let index_start = mesh.indices.len() as u32;
-            mesh.indices.extend(m.indices.iter().map(|&i| i as u32));
-            mesh.models.push(DetailModelRange {
-                index_start,
-                index_count: m.indices.len() as u32,
-                base_vertex,
-            });
+        if file.models.is_empty() {
+            // Every model was missing or skipped as corrupt (T2): nothing can
+            // be uploaded, disable details instead of failing the level load.
+            let line = format!(
+                "details: {details_virtual} has no usable detail models — detail objects disabled"
+            );
+            println!("{line}");
+            log::warn!("{line}");
+            return Ok(None);
         }
+
+        // --- static model geometry (validated before the merge, T2) ----------
+        let mesh = build_detail_mesh(&file.models).map_err(|e| format!("details mesh: {e}"))?;
+
+        // --- instance decompression into per-cell buckets (before GPU) --------
+        // T1: grid / model / instance limits are checked before any GPU upload;
+        // a zero-side grid decompresses to zero cells without looping over the
+        // declared extent.
+        let t_decomp = Instant::now();
+        let d_opts = DecompressOptions::new(opts.density, opts.height);
+        let (gather, instance_total) =
+            DetailsGather::from_file(&file, d_opts, opts.radius, opts.scale, water.clone())
+                .map_err(|e| format!("details decompress: {e}"))?;
+        let decompress_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
+        let model_count = file.models.len();
+        let slot_count = file.slots.len();
+        drop(file);
 
         // --- atlas (`levels/<level>/build_details.dds`) ----------------------
         let t_atlas = Instant::now();
@@ -502,21 +674,6 @@ impl DetailsSystem {
             .set_details(&mesh, &atlas)
             .map_err(|e| format!("details upload: {e}"))?;
         let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
-
-        // --- instance decompression into per-cell buckets ---------------------
-        let t_decomp = Instant::now();
-        let d_opts = DecompressOptions::new(opts.density, opts.height);
-        let (gather, instance_total) = DetailsGather::from_file(
-            &file,
-            d_opts,
-            opts.radius,
-            opts.scale,
-            water.clone(),
-        );
-        let decompress_ms = t_decomp.elapsed().as_secs_f64() * 1000.0;
-        let model_count = file.models.len();
-        let slot_count = file.slots.len();
-        drop(file);
 
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let line = format!(
@@ -691,7 +848,8 @@ impl DetailsSystem {
 mod tests {
     use super::*;
     use gwe_assets_xray::details::{
-        DetailModel, DetailSlot, DETAIL_SLOT_ID_EMPTY, DO_NO_WAVING, SHADER_BLEND, TEXTURE_ATLAS,
+        DetailModel, DetailSlot, DetailVertex, DETAIL_SLOT_ID_EMPTY, DO_NO_WAVING, SHADER_BLEND,
+        TEXTURE_ATLAS,
     };
     /// Empty trample field (no footprints: every gather bend stays `[0, 0]`).
     fn empty_field() -> TrampleField {
@@ -823,7 +981,8 @@ mod tests {
         let opts = DecompressOptions::new(0.6, 1.0);
         // Density 0.6 → d_size 4 → (4+1)² = 25 points in the one used slot.
         let (mut gather, total) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                .expect("details gather");
         assert_eq!(total, 25);
         assert_eq!(gather.instance_total(), 25);
         assert_eq!(gather.header.cell_count_x(), 1);
@@ -888,7 +1047,8 @@ mod tests {
         slot.palette[1] = 0xFFFF;
         two.slots[0] = slot;
         let (mut g2, total2) =
-            DetailsGather::from_file(&two, opts, 30.0, 2.0, WaterField::default());
+            DetailsGather::from_file(&two, opts, 30.0, 2.0, WaterField::default())
+                .expect("details gather");
         assert_eq!(total2, 25, "one detail per sample point (selected sub-id)");
         let st3 = g2.gather([1.0, 0.5, 1.0], 1920, 1080, &empty_field());
         assert_eq!(st3.draws, 2, "one draw per model");
@@ -914,7 +1074,8 @@ mod tests {
         let file = synthetic_file();
         let opts = DecompressOptions::new(0.6, 1.0);
         let (mut gather, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                .expect("details gather");
         let empty = TrampleField::default();
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &empty);
         assert_eq!(gather.instances.len(), 25);
@@ -1058,7 +1219,8 @@ mod tests {
         let no_trample = TrampleField::default();
         // Empty water field: every decompressed instance is kept.
         let (mut gather, _) =
-            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default());
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                .expect("details gather");
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(gather.instances.len(), 25, "no water: all instances kept");
         let plain: Vec<[f32; 3]> = gather.instances.iter().map(|i| i.pos).collect();
@@ -1073,7 +1235,8 @@ mod tests {
             .count();
         assert!(dropped > 0, "some instances are under the pond");
         assert!(dropped < plain.len(), "some instances stay on land");
-        let (mut wg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, water.clone());
+        let (mut wg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, water.clone())
+            .expect("details gather");
         let st = wg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(wg.instances.len(), plain.len() - dropped);
         assert_eq!(st.instances as usize, wg.instances.len());
@@ -1097,14 +1260,334 @@ mod tests {
         // Water below the grass base (surface -1 m, base 0 m): nothing is
         // below it, all 25 instances stay.
         let below = synthetic_water(-1.0, -1.0, 4.0, -1.0, 4.0);
-        let (mut bg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, below);
+        let (mut bg, _) =
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, below).expect("details gather");
         bg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(bg.instances.len(), 25, "base above the surface is kept");
 
         // Water elsewhere (no detail instance above its XZ): nothing culled.
         let elsewhere = synthetic_water(1.0, 20.0, 24.0, 20.0, 24.0);
-        let (mut eg, _) = DetailsGather::from_file(&file, opts, 30.0, 1.0, elsewhere);
+        let (mut eg, _) =
+            DetailsGather::from_file(&file, opts, 30.0, 1.0, elsewhere).expect("details gather");
         eg.gather([1.0, 0.5, 1.0], 1920, 1080, &no_trample);
         assert_eq!(eg.instances.len(), 25, "dry area keeps every instance");
+    }
+
+    // -- T1: zero-axis / oversized grids in the loader ------------------------
+
+    #[test]
+    fn gather_zero_axis_grids_are_empty_without_allocating() {
+        let opts = DecompressOptions::new(0.6, 1.0);
+        for (sx, sz) in [(0u32, u32::MAX), (u32::MAX, 0u32), (0, 0)] {
+            // Header built directly (bypassing the parser normalisation): the
+            // loader must still treat any zero side as an empty grid. Before
+            // T1 `(0, u32::MAX)` was raised per axis to 1 × 1 073 741 824
+            // cells (~24 GiB of `Vec` headers on x64); now: 0 cells, 0 bytes.
+            let mut file = synthetic_file();
+            file.header.size_x = sx;
+            file.header.size_z = sz;
+            let (mut gather, total) =
+                DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                    .unwrap_or_else(|e| panic!("{sx}x{sz}: {e}"));
+            assert_eq!(total, 0, "{sx}x{sz}");
+            assert_eq!(gather.cells.len(), 0, "{sx}x{sz}");
+            assert_eq!(gather.cells.capacity(), 0, "{sx}x{sz}");
+            assert_eq!(gather.instance_total(), 0, "{sx}x{sz}");
+            let st = gather.gather([0.0, 0.0, 0.0], 1920, 1080, &empty_field());
+            assert_eq!((st.instances, st.draws, st.cells), (0, 0, 0), "{sx}x{sz}");
+
+            // Even with slot records present, a zero side means no cells and
+            // no loop over the declared (unbounded) extent.
+            let mut file = synthetic_file();
+            file.header.size_x = sx;
+            file.header.size_z = sz;
+            let (gather, total) =
+                DetailsGather::from_file(&file, opts, 30.0, 1.0, WaterField::default())
+                    .expect("zero-side grid with slots present");
+            assert_eq!(total, 0, "{sx}x{sz} slots ignored");
+            assert_eq!(gather.cells.len(), 0, "{sx}x{sz}");
+        }
+
+        // A rectangular grid keeps its 2 × 1 cells (ceil(7/4) × ceil(3/4)).
+        let mut rect = synthetic_file();
+        rect.header.size_x = 7;
+        rect.header.size_z = 3;
+        rect.slots = vec![DetailSlot::default(); 21];
+        let (gather, total) =
+            DetailsGather::from_file(&rect, opts, 30.0, 1.0, WaterField::default())
+                .expect("rectangular grid");
+        assert_eq!(total, 0, "all-default (empty) slots");
+        assert_eq!(gather.cells.len(), 2);
+        assert_eq!(gather.cells.len(), gather.header.cell_count_x() as usize);
+    }
+
+    #[test]
+    fn gather_refuses_over_limit_grids_and_instances_before_allocating() {
+        let opts = DecompressOptions::new(0.6, 1.0);
+
+        // 4097 × 4097: 1 050 625 cells > 1 048 576 and 16 785 409 slots >
+        // 4 194 304 — refused before any allocation, no huge request is made.
+        let mut huge = synthetic_file();
+        huge.header.size_x = 4097;
+        huge.header.size_z = 4097;
+        huge.slots.clear();
+        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, WaterField::default())
+            .err()
+            .expect("oversized grid refused");
+        assert!(err.contains("max_cells"), "{err}");
+
+        // 4096 × 4096: cells fit exactly (1 048 576) but slots do not
+        // (16 777 216 > 4 194 304).
+        huge.header.size_x = 4096;
+        huge.header.size_z = 4096;
+        let err = DetailsGather::from_file(&huge, opts, 30.0, 1.0, WaterField::default())
+            .err()
+            .expect("oversized slot grid refused");
+        assert!(err.contains("max_grid_slots"), "{err}");
+
+        // Small artificial budgets refuse the synthetic 2 × 2 grid/file before
+        // any allocation or decompression loop.
+        let file = synthetic_file();
+        let limits = DetailsLimits {
+            max_cells: 0,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsGather::from_file_with_limits(
+            &file,
+            opts,
+            30.0,
+            1.0,
+            WaterField::default(),
+            &limits,
+        )
+        .err()
+        .expect("cell budget refused");
+        assert!(err.contains("max_cells"), "{err}");
+
+        let limits = DetailsLimits {
+            max_grid_slots: 3,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsGather::from_file_with_limits(
+            &file,
+            opts,
+            30.0,
+            1.0,
+            WaterField::default(),
+            &limits,
+        )
+        .err()
+        .expect("slot budget refused");
+        assert!(err.contains("max_grid_slots"), "{err}");
+
+        let limits = DetailsLimits {
+            max_models: 0,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsGather::from_file_with_limits(
+            &file,
+            opts,
+            30.0,
+            1.0,
+            WaterField::default(),
+            &limits,
+        )
+        .err()
+        .expect("model budget refused");
+        assert!(err.contains("max_models"), "{err}");
+
+        // Decompression result budget: the first used slot yields 25 points
+        // against a budget of 10 -> explicit refusal, no partial result.
+        let limits = DetailsLimits {
+            max_instances: 10,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsGather::from_file_with_limits(
+            &file,
+            opts,
+            30.0,
+            1.0,
+            WaterField::default(),
+            &limits,
+        )
+        .err()
+        .expect("instance budget refused");
+        assert!(err.contains("max_instances"), "{err}");
+        // Exactly at the budget (25) is accepted.
+        let limits = DetailsLimits {
+            max_instances: 25,
+            ..DetailsLimits::DEFAULT
+        };
+        let (gather, total) = DetailsGather::from_file_with_limits(
+            &file,
+            opts,
+            30.0,
+            1.0,
+            WaterField::default(),
+            &limits,
+        )
+        .expect("exact instance budget accepted");
+        assert_eq!(total, 25);
+        assert_eq!(gather.instance_total(), 25);
+    }
+
+    // -- T2: geometry validated before the merge -----------------------------
+
+    fn tri_model_at(x: f32, indices: Vec<u16>) -> DetailModel {
+        DetailModel {
+            shader: SHADER_BLEND.to_string(),
+            texture: TEXTURE_ATLAS.to_string(),
+            flags: 0,
+            min_scale: 0.5,
+            max_scale: 2.0,
+            vertices: vec![
+                DetailVertex {
+                    pos: [x, 0.0, 0.0],
+                    uv: [0.0, 1.0],
+                },
+                DetailVertex {
+                    pos: [x + 1.0, 0.0, 0.0],
+                    uv: [1.0, 1.0],
+                },
+                DetailVertex {
+                    pos: [x, 1.0, 0.0],
+                    uv: [0.0, 0.0],
+                },
+            ],
+            indices,
+            bb_min: [x, 0.0, 0.0],
+            bb_max: [x + 1.0, 1.0, 0.0],
+            radius: 0.5,
+        }
+    }
+
+    fn quad_model_at(x: f32) -> DetailModel {
+        DetailModel {
+            shader: SHADER_BLEND.to_string(),
+            texture: TEXTURE_ATLAS.to_string(),
+            flags: 0,
+            min_scale: 0.25,
+            max_scale: 2.0,
+            vertices: vec![
+                DetailVertex {
+                    pos: [x - 0.5, 0.0, -0.5],
+                    uv: [0.0, 1.0],
+                },
+                DetailVertex {
+                    pos: [x + 0.5, 0.0, -0.5],
+                    uv: [1.0, 1.0],
+                },
+                DetailVertex {
+                    pos: [x + 0.5, 1.0, 0.5],
+                    uv: [1.0, 0.0],
+                },
+                DetailVertex {
+                    pos: [x - 0.5, 1.0, 0.5],
+                    uv: [0.0, 0.0],
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            bb_min: [x - 0.5, 0.0, -0.5],
+            bb_max: [x + 0.5, 1.0, 0.5],
+            radius: 0.75,
+        }
+    }
+
+    #[test]
+    fn build_detail_mesh_rejects_indices_past_the_model_vertex_count() {
+        // Model 0: 3 vertices at x = 0..1, index 3 == nv (would address model
+        // 1's first vertex at x = 300 after the merge). Model 1: quad 300 m
+        // away with valid geometry, so any cross-model bleed would be obvious.
+        let bad = tri_model_at(0.0, vec![0, 1, 3]);
+        let good = quad_model_at(300.0);
+        let err = build_detail_mesh(&[bad.clone(), good.clone()])
+            .err()
+            .expect("cross-model index must be refused");
+        assert!(err.contains("detail model 0"), "{err}");
+        assert!(err.contains("referencing missing vertices"), "{err}");
+        assert!(err.contains("index 3 >= 3 vertices"), "{err}");
+        // The rejection happens before the merge: no partial mesh leaks out.
+        // Other corrupt variants are caught by the same per-model gate.
+        for (label, model, fragment) in [
+            (
+                "index 0xFFFF",
+                tri_model_at(0.0, vec![0, 1, 0xFFFF]),
+                "referencing missing vertices",
+            ),
+            (
+                "not a multiple of 3",
+                tri_model_at(0.0, vec![0, 1, 2, 0]),
+                "not a multiple of 3",
+            ),
+            ("no triangles", tri_model_at(0.0, vec![]), "no triangles"),
+        ] {
+            let err = build_detail_mesh(std::slice::from_ref(&model))
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected refusal"));
+            assert!(err.contains("detail model 0"), "{label}: {err}");
+            assert!(err.contains(fragment), "{label}: {err}");
+        }
+        // Non-finite vertex and non-finite scale.
+        let mut nan_vertex = tri_model_at(0.0, vec![0, 1, 2]);
+        nan_vertex.vertices[1].pos[0] = f32::NAN;
+        let err = build_detail_mesh(&[nan_vertex]).err().expect("NaN vertex");
+        assert!(err.contains("non-finite vertex 1"), "{err}");
+        let mut nan_scale = tri_model_at(0.0, vec![0, 1, 2]);
+        nan_scale.max_scale = f32::INFINITY;
+        let err = build_detail_mesh(&[nan_scale]).err().expect("inf scale");
+        assert!(err.contains("non-finite scale"), "{err}");
+
+        // The same models with a valid local index list merge cleanly: model 1
+        // starts at base vertex 3, its indices stay local (not rebased), and
+        // the vertex positions stay hundreds of metres apart.
+        let fixed = tri_model_at(0.0, vec![0, 1, 2]);
+        let mesh = build_detail_mesh(&[fixed.clone(), good.clone()]).expect("valid mesh");
+        assert_eq!(mesh.vertex_count(), 3 + 4);
+        assert_eq!(mesh.vertices.len(), 7 * 5);
+        assert_eq!(mesh.models.len(), 2);
+        assert_eq!(
+            (
+                mesh.models[0].base_vertex,
+                mesh.models[0].index_start,
+                mesh.models[0].index_count
+            ),
+            (0, 0, 3)
+        );
+        assert_eq!(
+            (
+                mesh.models[1].base_vertex,
+                mesh.models[1].index_start,
+                mesh.models[1].index_count
+            ),
+            (3, 3, 6)
+        );
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 1, 2, 0, 2, 3]);
+        for (mi, m) in mesh.models.iter().enumerate() {
+            let base = m.base_vertex as usize;
+            let start = m.index_start as usize;
+            let end = start + m.index_count as usize;
+            let local_nv = if mi == 0 { 3 } else { 4 };
+            for &idx in &mesh.indices[start..end] {
+                assert!(
+                    (idx as usize) < local_nv,
+                    "model {mi} index {idx} stays inside its own {local_nv} vertices"
+                );
+                assert!(base + (idx as usize) < mesh.vertex_count());
+            }
+        }
+        // Vertex 3 (model 1's first vertex) is at x = 299.5, not near model 0;
+        // vertex 0..2 are at x = 0..1.
+        assert_eq!(mesh.vertices[0 * 5], 0.0);
+        assert_eq!(mesh.vertices[1 * 5], 1.0);
+        assert_eq!(mesh.vertices[3 * 5], 299.5);
+        assert_eq!(mesh.vertices[4 * 5], 300.5);
+
+        // Models in the opposite order: each keeps its own base vertex.
+        let mesh = build_detail_mesh(&[good, fixed]).expect("valid mesh reversed");
+        assert_eq!(mesh.models[0].base_vertex, 0);
+        assert_eq!(mesh.models[1].base_vertex, 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3, 0, 1, 2]);
+        assert_eq!(mesh.vertices[0], 299.5);
+        assert_eq!(mesh.vertices[4 * 5], 0.0);
     }
 }

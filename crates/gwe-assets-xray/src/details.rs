@@ -31,10 +31,32 @@
 //!   slot's `y_base` (`D.vis.box.vMax.y` start / `y_base` fallback, error
 //!   ≤0.2 m + 0.1 m quantization);
 //! * `c_rgb` (R1 only) is decoded but ignored, like R2+ does.
+//!
+//! # Resource limits (T1) and corrupt models (T2)
+//!
+//! * [`DetailsFile::parse_with_limits`] validates the header grid and the
+//!   object / slot payloads against [`DetailsLimits`] *before* any
+//!   allocation (`checked_mul`, `usize::try_from`, `try_reserve`) and refuses
+//!   a file with [`XrayError::invalid`] naming the exceeded limit. The
+//!   default limits ([`DetailsLimits::DEFAULT`]) cover the game levels with
+//!   a wide margin (`factory`: 90 601 slots, 76×76 cells, 49 models).
+//! * A grid with a zero side (`size_x == 0` or `size_z == 0`, including
+//!   `0 × 0`) is an **empty grid**: the parsed header is normalised to
+//!   `0 × 0` (warning when only one side was zero), no slot record is read
+//!   and neither the loader nor the GPU path sees the other (unbounded) side.
+//! * A detail model with corrupt geometry (an index `>= vertices.len()`, an
+//!   index list not a multiple of 3, a non-finite vertex or scale, or no
+//!   triangle at all) is **skipped** instead of being uploaded: it is left
+//!   out of [`DetailsFile::models`], every slot sub-detail that referenced
+//!   it is cleared to [`DETAIL_SLOT_ID_EMPTY`], and one warning with the
+//!   skipped-model and cleared-sub-detail counters is recorded. Object
+//!   sub-chunk ids map to model indices through the original 6-bit id
+//!   (`0..=62`); a missing / skipped / duplicate id never shifts the vertex
+//!   indices of the remaining models.
 
 use std::sync::OnceLock;
 
-use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor};
+use crate::chunk::{read_chunks_lenient, ChunkInfo, Cursor, CHUNK_COMPRESSED};
 use crate::error::XrayError;
 
 /// Error type of the `level.details` reader (same [`XrayError`] as the other
@@ -87,6 +109,86 @@ pub const SHADER_BLEND: &str = "details\\blend";
 pub const SHADER_SET: &str = "details\\set";
 /// Texture name shared by all factory detail models (level atlas `build_details.dds`).
 pub const TEXTURE_ATLAS: &str = "build_details";
+/// Number of 6-bit slot model ids (`0..=63`, 63 = [`DETAIL_SLOT_ID_EMPTY`]).
+pub const DETAIL_SLOT_ID_COUNT: usize = 64;
+
+/// Default limit on grid slots (`4 194 304` = 2 048 × 2 048 slots =
+/// 4 096 × 4 096 m; 64 MiB of 16-byte records). The `factory` level has
+/// 90 601 slots ([`DETAIL_SLOT_BYTES`] × 90 601 ≈ 1.45 MB).
+pub const MAX_DETAIL_GRID_SLOTS: u64 = 4_194_304;
+/// Default limit on 4×4-slot cache cells (`1 048 576`; `factory`: 76×76 =
+/// 5 776).
+pub const MAX_DETAIL_CELLS: u64 = 1_048_576;
+/// Default limit on detail models (`63`: 6-bit ids `0..=62`, id 63 is
+/// [`DETAIL_SLOT_ID_EMPTY`]; `factory`: 49).
+pub const MAX_DETAIL_MODELS: u32 = 63;
+/// Default per-model vertex limit (`65 536` = the `u16` index space + 1;
+/// `factory`: ≤ 44).
+pub const MAX_DETAIL_MODEL_VERTICES: u32 = 65_536;
+/// Default per-model index limit (`196 608`; `factory`: ≤ 144).
+pub const MAX_DETAIL_MODEL_INDICES: u32 = 196_608;
+/// Default total vertex limit over all models (`factory`: 961).
+pub const MAX_DETAIL_TOTAL_VERTICES: u64 = 1_000_000;
+/// Default total index limit over all models (`factory`: 1 857).
+pub const MAX_DETAIL_TOTAL_INDICES: u64 = 3_000_000;
+/// Default result memory budget (`128 MiB` of slot + vertex + index arrays;
+/// `factory`: ≈ 1.47 MB).
+pub const MAX_DETAIL_RESULT_BYTES: u64 = 128 * 1024 * 1024;
+/// Default decompression result budget (`4 000 000` instances; `factory`:
+/// ≈ 471 000 at density 0.6).
+pub const MAX_DETAIL_INSTANCES: u64 = 4_000_000;
+
+/// Hard limits of the `level.details` reader and of the slot decompression
+/// step (T1). Every limit is checked with checked arithmetic before any
+/// allocation or decompression loop and an exceeded limit is refused with an
+/// explicit [`XrayError::invalid`] naming the limit.
+///
+/// [`DetailsLimits::DEFAULT`] is used by [`DetailsFile::parse`]; tests (and
+/// callers with a known art budget) can pass a tighter set to
+/// [`DetailsFile::parse_with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailsLimits {
+    /// Maximum `size_x * size_z` slot records.
+    pub max_grid_slots: u64,
+    /// Maximum 4×4-slot cache cells (`cell_count_x * cell_count_z`).
+    pub max_cells: u64,
+    /// Maximum number of detail models in the objects chunk.
+    pub max_models: u32,
+    /// Maximum vertices of one model.
+    pub max_model_vertices: u32,
+    /// Maximum indices of one model.
+    pub max_model_indices: u32,
+    /// Maximum vertices over all kept models.
+    pub max_total_vertices: u64,
+    /// Maximum indices over all kept models.
+    pub max_total_indices: u64,
+    /// Maximum bytes of the parsed result: slot records plus kept model
+    /// vertices ([`DETAIL_VERTEX_BYTES`] each) and indices (2 bytes each).
+    pub max_result_bytes: u64,
+    /// Maximum decompressed instances over the whole slot grid.
+    pub max_instances: u64,
+}
+
+impl DetailsLimits {
+    /// The default game limits (see the constants above).
+    pub const DEFAULT: Self = Self {
+        max_grid_slots: MAX_DETAIL_GRID_SLOTS,
+        max_cells: MAX_DETAIL_CELLS,
+        max_models: MAX_DETAIL_MODELS,
+        max_model_vertices: MAX_DETAIL_MODEL_VERTICES,
+        max_model_indices: MAX_DETAIL_MODEL_INDICES,
+        max_total_vertices: MAX_DETAIL_TOTAL_VERTICES,
+        max_total_indices: MAX_DETAIL_TOTAL_INDICES,
+        max_result_bytes: MAX_DETAIL_RESULT_BYTES,
+        max_instances: MAX_DETAIL_INSTANCES,
+    };
+}
+
+impl Default for DetailsLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Header
@@ -130,9 +232,23 @@ impl DetailsHeader {
         })
     }
 
-    /// `size_x * size_z` as `u64` (no overflow: both are `u32`).
+    /// `size_x * size_z` as `u64` (no overflow: both are `u32`, the product
+    /// is at most `(2³² − 1)² < 2⁶⁴`). See [`Self::has_empty_axis`]: a zero
+    /// side means the grid is empty whatever the other side declares.
     pub fn slot_count_u64(&self) -> u64 {
         self.size_x as u64 * self.size_z as u64
+    }
+
+    /// `true` when either grid side is zero: the grid is empty (see the
+    /// module docs; T1).
+    pub fn has_empty_axis(&self) -> bool {
+        self.size_x == 0 || self.size_z == 0
+    }
+
+    /// Number of 4×4-slot cache cells (`cell_count_x * cell_count_z`) as
+    /// `u64` (both factors are `u32`, so the product fits `u64`).
+    pub fn cell_count_u64(&self) -> u64 {
+        self.cell_count_x() as u64 * self.cell_count_z() as u64
     }
 
     /// `size_x * size_z` slots (saturated to `usize::MAX` on 32-bit overflow).
@@ -309,6 +425,59 @@ impl DetailModel {
     pub fn is_blend(&self) -> bool {
         self.shader.eq_ignore_ascii_case(SHADER_BLEND)
     }
+
+    /// Validates the model geometry before it is merged into a combined GPU
+    /// mesh or uploaded (T2): the model must have vertices and at least one
+    /// triangle, its index list must be a multiple of 3, every index must be
+    /// **strictly below** `self.vertices.len()` (a local index `== nv` would
+    /// otherwise address the next model's first vertex after the merge),
+    /// every position / UV and the scale range must be finite.
+    ///
+    /// Returns the first problem as a human-readable reason. The parser uses
+    /// this to skip a corrupt model together with its slot sub-details; the
+    /// loader uses it again as the final gate before merging.
+    pub fn validate_geometry(&self) -> Result<(), String> {
+        let nv = self.vertices.len();
+        if nv == 0 {
+            return Err("no vertices".to_string());
+        }
+        for (vi, v) in self.vertices.iter().enumerate() {
+            if !v.pos.iter().all(|c| c.is_finite()) || !v.uv.iter().all(|c| c.is_finite()) {
+                return Err(format!(
+                    "non-finite vertex {vi} (pos {:?}, uv {:?})",
+                    v.pos, v.uv
+                ));
+            }
+        }
+        if !self.min_scale.is_finite() || !self.max_scale.is_finite() {
+            return Err(format!(
+                "non-finite scale range {}..{}",
+                self.min_scale, self.max_scale
+            ));
+        }
+        if self.indices.is_empty() {
+            return Err("no triangles".to_string());
+        }
+        if self.indices.len() % 3 != 0 {
+            return Err(format!(
+                "{} indices are not a multiple of 3",
+                self.indices.len()
+            ));
+        }
+        let bad = self.indices.iter().filter(|&&i| i as usize >= nv).count();
+        if bad > 0 {
+            let first = self
+                .indices
+                .iter()
+                .copied()
+                .find(|&i| i as usize >= nv)
+                .unwrap_or(0);
+            return Err(format!(
+                "{bad} indices referencing missing vertices (index {first} >= {nv} vertices)"
+            ));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +586,22 @@ impl DetailSlot {
         self.ids.iter().all(|&id| id == DETAIL_SLOT_ID_EMPTY)
     }
 
+    /// Replaces the four sub-detail model ids, keeping [`Self::raw`] in sync
+    /// (`id0..id3` live in bits 20..31 of word 0 and bits 0..11 of word 1).
+    /// Used when the parser remaps slot ids to the model table after an
+    /// object id gap / skipped model; every other field is untouched.
+    pub fn set_ids(&mut self, ids: [u8; 4]) {
+        self.ids = ids;
+        let mut w0 = self.raw[0];
+        let mut w1 = self.raw[1];
+        w0 = (w0 & !(0x3F << 20)) | (((ids[0] as u32) & 0x3F) << 20);
+        w0 = (w0 & !(0x3F << 26)) | (((ids[1] as u32) & 0x3F) << 26);
+        w1 = (w1 & !0x3F) | ((ids[2] as u32) & 0x3F);
+        w1 = (w1 & !(0x3F << 6)) | (((ids[3] as u32) & 0x3F) << 6);
+        self.raw[0] = w0;
+        self.raw[1] = w1;
+    }
+
     /// Slot base height in metres (`r_ybase() = y_base_raw * 0.2 - 200`).
     pub fn y_base(&self) -> f32 {
         self.y_base_raw as f32 * 0.2 - 200.0
@@ -479,7 +664,8 @@ impl DetailSlot {
 pub struct DetailsFile {
     /// Grid header (chunk 0).
     pub header: DetailsHeader,
-    /// Detail models (chunk 1), indexed by the 6-bit slot ids.
+    /// Detail models (chunk 1), indexed by the remapped 6-bit slot id (for
+    /// contiguous object ids this equals the original object id).
     pub models: Vec<DetailModel>,
     /// Slot grid (chunk 2), `sz * size_x + sx`.
     pub slots: Vec<DetailSlot>,
@@ -488,13 +674,23 @@ pub struct DetailsFile {
 }
 
 impl DetailsFile {
-    /// Parse a `level.details` byte stream. Chunks may appear in any order.
+    /// Parse a `level.details` byte stream with [`DetailsLimits::DEFAULT`].
+    /// Chunks may appear in any order.
     ///
     /// Truncated or oversized chunks, a missing header/objects/slots chunk,
-    /// compressed chunks and unsupported header versions are errors; cosmetic
-    /// inconsistencies (count mismatches, unknown chunks, trailing bytes) are
-    /// warnings.
+    /// compressed chunks, unsupported header versions and limits of
+    /// [`DetailsLimits`] are errors; cosmetic inconsistencies (count
+    /// mismatches, unknown chunks, trailing bytes, skipped corrupt models)
+    /// are warnings. A grid with a zero side is an empty grid (see the
+    /// module docs).
     pub fn parse(bytes: &[u8]) -> DetailsResult<Self> {
+        Self::parse_with_limits(bytes, &DetailsLimits::DEFAULT)
+    }
+
+    /// [`Self::parse`] with an explicit [`DetailsLimits`] budget: every limit
+    /// is checked before any allocation and an exceeded limit is refused with
+    /// an [`XrayError::Invalid`] naming it (T1).
+    pub fn parse_with_limits(bytes: &[u8], limits: &DetailsLimits) -> DetailsResult<Self> {
         let mut warnings: Vec<String> = Vec::new();
         let (chunks, tail_err) = read_chunks_lenient(bytes);
         if let Some(msg) = tail_err {
@@ -532,7 +728,7 @@ impl DetailsFile {
                 hpayload.len() - DETAIL_HEADER_BYTES
             ));
         }
-        let header = DetailsHeader::parse(&hpayload[..DETAIL_HEADER_BYTES])?;
+        let mut header = DetailsHeader::parse(&hpayload[..DETAIL_HEADER_BYTES])?;
         if header.version != DETAIL_VERSION {
             return Err(XrayError::invalid(
                 "details header",
@@ -542,13 +738,90 @@ impl DetailsFile {
                 ),
             ));
         }
+        if header.obj_count > limits.max_models {
+            return Err(XrayError::invalid(
+                "details header",
+                format!(
+                    "header declares {} models, limit is {} (DetailsLimits::max_models)",
+                    header.obj_count, limits.max_models
+                ),
+            ));
+        }
 
-        // Objects: sub-chunk id = model index.
-        let mut models: Vec<DetailModel> = Vec::new();
+        // --- grid validation (T1): sizes, cell count and result budget before
+        // any allocation. A zero side makes the grid empty regardless of the
+        // other side (see the module docs).
+        let mut slot_bytes: u64 = 0;
+        if header.has_empty_axis() {
+            if header.size_x != 0 || header.size_z != 0 {
+                warnings.push(format!(
+                    "grid has a zero side ({} x {}); treated as an empty grid",
+                    header.size_x, header.size_z
+                ));
+            }
+            header.size_x = 0;
+            header.size_z = 0;
+        } else {
+            let slots = (header.size_x as u64)
+                .checked_mul(header.size_z as u64)
+                .ok_or_else(|| {
+                    XrayError::invalid(
+                        "details header",
+                        format!(
+                            "grid {} x {} slot count overflows",
+                            header.size_x, header.size_z
+                        ),
+                    )
+                })?;
+            if slots > limits.max_grid_slots {
+                return Err(XrayError::invalid(
+                    "details header",
+                    format!(
+                        "grid {} x {} = {slots} slots exceeds the limit of {} (DetailsLimits::max_grid_slots)",
+                        header.size_x, header.size_z, limits.max_grid_slots
+                    ),
+                ));
+            }
+            let cells = header.cell_count_u64();
+            if cells > limits.max_cells {
+                return Err(XrayError::invalid(
+                    "details header",
+                    format!(
+                        "grid {} x {} = {cells} cells exceeds the limit of {} (DetailsLimits::max_cells)",
+                        header.size_x, header.size_z, limits.max_cells
+                    ),
+                ));
+            }
+            slot_bytes = slots.checked_mul(DETAIL_SLOT_BYTES as u64).ok_or_else(|| {
+                XrayError::invalid(
+                    "details header",
+                    format!("slot array for {slots} slots overflows"),
+                )
+            })?;
+            if slot_bytes > limits.max_result_bytes {
+                return Err(XrayError::invalid(
+                    "details header",
+                    format!(
+                        "slot array {slot_bytes} bytes exceeds the result budget of {} bytes (DetailsLimits::max_result_bytes)",
+                        limits.max_result_bytes
+                    ),
+                ));
+            }
+        }
+        let geometry_budget = limits.max_result_bytes - slot_bytes;
+
+        // Objects: sub-chunk id = original 6-bit model id.
+        let mut table = ModelTable::empty();
         match objects_chunk {
             Some(ch) => {
                 let payload = chunk_payload(bytes, &ch, "level.details objects")?;
-                models = parse_models(payload, header.obj_count, &mut warnings)?;
+                table = parse_models(
+                    payload,
+                    header.obj_count,
+                    limits,
+                    geometry_budget,
+                    &mut warnings,
+                )?;
             }
             None if header.obj_count > 0 => {
                 return Err(XrayError::invalid(
@@ -562,34 +835,66 @@ impl DetailsFile {
             None => {}
         }
 
-        // Slots: size_x * size_z records of 16 bytes.
+        // Slots: size_x * size_z records of 16 bytes (an empty grid has none).
         let slot_count64 = header.slot_count_u64();
-        let need64 = slot_count64
-            .checked_mul(DETAIL_SLOT_BYTES as u64)
-            .ok_or_else(|| XrayError::invalid("details header", "slot grid size overflows"))?;
         let mut slots: Vec<DetailSlot> = Vec::new();
+        let mut cleared_missing: u64 = 0;
+        let mut cleared_skipped: u64 = 0;
         match slots_chunk {
             Some(ch) => {
                 let payload = chunk_payload(bytes, &ch, "level.details slots")?;
-                if (payload.len() as u64) < need64 {
-                    return Err(XrayError::truncated(
-                        "details slots",
-                        usize::try_from(need64).unwrap_or(usize::MAX),
-                        payload.len(),
-                    ));
-                }
-                let need = need64 as usize;
-                if payload.len() > need {
-                    warnings.push(format!(
-                        "slots chunk has {} trailing bytes (ignored)",
-                        payload.len() - need
-                    ));
-                }
-                let count = usize::try_from(slot_count64).unwrap_or(usize::MAX);
-                slots.reserve(count);
-                for raw in payload[..need].chunks_exact(DETAIL_SLOT_BYTES) {
-                    let arr: [u8; DETAIL_SLOT_BYTES] = raw.try_into().unwrap();
-                    slots.push(DetailSlot::from_bytes(&arr));
+                if slot_count64 == 0 {
+                    if !payload.is_empty() {
+                        warnings.push(format!(
+                            "empty grid: slots chunk has {} bytes (ignored)",
+                            payload.len()
+                        ));
+                    }
+                } else {
+                    let need64 = slot_count64
+                        .checked_mul(DETAIL_SLOT_BYTES as u64)
+                        .ok_or_else(|| {
+                            XrayError::invalid("details header", "slot grid size overflows")
+                        })?;
+                    let need = usize::try_from(need64).map_err(|_| {
+                        XrayError::invalid(
+                            "details header",
+                            format!("slot array size {need64} does not fit in usize"),
+                        )
+                    })?;
+                    if payload.len() < need {
+                        return Err(XrayError::truncated("details slots", need, payload.len()));
+                    }
+                    if payload.len() > need {
+                        warnings.push(format!(
+                            "slots chunk has {} trailing bytes (ignored)",
+                            payload.len() - need
+                        ));
+                    }
+                    let count = usize::try_from(slot_count64).map_err(|_| {
+                        XrayError::invalid(
+                            "details header",
+                            format!("slot count {slot_count64} does not fit in usize"),
+                        )
+                    })?;
+                    slots.try_reserve_exact(count).map_err(|e| {
+                        XrayError::invalid(
+                            "details slots",
+                            format!("cannot reserve {count} slots ({need} bytes): {e}"),
+                        )
+                    })?;
+                    for raw in payload[..need].chunks_exact(DETAIL_SLOT_BYTES) {
+                        let arr: [u8; DETAIL_SLOT_BYTES] = raw.try_into().unwrap();
+                        let mut slot = DetailSlot::from_bytes(&arr);
+                        remap_slot_ids(
+                            &mut slot,
+                            &table.id_to_model,
+                            &table.present,
+                            &mut cleared_missing,
+                            &mut cleared_skipped,
+                        );
+                        slots.push(slot);
+                    }
                 }
             }
             None if slot_count64 > 0 => {
@@ -601,21 +906,32 @@ impl DetailsFile {
             None => {}
         }
 
-        // Sanity warning for slot ids that point past the models table.
-        let missing_ids: u64 = slots
-            .iter()
-            .flat_map(|s| s.ids.iter())
-            .filter(|&&id| id != DETAIL_SLOT_ID_EMPTY && id as usize >= models.len())
-            .count() as u64;
-        if missing_ids > 0 {
+        // One summary message with the skipped-model and cleared-slot counters
+        // (T2: corrupt models are skipped, their slots cleared, other models
+        // keep their geometry and slot references).
+        if !table.skipped.is_empty() || cleared_skipped > 0 {
+            let ids: Vec<u32> = table.skipped.iter().map(|(id, _)| *id).collect();
+            let reasons = table
+                .skipped
+                .iter()
+                .map(|(id, reason)| format!("model {id}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; ");
             warnings.push(format!(
-                "{missing_ids} slot ids reference a missing detail model (ignored when decompressing)"
+                "{} detail model(s) skipped (object ids {:?}; {reasons}); {cleared_skipped} slot sub-detail(s) cleared",
+                table.skipped.len(),
+                ids
+            ));
+        }
+        if cleared_missing > 0 {
+            warnings.push(format!(
+                "{cleared_missing} slot ids reference a missing detail model (ignored when decompressing)"
             ));
         }
 
         Ok(Self {
             header,
-            models,
+            models: table.models,
             slots,
             warnings,
         })
@@ -672,7 +988,9 @@ impl DetailsFile {
         self.slots.get(idx)
     }
 
-    /// Model by 6-bit slot id.
+    /// Model by remapped 6-bit slot id (`self.models[id]`, `None` for
+    /// [`DETAIL_SLOT_ID_EMPTY`] or out of range). For contiguous object ids
+    /// the remapped id equals the original object id.
     pub fn model(&self, id: u8) -> Option<&DetailModel> {
         if id == DETAIL_SLOT_ID_EMPTY {
             return None;
@@ -785,48 +1103,262 @@ fn chunk_payload<'a>(
     Ok(&bytes[ch.offset..ch.end()])
 }
 
+/// Model table assembled from the object sub-chunks: the kept models in
+/// ascending original object id order plus the original 6-bit id → table
+/// index mapping (T2). Slot ids are remapped through this table, so a
+/// missing, duplicate or skipped model never shifts another model's indices.
+struct ModelTable {
+    models: Vec<DetailModel>,
+    /// Original 6-bit object id → index in `models`
+    /// ([`DETAIL_SLOT_ID_EMPTY`] = no kept model for this id).
+    id_to_model: [u8; DETAIL_SLOT_ID_COUNT],
+    /// An object sub-chunk with this id existed (even when skipped / duplicate).
+    present: [bool; DETAIL_SLOT_ID_COUNT],
+    /// Corrupt models skipped by validation: `(object id, reason)`.
+    skipped: Vec<(u32, String)>,
+}
+
+impl ModelTable {
+    fn empty() -> Self {
+        Self {
+            models: Vec::new(),
+            id_to_model: [DETAIL_SLOT_ID_EMPTY; DETAIL_SLOT_ID_COUNT],
+            present: [false; DETAIL_SLOT_ID_COUNT],
+            skipped: Vec::new(),
+        }
+    }
+}
+
+/// Remaps the four sub-detail ids of `slot` from original object ids to
+/// indices in the kept model table. An id whose model was skipped or never
+/// existed becomes [`DETAIL_SLOT_ID_EMPTY`]; the two cases are counted
+/// separately for the parse warnings. Other fields (and the raw words) stay
+/// in sync through [`DetailSlot::set_ids`].
+fn remap_slot_ids(
+    slot: &mut DetailSlot,
+    id_to_model: &[u8; DETAIL_SLOT_ID_COUNT],
+    present: &[bool; DETAIL_SLOT_ID_COUNT],
+    cleared_missing: &mut u64,
+    cleared_skipped: &mut u64,
+) {
+    let mut mapped = [DETAIL_SLOT_ID_EMPTY; 4];
+    let mut changed = false;
+    for (i, &id) in slot.ids.iter().enumerate() {
+        if id == DETAIL_SLOT_ID_EMPTY {
+            continue;
+        }
+        // Slot ids are decoded with `& 0x3F`, so `id as usize < 64`.
+        let target = id_to_model[id as usize];
+        if target != DETAIL_SLOT_ID_EMPTY {
+            mapped[i] = target;
+            changed |= target != id;
+        } else {
+            if present[id as usize] {
+                *cleared_skipped += 1;
+            } else {
+                *cleared_missing += 1;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        slot.set_ids(mapped);
+    }
+}
+
 fn parse_models(
     payload: &[u8],
     obj_count: u32,
+    limits: &DetailsLimits,
+    geometry_budget: u64,
     warnings: &mut Vec<String>,
-) -> DetailsResult<Vec<DetailModel>> {
-    let (subs, tail_err) = read_chunks_lenient(payload);
-    if let Some(msg) = tail_err {
-        return Err(XrayError::invalid("level.details objects chunk", msg));
+) -> DetailsResult<ModelTable> {
+    // Collect the sub-chunk headers with the model count bounded *before* any
+    // allocation (T1): a payload full of empty sub-chunks cannot grow an
+    // unbounded chunk list.
+    let mut subs: Vec<(u32, usize, usize, bool)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        if subs.len() as u64 >= limits.max_models as u64 {
+            return Err(XrayError::invalid(
+                "level.details objects",
+                format!(
+                    "more than {} object sub-chunks (DetailsLimits::max_models)",
+                    limits.max_models
+                ),
+            ));
+        }
+        let rest = &payload[pos..];
+        if rest.len() < 8 {
+            return Err(XrayError::invalid(
+                "level.details objects chunk",
+                format!("trailing {} bytes do not form a chunk header", rest.len()),
+            ));
+        }
+        let id_raw = u32::from_le_bytes(rest[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let data_off = pos + 8;
+        if size > payload.len() - data_off {
+            return Err(XrayError::invalid(
+                "level.details objects chunk",
+                format!(
+                    "chunk 0x{:X} declares {size} bytes, only {} available",
+                    id_raw & !CHUNK_COMPRESSED,
+                    payload.len() - data_off
+                ),
+            ));
+        }
+        subs.push((
+            id_raw & !CHUNK_COMPRESSED,
+            data_off,
+            size,
+            id_raw & CHUNK_COMPRESSED != 0,
+        ));
+        pos = data_off + size;
     }
-    let mut parsed: Vec<(u32, DetailModel)> = Vec::with_capacity(subs.len());
-    for sub in &subs {
-        if sub.compressed {
+    // Stable sort by object id: for duplicate ids the first sub-chunk in the
+    // file wins (see the duplicate counter below).
+    subs.sort_by_key(|s| s.0);
+
+    let mut table = ModelTable::empty();
+    table.models.try_reserve_exact(subs.len()).map_err(|e| {
+        XrayError::invalid(
+            "level.details objects",
+            format!("cannot reserve {} models: {e}", subs.len()),
+        )
+    })?;
+    let mut kept_bytes: u64 = 0;
+    let mut kept_vertices: u64 = 0;
+    let mut kept_indices: u64 = 0;
+    let mut parsed_models: usize = 0;
+    let mut duplicate_ids: Vec<u32> = Vec::new();
+    let mut unreachable_ids: Vec<u32> = Vec::new();
+
+    for &(id, offset, size, compressed) in &subs {
+        if compressed {
             return Err(XrayError::CompressedChunk {
                 context: "level.details object chunk",
-                id: sub.id,
+                id,
             });
         }
-        let data = &payload[sub.offset..sub.end()];
-        parsed.push((sub.id, parse_detail_model(data, sub.id, warnings)?));
+        if id >= DETAIL_SLOT_ID_EMPTY as u32 {
+            // 0..=62 are the 6-bit slot id space; 63 is `ID_Empty`.
+            unreachable_ids.push(id);
+            continue;
+        }
+        let id_index = id as usize;
+        if table.present[id_index] {
+            duplicate_ids.push(id);
+            continue;
+        }
+        table.present[id_index] = true;
+        let data = &payload[offset..offset + size];
+        let model = parse_detail_model(data, id, limits, warnings)?;
+        parsed_models += 1;
+        if let Err(reason) = model.validate_geometry() {
+            // T2 soft skip: the corrupt model is dropped together with the
+            // slot sub-details that reference it; the remaining models keep
+            // their own geometry and indices untouched.
+            table.skipped.push((id, reason));
+            continue;
+        }
+        let verts = model.vertices.len() as u64;
+        let inds = model.indices.len() as u64;
+        let bytes = verts
+            .checked_mul(DETAIL_VERTEX_BYTES as u64)
+            .and_then(|v| inds.checked_mul(2).and_then(|i| v.checked_add(i)))
+            .ok_or_else(|| {
+                XrayError::invalid(
+                    "detail model geometry",
+                    format!("model {id} geometry size overflows"),
+                )
+            })?;
+        kept_vertices = kept_vertices
+            .checked_add(verts)
+            .filter(|&v| v <= limits.max_total_vertices)
+            .ok_or_else(|| {
+                XrayError::invalid(
+                    "detail model geometry",
+                    format!(
+                        "models exceed the total vertex limit of {} (DetailsLimits::max_total_vertices)",
+                        limits.max_total_vertices
+                    ),
+                )
+            })?;
+        kept_indices = kept_indices
+            .checked_add(inds)
+            .filter(|&i| i <= limits.max_total_indices)
+            .ok_or_else(|| {
+                XrayError::invalid(
+                    "detail model geometry",
+                    format!(
+                        "models exceed the total index limit of {} (DetailsLimits::max_total_indices)",
+                        limits.max_total_indices
+                    ),
+                )
+            })?;
+        kept_bytes = kept_bytes
+            .checked_add(bytes)
+            .filter(|&b| b <= geometry_budget)
+            .ok_or_else(|| {
+                XrayError::invalid(
+                    "detail model geometry",
+                    format!(
+                        "model geometry exceeds the remaining result budget of {geometry_budget} bytes (DetailsLimits::max_result_bytes)"
+                    ),
+                )
+            })?;
+        let index = u8::try_from(table.models.len()).map_err(|_| {
+            XrayError::invalid(
+                "level.details objects",
+                format!("model table exceeds {} entries", u8::MAX),
+            )
+        })?;
+        table.id_to_model[id_index] = index;
+        table.models.push(model);
     }
-    parsed.sort_by_key(|(id, _)| *id);
-    if parsed.len() != obj_count as usize {
+
+    if parsed_models != obj_count as usize {
         warnings.push(format!(
-            "objects chunk holds {} models, header declares {obj_count}",
-            parsed.len()
+            "objects chunk holds {parsed_models} models, header declares {obj_count}"
         ));
     }
-    if parsed
+    if !duplicate_ids.is_empty() {
+        warnings.push(format!(
+            "objects chunk has {} duplicate id(s) {:?} (the first sub-chunk is kept, the rest ignored)",
+            duplicate_ids.len(),
+            duplicate_ids
+        ));
+    }
+    if !unreachable_ids.is_empty() {
+        warnings.push(format!(
+            "objects chunk has {} id(s) outside 0..={} {:?} (ignored: slot ids are 6-bit, 63 = empty)",
+            unreachable_ids.len(),
+            DETAIL_SLOT_ID_EMPTY - 1,
+            unreachable_ids
+        ));
+    }
+    let present_ids: Vec<u32> = (0..DETAIL_SLOT_ID_COUNT)
+        .filter(|&i| table.present[i])
+        .map(|i| i as u32)
+        .collect();
+    if present_ids
         .iter()
         .enumerate()
-        .any(|(i, (id, _))| *id != i as u32)
+        .any(|(i, &id)| id != i as u32)
     {
         warnings.push(
-            "object chunk ids are not 0..N; models are indexed in ascending id order".to_owned(),
+            "object chunk ids are not 0..N; slot ids are mapped by their original object id"
+                .to_owned(),
         );
     }
-    Ok(parsed.into_iter().map(|(_, m)| m).collect())
+    Ok(table)
 }
 
 fn parse_detail_model(
     data: &[u8],
     id: u32,
+    limits: &DetailsLimits,
     warnings: &mut Vec<String>,
 ) -> DetailsResult<DetailModel> {
     let mut cur = Cursor::new(data);
@@ -838,9 +1370,45 @@ fn parse_detail_model(
     let nv = cur.u32()?;
     let ni = cur.u32()?;
 
-    let vbytes = nv as u64 * DETAIL_VERTEX_BYTES as u64;
-    let ibytes = ni as u64 * 2;
-    let need = vbytes + ibytes;
+    // Per-model limits before any geometry allocation (T1).
+    if nv > limits.max_model_vertices {
+        return Err(XrayError::invalid(
+            "detail model geometry",
+            format!(
+                "model {id} declares {nv} vertices, limit is {} (DetailsLimits::max_model_vertices)",
+                limits.max_model_vertices
+            ),
+        ));
+    }
+    if ni > limits.max_model_indices {
+        return Err(XrayError::invalid(
+            "detail model geometry",
+            format!(
+                "model {id} declares {ni} indices, limit is {} (DetailsLimits::max_model_indices)",
+                limits.max_model_indices
+            ),
+        ));
+    }
+    let vbytes = (nv as u64)
+        .checked_mul(DETAIL_VERTEX_BYTES as u64)
+        .ok_or_else(|| {
+            XrayError::invalid(
+                "detail model geometry",
+                format!("model {id} vertex bytes overflow"),
+            )
+        })?;
+    let ibytes = (ni as u64).checked_mul(2).ok_or_else(|| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id} index bytes overflow"),
+        )
+    })?;
+    let need = vbytes.checked_add(ibytes).ok_or_else(|| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id} geometry size overflows"),
+        )
+    })?;
     if need > cur.remaining() as u64 {
         return Err(XrayError::truncated(
             "detail model geometry",
@@ -848,10 +1416,26 @@ fn parse_detail_model(
             cur.remaining(),
         ));
     }
-    let nv_usize = nv as usize;
-    let ni_usize = ni as usize;
+    let nv_usize = usize::try_from(nv).map_err(|_| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id} vertex count {nv} does not fit in usize"),
+        )
+    })?;
+    let ni_usize = usize::try_from(ni).map_err(|_| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id} index count {ni} does not fit in usize"),
+        )
+    })?;
 
-    let mut vertices = Vec::with_capacity(nv_usize);
+    let mut vertices: Vec<DetailVertex> = Vec::new();
+    vertices.try_reserve_exact(nv_usize).map_err(|e| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id}: cannot reserve {nv_usize} vertices: {e}"),
+        )
+    })?;
     let mut bb_min = [f32::INFINITY; 3];
     let mut bb_max = [f32::NEG_INFINITY; 3];
     for _ in 0..nv_usize {
@@ -868,7 +1452,13 @@ fn parse_detail_model(
         bb_max = [0.0; 3];
     }
 
-    let mut indices = Vec::with_capacity(ni_usize);
+    let mut indices: Vec<u16> = Vec::new();
+    indices.try_reserve_exact(ni_usize).map_err(|e| {
+        XrayError::invalid(
+            "detail model geometry",
+            format!("model {id}: cannot reserve {ni_usize} indices: {e}"),
+        )
+    })?;
     for _ in 0..ni_usize {
         indices.push(cur.u16()?);
     }
@@ -879,17 +1469,11 @@ fn parse_detail_model(
             cur.remaining()
         ));
     }
-    if ni % 3 != 0 {
-        warnings.push(format!(
-            "detail model {id} has {ni} indices (not a multiple of 3)"
-        ));
-    }
-    let bad_indices = indices.iter().filter(|&&i| i as usize >= nv_usize).count();
-    if bad_indices > 0 {
-        warnings.push(format!(
-            "detail model {id} has {bad_indices} indices referencing missing vertices"
-        ));
-    }
+
+    // Geometry validity (indices strictly below the model's own vertex count,
+    // index triples, finite vertices and scale) is checked by
+    // `DetailModel::validate_geometry` right after this parse: a corrupt
+    // model is skipped together with its slot sub-details (T2).
 
     let center = [
         (bb_min[0] + bb_max[0]) * 0.5,
@@ -1701,6 +2285,8 @@ mod tests {
         assert_eq!(h.slot_x_z(90601), None);
         assert_eq!(h.cell_count_x(), 76);
         assert_eq!(h.cell_count_z(), 76);
+        assert_eq!(h.cell_count_u64(), 76 * 76);
+        assert!(!h.has_empty_axis());
         assert_eq!(h.cell_of_slot(3, 7), (0, 1));
         assert_eq!(h.cell_origin_x(1), -294.0);
         assert_eq!(cell_slots(&h, 0, 0).count(), 16);
@@ -1721,6 +2307,16 @@ mod tests {
         assert_eq!(zero.slot_count(), 0);
         assert_eq!(zero.slot_x_z(0), None);
         assert_eq!(zero.slot_index(0, 0), None);
+        assert!(zero.has_empty_axis());
+        assert_eq!(zero.cell_count_u64(), 0);
+        // A single zero side is an empty axis whatever the other side is.
+        let one_side = DetailsHeader {
+            size_x: 0,
+            size_z: u32::MAX,
+            ..h
+        };
+        assert!(one_side.has_empty_axis());
+        assert_eq!(one_side.slot_count_u64(), 0);
     }
 
     // -- PRNG and interpolation ---------------------------------------------
@@ -2372,8 +2968,10 @@ mod tests {
 
     #[test]
     fn synthetic_index_edges_u16() {
-        // u16 index edge values: 0xFFFF (> nv) is a warning; u16::MAX scale
-        // fields and flags round-trip; negative offsets work.
+        // Model fields round-trip for edge values: flags with the high bit,
+        // u16::MAX-ish scales, negative coordinates and negative grid offsets.
+        // (An out-of-range u16 index like 0xFFFF now skips the whole model —
+        // see `corrupt_models_skipped_with_one_warning_and_counter`.)
         let model = model_payload(
             SHADER_SET,
             TEXTURE_ATLAS,
@@ -2381,7 +2979,7 @@ mod tests {
             0.25,
             2.2,
             &[[1.0, 2.0, 3.0, 0.0, 1.0], [-1.0, -2.0, -3.0, 0.5, 0.5]],
-            &[0, 1, 0xFFFF],
+            &[0, 1, 1],
         );
         let mut objects = Vec::new();
         objects.extend_from_slice(&chunk(0, &model));
@@ -2399,15 +2997,15 @@ mod tests {
         bytes.extend_from_slice(&chunk(CHUNK_OBJECTS, &objects));
         bytes.extend_from_slice(&chunk(CHUNK_HEADER, &header_payload(3, 1, -3, -2, 1, 1)));
         let file = DetailsFile::parse(&bytes).expect("parse");
-        assert_eq!(file.warnings.len(), 1, "{:?}", file.warnings);
-        assert!(file.warnings[0].contains("1 indices referencing missing vertices"));
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
         let m = &file.models[0];
         assert_eq!(m.flags, DO_NO_WAVING | 0x8000_0000);
         assert!(m.no_waving());
         assert_eq!(m.bb_min, [-1.0, -2.0, -3.0]);
         assert_eq!(m.bb_max, [1.0, 2.0, 3.0]);
-        assert_eq!(m.indices, vec![0, 1, 0xFFFF]);
+        assert_eq!(m.indices, vec![0, 1, 1]);
         assert!(m.is_set());
+        assert_eq!(m.validate_geometry(), Ok(()));
         // Grid with negative offsets: slot 0 starts at +6, +4.
         assert_eq!(file.slot_min_x(0), 6.0);
         assert_eq!(file.slot_min_z(0), 4.0);
@@ -2430,6 +3028,637 @@ mod tests {
             assert_eq!(inst.pos_y, 619.0);
             assert_eq!(inst.wave, 0);
         }
+    }
+
+    // -- T1: empty grids, limits, rectangular grids, incomplete tails --------
+
+    /// Quad model (4 vertices, 6 indices) centred at world `x` (hundreds of
+    /// metres apart in the T2 tests make any bleed between models obvious).
+    fn quad_model_at(x: f32) -> Vec<u8> {
+        model_payload(
+            SHADER_BLEND,
+            TEXTURE_ATLAS,
+            0,
+            0.25,
+            2.0,
+            &[
+                [x - 0.5, 0.0, -0.5, 0.0, 1.0],
+                [x + 0.5, 0.0, -0.5, 1.0, 1.0],
+                [x + 0.5, 1.0, 0.5, 1.0, 0.0],
+                [x - 0.5, 1.0, 0.5, 0.0, 0.0],
+            ],
+            &[0, 1, 2, 0, 2, 3],
+        )
+    }
+
+    /// 3-vertex triangle model at `x..x+1` with a caller-supplied index list.
+    fn tri_model_at(x: f32, indices: &[u16]) -> Vec<u8> {
+        model_payload(
+            SHADER_BLEND,
+            TEXTURE_ATLAS,
+            0,
+            0.5,
+            2.0,
+            &[
+                [x, 0.0, 0.0, 0.0, 1.0],
+                [x + 1.0, 0.0, 0.0, 1.0, 1.0],
+                [x, 1.0, 0.0, 0.0, 0.0],
+            ],
+            indices,
+        )
+    }
+
+    /// Assemble a raw `level.details` stream: header chunk first, then the
+    /// object sub-chunks `(original id, model payload)` and an optional raw
+    /// slots payload (`None` = no slots chunk).
+    fn build_file(
+        obj_count: u32,
+        offs: (i32, i32),
+        grid: (u32, u32),
+        objects: &[(u32, Vec<u8>)],
+        slots_payload: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut objects_payload = Vec::new();
+        for (id, model) in objects {
+            objects_payload.extend_from_slice(&chunk(*id, model));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&chunk(
+            CHUNK_HEADER,
+            &header_payload(DETAIL_VERSION, obj_count, offs.0, offs.1, grid.0, grid.1),
+        ));
+        if obj_count > 0 || !objects.is_empty() {
+            out.extend_from_slice(&chunk(CHUNK_OBJECTS, &objects_payload));
+        }
+        if let Some(slots) = slots_payload {
+            out.extend_from_slice(&chunk(CHUNK_SLOTS, slots));
+        }
+        out
+    }
+
+    /// One slot with full palette alpha on all four sub-details.
+    fn full_slot(ids: [u8; 4]) -> [u8; 16] {
+        pack_slot(
+            1000,
+            10,
+            ids,
+            8,
+            4,
+            [0; 3],
+            [[15; 4], [15; 4], [15; 4], [15; 4]],
+        )
+    }
+
+    #[test]
+    fn zero_axis_grid_is_empty_without_loop_or_allocation() {
+        // 0 × 0: a valid empty grid, no warnings, zero slots and no capacity.
+        let bytes = build_file(0, (0, 0), (0, 0), &[], None);
+        let file = DetailsFile::parse(&bytes).expect("0x0 grid");
+        assert_eq!((file.header.size_x, file.header.size_z), (0, 0));
+        assert_eq!(file.slot_count(), 0);
+        assert_eq!(file.slots.capacity(), 0);
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+        assert!(file
+            .collect_instances(DecompressOptions::default())
+            .is_empty());
+
+        // 0 × u32::MAX and u32::MAX × 0: a zero side makes the grid empty no
+        // matter what the other side declares. Before T1 the loader raised
+        // each axis separately (`cell_count_*.max(1)`), so (0, u32::MAX)
+        // became 1 × 1 073 741 824 cells (~24 GiB of headers on x64) before
+        // the first instance. Now: header normalised to 0 × 0, zero slots,
+        // zero cells, one warning, no loop over the declared extent.
+        for (sx, sz) in [(0u32, u32::MAX), (u32::MAX, 0u32)] {
+            let bytes = build_file(0, (0, 0), (sx, sz), &[], None);
+            let file = DetailsFile::parse(&bytes).expect("zero-side grid");
+            assert_eq!(
+                (file.header.size_x, file.header.size_z),
+                (0, 0),
+                "{sx}x{sz}"
+            );
+            assert_eq!(file.slot_count(), 0);
+            assert_eq!(file.slots.capacity(), 0);
+            assert_eq!(file.header.cell_count_x(), 0);
+            assert_eq!(file.header.cell_count_z(), 0);
+            assert_eq!(file.header.cell_count_u64(), 0);
+            assert_eq!(file.header.slot_count_u64(), 0);
+            assert!(
+                file.warnings.iter().any(|w| w.contains("zero side")),
+                "{:?}",
+                file.warnings
+            );
+            assert!(file
+                .collect_instances(DecompressOptions::default())
+                .is_empty());
+        }
+
+        // A slots chunk next to a zero-side grid is ignored byte-wise (no
+        // records are turned into slots) and reported in one warning.
+        let junk = [0u8; 48];
+        let bytes = build_file(0, (0, 0), (0, u32::MAX), &[], Some(&junk));
+        let file = DetailsFile::parse(&bytes).expect("zero side with junk slots");
+        assert_eq!(file.slots.len(), 0);
+        assert_eq!(file.slots.capacity(), 0);
+        assert!(
+            file.warnings
+                .iter()
+                .any(|w| w.contains("empty grid: slots chunk has 48 bytes")),
+            "{:?}",
+            file.warnings
+        );
+    }
+
+    #[test]
+    fn rectangular_grid_cells_and_incomplete_tail() {
+        // 7 × 3 slots = 21 records (2 × 1 cells: ceil(7/4) × ceil(3/4)).
+        let slots: Vec<u8> = (0..21u32)
+            .flat_map(|i| {
+                let mut s = [0u8; 16];
+                let w0: u32 = (i & 0xFFF) | (0x3F << 20) | (0x3F << 26);
+                let w1: u32 = 0x3F | (0x3F << 6);
+                s[0..4].copy_from_slice(&w0.to_le_bytes());
+                s[4..8].copy_from_slice(&w1.to_le_bytes());
+                s
+            })
+            .collect();
+        let bytes = build_file(0, (0, 0), (7, 3), &[], Some(&slots));
+        let file = DetailsFile::parse(&bytes).expect("rectangular grid");
+        assert_eq!((file.header.size_x, file.header.size_z), (7, 3));
+        assert_eq!(file.slot_count(), 21);
+        assert_eq!(file.header.cell_count_x(), 2);
+        assert_eq!(file.header.cell_count_z(), 1);
+        assert_eq!(file.header.cell_count_u64(), 2);
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+        assert_eq!(file.slot_at(6, 2).map(|s| s.y_base_raw), Some(20));
+        assert!(file.slot_at(7, 0).is_none());
+        assert!(file.slot_at(0, 3).is_none());
+        assert_eq!(file.header.slot_index(6, 2), Some(20));
+        assert_eq!(file.header.slot_x_z(20), Some((6, 2)));
+        assert_eq!(file.header.slot_x_z(21), None);
+
+        // Incomplete tail: one byte short of the 21st record is a truncation
+        // error (no partial slot is parsed).
+        let bytes = build_file(0, (0, 0), (7, 3), &[], Some(&slots[..slots.len() - 1]));
+        let err = DetailsFile::parse(&bytes).unwrap_err();
+        assert!(format!("{err}").contains("details slots"), "{err}");
+
+        // Incomplete 8-byte tail after the last whole record: warning, the 21
+        // declared slots survive untouched.
+        let mut with_tail = slots.clone();
+        with_tail.extend_from_slice(&[0xAB; 8]);
+        let bytes = build_file(0, (0, 0), (7, 3), &[], Some(&with_tail));
+        let file = DetailsFile::parse(&bytes).expect("partial tail ignored");
+        assert_eq!(file.slot_count(), 21);
+        assert!(
+            file.warnings.iter().any(|w| w.contains("trailing bytes")),
+            "{:?}",
+            file.warnings
+        );
+    }
+
+    #[test]
+    fn parse_with_limits_refuses_before_allocation() {
+        // Small artificial budgets: each limit is checked before any
+        // allocation or decompression loop, so the refusals finish in
+        // microseconds and never issue an emergency allocation (these tests
+        // are deliberately NOT stress allocations).
+        let grid = |sx: u32, sz: u32| build_file(0, (0, 0), (sx, sz), &[], Some(&[0u8; 16]));
+
+        // Grid slots: 6 slots (3 × 2) against a budget of 4.
+        let tiny = DetailsLimits {
+            max_grid_slots: 4,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&grid(3, 2), &tiny).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("6 slots exceeds the limit of 4") && msg.contains("max_grid_slots"),
+            "{msg}"
+        );
+
+        // Cells: 5 × 5 slots = 25 slots but 2 × 2 = 4 cells against a budget of 1.
+        let tiny = DetailsLimits {
+            max_cells: 1,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&grid(5, 5), &tiny).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("4 cells exceeds the limit of 1") && msg.contains("max_cells"),
+            "{msg}"
+        );
+
+        // Result budget: the 96-byte slot array of 3 × 2 slots alone exceeds 64.
+        let tiny = DetailsLimits {
+            max_result_bytes: 64,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&grid(3, 2), &tiny).unwrap_err();
+        assert!(format!("{err}").contains("max_result_bytes"), "{err}");
+
+        let slot = full_slot([0, 0x3F, 0x3F, 0x3F]);
+        let one = build_file(1, (0, 0), (1, 1), &[(0, quad_model_at(0.0))], Some(&slot));
+        // Per-model vertex budget: 4 vertices against 3.
+        let tiny = DetailsLimits {
+            max_model_vertices: 3,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&one, &tiny).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("detail model geometry") && msg.contains("max_model_vertices"),
+            "{msg}"
+        );
+        // Per-model index budget: 6 indices against 5.
+        let tiny = DetailsLimits {
+            max_model_indices: 5,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&one, &tiny).unwrap_err();
+        assert!(format!("{err}").contains("max_model_indices"), "{err}");
+
+        // Total vertices across two models: 4 + 4 = 8 against 7.
+        let two = build_file(
+            2,
+            (0, 0),
+            (1, 1),
+            &[(0, quad_model_at(0.0)), (1, quad_model_at(300.0))],
+            Some(&slot),
+        );
+        let tiny = DetailsLimits {
+            max_total_vertices: 7,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&two, &tiny).unwrap_err();
+        assert!(format!("{err}").contains("max_total_vertices"), "{err}");
+        // Total indices: 6 + 6 = 12 against 11.
+        let tiny = DetailsLimits {
+            max_total_indices: 11,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&two, &tiny).unwrap_err();
+        assert!(format!("{err}").contains("max_total_indices"), "{err}");
+
+        // Model count: header declares 64 models against the 63-id limit.
+        let bytes = build_file(64, (0, 0), (1, 1), &[], Some(&slot));
+        let err = DetailsFile::parse(&bytes).unwrap_err();
+        assert!(format!("{err}").contains("max_models"), "{err}");
+        // Sub-chunk count above an artificial limit of 2.
+        let three = build_file(
+            2,
+            (0, 0),
+            (1, 1),
+            &[
+                (0, quad_model_at(0.0)),
+                (1, quad_model_at(1.0)),
+                (2, quad_model_at(2.0)),
+            ],
+            Some(&slot),
+        );
+        let tiny = DetailsLimits {
+            max_models: 2,
+            ..DetailsLimits::DEFAULT
+        };
+        let err = DetailsFile::parse_with_limits(&three, &tiny).unwrap_err();
+        assert!(format!("{err}").contains("max_models"), "{err}");
+
+        // Default limits refuse absurd and merely huge grids without
+        // allocating: u32::MAX² and 4096² are far above 4 194 304 slots.
+        let huge = build_file(0, (0, 0), (u32::MAX, u32::MAX), &[], Some(&[0u8; 16]));
+        let err = DetailsFile::parse(&huge).unwrap_err();
+        assert!(format!("{err}").contains("max_grid_slots"), "{err}");
+        let big = build_file(0, (0, 0), (4096, 4096), &[], Some(&[0u8; 16]));
+        let err = DetailsFile::parse(&big).unwrap_err();
+        assert!(format!("{err}").contains("max_grid_slots"), "{err}");
+    }
+
+    #[test]
+    fn limits_accept_file_exactly_at_the_budget() {
+        // 4 × 3 slots = 12 records (192 B, 1 × 1 cell); one quad model
+        // (4 vertices = 80 B, 6 indices = 12 B). Exact result budget:
+        // 192 + 80 + 12 = 284 bytes.
+        let slots = vec![0u8; 12 * 16];
+        let objects = [(0u32, quad_model_at(0.0))];
+        let bytes = build_file(1, (0, 0), (4, 3), &objects, Some(&slots));
+        let exact = DetailsLimits {
+            max_grid_slots: 12,
+            max_cells: 1,
+            max_models: 1,
+            max_model_vertices: 4,
+            max_model_indices: 6,
+            max_total_vertices: 4,
+            max_total_indices: 6,
+            max_result_bytes: 192 + 80 + 12,
+            max_instances: 25,
+        };
+        let file = DetailsFile::parse_with_limits(&bytes, &exact).expect("exact budget accepted");
+        assert_eq!(file.slot_count(), 12);
+        assert_eq!(file.models.len(), 1);
+        assert_eq!(file.models[0].vertices.len(), 4);
+        assert_eq!(file.models[0].indices.len(), 6);
+
+        // One unit less on any single limit refuses the same file with the
+        // limit name in the message.
+        let cases: [(&str, DetailsLimits); 6] = [
+            (
+                "max_grid_slots",
+                DetailsLimits {
+                    max_grid_slots: 11,
+                    ..exact
+                },
+            ),
+            (
+                "max_cells",
+                DetailsLimits {
+                    max_cells: 0,
+                    ..exact
+                },
+            ),
+            (
+                "max_model_vertices",
+                DetailsLimits {
+                    max_model_vertices: 3,
+                    ..exact
+                },
+            ),
+            (
+                "max_model_indices",
+                DetailsLimits {
+                    max_model_indices: 5,
+                    ..exact
+                },
+            ),
+            (
+                "max_total_vertices",
+                DetailsLimits {
+                    max_total_vertices: 3,
+                    ..exact
+                },
+            ),
+            (
+                "max_result_bytes",
+                DetailsLimits {
+                    max_result_bytes: 283,
+                    ..exact
+                },
+            ),
+        ];
+        for (name, limits) in cases {
+            let err = DetailsFile::parse_with_limits(&bytes, &limits)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: expected a refusal"));
+            let msg = format!("{err}");
+            assert!(msg.contains(name), "{name}: {msg}");
+        }
+
+        // A 5 × 2 grid fits the slot budget (10 ≤ 12) but needs 2 cells
+        // (ceil(5/4) × ceil(2/4) = 2 × 1) and a 4 × 4 grid needs 16 slots:
+        // both exceed the exact budget.
+        let bytes2 = build_file(1, (0, 0), (5, 2), &objects, Some(&vec![0u8; 10 * 16]));
+        let err = DetailsFile::parse_with_limits(&bytes2, &exact).unwrap_err();
+        assert!(format!("{err}").contains("max_cells"), "{err}");
+        let bytes3 = build_file(1, (0, 0), (4, 4), &objects, Some(&vec![0u8; 16 * 16]));
+        let err = DetailsFile::parse_with_limits(&bytes3, &exact).unwrap_err();
+        assert!(format!("{err}").contains("max_grid_slots"), "{err}");
+    }
+
+    // -- T2: corrupt models skipped, slots remapped, neighbours untouched -----
+
+    #[test]
+    fn corrupt_model_index_equal_to_nv_is_skipped_and_neighbour_kept() {
+        // Model 0 (original id 0): 3 vertices at x = 0..1, indices [0, 1, 3]:
+        // index 3 == nv. After a naive merge it would address model 1's first
+        // vertex; model 1 is 300 m away (quad at x = 299.5..300.5), so any
+        // bleed is obvious. Model 1 has valid local indices [0, 1, 2, 0, 2, 3].
+        let objects = [
+            (0u32, tri_model_at(0.0, &[0, 1, 3])),
+            (1u32, quad_model_at(300.0)),
+        ];
+        let slot = full_slot([0, 1, 0x3F, 0x3F]);
+        let bytes = build_file(2, (0, 0), (1, 1), &objects, Some(&slot));
+        let file = DetailsFile::parse(&bytes).expect("parse with one corrupt model");
+        // Model 0 was skipped; model 1 (original id 1) is kept as models[0]
+        // (slot id 1 is remapped to index 0), geometry and indices untouched.
+        assert_eq!(file.models.len(), 1);
+        let m = &file.models[0];
+        assert_eq!(m.bb_min[0], 299.5);
+        assert_eq!(m.bb_max[0], 300.5);
+        assert_eq!(m.vertices.len(), 4);
+        assert_eq!(m.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+        assert_eq!(m.validate_geometry(), Ok(()));
+
+        // Exactly one summary warning with the counters and the reason.
+        assert_eq!(file.warnings.len(), 1, "{:?}", file.warnings);
+        let w = &file.warnings[0];
+        assert!(w.contains("1 detail model(s) skipped"), "{w}");
+        assert!(w.contains("object ids [0]"), "{w}");
+        assert!(
+            w.contains("model 0: 1 indices referencing missing vertices (index 3 >= 3 vertices)"),
+            "{w}"
+        );
+        assert!(w.contains("1 slot sub-detail(s) cleared"), "{w}");
+
+        // Slot ids remapped: sub 0 (skipped model 0) -> EMPTY, sub 1 (id 1) -> 0;
+        // raw words stay in sync with the decoded fields.
+        let s = *file.slot_at(0, 0).unwrap();
+        assert_eq!(
+            s.ids,
+            [
+                DETAIL_SLOT_ID_EMPTY,
+                0,
+                DETAIL_SLOT_ID_EMPTY,
+                DETAIL_SLOT_ID_EMPTY
+            ]
+        );
+        let arr: [u8; 16] = s
+            .raw
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(DetailSlot::from_bytes(&arr), s);
+
+        // Only the kept model is decompressed: 25 points, all on remapped model 0.
+        let insts = file.collect_instances(DecompressOptions::default());
+        assert_eq!(insts.len(), 25);
+        assert!(insts.iter().all(|i| i.model == 0));
+    }
+
+    #[test]
+    fn corrupt_model_geometry_variants_are_skipped() {
+        let slot = full_slot([0, 0x3F, 0x3F, 0x3F]);
+        let nan = f32::NAN;
+        let bad_vertex = model_payload(
+            SHADER_BLEND,
+            TEXTURE_ATLAS,
+            0,
+            0.5,
+            2.0,
+            &[
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [nan, 0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0],
+            ],
+            &[0, 1, 2],
+        );
+        let bad_scale = model_payload(
+            SHADER_BLEND,
+            TEXTURE_ATLAS,
+            0,
+            nan,
+            2.0,
+            &[
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0],
+            ],
+            &[0, 1, 2],
+        );
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            (
+                "u16::MAX index",
+                tri_model_at(0.0, &[0, 1, 0xFFFF]),
+                "referencing missing vertices",
+            ),
+            (
+                "index == nv",
+                tri_model_at(0.0, &[0, 1, 3]),
+                "referencing missing vertices",
+            ),
+            (
+                "non-triple",
+                tri_model_at(0.0, &[0, 1, 2, 0]),
+                "not a multiple of 3",
+            ),
+            ("non-finite vertex", bad_vertex, "non-finite vertex 1"),
+            ("non-finite scale", bad_scale, "non-finite scale"),
+        ];
+        for (label, model, fragment) in cases {
+            let bytes = build_file(1, (0, 0), (1, 1), &[(0, model)], Some(&slot));
+            let file = DetailsFile::parse(&bytes).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(file.models.is_empty(), "{label}: model must be skipped");
+            assert_eq!(file.warnings.len(), 1, "{label}: {:?}", file.warnings);
+            assert!(
+                file.warnings[0].contains("1 detail model(s) skipped"),
+                "{label}: {}",
+                file.warnings[0]
+            );
+            assert!(
+                file.warnings[0].contains(fragment),
+                "{label}: {}",
+                file.warnings[0]
+            );
+            assert_eq!(
+                file.slot_at(0, 0).unwrap().ids,
+                [DETAIL_SLOT_ID_EMPTY; 4],
+                "{label}: slots of the skipped model are cleared"
+            );
+            assert!(
+                file.collect_instances(DecompressOptions::default())
+                    .is_empty(),
+                "{label}"
+            );
+        }
+
+        // No triangles at all (0 indices) is skipped too.
+        let empty = tri_model_at(0.0, &[]);
+        let bytes = build_file(1, (0, 0), (1, 1), &[(0, empty)], Some(&slot));
+        let file = DetailsFile::parse(&bytes).expect("parse");
+        assert!(file.models.is_empty());
+        assert!(
+            file.warnings[0].contains("no triangles"),
+            "{:?}",
+            file.warnings
+        );
+    }
+
+    #[test]
+    fn object_id_duplicates_gaps_and_order_map_slots_by_original_id() {
+        // Duplicate object id 0 (two sub-chunks, geometry 300 m apart): the
+        // first sub-chunk wins, the second is ignored and counted.
+        let objects = [(0u32, quad_model_at(0.0)), (0u32, quad_model_at(300.0))];
+        let slot = full_slot([0, 0x3F, 0x3F, 0x3F]);
+        let bytes = build_file(2, (0, 0), (1, 1), &objects, Some(&slot));
+        let file = DetailsFile::parse(&bytes).expect("parse duplicates");
+        assert_eq!(file.models.len(), 1);
+        assert_eq!(
+            file.models[0].bb_min[0], -0.5,
+            "first sub-chunk of id 0 kept"
+        );
+        assert!(
+            file.warnings
+                .iter()
+                .any(|w| w.contains("duplicate id(s) [0]")),
+            "{:?}",
+            file.warnings
+        );
+        let s = *file.slot_at(0, 0).unwrap();
+        assert_eq!(
+            s.ids,
+            [
+                0,
+                DETAIL_SLOT_ID_EMPTY,
+                DETAIL_SLOT_ID_EMPTY,
+                DETAIL_SLOT_ID_EMPTY
+            ]
+        );
+        assert_eq!(
+            file.collect_instances(DecompressOptions::default()).len(),
+            25
+        );
+
+        // Gap: object ids 0 and 2 (models 300 m apart). Slot ids 0 and 2 point
+        // at their models, slot id 1 has no model and is cleared — it must NOT
+        // point at model 2 like the old compaction did.
+        let objects = [(0u32, quad_model_at(0.0)), (2u32, quad_model_at(300.0))];
+        let slot = full_slot([0, 2, 1, 0x3F]);
+        let bytes = build_file(2, (0, 0), (1, 1), &objects, Some(&slot));
+        let file = DetailsFile::parse(&bytes).expect("parse gap");
+        assert_eq!(file.models.len(), 2);
+        assert_eq!(file.models[0].bb_min[0], -0.5);
+        assert_eq!(file.models[1].bb_min[0], 299.5);
+        let s = *file.slot_at(0, 0).unwrap();
+        assert_eq!(s.ids, [0, 1, DETAIL_SLOT_ID_EMPTY, DETAIL_SLOT_ID_EMPTY]);
+        assert!(
+            file.warnings
+                .iter()
+                .any(|w| w.contains("missing detail model")),
+            "{:?}",
+            file.warnings
+        );
+        assert!(
+            file.warnings
+                .iter()
+                .any(|w| w.contains("mapped by their original object id")),
+            "{:?}",
+            file.warnings
+        );
+        let insts = file.collect_instances(DecompressOptions::default());
+        assert_eq!(insts.len(), 25);
+        assert!(insts.iter().any(|i| i.model == 0));
+        assert!(
+            insts.iter().any(|i| i.model == 1),
+            "slot id 2 -> model of id 2"
+        );
+
+        // Out-of-order sub-chunks [id 1, id 0]: models are ordered by id, slot
+        // ids map by original id (id 0 -> models[0] at x = 0, id 1 -> models[1]).
+        let objects = [(1u32, quad_model_at(300.0)), (0u32, quad_model_at(0.0))];
+        let slot = full_slot([1, 0, 0x3F, 0x3F]);
+        let bytes = build_file(2, (0, 0), (1, 1), &objects, Some(&slot));
+        let file = DetailsFile::parse(&bytes).expect("parse reordered");
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+        assert_eq!(file.models.len(), 2);
+        assert_eq!(file.models[0].bb_min[0], -0.5);
+        assert_eq!(file.models[1].bb_min[0], 299.5);
+        let s = *file.slot_at(0, 0).unwrap();
+        assert_eq!(s.ids, [1, 0, DETAIL_SLOT_ID_EMPTY, DETAIL_SLOT_ID_EMPTY]);
+        let insts = file.collect_instances(DecompressOptions::default());
+        assert_eq!(insts.len(), 25);
+        assert!(insts.iter().any(|i| i.model == 0));
+        assert!(insts.iter().any(|i| i.model == 1));
     }
 
     // -- real factory file --------------------------------------------------
