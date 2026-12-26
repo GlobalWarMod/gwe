@@ -987,33 +987,20 @@ impl WorldSim {
         }
     }
 
-    /// LOS raycast from `i`'s eye to `j`'s eye; only static geometry blocks.
+    /// LOS raycast from `i`'s eye to `j`'s eye; only static level geometry
+    /// blocks ([`los_ray_blocked`]: every character capsule — the shooter's,
+    /// the target's and any ally's — is transparent for the ray).
     fn combat_los_cast(&mut self, i: usize, j: usize, counters: &mut TickCounters) -> bool {
         let a = self.combat.pos[i];
         let b = self.combat.pos[j];
         let origin = Vec3::new(a.x, a.y + 0.6, a.z);
         let target = Vec3::new(b.x, b.y + 0.6, b.z);
-        let dx = target.x - origin.x;
-        let dy = target.y - origin.y;
-        let dz = target.z - origin.z;
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         counters.raycasts += 1;
         counters.combat_los += 1;
-        if dist <= 1e-3 {
-            return true;
-        }
-        let character = self.agents[i].character;
-        let hit = self.physics.cast_ray_excluding(
-            origin,
-            Vec3::new(dx, dy, dz),
-            dist,
-            None,
-            Some(character),
-        );
-        if hit.hit {
+        let (hit, blocked) = los_ray_blocked(&self.physics, origin, target);
+        if hit {
             counters.ray_hits += 1;
         }
-        let blocked = hit.hit && hit.character.is_none() && hit.distance < dist - 0.05;
         if blocked {
             counters.combat_los_blocked += 1;
         }
@@ -1937,7 +1924,8 @@ impl WorldSim {
 
     /// Wave 22C: line-of-sight check from `from` (shooter chest/eye) to agent `target`.
     ///
-    /// Only static level geometry blocks (the target's own capsule is excluded), matching the
+    /// Only static level geometry blocks ([`los_ray_blocked`]: every character
+    /// capsule is transparent, `from` is normally outside the world), matching the
     /// combat LOS rules. Bad indices or non-finite origins return `false`.
     pub fn net_line_of_sight(&self, from: [f32; 3], target: usize) -> bool {
         if target >= self.agents.len() || !from.iter().all(|v| v.is_finite()) {
@@ -1953,16 +1941,32 @@ impl WorldSim {
         if dist <= 0.05 {
             return true;
         }
-        let hit = self.physics.cast_ray_excluding(
-            origin,
-            Vec3::new(dx, dy, dz),
-            dist,
-            None,
-            Some(self.agents[target].character),
-        );
-        !(hit.hit && hit.character.is_none() && hit.distance < dist - 0.05)
+        let (_, blocked) = los_ray_blocked(&self.physics, origin, goal);
+        !blocked
     }
 }
+/// Eye-to-eye LOS raycast against the physics world: returns `(the ray hit
+/// world geometry within the distance, the hit blocks the line)`.
+///
+/// The ray is cast with [`PhysicsWorld::cast_ray_world`], which excludes
+/// every character capsule from the query: the shooter, the target and any
+/// ally or enemy standing in between are transparent. A character in front
+/// of a wall therefore never hides the wall behind it — the wall still
+/// blocks the line. A hit closer than 5 cm to the target eye does not block
+/// (the distance limit itself) and a zero-length ray is never blocked.
+fn los_ray_blocked<P: PhysicsWorld + ?Sized>(physics: &P, eye: Vec3, goal: Vec3) -> (bool, bool) {
+    let dx = goal.x - eye.x;
+    let dy = goal.y - eye.y;
+    let dz = goal.z - eye.z;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist <= 1e-3 {
+        return (false, false);
+    }
+    let hit = physics.cast_ray_world(eye, Vec3::new(dx, dy, dz), dist);
+    (hit.hit, hit.hit && hit.distance < dist - 0.05)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2015,5 +2019,81 @@ mod tests {
         assert!(!is_timed_action(npc::ACT_FINISH_COMBAT));
         assert!(!is_timed_action(npc::ACT_GO_TO_POINT));
         assert!(!is_timed_action(npc::ACT_CHOOSE_POINT));
+    }
+
+    /// Physics world with an optional solid wall at `x = wall_x` (0.5 x 4 x 6
+    /// m box standing on y = 0) and the given character capsules, stepped once
+    /// so the queries see the freshly added colliders (Rapier BVH).
+    fn los_test_world(wall_x: Option<f32>, characters: &[Vec3]) -> RapierPhysicsWorld {
+        let mut world = RapierPhysicsWorld::new();
+        if let Some(x) = wall_x {
+            world
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(0.25, 2.0, 3.0))
+                        .at(Vec3::new(x, 1.0, 0.0)),
+                )
+                .expect("wall body");
+        }
+        for (i, &p) in characters.iter().enumerate() {
+            let desc = CharacterControllerDesc::human(p).with_capsule(0.6, 0.35);
+            world
+                .create_character(&desc)
+                .unwrap_or_else(|e| panic!("character {i}: {e}"));
+        }
+        world.step(1.0 / 60.0);
+        world
+    }
+
+    #[test]
+    fn los_through_an_ally_is_blocked_by_the_wall_behind_it() {
+        // Shooter (x = 0) -> ally (x = 8) -> wall (x = 12) -> target (x = 20)
+        // along +X, eyes at y = 1.0. The ally capsule is the nearest hit of a
+        // plain ray; the wall behind it must still block the line.
+        let world = los_test_world(
+            Some(12.0),
+            &[Vec3::new(8.0, 0.9, 0.0), Vec3::new(20.0, 0.9, 0.0)],
+        );
+        let eye = Vec3::new(0.0, 1.0, 0.0);
+        let goal = Vec3::new(20.0, 1.0, 0.0);
+        // The raw ray does hit the ally first (the old rule misread that as
+        // "no obstacle" and let the line pass the wall).
+        let raw = world.cast_ray(eye, Vec3::new(20.0, 0.0, 0.0), 20.0);
+        assert!(
+            raw.hit && raw.character.is_some() && raw.distance < 9.0,
+            "the ally capsule must be the first hit of a full ray (hit {}, character {:?}, distance {})",
+            raw.hit,
+            raw.character,
+            raw.distance
+        );
+        let (_hit, blocked) = los_ray_blocked(&world, eye, goal);
+        assert!(
+            blocked,
+            "the wall behind the ally must block the line of sight"
+        );
+    }
+
+    #[test]
+    fn los_passes_through_characters_when_no_wall_stands_between() {
+        // Shooter -> ally -> target, no wall: characters are transparent.
+        let world = los_test_world(
+            None,
+            &[Vec3::new(8.0, 0.9, 0.0), Vec3::new(20.0, 0.9, 0.0)],
+        );
+        let eye = Vec3::new(0.0, 1.0, 0.0);
+        let goal = Vec3::new(20.0, 1.0, 0.0);
+        let (hit, blocked) = los_ray_blocked(&world, eye, goal);
+        assert!(
+            !hit && !blocked,
+            "ally / target capsules must not block LOS (hit {hit}, blocked {blocked})"
+        );
+    }
+
+    #[test]
+    fn los_without_an_ally_is_blocked_by_the_wall() {
+        let world = los_test_world(Some(12.0), &[Vec3::new(20.0, 0.9, 0.0)]);
+        let eye = Vec3::new(0.0, 1.0, 0.0);
+        let goal = Vec3::new(20.0, 1.0, 0.0);
+        let (hit, blocked) = los_ray_blocked(&world, eye, goal);
+        assert!(hit && blocked, "the wall alone must block the line");
     }
 }

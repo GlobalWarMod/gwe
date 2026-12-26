@@ -96,7 +96,8 @@ pub use laser_dot::{
 };
 pub use renderer::{
     build_rain_vertices, rain_quad_count, FrameReport, GpuPassStat, RainSettings, RenderStats,
-    Renderer, RendererConfig, ShadowFrameStat, SkyTextures, ViewFrameStat, ViewPass, ViewStats,
+    Renderer, RendererConfig, ShadowFrameStat, SkyTextures, TestSceneFrameStat, TestSceneMode,
+    ViewFrameStat, ViewPass, ViewStats,
     RAIN_DROP_LENGTH, RAIN_DROP_WIDTH, RAIN_MAX_QUADS, RAIN_SOURCE_OFFSET, RAIN_SOURCE_RADIUS,
 };
 pub use sky::{

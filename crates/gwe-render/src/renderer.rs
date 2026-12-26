@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
@@ -494,6 +495,46 @@ pub struct ShadowFrameStat {
     pub draw_calls: u32,
     /// Triangles rasterized into the shadow maps.
     pub triangles: u64,
+}
+
+/// Selection of the procedural test scene (cube mesh + object ring + ground,
+/// `scene.rs`) relative to the loaded world geometry (plan 52 §4.2, §4.5).
+///
+/// The test geometry used to be drawn (and its uniforms uploaded) in every
+/// pass together with a loaded level — up to ~105 extra draw calls per frame
+/// with two shadow cascades. It is now explicitly either the level scene or
+/// the fallback test scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TestSceneMode {
+    /// Draw the test scene only while no world geometry is loaded (default:
+    /// `--test-scene` demo, failed level load and headless screenshots keep
+    /// it; a loaded level replaces it completely).
+    #[default]
+    Auto,
+    /// Always draw the test scene, also on top of a loaded world (explicit
+    /// force; tests and A/B comparisons).
+    On,
+    /// Never draw the test scene, not even without a world.
+    Off,
+}
+
+/// Per-frame CPU counters of the procedural test scene (plan 52 §4.2,
+/// diagnostics / tests): draws recorded and per-object uniform writes issued
+/// in the last encoded frame. A frame with a loaded level reports zeros in
+/// `Auto` mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestSceneFrameStat {
+    /// Test scene selected for drawing in the last frame
+    /// (`Renderer::test_scene_active`).
+    pub active: bool,
+    /// Scene-pass per-object uniform writes (`view_proj + model`).
+    pub scene_uniform_writes: u32,
+    /// Shadow-pass per-object uniform writes (`light view_proj + model`).
+    pub shadow_uniform_writes: u32,
+    /// Scene / G-buffer test-scene draw calls recorded (all views).
+    pub scene_draws: u32,
+    /// Shadow-pass test-scene draw calls recorded (all views × cascades).
+    pub shadow_draws: u32,
 }
 
 /// Accumulator of one [`GpuPassSlot`].
@@ -1145,6 +1186,17 @@ pub struct Renderer {
     view_targets: Vec<ViewTargetGpu>,
     view_objects: Vec<Vec<ObjectGpu>>,
     object_models: Vec<Mat4>,
+    /// Test-scene selection relative to the loaded world (plan 52 §4.2):
+    /// `Auto` draws the procedural cubes only while `world` is `None`.
+    test_scene: TestSceneMode,
+    /// Test-scene selection of the last encoded frame.
+    last_test_scene_active: bool,
+    /// Per-frame CPU counters of the test scene (reset at `frame` start;
+    /// atomics because the views encode in parallel).
+    test_scene_uniform_writes: AtomicU32,
+    test_scene_shadow_uniform_writes: AtomicU32,
+    test_scene_scene_draws: AtomicU32,
+    test_scene_shadow_draws: AtomicU32,
     insert_quads: Vec<QuadGpu>,
     present_quad: Option<QuadGpu>,
     /// HDR pipeline: scene targets are `Rgba16Float` and tone mapping happens
@@ -3927,6 +3979,12 @@ impl Renderer {
             view_targets,
             view_objects,
             object_models,
+            test_scene: TestSceneMode::Auto,
+            last_test_scene_active: true,
+            test_scene_uniform_writes: AtomicU32::new(0),
+            test_scene_shadow_uniform_writes: AtomicU32::new(0),
+            test_scene_scene_draws: AtomicU32::new(0),
+            test_scene_shadow_draws: AtomicU32::new(0),
             insert_quads,
             present_quad,
             hdr,
@@ -7095,6 +7153,41 @@ impl Renderer {
         self.shadow_last
     }
 
+    /// Selects the procedural test-scene draw mode (plan 52 §4.2): `Auto`
+    /// (default) draws the test cubes only while no world geometry is loaded;
+    /// `On` forces them on top of a loaded level; `Off` never draws them.
+    pub fn set_test_scene_mode(&mut self, mode: TestSceneMode) {
+        self.test_scene = mode;
+    }
+
+    /// Current test-scene draw mode.
+    pub fn test_scene_mode(&self) -> TestSceneMode {
+        self.test_scene
+    }
+
+    /// `true` when the procedural test scene is selected for drawing in the
+    /// current frame: explicit `On`, or `Auto` while no world is loaded.
+    pub fn test_scene_active(&self) -> bool {
+        match self.test_scene {
+            TestSceneMode::On => true,
+            TestSceneMode::Off => false,
+            TestSceneMode::Auto => self.world.is_none(),
+        }
+    }
+
+    /// CPU counters of the procedural test scene of the last encoded frame
+    /// (plan 52 §4.2): zero draws / uniform writes with a loaded level in
+    /// `Auto` mode.
+    pub fn test_scene_frame_stat(&self) -> TestSceneFrameStat {
+        TestSceneFrameStat {
+            active: self.last_test_scene_active,
+            scene_uniform_writes: self.test_scene_uniform_writes.load(Ordering::Relaxed),
+            shadow_uniform_writes: self.test_scene_shadow_uniform_writes.load(Ordering::Relaxed),
+            scene_draws: self.test_scene_scene_draws.load(Ordering::Relaxed),
+            shadow_draws: self.test_scene_shadow_draws.load(Ordering::Relaxed),
+        }
+    }
+
     /// Allocates (or reallocates) the per-view cascade depth maps and rebuilds
     /// the per-view sampling bind groups. Called only from `set_shadows`.
     fn rebuild_shadow_textures(&mut self, resolution: u32, cascades: u32) -> Result<(), RhiError> {
@@ -7584,6 +7677,12 @@ impl Renderer {
         let frame_index = self.frame_index;
         self.maybe_persist_pipeline_cache();
         self.frame_index += 1;
+        // Test-scene selection + per-frame counters (plan 52 §4.2).
+        self.last_test_scene_active = self.test_scene_active();
+        self.test_scene_uniform_writes.store(0, Ordering::Relaxed);
+        self.test_scene_shadow_uniform_writes.store(0, Ordering::Relaxed);
+        self.test_scene_scene_draws.store(0, Ordering::Relaxed);
+        self.test_scene_shadow_draws.store(0, Ordering::Relaxed);
         // Wave 20B: upload the shared water uniform and this frame's CPU rain
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
@@ -8036,11 +8135,17 @@ impl Renderer {
                     &light,
                     &identity,
                 );
-                if let Some(objs) = self.shadow_gpu.object_pass_uniforms[view_index].get(c) {
-                    for (oi, model) in self.object_models.iter().enumerate() {
-                        if let Some(buf) = objs.get(oi) {
-                            write_mat_pair(&*self.device, buf, &light, model);
+                if self.test_scene_active() {
+                    if let Some(objs) = self.shadow_gpu.object_pass_uniforms[view_index].get(c) {
+                        let mut written = 0u32;
+                        for (oi, model) in self.object_models.iter().enumerate() {
+                            if let Some(buf) = objs.get(oi) {
+                                write_mat_pair(&*self.device, buf, &light, model);
+                                written += 1;
+                            }
                         }
+                        self.test_scene_shadow_uniform_writes
+                            .fetch_add(written, Ordering::Relaxed);
                     }
                 }
                 if let Some(skin) = &self.skinned {
@@ -8455,23 +8560,30 @@ impl Renderer {
         let sched = fg.schedule();
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Upload per-object uniforms for this view (this view's own buffers).
+        // Upload per-object uniforms for this view (this view's own buffers)
+        // only while the test scene is selected (plan 52 §4.2): a loaded
+        // level replaces the test geometry in every pass and its uniform
+        // writes.
         let vp = view_proj.to_cols_array();
         let cam_pos = self.views[view_index].camera.position.to_array();
-        for (oi, model) in self.object_models.iter().enumerate() {
-            let m = model.to_cols_array();
-            let mut data = [0u8; 144];
-            for i in 0..16 {
-                data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
-                data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&m[i].to_le_bytes());
+        if self.test_scene_active() {
+            for (oi, model) in self.object_models.iter().enumerate() {
+                let m = model.to_cols_array();
+                let mut data = [0u8; 144];
+                for i in 0..16 {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
+                    data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&m[i].to_le_bytes());
+                }
+                // Camera position for height fog (`scene.wgsl` ObjectUniform
+                // `cam_pos` at byte 128).
+                for k in 0..3 {
+                    data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam_pos[k].to_le_bytes());
+                }
+                self.device
+                    .write_buffer(&self.view_objects[view_index][oi].uniform, 0, &data);
             }
-            // Camera position for height fog (`scene.wgsl` ObjectUniform
-            // `cam_pos` at byte 128).
-            for k in 0..3 {
-                data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam_pos[k].to_le_bytes());
-            }
-            self.device
-                .write_buffer(&self.view_objects[view_index][oi].uniform, 0, &data);
+            self.test_scene_uniform_writes
+                .fetch_add(self.object_models.len() as u32, Ordering::Relaxed);
         }
         // World mesh: world-space vertices, so the model matrix is identity.
         if let Some(world) = &self.world {
@@ -8571,10 +8683,13 @@ impl Renderer {
     /// already sums every cascade) and (Primary only) the composite quads of
     /// the secondary views.
     fn count_view_draw_calls(&self, view_index: usize) -> u32 {
-        let mut n = self
-            .view_objects
-            .get(view_index)
-            .map_or(0, |v| v.len() as u32);
+        let mut n = if self.test_scene_active() {
+            self.view_objects
+                .get(view_index)
+                .map_or(0, |v| v.len() as u32)
+        } else {
+            0
+        };
         if let Some(world) = &self.world {
             if world.view_bind_groups.get(view_index).is_some() {
                 // Culled views draw only their visible ranges (possibly none).
@@ -8665,10 +8780,13 @@ impl Renderer {
         if cascades == 0 {
             return 0;
         }
-        let objects = self
-            .view_objects
-            .get(view_index)
-            .map_or(0, |v| v.len() as u32);
+        let objects = if self.test_scene_active() {
+            self.view_objects
+                .get(view_index)
+                .map_or(0, |v| v.len() as u32)
+        } else {
+            0
+        };
         let skin_draws = self.skinned.as_ref().map_or(0, |skin| {
             skin.instance_bind_groups.len() as u32
                 + if skin.batch_instances_count > 0 { 1 } else { 0 }
@@ -8744,7 +8862,11 @@ impl Renderer {
         };
         let mut tris = 0u64;
         for c in 0..cascades {
-            let objs = self.view_objects.get(view_index).map_or(0, |v| v.len()) as u64;
+            let objs = if self.test_scene_active() {
+                self.view_objects.get(view_index).map_or(0, |v| v.len()) as u64
+            } else {
+                0
+            };
             tris += objs * (self.index_count as u64 / 3);
             if let Some(world) = &self.world {
                 if world.view_bind_groups.get(view_index).is_some() {
@@ -9132,16 +9254,20 @@ impl Renderer {
 
     fn record_scene(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
         let shadow_bg = self.shadow_gpu.sample_bind_groups.get(view_index);
-        pe.set_pipeline(&self.scene_pipeline);
-        pe.set_vertex_buffer(0, &self.mesh_vb, 0);
-        pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
-        let objects = &self.view_objects[view_index];
-        for obj in objects.iter() {
-            pe.set_bind_group(0, &obj.bind_group, &[]);
-            if let Some(sbg) = shadow_bg {
-                pe.set_bind_group(1, sbg, &[]);
+        if self.test_scene_active() {
+            pe.set_pipeline(&self.scene_pipeline);
+            pe.set_vertex_buffer(0, &self.mesh_vb, 0);
+            pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
+            let objects = &self.view_objects[view_index];
+            for obj in objects.iter() {
+                pe.set_bind_group(0, &obj.bind_group, &[]);
+                if let Some(sbg) = shadow_bg {
+                    pe.set_bind_group(1, sbg, &[]);
+                }
+                pe.draw_indexed(0..self.index_count, 0, 0..1);
             }
-            pe.draw_indexed(0..self.index_count, 0, 0..1);
+            self.test_scene_scene_draws
+                .fetch_add(objects.len() as u32, Ordering::Relaxed);
         }
         // Opaque world (opaque + alpha-test) first; transparent world
         // materials are recorded after the skinned objects below so water /
@@ -9231,14 +9357,19 @@ impl Renderer {
             return;
         };
         // Test-scene objects (no shadow bind group: the G-buffer has no
-        // shadow sampling).
-        pe.set_pipeline(&pipes.scene);
-        pe.set_vertex_buffer(0, &self.mesh_vb, 0);
-        pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
-        if let Some(objects) = self.view_objects.get(view_index) {
-            for obj in objects {
-                pe.set_bind_group(0, &obj.bind_group, &[]);
-                pe.draw_indexed(0..self.index_count, 0, 0..1);
+        // shadow sampling); only while the test scene is selected (plan 52
+        // §4.2 — a loaded level replaces it in the deferred pass too).
+        if self.test_scene_active() {
+            pe.set_pipeline(&pipes.scene);
+            pe.set_vertex_buffer(0, &self.mesh_vb, 0);
+            pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
+            if let Some(objects) = self.view_objects.get(view_index) {
+                for obj in objects {
+                    pe.set_bind_group(0, &obj.bind_group, &[]);
+                    pe.draw_indexed(0..self.index_count, 0, 0..1);
+                }
+                self.test_scene_scene_draws
+                    .fetch_add(objects.len() as u32, Ordering::Relaxed);
             }
         }
         // Opaque + alpha-test world batches (same range order as forward).
@@ -9599,20 +9730,26 @@ impl Renderer {
     }
 
     fn record_shadow(&self, pe: &mut dyn RenderPassEncoder, view_index: usize, cascade: usize) {
-        // Test-scene objects (cube mesh) with per-object light*model uniforms.
-        if let Some(obj_bgs) = self
-            .shadow_gpu
-            .object_pass_bgs
-            .get(view_index)
-            .and_then(|c| c.get(cascade))
-        {
-            if !obj_bgs.is_empty() {
-                pe.set_pipeline(&self.shadow_pipeline);
-                pe.set_vertex_buffer(0, &self.mesh_vb, 0);
-                pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
-                for bg in obj_bgs {
-                    pe.set_bind_group(0, bg, &[]);
-                    pe.draw_indexed(0..self.index_count, 0, 0..1);
+        // Test-scene objects (cube mesh) with per-object light*model uniforms;
+        // only while the test scene is selected (plan 52 §4.2: a loaded level
+        // replaces the test cubes in the shadow passes too).
+        if self.test_scene_active() {
+            if let Some(obj_bgs) = self
+                .shadow_gpu
+                .object_pass_bgs
+                .get(view_index)
+                .and_then(|c| c.get(cascade))
+            {
+                if !obj_bgs.is_empty() {
+                    pe.set_pipeline(&self.shadow_pipeline);
+                    pe.set_vertex_buffer(0, &self.mesh_vb, 0);
+                    pe.set_index_buffer(&self.mesh_ib, IndexFormat::Uint32, 0);
+                    for bg in obj_bgs {
+                        pe.set_bind_group(0, bg, &[]);
+                        pe.draw_indexed(0..self.index_count, 0, 0..1);
+                    }
+                    self.test_scene_shadow_draws
+                        .fetch_add(obj_bgs.len() as u32, Ordering::Relaxed);
                 }
             }
         }
@@ -10550,6 +10687,10 @@ pub(crate) mod tests {
             cascades: 2,
             ..ShadowSettings::default()
         });
+        // The world-less baseline (test-scene ground and boxes) is also the
+        // shadow receiver of this test: keep the test geometry on top of the
+        // loaded quad explicitly (plan 52 §4.2 hides it for real levels).
+        r.set_test_scene_mode(TestSceneMode::On);
         let empty = render_bytes(&mut r, &device, 4);
         let empty_stat = r.shadow_frame_stat();
 
@@ -14025,5 +14166,157 @@ pub(crate) mod tests {
         assert_eq!(r.shadow_frame_stat().draw_calls, base_stat.draw_calls);
         assert_eq!(r.shadow_frame_stat().triangles, base_stat.triangles);
         assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+
+    /// Renders frames until one encodes every view (even frame index) and
+    /// returns its report (the test-scene counters describe that frame).
+    fn render_full_frame(r: &mut Renderer) -> FrameReport {
+        for _ in 0..3 {
+            let rep = r.frame(None).expect("frame");
+            if rep.views.iter().filter(|v| v.rendered).count() == r.views().len() {
+                return rep;
+            }
+        }
+        panic!("no frame with all views due");
+    }
+
+    /// Plan 52 §4.2: the procedural test scene must be explicitly selected
+    /// instead of always being drawn next to a loaded level. With a world the
+    /// test geometry is not drawn, uploaded or counted in the view pass, the
+    /// deferred G-buffer and the shadow cascades; the world's own draws stay
+    /// identical to an explicit `Off`; without a world the test scene is
+    /// still there; `On` restores the old combined scene with exactly the
+    /// test-scene draws added. Skipped without a GPU device.
+    #[test]
+    fn test_scene_is_replaced_by_a_loaded_world() {
+        let _gpu = gpu_test_lock();
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        });
+        let objects = (scene_objects().len() + 1) as u32; // + ground plane
+        let views = r.views().len() as u32;
+        assert_eq!(r.test_scene_mode(), TestSceneMode::Auto);
+        assert!(r.test_scene_active(), "no world: the test scene is active");
+
+        // --- no world (demo / failed load): test scene drawn as before ------
+        let rep_test = render_full_frame(&mut r);
+        let st_test = r.test_scene_frame_stat();
+        assert!(st_test.active);
+        assert_eq!(
+            st_test.scene_draws,
+            views * objects,
+            "one scene draw per test object in every view"
+        );
+        assert_eq!(st_test.scene_uniform_writes, views * objects);
+        assert_eq!(
+            st_test.shadow_draws,
+            views * 2 * objects,
+            "test cubes cast into both cascades of every view"
+        );
+        assert_eq!(st_test.shadow_uniform_writes, views * 2 * objects);
+
+        // --- a loaded level replaces the test scene in every pass -----------
+        let (mesh, textures, batches) = flat_world_quad(3.5, 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&mesh, &textures, &batches)
+            .expect("world");
+        assert!(!r.test_scene_active(), "world loaded: test scene inactive");
+        let rep_world = render_full_frame(&mut r);
+        let st_world = r.test_scene_frame_stat();
+        assert!(!st_world.active);
+        assert_eq!(st_world.scene_draws, 0, "no test-scene draw with a level");
+        assert_eq!(st_world.shadow_draws, 0, "no test-shadow draw with a level");
+        assert_eq!(st_world.scene_uniform_writes, 0, "no scene uniform writes");
+        assert_eq!(
+            st_world.shadow_uniform_writes, 0,
+            "no shadow uniform writes"
+        );
+        assert!(
+            rep_world.draw_calls < rep_test.draw_calls,
+            "level frame {} draw calls vs test scene {}",
+            rep_world.draw_calls,
+            rep_test.draw_calls
+        );
+
+        // The world draw list is unchanged: `Auto` with a loaded level emits
+        // exactly the same draw calls as an explicit `Off`.
+        r.set_test_scene_mode(TestSceneMode::Off);
+        assert!(!r.test_scene_active());
+        let rep_off = render_full_frame(&mut r);
+        let st_off = r.test_scene_frame_stat();
+        assert_eq!(st_off.scene_draws + st_off.shadow_draws, 0);
+        assert_eq!(
+            rep_off.draw_calls, rep_world.draw_calls,
+            "Auto (level) and Off must record the same world draws"
+        );
+        let shadow_off = r.shadow_frame_stat();
+        r.set_test_scene_mode(TestSceneMode::Auto);
+        render_full_frame(&mut r);
+        let shadow_auto = r.shadow_frame_stat();
+        assert_eq!(
+            shadow_auto.draw_calls, shadow_off.draw_calls,
+            "shadow caster draw calls do not depend on the test scene"
+        );
+        assert_eq!(
+            shadow_auto.triangles, shadow_off.triangles,
+            "shadow caster triangles do not include the test cubes"
+        );
+
+        // Explicit `On`: the old combined scene comes back and adds exactly
+        // the test-scene scene + shadow draws on top of the world draws.
+        r.set_test_scene_mode(TestSceneMode::On);
+        let rep_on = render_full_frame(&mut r);
+        let st_on = r.test_scene_frame_stat();
+        assert!(st_on.active);
+        assert_eq!(st_on.scene_draws, views * objects);
+        assert_eq!(st_on.shadow_draws, views * 2 * objects);
+        assert_eq!(
+            rep_on.draw_calls,
+            rep_world.draw_calls + st_on.scene_draws + st_on.shadow_draws,
+            "the forced test scene adds exactly its scene + shadow draws"
+        );
+
+        // --- deferred-lite G-buffer pass makes the same selection -----------
+        r.set_test_scene_mode(TestSceneMode::Auto);
+        r.set_deferred(true).expect("deferred on");
+        let rep_def = render_full_frame(&mut r);
+        let st_def = r.test_scene_frame_stat();
+        assert!(!st_def.active);
+        assert_eq!(
+            st_def.scene_draws + st_def.shadow_draws + st_def.scene_uniform_writes,
+            0,
+            "GBuffer pass must not draw or upload the test scene"
+        );
+        assert_eq!(
+            rep_def.draw_calls,
+            rep_world.draw_calls + views,
+            "deferred adds one lighting draw per view and no test-scene draws"
+        );
+        r.set_test_scene_mode(TestSceneMode::On);
+        render_full_frame(&mut r);
+        let st_def_on = r.test_scene_frame_stat();
+        assert_eq!(
+            st_def_on.scene_draws,
+            views * objects,
+            "forced On draws the test objects in the GBuffer pass too"
+        );
+        r.set_deferred(false).expect("deferred off");
+
+        // --- clearing the world brings the test scene back ------------------
+        r.set_test_scene_mode(TestSceneMode::Auto);
+        r.clear_world();
+        assert!(r.test_scene_active(), "clear_world: test scene returns");
+        let rep_clear = render_full_frame(&mut r);
+        assert_eq!(r.test_scene_frame_stat().scene_draws, views * objects);
+        assert_eq!(
+            rep_clear.draw_calls, rep_test.draw_calls,
+            "clearing the world restores the original test-scene frame"
+        );
     }
 }

@@ -41,8 +41,8 @@ use std::sync::Arc;
 
 use gwe_assets_xray::{Frustum, PortalCamera, PortalCuller, SectorGraph, VisualBounds};
 use gwe_render::{
-    compute_shadow_cascades, Camera, Renderer, RenderView, ShadowCascades, WorldDrawRange,
-    MAX_SHADOW_CASCADES,
+    compute_shadow_cascades, Camera, Renderer, RenderView, ShadowCascades, ShadowSettings,
+    WorldDrawRange, MAX_SHADOW_CASCADES,
 };
 
 use crate::level::{LevelAssets, VisualDrawRef};
@@ -92,6 +92,9 @@ struct CullWorld {
     /// Hidden visuals (`hidden[visual] == true`): excluded from every view
     /// and shadow pass (picked-up world items). Empty = nothing hidden.
     hidden: Vec<bool>,
+    /// Bumped whenever [`CullWorld::hidden`] changes (the exclusion mask is
+    /// part of the cull / shadow cache decision key, plan 52 §4.5).
+    hidden_revision: u64,
     /// Sector / portal graph of the level (portal culling). `None` when the
     /// level has no `level` sector table (fallback geometry): the cull then
     /// stays frustum + far only.
@@ -140,6 +143,7 @@ impl CullWorld {
             bounds_triangles,
             local_space_visuals: 0,
             hidden: Vec::new(),
+            hidden_revision: 0,
             graph: if assets.sectors.sectors.is_empty() {
                 None
             } else {
@@ -153,6 +157,19 @@ impl CullWorld {
     }
 }
 
+/// Everything the per-cascade shadow caster lists depend on besides the
+/// camera (`view_proj` in [`ViewCache::key`], which already encodes the
+/// camera and aspect): the shadow settings, the sun direction and the hidden
+/// (exclusion) mask revision of the world (plan 52 §4.5). A change in any of
+/// them invalidates the cached cascade lists even when the camera is static
+/// (e.g. `r_shadow_distance` 30 → 120).
+#[derive(Clone, Copy, PartialEq)]
+struct ShadowKey {
+    settings: ShadowSettings,
+    sun_dir: [f32; 3],
+    hidden_revision: u64,
+}
+
 /// Per-view reusable cull buffers + cached draw list.
 struct ViewCache {
     /// Whether `key`/`ranges` hold a valid cull result.
@@ -160,6 +177,8 @@ struct ViewCache {
     /// `view_proj` of the cached result (16 floats, column major) — a change
     /// means the camera moved and the view has to be culled again.
     key: [f32; 16],
+    /// Shadow decision key of the cached cascade lists (`None` = none built).
+    shadow_key: Option<ShadowKey>,
     /// Culled draw list of the view (also handed to the renderer).
     ranges: Vec<WorldDrawRange>,
     /// Visible visual ids (scratch, reused).
@@ -172,6 +191,9 @@ struct ViewCache {
     range_budget: u32,
     /// Gaps between runs of all batches (scratch, reused).
     gaps: Vec<u32>,
+    /// Index ranges of the hidden visuals of the world (scratch, reused):
+    /// a merge gap overlapping one of them is never bridged (plan 52 §4.5).
+    hidden_ranges: Vec<(u32, u32)>,
     /// Visible-sector generation marks of the last portal pass
     /// (`sector_visible[s] == sector_gen` = sector `s` is visible); length
     /// grows to the sector count of the graph once and is reused.
@@ -195,12 +217,14 @@ impl ViewCache {
         Self {
             valid: false,
             key: [f32::NAN; 16],
+            shadow_key: None,
             ranges: Vec::new(),
             visible: Vec::new(),
             batch_ranges: vec![Vec::new(); batch_count],
             applied: false,
             range_budget: 1,
             gaps: Vec::new(),
+            hidden_ranges: Vec::new(),
             sector_visible: Vec::new(),
             sector_gen: 0,
             shadow_visible: Vec::new(),
@@ -220,6 +244,10 @@ struct ViewAcc {
     passes: u64,
     /// Due frames that reused the cached draw list (camera unchanged).
     cache_hits: u64,
+    /// Due frames whose view list was cached but whose shadow cascade lists
+    /// were rebuilt (shadow settings / sun / hidden mask changed while the
+    /// camera stood still; plan 52 §4.5).
+    shadow_rebuilds: u64,
     /// Due frames skipped because the view is not rendered this frame
     /// (`frame_interval > 1`).
     skipped: u64,
@@ -397,6 +425,7 @@ impl CullContext {
             }
         }
         if newly > 0 {
+            self.world.hidden_revision = self.world.hidden_revision.wrapping_add(1);
             for cache in self.views.iter_mut() {
                 cache.valid = false;
             }
@@ -411,6 +440,7 @@ impl CullContext {
             for slot in self.world.hidden.iter_mut() {
                 *slot = false;
             }
+            self.world.hidden_revision = self.world.hidden_revision.wrapping_add(1);
             for cache in self.views.iter_mut() {
                 cache.valid = false;
             }
@@ -507,8 +537,15 @@ impl CullContext {
             }
             let vp = camera.view_proj(aspect);
             let key = vp.to_cols_array();
+            let shadow_key = ShadowKey {
+                settings: shadow_cfg,
+                sun_dir,
+                hidden_revision: self.world.hidden_revision,
+            };
             let cache = &mut self.views[vi];
-            if cache.valid && cache.key == key {
+            let view_same = cache.valid && cache.key == key;
+            let shadow_same = cache.shadow_key == Some(shadow_key);
+            if view_same && shadow_same {
                 acc.cache_hits += 1;
                 acc.last_cached = true;
                 if !cache.applied {
@@ -533,27 +570,38 @@ impl CullContext {
                 }
                 continue;
             }
-            let t0 = Instant::now();
-            let portal = if portal_on {
-                self.portal_culler.as_mut()
+            // Camera unchanged (`view_same`) but the shadow decision key moved
+            // (shadow settings / sun direction / hidden mask revision): keep
+            // the visible draw list and rebuild only the cascade caster lists.
+            // Otherwise the camera changed: full cull of the view.
+            let (outcome, cull_ms) = if view_same {
+                (None, 0.0)
             } else {
-                None
+                let t0 = Instant::now();
+                let portal = if portal_on {
+                    self.portal_culler.as_mut()
+                } else {
+                    None
+                };
+                let outcome = cull_view(&self.world, &camera, aspect, self.detailed, portal, cache);
+                (Some(outcome), t0.elapsed().as_secs_f64() * 1000.0)
             };
-            let outcome = cull_view(&self.world, &camera, aspect, self.detailed, portal, cache);
-            let cull_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            cache.key = key;
-            cache.valid = true;
-            cache.applied = match renderer.set_world_view_ranges(vi, &cache.ranges) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!(
-                        "world culling: view {} draw list rejected ({e}); drawing full batches",
-                        self.names.get(vi).map(String::as_str).unwrap_or("?")
-                    );
-                    false
-                }
-            };
-            cache.valid = cache.applied;
+            if outcome.is_some() {
+                cache.key = key;
+                cache.valid = true;
+                cache.applied = match renderer.set_world_view_ranges(vi, &cache.ranges) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!(
+                            "world culling: view {} draw list rejected ({e}); drawing full batches",
+                            self.names.get(vi).map(String::as_str).unwrap_or("?")
+                        );
+                        false
+                    }
+                };
+                cache.valid = cache.applied;
+            }
+            cache.shadow_key = Some(shadow_key);
             // Per-cascade shadow caster culling (`--shadows`): the shadow
             // passes of the view draw only the view's visible visuals that
             // intersect each cascade's light frustum.
@@ -581,22 +629,31 @@ impl CullContext {
                 cache.shadow_cascades = count;
                 cache.shadow_applied = ok;
             }
-            acc.passes += 1;
-            acc.cull_ms_sum += cull_ms;
-            acc.sectors_visible_sum += outcome.sectors_visible as u64;
-            acc.sector_culled_sum += outcome.sector_culled as u64;
-            acc.after_sector_visuals_sum += outcome.after_sector_visuals as u64;
-            acc.after_sector_triangles_sum += outcome.after_sector_triangles;
-            acc.visible_visuals_sum += outcome.visible_visuals as u64;
-            acc.culled_frustum_sum += outcome.culled_frustum as u64;
-            acc.culled_far_sum += outcome.culled_far as u64;
-            acc.visible_triangles_sum += outcome.visible_triangles;
-            acc.drawn_triangles_sum += outcome.drawn_triangles;
-            acc.visible_batches_sum += outcome.visible_batches as u64;
-            acc.ranges_sum += outcome.ranges as u64;
-            acc.last_cached = false;
-            frame_visible = frame_visible.max(outcome.visible_visuals);
-            frame_batches = frame_batches.max(outcome.visible_batches);
+            match outcome {
+                Some(outcome) => {
+                    acc.passes += 1;
+                    acc.cull_ms_sum += cull_ms;
+                    acc.sectors_visible_sum += outcome.sectors_visible as u64;
+                    acc.sector_culled_sum += outcome.sector_culled as u64;
+                    acc.after_sector_visuals_sum += outcome.after_sector_visuals as u64;
+                    acc.after_sector_triangles_sum += outcome.after_sector_triangles;
+                    acc.visible_visuals_sum += outcome.visible_visuals as u64;
+                    acc.culled_frustum_sum += outcome.culled_frustum as u64;
+                    acc.culled_far_sum += outcome.culled_far as u64;
+                    acc.visible_triangles_sum += outcome.visible_triangles;
+                    acc.drawn_triangles_sum += outcome.drawn_triangles;
+                    acc.visible_batches_sum += outcome.visible_batches as u64;
+                    acc.ranges_sum += outcome.ranges as u64;
+                    acc.last_cached = false;
+                    frame_visible = frame_visible.max(outcome.visible_visuals);
+                    frame_batches = frame_batches.max(outcome.visible_batches);
+                }
+                None => {
+                    // Static camera, shadow cascade lists rebuilt only.
+                    acc.shadow_rebuilds += 1;
+                    acc.last_cached = false;
+                }
+            }
         }
         if frame_visible > 0 {
             self.last_visible_visuals = frame_visible;
@@ -696,7 +753,13 @@ struct CullOutcome {
 /// drawn as well (harmless visually: the gap geometry was culled by the
 /// frustum and is clipped, it just costs GPU time), which bounds the number
 /// of draw calls per batch.
-fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32) {
+///
+/// A gap overlapping a hidden visual's index range (`hidden`, sorted
+/// `(start, end)` ranges of the hidden visuals) is **never** bridged, even
+/// on a tight budget: the hidden geometry is inside the view and would be
+/// drawn (plan 52 §4.5 — the bug re-drew picked-up world items). Blocks
+/// are merged only across frustum-culled gaps.
+fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32, hidden: &[(u32, u32)]) {
     ranges.sort_unstable();
     if ranges.len() < 2 {
         return;
@@ -704,8 +767,13 @@ fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32) {
     let mut write = 0usize;
     for read in 1..ranges.len() {
         let (s, e) = ranges[read];
-        if s <= ranges[write].1.saturating_add(max_gap) {
-            if e > ranges[write].1 {
+        let cur_end = ranges[write].1;
+        // Touching / overlapping runs always merge; a positive gap merges
+        // within the budget unless a hidden range lies inside it.
+        let bridge = s <= cur_end
+            || (max_gap > 0 && s - cur_end <= max_gap && !gap_has_hidden(cur_end, s, hidden));
+        if bridge {
+            if e > cur_end {
                 ranges[write].1 = e;
             }
         } else {
@@ -714,6 +782,49 @@ fn merge_ranges(ranges: &mut Vec<(u32, u32)>, max_gap: u32) {
         }
     }
     ranges.truncate(write + 1);
+}
+
+/// Whether any hidden index range overlaps the open gap `(start, end)`.
+/// `hidden` is sorted by start; the list holds only hidden visuals (usually
+/// empty), so the linear scan is short.
+fn gap_has_hidden(start: u32, end: u32, hidden: &[(u32, u32)]) -> bool {
+    hidden
+        .iter()
+        .any(|&(hs, he)| hs < end && he > start)
+}
+
+/// Fills `out` with the sorted, non-overlapping index ranges of the hidden
+/// visuals of `world` (cleared when nothing is hidden).
+fn hidden_index_ranges(world: &CullWorld, out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    if !world.hidden.iter().any(|h| *h) {
+        return;
+    }
+    for (visual, hidden) in world.hidden.iter().enumerate() {
+        if !*hidden {
+            continue;
+        }
+        if let Some(Some(d)) = world.draw_by_visual.get(visual) {
+            if d.index_count > 0 {
+                out.push((d.index_start, d.index_end()));
+            }
+        }
+    }
+    out.sort_unstable();
+    // Merge touching / overlapping hidden ranges (shared-range visuals).
+    let mut write = 0usize;
+    for read in 1..out.len() {
+        let (s, e) = out[read];
+        if s <= out[write].1 {
+            if e > out[write].1 {
+                out[write].1 = e;
+            }
+        } else {
+            write += 1;
+            out[write] = (s, e);
+        }
+    }
+    out.truncate(write + 1);
 }
 
 /// Portal + frustum-culls the world for one camera and fills `cache.ranges`
@@ -855,6 +966,7 @@ fn cull_view(
         cache.range_budget,
         &mut cache.batch_ranges,
         &mut cache.gaps,
+        &mut cache.hidden_ranges,
         &mut cache.ranges,
     );
     CullOutcome {
@@ -881,19 +993,23 @@ fn cull_view(
 /// 2. sorts and merges touching/overlapping runs per batch,
 /// 3. applies the draw-call budget (`range_budget * visible_batches` ranges,
 ///    never more than the unculled batch count): over budget, the smallest
-///    gaps are merged first (drawn but clipped) until the ranges fit,
+///    non-hidden gaps are merged first (drawn but clipped) until the ranges
+///    fit; gaps covering a hidden visual are never bridged (`merge_ranges`),
 /// 4. emits the ranges in texture order (`world.batch_order`).
 ///
 /// Returns `(visible_triangles, visible_batches, drawn_indices)`. All scratch
 /// buffers are reused (`zero-alloc`).
+#[allow(clippy::too_many_arguments)]
 fn build_draw_list(
     world: &CullWorld,
     visuals: &[u32],
     range_budget: u32,
     batch_ranges: &mut Vec<Vec<(u32, u32)>>,
     gaps: &mut Vec<u32>,
+    hidden_ranges: &mut Vec<(u32, u32)>,
     out: &mut Vec<WorldDrawRange>,
 ) -> (u64, u32, u64) {
+    hidden_index_ranges(world, hidden_ranges);
     for br in batch_ranges.iter_mut() {
         br.clear();
     }
@@ -915,7 +1031,7 @@ fn build_draw_list(
             continue;
         }
         visible_batches += 1;
-        merge_ranges(br, 0);
+        merge_ranges(br, 0, hidden_ranges);
         exact_ranges += br.len() as u32;
     }
     let target = if range_budget == 0 {
@@ -930,7 +1046,11 @@ fn build_draw_list(
         gaps.clear();
         for br in batch_ranges.iter() {
             for w in br.windows(2) {
-                gaps.push(w[1].0 - w[0].1);
+                let (gap_start, gap_end) = (w[0].1, w[1].0);
+                // Gaps covering a hidden visual are not candidate merges.
+                if !gap_has_hidden(gap_start, gap_end, hidden_ranges) {
+                    gaps.push(gap_end - gap_start);
+                }
             }
         }
         gaps.sort_unstable();
@@ -940,7 +1060,7 @@ fn build_draw_list(
             .unwrap_or(0);
         for br in batch_ranges.iter_mut() {
             if br.len() > 1 {
-                merge_ranges(br, threshold);
+                merge_ranges(br, threshold, hidden_ranges);
             }
         }
     }
@@ -992,6 +1112,7 @@ fn shadow_cascade_ranges(
         shadow_ranges,
         batch_ranges,
         gaps,
+        hidden_ranges,
         range_budget,
         ..
     } = cache;
@@ -1029,6 +1150,7 @@ fn shadow_cascade_ranges(
             *range_budget,
             batch_ranges,
             gaps,
+            hidden_ranges,
             out,
         );
     }
@@ -1111,6 +1233,7 @@ mod tests {
             bounds_triangles: total_triangles,
             local_space_visuals: 0,
             hidden: Vec::new(),
+            hidden_revision: 0,
             graph: None,
         }
     }
@@ -1129,18 +1252,33 @@ mod tests {
     #[test]
     fn merge_ranges_sorts_and_merges_adjacent_and_overlapping() {
         let mut r = vec![(12, 18), (0, 6), (6, 12), (24, 30), (40, 46), (43, 50)];
-        merge_ranges(&mut r, 0);
+        merge_ranges(&mut r, 0, &[]);
         assert_eq!(r, vec![(0, 18), (24, 30), (40, 50)]);
         // Gaps up to `max_gap` are drawn through as well.
         let mut gap = vec![(0, 6), (12, 18), (30, 36)];
-        merge_ranges(&mut gap, 6);
+        merge_ranges(&mut gap, 6, &[]);
         assert_eq!(gap, vec![(0, 18), (30, 36)]);
         let mut one = vec![(3, 9)];
-        merge_ranges(&mut one, 0);
+        merge_ranges(&mut one, 0, &[]);
         assert_eq!(one, vec![(3, 9)]);
         let mut empty: Vec<(u32, u32)> = Vec::new();
-        merge_ranges(&mut empty, 0);
+        merge_ranges(&mut empty, 0, &[]);
         assert!(empty.is_empty());
+        // A gap covering a hidden visual range is never bridged, even when
+        // the budget allows it (plan 52 §4.5): [0,6) and [12,18) stay apart
+        // while the hidden [6,12) sits between them.
+        let mut hidden_mid = vec![(0, 6), (12, 18)];
+        merge_ranges(&mut hidden_mid, 6, &[(6, 12)]);
+        assert_eq!(hidden_mid, vec![(0, 6), (12, 18)]);
+        // A hidden range outside the gap does not block an ordinary merge.
+        let mut hidden_outside = vec![(0, 6), (12, 18), (30, 36)];
+        merge_ranges(&mut hidden_outside, 6, &[(20, 30)]);
+        assert_eq!(hidden_outside, vec![(0, 18), (30, 36)]);
+        // A hidden range shared with a visible range does not block the
+        // following gap either (adjacent, not inside).
+        let mut shared = vec![(0, 6), (12, 18)];
+        merge_ranges(&mut shared, 6, &[(0, 6)]);
+        assert_eq!(shared, vec![(0, 18)]);
     }
 
     #[test]
@@ -1843,6 +1981,203 @@ mod tests {
         // No shadows: a cascade count of 0 -> nothing to fill.
         let none = ShadowCascades::default();
         assert_eq!(shadow_cascade_ranges(&world, &none, &mut cache), 0);
+    }
+
+    /// Plan 52 §4.5(a): a hidden middle visual must never be drawn through
+    /// by the range-budget merge. One material batch with ranges
+    /// `[0,6) [6,12) [12,18)`, the middle one hidden: the default budget
+    /// factor clamps the target to `world.batch_count() == 1` range, and the
+    /// old merge bridged the 6-index gap into `[0,18)` — re-drawing the
+    /// hidden item. The fix keeps two ranges (one extra draw call).
+    #[test]
+    fn hidden_middle_visual_is_not_drawn_through_on_a_tight_budget() {
+        let bounds = vec![
+            visual_bounds(0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(1, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            visual_bounds(2, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+        ];
+        let mut world = test_world(
+            bounds,
+            &[draw(0, 0, 0, 6), draw(1, 0, 6, 6), draw(2, 0, 12, 6)],
+        );
+        // Single-batch world: `min(budget * visible_batches, batch_count)`
+        // is 1, so the budget forces a merge whenever more than one range
+        // is left.
+        world.batch_texture.truncate(1);
+        world.batch_order = vec![0];
+        world.hidden = vec![false, true, false];
+        let cam = camera([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 0.1, 100.0);
+        let mut cache = ViewCache::new(world.batch_count());
+        cache.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
+        let out = cull_view(&world, &cam, 16.0 / 9.0, true, None, &mut cache);
+        assert_eq!(out.visible_visuals, 2, "only the two outer visuals are visible");
+        assert_eq!(out.visible_triangles, 4);
+        let hidden = (6u32, 12u32);
+        assert!(
+            !cache.ranges.iter().any(|r| {
+                let end = r.index_start + r.index_count;
+                r.index_start < hidden.1 && end > hidden.0
+            }),
+            "no emitted range may cover the hidden indices {hidden:?}: {:?}",
+            cache.ranges
+        );
+        assert_eq!(
+            out.drawn_triangles, out.visible_triangles,
+            "hidden geometry must not be drawn ({:?})",
+            cache.ranges
+        );
+        assert_eq!(cache.ranges.len(), 2, "one extra draw call is accepted");
+        // Same world without hiding anything: the budget still merges the
+        // two outer ranges into the single `[0,18)` draw the budget asks for.
+        let mut all_visible = test_world(
+            vec![
+                visual_bounds(0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+                visual_bounds(1, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+                visual_bounds(2, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], 6),
+            ],
+            &[draw(0, 0, 0, 6), draw(1, 0, 6, 6), draw(2, 0, 12, 6)],
+        );
+        all_visible.batch_texture.truncate(1);
+        all_visible.batch_order = vec![0];
+        let mut cache2 = ViewCache::new(all_visible.batch_count());
+        cache2.range_budget = DEFAULT_RANGE_BUDGET_FACTOR;
+        let out2 = cull_view(
+            &all_visible,
+            &cam,
+            16.0 / 9.0,
+            true,
+            None,
+            &mut cache2,
+        );
+        assert_eq!(out2.visible_visuals, 3);
+        assert_eq!(out2.ranges, 1, "frustum-gap merging still works");
+        assert_eq!(out2.drawn_triangles, 6);
+    }
+
+    /// Plan 52 §4.5(b): a shadow-distance change (`r_shadow_distance`
+    /// 30 -> 120) on a static camera rebuilds the per-cascade caster lists
+    /// (the old cache decision compared only the camera `view_proj`). The
+    /// rebuilt lists equal a fresh start at 120 m; shadows off -> on
+    /// rebuilds again. Skipped without game data or a GPU device.
+    #[test]
+    fn shadow_cascade_cache_rebuilds_when_shadow_distance_changes() {
+        use gwe_rhi::{DeviceDesc, RhiInstance};
+        use gwe_render::{Renderer, RendererConfig};
+
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT).exists() {
+            eprintln!("skip: {ROOT} is not present");
+            return;
+        }
+        let a = match crate::level::load(ROOT, Some("labx8")) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("skip: labx8 not loadable: {e}");
+                return;
+            }
+        };
+        let Ok(inst) = gwe_rhi_wgpu::WgpuInstance::new() else {
+            eprintln!("skip: no GPU instance");
+            return;
+        };
+        let Ok(dev) = inst.open_device(None, &DeviceDesc::default()) else {
+            eprintln!("skip: no GPU device");
+            return;
+        };
+        let device: std::sync::Arc<dyn gwe_rhi::Device> = std::sync::Arc::from(dev);
+        let shadow_settings = |enabled: bool, distance: f32| gwe_render::ShadowSettings {
+            enabled,
+            resolution: 512,
+            cascades: 2,
+            max_distance: distance,
+            ..gwe_render::ShadowSettings::default()
+        };
+        let make = |distance: f32| -> Renderer {
+            let mut r = Renderer::new(
+                device.clone(),
+                RendererConfig {
+                    width: 320,
+                    height: 180,
+                    surface_format: None,
+                    hdr: true,
+                },
+            )
+            .expect("renderer");
+            r.set_world_batches(&a.mesh, &a.textures, &a.batches)
+                .expect("labx8 world upload");
+            r.set_shadows(shadow_settings(true, distance));
+            r
+        };
+        let mut changed = make(30.0);
+        let mut fresh = make(120.0);
+        let mut ctx_changed =
+            CullContext::new(&a, changed.views(), false, DEFAULT_RANGE_BUDGET_FACTOR)
+                .expect("labx8 has a visual draw map");
+        let mut ctx_fresh = CullContext::new(&a, fresh.views(), false, DEFAULT_RANGE_BUDGET_FACTOR)
+            .expect("labx8 has a visual draw map");
+        // Warm both up on the (static) default cameras: the second and later
+        // updates are cache hits.
+        for _ in 0..4 {
+            ctx_changed.update(&mut changed);
+            changed.frame(None).expect("changed frame");
+            ctx_fresh.update(&mut fresh);
+            fresh.frame(None).expect("fresh frame");
+        }
+        let shadow_30 = ctx_changed.views[0].shadow_ranges.clone();
+        let cascades_30 = ctx_changed.views[0].shadow_cascades;
+        let ranges_fresh = ctx_fresh.views[0].ranges.clone();
+        let shadow_fresh = ctx_fresh.views[0].shadow_ranges.clone();
+        let cascades_fresh = ctx_fresh.views[0].shadow_cascades;
+        assert_eq!(cascades_30, 2);
+        assert_eq!(cascades_fresh, 2);
+        assert_ne!(
+            shadow_30, shadow_fresh,
+            "the 30 m and 120 m cascade caster lists must differ for this test to mean anything"
+        );
+        let hits_before = ctx_changed.acc[0].cache_hits;
+        let rebuilds_before = ctx_changed.acc[0].shadow_rebuilds;
+
+        // Same static camera, new shadow distance: only the cascade lists
+        // are rebuilt (the visible draw list stays cached).
+        changed.set_shadows(shadow_settings(true, 120.0));
+        ctx_changed.update(&mut changed);
+        changed.frame(None).expect("changed frame");
+        assert_eq!(
+            ctx_changed.acc[0].shadow_rebuilds,
+            rebuilds_before + 1,
+            "r_shadow_distance 30 -> 120 on a static camera must rebuild the cascades"
+        );
+        assert_eq!(
+            ctx_changed.acc[0].cache_hits, hits_before,
+            "the shadow-only rebuild is not a cache hit"
+        );
+        assert_eq!(
+            ctx_changed.views[0].shadow_ranges, shadow_fresh,
+            "after 30 -> 120 the CPU shadow lists equal a fresh start at 120"
+        );
+        assert_eq!(ctx_changed.views[0].shadow_cascades, cascades_fresh);
+        assert_eq!(
+            ctx_changed.views[0].ranges, ranges_fresh,
+            "the visible draw list equals a fresh start"
+        );
+
+        // Shadows off: no cascade lists; back on at 120 m: rebuilt to the
+        // same lists as the fresh 120 m renderer.
+        changed.set_shadows(shadow_settings(false, 120.0));
+        ctx_changed.update(&mut changed);
+        changed.frame(None).expect("changed frame");
+        assert_eq!(
+            ctx_changed.views[0].shadow_cascades, 0,
+            "shadows off drops the cascade lists"
+        );
+        changed.set_shadows(shadow_settings(true, 120.0));
+        ctx_changed.update(&mut changed);
+        changed.frame(None).expect("changed frame");
+        assert_eq!(
+            ctx_changed.views[0].shadow_ranges, shadow_fresh,
+            "shadows off -> on rebuilds the 120 m cascade lists"
+        );
+        assert_eq!(ctx_changed.views[0].shadow_cascades, cascades_fresh);
     }
 }
 
