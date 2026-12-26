@@ -99,8 +99,27 @@ pub struct AlifeBridge {
     pub online_agents_last: u32,
     /// Orders issued to online agents by the last/accumulated steps.
     pub orders_issued: u64,
-    /// Agents tagged with a squad id (last step).
+    /// Agents tagged with a squad id (last step; unique live agents, plan 58 A1).
     pub bound_agents: u32,
+    /// Online squad members that could not be bound to a live agent last step (A1).
+    pub member_deficit: u32,
+    /// Accumulated member deficits over the run (A1).
+    pub member_deficit_total: u64,
+    /// Bound live members per squad at the last step (index = squad id, A1).
+    pub squad_bound: Vec<u32>,
+    /// Order attempts per squad over the run (index = squad id, A2).
+    pub squad_attempts: Vec<u64>,
+    /// Applied orders per squad over the run (index = squad id, A2).
+    pub squad_orders: Vec<u64>,
+    /// Orders handed to a substitute leader after the leader died/changed (A1).
+    pub leader_substitutes: u64,
+    /// Members whose previous binding was lost (death/removal/respawn, A1).
+    pub bindings_lost: u64,
+    /// Separate attempt / projection / application quotas used by the last
+    /// ALife step (plan 58 A2).
+    pub step_attempts: u32,
+    pub step_projections: u32,
+    pub step_applied: u32,
     /// Online squads that produced no order (no nav node in range / cap).
     pub orders_skipped: u64,
     /// Offline squad-step moves (squads that changed position while offline).
@@ -270,6 +289,16 @@ impl AlifeBridge {
             online_agents_last: 0,
             orders_issued: 0,
             bound_agents: 0,
+            member_deficit: 0,
+            member_deficit_total: 0,
+            squad_bound: Vec::new(),
+            squad_attempts: Vec::new(),
+            squad_orders: Vec::new(),
+            leader_substitutes: 0,
+            bindings_lost: 0,
+            step_attempts: 0,
+            step_projections: 0,
+            step_applied: 0,
             orders_skipped: 0,
             offline_moves: 0,
             arrivals: 0,
@@ -323,6 +352,22 @@ impl AlifeBridge {
         } else {
             self.step_ms_sum / self.steps as f64
         }
+    }
+
+    /// Plan 58 A1/A2: clears the bridge-local review counters (member deficit,
+    /// per-squad attempts/orders, leader substitutes). They are diagnostic and
+    /// not part of the serialized simulation state.
+    pub fn reset_review_counters(&mut self) {
+        self.member_deficit = 0;
+        self.member_deficit_total = 0;
+        self.squad_bound.clear();
+        self.squad_attempts.clear();
+        self.squad_orders.clear();
+        self.leader_substitutes = 0;
+        self.bindings_lost = 0;
+        self.step_attempts = 0;
+        self.step_projections = 0;
+        self.step_applied = 0;
     }
 
     /// Clears the previous-step comparison markers. Called when the world is

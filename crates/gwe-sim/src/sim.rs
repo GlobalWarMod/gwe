@@ -300,6 +300,17 @@ const NAV_MAX_PATH_NODES: u32 = 512;
 const NAV_HEURISTIC_WEIGHT: f32 = 1.5;
 /// Snap radius of a world point to the nearest graph node (m).
 const NAV_SNAP_DISTANCE: f32 = 3.0;
+/// Local detour / intermediate leg candidates searched in the ring around the
+/// agent (plan 58, D2).
+const NAV_DETOUR_MIN: f32 = 2.0;
+const NAV_DETOUR_MAX: f32 = 16.0;
+/// Maximum candidates inspected from the reused ring buffer.
+const NAV_DETOUR_NODES: usize = 32;
+/// Failed path executions (blocked routes) tolerated before an explicit order
+/// fails with [`NavFailReason::Blocked`] (plan 58, D2).
+const NAV_MAX_REROUTES: u32 = 3;
+/// Short wait (ticks) at a temporary obstacle before a re-request/detour (D2).
+const NAV_BLOCKED_WAIT_TICKS: u64 = 8;
 /// Path requests per batch chunk when the nav time budget is active.
 /// Snap radius of a spawn point to the nearest graph node (m).
 const NAV_SPAWN_SNAP: f32 = 2.5;
@@ -318,8 +329,13 @@ const ORDER_MIN_SPEED: f32 = 0.2;
 const ORDER_MAX_SPEED: f32 = 20.0;
 /// Maximum ALife movement orders issued per ALife step.
 const MAX_ALIFE_ORDERS_PER_STEP: usize = 64;
-/// Maximum squad members bound to simulation agents per online squad.
-const MAX_ALIFE_SQUAD_MEMBERS: usize = 8;
+/// Separate per-step ALife order quotas (plan 58, A2): candidates attempted,
+/// source targets projected on the graph and orders actually applied.
+const MAX_ALIFE_PROJECTIONS_PER_STEP: usize = MAX_ALIFE_ORDERS_PER_STEP;
+const MAX_ALIFE_APPLICATIONS_PER_STEP: usize = MAX_ALIFE_ORDERS_PER_STEP;
+/// Squared distance (m^2) below which an unchanged ALife squad target is a
+/// repeat of the previous order and is dropped before the graph snap (A2).
+const ALIFE_ORDER_SAME_DIST_SQ: f32 = ORDER_SAME_DIST_SQ;
 /// Ticks between two scheme-selector evaluations of one agent (staggered by index).
 const SCHEME_EVAL_STRIDE: usize = 8;
 /// Ticks a cached Lua selector result stays valid.
@@ -685,6 +701,25 @@ pub struct TickCounters {
     pub scheme_arrivals: u64,
     /// ECS `Position` components written by the commit phase (dirty ECS rows).
     pub ecs_writes: u64,
+    /// Navigation start-node bindings (`nearest_node_filtered`) performed this
+    /// tick; bounded by the preparation quota (plan 58, D3).
+    pub nav_binds: u64,
+    /// Path requests left waiting because the preparation quota ran out this tick.
+    pub nav_prep_deferred: u64,
+    /// Pending path requests whose `retry_tick` is still in the future this tick.
+    pub nav_retry_wait: u64,
+    /// Failed path searches: the agent is not on the graph (`NoStart`, D2).
+    pub nav_fail_no_start: u64,
+    /// Failed path searches: no node near the requested target (`NoGoal`, D2).
+    pub nav_fail_no_goal: u64,
+    /// Failed path searches: target not directed-reachable (`Disconnected`, D2).
+    pub nav_fail_disconnected: u64,
+    /// Failed path searches: A* expansion/depth budget hit (`BudgetExceeded`, D2).
+    pub nav_fail_budget: u64,
+    /// Failed path execution: route blocked (`Blocked`, D2).
+    pub nav_fail_blocked: u64,
+    /// Orders cancelled (replaced, death/removal) (`Cancelled`, D2).
+    pub nav_fail_cancelled: u64,
 }
 
 impl TickCounters {
@@ -742,6 +777,15 @@ impl TickCounters {
         self.scheme_switches += other.scheme_switches;
         self.scheme_arrivals += other.scheme_arrivals;
         self.ecs_writes += other.ecs_writes;
+        self.nav_binds += other.nav_binds;
+        self.nav_prep_deferred += other.nav_prep_deferred;
+        self.nav_retry_wait += other.nav_retry_wait;
+        self.nav_fail_no_start += other.nav_fail_no_start;
+        self.nav_fail_no_goal += other.nav_fail_no_goal;
+        self.nav_fail_disconnected += other.nav_fail_disconnected;
+        self.nav_fail_budget += other.nav_fail_budget;
+        self.nav_fail_blocked += other.nav_fail_blocked;
+        self.nav_fail_cancelled += other.nav_fail_cancelled;
     }
 }
 
@@ -795,12 +839,166 @@ fn smooth_heading(hx: f32, hz: f32, dx: f32, dz: f32, max_angle: f32) -> (f32, f
     }
 }
 
-/// One queued navigation path request.
+/// One queued navigation path request (plan 58, D3).
 #[derive(Clone, Copy, Debug)]
 struct NavQuery {
     agent: usize,
     from: NodeId,
     to: NodeId,
+    /// Validation key of the request across the tick boundary (plan 58 D3):
+    /// stable agent id, spawn generation, order revision and graph revision.
+    id: u32,
+    generation: u32,
+    order_revision: u32,
+    graph_revision: u64,
+}
+
+/// Source of an agent's active movement order (plan 58, D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+enum OrderSource {
+    /// No external order (free roam / default behaviour).
+    #[default]
+    None = 0,
+    /// Free-roam destination picked by the scheme logic.
+    Roam = 1,
+    /// Explicit order from Lua (`move_to`).
+    Lua = 2,
+    /// Background order of the offline ALife squad bridge.
+    Alife = 3,
+}
+
+impl OrderSource {
+    fn code(self) -> u8 {
+        self as u8
+    }
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::None),
+            1 => Some(Self::Roam),
+            2 => Some(Self::Lua),
+            3 => Some(Self::Alife),
+            _ => None,
+        }
+    }
+}
+
+/// Reason a navigation request or an explicit movement order failed (plan 58, D2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NavFailReason {
+    /// The agent is not on the navigation graph within the snap radius.
+    NoStart = 0,
+    /// No navigation node near the requested target.
+    NoGoal = 1,
+    /// The target is not directed-reachable from the agent (island / one-way).
+    Disconnected = 2,
+    /// A* hit its expansion/depth budget without a path.
+    BudgetExceeded = 3,
+    /// The route was blocked repeatedly (temporary obstacle / wall).
+    Blocked = 4,
+    /// The order was cancelled (replaced, death/removal).
+    Cancelled = 5,
+}
+
+impl NavFailReason {
+    fn code(self) -> u8 {
+        self as u8
+    }
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::NoStart),
+            1 => Some(Self::NoGoal),
+            2 => Some(Self::Disconnected),
+            3 => Some(Self::BudgetExceeded),
+            4 => Some(Self::Blocked),
+            5 => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit movement order / intent of one agent (plan 58, D1).
+///
+/// Stored separately from the transient route so a repeated order with the
+/// same semantics can be recognised before anything is reset, a speed update
+/// is applied separately, and a paused (healing/combat) order remembers what
+/// to resume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OrderIntent {
+    /// The order owns the agent's current destination/route.
+    active: bool,
+    /// Request source (arbitration priority).
+    source: OrderSource,
+    /// Mandatory order: background picks may not override it.
+    mandatory: bool,
+    /// Original target point requested by the order (before graph snapping).
+    target: Vec3,
+    /// Accepted distance to the target for completion (m).
+    tolerance: f32,
+    /// Requested speed (`None` = agent's default travel speed).
+    speed: Option<f32>,
+    /// Tick after which the order expires (`u64::MAX` = no deadline).
+    deadline_tick: u64,
+    /// Agent generation the order was accepted for.
+    generation: u32,
+    /// Intent revision: bumped on every accepted change of the order.
+    revision: u32,
+    /// Snap restriction to the agent's weak component (ALife orders).
+    restrict_component: bool,
+    /// Final navigation node of an explicit order (the current leg is `dest_node`).
+    goal_node: Option<NodeId>,
+    /// The order is paused while a critical action (heal/combat) runs.
+    paused: bool,
+    /// Failure reason once the order ended with an error.
+    failure: Option<NavFailReason>,
+}
+
+impl OrderIntent {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            source: OrderSource::None,
+            mandatory: false,
+            target: Vec3::ZERO,
+            tolerance: ARRIVE_RADIUS,
+            speed: None,
+            deadline_tick: u64::MAX,
+            generation: 0,
+            revision: 0,
+            restrict_component: false,
+            goal_node: None,
+            paused: false,
+            failure: None,
+        }
+    }
+}
+
+/// Cached navigation start node of one agent (plan 58, D3): revalidated with
+/// the `(generation, order_revision, graph_revision, profile, start)` key and
+/// the safe-entry radius instead of re-binding the nearest node every tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NavStartCache {
+    node: Option<NodeId>,
+    generation: u32,
+    revision: u32,
+    graph_revision: u64,
+    /// Agent position at which the start node was bound.
+    pos: Vec3,
+    valid: bool,
+}
+
+impl NavStartCache {
+    fn invalid() -> Self {
+        Self {
+            node: None,
+            generation: 0,
+            revision: 0,
+            graph_revision: 0,
+            pos: Vec3::ZERO,
+            valid: false,
+        }
+    }
 }
 
 /// One completed-tick snapshot of a simulated agent (plan 57 T1).
@@ -1070,14 +1268,33 @@ struct AgentSim {
     /// Committed horizontal motion and completed-tick snapshots (plan 57
     /// L2/T1): actual path, filtered speed, facing, snapshot pair.
     motion: MotionTrack,
+    /// Explicit movement order / intent (plan 58, D1): source, mandatory flag,
+    /// original target, tolerance, speed, deadline, generation, revision.
+    order: OrderIntent,
+    /// External order deferred while a critical action (heal/combat) runs (D1).
+    pending_order: Option<OrderIntent>,
+    /// Goal switch deferred while a critical action runs (D1).
+    pending_goal: Option<u32>,
+    /// Ticket of the current path request in the age-ordered nav queue (D3).
+    nav_ticket: u64,
+    /// Cached navigation start node and its validation key (D3).
+    nav_start: NavStartCache,
+    /// Failed path searches since the last real progress (D2).
+    nav_search_failures: u32,
+    /// Failed path executions (blocked routes) since the last real progress (D2).
+    nav_exec_failures: u32,
+    /// Tick of the last committed real progress along the route (D2).
+    nav_progress_tick: u64,
 }
 /// Outcome of an external movement order (Lua command or ALife squad order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OrderOutcome {
     /// The order was applied to the agent.
     Applied,
-    /// The agent already walks to the same target (ALife repeat order).
+    /// The agent already follows an order with the same semantics.
     Unchanged,
+    /// The order was accepted but the navigation target is invalid (plan 58, D2).
+    Failed(NavFailReason),
     /// Invalid entity index or non-finite position.
     Invalid,
 }
@@ -1199,9 +1416,25 @@ pub struct WorldSim {
     nav_options: PathOptions,
     /// Allowed `|node.y - reference_y|` of the navigation node filters (m).
     nav_floor_tolerance: f32,
-    /// Agent indices whose queued query was rejected by the component
-    /// reachability test before A* (reused buffer).
-    nav_fastfail: Vec<usize>,
+    /// Fast outcomes rejected before A* with their reason (reused buffer,
+    /// plan 58 D2/D3).
+    nav_fastfail: Vec<(usize, NavFailReason)>,
+    /// Age-ordered ticket queue of pending path requests (`(ticket, agent)`),
+    /// ascending by ticket; compacted lazily (plan 58, D3).
+    nav_tickets: Vec<(u64, usize)>,
+    /// Snapshot copies of the ticket queue / scratch buffers of the collect
+    /// phase (reused, never reallocated per tick once warmed).
+    nav_tickets_work: Vec<(u64, usize)>,
+    /// Admitted batch queries in issue order (reused scratch, plan 58 D3).
+    nav_batch: Vec<NavQuery>,
+    /// Reused ring-node buffer of the local detour / intermediate leg / ground
+    /// recovery queries (plan 58, D2/G6).
+    nav_ring: Vec<NodeId>,
+    /// Monotonic ticket counter of the navigation queue (never reused).
+    nav_ticket_next: u64,
+    /// Revision of the loaded navigation graph (invalidates cached starts and
+    /// in-flight queries when the graph changes; plan 58, D3).
+    nav_graph_revision: u64,
     /// Cheap destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
@@ -1210,6 +1443,25 @@ pub struct WorldSim {
     alife_rate: u64,
     /// Online squads exported by the last ALife step (reused buffer).
     alife_online: Vec<OnlineSquad>,
+    /// A1: stable ALife member id -> bound simulation slot (`u32::MAX` = unbound).
+    alife_member_slot: Vec<u32>,
+    /// A1: spawn generation of the bound slot (invalidates a binding on respawn).
+    alife_member_generation: Vec<u32>,
+    /// A1: reverse map, bound slot -> member id (`u32::MAX` = free).
+    alife_slot_member: Vec<u32>,
+    /// A1: occupancy bitmask of the live agents bound this ALife step.
+    alife_occupied: BitSet,
+    /// A1: bound live members per ALife squad this step (reused buffer).
+    alife_squad_bound_step: Vec<u32>,
+    /// A2: round-robin cursor of the ALife squad order attempts.
+    alife_order_cursor: usize,
+    /// A2: last source order key per squad (position, state tag, leader) used
+    /// to drop repeats before the graph snap.
+    alife_squad_last_pos: Vec<[f32; 3]>,
+    alife_squad_last_state: Vec<u8>,
+    alife_squad_last_leader: Vec<(u32, u32)>,
+    /// Reused scratch: member ids of the squad currently being bound.
+    alife_members_scratch: Vec<u32>,
     /// Lua mod bridge (`--lua <module>`).
     lua: Option<LuaBridge>,
     /// `goal_reached` events collected by the commit phase of this tick
@@ -1321,6 +1573,15 @@ fn next_f32(state: &mut u64) -> f32 {
 #[inline]
 fn cv(v: Vec3) -> CVec3 {
     CVec3::new(v.x, v.y, v.z)
+}
+
+/// Squared 3D distance between two physics vectors.
+#[inline]
+fn dist_sq3(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    dx * dx + dy * dy + dz * dz
 }
 
 /// Plan 55 G5/M1: geometry revision of the physics trimesh (FNV-1a 64 over the
@@ -1713,6 +1974,14 @@ impl WorldSim {
                 nav_queued_tick: u64::MAX,
                 plan_wait_since: u64::MAX,
                 motion,
+                order: OrderIntent::inactive(),
+                pending_order: None,
+                pending_goal: None,
+                nav_ticket: 0,
+                nav_start: NavStartCache::invalid(),
+                nav_search_failures: 0,
+                nav_exec_failures: 0,
+                nav_progress_tick: 0,
             });
         }
         build.spawned = agents.len();
@@ -1748,6 +2017,20 @@ impl WorldSim {
         } else {
             SteepThreshold::dy_only(NAV_STEEP_LINK)
         };
+        let alife_members = alife
+            .as_ref()
+            .and_then(|b| {
+                b.world
+                    .squads()
+                    .iter()
+                    .flat_map(|s| s.members.iter().copied())
+                    .max()
+            })
+            .map_or(0, |m| m as usize + 1);
+        let alife_squads = alife
+            .as_ref()
+            .map(|b| b.world.squads().len())
+            .unwrap_or(0);
         let mut sim = Self {
             world,
             physics,
@@ -1799,10 +2082,26 @@ impl WorldSim {
                 }
             },
             nav_fastfail: Vec::new(),
+            nav_tickets: Vec::new(),
+            nav_tickets_work: Vec::new(),
+            nav_batch: Vec::new(),
+            nav_ring: Vec::new(),
+            nav_ticket_next: 1,
+            nav_graph_revision: 0,
             nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
             alife_online: Vec::new(),
+            alife_member_slot: vec![u32::MAX; alife_members],
+            alife_member_generation: vec![0u32; alife_members],
+            alife_slot_member: vec![u32::MAX; spawns.len()],
+            alife_occupied: BitSet::new(spawns.len()),
+            alife_squad_bound_step: vec![0u32; alife_squads],
+            alife_order_cursor: 0,
+            alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
+            alife_squad_last_state: vec![0xFFu8; alife_squads],
+            alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
+            alife_members_scratch: Vec::new(),
             lua,
             goal_events: Vec::new(),
             config_root: config.root.clone(),
@@ -2090,6 +2389,44 @@ impl WorldSim {
             .unwrap_or(false)
     }
 
+    /// Failure reason of agent `index`'s latest explicit order (plan 58, D2):
+    /// `None` while no order failed or after a newer accepted order.
+    pub fn agent_order_failure(&self, index: usize) -> Option<NavFailReason> {
+        self.agents.get(index).and_then(|a| a.order.failure)
+    }
+
+    /// Whether agent `index` currently follows an accepted explicit order
+    /// (Lua `move_to` or ALife squad order) that is not paused or failed.
+    pub fn agent_has_order(&self, index: usize) -> bool {
+        self.agents.get(index).map_or(false, |a| {
+            a.order.active
+                && !a.order.paused
+                && a.order.failure.is_none()
+                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife)
+        })
+    }
+
+    /// Whether agent `index` has an external order waiting for a critical
+    /// action (heal/combat) to complete (plan 58, D1).
+    pub fn agent_order_paused(&self, index: usize) -> bool {
+        self.agents
+            .get(index)
+            .map_or(false, |a| a.pending_order.is_some())
+    }
+
+    /// Navigation queue ticket of agent `index` (`0` when not queued, plan 58 D3).
+    pub fn agent_nav_ticket(&self, index: usize) -> u64 {
+        self.agents.get(index).map_or(0, |a| a.nav_ticket)
+    }
+
+    /// Separate failed-search and failed-execution counters of agent `index`
+    /// since its last real progress (plan 58, D2).
+    pub fn agent_nav_failures(&self, index: usize) -> (u32, u32) {
+        self.agents
+            .get(index)
+            .map_or((0, 0), |a| (a.nav_search_failures, a.nav_exec_failures))
+    }
+
     /// Per-tick workload snapshot of the last tick (plan 53, M3): what the
     /// simulation actually did (roster, GOAP first pass and plan coverage,
     /// planning/navigation queue backlog and age, combat, real movement).
@@ -2170,6 +2507,21 @@ impl WorldSim {
         agent.motion.epoch = agent.motion.epoch.wrapping_add(1);
         agent.combat.alive = false;
         agent.combat.target = None;
+        // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
+        if agent.order.active
+            && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife)
+        {
+            agent.order.failure = Some(NavFailReason::Cancelled);
+        }
+        agent.order.active = false;
+        agent.order.paused = false;
+        agent.order.goal_node = None;
+        agent.pending_order = None;
+        agent.pending_goal = None;
+        agent.nav_ticket = 0;
+        agent.nav_start = NavStartCache::invalid();
+        agent.nav_search_failures = 0;
+        agent.nav_exec_failures = 0;
         if let Some(brain) = self.brains.brain_mut(index) {
             brain.goal = None;
             brain.plan.clear();
@@ -2248,6 +2600,14 @@ impl WorldSim {
         agent.steer_target = spawn_pos;
         agent.heading = Vec3::ZERO;
         agent.squad = None;
+        agent.order = OrderIntent::inactive();
+        agent.pending_order = None;
+        agent.pending_goal = None;
+        agent.nav_ticket = 0;
+        agent.nav_start = NavStartCache::invalid();
+        agent.nav_search_failures = 0;
+        agent.nav_exec_failures = 0;
+        agent.nav_progress_tick = 0;
         agent.speed = travel_speed;
         agent.cur_steps = 0;
         let yaw = agent.motion.curr.yaw;
@@ -2496,6 +2856,10 @@ impl WorldSim {
             self.schemes_phase(tick, &mut counters);
         }
         let schemes_ns = t.elapsed().as_nanos() as u64;
+
+        // a4) order arbiter (plan 58, D1): pause/resume explicit orders around
+        // critical actions (healing / combat) at the tick boundary.
+        self.arbitrate_orders(tick, &mut counters);
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
         // Workload counters (plan 53, M3): the dirty mask and the queue stamps
@@ -3063,6 +3427,7 @@ impl WorldSim {
     /// Writes physics outcomes into the ECS world and runs the native plan-step executor.
     fn commit(&mut self, outcomes: &[CharacterMoveOutcome], counters: &mut TickCounters) {
         let completed_tick = self.tick + 1;
+        let now_tick = self.tick;
         let n = self.agents.len().min(outcomes.len());
         let stuck_limit = if self.nav.is_some() {
             NAV_STUCK_TICKS
@@ -3149,8 +3514,15 @@ impl WorldSim {
                 let dz = point.z - pos.z;
                 let dist = (dx * dx + dz * dz).sqrt();
                 let dy = (point.y - pos.y).abs();
-                if dist <= ARRIVE_RADIUS && dy <= 3.0 {
+                let explicit = self.order_is_explicit(i);
+                let arrive_radius = if explicit {
+                    self.agents[i].order.tolerance.max(ARRIVE_RADIUS)
+                } else {
+                    ARRIVE_RADIUS
+                };
+                if dist <= arrive_radius && dy <= 3.0 {
                     arrived = true;
+                    let default_speed = self.speeds.travel_speed();
                     let agent = &mut self.agents[i];
                     agent.moving = false;
                     agent.stuck_ticks = 0;
@@ -3158,7 +3530,11 @@ impl WorldSim {
                     agent.path_cursor = 0;
                     agent.dest_node = None;
                     agent.nav_pending = false;
+                    agent.nav_ticket = 0;
                     agent.heading = Vec3::ZERO;
+                    if explicit {
+                        agent.speed = default_speed;
+                    }
                     counters.arrivals += 1;
                     if self.scheme_rt[i].scheme != Scheme::Walker {
                         counters.scheme_arrivals += 1;
@@ -3175,18 +3551,13 @@ impl WorldSim {
                         self.agents[i].stuck_ticks += 1;
                         let blocked_ticks = self.agents[i].stuck_ticks;
                         // A followed path blocked for a short window is usually a tight corner,
-                        // doorway or a capsule jammed against geometry: drop it and route the
-                        // agent to a fresh destination node instead of waiting for the full
-                        // stuck timeout.
+                        // doorway or a capsule jammed against geometry: drop it and either
+                        // detour/requeue the explicit order or pick a fresh roam destination
+                        // (plan 58, D2: separate execution counter, bounded attempts).
                         if !self.agents[i].path.is_empty()
                             && blocked_ticks >= NAV_BLOCKED_TICKS
-                            && self.agents[i].nav_attempts + 1 < NAV_MAX_ATTEMPTS
                         {
-                            self.agents[i].nav_attempts += 1;
-                            counters.nav_reroutes += 1;
-                            if self.repick_nav_destination(i, cv(pos), self.tick, counters) {
-                                self.agents[i].stuck_ticks = 0;
-                            }
+                            self.nav_path_blocked(i, now_tick, counters);
                         }
                         if self.agents[i].stuck_ticks >= stuck_limit {
                             if !self.agents[i].path.is_empty() {
@@ -3196,24 +3567,39 @@ impl WorldSim {
                             } else {
                                 counters.nav_stuck_plain += 1;
                             }
-                            let agent = &mut self.agents[i];
-                            agent.stuck_ticks = 0;
-                            agent.moving = false;
-                            agent.path.clear();
-                            agent.path_cursor = 0;
-                            agent.dest_node = None;
-                            agent.nav_pending = false;
-                            agent.heading = Vec3::ZERO;
                             counters.stuck += 1;
-                            if let Some(brain) = self.brains.brain_mut(i) {
-                                brain.ws.clear_fact(npc::F_AT_POINT);
-                                brain.ws.clear_fact(npc::F_HAS_POINT);
-                                brain.mark_dirty();
+                            if self.order_is_explicit(i) {
+                                counters.nav_failed += 1;
+                                counters.nav_fail_blocked += 1;
+                                let ord = self.agents[i].order;
+                                self.fail_order_now(i, ord, NavFailReason::Blocked);
+                            } else {
+                                let agent = &mut self.agents[i];
+                                agent.stuck_ticks = 0;
+                                agent.moving = false;
+                                agent.path.clear();
+                                agent.path_cursor = 0;
+                                agent.dest_node = None;
+                                agent.nav_pending = false;
+                                agent.nav_ticket = 0;
+                                agent.heading = Vec3::ZERO;
+                                if let Some(brain) = self.brains.brain_mut(i) {
+                                    brain.ws.clear_fact(npc::F_AT_POINT);
+                                    brain.ws.clear_fact(npc::F_HAS_POINT);
+                                    brain.mark_dirty();
+                                }
                             }
                             continue;
                         }
                     } else {
-                        self.agents[i].stuck_ticks = 0;
+                        // Real progress along the route: reset the stuck timer
+                        // and both failure counters (plan 58, D2).
+                        let agent = &mut self.agents[i];
+                        agent.stuck_ticks = 0;
+                        agent.nav_progress_tick = now_tick;
+                        agent.nav_search_failures = 0;
+                        agent.nav_exec_failures = 0;
+                        agent.nav_attempts = 0;
                     }
                 }
             }
@@ -3224,13 +3610,39 @@ impl WorldSim {
                 None => (true, None),
             };
             if dirty {
-                let agent = &mut self.agents[i];
-                agent.moving = false;
-                agent.idle_ticks = 0;
-                agent.path.clear();
-                agent.path_cursor = 0;
-                agent.nav_pending = false;
-                agent.heading = Vec3::ZERO;
+                if self.order_is_explicit(i) {
+                    if self.critical_action(i) {
+                        // Pause the accepted order while a critical action owns
+                        // the agent; the full intent is remembered (D1).
+                        let ord = self.agents[i].order;
+                        if self.agents[i].pending_order.is_none() {
+                            self.agents[i].pending_order = Some(ord);
+                        }
+                        {
+                            let agent = &mut self.agents[i];
+                            agent.order.active = false;
+                            agent.order.paused = true;
+                            agent.order.goal_node = None;
+                            agent.order.revision = agent.order.revision.wrapping_add(1);
+                        }
+                        self.reset_route_facts(i);
+                    } else {
+                        // Replanning an accepted order must not discard its
+                        // route, destination or queue ticket (D1).
+                        self.agents[i].idle_ticks = 0;
+                    }
+                } else {
+                    let agent = &mut self.agents[i];
+                    agent.moving = false;
+                    agent.idle_ticks = 0;
+                    agent.path.clear();
+                    agent.path_cursor = 0;
+                    agent.dest_node = None;
+                    agent.nav_pending = false;
+                    agent.nav_ticket = 0;
+                    agent.nav_start = NavStartCache::invalid();
+                    agent.heading = Vec3::ZERO;
+                }
                 continue;
             }
             match current {
@@ -3248,13 +3660,19 @@ impl WorldSim {
                     }
                 }
                 Some(npc::ACT_CHOOSE_POINT) => {
-                    let (point, dest) = self.pick_scheme_point(i, cv(pos));
-                    self.agents[i].point = point;
-                    self.agents[i].dest_node = dest;
-                    if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
-                        goal.0 = cv(point);
+                    if self.order_is_explicit(i) && self.agents[i].order.failure.is_none() {
+                        // Background destination picking never overrides an
+                        // accepted explicit order (plan 58, D1).
+                        self.restore_order_plan(i);
+                    } else {
+                        let (point, dest) = self.pick_scheme_point(i, cv(pos));
+                        self.agents[i].point = point;
+                        self.agents[i].dest_node = dest;
+                        if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
+                            goal.0 = cv(point);
+                        }
+                        self.step_brain(i, counters);
                     }
-                    self.step_brain(i, counters);
                 }
                 Some(a) if self.combat.enabled && combat::is_timed_action(a) => {
                     // Timed combat actions advance in `sim/combat_fire` only.
@@ -3420,9 +3838,43 @@ impl WorldSim {
     /// Nearest safe floor point for a fallen agent: the closest `level.ai` node mapped
     /// to the capsule-centre frame (snapped onto the collision surface below it when
     /// the ray hits), or the closest sampled walkable point without a graph.
-    fn recovery_point(&self, pos: Vec3) -> Option<Vec3> {
-        if let Some(graph) = self.nav.as_ref() {
-            if let Some(id) = graph.nearest_node([pos.x, pos.y, pos.z], 0.0) {
+    ///
+    /// Plan 58 G6: the graph query is bounded (`nearest_node_with_stats` with a finite
+    /// recovery radius, stats discarded) and falls back to a reused-buffer ring
+    /// (`ring_nodes_into`) before walking the waypoint samples; a point far outside
+    /// the level costs O(1) instead of a full-graph scan.
+    fn recovery_point(&mut self, pos: Vec3) -> Option<Vec3> {
+        const RECOVERY_RADIUS: f32 = 20.0;
+        const RECOVERY_RING_RADIUS: f32 = 40.0;
+        if self.nav.is_some() {
+            let gy = pos.y - self.nav_y_offset;
+            let point = [pos.x, gy, pos.z];
+            let floor_tol = self.nav_floor_tolerance;
+            let steep = self.nav_options.steep;
+            let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
+            let node = {
+                let graph = self.nav.as_ref()?;
+                let (nearest, _stats) = graph.nearest_node_with_stats(point, RECOVERY_RADIUS);
+                match nearest {
+                    Some(id) => Some(id),
+                    None => {
+                        let mut ring = std::mem::take(&mut self.nav_ring);
+                        let count = graph.ring_nodes_into(
+                            point,
+                            0.0,
+                            RECOVERY_RING_RADIUS,
+                            &filter,
+                            &mut ring,
+                            8,
+                        );
+                        let found = if count > 0 { Some(ring[0]) } else { None };
+                        self.nav_ring = ring;
+                        found
+                    }
+                }
+            };
+            if let Some(id) = node {
+                let graph = self.nav.as_ref()?;
                 let node = graph.node_position(id);
                 let base = Vec3::new(node[0], node[1] + self.nav_y_offset, node[2]);
                 let hit = self.physics.cast_ray_world(
@@ -3531,63 +3983,237 @@ impl WorldSim {
         graph.weak_component(node)
     }
 
-    /// Orders agent `index` to walk to `target` (Lua `move_to` or an ALife squad order).
-    ///
-    /// The order installs a direct `go_to_point` plan for the patrol goal, snaps the
-    /// target to the navigation graph when available and rewrites the ECS goal. It
-    /// takes effect in the commit phase of the same tick.
-    fn order_agent_to(
-        &mut self,
-        index: usize,
-        target: Vec3,
-        speed: Option<f32>,
-        skip_if_same: bool,
-        restrict_component: bool,
-    ) -> OrderOutcome {
-        if index >= self.agents.len() {
-            return OrderOutcome::Invalid;
+    /// Whether agent `index` follows an accepted external order (plan 58, D1).
+    fn order_is_explicit(&self, index: usize) -> bool {
+        self.agents.get(index).map_or(false, |a| {
+            a.order.active
+                && !a.order.paused
+                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife)
+        })
+    }
+
+    /// Whether a critical action (healing or an active combat action) currently
+    /// owns agent `index` and must not be overridden by external or background
+    /// orders (plan 58, D1).
+    fn critical_action(&self, index: usize) -> bool {
+        let Some(agent) = self.agents.get(index) else {
+            return false;
+        };
+        if agent.removed || agent.order.failure == Some(NavFailReason::Cancelled) {
+            return false;
         }
-        if self.combat.enabled && !self.agents[index].combat.alive {
-            return OrderOutcome::Invalid;
+        if self.combat.enabled && !agent.combat.alive {
+            return false;
         }
-        if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
-            return OrderOutcome::Invalid;
+        if self.combat.enabled {
+            let c = &agent.combat;
+            if c.retreating || (c.panic && self.tick < c.panic_until_tick) || c.target.is_some()
+            {
+                return true;
+            }
         }
-        let (point, dest) = self.resolve_order_target(index, target, restrict_component);
-        if skip_if_same {
-            let agent = &self.agents[index];
-            if agent.dest_node == dest {
-                let dx = agent.point.x - point.x;
-                let dy = agent.point.y - point.y;
-                let dz = agent.point.z - point.z;
-                if dx * dx + dy * dy + dz * dz < ORDER_SAME_DIST_SQ {
-                    return OrderOutcome::Unchanged;
+        let Some(brain) = self.brains.brain(index) else {
+            return false;
+        };
+        if brain.ws.get_fact(npc::F_LOW_HP)
+            || brain.ws.get_fact(npc::F_ALERT)
+            || brain.ws.get_fact(npc::F_IN_COMBAT)
+        {
+            return true;
+        }
+        if brain.goal == Some(npc::GOAL_HEAL) || brain.goal == Some(npc::GOAL_COMBAT) {
+            return true;
+        }
+        if !brain.dirty {
+            if let Some(action) = brain.current_action() {
+                if matches!(
+                    action,
+                    npc::ACT_HEAL
+                        | npc::ACT_FIRE
+                        | npc::ACT_FINISH_COMBAT
+                        | npc::ACT_CLOSE_DISTANCE
+                        | npc::ACT_RELOAD
+                ) {
+                    return true;
                 }
             }
         }
-        if self.brains.brain(index).is_none() {
-            return OrderOutcome::Invalid;
-        }
-        let entity = self.agents[index].entity;
+        false
+    }
+
+    /// Single reset of the transient route together with the point facts
+    /// (plan 58, D1): movement flag, path, queue ticket, timers, heading,
+    /// cached start and `F_HAS_POINT`/`F_AT_POINT` are cleared together; an
+    /// order-provided speed falls back to the configured travel speed.
+    fn reset_route_facts(&mut self, index: usize) {
+        let default_speed = self.speeds.travel_speed();
         {
             let agent = &mut self.agents[index];
-            agent.point = point;
-            agent.dest_node = dest;
             agent.moving = false;
             agent.stuck_ticks = 0;
             agent.idle_ticks = 0;
             agent.path.clear();
             agent.path_cursor = 0;
+            agent.dest_node = None;
             agent.nav_pending = false;
             agent.nav_attempts = 0;
             agent.nav_retry_tick = 0;
+            agent.nav_ticket = 0;
+            agent.nav_search_failures = 0;
+            agent.nav_exec_failures = 0;
+            agent.nav_start = NavStartCache::invalid();
             agent.heading = Vec3::ZERO;
-            agent.steer_target = point;
-            if let Some(s) = speed {
-                if s.is_finite() {
-                    agent.speed = s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED);
+            agent.steer_target = agent.point;
+            agent.speed = default_speed;
+        }
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.ws.clear_fact(npc::F_HAS_POINT);
+            brain.ws.clear_fact(npc::F_AT_POINT);
+        }
+    }
+
+    /// Tick-boundary order arbiter (plan 58, D1): pauses an explicit order while
+    /// a critical action (healing / combat) runs and resumes the remembered
+    /// order once the critical action is over.
+    fn arbitrate_orders(&mut self, tick: u64, _counters: &mut TickCounters) {
+        let n = self.agents.len();
+        for i in 0..n {
+            if self.agents[i].removed {
+                continue;
+            }
+            if self.agents[i].order.active && tick > self.agents[i].order.deadline_tick {
+                let ord = self.agents[i].order;
+                self.fail_order_now(i, ord, NavFailReason::Cancelled);
+                continue;
+            }
+            let critical = self.critical_action(i);
+            let has_order = self.agents[i].order.active && !self.agents[i].order.paused;
+            let explicit = self.order_is_explicit(i);
+            if critical && has_order && explicit {
+                // Pause: remember the full intent and release the route. A newer
+                // order already deferred while the critical action runs wins.
+                let ord = self.agents[i].order;
+                if self.agents[i].pending_order.is_none() {
+                    self.agents[i].pending_order = Some(ord);
+                }
+                {
+                    let agent = &mut self.agents[i];
+                    agent.order.active = false;
+                    agent.order.paused = true;
+                    agent.order.goal_node = None;
+                    agent.order.revision = agent.order.revision.wrapping_add(1);
+                }
+                self.reset_route_facts(i);
+                continue;
+            }
+            // Resume a deferred order once the critical action is over.
+            if !critical {
+                if let Some(pending) = self.agents[i].pending_order.take() {
+                    if !self.agents[i].removed
+                        && !(self.combat.enabled && !self.agents[i].combat.alive)
+                    {
+                        let target = pending.target;
+                        let (point, dest) =
+                            self.resolve_order_target(i, target, pending.restrict_component);
+                        if self.nav.is_some() && dest.is_none() {
+                            self.fail_order_now(i, pending, NavFailReason::NoGoal);
+                        } else {
+                            self.install_order(
+                                i,
+                                target,
+                                point,
+                                dest,
+                                pending.source,
+                                pending.speed,
+                                pending.tolerance.max(ARRIVE_RADIUS),
+                                pending.deadline_tick,
+                                pending.restrict_component,
+                            );
+                        }
+                    }
+                }
+                if let Some(goal_id) = self.agents[i].pending_goal.take() {
+                    if !self.agents[i].removed
+                        && !(self.combat.enabled && !self.agents[i].combat.alive)
+                    {
+                        if let Some(brain) = self.brains.brain_mut(i) {
+                            brain.set_goal(goal_id);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Records a terminal order failure: the route is released, the reason is
+    /// visible through [`WorldSim::agent_order_failure`] and the brain replans
+    /// its default goal (plan 58, D2).
+    fn fail_order_now(&mut self, index: usize, order: OrderIntent, reason: NavFailReason) {
+        self.reset_route_facts(index);
+        {
+            let agent = &mut self.agents[index];
+            let mut failed = order;
+            failed.active = false;
+            failed.paused = false;
+            failed.goal_node = None;
+            failed.failure = Some(reason);
+            failed.revision = agent.order.revision.wrapping_add(1);
+            failed.generation = agent.generation;
+            agent.order = failed;
+            agent.pending_order = None;
+            agent.pending_goal = None;
+        }
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.mark_dirty();
+        }
+    }
+
+    /// Installs a new explicit order: one atomic reset of the route and facts,
+    /// new intent revision, ECS goal and the direct `go_to_point` plan.
+    fn install_order(
+        &mut self,
+        index: usize,
+        target: Vec3,
+        point: Vec3,
+        dest: Option<NodeId>,
+        source: OrderSource,
+        speed: Option<f32>,
+        tolerance: f32,
+        deadline_tick: u64,
+        restrict_component: bool,
+    ) -> OrderOutcome {
+        let entity = self.agents[index].entity;
+        let now_tick = self.tick;
+        self.reset_route_facts(index);
+        {
+            let agent = &mut self.agents[index];
+            let revision = agent.order.revision.wrapping_add(1);
+            agent.idle_ticks = 0;
+            agent.stuck_ticks = 0;
+            agent.dest_node = dest;
+            agent.point = point;
+            agent.steer_target = point;
+            agent.nav_progress_tick = now_tick;
+            if let Some(s) = speed {
+                agent.speed = s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED);
+            }
+            agent.order = OrderIntent {
+                active: true,
+                source,
+                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                target,
+                tolerance: tolerance.max(ARRIVE_RADIUS),
+                speed: speed.map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED)),
+                deadline_tick,
+                generation: agent.generation,
+                revision,
+                restrict_component,
+                goal_node: dest,
+                paused: false,
+                failure: None,
+            };
+            agent.pending_order = None;
+            agent.pending_goal = None;
         }
         if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
             goal.0 = cv(point);
@@ -3600,14 +4226,306 @@ impl WorldSim {
         OrderOutcome::Applied
     }
 
-    /// Runs one offline ALife step and maps the online squads onto the online agents:
+    /// Restores the direct `go_to_point` plan of the active explicit order when
+    /// the background scheme picker tries to choose a foreign destination
+    /// (plan 58, D1: background override of an accepted order is forbidden).
+    fn restore_order_plan(&mut self, index: usize) {
+        let (point, dest, goal) = {
+            let agent = &self.agents[index];
+            (agent.point, agent.dest_node, agent.order.goal_node)
+        };
+        let dest = dest.or(goal);
+        if let Some(brain) = self.brains.brain_mut(index) {
+            brain.ws.set_fact(npc::F_HAS_POINT);
+            brain.ws.clear_fact(npc::F_AT_POINT);
+            brain.goal = Some(npc::GOAL_PATROL);
+            brain.plan.clear();
+            brain.plan.push(npc::ACT_GO_TO_POINT);
+            brain.step = 0;
+            brain.dirty = false;
+        }
+        if let Some(mut g) = self
+            .agents
+            .get(index)
+            .and_then(|a| self.world.get_mut::<Goal>(a.entity))
+        {
+            g.0 = cv(point);
+        }
+        if let Some(a) = self.agents.get_mut(index) {
+            if a.dest_node.is_none() {
+                a.dest_node = dest;
+            }
+        }
+    }
+
+    /// Applies an already resolved external order (plan 58, D1 arbitration):
+    /// validates, checks whether the active order already has the same
+    /// semantics (keeps path, timers and queue; updates only the speed),
+    /// defers it during a critical action, otherwise installs it atomically.
+    fn order_agent_to_resolved(
+        &mut self,
+        index: usize,
+        target: Vec3,
+        point: Vec3,
+        dest: Option<NodeId>,
+        source: OrderSource,
+        speed: Option<f32>,
+        restrict_component: bool,
+    ) -> OrderOutcome {
+        if index >= self.agents.len() {
+            return OrderOutcome::Invalid;
+        }
+        if self.agents[index].removed {
+            return OrderOutcome::Invalid;
+        }
+        if self.combat.enabled && !self.agents[index].combat.alive {
+            return OrderOutcome::Invalid;
+        }
+        if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite())
+            || !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite())
+        {
+            return OrderOutcome::Invalid;
+        }
+        if self.brains.brain(index).is_none() {
+            return OrderOutcome::Invalid;
+        }
+        let norm_speed = speed
+            .filter(|s| s.is_finite())
+            .map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED));
+        if self.critical_action(index) {
+            // Never override a critical action (heal/combat): remember the
+            // order and resume it after the action completes (plan 58, D1).
+            let generation = self.agents[index].generation;
+            let same_pending = self.agents[index].pending_order.map_or(false, |p| {
+                p.source == source
+                    && p.generation == generation
+                    && p.restrict_component == restrict_component
+                    && dist_sq3(p.target, target) <= ORDER_SAME_DIST_SQ
+                    && p.speed == norm_speed
+            });
+            if same_pending {
+                return OrderOutcome::Unchanged;
+            }
+            {
+                let agent = &mut self.agents[index];
+                let revision = agent.order.revision.wrapping_add(1);
+                agent.order.revision = revision;
+                agent.pending_order = Some(OrderIntent {
+                    active: false,
+                    source,
+                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                    target,
+                    tolerance: ARRIVE_RADIUS,
+                    speed: norm_speed,
+                    deadline_tick: u64::MAX,
+                    generation,
+                    revision,
+                    restrict_component,
+                    goal_node: None,
+                    paused: true,
+                    failure: None,
+                });
+                agent.pending_goal = None;
+            }
+            return OrderOutcome::Applied;
+        }
+        let tolerance = ARRIVE_RADIUS;
+        let same = {
+            let agent = &self.agents[index];
+            agent.order.active
+                && !agent.order.paused
+                && agent.order.generation == agent.generation
+                && agent.order.source == source
+                && agent.order.failure.is_none()
+                && agent.order.restrict_component == restrict_component
+                && agent.dest_node == dest
+                && dist_sq3(agent.point, point) <= ORDER_SAME_DIST_SQ
+        };
+        if same {
+            // Same semantics: keep the path, timers and queue. Only the speed
+            // is updated, and only when the order asks for another value.
+            let changed = match norm_speed {
+                Some(s) => {
+                    self.agents[index].order.speed != Some(s)
+                        || (self.agents[index].speed - s).abs() > f32::EPSILON
+                }
+                None => false,
+            };
+            if changed {
+                if let Some(s) = norm_speed {
+                    let agent = &mut self.agents[index];
+                    agent.speed = s;
+                    agent.order.speed = Some(s);
+                    agent.order.revision = agent.order.revision.wrapping_add(1);
+                }
+            }
+            return if changed {
+                OrderOutcome::Applied
+            } else {
+                OrderOutcome::Unchanged
+            };
+        }
+        if self.nav.is_some() && dest.is_none() {
+            let previous = self.agents[index].order;
+            let generation = self.agents[index].generation;
+            let revision = previous.revision.wrapping_add(1);
+            self.fail_order_now(
+                index,
+                OrderIntent {
+                    active: false,
+                    source,
+                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                    target,
+                    tolerance,
+                    speed: norm_speed,
+                    deadline_tick: u64::MAX,
+                    generation,
+                    revision,
+                    restrict_component,
+                    goal_node: None,
+                    paused: false,
+                    failure: None,
+                },
+                NavFailReason::NoGoal,
+            );
+            return OrderOutcome::Failed(NavFailReason::NoGoal);
+        }
+        self.install_order(
+            index,
+            target,
+            point,
+            dest,
+            source,
+            norm_speed,
+            tolerance,
+            u64::MAX,
+            restrict_component,
+        )
+    }
+
+    /// Orders agent `index` to walk to `target` (Lua `move_to` or an ALife
+    /// squad order) through the tick-boundary arbiter (plan 58, D1/D2).
+    fn order_agent_to(
+        &mut self,
+        index: usize,
+        target: Vec3,
+        speed: Option<f32>,
+        restrict_component: bool,
+        source: OrderSource,
+    ) -> OrderOutcome {
+        if index >= self.agents.len() {
+            return OrderOutcome::Invalid;
+        }
+        if self.agents[index].removed {
+            return OrderOutcome::Invalid;
+        }
+        if self.combat.enabled && !self.agents[index].combat.alive {
+            return OrderOutcome::Invalid;
+        }
+        if !(target.x.is_finite() && target.y.is_finite() && target.z.is_finite()) {
+            return OrderOutcome::Invalid;
+        }
+        if self.brains.brain(index).is_none() {
+            return OrderOutcome::Invalid;
+        }
+        if self.critical_action(index) {
+            // Defer before resolving; the target is re-resolved on resume so a
+            // moved graph / position is honoured.
+            let generation = self.agents[index].generation;
+            let norm_speed = speed
+                .filter(|s| s.is_finite())
+                .map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED));
+            let same_pending = self.agents[index].pending_order.map_or(false, |p| {
+                p.source == source
+                    && p.generation == generation
+                    && p.restrict_component == restrict_component
+                    && dist_sq3(p.target, target) <= ORDER_SAME_DIST_SQ
+                    && p.speed == norm_speed
+            });
+            if same_pending {
+                return OrderOutcome::Unchanged;
+            }
+            let agent = &mut self.agents[index];
+            let revision = agent.order.revision.wrapping_add(1);
+            agent.order.revision = revision;
+            agent.pending_order = Some(OrderIntent {
+                active: false,
+                source,
+                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                target,
+                tolerance: ARRIVE_RADIUS,
+                speed: norm_speed,
+                deadline_tick: u64::MAX,
+                generation,
+                revision,
+                restrict_component,
+                goal_node: None,
+                paused: true,
+                failure: None,
+            });
+            agent.pending_goal = None;
+            return OrderOutcome::Applied;
+        }
+        // Cheap path (plan 58 D1): compare the active order with the repeated
+        // request BEFORE snapping to the graph. An identical repeat keeps the
+        // path, timers and queue; only a speed change updates anything.
+        let same_unsnapped = {
+            let a = &self.agents[index];
+            a.order.active
+                && !a.order.paused
+                && a.order.generation == a.generation
+                && a.order.source == source
+                && a.order.failure.is_none()
+                && a.order.restrict_component == restrict_component
+                && dist_sq3(a.order.target, target) <= ORDER_SAME_DIST_SQ
+        };
+        if same_unsnapped {
+            let norm_speed = speed
+                .filter(|s| s.is_finite())
+                .map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED));
+            let changed = match norm_speed {
+                Some(s) => {
+                    self.agents[index].order.speed != Some(s)
+                        || (self.agents[index].speed - s).abs() > f32::EPSILON
+                }
+                None => false,
+            };
+            if changed {
+                if let Some(s) = norm_speed {
+                    let a = &mut self.agents[index];
+                    a.speed = s;
+                    a.order.speed = Some(s);
+                    a.order.revision = a.order.revision.wrapping_add(1);
+                }
+            }
+            return if changed {
+                OrderOutcome::Applied
+            } else {
+                OrderOutcome::Unchanged
+            };
+        }
+        let (point, dest) = self.resolve_order_target(index, target, restrict_component);
+        self.order_agent_to_resolved(
+            index,
+            target,
+            point,
+            dest,
+            source,
+            speed,
+            restrict_component,
+        )
+    }
+
+    /// Runs one offline ALife step and maps the online squads onto the online
+    /// agents (plan 58 A1/A2):
     ///
     /// * WorldSim -> ALife: the online bubble is centred on the centroid of the
     ///   current agent positions and the ALife world advances by
     ///   `alife_rate * dt` seconds;
-    /// * ALife -> WorldSim: every squad inside the bubble is bound to a
-    ///   deterministic group of agents (squad label) and its representative agent
-    ///   receives a movement order to the squad position (snapped to the nav graph).
+    /// * ALife -> WorldSim: every online squad member (stable `member_id`) is
+    ///   bound to one distinct live `(id, generation)` agent through an
+    ///   occupancy bitmask, and a round-robin quota of squads gets an order
+    ///   attempt to the squad position (snapped to the nav graph).
     fn step_alife(&mut self) {
         let _z = gwe_profiler::zone!("alife/step");
         let mut sum = [0.0f64; 3];
@@ -3637,6 +4555,14 @@ impl WorldSim {
             alife.step(center, dt);
             alife.online_squads(&mut self.alife_online);
         }
+        self.bind_and_order_alife_online();
+    }
+
+    /// A1/A2: binds the online ALife squad members to live agents (stable
+    /// member id -> one live `(id, generation)`, occupancy bitmask, live leader
+    /// substitute) and issues the per-step order attempts with separate
+    /// quotas and a round-robin cursor.
+    fn bind_and_order_alife_online(&mut self) {
         let n = self.agents.len();
         if n == 0 {
             return;
@@ -3644,37 +4570,259 @@ impl WorldSim {
         for agent in &mut self.agents {
             agent.squad = None;
         }
-        let mut orders = 0u64;
-        let mut bound = 0u32;
-        let mut skipped = 0u64;
+        self.alife_slot_member.clear();
+        self.alife_slot_member.resize(n, u32::MAX);
+        self.alife_occupied.clear();
         let online = self.alife_online.len();
+        let mut bound_total = 0u32;
+        let mut deficit = 0u32;
+        let mut lost = 0u64;
         for k in 0..online {
             let squad = self.alife_online[k];
-            let members = (squad.members as usize).clamp(1, MAX_ALIFE_SQUAD_MEMBERS);
-            let first = (squad.id as usize * 7) % n;
-            for m in 0..members {
-                let idx = (first + m) % n;
-                if self.combat.enabled && !self.agents[idx].combat.alive {
+            self.alife_members_scratch.clear();
+            {
+                let Some(bridge) = self.alife.as_ref() else {
+                    return;
+                };
+                if let Some(def) = bridge.world.squad(squad.id) {
+                    self.alife_members_scratch.extend_from_slice(&def.members);
+                }
+            }
+            let members_len = self.alife_members_scratch.len();
+            let squad_idx = squad.id as usize;
+            if self.alife_squad_bound_step.len() > squad_idx {
+                self.alife_squad_bound_step[squad_idx] = 0;
+            }
+            let mut bound_here = 0u32;
+            for mi in 0..members_len {
+                let member_id = self.alife_members_scratch[mi];
+                let m = member_id as usize;
+                if m >= self.alife_member_slot.len() {
+                    deficit += 1;
                     continue;
                 }
-                self.agents[idx].squad = Some(squad.id);
-                bound += 1;
-            }
-            if orders < MAX_ALIFE_ORDERS_PER_STEP as u64 {
-                let target = Vec3::new(squad.position[0], squad.position[1], squad.position[2]);
-                match self.order_agent_to(first, target, None, true, true) {
-                    OrderOutcome::Applied => orders += 1,
-                    OrderOutcome::Unchanged => {}
-                    OrderOutcome::Invalid => skipped += 1,
+                // Keep an existing binding only while the slot is live, not
+                // taken by another squad this step and still the same generation.
+                let mut chosen: Option<usize> = None;
+                let old_slot = self.alife_member_slot[m];
+                if old_slot != u32::MAX {
+                    let si = old_slot as usize;
+                    if si < n && !self.alife_occupied.get(si) {
+                        let agent = &self.agents[si];
+                        let hp = self.world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
+                        let live = !agent.removed
+                            && hp > 0.0
+                            && !(self.combat.enabled && !agent.combat.alive);
+                        if live && self.alife_member_generation[m] == agent.generation {
+                            chosen = Some(si);
+                        }
+                    }
+                    if chosen.is_none() {
+                        lost += 1;
+                        self.alife_member_slot[m] = u32::MAX;
+                    }
                 }
-            } else {
-                skipped += 1;
+                let slot = match chosen {
+                    Some(si) => si,
+                    None => {
+                        // Deterministic scan for the first live unoccupied agent
+                        // from the squad's neighbourhood start.
+                        let start = ((squad.id as usize) * 7 + mi) % n;
+                        let mut found = None;
+                        for off in 0..n {
+                            let cand = (start + off) % n;
+                            if self.alife_occupied.get(cand) {
+                                continue;
+                            }
+                            let agent = &self.agents[cand];
+                            if agent.removed {
+                                continue;
+                            }
+                            if self.combat.enabled && !agent.combat.alive {
+                                continue;
+                            }
+                            let hp = self.world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
+                            if !(hp > 0.0) {
+                                continue;
+                            }
+                            found = Some(cand);
+                            break;
+                        }
+                        match found {
+                            Some(si) => si,
+                            None => {
+                                deficit += 1;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                self.alife_member_slot[m] = slot as u32;
+                self.alife_member_generation[m] = self.agents[slot].generation;
+                self.agents[slot].squad = Some(squad.id);
+                self.alife_slot_member[slot] = member_id;
+                self.alife_occupied.set(slot);
+                bound_here += 1;
+                bound_total += 1;
             }
+            if self.alife_squad_bound_step.len() <= squad_idx {
+                self.alife_squad_bound_step.resize(squad_idx + 1, 0);
+            }
+            self.alife_squad_bound_step[squad_idx] = bound_here;
         }
-        if let Some(alife) = self.alife.as_mut() {
-            alife.orders_issued += orders;
-            alife.bound_agents = bound;
-            alife.orders_skipped += skipped;
+
+        // A2: order attempts with separate attempt/projection/application
+        // quotas, repeat suppression before the snap and a round-robin cursor.
+        let mut attempts = 0u32;
+        let mut projections = 0u32;
+        let mut applied = 0u32;
+        let mut orders = 0u64;
+        let mut skipped = 0u64;
+        let mut substitutes = 0u64;
+        if online > 0 {
+            let mut cursor = self.alife_order_cursor % online;
+            let mut visited = 0usize;
+            while visited < online {
+                let squad = self.alife_online[cursor];
+                let sid = squad.id as usize;
+                visited += 1;
+                // Live leader = first bound live member of the squad; a
+                // substitute takes over when the leader died or left (A1).
+                let mut leader: Option<usize> = None;
+                let mut state_tag: u8 = if squad.occupying { 2 } else { 1 };
+                {
+                    let Some(bridge) = self.alife.as_ref() else {
+                        break;
+                    };
+                    if let Some(def) = bridge.world.squad(squad.id) {
+                        state_tag = match def.state {
+                            gwe_alife::SquadState::Idle => 0,
+                            gwe_alife::SquadState::Moving => 1,
+                            gwe_alife::SquadState::Occupying => 2,
+                        };
+                        for &mid in &def.members {
+                            let m = mid as usize;
+                            if m >= self.alife_member_slot.len() {
+                                continue;
+                            }
+                            let slot = self.alife_member_slot[m];
+                            if slot == u32::MAX {
+                                continue;
+                            }
+                            let si = slot as usize;
+                            if si >= n {
+                                continue;
+                            }
+                            if self.agents[si].squad != Some(squad.id) {
+                                continue;
+                            }
+                            if self.alife_member_generation[m] != self.agents[si].generation {
+                                continue;
+                            }
+                            leader = Some(si);
+                            break;
+                        }
+                    }
+                }
+                let next_cursor = (cursor + 1) % online;
+                let Some(leader_idx) = leader else {
+                    cursor = next_cursor;
+                    continue;
+                };
+                if self.alife_squad_last_pos.len() <= sid {
+                    self.alife_squad_last_pos.resize(sid + 1, [f32::NAN; 3]);
+                    self.alife_squad_last_state.resize(sid + 1, 0xFF);
+                    self.alife_squad_last_leader
+                        .resize(sid + 1, (u32::MAX, u32::MAX));
+                }
+                let leader_key = (
+                    self.agents[leader_idx].id,
+                    self.agents[leader_idx].generation,
+                );
+                let prev_leader = self.alife_squad_last_leader[sid];
+                let leader_changed =
+                    prev_leader != (u32::MAX, u32::MAX) && prev_leader != leader_key;
+                let last_pos = self.alife_squad_last_pos[sid];
+                let same_source = !leader_changed
+                    && self.alife_squad_last_state[sid] == state_tag
+                    && last_pos[0].is_finite()
+                    && {
+                        let dx = last_pos[0] - squad.position[0];
+                        let dy = last_pos[1] - squad.position[1];
+                        let dz = last_pos[2] - squad.position[2];
+                        dx * dx + dy * dy + dz * dz <= ALIFE_ORDER_SAME_DIST_SQ
+                    }
+                    && self.order_is_explicit(leader_idx)
+                    && self.agents[leader_idx].order.source == OrderSource::Alife
+                    && self.agents[leader_idx].order.failure.is_none();
+                if same_source {
+                    // Repeat of the same source order: dropped before the snap.
+                    cursor = next_cursor;
+                    continue;
+                }
+                if attempts as usize >= MAX_ALIFE_ORDERS_PER_STEP
+                    || projections as usize >= MAX_ALIFE_PROJECTIONS_PER_STEP
+                    || applied as usize >= MAX_ALIFE_APPLICATIONS_PER_STEP
+                {
+                    break; // keep `cursor` at this squad for the next step
+                }
+                attempts += 1;
+                let target = Vec3::new(squad.position[0], squad.position[1], squad.position[2]);
+                let (point, dest) = self.resolve_order_target(leader_idx, target, true);
+                projections += 1;
+                let outcome = self.order_agent_to_resolved(
+                    leader_idx,
+                    target,
+                    point,
+                    dest,
+                    OrderSource::Alife,
+                    None,
+                    true,
+                );
+                let applied_now = matches!(outcome, OrderOutcome::Applied);
+                match outcome {
+                    OrderOutcome::Applied => {
+                        applied += 1;
+                        orders += 1;
+                    }
+                    OrderOutcome::Unchanged => {}
+                    OrderOutcome::Failed(_) | OrderOutcome::Invalid => skipped += 1,
+                }
+                // Remember the source order key and leader of this squad.
+                self.alife_squad_last_pos[sid] = squad.position;
+                self.alife_squad_last_state[sid] = state_tag;
+                self.alife_squad_last_leader[sid] = leader_key;
+                if leader_changed {
+                    substitutes += 1;
+                }
+                if let Some(bridge) = self.alife.as_mut() {
+                    if bridge.squad_attempts.len() <= sid {
+                        bridge.squad_attempts.resize(sid + 1, 0);
+                        bridge.squad_orders.resize(sid + 1, 0);
+                    }
+                    bridge.squad_attempts[sid] += 1;
+                    if applied_now {
+                        bridge.squad_orders[sid] += 1;
+                    }
+                }
+                cursor = next_cursor;
+            }
+            self.alife_order_cursor = cursor;
+        }
+        let bound_step = &self.alife_squad_bound_step;
+        if let Some(bridge) = self.alife.as_mut() {
+            bridge.orders_issued += orders;
+            bridge.bound_agents = bound_total;
+            bridge.member_deficit = deficit;
+            bridge.member_deficit_total += deficit as u64;
+            bridge.orders_skipped += skipped;
+            bridge.bindings_lost += lost;
+            bridge.leader_substitutes += substitutes;
+            bridge.step_attempts = attempts;
+            bridge.step_projections = projections;
+            bridge.step_applied = applied;
+            bridge.squad_bound.clear();
+            bridge.squad_bound.extend_from_slice(bound_step);
         }
     }
 
@@ -3790,15 +4938,27 @@ impl WorldSim {
                 }
                 let target = Vec3::new(pos.x, pos.y, pos.z);
                 let speed = speed.map(|s| s as f32);
-                let outcome = self.order_agent_to(entity as usize, target, speed, false, false);
-                Some((kind, outcome != OrderOutcome::Invalid))
+                let outcome = self.order_agent_to(
+                    entity as usize,
+                    target,
+                    speed,
+                    false,
+                    OrderSource::Lua,
+                );
+                Some((
+                    kind,
+                    !matches!(outcome, OrderOutcome::Invalid | OrderOutcome::Failed(_)),
+                ))
             }
             GweCommand::SetGoal { entity, goal } => {
                 let kind = CommandKind::SetGoal;
                 if entity >= self.agents.len() as u64 {
                     return Some((kind, false));
                 }
-                if self.combat.enabled && !self.agents[entity as usize].combat.alive {
+                let index = entity as usize;
+                if self.agents[index].removed
+                    || (self.combat.enabled && !self.agents[index].combat.alive)
+                {
                     return Some((kind, false));
                 }
                 let goal_id = match goal.as_str() {
@@ -3807,17 +4967,63 @@ impl WorldSim {
                     "heal" => npc::GOAL_HEAL,
                     _ => return Some((kind, false)),
                 };
-                let Some(brain) = self.brains.brain_mut(entity as usize) else {
+                if self.brains.brain(index).is_none() {
                     return Some((kind, false));
-                };
-                brain.set_goal(goal_id);
-                let agent = &mut self.agents[entity as usize];
-                agent.moving = false;
-                agent.path.clear();
-                agent.path_cursor = 0;
-                agent.nav_pending = false;
-                agent.dest_node = None;
-                agent.heading = Vec3::ZERO;
+                }
+                // Repeating the goal that already owns a live plan is a no-op:
+                // the route, timers and queue stay intact (plan 58, D1).
+                let same_goal = self
+                    .brains
+                    .brain(index)
+                    .map_or(false, |b| b.goal == Some(goal_id) && !b.dirty);
+                if same_goal {
+                    return Some((kind, true));
+                }
+                // A critical action (heal/combat) wins; a background goal switch
+                // is deferred until it completes (plan 58, D1).
+                if self.critical_action(index)
+                    && !matches!(goal_id, npc::GOAL_HEAL | npc::GOAL_COMBAT)
+                {
+                    if self.agents[index].pending_goal != Some(goal_id) {
+                        self.agents[index].pending_goal = Some(goal_id);
+                        self.agents[index].order.revision =
+                            self.agents[index].order.revision.wrapping_add(1);
+                    }
+                    return Some((kind, true));
+                }
+                match goal_id {
+                    npc::GOAL_PATROL => {
+                        // Preserve the current destination and route: clearing
+                        // `dest_node` while keeping `F_HAS_POINT` produced a
+                        // straight-line walk to the old point (plan 58, D1).
+                        let has_point = self.agents[index].dest_node.is_some()
+                            || self.order_is_explicit(index)
+                            || self
+                                .brains
+                                .brain(index)
+                                .map_or(false, |b| b.ws.get_fact(npc::F_HAS_POINT));
+                        self.agents[index].order.paused = false;
+                        if let Some(brain) = self.brains.brain_mut(index) {
+                            brain.set_goal(goal_id);
+                            if has_point {
+                                brain.ws.set_fact(npc::F_HAS_POINT);
+                                brain.ws.clear_fact(npc::F_AT_POINT);
+                            }
+                        }
+                    }
+                    _ => {
+                        // Heal/combat preempt the route; remember an active
+                        // explicit order so it can resume afterwards.
+                        if self.order_is_explicit(index) {
+                            let ord = self.agents[index].order;
+                            self.agents[index].pending_order = Some(ord);
+                        }
+                        self.reset_route_facts(index);
+                        if let Some(brain) = self.brains.brain_mut(index) {
+                            brain.set_goal(goal_id);
+                        }
+                    }
+                }
                 Some((kind, true))
             }
             GweCommand::Log { msg } => {
@@ -3879,6 +5085,21 @@ impl WorldSim {
                     self.goal_events.push((index as u64, Self::goal_label(goal_before)));
                     self.agents[index].goals_reached += 1;
                     self.agents[index].moving = false;
+                    // An explicit order completes only when its own
+                    // `go_to_point` reaches the order target (plan 58, D1/D2).
+                    if action == Some(npc::ACT_GO_TO_POINT)
+                        && self.agents[index].order.active
+                        && matches!(
+                            self.agents[index].order.source,
+                            OrderSource::Lua | OrderSource::Alife
+                        )
+                    {
+                        let agent = &mut self.agents[index];
+                        agent.order.active = false;
+                        agent.order.paused = false;
+                        agent.order.goal_node = None;
+                        agent.pending_order = None;
+                    }
                     if let Some(brain) = self.brains.brain_mut(index) {
                         // Start a new cycle: clear the facts so a goal can be selected again.
                         brain.ws.clear_fact(npc::F_AT_POINT);
@@ -3908,13 +5129,13 @@ impl WorldSim {
         };
         let y_offset = self.nav_y_offset;
         let radius_sq = NAV_NODE_RADIUS * NAV_NODE_RADIUS;
-        for (i, agent) in self.agents.iter_mut().enumerate() {
-            if !agent.moving {
+        for i in 0..self.agents.len() {
+            if !self.agents[i].moving {
                 continue;
             }
-            if agent.dest_node.is_none() {
+            if self.agents[i].dest_node.is_none() {
                 // Straight-line fallback (no graph destination): steer at the point.
-                agent.steer_target = agent.point;
+                self.agents[i].steer_target = self.agents[i].point;
                 continue;
             }
             let pos = if self.pos_valid[i] != 0 {
@@ -3922,15 +5143,16 @@ impl WorldSim {
             } else {
                 CVEC_ZERO
             };
-            if agent.path.is_empty() {
+            if self.agents[i].path.is_empty() {
                 // Path not solved yet: stand still instead of pushing straight at the goal.
-                agent.steer_target = Vec3::new(pos.x, pos.y, pos.z);
+                let p = Vec3::new(pos.x, pos.y, pos.z);
+                self.agents[i].steer_target = p;
                 continue;
             }
-            let last = agent.path.len() - 1;
-            let mut cursor = agent.path_cursor.min(last);
+            let last = self.agents[i].path.len() - 1;
+            let mut cursor = self.agents[i].path_cursor.min(last);
             while cursor < last {
-                let node = graph.node_position(agent.path[cursor]);
+                let node = graph.node_position(self.agents[i].path[cursor]);
                 let dx = node[0] - pos.x;
                 let dz = node[2] - pos.z;
                 if dx * dx + dz * dz <= radius_sq {
@@ -3939,93 +5161,222 @@ impl WorldSim {
                     break;
                 }
             }
-            agent.path_cursor = cursor;
-            let node = graph.node_position(agent.path[cursor]);
-            agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+            self.agents[i].path_cursor = cursor;
+            let node = graph.node_position(self.agents[i].path[cursor]);
+            self.agents[i].steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+            // Intermediate leg (plan 58, D2): the path ends at a leg node that
+            // is not the order's final goal node. Once the agent reaches it,
+            // continue towards the same original goal.
+            if cursor == last {
+                let dx = node[0] - pos.x;
+                let dz = node[2] - pos.z;
+                let near = dx * dx + dz * dz <= radius_sq;
+                let leg_goal = {
+                    let agent = &self.agents[i];
+                    if near
+                        && agent.order.active
+                        && !agent.order.paused
+                        && agent.nav_pending == false
+                        && agent.dest_node != agent.order.goal_node
+                    {
+                        agent.order.goal_node
+                    } else {
+                        None
+                    }
+                };
+                if let Some(goal) = leg_goal {
+                    let agent = &mut self.agents[i];
+                    agent.dest_node = Some(goal);
+                    agent.path.clear();
+                    agent.path_cursor = 0;
+                    agent.nav_pending = true;
+                    agent.nav_retry_tick = 0;
+                    agent.stuck_ticks = 0;
+                    let t = self.nav_ticket_next.max(1);
+                    self.nav_ticket_next = t.wrapping_add(1).max(1);
+                    agent.nav_ticket = t;
+                    self.nav_tickets.push((t, i));
+                }
+            }
         }
     }
 
-    /// Collects the path requests of all agents that wait for a route (agent index order).
+    /// Collects the path requests of pending agents in ticket (age) order with a
+    /// preparation quota that includes fast outcomes (plan 58, D2/D3).
     ///
     /// The agent node is snapped on the agent's own floor band
-    /// ([`NodeFilter::floor`]) and a pair from different strong components is
-    /// rejected by [`NavGraph::can_reach`] before it enters the A* queue, so an
-    /// impossible route never costs an A* call.
+    /// ([`NodeFilter::floor`]); the binding is cached on the agent and reused
+    /// while the safe-entry radius holds, the `(generation, order revision,
+    /// graph revision)` key matches and the agent did not leave the node. A
+    /// request that merely keeps waiting never recomputes its start. Unreachable
+    /// pairs are rejected by the weak components and the profiled directed
+    /// reachability (`can_reach_with_options`) before A*, with the failure
+    /// reason recorded for the order (D2).
     fn collect_nav_queries(&mut self, tick: u64, counters: &mut TickCounters) {
         self.nav_queries.clear();
         self.nav_fastfail.clear();
-        let Some(graph) = self.nav.as_ref() else {
+        if self.nav.is_none() {
             return;
-        };
+        }
         let snap = self.nav_limits.snap_distance;
         let y_offset = self.nav_y_offset;
         let floor_tol = self.nav_floor_tolerance;
         let steep = self.nav_options.steep;
-        for i in 0..self.agents.len() {
-            if !self.agents[i].nav_pending || tick < self.agents[i].nav_retry_tick {
+        let graph_rev = self.nav_graph_revision;
+        // Compact the persistent age-ordered ticket queue (lazy deletion).
+        {
+            let mut w = 0usize;
+            for k in 0..self.nav_tickets.len() {
+                let (t, i) = self.nav_tickets[k];
+                let live = match self.agents.get(i) {
+                    Some(a) => {
+                        a.nav_pending
+                            && a.nav_ticket == t
+                            && !a.removed
+                            && !(self.combat.enabled && !a.combat.alive)
+                    }
+                    None => false,
+                };
+                if live {
+                    self.nav_tickets[w] = (t, i);
+                    w += 1;
+                }
+            }
+            self.nav_tickets.truncate(w);
+        }
+        self.nav_tickets_work.clear();
+        self.nav_tickets_work.extend_from_slice(&self.nav_tickets);
+        let prep_quota = if self.nav_budget > 0 {
+            self.nav_budget
+        } else {
+            usize::MAX
+        };
+        let mut prepared = 0usize;
+        let work_len = self.nav_tickets_work.len();
+        for w in 0..work_len {
+            let (ticket, i) = self.nav_tickets_work[w];
+            if !self.agents[i].nav_pending || self.agents[i].nav_ticket != ticket {
+                continue;
+            }
+            if tick < self.agents[i].nav_retry_tick {
+                counters.nav_retry_wait += 1;
                 continue;
             }
             let Some(to) = self.agents[i].dest_node else {
-                self.agents[i].nav_pending = false;
+                let a = &mut self.agents[i];
+                a.nav_pending = false;
+                a.nav_ticket = 0;
                 continue;
             };
-            if self.pos_valid[i] == 0 {
+            if self.pos_valid.get(i).copied().unwrap_or(0) == 0 {
                 continue;
             }
+            if prepared >= prep_quota {
+                counters.nav_prep_deferred += 1;
+                continue;
+            }
+            prepared += 1;
             let pos = self.pos_buf[i];
             // Graph-space height of the agent: stacked storeys share the xz plane.
             let gy = pos.y - y_offset;
-            let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
-            let Some(from) = graph.nearest_node_filtered([pos.x, gy, pos.z], snap, &filter) else {
-                // The agent is not on the graph: drop navigation, walk straight.
-                let agent = &mut self.agents[i];
-                agent.nav_pending = false;
-                agent.dest_node = None;
-                agent.path.clear();
-                agent.path_cursor = 0;
-                counters.nav_fallback += 1;
-                continue;
+            let cached = self.agents[i].nav_start;
+            let Some(graph) = self.nav.as_ref() else {
+                return;
+            };
+            let reuse = cached.valid
+                && cached.generation == self.agents[i].generation
+                && cached.revision == self.agents[i].order.revision
+                && cached.graph_revision == graph_rev
+                && cached.node.map_or(false, |node| {
+                    let p = graph.node_position(node);
+                    let dx = p[0] - pos.x;
+                    let dz = p[2] - pos.z;
+                    let dy = (p[1] - gy).abs();
+                    dx * dx + dz * dz <= NAV_NODE_RADIUS * NAV_NODE_RADIUS && dy <= floor_tol
+                });
+            let from = if reuse {
+                cached.node.unwrap_or(to)
+            } else {
+                let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
+                let found = graph.nearest_node_filtered([pos.x, gy, pos.z], snap, &filter);
+                counters.nav_binds += 1;
+                match found {
+                    Some(node) => {
+                        let a = &mut self.agents[i];
+                        a.nav_start = NavStartCache {
+                            node: Some(node),
+                            generation: a.generation,
+                            revision: a.order.revision,
+                            graph_revision: graph_rev,
+                            pos: Vec3::new(pos.x, pos.y, pos.z),
+                            valid: true,
+                        };
+                        node
+                    }
+                    None => {
+                        self.agents[i].nav_start.valid = false;
+                        self.nav_fastfail.push((i, NavFailReason::NoStart));
+                        continue;
+                    }
+                }
             };
             if from == to {
                 // Already on the destination node: a one-node path needs no search.
-                let agent = &mut self.agents[i];
-                agent.path.clear();
-                agent.path.push(to);
-                agent.path_cursor = 0;
-                agent.nav_pending = false;
-                agent.nav_attempts = 0;
+                let a = &mut self.agents[i];
+                a.path.clear();
+                a.path.push(to);
+                a.path_cursor = 0;
+                a.nav_pending = false;
+                a.nav_ticket = 0;
+                a.nav_retry_tick = 0;
                 counters.nav_solved += 1;
                 counters.nav_path_nodes += 1;
                 continue;
             }
-            // A directed path requires undirected connectivity, and the strong
-            // component index rejects the remaining impossible pairs; both checks
-            // are O(1), so an unreachable pair never enters the A* queue.
+            // A directed path requires undirected connectivity, and the profiled
+            // strong-component reachability rejects the impossible pairs; both
+            // checks are O(1), so an unreachable pair never enters the A* queue.
             let unreachable = match (graph.weak_component(from), graph.weak_component(to)) {
                 (Some(a), Some(b)) if a != b => true,
-                _ => graph.can_reach(from, to) == Some(false),
+                _ => graph.can_reach_with_options(from, to, &self.nav_options) == Some(false),
             };
             if unreachable {
-                self.nav_fastfail.push(i);
+                self.nav_fastfail.push((i, NavFailReason::Disconnected));
                 continue;
             }
-            self.nav_queries.push(NavQuery { agent: i, from, to });
+            let a = &self.agents[i];
+            self.nav_queries.push(NavQuery {
+                agent: i,
+                from,
+                to,
+                id: a.id,
+                generation: a.generation,
+                order_revision: a.order.revision,
+                graph_revision: graph_rev,
+            });
         }
-        // The graph borrow ends above; re-pick the component-unreachable goals now
-        // (the shared buffer keeps this loop allocation-free).
         for k in 0..self.nav_fastfail.len() {
-            let agent = self.nav_fastfail[k];
+            let (agent, reason) = self.nav_fastfail[k];
             counters.nav_failed += 1;
-            self.nav_request_failed(agent, tick, counters);
+            self.nav_request_failed(agent, tick, reason, counters);
         }
         self.nav_fastfail.clear();
     }
 
-    /// Solves the collected path requests in deterministic parallel batches inside the
-    /// per-tick count/time budgets.
+    /// Solves the admitted path requests in deterministic parallel batches in
+    /// issue (ticket) order inside the separate per-tick query, expansion and
+    /// time budgets (plan 58, D3). Every batch entry is validated against its
+    /// `(id, generation, order revision, graph revision, start)` key before and
+    /// after the batch.
     fn solve_nav_queries(&mut self, tick: u64, counters: &mut TickCounters) {
         let total = self.nav_queries.len();
         let mut processed = 0usize;
+        let mut tick_expansions = 0u64;
+        let expansion_budget = if self.nav_budget > 0 {
+            self.nav_budget as u64 * u64::from(NAV_MAX_EXPANSIONS)
+        } else {
+            u64::MAX
+        };
         if total > 0 {
             let start = Instant::now();
             loop {
@@ -4034,6 +5385,9 @@ impl WorldSim {
                     break;
                 }
                 if self.nav_budget > 0 && processed >= self.nav_budget {
+                    break;
+                }
+                if tick_expansions >= expansion_budget {
                     break;
                 }
                 if self.nav_budget_us > 0
@@ -4049,12 +5403,31 @@ impl WorldSim {
                 if self.nav_budget_us > 0 {
                     take = take.min(NAV_TIME_CHUNK);
                 }
+                // Preserve the issue order when building the batch and drop
+                // stale entries (cancel/death/order or graph change) before A*.
                 self.nav_node_queries.clear();
-                self.nav_node_queries.extend(
-                    self.nav_queries[processed..processed + take]
-                        .iter()
-                        .map(|q| (q.from, q.to)),
-                );
+                self.nav_batch.clear();
+                for k in processed..processed + take {
+                    let q = self.nav_queries[k];
+                    let a = &self.agents[q.agent];
+                    let valid = a.nav_pending
+                        && !a.removed
+                        && !(self.combat.enabled && !a.combat.alive)
+                        && a.id == q.id
+                        && a.generation == q.generation
+                        && a.order.revision == q.order_revision
+                        && self.nav_graph_revision == q.graph_revision
+                        && a.dest_node == Some(q.to)
+                        && a.path.is_empty();
+                    if valid {
+                        self.nav_node_queries.push((q.from, q.to));
+                        self.nav_batch.push(q);
+                    }
+                }
+                if self.nav_batch.is_empty() {
+                    processed += take;
+                    continue;
+                }
                 let Some(graph) = self.nav.as_ref() else {
                     break;
                 };
@@ -4065,7 +5438,9 @@ impl WorldSim {
                 );
                 let steep = self.nav_options.steep;
                 for (k, result) in results.into_iter().enumerate() {
-                    let query = self.nav_queries[processed + k];
+                    let Some(query) = self.nav_batch.get(k).copied() else {
+                        break;
+                    };
                     counters.nav_queries += 1;
                     // Steep links of the solved path come from the precomputed link
                     // bitmask (`Path::steep_link_count`): no geometry loop, no temp Vec.
@@ -4078,28 +5453,66 @@ impl WorldSim {
                     };
                     match result {
                         PathResult::Found(path) => {
+                            let expansions = path.expansions as u64;
+                            tick_expansions += expansions;
+                            // Re-validate the key after the batch.
+                            let a = &self.agents[query.agent];
+                            let valid = a.nav_pending
+                                && !a.removed
+                                && !(self.combat.enabled && !a.combat.alive)
+                                && a.id == query.id
+                                && a.generation == query.generation
+                                && a.order.revision == query.order_revision
+                                && self.nav_graph_revision == query.graph_revision
+                                && a.dest_node == Some(query.to);
+                            if !valid {
+                                continue;
+                            }
                             counters.nav_solved += 1;
                             counters.nav_path_nodes += path.nodes.len() as u64;
                             counters.nav_path_len_m += path.length as f64;
-                            counters.nav_expansions += path.expansions as u64;
+                            counters.nav_expansions += expansions;
                             if steep_links > 0 {
                                 counters.nav_path_steep += 1;
                             }
-                            let agent = &mut self.agents[query.agent];
-                            agent.path = path.nodes;
-                            agent.path_cursor = 0;
-                            agent.nav_pending = false;
-                            agent.nav_attempts = 0;
-                            agent.nav_retry_tick = 0;
+                            let a = &mut self.agents[query.agent];
+                            a.path = path.nodes;
+                            a.path_cursor = 0;
+                            a.nav_pending = false;
+                            a.nav_ticket = 0;
+                            a.nav_retry_tick = 0;
+                            // `nav_attempts` / failure counters are reset only by
+                            // real progress, not by a formally solved path (D2).
                         }
                         PathResult::LimitReached { expansions, .. } => {
+                            let expansions = expansions as u64;
+                            tick_expansions += expansions;
                             counters.nav_failed += 1;
-                            counters.nav_expansions += expansions as u64;
-                            self.nav_request_failed(query.agent, tick, counters);
+                            counters.nav_expansions += expansions;
+                            self.nav_request_failed(
+                                query.agent,
+                                tick,
+                                NavFailReason::BudgetExceeded,
+                                counters,
+                            );
                         }
-                        PathResult::Unreachable | PathResult::InvalidNode(_) => {
+                        PathResult::Unreachable => {
                             counters.nav_failed += 1;
-                            self.nav_request_failed(query.agent, tick, counters);
+                            self.nav_request_failed(
+                                query.agent,
+                                tick,
+                                NavFailReason::Disconnected,
+                                counters,
+                            );
+                        }
+                        PathResult::InvalidNode(_) => {
+                            counters.nav_failed += 1;
+                            self.nav_request_failed(
+                                query.agent,
+                                tick,
+                                NavFailReason::NoGoal,
+                                counters,
+                            );
                         }
                     }
                 }
@@ -4107,23 +5520,274 @@ impl WorldSim {
             }
         }
         counters.nav_queries_max = counters.nav_queries;
-        counters.nav_backlog = self.agents.iter().filter(|a| a.nav_pending).count() as u64;
+        counters.nav_backlog = self
+            .agents
+            .iter()
+            .filter(|a| a.nav_pending && !a.removed)
+            .count() as u64;
         counters.nav_backlog_sum = counters.nav_backlog;
     }
 
-    /// Handles a failed path request: retries with a fresh destination node later, or falls
-    /// back to a straight-line goal after [`NAV_MAX_ATTEMPTS`] failures.
-    fn nav_request_failed(&mut self, index: usize, tick: u64, counters: &mut TickCounters) {
+    /// Ensures agent `index` is queued in the age-ordered ticket queue. A fresh
+    /// request gets a new monotonic ticket; a requeue keeps the existing ticket
+    /// so the request keeps its age (plan 58, D3).
+    fn queue_nav_request(&mut self, index: usize, retry_tick: u64) {
+        let next = &mut self.nav_ticket_next;
+        let agent = &mut self.agents[index];
+        agent.nav_pending = true;
+        agent.nav_retry_tick = retry_tick;
+        let mut fresh = None;
+        if agent.nav_ticket == 0 {
+            let t = (*next).max(1);
+            *next = t.wrapping_add(1).max(1);
+            agent.nav_ticket = t;
+            fresh = Some(t);
+        }
+        if let Some(ticket) = fresh {
+            self.nav_tickets.push((ticket, index));
+        }
+    }
+
+    /// Picks a candidate node from the local ring around the agent that keeps
+    /// the same order target (closer to `goal` than the agent and directed
+    /// reachable to `goal` under the current link policy, plan 58 D2).
+    fn pick_leg_node(
+        &mut self,
+        index: usize,
+        goal: NodeId,
+        min_r: f32,
+        max_r: f32,
+    ) -> Option<(NodeId, Vec3)> {
+        let pos = if self.pos_valid.get(index).copied().unwrap_or(0) != 0 {
+            let p = self.pos_buf[index];
+            Vec3::new(p.x, p.y, p.z)
+        } else {
+            let p = self.world.get::<Position>(self.agents[index].entity)?.0;
+            Vec3::new(p.x, p.y, p.z)
+        };
+        let y_offset = self.nav_y_offset;
+        let gy = pos.y - y_offset;
+        let point = [pos.x, gy, pos.z];
+        let filter = NodeFilter::floor(gy, self.nav_floor_tolerance)
+            .steep_threshold(self.nav_options.steep);
+        let cur_to_goal = {
+            let graph = self.nav.as_ref()?;
+            let gp = graph.node_position(goal);
+            let dx = gp[0] - pos.x;
+            let dy = gp[1] - gy;
+            let dz = gp[2] - pos.z;
+            dx * dx + dy * dy + dz * dz
+        };
+        let mut ring = std::mem::take(&mut self.nav_ring);
+        let mut best: Option<(f32, NodeId)> = None;
+        {
+            let Some(graph) = self.nav.as_ref() else {
+                self.nav_ring = ring;
+                return None;
+            };
+            graph.ring_nodes_into(point, min_r, max_r, &filter, &mut ring, NAV_DETOUR_NODES);
+            let target = graph.node_position(goal);
+            for &id in &ring {
+                if id == goal {
+                    continue;
+                }
+                if graph.can_reach_with_options(id, goal, &self.nav_options) == Some(false) {
+                    continue;
+                }
+                let gp = graph.node_position(id);
+                let dx = target[0] - gp[0];
+                let dy = target[1] - gp[1];
+                let dz = target[2] - gp[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 + 1.0e-3 < cur_to_goal
+                    && best.map_or(true, |(b, bid)| d2 < b || (d2 == b && id < bid))
+                {
+                    best = Some((d2, id));
+                }
+            }
+        }
+        self.nav_ring = ring;
+        let (_, id) = best?;
+        let graph = self.nav.as_ref()?;
+        let p = graph.node_position(id);
+        Some((id, Vec3::new(p[0], p[1] + y_offset, p[2])))
+    }
+
+    /// Selects an intermediate leg node towards the same order goal when A*
+    /// hit its depth/expansion budget (plan 58, D2). The final point stays the
+    /// order target; once the leg is reached `nav_follow` continues to the
+    /// original goal node.
+    fn start_intermediate_leg(
+        &mut self,
+        index: usize,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) -> bool {
+        let Some(goal) = self.agents[index].order.goal_node else {
+            return false;
+        };
+        let Some((node, _point)) =
+            self.pick_leg_node(index, goal, NAV_DETOUR_MIN, NAV_DETOUR_MAX)
+        else {
+            return false;
+        };
+        let a = &mut self.agents[index];
+        a.dest_node = Some(node);
+        a.path.clear();
+        a.path_cursor = 0;
+        a.nav_pending = true;
+        a.nav_retry_tick = tick;
+        a.stuck_ticks = 0;
+        counters.nav_reroutes += 1;
+        true
+    }
+
+    /// Picks a local detour node around the agent that keeps the order target
+    /// (plan 58, D2: local bypass after a short wait at a temporary obstacle).
+    fn start_local_detour(
+        &mut self,
+        index: usize,
+        tick: u64,
+        counters: &mut TickCounters,
+    ) -> bool {
+        let Some(goal) = self.agents[index].order.goal_node else {
+            return false;
+        };
+        let Some((node, _point)) =
+            self.pick_leg_node(index, goal, NAV_DETOUR_MIN, NAV_DETOUR_MAX)
+        else {
+            return false;
+        };
+        let a = &mut self.agents[index];
+        a.dest_node = Some(node);
+        a.path.clear();
+        a.path_cursor = 0;
+        a.nav_pending = true;
+        a.nav_retry_tick = tick;
+        a.stuck_ticks = 0;
+        counters.nav_reroutes += 1;
+        true
+    }
+
+    /// Blocked route handling (plan 58, D2): counts the failed execution,
+    /// waits briefly at the obstacle, picks a local detour and re-requests the
+    /// explicit order route; bounded by [`NAV_MAX_REROUTES`]. A free-roam route
+    /// picks a fresh destination around the agent instead.
+    fn nav_path_blocked(&mut self, index: usize, tick: u64, counters: &mut TickCounters) {
+        counters.nav_fail_blocked += 1;
+        let exec_fails = {
+            let a = &mut self.agents[index];
+            a.stuck_ticks = 0;
+            a.nav_exec_failures = a.nav_exec_failures.saturating_add(1);
+            a.nav_exec_failures
+        };
+        self.agents[index].path.clear();
+        self.agents[index].path_cursor = 0;
+        if self.order_is_explicit(index) {
+            if exec_fails <= NAV_MAX_REROUTES
+                && self.agents[index].nav_attempts < NAV_MAX_ATTEMPTS
+            {
+                counters.nav_reroutes += 1;
+                if exec_fails >= 2 {
+                    let _ = self.start_local_detour(index, tick, counters);
+                }
+                self.queue_nav_request(index, tick + NAV_BLOCKED_WAIT_TICKS);
+            } else {
+                counters.nav_failed += 1;
+                let ord = self.agents[index].order;
+                self.fail_order_now(index, ord, NavFailReason::Blocked);
+            }
+        } else if exec_fails <= NAV_MAX_REROUTES {
+            let entity = self.agents[index].entity;
+            if let Some(pos) = self.world.get::<Position>(entity).map(|p| p.0) {
+                if self.repick_nav_destination(index, pos, tick + NAV_RETRY_TICKS, counters) {
+                    counters.nav_reroutes += 1;
+                }
+            }
+        }
+    }
+
+    /// Handles a failed path request with an explicit reason (plan 58, D2).
+    ///
+    /// * free roam: retry with a fresh random destination around the agent,
+    ///   then fall back to a straight-line goal after [`NAV_MAX_ATTEMPTS`];
+    /// * explicit order: never pick a random point around the agent — retry the
+    ///   same target briefly (`NoStart`/`Blocked`), select an intermediate leg
+    ///   towards the same goal (`BudgetExceeded`) or end the order visibly with
+    ///   the reason (`NoGoal`/`Disconnected`/`Blocked`).
+    fn nav_request_failed(
+        &mut self,
+        index: usize,
+        tick: u64,
+        reason: NavFailReason,
+        counters: &mut TickCounters,
+    ) {
+        match reason {
+            NavFailReason::NoStart => counters.nav_fail_no_start += 1,
+            NavFailReason::NoGoal => counters.nav_fail_no_goal += 1,
+            NavFailReason::Disconnected => counters.nav_fail_disconnected += 1,
+            NavFailReason::BudgetExceeded => counters.nav_fail_budget += 1,
+            NavFailReason::Blocked => counters.nav_fail_blocked += 1,
+            NavFailReason::Cancelled => counters.nav_fail_cancelled += 1,
+        }
         let attempts = {
             let agent = &mut self.agents[index];
             agent.path.clear();
             agent.path_cursor = 0;
-            agent.nav_attempts += 1;
+            agent.nav_attempts = agent.nav_attempts.saturating_add(1);
+            agent.nav_search_failures = agent.nav_search_failures.saturating_add(1);
             agent.nav_attempts
         };
+        if self.order_is_explicit(index) {
+            match reason {
+                NavFailReason::NoStart => {
+                    if attempts < NAV_MAX_ATTEMPTS {
+                        self.agents[index].nav_start.valid = false;
+                        self.queue_nav_request(index, tick + NAV_RETRY_TICKS);
+                        return;
+                    }
+                    let ord = self.agents[index].order;
+                    self.fail_order_now(index, ord, reason);
+                    return;
+                }
+                NavFailReason::NoGoal | NavFailReason::Disconnected => {
+                    let ord = self.agents[index].order;
+                    self.fail_order_now(index, ord, reason);
+                    return;
+                }
+                NavFailReason::BudgetExceeded => {
+                    if attempts < NAV_MAX_ATTEMPTS
+                        && self.start_intermediate_leg(index, tick, counters)
+                    {
+                        self.queue_nav_request(index, tick);
+                        return;
+                    }
+                    let ord = self.agents[index].order;
+                    self.fail_order_now(index, ord, reason);
+                    return;
+                }
+                NavFailReason::Blocked => {
+                    if attempts < NAV_MAX_ATTEMPTS {
+                        if attempts >= 2 {
+                            let _ = self.start_local_detour(index, tick, counters);
+                        }
+                        self.queue_nav_request(index, tick + NAV_BLOCKED_WAIT_TICKS);
+                        return;
+                    }
+                    let ord = self.agents[index].order;
+                    self.fail_order_now(index, ord, reason);
+                    return;
+                }
+                NavFailReason::Cancelled => {
+                    let ord = self.agents[index].order;
+                    self.fail_order_now(index, ord, reason);
+                    return;
+                }
+            }
+        }
+        // Free roam: retry with a fresh destination node around the agent, or
+        // fall back to a straight-line goal after the attempt limit.
         if attempts < NAV_MAX_ATTEMPTS {
-            // Retry later with a different destination node: an unreachable pair would just
-            // fail again, so re-pick the goal instead of repeating the query.
             let entity = self.agents[index].entity;
             if let Some(pos) = self.world.get::<Position>(entity).map(|p| p.0) {
                 if self.repick_nav_destination(index, pos, tick + NAV_RETRY_TICKS, counters) {
@@ -4134,13 +5798,17 @@ impl WorldSim {
         // Give up routing this destination: walk straight at the point as in wave 4.
         let agent = &mut self.agents[index];
         agent.nav_pending = false;
+        agent.nav_ticket = 0;
         agent.dest_node = None;
+        agent.nav_start = NavStartCache::invalid();
         counters.nav_fallback += 1;
     }
 
-    /// Picks a fresh destination node for agent `index`, rewrites its goal point and queues
-    /// a path request that may be collected from tick `retry_tick` on. Returns `false` when
-    /// no graph node lies in the destination annulus around `pos`.
+    /// Picks a fresh destination node for a free-roam agent `index`, rewrites
+    /// its goal point and queues a path request that may be collected from tick
+    /// `retry_tick` on. Returns `false` when no graph node lies in the
+    /// destination annulus around `pos`. Explicit orders never use this picker
+    /// (plan 58, D2).
     fn repick_nav_destination(
         &mut self,
         index: usize,
@@ -4152,14 +5820,17 @@ impl WorldSim {
             return false;
         };
         let entity = self.agents[index].entity;
-        let agent = &mut self.agents[index];
-        agent.dest_node = Some(node);
-        agent.point = point;
-        agent.path.clear();
-        agent.path_cursor = 0;
-        agent.nav_pending = true;
+        {
+            let agent = &mut self.agents[index];
+            agent.dest_node = Some(node);
+            agent.point = point;
+            agent.path.clear();
+            agent.path_cursor = 0;
+            agent.nav_pending = false;
+            agent.nav_ticket = 0;
+        }
+        self.queue_nav_request(index, retry_tick);
         counters.nav_requests += 1;
-        agent.nav_retry_tick = retry_tick;
         if let Some(mut goal) = self.world.get_mut::<Goal>(entity) {
             goal.0 = cv(point);
         }
@@ -4274,19 +5945,28 @@ impl WorldSim {
     /// navigation path request when a graph is loaded and the goal is a graph node.
     fn begin_walk(&mut self, index: usize, counters: &mut TickCounters) {
         let nav = self.nav.is_some();
-        let agent = &mut self.agents[index];
-        agent.moving = true;
-        agent.stuck_ticks = 0;
-        agent.path.clear();
-        agent.path_cursor = 0;
-        agent.nav_pending = nav && agent.dest_node.is_some();
-        if agent.nav_pending {
-            counters.nav_requests += 1;
+        let now_tick = self.tick;
+        {
+            let agent = &mut self.agents[index];
+            agent.moving = true;
+            agent.stuck_ticks = 0;
+            agent.path.clear();
+            agent.path_cursor = 0;
+            agent.nav_attempts = 0;
+            agent.nav_search_failures = 0;
+            agent.nav_exec_failures = 0;
+            agent.nav_retry_tick = 0;
+            agent.nav_ticket = 0;
+            agent.nav_progress_tick = now_tick;
+            agent.heading = Vec3::ZERO;
+            agent.steer_target = agent.point;
         }
-        agent.nav_attempts = 0;
-        agent.nav_retry_tick = 0;
-        agent.heading = Vec3::ZERO;
-        agent.steer_target = agent.point;
+        if nav && self.agents[index].dest_node.is_some() {
+            self.queue_nav_request(index, 0);
+            counters.nav_requests += 1;
+        } else {
+            self.agents[index].nav_pending = false;
+        }
     }
 
     /// Picks a new destination point near `pos` from the walkable waypoint set.
@@ -7949,6 +9629,964 @@ return mod
         assert!(
             max_path > 0.1,
             "the panic override must advance the path, got {max_path}"
+        );
+    }
+
+    // ---- wave 58B: order arbiter (D1), navigation failures (D2), the
+    // ---- age-ordered path queue (D3) and ALife squad binding (A1/A2) -------
+
+    /// Synthetic flat navigation graph for unit tests (`floor y = 0`).
+    fn synthetic_nav_graph(defs: &[([f32; 3], &[u32])]) -> NavGraph {
+        let mut nodes = Vec::with_capacity(defs.len());
+        for (pos, links) in defs {
+            let mut arr = [gwe_nav::INVALID_NODE; gwe_nav::MAX_LINKS];
+            for (k, &l) in links.iter().enumerate().take(gwe_nav::MAX_LINKS) {
+                arr[k] = l;
+            }
+            nodes.push(gwe_nav::NodeDef {
+                position: *pos,
+                links: arr,
+            });
+        }
+        NavGraph::from_nodes(4.0, 2.0, [-4.0, -2.0, -4.0], [64.0, 2.0, 4.0], &nodes)
+            .expect("synthetic nav graph")
+    }
+
+    /// Replaces the graph of `sim` with `graph` and places agent 0 at the
+    /// graph-space point `pos` (mapped to the capsule-centre frame).
+    fn install_synthetic_nav(sim: &mut WorldSim, graph: NavGraph, pos: [f32; 3]) {
+        sim.nav = Some(graph);
+        sim.nav_graph_revision = sim.nav_graph_revision.wrapping_add(1);
+        sim.nav_limits = PathLimits::default();
+        let n = sim.agents.len();
+        sim.pos_buf.resize(n, CVEC_ZERO);
+        sim.pos_valid.resize(n, 0);
+        for v in sim.pos_valid.iter_mut() {
+            *v = 0;
+        }
+        let p = CVec3::new(pos[0], pos[1] + sim.nav_y_offset, pos[2]);
+        sim.pos_buf[0] = p;
+        sim.pos_valid[0] = 1;
+    }
+
+    /// Line of three nodes `0 <-> 1 <-> 2` on one floor, 2.5 m apart.
+    fn graph_line3() -> NavGraph {
+        synthetic_nav_graph(&[
+            ([0.0, 0.0, 0.0], &[1]),
+            ([2.5, 0.0, 0.0], &[0, 2]),
+            ([5.0, 0.0, 0.0], &[1]),
+        ])
+    }
+
+    /// Two disconnected islands `0 <-> 1` and `2 <-> 3`.
+    fn graph_islands() -> NavGraph {
+        synthetic_nav_graph(&[
+            ([0.0, 0.0, 0.0], &[1]),
+            ([2.5, 0.0, 0.0], &[0]),
+            ([10.0, 0.0, 0.0], &[3]),
+            ([12.5, 0.0, 0.0], &[2]),
+        ])
+    }
+
+    /// One directed link `0 -> 1` with no return edge.
+    fn graph_oneway() -> NavGraph {
+        synthetic_nav_graph(&[([0.0, 0.0, 0.0], &[1]), ([2.5, 0.0, 0.0], &[])])
+    }
+
+    /// First real `labx8` navigation node 18–30 m from agent `index` on the
+    /// same floor with a reachable path of at least four nodes.
+    fn far_labx8_target(sim: &WorldSim, index: usize) -> Option<(NodeId, Vec3)> {
+        let graph = sim.nav.as_ref()?;
+        let pos = sim.agent_position(index)?;
+        let gy = pos.y - sim.nav_y_offset;
+        let filter = NodeFilter::floor(gy, sim.nav_floor_tolerance)
+            .steep_threshold(sim.nav_options.steep);
+        let from = graph.nearest_node_filtered(
+            [pos.x, gy, pos.z],
+            sim.nav_limits.snap_distance,
+            &filter,
+        )?;
+        let from_comp = graph.weak_component(from);
+        let mut candidates: Vec<(f32, NodeId)> = Vec::new();
+        for id in 0..graph.node_count() as NodeId {
+            if id == from || graph.weak_component(id) != from_comp {
+                continue;
+            }
+            let p = graph.node_position(id);
+            if (p[1] - gy).abs() > 1.5 {
+                continue;
+            }
+            let dx = p[0] - pos.x;
+            let dz = p[2] - pos.z;
+            let d2 = dx * dx + dz * dz;
+            if !(18.0 * 18.0..=30.0 * 30.0).contains(&d2) {
+                continue;
+            }
+            candidates.push((d2, id));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, id) in candidates.into_iter().take(48) {
+            if graph.can_reach_with_options(from, id, &sim.nav_options) == Some(false) {
+                continue;
+            }
+            if let PathResult::Found(path) =
+                graph.find_path_with_options(from, id, sim.nav_limits, &sim.nav_options)
+            {
+                if path.nodes.len() >= 4 && path.length >= 16.0 {
+                    let p = graph.node_position(id);
+                    return Some((id, Vec3::new(p[0], p[1] + sim.nav_y_offset, p[2])));
+                }
+            }
+        }
+        None
+    }
+
+    /// Plan 58 D1: 300 identical `move_to` commands keep one start, the path
+    /// and the queue; a speed-only update keeps the route; `set_goal("patrol")`
+    /// keeps `dest_node`/path; no false arrival is reported.
+    #[test]
+    fn review58_d1_repeated_orders_keep_one_route() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(1, 4);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let Some((_target_node, target)) = far_labx8_target(&sim, 0) else {
+            eprintln!("skip: no suitable far navigation target on labx8");
+            return;
+        };
+        let applied = sim.order_agent_to(0, target, Some(3.0), false, OrderSource::Lua);
+        assert_eq!(applied, OrderOutcome::Applied, "first order applies");
+        let start_pos = sim.agent_position(0).expect("agent position");
+        let mut mid_path_seen = false;
+        for tick in 0..300u64 {
+            sim.tick();
+            // Lua `move_to` arrives after the commit phase with
+            // `skip_if_same = false`; an identical repeat changes nothing.
+            let outcome = sim.order_agent_to(0, target, Some(3.0), false, OrderSource::Lua);
+            assert_eq!(
+                outcome,
+                OrderOutcome::Unchanged,
+                "tick {tick}: identical repeated order must preserve the route"
+            );
+            if sim.agents[0].path.len() >= 4 {
+                mid_path_seen = true;
+            }
+            assert_eq!(sim.agents[0].order.failure, None, "tick {tick}: order failed");
+            assert!(
+                !sim.agents[0].path.is_empty() || sim.agents[0].dest_node.is_some(),
+                "tick {tick}: route must stay intact"
+            );
+            assert!(sim.agents[0].moving, "tick {tick}: walk must not be cancelled");
+        }
+        assert_eq!(sim.counters.starts, 1, "300 identical commands start the route once");
+        assert_eq!(sim.counters.arrivals, 0, "no false arrival for a far unchanged route");
+        assert!(mid_path_seen, "a multi-node path must be followed");
+        let end_pos = sim.agent_position(0).expect("agent position");
+        let moved =
+            ((end_pos.x - start_pos.x).powi(2) + (end_pos.z - start_pos.z).powi(2)).sqrt();
+        eprintln!(
+            "58B D1: 300 repeated orders -> starts={} moved={moved:.2} m arrivals={}",
+            sim.counters.starts, sim.counters.arrivals
+        );
+        assert!(moved > 1.0, "the agent must approach the target: moved {moved} m");
+
+        // Speed-only update: the route, cursor and ticket are preserved.
+        let path_before = sim.agents[0].path.clone();
+        let cursor_before = sim.agents[0].path_cursor;
+        let ticket_before = sim.agents[0].nav_ticket;
+        let starts_before = sim.counters.starts;
+        let out = sim.order_agent_to(0, target, Some(5.0), false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Applied, "speed update is applied separately");
+        assert!((sim.agents[0].speed - 5.0).abs() < 1e-6, "speed updated");
+        assert_eq!(sim.agents[0].path, path_before, "speed update keeps the path");
+        assert_eq!(sim.agents[0].path_cursor, cursor_before, "cursor kept");
+        assert_eq!(sim.agents[0].nav_ticket, ticket_before, "ticket kept");
+        sim.tick();
+        assert_eq!(sim.counters.starts, starts_before, "speed update must not restart");
+        let repeat = sim.order_agent_to(0, target, Some(5.0), false, OrderSource::Lua);
+        assert_eq!(repeat, OrderOutcome::Unchanged, "same speed is a no-op");
+
+        // `set_goal("patrol")` during the walk keeps the destination/path.
+        let dest_before = sim.agents[0].dest_node;
+        let path_b = sim.agents[0].path.clone();
+        let applied = sim.apply_lua_command(
+            GweCommand::SetGoal {
+                entity: 0,
+                goal: "patrol".to_owned(),
+            },
+            300,
+        );
+        assert_eq!(applied.map(|(_, ok)| ok), Some(true));
+        assert_eq!(sim.agents[0].dest_node, dest_before, "dest_node kept");
+        assert_eq!(sim.agents[0].path, path_b, "path kept");
+        assert!(sim.agents[0].moving, "moving kept");
+        let starts_before = sim.counters.starts;
+        sim.tick();
+        assert_eq!(sim.counters.starts, starts_before, "set_goal kept the route");
+        assert_eq!(sim.agents[0].dest_node, dest_before);
+        assert_eq!(sim.agents[0].order.failure, None);
+    }
+
+    /// Plan 58 D1: a wound and a background ALife target change in one tick
+    /// heal first and resume the remembered order afterwards; the background
+    /// order never overrides the critical heal action.
+    #[test]
+    fn review58_d1_wound_pauses_and_resumes_background_order() {
+        if !level_available() {
+            return;
+        }
+        let config = small_config(4, 8);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let Some((_n1, target1)) = far_labx8_target(&sim, 0) else {
+            eprintln!("skip: no suitable far navigation target on labx8");
+            return;
+        };
+        assert_eq!(
+            sim.order_agent_to(0, target1, None, false, OrderSource::Lua),
+            OrderOutcome::Applied
+        );
+        for _ in 0..8 {
+            sim.tick();
+        }
+        assert!(
+            sim.agent_has_order(0),
+            "the Lua order must be active before the wound"
+        );
+        // Wound + the background ALife target change in the same tick.
+        let t2 = sim.agent_position(2).expect("agent 2 position");
+        let target2 = Vec3::new(t2.x, t2.y, t2.z);
+        {
+            let entity = sim.agents[0].entity;
+            if let Some(mut a) = sim.world.get_mut::<Agent>(entity) {
+                a.hp = 20.0;
+            }
+            if let Some(brain) = sim.brains.brain_mut(0) {
+                brain.ws.set_num(npc::N_HP, 20.0);
+                brain.ws.set_fact(npc::F_LOW_HP);
+                brain.goal = None;
+                brain.mark_dirty();
+            }
+        }
+        let before_heals = sim.counters.heals;
+        let accepted = sim.order_agent_to(0, target2, None, true, OrderSource::Alife);
+        assert_eq!(accepted, OrderOutcome::Applied, "the ALife order is remembered");
+        assert!(
+            sim.agent_order_paused(0),
+            "the background order must be deferred while the wound is critical"
+        );
+        sim.tick();
+        assert!(sim.counters.heals > before_heals, "the heal action must run");
+        assert!(
+            !sim.agent_has_order(0) || sim.agents[0].order.source != OrderSource::Lua,
+            "the Lua route is paused during the heal, not driven"
+        );
+        for _ in 0..2 {
+            sim.tick();
+        }
+        assert!(
+            sim.agent_has_order(0),
+            "the deferred order resumes after healing"
+        );
+        assert_eq!(sim.agents[0].order.source, OrderSource::Alife);
+        assert_eq!(sim.agents[0].order.failure, None);
+        let point = sim.agents[0].point;
+        let d = ((point.x - target2.x).powi(2) + (point.z - target2.z).powi(2)).sqrt();
+        assert!(
+            d < ORDER_SNAP_DISTANCE + 1.0,
+            "the resumed order keeps its original ALife target (distance {d} m)"
+        );
+    }
+
+    /// Plan 58 D2: explicit orders fail visibly with `NoGoal`, `Disconnected`
+    /// (islands and a one-way link) and `NoStart`; no random destination around
+    /// the agent replaces the original target.
+    #[test]
+    fn review58_d2_explicit_order_failure_reasons() {
+        if !level_available() {
+            return;
+        }
+        // --- NoGoal: target far outside the 8 m snap radius of any node ---
+        let mut sim = WorldSim::new(&small_config(4, 4)).expect("world sim must build");
+        install_synthetic_nav(&mut sim, graph_line3(), [0.0, 0.0, 0.0]);
+        // An order-provided speed is restored to the configured travel speed
+        // when the order ends (plan 58, D1).
+        sim.agents[0].speed = 5.0;
+        let far = Vec3::new(500.0, 0.0, 500.0);
+        let out = sim.order_agent_to(0, far, Some(5.0), false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Failed(NavFailReason::NoGoal));
+        assert_eq!(
+            sim.agents[0].speed.to_bits(),
+            sim.speeds.travel_speed().to_bits(),
+            "a failed order restores the default travel speed"
+        );
+        assert_eq!(sim.agent_order_failure(0), Some(NavFailReason::NoGoal));
+        assert!(!sim.agent_has_order(0));
+        assert!(!sim.agents[0].moving);
+        assert_eq!(sim.agents[0].dest_node, None);
+
+        // --- Disconnected: two separate islands ---
+        install_synthetic_nav(&mut sim, graph_islands(), [0.0, 0.0, 0.0]);
+        let y_off = sim.nav_y_offset;
+        let island_target = Vec3::new(10.0, y_off, 0.0);
+        let out = sim.order_agent_to(0, island_target, None, false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Applied, "order resolves to the island node");
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        let point_before = sim.agents[0].point;
+        sim.collect_nav_queries(0, &mut counters);
+        assert_eq!(
+            sim.agent_order_failure(0),
+            Some(NavFailReason::Disconnected),
+            "an order to another island must fail with Disconnected"
+        );
+        assert_eq!(counters.nav_fail_disconnected, 1);
+        assert!(!sim.agents[0].nav_pending);
+        assert!(!sim.agents[0].moving);
+        assert_eq!(
+            sim.agents[0].point, point_before,
+            "the target must not be replaced by a random point near the agent"
+        );
+
+        // --- Disconnected: one-way link without a return path ---
+        install_synthetic_nav(&mut sim, graph_oneway(), [2.5, 0.0, 0.0]);
+        let oneway_target = Vec3::new(0.0, y_off, 0.0);
+        let out = sim.order_agent_to(0, oneway_target, None, false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Applied);
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        let point_before = sim.agents[0].point;
+        sim.collect_nav_queries(0, &mut counters);
+        assert_eq!(
+            sim.agent_order_failure(0),
+            Some(NavFailReason::Disconnected),
+            "a one-way link must fail with Disconnected"
+        );
+        assert_eq!(sim.agents[0].point, point_before);
+
+        // --- NoStart: agent off the graph, retries wait without re-binding ---
+        install_synthetic_nav(&mut sim, graph_line3(), [500.0, 0.0, 500.0]);
+        let target = Vec3::new(5.0, y_off, 0.0);
+        let out = sim.order_agent_to(0, target, None, false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Applied);
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        let ticket = sim.agents[0].nav_ticket;
+        assert_ne!(ticket, 0);
+        let start_point = sim.agents[0].point;
+        // Attempt 1 at tick 0 schedules a retry at tick 8.
+        sim.collect_nav_queries(0, &mut counters);
+        assert_eq!(counters.nav_binds, 1, "attempt 1 binds the start once");
+        assert_eq!(counters.nav_fail_no_start, 1);
+        assert_eq!(sim.agent_order_failure(0), None, "retry is still pending");
+        assert!(sim.agents[0].nav_pending);
+        assert_eq!(sim.agents[0].nav_ticket, ticket, "ticket preserved across retry");
+        // Waiting ticks (1..7) do neither bind nor request.
+        for tick in 1..8u64 {
+            let mut c = TickCounters::default();
+            sim.collect_nav_queries(tick, &mut c);
+            assert_eq!(c.nav_binds, 0, "tick {tick}: waiting must not re-bind");
+            assert_eq!(c.nav_retry_wait, 1, "tick {tick}: request waits for retry");
+            assert_eq!(c.nav_prep_deferred, 0);
+        }
+        // Attempt 2 at tick 8, attempt 3 at tick 16 -> NoStart.
+        sim.collect_nav_queries(8, &mut counters);
+        assert_eq!(counters.nav_fail_no_start, 2);
+        assert_eq!(counters.nav_binds, 2, "attempt 2 binds once");
+        sim.collect_nav_queries(16, &mut counters);
+        assert_eq!(counters.nav_fail_no_start, 3);
+        assert_eq!(counters.nav_binds, 3, "each attempt binds the start once");
+        assert_eq!(sim.agent_order_failure(0), Some(NavFailReason::NoStart));
+        assert_eq!(sim.agents[0].point, start_point, "no random replacement point");
+    }
+
+    /// Plan 58 D2: an A* depth limit produces an intermediate leg towards the
+    /// same goal, the cached start is not re-bound while waiting, a formally
+    /// solved path does not reset the failure counters, and blocked execution
+    /// is bounded before the order fails with `Blocked`.
+    #[test]
+    fn review58_d2_intermediate_leg_and_blocked_limit() {
+        if !level_available() {
+            return;
+        }
+        let mut sim = WorldSim::new(&small_config(4, 4)).expect("world sim must build");
+        install_synthetic_nav(&mut sim, graph_line3(), [0.0, 0.0, 0.0]);
+        let y_off = sim.nav_y_offset;
+        // Path 0->1->2 has three nodes: a limit of two forces the depth cap.
+        sim.nav_limits = sim.nav_limits.max_path_nodes(2);
+        let goal = Vec3::new(5.0, y_off, 0.0);
+        let out = sim.order_agent_to(0, goal, None, false, OrderSource::Lua);
+        assert_eq!(out, OrderOutcome::Applied);
+        assert_eq!(sim.agents[0].dest_node, Some(2));
+        assert_eq!(sim.agents[0].order.goal_node, Some(2));
+        let point_goal = sim.agents[0].point;
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+
+        // First search hits the depth limit -> intermediate leg to node 1.
+        sim.collect_nav_queries(0, &mut counters);
+        assert_eq!(counters.nav_binds, 1, "start bound once");
+        let mut c0 = TickCounters::default();
+        sim.solve_nav_queries(0, &mut c0);
+        assert_eq!(c0.nav_fail_budget, 1, "depth limit reported as BudgetExceeded");
+        assert_eq!(sim.agent_order_failure(0), None, "leg keeps the same order");
+        assert_eq!(sim.agents[0].dest_node, Some(1), "intermediate leg selected");
+        assert_eq!(sim.agents[0].order.goal_node, Some(2), "same final goal");
+        assert_eq!(sim.agents[0].point, point_goal, "final point unchanged");
+        assert!(sim.agents[0].nav_pending);
+        let leg_ticket = sim.agents[0].nav_ticket;
+
+        // Next tick: the cached start is reused (no bind) and the leg solves.
+        let mut c1 = TickCounters::default();
+        sim.collect_nav_queries(1, &mut c1);
+        assert_eq!(c1.nav_binds, 0, "repeated waiting must not re-bind the start");
+        assert_eq!(sim.agents[0].nav_ticket, leg_ticket);
+        sim.solve_nav_queries(1, &mut c1);
+        assert_eq!(c1.nav_solved, 1);
+        assert_eq!(sim.agents[0].path, vec![0, 1]);
+        assert_eq!(sim.agents[0].nav_attempts, 1, "failure counter survives a solved path");
+
+        // Reaching the leg node continues to the same original goal node.
+        sim.pos_buf[0] = CVec3::new(2.5, y_off, 0.0);
+        sim.agents[0].path_cursor = sim.agents[0].path.len() - 1;
+        sim.nav_follow();
+        assert_eq!(sim.agents[0].dest_node, Some(2), "continues to the final node");
+        assert!(sim.agents[0].nav_pending);
+        let mut c2 = TickCounters::default();
+        sim.collect_nav_queries(2, &mut c2);
+        assert_eq!(c2.nav_binds, 1, "moved to the leg node -> start re-bound once");
+        sim.solve_nav_queries(2, &mut c2);
+        assert_eq!(sim.agents[0].path, vec![1, 2]);
+        assert_eq!(sim.agent_order_failure(0), None);
+
+        // A solved path must not reset either failure counter (D2).
+        sim.agents[0].nav_exec_failures = 2;
+        sim.agents[0].nav_search_failures = 1;
+        sim.agents[0].dest_node = Some(2);
+        sim.agents[0].nav_pending = true;
+        sim.agents[0].nav_ticket = 0;
+        sim.agents[0].path.clear();
+        sim.queue_nav_request(0, 0);
+        let mut c3 = TickCounters::default();
+        sim.collect_nav_queries(3, &mut c3);
+        sim.solve_nav_queries(3, &mut c3);
+        assert!(!sim.agents[0].path.is_empty(), "formally solved path applied");
+        assert_eq!(
+            sim.agents[0].nav_exec_failures, 2,
+            "a formally solved path must not reset the execution failures"
+        );
+        assert_eq!(sim.agents[0].nav_search_failures, 1);
+
+        // Blocked execution: bounded attempts, then a visible Blocked failure.
+        let mut cb = TickCounters::default();
+        sim.agents[0].path = vec![1, 2];
+        sim.nav_path_blocked(0, 4, &mut cb);
+        assert_eq!(sim.agents[0].nav_exec_failures, 3);
+        assert_eq!(sim.agent_order_failure(0), None, "first blocked route retries");
+        assert!(sim.agents[0].nav_pending, "requeued after the short wait");
+        assert!(sim.agents[0].nav_retry_tick > 4);
+        sim.agents[0].path = vec![1, 2];
+        sim.nav_path_blocked(0, 5, &mut cb);
+        assert_eq!(
+            sim.agent_order_failure(0),
+            Some(NavFailReason::Blocked),
+            "exhausted blocked attempts fail the order visibly"
+        );
+        assert!(!sim.agent_has_order(0));
+        assert!(!sim.agents[0].nav_pending);
+        assert_eq!(sim.agents[0].path.len(), 0);
+        assert!(cb.nav_fail_blocked >= 2);
+    }
+
+    /// Plan 58 D3: the path queue is age (ticket) ordered, both preparation and
+    /// A* are bounded by the quota, the tail is served, cancelled requests are
+    /// dropped and a graph revision invalidates the cached start.
+    #[test]
+    fn review58_d3_ticket_queue_quota_and_cancel() {
+        if !level_available() {
+            return;
+        }
+        let mut config = small_config(64, 4);
+        config.nav_budget = 4;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        install_synthetic_nav(&mut sim, graph_line3(), [0.0, 0.0, 0.0]);
+        let y_off = sim.nav_y_offset;
+        for i in 0..64 {
+            sim.pos_buf[i] = CVec3::new(0.0, y_off, 0.0);
+            sim.pos_valid[i] = 1;
+        }
+        let goal = Vec3::new(5.0, y_off, 0.0);
+        let mut counters = TickCounters::default();
+        for i in 0..64 {
+            if sim.order_agent_to(i, goal, None, false, OrderSource::Lua)
+                == OrderOutcome::Applied
+            {
+                sim.begin_walk(i, &mut counters);
+            }
+        }
+        assert_eq!(
+            sim.agents.iter().filter(|a| a.nav_pending).count(),
+            64,
+            "all 64 orders queued"
+        );
+        // Cancel one request by removing its agent: it must not consume quota.
+        assert!(sim.remove_agent(10));
+        let mut served_per_tick: Vec<Vec<usize>> = Vec::new();
+        for tick in 0..20u64 {
+            let mut c = TickCounters::default();
+            sim.collect_nav_queries(tick, &mut c);
+            assert!(c.nav_binds <= 4, "tick {tick}: binds {} > quota 4", c.nav_binds);
+            sim.solve_nav_queries(tick, &mut c);
+            assert!(c.nav_queries <= 4, "tick {tick}: queries {} > quota 4", c.nav_queries);
+            let mut served = Vec::new();
+            for i in 0..64 {
+                let already = served_per_tick.iter().flatten().any(|&x| x == i);
+                if i != 10
+                    && !already
+                    && !sim.agents[i].nav_pending
+                    && !sim.agents[i].path.is_empty()
+                {
+                    served.push(i);
+                }
+            }
+            served_per_tick.push(served);
+            if sim.agents.iter().all(|a| !a.nav_pending) {
+                break;
+            }
+        }
+        let served_all: Vec<usize> = served_per_tick.iter().flatten().copied().collect();
+        assert_eq!(served_all.len(), 63, "all live requests served exactly once");
+        assert_eq!(
+            served_per_tick[0],
+            vec![0, 1, 2, 3],
+            "service must start with the oldest tickets"
+        );
+        let expected: Vec<usize> = (0..64).filter(|&i| i != 10).collect();
+        assert_eq!(served_all, expected, "ticket order preserved across ticks");
+        // A graph revision invalidates the cached start and forces one re-bind.
+        let old_rev = sim.nav_graph_revision;
+        sim.nav_graph_revision = old_rev.wrapping_add(1);
+        sim.agents[0].path.clear();
+        sim.agents[0].dest_node = Some(2);
+        sim.agents[0].nav_pending = true;
+        sim.agents[0].nav_ticket = 0;
+        sim.queue_nav_request(0, 0);
+        let mut cg = TickCounters::default();
+        sim.collect_nav_queries(100, &mut cg);
+        assert_eq!(cg.nav_binds, 1, "graph revision forces a new start binding");
+        sim.solve_nav_queries(100, &mut cg);
+        assert_eq!(cg.nav_solved, 1);
+        assert_eq!(sim.agents[0].nav_start.graph_revision, sim.nav_graph_revision);
+        // An explicit retry_tick keeps the request parked without preparation.
+        sim.agents[1].path.clear();
+        sim.agents[1].dest_node = Some(2);
+        sim.agents[1].nav_pending = true;
+        sim.agents[1].nav_ticket = 0;
+        sim.queue_nav_request(1, 200);
+        let mut cr = TickCounters::default();
+        sim.collect_nav_queries(101, &mut cr);
+        assert_eq!(cr.nav_retry_wait, 1);
+        assert_eq!(cr.nav_binds, 0, "a parked retry must not prepare");
+        assert!(sim.agents[1].nav_pending);
+        sim.collect_nav_queries(200, &mut cr);
+        assert_eq!(cr.nav_binds, 1, "retry becomes eligible at its retry_tick");
+        sim.solve_nav_queries(200, &mut cr);
+        assert!(!sim.agents[1].nav_pending);
+    }
+
+    /// Plan 58 D3: 10k simultaneous commands with a quota of 32: bindings per
+    /// tick are bounded by the quota, the tail is served in ticket order and
+    /// every pending request completes within the expected number of ticks.
+    #[test]
+    fn review58_d3_10k_commands_quota_32() {
+        if !level_available() {
+            return;
+        }
+        const N: usize = 10_000;
+        let mut config = small_config(N, 4);
+        config.nav_budget = 32;
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        // Give the start binding the same 8 m radius as order target resolution.
+        sim.nav_limits = sim.nav_limits.snap_distance(ORDER_SNAP_DISTANCE);
+        sim.pull_positions();
+        let snap = sim.nav_limits.snap_distance;
+        let y_offset = sim.nav_y_offset;
+        let floor_tol = sim.nav_floor_tolerance;
+        let steep = sim.nav_options.steep;
+        let mut pending_before = Vec::new();
+        let mut plan: Vec<(usize, Vec3)> = Vec::new();
+        for i in 0..sim.agent_count() {
+            let Some(pos) = sim.agent_position(i) else {
+                continue;
+            };
+            let gy = pos.y - y_offset;
+            let node = {
+                let graph = sim.nav.as_ref().expect("nav graph");
+                let filter = NodeFilter::floor(gy, floor_tol).steep_threshold(steep);
+                graph.nearest_node_filtered([pos.x, gy, pos.z], snap, &filter)
+            };
+            let Some(node) = node else {
+                continue;
+            };
+            let graph = sim.nav.as_ref().expect("nav graph");
+            let p = graph.node_position(node);
+            plan.push((i, Vec3::new(p[0], p[1], p[2])));
+        }
+        let mut counters = TickCounters::default();
+        for (i, target) in plan {
+            let out = sim.order_agent_to(i, target, None, false, OrderSource::Lua);
+            if matches!(out, OrderOutcome::Applied | OrderOutcome::Unchanged) {
+                sim.begin_walk(i, &mut counters);
+                pending_before.push(i);
+            }
+        }
+        let queued = pending_before.len();
+        assert!(
+            queued >= 5_000,
+            "expected most 10k commands to resolve a start target, got {queued}"
+        );
+        assert_eq!(
+            sim.agents.iter().filter(|a| a.nav_pending).count(),
+            queued,
+            "all accepted commands queued a request"
+        );
+        let mut served_first: Vec<usize> = Vec::new();
+        let mut total_solved = 0u64;
+        let mut total_binds = 0u64;
+        let max_ticks = queued.div_ceil(32) + 4;
+        for tick in 0..max_ticks as u64 {
+            let mut c = TickCounters::default();
+            sim.collect_nav_queries(tick, &mut c);
+            assert!(
+                c.nav_binds <= 32,
+                "tick {tick}: {} start bindings exceed the quota 32",
+                c.nav_binds
+            );
+            assert!(
+                c.nav_queries <= 32,
+                "tick {tick}: {} A* queries exceed the quota 32",
+                c.nav_queries
+            );
+            sim.solve_nav_queries(tick, &mut c);
+            total_solved += c.nav_solved;
+            total_binds += c.nav_binds;
+            if tick == 0 {
+                served_first = pending_before
+                    .iter()
+                    .copied()
+                    .filter(|&i| !sim.agents[i].nav_pending)
+                    .collect();
+            }
+            if sim.agents.iter().all(|a| !a.nav_pending) {
+                break;
+            }
+        }
+        eprintln!(
+            "58B D3: queued={queued} quota=32 ticks_limit={max_ticks} binds={total_binds} solved={total_solved}"
+        );
+        assert_eq!(
+            &served_first[..],
+            &pending_before[..served_first.len()],
+            "the first tick serves the oldest tickets in issue order"
+        );
+        assert_eq!(served_first.len(), 32, "the first tick serves exactly the quota");
+        assert!(
+            sim.agents.iter().all(|a| !a.nav_pending),
+            "the tail must be served within {max_ticks} ticks (solved {total_solved})"
+        );
+        assert_eq!(total_solved, queued as u64, "every request solved once");
+        assert_eq!(total_binds, queued as u64, "each request bound its start once");
+    }
+
+    /// Collects all ALife squads as online with the given positions.
+    fn force_online_squads(sim: &mut WorldSim, positions: &[[f32; 3]]) {
+        let mut online = Vec::new();
+        {
+            let world = &sim.alife().expect("alife bridge").world;
+            for (k, squad) in world.squads().iter().enumerate() {
+                let pos = positions.get(k).copied().unwrap_or(squad.position);
+                online.push(OnlineSquad {
+                    id: squad.id,
+                    members: squad.member_count,
+                    position: pos,
+                    occupying: squad.state == gwe_alife::SquadState::Occupying,
+                });
+            }
+        }
+        sim.alife_online.clear();
+        sim.alife_online.extend_from_slice(&online);
+    }
+
+    /// Plan 58 A1: each online squad member is bound to one distinct live
+    /// agent; n = 7 / 700 / 1000 report the real deficit and no slot belongs to
+    /// two squads.
+    #[test]
+    fn review58_a1_binding_unique_and_deficit() {
+        if !level_available() {
+            return;
+        }
+        for n in [7usize, 700, 1000] {
+            let mut config = unified_config(n, None);
+            config.alife_squads = 200;
+            config.allow_overlap_spawn = true;
+            let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+            let (total_members, positions) = {
+                let world = &sim.alife().expect("alife bridge").world;
+                let total: u32 = world.squads().iter().map(|s| s.member_count).sum();
+                let positions: Vec<[f32; 3]> =
+                    world.squads().iter().map(|s| s.position).collect();
+                (total, positions)
+            };
+            force_online_squads(&mut sim, &positions);
+            sim.bind_and_order_alife_online();
+            let bridge = sim.alife().expect("alife bridge");
+            let expected_bound = total_members.min(sim.agent_count() as u32);
+            assert_eq!(bridge.bound_agents, expected_bound, "n={n}: unique bound agents");
+            assert_eq!(
+                bridge.member_deficit,
+                total_members - expected_bound,
+                "n={n}: explicit member deficit"
+            );
+            let labelled = sim.agents.iter().filter(|a| a.squad.is_some()).count() as u32;
+            assert_eq!(labelled, bridge.bound_agents, "n={n}: unique squad labels");
+            let per_squad: u32 = bridge.squad_bound.iter().sum();
+            assert_eq!(
+                per_squad, bridge.bound_agents,
+                "n={n}: sum of per-squad bindings equals unique agents"
+            );
+            let mut assigned = std::collections::HashSet::new();
+            for &slot in &sim.alife_member_slot {
+                if slot != u32::MAX {
+                    assert!(assigned.insert(slot), "n={n}: slot bound twice");
+                    assert!(sim.agents[slot as usize].squad.is_some());
+                }
+            }
+            assert_eq!(assigned.len() as u32, bridge.bound_agents);
+            assert!(bridge.step_attempts as usize <= MAX_ALIFE_ORDERS_PER_STEP);
+            assert!(bridge.step_projections as usize <= MAX_ALIFE_PROJECTIONS_PER_STEP);
+            assert!(bridge.step_applied as usize <= MAX_ALIFE_APPLICATIONS_PER_STEP);
+            eprintln!(
+                "58B A1: n={n} bound={} deficit={} total_members={total_members} labelled={labelled}",
+                bridge.bound_agents, bridge.member_deficit
+            );
+        }
+    }
+
+    /// Plan 58 A1: leader death transfers the order to a live substitute, an
+    /// incomplete squad reports the deficit, removed/dead agents are excluded
+    /// independently of combat and a respawn re-enters the binding.
+    #[test]
+    fn review58_a1_leader_death_deficit_and_reentry() {
+        if !level_available() {
+            return;
+        }
+        let mut config = unified_config(8, None);
+        config.alife_squads = 4;
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+        let base = sim.agent_position(0).expect("agent 0 position");
+        let base_pos = [base.x, base.y, base.z];
+        force_online_squads(&mut sim, &[base_pos]);
+        sim.alife_online.truncate(1);
+        sim.bind_and_order_alife_online();
+        let bridge = sim.alife().unwrap();
+        assert_eq!(bridge.bound_agents, 4, "complete squad binds all 4 members");
+        assert_eq!(bridge.squad_bound[0], 4);
+        assert_eq!(bridge.member_deficit, 0);
+        let leader_slot = sim.alife_member_slot[0] as usize;
+        assert_eq!(sim.agents[leader_slot].squad, Some(0));
+        assert_eq!(sim.agents[leader_slot].order.source, OrderSource::Alife);
+        assert_eq!(bridge.squad_orders[0], 1, "leader receives the order");
+
+        // Leader death: remove the alive leader slot; the next bound member
+        // becomes the live substitute and receives the transferred order.
+        assert!(sim.remove_agent(leader_slot));
+        let subs_before = sim.alife().unwrap().leader_substitutes;
+        let orders_before = sim.alife().unwrap().squad_orders[0];
+        sim.bind_and_order_alife_online();
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.bound_agents, 4, "the lost member is rebound to a live agent");
+            assert!(bridge.leader_substitutes > subs_before, "leader substitute counted");
+            assert!(bridge.bindings_lost >= 1, "lost leader binding reported");
+        }
+        let new_leader = (0..sim.agents.len())
+            .find(|&i| sim.agents[i].squad == Some(0) && !sim.agents[i].removed)
+            .expect("substitute leader bound");
+        assert!(
+            sim.agents[new_leader].order.source == OrderSource::Alife
+                && sim.agents[new_leader].order.failure.is_none(),
+            "the substitute leader receives the order"
+        );
+        assert!(sim.alife().unwrap().squad_orders[0] >= orders_before);
+
+        // Incomplete squad: only two live agents remain for four members.
+        let bound_slots: Vec<usize> = sim
+            .alife_member_slot
+            .iter()
+            .filter(|&&s| s != u32::MAX)
+            .map(|&s| s as usize)
+            .collect();
+        let keep: Vec<usize> = bound_slots.iter().copied().take(2).collect();
+        for slot in 0..sim.agents.len() {
+            if !sim.agents[slot].removed && !keep.contains(&slot) {
+                assert!(sim.remove_agent(slot), "remove live slot {slot}");
+            }
+        }
+        sim.bind_and_order_alife_online();
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.bound_agents, 2, "only live agents are bound");
+            assert_eq!(bridge.member_deficit, 2);
+            assert_eq!(bridge.squad_bound[0], 2);
+        }
+
+        // Re-entry: respawn one removed slot; its new generation is bound and
+        // the deficit shrinks.
+        let bound_before = sim.alife().unwrap().bound_agents;
+        let deficit_before = sim.alife().unwrap().member_deficit;
+        let respawn_slot = (0..sim.agents.len())
+            .find(|&i| sim.agents[i].removed)
+            .expect("a removed slot");
+        let spawn_pos = Vec3::new(base.x, base.y, base.z);
+        assert!(sim.respawn_agent(respawn_slot, Some(spawn_pos)));
+        sim.bind_and_order_alife_online();
+        let bridge = sim.alife().unwrap();
+        assert!(
+            bridge.bound_agents > bound_before,
+            "respawned agent re-enters the binding"
+        );
+        assert!(bridge.member_deficit < deficit_before, "deficit shrinks");
+
+        // Death independent of combat: hp 0 on a bound live agent excludes it.
+        let bound_slot = (0..sim.agents.len())
+            .find(|&i| {
+                !sim.agents[i].removed
+                    && sim.agents[i].squad == Some(0)
+                    && sim
+                        .alife_member_slot
+                        .iter()
+                        .any(|&s| s == i as u32)
+            })
+            .expect("a bound live agent");
+        let entity = sim.agents[bound_slot].entity;
+        if let Some(mut a) = sim.world.get_mut::<Agent>(entity) {
+            a.hp = 0.0;
+        }
+        let bound_before = sim.alife().unwrap().bound_agents;
+        sim.bind_and_order_alife_online();
+        assert!(
+            sim.alife().unwrap().bound_agents < bound_before,
+            "an hp-0 agent is excluded without combat mode"
+        );
+    }
+
+    /// Plan 58 A2: 200 constantly changing squad targets all get an attempt no
+    /// later than the fourth step with a budget of 64; the attempt, projection
+    /// and application quotas are separate; repeats are dropped before the
+    /// snap; a leader death transfers the order.
+    #[test]
+    fn review58_a2_round_robin_attempts_and_quotas() {
+        if !level_available() {
+            return;
+        }
+        const SQUADS: usize = 200;
+        let mut config = unified_config(1300, None);
+        config.alife_squads = SQUADS;
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+        let node_positions: Vec<[f32; 3]> = {
+            let graph = sim.nav.as_ref().expect("nav graph");
+            let y_off = sim.nav_y_offset;
+            (0..graph.node_count())
+                .map(|id| {
+                    let p = graph.node_position(id as u32);
+                    [p[0], p[1] + y_off, p[2]]
+                })
+                .collect()
+        };
+        assert!(node_positions.len() > 200);
+        let make_positions = |step: usize| -> Vec<[f32; 3]> {
+            let mut positions = Vec::with_capacity(SQUADS);
+            for k in 0..SQUADS {
+                let a = (k * 37 + 3) % node_positions.len();
+                let b = (k * 37 + 3 + 1 + node_positions.len() / 2) % node_positions.len();
+                let idx = if step % 2 == 0 { a } else { b };
+                positions.push(node_positions[idx]);
+            }
+            positions
+        };
+        let mut last_positions = Vec::new();
+        for step in 0..4usize {
+            let positions = make_positions(step);
+            force_online_squads(&mut sim, &positions);
+            last_positions = positions;
+            sim.bind_and_order_alife_online();
+            let bridge = sim.alife().unwrap();
+            assert!(
+                bridge.step_attempts as usize <= MAX_ALIFE_ORDERS_PER_STEP,
+                "step {step}: attempts {} exceed 64",
+                bridge.step_attempts
+            );
+            assert!(
+                bridge.step_projections as usize <= MAX_ALIFE_PROJECTIONS_PER_STEP,
+                "step {step}: projections {} exceed 64",
+                bridge.step_projections
+            );
+            assert!(
+                bridge.step_applied as usize <= MAX_ALIFE_APPLICATIONS_PER_STEP,
+                "step {step}: applications {} exceed 64",
+                bridge.step_applied
+            );
+        }
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.squad_attempts.len() >= SQUADS, true);
+            for sid in 0..SQUADS {
+                assert!(
+                    bridge.squad_attempts[sid] >= 1,
+                    "squad {sid} must get an attempt by the fourth step ({} attempts)",
+                    bridge.squad_attempts[sid]
+                );
+            }
+        }
+        // Unchanged source orders are dropped before any snap/projection.
+        let mut repeats_zero = false;
+        for _ in 0..6 {
+            force_online_squads(&mut sim, &last_positions);
+            sim.bind_and_order_alife_online();
+            let bridge = sim.alife().unwrap();
+            assert!(bridge.step_attempts as usize <= MAX_ALIFE_ORDERS_PER_STEP);
+            if bridge.step_attempts == 0 {
+                assert_eq!(bridge.step_projections, 0, "repeats are dropped before the snap");
+                assert_eq!(bridge.step_applied, 0);
+                repeats_zero = true;
+                break;
+            }
+        }
+        assert!(repeats_zero, "unchanged squad orders must become repeats");
+        // Leader death of one squad forces its order onto the substitute.
+        let sid = 0usize;
+        let leader = {
+            let world = &sim.alife().unwrap().world;
+            let mid = world.squad(sid as u32).unwrap().members[0] as usize;
+            sim.alife_member_slot[mid] as usize
+        };
+        assert!(leader < sim.agents.len());
+        assert!(sim.remove_agent(leader));
+        let attempts_before = sim.alife().unwrap().squad_attempts[sid];
+        let subs_before = sim.alife().unwrap().leader_substitutes;
+        force_online_squads(&mut sim, &last_positions);
+        sim.bind_and_order_alife_online();
+        let bridge = sim.alife().unwrap();
+        assert!(
+            bridge.squad_attempts[sid] > attempts_before,
+            "a leader change forces a fresh attempt"
+        );
+        assert!(
+            bridge.leader_substitutes > subs_before,
+            "the substitute leader receives the order"
         );
     }
 }

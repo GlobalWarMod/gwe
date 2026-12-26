@@ -77,8 +77,9 @@ pub const SECTION_SCRIPT: u32 = 9;
 /// cursor, damage/hear ticks) and the logic counters.
 pub const SECTION_LOGIC: u32 = 7;
 /// Version of the `Alife` section payload (version 2 added the full offline
-/// world state; container format version 2).
-pub const ALIFE_SECTION_VERSION: u32 = 2;
+/// world state, version 3 the plan 58 A1/A2 member bindings and order keys;
+/// container format version 2).
+pub const ALIFE_SECTION_VERSION: u32 = 3;
 
 /// Fixed prefix of the `Sim` section (before the per-agent records).
 // Fixed prefix of the `Sim` section: tick u64, count u64, hz u32, dt f32,
@@ -120,6 +121,15 @@ struct AgentRecord {
     brain_facts: [u64; gwe_goap::FACT_WORDS],
     brain_nums: [f32; gwe_goap::MAX_NUM_VARS],
     tier: Tier,
+    // Plan 58 D1/D2/D3 state.
+    order: OrderIntent,
+    pending_order: Option<OrderIntent>,
+    pending_goal: Option<u32>,
+    nav_ticket: u64,
+    nav_start: NavStartCache,
+    nav_search_failures: u32,
+    nav_exec_failures: u32,
+    nav_progress_tick: u64,
 }
 
 /// Decoded `Sim` section.
@@ -144,6 +154,11 @@ struct NavSection {
     nav_y_offset: f32,
     limits: PathLimits,
     options: PathOptions,
+    /// Plan 58 D3: monotonic ticket counter, graph revision and the live
+    /// age-ordered ticket queue.
+    ticket_next: u64,
+    graph_revision: u64,
+    tickets: Vec<(u64, usize)>,
 }
 
 /// Decoded `Alife` section.
@@ -159,6 +174,13 @@ struct AlifeSection {
     orders_skipped: u64,
     alife_rate: u64,
     world: Option<AlifeWorldState>,
+    // Plan 58 A1/A2 state.
+    order_cursor: u32,
+    member_slots: Vec<u32>,
+    member_generations: Vec<u32>,
+    squad_last_pos: Vec<[f32; 3]>,
+    squad_last_state: Vec<u8>,
+    squad_last_leader: Vec<(u32, u32)>,
 }
 
 /// Decoded `Lua` section.
@@ -182,6 +204,89 @@ fn write_vec3(w: &mut Writer, v: Vec3) {
     w.f32(v.x);
     w.f32(v.y);
     w.f32(v.z);
+}
+
+/// Writes one [`OrderIntent`] record (plan 58, D1).
+fn write_order_intent(w: &mut Writer, o: &OrderIntent) {
+    w.bool(o.active);
+    w.u8(o.source.code());
+    w.bool(o.mandatory);
+    write_vec3(w, o.target);
+    w.f32(o.tolerance);
+    w.bool(o.speed.is_some());
+    w.f32(o.speed.unwrap_or(0.0));
+    w.u64(o.deadline_tick);
+    w.u32(o.generation);
+    w.u32(o.revision);
+    w.bool(o.restrict_component);
+    w.bool(o.goal_node.is_some());
+    w.u32(o.goal_node.unwrap_or(0));
+    w.bool(o.paused);
+    w.u8(o.failure.map_or(0xFF, |r| r.code()));
+}
+
+/// Reads one [`OrderIntent`] record.
+fn read_order_intent(
+    r: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<OrderIntent, SnapshotError> {
+    let active = r.bool()?;
+    let source_code = r.u8()?;
+    let source = OrderSource::from_code(source_code).ok_or_else(|| {
+        SnapshotError::InvalidData(format!("{what} has invalid order source {source_code}"))
+    })?;
+    let mandatory = r.bool()?;
+    let target = read_vec3(r, what)?;
+    let tolerance = read_finite(r, what)?;
+    let has_speed = r.bool()?;
+    let speed_raw = r.f32()?;
+    let speed = if has_speed {
+        if !speed_raw.is_finite() {
+            return Err(SnapshotError::InvalidData(format!(
+                "{what} has non-finite order speed"
+            )));
+        }
+        Some(speed_raw)
+    } else {
+        None
+    };
+    let deadline_tick = r.u64()?;
+    let generation = r.u32()?;
+    let revision = r.u32()?;
+    let restrict_component = r.bool()?;
+    let has_goal_node = r.bool()?;
+    let goal_node_raw = r.u32()?;
+    let goal_node = if has_goal_node {
+        Some(goal_node_raw)
+    } else {
+        None
+    };
+    let paused = r.bool()?;
+    let failure_code = r.u8()?;
+    let failure = if failure_code == 0xFF {
+        None
+    } else {
+        Some(NavFailReason::from_code(failure_code).ok_or_else(|| {
+            SnapshotError::InvalidData(format!(
+                "{what} has invalid order failure reason {failure_code}"
+            ))
+        })?)
+    };
+    Ok(OrderIntent {
+        active,
+        source,
+        mandatory,
+        target,
+        tolerance,
+        speed,
+        deadline_tick,
+        generation,
+        revision,
+        restrict_component,
+        goal_node,
+        paused,
+        failure,
+    })
 }
 
 impl AgentSim {
@@ -281,6 +386,27 @@ impl AgentSim {
             Tier::Reduced => 1,
             Tier::Offline => 2,
         });
+        // Plan 58 D1/D2/D3 per-agent order and navigation state.
+        write_order_intent(w, &self.order);
+        let empty_order = OrderIntent::inactive();
+        w.bool(self.pending_order.is_some());
+        write_order_intent(w, self.pending_order.as_ref().unwrap_or(&empty_order));
+        w.bool(self.pending_goal.is_some());
+        w.u32(self.pending_goal.unwrap_or(0));
+        w.u64(self.nav_ticket);
+        {
+            let s = &self.nav_start;
+            w.bool(s.valid);
+            w.bool(s.node.is_some());
+            w.u32(s.node.unwrap_or(0));
+            w.u32(s.generation);
+            w.u32(s.revision);
+            w.u64(s.graph_revision);
+            write_vec3(w, s.pos);
+        }
+        w.u32(self.nav_search_failures);
+        w.u32(self.nav_exec_failures);
+        w.u64(self.nav_progress_tick);
     }
 }
 
@@ -486,6 +612,20 @@ fn encode_counters(c: &TickCounters, t: &PhaseTimes, measured_ticks: u64) -> Vec
     w.u64(measured_ticks);
     // Optional trailing extension (older snapshots end right after `measured_ticks`).
     w.u64(c.resnapped);
+    // Plan 58 D2/D3 navigation diagnostics (another trailing extension).
+    for v in [
+        c.nav_binds,
+        c.nav_prep_deferred,
+        c.nav_retry_wait,
+        c.nav_fail_no_start,
+        c.nav_fail_no_goal,
+        c.nav_fail_disconnected,
+        c.nav_fail_budget,
+        c.nav_fail_blocked,
+        c.nav_fail_cancelled,
+    ] {
+        w.u64(v);
+    }
     w.finish()
 }
 
@@ -503,6 +643,17 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
     let measured_ticks = r.u64()?;
     // Optional trailing extension written by newer builds; older snapshots end here.
     let resnapped = if r.is_empty() { 0 } else { r.u64()? };
+    let mut nav_ext = [0u64; 9];
+    if !r.is_empty() {
+        if r.remaining() < 9 * 8 {
+            return Err(SnapshotError::InvalidData(
+                "truncated navigation counters extension".to_owned(),
+            ));
+        }
+        for w in nav_ext.iter_mut() {
+            *w = r.u64()?;
+        }
+    }
     if !r.is_empty() {
         return Err(SnapshotError::InvalidData(
             "trailing bytes in Counters section".to_owned(),
@@ -513,6 +664,15 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         scheme_switches: 0,
         scheme_arrivals: 0,
         ecs_writes: 0,
+        nav_binds: nav_ext[0],
+        nav_prep_deferred: nav_ext[1],
+        nav_retry_wait: nav_ext[2],
+        nav_fail_no_start: nav_ext[3],
+        nav_fail_no_goal: nav_ext[4],
+        nav_fail_disconnected: nav_ext[5],
+        nav_fail_budget: nav_ext[6],
+        nav_fail_blocked: nav_ext[7],
+        nav_fail_cancelled: nav_ext[8],
         planned: words[0],
         solved: words[1],
         failed: words[2],
@@ -1064,11 +1224,19 @@ impl WorldSim {
         w.f32(self.nav_options.steep_penalty);
         w.f32(self.nav_options.steep.max_dy);
         w.f32(self.nav_options.steep.max_angle_deg);
+        // Plan 58 D3: ticket counter, graph revision and the live ticket queue.
+        w.u64(self.nav_ticket_next);
+        w.u64(self.nav_graph_revision);
+        w.u32(self.nav_tickets.len() as u32);
+        for &(ticket, agent) in &self.nav_tickets {
+            w.u64(ticket);
+            w.u32(agent as u32);
+        }
         w.finish()
     }
 
     fn encode_alife_section(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(256);
+        let mut w = Writer::with_capacity(512);
         w.u32(ALIFE_SECTION_VERSION);
         let bridge = self.alife.as_ref();
         w.bool(bridge.is_some());
@@ -1083,6 +1251,35 @@ impl WorldSim {
         w.u64(self.alife_rate);
         if let Some(bridge) = bridge {
             write_alife_state(&mut w, &bridge.world.export_state());
+        }
+        // Plan 58 A1/A2: member bindings and order dedupe/cursor state.
+        w.u32(self.alife_order_cursor.min(u32::MAX as usize) as u32);
+        let members = self.alife_member_slot.len();
+        w.u32(members as u32);
+        for k in 0..members {
+            w.u32(self.alife_member_slot[k]);
+            w.u32(self.alife_member_generation[k]);
+        }
+        let squads = self.alife_squad_last_pos.len();
+        w.u32(squads as u32);
+        for k in 0..squads {
+            let p = self.alife_squad_last_pos[k];
+            w.f32(p[0]);
+            w.f32(p[1]);
+            w.f32(p[2]);
+            w.u8(
+                self.alife_squad_last_state
+                    .get(k)
+                    .copied()
+                    .unwrap_or(0xFF),
+            );
+            let (id, gen) = self
+                .alife_squad_last_leader
+                .get(k)
+                .copied()
+                .unwrap_or((u32::MAX, u32::MAX));
+            w.u32(id);
+            w.u32(gen);
         }
         w.finish()
     }
@@ -1353,6 +1550,71 @@ impl WorldSim {
                     )))
                 }
             };
+            // Plan 58 D1/D2/D3 per-agent order and navigation state.
+            let order = read_order_intent(&mut r, "agent order")?;
+            let has_pending_order = r.bool()?;
+            let pending_order_raw = read_order_intent(&mut r, "agent pending order")?;
+            let pending_order = if has_pending_order {
+                Some(pending_order_raw)
+            } else {
+                None
+            };
+            let has_pending_goal = r.bool()?;
+            let pending_goal_raw = r.u32()?;
+            let pending_goal = if has_pending_goal {
+                Some(pending_goal_raw)
+            } else {
+                None
+            };
+            let nav_ticket = r.u64()?;
+            let nav_start_valid = r.bool()?;
+            let nav_start_has_node = r.bool()?;
+            let nav_start_node_raw = r.u32()?;
+            let nav_start_node = if nav_start_has_node {
+                match nav_nodes {
+                    Some(nodes) if (nav_start_node_raw as usize) < nodes => {
+                        Some(nav_start_node_raw)
+                    }
+                    Some(nodes) => {
+                        return Err(SnapshotError::InvalidData(format!(
+                            "agent {i} cached start node {nav_start_node_raw} is out of range (graph has {nodes} nodes)"
+                        )));
+                    }
+                    None => {
+                        return Err(SnapshotError::InvalidData(format!(
+                            "agent {i} has a cached start node but the world has no navigation graph"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            let nav_start = NavStartCache {
+                node: nav_start_node,
+                generation: r.u32()?,
+                revision: r.u32()?,
+                graph_revision: r.u64()?,
+                pos: read_vec3(&mut r, "agent cached start position")?,
+                valid: nav_start_valid,
+            };
+            let nav_search_failures = r.u32()?;
+            let nav_exec_failures = r.u32()?;
+            let nav_progress_tick = r.u64()?;
+            if let Some(goal_node) = order.goal_node {
+                match nav_nodes {
+                    Some(nodes) if (goal_node as usize) < nodes => {}
+                    Some(nodes) => {
+                        return Err(SnapshotError::InvalidData(format!(
+                            "agent {i} order goal node {goal_node} is out of range (graph has {nodes} nodes)"
+                        )));
+                    }
+                    None => {
+                        return Err(SnapshotError::InvalidData(format!(
+                            "agent {i} has an order goal node but the world has no navigation graph"
+                        )));
+                    }
+                }
+            }
             agents.push(AgentRecord {
                 position,
                 velocity,
@@ -1387,6 +1649,14 @@ impl WorldSim {
                 brain_facts,
                 brain_nums,
                 tier,
+                order,
+                pending_order,
+                pending_goal,
+                nav_ticket,
+                nav_start,
+                nav_search_failures,
+                nav_exec_failures,
+                nav_progress_tick,
             });
         }
         if !r.is_empty() {
@@ -1424,6 +1694,27 @@ impl WorldSim {
             .allow_steep(r.bool()?)
             .steep_penalty(r.f32()?)
             .steep_threshold(gwe_nav::SteepThreshold::new(r.f32()?, r.f32()?));
+        // Plan 58 D3: ticket counter, graph revision and live ticket queue.
+        let ticket_next = r.u64()?;
+        let graph_revision = r.u64()?;
+        let tickets_len = r.u32()? as usize;
+        if tickets_len > 2_000_000 {
+            return Err(SnapshotError::InvalidData(format!(
+                "Nav section declares {tickets_len} queued tickets"
+            )));
+        }
+        let mut tickets = Vec::with_capacity(tickets_len.min(1024));
+        for _ in 0..tickets_len {
+            let ticket = r.u64()?;
+            let agent = r.u32()? as usize;
+            if agent >= self.agents.len() {
+                return Err(SnapshotError::InvalidData(format!(
+                    "Nav ticket refers to agent {agent} (world has {} agents)",
+                    self.agents.len()
+                )));
+            }
+            tickets.push((ticket, agent));
+        }
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(format!(
                 "Nav section has {} trailing bytes",
@@ -1446,6 +1737,9 @@ impl WorldSim {
             nav_y_offset,
             limits,
             options,
+            ticket_next,
+            graph_revision,
+            tickets,
         })
     }
 
@@ -1472,6 +1766,39 @@ impl WorldSim {
         } else {
             None
         };
+        // Plan 58 A1/A2: member bindings and order dedupe/cursor state.
+        let order_cursor = r.u32()?;
+        let members_len = r.u32()? as usize;
+        if members_len > 10_000_000 {
+            return Err(SnapshotError::InvalidData(format!(
+                "Alife section declares {members_len} member bindings"
+            )));
+        }
+        let mut member_slots = Vec::with_capacity(members_len.min(1024));
+        let mut member_generations = Vec::with_capacity(members_len.min(1024));
+        for _ in 0..members_len {
+            member_slots.push(r.u32()?);
+            member_generations.push(r.u32()?);
+        }
+        let squads_len = r.u32()? as usize;
+        if squads_len > 1_000_000 {
+            return Err(SnapshotError::InvalidData(format!(
+                "Alife section declares {squads_len} squad order keys"
+            )));
+        }
+        let mut squad_last_pos = Vec::with_capacity(squads_len.min(1024));
+        let mut squad_last_state = Vec::with_capacity(squads_len.min(1024));
+        let mut squad_last_leader = Vec::with_capacity(squads_len.min(1024));
+        for _ in 0..squads_len {
+            let x = r.f32()?;
+            let y = r.f32()?;
+            let z = r.f32()?;
+            squad_last_pos.push([x, y, z]);
+            squad_last_state.push(r.u8()?);
+            let id = r.u32()?;
+            let gen = r.u32()?;
+            squad_last_leader.push((id, gen));
+        }
         if !r.is_empty() {
             return Err(SnapshotError::InvalidData(format!(
                 "Alife section has {} trailing bytes",
@@ -1502,6 +1829,12 @@ impl WorldSim {
             orders_skipped,
             alife_rate,
             world,
+            order_cursor,
+            member_slots,
+            member_generations,
+            squad_last_pos,
+            squad_last_state,
+            squad_last_leader,
         })
     }
 
@@ -1649,6 +1982,14 @@ impl WorldSim {
             agent.squad = rec.squad;
             agent.speed = rec.speed;
             agent.cur_steps = rec.cur_steps;
+            agent.order = rec.order;
+            agent.pending_order = rec.pending_order;
+            agent.pending_goal = rec.pending_goal;
+            agent.nav_ticket = rec.nav_ticket;
+            agent.nav_start = rec.nav_start;
+            agent.nav_search_failures = rec.nav_search_failures;
+            agent.nav_exec_failures = rec.nav_exec_failures;
+            agent.nav_progress_tick = rec.nav_progress_tick;
             if rec.character != agent.character.0 {
                 return Err(format!(
                     "cannot restore agent {i}: character id {} vs {}",
@@ -1709,6 +2050,13 @@ impl WorldSim {
         self.nav_y_offset = nav.nav_y_offset;
         self.nav_limits = nav.limits;
         self.nav_options = nav.options;
+        self.nav_ticket_next = nav.ticket_next.max(1);
+        self.nav_graph_revision = nav.graph_revision;
+        self.nav_tickets.clear();
+        self.nav_tickets.extend_from_slice(&nav.tickets);
+        self.nav_tickets_work.clear();
+        self.nav_batch.clear();
+        self.nav_ring.clear();
 
         // ---- apply: ALife counters and full offline world state --------------
         self.alife_rate = alife.alife_rate;
@@ -1732,6 +2080,27 @@ impl WorldSim {
             // before the load: clear them so the first restored step does not
             // report fake arrivals / moves / job or online deltas.
             bridge.reset_step_markers();
+            bridge.reset_review_counters();
+        }
+        // Plan 58 A1/A2: restore the member bindings and the squad order keys.
+        self.alife_order_cursor = alife.order_cursor as usize;
+        self.alife_member_slot = alife.member_slots;
+        self.alife_member_generation = alife.member_generations;
+        self.alife_squad_last_pos = alife.squad_last_pos;
+        self.alife_squad_last_state = alife.squad_last_state;
+        self.alife_squad_last_leader = alife.squad_last_leader;
+        self.alife_slot_member.clear();
+        self.alife_slot_member.resize(self.agents.len(), u32::MAX);
+        for (member_id, &slot) in self.alife_member_slot.iter().enumerate() {
+            if slot != u32::MAX && (slot as usize) < self.agents.len() {
+                self.alife_slot_member[slot as usize] = member_id as u32;
+            }
+        }
+        self.alife_members_scratch.clear();
+        self.alife_occupied.clear();
+        let squad_keys = self.alife_squad_last_pos.len();
+        if self.alife_squad_bound_step.len() < squad_keys {
+            self.alife_squad_bound_step.resize(squad_keys, 0);
         }
 
         // ---- apply: Lua bridge (re-opened fresh: VM state is not serialisable) -
@@ -1771,8 +2140,12 @@ impl WorldSim {
         self.nav_queries.clear();
         self.nav_node_queries.clear();
         self.nav_fastfail.clear();
+        self.nav_tickets_work.clear();
+        self.nav_batch.clear();
+        self.nav_ring.clear();
         self.goal_events.clear();
         self.alife_online.clear();
+        self.alife_members_scratch.clear();
         // Scheme logic state is restored from the optional `Logic` section below when
         // present; the transient buffers are always reset.
         self.scheme_events.clear();
@@ -2571,5 +2944,77 @@ return mod
             .expect("eval");
         assert_eq!(value.as_str(), Some("77/77"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plan 58 D1/D3: the active order, the deferred intent, the navigation
+    /// ticket queue and the cached start survive a snapshot bit-exactly.
+    #[test]
+    fn save_load_preserves_orders_and_nav_queue() {
+        if !level_available() {
+            return;
+        }
+        let config = determinism_config(16, 8);
+        let mut a = WorldSim::new(&config).expect("world sim must build");
+        let mut issued = 0usize;
+        for i in 0..16 {
+            let p = a.agent_position((i + 7) % 16).expect("agent position");
+            let target = Vec3::new(p.x, p.y, p.z);
+            if a.order_agent_to(i, target, Some(4.0), false, OrderSource::Lua)
+                == OrderOutcome::Applied
+            {
+                issued += 1;
+            }
+        }
+        assert!(issued > 0, "some orders must apply");
+        a.tick();
+        // A subset of repeated commands updates only the speed (same route).
+        for i in (0..16).step_by(2) {
+            let p = a.agent_position((i + 7) % 16).expect("agent position");
+            let target = Vec3::new(p.x, p.y, p.z);
+            let _ = a.order_agent_to(i, target, Some(5.0), false, OrderSource::Lua);
+        }
+        let bytes = a.save_snapshot().expect("save_snapshot");
+        let mut b = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        for i in 0..16 {
+            assert_eq!(a.agents[i].order, b.agents[i].order, "agent {i} order");
+            assert_eq!(
+                a.agents[i].pending_order, b.agents[i].pending_order,
+                "agent {i} pending order"
+            );
+            assert_eq!(a.agents[i].pending_goal, b.agents[i].pending_goal);
+            assert_eq!(a.agents[i].nav_ticket, b.agents[i].nav_ticket);
+            assert_eq!(a.agents[i].nav_start, b.agents[i].nav_start);
+            assert_eq!(a.agents[i].nav_search_failures, b.agents[i].nav_search_failures);
+            assert_eq!(a.agents[i].nav_exec_failures, b.agents[i].nav_exec_failures);
+            assert_eq!(a.agents[i].nav_progress_tick, b.agents[i].nav_progress_tick);
+        }
+        assert_eq!(a.nav_tickets, b.nav_tickets, "ticket queue restored");
+        assert_eq!(a.nav_ticket_next, b.nav_ticket_next);
+        assert_eq!(a.nav_graph_revision, b.nav_graph_revision);
+        for _ in 0..40 {
+            a.tick();
+            b.tick();
+        }
+        assert_counters_eq(&a.counters, &b.counters, "orders/nav continuation");
+        assert_eq!(a.counters.nav_binds, b.counters.nav_binds);
+        assert_eq!(a.counters.nav_fail_no_start, b.counters.nav_fail_no_start);
+        assert_eq!(a.counters.nav_fail_no_goal, b.counters.nav_fail_no_goal);
+        assert_eq!(
+            a.counters.nav_fail_disconnected,
+            b.counters.nav_fail_disconnected
+        );
+        assert_eq!(a.counters.nav_fail_budget, b.counters.nav_fail_budget);
+        assert_eq!(a.counters.nav_fail_blocked, b.counters.nav_fail_blocked);
+        let sa = a.snapshot();
+        let sb = b.snapshot();
+        for i in 0..sa.len() {
+            for k in 0..3 {
+                assert_eq!(
+                    sa[i][k].to_bits(),
+                    sb[i][k].to_bits(),
+                    "agent {i} axis {k} after continuation"
+                );
+            }
+        }
     }
 }
