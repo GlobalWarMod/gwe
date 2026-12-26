@@ -480,3 +480,38 @@ cargo test --offline -p gwe-core -p gwe-items -p gwe-configs -p gwe-classes -p g
 Открытые вопросы: формат `profile.toml`/`addon.lock` закрыт в API-1a (документирован выше);
 сигнатуры остальных групп `GweEngineApi` и семантика shadow-копий на Unix (API-4); лимиты
 реестров (4096 записей/вид/аддон, 64 КБ на запись — §9.3) в `gwe-registry`/`gwe-addon` (API-2).
+
+## API-2b: доменные реестры (итерация 2, сделано 2026-12-26)
+
+Аддитивные модули `registry.rs` (плюс подмодули значений/свойств) на `gwe-registry`;
+существующие API/форматы/протокол/рендер-кадр не менялись. Те же правила: ключи lower-case,
+builtins через `Ctx::builtin("<крейт>")`/`Owner::Builtin`, owner/override/Deny, scope и
+`remove_owner`, проекции `*_value -> Value` для `PatchLayer`/`Registry::patch` с откатом,
+`validate()`, `into_hub("<ns>")`, `Send+Sync`.
+
+| Крейт | Реестры (модуль) | Записи и встроенные данные | Тесты |
+|---|---|---|---|
+| `gwe-alife` | `AlifeRegistries`: `alife.smart_terrains`, `alife.squad_templates`, `alife.job_types`, `alife.job_providers`, `alife.story_objects`, `alife.spawn_sections`, `alife.levels`, `alife.terrain_purposes` (`registry.rs`) | 5 работ `SquadJob::ALL` (dwell 1.0/1.0/0.25/2.0/1.5), 4 назначения `TerrainPurpose`, провайдер `sim_board`, секции спавна `smart_terrain`/`graph_point`; террейны/отряды/уровни — из `LevelDataset`/`from_dataset` | 5 integration |
+| `gwe-ai` | `AiRegistries`: `ai.schemes`, `ai.selectors`, `ai.evaluators`, `ai.binders`, `ai.perception`, `ai.memory` (`registry.rs`) | 8 схем `Scheme::ALL` из `LogicDb::builtin` (10 секций/15 правил), 8 legacy-селекторов, 8 legacy-эвалуаторов, 8 каналов `SelectorInput`, 2 окна памяти (90/120 тиков); биндеры без builtins | 5 integration |
+| `gwe-goap` | `GoapRegistries`: `goap.domains`, `goap.actions`, `goap.goals`, `goap.evaluators`, `goap.planners`, `goap.world_properties` (`registry.rs` + `properties.rs`, `values.rs`) | 3 домена (`npc` 8/3, `synthetic` 28/8, `stalker` 9/4) = 45 действий/15 целей, эвалуаторы по `CostDef::Dynamic`/`PriorityDef::Dynamic`, 43 свойства (11/22/10), планировщик `default` (4096/64/1.0) | 5 integration |
+| `gwe-nav` | `NavRegistries`: `nav.filters`, `nav.links`, `nav.area_costs` (`registry.rs`) | 2 профиля (`default`: 0.8 м/45°, 100000 расширений, snap 3.0; `no_steep`), 2 вида связей `flat`/`steep`, 1 область `default` (×1.0) | 5 integration |
+| `gwe-world` | `WorldRegistries`: `world.sim_phases`, `world.components`, `world.systems` (`registry.rs`) | 3 фазы `SimSet` `movement→ai→regen`, 5 компонент + 3 ресурса, 3 системы с реальными `reads`/`writes`; валидация ссылок система→фаза/компонента | 5 integration |
+| `gwe-render` | `RenderRegistries`: `render_materials` (6), `render_shaders` (36 файлов `shaders/gwe/*.wgsl`, 9 HDR), `render_passes` (11 стадий `ViewPass`), `render_postfx` (3: `weather_visual`, `cutaway`, `tonemap`), `render_weather_profiles` (4 веса `DEFAULT_GRAPH_WEIGHTS`), `render_cloud_layers` (7 `CloudProfiles`), `render_water_presets` (2: `xray`/`high`), `render_fx` (6: tracer/muzzle/dust/sparks/lightning/flare), `render_views` (3: primary/scope_lens/rear_view) — `*_registry.rs` | 78 builtin-записей; `validate` проверяет граф пассов, ссылки шейдеров материалов/постэффектов/FX, веса погоды; `renderer.rs`, шейдеры и кадр не менялись | +25 unit, +6 integration |
+| `gwe-net` | `NetRegistries`: `net_messages`, `net_rpcs`, `net_events`, `rng_streams` (`registry.rs`) | 17 тегов сообщений (1–15 v4 + 16/17 `resume_hello`/`session_token`) с каналами/направлениями/схемами; RPC-инфраструктура (свободные имена, `RpcDef`), 5 видов `GameEventKind`, потоки `world`/`level` (SplitMix64) | 6 integration |
+| `gwe-save` | `SaveRegistries`: `save_sections`, `save_hooks` (`registry.rs`) | секция `Lua` (v1, order 2000, `MAX_SECTION_BYTES`), хуки `lua.on_save`/`lua.on_load`; валидация имён секций (`addon.<id>.<name>`), миграций/лимитов | 6 integration |
+| `gwe-audio` | `AudioRegistries`: `audio_voice_limits`, `audio_sources`, `audio_reverb_zones`, `audio_subtitles` (`registry.rs`) | `default` лимит голосов 32 (`MixerConfig::default()`), зона реверба `default` (`none`), источники/субтитры — пустые инфраструктуры; музыкальные состояния не дублируются (`gwe-sound`) | 6 integration |
+| `gwe-physics` | `PhysicsRegistries`: `collision_layers`, `collision_rules`, `physics_materials`, `character_controllers` (`registry.rs`) | документированные дефолты: слои `world`/`character`/`dynamic`/`sensor` (биты 1/2/4/8), 6 правил, материал `default` (0.5/0.0 из `BodyDesc::base`), контроллеры `human`/`human_fast` | 6 integration |
+
+Тесты API-2b по группам: AI/ALife/Nav/World 168→**193** (+25), Render 225→**256** (+31:
+25 unit + 6 integration), Runtime — `gwe-net` 95, `gwe-save` 26, `gwe-audio` 41,
+`gwe-physics` 20 (+6 integration в каждом). Интеграция в приложение/`gwe-headless`
+(создание наборов в `RegistryHub`, применение `patches/*.patch.toml` через `*_value`/`PatchLayer`,
+консольные `registry_list`/`registry_owner`), Lua-модули `gwe.registry` и регистрация через
+`gwe.*`, реальная интеграция пассов/постэффектов/сети/сейвов — оставшаяся часть API-2b/API-3.
+Ограничения по группам: `gwe-alife` без `AreaRegistry`/`LevelLinkRegistry` (нет типов зон/переходов),
+`gwe-ai` без имён Lua-модулей схем, `gwe-nav` не проверяет связи против `NavGraph`,
+`gwe-world` `net_mask=0`/`snapshot=false` (в крейте нет пер-компонентных флагов),
+`gwe-render` `RenderPassRegistry`/`PostFxRegistry` — только дескрипторы (без вставки в `FrameGraph`),
+`DetailLayerRegistry`/`CameraModifierRegistry` не создавались; `gwe-net` без именованных RPC и
+`Xoshiro256StarStar` (не реализован); `gwe-save` только секция `Lua`; `gwe-audio` источники/субтитры
+пусты; `gwe-physics` builtins — документированные дефолты, бэкенды их пока не читают.
