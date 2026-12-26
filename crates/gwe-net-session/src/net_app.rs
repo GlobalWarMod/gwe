@@ -1817,6 +1817,15 @@ impl NetSession {
         let now = Instant::now();
         let mut events: Vec<NetEvent> = Vec::new();
         self.transport.poll(&mut events);
+        if self.role == NetRole::Host {
+            // Plan 69 C2: expired grace records are finalized once, before any new join of
+            // this poll is admitted, with the same `now` the admission uses. Otherwise the
+            // first poll after a deadline still counts the expired reserve in `active_grace`
+            // and answers `ServerFull`, freeing the slot only one poll later. The boundary
+            // stays as agreed: a record is expired at `deadline <= now`, so a resume exactly
+            // at the deadline is still refused as expired.
+            self.host_expire_grace(now);
+        }
         for event in events {
             match self.role {
                 NetRole::Host => self.handle_host_event(event, now),
@@ -2188,8 +2197,8 @@ impl NetSession {
     }
 
     fn host_timers(&mut self, now: Instant) {
-        // Wave 23C: finalize held reconnect sessions whose grace window elapsed.
-        self.host_expire_grace(now);
+        // Plan 69 C2: the reconnect grace expiry is not run here anymore: `poll` finalizes the
+        // expired records once, before the events (and so before any join) of the same poll.
         // Rejected peers: keep the reliable reject alive for a short grace, then drop the peer.
         let due: Vec<PeerId> = self
             .rejected

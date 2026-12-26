@@ -592,7 +592,7 @@ impl NetSession {
             {
                 let collider_generation = self.reconnect.grace_entries[collider].generation;
                 let collider_peer = self.reconnect.grace_entries[collider].peer;
-                let Some(parked) = self.find_parked_peer_id() else {
+                let Some(parked) = self.find_parked_peer_id(collider_peer) else {
                     let error = format!(
                         "no free parked peer id for held session peer {} (generation {collider_generation})",
                         collider_peer.raw()
@@ -778,7 +778,7 @@ impl NetSession {
             }
             let old = peer;
             let generation = self.reconnect.grace_entries[index].generation;
-            let Some(parked) = self.find_parked_peer_id() else {
+            let Some(parked) = self.find_parked_peer_id(old) else {
                 let error = format!(
                     "no free parked peer id for held session (peer {}, generation {generation})",
                     old.raw()
@@ -817,22 +817,17 @@ impl NetSession {
     }
 
     /// Host: finds an unused high peer id for parking held grace state (`0xFFFE` downwards).
-    fn find_parked_peer_id(&self) -> Option<PeerId> {
+    ///
+    /// Plan 69 C1: a candidate is only taken when the whole relocation of `old`'s held
+    /// session onto it is available ([`Self::host_relocation_available`]: no live client, no
+    /// other held record, no player/authority state and no item owner already bound to the
+    /// candidate). A candidate skipped for its stale item mark therefore does not block the
+    /// parking: the search continues downwards instead of failing the resume or the join.
+    fn find_parked_peer_id(&self, old: PeerId) -> Option<PeerId> {
         let mut raw = 0xFFFEu16;
         while raw >= 0x8000 {
             let candidate = PeerId::new(raw);
-            let joined = self.clients.iter().any(|client| client.peer == candidate);
-            let held = self
-                .reconnect
-                .grace_entries
-                .iter()
-                .any(|entry| entry.peer == candidate);
-            let simulated = self
-                .server_players
-                .as_ref()
-                .map_or(false, |server| server.has_peer(candidate));
-            let has_authority = self.wave22c.authority.has_peer(candidate);
-            if !joined && !held && !simulated && !has_authority {
+            if self.host_relocation_available(old, candidate).is_ok() {
                 return Some(candidate);
             }
             raw -= 1;
@@ -842,6 +837,14 @@ impl NetSession {
 
     /// Host: enters the reconnect grace window for a disconnecting client. Returns `true`
     /// when the client's session state is held (caller must not run the normal leave path).
+    ///
+    /// Plan 69 I2: the departure applies the "control disabled" transition to the held
+    /// player simulation (`ServerPlayers::disable_control`): the queued commands, held axes,
+    /// buttons, carried one-shot actions and the short hold window of the broken connection
+    /// are dropped, so the held body keeps stepping physics only (gravity, friction, landing)
+    /// with neutral input while it waits in the reserve. The body stays in the shared physics
+    /// world (it keeps colliding) but is no longer published in `PlayerStates`, and its last
+    /// applied input sequence remains the boundary announced on return.
     pub(super) fn host_enter_grace(
         &mut self,
         peer: PeerId,
@@ -857,6 +860,20 @@ impl NetSession {
         };
         self.reconnect.pending_resume.remove(&peer);
         let generation = self.reconnect.next_generation();
+        // Plan 69 I2: the held player simulation enters the "control disabled" state: no
+        // queued command, held axis, carried action or hold window of the broken connection
+        // survives the departure, so the reserved body stays neutral while it waits.
+        if let Some(server) = self.server_players.as_mut() {
+            if let Some(boundary) = server.disable_control(peer) {
+                log::info!(
+                    "net: peer {} in reconnect reserve: control disabled (applied seq {}, accepted seq {}, {} queued command(s) discarded)",
+                    peer.raw(),
+                    boundary.applied_seq,
+                    boundary.accepted_seq,
+                    boundary.dropped_queued
+                );
+            }
+        }
         self.reconnect.grace_entries.push(GraceEntry {
             token,
             name: name.to_owned(),

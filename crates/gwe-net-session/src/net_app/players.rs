@@ -437,10 +437,14 @@ impl ServerPlayers {
         true
     }
 
-    /// Wave 23C: re-keys a simulated peer to a new peer id, keeping its controller, queued
-    /// input, input sequence watermark and authoritative state (session resume). Returns
-    /// `true` when `old` existed (or, for `old == new`, is present); a collision with an
-    /// existing `new` peer leaves both untouched and returns `false`.
+    /// Wave 23C: re-keys a simulated peer to a new peer id, keeping its controller, input
+    /// sequence watermark and authoritative state (session resume). Returns `true` when `old`
+    /// existed (or, for `old == new`, is present); a collision with an existing `new` peer
+    /// leaves both untouched and returns `false`.
+    ///
+    /// Plan 69 I2: the transport id changes owner, so the moved peer enters the
+    /// "control disabled" state ([`clear_control`]): no queued command, held axes, carried
+    /// action or hold window of the previous connection survives the change.
     pub fn move_peer(&mut self, old: PeerId, new: PeerId) -> bool {
         if old == new {
             return self.peers.contains_key(&old);
@@ -452,6 +456,7 @@ impl ServerPlayers {
             return false;
         };
         entry.last_state.peer = new;
+        let _ = clear_control(&mut entry);
         self.spawn_reserve
             .rename(u64::from(old.raw()), u64::from(new.raw()));
         self.peers.insert(new, entry);
@@ -544,36 +549,34 @@ impl ServerPlayers {
         }
     }
 
+    /// Plan 69 I2: the explicit "control disabled" transition of a simulated peer.
+    ///
+    /// Applied when a peer leaves into the reconnect reserve, when the session is loaded and
+    /// when its transport id changes owner (see [`ServerPlayers::resume_input_stream`],
+    /// [`ServerPlayers::move_peer`] and [`ServerPlayers::restore_state`]). Movement axes,
+    /// buttons, carried one-shot actions, the pending queue and the short hold window are
+    /// cleared, so the simulation keeps stepping physics only (gravity, friction, landing,
+    /// collision) and stays neutral until fresh input arrives. The last applied sequence
+    /// number stays the boundary: the accepted boundary moves back onto it
+    /// (`PlayerState.acked_seq`), so replays of the discarded commands are stale and the
+    /// client continues its numbering after the acknowledged boundary. Returns the boundaries
+    /// and the number of discarded queued commands; `None` for an unknown peer.
+    pub fn disable_control(&mut self, peer: PeerId) -> Option<InputBoundary> {
+        let entry = self.peers.get_mut(&peer)?;
+        Some(clear_control(entry))
+    }
+
     /// Plan 66 C2: prepares the input stream of `peer` for a resumed connection.
     ///
     /// Commands accepted for the previous connection but not applied yet are discarded
     /// (their sender is gone and the client will resynchronise from the authoritative
     /// state), which moves the accepted boundary back onto the applied boundary
-    /// (`PlayerState.acked_seq`). Returns both boundaries and the number of dropped
-    /// queued commands; `None` for an unknown peer.
+    /// (`PlayerState.acked_seq`). Plan 69 I2: the resume is the same "control disabled"
+    /// transition as [`ServerPlayers::disable_control`], so the returned peer stays neutral
+    /// (no held axes, no hold window, no carried action) until fresh input arrives. Returns
+    /// both boundaries and the number of dropped queued commands; `None` for an unknown peer.
     pub fn resume_input_stream(&mut self, peer: PeerId) -> Option<InputBoundary> {
-        let entry = self.peers.get_mut(&peer)?;
-        let applied_seq = entry.last_applied_seq;
-        let accepted_seq = entry.last_accepted_seq.unwrap_or(applied_seq);
-        let dropped_queued = entry.queue.len();
-        entry.queue.clear();
-        entry.queue_ticks.clear();
-        entry.carry_jump = false;
-        entry.carry_buttons = 0;
-        entry.gap_ticks = 0;
-        entry.last_accepted_seq = if entry.last_accepted_seq.is_some() {
-            Some(applied_seq)
-        } else {
-            None
-        };
-        // Announce exactly the applied boundary in the next authoritative state: the client
-        // continues its numbering from `acked_seq + 1`.
-        entry.last_state.acked_seq = applied_seq;
-        Some(InputBoundary {
-            applied_seq,
-            accepted_seq,
-            dropped_queued,
-        })
+        self.disable_control(peer)
     }
 
     /// Last input sequence accepted for `peer` (`None` before the first command).
@@ -719,28 +722,66 @@ impl ServerPlayers {
             )?;
             let mut last_state = state;
             last_state.peer = saved_peer.peer;
-            self.peers.insert(
-                saved_peer.peer,
-                ServerPeer {
-                    system,
-                    queue: saved_peer.queue.iter().copied().collect(),
-                    queue_ticks: VecDeque::from(vec![self.tick; saved_peer.queue.len()]),
-                    last_accepted_seq: saved_peer.last_accepted_seq,
-                    last_applied_seq: saved_peer.last_applied_seq,
-                    last_state,
-                    commands_applied: saved_peer.commands_applied,
-                    held_input: PlayerInput::default(),
-                    held_yaw: state.yaw,
-                    held_pitch: state.pitch,
-                    gap_ticks: INPUT_HOLD_TICKS,
-                    carry_jump: false,
-                    carry_buttons: 0,
-                    last_dropped_seq: None,
-                },
-            );
+            let mut entry = ServerPeer {
+                system,
+                queue: VecDeque::new(),
+                queue_ticks: VecDeque::new(),
+                last_accepted_seq: saved_peer.last_accepted_seq,
+                last_applied_seq: saved_peer.last_applied_seq,
+                last_state,
+                commands_applied: saved_peer.commands_applied,
+                held_input: PlayerInput::default(),
+                held_yaw: state.yaw,
+                held_pitch: state.pitch,
+                gap_ticks: INPUT_HOLD_TICKS,
+                carry_jump: false,
+                carry_buttons: 0,
+                last_dropped_seq: None,
+            };
+            // Plan 69 I2: loading is the same "control disabled" transition as a leave into
+            // the reserve: the saved queue of the connection that was broken at save time and
+            // any carried action are dropped, the accepted boundary equals the applied one and
+            // the restored peer stays neutral (no held axes, no hold window) until the
+            // returning client sends fresh input. Plan 69 C4 (69B) owns the decision whether
+            // a saved queue is continued with ages relative to the saved tick.
+            let _ = clear_control(&mut entry);
+            self.peers.insert(saved_peer.peer, entry);
         }
         self.tick = saved.tick;
         Ok(())
+    }
+}
+
+/// Plan 69 I2: the single "control disabled" transition of one simulated peer.
+///
+/// Clears the movement axes and the held orientation input, the buttons, the carried one-shot
+/// actions, the pending queue and the short hold window, so the following ticks step physics
+/// only (gravity, friction, landing, collision) with neutral input. The last applied sequence
+/// number is kept as the boundary: `PlayerState.acked_seq` and the accepted boundary move back
+/// onto it, so a replay of a discarded command is rejected as stale and the client continues
+/// its numbering after the acknowledged boundary. Returns the boundaries and the number of
+/// discarded queued commands.
+fn clear_control(state: &mut ServerPeer) -> InputBoundary {
+    let applied_seq = state.last_applied_seq;
+    let accepted_seq = state.last_accepted_seq.unwrap_or(applied_seq);
+    let dropped_queued = state.queue.len();
+    state.queue.clear();
+    state.queue_ticks.clear();
+    state.held_input = PlayerInput::default();
+    state.carry_jump = false;
+    state.carry_buttons = 0;
+    // The hold window is finished: held axes must never resume after a return.
+    state.gap_ticks = INPUT_HOLD_TICKS;
+    state.last_accepted_seq = if state.last_accepted_seq.is_some() {
+        Some(applied_seq)
+    } else {
+        None
+    };
+    state.last_state.acked_seq = applied_seq;
+    InputBoundary {
+        applied_seq,
+        accepted_seq,
+        dropped_queued,
     }
 }
 
@@ -1507,11 +1548,17 @@ impl ClientPredictor {
         }
     }
 
-    /// Builds the `InputPacket` to send now: up to [`MAX_INPUT_COMMANDS`] newest unacknowledged
-    /// commands (oldest first). Plan 66 I2: one-shot commands (jump / buttons) older than the
-    /// newest resend window reserve a slot ahead of it so a longer delivery gap does not lose
-    /// them. Sent when new commands were generated or every [`INPUT_RESEND_MS`] while anything
-    /// stays unacknowledged; `None` when nothing is due.
+    /// Builds the `InputPacket` to send now: up to [`MAX_INPUT_COMMANDS`] unacknowledged
+    /// commands in queue order (oldest first).
+    ///
+    /// Plan 69 I1: the selection runs over the **whole** bounded queue
+    /// ([`select_input_indices`]). The newest command always stays (it carries the latest axis
+    /// state), every one-shot command (`jump` / `buttons`) that still fits is reserved ahead
+    /// of the axis window no matter how old it is, and the remaining slots are filled with the
+    /// freshest axis commands. The emitted commands keep the queue order and are never sorted
+    /// by the raw sequence number (which wraps at `u32::MAX`). Sent when new commands were
+    /// generated or every [`INPUT_RESEND_MS`] while anything stays unacknowledged; `None` when
+    /// nothing is due.
     pub fn input_packet(&mut self, now_ms: u64) -> Option<InputPacket> {
         if self.pending.is_empty() {
             return None;
@@ -1520,28 +1567,15 @@ impl ClientPredictor {
         if !due {
             return None;
         }
-        let len = self.pending.len();
-        let newest_start = len.saturating_sub(MAX_INPUT_COMMANDS);
-        let selected: Vec<usize> = if newest_start == 0 {
-            (0..len).collect()
-        } else {
-            let is_action = |c: &InputCommand| c.jump || c.buttons != 0;
-            let older_actions: Vec<usize> = (0..newest_start)
-                .rev()
-                .filter(|&i| is_action(&self.pending[i]))
-                .take(MAX_INPUT_COMMANDS - 1)
-                .collect();
-            let budget = MAX_INPUT_COMMANDS - older_actions.len();
-            let window_start = len.saturating_sub(budget);
-            let mut indices = older_actions;
-            indices.extend(window_start..len);
-            indices.sort_unstable();
-            indices.dedup();
-            indices
-        };
+        let selected = select_input_indices(&self.pending);
+        // One-shot commands older than the plain newest-command window are the ones that had
+        // to be carried explicitly.
         let carried_actions = selected
             .iter()
-            .filter(|&&i| i < newest_start)
+            .filter(|&&index| {
+                index + MAX_INPUT_COMMANDS < self.pending.len()
+                    && is_action_command(&self.pending[index])
+            })
             .count() as u64;
         let commands: Vec<InputCommand> =
             selected.into_iter().map(|i| self.pending[i]).collect();
@@ -1558,6 +1592,51 @@ impl Default for ClientPredictor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `true` for a command that carries a one-shot action (`jump` or any `buttons` bit) which must
+/// be re-sent eagerly instead of waiting for the plain newest-command window.
+fn is_action_command(command: &InputCommand) -> bool {
+    command.jump || command.buttons != 0
+}
+
+/// Plan 69 I1: queue indices of one `InputPacket`, in queue order.
+///
+/// One pass from the newest entry to the oldest over the whole bounded queue:
+/// * the newest command is always reserved (it carries the latest axis state);
+/// * the one-shot actions (`jump` / `buttons`) get the remaining budget first, newest first,
+///   so an action is never lost just because the axis window moved past it, no matter where
+///   in the history it sits;
+/// * the slots left after the actions go to the freshest axis commands.
+///
+/// Indices are queue positions: the output follows the generation order and is never sorted
+/// by the raw sequence number, which wraps at `u32::MAX`.
+fn select_input_indices(pending: &VecDeque<InputCommand>) -> Vec<usize> {
+    let len = pending.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let newest = len - 1;
+    let budget = MAX_INPUT_COMMANDS - 1;
+    let mut actions: Vec<usize> = Vec::new();
+    let mut axes: Vec<usize> = Vec::new();
+    for index in (0..newest).rev() {
+        if actions.len() >= budget {
+            break;
+        }
+        if is_action_command(&pending[index]) {
+            actions.push(index);
+        } else if axes.len() < budget {
+            axes.push(index);
+        }
+    }
+    let axis_slots = budget - actions.len();
+    let mut selected = Vec::with_capacity(MAX_INPUT_COMMANDS);
+    selected.push(newest);
+    selected.extend(actions);
+    selected.extend(axes.into_iter().take(axis_slots));
+    selected.sort_unstable();
+    selected
 }
 
 /// Applies one wire command to `player` (used by the snap-replay path): sets the command view
@@ -4189,5 +4268,379 @@ mod tests {
             "I4 resync: {resync_seconds} s, replay physics calls 0, elapsed {elapsed:?}, moved {from_start} m"
         );
         let _ = peer;
+    }
+
+    // ---- plan 69 I1: whole-queue selection of one `InputPacket` -------------------------
+
+    /// Pending queue of `len` commands numbered from `first_seq` like the predictor does
+    /// (through the `u32::MAX` wrap), with one-shot actions (`jump` and a two-bit `buttons`
+    /// mask) at the given queue positions.
+    fn predictor_with_pending(len: usize, first_seq: u32, actions: &[usize]) -> ClientPredictor {
+        let mut predictor = ClientPredictor::new();
+        let mut seq = first_seq;
+        for index in 0..len {
+            let action = actions.contains(&index);
+            predictor.pending.push_back(InputCommand {
+                tick: Tick::new(index as u64),
+                seq,
+                axes: [if action { 1.0 } else { 0.5 }, 0.0],
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: if action { 2 } else { 0 },
+                jump: action,
+                run: false,
+                sprint: false,
+            });
+            seq = seq_next(seq);
+        }
+        predictor.dirty = true;
+        predictor
+    }
+
+    /// `(seq, jump, buttons)` of every command of a packet (the full identity of a command).
+    fn packet_identities(packet: &InputPacket) -> Vec<(u32, bool, u32)> {
+        packet
+            .commands
+            .iter()
+            .map(|c| (c.seq, c.jump, c.buttons))
+            .collect()
+    }
+
+    fn pending_identities(predictor: &ClientPredictor) -> Vec<(u32, bool, u32)> {
+        predictor
+            .pending
+            .iter()
+            .map(|c| (c.seq, c.jump, c.buttons))
+            .collect()
+    }
+
+    #[test]
+    fn input_packet_window_lengths_31_32_33_256_keep_queue_order() {
+        for len in [31usize, 32, 33, 64, 256] {
+            let mut predictor = predictor_with_pending(len, 1, &[]);
+            let pending = pending_identities(&predictor);
+            let packet = predictor.input_packet(0).expect("packet due");
+            let sent = packet_identities(&packet);
+            assert!(sent.len() <= MAX_INPUT_COMMANDS, "len {len}: {}", sent.len());
+            assert_eq!(sent.len(), len.min(MAX_INPUT_COMMANDS), "len {len}");
+            assert_eq!(
+                sent,
+                pending[pending.len() - sent.len()..].to_vec(),
+                "len {len}: the packet is the newest window in queue order"
+            );
+        }
+    }
+
+    #[test]
+    fn input_packet_keeps_every_action_across_the_whole_queue() {
+        // Plan 69 I1: 75 pending commands with jumps at positions 2 and 44. The old window
+        // search kept 2 and dropped 44; both must travel now.
+        let mut predictor = predictor_with_pending(75, 1, &[2, 44]);
+        let pending = pending_identities(&predictor);
+        let packet = predictor.input_packet(0).expect("packet due");
+        let sent = packet_identities(&packet);
+        assert_eq!(sent.len(), MAX_INPUT_COMMANDS);
+        let expected: Vec<_> = pending.iter().copied().filter(|c| sent.contains(c)).collect();
+        assert_eq!(sent, expected, "queue order, never sorted by the raw number");
+        for index in [2usize, 44] {
+            assert!(
+                sent.contains(&pending[index]),
+                "one-shot action at queue position {index} carried: {sent:?}"
+            );
+        }
+        assert_eq!(sent.last().copied(), pending.last().copied(), "newest command");
+        // Position 2 is outside the plain newest-32 window (43..75), position 44 is inside it.
+        assert_eq!(predictor.stats().action_resends, 1, "only the action outside the window is carried twice");
+
+        // The two-bit `buttons` mask of an old action travels unchanged.
+        let mut predictor = predictor_with_pending(50, 1, &[3]);
+        predictor.pending[3].buttons = 3;
+        predictor.dirty = true;
+        let packet = predictor.input_packet(999).expect("packet due");
+        let masked = packet.commands.iter().find(|c| c.seq == 4).expect("action 4 carried");
+        assert_eq!(masked.buttons, 3, "buttons mask kept");
+
+        // More actions than the budget: the newest actions win, the older ones are left
+        // behind (the newest command is always kept).
+        let actions: Vec<usize> = (0..=34).collect();
+        let mut predictor = predictor_with_pending(50, 1, &actions);
+        let packet = predictor.input_packet(0).expect("packet due");
+        let sent: Vec<u32> = packet.commands.iter().map(|c| c.seq).collect();
+        assert_eq!(sent.len(), MAX_INPUT_COMMANDS);
+        assert!(sent.contains(&50), "newest command kept: {sent:?}");
+        for index in 4..=34usize {
+            assert!(
+                sent.contains(&(index as u32 + 1)),
+                "action at queue position {index} kept: {sent:?}"
+            );
+        }
+        for index in 0..=3usize {
+            assert!(
+                !sent.contains(&(index as u32 + 1)),
+                "older action at queue position {index} dropped: {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_packet_selection_is_wrap_safe_and_repeatable() {
+        // The queue crosses u32::MAX (… u32::MAX, 1, 2 …): the packet keeps the queue order
+        // (generation order) and is never sorted by the raw sequence number.
+        let mut predictor = predictor_with_pending(75, u32::MAX - 20, &[5, 40]);
+        let pending = pending_identities(&predictor);
+        assert_eq!(pending.first().unwrap().0, u32::MAX - 20);
+        assert!(
+            pending.iter().any(|c| c.0 == 1),
+            "the queue wraps through zero: {pending:?}"
+        );
+        let packet = predictor.input_packet(0).expect("packet due");
+        let sent = packet_identities(&packet);
+        let expected: Vec<_> = pending.iter().copied().filter(|c| sent.contains(c)).collect();
+        assert_eq!(sent, expected, "the wrapped queue keeps its order");
+        let mut raw_sorted = sent.clone();
+        raw_sorted.sort_unstable_by_key(|c| c.0);
+        assert_ne!(
+            raw_sorted, sent,
+            "a sort by the raw number would reorder the wrapped packet"
+        );
+        assert_eq!(sent.last().copied(), pending.last().copied(), "newest command");
+        for index in [5usize, 40] {
+            assert!(
+                sent.contains(&pending[index]),
+                "action at queue position {index} carried across the wrap: {sent:?}"
+            );
+        }
+
+        // A repeated packet (resend interval, nothing new generated) selects exactly the
+        // same commands, and nothing is due before the interval.
+        let resent = predictor.input_packet(INPUT_RESEND_MS).expect("resend due");
+        assert_eq!(
+            packet_identities(&resent),
+            sent,
+            "the repeated packet carries the same selection"
+        );
+        assert!(
+            predictor.input_packet(INPUT_RESEND_MS + 1).is_none(),
+            "not due again before the resend interval"
+        );
+    }
+
+    // ---- plan 69 I2: the explicit "control disabled" transition --------------------------
+
+    fn horizontal_speed_of(state: &gwe_net::PlayerState) -> f32 {
+        (state.velocity[0] * state.velocity[0] + state.velocity[2] * state.velocity[2]).sqrt()
+    }
+
+    /// One server peer running forward with a full queue and a carried jump + buttons pair
+    /// (the overflow drops the jump and the buttons command onto the carry).
+    fn server_peer_running_with_full_queue() -> (ServerPlayers, PeerId) {
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        server.add_peer(peer).unwrap();
+        // 1..=20 run forward and are applied at once (the queue drains, no TTL collapse).
+        let running: Vec<InputCommand> = (1..=20u32)
+            .map(|seq| {
+                let mut command = wire_cmd(seq, 1.0, 0.0, false);
+                command.run = true;
+                command
+            })
+            .collect();
+        assert_eq!(server.handle_input(peer, &InputPacket::new(running)), 20);
+        server.step_n(20);
+        assert_eq!(server.acked_seq(peer), 20);
+        assert_eq!(server.queued_commands(peer), 0);
+        // 21 jumps and 22 has a buttons mask; 23..=86 release the stick. Pushing 85 and 86
+        // overflows the full queue and drops 21 (jump) and 22 (buttons) onto the carry.
+        let queued: Vec<InputCommand> = (21..=86u32)
+            .map(|seq| match seq {
+                21 => wire_cmd(seq, 0.0, 0.0, true),
+                22 => {
+                    let mut command = wire_cmd(seq, 0.0, 0.0, false);
+                    command.buttons = 2;
+                    command
+                }
+                _ => wire_cmd(seq, 0.0, 0.0, false),
+            })
+            .collect();
+        assert_eq!(server.handle_input(peer, &InputPacket::new(queued)), 66);
+        {
+            let entry = &server.peers[&peer];
+            assert_eq!(entry.queue.len(), MAX_INPUT_QUEUE, "queue filled to the bound");
+            assert!(entry.carry_jump, "the overflow carried the jump");
+            assert_eq!(entry.carry_buttons, 2, "the overflow carried the buttons mask");
+        }
+        assert_eq!(server.accepted_seq(peer), Some(86));
+        let state = server.state_of(peer).unwrap();
+        assert!(
+            horizontal_speed_of(&state) > 2.0,
+            "the peer is running before the departure: {:?}",
+            state.velocity
+        );
+        assert!(state.position[1] < 0.2, "the running peer is on the ground");
+        (server, peer)
+    }
+
+    #[test]
+    fn disabled_control_keeps_the_peer_neutral_for_0_1_3_10_54_ticks() {
+        for wait_ticks in [0u32, 1, 3, 10, 54] {
+            for new_id in [false, true] {
+                let (mut server, old_peer) = server_peer_running_with_full_queue();
+                let boundary = server.disable_control(old_peer).expect("known peer");
+                assert_eq!(boundary.applied_seq, 20, "last processed number stays the boundary");
+                assert_eq!(boundary.accepted_seq, 86, "accepted boundary reported");
+                assert_eq!(boundary.dropped_queued, 64, "queued commands discarded");
+                // The same transport id (return to the same number) or a new one (owner
+                // change): both keep the disabled state.
+                let peer = if new_id {
+                    let moved = PeerId::new(0x8002);
+                    assert!(server.move_peer(old_peer, moved), "owner change moves the state");
+                    moved
+                } else {
+                    old_peer
+                };
+                {
+                    let entry = &server.peers[&peer];
+                    assert!(
+                        entry.queue.is_empty() && entry.queue_ticks.is_empty(),
+                        "queue cleared"
+                    );
+                    assert_eq!(entry.held_input, PlayerInput::default(), "axes cleared");
+                    assert_eq!(entry.gap_ticks, INPUT_HOLD_TICKS, "hold window finished");
+                    assert!(
+                        !entry.carry_jump && entry.carry_buttons == 0,
+                        "carried actions cleared"
+                    );
+                }
+                let state = server.state_of(peer).unwrap();
+                assert_eq!(state.acked_seq, 20, "last processed number announced");
+                assert_eq!(server.accepted_seq(peer), Some(20), "accepted boundary on applied");
+                let ground = state.position[1];
+                let mut speed = horizontal_speed_of(&state);
+                // Wait `wait_ticks` without input, then always the whole hold window: the
+                // physics keeps running (coasting decelerates) but nothing accelerates or
+                // lifts the peer and no discarded command is executed.
+                for tick in 0..wait_ticks + INPUT_HOLD_TICKS {
+                    server.step();
+                    let state = server.state_of(peer).unwrap();
+                    let next = horizontal_speed_of(&state);
+                    assert!(
+                        next <= speed + 1.0e-3,
+                        "wait {wait_ticks} new_id {new_id} tick {tick}: no input accelerates the held peer ({speed} -> {next})"
+                    );
+                    assert!(
+                        state.position[1] <= ground + 0.05 && state.velocity[1] <= 1.0e-3,
+                        "wait {wait_ticks} new_id {new_id} tick {tick}: the discarded jump never fires (y {})",
+                        state.position[1]
+                    );
+                    assert_eq!(
+                        server.acked_seq(peer),
+                        20,
+                        "wait {wait_ticks} new_id {new_id} tick {tick}: no discarded command executed"
+                    );
+                    speed = next;
+                }
+                // Fresh input after the wait: the numbering continues after the boundary and
+                // the peer moves and jumps again.
+                let mut fresh = wire_cmd(21, 1.0, 0.0, true);
+                fresh.run = true;
+                assert_eq!(
+                    server.handle_input(peer, &InputPacket::new(vec![fresh])),
+                    1,
+                    "the continued input after the boundary is accepted"
+                );
+                server.step_n(10);
+                let state = server.state_of(peer).unwrap();
+                assert_eq!(server.acked_seq(peer), 21, "the fresh command is applied");
+                assert!(
+                    horizontal_speed_of(&state) > 0.5,
+                    "fresh input moves the peer again: {:?}",
+                    state.velocity
+                );
+                assert!(
+                    state.position[1] > ground + 0.05,
+                    "a fresh jump after the transition lifts the peer (y {})",
+                    state.position[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_state_starts_restored_peers_with_control_disabled() {
+        use crate::net_app::server_save::{SavedPeer, SavedPlayers};
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        let resting = [12.0f32, 0.05, -7.0];
+        let saved = SavedPlayers {
+            tick: 42,
+            host: None,
+            peers: vec![SavedPeer {
+                peer,
+                state: gwe_net::PlayerState {
+                    peer,
+                    acked_seq: 7,
+                    position: resting,
+                    velocity: [0.0, 0.0, -3.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    grounded: true,
+                    flags: PLAYER_FLAG_ALIVE | PLAYER_FLAG_GROUNDED,
+                },
+                last_accepted_seq: Some(10),
+                last_applied_seq: 7,
+                commands_applied: 7,
+                queue: vec![
+                    wire_cmd(8, 1.0, 0.0, true),
+                    wire_cmd(9, 1.0, 0.0, false),
+                    wire_cmd(10, 1.0, 0.0, false),
+                ],
+            }],
+        };
+        server.restore_state(&saved).expect("saved peer restores");
+        assert_eq!(
+            server.queued_commands(peer),
+            0,
+            "the saved queue of the broken connection is dropped on load"
+        );
+        assert_eq!(server.accepted_seq(peer), Some(7), "accepted boundary on applied");
+        assert_eq!(server.acked_seq(peer), 7, "last processed number kept");
+        assert_eq!(server.state_of(peer).unwrap().acked_seq, 7);
+        {
+            let entry = &server.peers[&peer];
+            assert_eq!(entry.held_input, PlayerInput::default(), "no held axes after a load");
+            assert_eq!(entry.gap_ticks, INPUT_HOLD_TICKS, "hold window finished");
+            assert!(!entry.carry_jump && entry.carry_buttons == 0);
+        }
+        let ground = server.state_of(peer).unwrap().position[1];
+        let mut speed = horizontal_speed_of(&server.state_of(peer).unwrap());
+        for tick in 0..INPUT_HOLD_TICKS + 2 {
+            server.step();
+            let state = server.state_of(peer).unwrap();
+            let next = horizontal_speed_of(&state);
+            assert!(next <= speed + 1.0e-3, "tick {tick}: coasting only ({speed} -> {next})");
+            assert!(
+                state.position[1] <= ground + 0.05,
+                "tick {tick}: the saved jump never fires (y {})",
+                state.position[1]
+            );
+            assert_eq!(server.acked_seq(peer), 7, "tick {tick}: no saved command executed");
+            speed = next;
+        }
+        let mut fresh = wire_cmd(8, 1.0, 0.0, true);
+        fresh.run = true;
+        assert_eq!(server.handle_input(peer, &InputPacket::new(vec![fresh])), 1);
+        server.step_n(10);
+        let state = server.state_of(peer).unwrap();
+        assert_eq!(server.acked_seq(peer), 8, "the fresh command applied after the load");
+        assert!(
+            horizontal_speed_of(&state) > 0.5,
+            "fresh input moves the loaded peer: {:?}",
+            state.velocity
+        );
+        assert!(
+            state.position[1] > ground + 0.05,
+            "a fresh jump works after the load (y {})",
+            state.position[1]
+        );
     }
 }

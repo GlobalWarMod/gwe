@@ -1506,3 +1506,811 @@ fn resumed_client_input_continues_after_the_acknowledged_boundary() {
     alice2.shutdown();
     host.shutdown();
 }
+
+// ---- plan 69 C1: returns with reused transport ids (2 -> 1 and parking at 65534) --------
+
+#[test]
+fn returning_peer_resumes_into_the_freed_id_of_an_item_owner_that_left_for_good() {
+    use gwe_physics::PhysicsWorld;
+    let (mut host, identity) = connect_host(Duration::from_millis(1000));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let alice_peer = alice.assigned_peer().unwrap();
+    assert_eq!(alice_peer.raw(), 1);
+    let medkit = add_item(&mut host, 1, "medkit");
+    assert!(host
+        .authority_mut()
+        .items_mut()
+        .pickup(medkit, alice_peer)
+        .is_some());
+    assert_eq!(
+        host.authority().items().item(medkit).unwrap().taken_by,
+        Some(alice_peer)
+    );
+    let mut bob = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+    let bob_peer = bob.assigned_peer().unwrap();
+    assert_eq!(bob_peer.raw(), 2);
+    let bob_token = bob.session_token().unwrap();
+    let bob_pos = [-4.0f32, 0.0, 5.0];
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(bob_peer, peer_state(bob_peer, bob_pos));
+
+    // A (id 1, who took the item) leaves first; B (id 2) goes into the reserve 300 ms later,
+    // so B's own deadline is still ahead when A's expires.
+    alice.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.joined_count() == 1 && host.reconnect_stats().active_grace == 1
+    }));
+    for _ in 0..300 {
+        host.poll();
+        bob.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    bob.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.reconnect_stats().active_grace == 2
+    }));
+    // A's grace expires: she is gone for good; the item stays taken with no owner bound to
+    // the freed transport id 1.
+    let mut none: [&mut NetSession; 0] = [];
+    assert!(
+        pump_all(&mut host, &mut none, |host| host.reconnect_stats().expired == 1),
+        "A's grace must expire"
+    );
+    let stats = host.reconnect_stats();
+    assert_eq!((stats.expired, stats.active_grace), (1, 1), "only A expired, B still held");
+    let item = host.authority().items().item(medkit).expect("item record kept");
+    assert!(item.taken, "the item left the world with its owner");
+    assert_eq!(item.taken_by, None, "no owner is bound to the freed id 1");
+    assert!(host.authority().items().peer_inventory(alice_peer).is_empty());
+
+    // B returns on the reused id 1: the 2 -> 1 relocation is accepted even though the item
+    // was taken by the id 1 before.
+    let mut bob2 = NetSession::client(&addr, "Bob", identity.clone()).expect("bob2");
+    bob2.resume_with_token(bob_token);
+    assert!(
+        pump_all(&mut host, &mut [&mut bob2], |host| {
+            host.joined_count() == 1 && host.reconnect_stats().resumed == 1
+        }),
+        "B must resume into the freed id of the departed item owner"
+    );
+    let bob_new = bob2.assigned_peer().unwrap();
+    assert_eq!(bob_new.raw(), 1, "the transport reused the freed id 1");
+    let stats = host.reconnect_stats();
+    assert_eq!(stats.relocation_failures, 0, "the 2 -> 1 relocation is accepted");
+    assert_eq!((stats.resumed, stats.expired, stats.active_grace), (1, 1, 0));
+    assert_eq!(
+        host.server_players().unwrap().state_of(bob_new).unwrap().position,
+        bob_pos,
+        "B keeps his own pose"
+    );
+    assert!(
+        host.authority().items().peer_inventory(bob_new).is_empty(),
+        "B inherits no inventory"
+    );
+    assert!(
+        host.authority_mut().items_mut().pickup(medkit, bob_new).is_none(),
+        "the taken item cannot be picked up a second time"
+    );
+    let items = host.authority().items().items();
+    assert_eq!(
+        items.iter().filter(|item| item.key == medkit).count(),
+        1,
+        "no duplicate item record"
+    );
+    let item = host.authority().items().item(medkit).unwrap();
+    assert!(item.taken && item.taken_by.is_none(), "the item stays taken without an owner");
+    let players = host.server_players().unwrap();
+    assert_eq!(players.peer_count(), 1, "one player state (B)");
+    let world = players.world().stats();
+    assert_eq!(
+        (world.characters, world.colliders),
+        (1, 2),
+        "A's capsule released on expiry, B's kept across the relocation"
+    );
+    bob2.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn parked_held_sessions_do_not_block_parking_or_the_reused_id_after_expiry() {
+    let parked = PeerId::new(0xFFFE);
+    let (mut host, identity) = connect_host(Duration::from_millis(900));
+    let addr = loopback_addr(&host);
+    // A (id 1) takes the item and goes into the reserve.
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let alice_peer = alice.assigned_peer().unwrap();
+    assert_eq!(alice_peer.raw(), 1);
+    let medkit = add_item(&mut host, 1, "medkit");
+    assert!(host
+        .authority_mut()
+        .items_mut()
+        .pickup(medkit, alice_peer)
+        .is_some());
+    let alice_pos = [6.0f32, 0.0, 2.0];
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(alice_peer, peer_state(alice_peer, alice_pos));
+    alice.shutdown();
+    let mut none: [&mut NetSession; 0] = [];
+    assert!(pump_all(&mut host, &mut none, |host| {
+        host.joined_count() == 0 && host.reconnect_stats().active_grace == 1
+    }));
+
+    // A fresh B takes the reused id 1: A's held session (with the item mark) is parked at
+    // 65534, B inherits nothing.
+    let mut bob = NetSession::client(&addr, "Bob", identity.clone()).expect("bob");
+    bob.enable_session_resume();
+    assert!(
+        pump_all(&mut host, &mut [&mut bob], |host| {
+            host.joined_count() == 1 && host.slot_availability().reserved == 1
+        }),
+        "the fresh join must be admitted by parking A's held session"
+    );
+    let bob_peer = bob.assigned_peer().unwrap();
+    assert_eq!(bob_peer.raw(), 1, "the transport reused A's id");
+    assert!(wait_client(&mut host, &mut bob, |c| c.session_token().is_some()));
+    let bob_token = bob.session_token().unwrap();
+    let bob_pos = [-7.0f32, 0.0, 3.0];
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(bob_peer, peer_state(bob_peer, bob_pos));
+    assert_eq!(
+        host.reconnect.grace_entries[0].peer,
+        parked,
+        "A's held session is parked at 65534"
+    );
+    assert_eq!(
+        host.authority().items().item(medkit).unwrap().taken_by,
+        Some(parked),
+        "the parked session carries A's item mark"
+    );
+    assert_eq!(
+        host.authority().items().peer_inventory(parked),
+        &[("medkit".to_owned(), 1)]
+    );
+    assert!(
+        host.authority().items().peer_inventory(bob_peer).is_empty(),
+        "B inherits nothing"
+    );
+    assert_eq!(host.reconnect_stats().relocation_failures, 0);
+    assert_eq!(
+        host.server_players().unwrap().state_of(parked).unwrap().position,
+        alice_pos
+    );
+
+    // A's deadline expires: the parked item mark is dropped, the item stays taken without
+    // an owner and the parked player state is released.
+    assert!(
+        pump_all(&mut host, &mut [&mut bob], |host| {
+            host.reconnect_stats().expired == 1
+        }),
+        "A's grace must expire"
+    );
+    let item = host.authority().items().item(medkit).expect("item record kept");
+    assert!(
+        item.taken && item.taken_by.is_none(),
+        "the item is taken without an owner after the expiry"
+    );
+    assert!(host.authority().items().peer_inventory(parked).is_empty());
+    {
+        let players = host.server_players().unwrap();
+        assert!(!players.has_peer(parked), "A's player state is gone");
+        assert_eq!(players.peer_count(), 1, "only B is simulated");
+    }
+
+    // B goes into the reserve and a fresh C gets the reused id 1: the parking candidate
+    // 65534 (free again) must not be refused because of A's old item mark.
+    bob.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.joined_count() == 0 && host.reconnect_stats().active_grace == 1
+    }));
+    let mut carol = NetSession::client(&addr, "Carol", identity.clone()).expect("carol");
+    carol.enable_session_resume();
+    assert!(
+        pump_all(&mut host, &mut [&mut carol], |host| {
+            host.joined_count() == 1 && host.slot_availability().reserved == 1
+        }),
+        "C must be admitted: the old item mark must not block parking B's session at 65534"
+    );
+    let carol_peer = carol.assigned_peer().unwrap();
+    assert_eq!(carol_peer.raw(), 1);
+    assert!(wait_client(&mut host, &mut carol, |c| c.session_token().is_some()));
+    assert_eq!(
+        host.reconnect.grace_entries[0].peer,
+        parked,
+        "B's held session is parked at 65534"
+    );
+    let stats = host.reconnect_stats();
+    assert_eq!(
+        (stats.expired, stats.relocation_failures, stats.resumed),
+        (1, 0, 0),
+        "the parking of B's session was not refused"
+    );
+    let item = host.authority().items().item(medkit).unwrap();
+    assert!(
+        item.taken && item.taken_by.is_none(),
+        "the stale item mark never came back"
+    );
+    assert!(host.authority().items().peer_inventory(carol_peer).is_empty());
+    assert!(
+        host.authority_mut().items_mut().pickup(medkit, carol_peer).is_none(),
+        "no second pickup by C"
+    );
+    assert_eq!(
+        host.server_players().unwrap().state_of(parked).unwrap().position,
+        bob_pos,
+        "B's held state moved to the parked id"
+    );
+
+    // B returns with her token and gets the free transport id 2 (C holds 1).
+    let mut bob2 = NetSession::client(&addr, "Bob", identity.clone()).expect("bob2");
+    bob2.resume_with_token(bob_token);
+    assert!(
+        pump_all(&mut host, &mut [&mut carol, &mut bob2], |host| {
+            host.reconnect_stats().resumed == 1
+        }),
+        "B must resume from the parked session"
+    );
+    let bob_new = bob2.assigned_peer().unwrap();
+    assert_eq!(bob_new.raw(), 2);
+    assert_eq!(
+        host.server_players().unwrap().state_of(bob_new).unwrap().position,
+        bob_pos,
+        "B keeps her own pose"
+    );
+    assert!(host.authority().items().peer_inventory(bob_new).is_empty());
+    assert!(host.authority().items().item(medkit).unwrap().taken_by.is_none());
+    assert_eq!(host.reconnect_stats().relocation_failures, 0);
+    bob2.shutdown();
+    carol.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn parking_skips_a_candidate_whose_item_mark_is_already_bound() {
+    // Plan 69 C1: the parking search accounts for the candidate's suitability and keeps
+    // looking when a candidate cannot take the session (here: an item record of a legacy
+    // save still names 65534), instead of failing the join after picking the first free id.
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let alice_peer = alice.assigned_peer().unwrap();
+    assert_eq!(alice_peer.raw(), 1);
+    alice.shutdown();
+    let mut none: [&mut NetSession; 0] = [];
+    assert!(pump_all(&mut host, &mut none, |host| {
+        host.joined_count() == 0 && host.reconnect_stats().active_grace == 1
+    }));
+    // A legacy (pre-migration) item mark bound to the highest parking candidate 65534.
+    let medkit = add_item(&mut host, 1, "medkit");
+    let stale = PeerId::new(0xFFFE);
+    assert!(host.authority_mut().items_mut().pickup(medkit, stale).is_some());
+    // A fresh client gets the reused id 1: Alice's held session must be parked one step
+    // lower (65533) because 65534 is refused by the item mark.
+    let mut bob = NetSession::client(&addr, "Bob", identity.clone()).expect("bob");
+    bob.enable_session_resume();
+    assert!(
+        pump_all(&mut host, &mut [&mut bob], |host| {
+            host.joined_count() == 1 && host.slot_availability().reserved == 1
+        }),
+        "the fresh join must be admitted by parking Alice's session"
+    );
+    let bob_peer = bob.assigned_peer().unwrap();
+    assert_eq!(bob_peer.raw(), 1, "the transport reused Alice's id");
+    assert_eq!(
+        host.reconnect.grace_entries[0].peer,
+        PeerId::new(0xFFFD),
+        "the unsuitable candidate 65534 is skipped, parking continues downwards"
+    );
+    assert_eq!(host.reconnect_stats().relocation_failures, 0, "the parking is not refused");
+    assert_eq!(
+        host.authority().items().item(medkit).unwrap().taken_by,
+        Some(stale),
+        "the legacy item mark is untouched by the parking"
+    );
+    assert!(
+        host.authority().items().peer_inventory(bob_peer).is_empty(),
+        "the fresh client inherits nothing"
+    );
+    assert!(host.authority().items().peer_inventory(PeerId::new(0xFFFD)).is_empty());
+    bob.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn item_owner_id_stays_free_for_a_returning_peer_after_a_save_round_trip() {
+    let (mut host, identity) = connect_host(Duration::from_millis(400));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let alice_peer = alice.assigned_peer().unwrap();
+    let medkit = add_item(&mut host, 1, "medkit");
+    assert!(host
+        .authority_mut()
+        .items_mut()
+        .pickup(medkit, alice_peer)
+        .is_some());
+    let mut bob = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+    let bob_peer = bob.assigned_peer().unwrap();
+    let bob_token = bob.session_token().unwrap();
+    let bob_spawn = host
+        .server_players()
+        .unwrap()
+        .state_of(bob_peer)
+        .unwrap()
+        .position;
+    let bob_pos = [bob_spawn[0] - 4.0, bob_spawn[1], bob_spawn[2]];
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(bob_peer, peer_state(bob_peer, bob_pos));
+    // A expires (gone for good, the item is taken without an owner); B is still connected.
+    alice.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.joined_count() == 1 && host.reconnect_stats().expired == 1
+    }));
+    assert_eq!(host.authority().items().item(medkit).unwrap().taken_by, None);
+    // Save the server sections and restart the host from them.
+    let players = host.encode_players_section().expect("players section");
+    let items = host.encode_items_section().expect("items section");
+    let intents = host.encode_intents_section().expect("intents section");
+    bob.shutdown();
+    host.shutdown();
+    let mut host2 = NetSession::host(0, 4, "Host", identity.clone()).expect("host2");
+    host2.set_reconnect_grace(Duration::from_secs(5));
+    host2
+        .install_server_players(flat_server_players())
+        .expect("host2 players");
+    let decoded = NetSession::decode_server_sections(&players, &items, &intents)
+        .expect("decode server sections");
+    let applied = host2.apply_server_sections(decoded).expect("apply sections");
+    assert_eq!(
+        (applied.peers, applied.held, applied.dropped),
+        (1, 1, 0),
+        "B held, A gone for good"
+    );
+    let item = host2.authority().items().item(medkit).expect("item survives the save");
+    assert!(item.taken, "the taken item stays out of the world");
+    assert_eq!(item.taken_by, None, "no owner for the departed id");
+    assert!(host2.authority().items().peer_inventory(alice_peer).is_empty());
+
+    // B returns after the restart: the freed id 1 is handed out again and the 2 -> 1
+    // relocation is accepted; the item stays a single taken record.
+    let addr2 = loopback_addr(&host2);
+    let mut bob2 = NetSession::client(&addr2, "Bob", identity.clone()).expect("bob2");
+    bob2.resume_with_token(bob_token);
+    assert!(
+        pump_all(&mut host2, &mut [&mut bob2], |host| {
+            host.joined_count() == 1 && host.reconnect_stats().resumed == 1
+        }),
+        "B must resume after the restart"
+    );
+    let bob_new = bob2.assigned_peer().unwrap();
+    assert_eq!(bob_new.raw(), 1, "the freed id is reused after the restart");
+    assert_eq!(
+        host2.server_players().unwrap().state_of(bob_new).unwrap().position,
+        bob_pos
+    );
+    assert_eq!(host2.reconnect_stats().relocation_failures, 0);
+    assert!(host2.authority().items().peer_inventory(bob_new).is_empty());
+    assert!(
+        host2.authority_mut().items_mut().pickup(medkit, bob_new).is_none(),
+        "no second pickup after the restart"
+    );
+    let item = host2.authority().items().item(medkit).unwrap();
+    assert!(item.taken && item.taken_by.is_none());
+    bob2.shutdown();
+    host2.shutdown();
+}
+
+// ---- plan 69 C2: expired reserves are finalized before admission, with one `now` -------
+
+fn connect_host_with(max_clients: usize, grace: Duration) -> (NetSession, LevelIdentity) {
+    let identity = test_identity("factory");
+    let mut host = NetSession::host(0, max_clients, "Host", identity.clone()).expect("host");
+    host.set_reconnect_grace(grace);
+    host.install_server_players(flat_server_players())
+        .expect("server players");
+    (host, identity)
+}
+
+#[test]
+fn expired_reserve_frees_the_slot_before_the_join_of_the_same_poll() {
+    // Plan 69 C2: one step before the deadline the reserve still occupies the only free
+    // slot (the fresh join is refused with ServerFull), at the deadline and after it the
+    // record is finalized before the admission of the same poll and the join is admitted.
+    for (label, offset_ms) in [
+        ("one step before the deadline", 3000i64),
+        ("exactly at the deadline", 0i64),
+        ("after the deadline", -50i64),
+    ] {
+        let (mut host, identity) = connect_host_with(2, Duration::from_secs(5));
+        let addr = loopback_addr(&host);
+        let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+        let alice_token = alice.session_token().unwrap();
+        let mut bob = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+        assert_eq!(host.slot_availability().available, 0, "{label}: two of two slots taken");
+        alice.shutdown();
+        assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+            host.joined_count() == 1 && host.reconnect_stats().active_grace == 1
+        }));
+        let slot = host.slot_availability();
+        assert_eq!((slot.joined, slot.reserved, slot.available), (1, 1, 0), "{label}");
+
+        // Let the fresh client reach its transport connection and send its `ClientHello`
+        // without polling the host again: the queued hello and the reserve deadline below
+        // then meet in the same poll.
+        let mut carol = NetSession::client(&addr, "Carol", identity.clone()).expect("carol");
+        let mut hello_sent = false;
+        for _ in 0..4000 {
+            host.poll();
+            carol.poll();
+            if carol.assigned_peer().is_some() {
+                hello_sent = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            hello_sent,
+            "{label}: the fresh client must reach its transport connection"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        // Drive the deadline relative to now: the next host poll processes the queued hello
+        // with the record before, exactly at or after its deadline.
+        let now = Instant::now();
+        host.reconnect.grace_entries[0].deadline = if offset_ms >= 0 {
+            now + Duration::from_millis(offset_ms as u64)
+        } else {
+            now - Duration::from_millis((-offset_ms) as u64)
+        };
+        assert!(
+            pump_all(&mut host, &mut [&mut carol], |host| {
+                host.joined_count() == 2 || host.reject_count == 1
+            }),
+            "{label}: the fresh join must be answered, not hang"
+        );
+        if offset_ms > 0 {
+            // Before the deadline: the reserve still counts, the join is refused and the
+            // slot is only freed on the next poll after the expiry.
+            assert_eq!(host.reject_count, 1, "{label}: the fresh join is refused");
+            assert_eq!(host.joined_count(), 1, "{label}: nobody admitted");
+            assert!(wait_fatal(&mut host, &mut carol), "{label}: the reason reaches the client");
+            let fatal = carol.take_fatal().expect("reject fatal");
+            assert!(fatal.contains("server full"), "{label}: {fatal}");
+            let stats = host.reconnect_stats();
+            assert_eq!((stats.expired, stats.active_grace), (0, 1), "{label}: still held");
+            assert_eq!(host.slot_availability().available, 0, "{label}");
+            // The reserve is still returnable before its deadline: Alice resumes her session.
+            let mut alice2 = NetSession::client(&addr, "Alice", identity.clone()).expect("alice2");
+            alice2.resume_with_token(alice_token);
+            assert!(
+                pump_all(&mut host, &mut [&mut alice2], |host| {
+                    host.reconnect_stats().resumed == 1
+                }),
+                "{label}: the reserve is resumable before its deadline"
+            );
+            assert_eq!(alice2.resumed_from_peer(), Some(PeerId::new(1)));
+            let stats = host.reconnect_stats();
+            assert_eq!((stats.expired, stats.active_grace), (0, 0), "{label}");
+            alice2.shutdown();
+            pump_all(&mut host, &mut [&mut alice2], |_| true);
+        } else {
+            // At the deadline and after it: the expired record is finalized in the same
+            // poll, before admission, so the fresh join takes the freed slot right away.
+            assert_eq!(host.reject_count, 0, "{label}: no ServerFull after the expiry");
+            assert_eq!(host.joined_count(), 2, "{label}: the fresh join is admitted");
+            let stats = host.reconnect_stats();
+            assert_eq!((stats.expired, stats.active_grace), (1, 0), "{label}: finalized once");
+            assert_eq!(stats.resumed, 0, "{label}: a fresh join, not a resume");
+            assert_eq!(carol.resumed_from_peer(), None, "{label}");
+            let carol_peer = carol.assigned_peer().expect("assigned peer");
+            assert_eq!(carol_peer.raw(), 1, "{label}: the freed id is reused");
+            assert!(
+                host.server_players().unwrap().has_peer(carol_peer),
+                "{label}: the admitted client is simulated"
+            );
+            assert!(host.authority().has_peer(carol_peer), "{label}");
+            let slot = host.slot_availability();
+            assert_eq!((slot.joined, slot.reserved, slot.available), (2, 0, 0), "{label}");
+        }
+        carol.shutdown();
+        bob.shutdown();
+        pump_all(&mut host, &mut [&mut carol, &mut bob], |_| true);
+        host.shutdown();
+    }
+}
+
+#[test]
+fn a_resume_presented_exactly_at_the_deadline_joins_fresh() {
+    // Plan 69 C2: the agreed boundary is kept: a record is expired at `deadline <= now`,
+    // so a return exactly at the deadline is a fresh join, not a resume.
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable(&mut host, &addr, &identity, "Alice");
+    let alice_peer = alice.assigned_peer().unwrap();
+    let token = alice.session_token().unwrap();
+    let pos = [6.0f32, 0.0, 2.0];
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(alice_peer, peer_state(alice_peer, pos));
+    alice.shutdown();
+    let mut none: [&mut NetSession; 0] = [];
+    assert!(pump_all(&mut host, &mut none, |host| {
+        host.reconnect_stats().active_grace == 1
+    }));
+    host.reconnect.grace_entries[0].deadline = Instant::now();
+    let mut alice2 = NetSession::client(&addr, "Alice", identity.clone()).expect("alice2");
+    alice2.resume_with_token(token);
+    assert!(
+        pump_all(&mut host, &mut [&mut alice2], |host| host.joined_count() == 1),
+        "the returning client joins after the boundary"
+    );
+    let stats = host.reconnect_stats();
+    assert_eq!(
+        (stats.resumed, stats.expired, stats.active_grace),
+        (0, 1, 0),
+        "exactly at the deadline the session expires: fresh join, not a resume"
+    );
+    assert_eq!(alice2.resumed_from_peer(), None, "not a resumed session");
+    assert_ne!(alice2.session_token(), Some(token), "a fresh token is issued");
+    let fresh_peer = alice2.assigned_peer().expect("assigned peer");
+    let fresh_pos = host
+        .server_players()
+        .unwrap()
+        .state_of(fresh_peer)
+        .unwrap()
+        .position;
+    assert!(
+        (fresh_pos[0] - pos[0]).abs() > 1.0,
+        "the expired pose is not restored: {fresh_pos:?}"
+    );
+    alice2.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn two_joins_in_one_batch_take_the_single_slot_freed_by_the_expired_reserve() {
+    // Plan 69 C2: one expired reserve frees exactly one slot. Two joins presented in the
+    // same batch (one `now`, the expiry finalized once before them) admit the first and
+    // refuse the second with `ServerFull`.
+    let (mut host, identity) = connect_host_with(2, Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let mut bob = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+    alice.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.joined_count() == 1 && host.reconnect_stats().active_grace == 1
+    }));
+    assert_eq!(host.slot_availability().available, 0, "the reserve occupies the last slot");
+    // The deadline is reached at the batch time.
+    host.reconnect.grace_entries[0].deadline = Instant::now();
+    let now = Instant::now();
+    // `poll` finalizes the expired records once, before the events of the same poll.
+    host.host_expire_grace(now);
+    let stats = host.reconnect_stats();
+    assert_eq!((stats.expired, stats.active_grace), (1, 0), "expired once before the batch");
+    let hello = |name: &str| {
+        NetMessage::ClientHello(gwe_net::ClientHello {
+            protocol: gwe_net::PROTOCOL_VERSION,
+            level: identity.name.clone(),
+            configs_hash: identity.configs_hash,
+            geom_hash: identity.geom_hash,
+            cform_hash: identity.cform_hash,
+            name: name.to_owned(),
+        })
+        .encode_envelope()
+    };
+    let first = PeerId::new(3);
+    let second = PeerId::new(4);
+    host.handle_host_data(first, Channel::ReliableOrdered, hello("Ben"), now);
+    host.handle_host_data(second, Channel::ReliableOrdered, hello("Cam"), now);
+    assert_eq!(host.joined_count(), 2, "Bob + the first join of the batch");
+    assert_eq!(host.reject_count, 1, "the second join of the batch is refused");
+    let mut joined = host.joined_peers();
+    joined.sort();
+    assert_eq!(joined, vec![PeerId::new(2), first], "the first join took the freed slot");
+    assert!(host.server_players().unwrap().has_peer(first));
+    assert!(!host.server_players().unwrap().has_peer(second));
+    assert!(host.authority().has_peer(first));
+    assert!(!host.authority().has_peer(second));
+    let slot = host.slot_availability();
+    assert_eq!((slot.joined, slot.reserved, slot.available), (2, 0, 0));
+    assert_eq!(host.host_session_counts().2, 1, "one rejected handshake counted");
+    let (reject, _) = host.rejected.get(&second).expect("the refuse is recorded");
+    assert_eq!(reject.code, gwe_net::RejectCode::ServerFull, "{}", reject.reason);
+    bob.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn two_fresh_joins_arriving_together_are_admitted_after_the_reserve_expires() {
+    // Plan 69 C2 over the real poll path: both fresh clients knock while the last reserve
+    // is due; its expiry is handled before the first admission of that poll, so neither
+    // join is refused with ServerFull.
+    let (mut host, identity) = connect_host_with(3, Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable_n(&mut host, &addr, &identity, "Alice", 1);
+    let mut bob = join_resumable_n(&mut host, &addr, &identity, "Bob", 2);
+    alice.shutdown();
+    assert!(pump_all(&mut host, &mut [&mut bob], |host| {
+        host.joined_count() == 1 && host.reconnect_stats().active_grace == 1
+    }));
+    assert_eq!(
+        host.slot_availability().available,
+        1,
+        "one slot left while the reserve holds one"
+    );
+    host.reconnect.grace_entries[0].deadline = Instant::now();
+    let mut ben = NetSession::client(&addr, "Ben", identity.clone()).expect("ben");
+    let mut cam = NetSession::client(&addr, "Cam", identity.clone()).expect("cam");
+    assert!(
+        pump_all(&mut host, &mut [&mut ben, &mut cam], |host| {
+            host.joined_count() == 3 || host.reject_count > 0
+        }),
+        "both fresh joins must be answered"
+    );
+    let stats = host.reconnect_stats();
+    assert_eq!(stats.expired, 1, "the due reserve is finalized once");
+    assert_eq!(stats.active_grace, 0);
+    assert_eq!(
+        host.reject_count, 0,
+        "no ServerFull: the freed slot was visible to the joins of the same poll"
+    );
+    assert_eq!(host.joined_count(), 3, "Bob + Ben + Cam");
+    let slot = host.slot_availability();
+    assert_eq!((slot.joined, slot.reserved, slot.available), (3, 0, 0));
+    ben.shutdown();
+    cam.shutdown();
+    bob.shutdown();
+    host.shutdown();
+}
+
+// ---- plan 69 I2: the reserve and the resume leave the peer with neutral control --------
+
+#[test]
+fn held_peer_control_is_disabled_in_the_reserve_and_neutral_after_the_resume() {
+    let (mut host, identity) = connect_host(Duration::from_secs(5));
+    let addr = loopback_addr(&host);
+    let mut alice = join_resumable(&mut host, &addr, &identity, "Alice");
+    let old_peer = alice.assigned_peer().unwrap();
+    let token = alice.session_token().unwrap();
+    let speed = |host: &NetSession, peer: PeerId| -> f32 {
+        let state = host.server_players().unwrap().state_of(peer).unwrap();
+        (state.velocity[0] * state.velocity[0] + state.velocity[2] * state.velocity[2]).sqrt()
+    };
+    // Run forward: 20 commands are applied at once (the queue drains, no TTL collapse).
+    // Then leave unapplied commands with a jump on the broken connection.
+    let run: Vec<gwe_net::InputCommand> = (1..=20u32)
+        .map(|seq| gwe_net::InputCommand {
+            tick: Tick::new(u64::from(seq)),
+            seq,
+            axes: [1.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: 0,
+            jump: false,
+            run: true,
+            sprint: false,
+        })
+        .collect();
+    assert_eq!(
+        host.server_players_mut()
+            .unwrap()
+            .handle_input(old_peer, &gwe_net::InputPacket::new(run)),
+        20
+    );
+    host.host_step_players(20);
+    assert_eq!(host.server_players().unwrap().acked_seq(old_peer), 20);
+    let queued: Vec<gwe_net::InputCommand> = (21..=25u32)
+        .map(|seq| gwe_net::InputCommand {
+            tick: Tick::new(u64::from(seq)),
+            seq,
+            axes: [1.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            buttons: 0,
+            jump: seq == 21,
+            run: true,
+            sprint: false,
+        })
+        .collect();
+    assert_eq!(
+        host.server_players_mut()
+            .unwrap()
+            .handle_input(old_peer, &gwe_net::InputPacket::new(queued)),
+        5
+    );
+    assert!(speed(&host, old_peer) > 1.0, "the peer is running before the departure");
+
+    // Leave into the reserve: the control of the held peer is disabled.
+    assert!(drop_into_grace(&mut host, &mut alice, 1));
+    {
+        let players = host.server_players().unwrap();
+        assert_eq!(players.queued_commands(old_peer), 0, "the queued commands are discarded");
+        assert_eq!(players.accepted_seq(old_peer), Some(20), "accepted boundary on applied");
+        assert_eq!(players.acked_seq(old_peer), 20, "last processed number kept");
+        assert_eq!(
+            players.state_of(old_peer).unwrap().acked_seq,
+            20,
+            "the applied boundary is what the client is told"
+        );
+    }
+    // While the session waits in the reserve the body keeps stepping physics only: it
+    // decelerates, never lifts (the dropped jump is gone) and executes no command.
+    let mut current = speed(&host, old_peer);
+    let ground = host.server_players().unwrap().state_of(old_peer).unwrap().position[1];
+    for tick in 0..10 {
+        host.poll();
+        host.host_step_players(1);
+        let state = host.server_players().unwrap().state_of(old_peer).unwrap();
+        let next = speed(&host, old_peer);
+        assert!(
+            next <= current + 1.0e-3,
+            "tick {tick}: the reserved peer must not accelerate ({current} -> {next})"
+        );
+        assert!(
+            state.position[1] <= ground + 0.05 && state.velocity[1] <= 1.0e-3,
+            "tick {tick}: the dropped jump must not fire (y {})",
+            state.position[1]
+        );
+        assert_eq!(host.server_players().unwrap().acked_seq(old_peer), 20);
+        assert_eq!(host.server_players().unwrap().queued_commands(old_peer), 0);
+        current = next;
+    }
+
+    // Return on a new transport id: the resumed peer is neutral until fresh input arrives.
+    let mut alice2 = NetSession::client(&addr, "Alice", identity.clone()).expect("alice2");
+    alice2.resume_with_token(token);
+    assert!(
+        pump_all(&mut host, &mut [&mut alice2], |host| {
+            host.joined_count() == 1 && host.reconnect_stats().resumed == 1
+        }),
+        "Alice resumes within grace"
+    );
+    let new_peer = alice2.assigned_peer().unwrap();
+    assert_eq!(host.server_players().unwrap().queued_commands(new_peer), 0);
+    assert_eq!(host.server_players().unwrap().acked_seq(new_peer), 20);
+    current = speed(&host, new_peer);
+    for tick in 0..6 {
+        host.host_step_players(1);
+        let next = speed(&host, new_peer);
+        assert!(
+            next <= current + 1.0e-3,
+            "return tick {tick}: no old axis may resume after the return ({current} -> {next})"
+        );
+        assert_eq!(
+            host.server_players().unwrap().acked_seq(new_peer),
+            20,
+            "return tick {tick}: the discarded commands are never applied"
+        );
+        current = next;
+    }
+    // Fresh input continues after the acknowledged boundary and applied again.
+    let fresh = gwe_net::InputCommand {
+        tick: Tick::new(21),
+        seq: 21,
+        axes: [1.0, 0.0],
+        yaw: 0.0,
+        pitch: 0.0,
+        buttons: 0,
+        jump: true,
+        run: true,
+        sprint: false,
+    };
+    assert_eq!(
+        host.server_players_mut()
+            .unwrap()
+            .handle_input(new_peer, &gwe_net::InputPacket::new(vec![fresh])),
+        1,
+        "the continued numbering is accepted after the resume"
+    );
+    host.host_step_players(10);
+    assert_eq!(host.server_players().unwrap().acked_seq(new_peer), 21);
+    assert!(
+        host.server_players().unwrap().state_of(new_peer).unwrap().position[1] > ground + 0.05,
+        "fresh input works after the return"
+    );
+    alice2.shutdown();
+    host.shutdown();
+}
