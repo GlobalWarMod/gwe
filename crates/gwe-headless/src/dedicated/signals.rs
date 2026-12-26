@@ -88,9 +88,18 @@ pub fn install_signal_handler() {
 }
 
 /// Convenience for the CLI: starts the dedicated server, runs it paced at 60 Hz until
-/// `--frames` / Ctrl+C and returns the summary (exit code 0) or a startup error (exit 2).
+/// `--frames` / Ctrl+C and returns the summary (exit code 0), a startup error (exit 2) or a
+/// refused mandatory `--save` (error, exit 2; the final summary is already logged and the
+/// previous slot file is left untouched — plan 66 §8 C6).
 pub fn run_cli(options: &DedicatedOptions) -> Result<DedicatedSummary, String> {
     install_signal_handler();
     let mut server = DedicatedServer::start(options)?;
-    Ok(server.run_paced(stop_flag()))
+    let summary = server.run_paced(stop_flag());
+    if let Some(failure) = &summary.save_failure {
+        return Err(format!(
+            "--save slot '{}' failed: {} (summary logged above)",
+            failure.slot, failure.error
+        ));
+    }
+    Ok(summary)
 }

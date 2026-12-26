@@ -3021,13 +3021,46 @@ impl NetSession {
         }
     }
 
-    /// Client: applies an authoritative `GameEvents` packet to the replica and queues the
+    /// Client: applies an authoritative `GameEvents` packet and queues the
     /// Lua named events (`net_damage`, `net_death`, `net_item_picked`, `net_sound`,
     /// `net_anim_event`).
+    ///
+    /// Plan 66 G1 / plan 62 Q4: the replicated snapshot stream owns HP, flags and object
+    /// existence; events are one-shot effects. Stale packets (older event-stream tick) and
+    /// duplicate deliveries of the same event are dropped before any effect fires.
     fn handle_client_game_events(&mut self, packet: GameEventPacket) {
         self.wave22c.client_event_stats.packets += 1;
+        if self.client_rep.is_stale_event_tick(packet.tick) {
+            self.wave22c.client_event_stats.stale_packets += 1;
+            log::debug!(
+                "net: stale game events packet at tick {} ignored (event stream tick {})",
+                packet.tick.raw(),
+                self.client_rep
+                    .event_stream_tick()
+                    .map_or(0, |tick| tick.raw())
+            );
+            return;
+        }
         let mut events_applied = 0u64;
-        for event in &packet.events {
+        for (index, event) in packet.events.iter().enumerate() {
+            match self
+                .client_rep
+                .note_event(packet.tick, index as u16, event)
+            {
+                replication::EventDisposition::Apply => {}
+                replication::EventDisposition::Duplicate => {
+                    self.wave22c.client_event_stats.duplicates += 1;
+                    log::debug!(
+                        "net: duplicate game event #{index} at tick {} ignored",
+                        packet.tick.raw()
+                    );
+                    continue;
+                }
+                replication::EventDisposition::Stale => {
+                    self.wave22c.client_event_stats.stale_packets += 1;
+                    continue;
+                }
+            }
             match event {
                 GameEvent::Damage {
                     target, amount, ..
@@ -4309,7 +4342,8 @@ mod tests {
             .collect();
         assert_eq!(client_events, vec!["net_sound".to_owned()]);
 
-        // 2) Pickup: accepted once, item moves to the peer inventory, client removes it.
+        // 2) Pickup: accepted once, item moves to the peer inventory; the replica drops the
+        // item when the authoritative despawn delta arrives (plan 66 G1: events are effects).
         client
             .send_intent(Intent::pickup(2, Tick::new(20), item_id))
             .unwrap();
@@ -4334,8 +4368,24 @@ mod tests {
             &[("medkit".to_owned(), 2)]
         );
         assert!(
-            replicated_id_of_kind(&client, replication::KIND_ITEM).is_none(),
-            "picked item must disappear from the client replica"
+            replicated_id_of_kind(&client, replication::KIND_ITEM).is_some(),
+            "ItemPicked is effects-only: the replica keeps the item until the despawn delta"
+        );
+        host.replicate_tick(Tick::new(2), &[]);
+        let mut despawned = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if replicated_id_of_kind(&client, replication::KIND_ITEM).is_none() {
+                despawned = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            despawned,
+            "picked item must disappear from the client replica via the despawn delta: {:?}",
+            client.client_event_stats()
         );
         let client_events: Vec<String> = client_net
             .take_incoming_events()
@@ -4484,6 +4534,8 @@ mod tests {
         let picked_visuals = host.service_world(None);
         assert!(picked_visuals.is_empty(), "synthetic item has no static visuals");
         assert!(host.wave22c.pending_intents.is_empty());
+        // Publish the authoritative despawn (plan 66 G1: the replica removes the picked item).
+        host.replicate_tick(Tick::new(2), &[]);
 
         let stats = host.intent_stats();
         assert_eq!(stats.pickup, 1, "exactly one pickup accepted: {stats:?}");
@@ -4869,6 +4921,10 @@ mod tests {
             players.set_peer_state(p2, floor_state(p2, feet));
         }
         assert!(host.service_world(Some(&mut sim)).is_empty());
+        // Publish the authoritative dead state (plan 66 G1: HP/flags come from the replica,
+        // the Death event is effects only).
+        let dead_objects = replication::objects_from_sim(&sim);
+        host.replicate_tick(Tick::new(2), &dead_objects);
 
         let stats = host.intent_stats();
         assert_eq!(stats.fire, 1, "one shot accepted: {stats:?}");
@@ -5067,6 +5123,35 @@ mod tests {
         );
         assert_eq!(host.authority().items().item(key).unwrap().taken_by, Some(p1));
         assert_eq!(host.authority().items().peer_inventory(p2), &[] as &[(String, u32)]);
+        // Publish the authoritative despawn (plan 66 G1: the replica removes the picked item).
+        let mut item_gone = false;
+        let mut repl_tick = 2u64;
+        for _ in 0..4000 {
+            repl_tick += 1;
+            let mut objects = sim
+                .as_ref()
+                .map(replication::objects_from_sim)
+                .unwrap_or_default();
+            objects.extend(host.authority().replicated_objects());
+            host.replicate_tick(Tick::new(repl_tick), &objects);
+            host.poll();
+            reset_peers(&mut host);
+            c1.poll();
+            c2.poll();
+            if replicated_id_of_kind(&c1, replication::KIND_ITEM).is_none()
+                && replicated_id_of_kind(&c2, replication::KIND_ITEM).is_none()
+            {
+                item_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            item_gone,
+            "picked item must despawn from both replicas: c1 {:?} c2 {:?}",
+            c1.client_event_stats(),
+            c2.client_event_stats()
+        );
         assert!(replicated_id_of_kind(&c1, replication::KIND_ITEM).is_none());
         assert!(replicated_id_of_kind(&c2, replication::KIND_ITEM).is_none());
 
@@ -5106,6 +5191,13 @@ mod tests {
                     host.poll();
                     reset_peers(&mut host);
                     let _ = host.service_world(sim.as_mut());
+                    // Replicate the authoritative HP/damage delta (plan 66 G1).
+                    repl_tick += 1;
+                    let shot_objects = sim
+                        .as_ref()
+                        .map(replication::objects_from_sim)
+                        .unwrap_or_default();
+                    host.replicate_tick(Tick::new(repl_tick), &shot_objects);
                     c1.poll();
                     c2.poll();
                     if c1.client_event_stats().damage >= shot + 1
@@ -5130,7 +5222,20 @@ mod tests {
                 }
             }
             let mut deaths = false;
+            // Plan 66 G1: the dead HP/alive flag arrives through the replicated delta, so
+            // wait for both the Death/Sound effects and the authoritative replica state.
+            let replica_dead = |client: &NetSession| {
+                client.replicated_object(npc_id).map_or(false, |state| {
+                    state.hp <= 0.0 && state.flags & replication::FLAG_ALIVE == 0
+                })
+            };
             for _ in 0..4000 {
+                repl_tick += 1;
+                let dead_objects = sim
+                    .as_ref()
+                    .map(replication::objects_from_sim)
+                    .unwrap_or_default();
+                host.replicate_tick(Tick::new(repl_tick), &dead_objects);
                 host.poll();
                 reset_peers(&mut host);
                 let _ = host.service_world(sim.as_mut());
@@ -5140,6 +5245,8 @@ mod tests {
                     && c2.client_event_stats().deaths == 1
                     && c1.client_event_stats().sounds >= 5
                     && c2.client_event_stats().sounds >= 5
+                    && replica_dead(&c1)
+                    && replica_dead(&c2)
                 {
                     deaths = true;
                     break;

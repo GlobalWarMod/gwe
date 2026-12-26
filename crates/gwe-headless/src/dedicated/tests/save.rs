@@ -771,3 +771,183 @@ fn dedicated_save_load_legacy_unknown_sections_and_corruption() {
     let _ = std::fs::remove_dir_all(&legacy_dir);
     let _ = manager.delete(&slot);
 }
+
+/// Plan 66 §8 C6: a refused mandatory `--save` must be distinguishable from "not requested"
+/// and "written", must keep the final summary and the previous working slot intact, must be
+/// idempotent in `finish`, and must make `run_cli` fail (the CLI maps that to a non-zero
+/// exit code).
+#[test]
+fn dedicated_refused_save_is_reported_and_leaves_previous_slot_intact() {
+    if !real_assets() {
+        return;
+    }
+    // Isolated temp root whose `gamedata` is linked to the real assets (read-only use); the
+    // `appdata/saves` directory can then be replaced by a regular file as in plan 66 §8.
+    let root = temp_root("savefail");
+    let gamedata = std::path::Path::new(REAL_ROOT).join("gamedata");
+    let link = root.join("gamedata");
+    let linked = {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&gamedata)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gamedata, &link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    };
+    if !linked || !link.exists() {
+        eprintln!("skipping refused-save test: cannot link gamedata into {}", root.display());
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let finish_root = |root: &std::path::Path| {
+        let _ = std::fs::remove_dir(root.join("gamedata"));
+        let _ = std::fs::remove_dir_all(root);
+    };
+
+    let base = DedicatedOptions {
+        root: root.to_string_lossy().to_string(),
+        sim: SimSettings {
+            agents: 2,
+            no_nav: true,
+            ..dedicated_options("factory").sim
+        },
+        demo_item: false,
+        ..dedicated_options("factory")
+    };
+
+    // 1) No --save requested: neither written nor failed.
+    let mut clean = DedicatedServer::start(&DedicatedOptions {
+        save: None,
+        ..base.clone()
+    })
+    .expect("start without --save");
+    let summary = clean.finish();
+    assert!(summary.save.is_none(), "no save written: {:?}", summary.save);
+    assert!(summary.save_failure.is_none(), "no save failure: {:?}", summary.save_failure);
+    assert_eq!(clean.finish(), summary, "finish is idempotent");
+
+    // 2) Successful save: recorded as written with no failure.
+    let good_slot = format!("gwe-test-good-{}", std::process::id());
+    let mut good = DedicatedServer::start(&DedicatedOptions {
+        save: Some(good_slot.clone()),
+        ..base.clone()
+    })
+    .expect("start good save");
+    good.tick_once();
+    let good_summary = good.finish();
+    let written = good_summary.save.clone().expect("good slot written");
+    assert_eq!(written.slot, good_slot);
+    assert!(good_summary.save_failure.is_none());
+    let good_file = root
+        .join("appdata")
+        .join("saves")
+        .join(format!("{good_slot}.gwesave"));
+    let good_bytes = std::fs::read(&good_file).expect("good slot file");
+    assert!(!good_bytes.is_empty());
+
+    // 3) A previous working slot stays intact when the next save is refused: block the
+    // target path with a directory so the atomic rename cannot replace it.
+    let bad_slot = format!("gwe-test-bad-{}", std::process::id());
+    let bad_file = root
+        .join("appdata")
+        .join("saves")
+        .join(format!("{bad_slot}.gwesave"));
+    std::fs::create_dir(&bad_file).unwrap();
+    let mut failing = DedicatedServer::start(&DedicatedOptions {
+        save: Some(bad_slot.clone()),
+        ..base.clone()
+    })
+    .expect("start failing save");
+    for _ in 0..3 {
+        failing.tick_once();
+    }
+    let failed_summary = failing.finish();
+    let failure = failed_summary
+        .save_failure
+        .clone()
+        .expect("refused save must be recorded with its reason");
+    assert_eq!(failure.slot, bad_slot);
+    assert!(!failure.error.is_empty(), "failure reason must be kept");
+    assert!(failed_summary.save.is_none(), "failed save must not claim success");
+    assert!(failed_summary.ticks >= 3, "ticks kept in the summary");
+    assert_eq!(
+        failing.finish(),
+        failed_summary,
+        "second finish returns the same failure summary"
+    );
+    assert!(
+        std::fs::read(&good_file).expect("previous slot file") == good_bytes,
+        "the previous working slot must stay untouched"
+    );
+    let line = format_summary(&failed_summary, failing.settings());
+    assert!(
+        line.contains("save failed") && line.contains(&bad_slot),
+        "summary line must show the refused save: {line}"
+    );
+    drop(failing);
+
+    // 4) §8 exact failure shape: `appdata/saves` itself is a regular file → every save is
+    // refused and `run_cli` returns an error (main maps it to a non-zero exit code).
+    let broken_root = temp_root("savefail-broken");
+    let broken_link = broken_root.join("gamedata");
+    let linked = {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&broken_link)
+                .arg(&gamedata)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gamedata, &broken_link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    };
+    if linked && broken_link.exists() {
+        let saves_path = broken_root.join("appdata").join("saves");
+        std::fs::write(&saves_path, b"regular file in place of saves dir").unwrap();
+        let broken_options = DedicatedOptions {
+            root: broken_root.to_string_lossy().to_string(),
+            frames: 1,
+            save: Some(format!("smoke-{}", std::process::id())),
+            ..base.clone()
+        };
+        // `run_cli` installs the signal handler, runs `--frames 1` and must return an error.
+        let error = run_cli(&broken_options)
+            .err()
+            .expect("refused mandatory --save must make run_cli fail");
+        assert!(error.contains("--save"), "{error}");
+        assert!(error.contains("failed"), "{error}");
+        assert_eq!(
+            std::fs::read(&saves_path).unwrap(),
+            b"regular file in place of saves dir",
+            "the blocking file must stay untouched"
+        );
+        let _ = std::fs::remove_dir(&broken_link);
+        let _ = std::fs::remove_dir_all(&broken_root);
+    } else {
+        eprintln!("skipping §8 blocked-saves check: cannot link gamedata");
+    }
+
+    let _ = std::fs::remove_dir_all(&bad_file);
+    finish_root(&root);
+}

@@ -57,4 +57,4 @@ pub use server::DedicatedServer;
 pub use signals::{
     install_signal_handler, request_stop, reset_stop_flag, run_cli, stop_flag,
 };
-pub use summary::{format_summary, DedicatedSummary};
+pub use summary::{format_summary, DedicatedSummary, SaveFailure};

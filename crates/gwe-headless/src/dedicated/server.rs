@@ -533,7 +533,9 @@ impl DedicatedServer {
 
     /// Clean shutdown: stops the session (sends `Disconnect` to joined clients, logs the
     /// final status and `net: listening stopped`), writes the `--save` snapshot and logs the
-    /// `dedicated: summary`. Idempotent.
+    /// `dedicated: summary`. Idempotent: a repeated call returns the same summary,
+    /// including a refused `--save` (`save_failure`, plan 66 §8 C6). The process exit code
+    /// is decided by the caller (`run_cli` returns an error for a refused mandatory save).
     pub fn finish(&mut self) -> DedicatedSummary {
         if let Some(summary) = &self.finished {
             return summary.clone();
@@ -547,6 +549,7 @@ impl DedicatedServer {
         // Save after the session is shut down (no tick runs in between).
         self.session.shutdown();
         let mut save_written: Option<SaveWriteInfo> = None;
+        let mut save_failure: Option<SaveFailure> = None;
         if let Some(slot) = self.save.as_deref() {
             match save::save_save(
                 &self.root,
@@ -580,10 +583,14 @@ impl DedicatedServer {
                 Err(error) => {
                     log::error!("dedicated: {error}");
                     println!("dedicated: error: {error}");
+                    save_failure = Some(SaveFailure {
+                        slot: slot.to_owned(),
+                        error,
+                    });
                 }
             }
         }
-        let summary = self.build_summary(clients_at_shutdown, save_written);
+        let summary = self.build_summary(clients_at_shutdown, save_written, save_failure);
         emit(&format_summary(&summary, &self.settings));
         self.finished = Some(summary.clone());
         summary
@@ -621,6 +628,7 @@ impl DedicatedServer {
         &self,
         clients_at_shutdown: usize,
         save: Option<SaveWriteInfo>,
+        save_failure: Option<SaveFailure>,
     ) -> DedicatedSummary {
         let transport = self.session.transport_stats();
         let (joins, leaves, rejects) = self.session.host_session_counts();
@@ -689,6 +697,7 @@ impl DedicatedServer {
             rtt_ms: transport.rtt_ms_estimate,
             elapsed_s: self.started.elapsed().as_secs_f64(),
             save,
+            save_failure,
         }
     }
 }

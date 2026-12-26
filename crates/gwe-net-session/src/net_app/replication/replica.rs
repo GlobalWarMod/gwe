@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use gwe_net::{
-    spawns_checksum, DeltaHeader, DeltaReplica, ObjectState, SnapshotDelta, SnapshotPart,
-    SpawnRecord, Tick, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
+    spawns_checksum, DeltaHeader, DeltaReplica, GameEvent, ObjectState, SnapshotDelta,
+    SnapshotPart, SpawnRecord, Tick, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
 };
 
-use super::config::{ASSEMBLY_TIMEOUT_MS, FLAG_ALIVE};
+use super::config::ASSEMBLY_TIMEOUT_MS;
 
 // ---------------------------------------------------------------------------------------------
 // Client replica
@@ -125,6 +125,108 @@ impl SnapshotAssembly {
     }
 }
 
+/// Number of recently applied `GameEvent`s remembered for one-shot effect dedupe
+/// (plan 66 G1). Bounded so a long session never grows the ledger without limit.
+const EVENT_LEDGER_CAPACITY: usize = 512;
+
+/// Outcome of [`ClientReplication::note_event`] for one authoritative `GameEvent`
+/// (plan 66 G1): effects (sound, reaction, HUD indication, Lua named events) are applied
+/// once; stale packets of an older event-stream tick are dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventDisposition {
+    /// The event is new: apply its one-shot effects.
+    Apply,
+    /// The same event (same packet tick, position and payload) was already applied.
+    Duplicate,
+    /// The packet is older than the event-stream tick already applied (stale epoch/tick).
+    Stale,
+}
+
+/// Identity of one event inside a `GameEvents` packet. Protocol v5 carries no per-event
+/// sequence, so identity is the packet tick, the event position in the packet, its kind,
+/// target and a payload fingerprint: redelivery of the same packet maps to the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AppliedEventKey {
+    tick: u64,
+    index: u16,
+    kind: u8,
+    target: u32,
+    detail: u64,
+}
+
+impl AppliedEventKey {
+    fn new(packet_tick: Tick, index: u16, event: &GameEvent) -> Self {
+        let (kind, target, detail) = match event {
+            GameEvent::Damage {
+                target,
+                amount,
+                source,
+            } => (
+                1u8,
+                *target,
+                fnv_u64(u64::from(source.raw()), &amount.to_bits().to_le_bytes()),
+            ),
+            GameEvent::Death {
+                target,
+                killer,
+                killer_object,
+            } => (
+                2u8,
+                *target,
+                (u64::from(killer.raw()) << 32) | u64::from(*killer_object),
+            ),
+            GameEvent::ItemPicked { item, peer, section } => (
+                3u8,
+                *item,
+                fnv_u64(u64::from(peer.raw()), section.as_bytes()),
+            ),
+            GameEvent::Sound {
+                source,
+                kind,
+                position,
+                radius,
+            } => {
+                let mut detail = fnv_u64(u64::from(*kind), &radius.to_bits().to_le_bytes());
+                for component in position {
+                    detail = fnv_u64(detail, &component.to_bits().to_le_bytes());
+                }
+                (4u8, *source, detail)
+            }
+            GameEvent::AnimEvent {
+                object,
+                clip,
+                phase,
+            } => (
+                5u8,
+                *object,
+                (u64::from(*clip) << 32) | u64::from(phase.to_bits()),
+            ),
+        };
+        Self {
+            tick: packet_tick.raw(),
+            index,
+            kind,
+            target,
+            detail,
+        }
+    }
+}
+
+/// FNV-1a 64-bit mixing used for event payload fingerprints (`seed == 0` starts from the
+/// FNV offset basis).
+fn fnv_u64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = if seed == 0 {
+        0xcbf2_9ce4_8422_2325
+    } else {
+        seed
+    };
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Client-side replicated world view: [`DeltaReplica`] + object kinds + ack/resync bookkeeping.
 #[derive(Clone, Debug, Default)]
 pub struct ClientReplication {
@@ -133,6 +235,11 @@ pub struct ClientReplication {
     stats: ClientReplicationStats,
     requested: bool,
     assembly: Option<SnapshotAssembly>,
+    /// Plan 66 G1: identity ledger of applied gameplay events (effects once).
+    applied_events: VecDeque<AppliedEventKey>,
+    applied_event_set: HashSet<AppliedEventKey>,
+    /// Plan 66 G1: newest `GameEvents` packet tick applied (stale ones are dropped).
+    last_event_tick: Option<Tick>,
 }
 
 impl ClientReplication {
@@ -197,31 +304,84 @@ impl ClientReplication {
     pub fn kind(&self, object_id: u32) -> Option<u16> {
         self.kinds.get(&object_id).copied()
     }
-    /// Replicated object ids ascending.
-
-    /// Wave 22C: applies an authoritative `Damage` event to the replicated object's HP.
-    /// Returns the new HP, or `None` when the object is not replicated.
-    pub fn apply_event_damage(&mut self, object_id: u32, amount: f32) -> Option<f32> {
-        self.replica.apply_damage(object_id, amount)
+    /// Tick of the newest `GameEvents` packet applied (`None` before the first one).
+    pub fn event_stream_tick(&self) -> Option<Tick> {
+        self.last_event_tick
     }
 
-    /// Wave 22C: applies an authoritative `Death` event (HP 0, alive flag cleared).
-    pub fn apply_event_death(&mut self, object_id: u32) -> bool {
-        self.replica.mark_dead(object_id, FLAG_ALIVE)
+    /// `true` when a `GameEvents` packet stamped `packet_tick` is older than the event
+    /// stream already applied (stale epoch/tick, plan 66 G1).
+    pub fn is_stale_event_tick(&self, packet_tick: Tick) -> bool {
+        self.last_event_tick
+            .map_or(false, |last| packet_tick < last)
     }
 
-    /// Wave 22C: applies an authoritative `ItemPicked` event (item removed immediately; the
-    /// next snapshot delta would despawn it anyway).
-    pub fn apply_event_pickup(&mut self, object_id: u32) -> bool {
-        let removed = self.replica.remove_object(object_id);
-        if removed {
-            self.kinds.remove(&object_id);
-            self.stats.despawns_applied += 1;
+    /// Registers one event of a `GameEvents` packet and tells the caller whether its
+    /// one-shot effects must be applied (plan 66 G1).
+    ///
+    /// Protocol v5 carries no per-event sequence, so identity is the packet tick, the event
+    /// position inside the packet, its kind/target and a payload fingerprint: redelivery of
+    /// the same packet maps to the same key ([`EventDisposition::Duplicate`]). A packet tick
+    /// older than the newest applied event tick is [`EventDisposition::Stale`].
+    pub fn note_event(
+        &mut self,
+        packet_tick: Tick,
+        index: u16,
+        event: &GameEvent,
+    ) -> EventDisposition {
+        if self.is_stale_event_tick(packet_tick) {
+            return EventDisposition::Stale;
         }
-        removed
+        self.last_event_tick = Some(packet_tick);
+        let key = AppliedEventKey::new(packet_tick, index, event);
+        if self.applied_event_set.contains(&key) {
+            return EventDisposition::Duplicate;
+        }
+        self.applied_event_set.insert(key);
+        self.applied_events.push_back(key);
+        while self.applied_events.len() > EVENT_LEDGER_CAPACITY {
+            if let Some(oldest) = self.applied_events.pop_front() {
+                self.applied_event_set.remove(&oldest);
+            }
+        }
+        EventDisposition::Apply
     }
+
+    /// Replicated object ids ascending.
     pub fn object_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.replica.object_ids()
+    }
+
+    /// Wave 66A (plan 62 Q4 / plan 66 G1): applies an authoritative `Damage` event to the
+    /// replicated object for **effects only**. Replicated HP is owned by the snapshot stream
+    /// ([`ClientReplication::apply`]); the event never subtracts HP again, so a delayed
+    /// event after a snapshot delta cannot double-apply the damage (100 -> 80 -> 60).
+    ///
+    /// Returns the authoritative replica HP (`None` when the object is not replicated or
+    /// `amount` is not a finite non-negative number). Client-side prediction of NPC damage
+    /// does not exist in this wave; any future prediction must be stored separately from
+    /// the replica and cleared when a snapshot (authoritative state) arrives.
+    pub fn apply_event_damage(&mut self, object_id: u32, amount: f32) -> Option<f32> {
+        if !amount.is_finite() || amount < 0.0 {
+            return None;
+        }
+        self.replica.object(object_id).map(|state| state.hp)
+    }
+
+    /// Wave 66A (plan 66 G1): applies an authoritative `Death` event for **effects only**.
+    /// HP, the alive flag and existence are owned by the snapshot stream: the event never
+    /// rewrites them, so it cannot resurrect a newer dead state or be undone by a stale
+    /// snapshot. Returns `true` when the target is a replicated object.
+    pub fn apply_event_death(&mut self, object_id: u32) -> bool {
+        self.replica.object(object_id).is_some()
+    }
+
+    /// Wave 66A (plan 66 G1): applies an authoritative `ItemPicked` event for **effects
+    /// only**. The item disappears from the replica when the authoritative despawn arrives
+    /// in a snapshot delta; the event never removes the object itself. Returns `true` when
+    /// the item is currently replicated.
+    pub fn apply_event_pickup(&mut self, object_id: u32) -> bool {
+        self.replica.object(object_id).is_some()
     }
 
     /// Replicated `(object_id, kind, state)` in ascending id order.

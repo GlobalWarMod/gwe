@@ -69,5 +69,7 @@ pub use config::{
 pub use policy::{
     ClientTrafficStats, Outgoing, SendFeedback, SendOutcome, SendPriority,
 };
-pub use replica::{ClientApplyOutcome, ClientReplication, ClientReplicationStats};
+pub use replica::{
+    ClientApplyOutcome, ClientReplication, ClientReplicationStats, EventDisposition,
+};
 pub use state::{HostReplication, HostReplicationStats};

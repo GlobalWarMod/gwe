@@ -1198,13 +1198,13 @@ fn sanitize(value: f32) -> f32 {
 pub struct ClientEventStats {
     /// `GameEvents` packets received.
     pub packets: u64,
-    /// Events applied to the client replica.
+    /// Events whose effects were applied (first delivery only, plan 66 G1).
     pub events: u64,
-    /// Damage events applied.
+    /// Damage events applied (effects only; HP comes from the snapshot replica).
     pub damage: u64,
-    /// Death events applied.
+    /// Death events applied (effects only; HP/flags come from the replica).
     pub deaths: u64,
-    /// Item-picked events applied.
+    /// Item-picked events applied (effects only; despawn comes from the replica).
     pub picked: u64,
     /// Sound events applied.
     pub sounds: u64,
@@ -1212,6 +1212,11 @@ pub struct ClientEventStats {
     pub anims: u64,
     /// Events targeting an unknown replicated object (dropped).
     pub unknown_target: u64,
+    /// Duplicate event deliveries suppressed by the client event ledger (plan 66 G1).
+    pub duplicates: u64,
+    /// `GameEvents` packets dropped as older than the applied event-stream tick
+    /// (stale epoch/tick, plan 66 G1).
+    pub stale_packets: u64,
     /// `IntentReject` messages received.
     pub rejects: u64,
     /// Server-side last rejection reason (client log/diagnostics).

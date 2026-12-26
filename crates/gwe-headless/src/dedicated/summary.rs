@@ -1,5 +1,16 @@
 use super::config::ServerSettings;
 
+/// Refused mandatory `--save` at shutdown (plan 66 §8 C6): the slot was requested but
+/// `save::save_save` returned an error. The previous slot file is left untouched and the
+/// process must exit non-zero; the final summary line is still logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFailure {
+    /// Requested slot name (`<slot>.gwesave`).
+    pub slot: String,
+    /// Error reported by the save writer.
+    pub error: String,
+}
+
 /// Final counters of a dedicated run (`finish` / CLI summary).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DedicatedSummary {
@@ -91,6 +102,10 @@ pub struct DedicatedSummary {
     pub elapsed_s: f64,
     /// Wave 44E: server save written at shutdown (`--save <slot>`).
     pub save: Option<super::save::SaveWriteInfo>,
+    /// Plan 66 §8 C6: mandatory `--save` refused at shutdown (with reason). Three distinct
+    /// states: `save == None && save_failure == None` = save not requested; `save == Some`
+    /// = written; `save_failure == Some` = requested but refused.
+    pub save_failure: Option<SaveFailure>,
 }
 
 pub(super) fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -106,8 +121,8 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
     let elapsed = summary.elapsed_s.max(1e-3);
     let tx_kb_s = summary.bytes_tx as f64 / 1024.0 / elapsed;
     let rx_kb_s = summary.bytes_rx as f64 / 1024.0 / elapsed;
-    let save_part = match &summary.save {
-        Some(info) => format!(
+    let save_part = match (&summary.save, &summary.save_failure) {
+        (Some(info), _) => format!(
             " | save slot='{}' bytes={} sections={} tick={} players={} items={} encode={:.2} ms write={:.2} ms",
             info.slot,
             info.bytes,
@@ -118,7 +133,11 @@ pub fn format_summary(summary: &DedicatedSummary, settings: &ServerSettings) -> 
             info.encode_ms,
             info.write_ms
         ),
-        None => String::new(),
+        (None, Some(failure)) => format!(
+            " | save failed slot='{}': {}",
+            failure.slot, failure.error
+        ),
+        (None, None) => String::new(),
     };
     format!(
         "dedicated: summary ticks={} sim_tick={} agents={} elapsed={:.2}s | peers joins={} leaves={} rejects={} clients_at_stop={} (max {}) | intents recv={} accepted={} rejected={} [fire={} reload={} interact={} use={} pickup={}] dmg={:.1} kills={} | events tx={} in {} packet(s) | replication snapshots={} full={} spawns={} despawns={} dropped={} coalesced={} rate_skipped={} eps_skipped={} | players ticks={} avg={:.1} us/tick | lua rpc={} events={} | reconnect grace={}s resumed={} expired={} | lan_beacon {} port={} beacon_tx={} B({}) | tick avg={:.3} ms p95={:.3} ms max={:.3} ms | poll avg={:.1} us p95={:.1} us | udp tx={} pkt / {} B ({:.1} KB/s) rx={} pkt / {} B ({:.1} KB/s) retransmits={} drops={} rtt={:.1} ms | name='{}' level='{}' port={}{}",
