@@ -31,6 +31,20 @@
 //! overwrites, loads or deletes a file of the other kind: the error names the
 //! foreign kind instead of reporting a fingerprint mismatch.
 //!
+//! # Existing-file verification (plan 70 S1)
+//!
+//! Before a kind-scoped manager replaces or removes an existing file, the
+//! file is read and classified ([`probe_file`]). An existing file whose kind
+//! cannot be established — the read failed because the file is busy or
+//! unreadable ([`FileUncertainty::Busy`]), the container is corrupt
+//! ([`FileUncertainty::Corrupt`]), the sections identify no kind
+//! ([`FileUncertainty::AmbiguousFormat`]) or the path is not a regular file
+//! ([`FileUncertainty::NotAFile`]) — is never replaced or removed
+//! ([`SlotError::UnknownKind`]). Only `ErrorKind::NotFound` means "absent".
+//! The verification runs before the temporary file is created and again
+//! right before the rename that publishes it, so a retry after an error and a
+//! file changed between the first check and the publish are both re-checked.
+//!
 //! # Atomic write
 //!
 //! [`SlotManager::save`] encodes the [`SaveFile`] first (an encode error
@@ -39,6 +53,15 @@
 //! target. On Windows the rename replaces an existing file; on any failure
 //! the temporary file is removed and a previously existing slot stays
 //! intact.
+//!
+//! # Deletion source (plan 70 S2)
+//!
+//! [`SlotManager::delete`] removes only the file of the manager's own
+//! namespace. An inherited save in the legacy shared directory is reported
+//! as [`SlotError::LegacyOnly`] instead of being removed implicitly, so a
+//! repeated delete never silently falls back to the old shared file; use
+//! [`SlotManager::delete_source`] with [`SlotSource::Legacy`] to remove it
+//! explicitly.
 //!
 //! # Listing
 //!
@@ -109,11 +132,97 @@ pub fn classify_save(file: &SaveFile) -> Option<SlotKind> {
     }
 }
 
-/// Kind of an existing slot file, when it parses and its sections identify one.
-fn kind_of_file(path: &Path) -> Option<SlotKind> {
-    let bytes = fs::read(path).ok()?;
-    let file = SaveFile::parse(&bytes).ok()?;
-    classify_save(&file)
+/// Where a slot file lives (plan 70 S2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotSource {
+    /// The manager's own namespace directory ([`SlotManager::dir`]).
+    Own,
+    /// The legacy shared `<root>/appdata/saves` directory read as a fallback
+    /// by the client namespace.
+    Legacy,
+}
+
+/// Why an existing slot path cannot be attributed to one save kind
+/// (plan 70 S1). Any of these blocks replacing or deleting the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileUncertainty {
+    /// The path exists but could not be inspected or read: the file is busy
+    /// (opened without shared read, a sharing violation) or access was
+    /// denied.
+    Busy {
+        /// Error kind reported by the filesystem.
+        kind: std::io::ErrorKind,
+        /// OS error message.
+        message: String,
+    },
+    /// The file was read but is not a valid `GWESAVE` container (corrupt,
+    /// truncated or not a save at all).
+    Corrupt {
+        /// Parse error text.
+        message: String,
+    },
+    /// The container parsed but its sections identify no known save kind.
+    AmbiguousFormat,
+    /// The path exists but is not a regular file (for example a directory).
+    NotAFile,
+}
+
+/// Explicit outcome of inspecting one existing slot path (plan 70 S1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileProbe {
+    /// No file at the path: the filesystem reported `ErrorKind::NotFound`.
+    Absent,
+    /// The file was read and its sections identify this kind.
+    Kind(SlotKind),
+    /// The path exists but its kind cannot be established.
+    Uncertain(FileUncertainty),
+}
+
+impl FileProbe {
+    /// Classified kind, `None` when absent or uncertain.
+    fn kind(&self) -> Option<SlotKind> {
+        match self {
+            FileProbe::Kind(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+}
+
+/// Inspects `path` and keeps absence, a classified file and every failure
+/// apart (plan 70 S1): only `ErrorKind::NotFound` means "absent", an existing
+/// file is never collapsed into `None`.
+fn probe_file(path: &Path) -> FileProbe {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return FileProbe::Uncertain(FileUncertainty::NotAFile),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileProbe::Absent,
+        Err(error) => {
+            return FileProbe::Uncertain(FileUncertainty::Busy {
+                kind: error.kind(),
+                message: error.to_string(),
+            })
+        }
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        // The file disappeared between the metadata lookup and the read.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return FileProbe::Absent,
+        Err(error) => {
+            return FileProbe::Uncertain(FileUncertainty::Busy {
+                kind: error.kind(),
+                message: error.to_string(),
+            })
+        }
+    };
+    match SaveFile::parse(&bytes) {
+        Ok(file) => match classify_save(&file) {
+            Some(kind) => FileProbe::Kind(kind),
+            None => FileProbe::Uncertain(FileUncertainty::AmbiguousFormat),
+        },
+        Err(error) => FileProbe::Uncertain(FileUncertainty::Corrupt {
+            message: error.to_string(),
+        }),
+    }
 }
 
 fn foreign_kind(slot: &str, path: &Path, found: SlotKind, expected: SlotKind) -> SlotError {
@@ -125,12 +234,30 @@ fn foreign_kind(slot: &str, path: &Path, found: SlotKind, expected: SlotKind) ->
     }
 }
 
-/// Refuses a target file of the other kind before it is replaced or removed.
-fn check_file_kind(slot: &str, path: &Path, expected: SlotKind) -> Result<(), SlotError> {
-    match kind_of_file(path) {
-        Some(found) if found != expected => Err(foreign_kind(slot, path, found, expected)),
-        _ => Ok(()),
+/// Refuses a probed file that is not provably of `expected` kind: another
+/// kind is incompatible, anything else uncertain (plan 70 S1).
+fn check_probe(
+    slot: &str,
+    path: &Path,
+    probe: FileProbe,
+    expected: SlotKind,
+) -> Result<(), SlotError> {
+    match probe {
+        FileProbe::Absent => Ok(()),
+        FileProbe::Kind(found) if found == expected => Ok(()),
+        FileProbe::Kind(found) => Err(foreign_kind(slot, path, found, expected)),
+        FileProbe::Uncertain(reason) => Err(SlotError::UnknownKind {
+            slot: slot.to_owned(),
+            path: path.display().to_string(),
+            reason,
+        }),
     }
+}
+
+/// Refuses a target file that a kind-scoped manager may not replace or
+/// remove (plan 70 S1).
+fn check_file_kind(slot: &str, path: &Path, expected: SlotKind) -> Result<(), SlotError> {
+    check_probe(slot, path, probe_file(path), expected)
 }
 
 /// Refuses already-read bytes of the other kind before they are used.
@@ -192,6 +319,27 @@ pub enum SlotError {
         /// OS error message.
         message: String,
     },
+    /// The file at the slot path exists, but its save kind cannot be
+    /// established (plan 70 S1): the file is busy or unreadable, its
+    /// container is corrupt, the sections identify no kind, or the path is
+    /// not a regular file. Replacing or deleting it is refused.
+    UnknownKind {
+        /// Slot name.
+        slot: String,
+        /// Existing path that could not be classified.
+        path: String,
+        /// Why the kind could not be established.
+        reason: FileUncertainty,
+    },
+    /// The slot exists only as an inherited save in the legacy shared
+    /// directory; [`SlotManager::delete`] does not remove it without an
+    /// explicit source choice ([`SlotManager::delete_source`], plan 70 S2).
+    LegacyOnly {
+        /// Slot name.
+        slot: String,
+        /// Path of the inherited file.
+        path: String,
+    },
 }
 
 impl std::fmt::Display for SlotError {
@@ -218,6 +366,32 @@ impl std::fmt::Display for SlotError {
                 kind,
                 message,
             } => write!(f, "i/o error ({kind:?}) at {path}: {message}"),
+            SlotError::UnknownKind {
+                slot,
+                path,
+                reason,
+            } => match reason {
+                FileUncertainty::Busy { kind, message } => write!(
+                    f,
+                    "slot '{slot}' at {path} is busy or unreadable ({kind:?}: {message}); its save kind cannot be verified, refusing to replace or delete it"
+                ),
+                FileUncertainty::Corrupt { message } => write!(
+                    f,
+                    "slot '{slot}' at {path} is corrupt ({message}); its save kind cannot be verified, refusing to replace or delete it"
+                ),
+                FileUncertainty::AmbiguousFormat => write!(
+                    f,
+                    "slot '{slot}' at {path} has an ambiguous format that identifies no save kind; refusing to replace or delete it"
+                ),
+                FileUncertainty::NotAFile => write!(
+                    f,
+                    "slot '{slot}' at {path} is not a regular file; refusing to replace or delete it"
+                ),
+            },
+            SlotError::LegacyOnly { slot, path } => write!(
+                f,
+                "slot '{slot}' exists only as an inherited save at {path}; removing it requires an explicit source choice"
+            ),
         }
     }
 }
@@ -436,20 +610,26 @@ impl SlotManager {
     /// file counts only when it is not of the other kind).
     pub fn exists(&self, slot: &str) -> Result<bool, SlotError> {
         let path = self.path_for(slot)?;
-        if path.is_file() {
-            return Ok(match self.kind {
-                Some(kind) => match kind_of_file(&path) {
-                    Some(found) => found == kind,
-                    None => true,
-                },
-                None => true,
+        let own = probe_file(&path);
+        if own != FileProbe::Absent {
+            return Ok(match (self.kind, &own) {
+                // A non-file entry is not a slot (it is still refused on
+                // write / delete, plan 70 S1).
+                (_, FileProbe::Uncertain(FileUncertainty::NotAFile)) => false,
+                (Some(kind), FileProbe::Kind(found)) => *found == kind,
+                // An existing file that cannot be classified is not hidden:
+                // it occupies the slot name.
+                (Some(_), _) => true,
+                (None, _) => true,
             });
         }
         if let Some(legacy) = self.legacy_path_for(slot)? {
-            if legacy.is_file() {
-                return Ok(match self.kind {
-                    Some(kind) => kind_of_file(&legacy) == Some(kind),
-                    None => true,
+            let probe = probe_file(&legacy);
+            if probe != FileProbe::Absent {
+                return Ok(match (self.kind, &probe) {
+                    (_, FileProbe::Uncertain(FileUncertainty::NotAFile)) => false,
+                    (Some(kind), probe) => probe.kind() == Some(kind),
+                    (None, _) => true,
                 });
             }
         }
@@ -495,6 +675,12 @@ impl SlotManager {
     ///
     /// Production code passes a no-op hook; tests and the IO worker use it to
     /// simulate a failing disk without touching the format.
+    ///
+    /// A kind-scoped manager verifies the owner of an existing target file
+    /// before the temporary file is created and again right before the
+    /// rename (plan 70 S1), so a retry after an error and a file changed
+    /// between the check and the publish are both re-verified; an
+    /// unverifiable target is never replaced.
     pub fn write_encoded_with_hook(
         &self,
         encoded: &EncodedSlot,
@@ -502,16 +688,20 @@ impl SlotManager {
     ) -> Result<SlotInfo, SlotError> {
         validate_slot_name(&encoded.slot)?;
         let path = self.path_for(&encoded.slot)?;
-        // Plan 67 Q1: a kind-scoped namespace never overwrites a file of the
-        // other kind left in its directory (e.g. a legacy application save in
-        // the shared root next to a server save of the same name).
+        // Plan 67 Q1 + plan 70 S1: a kind-scoped namespace never overwrites a
+        // file of the other kind (e.g. a legacy application save in the shared
+        // root next to a server save of the same name) nor an existing file
+        // whose kind cannot be established (busy, corrupt, ambiguous, not a
+        // file). Absence is only `FileProbe::Absent`.
         if let Some(expected) = self.kind {
-            if path.is_file() {
-                check_file_kind(&encoded.slot, &path, expected)?;
-            }
+            check_file_kind(&encoded.slot, &path, expected)?;
         }
         self.ensure_dir()?;
-        self.write_atomic(&path, &encoded.bytes, before_rename)?;
+        let mut verify_before_publish = || match self.kind {
+            Some(expected) => check_file_kind(&encoded.slot, &path, expected),
+            None => Ok(()),
+        };
+        self.write_atomic(&path, &encoded.bytes, before_rename, &mut verify_before_publish)?;
         Ok(SlotInfo {
             slot: encoded.slot.clone(),
             path,
@@ -571,30 +761,67 @@ impl SlotManager {
         Ok(bytes)
     }
 
-    /// Deletes the slot `slot` of this namespace (own directory first, then
-    /// an old save of the same kind in the legacy shared directory). A file
-    /// of the other kind is never removed.
+    /// Deletes `slot` from this manager's own namespace directory.
+    ///
+    /// A file of the other kind, and any file whose kind cannot be verified
+    /// (busy, corrupt, ambiguous, not a regular file), is never removed
+    /// (plan 70 S1). An inherited save in the legacy shared directory is not
+    /// removed implicitly either (plan 70 S2): a repeated delete after the
+    /// own file is gone reports [`SlotError::LegacyOnly`], and removing it
+    /// requires [`SlotManager::delete_source`] with [`SlotSource::Legacy`].
     pub fn delete(&self, slot: &str) -> Result<(), SlotError> {
         let path = self.path_for(slot)?;
-        if path.exists() {
+        let own = probe_file(&path);
+        if own != FileProbe::Absent {
             if let Some(expected) = self.kind {
-                if path.is_file() {
-                    check_file_kind(slot, &path, expected)?;
-                }
+                check_probe(slot, &path, own, expected)?;
             }
             return fs::remove_file(&path).map_err(|error| io_error(&path, error));
         }
         if let Some(legacy) = self.legacy_path_for(slot)? {
-            if legacy.is_file() {
+            let probe = probe_file(&legacy);
+            if probe != FileProbe::Absent {
                 if let Some(expected) = self.kind {
-                    check_file_kind(slot, &legacy, expected)?;
+                    check_probe(slot, &legacy, probe, expected)?;
                 }
-                return fs::remove_file(&legacy).map_err(|error| io_error(&legacy, error));
+                return Err(SlotError::LegacyOnly {
+                    slot: slot.to_owned(),
+                    path: legacy.display().to_string(),
+                });
             }
         }
         Err(SlotError::NotFound {
             slot: slot.to_owned(),
         })
+    }
+
+    /// Deletes `slot` from the explicitly chosen source directory
+    /// (plan 70 S2). [`SlotSource::Legacy`] requires a legacy directory
+    /// (client namespace). The existing file is verified as in
+    /// [`SlotManager::delete`]: a foreign or unverifiable file is refused and
+    /// stays intact (plan 70 S1).
+    pub fn delete_source(&self, slot: &str, source: SlotSource) -> Result<(), SlotError> {
+        let path = match source {
+            SlotSource::Own => self.path_for(slot)?,
+            SlotSource::Legacy => match self.legacy_path_for(slot)? {
+                Some(path) => path,
+                None => {
+                    return Err(SlotError::NotFound {
+                        slot: slot.to_owned(),
+                    })
+                }
+            },
+        };
+        let probe = probe_file(&path);
+        if probe == FileProbe::Absent {
+            return Err(SlotError::NotFound {
+                slot: slot.to_owned(),
+            });
+        }
+        if let Some(expected) = self.kind {
+            check_probe(slot, &path, probe, expected)?;
+        }
+        fs::remove_file(&path).map_err(|error| io_error(&path, error))
     }
 
     /// Lists every `*.gwesave` file of the namespace, sorted by slot name.
@@ -652,8 +879,9 @@ impl SlotManager {
                     continue;
                 }
                 // Only old saves of this kind are visible; a foreign save in
-                // the shared directory belongs to the other namespace.
-                if kind_of_file(&path) != Some(expected) {
+                // the shared directory belongs to the other namespace, and a
+                // file whose kind cannot be verified is hidden (S1).
+                if probe_file(&path).kind() != Some(expected) {
                     continue;
                 }
                 let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
@@ -690,7 +918,7 @@ impl SlotManager {
                     continue;
                 }
                 if let Some(expected) = self.kind {
-                    if kind_of_file(&path) != Some(expected) {
+                    if probe_file(&path).kind() != Some(expected) {
                         continue;
                     }
                 }
@@ -762,23 +990,31 @@ impl SlotManager {
         path: &Path,
         bytes: &[u8],
         before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
+        verify_target: &mut dyn FnMut() -> Result<(), SlotError>,
     ) -> Result<(), SlotError> {
         let temp = self.temp_path(path);
-        let write_result = (|| -> std::io::Result<()> {
+        let write_result = (|| -> Result<(), SlotError> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&temp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+                .open(&temp)
+                .map_err(|error| io_error(path, error))?;
+            file.write_all(bytes)
+                .map_err(|error| io_error(path, error))?;
+            file.sync_all().map_err(|error| io_error(path, error))?;
             drop(file);
-            before_rename()?;
-            fs::rename(&temp, path)?;
+            before_rename().map_err(|error| io_error(path, error))?;
+            // Plan 70 S1: re-verify the target after the temporary file is
+            // written and the hook ran, right before the rename publishes it.
+            // A file changed by another writer in between is not replaced, and
+            // a retry after an error always verifies the owner again.
+            verify_target()?;
+            fs::rename(&temp, path).map_err(|error| io_error(path, error))?;
             Ok(())
         })();
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temp);
-            return Err(io_error(path, error));
+            return Err(error);
         }
         // Best effort: flush the directory entry on Unix.
         #[cfg(unix)]
@@ -1430,5 +1666,436 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
         assert_eq!(fs::read(&server_path).unwrap(), foreign);
+    }
+
+    fn part_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| {
+                        entry.path().extension().and_then(|e| e.to_str()) == Some("part")
+                    })
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn uncertain_existing_file_is_never_replaced_or_deleted() {
+        // Plan 70 S1 matrix: a free foreign file, a corrupt container, an
+        // ambiguous container and a non-file entry all block `save` and
+        // `delete`, and the existing bytes stay intact.
+        let temp = TempDir::new("s1-matrix");
+        let root = &temp.0;
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        let server = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        let path = client.path_for("free").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // 1. Free file of the other kind: incompatible, refused.
+        let foreign = server_file("free", 1, b"server-free").encode().unwrap();
+        fs::write(&path, &foreign).unwrap();
+        let error = client
+            .save("free", &app_file("free", 2, b"client-free"))
+            .unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+        assert!(matches!(
+            client.delete("free"),
+            Err(SlotError::ForeignKind { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+
+        // 2. Corrupt container: the error names corruption, bytes stay.
+        let trash = b"not a save container at all".to_vec();
+        fs::write(&path, &trash).unwrap();
+        let error = client
+            .save("free", &app_file("free", 3, b"client-free"))
+            .unwrap_err();
+        match &error {
+            SlotError::UnknownKind {
+                reason: FileUncertainty::Corrupt { message },
+                ..
+            } => assert!(message.contains("magic"), "{message}"),
+            other => panic!("expected a corrupt uncertainty, got {other:?}"),
+        }
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        let error = client.delete("free").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Corrupt { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), trash);
+
+        // 3. Valid container whose sections identify no kind: ambiguous.
+        let ambiguous = SaveFile::new(metadata("free", 4)).encode().unwrap();
+        fs::write(&path, &ambiguous).unwrap();
+        let error = client
+            .save("free", &app_file("free", 5, b"client-free"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::AmbiguousFormat,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), ambiguous);
+        assert!(matches!(
+            client.delete("free"),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::AmbiguousFormat,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), ambiguous);
+
+        // 4. Not a regular file: a directory at the slot path.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = client
+            .save("free", &app_file("free", 6, b"client-free"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::NotAFile,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(path.is_dir(), "the directory is left alone");
+        assert!(matches!(
+            client.delete("free"),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::NotAFile,
+                ..
+            })
+        ));
+        assert!(path.is_dir());
+
+        // 5. After the obstruction is gone the slot is free again: a save of
+        //    this kind succeeds and a foreign file is still refused.
+        fs::remove_dir(&path).unwrap();
+        client
+            .save("free", &app_file("free", 7, b"client-free"))
+            .unwrap();
+        assert_eq!(client.load("free").unwrap().metadata.tick, 7);
+        // A same-kind save replaces a same-kind file through the rename.
+        client
+            .save("free", &app_file("free", 8, b"client-free"))
+            .unwrap();
+        assert_eq!(client.load("free").unwrap().metadata.tick, 8);
+        client.delete("free").unwrap();
+        assert!(matches!(
+            client.delete("free"),
+            Err(SlotError::NotFound { .. })
+        ));
+
+        // 6. The same matrix on the shared (server namespace) directory.
+        let server_path = server.path_for("quick").unwrap();
+        fs::create_dir_all(server_path.parent().unwrap()).unwrap();
+        fs::write(&server_path, b"garbage").unwrap();
+        let error = server
+            .save("quick", &server_file("quick", 9, b"server-quick"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Corrupt { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&server_path).unwrap(), b"garbage");
+        assert!(matches!(
+            server.delete("quick"),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::Corrupt { .. },
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&server_path).unwrap(), b"garbage");
+        // A corrupt file is refused for both operations; removing it out of
+        // band frees the path again.
+        fs::remove_file(&server_path).unwrap();
+        server
+            .save("quick", &server_file("quick", 10, b"server-quick"))
+            .unwrap();
+        assert_eq!(server.load("quick").unwrap().metadata.tick, 10);
+        assert!(part_files(client.dir()).is_empty());
+        assert!(part_files(server.dir()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn busy_file_blocks_save_and_delete_until_the_holder_closes_it() {
+        // Plan 70 S1 review matrix: the foreign file is held open without
+        // shared read, so re-reading the existing bytes fails with a sharing
+        // violation. Both save and delete are refused while the kind cannot
+        // be verified, and the file is intact once the holder lets go.
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = TempDir::new("s1-busy");
+        let root = &temp.0;
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        let path = client.path_for("held").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let foreign = server_file("held", 1, b"server-held").encode().unwrap();
+        fs::write(&path, &foreign).unwrap();
+
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(
+            fs::read(&path).is_err(),
+            "the test needs a failing read of the held file"
+        );
+
+        let error = client
+            .save("held", &app_file("held", 2, b"client-held"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Busy { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("busy"), "{error}");
+        let error = client.delete("held").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Busy { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(part_files(client.dir()).is_empty(), "no temp file left");
+
+        // The holder closes: the file is intact and now refused as foreign.
+        drop(holder);
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+        assert!(matches!(
+            client.save("held", &app_file("held", 3, b"client-held")),
+            Err(SlotError::ForeignKind { .. })
+        ));
+        assert!(matches!(
+            client.delete("held"),
+            Err(SlotError::ForeignKind { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+
+        // A same-kind file is likewise protected while it is held and can be
+        // replaced after the lock is released.
+        let own = app_file("held", 4, b"client-held").encode().unwrap();
+        fs::write(&path, &own).unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            client.save("held", &app_file("held", 5, b"client-held")),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::Busy { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.delete("held"),
+            Err(SlotError::UnknownKind {
+                reason: FileUncertainty::Busy { .. },
+                ..
+            })
+        ));
+        drop(holder);
+        assert_eq!(fs::read(&path).unwrap(), own);
+        client
+            .save("held", &app_file("held", 6, b"client-held"))
+            .unwrap();
+        assert_eq!(client.load("held").unwrap().metadata.tick, 6);
+    }
+
+    #[test]
+    fn owner_check_runs_again_on_retry_and_right_before_publish() {
+        // Plan 70 S1: the owner check covers a retry after an error and a
+        // file changed between the first check and the rename.
+        let temp = TempDir::new("s1-reverify");
+        let root = &temp.0;
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        client
+            .save("slot", &app_file("slot", 1, b"first"))
+            .unwrap();
+        let path = client.path_for("slot").unwrap();
+        let first = fs::read(&path).unwrap();
+
+        // A failure after the temporary file was written leaves the slot.
+        let enc = client
+            .encode_for_slot("slot", &app_file("", 2, b"second"))
+            .unwrap();
+        let error = client
+            .write_encoded_with_hook(&enc, &mut || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated rename failure",
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(error, SlotError::Io { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), first);
+        assert!(part_files(client.dir()).is_empty());
+
+        // The retry re-verifies the owner: a foreign file that took the path
+        // in the meantime is not overwritten.
+        let foreign = server_file("slot", 3, b"server").encode().unwrap();
+        fs::write(&path, &foreign).unwrap();
+        let error = client.write_encoded(&enc).unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+        // An unverifiable file (corrupt) is refused on the retry as well.
+        fs::write(&path, b"corrupt").unwrap();
+        let error = client.write_encoded(&enc).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::UnknownKind {
+                    reason: FileUncertainty::Corrupt { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"corrupt");
+        assert!(part_files(client.dir()).is_empty());
+
+        // A writer that swaps the target inside the `before_rename` hook is
+        // caught by the verification right before the rename.
+        fs::remove_file(&path).unwrap();
+        client
+            .save("slot", &app_file("slot", 4, b"own"))
+            .unwrap();
+        let enc = client
+            .encode_for_slot("slot", &app_file("", 5, b"next"))
+            .unwrap();
+        let racer = server_file("slot", 6, b"racer").encode().unwrap();
+        let hook_path = path.clone();
+        let hook_bytes = racer.clone();
+        let error = client
+            .write_encoded_with_hook(&enc, &mut || {
+                fs::write(&hook_path, &hook_bytes).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), racer, "the racer's file stays");
+        assert!(part_files(client.dir()).is_empty(), "temp file removed");
+
+        // Once the path is ours again the same call publishes the new bytes.
+        fs::remove_file(&path).unwrap();
+        let info = client.write_encoded(&enc).unwrap();
+        assert_eq!(info.size, enc.bytes.len() as u64);
+        assert_eq!(client.load("slot").unwrap().metadata.tick, 5);
+    }
+
+    #[test]
+    fn inherited_legacy_save_needs_an_explicit_source_to_be_deleted() {
+        // Plan 70 S2: after the own version is deleted, a repeated delete
+        // must not silently fall back to the inherited shared file.
+        let temp = TempDir::new("s2-source");
+        let root = &temp.0;
+        let shared = SlotManager::for_appdata(root);
+        let legacy_path = shared
+            .save("anchor", &app_file("anchor", 4, b"legacy-old"))
+            .unwrap()
+            .path;
+        let legacy_bytes = fs::read(&legacy_path).unwrap();
+        let foreign_path = shared
+            .save("foreign", &server_file("foreign", 1, b"server"))
+            .unwrap()
+            .path;
+        let foreign_bytes = fs::read(&foreign_path).unwrap();
+
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        // A new local version shadows the inherited save, then is deleted.
+        client
+            .save("anchor", &app_file("anchor", 5, b"legacy-new"))
+            .unwrap();
+        client.delete("anchor").unwrap();
+        // The inherited save is visible again (plan 70 S2 residual: still
+        // listed; the policy for hiding it is not chosen here).
+        let listed = client.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slot, "anchor");
+        assert_eq!(listed[0].metadata.as_ref().unwrap().tick, 4);
+        assert!(client.exists("anchor").unwrap());
+        // A repeated delete refuses instead of removing it implicitly.
+        let error = client.delete("anchor").unwrap_err();
+        assert!(matches!(error, SlotError::LegacyOnly { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("explicit source choice"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+        // A foreign legacy file is still reported as incompatible.
+        assert!(matches!(
+            client.delete("foreign"),
+            Err(SlotError::ForeignKind {
+                found: SlotKind::Server,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&foreign_path).unwrap(), foreign_bytes);
+
+        // Deleting from the explicitly chosen source works once.
+        client.delete_source("anchor", SlotSource::Legacy).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(matches!(
+            client.delete_source("anchor", SlotSource::Legacy),
+            Err(SlotError::NotFound { .. })
+        ));
+        assert!(matches!(
+            client.delete_source("anchor", SlotSource::Own),
+            Err(SlotError::NotFound { .. })
+        ));
+        assert!(matches!(
+            client.delete_source("foreign", SlotSource::Legacy),
+            Err(SlotError::ForeignKind { .. })
+        ));
+        assert_eq!(fs::read(&foreign_path).unwrap(), foreign_bytes);
+
+        // The server namespace has no legacy source at all.
+        let server = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        assert!(matches!(
+            server.delete_source("foreign", SlotSource::Legacy),
+            Err(SlotError::NotFound { .. })
+        ));
+        assert_eq!(fs::read(&foreign_path).unwrap(), foreign_bytes);
     }
 }
