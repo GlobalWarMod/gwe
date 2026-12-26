@@ -663,8 +663,23 @@ fn run(config: &Config) -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    // Plan 45 (API-2b): the domain registry sets of the bench in one hub
+    // (built-in records only: the bench loads no level dataset). The sets are
+    // validated at build time; issues go to the log, never a panic. The
+    // `--exec` commands `registry_list` / `registry_owner` read the
+    // diagnostic view of this hub.
+    let registry_started = std::time::Instant::now();
+    let registry_catalog = gwe_headless::registry_hub::RegistryCatalog::headless();
+    log::info!(
+        "{} | built in {:.2} ms",
+        registry_catalog.summary_line(),
+        registry_started.elapsed().as_secs_f64() * 1000.0
+    );
+    for issue in registry_catalog.issues() {
+        log::warn!("registries: {issue}");
+    }
     for spec in &config.exec {
-        match run_exec(&mut registry, spec) {
+        match run_exec(&mut registry, &registry_catalog, spec) {
             Ok(quit) => {
                 if quit {
                     println!("exec: quit requested");
@@ -720,27 +735,36 @@ fn log_cvars_line(registry: &gwe_core::CVars) {
 /// Runs one `--exec` value: an existing file path (absolute or relative to
 /// the current directory) is read line by line, anything else is an inline
 /// command list (`cmd; cmd`). Returns `Ok(quit)` when a line ran `quit`.
-fn run_exec(registry: &mut gwe_core::CVars, spec: &str) -> Result<bool, String> {
+fn run_exec(
+    registry: &mut gwe_core::CVars,
+    catalog: &gwe_headless::registry_hub::RegistryCatalog,
+    spec: &str,
+) -> Result<bool, String> {
     let path = std::path::Path::new(spec);
     if path.is_file() {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("exec {}: {error}", path.display()))?;
         for line in text.lines() {
-            if exec_line(registry, line)? {
+            if exec_line(registry, catalog, line)? {
                 return Ok(true);
             }
         }
         return Ok(false);
     }
-    exec_line(registry, spec)
+    exec_line(registry, catalog, spec)
 }
 
 /// Minimal headless command executor: `;`-separated commands with `"..."` /
 /// `//` comment support and the console's core command set (`help`, `cvars`,
-/// `get`, `set`, `toggle`, `reset`, `echo`, `<cvar> <value>`); results are
-/// printed. `lua`, `profile`, `stats` and the subsystem commands of the
-/// windowed console are not available in the headless bench.
-fn exec_line(registry: &mut gwe_core::CVars, line: &str) -> Result<bool, String> {
+/// `get`, `set`, `toggle`, `reset`, `echo`, `registry_list`, `registry_owner`,
+/// `<cvar> <value>`); results are printed. `lua`, `profile`, `stats` and the
+/// subsystem commands of the windowed console are not available in the
+/// headless bench.
+fn exec_line(
+    registry: &mut gwe_core::CVars,
+    catalog: &gwe_headless::registry_hub::RegistryCatalog,
+    line: &str,
+) -> Result<bool, String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(false);
@@ -756,7 +780,7 @@ fn exec_line(registry: &mut gwe_core::CVars, line: &str) -> Result<bool, String>
             "echo" => println!("{}", args.join(" ")),
             "help" => {
                 println!(
-                    "commands: help, cvars [filter], get <cvar>, set <cvar> <value>, toggle <cvar>, reset <cvar|all>, echo <text>, quit; <cvar> <value> assigns"
+                    "commands: help, cvars [filter], get <cvar>, set <cvar> <value>, toggle <cvar>, reset <cvar|all>, echo <text>, registry_list [prefix], registry_owner <registry> [key], quit; <cvar> <value> assigns"
                 );
             }
             "cvars" => {
@@ -806,6 +830,22 @@ fn exec_line(registry: &mut gwe_core::CVars, line: &str) -> Result<bool, String>
                     registry.reset(target).map_err(|e| e.to_string())?;
                     println!("{target} = {}", registry.get(target).unwrap_or("?"));
                 }
+            }
+            // Plan 45 (API-2b): the registry hub of the bench (read-only
+            // diagnostic view; the same output as the windowed console).
+            "registry_list" => {
+                if args.len() > 1 {
+                    return Err("usage: registry_list [prefix]".to_owned());
+                }
+                for line in catalog.list_lines(args.first().map(String::as_str)) {
+                    println!("{line}");
+                }
+            }
+            "registry_owner" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("usage: registry_owner <registry> [key]".to_owned());
+                }
+                println!("{}", catalog.owner_line(&args[0], args.get(1).map(String::as_str))?);
             }
             _ => {
                 if registry.contains(first) {
@@ -1993,23 +2033,31 @@ mod tests {
     fn minimal_executor_sets_gets_toggles_and_resets_cvars() {
         let mut registry = gwe_core::CVars::new();
         gwe_core::register_engine_cvars(&mut registry);
-        assert!(!exec_line(&mut registry, "set r_exposure 1.5; r_sky 0 // comment").unwrap());
+        let catalog = gwe_headless::registry_hub::RegistryCatalog::headless();
+        assert!(!exec_line(&mut registry, &catalog, "set r_exposure 1.5; r_sky 0 // comment").unwrap());
         assert_eq!(registry.get_f32("r_exposure"), Some(1.5));
         assert_eq!(registry.get_bool("r_sky"), Some(false));
-        assert!(!exec_line(&mut registry, "toggle r_sky").unwrap());
+        assert!(!exec_line(&mut registry, &catalog, "toggle r_sky").unwrap());
         assert_eq!(registry.get_bool("r_sky"), Some(true));
-        assert!(!exec_line(&mut registry, "reset r_exposure").unwrap());
+        assert!(!exec_line(&mut registry, &catalog, "reset r_exposure").unwrap());
         assert_eq!(registry.get_f32("r_exposure"), Some(1.0));
-        assert!(!exec_line(&mut registry, "echo \"two words\"").unwrap());
-        assert!(exec_line(&mut registry, "nonsense command").is_err());
-        assert!(exec_line(&mut registry, "r_exposure 99").is_err() || true);
-        assert!(exec_line(&mut registry, "quit").unwrap());
+        assert!(!exec_line(&mut registry, &catalog, "echo \"two words\"").unwrap());
+        assert!(exec_line(&mut registry, &catalog, "nonsense command").is_err());
+        assert!(exec_line(&mut registry, &catalog, "r_exposure 99").is_err() || true);
+        assert!(exec_line(&mut registry, &catalog, "quit").unwrap());
+        // `registry_list` / `registry_owner` read the registry hub (plan 45
+        // API-2b): unknown registries and keys are errors.
+        assert!(!exec_line(&mut registry, &catalog, "registry_list alife.job").unwrap());
+        assert!(exec_line(&mut registry, &catalog, "registry_owner nope").is_err());
+        assert!(exec_line(&mut registry, &catalog, "registry_owner cvars nope").is_err());
+        assert!(!exec_line(&mut registry, &catalog, "registry_owner cvars r_exposure").unwrap());
+        assert!(exec_line(&mut registry, &catalog, "registry_list a b").is_err());
         // A file runs its lines in order until `quit`.
         let dir = std::env::temp_dir().join(format!("gwe-headless-exec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("cmds.cfg");
         std::fs::write(&file, "set r_exposure 2\nquit\nset r_exposure 3\n").unwrap();
-        assert!(run_exec(&mut registry, &file.to_string_lossy()).unwrap());
+        assert!(run_exec(&mut registry, &catalog, &file.to_string_lossy()).unwrap());
         assert_eq!(registry.get_f32("r_exposure"), Some(2.0));
         let _ = std::fs::remove_dir_all(&dir);
         // `--cvar` applies with `set_from_cli` and the summary line lists it.

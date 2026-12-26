@@ -157,6 +157,8 @@ pub const EXTERNAL_COMMANDS: &[(&str, &str)] = &[
     ("saves", "saves [delete <slot>] - list world save slots (metadata/preview) or delete one"),
     ("savemenu", "savemenu [on|off|toggle] - open / close the save / load menu panel"),
     ("cutaway", "cutaway ... â€” cutaway / occlusion settings"),
+    ("registry_list", "registry_list [prefix] â€” list the domain registries of the registry hub (set/name, records, owners)"),
+    ("registry_owner", "registry_owner <registry> [key] â€” owner of a registry record (or the owners of the whole registry)"),
 ];
 
 /// One command of the console.

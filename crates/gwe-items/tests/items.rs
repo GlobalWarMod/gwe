@@ -123,6 +123,9 @@ fn items_from_spawn_filters_item_sections_only() {
         respawn_time: 0,
         flags: 0,
         version: 0,
+        story_id: None,
+        spawn_story_id: None,
+        story_name: None,
     };
     let objects = vec![
         obj(1, "bread", [1.0, 2.0, 3.0]),

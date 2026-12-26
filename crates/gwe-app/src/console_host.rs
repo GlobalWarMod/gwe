@@ -66,6 +66,9 @@ pub struct AppConsoleHost<'a> {
     pub cull: Option<&'a mut crate::cull::CullContext>,
     /// Save store (`save` / `load` / `saves`); `None` = saves unavailable.
     pub save_store: Option<&'a mut save_app::SaveStore>,
+    /// Registry hub of the application (`registry_list` / `registry_owner`,
+    /// plan 45 API-2b); `None` = the hub is not available in this session.
+    pub registries: Option<&'a crate::registry_app::RegistryApp>,
 }
 
 impl AppConsoleHost<'_> {
@@ -587,6 +590,33 @@ impl AppConsoleHost<'_> {
             }
         }
     }
+
+    /// `registry_list [prefix]`: the domain registries of the registry hub
+    /// (plan 45 API-2b) — summary line plus one line per sub-registry
+    /// (`set/name: N record(s) [owners]`).
+    fn external_registry_list(&mut self, args: &[String]) -> Result<String, String> {
+        if args.len() > 1 {
+            return Err("usage: registry_list [prefix]".to_owned());
+        }
+        let Some(app) = self.registries else {
+            return Err("registry_list: the registry hub is not available in this session".to_owned());
+        };
+        Ok(app.list_lines(args.first().map(String::as_str)).join("\n"))
+    }
+
+    /// `registry_owner <registry> [key]`: owners of a registry or of one of
+    /// its records.
+    fn external_registry_owner(&mut self, args: &[String]) -> Result<String, String> {
+        if args.is_empty() || args.len() > 2 {
+            return Err("usage: registry_owner <registry> [key]".to_owned());
+        }
+        let Some(app) = self.registries else {
+            return Err(
+                "registry_owner: the registry hub is not available in this session".to_owned(),
+            );
+        };
+        app.owner_line(&args[0], args.get(1).map(String::as_str))
+    }
 }
 
 impl ConsoleHost for AppConsoleHost<'_> {
@@ -615,6 +645,8 @@ impl ConsoleHost for AppConsoleHost<'_> {
             "saves" => self.external_saves(args),
             "savemenu" => self.external_savemenu(args),
             "cutaway" => self.external_cutaway(args),
+            "registry_list" => self.external_registry_list(args),
+            "registry_owner" => self.external_registry_owner(args),
             other => Err(format!("unknown command `{other}`")),
         })
     }
@@ -669,6 +701,9 @@ mod tests {
         let mut console = ConsoleApp::new(cvars.clone());
         let mut cam: Option<[f32; 5]> = None;
         let stats = stats_app::shared_summary();
+        let registries = crate::registry_app::RegistryApp::startup(
+            gwe_items::ItemRegistries::empty(),
+        );
         let mut host = AppConsoleHost {
             lua: None,
             camera: &mut cam,
@@ -681,6 +716,7 @@ mod tests {
             items: None,
             cull: None,
             save_store: None,
+            registries: Some(&registries),
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -804,6 +840,7 @@ mod tests {
             items: None,
             cull: None,
             save_store: None,
+            registries: None,
         };
         // Inline: `cmd; cmd` with a quoted argument and `//` comment.
         let quit = run_exec(
@@ -855,6 +892,7 @@ mod tests {
             items: None,
             cull: None,
             save_store: Some(&mut store),
+            registries: None,
         };
         let last = |console: &ConsoleApp| -> String {
             console
@@ -902,6 +940,7 @@ mod tests {
             items: None,
             cull: None,
             save_store: None,
+            registries: None,
         };
         console2.execute_line("save", &mut host2);
         assert!(root.join("gwe_settings.ltx").is_file());
@@ -910,5 +949,134 @@ mod tests {
             .last()
             .map_or(false, |l| l.text.starts_with("saved cvars to")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_commands_list_and_report_owners() {
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let registries =
+            crate::registry_app::RegistryApp::startup(gwe_items::ItemRegistries::empty());
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
+            registries: Some(&registries),
+        };
+        // Runs one command and returns its output lines (the `> command`
+        // echo and the previous log are dropped).
+        let run = |console: &mut ConsoleApp, host: &mut AppConsoleHost<'_>, line: &str| -> String {
+            console.execute_line("clear", host);
+            console.execute_line(line, host);
+            let text = console
+                .log()
+                .iter()
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            text.lines()
+                .filter(|l| !l.starts_with("> "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // `registry_list`: summary line plus one line per sub-registry.
+        let text = run(&mut console, &mut host, "registry_list");
+        assert!(text.starts_with("registries: 15 set(s), "), "{text}");
+        assert!(
+            text.contains("gwe-ui.registries/ui_widgets: ")
+                && text.contains("[builtin:gwe-ui x"),
+            "{text}"
+        );
+        assert!(text.contains("gwe-core.cvars/cvars: "), "{text}");
+        assert!(
+            text.lines().count() > 40,
+            "one line per sub-registry: {text}"
+        );
+        // Prefix filter.
+        let text = run(&mut console, &mut host, "registry_list alife.job_types");
+        assert_eq!(
+            text,
+            "registries: 1 set(s), 1 registry(ies), 5 record(s), 0 issue(s)\n  \
+             gwe-alife.registries/alife.job_types: 5 record(s) [builtin:gwe-alife x5]"
+        );
+        // Unknown prefix: the summary and the note.
+        let text = run(&mut console, &mut host, "registry_list nope");
+        assert!(text.ends_with("no registries matching 'nope'"), "{text}");
+        // Too many arguments.
+        assert_eq!(
+            run(&mut console, &mut host, "registry_list a b"),
+            "usage: registry_list [prefix]"
+        );
+        // `registry_owner`: a record, a registry, a set and the errors.
+        assert_eq!(
+            run(&mut console, &mut host, "registry_owner ui_screens console"),
+            "gwe-ui.registries/ui_screens[console]: owner builtin:gwe-ui"
+        );
+        assert_eq!(
+            run(&mut console, &mut host, "registry_owner input_contexts"),
+            "gwe-input.actions/input_contexts: 2 record(s) [builtin:gwe-input x2]"
+        );
+        assert_eq!(
+            run(&mut console, &mut host, "registry_owner cvars r_exposure"),
+            "gwe-core.cvars/cvars[r_exposure]: owner builtin:gwe-core"
+        );
+        let text = run(&mut console, &mut host, "registry_owner nope");
+        assert!(text.contains("unknown registry 'nope'"), "{text}");
+        assert_eq!(
+            run(&mut console, &mut host, "registry_owner ui_screens nope"),
+            "registry_owner: key 'nope' not found in ui_screens"
+        );
+        assert_eq!(
+            run(&mut console, &mut host, "registry_owner"),
+            "usage: registry_owner <registry> [key]"
+        );
+        // `help` lists the new commands (recognised externals).
+        let help = run(&mut console, &mut host, "help");
+        assert!(help.contains("registry_list"), "{help}");
+        assert!(help.contains("registry_owner"), "{help}");
+    }
+
+    #[test]
+    fn registry_commands_report_a_missing_hub() {
+        let cvars = cvars_app::new_registry();
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: None,
+            registries: None,
+        };
+        console.execute_line("registry_list", &mut host);
+        let text = console
+            .log()
+            .last()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert!(text.contains("registry hub is not available"), "{text}");
+        console.execute_line("registry_owner cvars", &mut host);
+        let text = console
+            .log()
+            .last()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert!(text.contains("registry hub is not available"), "{text}");
     }
 }

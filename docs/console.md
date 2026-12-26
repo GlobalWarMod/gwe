@@ -365,6 +365,25 @@
   `cutaway on|off`, `cutaway mode dither|hide`, `cutaway alpha F`, `cutaway radius F`,
   `cutaway rays up|camera|both`, `cutaway recast|recast-ms N`, `cutaway max-height F`,
   `cutaway max-targets N`, `cutaway max-points N`, `cutaway all-npcs on|off` — меняют соответствующие cvar'ы (`cutaway*`, план 39).
+- `registry_list [prefix]` — обзор доменных реестров набора API-2a/API-2b из
+  `RegistryHub` (план 45): первая строка — сводка
+  `registries: N set(s), M registry(ies), K record(s), I issue(s)`, далее по
+  строке на подреестр `  <set>/<имя>: N record(s) [владельцы]`
+  (`gwe-ui.registries/ui_widgets: 12 record(s) [builtin:gwe-ui x12]`);
+  `prefix` (необязателен, регистронезависим) фильтрует по имени набора
+  (`gwe-ui.registries`), по имени подреестра (`ui_widgets`) или по
+  `set/имя`; без совпадений — `no registries matching '<prefix>'`.
+- `registry_owner <registry> [key]` — владелец записи: `registry` — имя
+  подреестра (`ui_widgets`, `alife.job_types`), имя набора
+  (`gwe-ui.registries`) или `set/имя`; с `key` — владелец одной записи
+  (`gwe-ui.registries/ui_screens[console]: owner builtin:gwe-ui`), без
+  `key` — число записей и владельцы всего реестра
+  (`gwe-input.actions/input_contexts: 2 record(s) [builtin:gwe-input x2]`).
+  Ошибки: `unknown registry '<имя>'` (с подсказкой `registry_list`),
+  `key '<key>' not found in <registry>`, `usage: registry_owner <registry> [key]`.
+  Обе команды — внешние (`ConsoleHost::execute_external`), видны в `help` и
+  в автодополнении по `Tab`; без созданного хаба (тестовый хост) отвечают
+  `the registry hub is not available in this session`.
 - `lua <код>` — выполнить в Lua-VM UI-паса (нужен загруженный VM:
   `--ui-lua`, `--console`, `--showfps` или лениво созданный по `` ` ``/`F3`);
   возвращается значение выражения (`1+1` → `2`). Вывод `print(...)` не
@@ -420,7 +439,12 @@
 - `--exec "<cmd; cmd>"` / `--exec <file>` — минимальный исполнитель:
   `set/get/toggle/cvars/reset/echo/quit` + `<cvar> <value>`, `;`-разделитель,
   `"..."`, `//`-комментарий. `lua`/`profile`/`stats` и подсистемные команды
-  окна в headless недоступны.
+  окна в headless недоступны. Плюс `registry_list [prefix]` и
+  `registry_owner <registry> [key]` — тот же вывод, что у окна: при старте
+  стенд собирает `RegistryCatalog::headless()` (11 наборов реестров
+  API-2a/API-2b, встроенные записи) и валидирует их (ошибки — `log::warn!`,
+  не паника); сводка `registries: N set(s), ...` пишется в лог (`log::info!`,
+  по умолчанию уровень `warn`).
 - `--dedicated` (волна 23A, `docs/net.md` §12) — выделенный сетевой сервер без рендера/GPU:
   `WorldSim` (+ALife/Lua) и та же сессия хоста/клиента `gwe-net-session`, что у `gwe --host`,
   на 60 Гц; флаги `--level`, `--root`, `--port`, `--max-clients`, `--name`, `--config`

@@ -40,6 +40,7 @@ mod cvars_app;
 mod cvars_runtime;
 mod overlays_ui;
 mod os_stats;
+mod registry_app;
 mod save_app;
 mod save_menu_app;
 mod save_ui;
@@ -3480,6 +3481,7 @@ fn run_windowed(
     stats_summary: stats_app::SharedStatsSummary,
     net: Option<net_app::NetSession>,
     save_store: save_app::SaveStore,
+    registries: registry_app::RegistryApp,
 ) -> Result<(), String> {
     let desc = WindowDesc {
         title: "GWE".to_string(),
@@ -3550,6 +3552,9 @@ fn run_windowed(
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
+    // Domain registry hub (plan 45 API-2b): read only by the console
+    // commands `registry_list` / `registry_owner`, never by the frame path.
+    let registry_for_handler = Rc::new(registries);
     let mut state: Option<WindowedState> = None;
     let mut autosave_timer = save_app::AutosaveTimer::new();
 
@@ -3680,6 +3685,7 @@ fn run_windowed(
                             items: items.as_mut(),
                             cull: cull.as_mut(),
                             save_store: Some(&mut *save_store_for_handler.borrow_mut()),
+                            registries: Some(registry_for_handler.as_ref()),
                         };
                         console.handle_input(ev, &mut host)
                     };
@@ -6205,6 +6211,33 @@ fn main() {
             }
         }
     }
+    // ---- Domain registry sets (plan 45, API-2b) -------------------------
+    // One hub with every registry set available to the application, built
+    // once here: the frame path never touches it, `registry_list` /
+    // `registry_owner` read the diagnostic view. The item registries come
+    // from the already loaded item registry (no second read of the item
+    // configs); the ALife set keeps its built-ins (the application loads no
+    // `LevelDataset`).
+    let registries = {
+        let _z = gwe_profiler::zone!("registry_hub/build");
+        let t = Instant::now();
+        let items = match items_app.as_ref() {
+            Some(app) => gwe_items::ItemRegistries::from_items(app.shared_items().registry()),
+            None => gwe_items::ItemRegistries::empty(),
+        };
+        let app = registry_app::RegistryApp::startup(items);
+        let line = format!(
+            "{} | built in {:.2} ms",
+            app.summary_line(),
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        println!("{line}");
+        log::info!("{line}");
+        for issue in app.catalog().issues() {
+            log::warn!("registries: {issue}");
+        }
+        app
+    };
     // `--exec`: run the console lines now (after init, before the first
     // frame) and re-sync `cfg` so the effective cvar values reach the
     // renderer / game created by the run functions below.
@@ -6224,6 +6257,7 @@ fn main() {
                 items: items_app.as_mut(),
                 cull: None,
                 save_store: Some(&mut save_store),
+                registries: Some(&registries),
             };
             let line = format!("exec: {spec}");
             log::info!("{line}");
@@ -6296,6 +6330,7 @@ fn main() {
             stats_summary,
             net_session,
             save_store,
+            registries,
         )
     };
     // Clean exit: persist the cvars changed at runtime (`save` command values

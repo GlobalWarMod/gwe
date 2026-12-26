@@ -8,6 +8,10 @@
 
 /// Wave 23A: dedicated (rendering-free) network server reusing the shared host session.
 pub mod dedicated;
+/// Plan 45 (API-2b): domain registry sets of the headless crates collected in
+/// one `RegistryHub` with the diagnostic view used by `registry_list` /
+/// `registry_owner`.
+pub mod registry_hub;
 pub use gwe_sim::alife_bridge;
 pub use gwe_sim::lua_bridge;
 pub use gwe_sim::sim;

@@ -1282,11 +1282,16 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 адаптер (`ini_file`/`getFS`/`lfs`/`gwe.level`/`time_global_async`/колбэки), `story_id` в
 `gwe-alife`, `ui_*`→`gwe.ui` (`EditBox`/`ComboBox`/`ProgressBar`), интеграция API-2b и оружейного ядра.
 
-**Активные потоки (2026-12-26):** W1 Lua API (`ini_file`/`system_ini`/`getFS`/`lfs`/`time_global_async`,
-запись в `appdata` и `gamedata/configs`), `story_id` в `gwe-alife`, интеграция API-2b в
-`gwe-app`/`gwe-headless`, узлы `EditBox`/`ComboBox`/`ProgressBar` в `gwe-ui`. После их приёмки —
-остальные W1/W2 (`gwe.level.*`, колбэки, `alife`/`gwe.audio`/`get_hud`→`gwe.ui`), затем `ui_*`-порт
-в порядке §10.4 и интеграция оружейного ядра в `gwe-app`.
+**Потоки 2026-12-26 закрыты:** W1 Lua API (`ini_file`/`system_ini`/`getFS`/`lfs`/`time_global_async`,
+запись в `gamedata/configs` по умолчанию и в `appdata` по режиму) — `f960266`; `story_id` в
+`gwe-alife` — `6a00a5f`; узлы `EditBox`/`ComboBox`/`ProgressBar` в `gwe-ui` — `df26170`; интеграция
+API-2b в `gwe-app`/`gwe-headless` (`RegistryCatalog`/`RegistryApp`, `registry_list`/`registry_owner`) —
+коммит после `f960266`; перф-пункты плана 51 (порог seq/par, in-place/параллельный хвост
+`move_characters_batch`) — `5a80808`. Общий прогон: `cargo test --offline --workspace` —
+**2439 passed, 0 failed, 8 ignored** (+44/+1 к 2395/7), release `gwe-app`/`gwe-headless`/`gwe-tools`
+зелёный, шейдеры 36/36. Дальше — остальные W1/W2 (`gwe.level.*`, колбэки,
+`alife():object/story_object`, `gwe.audio`/`sound_object`, `get_hud`→`gwe.ui`), Lua-привязка новых
+узлов `gwe.ui`, `ui_*`-порт в порядке §10.4 и интеграция оружейного ядра в `gwe-app`.
 
 **Сделано (2026-12-26, §10.8 `story_id`):** `gwe-alife` — разбор состояния
 `CSE_ALifeObject` в `spawn.rs` (`SpawnObject::{story_id, spawn_story_id, story_name}`,

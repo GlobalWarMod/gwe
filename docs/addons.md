@@ -515,3 +515,109 @@ builtins через `Ctx::builtin("<крейт>")`/`Owner::Builtin`, owner/overr
 `DetailLayerRegistry`/`CameraModifierRegistry` не создавались; `gwe-net` без именованных RPC и
 `Xoshiro256StarStar` (не реализован); `gwe-save` только секция `Lua`; `gwe-audio` источники/субтитры
 пусты; `gwe-physics` builtins — документированные дефолты, бэкенды их пока не читают.
+
+## Интеграция API-2b в приложение (сделано)
+
+Наборы реестров API-2a/API-2b собраны в один `RegistryHub` при старте
+`gwe` и `gwe-headless`. Кадровый путь реестры не трогает: создание — один раз
+на старте (несколько сотен встроенных записей, доли миллисекунды, замер в
+тесте `registry_app::tests::building_the_catalog_is_cheap`), дальше хабы
+читает только консоль.
+
+Общий механизм — `crates/gwe-headless/src/registry_hub.rs` (публичный модуль
+`gwe_headless::registry_hub`, добавлена зависимость `gwe-headless` →
+`gwe-registry`; `gwe-app` новых зависимостей не получил):
+
+* `RegistryCatalog` — `RegistryHub` + диагностические «виды» (`RegistryView`)
+  по каждому подреестру: имя набора, имя подреестра (берётся из самого
+  реестра, `Registry::name`) и снимок `() -> Vec<RegistryRow>` (ключ + метка
+  владельца `base`/`builtin:<id>`/`addon:<id>`/`unknown`). Типизированный
+  `RegistryHub` (`TypeId` → `Arc<RwLock<T>>`) сам перечислить записи не может,
+  поэтому виды строятся вместе с наборами;
+* `insert_set` (ошибка хаба — в `issues`, не паника), `add_issues`,
+  `view_registry`/`view_list`/`view_slot`;
+* `summary()`, `summary_line()`, `list_lines(prefix)`, `owner_line(registry, key)`;
+* `validate()` каждого набора, у которого он есть (`gwe-render`, `gwe-world`,
+  `gwe-save`, `gwe-net`, `gwe-physics`, `gwe-alife`, `gwe-ai`, `gwe-goap`,
+  `gwe-nav`, `gwe-audio`), вызывается при сборке; встроенные дефолты дают
+  `0 issue(s)`. Ошибки уходят в `log::warn!` и в стартовую сводку, не паника.
+
+Наборы и где создаются:
+
+| Крейт | Набор | Hub-имя | Где |
+|---|---|---|---|
+| `gwe-core` | `CVarRegistry::with_engine_cvars` | `gwe-core.cvars` | headless + app |
+| `gwe-items` | `ItemRegistries` | `gwe-items.registries` | headless (`empty`), app (`from_items` из уже загруженного `ItemRegistry`, конфиги предметов не читаются повторно) |
+| `gwe-render` | `RenderRegistries::builtin` (9 подреестров) | `gwe-render.registries` | headless + app |
+| `gwe-world` | `WorldRegistries::with_builtins` | `gwe-world.registries` | headless + app |
+| `gwe-save` | `SaveRegistries::builtin` | `gwe-save.registries` | headless + app |
+| `gwe-net` | `NetRegistries::builtin` | `gwe-net.registries` | headless + app |
+| `gwe-physics` | `PhysicsRegistries::builtin` | `gwe-physics.registries` | headless + app |
+| `gwe-alife` | `AlifeRegistries::with_builtins` / `from_dataset` | `gwe-alife.registries` | headless + app |
+| `gwe-ai` | `AiRegistries::with_builtins` | `gwe-ai.registries` | headless + app |
+| `gwe-goap` | `GoapRegistries::with_builtins` | `gwe-goap.registries` | headless + app |
+| `gwe-nav` | `NavRegistries::with_builtins` | `gwe-nav.registries` | headless + app |
+| `gwe-ui` | `UiRegistries::builtin` (widgets/screens/слот `ui.theme`/HUD-список) | `gwe-ui.registries` | только app (`crates/gwe-app/src/registry_app.rs`) |
+| `gwe-input` | `InputRegistries::builtin` | `gwe-input.actions` | только app |
+| `gwe-sound` | `SoundRegistries::builtin` | `gwe-sound.registries` | только app |
+| `gwe-audio` | `AudioRegistries::builtin` | `gwe-audio.registries` | только app |
+
+Итого 15 наборов в `gwe` (11 из `gwe-headless` + 4 набора приложения), 11 —
+в `gwe-headless`. **Не создаются:** `ConfigRegistries` (`gwe-configs`),
+`ClassRegistries` (`gwe-classes`), `DialogRegistries` (`gwe-dialogs`) — этих
+крейтов нет в зависимостях `gwe-app`/`gwe-headless` (их данные грузит
+игровой слой, а не приложение).
+
+Старт: `gwe` печатает и пишет в лог строку
+`registries: 15 set(s), N registry(ies), K record(s), 0 issue(s) | built in X.XX ms`
+перед `--exec` (после загрузки предметов), `gwe-headless` — только
+`log::info!` со сводкой и `log::warn!` на каждую проблему валидации
+(stdout/CLI не меняется). Уровень `warn` по умолчанию сводную строку скрывает.
+
+Консоль (`gwe-app/src/console_commands.rs` + `console_host.rs`):
+`registry_list [prefix]` и `registry_owner <registry> [key]` — внешние
+команды (`ConsoleHost::execute_external`), видны в `help` и автодополнении
+`Tab`; в `gwe-headless` те же две команды добавлены в минимальный `--exec`
+(`exec_line`, справка `help`). Формат вывода и ошибки — `docs/console.md` §5/§7.
+
+Смена уровня: `RegistryHub` держит один экземпляр на тип реестра, поэтому
+каталог пересобирается целиком — `RegistryApp::for_level(items, dataset)`
+(в headless — `RegistryCatalog::for_level`): набор ALife берётся из
+`LevelDataset` (`AlifeRegistries::from_dataset`), без датасета — builtins.
+Старый каталог (хаб, наборы, виды) освобождается вместе с заменой, утечек
+нет (проверено счётчиком сильных ссылок в тесте). Сейчас `gwe-app`/
+`gwe-headless` сами `LevelDataset` не загружают (`gwe-sim::alife_bridge`
+читает и сразу отпускает его внутри), поэтому старт идёт с builtins, а хук
+готов для пути смены уровня.
+
+Ограничения (следующие волны):
+
+* **Data-патчи `patches/*.patch.toml` не применяются.** Загрузчика патчей в
+  `gwe-app`/`gwe-headless` нет (`gwe-addon`/`AddonHost` — этап API-1b), а
+  обратная запись `Value` в типизированную запись реестра (`*_value` — только
+  проекция запись→`Value`) потребовала бы правок самих реестров API-2a/2b.
+  Полу-костыль (патч в `Value` без применения к реестру) сознательно не
+  делался: `PatchLayer`/`*_value` по-прежнему проверяются фикстурными тестами
+  в крейтах-владельцах;
+* Lua-модуль `gwe.registry` и регистрация через `gwe.*` (`gwe.cvars.register`,
+  `gwe.ui.hud.register_widget`, ...) — отдельная волна; реестры пока
+  read-only для Lua;
+* реестры `gwe-configs`/`gwe-classes`/`gwe-dialogs` не подняты (нет в
+  зависимостях приложения);
+* выбор провайдеров слотов профилем (`[slots]`), `conflicts` профиля и
+  горячая перезагрузка наборов не реализованы.
+
+Тесты: `gwe-headless` — `registry_hub` (7 unit: состав набора, имена/владельцы/
+записи, `registry_list`/`registry_owner` + ошибки, ошибка `insert_set`,
+`for_level`, Send+Sync) и проверки команд в `minimal_executor_...`;
+`gwe-app` — `registry_app` (6 unit: 15 наборов, встроенные записи приложения,
+вывод команд, ошибки, стоимость сборки, пересборка) и два теста
+`console_host` (`registry_commands_list_and_report_owners`,
+`registry_commands_report_a_missing_hub`).
+
+Запуск:
+
+```
+$env:CARGO_TARGET_DIR = 'D:\Games\gwe-targets\agent-api2b-app'
+cargo test --offline -p gwe-app -p gwe-headless
+```
