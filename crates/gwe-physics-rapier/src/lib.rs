@@ -34,7 +34,7 @@ use gwe_physics::{
     Velocity, WorldStats, BATCH_MAX_COLLISIONS,
 };
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
-use rapier3d::parry::query::{QueryDispatcher, Ray};
+use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection};
 use rapier3d::prelude::{
     Ball, BroadPhaseBvh, CCDSolver, Capsule, Collider, ColliderBuilder, ColliderHandle,
     ColliderSet, FixedJointBuilder, ImpulseJointSet, IntegrationParameters, IslandManager,
@@ -232,6 +232,9 @@ struct CharacterEntry {
     sliding: bool,
     body: RigidBodyHandle,
     collider: ColliderHandle,
+    /// Height along `up` of the support surface the capsule last stood on (only while
+    /// grounded; `None` when airborne, freshly created or restored from a snapshot).
+    support_y: Option<f32>,
 }
 
 impl CharacterEntry {
@@ -252,6 +255,7 @@ impl CharacterEntry {
             position: self.position,
             vertical_velocity: self.vertical_velocity,
             grounded: self.grounded,
+            support_y: self.support_y,
         }
     }
 
@@ -262,6 +266,7 @@ impl CharacterEntry {
         self.vertical_velocity = computed.vertical_velocity;
         self.grounded = computed.grounded;
         self.sliding = computed.sliding_down_slope;
+        self.support_y = computed.support_y;
     }
 }
 
@@ -271,6 +276,8 @@ struct CharMoveState {
     position: Vector,
     vertical_velocity: f32,
     grounded: bool,
+    /// Support height from the previous tick (see [`CharacterEntry::support_y`]).
+    support_y: Option<f32>,
 }
 
 /// Read-only per-character data needed to resolve a move.
@@ -327,6 +334,8 @@ struct MoveComputation {
     vertical_velocity: f32,
     grounded: bool,
     sliding_down_slope: bool,
+    /// Support height reached this tick (see [`CharacterEntry::support_y`]).
+    support_y: Option<f32>,
     log: CollisionLog,
 }
 
@@ -354,6 +363,7 @@ struct MoveCtx<'a> {
     collider_body: &'a HashMap<ColliderHandle, BodyId>,
     collider_character: &'a HashMap<ColliderHandle, CharacterId>,
     gravity: Vector,
+    bodies_by_id: &'a HashMap<BodyId, BodyEntry>,
 }
 
 /// Height offset of the extra ground-probe rays used when the centre ray misses (keeps the
@@ -363,6 +373,36 @@ const GROUND_FALLBACK_OFFSET: f32 = 0.2;
 /// How far beyond the requested movement distance the horizontal ray fan reaches, as a
 /// multiple of `radius + offset` (see `MoveCtx::horizontal_limit`).
 const FAN_REACH_FACTOR: f32 = 4.0;
+
+/// Lateral offset of the side fan rays, as a fraction of the capsule radius (0.245 m for a
+/// human capsule): a thin post between the centre line and the capsule edge is caught.
+const FAN_SIDE_FACTOR: f32 = 0.7;
+
+/// Vertical offset of the side fan rays, as a fraction of the capsule half height: they
+/// sample the gaps between the three centre rays (beams and posts between ray heights).
+const FAN_SIDE_HEIGHT_FACTOR: f32 = 0.5;
+
+/// How many rejected hits a single fan ray may skip before it is abandoned: bounds the cost
+/// of one ray to `1 + FAN_RAY_SKIP_LIMIT` ray casts.
+const FAN_RAY_SKIP_LIMIT: u32 = 4;
+
+/// Advance (m) past a rejected hit before the same ray is cast again.
+const FAN_RAY_SKIP_STEP: f32 = 1.0e-3;
+
+/// A downward-facing normal at least this steep (`n · up`) on a hit that comes *after* a
+/// skipped walkable surface is the underside (backface) of that same floor — the ray passed
+/// under it and is leaving it again — and not an obstacle in the capsule's path.
+const FAN_BACKFACE_MAX_UP: f32 = -0.25;
+
+/// Clearance between the low fan ray and `max_step_height`: a ledge whose top lies above
+/// the low ray is taller than the controller may step over.
+const LOW_RAY_STEP_MARGIN: f32 = 0.005;
+
+/// Lowest height of the low fan ray above the support surface (keeps it off flat floors).
+const LOW_RAY_MIN_ABOVE_GROUND: f32 = 0.04;
+
+/// Tolerance (m) of the per-tick support rise check (plan 55 N4).
+const RISE_EPS: f32 = 1.0e-3;
 
 impl MoveCtx<'_> {
     /// Builds a query pipeline that ignores the character's own kinematic body.
@@ -402,6 +442,16 @@ impl MoveCtx<'_> {
             self.collider_body.get(&handle).copied(),
             self.collider_character.get(&handle).copied(),
         )
+    }
+
+    /// True when the collider belongs to a dynamic rigid body (used to honour
+    /// `step_on_dynamic` in the Fast step-up queries).
+    #[inline]
+    fn is_dynamic_collider(&self, handle: ColliderHandle) -> bool {
+        self.collider_body
+            .get(&handle)
+            .and_then(|id| self.bodies_by_id.get(id))
+            .is_some_and(|entry| entry.kind == BodyKind::Dynamic)
     }
 
     /// Resolves one character move against the read-only world state.
@@ -510,20 +560,38 @@ impl MoveCtx<'_> {
                     vertical_velocity,
                     grounded: movement.grounded,
                     sliding_down_slope: movement.is_sliding_down_slope,
+                    support_y: None,
                     log,
                 }
             }
             ControllerMode::Fast => {
-                let queries = self.pipeline(setup.body);
-                // Ground probes must ignore every character capsule: in a dense crowd an
-                // overlapping neighbour used to hide the floor below the probe rays and the
-                // capsule lost support (falling through the terrain).
+                // Every Fast query ignores the character capsules: a neighbouring NPC must
+                // never hide the floor, a wall or a low step from the controller (a
+                // coincident neighbour used to return a zero-distance hit with a zero normal
+                // and swallow the whole ray). Inter-character resolution is a separate
+                // problem (plan 55 N3) and is not part of the static obstruction search.
                 let no_characters = |handle: ColliderHandle, _: &Collider| {
                     !self.collider_character.contains_key(&handle)
                 };
-                let ground_queries = self.filtered_pipeline(setup.body, &no_characters);
-                let solved =
-                    self.fast_move(setup, &queries, &ground_queries, state, velocity, dt, &mut log);
+                let queries = self.filtered_pipeline(setup.body, &no_characters);
+                // The step probe honours `step_on_dynamic`: dynamic bodies are only stepped
+                // on when the controller opted in (the horizontal fan always sees them as
+                // obstacles).
+                let step_on_dynamic = desc.step_on_dynamic;
+                let step_filter = |handle: ColliderHandle, _: &Collider| {
+                    !self.collider_character.contains_key(&handle)
+                        && (step_on_dynamic || !self.is_dynamic_collider(handle))
+                };
+                let step_queries = self.filtered_pipeline(setup.body, &step_filter);
+                let solved = self.fast_move(
+                    setup,
+                    &queries,
+                    &step_queries,
+                    state,
+                    velocity,
+                    dt,
+                    &mut log,
+                );
                 if solved.grounded && vertical_velocity < 0.0 {
                     vertical_velocity = 0.0;
                 }
@@ -534,6 +602,7 @@ impl MoveCtx<'_> {
                     vertical_velocity,
                     grounded: solved.grounded,
                     sliding_down_slope: solved.sliding_down_slope,
+                    support_y: solved.support_y,
                     log,
                 }
             }
@@ -542,14 +611,20 @@ impl MoveCtx<'_> {
 
     /// Ray-based [`ControllerMode::Fast`] move.
     ///
-    /// Costs at most `max_slide_iterations * 3` horizontal rays plus one ground probe ray
-    /// per character (and three more rays when a step-up is attempted), against dozens of
-    /// capsule shape casts for [`ControllerMode::Full`].
+    /// Costs at most `max_slide_iterations * 8` horizontal rays plus one ground probe ray
+    /// per character (and one head-room, one forward and one landing ray when a step-up is
+    /// attempted), against dozens of capsule shape casts for [`ControllerMode::Full`]. Each
+    /// horizontal ray is cast at most `1 + FAN_RAY_SKIP_LIMIT` times (it continues past hits
+    /// that cannot constrain the move), so the cost per character stays bounded.
+    ///
+    /// `queries` ignores every character capsule: the floor, walls and low steps are the
+    /// static obstruction, a neighbouring NPC must never hide them. `step_queries`
+    /// additionally ignores dynamic bodies when the controller does not step on them.
     fn fast_move(
         &self,
         setup: &CharSetup<'_>,
         queries: &QueryPipeline<'_>,
-        ground_queries: &QueryPipeline<'_>,
+        step_queries: &QueryPipeline<'_>,
         state: CharMoveState,
         velocity: Vector,
         dt: f32,
@@ -566,7 +641,16 @@ impl MoveCtx<'_> {
 
         let mut pos = state.position;
         let mut translation = Vector::ZERO;
-        let mut sliding = false;
+        // Support height the capsule stood on at the start of this tick (plan 55 N4): the
+        // vertical pass may not raise the support by more than `max_step_height` per tick,
+        // no matter whether the rise comes from the step probe, from the ground snap or from
+        // both. Only a grounded character has a real support; for a fresh or restored one the
+        // resting height implied by its position is used.
+        let flat_target = hh + r + o;
+        let base_support = match (state.grounded, state.support_y) {
+            (true, Some(s)) => s,
+            _ => state.position.y - flat_target,
+        };
 
         // ---- horizontal: ray fan with a bounded slide loop --------------------------------
         let v_up = velocity.dot(up);
@@ -578,7 +662,9 @@ impl MoveCtx<'_> {
                 break;
             }
             let dir = remaining / dist;
-            let fan = self.horizontal_limit(queries, pos, up, dir, dist, hh, r, o, cos_climb);
+            let fan = self.horizontal_limit(
+                queries, pos, up, dir, dist, hh, r, o, cos_climb, step_h,
+            );
             if fan.travel > 0.0 {
                 let step = dir * fan.travel;
                 pos += step;
@@ -597,11 +683,13 @@ impl MoveCtx<'_> {
                     translation_remaining: from_vec(dir * (dist - fan.travel)),
                 });
             }
-            // Blocked: try to walk up a low ledge instead of sliding along it.
-            if step_h > 0.0 && desc.slide {
+            // Blocked: try to walk up a low ledge instead of sliding along it. Only a grounded
+            // character steps up (an airborne capsule lands through the ground probe), and the
+            // step may not raise the support above `max_step_height`.
+            if step_h > 0.0 && desc.slide && state.grounded {
                 let need = dist - fan.travel;
                 if let Some(stepped) = self.try_step_up(
-                    queries,
+                    step_queries,
                     pos,
                     up,
                     dir,
@@ -612,6 +700,7 @@ impl MoveCtx<'_> {
                     step_h,
                     desc.min_step_width,
                     cos_climb,
+                    base_support,
                 ) {
                     translation += stepped - pos;
                     pos = stepped;
@@ -643,11 +732,74 @@ impl MoveCtx<'_> {
         // The probe must see a resting surface on any standable slope: the vertical distance
         // to a face at `cos_g` is `(radius + offset) / cos_g` instead of `radius + offset`.
         let look = foot + snap + (r + o) * FAN_REACH_FACTOR + (-dy).max(0.0) + 0.05;
-        let mut grounded = false;
+        // Horizontal distance covered this tick (including the step probe's reach): following
+        // a walkable slope may raise the support by `moved_h * tan(slope)` without spending
+        // the step budget.
+        let moved_h = (translation - up * translation.dot(up)).length();
+        let mut vertical = self.fast_vertical(
+            queries, pos, up, dy, moved_h, look, hh, r, o, snap, step_h, cos_climb,
+            base_support, state.grounded,
+        );
+        if vertical.refused {
+            // The upward correction was refused (the support would rise by more than
+            // `max_step_height`, or there is no head room): cancel the horizontal advance of
+            // this tick and resolve the vertical pass at the starting position, so the capsule
+            // stops in front of the step instead of ending up inside it.
+            pos = state.position;
+            translation = Vector::ZERO;
+            vertical = self.fast_vertical(
+                queries, pos, up, dy, 0.0, look, hh, r, o, snap, step_h, cos_climb,
+                base_support, state.grounded,
+            );
+        }
+        pos += vertical.shift;
+        translation += vertical.shift;
+
+        FastMove {
+            position: pos,
+            translation,
+            grounded: vertical.grounded,
+            sliding_down_slope: vertical.sliding,
+            support_y: vertical.support_y,
+        }
+    }
+
+    /// Vertical pass of [`ControllerMode::Fast`]: ground probe, snapping, the support rise
+    /// limit (plan 55 N4), head room and free fall.
+    ///
+    /// `was_grounded` is the grounded flag of the previous tick and `base_support` the height
+    /// of the support the capsule stood on: a grounded walk may not raise the support by more
+    /// than `step_h` in one tick (plus the slope height covered by `moved_h`), and an upward
+    /// correction may not push the capsule into a ceiling. When either check fails the pass
+    /// reports `refused` and applies no vertical shift; the caller then drops the horizontal
+    /// advance of the tick and repeats the pass at the starting position.
+    #[allow(clippy::too_many_arguments)]
+    fn fast_vertical(
+        &self,
+        queries: &QueryPipeline<'_>,
+        pos: Vector,
+        up: Vector,
+        dy: f32,
+        moved_h: f32,
+        look: f32,
+        hh: f32,
+        r: f32,
+        o: f32,
+        snap: f32,
+        step_h: f32,
+        cos_climb: f32,
+        base_support: f32,
+        was_grounded: bool,
+    ) -> FastVertical {
         // Vertical room left before the surface below is touched (None: nothing in range).
         let mut floor_limit: Option<f32> = None;
+        let mut refused = false;
+        let mut grounded = false;
+        let mut sliding = false;
+        let mut support_y: Option<f32> = None;
+        let mut lift = 0.0_f32;
         if let Some((h, normal, _handle, from_fallback)) =
-            self.ground_probe(ground_queries, pos, up, look)
+            self.ground_probe(queries, pos, up, look)
         {
             let cos_g = normal.dot(up);
             // Upward-facing surfaces can carry the character; slopes steeper than
@@ -666,6 +818,8 @@ impl MoveCtx<'_> {
                     hh + r + o
                 };
                 let delta = h - target;
+                // World height of the surface under the capsule (before any correction).
+                let surface_y = pos.y - h;
                 let max_drop = snap + (-dy).max(0.0) + 1.0e-3;
                 // Upward corrections come from walking up a slope or from being slightly
                 // embedded after a fall; they are capped so that a distant surface can never
@@ -678,52 +832,92 @@ impl MoveCtx<'_> {
                     // must not be cancelled by the ground snap.
                     if dy <= 0.0 && delta <= max_drop {
                         let shift = -delta;
-                        pos += up * shift;
-                        translation += up * shift;
-                        grounded = true;
-                        sliding = !walkable;
+                        // N4: the support may not rise by more than `max_step_height` in one
+                        // tick. Only a grounded walk is limited — a capsule that is airborne
+                        // (jump, fall onto a higher floor, recovery from an old penetration)
+                        // is corrected as before. A walkable slope may additionally raise the
+                        // support by the slope height covered by this tick's horizontal move.
+                        let rise = surface_y - base_support;
+                        let slope_allow = if walkable {
+                            moved_h * (1.0 - cos_g * cos_g).max(0.0).sqrt() / cos_g.max(0.2)
+                        } else {
+                            0.0
+                        };
+                        let rise_ok =
+                            shift <= 0.0 || !was_grounded || rise <= step_h + slope_allow + RISE_EPS;
+                        // An upward correction must also fit under the ceiling above.
+                        let room = if rise_ok && shift > 0.0 {
+                            let ray = Ray::new(pos + up * hh, up);
+                            match queries.cast_ray_and_get_normal(&ray, shift + r + o, true) {
+                                Some((_, inter)) => (inter.time_of_impact - r - o).max(0.0),
+                                None => shift,
+                            }
+                        } else {
+                            shift
+                        };
+                        if !rise_ok || room < shift - RISE_EPS {
+                            refused = true;
+                        } else {
+                            lift = shift.min(room);
+                            grounded = true;
+                            sliding = !walkable;
+                            support_y = Some(surface_y);
+                        }
                     }
                 }
             }
         }
-        if !grounded {
-            let mut dy_apply = dy;
-            if dy_apply < 0.0 {
-                // Never fall through the surface found by the ground probe.
-                if let Some(limit) = floor_limit {
-                    dy_apply = dy_apply.max(-limit);
-                }
-            } else if dy_apply > 0.0 {
-                // Ceiling check when moving up: the ray starts at the top sphere centre.
-                let ray = Ray::new(pos + up * hh, up);
-                if let Some((_, inter)) =
-                    queries.cast_ray_and_get_normal(&ray, dy_apply + r + o, true)
-                {
-                    dy_apply = dy_apply.min((inter.time_of_impact - r - o).max(0.0));
-                }
-            }
-            let shift = up * dy_apply;
-            pos += shift;
-            translation += shift;
+        if grounded {
+            return FastVertical {
+                shift: up * lift,
+                grounded: true,
+                support_y,
+                sliding,
+                refused: false,
+            };
         }
-
-        FastMove {
-            position: pos,
-            translation,
-            grounded,
-            sliding_down_slope: sliding,
+        // Free fall or rise with the requested vertical velocity: never fall through the
+        // surface found by the ground probe, never rise into a ceiling.
+        let mut dy_apply = dy;
+        if dy_apply < 0.0 {
+            if let Some(limit) = floor_limit {
+                dy_apply = dy_apply.max(-limit);
+            }
+        } else if dy_apply > 0.0 {
+            // Ceiling check when moving up: the ray starts at the top sphere centre.
+            let ray = Ray::new(pos + up * hh, up);
+            if let Some((_, inter)) = queries.cast_ray_and_get_normal(&ray, dy_apply + r + o, true)
+            {
+                dy_apply = dy_apply.min((inter.time_of_impact - r - o).max(0.0));
+            }
+        }
+        FastVertical {
+            shift: up * dy_apply,
+            grounded: false,
+            support_y: None,
+            sliding: false,
+            refused,
         }
     }
 
     /// Casts the horizontal ray fan along `dir` and returns the largest travel distance
     /// that keeps the capsule clear of the geometry.
     ///
-    /// The fan samples the capsule's core segment (bottom sphere centre, middle, top sphere
-    /// centre). Each ray hit is interpreted as a supporting plane: the capsule may travel
-    /// until the sphere that cast the ray is `radius + offset` away from that plane, which
-    /// keeps the limit geometrically exact for walls, corners and overhangs at any
-    /// incidence angle. Hits on walkable floors (normal within `max_slope_climb_angle` of
-    /// `up`) are ignored here — the ground probe handles climbing and snapping.
+    /// The fan samples the capsule with up to eight rays: the core segment (bottom sphere
+    /// centre, middle, top sphere centre), two side columns at `±FAN_SIDE_FACTOR * radius`
+    /// and `±FAN_SIDE_HEIGHT_FACTOR * half_height` (thin posts beside the path, beams between
+    /// the centre ray heights) and a low ray just below `max_step_height` above the sole (a
+    /// curb taller than the controller may step over lies below the bottom sphere centre and
+    /// would otherwise be invisible to the fan). A ray that hits something which cannot
+    /// constrain the movement — a walkable floor, a receding or degenerate surface — keeps
+    /// going past it (bounded by [`FAN_RAY_SKIP_LIMIT`]) instead of being abandoned, so a
+    /// floor strip, a grazing contact or a neighbour can no longer hide a wall behind it.
+    ///
+    /// Every hit is interpreted as a supporting plane: the capsule axis may travel until the
+    /// ray is `radius + offset` away from that plane, with the ray's lateral offset folded
+    /// into the plane distance, which keeps the limit exact for planar walls at any incidence
+    /// angle. An obstacle thinner than the spacing between the rays (about 0.245 m laterally
+    /// and 0.275 m vertically for a human capsule) can still pass between them.
     #[allow(clippy::too_many_arguments)]
     fn horizontal_limit(
         &self,
@@ -736,6 +930,7 @@ impl MoveCtx<'_> {
         r: f32,
         o: f32,
         cos_climb: f32,
+        step_h: f32,
     ) -> FanHit {
         let mut fan = FanHit {
             travel: dist,
@@ -748,24 +943,58 @@ impl MoveCtx<'_> {
         // factor below covers incidence angles up to ~75 degrees; steeper (nearly parallel)
         // surfaces are handled by the slide projection instead.
         let max_toi = dist + (r + o) * FAN_REACH_FACTOR + 0.01;
-        for y in [-hh, 0.0, hh] {
-            let ray = Ray::new(pos + up * y, dir);
-            let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, max_toi, true) else {
+        // Lateral axis of the fan: perpendicular to the travel direction and to `up`.
+        let lateral = dir
+            .cross(up)
+            .try_normalize()
+            .unwrap_or_else(|| lateral_axis(up));
+        let side = FAN_SIDE_FACTOR * r;
+        let side_y = FAN_SIDE_HEIGHT_FACTOR * hh;
+        // Low ray: just below `max_step_height` above the support surface. A ledge taller
+        // than the controller may step over is then seen as a wall even when its top lies
+        // below the bottom sphere centre (the three centre rays pass over such a curb). When
+        // the step height already reaches the bottom sphere centre the centre ray covers it.
+        let low_above_ground = (step_h - LOW_RAY_STEP_MARGIN).max(LOW_RAY_MIN_ABOVE_GROUND);
+        let low = (low_above_ground < r + o - 1.0e-3)
+            .then_some(low_above_ground - (hh + r + o));
+        let core = [
+            (0.0, -hh),
+            (0.0, 0.0),
+            (0.0, hh),
+            (-side, -side_y),
+            (-side, side_y),
+            (side, -side_y),
+            (side, side_y),
+        ];
+        for (lat_off, y) in core.into_iter().chain(low.map(|y| (0.0, y))) {
+            let lat = lateral * lat_off;
+            let origin = pos + up * y + lat;
+            let mut passed_walkable = false;
+            let Some((handle, inter)) =
+                cast_ray_skipping(queries, origin, dir, max_toi, |_, inter| {
+                    let n = inter.normal;
+                    // Walkable floors are climbed by the vertical pass, not blocked
+                    // horizontally: keep looking behind them.
+                    if n.dot(up) >= cos_climb {
+                        passed_walkable = true;
+                        return false;
+                    }
+                    // After passing under a walkable surface, a strongly downward-facing hit
+                    // is the underside (backface) of that same floor, not an obstacle.
+                    if passed_walkable && n.dot(up) < FAN_BACKFACE_MAX_UP {
+                        return false;
+                    }
+                    // Parallel, receding or degenerate (zero) normal: no constraint.
+                    n.dot(dir) < -1.0e-3
+                })
+            else {
                 continue;
             };
             let n = inter.normal;
-            // Walkable floors are climbed by the vertical pass, not blocked horizontally.
-            if n.dot(up) >= cos_climb {
-                continue;
-            }
             let n_dot_dir = n.dot(dir);
-            // Parallel or receding surface: no constraint on this movement.
-            if n_dot_dir > -1.0e-3 {
-                continue;
-            }
-            // Travel limit: the sphere that cast the ray must stay `radius + offset` away
-            // from the hit plane.
-            let travel = inter.time_of_impact + (r + o) / n_dot_dir;
+            // Travel limit: the ray must stay `radius + offset` away from the hit plane, so
+            // the capsule axis limit shifts by `lat · n / (n · dir)` for an offset ray.
+            let travel = inter.time_of_impact + (r + o + lat.dot(n)) / n_dot_dir;
             if travel < fan.travel {
                 fan.travel = travel;
                 fan.normal = n;
@@ -780,10 +1009,11 @@ impl MoveCtx<'_> {
     /// Ground probe: vertical ray from `pos` along `-up`. When the centre ray misses, four
     /// rays offset by [`GROUND_FALLBACK_OFFSET`] are cast (the capsule still stands on a
     /// ledge the centre ray slipped past, and a triangle seam can swallow a single ray).
-    /// Character capsules are ignored: in a crowd a neighbouring capsule directly below the
-    /// probe must not be mistaken for ground. The returned flag tells the caller whether the
-    /// hit came from a fallback ray (such a hit may only lift the capsule by a fraction of a
-    /// step).
+    /// Only upward-facing surfaces can hold the capsule: a steep face or a ceiling hit is
+    /// skipped and the ray continues to the floor below it. The query pipeline already
+    /// excludes every character capsule, so a neighbour can never be mistaken for ground.
+    /// The returned flag tells the caller whether the hit came from a fallback ray (such a
+    /// hit may only lift the capsule by a fraction of a step).
     fn ground_probe(
         &self,
         queries: &QueryPipeline<'_>,
@@ -791,24 +1021,20 @@ impl MoveCtx<'_> {
         up: Vector,
         look: f32,
     ) -> Option<(f32, Vector, ColliderHandle, bool)> {
-        let ray = Ray::new(pos, -up);
-        if let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, look, true) {
-            if !self.collider_character.contains_key(&handle) {
-                return Some((inter.time_of_impact, inter.normal, handle, false));
-            }
+        let accept = move |_: ColliderHandle, inter: &RayIntersection| {
+            inter.normal.dot(up) > 0.1
+        };
+        if let Some((handle, inter)) = cast_ray_skipping(queries, pos, -up, look, accept) {
+            return Some((inter.time_of_impact, inter.normal, handle, false));
         }
         let side = lateral_axis(up) * GROUND_FALLBACK_OFFSET;
         let side2 = up.cross(side);
         let mut best: Option<(f32, Vector, ColliderHandle, bool)> = None;
         for origin in [pos + side, pos - side, pos + side2, pos - side2] {
-            let ray = Ray::new(origin, -up);
-            let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, look, true) else {
+            let Some((handle, inter)) = cast_ray_skipping(queries, origin, -up, look, accept)
+            else {
                 continue;
             };
-            // Only upward-facing surfaces of the static/dynamic world can hold the capsule.
-            if inter.normal.dot(up) <= 0.1 || self.collider_character.contains_key(&handle) {
-                continue;
-            }
             let candidate = (inter.time_of_impact, inter.normal, handle, true);
             best = Some(match best {
                 Some(current) if current.0 <= candidate.0 => current,
@@ -820,13 +1046,19 @@ impl MoveCtx<'_> {
 
     /// Tries to step over a low obstacle: raises the capsule by up to `step_h`, moves it
     /// forward by `reach` and lands it on walkable ground. Returns `None` when there is no
-    /// room, the way is still blocked at the raised height, or the ground in front is not
-    /// within one step.
+    /// room, the way is still blocked at the raised height, or the ground in front is not a
+    /// genuine step within `step_h` above the previous support.
     ///
     /// `reach` is `need` (the movement left over after the blocked fan) plus at least
     /// `min_step_width` (or the capsule radius): the landing probe has to get past the edge
     /// of the ledge, otherwise it would look at the ground in front of the obstacle. Like
     /// Rapier's own autostep, a successful step therefore advances the character by `reach`.
+    ///
+    /// `base_support` is the support height the character stood on at the start of the tick:
+    /// the landing surface must lie above it (otherwise `reach` overshot the ledge and the
+    /// probe only found the old ground) and at most `step_h` above it (N4: the step probe may
+    /// not raise the support by more than `max_step_height`, no matter how much the ground
+    /// snap would add afterwards).
     #[allow(clippy::too_many_arguments)]
     fn try_step_up(
         &self,
@@ -841,6 +1073,7 @@ impl MoveCtx<'_> {
         step_h: f32,
         min_step_width: f32,
         cos_climb: f32,
+        base_support: f32,
     ) -> Option<Vector> {
         if need <= 1.0e-4 {
             return None;
@@ -857,35 +1090,55 @@ impl MoveCtx<'_> {
         // 2) Forward clearance at the raised height (sampled at the foot sphere centre).
         let raised = pos + up * step_h;
         let foot = raised - up * hh;
-        let forward = Ray::new(foot, dir);
-        if let Some((_, inter)) =
-            queries.cast_ray_and_get_normal(&forward, reach + (r + o) * FAN_REACH_FACTOR + 0.01, true)
-        {
-            // Walkable floors do not block the raised move either.
-            if inter.normal.dot(up) < cos_climb {
-                let n_dot_dir = inter.normal.dot(dir);
-                if n_dot_dir < -1.0e-3 {
-                    let travel = inter.time_of_impact + (r + o) / n_dot_dir;
-                    if travel < reach - 1.0e-4 {
-                        return None;
-                    }
+        let mut passed_walkable = false;
+        if let Some((_, inter)) = cast_ray_skipping(
+            queries,
+            foot,
+            dir,
+            reach + (r + o) * FAN_REACH_FACTOR + 0.01,
+            |_, inter| {
+                let n = inter.normal;
+                // Walkable floors do not block the raised move either.
+                if n.dot(up) >= cos_climb {
+                    passed_walkable = true;
+                    return false;
                 }
+                if passed_walkable && n.dot(up) < FAN_BACKFACE_MAX_UP {
+                    return false;
+                }
+                n.dot(dir) < -1.0e-3
+            },
+        ) {
+            let n = inter.normal;
+            let n_dot_dir = n.dot(dir);
+            let travel = inter.time_of_impact + (r + o) / n_dot_dir;
+            if travel < reach - 1.0e-4 {
+                return None;
             }
         }
-        // 3) Landing surface below the raised destination.
-        let down = Ray::new(foot + dir * reach, -up);
-        let (drop, normal) = queries
-            .cast_ray_and_get_normal(&down, step_h + r + 0.02, true)
-            .map(|(_, inter)| (inter.time_of_impact, inter.normal))?;
+        // 3) Landing surface below the raised destination: it must be walkable.
+        let (drop, normal) = cast_ray_skipping(
+            queries,
+            foot + dir * reach,
+            -up,
+            step_h + r + o + 0.02,
+            |_, inter| inter.normal.dot(up) >= cos_climb,
+        )
+        .map(|(_, inter)| (inter.time_of_impact, inter.normal))?;
         let cos_g = normal.dot(up);
-        if cos_g < cos_climb {
+        // `rest` is the resting height of the raised capsule above the landing surface.
+        // A smaller drop means the surface is higher than `base_support + step_h` (too high
+        // to step on); a drop at the top of the range means the probe landed on the ground
+        // in front of the ledge, where `reach` overshot and there is no step at all.
+        let rest = (r + o) / cos_g.max(0.2);
+        if drop < rest - RISE_EPS || drop > step_h + rest - RISE_EPS {
             return None;
         }
-        let rest = r / cos_g.max(0.2);
-        if drop > step_h + rest + 1.0e-3 {
+        let surface_y = foot.y - drop;
+        if surface_y > base_support + step_h + RISE_EPS {
             return None;
         }
-        let lift = (drop - rest).clamp(0.0, step_h);
+        let lift = drop - rest;
         Some(raised + dir * reach - up * lift)
     }
 }
@@ -896,6 +1149,21 @@ struct FastMove {
     translation: Vector,
     grounded: bool,
     sliding_down_slope: bool,
+    /// Support height reached this tick (only while grounded).
+    support_y: Option<f32>,
+}
+
+/// Outcome of the vertical pass of [`ControllerMode::Fast`].
+struct FastVertical {
+    /// Vertical shift to apply to the capsule (along `up` only).
+    shift: Vector,
+    grounded: bool,
+    /// Support height reached (only while grounded).
+    support_y: Option<f32>,
+    sliding: bool,
+    /// True when an upward correction was refused (support rise above `max_step_height` or
+    /// no head room): the caller drops the horizontal advance and repeats the pass in place.
+    refused: bool,
 }
 
 /// Horizontal unit vector perpendicular to `up` (deterministic, any direction is fine).
@@ -903,6 +1171,46 @@ fn lateral_axis(up: Vector) -> Vector {
     let helper = if up.x.abs() < 0.9 { Vector::X } else { Vector::Y };
     let side = up.cross(helper);
     side.try_normalize().unwrap_or(Vector::X)
+}
+
+/// Casts a ray along `dir` and returns the first hit accepted by `accept`, continuing past
+/// the hits it rejects (bounded by [`FAN_RAY_SKIP_LIMIT`], so at most
+/// `1 + FAN_RAY_SKIP_LIMIT` casts per call).
+///
+/// Abandoning a ray on its first hit loses whatever stands behind that hit: a walkable
+/// floor strip in front of a wall, a grazing contact or a degenerate zero-normal hit (a ray
+/// that starts inside a solid reports a zero distance and a zero normal with `solid = true`)
+/// used to hide everything further along the ray. The cast keeps `solid = true`, so a ray
+/// that starts inside a solid stays unconstrained instead of reporting the exit surface of
+/// the shape it is embedded in.
+fn cast_ray_skipping(
+    queries: &QueryPipeline<'_>,
+    origin: Vector,
+    dir: Vector,
+    max_toi: f32,
+    mut accept: impl FnMut(ColliderHandle, &RayIntersection) -> bool,
+) -> Option<(ColliderHandle, RayIntersection)> {
+    let mut origin = origin;
+    let mut remaining = max_toi;
+    for _ in 0..=FAN_RAY_SKIP_LIMIT {
+        if remaining <= 1.0e-4 {
+            break;
+        }
+        let ray = Ray::new(origin, dir);
+        let Some((handle, inter)) = queries.cast_ray_and_get_normal(&ray, remaining, true) else {
+            return None;
+        };
+        if accept(handle, &inter) {
+            return Some((handle, inter));
+        }
+        let skip = inter.time_of_impact + FAN_RAY_SKIP_STEP;
+        if skip >= remaining {
+            return None;
+        }
+        origin += dir * skip;
+        remaining -= skip;
+    }
+    None
 }
 
 /// Rigid-body physics world backed by Rapier 3D.
@@ -1139,6 +1447,7 @@ impl RapierPhysicsWorld {
             collider_body: &self.collider_body,
             collider_character: &self.collider_character,
             gravity: self.gravity,
+            bodies_by_id: &self.bodies_by_id,
         }
     }
 
@@ -1593,6 +1902,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 sliding: false,
                 body,
                 collider,
+                support_y: None,
             },
         );
         self.collider_character.insert(collider, id);
@@ -1639,6 +1949,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.vertical_velocity = state.vertical_velocity;
         ch.grounded = state.grounded;
         ch.sliding = false;
+        // The support of the restored state is unknown: the next move derives it from the
+        // position instead of comparing against a stale height.
+        ch.support_y = None;
         let body_handle = ch.body;
         if let Some(rb) = self.bodies.get_mut(body_handle) {
             // `set_position` updates both the current and the next kinematic pose,
@@ -1665,6 +1978,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         ch.velocity = Vector::ZERO;
         ch.vertical_velocity = 0.0;
         ch.grounded = false;
+        ch.support_y = None;
         let body_handle = ch.body;
         if let Some(rb) = self.bodies.get_mut(body_handle) {
             rb.set_position(Pose::from_translation(ch.position), true);
@@ -1790,6 +2104,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
                 collider_body: &self.collider_body,
                 collider_character: &self.collider_character,
                 gravity: self.gravity,
+                bodies_by_id: &self.bodies_by_id,
             };
             let characters = &self.characters;
             let computed = &mut self.batch_computed[..n];
