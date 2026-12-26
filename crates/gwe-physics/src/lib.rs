@@ -55,6 +55,14 @@ pub mod math;
 
 pub use math::{Quat, Transform, Vec3};
 
+pub mod registry;
+
+pub use registry::{
+    character_controller_value, collision_layer_value, collision_rule_value,
+    physics_material_value, CharacterControllerDef, CollisionLayerDef, CollisionRuleDef,
+    PhysicsMaterialDef, PhysicsRegistries, PhysicsRegistryCounts, BUILTIN_PROVIDER,
+};
+
 use core::fmt;
 
 /// Opaque identifier of a rigid body inside one [`PhysicsWorld`].

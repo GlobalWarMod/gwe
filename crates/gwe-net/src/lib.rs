@@ -16,6 +16,7 @@
 //! | [`delta`] | [`DeltaHeader`], [`NetFieldMask`], [`ObjectState`], [`DeltaWriter`]/[`DeltaReader`], [`SnapshotDelta`], [`DeltaReplica`] |
 //! | [`replication`] | [`SpawnRecord`], [`SnapshotAck`], [`diff_mask`], [`InterestSet`] (wave 22A) |
 //!
+//! | [`registry`] | [`NetRegistries`]: owner-tagged message/RPC/event/RNG-stream registries (plan 45 API-2b) |
 //! # Protocol version
 //!
 //! [`PROTOCOL_VERSION`] is exchanged in [`ClientHello::protocol`] (checked by
@@ -81,6 +82,13 @@ pub mod replication;
 pub mod rng;
 pub mod transport;
 pub mod types;
+pub mod registry;
+pub use registry::{
+    net_event_value, net_message_value, rng_stream_value, rpc_value, validate_stream_name,
+    NetEventDef, NetMessageDef, NetMessageDirection, NetRegistries, NetRegistryCounts,
+    RecipientFilter, RngAlgorithm, RngStreamDef, RpcAuthority, RpcDef, BUILTIN_PROVIDER,
+    MAX_STREAM_NAME_BYTES,
+};
 pub use intents::{
     decode_rpc_payload, encode_rpc_payload, validate_rpc_name, EventQueue, GameEvent,
     GameEventKind, GameEventPacket, Intent, IntentKind, IntentPacket, IntentReject,

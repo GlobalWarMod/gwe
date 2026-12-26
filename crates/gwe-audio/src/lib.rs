@@ -31,6 +31,12 @@ mod null;
 mod stats;
 mod types;
 
+pub mod registry;
+pub use registry::{
+    audio_source_value, reverb_zone_value, subtitle_value, voice_limit_value, AudioRegistries,
+    AudioRegistryCounts, AudioSourceDef, ReverbZoneDef, SubtitleDef, VoiceLimitDef,
+    BUILTIN_PROVIDER,
+};
 pub use bank::VoiceBank;
 pub use engine::AudioEngine;
 pub use mixer::{soft_limit, Mixer, MixerConfig};

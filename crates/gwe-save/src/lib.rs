@@ -16,6 +16,7 @@
 //! | [`slot`] | slot files on disk: [`SlotManager`], atomic write, [`SlotInfo`] listing |
 //! | [`crc32`] | CRC32 (IEEE 802.3) trailer of the container |
 //!
+//! | [`registry`] | [`SaveRegistries`]: owner-tagged save section and hook registries (plan 45 API-2b) |
 //! # Container (`GWESAVE\0` v1)
 //!
 //! All integers are little-endian; strings are a `u32` byte length followed by
@@ -62,9 +63,15 @@ pub mod crc32;
 pub mod error;
 pub mod lua;
 pub mod slot;
+pub mod registry;
 pub mod value;
 
 pub use codec::{Limits, Reader, Writer};
+pub use registry::{
+    default_order, is_valid_addon_section_name, is_valid_section_name, save_hook_value,
+    section_value, SaveHookDef, SaveHookPoint, SaveRegistries, SaveRegistryCounts,
+    SectionDef, SectionMigration, BUILTIN_PROVIDER, ORDER_ADDON, ORDER_ENGINE, ORDER_LUA,
+};
 pub use container::{
     SaveFile, SaveMetadata, Section, FORMAT_VERSION, KNOWN_FLAGS, KNOWN_SECTION_FLAGS, MAGIC,
     MAX_FILE_BYTES, MAX_META_STRING_BYTES, MAX_SECTION_BYTES, MAX_SECTIONS, MAX_SECTION_NAME_BYTES,
