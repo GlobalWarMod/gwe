@@ -3514,6 +3514,37 @@ impl PlayInput {
     }
 }
 
+/// Quick save / load actions of the current frame (plan 67 Q4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QuickFrameActions {
+    save: bool,
+    load: bool,
+}
+
+impl QuickFrameActions {
+    /// `true` when no quick save / load edge is pending this frame.
+    fn is_empty(self) -> bool {
+        !self.save && !self.load
+    }
+}
+
+impl PlayInput {
+    /// Quick save / load edges of this frame (plan 67 Q4): read once at the
+    /// frame boundary, before `end_frame` clears the edge flags. `ActionState`
+    /// keeps `just_pressed` set until `end_frame`, so checking it inside the
+    /// key event handler fired again for every later event of the same
+    /// physical press (F9 down + up, F9 + another key, OS auto-repeat): two
+    /// loads, the second acting as consent for the previous version. Reading
+    /// the edges once per frame means one action per press; remapped keys use
+    /// the same `ActionId` edges.
+    fn quick_actions(&self) -> QuickFrameActions {
+        QuickFrameActions {
+            save: self.just_pressed(ActionId::QuickSave),
+            load: self.just_pressed(ActionId::QuickLoad),
+        }
+    }
+}
+
 /// [`ui_router::UiScreenInput`] over the presented Lua UI screen of the
 /// window (`LuaUiApp` + the current viewport).
 struct WindowUiSink<'a> {
@@ -3544,6 +3575,19 @@ fn should_restore_capture(
     focus_holds: bool,
 ) -> bool {
     wanted && !console_visible && !dialog_or_modal_open && !focus_holds
+}
+
+/// Whether quick save / load may run in this frame (plan 44D, 67 Q4):
+/// captured gameplay, not paused, console closed and no modal dialog / save
+/// menu owns the keyboard.
+fn quick_actions_allowed(
+    play: bool,
+    captured: bool,
+    paused: bool,
+    console_visible: bool,
+    modal: bool,
+) -> bool {
+    play && captured && !paused && !console_visible && !modal
 }
 
 struct WindowedState {
@@ -4539,26 +4583,11 @@ fn run_windowed(
                     st.input.set_context(context);
                     st.input.feed(&event);
                     if context == Context::Gameplay {
-                        // Quick save / load (44D): F5 writes the `quick` slot,
-                        // F9 restores it; never while paused, in a modal
-                        // dialog, in the save menu or with the console open.
-                        if !st.input.paused && !st.console.visible() {
-                            let modal = st.ui_lua.as_ref().map_or(false, |ui| {
-                                ui.has_open_modal()
-                                    || ui.save_menu_open()
-                                    || ui.dialog().map_or(false, |d| d.is_open())
-                            });
-                            if !modal {
-                                if st.input.just_pressed(ActionId::QuickSave) {
-                                    let mut store = save_store_for_handler.borrow_mut();
-                                    crate::save_ui::quick_save(st, &mut store, &cvars_for_handler);
-                                }
-                                if st.input.just_pressed(ActionId::QuickLoad) {
-                                    let mut store = save_store_for_handler.borrow_mut();
-                                    crate::save_ui::quick_load(st, &mut store, &cvars_for_handler);
-                                }
-                            }
-                        }
+                        // Quick save / load (F5 / F9) are read once per frame at the
+                        // frame boundary (plan 67 Q4): `just_pressed` stays set until
+                        // `end_frame`, so checking it here per key event fired again
+                        // for every later event of the same physical press (F9 down
+                        // then up, F9 followed by another key, OS auto-repeat).
                         // Escape (Pause) releases the capture and pauses the sim.
                         if st.input.just_pressed(ActionId::Pause) {
                             st.input.paused = true;
@@ -5043,6 +5072,36 @@ fn run_windowed(
                         Context::Menu
                     };
                     st.input.set_context(action_context);
+                    // Quick save / load (44D; plan 67 Q4): read at the frame
+                    // boundary, once per frame. One physical F5 / F9 press yields
+                    // one action even when down + up, F9 + another key or an OS
+                    // auto-repeat arrive before the next frame (`just_pressed`
+                    // stays set until `end_frame` below). Remapped keys use the
+                    // same `ActionId` edges.
+                    let quick = st.input.quick_actions();
+                    if !quick.is_empty() {
+                        let modal = st.ui_lua.as_ref().map_or(false, |ui| {
+                            ui.has_open_modal()
+                                || ui.save_menu_open()
+                                || ui.dialog().map_or(false, |d| d.is_open())
+                        });
+                        if quick_actions_allowed(
+                            cfg.play && st.player.is_some(),
+                            st.input.captured,
+                            st.input.paused,
+                            st.console.visible(),
+                            modal,
+                        ) {
+                            if quick.save {
+                                let mut store = save_store_for_handler.borrow_mut();
+                                crate::save_ui::quick_save(st, &mut store, &cvars_for_handler);
+                            }
+                            if quick.load {
+                                let mut store = save_store_for_handler.borrow_mut();
+                                crate::save_ui::quick_load(st, &mut store, &cvars_for_handler);
+                            }
+                        }
+                    }
                     // Deliver a key captured by `gwe.input.capture_key` even if
                     // the capture completed outside the key/mouse handlers
                     // (e.g. before `Resumed` or after a window recreate).
@@ -8804,6 +8863,140 @@ mod tests {
             "factory: {} | level load {:.1} ms",
             f.stats_line(),
             load_ms
+        );
+    }
+
+    use gwe_platform::Key;
+
+    fn quick_key(key: Key, pressed: bool, repeat: bool) -> InputEvent {
+
+        InputEvent::Key {
+            key,
+            pressed,
+            repeat,
+        }
+    }
+
+    fn quick_input(map: gwe_input::BindingMap) -> PlayInput {
+        let mut input = PlayInput::new(controls_app::SharedBindings::new(map));
+        input.set_context(Context::Gameplay);
+        input
+    }
+
+    /// One frame of the windowed loop for quick actions (plan 67 Q4): read
+    /// the edges once at the frame boundary, count the actions and clear the
+    /// edge flags like the redraw does with `end_frame`.
+    fn quick_frame(input: &mut PlayInput, saves: &mut usize, loads: &mut usize) {
+        let quick = input.quick_actions();
+        if quick.save {
+            *saves += 1;
+        }
+        if quick.load {
+            *loads += 1;
+        }
+        input.end_frame();
+    }
+
+    #[test]
+    fn quick_load_fires_once_per_press_at_the_frame_boundary() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let (mut saves, mut loads) = (0usize, 0usize);
+        // F9 down then F9 up before the frame: one load, not two.
+        input.feed(&quick_key(Key::F9, true, false));
+        input.feed(&quick_key(Key::F9, false, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (0, 1));
+        // No new press in the next frame: nothing fires.
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (0, 1));
+        // F9 followed by another key before the frame: still one load.
+        input.feed(&quick_key(Key::F9, true, false));
+        input.feed(&quick_key(Key::KeyW, true, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (0, 2));
+        // OS auto-repeat while F9 is held: no new edge, no extra load.
+        input.feed(&quick_key(Key::F9, true, true));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (0, 2));
+        // F5 down + up in one frame: one save, no load.
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F5, false, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (1, 2));
+        // Two separate presses in two frames give two actions.
+        input.feed(&quick_key(Key::F9, false, false));
+        input.end_frame();
+        input.feed(&quick_key(Key::F9, true, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        input.feed(&quick_key(Key::F9, false, false));
+        input.end_frame();
+        input.feed(&quick_key(Key::F9, true, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (1, 4));
+        // Releasing F9 alone never loads.
+        input.feed(&quick_key(Key::F9, false, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (1, 4));
+    }
+
+    #[test]
+    fn remapped_quick_keys_follow_the_same_frame_boundary_path() {
+        let mut map = gwe_input::BindingMap::defaults();
+        map.rebind(
+            ActionId::QuickLoad,
+            0,
+            gwe_input::Binding::parse("KeyL").expect("KeyL"),
+            Context::Gameplay,
+        );
+        map.rebind(
+            ActionId::QuickSave,
+            0,
+            gwe_input::Binding::parse("KeyK").expect("KeyK"),
+            Context::Gameplay,
+        );
+        let mut input = quick_input(map);
+        let (mut saves, mut loads) = (0usize, 0usize);
+        // The old F5 / F9 bindings no longer fire.
+        input.feed(&quick_key(Key::F9, true, false));
+        input.feed(&quick_key(Key::F5, true, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (0, 0));
+        input.feed(&quick_key(Key::F9, false, false));
+        input.feed(&quick_key(Key::F5, false, false));
+        input.end_frame();
+        // Remapped keys: down + up before the frame still one action each.
+        input.feed(&quick_key(Key::KeyL, true, false));
+        input.feed(&quick_key(Key::KeyL, false, false));
+        input.feed(&quick_key(Key::KeyK, true, false));
+        input.feed(&quick_key(Key::KeyK, false, false));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (1, 1));
+        quick_frame(&mut input, &mut saves, &mut loads);
+        assert_eq!((saves, loads), (1, 1));
+    }
+
+    #[test]
+    fn quick_actions_are_blocked_by_modal_console_pause_and_missing_capture() {
+        assert!(quick_actions_allowed(true, true, false, false, false));
+        assert!(
+            !quick_actions_allowed(true, true, false, false, true),
+            "a modal dialog / save menu blocks quick actions"
+        );
+        assert!(
+            !quick_actions_allowed(true, true, false, true, false),
+            "an open console blocks quick actions"
+        );
+        assert!(
+            !quick_actions_allowed(true, true, true, false, false),
+            "a paused game blocks quick actions"
+        );
+        assert!(
+            !quick_actions_allowed(true, false, false, false, false),
+            "no gameplay capture blocks quick actions"
+        );
+        assert!(
+            !quick_actions_allowed(false, true, false, false, false),
+            "a run without --play blocks quick actions"
         );
     }
 }

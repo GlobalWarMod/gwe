@@ -11,6 +11,7 @@ use gwe_core::SharedCVars;
 use gwe_lua_api::LuaApi;
 use gwe_net_session::net_app::{self, Fnv1a64};
 use gwe_save::io::{SlotRevision, SlotSettle};
+use gwe_save::slot::SlotKind;
 use gwe_save::{IoStats, Reader, Section, SlotInfo, SlotIo, SlotManager, Writer};
 
 use crate::cvars_app;
@@ -138,9 +139,13 @@ impl SaveStore {
         self.level.as_deref()
     }
 
-    /// Slot manager for `<root>/appdata/saves` (`<slot>.gwesave`).
+    /// Slot manager for the application namespace `<root>/appdata/saves/client`
+    /// (`<slot>.gwesave`, plan 67 Q1). Old application saves in the legacy
+    /// shared `<root>/appdata/saves` are still listed and read as a fallback;
+    /// dedicated server saves there are hidden and refused with a clear
+    /// "dedicated server save" error instead of a fingerprint mismatch.
     pub fn slot_manager(&self) -> SlotManager {
-        SlotManager::for_appdata(&self.root)
+        SlotManager::for_appdata_kind(&self.root, SlotKind::Client)
     }
 
     /// Level identity of the current run (cached; computed from the level
@@ -977,5 +982,91 @@ mod tests {
         assert_eq!(slot_row_label(&broken), "broken | invalid save");
         assert!(slot_detail_text(&broken).contains("bad magic"));
         assert!(slot_detail_text(&broken).contains("cannot be loaded"));
+    }
+
+    #[test]
+    fn app_namespace_hides_server_saves_and_refuses_them_before_fingerprint() {
+        let root = std::env::temp_dir().join(format!("gwe-app-ns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_text = root.to_string_lossy().to_string();
+        let shared = SlotManager::for_appdata(&root);
+        let meta = |slot: &str| gwe_save::SaveMetadata {
+            slot: slot.to_owned(),
+            display_name: slot.to_owned(),
+            level: "testlevel".to_owned(),
+            fingerprint: [7u8; 16],
+            ..gwe_save::SaveMetadata::default()
+        };
+        // Old application save in the legacy shared directory.
+        let mut app_file = gwe_save::SaveFile::new(meta("legacy"));
+        app_file
+            .set_section(Section::new("Inventory", 1, Vec::new()))
+            .unwrap();
+        let legacy_app_path = shared.save("legacy", &app_file).unwrap().path;
+        // Old dedicated server save in the same shared directory.
+        let mut server_file = gwe_save::SaveFile::new(meta("quick"));
+        for name in ["Meta", "Players", "Intents", "World"] {
+            server_file
+                .set_section(Section::new(name, 1, b"server".to_vec()))
+                .unwrap();
+        }
+        let server_path = shared.save("quick", &server_file).unwrap().path;
+        let server_bytes = std::fs::read(&server_path).unwrap();
+
+        let mut store = SaveStore::new(&root_text, Some("testlevel"));
+        // The application writes in its own `client` subdirectory.
+        assert_eq!(
+            store.slot_manager().dir(),
+            root.join("appdata").join("saves").join("client")
+        );
+        // Listing shows the old application save, never the server save.
+        let views = list_save_views(&store).expect("views");
+        let names: Vec<&str> = views.iter().map(|view| view.info.slot.as_str()).collect();
+        assert_eq!(names, vec!["legacy"], "server save is hidden: {names:?}");
+        assert_eq!(views[0].info.path, legacy_app_path);
+        let listed = list_saves(&store).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slot, "legacy");
+        // Loading the server save is refused as a server save before any
+        // fingerprint comparison.
+        let cvars: SharedCVars = crate::cvars_app::new_registry();
+        let mut targets = super::super::LoadTargets {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cull: None,
+            cvars: &cvars,
+        };
+        let err = super::super::load_slot(&mut store, "quick", &mut targets).unwrap_err();
+        assert!(err.contains("dedicated server save"), "{err}");
+        assert!(!err.contains("fingerprint"), "{err}");
+        // A client save of the same name goes to the client directory and
+        // leaves the legacy shared server file byte-identical.
+        let client_path = store.slot_manager().path_for("quick").unwrap();
+        let mut client_file = gwe_save::SaveFile::new(meta("quick"));
+        client_file
+            .set_section(Section::new("Inventory", 1, b"client".to_vec()))
+            .unwrap();
+        store
+            .slot_manager()
+            .save("quick", &client_file)
+            .expect("client save");
+        assert_eq!(client_path, root.join("appdata").join("saves").join("client").join("quick.gwesave"));
+        assert_eq!(std::fs::read(&server_path).unwrap(), server_bytes);
+        assert_eq!(
+            store.slot_manager().load_bytes("quick").unwrap(),
+            std::fs::read(&client_path).unwrap(),
+            "the client reads its own save"
+        );
+        // Both names are now visible in the application list (the client
+        // save shadows the legacy server name).
+        let names: Vec<String> = list_save_views(&store)
+            .expect("views")
+            .into_iter()
+            .map(|view| view.info.slot)
+            .collect();
+        assert_eq!(names, vec!["legacy".to_owned(), "quick".to_owned()]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

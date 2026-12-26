@@ -17,11 +17,32 @@
 
 use gwe_save::{Reader, Writer};
 
-use super::sections::{read_string, MAX_STRING_BYTES};
+use super::sections::read_string;
 use super::{SaveInputs, SECTION_PREVIEW, VERSION_PREVIEW};
 
-/// Maximum length of the stored weather name.
-const MAX_WEATHER_NAME: usize = 128;
+/// Maximum length of the stored weather name, in **bytes** of UTF-8.
+///
+/// One byte limit applies to capture ([`collect_preview`]), encoding
+/// ([`encode_preview`]) and decoding ([`decode_preview`]) (plan 67 F1). The
+/// preview is a decorative slot card, so a longer weather name is truncated
+/// at a UTF-8 character boundary; the full value is stored in the
+/// `Weather/Time` section. (The writer used to keep 128 *characters* while
+/// the reader accepted 128 *bytes*, so 43 three-byte characters (129 B)
+/// produced a save the reader rejected.)
+pub const MAX_WEATHER_NAME_BYTES: usize = 128;
+
+/// Truncates `value` to at most `max_bytes` UTF-8 bytes on a character
+/// boundary (never splits a multi-byte character).
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
 
 /// Preview metadata of one save slot (contents of the `Preview` section).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -134,12 +155,11 @@ pub fn collect_preview(inputs: &SaveInputs<'_>) -> SavePreview {
     if let Some(rt) = inputs.sim {
         preview.sim_agents = rt.sim.agent_count().min(u32::MAX as usize) as u32;
     }
-    preview.weather = crate::cvars_app::lock(inputs.cvars)
-        .get("r_weather")
-        .unwrap_or("")
-        .chars()
-        .take(MAX_WEATHER_NAME)
-        .collect();
+    {
+        let cvars = crate::cvars_app::lock(inputs.cvars);
+        let weather = cvars.get("r_weather").unwrap_or("");
+        preview.weather = truncate_utf8_bytes(weather, MAX_WEATHER_NAME_BYTES).to_owned();
+    }
     preview
 }
 
@@ -165,7 +185,7 @@ pub fn encode_preview(preview: &SavePreview) -> Vec<u8> {
     w.u32(preview.world_items);
     w.u32(preview.picked_up);
     w.u32(preview.sim_agents);
-    w.str(&preview.weather);
+    w.str(truncate_utf8_bytes(&preview.weather, MAX_WEATHER_NAME_BYTES));
     w.into_vec()
 }
 
@@ -215,7 +235,7 @@ pub fn decode_preview(payload: &[u8]) -> Result<SavePreview, String> {
     preview.world_items = r.u32().map_err(err)?;
     preview.picked_up = r.u32().map_err(err)?;
     preview.sim_agents = r.u32().map_err(err)?;
-    preview.weather = read_string(&mut r, "Preview weather", MAX_WEATHER_NAME.min(MAX_STRING_BYTES))?;
+    preview.weather = read_string(&mut r, "Preview weather", MAX_WEATHER_NAME_BYTES)?;
     if !r.is_empty() {
         return Err(format!(
             "Preview: {} trailing byte(s) in the section payload",
@@ -346,5 +366,144 @@ mod tests {
         assert_eq!(preview.weather, "weather_default_clear");
         assert!(!preview.has_actor && !preview.has_player);
         assert_eq!(preview.sim_agents, 0);
+    }
+    fn preview_with_weather(weather: &str) -> SavePreview {
+        SavePreview {
+            weather: weather.to_owned(),
+            ..sample()
+        }
+    }
+
+    fn assert_preview_roundtrip(preview: &SavePreview) -> SavePreview {
+        let bytes = encode_preview(preview);
+        let back = decode_preview(&bytes).expect("preview must decode");
+        assert_eq!(encode_preview(&back), bytes, "stable encoding");
+        back
+    }
+
+    #[test]
+    fn weather_preview_limit_is_128_bytes_for_write_and_read() {
+        // 32 x U+1F342 (4 bytes each) = exactly 128 bytes: kept unchanged.
+        let emoji = "\u{1F342}".repeat(32);
+        assert_eq!(emoji.len(), 128);
+        assert_eq!(
+            assert_preview_roundtrip(&preview_with_weather(&emoji)).weather,
+            emoji
+        );
+        // 127 / 128 ASCII bytes are kept, 129 truncates to 128.
+        for len in [127usize, 128] {
+            let value = "w".repeat(len);
+            assert_eq!(
+                assert_preview_roundtrip(&preview_with_weather(&value)).weather,
+                value
+            );
+        }
+        let value = "w".repeat(129);
+        assert_eq!(
+            assert_preview_roundtrip(&preview_with_weather(&value)).weather,
+            "w".repeat(128)
+        );
+        // 43 x U+6674 (3 bytes each) = 129 bytes: the reader used to reject
+        // it (`save string is 129 (limit 128)`); now write and read both cap
+        // at 128 bytes on a character boundary -> 42 chars = 126 bytes.
+        let long = "\u{6674}".repeat(43);
+        assert_eq!(long.len(), 129);
+        let decoded = assert_preview_roundtrip(&preview_with_weather(&long));
+        assert_eq!(decoded.weather, "\u{6674}".repeat(42));
+        assert!(decoded.weather.len() <= MAX_WEATHER_NAME_BYTES);
+        assert!(decoded.weather.is_char_boundary(decoded.weather.len()));
+        // Same limit through capture: the cvar value is truncated by bytes,
+        // not by characters.
+        let cvars: SharedCVars = crate::cvars_app::new_registry();
+        crate::cvars_app::lock(&cvars)
+            .set("r_weather", &long)
+            .unwrap();
+        let inputs = SaveInputs {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        };
+        let collected = collect_preview(&inputs);
+        assert_eq!(collected.weather, "\u{6674}".repeat(42));
+        let decoded = assert_preview_roundtrip(&collected);
+        assert_eq!(decoded.weather, "\u{6674}".repeat(42));
+    }
+
+    #[test]
+    fn weather_preview_truncates_on_a_multibyte_boundary() {
+        // 127 ASCII + one 2-byte 'é' = 129 bytes -> 127 bytes (the partial
+        // character is dropped, never split).
+        let value = format!("{}é", "a".repeat(127));
+        assert_eq!(value.len(), 129);
+        let decoded = assert_preview_roundtrip(&preview_with_weather(&value));
+        assert_eq!(decoded.weather, "a".repeat(127));
+        // 126 ASCII + 'é' = exactly 128 bytes: kept whole.
+        let exact = format!("{}é", "a".repeat(126));
+        assert_eq!(exact.len(), 128);
+        assert_eq!(
+            assert_preview_roundtrip(&preview_with_weather(&exact)).weather,
+            exact
+        );
+        // 64 x 'é' = 128 bytes kept; adding one byte drops the last 'é'.
+        let doubles = "é".repeat(64);
+        assert_eq!(doubles.len(), 128);
+        assert_eq!(
+            assert_preview_roundtrip(&preview_with_weather(&doubles)).weather,
+            doubles
+        );
+        let over = format!("{doubles}b");
+        assert_eq!(
+            assert_preview_roundtrip(&preview_with_weather(&over)).weather,
+            doubles
+        );
+    }
+
+    #[test]
+    fn weather_preview_of_the_same_name_keeps_the_new_content_and_full_cvar() {
+        // An older and a newer weather value of the same slot that differ
+        // only past the 128-byte preview limit: both decode cleanly and the
+        // bounded preview is the shared prefix.
+        let prefix = "p".repeat(128);
+        let previous = format!("{prefix}old");
+        let current = format!("{prefix}new");
+        assert_eq!(
+            encode_preview(&preview_with_weather(&previous)),
+            encode_preview(&preview_with_weather(&current)),
+            "the preview keeps the first 128 bytes"
+        );
+        let old = assert_preview_roundtrip(&preview_with_weather(&previous));
+        let new = assert_preview_roundtrip(&preview_with_weather(&current));
+        assert_eq!(old.weather, prefix);
+        assert_eq!(new.weather, prefix);
+        // A new short value replaces the previous preview content.
+        let short = assert_preview_roundtrip(&preview_with_weather("weather_new"));
+        assert_eq!(short.weather, "weather_new");
+        assert_ne!(encode_preview(&short), encode_preview(&new));
+        // The full value stays in the cvar (`Weather/Time` section): only the
+        // decorative preview copy is bounded.
+        let cvars: SharedCVars = crate::cvars_app::new_registry();
+        let long = format!("{}x", "\u{6674}".repeat(43)); // 130 B, 44 chars
+        crate::cvars_app::lock(&cvars)
+            .set("r_weather", &long)
+            .unwrap();
+        let inputs = SaveInputs {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars: &cvars,
+        };
+        let collected = collect_preview(&inputs);
+        assert_eq!(collected.weather.len(), 126);
+        {
+            let reg = crate::cvars_app::lock(&cvars);
+            assert_eq!(
+                reg.get("r_weather").unwrap(),
+                long,
+                "the full weather name stays in the cvar (Weather/Time)"
+            );
+        }
     }
 }

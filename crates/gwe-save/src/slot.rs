@@ -4,13 +4,32 @@
 //! # Layout
 //!
 //! Slot files live in one directory (given to [`SlotManager::new`]; the
-//! application normally passes `<root>/appdata/saves`, see
-//! [`SlotManager::for_appdata`]) and are named `<slot>.gwesave`
+//! application normally passes `<root>/appdata/saves/client`, see
+//! [`SlotManager::for_appdata_kind`]) and are named `<slot>.gwesave`
 //! ([`SLOT_EXTENSION`]). A slot name is 1..=[`MAX_SLOT_NAME_BYTES`] ASCII
 //! characters from `a-z`, `A-Z`, `0-9`, `_` and `-`; path separators, dots,
 //! whitespace, control characters and Windows reserved device names (`CON`,
 //! `NUL`, `COM1`, ...) are rejected, so a slot name can never escape the
 //! directory.
+//!
+//! # Namespaces (plan 67 Q1)
+//!
+//! Application (client) saves and dedicated server saves no longer share
+//! slot names:
+//!
+//! * the **client** namespace writes `<root>/appdata/saves/client/<slot>.gwesave`
+//!   ([`SlotKind::Client`]); old application saves still in the legacy shared
+//!   directory `<root>/appdata/saves/<slot>.gwesave` are read as a fallback;
+//! * the **server** namespace keeps `<root>/appdata/saves/<slot>.gwesave`
+//!   ([`SlotKind::Server`], 44E / 66A saves and tools keep working) and
+//!   refuses or hides files of the other kind.
+//!
+//! The kind of a legacy shared file is derived from its sections
+//! ([`classify_save`]): a dedicated save always carries `Meta` + `Players` +
+//! `Intents`, an application save always carries `Inventory`/`Actor`/
+//! `Weather/Time` (and `Player`/`World/Sim`). A kind-scoped manager never
+//! overwrites, loads or deletes a file of the other kind: the error names the
+//! foreign kind instead of reporting a fingerprint mismatch.
 //!
 //! # Atomic write
 //!
@@ -43,6 +62,93 @@ pub const SLOT_EXTENSION: &str = "gwesave";
 pub const MAX_SLOT_NAME_BYTES: usize = 64;
 /// Directory name used under `<root>/appdata` ([`SlotManager::for_appdata`]).
 pub const SAVES_DIR_NAME: &str = "saves";
+/// Subdirectory of `<root>/appdata/saves` written by the client namespace
+/// ([`SlotKind::Client`], [`SlotManager::for_appdata_kind`]).
+pub const CLIENT_SAVES_DIR_NAME: &str = "client";
+
+/// Kind of save stored in a slot namespace (plan 67 Q1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotKind {
+    /// Application / client save: `<root>/appdata/saves/client/<slot>.gwesave`.
+    Client,
+    /// Dedicated server save: `<root>/appdata/saves/<slot>.gwesave` (44E).
+    Server,
+}
+
+impl SlotKind {
+    /// Human-readable kind used in error messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            SlotKind::Client => "application",
+            SlotKind::Server => "dedicated server",
+        }
+    }
+}
+
+/// Derives the kind of a parsed `GWESAVE` container from its sections
+/// (plan 67 Q1), or `None` when the sections do not identify one kind.
+///
+/// Dedicated server saves (44E) always carry `Meta`, `Players` and `Intents`;
+/// application saves (44A+) always carry `Inventory`/`Actor`/`Weather/Time`
+/// (plus `Player`, `World/Sim` and `Lua` when applicable). `Items` and
+/// `World` are not markers: both kinds write an `Items` section (with
+/// different payloads) and the application section is `World/Sim`, not
+/// `World`.
+pub fn classify_save(file: &SaveFile) -> Option<SlotKind> {
+    let has = |name: &str| file.section(name).is_some();
+    let server = has("Meta") && has("Players") && has("Intents");
+    let client = has("Inventory")
+        || has("Actor")
+        || has("World/Sim")
+        || has("Weather/Time")
+        || has("Player");
+    match (server, client) {
+        (true, false) => Some(SlotKind::Server),
+        (false, true) => Some(SlotKind::Client),
+        _ => None,
+    }
+}
+
+/// Kind of an existing slot file, when it parses and its sections identify one.
+fn kind_of_file(path: &Path) -> Option<SlotKind> {
+    let bytes = fs::read(path).ok()?;
+    let file = SaveFile::parse(&bytes).ok()?;
+    classify_save(&file)
+}
+
+fn foreign_kind(slot: &str, path: &Path, found: SlotKind, expected: SlotKind) -> SlotError {
+    SlotError::ForeignKind {
+        slot: slot.to_owned(),
+        path: path.display().to_string(),
+        found,
+        expected,
+    }
+}
+
+/// Refuses a target file of the other kind before it is replaced or removed.
+fn check_file_kind(slot: &str, path: &Path, expected: SlotKind) -> Result<(), SlotError> {
+    match kind_of_file(path) {
+        Some(found) if found != expected => Err(foreign_kind(slot, path, found, expected)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses already-read bytes of the other kind before they are used.
+fn check_bytes_kind(
+    slot: &str,
+    path: &Path,
+    bytes: &[u8],
+    expected: SlotKind,
+) -> Result<(), SlotError> {
+    let Ok(file) = SaveFile::parse(bytes) else {
+        // Corrupt container: the caller reports the parse error as before.
+        return Ok(());
+    };
+    match classify_save(&file) {
+        Some(found) if found != expected => Err(foreign_kind(slot, path, found, expected)),
+        _ => Ok(()),
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +170,19 @@ pub enum SlotError {
     },
     /// The slot file exists but is not a valid save.
     Save(SaveError),
+    /// The slot file belongs to the other save kind (plan 67 Q1): an
+    /// application save offered to the server namespace or a dedicated
+    /// server save offered to the application namespace.
+    ForeignKind {
+        /// Slot name.
+        slot: String,
+        /// File that holds the foreign save.
+        path: String,
+        /// Kind found in the file.
+        found: SlotKind,
+        /// Kind the namespace expects.
+        expected: SlotKind,
+    },
     /// A filesystem operation failed.
     Io {
         /// Path involved (lossy display).
@@ -83,6 +202,17 @@ impl std::fmt::Display for SlotError {
             }
             SlotError::NotFound { slot } => write!(f, "save slot `{slot}` does not exist"),
             SlotError::Save(error) => write!(f, "slot: {error}"),
+            SlotError::ForeignKind {
+                slot,
+                path,
+                found,
+                expected,
+            } => write!(
+                f,
+                "slot '{slot}' at {path} holds a {} save, not a {} save (application and dedicated server saves use separate slot namespaces)",
+                found.label(),
+                expected.label()
+            ),
             SlotError::Io {
                 path,
                 kind,
@@ -212,36 +342,89 @@ impl EncodedSlot {
     }
 }
 
-/// Slot files in one directory.
+/// Slot files in one directory (optionally scoped to one save kind).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotManager {
     dir: PathBuf,
+    /// Namespace kind when this manager belongs to one kind of save
+    /// (plan 67 Q1); `None` for an untyped manager (`new`, `for_appdata`).
+    kind: Option<SlotKind>,
+    /// Legacy shared directory `<root>/appdata/saves` read as a fallback for
+    /// old client saves (only set for the client namespace).
+    legacy_dir: Option<PathBuf>,
 }
 
 impl SlotManager {
     /// Manager for the slot directory `dir` (created on the first save).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    /// Manager for `<root>/appdata/saves`.
-    pub fn for_appdata(root: impl AsRef<Path>) -> Self {
         Self {
-            dir: root
-                .as_ref()
-                .join("appdata")
-                .join(SAVES_DIR_NAME),
+            dir: dir.into(),
+            kind: None,
+            legacy_dir: None,
         }
     }
 
-    /// The slot directory.
+    /// Manager for the shared (untyped) directory `<root>/appdata/saves`.
+    ///
+    /// Kept for tools, tests and the dedicated server's existing directory;
+    /// new code that reads or writes one kind uses [`Self::for_appdata_kind`].
+    pub fn for_appdata(root: impl AsRef<Path>) -> Self {
+        Self::new(
+            root.as_ref()
+                .join("appdata")
+                .join(SAVES_DIR_NAME),
+        )
+    }
+
+    /// Manager of the `kind` slot namespace under `<root>/appdata/saves`
+    /// (plan 67 Q1).
+    ///
+    /// * [`SlotKind::Client`] writes `<root>/appdata/saves/client`; existing
+    ///   application saves in the legacy shared `<root>/appdata/saves` are
+    ///   still listed, read and deleted, while dedicated server files there
+    ///   are hidden and refused;
+    /// * [`SlotKind::Server`] keeps `<root>/appdata/saves` (44E / 66A saves
+    ///   and tooling) but hides, refuses and never overwrites application
+    ///   saves.
+    pub fn for_appdata_kind(root: impl AsRef<Path>, kind: SlotKind) -> Self {
+        let saves = root.as_ref().join("appdata").join(SAVES_DIR_NAME);
+        match kind {
+            SlotKind::Client => Self {
+                dir: saves.join(CLIENT_SAVES_DIR_NAME),
+                kind: Some(SlotKind::Client),
+                legacy_dir: Some(saves),
+            },
+            SlotKind::Server => Self {
+                dir: saves,
+                kind: Some(SlotKind::Server),
+                legacy_dir: None,
+            },
+        }
+    }
+
+    /// Namespace kind of this manager (`None` for an untyped manager).
+    pub fn kind(&self) -> Option<SlotKind> {
+        self.kind
+    }
+
+    /// The slot directory (the namespace directory for a kind-scoped manager).
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Path of `slot`'s file (validates the slot name).
+    /// Path of `slot`'s file in this manager's own directory (validates the
+    /// slot name). Writes always go here, never into the legacy directory.
     pub fn path_for(&self, slot: &str) -> Result<PathBuf, SlotError> {
         Ok(self.dir.join(slot_file_name(slot)?))
+    }
+
+    /// Path of `slot` in the legacy shared directory, when this manager has
+    /// one (client namespace only).
+    fn legacy_path_for(&self, slot: &str) -> Result<Option<PathBuf>, SlotError> {
+        match &self.legacy_dir {
+            Some(dir) => Ok(Some(dir.join(slot_file_name(slot)?))),
+            None => Ok(None),
+        }
     }
 
     /// Creates the slot directory when it does not exist yet.
@@ -249,9 +432,28 @@ impl SlotManager {
         fs::create_dir_all(&self.dir).map_err(|error| io_error(&self.dir, error))
     }
 
-    /// `true` when `slot` exists on disk.
+    /// `true` when `slot` exists on disk in this namespace (a legacy shared
+    /// file counts only when it is not of the other kind).
     pub fn exists(&self, slot: &str) -> Result<bool, SlotError> {
-        Ok(self.path_for(slot)?.is_file())
+        let path = self.path_for(slot)?;
+        if path.is_file() {
+            return Ok(match self.kind {
+                Some(kind) => match kind_of_file(&path) {
+                    Some(found) => found == kind,
+                    None => true,
+                },
+                None => true,
+            });
+        }
+        if let Some(legacy) = self.legacy_path_for(slot)? {
+            if legacy.is_file() {
+                return Ok(match self.kind {
+                    Some(kind) => kind_of_file(&legacy) == Some(kind),
+                    None => true,
+                });
+            }
+        }
+        Ok(false)
     }
 
     /// Encodes `save` for `slot` without touching the disk: fills an empty
@@ -300,6 +502,14 @@ impl SlotManager {
     ) -> Result<SlotInfo, SlotError> {
         validate_slot_name(&encoded.slot)?;
         let path = self.path_for(&encoded.slot)?;
+        // Plan 67 Q1: a kind-scoped namespace never overwrites a file of the
+        // other kind left in its directory (e.g. a legacy application save in
+        // the shared root next to a server save of the same name).
+        if let Some(expected) = self.kind {
+            if path.is_file() {
+                check_file_kind(&encoded.slot, &path, expected)?;
+            }
+        }
         self.ensure_dir()?;
         self.write_atomic(&path, &encoded.bytes, before_rename)?;
         Ok(SlotInfo {
@@ -323,130 +533,171 @@ impl SlotManager {
         self.write_encoded(&encoded)
     }
 
-    /// Reads and parses the slot `slot`.
+    /// Reads and parses the slot `slot` (legacy shared saves of this kind are
+    /// found when the own namespace has no file of that name; a file of the
+    /// other kind is refused with [`SlotError::ForeignKind`]).
     pub fn load(&self, slot: &str) -> Result<SaveFile, SlotError> {
-        let path = self.path_for(slot)?;
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SlotError::NotFound {
-                    slot: slot.to_owned(),
-                })
-            }
-            Err(error) => return Err(io_error(&path, error)),
-        };
+        let bytes = self.load_bytes(slot)?;
         Ok(SaveFile::parse(&bytes)?)
     }
 
     /// Reads the raw bytes of the slot `slot` without parsing them.
+    ///
+    /// A kind-scoped manager reads its own directory first and then the
+    /// legacy shared directory (client namespace only); bytes of the other
+    /// kind are refused before they reach a parser / fingerprint check.
     pub fn load_bytes(&self, slot: &str) -> Result<Vec<u8>, SlotError> {
-        let path = self.path_for(slot)?;
-        fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SlotError::NotFound {
-                    slot: slot.to_owned(),
+        let own = self.path_for(slot)?;
+        let (path, bytes) = match fs::read(&own) {
+            Ok(bytes) => (own, bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match self.legacy_path_for(slot)? {
+                    Some(legacy) if legacy.is_file() => {
+                        let bytes = fs::read(&legacy).map_err(|e| io_error(&legacy, e))?;
+                        (legacy, bytes)
+                    }
+                    _ => {
+                        return Err(SlotError::NotFound {
+                            slot: slot.to_owned(),
+                        })
+                    }
                 }
-            } else {
-                io_error(&path, error)
             }
-        })
+            Err(error) => return Err(io_error(&own, error)),
+        };
+        if let Some(expected) = self.kind {
+            check_bytes_kind(slot, &path, &bytes, expected)?;
+        }
+        Ok(bytes)
     }
 
-    /// Deletes the slot `slot`.
+    /// Deletes the slot `slot` of this namespace (own directory first, then
+    /// an old save of the same kind in the legacy shared directory). A file
+    /// of the other kind is never removed.
     pub fn delete(&self, slot: &str) -> Result<(), SlotError> {
         let path = self.path_for(slot)?;
-        fs::remove_file(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SlotError::NotFound {
-                    slot: slot.to_owned(),
+        if path.exists() {
+            if let Some(expected) = self.kind {
+                if path.is_file() {
+                    check_file_kind(slot, &path, expected)?;
                 }
-            } else {
-                io_error(&path, error)
             }
+            return fs::remove_file(&path).map_err(|error| io_error(&path, error));
+        }
+        if let Some(legacy) = self.legacy_path_for(slot)? {
+            if legacy.is_file() {
+                if let Some(expected) = self.kind {
+                    check_file_kind(slot, &legacy, expected)?;
+                }
+                return fs::remove_file(&legacy).map_err(|error| io_error(&legacy, error));
+            }
+        }
+        Err(SlotError::NotFound {
+            slot: slot.to_owned(),
         })
     }
 
-    /// Lists every `*.gwesave` file of the directory, sorted by slot name.
+    /// Lists every `*.gwesave` file of the namespace, sorted by slot name.
     ///
-    /// A missing directory yields an empty list. Corrupt files are listed
-    /// with `error = Some(..)`; temporary files are skipped.
+    /// A missing directory yields an empty list. Corrupt files of the own
+    /// directory are listed with `error = Some(..)`; temporary files are
+    /// skipped. For a kind-scoped manager files of the other kind are hidden
+    /// and old saves of this kind in the legacy shared directory are
+    /// included unless the own namespace shadows the name.
     pub fn list(&self) -> Result<Vec<SlotInfo>, SlotError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error(&self.dir, error)),
-        };
         let mut infos: Vec<SlotInfo> = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| io_error(&self.dir, error))?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| io_error(&self.dir, error))?;
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(slot) = slot_name_of(&path) else {
+                        continue;
+                    };
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    let (metadata, error) = match fs::read(&path) {
+                        Ok(bytes) => match SaveFile::parse(&bytes) {
+                            Ok(file) => {
+                                if let Some(expected) = self.kind {
+                                    if let Some(found) = classify_save(&file) {
+                                        if found != expected {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                (Some(file.metadata), None)
+                            }
+                            Err(error) => (None, Some(error.to_string())),
+                        },
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                    infos.push(SlotInfo {
+                        slot,
+                        path,
+                        size,
+                        metadata,
+                        error,
+                    });
+                }
             }
-            let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-                continue;
-            };
-            if extension != SLOT_EXTENSION {
-                continue;
-            }
-            let Some(slot) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if validate_slot_name(slot).is_err() {
-                continue;
-            }
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            let (metadata, error) = match fs::read(&path) {
-                Ok(bytes) => match SaveFile::parse(&bytes) {
-                    Ok(file) => (Some(file.metadata), None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&self.dir, error)),
+        }
+        if let (Some(legacy_dir), Some(expected)) = (&self.legacy_dir, self.kind) {
+            for (slot, path) in slot_files_in(legacy_dir)? {
+                if infos.iter().any(|info| info.slot == slot) {
+                    continue;
+                }
+                // Only old saves of this kind are visible; a foreign save in
+                // the shared directory belongs to the other namespace.
+                if kind_of_file(&path) != Some(expected) {
+                    continue;
+                }
+                let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                let (metadata, error) = match fs::read(&path) {
+                    Ok(bytes) => match SaveFile::parse(&bytes) {
+                        Ok(file) => (Some(file.metadata), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
                     Err(error) => (None, Some(error.to_string())),
-                },
-                Err(error) => (None, Some(error.to_string())),
-            };
-            infos.push(SlotInfo {
-                slot: slot.to_owned(),
-                path,
-                size,
-                metadata,
-                error,
-            });
+                };
+                infos.push(SlotInfo {
+                    slot,
+                    path,
+                    size,
+                    metadata,
+                    error,
+                });
+            }
         }
         infos.sort_by(|a, b| a.slot.cmp(&b.slot));
         Ok(infos)
     }
 
-    /// Slot names and paths present in the directory, sorted by slot name,
-    /// **without reading the files** (unlike [`SlotManager::list`], which
-    /// parses every slot to report its metadata). Used by the save menu to
-    /// read every slot exactly once.
+    /// Slot names and paths present in the namespace, sorted by slot name.
+    ///
+    /// For an untyped manager the files are not read (unlike
+    /// [`SlotManager::list`]); a kind-scoped manager reads the legacy shared
+    /// directory only to keep files of the other kind out.
     pub fn slot_files(&self) -> Result<Vec<(String, PathBuf)>, SlotError> {
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(io_error(&self.dir, error)),
-        };
-        let mut out: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| io_error(&self.dir, error))?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+        let mut out = slot_files_in(&self.dir)?;
+        if let Some(legacy_dir) = &self.legacy_dir {
+            for (slot, path) in slot_files_in(legacy_dir)? {
+                if out.iter().any(|(name, _)| *name == slot) {
+                    continue;
+                }
+                if let Some(expected) = self.kind {
+                    if kind_of_file(&path) != Some(expected) {
+                        continue;
+                    }
+                }
+                out.push((slot, path));
             }
-            let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-                continue;
-            };
-            if extension != SLOT_EXTENSION {
-                continue;
-            }
-            let Some(slot) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if validate_slot_name(slot).is_err() {
-                continue;
-            }
-            out.push((slot.to_owned(), path));
+            out.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -454,25 +705,44 @@ impl SlotManager {
     /// metadata or parse error) and the parsed [`SaveFile`] when the file is a
     /// valid save.
     ///
-    /// `Err` is returned only when the file cannot be read at all
-    /// ([`SlotError::NotFound`], an i/o error or a bad slot name); a corrupt
-    /// file yields a [`SlotInfo`] with `metadata = None`, `error = Some(..)`
-    /// and `None` for the file. Metadata and the optional `Preview` section
-    /// therefore always come from the same bytes.
+    /// `Err` is returned when the file cannot be read at all
+    /// ([`SlotError::NotFound`], an i/o error or a bad slot name), when a
+    /// kind-scoped manager finds a file of the other kind
+    /// ([`SlotError::ForeignKind`]); a corrupt file yields a [`SlotInfo`] with
+    /// `metadata = None`, `error = Some(..)` and `None` for the file. Metadata
+    /// and the optional `Preview` section therefore always come from the same
+    /// bytes.
     pub fn read_slot(&self, slot: &str) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
-        let path = self.path_for(slot)?;
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        let own = self.path_for(slot)?;
+        let (path, bytes) = match fs::read(&own) {
+            Ok(bytes) => (own, bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SlotError::NotFound {
-                    slot: slot.to_owned(),
-                })
+                match self.legacy_path_for(slot)? {
+                    Some(legacy) if legacy.is_file() => {
+                        let bytes = fs::read(&legacy).map_err(|e| io_error(&legacy, e))?;
+                        (legacy, bytes)
+                    }
+                    _ => {
+                        return Err(SlotError::NotFound {
+                            slot: slot.to_owned(),
+                        })
+                    }
+                }
             }
-            Err(error) => return Err(io_error(&path, error)),
+            Err(error) => return Err(io_error(&own, error)),
         };
         let size = bytes.len() as u64;
         let (metadata, error, file) = match SaveFile::parse(&bytes) {
-            Ok(file) => (Some(file.metadata.clone()), None, Some(file)),
+            Ok(file) => {
+                if let Some(expected) = self.kind {
+                    if let Some(found) = classify_save(&file) {
+                        if found != expected {
+                            return Err(foreign_kind(slot, &path, found, expected));
+                        }
+                    }
+                }
+                (Some(file.metadata.clone()), None, Some(file))
+            }
             Err(error) => (None, Some(error.to_string()), None),
         };
         Ok((
@@ -529,6 +799,43 @@ impl SlotManager {
         self.dir
             .join(format!(".{name}.{}.{}.part", std::process::id(), counter))
     }
+}
+
+/// Slot name of a `<slot>.gwesave` path, when the name is valid.
+fn slot_name_of(path: &Path) -> Option<String> {
+    let extension = path.extension().and_then(|ext| ext.to_str())?;
+    if extension != SLOT_EXTENSION {
+        return None;
+    }
+    let slot = path.file_stem().and_then(|stem| stem.to_str())?;
+    if validate_slot_name(slot).is_err() {
+        return None;
+    }
+    Some(slot.to_owned())
+}
+
+/// Every `*.gwesave` file of `dir` with a valid slot name, sorted; a missing
+/// directory is empty.
+fn slot_files_in(dir: &Path) -> Result<Vec<(String, PathBuf)>, SlotError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(dir, error)),
+    };
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error(dir, error))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(slot) = slot_name_of(&path) else {
+            continue;
+        };
+        out.push((slot, path));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -887,5 +1194,241 @@ mod tests {
         assert_eq!(ok_calls, 1);
         assert_eq!(info.size, enc.bytes.len() as u64);
         assert_eq!(slots.load("quick").unwrap().metadata.tick, 2);
+    }
+
+    fn app_file(slot: &str, tick: u64, marker: &[u8]) -> SaveFile {
+        let mut file = SaveFile::new(metadata(slot, tick));
+        for name in ["Inventory", "Actor", "Player", "Weather/Time", "World/Sim"] {
+            file.set_section(Section::new(name, 1, marker.to_vec()))
+                .unwrap();
+        }
+        file
+    }
+
+    fn server_file(slot: &str, tick: u64, marker: &[u8]) -> SaveFile {
+        let mut file = SaveFile::new(metadata(slot, tick));
+        for name in ["Meta", "World", "Players", "Items", "Intents"] {
+            file.set_section(Section::new(name, 1, marker.to_vec()))
+                .unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn namespaced_slots_keep_client_and_server_quick_apart_in_both_orders() {
+        let temp = TempDir::new("namespaces");
+        let root = &temp.0;
+        let server = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        assert_eq!(server.dir(), root.join("appdata").join("saves"));
+        assert_eq!(
+            client.dir(),
+            root.join("appdata").join("saves").join("client")
+        );
+        assert_eq!(server.kind(), Some(SlotKind::Server));
+        assert_eq!(client.kind(), Some(SlotKind::Client));
+
+        // Order A: server writes `quick`, then the client writes `quick`.
+        let server_a = server.save("quick", &server_file("quick", 11, b"server-A")).unwrap();
+        let client_a = client.save("quick", &app_file("quick", 22, b"client-A")).unwrap();
+        assert_eq!(server_a.path, root.join("appdata").join("saves").join("quick.gwesave"));
+        assert_eq!(client_a.path, client.dir().join("quick.gwesave"));
+        assert_ne!(server_a.path, client_a.path);
+        assert_eq!(server.load("quick").unwrap().metadata.tick, 11);
+        assert_eq!(server.load("quick").unwrap().section("Meta").unwrap().bytes, b"server-A");
+        assert_eq!(client.load("quick").unwrap().metadata.tick, 22);
+        assert_eq!(
+            client.load("quick").unwrap().section("Inventory").unwrap().bytes,
+            b"client-A"
+        );
+        assert_eq!(
+            server.load_bytes("quick").unwrap(),
+            fs::read(server_a.path.clone()).unwrap()
+        );
+        assert_eq!(
+            client.load_bytes("quick").unwrap(),
+            fs::read(client_a.path.clone()).unwrap()
+        );
+
+        // Order B: client writes first, then the server writes the same name.
+        server.delete("quick").unwrap();
+        client.delete("quick").unwrap();
+        client.save("quick", &app_file("quick", 33, b"client-B")).unwrap();
+        server.save("quick", &server_file("quick", 44, b"server-B")).unwrap();
+        assert_eq!(server.load("quick").unwrap().metadata.tick, 44);
+        assert_eq!(client.load("quick").unwrap().metadata.tick, 33);
+
+        // Two server instances share the server namespace; a client save of
+        // the same name stays in its own directory.
+        let server2 = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        assert_eq!(server2.load("quick").unwrap().metadata.tick, 44);
+        server2
+            .save("autosave", &server_file("autosave", 55, b"server-auto"))
+            .unwrap();
+        assert_eq!(server.load("autosave").unwrap().metadata.tick, 55);
+        assert!(
+            matches!(
+                client.load("autosave"),
+                Err(SlotError::ForeignKind {
+                    found: SlotKind::Server,
+                    expected: SlotKind::Client,
+                    ..
+                })
+            ),
+            "the client namespace never reads a server file of the shared directory"
+        );
+        assert!(!client.exists("autosave").unwrap());
+        // Two client instances share the client namespace.
+        let client2 = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        assert_eq!(client2.load("quick").unwrap().metadata.tick, 33);
+        client2
+            .save("slot2", &app_file("slot2", 66, b"client-C"))
+            .unwrap();
+        assert_eq!(client.load("slot2").unwrap().metadata.tick, 66);
+        assert!(matches!(
+            server.load("slot2"),
+            Err(SlotError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_shared_saves_are_read_by_their_kind_and_foreign_kind_is_refused() {
+        let temp = TempDir::new("legacy-kind");
+        let root = &temp.0;
+        let shared = SlotManager::for_appdata(root);
+        let app_path = shared
+            .save("legacy_app", &app_file("legacy_app", 101, b"old-app"))
+            .unwrap()
+            .path;
+        let server_path = shared
+            .save("legacy_server", &server_file("legacy_server", 202, b"old-server"))
+            .unwrap()
+            .path;
+        let app_bytes = fs::read(&app_path).unwrap();
+        let server_bytes = fs::read(&server_path).unwrap();
+
+        // Client namespace: old application save is listed and read; the old
+        // server save is hidden and refused with the foreign-kind message.
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        let names: Vec<String> = client
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|info| info.slot)
+            .collect();
+        assert_eq!(names, vec!["legacy_app"]);
+        assert_eq!(
+            client
+                .slot_files()
+                .unwrap()
+                .into_iter()
+                .map(|(slot, _)| slot)
+                .collect::<Vec<_>>(),
+            vec!["legacy_app"]
+        );
+        assert_eq!(client.load("legacy_app").unwrap().metadata.tick, 101);
+        assert!(client.exists("legacy_app").unwrap());
+        assert!(!client.exists("legacy_server").unwrap());
+        let error = client.load_bytes("legacy_server").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::ForeignKind {
+                    found: SlotKind::Server,
+                    expected: SlotKind::Client,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("dedicated server save"), "{error}");
+        assert_eq!(client.read_slot("legacy_server").unwrap_err(), error);
+
+        // A client save of the same name goes to its own directory and never
+        // touches the old shared server file.
+        let saved = client
+            .save("legacy_server", &app_file("legacy_server", 303, b"new-client"))
+            .unwrap();
+        assert_eq!(saved.path, client.dir().join("legacy_server.gwesave"));
+        assert_eq!(fs::read(&server_path).unwrap(), server_bytes);
+        assert_eq!(
+            client.load("legacy_server").unwrap().metadata.tick,
+            303,
+            "the new client-namespace save shadows the legacy server name"
+        );
+
+        // Server namespace: old server save is listed and read; the old app
+        // save is hidden, refused and cannot be overwritten in the shared root.
+        let server = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        let names: Vec<String> = server
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|info| info.slot)
+            .collect();
+        assert_eq!(names, vec!["legacy_server"]);
+        assert_eq!(server.load("legacy_server").unwrap().metadata.tick, 202);
+        let error = server.load_bytes("legacy_app").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SlotError::ForeignKind {
+                    found: SlotKind::Client,
+                    expected: SlotKind::Server,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("application save"), "{error}");
+        assert!(server
+            .load_bytes("legacy_server")
+            .unwrap()
+            .starts_with(&server_bytes[..8]));
+        let error = server
+            .save("legacy_app", &server_file("legacy_app", 404, b"new-server"))
+            .unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&app_path).unwrap(), app_bytes, "old app save intact");
+        // Deleting a foreign legacy file is refused as well.
+        assert!(matches!(
+            server.delete("legacy_app"),
+            Err(SlotError::ForeignKind { .. })
+        ));
+        assert_eq!(fs::read(&app_path).unwrap(), app_bytes);
+        // The untyped shared manager (tools / legacy tests) still reads both.
+        assert_eq!(shared.load("legacy_app").unwrap().metadata.tick, 101);
+        assert_eq!(shared.load("legacy_server").unwrap().metadata.tick, 202);
+    }
+
+    #[test]
+    fn foreign_kind_file_in_own_namespace_is_never_overwritten() {
+        let temp = TempDir::new("foreign-own");
+        let root = &temp.0;
+        let client = SlotManager::for_appdata_kind(root, SlotKind::Client);
+        let client_path = client.path_for("intruder").unwrap();
+        fs::create_dir_all(client_path.parent().unwrap()).unwrap();
+        let foreign = server_file("intruder", 7, b"server-bytes").encode().unwrap();
+        fs::write(&client_path, &foreign).unwrap();
+        let error = client
+            .save("intruder", &app_file("intruder", 8, b"client-bytes"))
+            .unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&client_path).unwrap(), foreign);
+        assert!(matches!(
+            client.load_bytes("intruder"),
+            Err(SlotError::ForeignKind { .. })
+        ));
+
+        let server = SlotManager::for_appdata_kind(root, SlotKind::Server);
+        let server_path = server.path_for("intruder").unwrap();
+        fs::create_dir_all(server_path.parent().unwrap()).unwrap();
+        let foreign = app_file("intruder", 9, b"app-bytes").encode().unwrap();
+        fs::write(&server_path, &foreign).unwrap();
+        let error = server
+            .save("intruder", &server_file("intruder", 10, b"server-bytes"))
+            .unwrap_err();
+        assert!(matches!(error, SlotError::ForeignKind { .. }), "{error:?}");
+        assert_eq!(fs::read(&server_path).unwrap(), foreign);
     }
 }

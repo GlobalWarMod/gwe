@@ -302,7 +302,7 @@ pub fn load_save(
     };
     let (slot, path, bytes) = match &slot_name {
         Some(slot) => {
-            let manager = SlotManager::for_appdata(root);
+            let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
             let path = manager
                 .path_for(slot)
                 .map_err(|e| format!("save slot '{slot}': {e}"))?;
@@ -363,6 +363,26 @@ pub fn load_save(
     // ---- GWESAVE container ----
     let decode_started = Instant::now();
     let file = SaveFile::parse(&bytes).map_err(|e| format!("save '{raw}': {e}"))?;
+    // Plan 67 Q1: refuse a save of the other kind before the level / fingerprint checks, so
+    // a client save is reported as such instead of a misleading fingerprint mismatch.
+    match gwe_save::slot::classify_save(&file) {
+        Some(gwe_save::slot::SlotKind::Server) => {}
+        Some(other) => {
+            return Err(format!(
+                "save '{slot}' ('{}') holds a {} save, not a dedicated server save \
+                 (application and server saves use separate slot namespaces)",
+                path.display(),
+                other.label()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "save '{slot}' ('{}') is not a dedicated server save (missing the server \
+                 Meta/Players/Intents sections)",
+                path.display()
+            ));
+        }
+    }
     if file.metadata.level != expect.level {
         return Err(format!(
             "save '{slot}' is for level '{}' (the server runs '{}')",
@@ -554,7 +574,7 @@ pub fn save_save(
     let encode_started = Instant::now();
     file.encode().map_err(|e| format!("encode save '{slot}': {e}"))?;
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
-    let manager = SlotManager::for_appdata(root);
+    let manager = SlotManager::for_appdata_kind(root, gwe_save::slot::SlotKind::Server);
     let path = manager
         .path_for(&slot)
         .map_err(|e| format!("save slot '{slot}': {e}"))?;
@@ -636,5 +656,87 @@ impl LoadedSave {
             apply_world_ms: self.apply_world_ms,
             apply_session_ms: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    use gwe_save::{SaveFile, SaveMetadata, Section};
+
+    const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+    /// Plan 67 Q1: an application save is refused as such (never as a
+    /// fingerprint mismatch) from a slot name and from an explicit path.
+    #[test]
+    fn dedicated_load_refuses_an_application_save_before_fingerprint() {
+        let level_cform = std::path::Path::new(REAL_ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level.cform");
+        if !level_cform.is_file() {
+            eprintln!("skipping dedicated namespace test: real assets are absent");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("gwe-ded-namespace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saves = root.join("appdata").join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        // A legacy shared-namespace application save named `quick`.
+        let mut app = SaveFile::new(SaveMetadata {
+            slot: "quick".to_owned(),
+            display_name: "quick".to_owned(),
+            level: "factory".to_owned(),
+            fingerprint: [1u8; 16],
+            ..SaveMetadata::default()
+        });
+        for name in ["Inventory", "Actor", "Player", "Weather/Time"] {
+            app.set_section(Section::new(name, 1, Vec::new())).unwrap();
+        }
+        let app_bytes = app.encode().unwrap();
+        let app_path = saves.join("quick.gwesave");
+        std::fs::write(&app_path, &app_bytes).unwrap();
+
+        let identity = net_app::level_identity(REAL_ROOT, "factory").expect("level identity");
+        let expect = SaveExpect {
+            level: "factory",
+            fingerprint: save_fingerprint(&identity),
+            agents: 2,
+            hz: 60,
+            alife: false,
+            lua_module: None,
+            combat: false,
+            tick_rate: 60,
+        };
+        let sim_config = gwe_sim::sim::SimConfig {
+            root: REAL_ROOT.to_owned(),
+            level: "factory".to_owned(),
+            agents: 2,
+            no_nav: true,
+            ..Default::default()
+        };
+        let mut sim = WorldSim::new(&sim_config).expect("sim");
+        let root_text = root.to_string_lossy().to_string();
+
+        // By slot name: refused by the server slot namespace.
+        let err = load_save(&root_text, "quick", &expect, &mut sim)
+            .expect_err("an application save in the server namespace must be refused");
+        assert!(err.contains("application save"), "{err}");
+        assert!(err.contains("not a dedicated server save"), "{err}");
+        assert!(!err.contains("fingerprint mismatch"), "{err}");
+
+        // By explicit path: the container kind is checked before the
+        // level/fingerprint metadata.
+        let path_text = app_path.to_string_lossy().to_string();
+        let err = load_save(&root_text, &path_text, &expect, &mut sim)
+            .expect_err("an application save by path must be refused");
+        assert!(err.contains("application save"), "{err}");
+        assert!(!err.contains("fingerprint mismatch"), "{err}");
+
+        // The foreign save is untouched and the world was not mutated.
+        assert_eq!(std::fs::read(&app_path).unwrap(), app_bytes);
+        assert_eq!(sim.tick, 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
