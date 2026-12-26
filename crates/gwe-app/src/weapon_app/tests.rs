@@ -530,3 +530,210 @@ fn viewmodel_muzzle_bone_is_found_on_the_real_hud_model() {
     let moved = muzzle_from_viewmodel(&vm).expect("muzzle");
     assert!((moved[0] - (pos[0] + 10.0)).abs() < 1.0e-4, "{moved:?} vs {pos:?}");
 }
+
+// ---- Plan 62 §4 T1: the shared clock owner --------------------------------
+
+#[test]
+fn weapon_keeps_the_remainder_over_the_90_plus_11_ms_tape() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+
+    // 90 ms at 60 Hz with the cap of 4: 4 ticks and a 6.667 ms remainder.
+    // The old driver zeroed the remainder here and ran 0 ticks in the next
+    // 11 ms frame; the shared owner keeps it and runs the 5th tick.
+    let first = app.update(
+        0.090,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(first.steps, 4);
+    assert_eq!(first.dropped_steps, 1);
+    assert_eq!(first.ticks().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    assert_eq!(first.last_tick, app.tick_counter());
+    assert!(
+        (first.remainder - 6.666_666e-3).abs() < 1.0e-6,
+        "remainder {}",
+        first.remainder
+    );
+    let second = app.update(
+        0.011,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(second.steps, 1, "the kept remainder reaches the next tick");
+    assert_eq!(second.ticks().collect::<Vec<_>>(), vec![5]);
+    assert_eq!(second.dropped_steps, 0);
+    assert_eq!(app.tick_counter(), 5);
+
+    // The world clock with the same rate and cap runs the same 4 + 1 ticks.
+    let mut world =
+        gwe_core::fixed_clock::FixedClock::new(WEAPON_HZ, MAX_TICKS_PER_FRAME);
+    let w1 = world.schedule(0.090, gwe_core::fixed_clock::PausePolicy::Run);
+    let w2 = world.schedule(0.011, gwe_core::fixed_clock::PausePolicy::Run);
+    assert_eq!(w1.steps, first.steps);
+    assert_eq!(w2.steps, second.steps);
+    assert_eq!(world.tick(), app.tick_counter());
+    assert_eq!(world.dropped_steps(), 1);
+    assert!((world.remainder() - second.remainder).abs() < 1.0e-12);
+}
+
+#[test]
+fn a_single_fire_press_fires_once_on_a_four_tick_catch_up() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    let plan = app.update(
+        0.067,
+        WeaponInput {
+            fire: true,
+            reload: false,
+        },
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(plan.steps, 4);
+    assert_eq!(plan.ticks().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    assert_eq!(
+        app.shots_fired(),
+        1,
+        "one press fires once, not once per catch-up tick"
+    );
+    assert_eq!(app.ammo(), (7, 24));
+    assert_eq!(app.manager().stats.shots, 1);
+    assert_eq!(fx.flashes.len(), 1);
+}
+
+#[test]
+fn a_zero_step_frame_keeps_the_fire_command_for_the_next_tick() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    // 8 ms at 60 Hz: no tick due; the press is queued, not lost and not
+    // repeated.
+    let first = app.update(
+        0.008,
+        WeaponInput {
+            fire: true,
+            reload: false,
+        },
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(first.steps, 0);
+    assert_eq!(app.shots_fired(), 0);
+    assert_eq!(app.manager().pending_commands(), 1, "the press waits for a tick");
+    assert_eq!(app.tick_counter(), 0);
+    let second = app.update(
+        0.008,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(second.steps, 0, "16 ms is still below one 60 Hz step");
+    assert_eq!(app.manager().pending_commands(), 1);
+    let third = app.update(
+        0.008,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(third.steps, 1, "3 x 8 ms = 24 ms reaches the step");
+    assert_eq!(third.ticks().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.ammo(), (7, 24));
+    assert_eq!(app.manager().pending_commands(), 0);
+}
+
+#[test]
+fn a_paused_frame_holds_the_remainder_and_runs_no_weapon_tick() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    let first = app.update(
+        0.008,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    let remainder = first.remainder;
+    for _ in 0..30 {
+        let held = app.update_paused(
+            1.0,
+            true,
+            WeaponInput::default(),
+            aim,
+            &physics,
+            None,
+            None,
+            &mut fx,
+            None,
+        );
+        assert!(held.held);
+        assert_eq!(held.steps, 0);
+        assert_eq!(held.remainder, remainder, "pause must not move the remainder");
+        assert_eq!(held.lost_time(), 0.0);
+    }
+    assert_eq!(app.tick_counter(), 0);
+    assert_eq!(fx.advances, 1, "bullet FX clock frozen while paused");
+    // Resuming continues from the same remainder: 9 ms reaches the step.
+    let resumed = app.update(
+        0.009,
+        WeaponInput::default(),
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(resumed.steps, 1);
+    assert_eq!(resumed.ticks().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(app.tick_counter(), 1);
+}

@@ -1,0 +1,486 @@
+//! Immutable published versions of the world for render-side readers
+//! (plan 62 §4 T2).
+//!
+//! The windowed frame reads the world from several places: cutaway targets,
+//! grass / detail tramplers, the statistics overlay and the camera selection.
+//! They used to read the live [`WorldSim`] directly — some before the frame's
+//! steps and some after — so one frame could mix two simulation versions, and
+//! a slow consumer could observe a half-updated state.
+//!
+//! # Contract
+//!
+//! * One publication per frame, after the frame's steps and commit: the owner
+//!   of the world publishes a complete [`WorldView`] — the header
+//!   (`epoch`, `tick`, `seq`, `alpha`) plus the per-agent pair of completed
+//!   snapshots (plan 57 L2/T1) the readers consume.
+//! * Readers only ever touch a published [`WorldView`], never the live
+//!   `WorldSim`. A version is never modified after publication: the next one is
+//!   written into the free buffer of the two-slot store.
+//! * A slow consumer may hold a published version ([`WorldViewStore::hold`]):
+//!   its buffer stays untouched. A publication that finds no free slot is
+//!   skipped (`skipped()`), and the next accepted publication starts a new
+//!   history (`WorldHeader::discontinuity`).
+//! * A skipped simulation tick (or a new epoch) sets `discontinuity`: readers
+//!   snap to the current pose instead of interpolating between two
+//!   non-adjacent poses.
+//! * Teleport / recovery / respawn / snapshot restore bump the agent's motion
+//!   epoch; the published [`AgentView::history_reset`] tells the reader to drop
+//!   its interpolation history for that agent.
+//!
+//! Only the fields the readers consume are copied (agent positions and the
+//! snapshot pair); the world itself is never cloned.
+
+#![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
+
+use gwe_headless::sim::WorldSim;
+
+/// Read-only view of one simulation agent at one published world version.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AgentView {
+    /// Agent index inside the world (`WorldSim::agent_position` index).
+    pub index: u32,
+    /// Previous completed snapshot (capsule centre, m; render `alpha = 0`).
+    pub prev_center: [f32; 3],
+    /// Current completed snapshot (capsule centre, m; render `alpha = 1`).
+    pub center: [f32; 3],
+    /// Tick number of the previous snapshot.
+    pub prev_tick: u64,
+    /// Tick number of the current snapshot.
+    pub curr_tick: u64,
+    /// Model yaw of the previous snapshot (radians).
+    pub prev_yaw: f32,
+    /// Model yaw of the current snapshot (radians).
+    pub yaw: f32,
+    /// Cumulative horizontal path of the previous snapshot (m).
+    pub prev_path: f32,
+    /// Cumulative horizontal path of the current snapshot (m).
+    pub path: f32,
+    /// Motion discontinuity epoch of the agent (bumped on teleport, recovery,
+    /// respawn and snapshot restore).
+    pub motion_epoch: u32,
+    /// `true` when the interpolation history of this agent must be dropped at
+    /// this version: the world skipped a tick / changed epoch, the agent's
+    /// motion epoch changed, or its snapshot pair is not two adjacent ticks.
+    pub history_reset: bool,
+}
+
+/// Identity of one published world version.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorldHeader {
+    /// World epoch: bumped by the world-change barrier and by a map load.
+    pub epoch: u64,
+    /// Completed simulation tick of this version.
+    pub tick: u64,
+    /// Publication sequence number (monotonic per process).
+    pub seq: u64,
+    /// Interpolation factor of this version (`0..1`).
+    pub alpha: f32,
+    /// `true` when this version does not follow the previous published one by
+    /// exactly one tick inside the same epoch (first version, skipped tick,
+    /// new epoch or a publication skipped while a reader held the buffer):
+    /// readers must snap, not interpolate across the gap.
+    pub discontinuity: bool,
+}
+
+/// Immutable published version of the world.
+#[derive(Clone, Debug, Default)]
+pub struct WorldView {
+    header: WorldHeader,
+    agents: Vec<AgentView>,
+}
+
+impl WorldView {
+    /// Header (`epoch` / `tick` / `seq` / `alpha` / `discontinuity`) of this
+    /// version.
+    pub fn header(&self) -> WorldHeader {
+        self.header
+    }
+
+    /// Number of agents in this version.
+    pub fn agent_count(&self) -> usize {
+        self.agents.len()
+    }
+
+    /// Agent `index` of this version (`None` when the index is out of range).
+    pub fn agent(&self, index: usize) -> Option<&AgentView> {
+        self.agents.get(index)
+    }
+
+    /// Capsule-centre position of agent `index` at the current snapshot of
+    /// this version (what the tramplers / cutaway targets read).
+    pub fn agent_position(&self, index: usize) -> Option<[f32; 3]> {
+        self.agents.get(index).map(|a| a.center)
+    }
+
+    /// All agents of this version.
+    pub fn agents(&self) -> &[AgentView] {
+        &self.agents
+    }
+}
+
+/// Two-slot publication store of the world versions (plan 62 §4 T2).
+///
+/// Slot policy: one slot holds the published version, the other is the free
+/// buffer the next publication is written into; the swap is one index update,
+/// so a reader holding the previous version always sees a complete one. While
+/// a slow reader holds the published version (`hold`), there is no free slot
+/// and publications are skipped and counted (`skipped()`); the next accepted
+/// publication after `release` starts a new history.
+#[derive(Clone, Debug)]
+pub struct WorldViewStore {
+    slots: [WorldView; 2],
+    /// Index of the published slot (`1 - published` is the free buffer).
+    published: usize,
+    epoch: u64,
+    seq: u64,
+    last_tick: Option<u64>,
+    last_motion_epochs: Vec<u32>,
+    held: bool,
+    skipped: u64,
+    /// The next accepted publication starts a new history (a publication was
+    /// skipped or the epoch changed).
+    history_break: bool,
+}
+
+impl WorldViewStore {
+    /// Creates a store for world `epoch` (start with `1`).
+    pub fn new(epoch: u64) -> Self {
+        let mut store = Self {
+            slots: [WorldView::default(), WorldView::default()],
+            published: 0,
+            epoch,
+            seq: 0,
+            last_tick: None,
+            last_motion_epochs: Vec::new(),
+            held: false,
+            skipped: 0,
+            history_break: true,
+        };
+        store.slots[0].header.epoch = epoch;
+        store
+    }
+
+    /// Current world epoch of the store.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Sequence number of the last accepted publication (`0` before the first).
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Number of publications skipped because a reader held the buffer.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// The published (current) version.
+    pub fn published(&self) -> &WorldView {
+        &self.slots[self.published]
+    }
+
+    /// The other slot: the previously published version, or the free buffer
+    /// after a publication. Never the slot being written.
+    pub fn previous(&self) -> &WorldView {
+        &self.slots[1 - self.published]
+    }
+
+    /// `true` while a slow reader holds the published version.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// A slow reader starts reading the currently published version: its
+    /// buffer must stay untouched until [`Self::release`].
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// The slow reader finished: the next publication has a free slot again and
+    /// starts a new history (every held version is at the old tick).
+    pub fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.history_break = true;
+        }
+        self.last_tick = None;
+    }
+
+    /// Starts a new world epoch (the world-change barrier, a map load, a save
+    /// load): both versions are invalidated, the next publication is the first
+    /// of the new history.
+    pub fn begin_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.last_tick = None;
+        self.last_motion_epochs.clear();
+        self.history_break = true;
+        for slot in &mut self.slots {
+            slot.agents.clear();
+            slot.header = WorldHeader {
+                epoch,
+                seq: self.seq,
+                ..WorldHeader::default()
+            };
+        }
+        self.published = 0;
+    }
+
+    /// Publishes the version at `tick` with interpolation factor `alpha`, built
+    /// from `count` agent views supplied by `agent`.
+    ///
+    /// Returns the published version, or the unchanged current version when a
+    /// reader holds the buffer (the publication is skipped and counted).
+    pub fn publish<F>(&mut self, tick: u64, alpha: f32, count: usize, mut agent: F) -> &WorldView
+    where
+        F: FnMut(usize) -> Option<AgentView>,
+    {
+        if self.held {
+            self.skipped += 1;
+            return &self.slots[self.published];
+        }
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let discontinuity = self.history_break
+            || match self.last_tick {
+                Some(prev) => tick != prev + 1,
+                None => true,
+            };
+        self.history_break = false;
+        self.seq += 1;
+        let seq = self.seq;
+        let epoch = self.epoch;
+        self.last_tick = Some(tick);
+
+        let next = 1 - self.published;
+        if self.last_motion_epochs.len() < count {
+            self.last_motion_epochs.resize(count, u32::MAX);
+        }
+        let slot = &mut self.slots[next];
+        slot.agents.clear();
+        for index in 0..count {
+            let Some(mut view) = agent(index) else {
+                continue;
+            };
+            let prev_epoch = self.last_motion_epochs[index];
+            let epoch_changed = prev_epoch != u32::MAX && prev_epoch != view.motion_epoch;
+            self.last_motion_epochs[index] = view.motion_epoch;
+            let pair_adjacent =
+                view.prev_tick == view.curr_tick || view.prev_tick + 1 == view.curr_tick;
+            view.index = index as u32;
+            view.history_reset = discontinuity || epoch_changed || !pair_adjacent;
+            slot.agents.push(view);
+        }
+        slot.header = WorldHeader {
+            epoch,
+            tick,
+            seq,
+            alpha,
+            discontinuity,
+        };
+        self.published = next;
+        &self.slots[self.published]
+    }
+
+    /// Publishes one version from a [`WorldSim`] (the only reader of the live
+    /// world): the completed tick, the frame `alpha` and the snapshot pair of
+    /// every agent (plan 57 L2/T1). Copies positions and pair metadata only.
+    pub fn publish_world(&mut self, sim: &WorldSim, alpha: f32) -> &WorldView {
+        let tick = sim.tick;
+        let count = sim.agent_count();
+        self.publish(tick, alpha, count, |index| {
+            let pair = sim.agent_snapshot_pair(index)?;
+            Some(AgentView {
+                index: index as u32,
+                prev_center: [
+                    pair.prev.position.x,
+                    pair.prev.position.y,
+                    pair.prev.position.z,
+                ],
+                center: [
+                    pair.curr.position.x,
+                    pair.curr.position.y,
+                    pair.curr.position.z,
+                ],
+                prev_tick: pair.prev.tick,
+                curr_tick: pair.curr.tick,
+                prev_yaw: pair.prev.yaw,
+                yaw: pair.curr.yaw,
+                prev_path: pair.prev.path,
+                path: pair.curr.path,
+                motion_epoch: pair.epoch,
+                history_reset: false,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_view(prev_tick: u64, tick: u64, x: f32, epoch: u32) -> AgentView {
+        AgentView {
+            index: 0,
+            prev_center: [x - 1.0, 0.0, 0.0],
+            center: [x, 0.0, 0.0],
+            prev_tick,
+            curr_tick: tick,
+            prev_yaw: 0.0,
+            yaw: 0.0,
+            prev_path: 0.0,
+            path: 1.0,
+            motion_epoch: epoch,
+            history_reset: false,
+        }
+    }
+
+    #[test]
+    fn a_published_version_carries_epoch_tick_seq_and_alpha() {
+        let mut store = WorldViewStore::new(1);
+        assert_eq!(store.published().header().seq, 0);
+        let view = store.publish(10, 0.25, 2, |i| Some(agent_view(9, 10, i as f32, 0)));
+        assert_eq!(
+            view.header(),
+            WorldHeader {
+                epoch: 1,
+                tick: 10,
+                seq: 1,
+                alpha: 0.25,
+                discontinuity: true,
+            },
+            "the first version starts a history"
+        );
+        assert_eq!(view.agent_count(), 2);
+        assert_eq!(view.agent_position(0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(view.agent_position(1), Some([1.0, 0.0, 0.0]));
+        assert_eq!(view.agent_position(2), None);
+        assert!(view.agent(0).unwrap().history_reset);
+
+        // The next tick continues the history: adjacent pair, no reset.
+        let view = store.publish(11, 0.5, 2, |i| Some(agent_view(10, 11, i as f32, 0)));
+        assert_eq!(view.header().seq, 2);
+        assert_eq!(view.header().tick, 11);
+        assert_eq!(view.header().alpha, 0.5);
+        assert!(!view.header().discontinuity);
+        assert!(!view.agent(0).unwrap().history_reset);
+        assert_eq!(store.seq(), 2);
+    }
+
+    #[test]
+    fn a_skipped_tick_is_marked_and_never_interpolated_as_neighbours() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(10, 0.0, 1, |_| Some(agent_view(9, 10, 0.0, 0)));
+        // Ticks 11 and 12 are missing (a hitch dropped them): the next version
+        // is tick 13 and must be read as a break.
+        let view = store.publish(13, 0.4, 1, |_| Some(agent_view(12, 13, 3.0, 0)));
+        assert!(view.header().discontinuity, "skipped ticks must be a break");
+        assert!(view.agent(0).unwrap().history_reset);
+        // The pair itself is adjacent (12 -> 13) but the world jumped from 10;
+        // the reader snaps to this version instead of gliding from tick 10.
+        assert_eq!(view.agent(0).unwrap().prev_tick, 12);
+        // A regular next tick is clean again.
+        let view = store.publish(14, 0.1, 1, |_| Some(agent_view(13, 14, 4.0, 0)));
+        assert!(!view.header().discontinuity);
+        assert!(!view.agent(0).unwrap().history_reset);
+    }
+
+    #[test]
+    fn a_teleport_bumps_the_motion_epoch_and_resets_that_agents_history() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(20, 0.0, 2, |i| Some(agent_view(19, 20, i as f32, 0)));
+        // Agent 1 teleports (motion epoch 0 -> 1), agent 0 keeps walking.
+        let view = store.publish(21, 0.5, 2, |i| {
+            Some(agent_view(20, 21, i as f32, if i == 1 { 1 } else { 0 }))
+        });
+        assert!(!view.header().discontinuity);
+        assert!(!view.agent(0).unwrap().history_reset);
+        assert!(view.agent(1).unwrap().history_reset, "teleport resets history");
+        assert_eq!(view.agent(1).unwrap().motion_epoch, 1);
+        // F9 / snapshot restore: the pair is two identical snapshots and the
+        // epoch is bumped again.
+        let view = store.publish(22, 0.0, 2, |_| Some(agent_view(21, 21, 5.0, 2)));
+        assert!(view.agent(0).unwrap().history_reset);
+        assert!(view.agent(1).unwrap().history_reset);
+    }
+
+    #[test]
+    fn a_non_adjacent_pair_is_marked_as_a_history_break() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(30, 0.0, 1, |_| Some(agent_view(29, 30, 0.0, 0)));
+        // The agent pair itself skips a tick (prev 22, curr 32) without a
+        // motion epoch change: the reader must not lerp 22 -> 32.
+        let view = store.publish(31, 0.5, 1, |_| Some(agent_view(22, 32, 1.0, 0)));
+        assert!(view.agent(0).unwrap().history_reset);
+    }
+
+    #[test]
+    fn a_slow_reader_holds_the_published_version_and_skips_publications() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(40, 0.0, 1, |_| Some(agent_view(39, 40, 0.0, 0)));
+        let held_header = store.published().header();
+        let held_center = store.published().agent_position(0);
+        store.hold();
+        assert!(store.is_held());
+        // The world keeps ticking: the publication has no free slot and is
+        // skipped, the held version stays exactly as it was.
+        for tick in 41..=44 {
+            let view = store.publish(tick, 0.5, 1, |_| Some(agent_view(tick - 1, tick, 9.0, 0)));
+            assert_eq!(view.header(), held_header, "held version was modified");
+            assert_eq!(view.agent_position(0), held_center);
+        }
+        assert_eq!(store.skipped(), 4);
+        assert_eq!(store.seq(), 1);
+        // Release: the next publication starts a new history at its tick.
+        store.release();
+        assert!(!store.is_held());
+        let view = store.publish(45, 0.25, 1, |_| Some(agent_view(44, 45, 5.0, 0)));
+        assert_eq!(view.header().tick, 45);
+        assert_eq!(view.header().seq, 2);
+        assert!(view.header().discontinuity, "a new history after a skip");
+        assert_eq!(view.agent_position(0), Some([5.0, 0.0, 0.0]));
+        assert!(view.agent(0).unwrap().history_reset);
+        // And the history continues from there.
+        let view = store.publish(46, 0.5, 1, |_| Some(agent_view(45, 46, 6.0, 0)));
+        assert!(!view.header().discontinuity);
+        assert_eq!(store.skipped(), 4);
+    }
+
+    #[test]
+    fn beginning_a_new_epoch_clears_old_versions_and_their_timers() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(100, 0.0, 2, |i| Some(agent_view(99, 100, i as f32, 0)));
+        store.publish(101, 0.5, 2, |i| Some(agent_view(100, 101, i as f32, 0)));
+        store.begin_epoch(2);
+        assert_eq!(store.epoch(), 2);
+        assert_eq!(store.published().agent_count(), 0, "old pair dropped");
+        assert_eq!(store.previous().agent_count(), 0);
+        assert_eq!(store.published().header().epoch, 2);
+        let view = store.publish(1, 0.0, 1, |_| Some(agent_view(0, 1, 2.0, 0)));
+        assert_eq!(view.header().epoch, 2);
+        assert_eq!(view.header().seq, 3, "sequence numbers stay monotonic");
+        assert!(view.header().discontinuity, "the new epoch starts a history");
+        assert_eq!(view.agent_count(), 1);
+        // Timers of the old epoch do not leak into the new one.
+        let view = store.publish(2, 0.5, 1, |_| Some(agent_view(1, 2, 3.0, 0)));
+        assert!(!view.header().discontinuity);
+        assert!(!view.agent(0).unwrap().history_reset);
+    }
+
+    #[test]
+    fn the_previous_slot_keeps_the_preceding_version_intact() {
+        let mut store = WorldViewStore::new(1);
+        store.publish(7, 0.0, 1, |_| Some(agent_view(6, 7, 1.0, 0)));
+        store.publish(8, 0.5, 1, |_| Some(agent_view(7, 8, 2.0, 0)));
+        assert_eq!(store.published().header().tick, 8);
+        assert_eq!(store.previous().header().tick, 7);
+        assert_eq!(store.previous().agent_position(0), Some([1.0, 0.0, 0.0]));
+        store.publish(9, 0.0, 1, |_| Some(agent_view(8, 9, 3.0, 0)));
+        assert_eq!(store.published().header().tick, 9);
+        assert_eq!(store.previous().header().tick, 8);
+        assert_eq!(store.previous().agent_position(0), Some([2.0, 0.0, 0.0]));
+    }
+}

@@ -18,8 +18,7 @@
 use std::time::Instant;
 
 use gwe_core::fixed_clock::{
-    interpolation_alpha, plan_fixed_steps, sanitize_remainder, StepPlan,
-    DEFAULT_MAX_STEPS_PER_FRAME,
+    FixedClock, FrameSchedule, PausePolicy, DEFAULT_MAX_STEPS_PER_FRAME,
 };
 use gwe_headless::sim::{SimConfig, WorldSim};
 
@@ -104,62 +103,6 @@ impl SampleRing {
     }
 }
 
-/// Windowed fixed-step state of one runtime, advanced by the shared rule
-/// [`gwe_core::fixed_clock::plan_fixed_steps`]. Keeps the fractional remainder
-/// below one fixed step and counts the time dropped at the catch-up cap and at
-/// the frame-delta limit (plan 53 §4 T1).
-#[derive(Clone, Debug, Default)]
-struct WindowClock {
-    /// Residual time not yet simulated (`0 <= acc < 1 / hz`).
-    acc: f64,
-    /// Render interpolation factor of the residual (`0 <= alpha < 1`).
-    alpha: f32,
-    /// Cumulative whole steps skipped by the cap (diagnostic).
-    dropped_steps: u64,
-    /// Cumulative time dropped by the cap and the frame limit (diagnostic).
-    dropped_time: f64,
-}
-
-impl WindowClock {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// Schedules one windowed frame at `hz` (never paused from this driver: the
-    /// window skips `SimRuntime::advance` entirely while paused).
-    fn advance(&mut self, hz: u32, frame_dt: f32, max_steps: u32) -> StepPlan {
-        let plan = plan_fixed_steps(self.acc, frame_dt, false, hz, max_steps);
-        self.acc = plan.remainder;
-        self.alpha = plan.alpha;
-        self.dropped_steps += u64::from(plan.dropped_steps);
-        self.dropped_time += plan.dropped_time();
-        plan
-    }
-
-    /// Restores the residual from a save: non-finite or negative becomes `0`,
-    /// the rest is clamped below one step; alpha follows the residual.
-    fn restore(&mut self, hz: u32, acc: f64) {
-        self.acc = sanitize_remainder(acc, hz);
-        self.alpha = interpolation_alpha(self.acc, hz);
-    }
-
-    fn accumulator(&self) -> f64 {
-        self.acc
-    }
-
-    fn alpha(&self) -> f32 {
-        self.alpha
-    }
-
-    fn dropped_steps(&self) -> u64 {
-        self.dropped_steps
-    }
-
-    fn dropped_time(&self) -> f64 {
-        self.dropped_time
-    }
-}
-
 /// Simulation runtime: the world sim, its fixed step and tick-time samples.
 pub struct SimRuntime {
     pub sim: WorldSim,
@@ -171,8 +114,9 @@ pub struct SimRuntime {
     /// Tick wall times in milliseconds: bounded ring of the last
     /// [`SAMPLE_RING`] ticks with a running average.
     samples: SampleRing,
-    /// Windowed fixed-step clock (shared rule; residual below one step).
-    clock: WindowClock,
+    /// The single fixed-step clock owner of this world (plan 62 §4 T1):
+    /// carried remainder, tick numbers and cumulative loss counters.
+    clock: FixedClock,
     ticks: u64,
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
     last_tick_ms: f64,
@@ -215,7 +159,7 @@ impl SimRuntime {
             hz: cfg.hz,
             dt: 1.0 / cfg.hz as f32,
             samples: SampleRing::new(),
-            clock: WindowClock::new(),
+            clock: FixedClock::new(cfg.hz, MAX_STEPS_PER_FRAME as u32),
             ticks: 0,
             last_tick_ms: 0.0,
         })
@@ -232,6 +176,46 @@ impl SimRuntime {
         ms
     }
 
+    /// Schedules one frame of this world from the raw real frame delta
+    /// `raw_dt` (seconds, unclamped — the clock applies the
+    /// [`gwe_core::fixed_clock::MAX_FRAME_DT`] clamp and reports the clipped
+    /// part) under the pause policy `paused` (`PausePolicy::Hold` when `true`:
+    /// no time is accounted, no step is due, the remainder and alpha freeze).
+    ///
+    /// The returned [`FrameSchedule`] is the single source of the frame's step
+    /// count and tick numbers: the caller runs exactly `plan.ticks()` in every
+    /// phase (player/actions before the world physics, then the publication).
+    /// Cancelling `plan.steps` is done by simply not calling [`Self::run_schedule`]:
+    /// the clock already consumed the time (a cancelled step is reported as
+    /// simulated, never silently replayed).
+    pub fn schedule_frame(&mut self, raw_dt: f32, paused: bool) -> FrameSchedule {
+        // `ticks` is the single tick counter: a tick executed outside the
+        // schedule (`tick_once` by a deterministic one-tick driver, a save
+        // restore) is reflected in the schedule numbering; the remainder of the
+        // clock is untouched.
+        if self.clock.tick() != self.ticks {
+            let remainder = self.clock.remainder();
+            self.clock.restore(self.ticks, remainder);
+        }
+        self.clock.schedule(raw_dt, PausePolicy::from_paused(paused))
+    }
+
+    /// Runs exactly the fixed ticks of `plan` (`plan.ticks()`) and returns how
+    /// many ran. Tick `k` is the `k`-th tick of the world: one `WorldSim::tick`
+    /// each, numbered `plan.first_tick ..= plan.last_tick`.
+    pub fn run_schedule(&mut self, plan: &FrameSchedule) -> usize {
+        let steps = plan.steps as usize;
+        for _ in 0..steps {
+            self.tick_once();
+        }
+        debug_assert_eq!(
+            self.ticks, plan.last_tick,
+            "ticks executed ({}) must match the schedule ({})",
+            self.ticks, plan.last_tick
+        );
+        steps
+    }
+
     /// Windowed loop: feeds `frame_dt` seconds into the shared fixed-step rule
     /// ([`gwe_core::fixed_clock::plan_fixed_steps`], at most
     /// [`MAX_STEPS_PER_FRAME`] steps per frame, remainder kept below one step)
@@ -241,15 +225,10 @@ impl SimRuntime {
     /// [`Self::dropped_steps`] / [`Self::dropped_time`]; `frame_dt` above
     /// [`gwe_core::fixed_clock::MAX_FRAME_DT`] is clamped the same way. A
     /// non-finite or negative delta contributes no time and runs no step.
+    #[allow(dead_code)] // test / diagnostic helper (the windowed loop schedules first)
     pub fn advance(&mut self, frame_dt: f32) -> usize {
-        let plan = self
-            .clock
-            .advance(self.hz, frame_dt, MAX_STEPS_PER_FRAME as u32);
-        let steps = plan.steps as usize;
-        for _ in 0..steps {
-            self.tick_once();
-        }
-        steps
+        let plan = self.schedule_frame(frame_dt, false);
+        self.run_schedule(&plan)
     }
 
     /// Number of simulation ticks executed so far (fixed 60 Hz steps; not the
@@ -261,7 +240,7 @@ impl SimRuntime {
     /// Windowed fixed-step accumulator residual (seconds not yet simulated) —
     /// plan 44A save state accessor. Always smaller than one fixed step.
     pub fn accumulator(&self) -> f64 {
-        self.clock.accumulator()
+        self.clock.remainder()
     }
 
     /// Render interpolation factor of the windowed residual (`0 <= alpha < 1`),
@@ -272,14 +251,16 @@ impl SimRuntime {
 
     /// Whole fixed steps skipped by the catch-up cap since this runtime was
     /// built (cumulative diagnostic counter).
+    #[allow(dead_code)] // diagnostics of the clock owner (plan 62 §4 T1)
     pub fn dropped_steps(&self) -> u64 {
         self.clock.dropped_steps()
     }
 
     /// Time in seconds not simulated because a frame exceeded the frame-delta
     /// limit or the catch-up cap (cumulative diagnostic counter).
+    #[allow(dead_code)] // diagnostics of the clock owner (plan 62 §4 T1)
     pub fn dropped_time(&self) -> f64 {
-        self.clock.dropped_time()
+        self.clock.lost_time()
     }
 
     /// Restores the tick counter and accumulator residual from a save
@@ -288,7 +269,7 @@ impl SimRuntime {
     /// The dropped-time diagnostics are not reset by a restore.
     pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
         self.ticks = ticks;
-        self.clock.restore(self.hz, acc);
+        self.clock.restore(ticks, acc);
     }
 
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`
@@ -493,8 +474,11 @@ mod tests {
 
     // ---- shared fixed-step rule (plan 53 §4 T1) ---------------------------
 
+    // The world clock owner (plan 62 §4 T1) and the player clock (plan 53 §4
+    // T1, net-session) must agree on the same frame sequence.
+    use gwe_core::fixed_clock::FixedClock;
     use gwe_net_session::player_clock::{
-        FixedClock, FIXED_HZ, MAX_STEPS_PER_FRAME as PLAYER_MAX_STEPS,
+        FixedClock as PlayerClock, FIXED_HZ, MAX_STEPS_PER_FRAME as PLAYER_MAX_STEPS,
     };
 
     /// The windowed world clock and the player clock must run the same number
@@ -505,19 +489,19 @@ mod tests {
             0.0f32, 8.0, 17.0, 33.0, 67.0, 100.0, 250.0, 1000.0, 5000.0, 0.0, 8.0, 17.0, 33.0,
             33.0, 8.0, 8.0, 8.0, 100.0, 4.0, 4.0, 4.0, 250.0, 16.0, 17.0, 1.0, 67.0, 8.0,
         ];
-        let mut window = WindowClock::new();
-        let mut player = FixedClock::new();
+        let mut window = FixedClock::new(FIXED_HZ, MAX_STEPS_PER_FRAME as u32);
+        let mut player = PlayerClock::new();
         let step = gwe_core::fixed_clock::fixed_step(FIXED_HZ);
         let mut total_steps = 0u64;
         for ms in frames_ms {
             let dt = ms / 1000.0;
-            let plan = window.advance(FIXED_HZ, dt, MAX_STEPS_PER_FRAME as u32);
+            let plan = window.schedule(dt, PausePolicy::Run);
             let player_steps = player.advance(dt, false);
             assert_eq!(plan.steps, player_steps, "steps for {ms} ms");
             assert!(plan.steps <= MAX_STEPS_PER_FRAME as u32);
             assert!(player_steps <= PLAYER_MAX_STEPS);
             assert_eq!(
-                window.accumulator(),
+                window.remainder(),
                 player.accumulator(),
                 "remainder for {ms} ms"
             );
@@ -527,61 +511,65 @@ mod tests {
                 player.dropped_steps(),
                 "dropped steps for {ms} ms"
             );
-            assert_eq!(
-                window.dropped_time(),
-                player.dropped_time(),
-                "dropped time for {ms} ms"
+            assert!(
+                (window.lost_time() - player.dropped_time()).abs() < 1.0e-9,
+                "dropped time for {ms} ms: {} vs {}",
+                window.lost_time(),
+                player.dropped_time()
             );
-            assert_eq!(window.alpha(), plan.alpha);
+            assert!(window.tick() == total_steps + u64::from(plan.steps));
             assert!((0.0..1.0).contains(&window.alpha()));
-            assert!(window.accumulator() >= 0.0 && window.accumulator() < step);
+            assert!(window.remainder() >= 0.0 && window.remainder() < step);
             total_steps += u64::from(plan.steps);
         }
         assert!(total_steps > 0);
         // The 100 ms / 250 ms / long-stop frames must have counted their loss.
         assert!(window.dropped_steps() > 0);
-        assert!(window.dropped_time() > 4.0);
+        assert!(window.lost_time() > 4.0);
     }
 
     #[test]
     fn window_clock_caps_a_long_stop_and_counts_the_loss() {
-        let mut clock = WindowClock::new();
-        let plan = clock.advance(60, 5.0, MAX_STEPS_PER_FRAME as u32);
+        let mut clock = FixedClock::new(60, MAX_STEPS_PER_FRAME as u32);
+        let plan = clock.schedule(5.0, PausePolicy::Run);
         assert_eq!(plan.steps, MAX_STEPS_PER_FRAME as u32);
         assert_eq!(plan.dropped_steps, 11);
-        assert!((plan.over_limit_time - 4.75).abs() < 1.0e-12);
-        assert!((clock.dropped_time() - 4.933_333_333_333_333).abs() < 1.0e-9);
+        assert!((plan.clipped_time - 4.75).abs() < 1.0e-12);
+        assert!((clock.lost_time() - 4.933_333_333_333_333).abs() < 1.0e-9);
         assert_eq!(clock.dropped_steps(), 11);
+        assert_eq!(clock.clipped_time(), 4.75);
         // The backlog is gone: the next 1/60 s frame runs exactly one step.
-        assert_eq!(clock.advance(60, 1.0 / 60.0, MAX_STEPS_PER_FRAME as u32).steps, 1);
+        let next = clock.schedule(1.0 / 60.0, PausePolicy::Run);
+        assert_eq!(next.steps, 1);
+        assert_eq!(next.ticks().collect::<Vec<_>>(), vec![5]);
     }
 
     #[test]
     fn window_clock_restore_matches_the_save_contract() {
-        let mut clock = WindowClock::new();
-        clock.restore(60, 0.005);
-        assert!((clock.accumulator() - 0.005).abs() < 1.0e-12);
+        let mut clock = FixedClock::new(60, MAX_STEPS_PER_FRAME as u32);
+        clock.restore(0, 0.005);
+        assert!((clock.remainder() - 0.005).abs() < 1.0e-12);
         assert!((clock.alpha() - 0.30).abs() < 1.0e-5);
         // A zero-length frame leaves the restored residual alone.
-        assert_eq!(clock.advance(60, 0.0, 4).steps, 0);
-        assert!((clock.accumulator() - 0.005).abs() < 1.0e-12);
+        assert_eq!(clock.schedule(0.0, PausePolicy::Run).steps, 0);
+        assert!((clock.remainder() - 0.005).abs() < 1.0e-12);
         // Non-finite / negative residuals become 0, oversized ones are clamped
         // below one step (never replayed as a burst of ticks).
-        clock.restore(60, f64::NAN);
-        assert_eq!(clock.accumulator(), 0.0);
+        clock.restore(0, f64::NAN);
+        assert_eq!(clock.remainder(), 0.0);
         assert_eq!(clock.alpha(), 0.0);
-        clock.restore(60, -1.0);
-        assert_eq!(clock.accumulator(), 0.0);
-        clock.restore(60, 0.25);
-        assert!(clock.accumulator() < 1.0 / 60.0);
+        clock.restore(0, -1.0);
+        assert_eq!(clock.remainder(), 0.0);
+        clock.restore(0, 0.25);
+        assert!(clock.remainder() < 1.0 / 60.0);
         assert!((0.0..1.0).contains(&clock.alpha()));
-        assert_eq!(clock.advance(60, 0.0, 4).steps, 0);
+        assert_eq!(clock.schedule(0.0, PausePolicy::Run).steps, 0);
         // Diagnostics survive a restore.
-        clock.restore(60, 0.0);
-        clock.advance(60, 5.0, 4);
-        clock.restore(60, 0.0);
+        clock.restore(0, 0.0);
+        clock.schedule(5.0, PausePolicy::Run);
+        clock.restore(0, 0.0);
         assert_eq!(clock.dropped_steps(), 11);
-        assert!(clock.dropped_time() > 4.0);
+        assert!(clock.lost_time() > 4.0);
     }
 
     #[test]
@@ -590,10 +578,10 @@ mod tests {
         for fps in [60u32, 120, 240] {
             let frames = 10_000u32;
             let dt = 1.0f32 / fps as f32;
-            let mut clock = WindowClock::new();
+            let mut clock = FixedClock::new(60, MAX_STEPS_PER_FRAME as u32);
             let mut steps = 0u64;
             for _ in 0..frames {
-                let plan = clock.advance(60, dt, MAX_STEPS_PER_FRAME as u32);
+                let plan = clock.schedule(dt, PausePolicy::Run);
                 assert!((0.0..1.0).contains(&plan.alpha), "{fps} fps: alpha {}", plan.alpha);
                 assert_eq!(plan.dropped_steps, 0, "{fps} fps hit the cap");
                 steps += u64::from(plan.steps);
@@ -601,12 +589,13 @@ mod tests {
             let total = f64::from(dt) * f64::from(frames);
             let simulated = steps as f64 * step;
             assert!(
-                (simulated + clock.accumulator() - total).abs() <= 1.0e-9 + total * 1.0e-12,
+                (simulated + clock.remainder() - total).abs() <= 1.0e-9 + total * 1.0e-12,
                 "{fps} fps: simulated {simulated} + remainder {} vs total {total}",
-                clock.accumulator()
+                clock.remainder()
             );
             assert!((0.0..1.0).contains(&clock.alpha()));
             assert_eq!(clock.dropped_steps(), 0);
+            assert_eq!(clock.tick(), steps);
         }
     }
 
@@ -626,7 +615,7 @@ mod tests {
             return;
         }
         let mut rt = SimRuntime::new(ROOT, LEVEL, 4).expect("build sim");
-        let mut player = FixedClock::new();
+        let mut player = PlayerClock::new();
         for ms in [
             0.0f32, 8.0, 17.0, 33.0, 67.0, 100.0, 250.0, 5000.0, 8.0, 17.0, 33.0,
         ] {
@@ -646,10 +635,11 @@ mod tests {
                 player.dropped_steps(),
                 "dropped steps for {ms} ms"
             );
-            assert_eq!(
+            assert!(
+                (rt.dropped_time() - player.dropped_time()).abs() < 1.0e-9,
+                "dropped time for {ms} ms: {} vs {}",
                 rt.dropped_time(),
-                player.dropped_time(),
-                "dropped time for {ms} ms"
+                player.dropped_time()
             );
             assert!((0.0..1.0).contains(&rt.alpha()));
             assert!(rt.accumulator() < 1.0 / f64::from(FIXED_HZ));
@@ -672,5 +662,134 @@ mod tests {
         let before = rt.ticks();
         assert_eq!(rt.advance(1.0 / 60.0), 1);
         assert_eq!(rt.ticks() - before, 1);
+    }
+
+    // ---- Plan 62 §4 T1: one clock owner, one order for window and headless ----
+
+    /// Minimal frame pipeline model of the windowed loop (plan 62 §4 T1):
+    /// the clock owner schedules the frame, the one-shot input of the frame is
+    /// bound to the first executed tick (queued while zero steps run), the
+    /// continuous axis is applied once per frame and is never cleared by a
+    /// zero-step frame.
+    struct PipelineModel {
+        clock: FixedClock,
+        pending_one_shot: bool,
+        continuous_frames: u32,
+        one_shot_ticks: Vec<u64>,
+        tick_log: Vec<u64>,
+    }
+
+    impl Default for PipelineModel {
+        fn default() -> Self {
+            Self {
+                clock: FixedClock::new(60, MAX_STEPS_PER_FRAME as u32),
+                pending_one_shot: false,
+                continuous_frames: 0,
+                one_shot_ticks: Vec::new(),
+                tick_log: Vec::new(),
+            }
+        }
+    }
+
+    impl PipelineModel {
+        fn frame(&mut self, raw_dt: f32, paused: bool, one_shot: bool, axis: f32) -> FrameSchedule {
+            // 1) close the command batch: one-shot latched, continuous kept.
+            if one_shot {
+                self.pending_one_shot = true;
+            }
+            if axis != 0.0 && !paused {
+                self.continuous_frames += 1;
+            }
+            // 2) the single clock owner schedules the frame.
+            let plan = self.clock.schedule(raw_dt, PausePolicy::from_paused(paused));
+            // 3) run exactly the scheduled ticks: the one-shot input belongs
+            //    to the first tick only; catch-up ticks never repeat it.
+            for (i, tick) in plan.ticks().enumerate() {
+                if i == 0 && self.pending_one_shot {
+                    self.one_shot_ticks.push(tick);
+                    self.pending_one_shot = false;
+                }
+                self.tick_log.push(tick);
+            }
+            plan
+        }
+    }
+
+    #[test]
+    fn one_input_tape_runs_the_same_ticks_in_the_window_and_in_headless() {
+        // Window: real frame deltas with a one-shot press on four frames.
+        let tape: &[(f32, bool)] = &[
+            (0.008, true),  // 8 ms: 0 steps, the press is queued for the first tick
+            (0.008, false), // 16 ms: still 0 steps
+            (0.008, true),  // 24 ms: 1 step (tick 1), the first press fires on it
+            (0.090, true),  // 4 steps (ticks 2..=5), 1 dropped; the press fires on tick 2
+            (0.011, false), // 1 step (tick 6) from the kept remainder
+            (0.500, false), // 4 steps (ticks 7..=10), 11 dropped, 250 ms clipped
+            (0.017, true),  // 1 step (tick 11); the press fires on tick 11
+        ];
+        let mut window = PipelineModel::default();
+        let mut plans = Vec::new();
+        for &(dt, press) in tape {
+            plans.push(window.frame(dt, false, press, 1.0));
+        }
+        assert_eq!(
+            plans.iter().map(|p| p.steps).collect::<Vec<_>>(),
+            vec![0, 0, 1, 4, 1, 4, 1],
+            "step counts of the tape"
+        );
+        assert_eq!(plans[3].dropped_steps, 1);
+        assert_eq!(plans[5].dropped_steps, 11);
+        assert!((plans[5].clipped_time - 0.25).abs() < 1.0e-12);
+        assert_eq!(window.tick_log, (1..=11).collect::<Vec<u64>>());
+        assert_eq!(
+            window.one_shot_ticks,
+            vec![1, 2, 11],
+            "one press per frame, fired once on the frame's first executed tick"
+        );
+        assert_eq!(window.clock.tick(), 11);
+        assert_eq!(
+            window.clock.dropped_steps(),
+            12,
+            "1 dropped at the 90 ms frame + 11 at the 5 s hitch"
+        );
+        assert!((window.clock.clipped_time() - 0.25).abs() < 1.0e-12);
+        assert!(
+            (window.clock.lost_time() - (0.25 + 12.0 / 60.0)).abs() < 1.0e-9,
+            "lost time counted: {}",
+            window.clock.lost_time()
+        );
+        // The continuous axis was applied on every running frame, including
+        // the zero-step frames of the tape (never cleared by 0 steps).
+        assert_eq!(window.continuous_frames, tape.len() as u32);
+
+        // Headless: one deterministic tick per frame, the same per-tick
+        // one-shot targets [1, 2, 11].
+        let mut headless = PipelineModel::default();
+        for tick in 1..=11u64 {
+            let press = matches!(tick, 1 | 2 | 11);
+            let plan = headless.frame(1.0 / 60.0, false, press, 1.0);
+            assert_eq!(plan.steps, 1, "headless runs exactly one tick per frame");
+            assert_eq!(plan.last_tick, tick);
+        }
+        assert_eq!(headless.tick_log, window.tick_log, "same target ticks");
+        assert_eq!(headless.one_shot_ticks, window.one_shot_ticks);
+        assert_eq!(headless.clock.dropped_steps(), 0);
+        assert_eq!(headless.clock.clipped_time(), 0.0);
+
+        // Pause: 0 steps, the remainder and the tick number are held, the
+        // one-shot input of the paused frame is not queued, and the continuous
+        // axis is not applied.
+        let before = (window.clock.remainder(), window.clock.tick());
+        let held = window.frame(0.5, true, true, 1.0);
+        assert!(held.held);
+        assert_eq!(held.steps, 0);
+        assert_eq!(window.clock.remainder(), before.0);
+        assert_eq!(window.clock.tick(), before.1);
+        assert_eq!(window.one_shot_ticks, vec![1, 2, 11]);
+        assert_eq!(window.continuous_frames, tape.len() as u32);
+        // Resume: the next frame continues from the held remainder.
+        let resumed = window.frame(0.012, false, false, 1.0);
+        assert_eq!(resumed.steps, 1);
+        assert_eq!(resumed.last_tick, 12);
     }
 }

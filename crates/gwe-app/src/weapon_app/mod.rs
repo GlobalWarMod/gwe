@@ -41,6 +41,7 @@ pub mod muzzle;
 #[cfg(test)]
 mod tests;
 
+use gwe_core::fixed_clock::{FixedClock, FrameSchedule, PausePolicy};
 use gwe_headless::sim::{
     BulletKind, ShotCommand, ShotEvent, ShotManager, ShotReject, NO_TICK,
 };
@@ -49,7 +50,6 @@ use gwe_physics::{CharacterId, PhysicsWorld};
 use gwe_render::{
     ImpactFx, ImpactKind, MuzzleFlash, Renderer, Tracer, IMPACT_DEFAULT_COLOR,
 };
-
 use crate::audio_app::AudioApp;
 
 use config::{resolve_setup, WeaponSetup, WEAPON_HZ};
@@ -154,12 +154,18 @@ struct PendingShot {
 }
 
 /// Local player weapon state of the app (`--weapon <section>`).
+///
+/// The weapon owns the same [`FixedClock`] owner as the world (plan 62 §4 T1):
+/// when a world clock drives the frame ([`WeaponApp::apply_schedule`]) it runs
+/// exactly the world's tick numbers, and standalone (`--weapon` without
+/// `--sim`, [`WeaponApp::update`]) its private owner keeps the fractional
+/// remainder instead of zeroing the catch-up backlog.
 pub struct WeaponApp {
     setup: WeaponSetup,
     manager: ShotManager,
     shooter: u32,
     tick: u64,
-    accum: f64,
+    clock: FixedClock,
     auto_every: u64,
     events: Vec<ShotEvent>,
     pending_shot: Option<PendingShot>,
@@ -227,7 +233,7 @@ impl WeaponApp {
             manager,
             shooter,
             tick: 0,
-            accum: 0.0,
+            clock: FixedClock::new(WEAPON_HZ, MAX_TICKS_PER_FRAME),
             auto_every,
             events: Vec::with_capacity(16),
             pending_shot: None,
@@ -351,16 +357,64 @@ impl WeaponApp {
         self.rejected
     }
 
-    /// Drains events into the FX sink / audio on the weapon's own clock.
+    /// Standalone weapon driver (`--weapon` without a world clock): schedules
+    /// the frame with the weapon's own [`FixedClock`] (rate [`WEAPON_HZ`], cap
+    /// [`MAX_TICKS_PER_FRAME`], same rule as the world) and runs exactly those
+    /// ticks.
     ///
-    /// `frame_dt` is real frame seconds (clamped to `0..=0.25`, `0` while
-    /// paused); `physics` is the app's physics world and `exclude_character`
-    /// the player's own capsule; `muzzle` is the HUD viewmodel muzzle world
-    /// position of this frame (camera offset fallback when `None`).
+    /// `raw_dt` is the real frame delta in seconds (the clock clamps it to
+    /// [`gwe_core::fixed_clock::MAX_FRAME_DT`] and reports the clipped part);
+    /// a non-finite or negative delta contributes no time. `physics` is the
+    /// app's physics world and `exclude_character` the player's own capsule;
+    /// `muzzle` is the HUD viewmodel muzzle world position of this frame
+    /// (camera offset fallback when `None`). Returns the frame schedule.
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
-        frame_dt: f32,
+        raw_dt: f32,
+        input: WeaponInput,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        exclude_character: Option<CharacterId>,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        audio: Option<&mut AudioApp>,
+    ) -> FrameSchedule {
+        let plan = self.clock.schedule(raw_dt, PausePolicy::Run);
+        let visual_dt = if raw_dt.is_finite() {
+            raw_dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        self.apply_schedule(
+            &plan,
+            visual_dt,
+            input,
+            aim,
+            physics,
+            exclude_character,
+            muzzle,
+            fx,
+            audio,
+        );
+        plan
+    }
+
+    /// Runs one scheduling decision of the world clock (plan 62 §4 T1): the
+    /// weapon runs exactly `plan.ticks()` — the same tick numbers as the world
+    /// physics of the frame — and keeps its private clock in step with the
+    /// world's remainder, so the two never disagree on a later frame.
+    ///
+    /// The frame's one-shot input (`input.fire` / `input.reload`) is queued
+    /// once here, before any catch-up tick; the queued commands are consumed by
+    /// the first executed tick only, so a four-step catch-up never fires a
+    /// single press four times. `visual_dt` advances the bullet FX clock on its
+    /// own (`0` while paused). Returns the number of weapon ticks run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_schedule(
+        &mut self,
+        plan: &FrameSchedule,
+        visual_dt: f32,
         input: WeaponInput,
         aim: WeaponAim,
         physics: &dyn PhysicsWorld,
@@ -368,40 +422,79 @@ impl WeaponApp {
         muzzle: Option<[f32; 3]>,
         fx: &mut dyn WeaponFxSink,
         mut audio: Option<&mut AudioApp>,
-    ) {
+    ) -> u32 {
         let _z = gwe_profiler::zone!("weapon/update");
-        let dt = if frame_dt.is_finite() {
-            frame_dt.clamp(0.0, 0.25)
+        let dt = if visual_dt.is_finite() {
+            visual_dt.clamp(0.0, 0.25)
         } else {
             0.0
         };
         if dt > 0.0 {
             fx.advance(dt);
         }
+        // The frame's one-shot input batch closes here, once, before any tick.
         if input.fire {
             self.queue_fire(aim);
         }
         if input.reload {
             self.queue_reload();
         }
+        // Follow the owning clock's numbering (tick numbers and remainder).
+        self.clock.restore(plan.last_tick, plan.remainder);
         // Camera-offset muzzle fallback from the aim ray (not the jittered
         // shot direction) when the viewmodel has no muzzle bone this frame.
         let muzzle = muzzle.or_else(|| Some(camera_muzzle_fallback(aim.origin, aim.direction)));
-        let step = 1.0 / f64::from(WEAPON_HZ);
-        self.accum += f64::from(dt);
-        let mut steps = 0u32;
-        while self.accum + 1.0e-9 >= step && steps < MAX_TICKS_PER_FRAME {
-            self.accum -= step;
-            steps += 1;
-            self.step_tick(aim, physics, exclude_character);
+        for tick in plan.ticks() {
+            self.step_tick(tick, aim, physics, exclude_character);
         }
-        if self.accum >= step {
-            // Hitch backlog: drop the excess instead of bursting.
-            self.accum = 0.0;
-        }
-        if steps > 0 {
+        if plan.steps > 0 {
             self.drain_events(muzzle, fx, audio.as_deref_mut());
         }
+        plan.steps
+    }
+
+    /// Schedules one frame under an explicit pause policy (standalone driver
+    /// with a pause flag): `PausePolicy::Hold` freezes the remainder and alpha
+    /// and runs no step.
+    #[allow(dead_code, clippy::too_many_arguments)] // pause-policy driver (plan 62 §4 T1)
+    pub fn update_paused(
+        &mut self,
+        raw_dt: f32,
+        paused: bool,
+        input: WeaponInput,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        exclude_character: Option<CharacterId>,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        audio: Option<&mut AudioApp>,
+    ) -> FrameSchedule {
+        let plan = self
+            .clock
+            .schedule(raw_dt, PausePolicy::from_paused(paused));
+        let visual_dt = if paused || !raw_dt.is_finite() {
+            0.0
+        } else {
+            raw_dt.clamp(0.0, 0.25)
+        };
+        self.apply_schedule(
+            &plan,
+            visual_dt,
+            input,
+            aim,
+            physics,
+            exclude_character,
+            muzzle,
+            fx,
+            audio,
+        );
+        plan
+    }
+
+    /// Current tick number of the weapon (the last executed tick).
+    #[allow(dead_code)]
+    pub fn tick_counter(&self) -> u64 {
+        self.tick
     }
 
     fn queue_fire(&mut self, aim: WeaponAim) {
@@ -418,13 +511,16 @@ impl WeaponApp {
         }
     }
 
+    /// Runs one fixed weapon tick numbered `tick` (the schedule's number, the
+    /// same the world tick of this frame carries).
     fn step_tick(
         &mut self,
+        tick: u64,
         aim: WeaponAim,
         physics: &dyn PhysicsWorld,
         exclude: Option<CharacterId>,
     ) {
-        self.tick = self.tick.wrapping_add(1);
+        self.tick = tick;
         if self.auto_every > 0 && self.tick % self.auto_every == 0 {
             self.auto_fire(aim);
         }

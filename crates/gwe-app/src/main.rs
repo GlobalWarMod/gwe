@@ -31,6 +31,8 @@ mod ui_lua_app;
 mod ui_router;
 mod viewmodel_app;
 mod weapon_app;
+mod world_barrier;
+mod world_view;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -3019,15 +3021,12 @@ fn run_headless(
             lua_ui.pump_net();
         }
         let _zframe = gwe_profiler::zone!("frame");
-        // 1) world simulation: exactly one fixed tick per frame.
-        if let Some(rt) = sim.as_mut() {
-            rt.tick_once();
-            sim_ticks += 1;
-            // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
-            if let Some(session) = net.as_mut() {
-                session.replicate_world_sim(&rt.sim);
-            }
-        }
+        // 1) World schedule (plan 62 §4 T1): the world clock is the single owner
+        // of the fixed-step decision, exactly as in the windowed loop. The
+        // deterministic fixed frame delta goes in; the exact step count and tick
+        // numbers come out. The phases run in the same order as the window:
+        // player/actions first, then the world physics, then the publication.
+        let plan = sim.as_mut().map(|rt| rt.schedule_frame(fixed_dt, false));
         // 2) player physics step (headless has no keyboard: default input; the
         // `--net-auto-move` automation drives a synthetic walk/jump through the
         // network player path).
@@ -3046,6 +3045,16 @@ fn run_headless(
             };
             if let Err(e) = result {
                 log::warn!("player move failed: {e}");
+            }
+        }
+        // 3) world simulation: exactly the scheduled ticks, then replication
+        // (the same order as the windowed loop's world phase).
+        if let (Some(rt), Some(plan)) = (sim.as_mut(), plan) {
+            let ran = rt.run_schedule(&plan);
+            sim_ticks += ran as u64;
+            // Wave 22A: host replication of the simulation world (20 Hz wall-clock paced).
+            if let Some(session) = net.as_mut() {
+                session.replicate_world_sim(&rt.sim);
             }
         }
         // Autosave (44D): due on the simulation tick interval (`save_autosave`
@@ -3278,16 +3287,36 @@ fn run_headless(
                         .as_ref()
                         .and_then(weapon_app::muzzle_from_viewmodel);
                     let mut fx = weapon_app::RendererFx::new(&mut renderer);
-                    w.update(
-                        fixed_dt,
-                        weapon_app::WeaponInput::default(),
-                        weapon_app::aim_from_player(pl),
-                        physics,
-                        Some(pl.character),
-                        muzzle,
-                        &mut fx,
-                        None,
-                    );
+                    match plan {
+                        // With a world: the weapon runs the world clock's ticks
+                        // (one owner, same tick numbers and remainder).
+                        Some(plan) => {
+                            w.apply_schedule(
+                                &plan,
+                                fixed_dt,
+                                weapon_app::WeaponInput::default(),
+                                weapon_app::aim_from_player(pl),
+                                physics,
+                                Some(pl.character),
+                                muzzle,
+                                &mut fx,
+                                None,
+                            );
+                        }
+                        // Standalone (`--weapon` without `--sim`).
+                        None => {
+                            w.update(
+                                fixed_dt,
+                                weapon_app::WeaponInput::default(),
+                                weapon_app::aim_from_player(pl),
+                                physics,
+                                Some(pl.character),
+                                muzzle,
+                                &mut fx,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3614,6 +3643,13 @@ struct WindowedState {
     last_frame: Instant,
     /// World simulation (`--sim`): fixed 60 Hz steps from the frame time.
     sim: Option<sim_app::SimRuntime>,
+    /// World identity of this window in the process registry (plan 62 §4 T3):
+    /// the local-load policy and the session binding are keyed by it, never
+    /// by the calling thread.
+    world: world_barrier::WorldId,
+    /// Immutable published world versions for the render-side readers
+    /// (plan 62 §4 T2): one publication per frame after the world steps.
+    world_views: world_view::WorldViewStore,
     /// Sim-driven skinned NPCs (`--sim`).
     sim_view: Option<sim_view::SimNpcView>,
     /// First-person player (`--play`).
@@ -3678,7 +3714,14 @@ struct WindowedState {
     /// transitions, weather visuals and hourly-cycle texture/cloud reloads.
     weather: weather_app::WeatherRuntime,
 }
-
+impl Drop for WindowedState {
+    fn drop(&mut self) {
+        // Plan 62 §4 T3: closing the window closes its world; the session
+        // binding is dropped with it (the registry lock is only taken for the
+        // short bookkeeping, never across a join, a VM wait or disk IO).
+        world_barrier::close_world(self.world);
+    }
+}
 /// One windowed frame attempt in progress (plan 62 M1): created at the entry
 /// of `RedrawRequested`, completed on every exit path (presented, skipped
 /// acquire, interrupted present, abort). All clocks and the history entry are
@@ -4292,8 +4335,27 @@ fn run_windowed(
                         } else {
                             None
                         };
+                        // Plan 62 §4 T2/T3: this window's world identity, its first
+                        // published version and the session bound to the world (not
+                        // to the thread that created the session).
+                        let world_id = world_barrier::mount_world();
+                        world_barrier::set_active_world(world_id);
+                        let mut world_views = world_view::WorldViewStore::new(1);
+                        if let Some(rt) = sim.as_ref() {
+                            world_views.publish_world(&rt.sim, rt.alpha());
+                        }
+                        let net = net_for_handler.borrow_mut().take();
+                        if let Some(session) = net.as_ref() {
+                            let role = match session.role() {
+                                net_app::NetRole::Host => world_barrier::WorldRole::Host,
+                                net_app::NetRole::Client => world_barrier::WorldRole::Client,
+                            };
+                            world_barrier::bind_session(world_id, role);
+                        }
                         let started_at = Instant::now();
                         Ok(WindowedState {
+                            world: world_id,
+                            world_views,
                             surface,
                             device,
                             renderer,
@@ -4332,7 +4394,7 @@ fn run_windowed(
                             router: ui_router::WindowInputRouter::new(),
                             applied_window_mode: cfg.window_mode,
                             applied_window_resolution: (cfg.width, cfg.height),
-                            net: net_for_handler.borrow_mut().take(),
+                            net,
                             cutaway: cutaway_app::CutawayApp::new(cfg.cutaway_entities.clone()),
                             save_menu_was_open: false,
                             weather: weather_app::WeatherRuntime::new(&cfg),
@@ -5123,14 +5185,14 @@ fn run_windowed(
                             (Some(pl), Some(session)) => {
                                 let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
                                 if let Err(e) =
-                                    session.step_local_player(&input, dt, paused, pl, shared)
+                                    session.step_local_player(&input, dt_raw, paused, pl, shared)
                                 {
                                     log::warn!("player move failed: {e}");
                                 }
                             }
                             (Some(pl), None) => {
                                 let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                                if let Err(e) = pl.apply_frame(&input, dt, paused, shared) {
+                                if let Err(e) = pl.apply_frame(&input, dt_raw, paused, shared) {
                                     log::warn!("player move failed: {e}");
                                 }
                             }
@@ -5224,6 +5286,36 @@ fn run_windowed(
                     };
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
+                    // 1c) World simulation (plan 62 §4 T1): the world clock is the
+                    // single owner of the fixed-step schedule — the raw frame
+                    // delta (unclamped: the clock clips it and reports the clipped
+                    // part) and the pause policy go in; the exact step count, tick
+                    // numbers, remainder, alpha and the lost time come out. The
+                    // player/actions above already ran (one-shots bound to the
+                    // first tick); the world physics runs exactly these ticks,
+                    // then the state is committed and published (replication,
+                    // readers, snapshot).
+                    let world_plan = st.sim.as_mut().map(|rt| rt.schedule_frame(dt_raw, paused));
+                    if let Some(plan) = world_plan {
+                        let WindowedState {
+                            sim,
+                            net,
+                            world_views,
+                            ..
+                        } = st;
+                        if let Some(rt) = sim.as_mut() {
+                            rt.run_schedule(&plan);
+                            // Plan 62 §4 T2: publish one immutable version of the
+                            // committed world (epoch / tick / seq / alpha + the
+                            // snapshot pair of every agent); the readers below read
+                            // this version, never the live `WorldSim`.
+                            world_views.publish_world(&rt.sim, plan.alpha);
+                            // Wave 22A: host replication of the simulation world (20 Hz).
+                            if let Some(session) = net.as_mut() {
+                                session.replicate_world_sim(&rt.sim);
+                            }
+                        }
+                    }
                     // 2) camera views.
                     // Wave 20B animation clock: cloud / water scroll, rain
                     // phase. Set for every windowed frame (play and orbit) so
@@ -5338,12 +5430,10 @@ fn run_windowed(
                             d.add_trampler([p.x, p.y, p.z], cam);
                         }
                         if st.sim_view.is_some() {
-                            if let Some(rt) = st.sim.as_ref() {
-                                for i in 0..rt.sim.agent_count() {
-                                    if let Some(p) = rt.sim.agent_position(i) {
-                                        d.add_actor_trampler([p.x, p.y, p.z], cam);
-                                    }
-                                }
+                            // Plan 62 §4 T2: the tramplers read the published
+                            // world version (epoch / tick / seq), not the live sim.
+                            for agent in st.world_views.published().agents() {
+                                d.add_actor_trampler(agent.center, cam);
                             }
                         } else if let Some(sys) = st.npcs.as_ref() {
                             for p in sys.actor_positions() {
@@ -5352,16 +5442,6 @@ fn run_windowed(
                         }
                         if let Err(e) = d.update(&mut st.renderer, t) {
                             log::warn!("details update failed: {e}");
-                        }
-                    }
-                    // 3) world simulation: fixed 60 Hz steps from the frame time.
-                    if !paused {
-                        if let Some(rt) = st.sim.as_mut() {
-                            rt.advance(dt);
-                            // Wave 22A: host replication of the simulation world (20 Hz).
-                            if let Some(session) = st.net.as_mut() {
-                                session.replicate_world_sim(&rt.sim);
-                            }
                         }
                     }
                     // 4) NPCs: sim-driven agents, or the decorative ring.
@@ -5506,16 +5586,39 @@ fn run_windowed(
                         {
                             let mut fx = weapon_app::RendererFx::new(renderer);
                             let mut audio_slot = audio_for_handler.borrow_mut();
-                            w.update(
-                                if paused { 0.0 } else { dt },
-                                weapon_input,
-                                aim,
-                                physics,
-                                Some(character),
-                                muzzle,
-                                &mut fx,
-                                audio_slot.as_mut(),
-                            );
+                            let visual_dt = if paused { 0.0 } else { dt };
+                            match world_plan {
+                                // A world exists: the weapon runs the world
+                                // clock's ticks (one owner, same tick numbers
+                                // and remainder) in the same frame.
+                                Some(plan) => {
+                                    w.apply_schedule(
+                                        &plan,
+                                        visual_dt,
+                                        weapon_input,
+                                        aim,
+                                        physics,
+                                        Some(character),
+                                        muzzle,
+                                        &mut fx,
+                                        audio_slot.as_mut(),
+                                    );
+                                }
+                                // Standalone (`--weapon` without `--sim`): the
+                                // same driver with its own clock, no world phases.
+                                None => {
+                                    w.update(
+                                        dt_raw,
+                                        weapon_input,
+                                        aim,
+                                        physics,
+                                        Some(character),
+                                        muzzle,
+                                        &mut fx,
+                                        audio_slot.as_mut(),
+                                    );
+                                }
+                            }
                         }
                     }
                     // Left hand / offhand HUD layer (plan 48, wave 2C-2): a

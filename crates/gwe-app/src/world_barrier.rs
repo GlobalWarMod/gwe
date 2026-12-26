@@ -1,0 +1,870 @@
+//! World identity, session binding and the world-change barrier (plan 62 §4 T3).
+//!
+//! # Why
+//!
+//! `gwe_net_session::net_app` registers a live session by the `ThreadId` of the
+//! thread that created it, and `save_app::load::check_local_load_allowed`
+//! checked "is a session active **on the calling thread**". That is only a
+//! single-thread guard: as soon as the network session or the save load runs
+//! on another thread (the world owner moved off the window thread, a loader
+//! thread, a worker), the check answers "no session" and a local load replaces
+//! the world under a live session. The global indicator "any session exists"
+//! is also wrong with two worlds in one process: one world's session blocked
+//! the other world's load.
+//!
+//! # What
+//!
+//! Every loaded world gets a [`WorldId`] and an [`Epoch`]. A live session is
+//! bound to the **world it drives** together with its role ([`WorldRole`]) —
+//! not to a thread. The local-load policy asks about the world, not the
+//! caller: [`check_local_load_for`]. The thread-based legacy check of
+//! `gwe_net_session` is kept as an additional refusal only (it can no longer
+//! permit anything).
+//!
+//! # World-change barrier
+//!
+//! [`WorldSwitch`] is the explicit state machine of a world replacement (map
+//! change, F9 load, `load <slot>` in the console, a new host session):
+//!
+//! 1. [`WorldSwitch::begin`] — closes command acceptance for the old epoch
+//!    (every command carries the epoch; `accepts_command_epoch` turns false);
+//! 2. [`WorldSwitch::drain`] — finishes or cancels the tasks of the old
+//!    epoch at a safe point and reports what was finished/cancelled; it never
+//!    joins a thread, waits for the VM or for disk;
+//! 3. [`WorldSwitch::verify`] — confirms the exact slot revision and epoch the
+//!    switch targets; the caller validates the decoded payload in a temporary
+//!    state and hands the verified revision in;
+//! 4. [`WorldSwitch::commit`] — the world owner atomically installs the new
+//!    state, bumps the epoch and clears the old version pair / caches / timers
+//!    (the caller's closure runs **outside** every lock);
+//!    [`WorldSwitch::abort`] leaves the previous world alive at its old epoch.
+//!
+//! A late answer of an old slot (epoch mismatch) is rejected by
+//! [`WorldSwitch::verify`] and changes nothing.
+//!
+//! No lock is held while a closure or a step of the caller runs; the registry
+//! lock only guards the short bookkeeping of the bindings.
+
+#![allow(dead_code)] // the barrier API is exercised by the tests and wired incrementally
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Identity of one loaded world in this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorldId(pub u64);
+
+/// Epoch of a world: bumped by every accepted world change (barrier commit).
+pub type Epoch = u64;
+
+/// Role of the session bound to a world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldRole {
+    /// No network session: local single-player world.
+    Offline,
+    /// Host session driving the authoritative world.
+    Host,
+    /// Client session predicting its own world.
+    Client,
+}
+
+impl WorldRole {
+    /// `true` when the role is a live network session.
+    pub fn is_network(self) -> bool {
+        matches!(self, Self::Host | Self::Client)
+    }
+}
+
+/// Error text of a refused local load (same wording as the legacy check).
+pub const LOAD_REFUSED_NETWORK_SESSION: &str =
+    "local save loading is disabled while a network session is active (--host/--connect): stop the session before loading a save";
+
+/// A live session bound to a world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionBinding {
+    /// World the session drives.
+    pub world: WorldId,
+    /// Role of the session in that world.
+    pub role: WorldRole,
+    /// Application-assigned session token (for diagnostics; `0` = unspecified).
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorldEntry {
+    world: WorldId,
+    epoch: Epoch,
+    session: Option<SessionBinding>,
+    /// `true` after the world was closed (its bindings are dropped).
+    closed: bool,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    worlds: Vec<WorldEntry>,
+    active: Option<WorldId>,
+}
+
+/// Process-wide registry of live worlds and their bound sessions.
+static REGISTRY: OnceLock<Mutex<RegistryState>> = OnceLock::new();
+static NEXT_WORLD: AtomicU64 = AtomicU64::new(1);
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn registry() -> &'static Mutex<RegistryState> {
+    REGISTRY.get_or_init(|| Mutex::new(RegistryState::default()))
+}
+
+fn with_state<R>(f: impl FnOnce(&mut RegistryState) -> R) -> R {
+    match registry().lock() {
+        Ok(mut guard) => f(&mut guard),
+        Err(poisoned) => f(&mut poisoned.into_inner()),
+    }
+}
+
+/// Mounts a new world at epoch `1` and returns its identity. The application
+/// marks the world it shows with [`set_active_world`] (a load does not set it:
+/// the mount alone must not change which world the global load policy checks).
+pub fn mount_world() -> WorldId {
+    let id = WorldId(NEXT_WORLD.fetch_add(1, Ordering::Relaxed));
+    with_state(|state| {
+        state.worlds.push(WorldEntry {
+            world: id,
+            epoch: 1,
+            session: None,
+            closed: false,
+        });
+    });
+    id
+}
+
+/// Marks `world` as the world the application currently shows (the mount of a
+/// map, after the barrier commit).
+pub fn set_active_world(world: WorldId) {
+    with_state(|state| state.active = Some(world));
+}
+
+/// The world the application currently shows (`None` before the first mount).
+pub fn active_world() -> Option<WorldId> {
+    with_state(|state| state.active)
+}
+
+/// Binds a live session of `role` to `world` (replacing an old binding of the
+/// same world). Returns the assigned session token.
+pub fn bind_session(world: WorldId, role: WorldRole) -> u64 {
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    with_state(|state| {
+        if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == world) {
+            entry.session = Some(SessionBinding {
+                world,
+                role,
+                token,
+            });
+        }
+    });
+    token
+}
+
+/// Drops the session binding of `world` (the session closed).
+pub fn unbind_session(world: WorldId) {
+    with_state(|state| {
+        if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == world) {
+            entry.session = None;
+        }
+    });
+}
+
+/// The session currently bound to `world`, if any.
+pub fn session_binding(world: WorldId) -> Option<SessionBinding> {
+    with_state(|state| {
+        state
+            .worlds
+            .iter()
+            .find(|e| e.world == world)
+            .and_then(|e| e.session)
+    })
+}
+
+/// Closes `world` (its last owner is gone): the binding is dropped and a
+/// subsequent local load against it is no longer refused by it.
+pub fn close_world(world: WorldId) {
+    with_state(|state| {
+        if let Some(entry) = state.worlds.iter_mut().find(|e| e.world == world) {
+            entry.session = None;
+            entry.closed = true;
+        }
+        if state.active == Some(world) {
+            state.active = None;
+        }
+    });
+}
+
+/// Epoch of `world` (`None` for an unknown / closed world).
+pub fn world_epoch(world: WorldId) -> Option<Epoch> {
+    with_state(|state| {
+        state
+            .worlds
+            .iter()
+            .find(|e| e.world == world && !e.closed)
+            .map(|e| e.epoch)
+    })
+}
+
+/// Bumps the epoch of `world` (the barrier commit). Returns the new epoch.
+fn bump_epoch(world: WorldId) -> Option<Epoch> {
+    with_state(|state| {
+        state
+            .worlds
+            .iter_mut()
+            .find(|e| e.world == world && !e.closed)
+            .map(|e| {
+                e.epoch += 1;
+                e.epoch
+            })
+    })
+}
+
+/// Plan 62 §4 T3 local-load policy, bound to a world and its session role.
+///
+/// Refuses when `world` has a live network session bound to it (whatever
+/// thread the load runs on, and whatever threads exist); an offline binding
+/// does not block. Unknown/closed world: no refusal from the registry.
+pub fn check_local_load_for(world: WorldId) -> Result<(), String> {
+    match session_binding(world) {
+        Some(session) if session.role.is_network() => Err(LOAD_REFUSED_NETWORK_SESSION.to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// The local-load policy for the application's active world: refuses when the
+/// active world carries a live network session. `Ok` when no world is mounted
+/// (startup before the first map).
+pub fn check_local_load() -> Result<(), String> {
+    match active_world() {
+        Some(world) => check_local_load_for(world),
+        None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// World-change barrier
+// ---------------------------------------------------------------------------
+
+/// Result of draining the tasks of the old epoch at the barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Tasks that reached their completed state before the barrier.
+    pub completed: u32,
+    /// Tasks cancelled at a safe point (already stopped when this returns).
+    pub cancelled: u32,
+    /// Tasks that were in flight when the barrier asked: their cancellation
+    /// was requested, they observe it on their next poll and finish on their
+    /// own. The barrier never waits, joins or blocks for them; their results
+    /// are rejected by the epoch check.
+    pub still_running: u32,
+}
+
+/// Bookkeeping of the tasks of one world epoch (plan 62 §4 T3).
+///
+/// A task is accepted with the world epoch (`accept`), runs, and ends either
+/// `complete` or `cancel`; both terminal states are confirmed exactly once.
+/// Nothing here waits: the barrier asks for a status and the caller decides.
+#[derive(Clone, Debug, Default)]
+pub struct TaskSet {
+    epoch: Epoch,
+    accepted: u64,
+    running: u32,
+    completed: u64,
+    cancelled: u64,
+    closed: bool,
+}
+
+impl TaskSet {
+    /// Creates an empty task set of `epoch`.
+    pub fn new(epoch: Epoch) -> Self {
+        Self {
+            epoch,
+            ..Self::default()
+        }
+    }
+
+    /// Epoch this set belongs to.
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Accepts a task of this epoch; `false` after the set was closed.
+    pub fn accept(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.accepted += 1;
+        self.running += 1;
+        true
+    }
+
+    /// A task reached its completed state; `false` when nothing is running
+    /// (double accounting is refused).
+    pub fn complete(&mut self) -> bool {
+        if self.running == 0 {
+            return false;
+        }
+        self.running -= 1;
+        self.completed += 1;
+        true
+    }
+
+    /// A task was cancelled at a safe point; `false` when nothing is running.
+    pub fn cancel(&mut self) -> bool {
+        if self.running == 0 {
+            return false;
+        }
+        self.running -= 1;
+        self.cancelled += 1;
+        true
+    }
+
+    /// Closes the set (no new task accepted) and requests the cancellation of
+    /// every still-running task at a safe point. No waiting, no join: an
+    /// in-flight task polls the closed flag (`is_closed`) and finishes on its
+    /// own; its result is rejected by the epoch check.
+    pub fn close_and_cancel_all(&mut self) -> DrainReport {
+        self.closed = true;
+        let in_flight = self.running;
+        let cancelled_now = std::mem::take(&mut self.running);
+        self.cancelled += u64::from(cancelled_now);
+        DrainReport {
+            completed: self.completed as u32,
+            cancelled: self.cancelled as u32,
+            still_running: in_flight,
+        }
+    }
+
+    /// Number of tasks still running.
+    pub fn running(&self) -> u32 {
+        self.running
+    }
+
+    /// `true` after the set was closed by a barrier.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Reopens the set for the old world after an aborted switch (same epoch).
+    pub fn reopen(&mut self) {
+        self.closed = false;
+    }
+}
+
+/// Error of a world-change barrier step. Every error leaves the previous world
+/// alive at its old epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitchError {
+    /// The step was called on a switch that already committed or aborted.
+    Closed,
+    /// The slot version / epoch the caller verified is not the one the switch
+    /// targets (a late answer of an old slot).
+    StaleEpoch { expected: Epoch, actual: Epoch },
+    /// The slot does not hold the verified revision (replaced or failed).
+    SlotMismatch { expected: u64, actual: u64 },
+    /// The world is not mounted (closed).
+    NoWorld(WorldId),
+}
+
+impl std::fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => write!(f, "world switch is already finished"),
+            Self::StaleEpoch { expected, actual } => write!(
+                f,
+                "stale world epoch: the switch targets epoch {expected}, got {actual}"
+            ),
+            Self::SlotMismatch { expected, actual } => write!(
+                f,
+                "slot revision changed: expected {expected}, found {actual}"
+            ),
+            Self::NoWorld(world) => write!(f, "world {} is not mounted", world.0),
+        }
+    }
+}
+
+impl std::error::Error for SwitchError {}
+
+/// Phase of a [`WorldSwitch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchPhase {
+    /// The switch was opened: command acceptance for the old epoch is closed.
+    Sealed,
+    /// Verified the target slot revision.
+    Verified { revision: u64 },
+    /// The new world state is installed, the epoch is bumped.
+    Committed { epoch: Epoch },
+    /// The switch failed: the old world stays alive at its epoch.
+    Aborted,
+}
+
+/// Explicit barrier of one world replacement (plan 62 §4 T3).
+///
+/// See the module docs for the order of the steps. The switch only holds the
+/// world identity, the epochs and the verified revision — no lock is held
+/// while the caller runs its own work (validation, commit closure, disk).
+#[derive(Clone, Debug)]
+pub struct WorldSwitch {
+    world: WorldId,
+    from_epoch: Epoch,
+    to_epoch: Epoch,
+    phase: SwitchPhase,
+    revision: Option<u64>,
+    drain: Option<DrainReport>,
+}
+
+impl WorldSwitch {
+    /// Opens the barrier for `world`: commands of `from_epoch` are no longer
+    /// accepted, the target epoch is `from_epoch + 1`. `Err` when the world is
+    /// not mounted.
+    pub fn begin(world: WorldId) -> Result<Self, SwitchError> {
+        let epoch = world_epoch(world).ok_or(SwitchError::NoWorld(world))?;
+        Ok(Self {
+            world,
+            from_epoch: epoch,
+            to_epoch: epoch + 1,
+            phase: SwitchPhase::Sealed,
+            revision: None,
+            drain: None,
+        })
+    }
+
+    /// World being replaced.
+    pub fn world(&self) -> WorldId {
+        self.world
+    }
+
+    /// Epoch of the world being replaced.
+    pub fn from_epoch(&self) -> Epoch {
+        self.from_epoch
+    }
+
+    /// Epoch the world will have after a commit.
+    pub fn to_epoch(&self) -> Epoch {
+        self.to_epoch
+    }
+
+    /// Current phase.
+    pub fn phase(&self) -> SwitchPhase {
+        self.phase
+    }
+
+    /// `true` while the switch is open (commands are sealed).
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.phase,
+            SwitchPhase::Sealed | SwitchPhase::Verified { .. }
+        )
+    }
+
+    /// Whether a command stamped with `epoch` may be accepted: the old epoch
+    /// is refused from `begin` until `abort`, the new epoch only after commit.
+    pub fn accepts_command_epoch(&self, epoch: Epoch) -> bool {
+        match self.phase {
+            SwitchPhase::Committed { epoch: committed } => epoch == committed,
+            _ => false,
+        }
+    }
+
+    /// Step 2: finish / cancel the tasks of the old epoch at a safe point.
+    /// Returns what happened; never waits, joins or blocks.
+    pub fn drain(&mut self, tasks: &mut TaskSet) -> Result<DrainReport, SwitchError> {
+        if !self.is_open() {
+            return Err(SwitchError::Closed);
+        }
+        if tasks.epoch() != self.from_epoch {
+            // A task set of another epoch is not ours to drain.
+            return Err(SwitchError::StaleEpoch {
+                expected: self.from_epoch,
+                actual: tasks.epoch(),
+            });
+        }
+        let report = tasks.close_and_cancel_all();
+        self.drain = Some(report);
+        Ok(report)
+    }
+
+    /// Step 3: confirms the exact slot revision this switch loads. A result
+    /// for a different epoch (a late answer of an old slot) is rejected and
+    /// the switch stays in its phase. The payload itself is validated by the
+    /// caller in a temporary state before [`Self::commit`].
+    pub fn verify(
+        &mut self,
+        result_epoch: Epoch,
+        revision: u64,
+        expected_revision: u64,
+    ) -> Result<(), SwitchError> {
+        if !self.is_open() {
+            return Err(SwitchError::Closed);
+        }
+        if result_epoch != self.from_epoch {
+            return Err(SwitchError::StaleEpoch {
+                expected: self.from_epoch,
+                actual: result_epoch,
+            });
+        }
+        if revision != expected_revision {
+            return Err(SwitchError::SlotMismatch {
+                expected: expected_revision,
+                actual: revision,
+            });
+        }
+        self.revision = Some(revision);
+        self.phase = SwitchPhase::Verified { revision };
+        Ok(())
+    }
+
+    /// Step 4: the world owner atomically installs the new state. `install`
+    /// runs the caller's swap and is executed **before** the epoch is bumped,
+    /// so a failed install leaves the epoch untouched; returning `Err` aborts
+    /// the switch. No lock is held while `install` runs.
+    ///
+    /// On success the epoch of the world is bumped and returned; the caller
+    /// then clears the old version pair / caches / timers of the old epoch.
+    pub fn commit<E>(
+        &mut self,
+        install: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Epoch, CommitError<E>> {
+        if !self.is_open() {
+            return Err(CommitError::Switch(SwitchError::Closed));
+        }
+        let SwitchPhase::Verified { revision: _ } = self.phase else {
+            // A commit without a verified slot revision is a protocol error:
+            // the old world stays alive.
+            return Err(CommitError::Switch(SwitchError::SlotMismatch {
+                expected: 0,
+                actual: self.revision.unwrap_or(0),
+            }));
+        };
+        if let Err(error) = install() {
+            self.phase = SwitchPhase::Aborted;
+            return Err(CommitError::Install(error));
+        }
+        let Some(epoch) = bump_epoch(self.world) else {
+            self.phase = SwitchPhase::Aborted;
+            return Err(CommitError::Switch(SwitchError::NoWorld(self.world)));
+        };
+        debug_assert_eq!(epoch, self.to_epoch);
+        self.phase = SwitchPhase::Committed { epoch };
+        Ok(epoch)
+    }
+
+    /// Aborts an open switch: the previous world stays alive at its old epoch
+    /// and accepts its commands again.
+    pub fn abort(&mut self) {
+        if self.is_open() {
+            self.phase = SwitchPhase::Aborted;
+        }
+    }
+
+    /// The committed epoch (`None` unless committed).
+    pub fn committed_epoch(&self) -> Option<Epoch> {
+        match self.phase {
+            SwitchPhase::Committed { epoch } => Some(epoch),
+            _ => None,
+        }
+    }
+
+    /// Drain report of step 2, when it ran.
+    pub fn drain_report(&self) -> Option<DrainReport> {
+        self.drain
+    }
+}
+
+/// Error of [`WorldSwitch::commit`]: either the switch protocol or the
+/// caller's install closure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommitError<E> {
+    /// The barrier state refused the commit (old world stays alive).
+    Switch(SwitchError),
+    /// The caller's install failed (old world stays alive, epoch unchanged).
+    Install(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CommitError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Switch(e) => write!(f, "{e}"),
+            Self::Install(e) => write!(f, "world install failed: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn two_independent_worlds_bind_their_own_sessions() {
+        let a = mount_world();
+        let b = mount_world();
+        assert_ne!(a, b);
+        assert!(check_local_load_for(a).is_ok(), "offline world loads");
+        assert!(check_local_load_for(b).is_ok());
+
+        bind_session(a, WorldRole::Host);
+        let err = check_local_load_for(a).expect_err("world A carries a host session");
+        assert!(err.contains("network session"), "{err}");
+        assert!(
+            check_local_load_for(b).is_ok(),
+            "world B (offline) must not be blocked by world A's session"
+        );
+
+        // The check is bound to the world, not to the calling thread: a
+        // different thread (a loader worker) still sees the refusal for A and
+        // the permission for B, while the legacy thread registry sees nothing.
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let in_thread = (
+                check_local_load_for(a).is_err(),
+                check_local_load_for(b).is_ok(),
+                gwe_net_session::net_app::network_session_active(),
+            );
+            let _ = tx.send(in_thread);
+        });
+        handle.join().expect("thread");
+        let (a_refused, b_allowed, legacy_thread_check) = rx.recv().expect("result");
+        assert!(a_refused, "world A must refuse on another thread too");
+        assert!(b_allowed, "world B must load on another thread too");
+        assert!(
+            !legacy_thread_check,
+            "the thread-based registry cannot see world A's session from another thread"
+        );
+
+        bind_session(b, WorldRole::Client);
+        assert!(check_local_load_for(b).is_err());
+        unbind_session(a);
+        assert!(check_local_load_for(a).is_ok(), "host closed: A loads again");
+        assert!(check_local_load_for(b).is_err(), "B's client session is its own");
+        close_world(b);
+        assert!(check_local_load_for(b).is_ok());
+        close_world(a);
+    }
+
+    #[test]
+    fn the_active_world_selects_the_binding_checked_by_the_load_policy() {
+        let w = mount_world();
+        set_active_world(w);
+        assert_eq!(active_world(), Some(w));
+        assert!(check_local_load().is_ok());
+        bind_session(w, WorldRole::Client);
+        assert!(check_local_load().is_err());
+        unbind_session(w);
+        assert!(check_local_load().is_ok());
+        close_world(w);
+        assert_eq!(active_world(), None);
+        assert!(check_local_load().is_ok());
+    }
+
+    #[test]
+    fn a_refused_transition_keeps_the_previous_world_alive() {
+        let world = mount_world();
+        bind_session(world, WorldRole::Offline);
+        let epoch = world_epoch(world).expect("mounted");
+        let mut switch = WorldSwitch::begin(world).expect("begin");
+        assert_eq!(switch.from_epoch(), epoch);
+        assert_eq!(switch.to_epoch(), epoch + 1);
+        assert!(switch.is_open());
+        assert!(
+            !switch.accepts_command_epoch(epoch),
+            "commands of the old epoch are closed while the switch is open"
+        );
+        let mut tasks = TaskSet::new(epoch);
+        assert!(tasks.accept());
+        assert!(tasks.accept());
+        let report = switch.drain(&mut tasks).expect("drain");
+        assert_eq!(report.cancelled, 2);
+        assert_eq!(report.still_running, 2, "the in-flight tasks finish later");
+        assert!(tasks.is_closed());
+        assert!(!tasks.accept(), "closed task set refuses new work");
+
+        // The slot revision verified is not the one found (replaced/failed):
+        // the switch is refused and the old world stays alive.
+        let err = switch
+            .verify(epoch, 9, 7)
+            .expect_err("a newer revision must be refused");
+        assert_eq!(
+            err,
+            SwitchError::SlotMismatch {
+                expected: 7,
+                actual: 9
+            }
+        );
+        switch.abort();
+        assert_eq!(switch.phase(), SwitchPhase::Aborted);
+        assert_eq!(world_epoch(world), Some(epoch), "epoch unchanged");
+        assert!(check_local_load_for(world).is_ok());
+        // The old world's task set reopens and the world keeps its binding.
+        tasks.reopen();
+        assert!(tasks.accept());
+        let _ = tasks.complete();
+        let mut switch = WorldSwitch::begin(world).expect("begin again");
+        assert_eq!(switch.from_epoch(), epoch, "the old epoch is still current");
+        assert!(
+            switch.commit(|| Ok::<(), &str>(())).is_err(),
+            "a commit without a verified revision is refused"
+        );
+        switch.abort();
+        assert_eq!(world_epoch(world), Some(epoch));
+        unbind_session(world);
+        close_world(world);
+    }
+
+    #[test]
+    fn a_late_answer_of_an_old_slot_is_rejected() {
+        let world = mount_world();
+        let epoch = world_epoch(world).expect("mounted");
+        // First switch: succeeds, the epoch moves on.
+        let mut first = WorldSwitch::begin(world).expect("begin");
+        first.verify(epoch, 5, 5).expect("same revision");
+        let committed = first.commit(|| Ok::<(), String>(())).expect("commit");
+        assert_eq!(committed, epoch + 1);
+        assert_eq!(first.committed_epoch(), Some(epoch + 1));
+        assert!(first.accepts_command_epoch(epoch + 1));
+        assert!(!first.accepts_command_epoch(epoch), "old epoch refused");
+
+        // The late result of the first slot (epoch 1, revision 5) arrives
+        // while a second switch is open on epoch 2: it is stale and rejected.
+        let mut second = WorldSwitch::begin(world).expect("begin 2");
+        assert_eq!(second.to_epoch(), epoch + 2);
+        let err = second
+            .verify(epoch, 5, 6)
+            .expect_err("late answer of the old slot must be rejected");
+        assert_eq!(
+            err,
+            SwitchError::StaleEpoch {
+                expected: epoch + 1,
+                actual: epoch
+            }
+        );
+        assert!(second.is_open(), "the open switch is unchanged");
+        assert_eq!(second.phase(), SwitchPhase::Sealed);
+        // The same switch accepts its own result and commits the next epoch.
+        second.verify(epoch + 1, 6, 6).expect("own result");
+        assert_eq!(
+            second.commit(|| Ok::<(), String>(())).expect("commit"),
+            epoch + 2
+        );
+        // A finished switch refuses further steps.
+        assert_eq!(second.verify(epoch + 2, 6, 6), Err(SwitchError::Closed));
+        assert_eq!(
+            first.drain(&mut TaskSet::new(epoch)),
+            Err(SwitchError::Closed)
+        );
+        close_world(world);
+    }
+
+    #[test]
+    fn a_failed_install_aborts_and_keeps_the_epoch() {
+        let world = mount_world();
+        let epoch = world_epoch(world).expect("mounted");
+        let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.verify(epoch, 3, 3).expect("verified");
+        let result = switch.commit(|| Err::<(), &str>("decode failed"));
+        assert_eq!(result, Err(CommitError::Install("decode failed")));
+        assert_eq!(switch.phase(), SwitchPhase::Aborted);
+        assert_eq!(world_epoch(world), Some(epoch), "epoch untouched on refusal");
+        // No command of the new epoch is accepted after the abort.
+        assert!(!switch.accepts_command_epoch(epoch + 1));
+        assert!(!switch.accepts_command_epoch(epoch));
+        close_world(world);
+    }
+
+    #[test]
+    fn a_second_switch_can_open_after_the_first_committed() {
+        let world = mount_world();
+        let epoch = world_epoch(world).expect("mounted");
+        let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.verify(epoch, 1, 1).expect("verified");
+        let mut installed = false;
+        let committed = switch
+            .commit(|| {
+                installed = true;
+                Ok::<(), String>(())
+            })
+            .expect("commit");
+        assert!(installed);
+        assert_eq!(committed, epoch + 1);
+        assert_eq!(world_epoch(world), Some(epoch + 1));
+        assert!(switch.accepts_command_epoch(epoch + 1));
+        // The task set of the previous epoch is not drained by a new switch:
+        // its stale tasks are refused as stale and left untouched.
+        let mut next = WorldSwitch::begin(world).expect("begin next");
+        assert_eq!(next.from_epoch(), epoch + 1);
+        let mut stale = TaskSet::new(epoch);
+        assert!(stale.accept());
+        assert_eq!(
+            next.drain(&mut stale),
+            Err(SwitchError::StaleEpoch {
+                expected: epoch + 1,
+                actual: epoch
+            })
+        );
+        assert!(!stale.is_closed(), "a foreign epoch's tasks are untouched");
+        next.abort();
+        close_world(world);
+    }
+
+    #[test]
+    fn task_accounting_confirms_terminal_states_and_never_waits() {
+        let mut tasks = TaskSet::new(1);
+        assert!(!tasks.complete(), "nothing running");
+        assert!(!tasks.cancel(), "nothing running");
+        assert!(tasks.accept());
+        assert!(tasks.accept());
+        assert!(tasks.accept());
+        assert_eq!(tasks.running(), 3);
+        assert!(tasks.complete());
+        assert_eq!(tasks.running(), 2);
+        assert!(tasks.cancel());
+        assert_eq!(tasks.running(), 1);
+        // The third task is still in flight: the barrier closes the set and
+        // requests its cancellation without waiting for it.
+        let report = tasks.close_and_cancel_all();
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.cancelled, 2);
+        assert_eq!(report.still_running, 1, "one task was in flight");
+        assert_eq!(tasks.running(), 0);
+        assert!(tasks.is_closed());
+        assert!(!tasks.accept());
+        // A terminal state is confirmed once: an empty set refuses accounting.
+        assert!(!tasks.complete(), "already finished once");
+        assert!(!tasks.cancel(), "already cancelled once");
+        // Closing an empty set is a no-op.
+        let report = tasks.close_and_cancel_all();
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.cancelled, 2);
+        assert_eq!(report.still_running, 0);
+    }
+
+    #[test]
+    fn the_registry_is_not_locked_while_the_install_closure_runs() {
+        // If `commit` held the registry lock while calling `install`, the
+        // queries inside the closure would deadlock the test.
+        let world = mount_world();
+        let epoch = world_epoch(world).expect("mounted");
+        bind_session(world, WorldRole::Host);
+        let mut switch = WorldSwitch::begin(world).expect("begin");
+        switch.verify(epoch, 2, 2).expect("verified");
+        let committed = switch
+            .commit(|| {
+                // Re-enters the registry: must not deadlock and must see the
+                // old epoch (the swap happens before the epoch bump).
+                let inside_epoch = world_epoch(world);
+                let bound = session_binding(world).is_some();
+                assert_eq!(inside_epoch, Some(epoch));
+                assert!(bound);
+                Ok::<(), String>(())
+            })
+            .expect("commit");
+        assert_eq!(committed, epoch + 1);
+        assert_eq!(world_epoch(world), Some(committed));
+        unbind_session(world);
+        close_world(world);
+    }
+}

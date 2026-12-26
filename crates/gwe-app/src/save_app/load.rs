@@ -45,6 +45,12 @@ pub const LOAD_REFUSED_NETWORK_SESSION: &str =
 /// and replication keeps running. A full authoritative reset with a new epoch (plan 53 N5)
 /// is a separate, later feature.
 pub fn check_local_load_allowed() -> Result<(), String> {
+    // Plan 62 §4 T3: the policy is bound to the world and its session role,
+    // not to the calling thread — a world whose session was bound on another
+    // thread still refuses, and a second world without a session still loads.
+    crate::world_barrier::check_local_load()?;
+    // Legacy single-thread guard of `gwe_net_session`: kept as an additional
+    // refusal only (it can no longer permit a load the world check refuses).
     if gwe_net_session::net_app::network_session_active() {
         return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
     }
