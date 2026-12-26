@@ -10,10 +10,68 @@ use super::config::{FLAG_MOVING, KIND_ITEM, KIND_NPC};
 pub struct Outgoing {
     /// Target peer.
     pub peer: PeerId,
-    /// Transport channel (`ReliableUnordered` for full snapshots, `Unreliable` for deltas).
+    /// Transport channel (`ReliableUnordered` for full snapshots/parts, `Unreliable` for deltas).
     pub channel: Channel,
-    /// Protocol message (`NetMessage::Delta`).
+    /// Protocol message (`NetMessage::Delta` or `NetMessage::SnapshotPart`).
     pub message: NetMessage,
+    /// Snapshot tick of the logical snapshot this message belongs to (all parts of a split
+    /// full snapshot share it; the client acknowledges this tick after complete assembly).
+    pub tick: Tick,
+    /// Part index (`0` for a single-message snapshot).
+    pub part_index: u32,
+    /// Part count (`1` for a single-message snapshot, `> 1` for a split full snapshot).
+    pub part_count: u32,
+}
+
+/// Transport outcome of one emitted snapshot message, reported back to
+/// [`super::HostReplication::note_send_result`] (plan 53 N1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The transport accepted the exact encoded envelope bytes.
+    Delivered {
+        /// Size of the encoded envelope (`PROTOCOL_VERSION` + tag + payload) in bytes.
+        envelope_bytes: usize,
+    },
+    /// The transport refused the message (oversized, closed, queue full, disconnected...).
+    Refused {
+        /// Size of the encoded envelope in bytes.
+        envelope_bytes: usize,
+        /// Transport payload limit in bytes at the send point.
+        limit: usize,
+        /// `true` when the refusal was an oversized payload (`envelope_bytes > limit` or
+        /// `TransportError::PayloadTooLarge`).
+        oversized: bool,
+    },
+}
+
+impl SendOutcome {
+    /// `true` when the transport accepted the message.
+    pub fn is_delivered(self) -> bool {
+        matches!(self, SendOutcome::Delivered { .. })
+    }
+
+    /// Encoded envelope size of this message in bytes.
+    pub fn envelope_bytes(self) -> usize {
+        match self {
+            SendOutcome::Delivered { envelope_bytes }
+            | SendOutcome::Refused {
+                envelope_bytes, ..
+            } => envelope_bytes,
+        }
+    }
+}
+
+/// Feedback returned by [`super::HostReplication::note_send_result`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendFeedback {
+    /// Transport accepted a message (the logical snapshot is accepted once all parts are).
+    Accepted,
+    /// Transport refused a message; the snapshot entry is marked rejected and can never
+    /// advance the acknowledged base.
+    Rejected,
+    /// The failure threshold for this unconfirmed content was reached: further retries of
+    /// identical content are suspended until the content changes or a resync resets it.
+    Blocked,
 }
 /// Priority class of one entity record for the per-client snapshot budget (wave 23B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +124,25 @@ pub struct ClientTrafficStats {
     pub full_rate_entities: usize,
     pub far_rate_entities: usize,
     pub idle_rate_entities: usize,
+    /// Plan 53 N1/N2 per-client counters separated by stage:
+    /// logical snapshots formatted (full builds + deltas), messages (parts) formatted.
+    pub formatted_snapshots: u64,
+    pub formatted_parts: u64,
+    /// Messages accepted by the transport and their real encoded envelope bytes; logical
+    /// snapshots accepted once every part was accepted.
+    pub accepted_messages: u64,
+    pub accepted_bytes: u64,
+    pub accepted_snapshots: u64,
+    /// Snapshots whose acknowledgement advanced the client's base.
+    pub confirmed_snapshots: u64,
+    /// Transport refusals (all / oversized payload) and retry emissions while unacknowledged.
+    pub send_failures: u64,
+    pub oversized_failures: u64,
+    pub retries: u64,
+    /// Emissions suppressed because the same content failed too many times (retry guard).
+    pub sends_suppressed: u64,
+    /// Completed time without a confirmed base snapshot (ms, summed over waits).
+    pub time_without_base_ms: u64,
 }
 
 /// One pending record of a client delta before budget selection.

@@ -23,6 +23,15 @@ pub const DEFAULT_RECENT_SNAPSHOTS: u32 = 20;
 pub const DEFAULT_FAR_EPSILON_M: f32 = 0.02;
 /// Default number of snapshots an identical unacknowledged delta is coalesced before retry.
 pub const DEFAULT_COALESCE_RESEND: u32 = 4;
+/// Default transport payload limit used to split full snapshots (plan 53 N2):
+/// `32 * 1170 = 37 440` bytes, the default `gwe-net-udp` fragmented message limit.
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 37_440;
+/// Consecutive refused sends of the same unconfirmed content before retries are suspended
+/// (plan 53 N1: no infinite retry loop of one oversized/unacceptable message).
+pub const MAX_SEND_ATTEMPTS: u32 = 8;
+/// Client-side lifetime of an incomplete split full-snapshot assembly, in milliseconds
+/// (plan 53 N2): expired assemblies are discarded and a fresh full snapshot is requested.
+pub const ASSEMBLY_TIMEOUT_MS: u64 = 5_000;
 
 /// Entity kind of a simulation NPC ([`objects_from_sim`]).
 pub const KIND_NPC: u16 = 1;
@@ -69,6 +78,11 @@ pub struct ReplicationConfig {
     /// An identical unacknowledged delta is coalesced for this many snapshots before it is
     /// retried (default 4; 200 ms at 20 Hz).
     pub coalesce_resend_snapshots: u32,
+    /// Transport payload limit in bytes for one encoded envelope (default 37 440 =
+    /// `32 * 1170`, the default `gwe-net-udp` message limit). Full snapshots whose encoded
+    /// envelope exceeds it are split into [`SnapshotPart`](gwe_net::SnapshotPart) messages
+    /// (plan 53 N2).
+    pub max_payload_bytes: usize,
 }
 
 impl Default for ReplicationConfig {
@@ -84,6 +98,7 @@ impl Default for ReplicationConfig {
             recent_snapshots: DEFAULT_RECENT_SNAPSHOTS,
             far_position_epsilon_m: DEFAULT_FAR_EPSILON_M,
             coalesce_resend_snapshots: DEFAULT_COALESCE_RESEND,
+            max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
         }
     }
 }
@@ -151,6 +166,12 @@ impl ReplicationConfig {
     /// Sets how many snapshots an identical unacknowledged delta is coalesced (`>= 1`).
     pub fn with_coalesce_resend(mut self, snapshots: u32) -> Self {
         self.coalesce_resend_snapshots = snapshots.max(1);
+        self
+    }
+
+    /// Sets the transport payload limit in bytes used to split full snapshots (`>= 1`).
+    pub fn with_max_payload_bytes(mut self, bytes: usize) -> Self {
+        self.max_payload_bytes = bytes.max(1);
         self
     }
 

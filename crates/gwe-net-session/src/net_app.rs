@@ -61,6 +61,8 @@ pub mod replication;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use gwe_lua_api::{EventValue, NetPeerInfo, NetRpcValue, SharedNet};
@@ -68,8 +70,8 @@ use gwe_net::{
     decode_rpc_payload, encode_rpc_payload, validate_rpc_name, Channel, ClientHello, Disconnect,
     EventQueue, GameEvent, GameEventPacket, Intent, IntentPacket, IntentReject, NetEvent,
     NetMessage, PeerId, Ping, PlayerStatesPacket, Pong, RejectCode, RpcCall, RpcValue,
-    ServerReject, ServerWelcome, SnapshotAck, SnapshotDelta, SnapshotRequest, Tick, Transport,
-    MAX_EVENTS_PER_PACKET, PROTOCOL_VERSION,
+    ServerReject, ServerWelcome, SnapshotAck, SnapshotDelta, SnapshotPart, SnapshotRequest, Tick,
+    Transport, TransportError, MAX_EVENTS_PER_PACKET, PROTOCOL_VERSION,
 };
 use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
 
@@ -100,6 +102,43 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const DEFAULT_NAME: &str = "player";
 /// Level name used by `--test-scene` sessions (no level assets, constant fingerprint).
 pub const TEST_SCENE_LEVEL: &str = "test_scene";
+
+// ---------------------------------------------------------------------------------------------
+// Active session registry (plan 53 N1 load policy)
+// ---------------------------------------------------------------------------------------------
+
+/// Live [`NetSession`] instances: `(session id, owning thread)`. Used by the application to
+/// refuse local save loading while a host or client session is active on the same thread.
+static ACTIVE_SESSIONS: Mutex<Vec<(u64, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn activity_register() -> u64 {
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut sessions) = ACTIVE_SESSIONS.lock() {
+        sessions.push((id, std::thread::current().id()));
+    }
+    id
+}
+
+fn activity_unregister(id: u64) {
+    if id == 0 {
+        return;
+    }
+    if let Ok(mut sessions) = ACTIVE_SESSIONS.lock() {
+        sessions.retain(|(entry, _)| *entry != id);
+    }
+}
+
+/// Plan 53 N1: `true` when a host or client [`NetSession`] is currently active on the
+/// calling thread. Local save loading (`load_slot`) is refused while this is true: replacing
+/// the world under an active session would desynchronize the replication base/epoch.
+pub fn network_session_active() -> bool {
+    let current = std::thread::current().id();
+    ACTIVE_SESSIONS
+        .lock()
+        .map(|sessions| sessions.iter().any(|(_, thread)| *thread == current))
+        .unwrap_or(false)
+}
 
 /// Interval of the application-level ping/pong heartbeat.
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -527,6 +566,8 @@ pub struct NetSession {
     wave22c: Wave22c,
     /// Wave 23C: reconnect/resume state (host grace table + client token half).
     reconnect: reconnect::ReconnectState,
+    /// Plan 53 N1: id in the active-session registry (`0` = not registered/closed).
+    activity: u64,
 }
 
 #[allow(dead_code)] // session accessors are used by the console, tests and the next network waves
@@ -563,7 +604,10 @@ impl NetSession {
                 let transport = UdpTransport::bind_with(&bind, transport_config)
                     .map_err(|error| format!("bind {bind}: {error}"))?;
                 let stats = transport.stats();
-                let session = Self {
+                let payload_limit = transport.max_payload();
+                let mut host_rep = replication::HostReplication::new(rep_config);
+                host_rep.set_max_payload(payload_limit);
+                let mut session = Self {
                     role: NetRole::Host,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -589,7 +633,7 @@ impl NetSession {
                     last_status: now,
                     last_stats: stats,
                     last_stats_at: now,
-                    host_rep: replication::HostReplication::new(rep_config),
+                    host_rep,
                     client_rep: replication::ClientReplication::new(),
                     server_players: None,
                     predictor: None,
@@ -603,6 +647,7 @@ impl NetSession {
                     player_state_packets: 0,
                     wave22c: Wave22c::default(),
                     reconnect: reconnect::ReconnectState::default(),
+                    activity: 0,
                 };
                 let addr = session
                     .transport
@@ -612,6 +657,7 @@ impl NetSession {
                     "net: listening on {addr} (udp, max clients {max_clients}, name '{name}', {})",
                     session.identity.summary_line()
                 ));
+                session.activity = activity_register();
                 Ok(session)
             }
             NetRole::Client => {
@@ -625,7 +671,10 @@ impl NetSession {
                 let transport = UdpTransport::connect_with(&addr, base_transport)
                     .map_err(|error| format!("connect {addr}: {error}"))?;
                 let stats = transport.stats();
-                let session = Self {
+                let payload_limit = transport.max_payload();
+                let mut host_rep = replication::HostReplication::new(rep_config);
+                host_rep.set_max_payload(payload_limit);
+                let mut session = Self {
                     role: NetRole::Client,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -651,7 +700,7 @@ impl NetSession {
                     last_status: now,
                     last_stats: stats,
                     last_stats_at: now,
-                    host_rep: replication::HostReplication::new(rep_config),
+                    host_rep,
                     client_rep: replication::ClientReplication::new(),
                     server_players: None,
                     predictor: None,
@@ -665,11 +714,13 @@ impl NetSession {
                     player_state_packets: 0,
                     wave22c: Wave22c::default(),
                     reconnect: reconnect::ReconnectState::default(),
+                    activity: 0,
                 };
                 session.emit_info(&format!(
                     "net: connecting to {addr} (name '{name}', {})",
                     session.identity.summary_line()
                 ));
+                session.activity = activity_register();
                 Ok(session)
             }
         }
@@ -1343,7 +1394,11 @@ impl NetSession {
                 self.host_timers(now);
                 self.host_player_pump(now);
             }
-            NetRole::Client => self.client_timers(now),
+            NetRole::Client => {
+                self.client_timers(now);
+                let outcome = self.client_rep.expire_assembly();
+                self.finish_client_snapshot_outcome(outcome, "assembly");
+            }
         }
         self.expire_pings(now);
         self.host_flush_game_events();
@@ -1767,6 +1822,7 @@ impl NetSession {
     }
 
     fn handle_client_data(&mut self, _channel: Channel, payload: Vec<u8>, now: Instant) {
+        let wire_len = payload.len();
         let message = match NetMessage::decode_envelope(&payload) {
             Ok(message) => message,
             Err(error) => {
@@ -1840,6 +1896,7 @@ impl NetSession {
             }
             NetMessage::Pong(pong) => self.note_pong(PeerId::SERVER, pong.tick, now),
             NetMessage::Delta(delta) => self.handle_client_delta(delta),
+            NetMessage::SnapshotPart(part) => self.handle_client_part(part, wire_len),
             NetMessage::PlayerStates(states) => self.handle_client_player_states(states, now),
             NetMessage::Disconnect(disconnect) => {
                 if matches!(self.phase, Some(ClientPhase::Connected)) {
@@ -1862,9 +1919,24 @@ impl NetSession {
     /// `SnapshotRequest` when the replica has no usable baseline).
     fn handle_client_delta(&mut self, delta: SnapshotDelta) {
         let outcome = self.client_rep.apply(&delta);
+        self.finish_client_snapshot_outcome(outcome, "delta");
+    }
+
+    /// Applies one part of a split full snapshot (plan 53 N2) and answers with `SnapshotAck`
+    /// once the complete snapshot was assembled and applied atomically.
+    fn handle_client_part(&mut self, part: SnapshotPart, wire_len: usize) {
+        let outcome = self.client_rep.apply_part(&part, wire_len);
+        self.finish_client_snapshot_outcome(outcome, "part");
+    }
+
+    fn finish_client_snapshot_outcome(
+        &mut self,
+        outcome: replication::ClientApplyOutcome,
+        what: &str,
+    ) {
         if outcome.applied {
             log::debug!(
-                "net: snapshot applied (tick {}, full {}, spawns {}, despawns {}, objects {})",
+                "net: snapshot applied ({what}) (tick {}, full {}, spawns {}, despawns {}, objects {})",
                 self.client_rep.tick().raw(),
                 outcome.full,
                 outcome.spawns,
@@ -1883,7 +1955,7 @@ impl NetSession {
                 tick: self.client_rep.tick(),
             });
             log::info!(
-                "net: snapshot baseline lost, requesting a full snapshot (tick {})",
+                "net: snapshot baseline lost or assembly '{what}' incomplete, requesting a full snapshot (tick {})",
                 self.client_rep.tick().raw()
             );
             if let Err(error) = self.send(PeerId::SERVER, Channel::ReliableUnordered, &request) {
@@ -1960,6 +2032,9 @@ impl NetSession {
             return;
         }
         self.closed = true;
+        let activity = self.activity;
+        self.activity = 0;
+        activity_unregister(activity);
         let now = Instant::now();
         match self.role {
             NetRole::Host => {
@@ -2008,19 +2083,53 @@ impl NetSession {
     }
 
     /// Host: publishes `objects` at `tick` to every joined client now (no wall-clock gate) and
-    /// sends the resulting snapshot deltas. No-op on a client or closed session.
+    /// sends the resulting snapshot deltas/parts. No-op on a client or closed session.
+    ///
+    /// Plan 53 N1: every emitted message is encoded once, its real envelope size compared to
+    /// the transport payload limit and the transport outcome reported back to
+    /// [`replication::HostReplication::note_send_result`] so formatted / accepted / confirmed
+    /// counters stay separate, a refused or oversized send never advances a base and retries
+    /// of the same content are bounded.
     pub fn replicate_tick(&mut self, tick: Tick, objects: &[replication::ReplicatedObject]) {
         if self.closed || self.role != NetRole::Host {
             return;
         }
         let outgoing = self.host_rep.replicate(tick, objects);
+        let limit = self.transport.max_payload();
         for message in outgoing {
-            if let Err(error) = self.send(message.peer, message.channel, &message.message) {
-                log::debug!(
-                    "net: replication send to peer {} failed: {error}",
-                    message.peer.raw()
-                );
-            }
+            let bytes = message.message.encode_envelope();
+            let envelope_bytes = bytes.len();
+            let outcome = if envelope_bytes > limit {
+                replication::SendOutcome::Refused {
+                    envelope_bytes,
+                    limit,
+                    oversized: true,
+                }
+            } else {
+                match self.transport.send(message.peer, message.channel, &bytes) {
+                    Ok(()) => replication::SendOutcome::Delivered { envelope_bytes },
+                    Err(error) => {
+                        let oversized = matches!(error, TransportError::PayloadTooLarge { .. });
+                        if !oversized {
+                            log::debug!(
+                                "net: replication send to peer {} failed: {error}",
+                                message.peer.raw()
+                            );
+                        }
+                        replication::SendOutcome::Refused {
+                            envelope_bytes,
+                            limit,
+                            oversized,
+                        }
+                    }
+                }
+            };
+            self.host_rep.note_send_result(
+                message.peer,
+                message.tick,
+                message.part_index,
+                outcome,
+            );
         }
     }
 
@@ -2095,6 +2204,53 @@ impl NetSession {
     /// Client: replication counters.
     pub fn client_replication_stats(&self) -> replication::ClientReplicationStats {
         self.client_rep.stats()
+    }
+
+    /// Transport payload limit in bytes (full snapshots above it are split into parts; each
+    /// emitted envelope above it is refused and counted, plan 53 N1/N2).
+    pub fn replication_payload_limit(&self) -> usize {
+        self.transport.max_payload()
+    }
+
+    /// Plan 53 N1: time peer `peer` spent without a confirmed base snapshot, in ms.
+    pub fn host_client_without_base_ms(&self, peer: PeerId) -> Option<u64> {
+        self.host_rep.client_without_base_ms(peer)
+    }
+
+    /// Plan 53 N1/N2: one-line diagnostics of the host replication stages (formatted /
+    /// accepted / confirmed / failures / oversized / retries / suppressed / without base /
+    /// parts / payload limit).
+    pub fn replication_diagnostics_line(&self) -> String {
+        let stats = self.host_rep.stats();
+        let parts_formatted_total = stats.formatted_parts;
+        let client_parts: u64 = self
+            .clients
+            .iter()
+            .filter_map(|client| self.host_rep.client_traffic(client.peer))
+            .map(|traffic| traffic.formatted_parts)
+            .sum();
+        let without_base_max = stats.max_without_base_ms;
+        format!(
+            "net: replication limit {} B | formatted {} snapshots / {} parts (client sum {}) | accepted {} snapshots / {} messages / {} B | confirmed {} | failures {} (oversized {}) | retries {} | suppressed {} | without-base total {} ms max {} ms | full {} delta {} coalesced {} evictions {}",
+            self.transport.max_payload(),
+            stats.formatted_snapshots,
+            parts_formatted_total,
+            client_parts,
+            stats.snapshots_accepted,
+            stats.messages_accepted,
+            stats.envelope_bytes_accepted,
+            stats.snapshots_confirmed,
+            stats.send_failures,
+            stats.oversized_failures,
+            stats.retries,
+            stats.sends_suppressed,
+            stats.time_without_base_ms,
+            without_base_max,
+            stats.full_snapshots_sent,
+            stats.deltas_sent,
+            stats.coalesced,
+            stats.history_evictions
+        )
     }
 
     /// Client: number of replicated objects (`0` on a host).

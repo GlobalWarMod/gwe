@@ -985,3 +985,29 @@ fn datagram_error_after_partial_delivery_still_reports_delivered_messages() {
     );
     assert!(server.peers().is_empty());
 }
+
+#[test]
+fn default_payload_limit_accepts_exact_limit_and_refuses_one_byte_over() {
+    // Plan 53 N1: the transport limit is 32 * 1170 = 37440 bytes; the acceptance boundary
+    // must be exact and the refusal must be a typed `PayloadTooLarge` error.
+    let (mut server, addr) = bind_server(fast_config());
+    let mut client = connect_client(&addr, fast_config());
+    handshake(&mut server, &mut client);
+    assert_eq!(client.max_payload(), 37_440);
+    let at_limit = vec![0u8; 37_440];
+    assert!(
+        client
+            .send(PeerId::SERVER, Channel::ReliableOrdered, &at_limit)
+            .is_ok(),
+        "payload of exactly 37440 bytes must be accepted"
+    );
+    let over = vec![0u8; 37_441];
+    assert_eq!(
+        client.send(PeerId::SERVER, Channel::ReliableOrdered, &over),
+        Err(TransportError::PayloadTooLarge {
+            len: 37_441,
+            max: 37_440,
+        }),
+        "one byte over the limit must be refused without sending"
+    );
+}

@@ -19,11 +19,11 @@ fn addon() -> AddonId {
 fn builtins_cover_protocol_messages_events_and_streams() {
     let reg = NetRegistries::builtin();
     let counts = reg.counts();
-    assert_eq!(counts.messages, 17);
+    assert_eq!(counts.messages, 18);
     assert_eq!(counts.rpcs, 0, "rpc names are free-form in the protocol");
     assert_eq!(counts.events, 5);
     assert_eq!(counts.rng_streams, 2);
-    assert_eq!(reg.len(), 17);
+    assert_eq!(reg.len(), 18);
     assert!(!reg.is_empty());
     assert_eq!(reg.rpc_count(), 0);
     assert_eq!(reg.event_count(), 5);
@@ -62,8 +62,8 @@ fn builtins_cover_protocol_messages_events_and_streams() {
         .collect();
     assert_eq!(names.first(), Some(&"client_hello"));
     assert_eq!(names.get(8), Some(&"rpc"));
-    assert_eq!(names.last(), Some(&"session_token"));
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.last(), Some(&"snapshot_part"));
+    assert_eq!(names.len(), 18);
 
     // Every message is owned by the builtin provider and nothing conflicts.
     assert_eq!(
@@ -350,6 +350,6 @@ fn net_registries_are_send_sync_and_fit_the_hub() {
     let hub = RegistryHub::new();
     let handle = NetRegistries::builtin().into_hub(&hub).unwrap();
     assert_eq!(handle.name(), "gwe-net.registries");
-    assert_eq!(handle.read().counts().messages, 17);
+    assert_eq!(handle.read().counts().messages, 18);
     assert!(hub.contains::<NetRegistries>());
 }

@@ -118,12 +118,13 @@ pub use memory::{
 pub use messages::{
     ClientHello, Disconnect, InputCommand, InputPacket, LevelFingerprint, NetMessage, Ping,
     PlayerState, PlayerStatesPacket, Pong, RejectCode, ResumeHello, RpcCall, ServerReject,
-    ServerWelcome, SessionToken, SnapshotRequest, INPUT_FLAGS_MAX, MAX_INPUT_COMMANDS,
-    MAX_PLAYER_STATES, MAX_RPC_ARGS, MAX_STRING_BYTES,
+    ServerWelcome, SessionToken, SnapshotPart, SnapshotRequest, INPUT_FLAGS_MAX,
+    MAX_INPUT_COMMANDS, MAX_PLAYER_STATES, MAX_RPC_ARGS, MAX_SNAPSHOT_PARTS,
+    MAX_SNAPSHOT_TOTAL_BYTES, MAX_STRING_BYTES,
 };
 pub use replication::{
-    diff_mask, InterestConfig, InterestDiff, InterestObject, InterestSet, SnapshotAck, SpawnRecord,
-    MAX_DESPOWNS, MAX_SPAWNS,
+    diff_mask, spawns_checksum, InterestConfig, InterestDiff, InterestObject, InterestSet,
+    SnapshotAck, SpawnRecord, MAX_DESPOWNS, MAX_SPAWNS,
 };
 pub use rng::SplitMix64;
 pub use transport::{NetEvent, Transport, DEFAULT_MAX_PAYLOAD};
@@ -144,7 +145,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session

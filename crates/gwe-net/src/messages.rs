@@ -26,6 +26,7 @@
 //! | 15 | [`IntentReject`](crate::intents::IntentReject) | server -> client | refusal of an intent (seq, kind, code, reason; wave 22C) |
 //! | 16 | [`ResumeHello`] | client -> server | optional session-resume capability/token (wave 23C; `0` = request a token) |
 //! | 17 | [`SessionToken`] | server -> client | issued resume token (fresh join) or resume confirmation (reconnect, wave 23C) |
+//! | 18 | [`SnapshotPart`] | server -> client | one part of a split full snapshot (plan 53 N2: build id, index/count, total bytes/spawns, checksum) |
 //!
 //! Snapshot lifecycle records (`spawns`/`despawns`) travel inside [`SnapshotDelta`] (see
 //! [`crate::replication`]), so a delta packet is atomic relative to its base tick.
@@ -46,7 +47,7 @@ use crate::codec::{
 };
 use crate::delta::SnapshotDelta;
 use crate::error::NetError;
-use crate::replication::SnapshotAck;
+use crate::replication::{SnapshotAck, SpawnRecord};
 use crate::types::{PeerId, Tick, PROTOCOL_VERSION};
 use crate::intents::{GameEventPacket, IntentPacket, IntentReject};
 
@@ -88,6 +89,12 @@ const TAG_GAME_EVENTS: u8 = 14;
 const TAG_INTENT_REJECT: u8 = 15;
 const TAG_RESUME_HELLO: u8 = 16;
 const TAG_SESSION_TOKEN: u8 = 17;
+const TAG_SNAPSHOT_PART: u8 = 18;
+
+/// Maximum number of [`SnapshotPart`] messages of one split full snapshot (plan 53 N2).
+pub const MAX_SNAPSHOT_PARTS: u32 = 1024;
+/// Maximum total wire bytes of one split full snapshot (`4 MiB`; bounds client assembly).
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Handshake
@@ -755,6 +762,120 @@ pub struct Disconnect {
     pub reason: String,
 }
 
+/// One part of a split full snapshot (plan 53 N2, tag 18, server -> client).
+///
+/// A full snapshot that does not fit into one transport message is divided by the host into
+/// `part_count` parts (`part_index` `0..part_count`). Every part carries the same `build_id`
+/// (monotonic host counter, one value per full-snapshot build so stale parts are rejected),
+/// `tick` (the tick the complete snapshot produces), `total_bytes` (sum of the encoded
+/// envelopes of every part of the build), `total_spawns` (number of spawn records in the
+/// complete snapshot) and `checksum` ([`crate::replication::spawns_checksum`] over the
+/// complete spawn list). The client assembles parts away from the live replica and applies
+/// the complete snapshot atomically only when all parts arrived and the totals and checksum
+/// verify.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotPart {
+    /// Monotonic build identifier of the full snapshot this part belongs to.
+    pub build_id: u64,
+    /// Snapshot tick the completed build replaces the replica with.
+    pub tick: Tick,
+    /// Index of this part (`0..part_count`).
+    pub part_index: u32,
+    /// Number of parts in this build (`1..=MAX_SNAPSHOT_PARTS`).
+    pub part_count: u32,
+    /// Sum of the encoded envelope sizes of all parts of this build, in bytes.
+    pub total_bytes: u32,
+    /// Number of spawn records in the completed snapshot (`<= MAX_SPAWNS`).
+    pub total_spawns: u32,
+    /// Checksum of the completed spawn list ([`crate::replication::spawns_checksum`]).
+    pub checksum: u64,
+    /// Spawn records carried by this part (`object_id` ascending across parts).
+    pub spawns: Vec<SpawnRecord>,
+}
+
+impl SnapshotPart {
+    fn encode(&self, w: &mut NetWriter) {
+        w.write_u64_le(self.build_id);
+        w.write_varint_u64(self.tick.raw());
+        w.write_varint_u32(self.part_index);
+        w.write_varint_u32(self.part_count);
+        w.write_varint_u32(self.total_bytes);
+        w.write_varint_u32(self.total_spawns);
+        w.write_u64_le(self.checksum);
+        w.write_varint_u32(self.spawns.len() as u32);
+        for spawn in &self.spawns {
+            spawn.encode(w);
+        }
+    }
+
+    fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
+        let build_id = r.read_u64_le()?;
+        let tick = Tick::new(r.read_varint_u64()?);
+        let part_index = r.read_varint_u32()?;
+        let part_count = r.read_varint_u32()?;
+        let total_bytes = r.read_varint_u32()?;
+        let total_spawns = r.read_varint_u32()?;
+        let checksum = r.read_u64_le()?;
+        if part_count == 0 || part_count > MAX_SNAPSHOT_PARTS {
+            return Err(NetError::CountLimit {
+                what: "snapshot parts",
+                count: part_count as usize,
+                max: MAX_SNAPSHOT_PARTS as usize,
+            });
+        }
+        if part_index >= part_count {
+            return Err(NetError::CountLimit {
+                what: "snapshot part index",
+                count: part_index as usize,
+                max: (part_count - 1) as usize,
+            });
+        }
+        if total_spawns as usize > crate::replication::MAX_SPAWNS {
+            return Err(NetError::CountLimit {
+                what: "snapshot total spawns",
+                count: total_spawns as usize,
+                max: crate::replication::MAX_SPAWNS,
+            });
+        }
+        if total_bytes as usize > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(NetError::LengthLimit {
+                what: "snapshot total bytes",
+                len: total_bytes as usize,
+                max: MAX_SNAPSHOT_TOTAL_BYTES,
+            });
+        }
+        let spawn_count = r.read_varint_u32()? as usize;
+        if spawn_count > crate::replication::MAX_SPAWNS {
+            return Err(NetError::CountLimit {
+                what: "snapshot part spawns",
+                count: spawn_count,
+                max: crate::replication::MAX_SPAWNS,
+            });
+        }
+        if spawn_count > total_spawns as usize {
+            return Err(NetError::CountLimit {
+                what: "snapshot part spawns",
+                count: spawn_count,
+                max: total_spawns as usize,
+            });
+        }
+        let mut spawns = Vec::with_capacity(spawn_count);
+        for _ in 0..spawn_count {
+            spawns.push(SpawnRecord::decode(r)?);
+        }
+        Ok(Self {
+            build_id,
+            tick,
+            part_index,
+            part_count,
+            total_bytes,
+            total_spawns,
+            checksum,
+            spawns,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // NetMessage
 // ---------------------------------------------------------------------------------------------
@@ -796,6 +917,8 @@ pub enum NetMessage {
     ResumeHello(ResumeHello),
     /// Issued session token / resume confirmation (server -> client, wave 23C).
     SessionToken(SessionToken),
+    /// One part of a split full snapshot (server -> client, plan 53 N2).
+    SnapshotPart(SnapshotPart),
 }
 
 impl NetMessage {
@@ -819,6 +942,7 @@ impl NetMessage {
             NetMessage::IntentReject(_) => TAG_INTENT_REJECT,
             NetMessage::ResumeHello(_) => TAG_RESUME_HELLO,
             NetMessage::SessionToken(_) => TAG_SESSION_TOKEN,
+            NetMessage::SnapshotPart(_) => TAG_SNAPSHOT_PART,
         }
     }
 
@@ -846,6 +970,7 @@ impl NetMessage {
             NetMessage::IntentReject(reject) => reject.write_wire(w),
             NetMessage::ResumeHello(message) => w.write_u64_le(message.token),
             NetMessage::SessionToken(message) => message.encode(w),
+            NetMessage::SnapshotPart(part) => part.encode(w),
         }
     }
 
@@ -885,6 +1010,7 @@ impl NetMessage {
                 token: r.read_u64_le()?,
             })),
             TAG_SESSION_TOKEN => Ok(NetMessage::SessionToken(SessionToken::decode(r)?)),
+            TAG_SNAPSHOT_PART => Ok(NetMessage::SnapshotPart(SnapshotPart::decode(r)?)),
             other => Err(NetError::UnknownMessageTag(other)),
         }
     }
@@ -1070,6 +1196,82 @@ mod tests {
         // Every tag in the table is covered by the sample list.
         let tags: Vec<u8> = messages.iter().map(|m| m.tag()).collect();
         assert_eq!(tags, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn snapshot_part_roundtrips_and_enforces_limits() {
+        let spawns = vec![
+            crate::replication::SpawnRecord::new(0x1_0000, 1, sample_state()),
+            crate::replication::SpawnRecord::new(0x1_0001, 2, sample_state()),
+        ];
+        let part = SnapshotPart {
+            build_id: 42,
+            tick: Tick::new(77),
+            part_index: 1,
+            part_count: 3,
+            total_bytes: 1234,
+            total_spawns: 6,
+            checksum: crate::replication::spawns_checksum(&spawns),
+            spawns,
+        };
+        let message = NetMessage::SnapshotPart(part.clone());
+        assert_eq!(message.tag(), 18);
+        let bytes = message.encode_envelope();
+        let decoded = NetMessage::decode_envelope(&bytes).unwrap();
+        let NetMessage::SnapshotPart(decoded_part) = &decoded else {
+            panic!("expected snapshot part");
+        };
+        // States are quantized on the wire; all header fields and records survive.
+        assert_eq!(decoded_part.build_id, part.build_id);
+        assert_eq!(decoded_part.tick, part.tick);
+        assert_eq!(decoded_part.part_index, part.part_index);
+        assert_eq!(decoded_part.part_count, part.part_count);
+        assert_eq!(decoded_part.total_bytes, part.total_bytes);
+        assert_eq!(decoded_part.total_spawns, part.total_spawns);
+        assert_eq!(decoded_part.checksum, part.checksum);
+        assert_eq!(decoded_part.spawns.len(), 2);
+        assert_eq!(decoded_part.spawns[0].object_id, 0x1_0000);
+        assert_eq!(decoded_part.spawns[1].object_id, 0x1_0001);
+        assert_eq!(decoded_part.spawns[0].kind, 1);
+        assert_eq!(decoded_part.spawns[1].kind, 2);
+        assert_eq!(decoded.encode_envelope(), bytes, "canonical re-encode");
+
+        // Wrong version rejects a part like any other envelope.
+        let mut wrong = bytes.clone();
+        wrong[0] = (PROTOCOL_VERSION + 1) as u8;
+        assert!(matches!(
+            NetMessage::decode_envelope(&wrong),
+            Err(NetError::UnsupportedProtocol { .. })
+        ));
+
+        // Index outside the part count and zero/oversized part counts are rejected.
+        let encode_bad = |part_count: u32, part_index: u32| {
+            let mut w = NetWriter::new();
+            w.write_varint_u32(PROTOCOL_VERSION);
+            w.write_u8(18);
+            w.write_u64_le(1);
+            w.write_varint_u64(1);
+            w.write_varint_u32(part_index);
+            w.write_varint_u32(part_count);
+            w.write_varint_u32(0);
+            w.write_varint_u32(0);
+            w.write_u64_le(0);
+            w.write_varint_u32(0);
+            w.into_vec()
+        };
+        assert!(matches!(
+            NetMessage::decode_envelope(&encode_bad(0, 0)),
+            Err(NetError::CountLimit { .. })
+        ));
+        assert!(matches!(
+            NetMessage::decode_envelope(&encode_bad(MAX_SNAPSHOT_PARTS + 1, 0)),
+            Err(NetError::CountLimit { .. })
+        ));
+        assert!(matches!(
+            NetMessage::decode_envelope(&encode_bad(2, 2)),
+            Err(NetError::CountLimit { .. })
+        ));
+        assert!(NetMessage::decode_envelope(&encode_bad(2, 1)).is_ok());
     }
 
     #[test]

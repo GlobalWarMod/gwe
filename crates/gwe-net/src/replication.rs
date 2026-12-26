@@ -125,6 +125,24 @@ pub struct SnapshotAck {
     pub tick: Tick,
 }
 
+/// FNV-1a checksum of a canonical [`SpawnRecord`] list encoding (plan 53 N2): hosts send it
+/// in every [`SnapshotPart`](crate::messages::SnapshotPart) header and clients verify the
+/// assembled full snapshot before applying it, so a lost/duplicated/foreign part can never
+/// install a partial or mixed state.
+pub fn spawns_checksum(spawns: &[SpawnRecord]) -> u64 {
+    let mut writer = NetWriter::with_capacity(64);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for spawn in spawns {
+        writer.clear();
+        spawn.encode(&mut writer);
+        for &byte in writer.as_slice() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 // ---------------------------------------------------------------------------------------------
 // Field-mask diffing
 // ---------------------------------------------------------------------------------------------

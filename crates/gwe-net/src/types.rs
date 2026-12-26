@@ -15,8 +15,12 @@ use std::fmt;
 ///   redundancy covers up to 32 commands per packet, and `PlayerStates` (tag 12) carries the
 ///   authoritative per-peer player simulation state (ack seq, position/velocity/angles).
 /// * `4` — wave 22C: gameplay intents (`IntentPacket`, tag 13), server gameplay events
-///   (`GameEventPacket`, tag 14) and intent refusals (`IntentReject`, tag 15).
-pub const PROTOCOL_VERSION: u32 = 4;
+///   (`GameEventPacket`, tag 14) and intent refusals (`IntentReject`, tag 15); wave 23C
+///   added resume messages (`ResumeHello`, tag 16; `SessionToken`, tag 17) as additive tags.
+/// * `5` — plan 53 N2: split full snapshots (`SnapshotPart`, tag 18: build id, part index
+///   and count, total bytes/spawns, checksum) so a full snapshot never exceeds the
+///   transport payload limit; single-message full snapshots stay `Delta` (tag 7).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

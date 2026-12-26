@@ -6,7 +6,7 @@
 //! that describe what travels on the wire and how addons may extend it:
 //!
 //! * [`NetRegistries::builtin`] registers every protocol message tag of
-//!   `messages.rs` (17 tags of protocol v4 + wave 23C resume, in tag order)
+//!   `messages.rs` (18 tags of protocol v5, in tag order)
 //!   with its real channel, direction, payload schema descriptor and the
 //!   validator that already guards it; the five [`GameEventKind`]s of wave 22C
 //!   as server events; and the two default RNG streams (`world`, `level`).
@@ -268,7 +268,7 @@ type BuiltinMessage = (
     usize,
 );
 
-/// Every protocol message of `messages.rs` (tags 1–17, in tag order).
+/// Every protocol message of `messages.rs` (tags 1–18, in tag order).
 const BUILTIN_MESSAGES: &[BuiltinMessage] = &[
     // Handshake (reliable ordered).
     (1, "client_hello", Channel::ReliableOrdered, NetMessageDirection::ClientToServer, "client_hello.v1", Some("ClientHello::check_against"), 0),
@@ -292,6 +292,8 @@ const BUILTIN_MESSAGES: &[BuiltinMessage] = &[
     // Session resume (wave 23C).
     (16, "resume_hello", Channel::ReliableOrdered, NetMessageDirection::ClientToServer, "resume_hello.v1", None, 0),
     (17, "session_token", Channel::ReliableOrdered, NetMessageDirection::ServerToClient, "session_token.v1", None, 0),
+    // Split full snapshot parts (plan 53 N2, protocol v5).
+    (18, "snapshot_part", Channel::ReliableUnordered, NetMessageDirection::ServerToClient, "snapshot_part.v1", Some("SnapshotPart::decode"), 0),
 ];
 /// The five server gameplay events of wave 22C (`GameEventKind`).
 const BUILTIN_EVENT_KINDS: [GameEventKind; 5] = [
@@ -345,7 +347,7 @@ impl NetRegistries {
         }
     }
 
-    /// Registries pre-populated with the protocol message table (17 tags),
+    /// Registries pre-populated with the protocol message table (18 tags),
     /// the five server gameplay events and the `world`/`level` RNG streams.
     /// Builtins go through the same `register_ordered` path as addons and are
     /// owned by `Ctx::builtin("gwe-net")`.

@@ -1,5 +1,8 @@
 # Сеть GWE: сессия хост/клиент (21C), репликация (22A), игроки (22B), интенты/события (22C), выделенный сервер (23A)
 
+> Актуальная версия протокола — **5** (план 53 N1–N2, раздел 15); разделы 1–14 описывают
+> исторические волны 21C–23C (там указаны версии 2–4 на момент волны).
+
 Документ описывает сетевой слой приложения `gwe-app` волны 21C: `crates/gwe-app/src/net_app.rs`
 (`NetSession`, `NetConfig`, `LevelIdentity`, `level_fingerprint`), флаги CLI `--host` /
 `--connect` / `--port` / `--max-clients` / `--name`, прикладной handshake, heartbeat и статус.
@@ -1705,3 +1708,123 @@ grace-записи — с остатком окна, присоединённы�
 (сохранённый токен после `--load` резюмирует позицию `moved`, патроны 29, инвентарь
 `medkit×1`, полный снапшот; повтор `seq 1` → `duplicate`, повторный pickup → отказ) и
 `dedicated_save_load_without_grace_drops_players_but_keeps_items`.
+<a id="n1-n2"></a>
+
+## 15. План 53 N1/N2: диагностика, предел транспорта, части полного снимка и политика загрузки
+
+Протокол поднят **4 → 5** (`PROTOCOL_VERSION = 5`, `crates/gwe-net/src/types.rs`).
+
+### 15.1. Сообщения и формат (протокол v5)
+
+| Тег | Сообщение | Канал | Полезная нагрузка |
+|---:|---|---|---|
+| 18 | `SnapshotPart` (`gwe_net::messages::SnapshotPart`) | `ReliableUnordered`, server → client | `build_id: u64` (LE), `tick` varint, `part_index` varint, `part_count` varint, `total_bytes` varint, `total_spawns` varint, `checksum: u64` (LE), `spawn_count` varint, `SpawnRecord[]` |
+
+- `build_id` — монотонный номер сборки полного снимка на хосте (новый на каждую сборку;
+  части старой сборки отбрасываются), `total_bytes` — сумма фактических размеров
+  закодированных конвертов всех частей сборки, `total_spawns` — число записей спавна,
+  `checksum` — FNV-1a 64 канонического кодирования списка `SpawnRecord`
+  (`gwe_net::replication::spawns_checksum`).
+- Пределы декодера: `MAX_SNAPSHOT_PARTS = 1024`, `part_index < part_count`, `total_spawns`
+  и `spawn_count ≤ MAX_SPAWNS = 4096`, `total_bytes ≤ MAX_SNAPSHOT_TOTAL_BYTES = 4 MiB`,
+  каждое `SpawnRecord` — обычная валидация id/маски.
+- Реестр сообщений (`gwe-net/src/registry.rs`) дополнен строкой `snapshot_part` (тег 18,
+  схема `snapshot_part.v1`); всего 18 тегов.
+- Небольшой полный снимок (закодированный конверт ≤ лимита транспорта) по-прежнему
+  уходит одним `Delta` (тег 7, `header.base_tick == 0`).
+
+### 15.2. Разбиение полного снимка (N2)
+
+- Лимит — `ReplicationConfig::max_payload_bytes` (по умолчанию `37 440 = 32 × 1170`,
+  фактическое значение `Transport::max_payload()`, выставляется `NetSession` при старте).
+- Хост кодирует полный снимок целиком (`NetMessage::Delta::encode_envelope`). Если размер
+  конверта ≤ лимита — один `Delta`. Иначе `split_full_snapshot` жадно группирует
+  `SpawnRecord` по **фактическим** длинам кодирования записей с учётом заголовка части и
+  конверта (консервативный резерв максимальных varint-ширин), затем вычисляет точные
+  размеры конвертов частей, подбирает `total_bytes` (сумма равна фактической), проверяет
+  каждую часть ≤ лимита и `part_count ≤ 1024`. Если даже одна запись не помещается в часть
+  (крошечный лимит), хост логирует WARN и отправляет неразбитый `Delta` — отказ транспорта
+  учитывается счётчиками N1.
+- Клиент (`ClientReplication`) собирает части **в стороне от живой реплики**
+  (`SnapshotAssembly` в `replica.rs`): одна активная сборка, до 1024 частей, ≤ 4096 записей,
+  ≤ 4 MiB; лимит времени `ASSEMBLY_TIMEOUT_MS = 5000` мс (`expire_assembly` вызывается в
+  `NetSession::poll` и при каждом сообщении). Дубликат индекса игнорируется
+  (`duplicate_parts`), старая сборка/тик — `stale_parts`, части не по порядку —
+  `reordered_parts`. После прихода всех частей сверяются `received_bytes == total_bytes`,
+  `received_spawns == total_spawns`, порядок id строго возрастает и `checksum`; только затем
+  полный `SnapshotDelta` применяется атомарно (`DeltaReplica::apply`), после чего клиент
+  шлёт `SnapshotAck { tick }`. Неполная/битая сборка не меняет реплику и базу, при
+  таймауте/несоответствии клиент шлёт `SnapshotRequest` (resync).
+- Поведение до ACK: пока сборка не завершена, инкрементальные дельты игнорируются
+  (`deltas_during_assembly`), хост до подтверждения базы продолжает слать только полный
+  снимок (повторы ограничены коалесцингом/защитой N1); `SnapshotAck` отклонённого
+  (rejected) снимка базу не двигает. Реконнект/`request_full` создают новую сборку с новым
+  `build_id`; части прежней сборки после подтверждённой базы отбрасываются как stale.
+
+Реальные размеры (тест `n1_n2`, 37440 Б, объекты `KIND_NPC`, видны все):
+
+| Видимых объектов | Разбиение | Частей | Размеры конвертов, Б | Всего, Б |
+|---:|---|---:|---|---:|
+| 950 | нет (один `Delta`) | 1 | 32 248 | 32 248 |
+| 1250 | да | 2 | 37 402 + 5 308 | 42 710 |
+| 4096 | да | 4 | 37 402 + 37 410 + 37 409 + 30 067 | 142 288 |
+
+### 15.3. Счётчики и защита N1
+
+- `HostReplicationStats` (и `ClientTrafficStats`): этапы разделены —
+  `formatted_snapshots` / `formatted_parts` (сформировано, старые `snapshots_sent`,
+  `full_snapshots_sent`, `deltas_sent`, `bytes_sent` = оценка этапа формирования),
+  `messages_accepted` / `snapshots_accepted` / `envelope_bytes_accepted` (принято
+  транспортом; байты — реальные размеры конвертов, переданные из точки отправки),
+  `snapshots_confirmed` (подтверждено ACK, база сдвинута), `send_failures`,
+  `oversized_failures`, `retries`, `sends_suppressed`, `time_without_base_ms`,
+  `max_without_base_ms`. Время без базы: `HostReplication::client_without_base_ms(peer)`
+  (живое ожидание), суммарно/максимум в статистике.
+- `NetSession::replicate_tick` кодирует каждый исходящий конверт один раз, сравнивает длину
+  с `transport.max_payload()` и вызывает `HostReplication::note_send_result(peer, tick,
+  part_index, SendOutcome)`. При отказе (в т.ч. `TransportError::PayloadTooLarge`) запись
+  снимка помечается `rejected`: `last_sent` откатывается, ACK такого тика базу не двигает,
+  повтор того же содержимого возможен только после окна коалесцинга; после
+  `MAX_SEND_ATTEMPTS = 8` подряд одинаковых отказов повторы приостанавливаются
+  (`sends_suppressed`) до смены содержимого или resync; первая ошибка — WARN, блокировка —
+  ERROR с размерами/лимитом. Бесконечного цикла одного сверхбольшого сообщения без
+  диагностики нет.
+- API диагностики: `NetSession::host_replication_stats()`,
+  `host_client_traffic(peer)`, `client_replication_stats()`,
+  `replication_payload_limit()`, `host_client_without_base_ms(peer)`,
+  `replication_diagnostics_line()`; `HostReplication::max_payload()`/`set_max_payload()`.
+- Граница лимита проверена: `gwe-net-udp` тест
+  `default_payload_limit_accepts_exact_limit_and_refuses_one_byte_over` (37440 принят,
+  37441 → `PayloadTooLarge`), тесты `n1_n2` — граница размера конверта ±1 байт и отказ
+  транспорта с ограничением повторов.
+
+### 15.4. Политика локальной загрузки (N1/N5-предварительно)
+
+- Централизованная проверка `save_app::load::check_local_load_allowed()` в
+  `crates/gwe-app/src/save_app/load.rs`: при активной сетевой сессии (хост или клиент,
+  реестр активных `NetSession` в `gwe_net_session::net_app::network_session_active`)
+  `load_slot` сразу возвращает ошибку `LOAD_REFUSED_NETWORK_SESSION` до чтения файла и
+  изменения мира/соединения.
+- Все локальные точки входа окна идут через `load_slot`: F9 (`save_ui::quick_load`), меню
+  сохранений (`save_ui::apply_menu_action`), консоль `load` (`save_app::console_load`),
+  старт `--load` (`main.rs`); отдельных обходных вызовов нет. Dedicated-загрузка серверных
+  секций (`gwe-headless --dedicated --load`) не затронута.
+- Проверено тестами `save_app::load::tests`: отказ при активном хосте и клиенте; сценарий
+  4200 → 600 (сейв на тике 4201, живой мир 600): одиночная загрузка без сессии
+  восстанавливает 4201, при активной сессии отказ, тик/снимок мира не меняются,
+  репликация продолжается (клиент получает последующее перемещение); dedicated-тесты
+  сейвов не менялись.
+
+### 15.5. Тесты и ограничения
+
+- `gwe-net`: 90 lib + 6 registry и др. — зелёные (включая roundtrip/лимиты `SnapshotPart`);
+  `gwe-net-udp`: lib + интеграционные — зелёные; `gwe-net-session`: 146 passed, 2 ignored
+  (реальные level-тесты), 0 failed.
+- Ограничение N2: дельты по-прежнему не разбиваются (при `send_budget_kbps = 0` дельта
+  больше лимита будет отклонена транспортом и учтена защитой N1); полный снимок ограничен
+  `MAX_SNAPSHOT_PARTS = 1024` частями / 4 MiB.
+- Следующие шаги плана 53: **N3** — темп сервера и независимые боты; **N4** — стоимость
+  рассылки; **N5** — авторитетный reset со сменой эпохи (очистка истории/прогнозов/команд,
+  новый полный снимок, фильтрация опоздавших пакетов); до него действует ограничение
+  локальной загрузки при активной сессии. §7.2 (источник NPC на клиенте, V4) и §7.3 не
+  входили в эту задачу.

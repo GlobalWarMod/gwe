@@ -59,12 +59,15 @@ mod state;
 mod tests;
 
 pub use config::{
-    objects_from_sim, ReplicatedObject, ReplicationConfig, DEFAULT_COALESCE_RESEND,
-    DEFAULT_FAR_EPSILON_M, DEFAULT_FAR_RATE_DIVISOR, DEFAULT_IDLE_RATE_DIVISOR,
-    DEFAULT_NEAR_FRACTION, DEFAULT_RECENT_SNAPSHOTS, DEFAULT_SEND_BUDGET_KBPS,
-    DEFAULT_SNAPSHOT_HISTORY, DEFAULT_SNAPSHOT_HZ, FLAG_ALIVE, FLAG_MOVING,
-    FLAG_TEAM_SHIFT, KIND_ITEM, KIND_NPC, SENT_HISTORY,
+    objects_from_sim, ReplicatedObject, ReplicationConfig, ASSEMBLY_TIMEOUT_MS,
+    DEFAULT_COALESCE_RESEND, DEFAULT_FAR_EPSILON_M, DEFAULT_FAR_RATE_DIVISOR,
+    DEFAULT_IDLE_RATE_DIVISOR, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_NEAR_FRACTION,
+    DEFAULT_RECENT_SNAPSHOTS, DEFAULT_SEND_BUDGET_KBPS, DEFAULT_SNAPSHOT_HISTORY,
+    DEFAULT_SNAPSHOT_HZ, FLAG_ALIVE, FLAG_MOVING, FLAG_TEAM_SHIFT, KIND_ITEM, KIND_NPC,
+    MAX_SEND_ATTEMPTS, SENT_HISTORY,
 };
-pub use policy::{ClientTrafficStats, Outgoing, SendPriority};
+pub use policy::{
+    ClientTrafficStats, Outgoing, SendFeedback, SendOutcome, SendPriority,
+};
 pub use replica::{ClientApplyOutcome, ClientReplication, ClientReplicationStats};
 pub use state::{HostReplication, HostReplicationStats};

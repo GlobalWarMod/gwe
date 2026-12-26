@@ -27,6 +27,25 @@ fn hex16(bytes: &[u8; 16]) -> String {
     out
 }
 
+/// Error text returned when local save loading is refused because a network session is active
+/// (plan 53 N1 centralized load policy).
+pub const LOAD_REFUSED_NETWORK_SESSION: &str =
+    "local save loading is disabled while a network session is active (--host/--connect): stop the session before loading a save";
+
+/// Plan 53 N1 centralized local-load policy.
+///
+/// When a host or client network session is active on this thread, replacing the world from
+/// a local save (F9, save menu, console `load <slot>`, start-up `--load`) is refused before
+/// the file is read or any live state changes: the current world and connection stay intact
+/// and replication keeps running. A full authoritative reset with a new epoch (plan 53 N5)
+/// is a separate, later feature.
+pub fn check_local_load_allowed() -> Result<(), String> {
+    if gwe_net_session::net_app::network_session_active() {
+        return Err(LOAD_REFUSED_NETWORK_SESSION.to_owned());
+    }
+    Ok(())
+}
+
 /// Loads `slot` and applies it to `targets`. Validation happens before any
 /// live state changes (see the module docs for the transaction limits).
 ///
@@ -40,6 +59,8 @@ pub fn load_slot(
     slot: &str,
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
+    // Plan 53 N1: refuse before touching the world/file while a network session is active.
+    check_local_load_allowed()?;
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
     store.wait_pending_slot(slot, std::time::Duration::from_millis(super::LOAD_WAIT_PENDING_MS))?;
     let started = Instant::now();
@@ -493,4 +514,214 @@ pub fn load_slot(
     println!("{line}");
     log::info!(target: "gwe_save", "{line}");
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::save_app::{save_to_slot, LoadTargets, SaveInputs, SaveStore};
+    use crate::sim_app::SimRuntime;
+    use crate::cvars_app;
+    use gwe_net::ObjectState;
+    use gwe_net_session::net_app::replication::ReplicatedObject;
+    use gwe_net_session::net_app::{LevelIdentity, NetSession, NetRole};
+
+    const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+    fn real_level_ready(level: &str) -> bool {
+        std::path::PathBuf::from(REAL_ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join(level)
+            .join("level.cform")
+            .is_file()
+    }
+
+    fn state(x: f32) -> ObjectState {
+        ObjectState {
+            position: [x, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            velocity: [1.0, 0.0, 0.0],
+            anim_clip: 1,
+            anim_phase: 0.25,
+            hp: 100.0,
+            flags: 0b11,
+        }
+    }
+
+    fn object(key: u64, x: f32) -> ReplicatedObject {
+        ReplicatedObject {
+            key,
+            kind: 1,
+            state: state(x),
+            sector: None,
+        }
+    }
+
+    #[test]
+    fn load_policy_refuses_while_host_or_client_session_is_active() {
+        assert!(check_local_load_allowed().is_ok(), "offline load allowed");
+        let identity = LevelIdentity::test_scene();
+        let host = NetSession::host(0, 2, "Host", identity.clone()).expect("host");
+        assert_eq!(host.role(), NetRole::Host);
+        assert!(gwe_net_session::net_app::network_session_active());
+        let err = check_local_load_allowed().expect_err("host active must refuse");
+        assert!(err.contains("network session"), "{err}");
+        let addr = host
+            .local_addr()
+            .expect("host local addr")
+            .replace("0.0.0.0", "127.0.0.1");
+        let client = NetSession::client(&addr, "Client", identity).expect("client");
+        assert_eq!(client.role(), NetRole::Client);
+        assert!(gwe_net_session::net_app::network_session_active());
+        drop(client);
+        assert!(
+            gwe_net_session::net_app::network_session_active(),
+            "host still active after client closed"
+        );
+        drop(host);
+        assert!(!gwe_net_session::net_app::network_session_active());
+        assert!(check_local_load_allowed().is_ok());
+    }
+
+    #[test]
+    fn active_session_refuses_load_and_keeps_world_and_replication_unchanged() {
+        let level = "labx8";
+        if !real_level_ready(level) {
+            eprintln!("skip: {level} level files are not present under {REAL_ROOT}");
+            return;
+        }
+        // Save at tick 4200 (plan 53 N1 4200 -> 600 scenario).
+        let mut saved = SimRuntime::new(REAL_ROOT, level, 1).expect("sim for save");
+        saved.sim.tick = 4200;
+        saved.tick_once();
+        let saved_tick = saved.sim.tick;
+        let mut store = SaveStore::new(REAL_ROOT, Some(level));
+        let cvars = cvars_app::new_registry();
+        let slot = format!("gwe-load-policy-{}", std::process::id());
+        save_to_slot(
+            &mut store,
+            &slot,
+            &SaveInputs {
+                sim: Some(&saved),
+                player: None,
+                items: None,
+                ui_lua: None,
+                cvars: &cvars,
+            },
+        )
+        .expect("save");
+        assert_eq!(saved_tick, 4201);
+
+        // Single-player F9 path (no active session) still restores the world.
+        let mut offline = SimRuntime::new(REAL_ROOT, level, 1).expect("offline sim");
+        offline.sim.tick = 600;
+        {
+            let mut targets = LoadTargets {
+                sim: Some(&mut offline),
+                player: None,
+                items: None,
+                ui_lua: None,
+                cull: None,
+                cvars: &cvars,
+            };
+            let summary = load_slot(&mut store, &slot, &mut targets).expect("offline load");
+            assert!(summary.sim_restored);
+            assert_eq!(offline.sim.tick, 4201, "offline load restores saved tick");
+        }
+
+        // Host + client session over loopback, joined.
+        let identity = LevelIdentity::test_scene();
+        let mut host = NetSession::host_with_replication(
+            0,
+            2,
+            "Host",
+            identity.clone(),
+            Default::default(),
+        )
+        .expect("host");
+        let addr = host
+            .local_addr()
+            .expect("host local addr")
+            .replace("0.0.0.0", "127.0.0.1");
+        let mut client = NetSession::client(&addr, "Client", identity).expect("client");
+        let mut joined = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if host.joined_count() == 1 && client.is_connected() {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(joined, "loopback session must join");
+
+        // Ongoing replication baseline.
+        let mut objects = vec![object(1, 10.0)];
+        host.replicate_tick(gwe_net::Tick::new(100), &objects);
+        let mut synced = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if client.replicated_count() == 1 {
+                synced = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(synced, "client must receive the initial snapshot");
+        let before = client.replicated_object(0x1_0000).expect("replicated object");
+        assert!((before.position[0] - 10.0).abs() < 0.05);
+
+        // Live world at tick 600: local load with active session must be refused before
+        // touching the world/connection.
+        let mut live = SimRuntime::new(REAL_ROOT, level, 1).expect("live sim");
+        live.sim.tick = 600;
+        let live_snapshot_before = live.sim.save_snapshot().expect("live snapshot before");
+        {
+            let mut targets = LoadTargets {
+                sim: Some(&mut live),
+                player: None,
+                items: None,
+                ui_lua: None,
+                cull: None,
+                cvars: &cvars,
+            };
+            let err = load_slot(&mut store, &slot, &mut targets).expect_err("load refused");
+            assert!(err.contains("network session"), "{err}");
+        }
+        assert_eq!(live.sim.tick, 600, "world tick unchanged after refused load");
+        assert_eq!(
+            live.sim.save_snapshot().expect("live snapshot after"),
+            live_snapshot_before,
+            "world state unchanged after refused load"
+        );
+        assert!(host.joined_count() == 1 && client.is_connected());
+
+        // Replication continues unchanged after the refused load.
+        objects[0].state.position[0] = 20.0;
+        host.replicate_tick(gwe_net::Tick::new(101), &objects);
+        let mut updated = false;
+        for _ in 0..2000 {
+            host.poll();
+            client.poll();
+            if let Some(state) = client.replicated_object(0x1_0000) {
+                if (state.position[0] - 20.0).abs() < 0.05 {
+                    updated = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(updated, "replication must continue after the refused load");
+        assert_eq!(live.sim.tick, 600);
+        let stats = host.host_replication_stats();
+        assert!(stats.snapshots_sent >= 2, "{stats:?}");
+        assert!(stats.messages_accepted >= 2, "{stats:?}");
+        assert!(stats.envelope_bytes_accepted > 0, "{stats:?}");
+        client.shutdown();
+        host.shutdown();
+    }
 }

@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use gwe_core::EntityId;
 use gwe_net::{
-    diff_mask, Channel, DeltaHeader, DeltaWriter, InterestObject, NetFieldMask, ObjectDelta,
-    ObjectState, SnapshotDelta, SpawnRecord, Tick, MAX_DESPOWNS, MAX_SPAWNS,
+    diff_mask, spawns_checksum, Channel, DeltaHeader, DeltaWriter, InterestObject, NetFieldMask,
+    NetMessage, NetWriter, ObjectDelta, ObjectState, SnapshotDelta, SnapshotPart, SpawnRecord,
+    Tick, MAX_DESPOWNS, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
 };
 
 use super::config::ReplicatedObject;
@@ -14,7 +15,199 @@ use super::policy::{
     is_position_only, spawn_record_cost_with, varint_len_u32, Outgoing, PendingKind,
     PendingRecord, SendCounts, SendPriority,
 };
-use super::state::{record_send, HostReplication};
+use super::state::{record_send, HostReplication, SnapshotSend};
+
+// ---------------------------------------------------------------------------------------------
+// Split full snapshot (plan 53 N2)
+// ---------------------------------------------------------------------------------------------
+
+/// Encoded length of one [`SpawnRecord`] in bytes.
+fn spawn_record_len(scratch: &mut NetWriter, record: &SpawnRecord) -> usize {
+    scratch.clear();
+    record.encode(scratch);
+    scratch.len()
+}
+
+/// Encoded length of an empty [`SnapshotPart`] envelope (version + tag + part header +
+/// spawn count `0`) for the given header fields.
+#[allow(clippy::too_many_arguments)]
+fn part_overhead(
+    build_id: u64,
+    tick: Tick,
+    part_index: u32,
+    part_count: u32,
+    total_bytes: u32,
+    total_spawns: u32,
+    checksum: u64,
+) -> usize {
+    let empty = SnapshotPart {
+        build_id,
+        tick,
+        part_index,
+        part_count,
+        total_bytes,
+        total_spawns,
+        checksum,
+        spawns: Vec::new(),
+    };
+    NetMessage::SnapshotPart(empty).encode_envelope().len()
+}
+
+/// Splits a full snapshot into [`SnapshotPart`] messages that each fit into `max_payload`
+/// encoded envelope bytes (version + tag + part header + records), dividing by the **actual**
+/// encoded sizes (plan 53 N2).
+///
+/// The complete build is verified by construction: `total_spawns`, `total_bytes` (sum of the
+/// encoded envelopes of every part) and `checksum` ([`spawns_checksum`]) describe the whole
+/// snapshot, so the client only applies it when every part arrived intact. Returns the parts
+/// together with their exact envelope sizes.
+fn split_full_snapshot(
+    build_id: u64,
+    tick: Tick,
+    spawns: &[SpawnRecord],
+    max_payload: usize,
+) -> Result<Vec<(NetMessage, usize)>, String> {
+    if spawns.is_empty() {
+        return Err("empty full snapshot does not need splitting".to_owned());
+    }
+    if spawns.len() > MAX_SPAWNS {
+        return Err(format!(
+            "{} spawns exceed the per-snapshot cap {}",
+            spawns.len(),
+            MAX_SPAWNS
+        ));
+    }
+    let total_spawns = spawns.len() as u32;
+    let checksum = spawns_checksum(spawns);
+    // Conservative reservation: maximum varint widths for part index, part count and
+    // total_bytes, so the real header can never make a group larger than measured.
+    let reserved = part_overhead(
+        build_id,
+        tick,
+        u32::MAX,
+        MAX_SNAPSHOT_PARTS,
+        u32::MAX,
+        total_spawns,
+        checksum,
+    );
+    if reserved >= max_payload {
+        return Err(format!(
+            "part header alone is {reserved} bytes (limit {max_payload})"
+        ));
+    }
+
+    // Greedy grouping by actual encoded spawn record lengths.
+    let mut groups: Vec<Vec<SpawnRecord>> = Vec::new();
+    let mut record_lens: Vec<Vec<usize>> = Vec::new();
+    let mut scratch = NetWriter::with_capacity(64);
+    let mut current: Vec<SpawnRecord> = Vec::new();
+    let mut current_lens: Vec<usize> = Vec::new();
+    // `reserved` includes the spawn count varint for `0` (one byte).
+    let mut current_size = reserved;
+    let mut current_count = 0u32;
+    for spawn in spawns {
+        let record_len = spawn_record_len(&mut scratch, spawn);
+        let next_count = current_count + 1;
+        let count_delta = varint_len_u32(next_count).saturating_sub(varint_len_u32(current_count));
+        let add = record_len + count_delta;
+        if current_count > 0 && current_size.saturating_add(add) > max_payload {
+            groups.push(std::mem::take(&mut current));
+            record_lens.push(std::mem::take(&mut current_lens));
+            current_count = 0;
+            current_size = reserved;
+        }
+        let add_first = record_len;
+        if current_size.saturating_add(add_first) > max_payload {
+            return Err(format!(
+                "spawn record of {record_len} bytes does not fit into a {max_payload}-byte part"
+            ));
+        }
+        current.push(*spawn);
+        current_lens.push(record_len);
+        current_count += 1;
+        current_size += if current_count == 1 {
+            add_first
+        } else {
+            add
+        };
+    }
+    if !current.is_empty() {
+        groups.push(current);
+        record_lens.push(current_lens);
+    }
+    let part_count = groups.len();
+    if part_count == 0 {
+        return Err("no parts produced".to_owned());
+    }
+    if part_count > MAX_SNAPSHOT_PARTS as usize {
+        return Err(format!(
+            "{part_count} parts exceed the {MAX_SNAPSHOT_PARTS}-part cap (limit {max_payload})"
+        ));
+    }
+
+    // Actual sizes with real per-part header widths and `total_bytes = 0` (1-byte varint);
+    // the real `total_bytes` value only changes the length of its own varint.
+    let mut base_sum = 0usize;
+    for (index, lenses) in record_lens.iter().enumerate() {
+        let records_sum: usize = lenses.iter().sum();
+        let count_varint = varint_len_u32(lenses.len() as u32);
+        let overhead = part_overhead(
+            build_id,
+            tick,
+            index as u32,
+            part_count as u32,
+            0,
+            total_spawns,
+            checksum,
+        );
+        base_sum += overhead + records_sum + count_varint.saturating_sub(1);
+    }
+    // total_bytes = base_sum + part_count * (varint_len(total_bytes) - 1); converges in <= 2 steps.
+    let mut total_bytes = base_sum;
+    for _ in 0..8 {
+        let width = varint_len_u32(total_bytes.min(u32::MAX as usize) as u32);
+        let next = base_sum + part_count * width.saturating_sub(1);
+        if next == total_bytes {
+            break;
+        }
+        total_bytes = next;
+    }
+    if total_bytes > u32::MAX as usize || total_bytes > MAX_SNAPSHOT_TOTAL_BYTES {
+        return Err(format!(
+            "total snapshot bytes {total_bytes} exceed the {MAX_SNAPSHOT_TOTAL_BYTES}-byte cap"
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(part_count);
+    let mut sum = 0usize;
+    for (index, group) in groups.into_iter().enumerate() {
+        let part = SnapshotPart {
+            build_id,
+            tick,
+            part_index: index as u32,
+            part_count: part_count as u32,
+            total_bytes: total_bytes as u32,
+            total_spawns,
+            checksum,
+            spawns: group,
+        };
+        let message = NetMessage::SnapshotPart(part);
+        let size = message.encode_envelope().len();
+        if size > max_payload {
+            return Err(format!(
+                "part {index} encodes to {size} bytes (limit {max_payload})"
+            ));
+        }
+        sum += size;
+        parts.push((message, size));
+    }
+    if sum != total_bytes {
+        return Err(format!(
+            "encoded part total {sum} differs from header total_bytes {total_bytes}"
+        ));
+    }
+    Ok(parts)
+}
 
 impl HostReplication {
     /// Publishes the world state at `tick` and returns the per-client messages to send.
@@ -25,6 +218,13 @@ impl HostReplication {
     /// Wave 23B policy: per-client interest set with hysteresis/sectors, near/far cadence
     /// tiers, priority-ordered budget selection and stale-delta coalescing (see the module
     /// docs and [`ReplicationConfig`]).
+    ///
+    /// Plan 53 N2: a full snapshot whose encoded envelope exceeds
+    /// [`ReplicationConfig::max_payload_bytes`] is split into data-bearing
+    /// [`SnapshotPart`] messages (`build_id`, part index/count, total bytes/spawns,
+    /// checksum); a full snapshot that fits stays one `Delta`. Each emitted message is a
+    /// separate [`Outgoing`] and must be reported back through
+    /// [`HostReplication::note_send_result`].
     pub fn replicate(&mut self, tick: Tick, objects: &[ReplicatedObject]) -> Vec<Outgoing> {
         // `Tick::ZERO` is the full-snapshot sentinel of `DeltaHeader::base_tick`; snapshot ticks
         // are always >= 1.
@@ -33,6 +233,7 @@ impl HostReplication {
         self.publish_seq += 1;
         let seq = self.publish_seq;
         let config = self.config;
+        let max_payload = config.max_payload_bytes.max(1);
         let mut incoming: BTreeMap<u64, ReplicatedObject> = BTreeMap::new();
         for object in objects {
             incoming.insert(object.key, *object);
@@ -114,6 +315,7 @@ impl HostReplication {
         let clients = &mut self.clients;
         let stats = &mut self.stats;
         let last_change = &self.last_change;
+        let snapshot_build_seq = &mut self.snapshot_build_seq;
         let mut scratch = DeltaWriter::new();
         let mut outgoing: Vec<Outgoing> = Vec::new();
         for (&peer, client) in clients.iter_mut() {
@@ -131,11 +333,11 @@ impl HostReplication {
                     .any(|(snapshot_tick, _)| *snapshot_tick == client.acked_tick);
             if !baseline_available {
                 // Full snapshot: every visible object with full state; client replaces its
-                // replica. Full snapshots are a one-time burst and bypass the budget.
+                // replica. Split into parts when the encoded envelope exceeds the transport
+                // payload limit (plan 53 N2). Full snapshots bypass the byte budget.
                 let header = DeltaHeader::default();
                 let mut delta = SnapshotDelta::new(tick, header);
                 let mut counts = SendCounts::default();
-                let mut bytes = delta_fixed_overhead(tick, &header);
                 let mut high = 0usize;
                 let mut normal = 0usize;
                 let mut low = 0usize;
@@ -169,9 +371,7 @@ impl HostReplication {
                             idle_rate += 1;
                         }
                         counts.add(priority);
-                        let record = SpawnRecord::new(id, kind, *state);
-                        bytes += spawn_record_cost_with(&mut scratch, &record);
-                        delta.spawns.push(record);
+                        delta.spawns.push(SpawnRecord::new(id, kind, *state));
                     }
                 }
                 let fingerprint = delta_fingerprint(&delta);
@@ -183,9 +383,46 @@ impl HostReplication {
                     client.traffic.coalesced += 1;
                     continue;
                 }
-                for spawn in &delta.spawns {
-                    client.last_sent.insert(spawn.object_id, seq);
+                if fingerprint != 0 && client.blocked_fingerprint == fingerprint {
+                    stats.sends_suppressed += 1;
+                    client.traffic.sends_suppressed += 1;
+                    continue;
                 }
+                let spawned: Vec<u32> = delta.spawns.iter().map(|spawn| spawn.object_id).collect();
+                let full_message = NetMessage::Delta(delta);
+                let full_size = full_message.encode_envelope().len();
+                let (messages, estimated_bytes) = if full_size <= max_payload {
+                    (vec![full_message], full_size)
+                } else {
+                    let spawns = match &full_message {
+                        NetMessage::Delta(delta) => delta.spawns.clone(),
+                        _ => unreachable!("full_message is a delta"),
+                    };
+                    let build_id = snapshot_build_seq.wrapping_add(1).max(1);
+                    match split_full_snapshot(build_id, tick, &spawns, max_payload) {
+                        Ok(parts) => {
+                            *snapshot_build_seq = build_id;
+                            let bytes: usize = parts.iter().map(|(_, size)| *size).sum();
+                            (
+                                parts.into_iter().map(|(message, _)| message).collect(),
+                                bytes,
+                            )
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "net: full snapshot at tick {} ({} spawns, {full_size} bytes) cannot be split for the {max_payload}-byte payload limit: {error}; sending unsplit (the transport refusal is counted)",
+                                tick.raw(),
+                                spawns.len()
+                            );
+                            (vec![full_message], full_size)
+                        }
+                    }
+                };
+                let mut undo = Vec::with_capacity(spawned.len());
+                for &id in &spawned {
+                    undo.push((id, client.last_sent.insert(id, seq)));
+                }
+                let retried = !client.sent.is_empty();
                 {
                     let traffic = &mut client.traffic;
                     traffic.visible_entities = visible.len();
@@ -201,12 +438,20 @@ impl HostReplication {
                     stats,
                     client,
                     peer,
-                    tick,
-                    delta,
-                    Channel::ReliableUnordered,
-                    bytes,
+                    SnapshotSend {
+                        tick,
+                        full: true,
+                        messages,
+                        channel: Channel::ReliableUnordered,
+                        estimated_bytes,
+                        spawned,
+                        updated: Vec::new(),
+                        despawned: Vec::new(),
+                        fingerprint,
+                        last_sent_undo: undo,
+                        retried,
+                    },
                     counts,
-                    fingerprint,
                     seq,
                 );
                 continue;
@@ -435,26 +680,50 @@ impl HostReplication {
                 client.traffic.coalesced += 1;
                 continue;
             }
+            if fingerprint != 0 && client.blocked_fingerprint == fingerprint {
+                stats.sends_suppressed += 1;
+                client.traffic.sends_suppressed += 1;
+                continue;
+            }
+            let mut undo = Vec::new();
             for spawn in &delta.spawns {
-                client.last_sent.insert(spawn.object_id, seq);
+                undo.push((
+                    spawn.object_id,
+                    client.last_sent.insert(spawn.object_id, seq),
+                ));
             }
             for object in &delta.objects {
-                client.last_sent.insert(object.object_id, seq);
+                undo.push((
+                    object.object_id,
+                    client.last_sent.insert(object.object_id, seq),
+                ));
             }
             for &id in &delta.despawns {
-                client.last_sent.remove(&id);
+                undo.push((id, client.last_sent.remove(&id)));
             }
+            let retried = !client.sent.is_empty();
+            let spawned: Vec<u32> = delta.spawns.iter().map(|spawn| spawn.object_id).collect();
+            let updated: Vec<u32> = delta.objects.iter().map(|object| object.object_id).collect();
+            let despawned = delta.despawns.clone();
             record_send(
                 &mut outgoing,
                 stats,
                 client,
                 peer,
-                tick,
-                delta,
-                Channel::Unreliable,
-                bytes,
+                SnapshotSend {
+                    tick,
+                    full: false,
+                    messages: vec![NetMessage::Delta(delta)],
+                    channel: Channel::Unreliable,
+                    estimated_bytes: bytes,
+                    spawned,
+                    updated,
+                    despawned,
+                    fingerprint,
+                    last_sent_undo: undo,
+                    retried,
+                },
                 counts,
-                fingerprint,
                 seq,
             );
         }
