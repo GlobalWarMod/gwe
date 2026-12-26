@@ -1,0 +1,532 @@
+//! Unit tests of the local weapon app (`weapon_app`): config mapping from
+//! the real GW item configs, section validation, flag-absent zero work,
+//! fire/reload state machine, hitscan against a real Rapier test world and
+//! the muzzle fallback / viewmodel muzzle bone.
+
+use std::path::Path;
+
+use gwe_items::ItemRegistry;
+use gwe_physics::math::Vec3 as PVec3;
+use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld};
+use gwe_physics_rapier::RapierPhysicsWorld;
+use gwe_render::{ImpactFx, MuzzleFlash, Tracer};
+
+use super::config::{
+    config_from_registry, resolve_viewmodel_model, rpm_to_interval_ticks, WeaponError,
+    WEAPON_HZ,
+};
+use super::*;
+use crate::viewmodel_app::ViewModelApp;
+
+const ROOT: &str = r"D:\Games\GlobalWarRust";
+
+fn has_configs() -> bool {
+    Path::new(ROOT).join("gamedata/configs/weapons").is_dir()
+}
+
+fn load_registry() -> Option<ItemRegistry> {
+    if !has_configs() {
+        eprintln!("skip: no test root {ROOT}");
+        return None;
+    }
+    Some(ItemRegistry::load(Path::new(ROOT)))
+}
+
+/// Recording FX sink (no GPU): keeps the spawned records.
+#[derive(Default)]
+struct RecordingFx {
+    advances: usize,
+    flashes: Vec<MuzzleFlash>,
+    tracers: Vec<Tracer>,
+    impacts: Vec<ImpactFx>,
+}
+
+impl WeaponFxSink for RecordingFx {
+    fn advance(&mut self, _dt: f32) {
+        self.advances += 1;
+    }
+
+    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+        self.flashes.push(flash);
+        true
+    }
+
+    fn tracer(&mut self, tracer: Tracer) -> bool {
+        self.tracers.push(tracer);
+        true
+    }
+
+    fn impact(&mut self, impact: ImpactFx) -> bool {
+        self.impacts.push(impact);
+        true
+    }
+}
+
+fn aim_down_range() -> WeaponAim {
+    WeaponAim {
+        origin: [0.0, 1.6, 0.0],
+        direction: [0.0, 0.0, -1.0],
+    }
+}
+
+fn step_frames(
+    app: &mut WeaponApp,
+    physics: &RapierPhysicsWorld,
+    fx: &mut RecordingFx,
+    frames: usize,
+    fire_every: Option<usize>,
+    reload_at: Option<usize>,
+) {
+    let aim = aim_down_range();
+    for i in 0..frames {
+        let input = WeaponInput {
+            fire: fire_every.map_or(false, |n| i % n == 0),
+            reload: reload_at == Some(i),
+        };
+        app.update(
+            1.0 / 60.0,
+            input,
+            aim,
+            physics,
+            None,
+            None,
+            fx,
+            None,
+        );
+    }
+}
+
+#[test]
+fn rpm_to_interval_ticks_at_60hz() {
+    // 600 rpm = 0.1 s = 6 ticks; 650 -> 5.54 -> 6; 315 -> 11.43 -> 11;
+    // 700 -> 5.14 -> 5; 200 -> 18.
+    assert_eq!(rpm_to_interval_ticks(600.0, WEAPON_HZ), 6);
+    assert_eq!(rpm_to_interval_ticks(650.0, WEAPON_HZ), 6);
+    assert_eq!(rpm_to_interval_ticks(315.0, WEAPON_HZ), 11);
+    assert_eq!(rpm_to_interval_ticks(700.0, WEAPON_HZ), 5);
+    assert_eq!(rpm_to_interval_ticks(200.0, WEAPON_HZ), 18);
+    // Extremely high rpm clamps to one tick; invalid rpm falls back to the
+    // manager default (0.1 s = 6 ticks).
+    assert_eq!(rpm_to_interval_ticks(1.0e9, WEAPON_HZ), 1);
+    assert_eq!(rpm_to_interval_ticks(0.0, WEAPON_HZ), 6);
+    assert_eq!(rpm_to_interval_ticks(-10.0, WEAPON_HZ), 6);
+    assert_eq!(rpm_to_interval_ticks(f32::NAN, WEAPON_HZ), 6);
+}
+
+#[test]
+fn real_ak74_and_pm_config_mapping() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    // AK-74 (wpn_ak74_n): no hit_power -> manager default damage 20;
+    // rpm 650 -> 6 ticks; 30 rounds, reserve 90; HUD sibling model exists.
+    let ak = WeaponApp::from_section(&registry, "wpn_ak74_n", Some(ROOT), 0).expect("ak74");
+    let s = ak.setup();
+    assert_eq!(s.section, "wpn_ak74_n");
+    assert_eq!(s.damage, 20.0);
+    assert_eq!(s.rpm, 650.0);
+    assert_eq!(s.magazine, 30);
+    assert_eq!(s.reserve, 90);
+    assert_eq!(s.fire_modes, vec![1, -1]);
+    assert_eq!(
+        s.ammo_class,
+        vec!["ammo_5.45x39_fmj".to_string(), "ammo_5.45x39_ap".to_string()]
+    );
+    assert_eq!(
+        s.viewmodel_model.as_deref(),
+        Some("dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf")
+    );
+    assert!(
+        s.model_source.contains("_hud.ogf"),
+        "hud sibling source: {}",
+        s.model_source
+    );
+    let cfg = config_from_registry(&registry, "wpn_ak74_n", WEAPON_HZ).expect("cfg");
+    assert_eq!(cfg.magazine_cap, 30);
+    assert_eq!(cfg.reserve_cap, 90);
+    assert_eq!(cfg.damage, 20.0);
+    assert_eq!(cfg.interval_ticks, 6);
+    assert_eq!(cfg.reload_ticks, 120);
+    assert_eq!(cfg.range, 60.0);
+    assert_eq!(ak.ammo(), (30, 90));
+    let line = ak.summary_line();
+    assert!(line.starts_with("weapon: section 'wpn_ak74_n'"), "{line}");
+    assert!(line.contains("damage 20.00"), "{line}");
+    assert!(line.contains("rpm 650"), "{line}");
+    assert!(line.contains("mag 30 (reserve 90)"), "{line}");
+    assert!(line.contains("wpn_ak74_n_hud.ogf"), "{line}");
+    assert!(line.contains("source "), "{line}");
+
+    // PM (wpn_pm_bas): 8 rounds, reserve 24, rpm 315 -> 11 ticks, visual
+    // `wpn_pm_world.ogf` maps to the installed `wpn_pm_hud.ogf`.
+    let pm = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let s = pm.setup();
+    assert_eq!(s.section, "wpn_pm_bas");
+    assert_eq!(s.magazine, 8);
+    assert_eq!(s.reserve, 24);
+    assert_eq!(s.rpm, 315.0);
+    assert_eq!(
+        s.viewmodel_model.as_deref(),
+        Some("dynamics/weapons/wpn_bas/wpn_pm_bas/wpn_pm_hud.ogf")
+    );
+    let cfg = config_from_registry(&registry, "wpn_pm_bas", WEAPON_HZ).expect("pm cfg");
+    assert_eq!(cfg.magazine_cap, 8);
+    assert_eq!(cfg.reserve_cap, 24);
+    assert_eq!(cfg.interval_ticks, 11);
+    assert_eq!(pm.ammo(), (8, 24));
+
+    // M79 (wpn_m79): hit_power 0.95 -> damage 0.95; 1 round, reserve 3;
+    // rpm 200 -> 18 ticks; its visual is `wpn_m79.ogf` (no `_world` suffix,
+    // so the item visual is kept as-is).
+    let m79 = WeaponApp::from_section(&registry, "wpn_m79", Some(ROOT), 0).expect("m79");
+    let s = m79.setup();
+    assert_eq!(s.damage, 0.95);
+    assert_eq!(s.magazine, 1);
+    assert_eq!(s.reserve, 3);
+    assert_eq!(s.rpm, 200.0);
+    assert_eq!(s.model_source, "item visual");
+    assert_eq!(
+        s.viewmodel_model.as_deref(),
+        Some("dynamics/weapons/wpn_m79/wpn_m79.ogf")
+    );
+    let cfg = config_from_registry(&registry, "wpn_m79", WEAPON_HZ).expect("m79 cfg");
+    assert_eq!(cfg.interval_ticks, 18);
+}
+
+#[test]
+fn section_validation_rejects_unknown_and_non_weapons() {
+    // Registry missing: the section cannot be resolved (unknown).
+    let err = WeaponApp::from_flag(None, Some("wpn_ak74_n"), None, 0)
+        .err()
+        .expect("no registry");
+    assert!(matches!(err, WeaponError::UnknownSection(_)), "{err}");
+    let err = WeaponApp::from_flag(None, Some("   "), None, 0)
+        .err()
+        .expect("empty");
+    assert!(matches!(err, WeaponError::EmptySection), "{err}");
+    assert!(WeaponApp::from_flag(None, None, Some(r"Z:\no\such"), 0)
+        .expect("flag absent is not an error")
+        .is_none());
+
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let err = WeaponApp::from_section(&registry, "no_such_weapon_xyz", Some(ROOT), 0)
+        .err()
+        .expect("unknown section");
+    assert!(matches!(err, WeaponError::UnknownSection(_)), "{err}");
+    assert!(err.to_string().contains("not in the item registry"));
+    let err = WeaponApp::from_section(&registry, "  ", Some(ROOT), 0)
+        .err()
+        .expect("empty");
+    assert!(matches!(err, WeaponError::EmptySection), "{err}");
+    // `bread` is an ordinary item, not a weapon.
+    if registry.get("bread").is_some() {
+        let err = WeaponApp::from_section(&registry, "bread", Some(ROOT), 0)
+            .err()
+            .expect("non-weapon");
+        assert!(matches!(err, WeaponError::NotAWeapon { .. }), "{err}");
+        assert!(err.to_string().contains("not a weapon"));
+    }
+    // Case-insensitive section lookup; surrounding spaces are trimmed.
+    assert!(WeaponApp::from_section(&registry, "  WPN_AK74_N  ", Some(ROOT), 0).is_ok());
+    // A weapon section whose magazine size is explicitly 0 is rejected.
+    if registry.get("wpn_binoc").is_some() {
+        let err = WeaponApp::from_section(&registry, "wpn_binoc", Some(ROOT), 0)
+            .err()
+            .expect("zero magazine");
+        assert!(matches!(err, WeaponError::BadNumber { field: "ammo_mag_size", .. }), "{err}");
+    }
+}
+
+#[test]
+fn viewmodel_model_mapping_prefers_existing_hud_sibling() {
+    // No root / no file: the item visual is kept.
+    let (model, source) =
+        resolve_viewmodel_model(None, Some(r"dynamics\weapons\wpn_bas\wpn_pm\wpn_pm_world.ogf"));
+    assert_eq!(
+        model.as_deref(),
+        Some("dynamics/weapons/wpn_bas/wpn_pm/wpn_pm_world.ogf")
+    );
+    assert_eq!(source, "item visual");
+    assert_eq!(resolve_viewmodel_model(None, None), (None, "none"));
+    if has_configs() {
+        // Real sibling exists under the test root.
+        let (model, source) =
+            resolve_viewmodel_model(Some(ROOT), Some(r"dynamics\weapons\wpn_bas\wpn_ak74_n\wpn_ak74_n_world.ogf"));
+        assert_eq!(
+            model.as_deref(),
+            Some("dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf")
+        );
+        assert!(source.contains("_hud.ogf"));
+        // Non-`_world` visual stays as-is even with a root.
+        let (model, source) = resolve_viewmodel_model(Some(ROOT), Some(r"dynamics\weapons\wpn_m79\wpn_m79.ogf"));
+        assert_eq!(
+            model.as_deref(),
+            Some("dynamics/weapons/wpn_m79/wpn_m79.ogf")
+        );
+        assert_eq!(source, "item visual");
+    }
+}
+
+#[test]
+fn flag_absent_creates_no_shot_manager_and_no_fx() {
+    // `--weapon` absent: `from_flag` returns `None` immediately without
+    // touching the root or registry; no ShotManager is created and the FX
+    // sink receives nothing.
+    let registry = ItemRegistry::empty();
+    let app = WeaponApp::from_flag(Some(&registry), None, Some(r"Z:\no\such\root"), 0)
+        .expect("absent flag is Ok(None)");
+    assert!(app.is_none());
+    let mut fx = RecordingFx::default();
+    if let Some(mut w) = app {
+        w.update(1.0 / 60.0, WeaponInput::default(), aim_down_range(), &RapierPhysicsWorld::new(), None, None, &mut fx, None);
+    }
+    assert_eq!(fx.advances, 0);
+    assert!(fx.flashes.is_empty() && fx.tracers.is_empty() && fx.impacts.is_empty());
+}
+
+#[test]
+fn fire_decrements_ammo_and_spawns_fx_on_miss() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+
+    // One Fire edge -> one shot command -> one shot on the next weapon tick.
+    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.ammo(), (7, 24));
+    assert_eq!(app.manager().stats.shots, 1);
+    assert_eq!(app.manager().stats.misses, 1);
+    assert_eq!(app.manager().stats.level_impacts, 0);
+    assert_eq!(fx.advances, 1);
+    assert_eq!(fx.flashes.len(), 1);
+    assert_eq!(fx.tracers.len(), 1);
+    assert!(fx.impacts.is_empty(), "a miss spawns no impact billboard");
+    // Muzzle flash uses the camera-offset fallback (no viewmodel muzzle):
+    // origin + forward * 0.45 + right * 0.12 - up * 0.12.
+    let flash = fx.flashes[0];
+    assert!((flash.pos[0] - 0.12).abs() < 1.0e-4, "{:?}", flash.pos);
+    assert!((flash.pos[1] - 1.48).abs() < 1.0e-4, "{:?}", flash.pos);
+    assert!((flash.pos[2] + 0.45).abs() < 1.0e-4, "{:?}", flash.pos);
+    assert_eq!(fx.tracers[0].start, flash.pos);
+    // The tracer ends at the miss end point (eye + jittered dir * 60 m).
+    let bullet = app.manager().latest_bullet().expect("bullet record");
+    assert_eq!(bullet.kind, BulletKind::Miss);
+    assert_eq!(bullet.damage, 0.0);
+    assert_eq!(fx.tracers[0].end, bullet.end);
+    let dz = bullet.end[2];
+    let dx = bullet.end[0];
+    let dy = bullet.end[1] - 1.6;
+    assert!((dz + 60.0).abs() < 1.0, "range end z {dz}");
+    assert!((dx * dx + dy * dy).sqrt() < 1.0, "spread within the 0.6 deg cone");
+
+    // Second press before the cooldown elapsed: rejected, no ammo lost.
+    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.rejected(), 1);
+    assert_eq!(app.ammo(), (7, 24));
+
+    // Empty the remaining 7 rounds (PM interval 11 ticks -> wait 12 frames
+    // between shots), then one more press is a dry fire.
+    for _ in 0..7 {
+        step_frames(&mut app, &physics, &mut fx, 12, None, None);
+        app.update(
+            1.0 / 60.0,
+            WeaponInput { fire: true, reload: false },
+            aim,
+            &physics,
+            None,
+            None,
+            &mut fx,
+            None,
+        );
+    }
+    assert_eq!(app.shots_fired(), 8);
+    assert_eq!(app.ammo(), (0, 24));
+    assert_eq!(app.manager().stats.shots, 8);
+    step_frames(&mut app, &physics, &mut fx, 12, None, None);
+    app.update(
+        1.0 / 60.0,
+        WeaponInput { fire: true, reload: false },
+        aim,
+        &physics,
+        None,
+        None,
+        &mut fx,
+        None,
+    );
+    assert_eq!(app.dry_fires(), 1);
+    assert_eq!(app.shots_fired(), 8);
+    assert_eq!(fx.flashes.len(), 8);
+    assert_eq!(fx.tracers.len(), 8);
+}
+
+#[test]
+fn reload_completes_and_moves_reserve_rounds() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    let aim = aim_down_range();
+    // Fire one round: 8 -> 7.
+    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.ammo(), (7, 24));
+
+    // Reload press queues the command; the same frame tick consumes it.
+    app.update(1.0 / 60.0, WeaponInput { fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.reloads_done(), 0);
+    let shooter = app.manager().shooters[0];
+    assert_ne!(shooter.reload_end_tick, NO_TICK, "reload should be running");
+    assert_eq!(shooter.reload_stage, gwe_headless::sim::ShotReloadStage::Mid);
+
+    // Default reload is 2 s = 120 weapon ticks.
+    step_frames(&mut app, &physics, &mut fx, 119, None, None);
+    assert_eq!(app.reloads_done(), 0);
+    assert_eq!(app.ammo(), (7, 24));
+    step_frames(&mut app, &physics, &mut fx, 1, None, None);
+    assert_eq!(app.reloads_done(), 1);
+    assert_eq!(app.ammo(), (8, 23));
+    assert_eq!(app.manager().shooters[0].reload_end_tick, NO_TICK);
+    // Click/reload roles are not in the audio bank: skipped with a note
+    // (audio disabled in tests -> skipped counter increments).
+    assert!(app.clicks_skipped >= 1);
+
+    // Reload on a full magazine is rejected (`NothingToReload`).
+    app.update(1.0 / 60.0, WeaponInput { fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
+    assert_eq!(app.rejected(), 1);
+    assert_eq!(app.ammo(), (8, 23));
+}
+
+#[test]
+fn hitscan_against_test_physics_world_reports_level_impact() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    // Real Rapier world with one static box 4 m ahead of the eye.
+    let mut physics = RapierPhysicsWorld::new();
+    physics
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(1.0, 1.0, 1.0))
+                .at(PVec3::new(0.0, 1.6, -5.0)),
+        )
+        .expect("static box");
+    physics.step(1.0 / 60.0);
+
+    let mut app = WeaponApp::from_section(&registry, "wpn_ak74_n", Some(ROOT), 0).expect("ak74");
+    let mut fx = RecordingFx::default();
+    app.update(
+        1.0 / 60.0,
+        WeaponInput { fire: true, reload: false },
+        aim_down_range(),
+        &physics,
+        None,
+        Some([0.1, 1.5, -0.4]),
+        &mut fx,
+        None,
+    );
+    assert_eq!(app.shots_fired(), 1);
+    assert_eq!(app.ammo(), (29, 90));
+    assert_eq!(app.manager().stats.level_impacts, 1);
+    assert_eq!(app.manager().stats.misses, 0);
+    let bullet = app.manager().latest_bullet().expect("bullet");
+    assert_eq!(bullet.kind, BulletKind::LevelImpact);
+    assert_eq!(bullet.damage, 0.0);
+    // Front face of the box at z = -4 (small spread jitter on x/y).
+    assert!((bullet.end[2] + 4.0).abs() < 0.1, "hit z {}", bullet.end[2]);
+    assert!(bullet.end[0].abs() <= 1.0 && (bullet.end[1] - 1.6).abs() <= 1.0);
+    assert_eq!(fx.tracers.len(), 1);
+    assert_eq!(fx.impacts.len(), 1);
+    // Muzzle passed in (viewmodel muzzle bone) starts the tracer.
+    assert_eq!(fx.tracers[0].start, [0.1, 1.5, -0.4]);
+    assert_eq!(fx.tracers[0].end, bullet.end);
+    assert_eq!(fx.impacts[0].pos, bullet.end);
+    // The muzzle flash also sits at the supplied muzzle.
+    assert_eq!(fx.flashes[0].pos, [0.1, 1.5, -0.4]);
+
+    // Without geometry the same shot is a miss and spawns no impact.
+    let empty = RapierPhysicsWorld::new();
+    step_frames(&mut app, &empty, &mut fx, 7, None, None);
+    let tracers_before = fx.tracers.len();
+    let impacts_before = fx.impacts.len();
+    app.update(
+        1.0 / 60.0,
+        WeaponInput { fire: true, reload: false },
+        aim_down_range(),
+        &empty,
+        None,
+        Some([0.1, 1.5, -0.4]),
+        &mut fx,
+        None,
+    );
+    assert_eq!(app.manager().stats.misses, 1);
+    assert_eq!(fx.tracers.len(), tracers_before + 1);
+    assert_eq!(fx.impacts.len(), impacts_before);
+    assert_eq!(
+        app.manager().latest_bullet().map(|b| b.kind),
+        Some(BulletKind::Miss)
+    );
+}
+
+#[test]
+fn auto_fire_cycles_and_reloads() {
+    let Some(registry) = load_registry() else {
+        return;
+    };
+    // `--weapon-auto`: one synthetic shot every 12 weapon ticks (PM interval
+    // 11), auto reload when the magazine is empty.
+    let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 12).expect("pm");
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    step_frames(&mut app, &physics, &mut fx, 400, None, None);
+    assert!(app.shots_fired() >= 9, "shots {}", app.shots_fired());
+    assert!(app.reloads_done() >= 1, "reloads {}", app.reloads_done());
+    assert_eq!(fx.flashes.len() as u64, app.shots_fired());
+    assert_eq!(fx.tracers.len() as u64, app.shots_fired());
+    assert!(fx.impacts.is_empty(), "no geometry -> no impacts");
+}
+
+#[test]
+fn camera_muzzle_fallback_places_the_muzzle_in_front_below_right() {
+    let p = camera_muzzle_fallback([0.0, 1.6, 0.0], [0.0, 0.0, -1.0]);
+    assert!((p[0] - 0.12).abs() < 1.0e-5, "{p:?}");
+    assert!((p[1] - 1.48).abs() < 1.0e-5, "{p:?}");
+    assert!((p[2] + 0.45).abs() < 1.0e-5, "{p:?}");
+    // Looking straight up: right/up basis degenerates -> forward only.
+    let up = camera_muzzle_fallback([0.0, 1.6, 0.0], [0.0, 1.0, 0.0]);
+    assert!((up[0]).abs() < 1.0e-5, "{up:?}");
+    assert!((up[1] - 2.05).abs() < 1.0e-5, "{up:?}");
+    assert!((up[2]).abs() < 1.0e-5, "{up:?}");
+    // Zero / non-finite direction returns the eye unchanged.
+    assert_eq!(camera_muzzle_fallback([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]), [1.0, 2.0, 3.0]);
+    assert_eq!(
+        camera_muzzle_fallback([1.0, 2.0, 3.0], [f32::NAN, 0.0, 0.0]),
+        [1.0, 2.0, 3.0]
+    );
+}
+
+#[test]
+fn viewmodel_muzzle_bone_is_found_on_the_real_hud_model() {
+    let model_rel = "dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf";
+    if !Path::new(ROOT).join("gamedata/meshes").join(model_rel).is_file() {
+        eprintln!("skip: HUD model not present under {ROOT}");
+        return;
+    }
+    let mut vm = ViewModelApp::load(ROOT, model_rel, false).expect("load hud model");
+    // Before any applied frame there is no world transform: no muzzle.
+    assert_eq!(muzzle_from_viewmodel(&vm), None);
+    // After a frame transform is fixed the `muzzle` bone gives a finite point.
+    vm.set_applied_for_test(glam::Mat4::IDENTITY);
+    let pos = muzzle_from_viewmodel(&vm).expect("muzzle bone on the AK-74 HUD model");
+    assert!(pos.iter().all(|v| v.is_finite()), "{pos:?}");
+    // A translation of the HUD rig moves the muzzle with it.
+    vm.set_applied_for_test(glam::Mat4::from_translation(glam::Vec3::new(10.0, 0.0, 0.0)));
+    let moved = muzzle_from_viewmodel(&vm).expect("muzzle");
+    assert!((moved[0] - (pos[0] + 10.0)).abs() < 1.0e-4, "{moved:?} vs {pos:?}");
+}

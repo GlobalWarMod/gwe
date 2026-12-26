@@ -99,6 +99,7 @@ use super::*;
 mod types;
 pub use types::*;
 mod reload;
+mod standalone;
 mod wear;
 mod world;
 

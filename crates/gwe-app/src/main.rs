@@ -29,6 +29,7 @@ mod trample;
 mod ui_app;
 mod ui_lua_app;
 mod viewmodel_app;
+mod weapon_app;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -352,6 +353,14 @@ struct Config {
     body_mask: body_app::MaskPreset,
     /// `--body-shadow`: let the body cast CSM shadows (default: receiver only).
     body_shadow: bool,
+    /// Weapon section (`--weapon <section>`): stats + visual from the item
+    /// registry (`gwe-items`), local fire/reload (`Action::Fire` single shot
+    /// per press, `Action::Reload`), bullet FX + `shot` sound; `None` =
+    /// disabled (zero cost, default).
+    weapon: Option<String>,
+    /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
+    /// reload when empty; tests/benches; `0` = off, default).
+    weapon_auto: u64,
 }
 
 impl Default for Config {
@@ -465,6 +474,8 @@ impl Default for Config {
             body_visual: None,
             body_mask: body_app::MaskPreset::Lower,
             body_shadow: false,
+            weapon: None,
+            weapon_auto: 0,
         }
     }
 }
@@ -501,6 +512,8 @@ fn print_help() {
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
+    println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
+    println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
@@ -1000,6 +1013,19 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--body-shadow" => cfg.body_shadow = true,
             "--free-cam" => cfg.free_cam = true,
+            "--weapon" => {
+                let value = next("--weapon")?;
+                cfg.weapon = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --weapon: {e}"))?,
+                );
+            }
+            "--weapon-auto" => {
+                let value = next("--weapon-auto")?;
+                cfg.weapon_auto = value
+                    .parse()
+                    .map_err(|e| format!("bad --weapon-auto: {e}"))?;
+            }
             "--sim" => cfg.sim = true,
             "--dump-bindings" => cfg.dump_bindings = true,
             "--reset-bindings" => cfg.reset_bindings = true,
@@ -1684,13 +1710,21 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.hud_inventory && !cfg.ui_hud {
         return Err("--hud-inventory requires --ui-hud".to_string());
     }
-    // The right model may come from `--viewmodel` or from the HUD profile of
-    // `--hud-item`; the offhand model is `--viewmodel-left` / `--hud-item-left`.
-    if cfg.viewmodel_aim && cfg.viewmodel.is_none() && cfg.hud_item.is_none() {
+    // The right model may come from `--viewmodel`, the HUD profile of
+    // `--hud-item` or the `--weapon` item visual; the offhand model is
+    // `--viewmodel-left` / `--hud-item-left`.
+    if cfg.viewmodel_aim
+        && cfg.viewmodel.is_none()
+        && cfg.hud_item.is_none()
+        && cfg.weapon.is_none()
+    {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
     }
-    if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() {
+    if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.weapon_auto > 0 && cfg.weapon.is_none() {
+        return Err("--weapon-auto requires --weapon".to_string());
     }
     if cfg.laser_color.is_some() && !cfg.laser {
         return Err("--laser-color requires --laser".to_string());
@@ -2861,6 +2895,7 @@ fn run_headless(
     assets: Option<Arc<level::LevelAssets>>,
     mut npcs: Option<npc::NpcSystem>,
     mut viewmodel: Option<viewmodel_app::ViewModelApp>,
+    mut weapon: Option<weapon_app::WeaponApp>,
     mut offhand: Option<viewmodel_app::OffhandApp>,
     mut body: Option<body_app::BodyApp>,
     mut sim: Option<sim_app::SimRuntime>,
@@ -3216,6 +3251,31 @@ fn run_headless(
                 vm.update_laser(&mut renderer, world);
             }
         }
+        // Local player weapon (`--weapon <section>`): 60 Hz ticks + hitscan
+        // against the player's physics world; headless has no keyboard
+        // (`--weapon-auto` synthetic fire only) and no audio device (sound
+        // skipped, `None`). No `--weapon` = `None`, no FX calls at all.
+        if let Some(w) = weapon.as_mut() {
+            if let Some(pl) = player.as_ref() {
+                let shared = sim.as_ref().map(|rt| &rt.sim.physics);
+                if let Some(physics) = pl.physics_world(shared) {
+                    let muzzle = viewmodel
+                        .as_ref()
+                        .and_then(weapon_app::muzzle_from_viewmodel);
+                    let mut fx = weapon_app::RendererFx::new(&mut renderer);
+                    w.update(
+                        fixed_dt,
+                        weapon_app::WeaponInput::default(),
+                        weapon_app::aim_from_player(pl),
+                        physics,
+                        Some(pl.character),
+                        muzzle,
+                        &mut fx,
+                        None,
+                    );
+                }
+            }
+        }
         // Left hand / offhand HUD layer (plan 48, wave 2C-2): a second
         // independent model at the camera, after the right viewmodel/laser
         // and before `renderer.frame`; `None` (flags absent) = no HUD calls.
@@ -3294,6 +3354,11 @@ fn run_headless(
     );
     if let Some(d) = details.as_ref() {
         let line = d.summary_line();
+        println!("{line}");
+        log::info!("{line}");
+    }
+    if let Some(w) = weapon.as_ref() {
+        let line = w.stats_line();
         println!("{line}");
         log::info!("{line}");
     }
@@ -3452,6 +3517,9 @@ struct WindowedState {
     npcs: Option<npc::NpcSystem>,
     /// HUD weapon viewmodel (plan 48, wave 2B; attached in `Resumed`).
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    /// Local player weapon (`--weapon <section>`): standalone `ShotManager`,
+    /// input/FX/audio wiring; `None` = flag absent (zero work).
+    weapon: Option<weapon_app::WeaponApp>,
     /// Left hand / offhand HUD layer (plan 48, wave 2C-2; attached in
     /// `Resumed`).
     offhand: Option<viewmodel_app::OffhandApp>,
@@ -3521,6 +3589,7 @@ fn run_windowed(
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    weapon: Option<weapon_app::WeaponApp>,
     offhand: Option<viewmodel_app::OffhandApp>,
     body: Option<body_app::BodyApp>,
     sim: Option<sim_app::SimRuntime>,
@@ -3560,6 +3629,8 @@ fn run_windowed(
     let viewmodel_slot: Rc<RefCell<Option<viewmodel_app::ViewModelApp>>> =
         Rc::new(RefCell::new(viewmodel));
     let viewmodel_for_handler = viewmodel_slot.clone();
+    let weapon_slot: Rc<RefCell<Option<weapon_app::WeaponApp>>> = Rc::new(RefCell::new(weapon));
+    let weapon_for_handler = weapon_slot.clone();
     let offhand_slot: Rc<RefCell<Option<viewmodel_app::OffhandApp>>> =
         Rc::new(RefCell::new(offhand));
     let offhand_for_handler = offhand_slot.clone();
@@ -3707,6 +3778,11 @@ fn run_windowed(
                     );
                     if let Some(d) = st.details.as_ref() {
                         let line = d.summary_line();
+                        println!("{line}");
+                        log::info!("{line}");
+                    }
+                    if let Some(w) = st.weapon.as_ref() {
+                        let line = w.stats_line();
                         println!("{line}");
                         log::info!("{line}");
                     }
@@ -3917,6 +3993,7 @@ fn run_windowed(
                             lua_ui.reattach();
                         }
                         let items = items_for_handler.borrow_mut().take();
+                        let weapon = weapon_for_handler.borrow_mut().take();
                         let sim = sim_for_handler.borrow_mut().take();
                         let player = player_for_handler.borrow_mut().take();
                         let mut cull = if cfg.no_cull {
@@ -3971,6 +4048,7 @@ fn run_windowed(
                             focus,
                             npcs,
                             viewmodel,
+                            weapon,
                             offhand,
                             body,
                             last_frame: Instant::now(),
@@ -4796,6 +4874,14 @@ fn run_windowed(
                             }
                         }
                     }
+                    // Weapon input edges (`--weapon`): read before `end_frame`
+                    // clears `just_pressed`. Single shot per press on
+                    // `Action::Fire`, reload on `Action::Reload`; without
+                    // `--weapon` the flags are simply unused.
+                    let weapon_input = weapon_app::WeaponInput {
+                        fire: playing && !paused && st.input.just_pressed(ActionId::Fire),
+                        reload: playing && !paused && st.input.just_pressed(ActionId::Reload),
+                    };
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     // 2) camera views.
@@ -5048,6 +5134,46 @@ fn run_windowed(
                         if vm.laser_enabled() {
                             let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                             vm.update_laser(&mut st.renderer, world);
+                        }
+                    }
+                    // Local player weapon (`--weapon <section>`): after the HUD
+                    // viewmodel update (its muzzle bone of this frame is the
+                    // muzzle flash / tracer origin) and before `renderer.frame`.
+                    // `None` (flag absent) = no `ShotManager`, no `Renderer`
+                    // bullet-FX / FX-advance calls at all.
+                    if st.weapon.is_some() {
+                        let WindowedState {
+                            weapon,
+                            renderer,
+                            player,
+                            sim,
+                            viewmodel,
+                            ..
+                        } = st;
+                        let muzzle = viewmodel
+                            .as_ref()
+                            .and_then(weapon_app::muzzle_from_viewmodel);
+                        let aim = player.as_ref().map(weapon_app::aim_from_player);
+                        let world = player.as_ref().and_then(|pl| {
+                            let shared = sim.as_ref().map(|rt| &rt.sim.physics);
+                            pl.physics_world(shared)
+                                .map(|physics| (physics, pl.character))
+                        });
+                        if let (Some(w), Some(aim), Some((physics, character))) =
+                            (weapon.as_mut(), aim, world)
+                        {
+                            let mut fx = weapon_app::RendererFx::new(renderer);
+                            let mut audio_slot = audio_for_handler.borrow_mut();
+                            w.update(
+                                if paused { 0.0 } else { dt },
+                                weapon_input,
+                                aim,
+                                physics,
+                                Some(character),
+                                muzzle,
+                                &mut fx,
+                                audio_slot.as_mut(),
+                            );
                         }
                     }
                     // Left hand / offhand HUD layer (plan 48, wave 2C-2): a
@@ -5683,6 +5809,56 @@ fn main() {
             }
         }
     }
+    // Items (`gwe-items`): item registry, live inventory / actor state
+    // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
+    // `gwe.actor.*`) and the level's `level.spawn` item list. Loaded before
+    // the HUD / viewmodel resolution so `--weapon <section>` can derive its
+    // HUD model from the already loaded item registry.
+    let items_app: Option<items_app::ItemsApp> = if root_exists {
+        let _z = gwe_profiler::zone!("assets/load_items");
+        let level = assets.as_deref().map(|a| a.level_name.clone());
+        let static_visuals: Vec<(u32, u32)> = assets
+            .as_deref()
+            .map(|a| a.static_visuals.clone())
+            .unwrap_or_default();
+        let app = items_app::ItemsApp::load(&cfg.root, level.as_deref(), &static_visuals);
+        let line = app.report_line();
+        println!("{line}");
+        log::info!("{line}");
+        Some(app)
+    } else {
+        println!("items: disabled (root '{}' does not exist)", cfg.root);
+        None
+    };
+    // Weapon gameplay (`--weapon <section>`): stats + visual from the item
+    // registry (`gwe-items`) mapped to the Shot/Bullet Manager weapon config;
+    // local/SP only (no network intents, no inventory wiring). `None`
+    // (flag absent) = no `ShotManager`, no FX records, no audio calls.
+    let weapon: Option<weapon_app::WeaponApp> = {
+        let shared_items = items_app.as_ref().map(|app| app.shared_items());
+        let registry = shared_items.as_ref().map(|s| s.registry());
+        match weapon_app::WeaponApp::from_flag(
+            registry,
+            cfg.weapon.as_deref(),
+            Some(&cfg.root),
+            cfg.weapon_auto,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("error: --weapon: {e}");
+                log::error!("--weapon: {e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    if let Some(w) = weapon.as_ref() {
+        let line = w.summary_line();
+        println!("{line}");
+        log::info!("{line}");
+        if cfg.play && player_state.is_none() {
+            log::warn!("weapon: --play is not active (no player) — firing input disabled");
+        }
+    }
     // HUD profiles / hand slots (`--hud-suit` / `--hud-profile`, `--hud-item`,
     // `--hud-item-left`, plan 48 wave 2C-2): the `gwe-items::hud` registries
     // are parsed once from the game configs here (tolerant: a missing root or
@@ -5710,10 +5886,13 @@ fn main() {
         } else {
             None
         };
+    // `--viewmodel` wins; else the `--hud-item` HUD profile visual; else the
+    // `--weapon` item visual (sibling `_hud.ogf` preferred when installed).
     let right_model = cfg
         .viewmodel
         .clone()
-        .or_else(|| hud_profiles.as_ref().and_then(|p| p.right_visual().map(str::to_string)));
+        .or_else(|| hud_profiles.as_ref().and_then(|p| p.right_visual().map(str::to_string)))
+        .or_else(|| weapon.as_ref().and_then(|w| w.viewmodel_model().map(str::to_owned)));
     let left_model = cfg
         .viewmodel_left
         .clone()
@@ -5948,25 +6127,6 @@ fn main() {
             }
         }
     }
-    // Items (`gwe-items`): item registry, live inventory / actor state
-    // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
-    // `gwe.actor.*`) and the level's `level.spawn` item list.
-    let items_app: Option<items_app::ItemsApp> = if root_exists {
-        let _z = gwe_profiler::zone!("assets/load_items");
-        let level = assets.as_deref().map(|a| a.level_name.clone());
-        let static_visuals: Vec<(u32, u32)> = assets
-            .as_deref()
-            .map(|a| a.static_visuals.clone())
-            .unwrap_or_default();
-        let app = items_app::ItemsApp::load(&cfg.root, level.as_deref(), &static_visuals);
-        let line = app.report_line();
-        println!("{line}");
-        log::info!("{line}");
-        Some(app)
-    } else {
-        println!("items: disabled (root '{}' does not exist)", cfg.root);
-        None
-    };
     let mut ui_lua: Option<ui_lua_app::LuaUiApp> = None;
     if let Some(module) = cfg.ui_lua.as_deref() {
         let _z = gwe_profiler::zone!("assets/load_ui_lua");
@@ -6423,6 +6583,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            weapon,
             offhand,
             body,
             sim,
@@ -6441,6 +6602,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            weapon,
             offhand,
             body,
             sim,
@@ -6532,6 +6694,26 @@ mod tests {
         assert!(parse(&["--viewmodel-aim"]).is_err());
         let err = parse(&["--viewmodel-aim"]).unwrap_err();
         assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
+    }
+
+    #[test]
+    fn weapon_flags_parse_and_validate() {
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.weapon.is_none(), "weapon is off by default");
+        assert_eq!(cfg.weapon_auto, 0);
+        let cfg = parse(&["--weapon", "wpn_ak74_n", "--weapon-auto", "30"]).expect("weapon flags");
+        assert_eq!(cfg.weapon.as_deref(), Some("wpn_ak74_n"));
+        assert_eq!(cfg.weapon_auto, 30);
+        // `--weapon` supplies the HUD model for `--viewmodel-aim` / `--laser`.
+        let cfg = parse(&["--weapon", "wpn_ak74_n", "--viewmodel-aim", "--laser"])
+            .expect("weapon viewmodel flags");
+        assert!(cfg.viewmodel_aim && cfg.laser);
+        // Syntax errors fail fast at parse time (the registry check is in main).
+        assert!(parse(&["--weapon"]).is_err());
+        assert!(parse(&["--weapon", ""]).is_err());
+        assert!(parse(&["--weapon", "bad section"]).is_err());
+        assert!(parse(&["--weapon-auto", "30"]).is_err());
+        assert!(parse(&["--weapon", "wpn_ak74_n", "--weapon-auto", "abc"]).is_err());
     }
 
     #[test]

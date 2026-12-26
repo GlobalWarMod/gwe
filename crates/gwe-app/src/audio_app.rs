@@ -227,6 +227,24 @@ impl AudioApp {
             .update(dt, self.listener, player.as_ref(), sim);
     }
 
+    /// Starts the existing `shot` bank voice for a local player weapon shot
+    /// (`--weapon`): spatial at the muzzle when `position` is given. Returns
+    /// `false` when the role is missing or the voice budget rejects it.
+    pub fn play_weapon_shot(&mut self, position: Option<[f32; 3]>, volume: f32) -> bool {
+        self.director.play_shot(position, volume)
+    }
+
+    /// Starts a one-shot click/reload sound of the named bank role (returns
+    /// `false` when the loaded bank has no such role).
+    pub fn play_click(&mut self, role: &str) -> bool {
+        self.director.play_ui(role)
+    }
+
+    /// Whether the loaded sound bank has `role` (click/reload sound checks).
+    pub fn has_sound(&self, role: &str) -> bool {
+        self.director.bank().has(role)
+    }
+
     /// Diagnostics printed in the final summary (audio backend, bank, voices,
     /// events, audio callback timings).
     pub fn report_lines(&self) -> Vec<String> {

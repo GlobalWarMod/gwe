@@ -1,0 +1,689 @@
+//! Local player weapon for the app (`--weapon <section>`, first wave):
+//! stats + visual from the real item configs (`gwe-items`), a standalone
+//! [`ShotManager`] (separate from `WorldSim`, which only exists under
+//! `--sim`), input (`Action::Fire` single shot per press, `Action::Reload`),
+//! hitscan against the app's physics world, bullet FX through the existing
+//! renderer `bullet_fx` pools and the existing `shot` sound via `audio_app`.
+//!
+//! # Behaviour
+//!
+//! * **Config** — [`config::resolve_setup`] maps the `ItemDef` of the
+//!   section (loaded from the item registry `items_app` already built) to
+//!   `gwe_headless::sim::ShotWeaponConfig`: `mag_size`/`hit_power`/`rpm`
+//!   mapping, reserve = magazine x3, `ammo_class`/`fire_modes` parsed for
+//!   later. `--weapon` needs an existing weapon section (an error otherwise);
+//!   without the flag [`WeaponApp::from_flag`] returns `None` before any work
+//!   — no `ShotManager`, no FX records, bit-identical frames.
+//! * **Visual** — `--viewmodel` still wins; otherwise the item `visual` is
+//!   used with a trivial sibling `*_hud.ogf` preference when the file
+//!   exists (see [`config::resolve_viewmodel_model`]); first-person HUD model
+//!   reload animations are out of scope.
+//! * **Clock** — a local 60 Hz fixed-step accumulator (at most
+//!   [`MAX_TICKS_PER_FRAME`] steps per frame); each tick calls
+//!   [`ShotManager::step_standalone`] (shared `resolve_fire` / reload / jam /
+//!   wear state machines) against the player's physics world with the
+//!   player's own capsule excluded. Only static geometry (and other character
+//!   capsules when `--sim` shares the physics world) stops the bullet: NPCs
+//!   are not damageable targets in this wave (`ActorHit` with target `None`
+//!   and no damage; decorative NPCs have no physics).
+//! * **FX / audio** — `ShotFired` spawns a muzzle flash at the HUD viewmodel
+//!   `muzzle` bone (camera offset fallback, [`muzzle`]) and plays the `shot`
+//!   sound; `BulletImpact` spawns a tracer from the muzzle to the hit or
+//!   range end plus an impact billboard at a hit (no dynamic lights).
+//!   Click/reload sounds use the `weapon_empty` / `weapon_reload` bank roles
+//!   when present, otherwise they are skipped with one log note.
+//! * **Scope** — single shots only (`Action::Fire` edge; `fire_modes` not
+//!   applied, auto/queue later), no inventory/equipment wiring, no saved
+//!   state, no network intents, no HUD reload stage animations.
+
+pub mod config;
+pub mod muzzle;
+#[cfg(test)]
+mod tests;
+
+use gwe_headless::sim::{
+    BulletKind, ShotCommand, ShotEvent, ShotManager, ShotReject, NO_TICK,
+};
+use gwe_items::ItemRegistry;
+use gwe_physics::{CharacterId, PhysicsWorld};
+use gwe_render::{
+    ImpactFx, ImpactKind, MuzzleFlash, Renderer, Tracer, IMPACT_DEFAULT_COLOR,
+};
+
+use crate::audio_app::AudioApp;
+
+use config::{resolve_setup, WeaponSetup, WEAPON_HZ};
+pub use config::WeaponError;
+pub use muzzle::{camera_muzzle_fallback, muzzle_from_viewmodel};
+
+/// Maximum weapon clock steps executed in one frame (spike guard).
+pub const MAX_TICKS_PER_FRAME: u32 = 4;
+/// Volume of the local player's `shot` voice (world-space at the muzzle).
+pub const PLAYER_SHOT_VOLUME: f32 = 0.9;
+/// Audio bank role tried for dry / jam / click events.
+pub const CLICK_SOUND_ROLE: &str = "weapon_empty";
+/// Audio bank role tried for reload events.
+pub const RELOAD_SOUND_ROLE: &str = "weapon_reload";
+
+/// Per-frame weapon input of the gameplay frame (`just_pressed` edges):
+/// single shot per press, reload on press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeaponInput {
+    /// `Action::Fire` just pressed.
+    pub fire: bool,
+    /// `Action::Reload` just pressed.
+    pub reload: bool,
+}
+
+/// Aim/fire ray of the local player: eye position and look direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponAim {
+    /// Eye position in world space (hitscan origin).
+    pub origin: [f32; 3],
+    /// Look direction (normalised inside the shot manager).
+    pub direction: [f32; 3],
+}
+
+/// Builds the fire ray from the first-person player state (eye + yaw/pitch,
+/// the same look direction the player camera uses).
+pub fn aim_from_player(player: &gwe_net_session::player::PlayerSystem) -> WeaponAim {
+    let eye = player.controller.eye();
+    let dir = gwe_net_session::player::look_dir(
+        player.controller.player.yaw,
+        player.controller.player.pitch,
+    );
+    WeaponAim {
+        origin: eye.to_array(),
+        direction: dir.to_array(),
+    }
+}
+
+/// Sink of the bullet visual FX records (tracer / muzzle flash / impact):
+/// implemented by the renderer in the app ([`RendererFx`]) and by a
+/// recording sink in unit tests.
+pub trait WeaponFxSink {
+    /// Advances the FX clocks by `dt` seconds.
+    fn advance(&mut self, dt: f32);
+    /// Spawns one muzzle flash; returns `true` when accepted.
+    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool;
+    /// Spawns one tracer; returns `true` when accepted.
+    fn tracer(&mut self, tracer: Tracer) -> bool;
+    /// Spawns one impact billboard; returns `true` when accepted.
+    fn impact(&mut self, impact: ImpactFx) -> bool;
+}
+
+/// [`WeaponFxSink`] over the existing renderer `bullet_fx` pools
+/// (`push_muzzle_flash` / `push_tracer` / `push_bullet_impact` /
+/// `advance_bullet_fx`). No dynamic lights are touched.
+pub struct RendererFx<'a> {
+    renderer: &'a mut Renderer,
+}
+
+impl<'a> RendererFx<'a> {
+    /// Wraps the renderer for one weapon update.
+    pub fn new(renderer: &'a mut Renderer) -> Self {
+        Self { renderer }
+    }
+}
+
+impl WeaponFxSink for RendererFx<'_> {
+    fn advance(&mut self, dt: f32) {
+        self.renderer.advance_bullet_fx(dt);
+    }
+
+    fn muzzle_flash(&mut self, flash: MuzzleFlash) -> bool {
+        self.renderer.push_muzzle_flash(flash)
+    }
+
+    fn tracer(&mut self, tracer: Tracer) -> bool {
+        self.renderer.push_tracer(tracer)
+    }
+
+    fn impact(&mut self, impact: ImpactFx) -> bool {
+        self.renderer.push_bullet_impact(impact)
+    }
+}
+
+/// Latest `ShotFired` paired with the following `BulletImpact` of the same
+/// bullet (muzzle start point, direction for the impact normal, FX seed).
+#[derive(Clone, Copy, Debug)]
+struct PendingShot {
+    muzzle: [f32; 3],
+    direction: [f32; 3],
+    seed: u32,
+}
+
+/// Local player weapon state of the app (`--weapon <section>`).
+pub struct WeaponApp {
+    setup: WeaponSetup,
+    manager: ShotManager,
+    shooter: u32,
+    tick: u64,
+    accum: f64,
+    auto_every: u64,
+    events: Vec<ShotEvent>,
+    pending_shot: Option<PendingShot>,
+    shots_fired: u64,
+    reloads_done: u64,
+    dry_fires: u64,
+    rejected: u64,
+    events_drained: u64,
+    tracers_spawned: u64,
+    flashes_spawned: u64,
+    impacts_spawned: u64,
+    sounds_played: u64,
+    clicks_played: u64,
+    clicks_skipped: u64,
+    click_notes: [bool; 2],
+}
+
+impl WeaponApp {
+    /// Resolves `--weapon <section>`: `None` when the flag is absent (zero
+    /// work — no `ShotManager`, no FX, no audio); an error when the flag is
+    /// given but the section cannot be used (unknown / not a weapon / bad
+    /// stats / registry missing).
+    pub fn from_flag(
+        registry: Option<&ItemRegistry>,
+        section: Option<&str>,
+        root: Option<&str>,
+        auto_every: u64,
+    ) -> Result<Option<Self>, WeaponError> {
+        let Some(section) = section else {
+            return Ok(None);
+        };
+        if section.trim().is_empty() {
+            return Err(WeaponError::EmptySection);
+        }
+        let Some(registry) = registry else {
+            return Err(WeaponError::UnknownSection(section.trim().to_owned()));
+        };
+        Self::from_section(registry, section, root, auto_every).map(Some)
+    }
+
+    /// Builds the weapon for an existing weapon `section` of `registry`.
+    /// `auto_every` > 0 fires one synthetic shot every N weapon ticks and
+    /// reloads when the magazine is empty (`--weapon-auto`, tests/benches).
+    pub fn from_section(
+        registry: &ItemRegistry,
+        section: &str,
+        root: Option<&str>,
+        auto_every: u64,
+    ) -> Result<Self, WeaponError> {
+        let setup = resolve_setup(registry, section, root)?;
+        let config = config::config_from_registry(registry, &setup.section, WEAPON_HZ)?;
+        let mut manager = ShotManager::new(WEAPON_HZ);
+        // Deterministic seed (0 derives from id/peer/actor): the local player
+        // shooter has no network peer and no agent body.
+        let shooter = manager.add_shooter_with(1, 0, None, 0, config);
+        if shooter == u32::MAX {
+            return Err(WeaponError::BadNumber {
+                section: setup.section.clone(),
+                field: "shooter",
+                reason: "shot manager shooter table is full",
+            });
+        }
+        Ok(Self {
+            setup,
+            manager,
+            shooter,
+            tick: 0,
+            accum: 0.0,
+            auto_every,
+            events: Vec::with_capacity(16),
+            pending_shot: None,
+            shots_fired: 0,
+            reloads_done: 0,
+            dry_fires: 0,
+            rejected: 0,
+            events_drained: 0,
+            tracers_spawned: 0,
+            flashes_spawned: 0,
+            impacts_spawned: 0,
+            sounds_played: 0,
+            clicks_played: 0,
+            clicks_skipped: 0,
+            click_notes: [false; 2],
+        })
+    }
+
+    /// Resolved setup (section, mapped stats, model + source).
+    #[allow(dead_code)]
+    pub fn setup(&self) -> &WeaponSetup {
+        &self.setup
+    }
+
+    /// HUD viewmodel model resolved from the item visual (used when
+    /// `--viewmodel` is not given).
+    pub fn viewmodel_model(&self) -> Option<&str> {
+        self.setup.viewmodel_model.as_deref()
+    }
+
+    /// One-line weapon summary (section, damage, rpm, mag, model, source;
+    /// deferred `fire_modes` / `ammo_class`).
+    pub fn summary_line(&self) -> String {
+        let s = &self.setup;
+        let interval = self
+            .manager
+            .shooters
+            .get(self.shooter as usize)
+            .map(|sh| sh.config.interval_ticks)
+            .unwrap_or(0);
+        format!(
+            "weapon: section '{}' | damage {:.2} | rpm {:.0} | mag {} (reserve {}) | interval {} ticks @ {} Hz | model '{}' | source {} | fire_modes {:?} | ammo_class {:?} (auto/queue later)",
+            s.section,
+            s.damage,
+            s.rpm,
+            s.magazine,
+            s.reserve,
+            interval,
+            WEAPON_HZ,
+            s.viewmodel_model.as_deref().unwrap_or("none"),
+            s.model_source,
+            s.fire_modes,
+            s.ammo_class
+        )
+    }
+
+    /// One-line run summary of shots, FX records, reloads and sound stats.
+    pub fn stats_line(&self) -> String {
+        let (magazine, reserve) = self.ammo();
+        format!(
+            "weapon: {} shot(s), {} event(s) | tracers {}, flashes {}, impacts {}, shot sound(s) {} | reloads {} | dry fires {} | rejected {} | click sounds {} played / {} skipped | magazine {}/{} reserve {}",
+            self.shots_fired,
+            self.events_drained,
+            self.tracers_spawned,
+            self.flashes_spawned,
+            self.impacts_spawned,
+            self.sounds_played,
+            self.reloads_done,
+            self.dry_fires,
+            self.rejected,
+            self.clicks_played,
+            self.clicks_skipped,
+            magazine,
+            self.setup.magazine,
+            reserve
+        )
+    }
+
+    /// Current weapon tick (local 60 Hz clock).
+    #[allow(dead_code)]
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Standalone shot manager (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn manager(&self) -> &ShotManager {
+        &self.manager
+    }
+
+    /// `(magazine, reserve)` of the local shooter.
+    pub fn ammo(&self) -> (u32, u32) {
+        self.manager
+            .shooters
+            .get(self.shooter as usize)
+            .map(|s| (s.magazine, s.reserve))
+            .unwrap_or((0, 0))
+    }
+
+    /// Shots fired so far (tests / diagnostics).
+    #[allow(dead_code)]
+    pub fn shots_fired(&self) -> u64 {
+        self.shots_fired
+    }
+
+    /// Completed reloads so far.
+    #[allow(dead_code)]
+    pub fn reloads_done(&self) -> u64 {
+        self.reloads_done
+    }
+
+    /// Dry fires so far.
+    #[allow(dead_code)]
+    pub fn dry_fires(&self) -> u64 {
+        self.dry_fires
+    }
+
+    /// Rejected commands so far.
+    #[allow(dead_code)]
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// Drains events into the FX sink / audio on the weapon's own clock.
+    ///
+    /// `frame_dt` is real frame seconds (clamped to `0..=0.25`, `0` while
+    /// paused); `physics` is the app's physics world and `exclude_character`
+    /// the player's own capsule; `muzzle` is the HUD viewmodel muzzle world
+    /// position of this frame (camera offset fallback when `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        frame_dt: f32,
+        input: WeaponInput,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        exclude_character: Option<CharacterId>,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        mut audio: Option<&mut AudioApp>,
+    ) {
+        let _z = gwe_profiler::zone!("weapon/update");
+        let dt = if frame_dt.is_finite() {
+            frame_dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        if dt > 0.0 {
+            fx.advance(dt);
+        }
+        if input.fire {
+            self.queue_fire(aim);
+        }
+        if input.reload {
+            self.queue_reload();
+        }
+        // Camera-offset muzzle fallback from the aim ray (not the jittered
+        // shot direction) when the viewmodel has no muzzle bone this frame.
+        let muzzle = muzzle.or_else(|| Some(camera_muzzle_fallback(aim.origin, aim.direction)));
+        let step = 1.0 / f64::from(WEAPON_HZ);
+        self.accum += f64::from(dt);
+        let mut steps = 0u32;
+        while self.accum + 1.0e-9 >= step && steps < MAX_TICKS_PER_FRAME {
+            self.accum -= step;
+            steps += 1;
+            self.step_tick(aim, physics, exclude_character);
+        }
+        if self.accum >= step {
+            // Hitch backlog: drop the excess instead of bursting.
+            self.accum = 0.0;
+        }
+        if steps > 0 {
+            self.drain_events(muzzle, fx, audio.as_deref_mut());
+        }
+    }
+
+    fn queue_fire(&mut self, aim: WeaponAim) {
+        let cmd = ShotCommand::fire(self.shooter, aim.origin, aim.direction);
+        if !self.manager.queue_command(cmd, self.tick) {
+            log::warn!("weapon: command queue full — fire dropped");
+        }
+    }
+
+    fn queue_reload(&mut self) {
+        let cmd = ShotCommand::reload(self.shooter);
+        if !self.manager.queue_command(cmd, self.tick) {
+            log::warn!("weapon: command queue full — reload dropped");
+        }
+    }
+
+    fn step_tick(
+        &mut self,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        exclude: Option<CharacterId>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.auto_every > 0 && self.tick % self.auto_every == 0 {
+            self.auto_fire(aim);
+        }
+        self.manager.step_standalone(physics, self.tick, exclude);
+    }
+
+    /// Synthetic benchmark/test firing (`--weapon-auto`): one fire per
+    /// `auto_every` ticks, a reload when the magazine is empty.
+    fn auto_fire(&mut self, aim: WeaponAim) {
+        let Some(s) = self.manager.shooters.get(self.shooter as usize) else {
+            return;
+        };
+        if s.reload_end_tick != NO_TICK {
+            return;
+        }
+        if s.magazine == 0 {
+            if s.reserve == 0 {
+                return;
+            }
+            let cmd = ShotCommand::reload(self.shooter);
+            let _ = self.manager.queue_command(cmd, self.tick);
+        } else {
+            let cmd = ShotCommand::fire(self.shooter, aim.origin, aim.direction);
+            let _ = self.manager.queue_command(cmd, self.tick);
+        }
+    }
+
+    fn drain_events(
+        &mut self,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        mut audio: Option<&mut AudioApp>,
+    ) {
+        if self.manager.events().is_empty() {
+            return;
+        }
+        self.events.clear();
+        self.events.extend_from_slice(self.manager.events());
+        self.manager.clear_events();
+        self.events_drained += self.events.len() as u64;
+        for i in 0..self.events.len() {
+            let ev = self.events[i];
+            self.handle_event(ev, muzzle, fx, audio.as_deref_mut());
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        ev: ShotEvent,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        mut audio: Option<&mut AudioApp>,
+    ) {
+        match ev {
+            ShotEvent::ShotFired {
+                tick,
+                shooter,
+                origin,
+                direction,
+                seed,
+                ammo,
+                ..
+            } => {
+                let muzzle_pos =
+                    muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction));
+                let flash = MuzzleFlash::new(muzzle_pos, direction);
+                if fx.muzzle_flash(flash) {
+                    self.flashes_spawned += 1;
+                }
+                if let Some(a) = audio.as_deref_mut() {
+                    if a.play_weapon_shot(Some(muzzle_pos), PLAYER_SHOT_VOLUME) {
+                        self.sounds_played += 1;
+                    }
+                }
+                self.pending_shot = Some(PendingShot {
+                    muzzle: muzzle_pos,
+                    direction,
+                    seed,
+                });
+                self.shots_fired += 1;
+                log::info!(
+                    "weapon: shot #{} tick {} shooter {} seed {:#010x} ammo {} | muzzle ({:.2}, {:.2}, {:.2})",
+                    self.shots_fired,
+                    tick,
+                    shooter,
+                    seed,
+                    ammo,
+                    muzzle_pos[0],
+                    muzzle_pos[1],
+                    muzzle_pos[2]
+                );
+            }
+            ShotEvent::BulletImpact {
+                tick,
+                bullet,
+                kind,
+                point,
+                ..
+            } => {
+                let pending = self.pending_shot.take();
+                let (start, normal) = match pending {
+                    Some(p) => (
+                        p.muzzle,
+                        [-p.direction[0], -p.direction[1], -p.direction[2]],
+                    ),
+                    // No paired ShotFired (should not happen): start at the
+                    // hit and use the up normal.
+                    None => (point, [0.0, 1.0, 0.0]),
+                };
+                let tracer = Tracer::new(start, point);
+                let tracer_ok = fx.tracer(tracer);
+                if tracer_ok {
+                    self.tracers_spawned += 1;
+                }
+                let mut impact_ok = false;
+                if kind != BulletKind::Miss {
+                    let mut impact = ImpactFx::new(point, normal, IMPACT_DEFAULT_COLOR);
+                    if kind == BulletKind::ActorHit {
+                        impact.kind = ImpactKind::Sparks;
+                    }
+                    impact_ok = fx.impact(impact);
+                    if impact_ok {
+                        self.impacts_spawned += 1;
+                    }
+                }
+                log::info!(
+                    "weapon: impact bullet {} tick {} {:?} at ({:.2}, {:.2}, {:.2}) | tracer {} | impact {}",
+                    bullet,
+                    tick,
+                    kind,
+                    point[0],
+                    point[1],
+                    point[2],
+                    if tracer_ok { "on" } else { "off" },
+                    if kind == BulletKind::Miss {
+                        "none (miss)"
+                    } else if impact_ok {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
+            }
+            ShotEvent::DryFire { tick, .. } => {
+                self.dry_fires += 1;
+                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                log::info!("weapon: dry fire tick {tick} (magazine empty)");
+            }
+            ShotEvent::Jammed { tick, .. } => {
+                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                log::info!("weapon: jammed click tick {tick} (reload to clear the jam)");
+            }
+            ShotEvent::Misfire {
+                tick,
+                condition,
+                probability,
+                ..
+            } => {
+                self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                log::info!(
+                    "weapon: misfire tick {tick} (jammed, condition {condition:.3}, probability {probability:.3})"
+                );
+            }
+            ShotEvent::ReloadStarted {
+                tick,
+                reload_end_tick,
+                ..
+            } => {
+                self.try_click(audio.as_deref_mut(), RELOAD_SOUND_ROLE, 1);
+                log::info!("weapon: reload started tick {tick}, ends at tick {reload_end_tick}");
+            }
+            ShotEvent::Reloaded {
+                tick,
+                magazine,
+                reserve,
+                ..
+            } => {
+                self.reloads_done += 1;
+                log::info!(
+                    "weapon: reloaded tick {tick} | magazine {magazine} reserve {reserve}"
+                );
+            }
+            ShotEvent::ReloadStage {
+                tick,
+                stage,
+                reload_end_tick,
+                ..
+            } => {
+                log::debug!(
+                    "weapon: reload stage {stage:?} tick {tick}, ends at tick {reload_end_tick}"
+                );
+            }
+            ShotEvent::ReloadCancelled { tick, stage, .. } => {
+                log::info!("weapon: reload cancelled tick {tick} at stage {stage:?}");
+            }
+            ShotEvent::JamCleared {
+                tick,
+                magazine,
+                reserve,
+                ..
+            } => {
+                log::info!(
+                    "weapon: jam cleared tick {tick} | magazine {magazine} reserve {reserve}"
+                );
+            }
+            ShotEvent::Rejected { tick, reason, .. } => {
+                self.rejected += 1;
+                match reason {
+                    ShotReject::Cooldown
+                    | ShotReject::Reloading
+                    | ShotReject::NotReloading => {
+                        log::debug!("weapon: command rejected at tick {tick}: {reason:?}");
+                    }
+                    ShotReject::NothingToReload => {
+                        self.try_click(audio, CLICK_SOUND_ROLE, 0);
+                        log::info!(
+                            "weapon: nothing to reload at tick {tick} (magazine full or reserve empty)"
+                        );
+                    }
+                    other => {
+                        log::warn!("weapon: command rejected at tick {tick}: {other:?}");
+                    }
+                }
+            }
+            ShotEvent::ConditionChanged {
+                condition_before,
+                condition_after,
+                ..
+            } => {
+                log::debug!(
+                    "weapon: condition {condition_before:.3} -> {condition_after:.3}"
+                );
+            }
+            ShotEvent::Damage { amount, target, .. } => {
+                log::debug!("weapon: damage event (target {target}, amount {amount:.2})");
+            }
+        }
+        // Keep the pending field read so a compiler warning cannot hide a
+        // missing pairing in the shot/impact path.
+        if let Some(p) = self.pending_shot {
+            log::trace!("weapon: pending tracer seed {:#010x}", p.seed);
+        }
+    }
+
+    /// Plays a bank role for a click/reload event when loaded; otherwise
+    /// counts it skipped and logs one note per role.
+    fn try_click(&mut self, audio: Option<&mut AudioApp>, role: &str, note_index: usize) {
+        if let Some(a) = audio {
+            if a.has_sound(role) && a.play_click(role) {
+                self.clicks_played += 1;
+                return;
+            }
+        }
+        self.clicks_skipped += 1;
+        if !self.click_notes[note_index] {
+            self.click_notes[note_index] = true;
+            log::info!(
+                "weapon: sound role '{role}' is not in the audio bank — matching click/reload sounds skipped"
+            );
+        }
+    }
+}

@@ -1139,3 +1139,154 @@ passed** (+ 5/8 интеграционных), 0 failed (см. `docs/render.md` 
   проекции (перспектива чуть отличается от X-Ray на больших углах);
 - `--hud-item`/`--hud-item-left` не читают инвентарь: это CLI-хуки для
   проверки профилей (реального состояния экипировки в приложении нет).
+
+## 16. Локальное оружие (`--weapon`, первая волна)
+
+**Где:** `crates/gwe-app/src/weapon_app/` — `mod.rs` (689 строк: `WeaponApp`,
+`WeaponInput`/`WeaponAim`, `WeaponFxSink` + `RendererFx`, обработка событий
+`ShotEvent`, звук, логи), `config.rs` (298 строк: маппинг `ItemDef` →
+`ShotWeaponConfig`, выбор HUD-модели по `visual`), `muzzle.rs` (58 строк:
+кость `muzzle`/`wpn_muzzle` и камерный фолбэк), `tests.rs` (532 строки, 11
+тестов). Аддитивный standalone-драйвер `ShotManager::step_standalone` —
+`crates/gwe-sim/src/shots/standalone.rs` (124 строки; `WorldSim` и его фаза
+`sim/shots` не менялись). Проводка в `main.rs`: флаги `--weapon <section>` /
+`--weapon-auto <N>` (`Config`, разбор, справка), `WeaponApp` создаётся после
+`items_app` (блок `items_app` перенесён до резолва HUD-модели), поле
+`WindowedState::weapon` (+ Rc-слот для `Resumed`), `weapon_input` до
+`st.input.end_frame()`, вызов `WeaponApp::update` в окне (после
+`ViewModelApp::update`, до `renderer.frame`) и в headless-цикле, итоговая
+строка в `finish`/headless, тест `weapon_flags_parse_and_validate`.
+
+### Флаги и правила
+
+- `--weapon <section>` — секция из реестра предметов (`gwe-items`); должна
+  существовать и быть оружием (`ItemKind::Weapon`). Иначе
+  `error: --weapon: ...` и выход с кодом 2 (проверка в `main` после загрузки
+  реестра; синтаксис имени — на разборе CLI). Без флага `WeaponApp` не
+  создаётся: `ShotManager` нет, вызовов `Renderer::push_*` /
+  `advance_bullet_fx` нет — кадр бит-в-бит прежний.
+- `--weapon-auto <N>` — тестовый/бенч-хук: синтетический выстрел каждые `N`
+  тиков оружия (автоперезарядка при пустом магазине); требует `--weapon`.
+- `--viewmodel` по-прежнему приоритетнее; иначе модель берётся из `visual`
+  предмета с заменой соседнего `*_world.ogf` на `*_hud.ogf`, если он
+  установлен под `gamedata/meshes` (иначе сам `visual`). С `--weapon` флаги
+  `--viewmodel-aim` / `--laser` допустимы без явного `--viewmodel`.
+
+### Маппинг конфига (`config.rs`) и проверенные секции
+
+`ammo_mag_size`/`mag_size` → `magazine_cap` (нет ключа — 30, явный 0 —
+ошибка), запас = `magazine * 3` (`startup_ammo`/инвентарь не читаются),
+`hit_power` → `damage` (у большинства стволов GW `hit_power` нет — сила в
+патроне `k_hit`, поэтому дефолт `SHOT_DAMAGE = 20`), `rpm` →
+`interval_ticks = round(60*60/rpm)` (дефолт 600 → 6), остальные поля —
+дефолты `ShotWeaponConfig::new(60)` (дальность 60 м, перезарядка 2 с = 120
+тиков, разброс 0.6°, износ/осечки выкл.). `fire_modes`/`ammo_class` парсятся
+и печатаются, но пока не применяются.
+
+| Секция | damage | rpm → тиков | mag / запас | модель (source) |
+|---|---|---|---|---|
+| `wpn_ak74_n` | 20.00 | 650 → 6 | 30 / 90 | `dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf` (`item visual -> sibling _hud.ogf`) |
+| `wpn_pm_bas` | 20.00 | 315 → 11 | 8 / 24 | `dynamics/weapons/wpn_bas/wpn_pm_bas/wpn_pm_hud.ogf` (`item visual -> sibling _hud.ogf`) |
+| `wpn_m79` | 0.95 (`hit_power`) | 200 → 18 | 1 / 3 | `dynamics/weapons/wpn_m79/wpn_m79.ogf` (`item visual`) |
+
+### Ввод, физика, эффекты, звук
+
+- `Action::Fire` (`just_pressed` — один выстрел на нажатие; удержание/авто
+  позже) → `ShotCommand::fire(origin = глаз игрока, direction = look_dir)`,
+  `Action::Reload` → `ShotCommand::reload`; команды идут в отдельный
+  `ShotManager` (60 Гц часы, до 4 тиков за кадр; на паузе `dt = 0`), не в
+  `WorldSim` (он есть только с `--sim`).
+- Хитскан — `ShotManager::step_standalone(physics, tick, exclude_character)`
+  через `PhysicsWorld::cast_ray_excluding(origin, direction, range, None,
+  CharacterId игрока)` по физическому миру приложения
+  (`PlayerSystem::physics_world`: собственный мир игрока или общий мир
+  `--sim` / `new_shared`). Статика → `LevelImpact`, чужая капсула →
+  `ActorHit` (`target: None`, урон 0 — своих агентов у standalone-менеджера
+  нет), мимо → `Miss` на `origin + dir * 60`. Декоративные NPC (`--npcs`)
+  физики не имеют и не поражаются.
+- `ShotFired` → вспышка `Renderer::push_muzzle_flash` в мировой точке кости
+  `muzzle` HUD-модели (запасной вариант — камерное смещение от луча прицела
+  `+forward*0.45 +right*0.12 -up*0.12`; у `wpn_ak74_n_hud.ogf` кость `muzzle`
+  найдена) + звук `shot` через `AudioApp::play_weapon_shot` (позиционный,
+  громкость 0.9). `BulletImpact` → `Renderer::push_tracer` от дульной точки
+  до попадания/конца дальности и `Renderer::push_bullet_impact` в точке
+  попадания (нормаль ≈ `-direction`; `ActorHit` — `Sparks`; `Miss` — без
+  импакта). `Renderer::advance_bullet_fx(dt)` вызывается только при
+  `--weapon`. Динамических источников света нет.
+- Клики пустого/осечки/клина и перезарядки пробуют роли банка
+  `weapon_empty` / `weapon_reload`; в текущем банке их нет — пропуск с одной
+  INFO-строкой на роль (`weapon: sound role 'weapon_empty' is not in the
+  audio bank — matching click/reload sounds skipped`).
+
+### Лог реального прогона
+
+Headless (`--root D:\\Games\\GlobalWarRust --level factory --play --headless
+--frames 180 --weapon wpn_ak74_n --weapon-auto 12 --no-audio --no-vsync`),
+код выхода 0:
+
+```
+weapon: section 'wpn_ak74_n' | damage 20.00 | rpm 650 | mag 30 (reserve 90) | interval 6 ticks @ 60 Hz | model 'dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf' | source item visual -> sibling _hud.ogf | fire_modes [1, -1] | ammo_class ["ammo_5.45x39_fmj", "ammo_5.45x39_ap"] (auto/queue later)
+viewmodel: 'dynamics/weapons/wpn_bas/wpn_ak74_n/wpn_ak74_n_hud.ogf' configured (14 bones, forced aim off, laser off, HUD profile off)
+weapon: shot #1 tick 12 shooter 0 seed 0xbcf158ad ammo 29 | muzzle (...)
+weapon: impact bullet 1 tick 12 LevelImpact at (-18.90, 2.46, -22.58) | tracer on | impact on
+weapon: 15 shot(s), 30 event(s) | tracers 15, flashes 15, impacts 15, shot sound(s) 0 | reloads 0 | dry fires 0 | rejected 0 | ... | magazine 15/30 reserve 90
+```
+
+Окно с включённым звуком (`--frames 600 --weapon wpn_ak74_n --weapon-auto 6`,
+без `--no-audio`; устройство `Headset Earphone (G435...)`, backend Cpal,
+4 звука в банке, `shot <- gamedata/sounds/real/attack_3.ogg`):
+`weapon: 11 shot(s), 22 event(s) | tracers 11, flashes 11, impacts 11, shot
+sound(s) 11 | ...` — каждый выстрел стартует голос `shot`. `wpn_pm_bas`
+headless: `mag 8 (reserve 24)`, `rpm 315`, `interval 11 ticks`, модель
+`...wpn_pm_hud.ogf`, 8 выстрелов за 120 кадров; клик перезарядки пропущен с
+примечанием (роль `weapon_reload` отсутствует). Неизвестная секция:
+`error: --weapon: section 'no_such_weapon' is not in the item registry ...`,
+код выхода 2.
+
+### Замеры (окно 1280×720, factory, `--play --no-vsync --no-audio --fixed-time 0 --profile metrics`, 1800 кадров, debug `gwe.exe`, подряд)
+
+| Конфигурация | FPS (wall) | frame CPU avg | GPU Primary Scene avg | draw calls | CPU-зоны |
+|---|---|---|---|---|---|
+| без `--weapon` | 525.0 | 0.980 мс | 0.2972 мс | 1777.0 | — |
+| `--weapon wpn_ak74_n --weapon-auto 6` | 503.2 | 1.013 мс (+0.033) | 0.3086 мс (+0.0114) | 1780.3 (+3.3) | `viewmodel/update` 0.0037 мс/кадр (1800 вызовов), `weapon/update` 0.0013 мс/кадр (p95 0.0008, max 0.0714) |
+
+За прогон с флагом: 30 выстрелов, 61 событие, 30 трассеров / 30 вспышек /
+30 импактов (магазин 30 опустошается и запускается перезарядка).
+**Цена включённого оружия:** +1 DC вьюмодели + до +2 DC пасса `bullet_fx`
+при живых квадах (среднее +3.3 DC), GPU Primary Scene +0.0114 мс (+3.8 %),
+CPU-зоны оружия/вьюмодели суммарно +0.005 мс; остальное в разнице frame CPU
+/ FPS — шум uncapped-кадра и внешняя нагрузка машины (в одном из прогонов с
+фоновым HD-Player FPS падал до 128 — по зонам кадр был тот же 3.6 мс, т.е.
+это была конкуренция за CPU, а не стоимость оружия). Новых GPU-ресурсов,
+кроме уже существующих пулов `bullet_fx` и HUD-слота вьюмодели, нет.
+
+### Тесты
+
+- `cargo test --offline -p gwe-app weapon_app` — **11 passed** (маппинг
+  rpm/секций `wpn_ak74_n`/`wpn_pm_bas`/`wpn_m79`, отказ неизвестной/пустой/
+  не-оружийной секции и `mag_size = 0`, нулевая работа без флага, выстрел →
+  расход патрона + события + FX, dry fire, перезарядка 120 тиков → магазин
+  8/запас 23, хитскан по тестовому миру Rapier (статика → `LevelImpact`,
+  пустой мир → `Miss`), `--weapon-auto`, камерный фолбэк, кость `muzzle`
+  реальной модели `wpn_ak74_n_hud.ogf`).
+- `cargo test --offline -p gwe-app` — **332 passed, 2 ignored** (unit) +
+  **16 passed** (`console_app_tests`) + **4 passed** (`log_capture_tests`),
+  0 failed; `main.rs::tests::weapon_flags_parse_and_validate`.
+- `cargo test --offline -p gwe-sim --lib` — **86 passed, 0 failed**
+(`standalone.rs` аддитивен, существующие тесты не менялись).
+
+### Ограничения
+
+- Только одиночный выстрел на нажатие: `fire_modes` разобраны, но авто/очередь
+  и `condition_queue_shot_dec` — позже; удержание не стреляет.
+- Нет HUD-анимаций перезарядки/стадий (`anm_open`/`anm_add_cartridge`/
+  `anm_close`) — HUD-модель статична в rest pose.
+- Нет инвентаря/экипировки и `startup_ammo`: запас всегда `3 × магазин`,
+  смена оружия на ходу не поддерживается (перезапуск с другим `--weapon`).
+- NPC/декоративные цели не получают урон: декоративные NPC без физики;
+  капсулы агентов при `--sim` (общий физический мир) только останавливают
+  пулю (`ActorHit`, `target: None`, damage 0).
+- Сетевые интенты `Fire`/`Reload` и Lua API не подключены (локально/SP);
+  состояние оружия не сохраняется в сейвы; клики перезарядки/пустого/
+  осенки звучат только если в банке появятся роли `weapon_empty` /
+  `weapon_reload`.
