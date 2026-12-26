@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::filter::{NodeFilter, PreparedSteep, SteepThreshold};
 use crate::graph::{dist, NavGraph, NodeId, INVALID_NODE};
@@ -263,6 +263,10 @@ pub struct SearchContext {
     states: Vec<NodeState>,
     open: BinaryHeap<OpenEntry>,
     generation: u32,
+    /// Reused scratch of length-limited searches (`max_path_nodes != 0`): the
+    /// search state is `(node, depth)`, so a cheap deep label can never shadow
+    /// a shallower admissible path (plan 58, G4).
+    depth: DepthScratch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -318,6 +322,66 @@ impl Default for SearchContext {
     }
 }
 
+/// One label of a length-limited A*: the state is `(node, depth)`.
+#[derive(Debug, Clone, Copy)]
+struct DepthLabel {
+    node: NodeId,
+    depth: u32,
+    g: f32,
+    h: f32,
+    parent: u32,
+    settled: bool,
+}
+
+const NO_DEPTH_PARENT: u32 = u32::MAX;
+
+/// Open-list entry of a length-limited A* (min-heap by `(f, node, depth)`).
+#[derive(Debug, Clone, Copy)]
+struct DepthOpenEntry {
+    f: f32,
+    g: f32,
+    node: NodeId,
+    depth: u32,
+    label: u32,
+}
+
+impl PartialEq for DepthOpenEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.f == other.f
+            && self.g == other.g
+            && self.node == other.node
+            && self.depth == other.depth
+            && self.label == other.label
+    }
+}
+
+impl Eq for DepthOpenEntry {}
+
+impl PartialOrd for DepthOpenEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DepthOpenEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .total_cmp(&self.f)
+            .then_with(|| other.node.cmp(&self.node))
+            .then_with(|| other.depth.cmp(&self.depth))
+            .then_with(|| other.label.cmp(&self.label))
+    }
+}
+
+/// Reusable buffers of a length-limited search, kept in [`SearchContext`].
+#[derive(Debug, Default)]
+struct DepthScratch {
+    labels: Vec<DepthLabel>,
+    best: HashMap<(NodeId, u32), u32>,
+    open: BinaryHeap<DepthOpenEntry>,
+}
+
 impl SearchContext {
     /// Creates an empty context; it grows to the graph size on the first query.
     pub fn new() -> Self {
@@ -325,6 +389,7 @@ impl SearchContext {
             states: Vec::new(),
             open: BinaryHeap::new(),
             generation: 0,
+            depth: DepthScratch::default(),
         }
     }
 
@@ -340,6 +405,8 @@ impl SearchContext {
     pub fn memory_bytes(&self) -> usize {
         self.states.capacity() * std::mem::size_of::<NodeState>()
             + self.open.capacity() * std::mem::size_of::<OpenEntry>()
+            + self.depth.labels.capacity() * std::mem::size_of::<DepthLabel>()
+            + self.depth.open.capacity() * std::mem::size_of::<DepthOpenEntry>()
     }
 
     fn prepare(&mut self, node_count: usize) {
@@ -475,8 +542,11 @@ impl NavGraph {
     /// A* path between two node ids with explicit context, access mask and
     /// link options ([`PathOptions`]).
     ///
-    /// Nodes in different strong components are rejected in `O(1)` before any
-    /// expansion: no directed path can exist between them.
+    /// When the condensation DAG proves that `to` is unreachable from `from`
+    /// (no directed path exists at all), the query is rejected in `O(1)` before
+    /// any expansion. Distinct strong components can still be reachable in one
+    /// direction, so the check is directed reachability, not component
+    /// equality.
     pub fn search_with_options(
         &self,
         ctx: &mut SearchContext,
@@ -543,6 +613,12 @@ impl NavGraph {
         };
         let max_expansions = limits.max_expansions;
         let max_depth = limits.max_path_nodes;
+        if max_depth != 0 {
+            // The node key alone would let a cheap deep label shadow a
+            // shallower admissible one; search the `(node, depth)` state graph
+            // instead (plan 58, G4).
+            return self.search_depth_limited::<OPTIONS>(ctx, from, to, limits, blocked, opts);
+        }
         let allow_steep = opts.allow_steep;
         let penalty = opts.effective_penalty();
         let steep_prepared = PreparedSteep::new(&opts.steep);
@@ -676,6 +752,188 @@ impl NavGraph {
         PathResult::Unreachable
     }
 
+    /// A* over the `(node, depth)` state graph for a query with
+    /// `PathLimits::max_path_nodes != 0` (plan 58, G4).
+    ///
+    /// Dominance is per `(node, depth)`: a cheaper path that already used more
+    /// edges cannot prune a shallower one that still fits the path length cap.
+    #[allow(clippy::too_many_arguments)]
+    fn search_depth_limited<const OPTIONS: bool>(
+        &self,
+        ctx: &mut SearchContext,
+        from: NodeId,
+        to: NodeId,
+        limits: PathLimits,
+        blocked: Option<&[bool]>,
+        opts: &PathOptions,
+    ) -> PathResult {
+        let max_depth = limits.max_path_nodes;
+        let max_expansions = limits.max_expansions;
+        let weight = if limits.heuristic_weight.is_finite() && limits.heuristic_weight > 0.0 {
+            limits.heuristic_weight
+        } else {
+            1.0
+        };
+        let allow_steep = opts.allow_steep;
+        let penalty = opts.effective_penalty();
+        let steep_prepared = PreparedSteep::new(&opts.steep);
+        let steep_default = opts.steep == SteepThreshold::DEFAULT;
+        let is_blocked = |id: NodeId| -> bool {
+            match blocked {
+                Some(mask) => mask.get(id as usize).copied().unwrap_or(false),
+                None => false,
+            }
+        };
+        let target = self.node_position(to);
+        let start_h = dist(self.node_position(from), target);
+
+        let scratch = &mut ctx.depth;
+        scratch.labels.clear();
+        scratch.best.clear();
+        scratch.open.clear();
+        scratch.labels.push(DepthLabel {
+            node: from,
+            depth: 0,
+            g: 0.0,
+            h: start_h,
+            parent: NO_DEPTH_PARENT,
+            settled: false,
+        });
+        scratch.best.insert((from, 0), 0);
+        scratch.open.push(DepthOpenEntry {
+            f: start_h * weight,
+            g: 0.0,
+            node: from,
+            depth: 0,
+            label: 0,
+        });
+
+        let mut expansions = 0u32;
+        let mut best_node = from;
+        let mut best_dist = start_h;
+        let mut depth_pruned = false;
+
+        loop {
+            let Some(entry) = scratch.open.pop() else {
+                break;
+            };
+            let li = entry.label as usize;
+            let label = scratch.labels[li];
+            if label.settled || entry.g != label.g {
+                continue;
+            }
+            if label.node == to {
+                let path = build_depth_path(self, &scratch.labels, li, expansions);
+                return PathResult::Found(path);
+            }
+            if max_expansions != 0 && expansions >= max_expansions {
+                return PathResult::LimitReached {
+                    expansions,
+                    best_node,
+                    best_dist,
+                };
+            }
+            scratch.labels[li].settled = true;
+            expansions += 1;
+            if label.depth + 1 >= max_depth {
+                // No child of this label fits into the path length budget.
+                depth_pruned = true;
+                continue;
+            }
+            let pos = self.node_position(label.node);
+            let next_depth = label.depth + 1;
+            let steep_mask = if OPTIONS && steep_default {
+                self.node_steep_mask(label.node)
+            } else {
+                0
+            };
+            for (slot, &next) in self.links_slice(label.node).iter().enumerate() {
+                if is_blocked(next) {
+                    continue;
+                }
+                let next_pos = self.node_position(next);
+                let edge = if !OPTIONS {
+                    dist(pos, next_pos)
+                } else {
+                    let dx = next_pos[0] - pos[0];
+                    let dy = next_pos[1] - pos[1];
+                    let dz = next_pos[2] - pos[2];
+                    let steep = if steep_default {
+                        (steep_mask >> slot) & 1 != 0
+                    } else {
+                        steep_prepared.is_steep(dy.abs(), (dx * dx + dz * dz).sqrt())
+                    };
+                    if steep && !allow_steep {
+                        continue;
+                    }
+                    let length = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if steep {
+                        length * penalty
+                    } else {
+                        length
+                    }
+                };
+                let cost = label.g + edge;
+                let key = (next, next_depth);
+                let existing = scratch.best.get(&key).copied();
+                if let Some(existing) = existing {
+                    let el = scratch.labels[existing as usize];
+                    if cost >= el.g {
+                        continue;
+                    }
+                    let h = el.h;
+                    if h < best_dist {
+                        best_dist = h;
+                        best_node = next;
+                    }
+                    let updated = &mut scratch.labels[existing as usize];
+                    updated.g = cost;
+                    updated.parent = li as u32;
+                    updated.settled = false;
+                    scratch.open.push(DepthOpenEntry {
+                        f: cost + h * weight,
+                        g: cost,
+                        node: next,
+                        depth: next_depth,
+                        label: existing,
+                    });
+                } else {
+                    let h = dist(next_pos, target);
+                    if h < best_dist {
+                        best_dist = h;
+                        best_node = next;
+                    }
+                    let idx = scratch.labels.len() as u32;
+                    scratch.labels.push(DepthLabel {
+                        node: next,
+                        depth: next_depth,
+                        g: cost,
+                        h,
+                        parent: li as u32,
+                        settled: false,
+                    });
+                    scratch.best.insert(key, idx);
+                    scratch.open.push(DepthOpenEntry {
+                        f: cost + h * weight,
+                        g: cost,
+                        node: next,
+                        depth: next_depth,
+                        label: idx,
+                    });
+                }
+            }
+        }
+        if depth_pruned {
+            PathResult::LimitReached {
+                expansions,
+                best_node,
+                best_dist,
+            }
+        } else {
+            PathResult::Unreachable
+        }
+    }
+
     /// Nearest nodes + A* for two world points.
     ///
     /// Both points are snapped with [`NavGraph::nearest_node`] using
@@ -791,6 +1049,37 @@ impl NavGraph {
         let goal = self.nearest_node_filtered(to, limits.snap_distance, filter)?;
         self.find_path_with_options(start, goal, limits, opts)
             .path()
+    }
+}
+
+/// Rebuilds the node sequence of a finished length-limited search.
+fn build_depth_path(
+    graph: &NavGraph,
+    labels: &[DepthLabel],
+    target_label: usize,
+    expansions: u32,
+) -> Path {
+    let cost = labels[target_label].g;
+    let mut nodes = Vec::new();
+    let mut idx = target_label;
+    loop {
+        let label = labels[idx];
+        nodes.push(label.node);
+        if label.parent == NO_DEPTH_PARENT {
+            break;
+        }
+        idx = label.parent as usize;
+    }
+    nodes.reverse();
+    let mut length = 0.0f32;
+    for pair in nodes.windows(2) {
+        length += dist(graph.node_position(pair[0]), graph.node_position(pair[1]));
+    }
+    Path {
+        nodes,
+        length,
+        cost,
+        expansions,
     }
 }
 

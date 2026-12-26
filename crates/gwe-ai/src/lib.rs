@@ -334,13 +334,14 @@ pub struct BrainSet {
     reduced_exec_interval: u64,
     /// Per-tick planning budget.
     budget: PlanBudget,
-    /// Round-robin start of the budgeted candidate window.
+    /// Round-robin cursor over the permanent agent slots: the next budgeted
+    /// scan starts at this slot and wraps around the slot ring. Indexing
+    /// permanent slots (not the per-tick changing candidate vector) guarantees
+    /// that every ready agent is served even when other agents keep getting
+    /// dirtied (plan 58, Q1).
     cursor: usize,
-    /// Reused per-tick scratch buffers of [`BrainSet::plan_tick`] (empty between
+    /// Reused per-tick scratch buffer of [`BrainSet::plan_tick`] (empty between
     /// calls; kept on the set so a steady-state tick allocates nothing).
-    scratch_candidates: Vec<(usize, GoalId)>,
-    scratch_no_goal: Vec<usize>,
-    scratch_window: Vec<(usize, GoalId)>,
     scratch_items: Vec<BatchItem>,
 }
 
@@ -356,9 +357,6 @@ impl Default for BrainSet {
             reduced_exec_interval: REDUCED_EXEC_INTERVAL,
             budget: PlanBudget::default(),
             cursor: 0,
-            scratch_candidates: Vec::new(),
-            scratch_no_goal: Vec::new(),
-            scratch_window: Vec::new(),
             scratch_items: Vec::new(),
         }
     }
@@ -378,10 +376,7 @@ impl BrainSet {
             ctxs: Vec::with_capacity(capacity),
             plan_last_tick: vec![0; capacity],
             exec_last_tick: vec![0; capacity],
-            scratch_candidates: Vec::with_capacity(capacity),
-            scratch_no_goal: Vec::new(),
-            scratch_window: Vec::new(),
-            scratch_items: Vec::new(),
+            scratch_items: Vec::with_capacity(capacity.min(32)),
             ..Self::default()
         }
     }
@@ -510,96 +505,143 @@ impl BrainSet {
         self.ctxs.get(index)
     }
 
-    /// Planning phase of a tick: gathers dirty online brains that are due
-    /// (respecting the tier cooldown counters), applies the [`PlanBudget`] and
-    /// expands the selected agents in deterministic parallel `plan_batch`
-    /// chunks. Solved plans are installed on their brains.
+    /// Planning phase of a tick: scans dirty online brains that are due
+    /// (respecting the tier cooldown counters) in a ring over the permanent
+    /// agent slots, starting at [`BrainSet::cursor`], and expands admitted
+    /// agents in deterministic parallel `plan_batch` chunks within the
+    /// [`PlanBudget`]. Solved plans are installed on their brains.
     ///
-    /// Brains without an available goal are marked clean and counted in
+    /// Goal selection only runs for agents admitted inside the budget (plan 58,
+    /// Q2) and the wall-clock deadline covers the whole phase, preparation
+    /// included. Brains without an available goal (or with a goal id missing
+    /// from the domain) are rejected, marked clean and counted in
     /// [`TickReport::no_goal`]; dirty agents left over by the budget stay dirty
     /// and are counted in [`TickReport::deferred`].
+    ///
+    /// A failed plan rejects the goal (`goal = None`, clean) so that the next
+    /// dirty event returns control to the goal selector instead of retrying the
+    /// same impossible goal forever (plan 58, Q3).
     pub fn plan_tick(&mut self, domain: &Domain, limits: &PlanLimits, tick: u64) -> TickReport {
         let _z = gwe_profiler::zone!("ai/tick_batch");
         let started = Instant::now();
         let selector = GoalSelector::default();
 
-        // Scratch buffers reused across ticks (empty between calls); the set keeps
-        // them so a steady-state tick allocates nothing.
-        let mut candidates = std::mem::take(&mut self.scratch_candidates);
-        let mut no_goal = std::mem::take(&mut self.scratch_no_goal);
-        let mut window = std::mem::take(&mut self.scratch_window);
         let mut items = std::mem::take(&mut self.scratch_items);
-        candidates.clear();
-        no_goal.clear();
-        window.clear();
+        items.clear();
 
-        for i in 0..self.brains.len() {
-            let tier = self.tiers[i];
-            if tier == Tier::Offline || !self.brains[i].dirty || !self.plan_due(i, tier, tick) {
-                continue;
-            }
-            let ctx = self.ctxs[i];
-            let goal = match self.brains[i].goal {
-                Some(g) => g,
-                None => match selector.select(domain, &self.brains[i].ws, &ctx) {
-                    Some(candidate) => candidate.goal,
-                    None => {
-                        no_goal.push(i);
-                        continue;
-                    }
-                },
-            };
-            candidates.push((i, goal));
-        }
-        // Agents without any available goal stay idle until an event marks
-        // them dirty again; this avoids re-running goal selection every tick.
-        for &i in &no_goal {
-            self.brains[i].dirty = false;
+        let n = self.brains.len();
+        let mut report = TickReport::default();
+        if n == 0 {
+            self.scratch_items = items;
+            report.elapsed_ns = started.elapsed().as_nanos() as u64;
+            return report;
         }
 
-        // Count budget: take a rotating window so that every dirty agent is
-        // eventually planned even when new dirty agents keep arriving.
-        let total = candidates.len();
-        let max = self.budget.max_plans_per_tick;
-        let use_window = max > 0 && total > max;
-        if use_window {
-            let start = self.cursor % total;
-            for k in 0..max {
-                window.push(candidates[(start + k) % total]);
-            }
-            window.sort_unstable_by_key(|(i, _)| *i);
-            self.cursor = (start + max) % total;
-        }
-        let selected: &[(usize, GoalId)] = if use_window { &window } else { &candidates };
-        let mut deferred = total - selected.len();
-
-        // Time budget: plan in chunks and stop once the budget is spent.
-        let chunk = if self.budget.chunk == 0 { 32 } else { self.budget.chunk };
+        let max_count = self.budget.max_plans_per_tick;
         let time_budget_ns = self.budget.time_budget_us.saturating_mul(1_000);
-        let mut report = TickReport {
-            no_goal: no_goal.len(),
-            ..TickReport::default()
-        };
-        let warm = selected.len().min(chunk.max(1));
-        if items.capacity() < warm {
-            items.reserve(warm - items.len());
+        let chunk = if self.budget.chunk == 0 {
+            32
+        } else {
+            self.budget.chunk
         }
-        let mut index = 0usize;
-        while index < selected.len() {
-            let end = if time_budget_ns == 0 {
-                selected.len()
-            } else {
-                (index + chunk).min(selected.len())
-            };
+        .max(1);
+        // With a wall-clock budget the phase runs in bounded chunks; without
+        // one it plans the admitted window in a single `plan_batch` call (the
+        // previous behaviour).
+        let time_limited = time_budget_ns != 0;
+        let fill_items = if time_limited {
+            chunk
+        } else if max_count == 0 {
+            n
+        } else {
+            max_count
+        };
+        let fill_units = if time_limited { chunk } else { usize::MAX };
+        let start_cursor = self.cursor % n;
+        let mut scanned = 0usize;
+        let mut units = 0usize;
+        let mut chunks_done = 0usize;
+        let mut last_slot: Option<usize> = None;
+
+        loop {
+            if scanned >= n {
+                break;
+            }
+            if max_count != 0 && units >= max_count {
+                break;
+            }
+            if time_budget_ns != 0
+                && chunks_done > 0
+                && started.elapsed().as_nanos() >= u128::from(time_budget_ns)
+            {
+                break;
+            }
             items.clear();
-            for &(i, goal) in &selected[index..end] {
+            // Fill one chunk inside the count budget. Inspected dirty agents
+            // consume a unit whether they yield a goal or not, so an empty or
+            // invalid request gives the following candidate a chance. Under a
+            // time budget one chunk also inspects at most `chunk` dirty units,
+            // which bounds preparation time between deadline checks (Q2).
+            let mut chunk_units = 0usize;
+            while items.len() < fill_items
+                && chunk_units < fill_units
+                && scanned < n
+                && (max_count == 0 || units < max_count)
+            {
+                let slot = (start_cursor + scanned) % n;
+                scanned += 1;
+                let tier = self.tiers[slot];
+                if tier == Tier::Offline
+                    || !self.brains[slot].dirty
+                    || !self.plan_due(slot, tier, tick)
+                {
+                    continue;
+                }
+                units += 1;
+                chunk_units += 1;
+                last_slot = Some(slot);
+                let ctx = self.ctxs[slot];
+                let goal = match self.brains[slot].goal {
+                    Some(g) => {
+                        if domain.goal(g).is_some() {
+                            g
+                        } else {
+                            let brain = &mut self.brains[slot];
+                            brain.goal = None;
+                            brain.plan.clear();
+                            brain.step = 0;
+                            brain.dirty = false;
+                            report.no_goal += 1;
+                            continue;
+                        }
+                    }
+                    None => match selector.select(domain, &self.brains[slot].ws, &ctx) {
+                        Some(candidate) => candidate.goal,
+                        None => {
+                            self.brains[slot].dirty = false;
+                            report.no_goal += 1;
+                            continue;
+                        }
+                    },
+                };
                 items.push(BatchItem {
-                    id: i as u64,
-                    ws: self.brains[i].ws,
-                    ctx: self.ctxs[i],
+                    id: slot as u64,
+                    ws: self.brains[slot].ws,
+                    ctx,
                     goal,
                 });
-                self.plan_last_tick[i] = tick;
+                self.plan_last_tick[slot] = tick;
+            }
+            if items.is_empty() {
+                // The chunk inspected only empty/invalid requests. That is
+                // still one bounded chunk of work for the deadline check.
+                chunks_done += 1;
+                if time_limited
+                    && started.elapsed().as_nanos() >= u128::from(time_budget_ns)
+                {
+                    break;
+                }
+                continue;
             }
             let chunk_started = Instant::now();
             let output = plan_batch(domain, &items, limits);
@@ -619,7 +661,10 @@ impl BrainSet {
                         report.solved += 1;
                     }
                     PlanResult::Failed(_) => {
-                        brain.goal = Some(result.goal);
+                        // Plan 58, Q3: reject the goal and hand control back to
+                        // the selector on the next dirty event instead of
+                        // repeating the same unsatisfiable goal forever.
+                        brain.goal = None;
                         brain.plan.clear();
                         brain.step = 0;
                         brain.dirty = false;
@@ -627,18 +672,33 @@ impl BrainSet {
                     }
                 }
             }
-            index = end;
-            if time_budget_ns > 0 && report.planning_ns >= time_budget_ns {
+            chunks_done += 1;
+            if time_budget_ns != 0
+                && started.elapsed().as_nanos() >= u128::from(time_budget_ns)
+            {
                 break;
             }
         }
-        deferred += selected.len() - index;
+
+        // The ring cursor advances past the last inspected/processed slot, so
+        // the next tick continues the round-robin over permanent slots.
+        if let Some(slot) = last_slot {
+            self.cursor = (slot + 1) % n;
+        }
+
+        // Dirty agents still due were not reached by the budget this tick.
+        let mut deferred = 0usize;
+        if scanned < n {
+            for i in 0..n {
+                let tier = self.tiers[i];
+                if tier != Tier::Offline && self.brains[i].dirty && self.plan_due(i, tier, tick) {
+                    deferred += 1;
+                }
+            }
+        }
         report.deferred = deferred;
         report.elapsed_ns = started.elapsed().as_nanos() as u64;
-        // Return the buffers to the set for the next tick.
-        self.scratch_candidates = candidates;
-        self.scratch_no_goal = no_goal;
-        self.scratch_window = window;
+        // Return the buffer to the set for the next tick.
         self.scratch_items = items;
         report
     }

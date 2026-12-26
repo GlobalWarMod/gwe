@@ -49,7 +49,9 @@ pub(crate) fn weak_components(nodes: &[Node]) -> ComponentIndex {
     }
 
     for (id, node) in nodes.iter().enumerate() {
-        let a = find(&mut parent, id as u32);
+        // `a` must track the current root after every union: merging into a
+        // larger tree can move the root away from `a` (plan 58, G3).
+        let mut a = find(&mut parent, id as u32);
         for &to in &node.links[..node.degree as usize] {
             let b = find(&mut parent, to);
             if a != b {
@@ -60,6 +62,7 @@ pub(crate) fn weak_components(nodes: &[Node]) -> ComponentIndex {
                 };
                 parent[root_b as usize] = root_a;
                 size[root_a as usize] += size[root_b as usize];
+                a = root_a;
             }
         }
     }

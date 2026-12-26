@@ -199,11 +199,16 @@ pub fn heuristic(goal_condition: &Condition, ws: &WorldState) -> f32 {
 
 /// Stateful, resumable A* planner. One instance per agent (or per rayon job).
 ///
-/// The planner reuses its arena, open heap and visited map across searches.
+/// The planner reuses its arena, open heap and visited maps across searches.
 pub struct Planner {
     arena: Vec<Node>,
     open: BinaryHeap<OpenEntry>,
     best_g: HashMap<WorldState, f32, FxBuildHasher>,
+    /// Non-dominated `(depth, g)` frontiers used only when a non-default
+    /// `max_depth` is active (plan 58, Q4): a cheaper deeper label must not
+    /// shadow a shallower admissible one, while deeper-and-more-expensive
+    /// labels are still pruned. The default search keeps `best_g` untouched.
+    best_depth: HashMap<WorldState, Vec<(u16, f32)>, FxBuildHasher>,
     active_goal: Option<GoalId>,
     active_start: WorldState,
     active_ctx: Context,
@@ -228,6 +233,7 @@ impl Planner {
             arena: Vec::new(),
             open: BinaryHeap::new(),
             best_g: HashMap::with_hasher(FxBuildHasher::default()),
+            best_depth: HashMap::with_hasher(FxBuildHasher::default()),
             active_goal: None,
             active_start: WorldState::new(),
             active_ctx: Context::default(),
@@ -264,6 +270,7 @@ impl Planner {
         self.arena.clear();
         self.open.clear();
         self.best_g.clear();
+        self.best_depth.clear();
         self.active_goal = None;
         self.expansions = 0;
         self.generated = 0;
@@ -284,6 +291,7 @@ impl Planner {
         self.arena.clear();
         self.open.clear();
         self.best_g.clear();
+        self.best_depth.clear();
         self.active_goal = Some(goal);
         self.active_start = *start;
         self.active_ctx = *ctx;
@@ -310,7 +318,11 @@ impl Planner {
             g: 0.0,
             depth: 0,
         });
-        self.best_g.insert(*start, 0.0);
+        if limits.max_depth != DEFAULT_MAX_DEPTH {
+            self.best_depth.entry(*start).or_default().push((0, 0.0));
+        } else {
+            self.best_g.insert(*start, 0.0);
+        }
         self.open.push(OpenEntry {
             f: h,
             seq: 0,
@@ -379,7 +391,16 @@ impl Planner {
             let node = self.arena[entry.node as usize];
 
             // Skip stale entries: a strictly cheaper path to this state exists.
-            if let Some(&best) = self.best_g.get(&node.state) {
+            if max_depth != DEFAULT_MAX_DEPTH {
+                let current = self.best_depth.get(&node.state).is_some_and(|front| {
+                    front
+                        .iter()
+                        .any(|&(depth, g)| depth == node.depth && g == node.g)
+                });
+                if !current {
+                    continue;
+                }
+            } else if let Some(&best) = self.best_g.get(&node.state) {
                 if node.g > best + eps {
                     continue;
                 }
@@ -406,10 +427,27 @@ impl Planner {
                 let cost = action.eval_cost(&node.state, &self.active_ctx);
                 let g = node.g + cost;
                 let state = action.effect.apply_copy(&node.state);
-                if let Some(&best) = self.best_g.get(&state) {
-                    if g + eps >= best {
+                let next_depth = node.depth + 1;
+                if max_depth != DEFAULT_MAX_DEPTH {
+                    // Keep a Pareto frontier of `(depth, g)` per state: skip a
+                    // label dominated by a shallower/equal and no-more-expensive
+                    // one, and drop labels the new one dominates.
+                    let frontier = self.best_depth.entry(state).or_default();
+                    if frontier
+                        .iter()
+                        .any(|&(depth, best)| depth <= next_depth && best <= g + eps)
+                    {
                         continue;
                     }
+                    frontier.retain(|&(depth, best)| !(next_depth <= depth && g <= best));
+                    frontier.push((next_depth, g));
+                } else {
+                    if let Some(&best) = self.best_g.get(&state) {
+                        if g + eps >= best {
+                            continue;
+                        }
+                    }
+                    self.best_g.insert(state, g);
                 }
                 let h = heuristic(&goal_condition, &state) * weight;
                 let f = g + h;
@@ -419,9 +457,8 @@ impl Planner {
                     parent: entry.node,
                     action: action.id(),
                     g,
-                    depth: node.depth + 1,
+                    depth: next_depth,
                 });
-                self.best_g.insert(state, g);
                 let seq = self.seq;
                 self.seq = self.seq.wrapping_add(1);
                 self.open.push(OpenEntry { f, seq, node: idx });

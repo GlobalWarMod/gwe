@@ -982,7 +982,8 @@ impl NavGraph {
             let end = grid.cell_start[h + 1] as usize;
             for &id in &grid.entries[start..end] {
                 let d = dist_sq(self.nodes[id as usize].pos, point);
-                if d < b_sq && d <= limit_sq {
+                // Deterministic tie-break: equal distance prefers the lower id.
+                if d <= limit_sq && (d < b_sq || (d == b_sq && id < b_id)) {
                     b_sq = d;
                     b_id = id;
                 }
@@ -1003,7 +1004,11 @@ impl NavGraph {
                 let dx = (point[0] - inner_x0).min(inner_x1 - point[0]);
                 let dz = (point[2] - inner_z0).min(inner_z1 - point[2]);
                 let lb = dx.min(dz).max(0.0);
-                if lb > limit || lb * lb >= best_sq {
+                // Stop only on a strict excess of the lower bound: a node in a
+                // farther ring may tie the best distance with a lower id
+                // (plan 58, G5). The small slack absorbs f32 cell-bound rounding.
+                let slack = 1.0 + 8.0 * f32::EPSILON;
+                if lb > limit * slack || lb * lb > best_sq * slack {
                     break;
                 }
             }
@@ -1083,8 +1088,8 @@ impl NavGraph {
                 let dy = node.pos[1] - point[1];
                 let dz = node.pos[2] - point[2];
                 let d = dx * dx + dy * dy + dz * dz;
-                if d < b_sq
-                    && d <= limit_sq
+                if d <= limit_sq
+                    && (d < b_sq || (d == b_sq && id < b_id))
                     && self.node_matches_prepared(id, node, filter, &prepared, default_mask)
                 {
                     b_sq = d;
@@ -1106,7 +1111,8 @@ impl NavGraph {
                 let dx = (point[0] - inner_x0).min(inner_x1 - point[0]);
                 let dz = (point[2] - inner_z0).min(inner_z1 - point[2]);
                 let lb = dx.min(dz).max(0.0);
-                if lb > limit || lb * lb >= best_sq {
+                let slack = 1.0 + 8.0 * f32::EPSILON;
+                if lb > limit * slack || lb * lb > best_sq * slack {
                     break;
                 }
             }
@@ -1155,15 +1161,17 @@ impl NavGraph {
         if !(fx0.is_finite() && fx1.is_finite() && fz0.is_finite() && fz1.is_finite()) {
             return;
         }
-        if fx1 < 0.0 || fx0 > max_ix || fz1 < 0.0 || fz0 > max_iz {
-            return;
-        }
-        let ix0 = fx0.max(0.0) as i64;
-        let ix1 = fx1.min(max_ix) as i64;
-        let iz0 = fz0.max(0.0) as i64;
-        let iz1 = fz1.min(max_iz) as i64;
+        // `cell_index` clamps coordinates outside the grid into the first/last
+        // cell, so the query box must be clamped the same way: a box starting
+        // past the last cell still contains the nodes bucketed there (plan 58,
+        // G5).
+        let ix0 = fx0.clamp(0.0, max_ix) as i64;
+        let ix1 = fx1.clamp(0.0, max_ix) as i64;
+        let iz0 = fz0.clamp(0.0, max_iz) as i64;
+        let iz1 = fz1.clamp(0.0, max_iz) as i64;
         let min_sq = min_r * min_r;
         let max_sq = max_r * max_r;
+        let bbox_slack = 1.0 + 8.0 * f32::EPSILON;
         let prepared = PreparedSteep::new(&filter.steep);
         let default_mask = filter.steep == SteepThreshold::DEFAULT;
         let unfiltered = filter.is_unfiltered();
@@ -1173,9 +1181,21 @@ impl NavGraph {
         let px = point[0];
         let py = point[1];
         let pz = point[2];
+        let last_ix = gi.cells_x as i64 - 1;
+        let last_iz = gi.cells_z as i64 - 1;
         for iz in iz0..=iz1 {
-            let z0 = oz + iz as f32 * cell;
-            let z1 = z0 + cell;
+            // First/last cells are clamped buckets: they extend past the
+            // nominal grid bounds on the outside.
+            let z0 = if iz == 0 {
+                f32::NEG_INFINITY
+            } else {
+                oz + iz as f32 * cell
+            };
+            let z1 = if iz == last_iz {
+                f32::INFINITY
+            } else {
+                oz + (iz + 1) as f32 * cell
+            };
             let dz_cell = if pz < z0 {
                 z0 - pz
             } else if pz > z1 {
@@ -1184,8 +1204,16 @@ impl NavGraph {
                 0.0
             };
             for ix in ix0..=ix1 {
-                let x0 = ox + ix as f32 * cell;
-                let x1 = x0 + cell;
+                let x0 = if ix == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    ox + ix as f32 * cell
+                };
+                let x1 = if ix == last_ix {
+                    f32::INFINITY
+                } else {
+                    ox + (ix + 1) as f32 * cell
+                };
                 let dx_cell = if px < x0 {
                     x0 - px
                 } else if px > x1 {
@@ -1195,7 +1223,7 @@ impl NavGraph {
                 };
                 // 3D distance is never smaller than the xz distance, so a cell
                 // farther than max_r in xz holds no node of the ring.
-                if dx_cell * dx_cell + dz_cell * dz_cell > max_sq {
+                if dx_cell * dx_cell + dz_cell * dz_cell > max_sq * bbox_slack {
                     continue;
                 }
                 let h = iz as usize * gi.cells_x as usize + ix as usize;

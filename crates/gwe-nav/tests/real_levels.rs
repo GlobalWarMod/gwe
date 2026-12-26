@@ -1,4 +1,4 @@
-//! The two real `level.ai` files of the project: `factory` (223 370 nodes,
+﻿//! The two real `level.ai` files of the project: `factory` (223 370 nodes,
 //! version 10) and `labx8` (6 781 nodes). The tests skip themselves when the
 //! game data is not available on the machine.
 
@@ -327,8 +327,10 @@ fn factory_components_steep_stats_and_fast_fail() {
     assert_eq!(stats.steep_by_dy, 783);
     assert_eq!(stats.steep_by_angle, 1_072);
 
-    // Same strong component => a path always exists (unlimited budget);
-    // different components => O(1) Unreachable via the condensation DAG.
+    // Same strong component => a path always exists (unlimited budget).
+    // Different components are NOT automatically unreachable: reachability is
+    // directed on the condensation DAG (plan 58, G3). Distinct SCCs may still
+    // be connected one way; only `can_reach == Some(false)` proves no path.
     let unlimited = PathLimits::default().max_expansions(0);
     let limits = PathLimits::default();
     let mut next = rng(0xC0FFEE);
@@ -346,10 +348,17 @@ fn factory_components_steep_stats_and_fast_fail() {
                 );
                 same_checked += 1;
             }
-        } else if fail_checked < 20 {
-            assert_eq!(graph.can_reach(a, b), Some(false), "{a} -> {b}");
-            assert_eq!(graph.find_path(a, b, limits), PathResult::Unreachable);
-            fail_checked += 1;
+        } else {
+            match graph.can_reach(a, b) {
+                Some(false) => {
+                    if fail_checked < 20 {
+                        assert_eq!(graph.find_path(a, b, limits), PathResult::Unreachable);
+                        fail_checked += 1;
+                    }
+                }
+                Some(true) => {}
+                None => {}
+            }
         }
         if same_checked >= 4 && fail_checked >= 20 {
             break;
@@ -358,5 +367,23 @@ fn factory_components_steep_stats_and_fast_fail() {
     assert!(
         same_checked >= 4 && fail_checked >= 20,
         "sample too small: same {same_checked}, fail {fail_checked}"
+    );
+
+    // A direct link between distinct SCCs is a directed path and the DAG
+    // reachability bitset must say so.
+    let mut cross_arcs = 0usize;
+    for u in 0..graph.node_count() as u32 {
+        let cu = graph.strong_component(u);
+        for v in graph.iter_links(u) {
+            if graph.strong_component(v) != cu {
+                assert_eq!(graph.can_reach(u, v), Some(true), "cross-SCC arc {u} -> {v}");
+                cross_arcs += 1;
+            }
+        }
+    }
+    assert!(cross_arcs > 0, "factory must have arcs between distinct SCCs");
+    assert!(
+        graph.find_path(8288, 8287, limits).is_found(),
+        "8288 -> 8287 is a cross-SCC path (plan 58, G3)"
     );
 }
