@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use gwe_script::{ScriptCapabilities, ScriptEngine, ScriptHost, ScriptResult, VmConfig, VmId};
 use mlua::Lua;
 
+use crate::fs::ScriptFs;
 use crate::vm::LuaHost;
 
 static NEXT_VM_ID: AtomicU32 = AtomicU32::new(1);
@@ -22,6 +23,37 @@ impl LuaEngine {
     pub fn new() -> Self {
         Self
     }
+
+    /// Spawns a VM that loads scripts through `fs` (X-Ray-compatible namespaces,
+    /// `require` / `dofile` / `loadfile` / `io`). The handle is the concrete
+    /// [`LuaHost`], so the host can drive the script loader commands
+    /// ([`LuaHost::load_script_namespace`], [`LuaHost::load_script_global`],
+    /// [`LuaHost::require_script`], [`LuaHost::script_errors`]).
+    pub fn spawn_host_with_fs(
+        &self,
+        config: VmConfig,
+        fs: Arc<dyn ScriptFs>,
+    ) -> ScriptResult<Arc<LuaHost>> {
+        let capabilities = detect_capabilities();
+        let id = VmId(NEXT_VM_ID.fetch_add(1, Ordering::Relaxed));
+        Ok(Arc::new(LuaHost::spawn(
+            config,
+            id,
+            capabilities,
+            Some(fs),
+        )?))
+    }
+
+    /// Spawns a VM that loads scripts through `fs` and hands it out as the
+    /// engine-level [`ScriptHost`] trait object.
+    pub fn spawn_vm_with_fs(
+        &self,
+        config: VmConfig,
+        fs: Arc<dyn ScriptFs>,
+    ) -> ScriptResult<Arc<dyn ScriptHost>> {
+        let host = self.spawn_host_with_fs(config, fs)?;
+        Ok(host as Arc<dyn ScriptHost>)
+    }
 }
 
 impl ScriptEngine for LuaEngine {
@@ -32,7 +64,7 @@ impl ScriptEngine for LuaEngine {
     fn spawn_vm(&self, config: VmConfig) -> ScriptResult<Arc<dyn ScriptHost>> {
         let capabilities = detect_capabilities();
         let id = VmId(NEXT_VM_ID.fetch_add(1, Ordering::Relaxed));
-        let host = LuaHost::spawn(config, id, capabilities)?;
+        let host = LuaHost::spawn(config, id, capabilities, None)?;
         Ok(Arc::new(host))
     }
 }

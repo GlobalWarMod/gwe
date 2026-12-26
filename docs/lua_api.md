@@ -26,6 +26,8 @@ gwe.classes, gwe.logic/gwe.ai, gwe.alife, gwe.trade, экипировка/апг
 | `gwe.save` | сохранение/загрузка Lua-состояния через хуки и бинарный IO (ядро; вызов хуков движком при save/load ещё подключается) | `save/mod.rs`, `save/io.rs` | «`gwe.save`» |
 | `gwe.ui` | декларативные экраны, колбэки, темы | `ui/{prelude,natives,props,mod}.rs` | «`gwe.ui`» |
 | `gwe.net` | сеть: роль, пиры, статистика, RPC (`rpc`/`rpc_to`/`on_rpc`) и именованные сетевые события | `net.rs` | «`gwe.net` — сеть» |
+| `gwe.level` | имя текущего уровня: `gwe.level.name()` (задаётся хостом) | `api.rs`, `scripts.rs` | «`gwe.level` — имя текущего уровня» |
+| `package`, `require`, `dofile`, `loadfile`, `io` | VFS-загрузчик X-Ray-скриптов: `gamedata/scripts/<name>.script`/`.lua`, `require`, `io` (запись только в `appdata/...`) | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | «Загрузчик скриптов и X-Ray-совместимость», `docs/scripting.md` |
 | нет | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray-callbacks | — | «Чего в Lua API ещё нет» |
 
 ## `gwe.input` — действия и привязки
@@ -883,6 +885,24 @@ return mod
 - Секция доступна, когда движок создан с реестром (`LuaApiConfig::with_cvars`); в `gwe-headless` создаётся собственный реестр по умолчанию.
 - `set` меняет значение в реестре сразу; применение к подсистемам (рендерер, симуляция, звук) выполняет приложение по `revision()` — часть cvar'ов пока только хранится и будет подключена по мере переноса подсистем.
 - Изменения `cheat`-cvar'ов по сети не синхронизируются (локальные настройки клиента/хоста).
+
+## `gwe.level` — имя текущего уровня
+
+| Функция | Возвращает | Примечания |
+|---|---|---|
+| `gwe.level.name()` | строка | имя уровня, заданное хостом (`LuaApiConfig::with_level_name` / `LuaApi::set_level_name`); по умолчанию `""`. В X-Ray-режиме на неё смотрит глобальная `level.name()` шима |
+
+## Загрузчик скриптов и X-Ray-совместимость
+
+Lua-машина `gwe-lua-api` открывается с файловой системой скриптов (`gwe_script_lua::ScriptFs` над `AssetRoot`, `scripts.rs`), поэтому в песочнице `Standard` появляются VFS-версии `package` / `require` / `dofile` / `loadfile` / `io`, а `_G` получает ленивый X-Ray-индекс: первое чтение отсутствующего глобального имени `<name>` загружает `gamedata/scripts/<name>.script` (или `.lua`) в таблицу-пространство имён (`__index = _G`) и вызывает `<name>_initialize`. Раскладка, лимиты, ограничения и smoke — `docs/scripting.md`.
+
+| Что | Где | Примечания |
+|---|---|---|
+| `package`, `require`, `dofile`, `loadfile` | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | `Standard`: только VFS (`scripts/<name>/main.lua`, `scripts/<name>.lua`, `scripts/<name>.script`, `scripts/<group>/<name>/main.lua`; `require("scripts.gw_ui.kit")` тоже работает), `package.loaded` / `package.preload` / `package.path`, понятная ошибка на циклическую загрузку; `Trusted`: stdlib + VFS-искатель в `package.loaders`; `Strict`: загрузчика нет |
+| `io` | `loader_lua.rs` (`IO_PRELUDE`) | `io.open/read/write/lines/close/flush/type`, `file:read("*a"/"*l"/"*L"/"*n"/N)`, `file:write`, `file:lines`, `file:seek`, `file:close`, `io.lines`, `io.input/output`, `io.stdout/stderr/stdin`; чтение из VFS, запись только в `appdata/...` (`<game>/appdata`), лимиты 4 MiB на файл и 16 MiB на VM; `io.popen` и `io.tmpfile` недоступны |
+| `LuaApi::load_script_namespace` / `load_global_script` / `require_script` / `script_errors` / `script_namespace_loaded` | `gwe-lua-api/src/scripts.rs` | загрузка X-Ray namespace, `_g.script` в глобалы, `require`, ошибки ленивых загрузок |
+| `XrayCompat` (`LuaApiConfig::with_xray_compat`) | `gwe-lua-api/src/xray_compat.rs` | шим X-Ray: `log`/`error_log`/`command_line`/`get_console`, `time_global`, `class "name"`, `axr_main` (реестр `RegisterScriptCallback` / `SendScriptCallback` / `UnregisterScriptCallback`), прокси `db.actor`, заглушки `level.*` / `alife()` / `game.*` / `system_ini()` / `getFS()`, автозагрузка `_g.script` |
+| `LuaEngine::spawn_vm_with_fs` / `spawn_host_with_fs`, `ScriptFs`, `MemoryFs` | `gwe-script-lua` | VM с файловой системой скриптов; `LuaHost::load_script_namespace` / `load_script_global` / `require_script` / `script_errors` |
 
 ## `gwe.save` — сохранение и загрузка состояния Lua
 

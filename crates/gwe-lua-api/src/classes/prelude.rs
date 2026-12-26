@@ -297,6 +297,18 @@ local function make_instance(cls, fields)
   return obj
 end
 
+-- Bare instance of a script class (no `__init`, no `on_register`): the X-Ray
+-- class constructor `cls(...)` (luabind `class_rep::__call`) builds the object
+-- with it and calls `__init` itself with the exact arguments. Internal helper
+-- of the X-Ray compatibility shim (`docs/scripting.md`).
+function classes._new(cls)
+  if type(cls) ~= "table" or not _is_class[cls] then
+    return nil
+  end
+  return make_instance(cls, {})
+end
+
+
 -- 3D vector table as exposed by spawn objects: plain `{x, y, z}` fields plus
 -- a `__call` metamethod so the X-Ray method form `obj:position()` returns the
 -- same table (the instance `position` field and the `cse_*.position()` method

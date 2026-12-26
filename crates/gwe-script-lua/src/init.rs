@@ -5,6 +5,7 @@ use gwe_script::{SandboxLevel, ScriptError, ScriptResult, VmConfig};
 use mlua::{Lua, LuaOptions, StdLib, Value, Variadic};
 
 use crate::convert::map_lua_error;
+use crate::loader::ScriptLoader;
 use crate::types::{vector_from_lua, Entity, Vector};
 
 /// Lua-side OOP helper available in every VM (`class(parent)`).
@@ -40,8 +41,10 @@ pub(crate) fn std_lib_for(sandbox: SandboxLevel) -> StdLib {
     }
 }
 
-/// Creates a Lua state configured for `config` (libraries, prelude, built-ins).
-pub(crate) fn create_lua(config: &VmConfig) -> ScriptResult<Lua> {
+/// Creates a Lua state configured for `config` (libraries, prelude, built-ins)
+/// and installs the X-Ray-compatible script loader when the VM was given a
+/// script file system (`loader`).
+pub(crate) fn create_lua(config: &VmConfig, loader: Option<&ScriptLoader>) -> ScriptResult<Lua> {
     let lua = Lua::new_with(std_lib_for(config.sandbox), LuaOptions::default())
         .map_err(|error| ScriptError::native(format!("failed to create Lua VM: {error}")))?;
     if !matches!(config.sandbox, SandboxLevel::Trusted) {
@@ -52,6 +55,11 @@ pub(crate) fn create_lua(config: &VmConfig) -> ScriptResult<Lua> {
         .exec()
         .map_err(|error| map_lua_error("prelude", error))?;
     register_builtin_types(&lua).map_err(|error| map_lua_error("builtins", error))?;
+    if let Some(loader) = loader {
+        loader
+            .install(&lua, config.sandbox)
+            .map_err(|error| map_lua_error("script-loader", error))?;
+    }
     Ok(lua)
 }
 

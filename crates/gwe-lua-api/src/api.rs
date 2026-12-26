@@ -45,20 +45,22 @@
 //! `lua_api/reload` (via [`gwe_profiler::zone`]).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use gwe_assets::{decode_text, AssetRoot};
 use gwe_script::{
-    DrainBudget, DrainStats, NativeFn, ReloadReport, SandboxLevel, ScriptEngine, ScriptHost,
-    ScriptResult, ScriptValue, VmConfig, VmLimits,
+    DrainBudget, DrainStats, NativeFn, ReloadReport, SandboxLevel, ScriptHost, ScriptResult,
+    ScriptValue, VmConfig, VmLimits,
 };
 use gwe_script_lua::LuaEngine;
 use gwe_ui_xray::StringTable;
 
 use crate::classes::transform_class_syntax;
+use crate::scripts::AssetFs;
+use crate::xray_compat::{self, XrayCompat};
 use crate::logic::{self, LogicShared};
 use crate::dialogs::{self, SharedDialogs};
 use crate::command::{parse_command, GweCommand};
@@ -102,6 +104,8 @@ function gwe.entity_pos(id)
     if not info then return nil end
     return Vector.new(info.x, info.y, info.z)
 end
+gwe.level = gwe.level or {}
+function gwe.level.name() return gwe._level_name() end
 "#;
 
 /// Configuration of [`LuaApi::open`].
@@ -167,6 +171,19 @@ pub struct LuaApiConfig {
     /// ([`LuaApiConfig::with_equipment`]): the host-supplied state is used as
     /// is, even when it holds no outfits yet.
     pub equipment: Option<SharedEquipment>,
+    /// Name of the current level (`gwe.level.name()`, X-Ray `level.name()`).
+    /// Default: `""`. The host sets it when it loads a level
+    /// ([`LuaApi::set_level_name`]).
+    pub level_name: String,
+    /// Writable area for scripts (`io.open("appdata/...", "w")`): the directory
+    /// backing virtual `appdata/...` paths. `None` (default) = auto: the
+    /// `appdata` directory of the game root when it exists, otherwise writes
+    /// are disabled with an explicit error. See
+    /// [`LuaApiConfig::with_script_write_dir`] / [`LuaApiConfig::without_script_writes`].
+    pub script_write_dir: Option<PathBuf>,
+    /// X-Ray compatibility layer (plan 49, W0/W1): shim globals, `_g.script`
+    /// load, eager namespaces. Default: off. See [`XrayCompat`].
+    pub xray: XrayCompat,
     /// Shared cvar registry (`gwe.cvars.*`, [`gwe_core::SharedCVars`]).
     /// Default: a fresh registry with the built-in engine cvars
     /// (`gwe_core::register_engine_cvars`). Pass the application's registry
@@ -201,6 +218,9 @@ impl Default for LuaApiConfig {
             trade: None,
             equipment: None,
             dialogs: SharedDialogs::empty(),
+            level_name: String::new(),
+            script_write_dir: None,
+            xray: XrayCompat::default(),
             cvars: default_cvars(),
         }
     }
@@ -322,6 +342,33 @@ impl LuaApiConfig {
         self
     }
 
+    /// Sets the level name returned by `gwe.level.name()` (X-Ray `level.name()`).
+    pub fn with_level_name(mut self, name: impl Into<String>) -> Self {
+        self.level_name = name.into();
+        self
+    }
+
+    /// Sets the directory backing virtual `appdata/...` script writes
+    /// (`io.open("appdata/...", "w")`).
+    pub fn with_script_write_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.script_write_dir = Some(dir.into());
+        self
+    }
+
+    /// Disables script writes: `io.open(path, "w")` fails with an explicit
+    /// message (reads stay available).
+    pub fn without_script_writes(mut self) -> Self {
+        self.script_write_dir = Some(PathBuf::new());
+        self
+    }
+
+    /// Enables the X-Ray compatibility layer (plan 49, W0/W1): shim globals,
+    /// `_g.script` loaded as the global namespace script, eager namespaces.
+    pub fn with_xray_compat(mut self, compat: XrayCompat) -> Self {
+        self.xray = compat;
+        self
+    }
+
     fn vm_config(&self) -> VmConfig {
         VmConfig::new(&self.vm_name)
             .with_sandbox(self.sandbox)
@@ -353,7 +400,7 @@ pub struct TickReport {
 /// a read-only world snapshot.
 pub struct LuaApi {
     assets: AssetRoot,
-    host: Arc<dyn ScriptHost>,
+    pub(crate) host: Arc<dyn ScriptHost>,
     tick: Arc<AtomicU64>,
     world: Arc<RwLock<Arc<WorldView>>>,
     commands: Arc<Mutex<Vec<GweCommand>>>,
@@ -374,6 +421,7 @@ pub struct LuaApi {
     cvars: gwe_core::SharedCVars,
     save: save::LuaSave,
     net: SharedNet,
+    level_name: Arc<RwLock<String>>,
 }
 impl LuaApi {
     /// Opens an asset root, spawns the Lua VM and registers the `gwe` API.
@@ -385,8 +433,17 @@ impl LuaApi {
         let root = root.as_ref();
         let assets = AssetRoot::open(root)?;
         let engine = LuaEngine::new();
-        let host = engine.spawn_vm(config.vm_config())?;
+        // The script file system: `gamedata` is read-only, `appdata/...` is the
+        // writable area (`None` when the config disabled it).
+        let write_root = match &config.script_write_dir {
+            Some(dir) if dir.as_os_str().is_empty() => None,
+            Some(dir) => Some(dir.clone()),
+            None => default_write_root(&assets),
+        };
+        let fs = Arc::new(AssetFs::new(assets.clone(), write_root));
+        let host = engine.spawn_vm_with_fs(config.vm_config(), fs)?;
         let opened_at = Instant::now();
+        let level_name: Arc<RwLock<String>> = Arc::new(RwLock::new(config.level_name.clone()));
         let tick = Arc::new(AtomicU64::new(0));
         let world: Arc<RwLock<Arc<WorldView>>> =
             Arc::new(RwLock::new(Arc::new(WorldView::new())));
@@ -457,6 +514,7 @@ impl LuaApi {
             ui.shared(),
             strings.clone(),
             loc_missing.clone(),
+            level_name.clone(),
         )?;
         host.eval(PRELUDE)?;
         host.eval(UI_PRELUDE)?;
@@ -485,6 +543,21 @@ impl LuaApi {
         net::register_natives(&host, &net)?;
         host.eval(net::NET_PRELUDE)?;
         crate::classes::register_all(&host, root)?;
+        // X-Ray compatibility layer (plan 49, W0/W1): the shim needs the
+        // `gwe.classes` `class` it wraps, so it is installed last.
+        xray_compat::install(&host, &config.xray)?;
+        if let Some(global) = &config.xray.global_script {
+            host.eval(&format!(
+                "return __gwe_script_load_global({})",
+                crate::scripts::lua_literal(global)
+            ))?;
+        }
+        for name in &config.xray.preload {
+            host.eval(&format!(
+                "return __gwe_script_load_namespace({})",
+                crate::scripts::lua_literal(name)
+            ))?;
+        }
         Ok(Self {
             assets,
             host,
@@ -508,7 +581,26 @@ impl LuaApi {
             net,
             strings,
             loc_missing,
+            level_name,
         })
+    }
+
+    /// Sets the level name returned by `gwe.level.name()` (X-Ray `level.name()`).
+    pub fn set_level_name(&self, name: impl Into<String>) {
+        let mut slot = self
+            .level_name
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = name.into();
+    }
+
+    /// Name of the current level (`gwe.level.name()`); empty when the host has
+    /// not set one yet.
+    pub fn level_name(&self) -> String {
+        self.level_name
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Scheme/selector Lua layer shared state (`gwe.logic.*`, `gwe.ai.*`):
@@ -1041,6 +1133,23 @@ impl LuaApi {
     }
 }
 
+/// `appdata` directory of the game root when it exists: the default writable
+/// area of the script loader (`$app_data_root$` of X-Ray).
+fn default_write_root(assets: &AssetRoot) -> Option<PathBuf> {
+    let root = assets.root_path();
+    let game_root = if root
+        .file_name()
+        .map(|name| name.eq_ignore_ascii_case("gamedata"))
+        .unwrap_or(false)
+    {
+        root.parent()?
+    } else {
+        root
+    };
+    let appdata = game_root.join("appdata");
+    appdata.is_dir().then_some(appdata)
+}
+
 /// Wraps a closure as a contract-level [`NativeFn`].
 fn native<F>(function: F) -> NativeFn
 where
@@ -1084,6 +1193,7 @@ fn register_natives(
     ui: &Arc<UiInner>,
     strings: Arc<StringTable>,
     loc_missing: Arc<Mutex<HashSet<String>>>,
+    level_name: Arc<RwLock<String>>,
 ) -> Result<(), LuaApiError> {
     natives::register(host, ui)?;
     // gwe.log(...) -> log::info!
@@ -1097,6 +1207,20 @@ fn register_natives(
                 .join(" ");
             log::info!(target: "gwe_lua", "{message}");
             Ok(ScriptValue::Nil)
+        }),
+    )?;
+
+    // gwe._level_name() -> level name set by the host (gwe.level.name()).
+    let level_reader = level_name.clone();
+    host.register_fn(
+        "gwe._level_name",
+        native(move |_args| {
+            Ok(ScriptValue::Str(
+                level_reader
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            ))
         }),
     )?;
 

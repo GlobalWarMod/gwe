@@ -483,3 +483,13 @@
 `.gitattributes`; демо-модули не тронуты, дубль `mp_demo/mp_demo/main.lua` оставлен кандидатом
 на удаление. Отчёт/карта/скрипты отката — `scripts_migration_report.md`,
 `scripts_migration_map.tsv`, `rollback.ps1` в scratch-папке сессии.
+
+**Статус W0/W1 (2026-12-26):** сделано и проверено — X-Ray namespace + `scripts/<name>/main.lua`,
+`require/package/io/dofile/loadfile` через VFS, песочницы, W0-шим (`_g`/`utils`/`db` smoke на
+реальных GW-скриптах: `printf/strformat/time_global/vector/db.actor:id()/GetString/utils.*/
+RegisterScriptCallback+SendScriptCallback/level.name()`, `script_errors()` пуст). 39 имён
+`axr_main`, guard-паттерны `level.*` (nil для отсутствующих), `sound_object`-заглушка,
+`marshal`/`.scoc` не эмулируются, `USE_MARSHAL=false`. Тесты `gwe-script-lua` 9+15+11,
+`gwe-lua-api` +`scripts_lua` 6, полный workspace 2334/0/7. Документация — `docs/scripting.md`.
+Осталось (W1/W2): `gwe.configs.*`/`ini_file`, `gwe.level` методы, события движка → колбэки,
+`gwe.alife.object`/`gwe.audio`, `get_hud`→`gwe.ui`, свой адаптер сейвов.

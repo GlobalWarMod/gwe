@@ -27,6 +27,13 @@
 //!   (`Trusted` = all, `Standard` = safe libs without `io`/`package`/`dofile`/
 //!   `loadfile`/`os.execute`..., `Strict` = base + `table`/`string`/`math`/
 //!   `bit`).
+//! * X-Ray-compatible script loader ([`ScriptFs`] + [`LuaEngine::spawn_vm_with_fs`]):
+//!   when the VM is given a script file system, `Standard` gets VFS-only
+//!   `package`/`require`/`dofile`/`loadfile`/`io` and a lazy `_G` index that
+//!   loads `gamedata/scripts/<name>.script` on the first read of a missing
+//!   global (with the X-Ray namespace table and `<name>_initialize`),
+//!   `Trusted` keeps the stdlib `io`/`package` and gets the VFS searcher, and
+//!   `Strict` stays hermetic (no loader at all).
 //! * Limits: per-call instruction/time budgets use a Lua debug hook
 //!   (`HookTriggers::every_nth_instruction(1000)`, enforced by
 //!   `ScriptError::BudgetExceeded`). LuaJIT never calls count hooks from
@@ -43,10 +50,16 @@
 
 mod convert;
 mod engine;
+mod fs;
 mod init;
+mod loader;
+mod loader_lua;
 mod types;
 mod vm;
 
 pub use engine::LuaEngine;
+pub use fs::{
+    FsResult, MemoryFs, ScriptFs, MAX_WRITE_FILE_BYTES, MAX_WRITE_TOTAL_BYTES,
+};
 pub use types::{Entity, EntityObject, HostObject, Vector, VectorObject};
 pub use vm::LuaHost;

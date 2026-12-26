@@ -10,18 +10,20 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use gwe_script::{
-    DrainBudget, DrainStats, EventBatch, NativeFn, ReloadReport, ScriptCapabilities, ScriptError,
-    ScriptHost, ScriptResult, ScriptValue, Sym, SymbolTable, VmConfig, VmId, VmLimits,
+    DrainBudget, DrainStats, EventBatch, NativeFn, ReloadReport, SandboxLevel, ScriptCapabilities,
+    ScriptError, ScriptHost, ScriptResult, ScriptValue, Sym, SymbolTable, VmConfig, VmId, VmLimits,
 };
 use mlua::{Function, HookTriggers, Lua, Table, Value, Variadic, VmState};
 
 use crate::convert::{from_lua, map_lua_error, to_lua, to_lua_err, BUDGET_MARKER};
+use crate::fs::ScriptFs;
 use crate::init::create_lua;
+use crate::loader::ScriptLoader;
 
 /// Hook period (in VM instructions) for per-call budgets.
 const HOOK_INTERVAL: u32 = 1000;
@@ -79,6 +81,21 @@ enum Command {
     LastError {
         reply: Reply<Option<String>>,
     },
+    LoadScriptNamespace {
+        name: String,
+        reply: Reply<()>,
+    },
+    LoadScriptGlobal {
+        name: String,
+        reply: Reply<()>,
+    },
+    RequireScript {
+        name: String,
+        reply: Reply<()>,
+    },
+    ScriptErrors {
+        reply: Reply<Vec<String>>,
+    },
     Shutdown {
         reply: Reply<()>,
     },
@@ -100,6 +117,7 @@ impl LuaHost {
         config: VmConfig,
         id: VmId,
         capabilities: ScriptCapabilities,
+        fs: Option<Arc<dyn ScriptFs>>,
     ) -> ScriptResult<Self> {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -113,6 +131,7 @@ impl LuaHost {
                     config,
                     id,
                     thread_capabilities,
+                    fs,
                     command_rx,
                     event_rx,
                     ready_tx,
@@ -158,6 +177,37 @@ impl LuaHost {
     /// the drain).
     pub fn last_error(&self) -> ScriptResult<Option<String>> {
         self.request(|reply| Command::LastError { reply })
+    }
+
+    /// Loads the X-Ray script namespace `<name>` from the attached script file
+    /// system (`gamedata/scripts/<name>.script`, `<name>.lua` or
+    /// `<name>/main.lua`): the chunk runs with a fresh namespace table
+    /// (`__index = _G`) published as the global `<name>`, then
+    /// `<name>_initialize` runs when the script defines it. Cached: a second
+    /// call returns the already loaded namespace.
+    pub fn load_script_namespace(&self, name: &str) -> ScriptResult<()> {
+        let name = name.to_owned();
+        self.request(|reply| Command::LoadScriptNamespace { name, reply })
+    }
+
+    /// Loads the global-namespace script `<name>` (`gamedata/scripts/<name>.script`,
+    /// X-Ray `_g.script`) directly into the Lua globals.
+    pub fn load_script_global(&self, name: &str) -> ScriptResult<()> {
+        let name = name.to_owned();
+        self.request(|reply| Command::LoadScriptGlobal { name, reply })
+    }
+
+    /// Runs Lua `require(name)` through the VFS loader of this VM (the module
+    /// value stays in `package.loaded`; the host only learns that it loaded).
+    pub fn require_script(&self, name: &str) -> ScriptResult<()> {
+        let name = name.to_owned();
+        self.request(|reply| Command::RequireScript { name, reply })
+    }
+
+    /// Errors recorded by the script loader: a lazy `.script` load that failed
+    /// and a failing `<name>_initialize` hook (both never abort the VM).
+    pub fn script_errors(&self) -> ScriptResult<Vec<String>> {
+        self.request(|reply| Command::ScriptErrors { reply })
     }
 
     fn module_name_from_path(path: &Path) -> ScriptResult<String> {
@@ -332,11 +382,12 @@ fn vm_main(
     config: VmConfig,
     id: VmId,
     capabilities: ScriptCapabilities,
+    fs: Option<Arc<dyn ScriptFs>>,
     commands: Receiver<Command>,
     events: Receiver<EventBatch>,
     ready: SyncSender<ScriptResult<()>>,
 ) {
-    let mut runtime = match VmRuntime::new(config, id, capabilities, events) {
+    let mut runtime = match VmRuntime::new(config, id, capabilities, fs, events) {
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -480,6 +531,7 @@ struct VmRuntime {
     active_module: Rc<RefCell<Option<String>>>,
     modules: HashMap<String, ModuleEntry>,
     last_error: Option<String>,
+    loader: Option<ScriptLoader>,
 }
 
 impl VmRuntime {
@@ -487,9 +539,15 @@ impl VmRuntime {
         config: VmConfig,
         id: VmId,
         capabilities: ScriptCapabilities,
+        fs: Option<Arc<dyn ScriptFs>>,
         events: Receiver<EventBatch>,
     ) -> ScriptResult<Self> {
-        let lua = create_lua(&config)?;
+        // `Strict` VMs are hermetic: no script file system, no loader commands.
+        let loader = match config.sandbox {
+            SandboxLevel::Strict => None,
+            _ => fs.map(ScriptLoader::new),
+        };
+        let lua = create_lua(&config, loader.as_ref())?;
         let budget = if config.limits.is_unlimited() {
             None
         } else {
@@ -513,6 +571,7 @@ impl VmRuntime {
             active_module,
             modules: HashMap::new(),
             last_error: None,
+            loader,
         })
     }
 
@@ -565,6 +624,21 @@ impl VmRuntime {
             }
             Command::LastError { reply } => {
                 let _ = reply.send(Ok(self.last_error.clone()));
+            }
+            Command::LoadScriptNamespace { name, reply } => {
+                let result = self.guarded(|rt| rt.op_load_script_namespace(&name));
+                let _ = reply.send(result);
+            }
+            Command::LoadScriptGlobal { name, reply } => {
+                let result = self.guarded(|rt| rt.op_load_script_global(&name));
+                let _ = reply.send(result);
+            }
+            Command::RequireScript { name, reply } => {
+                let result = self.guarded(|rt| rt.op_require_script(&name));
+                let _ = reply.send(result);
+            }
+            Command::ScriptErrors { reply } => {
+                let _ = reply.send(Ok(self.script_errors()));
             }
             Command::Shutdown { .. } => unreachable!("shutdown is handled by the VM loop"),
         }
@@ -726,6 +800,53 @@ impl VmRuntime {
             other => Err(ScriptError::native(format!(
                 "module `{name}`: `{hook}` must be a function, got {}",
                 other.type_name()
+            ))),
+        }
+    }
+
+    fn script_errors(&self) -> Vec<String> {
+        self.loader
+            .as_ref()
+            .map(|loader| loader.errors())
+            .unwrap_or_default()
+    }
+
+    fn loader(&self) -> ScriptResult<ScriptLoader> {
+        self.loader
+            .clone()
+            .ok_or_else(|| ScriptError::native("script loader is not configured for this VM"))
+    }
+
+    fn op_load_script_namespace(&mut self, name: &str) -> ScriptResult<()> {
+        let loader = self.loader()?;
+        loader
+            .load_namespace(&self.lua, name)
+            .map(|_| ())
+            .map_err(script_load_error)
+    }
+
+    fn op_load_script_global(&mut self, name: &str) -> ScriptResult<()> {
+        let loader = self.loader()?;
+        loader.load_global(&self.lua, name).map_err(script_load_error)
+    }
+
+    fn op_require_script(&mut self, name: &str) -> ScriptResult<()> {
+        let _loader = self.loader()?;
+        let require: Value = self
+            .lua
+            .globals()
+            .raw_get("require")
+            .map_err(|error| map_lua_error(name, error))?;
+        match require {
+            Value::Function(function) => {
+                function
+                    .call::<Value>(name.to_owned())
+                    .map_err(|error| map_lua_error(name, error))?;
+                self.collect_sub_ops();
+                Ok(())
+            }
+            _ => Err(ScriptError::native(format!(
+                "require is not available in this VM (sandbox level has no VFS loader); cannot load `{name}`"
             ))),
         }
     }
@@ -1100,6 +1221,27 @@ fn cached_lua_string(
     let created = lua.create_string(text)?;
     cache[index] = Some(created.clone());
     Ok(created)
+}
+
+/// Splits a script loader error text into the message and its Lua traceback.
+fn script_load_error(message: String) -> ScriptError {
+    match message.find("stack traceback:") {
+        Some(index) => {
+            let line_start = message[..index].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            ScriptError::Runtime {
+                message: message[..line_start]
+                    .trim()
+                    .trim_start_matches('>')
+                    .trim()
+                    .to_owned(),
+                traceback: Some(message[line_start..].trim().to_owned()),
+            }
+        }
+        None => ScriptError::Runtime {
+            message: message.trim().to_owned(),
+            traceback: None,
+        },
+    }
 }
 
 fn validate_module_name(name: &str) -> ScriptResult<()> {

@@ -1,0 +1,407 @@
+//! X-Ray-compatible script loader + shim tests (plan 49, W0/W1):
+//! VFS namespaces, `require`, `io`, and the real GlobalWar `_g.script` /
+//! `utils.script` / `db.script` smoke on the read-only reference root.
+
+use std::path::PathBuf;
+
+use gwe_lua_api::{LuaApi, LuaApiConfig, XrayCompat};
+
+/// Read-only reference copy of the GlobalWar scripts (`gamedata/scripts`).
+const REAL_GW_ROOT: &str = r"C:\Games\stalker\GW\GlobalWar";
+
+fn temp_root(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gwe-scripts-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("gamedata").join("scripts")).expect("temp root");
+    std::fs::create_dir_all(dir.join("gamedata").join("configs")).expect("temp configs");
+    dir
+}
+
+fn write_script(root: &PathBuf, relative: &str, source: &str) {
+    let path = root.join("gamedata").join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("script dir");
+    }
+    std::fs::write(path, source).expect("write script");
+}
+
+fn real_gw_root() -> Option<PathBuf> {
+    let root = PathBuf::from(REAL_GW_ROOT);
+    let probe = root.join("gamedata").join("scripts").join("_g.script");
+    probe.is_file().then_some(root)
+}
+
+fn eval_str(api: &LuaApi, source: &str) -> String {
+    api.eval(source)
+        .unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn require_and_module_layouts_on_the_lua_api() {
+    let root = temp_root("require");
+    write_script(&root, "scripts/gw_ui/kit.script", "return { name = 'kit' }");
+    write_script(&root, "scripts/group/nested/main.lua", "return { name = 'nested' }");
+    write_script(&root, "scripts/gwe_mod/main.lua", "return { name = 'module' }");
+    write_script(&root, "scripts/legacy.lua", "return { name = 'legacy' }");
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+
+    assert_eq!(eval_str(&api, "return require('scripts.gw_ui.kit').name"), "kit");
+    assert_eq!(eval_str(&api, "return require('gw_ui.kit').name"), "kit");
+    assert_eq!(eval_str(&api, "return require('group.nested').name"), "nested");
+    assert_eq!(eval_str(&api, "return require('gwe_mod').name"), "module");
+    assert_eq!(eval_str(&api, "return require('legacy').name"), "legacy");
+
+    // `LuaApi::require_script` loads and caches the module as well.
+    api.require_script("gwe_mod").expect("require_script");
+    assert_eq!(
+        eval_str(&api, "return tostring(package.loaded['gwe_mod'] ~= nil)"),
+        "true"
+    );
+    let error = api.require_script("absent_module").unwrap_err();
+    assert!(error.to_string().contains("not found"), "{error}");
+
+    // The canonical GWE module layout still loads with `load_module_vfs`.
+    api.load_module_vfs("gwe_mod_vfs", "scripts/gwe_mod/main.lua")
+        .expect("load_module_vfs");
+    assert_eq!(eval_str(&api, "return gwe_mod_vfs.name"), "module");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lazy_namespace_loads_legacy_scripts_and_reports_errors() {
+    let root = temp_root("lazy");
+    write_script(&root, "scripts/utils.script", "function debug(msg) return 'dbg:' .. tostring(msg) end\nvalue = 5");
+    write_script(&root, "scripts/broken.script", "error('namespace boom')");
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+
+    assert_eq!(eval_str(&api, "return tostring(utils.value)"), "5");
+    assert_eq!(eval_str(&api, "return utils.debug('x')"), "dbg:x");
+    assert!(api.script_namespace_loaded("utils").unwrap());
+    assert!(!api.script_namespace_loaded("db").unwrap());
+
+    // A failing script is swallowed by the lazy path and recorded.
+    assert_eq!(eval_str(&api, "return tostring(broken == nil)"), "true");
+    let errors = api.script_errors().expect("script errors");
+    assert!(
+        errors.iter().any(|e| e.contains("namespace boom")),
+        "errors: {errors:?}"
+    );
+
+    // An explicit load reports the error with its traceback.
+    write_script(&root, "scripts/bad.script", "local x = nil\nreturn x.field");
+    let error = api.load_script_namespace("bad").unwrap_err();
+    assert!(error.to_string().contains("bad.script"), "{error}");
+    assert!(api.load_script_namespace("utils").is_ok(), "cached namespace loads again as a no-op");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn io_writes_only_into_the_appdata_area() {
+    let root = temp_root("io");
+    write_script(&root, "scripts/data.txt", "one\ntwo\n");
+    let appdata = root.join("appdata");
+    std::fs::create_dir_all(&appdata).expect("appdata");
+    let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
+
+    assert_eq!(
+        eval_str(&api, "local f = assert(io.open('scripts/data.txt')) return f:read('*a')"),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        eval_str(
+            &api,
+            "local f = assert(io.open('appdata/out.txt', 'w')) f:write('hello') f:close() \
+             local r = assert(io.open('appdata/out.txt')) local t = r:read('*a') r:close() return t"
+        ),
+        "hello"
+    );
+    assert_eq!(
+        std::fs::read_to_string(appdata.join("out.txt")).expect("written file"),
+        "hello"
+    );
+    // Writing outside `appdata` is refused and nothing is created in `gamedata`.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local f, err = io.open('scripts/data.txt', 'w') return tostring(f == nil and err ~= nil)"
+        ),
+        "true"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("gamedata").join("scripts").join("data.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+
+    // Writes disabled: an explicit error, reads still work.
+    let api = LuaApi::open(&root, LuaApiConfig::new().without_script_writes()).expect("open");
+    assert_eq!(
+        eval_str(
+            &api,
+            "local f, err = io.open('appdata/out.txt', 'w') return tostring(f == nil) .. ':' .. tostring(err)"
+        ),
+        "true:appdata/out.txt: writes are not allowed here (only the appdata area is writable)"
+    );
+    assert_eq!(
+        eval_str(&api, "local f = assert(io.open('scripts/data.txt')) return f:read('*l')"),
+        "one"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn level_name_comes_from_the_host() {
+    let root = temp_root("level");
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_level_name("l01_escape"),
+    )
+    .expect("open LuaApi");
+    assert_eq!(eval_str(&api, "return gwe.level.name()"), "l01_escape");
+    api.set_level_name("l02_garbage");
+    assert_eq!(eval_str(&api, "return gwe.level.name()"), "l02_garbage");
+    assert_eq!(api.level_name(), "l02_garbage");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xray_shim_smoke_on_fixtures() {
+    let root = temp_root("shim");
+    write_script(
+        &root,
+        "scripts/_g.script",
+        "VERSION = 'fixture'\n\
+         function printf(fmt, ...) log(fmt) end\n\
+         function GetString(id) return game.translate_string(id) end\n\
+         function RegisterScriptCallback(name, fn) axr_main.callback_set(name, fn) end\n\
+         function UnregisterScriptCallback(name, fn) axr_main.callback_unset(name, fn) end\n\
+         function SendScriptCallback(name, ...) axr_main.make_callback(name, ...) end",
+    );
+    write_script(
+        &root,
+        "scripts/utils.script",
+        "function warn(msg) printf('WARN ' .. tostring(msg)) end\n\
+         function debug(msg) printf('DEBUG ' .. tostring(msg)) end\n\
+         function error(msg) printf('ERROR ' .. tostring(msg)) end",
+    );
+    write_script(
+        &root,
+        "scripts/db.script",
+        "storage = {}\nactor = nil\n\
+         function add_actor(obj) actor = obj end\n\
+         function del_actor() actor = nil end",
+    );
+    write_script(
+        &root,
+        "scripts/legacy_class.script",
+        "class \"legacy_class\"\nfunction legacy_class:__init(v) self.v = v end\n\
+         function legacy_class:get() return self.v end\n\
+         function legacy_class:make(v) return legacy_class(v) end",
+    );
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new()
+            .with_level_name("test_level")
+            .with_xray_compat(XrayCompat::enabled().with_preload(["utils", "db"]).with_actor_id(7)),
+    )
+    .expect("open LuaApi with xray compat");
+
+    // Engine globals the real `_g.script` needs.
+    assert_eq!(eval_str(&api, "return type(log)"), "function");
+    assert_eq!(eval_str(&api, "return type(time_global)"), "function");
+    assert_eq!(eval_str(&api, "return type(get_console().execute)"), "function");
+    assert_eq!(eval_str(&api, "return type(ini_file)"), "table");
+    assert_eq!(eval_str(&api, "return VERSION"), "fixture");
+    // `printf` reaches `gwe.log` through the shim `log` (no error, returns nil).
+    assert_eq!(
+        eval_str(&api, "local r = printf('hello %s', 'world') return tostring(r)"),
+        "nil"
+    );
+    // `time_global()` is milliseconds from `gwe.time()`.
+    assert_eq!(
+        eval_str(&api, "local t = time_global() return tostring(type(t) == 'number' and t >= 0)"),
+        "true"
+    );
+    // `vector` from the adapter prelude still works.
+    assert_eq!(eval_str(&api, "local v = vector(1, 2, 3) return tostring(v.x)"), "1");
+    // `GetString` goes through `game.translate_string` → `gwe.loc`.
+    assert_eq!(eval_str(&api, "return GetString('st_unknown_id')"), "st_unknown_id");
+    // `utils.*` from the fixture namespace.
+    assert_eq!(
+        eval_str(&api, "local r = utils.warn('w') return tostring(r)"),
+        "nil"
+    );
+    // `db.actor` is the shim proxy with the configured id.
+    assert_eq!(eval_str(&api, "return tostring(db.actor:id())"), "7");
+    // `level.name()` returns the configured level name.
+    assert_eq!(eval_str(&api, "return level.name()"), "test_level");
+    // Guard patterns of GW (`if level.get_target_obj then`, `if level.evolution_end then`)
+    // must stay false: unimplemented `level.*` methods are `nil`, not stubs.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local guarded = 0\n\
+             if level.get_target_obj then guarded = guarded + 1 end\n\
+             if level.evolution_end then guarded = guarded + 1 end\n\
+             if level.object_by_id then guarded = guarded + 1 end\n\
+             return tostring(guarded)"
+        ),
+        "0"
+    );
+    assert_eq!(eval_str(&api, "return tostring(level.name ~= nil)"), "true");
+    // `alife()` exists and answers nil to the calls W0 knows about.
+    assert_eq!(
+        eval_str(&api, "return tostring(alife():object(1) == nil and alife():actor() == nil)"),
+        "true"
+    );
+    // `sound_object` is a callable stub class with the X-Ray flags.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local snd = sound_object('interface\\\\x.ogg')\n\
+             local text = tostring(snd:length()) .. ':' .. tostring(snd:playing()) .. ':' .. tostring(snd:play()) \
+               .. ':' .. tostring(sound_object.s3d + sound_object.looped)\n\
+             snd:stop()\n\
+             return text"
+        ),
+        "0:false:false:3"
+    );
+    // `lfs` is a minimal stub (GW uses it only in the debug menu).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local lfs = require('lfs') local n = 0 for f in lfs.dir('.') do n = n + 1 end \
+             return tostring(lfs.attributes('x') == nil) .. ':' .. tostring(n)"
+        ),
+        "true:0"
+    );
+    // `time_global()` is monotonic milliseconds (process clock, not game time).
+    assert_eq!(
+        eval_str(&api, "local a = time_global() local b = time_global() return tostring(b >= a and a >= 0)"),
+        "true"
+    );
+    assert_eq!(eval_str(&api, "return tostring(game.time())"), "0");
+    // `db.add_actor(obj)` replaces the proxy with the real actor object.
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.add_actor({ id = function() return 99 end })\n\
+             local id = db.actor:id()\n\
+             db.del_actor()\n\
+             return tostring(id) .. '/' .. tostring(db.actor == nil)"
+        ),
+        "99/true"
+    );
+    // Callbacks: register + dispatch reaches the subscriber.
+    assert_eq!(
+        eval_str(
+            &api,
+            "received = nil\n\
+             RegisterScriptCallback('actor_on_first_update', function(v) received = v end)\n\
+             SendScriptCallback('actor_on_first_update', 42)\n\
+             return tostring(received)"
+        ),
+        "42"
+    );
+    // Unregister stops delivery.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local hits = 0\n\
+             local function handler() hits = hits + 1 end\n\
+             RegisterScriptCallback('save_state', handler)\n\
+             SendScriptCallback('save_state')\n\
+             UnregisterScriptCallback('save_state', handler)\n\
+             SendScriptCallback('save_state')\n\
+             return tostring(hits)"
+        ),
+        "1"
+    );
+    // `class "name"` creates a callable class table (X-Ray luabind semantics).
+    assert_eq!(
+        eval_str(&api, "local o = legacy_class.legacy_class(9) return tostring(o:get())"),
+        "9"
+    );
+    assert_eq!(
+        eval_str(&api, "return tostring(legacy_class.legacy_class:make(3):get())"),
+        "3"
+    );
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "unexpected loader errors: {errors:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_gw_scripts_load_in_the_headless_vm() {
+    let Some(root) = real_gw_root() else {
+        eprintln!("skip: reference GlobalWar root not found at {REAL_GW_ROOT}");
+        return;
+    };
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new()
+            .with_level_name("l01_escape")
+            .with_xray_compat(
+                XrayCompat::enabled()
+                    .with_preload(["utils", "db"])
+                    .with_actor_id(0),
+            ),
+    )
+    .expect("open LuaApi on the real GW root");
+
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "loader errors while opening: {errors:?}");
+
+    // The real files (not the shim stubs) are what got loaded:
+    // `_g.script` globals, `utils.script` and `db.script` functions.
+    assert!(api.script_namespace_loaded("utils").unwrap());
+    assert!(api.script_namespace_loaded("db").unwrap());
+    assert_eq!(eval_str(&api, "return type(GAME_VERSION)"), "string");
+    assert_eq!(
+        eval_str(&api, "return tostring(string.find(GAME_VERSION, 'GLOBAL WAR') ~= nil)"),
+        "true"
+    );
+    assert_eq!(eval_str(&api, "return type(utils.protect_addon_fn)"), "function");
+    assert_eq!(eval_str(&api, "return type(db.add_obj)"), "function");
+    assert_eq!(eval_str(&api, "return type(_G.db.storage)"), "table");
+
+    // Smoke from plan 49 §5.1: printf / strformat / time_global / vector /
+    // db.actor:id() / callbacks / level.name().
+    assert_eq!(eval_str(&api, "return type(printf)"), "function");
+    assert_eq!(eval_str(&api, "return strformat('%s=%d', 'a', 3)"), "a=3");
+    assert_eq!(
+        eval_str(&api, "return tostring(type(time_global()) == 'number')"),
+        "true"
+    );
+    assert_eq!(
+        eval_str(&api, "local v = vector(1, 2, 3) return tostring(v.x + v.y + v.z)"),
+        "6"
+    );
+    assert_eq!(eval_str(&api, "return tostring(db.actor:id())"), "0");
+    assert_eq!(eval_str(&api, "return tostring(type(db.storage))"), "table");
+    assert_eq!(eval_str(&api, "return level.name()"), "l01_escape");
+    assert_eq!(
+        eval_str(&api, "return type(utils.debug) .. '/' .. type(utils.warn) .. '/' .. type(utils.error)"),
+        "function/function/function"
+    );
+    // Real `_g.script` callbacks go through `axr_main` (the shim registry).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local got = nil\n\
+             RegisterScriptCallback('actor_on_first_update', function(v) got = v end)\n\
+             SendScriptCallback('actor_on_first_update', 'smoke')\n\
+             return tostring(got)"
+        ),
+        "smoke"
+    );
+    // `GetString` reaches the X-Ray string table through `gwe.loc`.
+    assert_eq!(
+        eval_str(&api, "return tostring(type(GetString('st_unknown_id')))"),
+        "string"
+    );
+    let errors = api.script_errors().expect("script errors");
+    assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
+}

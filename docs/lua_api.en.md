@@ -25,6 +25,8 @@ Cross-check against the sources: which tables and globals are actually registere
 | `gwe.save` | Lua state save/load via hooks and binary IO (core; engine-side hook invocation on save/load is still being wired up) | `save/mod.rs`, `save/io.rs` | "`gwe.save`" |
 | `gwe.ui` | declarative screens, callbacks, themes | `ui/{prelude,natives,props,mod}.rs` | "`gwe.ui`" |
 | `gwe.net` | network: role, peers, stats, RPC (`rpc`/`rpc_to`/`on_rpc`) and named network events | `net.rs` | "`gwe.net` — network" |
+| `gwe.level` | current level name: `gwe.level.name()` (set by the host) | `api.rs`, `scripts.rs` | "`gwe.level` — current level name" |
+| `package`, `require`, `dofile`, `loadfile`, `io` | VFS loader of X-Ray scripts: `gamedata/scripts/<name>.script`/`.lua`, `require`, `io` (writes go to `appdata/...` only) | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | "Script loader and X-Ray compatibility", `docs/scripting.md` |
 | none | `gwe.weather`, `gwe.configs`, `gwe.world`, `gwe.hud`, X-Ray callbacks | — | "What the Lua API does not have yet" |
 
 ## `gwe.input` — actions and bindings
@@ -882,6 +884,24 @@ Values coming from the command line (`--cvar name=value` and the mapping of the 
 - The section is available when the engine is created with a registry (`LuaApiConfig::with_cvars`); `gwe-headless` creates its own default registry.
 - `set` updates the registry immediately; applying it to subsystems (renderer, simulation, sound) is done by the application via `revision()` — some cvars are stored only and will be wired as subsystems are ported.
 - Changes to `cheat` cvars are not replicated over the network (local client/host settings).
+
+## `gwe.level` — current level name
+
+| Function | Returns | Notes |
+|---|---|---|
+| `gwe.level.name()` | string | the level name set by the host (`LuaApiConfig::with_level_name` / `LuaApi::set_level_name`); empty by default. In X-Ray mode the shim global `level.name()` reads it |
+
+## Script loader and X-Ray compatibility
+
+The `gwe-lua-api` Lua VM opens with a script file system (`gwe_script_lua::ScriptFs` over the `AssetRoot`, `scripts.rs`), so the `Standard` sandbox gets VFS versions of `package` / `require` / `dofile` / `loadfile` / `io`, and `_G` gets the lazy X-Ray index: the first read of a missing global `<name>` loads `gamedata/scripts/<name>.script` (or `.lua`) into a namespace table (`__index = _G`) and runs `<name>_initialize`. Layout, limits, limitations and the smoke test — `docs/scripting.md` (Russian).
+
+| What | Where | Notes |
+|---|---|---|
+| `package`, `require`, `dofile`, `loadfile` | `gwe-script-lua/src/{loader,loader_lua,fs}.rs` | `Standard`: VFS only (`scripts/<name>/main.lua`, `scripts/<name>.lua`, `scripts/<name>.script`, `scripts/<group>/<name>/main.lua`; `require("scripts.gw_ui.kit")` works too), `package.loaded` / `package.preload` / `package.path`, a clear error on a circular require; `Trusted`: stdlib plus a VFS searcher in `package.loaders`; `Strict`: no loader |
+| `io` | `loader_lua.rs` (`IO_PRELUDE`) | `io.open/read/write/lines/close/flush/type`, `file:read("*a"/"*l"/"*L"/"*n"/N)`, `file:write`, `file:lines`, `file:seek`, `file:close`, `io.lines`, `io.input/output`, `io.stdout/stderr/stdin`; reads come from the VFS, writes go to `appdata/...` only (`<game>/appdata`), limits are 4 MiB per file and 16 MiB per VM; `io.popen` and `io.tmpfile` are unavailable |
+| `LuaApi::load_script_namespace` / `load_global_script` / `require_script` / `script_errors` / `script_namespace_loaded` | `gwe-lua-api/src/scripts.rs` | X-Ray namespace loading, `_g.script` into the globals, `require`, lazy load errors |
+| `XrayCompat` (`LuaApiConfig::with_xray_compat`) | `gwe-lua-api/src/xray_compat.rs` | X-Ray shim: `log`/`error_log`/`command_line`/`get_console`, `time_global`, `class "name"`, `axr_main` (`RegisterScriptCallback` / `SendScriptCallback` / `UnregisterScriptCallback` registry), `db.actor` proxy, `level.*` / `alife()` / `game.*` / `system_ini()` / `getFS()` stubs, `_g.script` auto-load |
+| `LuaEngine::spawn_vm_with_fs` / `spawn_host_with_fs`, `ScriptFs`, `MemoryFs` | `gwe-script-lua` | a VM with a script file system; `LuaHost::load_script_namespace` / `load_script_global` / `require_script` / `script_errors` |
 
 ## `gwe.save` — Lua state save/load hooks
 

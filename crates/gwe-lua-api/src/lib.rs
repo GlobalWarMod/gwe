@@ -107,8 +107,10 @@ mod gameplay;
 mod input;
 mod logic;
 mod save;
+mod scripts;
 mod trade;
 mod net;
+mod xray_compat;
 pub use net::{
     NetIncomingRpc, NetNamedEvent, NetOutgoingRpc, NetPeerInfo, NetRpcValue, NetStats, SharedNet,
     MAX_INCOMING_EVENTS, MAX_INCOMING_RPC, MAX_OUTGOING_RPC, MAX_RPC_ARGS, MAX_RPC_NAME_BYTES,
@@ -148,7 +150,9 @@ pub use gameplay::{
 pub use ui::{
     LuaUi, LuaUiError, UiActionEvent, UiActionResult, UiScreenInfo, UiScreenRef, UiStats,
 };
+pub use scripts::AssetFs;
 pub use world::{EntityInfo, WorldView};
+pub use xray_compat::XrayCompat;
 
 /// Re-exported contract items used by the API surface (events, commands,
 /// drain budget, script errors).
