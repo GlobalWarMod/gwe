@@ -31,7 +31,7 @@ use gwe_rhi::{
 
 use crate::renderer::upload_world_texture;
 use crate::skinned::{
-    SkinnedInstance, SkinnedMesh, SKIN_MATRIX_BYTES, SKIN_MAX_BONES, SKIN_VERTEX_STRIDE,
+    check_skin_palette, SkinnedInstance, SkinnedMesh, SKIN_MATRIX_BYTES, SKIN_VERTEX_STRIDE,
 };
 use crate::weather_visual::ENV_UNIFORM_BYTES;
 use crate::world::WorldTexture;
@@ -399,11 +399,10 @@ impl HudSkinnedGpu {
                 name
             )));
         };
-        if instance.skin.len() > SKIN_MAX_BONES {
-            return Err(RhiError::Backend(format!(
-                "hud {name} instance has {} palette matrices, the limit is {SKIN_MAX_BONES}",
-                instance.skin.len()
-            )));
+        // R6: the layer palette is the mesh's `bone_count`; an empty palette
+        // or one past `SKIN_MAX_BONES` is a plain error before any GPU write.
+        if let Err(e) = check_skin_palette(instance.skin, slot.bones) {
+            return Err(RhiError::Backend(e.message(&format!("hud {name} instance"))));
         }
         let model = instance.model.to_cols_array();
         if model.iter().any(|c| !c.is_finite()) {

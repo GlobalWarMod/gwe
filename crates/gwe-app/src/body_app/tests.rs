@@ -381,3 +381,57 @@ fn body_input_from_player_uses_the_render_interpolated_feet() {
     let expected = gwe_net_session::player::forward_xz(input.yaw);
     assert!((forward - expected).length() < 1.0e-5);
 }
+
+/// R1 on the body path: the real suit `stalker_neutral_1.ogf` stores several
+/// LOD levels in each of its two index buffers. The body model decodes only
+/// the first slide window (the full-detail level) and the `LowerBody` mask
+/// votes on that window only: 36 124 triangles in the file become 5 302
+/// decoded triangles, of which the mask keeps 1 580 (10 861 with every LOD
+/// level mixed in).
+#[test]
+fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
+    let Some(root) = real_root() else {
+        eprintln!(
+            "skip: read-only GlobalWar root not present (tried {})",
+            ROOTS.join(", ")
+        );
+        return;
+    };
+    const SUIT: &str = "actors/stalker_neutral/stalker_neutral_1.ogf";
+    let full = match BodyModel::load(root, SUIT, &mask::BodyMask::all()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("skip body suit {SUIT}: {e}");
+            return;
+        }
+    };
+    assert_eq!(
+        full.mesh.triangle_count(),
+        5_302,
+        "only the first LOD window of both sections is decoded"
+    );
+    assert_eq!(full.mask_stats.source_triangles, 5_302);
+    assert_eq!(full.mask_stats.kept_triangles, 5_302);
+    assert_eq!(full.mask_stats.bones, 47);
+
+    let lower = match BodyModel::load(root, SUIT, &mask::BodyMask::lower_body()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("skip body suit lower mask {SUIT}: {e}");
+            return;
+        }
+    };
+    let stats = &lower.mask_stats;
+    assert_eq!(stats.source_triangles, 5_302, "mask input is the LOD window");
+    assert_eq!(
+        stats.kept_triangles, 1_580,
+        "lower-body votes on the LOD window only (10 861 with all LODs)"
+    );
+    assert_eq!(stats.removed_triangles, 5_302 - 1_580);
+    assert!(
+        stats.missing_bones.is_empty(),
+        "missing mask bones: {:?}",
+        stats.missing_bones
+    );
+    lower.mesh.validate().expect("filtered suit mesh is valid");
+}

@@ -18,6 +18,25 @@ pub const SKIN_MAX_BONES: usize = 256;
 pub const SKIN_VERTEX_STRIDE: u32 = 64;
 /// Size in bytes of one skin matrix in the palette storage buffer.
 pub const SKIN_MATRIX_BYTES: usize = 64;
+/// Conservative limit of one GPU buffer of the skinned payloads: the wgpu
+/// default `max_buffer_size` (256 MiB). The renderer asks the adapter for its
+/// real `max_buffer_size`, but a payload that does not fit this conservative
+/// limit is rejected before any GPU buffer is created instead of failing deep
+/// inside the RHI.
+pub const SKIN_MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+/// Conservative limit of one storage-buffer binding: the wgpu default
+/// `max_storage_buffer_binding_size` (128 MiB), which the renderer keeps when
+/// it requests the device. The batched skinning palettes and instances are
+/// bound as one read-only storage buffer each, so their capacity must stay
+/// within this limit (44 620 full 47-bone poses).
+pub const SKIN_MAX_STORAGE_BINDING_BYTES: u64 = 128 * 1024 * 1024;
+/// Size in bytes of one batched instance record (`model: mat4` + `tint:
+/// vec4`, matching the WGSL `BatchInstance` layout).
+pub const SKIN_INSTANCE_BYTES: u64 = 80;
+/// Alignment in bytes of the skinned GPU buffers: the palette and instance
+/// records are multiples of 16 and a storage-buffer binding size must be a
+/// multiple of 4.
+pub const SKIN_BUFFER_ALIGN: u64 = 16;
 
 /// One vertex of a skinned mesh, in bind-pose model space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +117,226 @@ impl SkinnedMaterial {
     }
 }
 
+/// Checked GPU buffer sizes of one skinned mesh (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinnedBufferPlan {
+    /// Vertex count (fits `u32`).
+    pub vertices: u32,
+    /// Index count (fits `u32`, a multiple of 3).
+    pub indices: u32,
+    /// Palette size in bones.
+    pub bones: u32,
+    /// Packed vertex buffer size in bytes.
+    pub vertex_bytes: u64,
+    /// Index buffer size in bytes (`u32` indices).
+    pub index_bytes: u64,
+    /// Palette storage buffer size in bytes.
+    pub palette_bytes: u64,
+}
+
+/// Validates the mesh counts and computes its GPU buffer sizes with checked
+/// arithmetic (R5): vertices / indices must fit `u32`, the buffers must fit
+/// [`SKIN_MAX_BUFFER_BYTES`], the palette must be aligned to
+/// [`SKIN_BUFFER_ALIGN`] and fit [`SKIN_MAX_STORAGE_BINDING_BYTES`]. Pure
+/// arithmetic — callers can check the limits without allocating the mesh.
+pub fn skin_buffer_plan(
+    vertices: usize,
+    indices: usize,
+    bones: u32,
+) -> Result<SkinnedBufferPlan, String> {
+    if vertices == 0 {
+        return Err("skinned mesh has no vertices".to_string());
+    }
+    if vertices > u32::MAX as usize {
+        return Err(format!(
+            "skinned mesh has {vertices} vertices, an index buffer addresses at most {} (u32)",
+            u32::MAX
+        ));
+    }
+    if indices < 3 || indices % 3 != 0 {
+        return Err(format!(
+            "skinned mesh index count {indices} is not a positive multiple of 3"
+        ));
+    }
+    if indices > u32::MAX as usize {
+        return Err(format!(
+            "skinned mesh has {indices} indices, the limit is {} (u32)",
+            u32::MAX
+        ));
+    }
+    if bones == 0 {
+        return Err("skinned mesh bone_count is 0".to_string());
+    }
+    if bones as usize > SKIN_MAX_BONES {
+        return Err(format!(
+            "skinned mesh has {bones} bones, the limit is {SKIN_MAX_BONES}"
+        ));
+    }
+    let vertex_bytes = (vertices as u64)
+        .checked_mul(SKIN_VERTEX_STRIDE as u64)
+        .ok_or_else(|| {
+            format!("skinned vertex buffer size overflows: {vertices} x {SKIN_VERTEX_STRIDE} bytes")
+        })?;
+    let index_bytes = (indices as u64)
+        .checked_mul(4)
+        .ok_or_else(|| format!("skinned index buffer size overflows: {indices} x 4 bytes"))?;
+    let palette_bytes = (bones as u64)
+        .checked_mul(SKIN_MATRIX_BYTES as u64)
+        .ok_or_else(|| {
+            format!(
+                "skinned palette size overflows: {bones} x {SKIN_MATRIX_BYTES} bytes"
+            )
+        })?;
+    if vertex_bytes > SKIN_MAX_BUFFER_BYTES {
+        return Err(format!(
+            "skinned vertex buffer is {vertex_bytes} bytes ({vertices} vertices x {SKIN_VERTEX_STRIDE}), the buffer limit is {SKIN_MAX_BUFFER_BYTES} bytes ({} vertices max)",
+            SKIN_MAX_BUFFER_BYTES / SKIN_VERTEX_STRIDE as u64
+        ));
+    }
+    if index_bytes > SKIN_MAX_BUFFER_BYTES {
+        return Err(format!(
+            "skinned index buffer is {index_bytes} bytes ({indices} indices), the buffer limit is {SKIN_MAX_BUFFER_BYTES} bytes ({} indices max)",
+            SKIN_MAX_BUFFER_BYTES / 4
+        ));
+    }
+    if palette_bytes % SKIN_BUFFER_ALIGN != 0 {
+        return Err(format!(
+            "skinned palette is {palette_bytes} bytes, not a multiple of the {SKIN_BUFFER_ALIGN}-byte binding alignment"
+        ));
+    }
+    if palette_bytes > SKIN_MAX_STORAGE_BINDING_BYTES {
+        return Err(format!(
+            "skinned palette is {palette_bytes} bytes, the storage-buffer binding limit is {SKIN_MAX_STORAGE_BINDING_BYTES} bytes"
+        ));
+    }
+    Ok(SkinnedBufferPlan {
+        vertices: vertices as u32,
+        indices: indices as u32,
+        bones,
+        vertex_bytes,
+        index_bytes,
+        palette_bytes,
+    })
+}
+
+/// Checked sizes in bytes of the batched skinned storage buffers (R5):
+/// `instances` poses of a mesh with `bones` bones need one instance buffer
+/// (`instances * SKIN_INSTANCE_BYTES`) and one palette buffer
+/// (`instances * bones * SKIN_MATRIX_BYTES`). Both are bound as a single
+/// read-only storage buffer, so each must fit
+/// [`SKIN_MAX_STORAGE_BINDING_BYTES`]. Returns `(instance_bytes,
+/// palette_bytes)`; every product is checked, a request past the limit is a
+/// plain error (the caller never asks the RHI for an impossible buffer).
+pub fn skin_batch_bytes(instances: usize, bones: u32) -> Result<(u64, u64), String> {
+    if bones == 0 {
+        return Err("skinned batch: the mesh has no bones (bone_count 0)".to_string());
+    }
+    if bones as usize > SKIN_MAX_BONES {
+        return Err(format!(
+            "skinned batch: {bones} bones, the limit is {SKIN_MAX_BONES}"
+        ));
+    }
+    let n = instances as u64;
+    let instance_bytes = n.checked_mul(SKIN_INSTANCE_BYTES).ok_or_else(|| {
+        format!(
+            "skinned batch instance storage overflows: {instances} x {SKIN_INSTANCE_BYTES} bytes"
+        )
+    })?;
+    let per_pose = bones as u64 * SKIN_MATRIX_BYTES as u64;
+    let palette_bytes = n
+        .checked_mul(bones as u64)
+        .and_then(|v| v.checked_mul(SKIN_MATRIX_BYTES as u64))
+        .ok_or_else(|| {
+            format!(
+                "skinned batch palette storage overflows: {instances} x {bones} x {SKIN_MATRIX_BYTES} bytes"
+            )
+        })?;
+    if instance_bytes > SKIN_MAX_STORAGE_BINDING_BYTES {
+        return Err(format!(
+            "skinned batch of {instances} instances needs {instance_bytes} bytes of instance storage, the storage-buffer binding limit is {SKIN_MAX_STORAGE_BINDING_BYTES} bytes ({} instances max)",
+            SKIN_MAX_STORAGE_BINDING_BYTES / SKIN_INSTANCE_BYTES
+        ));
+    }
+    if palette_bytes > SKIN_MAX_STORAGE_BINDING_BYTES {
+        return Err(format!(
+            "skinned batch of {instances} instances needs {palette_bytes} bytes of palette storage ({per_pose} bytes per pose), the storage-buffer binding limit is {SKIN_MAX_STORAGE_BINDING_BYTES} bytes ({} poses max)",
+            SKIN_MAX_STORAGE_BINDING_BYTES / per_pose
+        ));
+    }
+    Ok((instance_bytes, palette_bytes))
+}
+
+/// Grows a persistent skinned GPU buffer capacity inside `limit`: doubles the
+/// current capacity, never returns less than `needed`, rounds up to
+/// [`SKIN_BUFFER_ALIGN`] and never exceeds `limit`. Returns `None` when
+/// `needed` is zero or does not fit `limit`. A shrinking demand keeps the
+/// current capacity (no reallocation: the buffer never shrinks after a peak).
+pub fn grow_skinned_capacity(needed: u64, current: u64, limit: u64) -> Option<u64> {
+    if needed == 0 || needed > limit {
+        return None;
+    }
+    let doubled = current.saturating_mul(2);
+    let next = doubled.max(needed).max(SKIN_BUFFER_ALIGN);
+    let next = next.checked_next_multiple_of(SKIN_BUFFER_ALIGN)?;
+    Some(next.min(limit))
+}
+
+/// Why an instance skinning palette was rejected before upload (R6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteError {
+    /// The mesh palette is empty (`bone_count == 0`): no bone is addressable.
+    NoBones,
+    /// The instance palette is empty: every bone index would silently fall
+    /// back to the identity matrix.
+    Empty,
+    /// The instance palette has more matrices than [`SKIN_MAX_BONES`].
+    TooLong { matrices: usize },
+}
+
+impl PaletteError {
+    /// Human-readable message with the caller's context (`skinned instance
+    /// 3`, `hud body instance`).
+    pub fn message(&self, what: &str) -> String {
+        match self {
+            PaletteError::NoBones => format!("{what}: the mesh has no bones (bone_count 0)"),
+            PaletteError::Empty => format!(
+                "{what}: the skinning palette is empty, every bone index would silently fall back to the identity matrix"
+            ),
+            PaletteError::TooLong { matrices } => format!(
+                "{what}: {matrices} palette matrices, the limit is {SKIN_MAX_BONES}"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for PaletteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message("skinned instance"))
+    }
+}
+
+/// Validates the bone addressing of one instance palette before it is
+/// uploaded (R6): the mesh's vertices reference bones `0..bone_count`, so a
+/// zero-sized mesh palette, an empty instance palette or one longer than
+/// [`SKIN_MAX_BONES`] is an error. A shorter palette is padded with the
+/// identity and a longer one truncated to `bone_count`, as documented on
+/// [`SkinnedInstance::skin`]. O(1) — safe to call for every instance every
+/// frame.
+pub fn check_skin_palette(skin: &[Mat4], bone_count: u32) -> Result<(), PaletteError> {
+    if bone_count == 0 {
+        return Err(PaletteError::NoBones);
+    }
+    if skin.is_empty() {
+        return Err(PaletteError::Empty);
+    }
+    if skin.len() > SKIN_MAX_BONES {
+        return Err(PaletteError::TooLong {
+            matrices: skin.len(),
+        });
+    }
+    Ok(())
+}
+
 impl SkinnedMesh {
     pub fn vertex_count(&self) -> usize {
         self.vertices.len()
@@ -111,26 +350,18 @@ impl SkinnedMesh {
         self.vertices.is_empty() || self.indices.len() < 3
     }
 
-    /// Checks the payload before it is uploaded to the GPU.
+    /// Checked GPU buffer sizes of this mesh (see [`skin_buffer_plan`]).
+    pub fn buffer_plan(&self) -> Result<SkinnedBufferPlan, String> {
+        skin_buffer_plan(self.vertices.len(), self.indices.len(), self.bone_count)
+    }
+
+    /// Checks the payload before it is uploaded to the GPU: counts and buffer
+    /// sizes (R5, see [`skin_buffer_plan`]), index range and the bone
+    /// addressing of every vertex against the palette size (R6: a zero
+    /// `bone_count` or a bone index at/past `bone_count` is an error).
     pub fn validate(&self) -> Result<(), String> {
-        if self.vertices.is_empty() {
-            return Err("skinned mesh has no vertices".to_string());
-        }
-        if self.indices.len() < 3 || self.indices.len() % 3 != 0 {
-            return Err(format!(
-                "skinned mesh index count {} is not a positive multiple of 3",
-                self.indices.len()
-            ));
-        }
+        self.buffer_plan()?;
         let bones = self.bone_count as usize;
-        if bones == 0 {
-            return Err("skinned mesh bone_count is 0".to_string());
-        }
-        if bones > SKIN_MAX_BONES {
-            return Err(format!(
-                "skinned mesh has {bones} bones, the limit is {SKIN_MAX_BONES}"
-            ));
-        }
         let vcount = self.vertices.len() as u32;
         if let Some(&bad) = self.indices.iter().find(|&&i| i >= vcount) {
             return Err(format!(
@@ -227,7 +458,8 @@ pub struct SkinnedInstance<'a> {
     pub tint: [f32; 4],
     /// Skinning palette: `global * inverse(bind)` per bone, model space.
     /// Shorter slices are padded with identity, longer ones truncated to the
-    /// mesh's `bone_count`.
+    /// mesh's `bone_count`; an empty palette is rejected before upload (see
+    /// [`check_skin_palette`]).
     pub skin: &'a [Mat4],
 }
 
@@ -335,5 +567,168 @@ mod tests {
             SkinnedMaterial { alpha_test: true },
             SkinnedMaterial::alpha_test()
         );
+    }
+
+    // --- R5: checked GPU buffer sizes and growth ---------------------------
+
+    #[test]
+    fn skin_buffer_plan_checks_limits_alignment_and_overflow() {
+        // A regular mesh: the plan reports the packed buffer sizes.
+        let plan = skin_buffer_plan(4, 6, 4).expect("quad plan");
+        assert_eq!((plan.vertices, plan.indices, plan.bones), (4, 6, 4));
+        assert_eq!(plan.vertex_bytes, 4 * SKIN_VERTEX_STRIDE as u64);
+        assert_eq!(plan.index_bytes, 6 * 4);
+        assert_eq!(plan.palette_bytes, 4 * SKIN_MATRIX_BYTES as u64);
+        assert_eq!(plan.palette_bytes % SKIN_BUFFER_ALIGN, 0);
+        assert_eq!(quad().buffer_plan().unwrap(), plan);
+
+        // Empty / malformed counts.
+        assert!(skin_buffer_plan(0, 3, 1).is_err());
+        assert!(skin_buffer_plan(3, 0, 1).is_err());
+        assert!(
+            skin_buffer_plan(3, 4, 1).is_err(),
+            "indices not a multiple of 3"
+        );
+        assert!(skin_buffer_plan(3, 3, 0).is_err(), "bone_count 0");
+        assert!(skin_buffer_plan(3, 3, SKIN_MAX_BONES as u32 + 1).is_err());
+
+        // Vertex buffer limit: exactly at the limit passes, one vertex more
+        // fails with a plain error (no panic, no allocation).
+        let max_vertices = (SKIN_MAX_BUFFER_BYTES / SKIN_VERTEX_STRIDE as u64) as usize;
+        let at = skin_buffer_plan(max_vertices, 3, 1).expect("exactly at the vertex limit");
+        assert_eq!(at.vertex_bytes, SKIN_MAX_BUFFER_BYTES);
+        let err = skin_buffer_plan(max_vertices + 1, 3, 1).unwrap_err();
+        assert!(err.contains("buffer limit"), "{err}");
+
+        // Index buffer limit: the largest multiple of 3 that still fits
+        // passes, three indices more fail.
+        let max_indices = ((SKIN_MAX_BUFFER_BYTES / 4) / 3 * 3) as usize;
+        assert!(skin_buffer_plan(3, max_indices, 1).is_ok());
+        let err = skin_buffer_plan(3, max_indices + 3, 1).unwrap_err();
+        assert!(err.contains("buffer limit"), "{err}");
+
+        // Overflowing / absurd counts are plain errors, never panics.
+        assert!(skin_buffer_plan(usize::MAX, 3, 1).is_err());
+        assert!(skin_buffer_plan(3, usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn skin_batch_bytes_checks_the_storage_binding_limit() {
+        // 47-bone poses: 3008 bytes each; 128 MiB holds 44 620 of them.
+        let per_pose = 47 * SKIN_MATRIX_BYTES as u64;
+        assert_eq!(per_pose, 3008);
+        let max_poses = (SKIN_MAX_STORAGE_BINDING_BYTES / per_pose) as usize;
+        assert_eq!(max_poses, 44_620);
+        let (inst, pal) = skin_batch_bytes(max_poses, 47).expect("at the binding limit");
+        assert_eq!(pal, max_poses as u64 * per_pose);
+        assert!(pal <= SKIN_MAX_STORAGE_BINDING_BYTES);
+        assert_eq!(inst, max_poses as u64 * SKIN_INSTANCE_BYTES);
+        let err = skin_batch_bytes(max_poses + 1, 47).unwrap_err();
+        assert!(err.contains("storage-buffer binding limit"), "{err}");
+        assert!(err.contains("44620 poses max"), "{err}");
+
+        // Instance storage limit (80 bytes per instance) and bad inputs.
+        let max_instances = (SKIN_MAX_STORAGE_BINDING_BYTES / SKIN_INSTANCE_BYTES) as usize;
+        assert!(skin_batch_bytes(max_instances, 1).is_ok());
+        let err = skin_batch_bytes(max_instances + 1, 1).unwrap_err();
+        assert!(err.contains("instance storage"), "{err}");
+        assert!(skin_batch_bytes(1, 0).is_err());
+        assert!(skin_batch_bytes(1, SKIN_MAX_BONES as u32 + 1).is_err());
+        assert!(
+            skin_batch_bytes(usize::MAX, 47).is_err(),
+            "overflow is an error"
+        );
+        // An empty batch is valid (zero bytes, no buffers).
+        assert_eq!(skin_batch_bytes(0, 47), Ok((0, 0)));
+    }
+
+    #[test]
+    fn grow_skinned_capacity_handles_doubling_limits_and_shrinking_demand() {
+        const LIMIT: u64 = 1024;
+        // 16-byte alignment and doubling.
+        assert_eq!(grow_skinned_capacity(100, 0, LIMIT), Some(112));
+        assert_eq!(grow_skinned_capacity(100, 64, LIMIT), Some(128));
+        assert_eq!(grow_skinned_capacity(32, 0, LIMIT), Some(32));
+        assert_eq!(grow_skinned_capacity(1, 0, LIMIT), Some(16));
+        // Exactly at the limit passes, one byte more is refused.
+        assert_eq!(grow_skinned_capacity(LIMIT, 0, LIMIT), Some(LIMIT));
+        assert_eq!(grow_skinned_capacity(LIMIT + 1, 0, LIMIT), None);
+        // Doubling never grows past the limit.
+        assert_eq!(grow_skinned_capacity(600, 600, LIMIT), Some(LIMIT));
+        assert_eq!(grow_skinned_capacity(600, 512, LIMIT), Some(LIMIT));
+        // A shrinking demand keeps the capacity reached at the peak (no
+        // reallocation, the buffer never shrinks).
+        assert_eq!(grow_skinned_capacity(128, 1024, LIMIT), Some(LIMIT));
+        // An empty demand asks for no buffer; absurd values never overflow.
+        assert_eq!(grow_skinned_capacity(0, 0, LIMIT), None);
+        assert_eq!(grow_skinned_capacity(u64::MAX, 0, LIMIT), None);
+        assert_eq!(
+            grow_skinned_capacity(
+                SKIN_MAX_STORAGE_BINDING_BYTES,
+                0,
+                SKIN_MAX_STORAGE_BINDING_BYTES
+            ),
+            Some(SKIN_MAX_STORAGE_BINDING_BYTES)
+        );
+        assert_eq!(
+            grow_skinned_capacity(u64::MAX, u64::MAX, SKIN_MAX_STORAGE_BINDING_BYTES),
+            None
+        );
+    }
+
+    // --- R6: palette addressing before upload ------------------------------
+
+    #[test]
+    fn validate_rejects_zero_bone_count_and_bones_past_the_palette() {
+        // A mesh without a palette cannot address any bone.
+        let mut mesh = quad();
+        mesh.bone_count = 0;
+        assert!(mesh.validate().is_err(), "bone_count 0 must be rejected");
+        // Vertex 0 of `quad()` references bones 1 and 2: bone_count 2 makes
+        // bone 2 out of range, bone_count 3 accepts it.
+        let mut mesh = quad();
+        mesh.bone_count = 2;
+        let err = mesh.validate().unwrap_err();
+        assert!(err.contains("references bone 2"), "{err}");
+        assert!(err.contains("bone_count is 2"), "{err}");
+        mesh.bone_count = 3;
+        mesh.validate().expect("bones 0..3 are addressable");
+        // Bone 0 is in range as soon as the palette has one bone.
+        let mut mesh = quad();
+        mesh.bone_count = 1;
+        mesh.vertices[0].bones = [0, 0, 0, 0];
+        mesh.validate().expect("bone 0 with bone_count 1");
+    }
+
+    #[test]
+    fn check_skin_palette_rejects_empty_and_oversized_palettes() {
+        assert_eq!(check_skin_palette(&[], 4), Err(PaletteError::Empty));
+        assert_eq!(
+            check_skin_palette(&[], 0),
+            Err(PaletteError::NoBones),
+            "a mesh without bones cannot be addressed even by a non-empty palette"
+        );
+        assert_eq!(
+            check_skin_palette(&[Mat4::IDENTITY], 0),
+            Err(PaletteError::NoBones)
+        );
+        assert_eq!(check_skin_palette(&[Mat4::IDENTITY], 4), Ok(()));
+        assert_eq!(check_skin_palette(&vec![Mat4::IDENTITY; 4], 4), Ok(()));
+        assert_eq!(
+            check_skin_palette(&vec![Mat4::IDENTITY; SKIN_MAX_BONES], 47),
+            Ok(())
+        );
+        assert_eq!(
+            check_skin_palette(&vec![Mat4::IDENTITY; SKIN_MAX_BONES + 1], 47),
+            Err(PaletteError::TooLong {
+                matrices: SKIN_MAX_BONES + 1
+            })
+        );
+        let msg = PaletteError::Empty.message("skinned instance 3");
+        assert!(msg.starts_with("skinned instance 3:"), "{msg}");
+        assert!(msg.contains("empty"), "{msg}");
+        let msg = PaletteError::TooLong { matrices: 300 }.to_string();
+        assert!(msg.contains("300 palette matrices"), "{msg}");
+        assert!(msg.contains("256"), "{msg}");
     }
 }

@@ -46,8 +46,8 @@ use crate::sky::{
 };
 use crate::hud_skinned::{HudLayer, HudSkinnedGpu, HudSkinnedStats, HudUploadContext};
 use crate::skinned::{
-    SkinnedInstance, SkinnedMaterial, SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_MAX_BONES,
-    SKIN_VERTEX_STRIDE,
+    check_skin_palette, grow_skinned_capacity, skin_batch_bytes, SkinnedInstance, SkinnedMaterial,
+    SkinnedMesh, SkinnedStats, SKIN_MATRIX_BYTES, SKIN_VERTEX_STRIDE,
 };
 use crate::ui::{UiDrawCmd, UiFrame, UI_VERTEX_STRIDE};
 use crate::view::{default_views, RenderView, ViewId};
@@ -4938,16 +4938,23 @@ impl Renderer {
                 "set_skinned_instances: no skinned mesh uploaded".to_string(),
             ));
         };
+        // R6: the mesh palette (`bone_count`) is the palette size the vertices
+        // address; an empty instance palette or one past `SKIN_MAX_BONES` is a
+        // plain error before any GPU write (O(1) per instance, no allocation).
         for (i, inst) in instances.iter().enumerate() {
-            if inst.skin.len() > SKIN_MAX_BONES {
-                return Err(RhiError::Backend(format!(
-                    "skinned instance {i} has {} palette matrices, the limit is {SKIN_MAX_BONES}",
-                    inst.skin.len()
-                )));
+            if let Err(e) = check_skin_palette(inst.skin, skinned.bones) {
+                return Err(RhiError::Backend(e.message(&format!("skinned instance {i}"))));
             }
         }
         let bones = skinned.bones as usize;
-        let palette_bytes = (bones * SKIN_MATRIX_BYTES) as u64;
+        // R5: checked palette size (never overflows, never a panic).
+        let palette_bytes = (bones as u64)
+            .checked_mul(SKIN_MATRIX_BYTES as u64)
+            .ok_or_else(|| {
+                RhiError::Backend(format!(
+                    "skinned palette size overflows: {bones} x {SKIN_MATRIX_BYTES} bytes"
+                ))
+            })?;
 
         // (Re)create the per-instance buffers and bind groups on a count change.
         if skinned.palettes.len() != instances.len() {
@@ -5168,12 +5175,12 @@ impl Renderer {
                 "set_skinned_batch: no skinned mesh uploaded".to_string(),
             ));
         };
+        // R6: bone addressing against the mesh palette before any upload.
         for (i, inst) in instances.iter().enumerate() {
-            if inst.skin.len() > SKIN_MAX_BONES {
-                return Err(RhiError::Backend(format!(
-                    "skinned batch instance {i} has {} palette matrices, the limit is {SKIN_MAX_BONES}",
-                    inst.skin.len()
-                )));
+            if let Err(e) = check_skin_palette(inst.skin, skinned.bones) {
+                return Err(RhiError::Backend(e.message(&format!(
+                    "skinned batch instance {i}"
+                ))));
             }
         }
         let n = instances.len();
@@ -5182,15 +5189,28 @@ impl Renderer {
             return Ok(());
         }
         let bones = skinned.bones as usize;
-        let needed_instances = (n * SKIN_INSTANCE_STRIDE) as u64;
-        let needed_palettes = (n * bones * SKIN_MATRIX_BYTES) as u64;
+        // R5: both batch buffers are bound as one read-only storage buffer
+        // each, so their sizes are checked against the storage-buffer binding
+        // limit (128 MiB, 44 620 full 47-bone poses) before any buffer is
+        // created or grown.
+        let (needed_instances, needed_palettes) =
+            skin_batch_bytes(n, skinned.bones).map_err(RhiError::Backend)?;
 
         let need_new_instances =
             skinned.batch_instances.is_none() || skinned.batch_instances_cap < needed_instances;
         let need_new_palettes =
             skinned.batch_palettes.is_none() || skinned.batch_palettes_cap < needed_palettes;
         if need_new_instances {
-            let cap = grow_capacity(needed_instances, skinned.batch_instances_cap);
+            let cap = grow_skinned_capacity(
+                needed_instances,
+                skinned.batch_instances_cap,
+                crate::skinned::SKIN_MAX_STORAGE_BINDING_BYTES,
+            )
+            .ok_or_else(|| {
+                RhiError::Backend(format!(
+                    "skinned batch instance buffer of {needed_instances} bytes does not fit the storage-buffer binding limit"
+                ))
+            })?;
             skinned.batch_instances = Some(self.device.create_buffer(&BufferDesc::new(
                 "skin-batch-instances",
                 cap,
@@ -5199,7 +5219,16 @@ impl Renderer {
             skinned.batch_instances_cap = cap;
         }
         if need_new_palettes {
-            let cap = grow_capacity(needed_palettes, skinned.batch_palettes_cap);
+            let cap = grow_skinned_capacity(
+                needed_palettes,
+                skinned.batch_palettes_cap,
+                crate::skinned::SKIN_MAX_STORAGE_BINDING_BYTES,
+            )
+            .ok_or_else(|| {
+                RhiError::Backend(format!(
+                    "skinned batch palette buffer of {needed_palettes} bytes does not fit the storage-buffer binding limit"
+                ))
+            })?;
             skinned.batch_palettes = Some(self.device.create_buffer(&BufferDesc::new(
                 "skin-batch-palettes",
                 cap,
@@ -11556,6 +11585,65 @@ pub(crate) mod tests {
         (mesh, tex, instances)
     }
 
+    /// R5/R6: a mesh whose vertices address a bone at/past `bone_count` or
+    /// with `bone_count == 0` is rejected at upload; instances with an empty
+    /// or oversized palette are rejected before any GPU write on both skinned
+    /// paths, and rejected updates draw nothing.
+    #[test]
+    fn skinned_upload_rejects_bad_bone_addressing_and_palettes() {
+        let _gpu = gpu_test_lock();
+        let Some((_device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, tex, instances) = skinned_test_quad();
+
+        // R6 at mesh upload: vertex 0 references bone 1 while bone_count is 1.
+        let mut bad_bone = mesh.clone();
+        bad_bone.vertices[0].bones = [1, 0, 0, 0];
+        let err = r.set_skinned_mesh(&bad_bone, &tex).unwrap_err().to_string();
+        assert!(err.contains("references bone 1"), "{err}");
+        // A zero palette (bone_count 0) is rejected as well.
+        let mut no_bones = mesh.clone();
+        no_bones.bone_count = 0;
+        assert!(r.set_skinned_mesh(&no_bones, &tex).is_err());
+        assert!(r.skinned_stats().is_none(), "no rejected mesh was uploaded");
+
+        r.set_skinned_mesh(&mesh, &tex).expect("skinned mesh");
+        // R6 at instance upload: an empty palette would silently skin every
+        // bone with the identity matrix.
+        let empty = [SkinnedInstance {
+            model: Mat4::IDENTITY,
+            tint: [1.0; 4],
+            skin: &[],
+        }];
+        let err = r.set_skinned_instances(&empty).unwrap_err().to_string();
+        assert!(err.contains("skinned instance 0"), "{err}");
+        assert!(err.contains("empty"), "{err}");
+        let err = r.set_skinned_batch(&empty).unwrap_err().to_string();
+        assert!(err.contains("skinned batch instance 0"), "{err}");
+        // A palette longer than the bone limit is rejected on both paths.
+        let too_many: Vec<Mat4> = vec![Mat4::IDENTITY; crate::skinned::SKIN_MAX_BONES + 1];
+        let long = [SkinnedInstance {
+            model: Mat4::IDENTITY,
+            tint: [1.0; 4],
+            skin: &too_many,
+        }];
+        let err = r.set_skinned_instances(&long).unwrap_err().to_string();
+        assert!(err.contains("palette matrices"), "{err}");
+        assert!(r.set_skinned_batch(&long).is_err());
+        assert_eq!(
+            r.skinned_stats().map(|s| s.instances),
+            Some(0),
+            "rejected updates must not register instances"
+        );
+
+        // Valid instances still upload on both paths (one pose each).
+        r.set_skinned_instances(&instances).expect("instances");
+        assert_eq!(r.skinned_stats().map(|s| s.instances), Some(1));
+        r.set_skinned_batch(&instances).expect("batch");
+        assert_eq!(r.skinned_stats().map(|s| s.instances), Some(2));
+    }
+
     /// Deferred-lite vs forward parity on the test scene (world batches,
     /// test-scene objects, skinned instances, CSM shadows, sky): the image
     /// must match within G-buffer rounding (fp16 normal / light, 8-bit albedo
@@ -13426,7 +13514,7 @@ pub(crate) mod tests {
         assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
 
         // Invalid instances are rejected and keep the slot without an instance.
-        let too_many: Vec<Mat4> = vec![Mat4::IDENTITY; SKIN_MAX_BONES + 1];
+        let too_many: Vec<Mat4> = vec![Mat4::IDENTITY; crate::skinned::SKIN_MAX_BONES + 1];
         assert!(r
             .set_hud_skinned_instance(
                 HudLayer::Weapon,
