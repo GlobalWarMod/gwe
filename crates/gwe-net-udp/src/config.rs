@@ -41,6 +41,13 @@ pub const DEFAULT_MAX_REASSEMBLY_BYTES: usize = 512 * 1024;
 pub const DEFAULT_REASSEMBLY_TTL_MS: u64 = 5_000;
 /// Default base retransmit interval, in milliseconds.
 pub const DEFAULT_RETRANSMIT_MS: u64 = 100;
+/// Multiplier of [`TransportConfig::retransmit_ms`] used while no RTT sample exists yet, so
+/// the first reliable exchange is not retransmitted before its acknowledgement can arrive
+/// (default `5` → `500 ms` initial RTO with the default `100 ms` base).
+pub const INITIAL_RTO_FACTOR: u64 = 5;
+/// Maximum number of doublings of the retransmit interval after consecutive timeouts
+/// (bounded exponential backoff: at most `4x` the base interval, default).
+pub const RTO_BACKOFF_MAX_SHIFT: u32 = 2;
 /// Default maximum number of retransmission attempts of one frame before the peer is dropped.
 pub const DEFAULT_MAX_RETRANSMITS: u32 = 32;
 /// Default keep-alive interval, in milliseconds.
@@ -169,10 +176,15 @@ pub struct TransportConfig {
     pub max_reassembly_bytes: usize,
     /// Lifetime of an incomplete reassembly, in milliseconds (default 5000).
     pub reassembly_ttl_ms: u64,
-    /// Base retransmit interval of unacknowledged reliable frames, in milliseconds (default 100).
-    /// The effective interval is `max(retransmit_ms, 2 * rtt_ms_estimate)`.
+    /// Base retransmit interval of unacknowledged reliable datagrams, in milliseconds
+    /// (default 100). The effective interval is `max(retransmit_ms, 2 * rtt_ms_estimate)`,
+    /// multiplied by `INITIAL_RTO_FACTOR` while no RTT sample exists yet and doubled per
+    /// timeout up to `2^RTO_BACKOFF_MAX_SHIFT` times the base (bounded backoff).
     pub retransmit_ms: u64,
-    /// Maximum retransmission attempts of one frame before the peer is disconnected (default 32).
+    /// Maximum retransmission attempts of one frame before the peer is disconnected
+    /// (default 32). Retransmissions reuse the datagram sequence number while the peer's
+    /// acknowledgement window can still name it, so a late acknowledgement of any attempt
+    /// closes the frame instead of consuming the budget.
     pub max_retransmits: u32,
     /// Keep-alive interval, in milliseconds (default 500).
     pub heartbeat_ms: u64,

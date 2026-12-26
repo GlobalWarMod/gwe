@@ -506,6 +506,14 @@ impl UdpTransport {
                 }
                 let fresh = state.observe_seq(packet.header.seq);
                 if !fresh {
+                    // Duplicate/replayed datagram: it does not refresh liveness or counters,
+                    // but the acknowledgement fields it carries are still valid, and a
+                    // duplicated Data datagram means our previous acknowledgement may have
+                    // been lost, so acknowledge again (covers same-`seq` retransmissions).
+                    state.apply_ack(packet.header.ack, packet.header.ack_bits, now_ms);
+                    if kind == PacketKind::Data {
+                        state.mark_ack_due();
+                    }
                     state.stats.dropped += 1;
                     return;
                 }
@@ -642,8 +650,8 @@ impl UdpTransport {
                     state.last_recv_ms = now_ms;
                     state.stats.packets_recv += 1;
                     state.stats.bytes_recv += datagram_len as u64;
-                    state.apply_ack(packet.header.ack, packet.header.ack_bits, now_ms);
                 }
+                state.apply_ack(packet.header.ack, packet.header.ack_bits, now_ms);
                 // Control packets are never acknowledged.
             } else {
                 if state.handshake != Handshake::Done {
@@ -653,6 +661,13 @@ impl UdpTransport {
                 }
                 let fresh = state.observe_seq(packet.header.seq);
                 if !fresh {
+                    // Duplicate/replayed datagram: no liveness refresh and no counters, but
+                    // its acknowledgement fields are still valid and a duplicated Data
+                    // datagram is re-acknowledged (a retransmission may reuse its `seq`).
+                    state.apply_ack(packet.header.ack, packet.header.ack_bits, now_ms);
+                    if kind == PacketKind::Data {
+                        state.mark_ack_due();
+                    }
                     state.stats.dropped += 1;
                     return;
                 }

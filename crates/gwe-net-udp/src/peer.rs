@@ -8,8 +8,8 @@ use gwe_net::{Channel, PeerId, TransportError};
 
 use crate::channels::{ChannelRecv, PushOutcome};
 use crate::config::{
-    TransportConfig, FRAGMENT_HEADER_EXTRA, FRAME_HEADER_LEN, MAX_DATAGRAM_LEN,
-    MAX_FRAGMENT_PAYLOAD, MAX_FRAME_PAYLOAD,
+    TransportConfig, FRAGMENT_HEADER_EXTRA, FRAME_HEADER_LEN, INITIAL_RTO_FACTOR,
+    MAX_DATAGRAM_LEN, MAX_FRAGMENT_PAYLOAD, MAX_FRAME_PAYLOAD, RTO_BACKOFF_MAX_SHIFT,
 };
 use crate::packet::{self, frame_wire_len, FrameSlice, PacketKind, PacketWriter};
 use crate::reassembly::{Reassemblies, ReassemblyOutcome};
@@ -98,8 +98,20 @@ impl OutgoingFrame {
 }
 
 /// One sent datagram whose reliable frames wait for an acknowledgement.
+///
+/// The datagram keeps its sequence number for every retransmission ("attempt") as long as
+/// the peer's 32-datagram acknowledgement bitmap can still name it: an acknowledgement of
+/// the original transmission (or of any retry) then closes these frames. Only when the
+/// peer has acknowledged more than 32 newer datagrams is the frame set resent under a
+/// fresh sequence number.
 struct SentPacket {
+    /// Time of the first transmission (the RTT sample base when never retransmitted).
     sent_at_ms: u64,
+    /// Time of the most recent transmission (initial send or last retransmission).
+    last_sent_at_ms: u64,
+    /// Number of retransmission timeouts elapsed for this datagram (drives RTO backoff).
+    timeouts: u32,
+    /// `true` once the datagram was retransmitted (Karn: no RTT sample from it).
     retransmitted: bool,
     frames: Vec<OutgoingFrame>,
 }
@@ -142,6 +154,10 @@ pub struct PeerState {
     /// Per-peer statistics.
     pub stats: PeerStats,
     rtt_valid: bool,
+    /// Highest datagram sequence number the peer acknowledged receiving (its `ack` field);
+    /// `None` until any acknowledgement arrives. Bounds which numbers can still be re-acked
+    /// through the 32-datagram bitmap.
+    remote_ack: Option<u32>,
     rate_window_start_ms: u64,
     rate_window_count: u32,
     send_window_start_ms: u64,
@@ -183,6 +199,7 @@ impl PeerState {
             ack_due: false,
             stats: PeerStats::default(),
             rtt_valid: false,
+            remote_ack: None,
             rate_window_start_ms: now_ms,
             rate_window_count: 0,
             send_window_start_ms: now_ms,
@@ -282,33 +299,37 @@ impl PeerState {
     }
 
     /// Applies the acknowledgement fields of a received packet: drops acknowledged in-flight
-    /// frames and updates the RTT estimate (EMA with weight 1/8).
+    /// datagrams and updates the RTT estimate (EMA with weight 1/8).
+    ///
+    /// Only datagram numbers actually presented by the acknowledgement are looked up: `ack`
+    /// itself and every `ack - 1 - i` whose bit `i` is set in `ack_bits`. A late, repeated or
+    /// reordered acknowledgement therefore can never confirm a datagram it does not name.
+    /// Datagrams that were retransmitted do not contribute RTT samples (Karn's algorithm).
     pub fn apply_ack(&mut self, ack: u32, ack_bits: u32, now_ms: u64) {
+        self.note_remote_ack(ack);
         if self.in_flight.is_empty() {
             return;
         }
-        let mut acked: Vec<(u32, u64, bool)> = Vec::new();
-        for (&seq, sent) in &self.in_flight {
-            let ahead = ack.wrapping_sub(seq);
-            let is_acked = if ahead == 0 {
-                true
-            } else if ahead < HALF_RANGE {
-                ahead <= 32 && (ack_bits & (1u32 << (ahead - 1))) != 0
-            } else {
-                false
-            };
-            if is_acked {
-                acked.push((seq, sent.sent_at_ms, sent.retransmitted));
+        let mut confirmed: Vec<SentPacket> = Vec::new();
+        if let Some(sent) = self.in_flight.remove(&ack) {
+            confirmed.push(sent);
+        }
+        let mut bits = ack_bits;
+        while bits != 0 {
+            let offset = bits.trailing_zeros();
+            bits &= bits - 1;
+            let seq = ack.wrapping_sub(offset + 1);
+            if let Some(sent) = self.in_flight.remove(&seq) {
+                confirmed.push(sent);
             }
         }
-        if acked.is_empty() {
+        if confirmed.is_empty() {
             return;
         }
         let mut sample: Option<u64> = None;
-        for (seq, sent_at, retransmitted) in &acked {
-            self.in_flight.remove(seq);
-            if !retransmitted {
-                let elapsed = now_ms.saturating_sub(*sent_at);
+        for sent in &confirmed {
+            if !sent.retransmitted {
+                let elapsed = now_ms.saturating_sub(sent.sent_at_ms);
                 sample = Some(sample.map_or(elapsed, |current| current.max(elapsed)));
             }
         }
@@ -323,13 +344,52 @@ impl PeerState {
         }
     }
 
-    /// Effective retransmit interval: `max(retransmit_ms, 2 * rtt_ms_estimate)`.
+    /// Records the highest sequence number the peer acknowledged having received. Values
+    /// that are older than the recorded one (reordered/stale datagrams) are ignored.
+    fn note_remote_ack(&mut self, ack: u32) {
+        match self.remote_ack {
+            None => self.remote_ack = Some(ack),
+            Some(current) => {
+                let ahead = ack.wrapping_sub(current);
+                if ahead > 0 && ahead < HALF_RANGE {
+                    self.remote_ack = Some(ack);
+                }
+            }
+        }
+    }
+
+    /// `true` when datagram `seq` can still be named by the peer's acknowledgement bitmap
+    /// (`ack` plus the 32 `ack_bits`), so a retransmission may reuse its sequence number.
+    fn seq_in_peer_ack_window(&self, seq: u32) -> bool {
+        let Some(remote) = self.remote_ack else {
+            return true;
+        };
+        let behind = remote.wrapping_sub(seq);
+        // `behind` in `0..=32` is inside the ack window (ack itself plus the bitmap);
+        // `behind >= HALF_RANGE` means `seq` is newer than anything the peer acknowledged.
+        // Anything else is too old to be confirmed through the 32-datagram bitmap.
+        !(behind > 32 && behind < HALF_RANGE)
+    }
+
+    /// Base retransmit interval for the current RTT estimate:
+    /// `max(retransmit_ms, 2 * rtt_ms_estimate)`. While no RTT sample exists yet the
+    /// interval is [`INITIAL_RTO_FACTOR`] times `retransmit_ms`, so the first exchange is
+    /// not retransmitted before its acknowledgement can arrive.
     pub fn retransmit_interval_ms(&self, config: &TransportConfig) -> u64 {
-        let by_rtt = self
-            .rtt_ms()
-            .map(|rtt| (rtt * 2.0).ceil() as u64)
-            .unwrap_or(0);
-        config.retransmit_ms.max(by_rtt)
+        match self.rtt_ms() {
+            Some(rtt) => config.retransmit_ms.max((rtt * 2.0).ceil() as u64),
+            None => config
+                .retransmit_ms
+                .saturating_mul(INITIAL_RTO_FACTOR),
+        }
+    }
+
+    /// Timeout of a datagram that already elapsed `timeouts` timeouts: the base interval
+    /// doubled per timeout, capped at `2^RTO_BACKOFF_MAX_SHIFT` times the base.
+    fn backoff_rto_ms(&self, config: &TransportConfig, timeouts: u32) -> u64 {
+        let base = self.retransmit_interval_ms(config);
+        let shift = timeouts.min(RTO_BACKOFF_MAX_SHIFT);
+        base.saturating_mul(1u64 << shift)
     }
 
     /// Sends a control packet (`Connect`, `ConnectAck`, `KeepAlive`, `Disconnect`) and counts it
@@ -522,6 +582,8 @@ impl PeerState {
                 seq,
                 SentPacket {
                     sent_at_ms: now_ms,
+                    last_sent_at_ms: now_ms,
+                    timeouts: 0,
                     retransmitted,
                     frames,
                 },
@@ -531,7 +593,8 @@ impl PeerState {
 
     /// Runs per-peer timers and then flushes whatever was queued:
     /// 1. timeout (`timeout_ms` without any fresh datagram from the peer);
-    /// 2. retransmission of unacknowledged frames older than the effective interval;
+    /// 2. retransmission of unacknowledged datagrams whose RTO elapsed (bounded exponential
+    ///    backoff on a base of `max(retransmit_ms, 2 * rtt)`, retried under the same `seq`);
     /// 3. handshake retries (`Connect` in [`Handshake::Connecting`], `Connect [assigned]` in
     ///    [`Handshake::Confirming`]) or keep-alive (`heartbeat_ms` without sending anything).
     pub fn poll_timers(
@@ -544,24 +607,73 @@ impl PeerState {
             return PeerTimer::Disconnect(REASON_TIMEOUT);
         }
 
-        let interval = self.retransmit_interval_ms(config);
         let mut expired: Vec<u32> = Vec::new();
         for (&seq, sent) in &self.in_flight {
-            if now_ms.saturating_sub(sent.sent_at_ms) >= interval {
+            let rto = self.backoff_rto_ms(config, sent.timeouts);
+            if now_ms.saturating_sub(sent.last_sent_at_ms) >= rto {
                 expired.push(seq);
             }
         }
         for seq in expired {
-            let Some(sent) = self.in_flight.remove(&seq) else {
-                continue;
+            let maxed = match self.in_flight.get(&seq) {
+                Some(sent) => sent
+                    .frames
+                    .iter()
+                    .any(|frame| frame.attempts >= config.max_retransmits),
+                None => continue,
             };
-            for mut frame in sent.frames.into_iter().rev() {
-                if frame.attempts >= config.max_retransmits {
-                    return PeerTimer::Disconnect(REASON_RETRANSMIT_LIMIT);
+            if maxed {
+                return PeerTimer::Disconnect(REASON_RETRANSMIT_LIMIT);
+            }
+            if !self.send_window_allows(config, now_ms) {
+                // Rate-limited: keep the datagram in flight and retry on the next tick.
+                continue;
+            }
+            if self.seq_in_peer_ack_window(seq) {
+                // Retransmit under the same sequence number: the acknowledgement of the
+                // original transmission (or of any retry) names this `seq`, so it closes the
+                // frames instead of always racing ahead of a fresh number.
+                let mut writer = PacketWriter::new();
+                {
+                    let Some(sent) = self.in_flight.get(&seq) else {
+                        continue;
+                    };
+                    for frame in &sent.frames {
+                        writer.push_frame(&frame.as_slice());
+                    }
                 }
-                frame.attempts += 1;
-                self.pending_bytes = self.pending_bytes.saturating_add(frame.wire_len());
-                self.pending.push_front(frame);
+                let bytes =
+                    writer.finish(PacketKind::Data, seq, self.recv_ack, self.recv_ack_bits);
+                let len = bytes.len();
+                let delivered = socket.send(self.addr, bytes, now_ms);
+                self.last_send_ms = now_ms;
+                self.ack_due = false;
+                self.send_window_packets += 1;
+                self.stats.packets_sent += 1;
+                self.stats.bytes_sent += len as u64;
+                self.stats.retransmits += 1;
+                if !delivered {
+                    self.stats.dropped += 1;
+                }
+                if let Some(sent) = self.in_flight.get_mut(&seq) {
+                    for frame in &mut sent.frames {
+                        frame.attempts += 1;
+                    }
+                    sent.timeouts += 1;
+                    sent.retransmitted = true;
+                    sent.last_sent_at_ms = now_ms;
+                }
+            } else {
+                // The peer has acknowledged more than 32 newer datagrams, so its bitmap can
+                // no longer name this sequence number: resend the frames under a fresh one.
+                let Some(sent) = self.in_flight.remove(&seq) else {
+                    continue;
+                };
+                for mut frame in sent.frames.into_iter().rev() {
+                    frame.attempts += 1;
+                    self.pending_bytes = self.pending_bytes.saturating_add(frame.wire_len());
+                    self.pending.push_front(frame);
+                }
             }
         }
 
@@ -792,6 +904,8 @@ mod tests {
                 seq,
                 SentPacket {
                     sent_at_ms: 0,
+                    last_sent_at_ms: 0,
+                    timeouts: 0,
                     retransmitted: false,
                     frames: vec![frame(seq)],
                 },
@@ -820,6 +934,8 @@ mod tests {
             10,
             SentPacket {
                 sent_at_ms: 100,
+                last_sent_at_ms: 100,
+                timeouts: 0,
                 retransmitted: false,
                 frames: vec![OutgoingFrame {
                     channel: Channel::ReliableOrdered,
@@ -835,6 +951,8 @@ mod tests {
             11,
             SentPacket {
                 sent_at_ms: 100,
+                last_sent_at_ms: 100,
+                timeouts: 0,
                 retransmitted: false,
                 frames: vec![OutgoingFrame {
                     channel: Channel::ReliableOrdered,
@@ -856,6 +974,8 @@ mod tests {
             12,
             SentPacket {
                 sent_at_ms: 200,
+                last_sent_at_ms: 200,
+                timeouts: 0,
                 retransmitted: false,
                 frames: vec![OutgoingFrame {
                     channel: Channel::ReliableUnordered,
@@ -874,6 +994,8 @@ mod tests {
             13,
             SentPacket {
                 sent_at_ms: 300,
+                last_sent_at_ms: 300,
+                timeouts: 1,
                 retransmitted: true,
                 frames: Vec::new(),
             },
@@ -888,12 +1010,134 @@ mod tests {
     fn retransmit_interval_follows_rtt_with_a_floor() {
         let config = TransportConfig::new().with_timeouts(50, 500, 5000);
         let mut peer = peer_state(&config);
-        assert_eq!(peer.retransmit_interval_ms(&config), 50);
+        // No RTT sample yet: the first exchange gets `INITIAL_RTO_FACTOR` times the base.
+        assert_eq!(
+            peer.retransmit_interval_ms(&config),
+            50 * INITIAL_RTO_FACTOR
+        );
         peer.rtt_valid = true;
         peer.stats.rtt_ms_estimate = 10.0;
         assert_eq!(peer.retransmit_interval_ms(&config), 50);
         peer.stats.rtt_ms_estimate = 80.0;
         assert_eq!(peer.retransmit_interval_ms(&config), 160);
+    }
+
+    fn test_socket() -> DatagramSocket {
+        DatagramSocket::bind("127.0.0.1:0", crate::config::LinkFaults::new()).unwrap()
+    }
+
+    #[test]
+    fn retransmission_reuses_the_sequence_number_and_backs_off() {
+        let config = TransportConfig::new().with_timeouts(20, 5_000, 5_000);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        peer.queue_send(Channel::ReliableOrdered, b"one", &config, &mut socket, 0)
+            .unwrap();
+        assert_eq!(peer.in_flight_frames(), 1);
+        assert!(peer.in_flight.contains_key(&0));
+        // No RTT sample: the initial interval is 5 * 20 = 100 ms.
+        peer.poll_timers(&mut socket, &config, 99);
+        assert_eq!(peer.stats.retransmits, 0);
+        assert_eq!(peer.stats.packets_sent, 1);
+        // Timeout: the same datagram number is retransmitted (same `seq`).
+        peer.poll_timers(&mut socket, &config, 100);
+        assert_eq!(peer.stats.retransmits, 1);
+        assert_eq!(peer.stats.packets_sent, 2);
+        assert_eq!(peer.in_flight.len(), 1);
+        let sent = peer.in_flight.get(&0).unwrap();
+        assert!(sent.retransmitted);
+        assert_eq!(sent.timeouts, 1);
+        assert_eq!(sent.frames[0].attempts, 1);
+        assert_eq!(sent.last_sent_at_ms, 100);
+        // Next timeout after the doubled interval (2 * 100 ms), then the capped one.
+        peer.poll_timers(&mut socket, &config, 299);
+        assert_eq!(peer.stats.retransmits, 1);
+        peer.poll_timers(&mut socket, &config, 300);
+        assert_eq!(peer.stats.retransmits, 2);
+        assert_eq!(peer.stats.packets_sent, 3);
+        assert_eq!(peer.in_flight.get(&0).unwrap().timeouts, 2);
+        let capped_at = 300 + 100 * (1u64 << RTO_BACKOFF_MAX_SHIFT);
+        peer.poll_timers(&mut socket, &config, capped_at - 1);
+        assert_eq!(peer.stats.retransmits, 2);
+        peer.poll_timers(&mut socket, &config, capped_at);
+        assert_eq!(peer.stats.retransmits, 3);
+        assert_eq!(peer.in_flight.len(), 1);
+        assert_eq!(peer.in_flight.get(&0).unwrap().timeouts, 3);
+        assert_eq!(peer.in_flight.get(&0).unwrap().frames[0].attempts, 3);
+        // The acknowledgement of the original (now retransmitted) datagram closes the frames.
+        let rtt_before = peer.rtt_ms();
+        peer.apply_ack(0, 0, 400);
+        assert_eq!(peer.in_flight_frames(), 0);
+        assert_eq!(
+            peer.rtt_ms(),
+            rtt_before,
+            "retransmitted datagrams give no RTT sample"
+        );
+        // A late/repeated acknowledgement confirms nothing else: the next datagram stays.
+        peer.queue_send(Channel::ReliableOrdered, b"two", &config, &mut socket, 400)
+            .unwrap();
+        assert!(peer.in_flight.contains_key(&1));
+        peer.apply_ack(0, 0, 420);
+        assert!(
+            peer.in_flight.contains_key(&1),
+            "a stale ACK must not confirm another message"
+        );
+        assert_eq!(peer.in_flight_frames(), 1);
+        peer.apply_ack(1, 0, 420);
+        assert_eq!(peer.in_flight_frames(), 0);
+    }
+
+    #[test]
+    fn retransmission_and_ack_work_across_sequence_wrap() {
+        let config = TransportConfig::new().with_timeouts(20, 5_000, 5_000);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        peer.next_packet_seq = 0xFFFF_FFFE;
+        for id in 0..3u8 {
+            peer.queue_send(
+                Channel::ReliableOrdered,
+                &[id],
+                &config,
+                &mut socket,
+                0,
+            )
+            .unwrap();
+        }
+        let seqs: Vec<u32> = peer.in_flight.keys().copied().collect();
+        assert_eq!(seqs, vec![0, 0xFFFF_FFFE, 0xFFFF_FFFF]);
+        assert_eq!(peer.in_flight_frames(), 3);
+        // Retransmission across the wrap keeps each sequence number.
+        peer.poll_timers(&mut socket, &config, 100);
+        assert_eq!(peer.stats.retransmits, 3);
+        assert_eq!(
+            peer.in_flight.keys().copied().collect::<Vec<_>>(),
+            seqs
+        );
+        // An acknowledgement that wraps names all three datagrams.
+        peer.apply_ack(0, 0b11, 150);
+        assert_eq!(peer.in_flight_frames(), 0);
+    }
+
+    #[test]
+    fn retransmission_uses_a_fresh_seq_when_the_ack_window_moved_past_it() {
+        let config = TransportConfig::new().with_timeouts(20, 5_000, 5_000);
+        let mut peer = peer_state(&config);
+        let mut socket = test_socket();
+        peer.queue_send(Channel::ReliableOrdered, b"lost", &config, &mut socket, 0)
+            .unwrap();
+        // The peer acknowledged 41 newer datagrams: its 32-bit bitmap can no longer name
+        // seq 0, so it must be resent under a fresh sequence number.
+        peer.apply_ack(41, 0, 10);
+        assert!(peer.in_flight.contains_key(&0));
+        peer.poll_timers(&mut socket, &config, 100);
+        assert!(!peer.in_flight.contains_key(&0));
+        assert_eq!(peer.in_flight.len(), 1);
+        assert_eq!(peer.in_flight_frames(), 1);
+        assert_eq!(peer.stats.retransmits, 1);
+        let (&new_seq, packet) = peer.in_flight.iter().next().unwrap();
+        assert_eq!(new_seq, 1);
+        assert!(packet.retransmitted);
+        assert_eq!(packet.frames[0].attempts, 1);
     }
 
     #[test]

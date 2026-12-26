@@ -92,11 +92,18 @@
 //! / duplicate. No input can overflow or panic.
 //!
 //! Reliable delivery is packet-level: every sent datagram carries a `seq`; the peer acknowledges
-//! it with `ack`/`ack_bits`. Unacknowledged reliable frames are re-queued after
-//! `max(retransmit_ms, 2 * rtt_estimate)` and resent in a fresh datagram (up to
-//! `max_retransmits` attempts, then `Disconnected { reason: "retransmit limit" }`). Fragmented
-//! messages are split at the frame level and reassembled per peer with a TTL, count and byte
-//! budget (the oldest incomplete assembly is evicted first).
+//! it with `ack`/`ack_bits` (one `ack` number plus a 32-datagram bitmap). Unacknowledged
+//! reliable datagrams are retransmitted under the **same** `seq` after
+//! `max(retransmit_ms, 2 * rtt_estimate)` (multiplied by `INITIAL_RTO_FACTOR` while no RTT
+//! sample exists yet, and doubled per timeout up to `2^RTO_BACKOFF_MAX_SHIFT` times the base),
+//! so an acknowledgement of any attempt closes the frames; only when the peer's 32-datagram
+//! bitmap can no longer name the old `seq` are the frames resent under a fresh number. A frame
+//! exceeding `max_retransmits` attempts disconnects the peer with
+//! `Disconnected { reason: "retransmit limit" }`. Datagrams that were retransmitted do not
+//! provide RTT samples (Karn), and stale/duplicate acknowledgements only confirm the datagram
+//! numbers they actually name. Fragmented messages are split at the frame level and
+//! reassembled per peer with a TTL, count and byte budget (the oldest incomplete assembly is
+//! evicted first).
 //!
 //! # Limits, backpressure and accounting
 //!
