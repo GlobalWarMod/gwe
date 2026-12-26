@@ -1287,3 +1287,13 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 `gwe-app`/`gwe-headless`, узлы `EditBox`/`ComboBox`/`ProgressBar` в `gwe-ui`. После их приёмки —
 остальные W1/W2 (`gwe.level.*`, колбэки, `alife`/`gwe.audio`/`get_hud`→`gwe.ui`), затем `ui_*`-порт
 в порядке §10.4 и интеграция оружейного ядра в `gwe-app`.
+
+**Сделано (2026-12-26, §10.8 `story_id`):** `gwe-alife` — разбор состояния
+`CSE_ALifeObject` в `spawn.rs` (`SpawnObject::{story_id, spawn_story_id, story_name}`,
+`story_name_from_spawn_ini`, `SpawnFile::{story_objects, story_object, story_object_by_id}`),
+новый `story.rs` (`StoryIndex`, `StoryConflict`), `AlifeRegistries::register_spawn_story_objects`;
+тесты `tests/story_tests.rs` — 12 (9 синтетических + 3 по реальным данным), `gwe-alife` зелёный.
+Реальный GW `all.spawn`: 369 имён `[story_object]` (уникальны), 18 числовых `m_story_id`, 1 объект с
+обоими ключами (386 объектов с story id); 37 `level.spawn`: 381 имя, 43 числовых ида. Документация —
+`docs/gameplay.md` §14. Остаётся по §10.8: фолбэк `system_ini()`-ключа `story_id` и динамические
+стори-иды (`axr_dynamic_spawn.dynamic_story_id`) — Lua/рантайм W1/W2, связка `alife():story_object(id)`.

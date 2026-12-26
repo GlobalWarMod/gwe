@@ -61,8 +61,8 @@
 //! (terrains, squads, config, counters); the on-disk container is owned by
 //! the snapshot layer.
 //! Positions of non-`CSE_Abstract` class data in spawn packets (inventory,
-//! shape, custom data) are ignored; only the common spawn packet head is
-//! parsed.
+//! shape, custom data) beyond the `CSE_ALifeObject` state head (spawn ini,
+//! numeric story ids) are ignored.
 
 /// Wave 18C (D24 item 5): simulation board — smart terrain purposes and
 /// derived squad jobs (`SimBoard`, `SquadJob`, `TerrainPurpose`).
@@ -75,6 +75,7 @@ pub mod sim;
 pub mod smart;
 pub mod spawn;
 pub mod squad;
+pub mod story;
 
 pub use error::{AlifeError, AlifeResult};
 pub use game_graph::{
@@ -90,10 +91,13 @@ pub use smart::{
     load_all_defs, load_level_terrains, LevelTerrainsStats, SmartTerrainDef, DEFAULT_MAX_POPULATION,
 };
 pub use spawn::{
-    SpawnFile, SpawnHeader, SpawnObject, ALL_SPAWN_ARTEFACT_CHUNK, ALL_SPAWN_GAME_GRAPH_CHUNK,
-    ALL_SPAWN_HEADER_CHUNK, ALL_SPAWN_OBJECTS_CHUNK, ALL_SPAWN_PATROL_CHUNK, GRAPH_POINT_SECTION,
-    M_SPAWN, M_SPAWN_VERSION, SMART_TERRAIN_SECTION,
+    story_name_from_spawn_ini, SpawnFile, SpawnHeader, SpawnObject, ALL_SPAWN_ARTEFACT_CHUNK,
+    ALL_SPAWN_GAME_GRAPH_CHUNK, ALL_SPAWN_HEADER_CHUNK, ALL_SPAWN_OBJECTS_CHUNK,
+    ALL_SPAWN_PATROL_CHUNK, GRAPH_POINT_SECTION, INVALID_STORY_ID, M_SPAWN, M_SPAWN_VERSION,
+    SMART_TERRAIN_SECTION, STATE_SPAWN_STORY_ID_VERSION, STATE_STORY_ID_VERSION,
+    STORY_OBJECT_SECTION,
 };
+pub use story::{StoryConflict, StoryIndex};
 pub use squad::{load_squad_defs, SquadDef, SquadDefs, SQUAD_DESCR_PATH};
 pub use board::{
     job_for_terrain, SimBoard, SimBoardEntry, SimBoardStats, SquadJob, TerrainPurpose,

@@ -21,9 +21,28 @@
 //! starts with: `u16 M_SPAWN (1)`, Z-string `section`, Z-string `name`,
 //! `u8 game_id`, `u8 rp`, `vec3 position`, `vec3 angle`, `u16 respawn_time`,
 //! `u16 id`, `u16 parent_id`, `u16 phantom_id`, `u16 flags`, and when
-//! `flags & (1 << 5)` (`M_SPAWN_VERSION`) is set, `u16 version`. The
-//! class-specific tail is not needed for the ALife world model and is
-//! ignored.
+//! `flags & (1 << 5)` (`M_SPAWN_VERSION`) is set, `u16 version`.
+//!
+//! # Story ids
+//!
+//! The state of a `CSE_ALifeObject` (`STATE_Write` of
+//! `xrServer_Objects_ALife.cpp`) stores the numeric `story_id` of the object;
+//! its head is `u16 graph_id`, `f32 distance`, `u32 direct_control`,
+//! `u32 node_id`, `u32 flags`, Z-string `ini_string` (the object spawn ini,
+//! `se_obj:spawn_ini()`), `u32 story_id` (`version > 61`) and
+//! `u32 spawn_story_id` (`version > 111`). `INVALID_STORY_ID` (`u32::MAX`)
+//! means "no story id". Classes that are not derived from `CSE_ALifeObject`
+//! (`graph_point` = `CSE_ALifeGraphPoint`) have a completely different state
+//! head and no story id; those packets are recognised and skipped.
+//!
+//! GlobalWar keeps its story ids as **strings** (`scripts/story_objects.script`:
+//! `[story_object]` section of the object spawn ini, `story_id = <name>` or a
+//! bare `<name>` line; a section's `story_id = <name>` config key is the other
+//! source, it is not read here). [`SpawnObject::story_name`] holds that string,
+//! [`SpawnObject::story_id`] and [`SpawnObject::spawn_story_id`] hold the numeric
+//! state ids, and [`SpawnFile::story_objects`], [`SpawnFile::story_object`],
+//! [`SpawnFile::story_object_by_id`] and [`crate::story::StoryIndex`] index them.
+//!
 //!
 //! # Per-level `level.spawn`
 //!
@@ -58,6 +77,19 @@ pub const ALL_SPAWN_GAME_GRAPH_CHUNK: u32 = 4;
 pub const SMART_TERRAIN_SECTION: &str = "smart_terrain";
 /// Section of a game graph anchor object placed in `level.spawn`.
 pub const GRAPH_POINT_SECTION: &str = "graph_point";
+/// `m_story_id` value meaning "no story id" (`INVALID_STORY_ID`).
+pub const INVALID_STORY_ID: u32 = u32::MAX;
+/// Section name of the story id block in an object spawn ini
+/// (`scripts/story_objects.script`).
+pub const STORY_OBJECT_SECTION: &str = "story_object";
+
+/// Object state version from which `CSE_ALifeObject` writes the numeric
+/// `m_story_id` (`CSE_ALifeObject::STATE_Read`, `m_wVersion > 61`).
+pub const STATE_STORY_ID_VERSION: u16 = 61;
+/// Object state version from which the numeric `m_spawn_story_id` follows
+/// (`CSE_ALifeObject::STATE_Read`, `m_wVersion > 111`); from the same version
+/// on the state size field directly follows `m_tSpawnID`.
+pub const STATE_SPAWN_STORY_ID_VERSION: u16 = 111;
 
 /// Parsed `CALifeSpawnHeader` of `all.spawn` (chunk 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +153,15 @@ pub struct SpawnObject {
     pub flags: u16,
     /// Spawn packet version (`m_wVersion`, 0 when the flag is not set).
     pub version: u16,
+    /// Numeric story id of the object state (`m_story_id`); `None` when
+    /// `INVALID_STORY_ID` or the packet carries no ALife object state.
+    pub story_id: Option<u32>,
+    /// Numeric spawn story id of the object state (`m_spawn_story_id`); `None`
+    /// when `INVALID_STORY_ID`.
+    pub spawn_story_id: Option<u32>,
+    /// String story id of the `[story_object]` section of the object spawn ini
+    /// (`scripts/story_objects.script`, GlobalWar style).
+    pub story_name: Option<String>,
 }
 
 impl SpawnObject {
@@ -287,6 +328,28 @@ impl SpawnFile {
             .iter()
             .find(|o| o.is_smart_terrain() && o.name.eq_ignore_ascii_case(name))
     }
+
+    /// Objects carrying a story id: a string `[story_object]` name from the
+    /// spawn ini or a numeric state story id, in file order.
+    pub fn story_objects(&self) -> impl Iterator<Item = &SpawnObject> + '_ {
+        self.objects
+            .iter()
+            .filter(|o| o.story_name.is_some() || o.story_id.is_some())
+    }
+
+    /// First object whose spawn ini names this story id (ASCII case-insensitive).
+    pub fn story_object(&self, story_name: &str) -> Option<&SpawnObject> {
+        self.objects.iter().find(|o| {
+            o.story_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(story_name))
+        })
+    }
+
+    /// First object whose numeric state `story_id` equals `story_id`.
+    pub fn story_object_by_id(&self, story_id: u32) -> Option<&SpawnObject> {
+        self.objects.iter().find(|o| o.story_id == Some(story_id))
+    }
 }
 
 /// Parse the spawn graph chunk (`all.spawn` chunk 1) into objects.
@@ -382,6 +445,7 @@ fn parse_packet(packet: &[u8], spawn_id: u32) -> AlifeResult<SpawnObject> {
     } else {
         0
     };
+    let story = parse_packet_story(&mut c, version);
     Ok(SpawnObject {
         spawn_id,
         id,
@@ -393,5 +457,120 @@ fn parse_packet(packet: &[u8], spawn_id: u32) -> AlifeResult<SpawnObject> {
         respawn_time,
         flags,
         version,
+        story_id: story.story_id,
+        spawn_story_id: story.spawn_story_id,
+        story_name: story.story_name,
     })
+}
+
+/// Story data read from the object state block after the spawn packet head.
+#[derive(Debug, Default)]
+struct PacketStory {
+    story_id: Option<u32>,
+    spawn_story_id: Option<u32>,
+    story_name: Option<String>,
+}
+
+/// Skip `n` bytes of the cursor; `false` when they are not there.
+fn skip_bytes(c: &mut Cursor<'_>, n: usize) -> bool {
+    c.read_bytes(n).is_ok()
+}
+
+/// Read the story ids out of the state block that follows the spawn packet
+/// head: the `CSE_Abstract::Spawn_Write` tail (`game_type`, script version,
+/// client data, `m_tSpawnID`, state size) and the `CSE_ALifeObject::STATE_Write`
+/// head (`graph_id`, `distance`, `direct_control`, `node_id`, `flags`, spawn
+/// ini, `m_story_id`, `m_spawn_story_id`).
+///
+/// Only state versions above [`STATE_SPAWN_STORY_ID_VERSION`] are read: older
+/// versions insert extra spawn fields before the state size (see
+/// `CSE_Abstract::Spawn_Read`), and GlobalWar content is version 128 throughout.
+/// Classes whose state is not a `CSE_ALifeObject` state (`graph_point` =
+/// `CSE_ALifeGraphPoint` writes two Z-strings and four bytes) yield no story
+/// data: the head does not parse or the string read is not a spawn ini.
+fn parse_packet_story(c: &mut Cursor<'_>, version: u16) -> PacketStory {
+    let mut out = PacketStory::default();
+    if version <= STATE_SPAWN_STORY_ID_VERSION {
+        return out;
+    }
+    if !skip_bytes(c, 2) || !skip_bytes(c, 2) {
+        return out; // m_wVersion > 120 game type, m_wVersion > 69 script version
+    }
+    let Ok(client_size) = c.u16() else {
+        return out; // m_wVersion > 93 client data size
+    };
+    if !skip_bytes(c, client_size as usize) || !skip_bytes(c, 2) {
+        return out; // client data, m_tSpawnID (m_wVersion > 79)
+    }
+    let Ok(state_size) = c.u16() else {
+        return out; // state block size, the u16 itself included
+    };
+    if state_size < 2 {
+        return out;
+    }
+    let Ok(state) = c.read_bytes(state_size as usize - 2) else {
+        return out;
+    };
+    let mut s = Cursor::new(state);
+    if s.u16().is_err()
+        || s.f32().is_err()
+        || s.u32().is_err()
+        || s.u32().is_err()
+        || s.u32().is_err()
+    {
+        return out;
+    }
+    let Ok(ini) = s.string_z() else {
+        return out;
+    };
+    if !ini.is_empty() && !ini.trim_start().starts_with('[') {
+        return out;
+    }
+    let Ok(story) = s.u32() else {
+        return out;
+    };
+    let Ok(spawn_story) = s.u32() else {
+        return out;
+    };
+    out.story_id = (story != INVALID_STORY_ID).then_some(story);
+    out.spawn_story_id = (spawn_story != INVALID_STORY_ID).then_some(spawn_story);
+    out.story_name = story_name_from_spawn_ini(&ini);
+    out
+}
+
+/// The GlobalWar string story id of an object spawn ini: the first usable line
+/// of the `[story_object]` section, either `story_id = <name>` or a bare
+/// `<name>` token (mirrors `check_spawn_ini_for_story_id` in
+/// `scripts/story_objects.script`). Inline `;` comments are dropped.
+pub fn story_name_from_spawn_ini(ini: &str) -> Option<String> {
+    let mut in_section = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with(';')
+            || line.starts_with("//")
+            || line.starts_with('#')
+        {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(name) = rest.strip_suffix(']') {
+                in_section = name.trim().eq_ignore_ascii_case(STORY_OBJECT_SECTION);
+                continue;
+            }
+        }
+        if !in_section {
+            continue;
+        }
+        let line = line.split(';').next().unwrap_or("").trim();
+        let name = match line.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("story_id") && !value.trim().is_empty() => {
+                value.trim()
+            }
+            Some((key, _)) => key.trim(),
+            None => line.split_whitespace().next().unwrap_or(""),
+        };
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    None
 }

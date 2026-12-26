@@ -44,7 +44,7 @@ use crate::board::{SquadJob, TerrainPurpose};
 use crate::game_graph::{GameGraph, GameLevel};
 use crate::loader::LevelDataset;
 use crate::smart::SmartTerrainDef;
-use crate::spawn::{GRAPH_POINT_SECTION, SMART_TERRAIN_SECTION};
+use crate::spawn::{SpawnFile, GRAPH_POINT_SECTION, SMART_TERRAIN_SECTION};
 use crate::squad::{SquadDef, SquadDefs};
 
 /// Builtin provider id of the ALife data layer.
@@ -402,6 +402,44 @@ impl AlifeRegistries {
                     index as i32,
                     &mut ctx,
                 );
+            }
+        }
+        count
+    }
+
+    /// Register the named story objects of a spawn file — the `[story_object]`
+    /// string story ids of the object spawn ini (`scripts/story_objects.script`,
+    /// GlobalWar style) — as builtin records; the key is the lower-cased story
+    /// id, order = file order. Numeric state story ids (`m_story_id`) are not
+    /// string story ids and stay in [`SpawnObject::story_id`] /
+    /// [`crate::story::StoryIndex`]. Returns the number of registered records.
+    pub fn register_spawn_story_objects(&mut self, file: &SpawnFile) -> usize {
+        let mut ctx = Ctx::builtin(BUILTIN_PROVIDER);
+        let mut count = 0usize;
+        for (index, obj) in file.objects.iter().enumerate() {
+            let Some(name) = obj.story_name.as_deref() else {
+                continue;
+            };
+            let story_id = name.to_ascii_lowercase();
+            if story_id.is_empty() {
+                continue;
+            }
+            let kind = if obj.is_smart_terrain() {
+                StoryObjectKind::SmartTerrain
+            } else {
+                StoryObjectKind::Other
+            };
+            let def = StoryObjectDef {
+                story_id: story_id.clone(),
+                section: obj.section.to_ascii_lowercase(),
+                kind,
+            };
+            if self
+                .story_objects
+                .register_ordered(story_id, def, index as i32, &mut ctx)
+                .is_ok()
+            {
+                count += 1;
             }
         }
         count
