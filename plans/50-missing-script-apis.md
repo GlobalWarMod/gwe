@@ -1246,3 +1246,26 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 4. **Следом (после освобождения крейтов):** W1/W2 `ini_file`/`gwe.level`/время/события-колбэки/
    `alife.object`/`audio`/`get_hud`→`gwe.ui`; интеграция API-2b в `gwe-app`/`gwe-headless` и Lua
    `gwe.registry`; интеграция оружейного ядра; `lfs`/`getFS():update_path`; `ui_*` порт.
+
+## 10. Решения владельца по §8.1 (2026-12-26)
+
+1. **`lfs`** — делаем мини-VFS на `ScriptFs` (`dir`/`attributes`/`currentdir`/`mkdir`/`touch`).
+2. **`time_global_async()`** — тот же монотонный счётчик мс, что и `time_global()`.
+3. **64 GW-форковых метода `level.*`** (`command_*`, `evolution_*`, `ui_preview_*`, `draw_*`,
+   `survival_*`, `weather_lock*`) — **не тащим**; при необходимости позже свои `gwe.*`.
+4. **`ui_*`** — порт на `gwe.ui` в порядке: `gw_ui`-кит → диалоги → опции → PDA → HUD → редактор
+   фракций; недостающие узлы **`EditBox`, `ComboBox`, `ProgressBar`** добавить.
+5. **`db.actor`** — минимальный набор ~20 методов/свойств на W1 (остальные по востребованию);
+   `health/radiation/bleeding/power/satiety/psy_health` мапить на состояние `gwe.actor`/симуляции.
+6. **`getFS()`** — Lua VFS-доступ: чтение `gamedata/`+`appdata/` слоями, `update_path` как
+   регистрация/кэш каталога, запись — в `appdata/` и (по явному требованию владельца) **в
+   `gamedata/configs` как в GW** (см. п.7).
+7. **Запись `ini_file`** — нужна возможность писать **и в `gamedata/configs` как GW**, и в
+   `appdata/`-оверлей; выбор цели/оверлея поддерживается, чтение видит оверлей/изменённый файл;
+   безопасные пути/лимиты/атомарная запись обязательны.
+8. **`story_object`** — парсим `story_id` в `gwe-alife::SpawnObject` и заводим реестр
+   story-id → объект.
+
+**Статус подготовки:** LTX writer/editor (`LtxEditor`/`LtxFile`/`AppDataTarget`) сделан
+(`ddcf908`, 3030 конфигов GW byte-for-byte); для п.7 добавляется write-target для
+`gamedata/configs`; `db` гибрид C+D и 2C-2 руки/offhand — в работе (`4a8fd42d…`, `996d4363…`).
