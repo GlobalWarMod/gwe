@@ -207,9 +207,10 @@ bottom в dp), tint }` (`tree.rs:180-188`), построители `texture_size
 
 ## 2. Экраны и виджеты
 
-### 2.1 Виды узлов (`NodeKind`) — 12
+### 2.1 Виды узлов (`NodeKind`) — 15
 
-`crates/gwe-ui/src/tree.rs:190-211`; данные виджетов — `crates/gwe-ui/src/widgets.rs`.
+`crates/gwe-ui/src/tree.rs:192-218`; данные виджетов — `crates/gwe-ui/src/widgets.rs`,
+форм-полей — `crates/gwe-ui/src/fields.rs`.
 
 | `NodeKind` | Данные | Построитель `UiTree` | Lua-построитель |
 |---|---|---|---|
@@ -225,9 +226,16 @@ bottom в dp), tint }` (`tree.rs:180-188`), построители `texture_size
 | `Tabs(TabsData)` | `tabs`, `active`, `tab_height` (32 dp), `hover` | `tabs` | `v:tabs(props)` |
 | `Modal(ModalData)` | `open`, `backdrop` (чёрный 60 %), `animated`, `close_on_backdrop` | `modal` | `v:modal(props, fn)` |
 | `Tooltip(TooltipData)` | `text`, `visible`, `delay`, `hover_time` | `tooltip` | `v:tooltip(props)` |
+| `EditBox(EditBoxData)` | `text`, `placeholder`, `cursor`, `max_chars`, `allowed`, `blink_period`, `blink_t` | `edit_box` | — (Lua-мост: отдельная волна) |
+| `ComboBox(ComboBoxData)` | `items`, `selected`, `open`, `row_height`, `max_visible_rows`, `first_row`, `hover`, `font_size` | `combo_box` | — |
+| `ProgressBar(ProgressBarData)` | `min`, `max`, `value`, `thickness`, `label`, `fill` | `progress_bar` | — |
 
 `Modal` и `Tooltip` — overlay-виды: рисуются вторым проходом и не участвуют в обычном
 обходе (`NodeKind::is_overlay`).
+
+`EditBox`, `ComboBox`, `ProgressBar` — форм-поля для портирования `ui_*`
+(план 50 §5.3): данные и события в `crates/gwe-ui/src/fields.rs`, подробности —
+§2.3.
 
 `UiTree` — публичные методы (неполный, но полный по построителям и рантайм-сеттерам):
 `new(theme)`, `root()`, `theme()`, `set_theme`, `revision`, `visual_revision`,
@@ -241,7 +249,12 @@ bottom в dp), tint }` (`tree.rs:180-188`), построители `texture_size
 `take_actions`, `set_focus`, `top_modal`, `handle_event`, `advance`, `hit_test`,
 `focus_next`, `focus_first`, `focus_order`.
 
-`NodeProps` (`tree.rs:224-434`) — общие свойства: размеры (`width/height/min_*/max_*/size`),
+Форм-поля (§2.3): `edit_box`, `combo_box`, `progress_bar`, `set_edit_text`,
+`edit_text`, `edit_cursor`, `set_edit_cursor`, `edit_insert`, `set_combo_items`,
+`set_combo_selected`, `combo_selected`, `combo_selected_text`, `set_combo_open`,
+`combo_open`, `set_progress`, `progress`, `widget_events`, `take_widget_events`.
+
+`NodeProps` (`tree.rs:232-442`) — общие свойства: размеры (`width/height/min_*/max_*/size`),
 flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 отступы (`padding*`), фон/бордер/радиус, шрифт (`font_family/font_size/font_weight`),
 текст (`text_color/text_align/text_wrap/ellipsis/max_lines`), `anchor`, `when`,
@@ -264,32 +277,122 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 - `UiKey::{Tab, BackTab, Enter, Escape, Up, Down, Left, Right, Space}` (`BackTab` —
   это Shift+Tab, отдельного поля модификатора нет).
 - `UiEvent::{PointerMove{x,y}, PointerDown{button}, PointerUp{button}, Wheel{delta_y},
-  Key{key, pressed}, FocusLost}`; `Wheel::delta_y` в `dp`, положительное значение
-  прокручивает вниз.
+  Key{key, pressed}, Text(TextInput), FocusLost}`; `Wheel::delta_y` в `dp`,
+  положительное значение прокручивает вниз. `Text` несёт `TextInput` (`fields.rs`:
+  `Insert(char)`, `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End`, `Clear`) —
+  текстовый ввод и клавиши без варианта в `UiKey`; расширять `UiKey`/`UiAction`
+  нельзя — их матчат исчерпывающе `gwe-app` и `gwe-lua-api`.
 - `UiAction::{Click(NodeId), ValueChanged(NodeId, f32), Checked(NodeId, bool),
   TabChanged(NodeId, u32), Scrolled(NodeId), FocusChanged(Option<NodeId>),
   RowClicked(NodeId, u32), Dismiss(NodeId)}` — забираются через `take_actions()`.
+- `UiWidgetEvent::{EditText{node, text}, EditSubmit{node, text}, EditCancel{node},
+  ComboChanged{node, index}, ComboOpen{node, open}}` (`fields.rs`) — события с
+  payload'ом, не влезающим в `UiAction`; очередь `widget_events()` /
+  `take_widget_events()`, `UiWidgetEvent::node()` — id узла.
 
-Семантика `UiTree::handle_event` (`tree.rs:1482`):
+Семантика `UiTree::handle_event` (`tree.rs:1765`):
 - `PointerMove` — обновляет hover, тянет ползунок слайдера и скроллбар.
-- `hit_test` (`tree.rs:1977-2015`): самый глубокий видимый узел с `pointer_events` и
+- `hit_test` (`tree.rs:2495-2533`): самый глубокий видимый узел с `pointer_events` и
   не `Disabled`; более поздние соседи выше; пока открыта модалка, попадания получает
   только её поддерево (клик по подложке возвращает саму модалку; при
   `close_on_backdrop` — `UiAction::Dismiss`). Дети, вылезшие за `clip_children`/`Scroll`,
-  не получают попаданий, т.к. точка обязана быть внутри rect предка.
+  не получают попаданий, т.к. точка обязана быть внутри rect предка. У открытого
+  `ComboBox` попап ниже коробки считается частью узла (`combo_popup_contains`).
 - `Wheel` — прокрутка `Scroll`/`VirtualList`.
-- Клавиши (`tree.rs:1723-1741`): `Tab`/`BackTab` — переход фокуса по focusable-узлам
+- Клавиши (`tree.rs:2087-2101`): `Tab`/`BackTab` — переход фокуса по focusable-узлам
   с зацикливанием; `Enter`/`Space` — активация фокуса (`Button` → `Click`,
-  `Checkbox` → `Checked`, `VirtualList` → `RowClicked` по выделенной строке);
-  `Escape` — `Dismiss(top_modal)`; стрелки — слайдер/список/табы (`on_arrow`).
+  `Checkbox` → `Checked`, `VirtualList` → `RowClicked` по выделенной строке,
+  `EditBox` → `EditSubmit` по `Enter`, `ComboBox` → открыть/закрыть попап);
+  `Escape` — закрыть попап `ComboBox`, `EditCancel` для `EditBox`, иначе
+  `Dismiss(top_modal)`; стрелки — слайдер/список/табы/каретка `EditBox`/выбор
+  `ComboBox` (`on_arrow`).
 - `FocusLost` — сброс hover/pressed/focus с `FocusChanged(None)`.
-- `advance(dt)` (`tree.rs:1902-1972`): плавное появление hover/pressed/focus
+- `advance(dt)` (`tree.rs:2403-2490`): плавное появление hover/pressed/focus
   (константа `FADE_SECS = 0.12`), затухание подложки `Modal` при `animated`, задержка
-  показа `Tooltip` по наведению на родителя; раскладку не инвалидирует, поднимает
-  только `visual_revision`.
+  показа `Tooltip` по наведению на родителя, мигание каретки `EditBox`; раскладку не
+  инвалидирует, поднимает только `visual_revision`.
 
-Прокрутка: `ScrollData` + геометрия скроллбара (`tree.rs:1381-1463`), полоса тянется
+Прокрутка: `ScrollData` + геометрия скроллбара (`tree.rs:1636-1718`), полоса тянется
 указателем (`drag_grab`/`drag_start_offset`), колесо двигает `offset`/`offset_x`.
+
+### 2.3 Форм-поля: `EditBox`, `ComboBox`, `ProgressBar`
+
+Добавлены для портирования `ui_*` (план 50 §5.3: `InitEditBox` 8, `InitComboBox` 13,
+`InitProgressBar` 3). Данные — `crates/gwe-ui/src/fields.rs`, построители и сеттеры —
+`crates/gwe-ui/src/tree.rs`, отрисовка — `draw.rs` (`emit_edit_box`, `emit_combo_box`,
+`emit_progress_bar`), дефолтные стили — `Theme::resolve_with` (`style.rs`), внутренние
+размеры — `measure_leaf` (`layout.rs`).
+
+| `NodeKind` | Данные (`fields.rs`) | Построитель `UiTree` | Focusable | События |
+|---|---|---|---|---|
+| `EditBox(EditBoxData)` | `text`, `placeholder`, `cursor` (байт), `max_chars`, `allowed`, `blink_period`, `blink_t` | `edit_box` | да | `UiWidgetEvent::EditText` / `EditSubmit` / `EditCancel` |
+| `ComboBox(ComboBoxData)` | `items`, `selected`, `open`, `row_height` (28 dp), `max_visible_rows` (8), `first_row`, `hover`, `font_size` (14 dp) | `combo_box` | да | `UiWidgetEvent::ComboChanged` / `ComboOpen` |
+| `ProgressBar(ProgressBarData)` | `min`, `max`, `value`, `thickness` (8 dp), `label`, `fill` | `progress_bar` | нет | — |
+
+Рантайм-сеттеры/геттеры (`tree.rs`): `set_edit_text`/`edit_text`,
+`set_edit_cursor`/`edit_cursor`, `edit_insert`, `set_combo_items`,
+`set_combo_selected`/`combo_selected`/`combo_selected_text`,
+`set_combo_open`/`combo_open`, `set_progress`/`progress`,
+`widget_events`/`take_widget_events`. Данные на узле:
+`UiNode::{edit_box, combo_box, progress_bar}`.
+
+**Конвенции.** Значения — `min..=max`, как у `SliderData` (у `ProgressBarData` есть
+`from_fraction`, `from_percent`, `fraction()`, `percent()`); `cursor` — байтовое
+смещение по границе UTF-8 (как в `ConsoleUiState`); `row_height` у `ComboBox` —
+полная высота коробки и строки попапа (рамка вычитается в `measure_leaf`); все
+размеры в `dp`.
+
+**`EditBox`.** Однострочный ввод: `UiEvent::Text(TextInput::{Insert(char),
+Backspace, Delete, Left, Right, Home, End, Clear})` применяется к сфокусированному
+узлу (фильтр `allowed`, лимит `max_chars`, `Disabled` — игнор). `UiKey::Left/Right`
+двигают каретку (фокус остаётся), `Up/Down` уходят в обход фокуса, `Enter` —
+`EditSubmit`, `Escape` — `EditCancel`, `Space` сам по себе ничего не вставляет
+(пробел приходит как `Insert(' ')`). Клик по полю фокусирует его и ставит каретку в
+конец; потеря фокуса сбрасывает фазу мигания. Каретка мигает в `advance(dt)`
+(`blink_period`, по умолчанию 1 с, `0` — не мигает) и перерисовывается без
+инвалидации раскладки (только `visual_revision`). Вставка строкой (paste) —
+`UiTree::edit_insert` (эмитит `EditText`), программная установка — `set_edit_text`
+(событий не эмитит). Стиль по умолчанию: фон `surface` (`disabled_bg`), рамка
+`border` 1 dp (`focus_ring` 2 dp в фокусе), `radius_small`, padding `8×4 dp`, шрифт
+`font_size_body`, текст `text` (`disabled_text`); пустое поле рисует `placeholder`
+цветом `text_muted`. Авто-ширина — максимум из ширин текста и плейсхолдера + 2 dp
+под каретку; когда каретка выходит за контент, текст сдвигается по горизонтали.
+
+**`ComboBox`.** Закрытая коробка: выбранный пункт (`selected_text`) и шеврон (три
+полосы) справа. Клик по коробке (или `Enter`/`Space` в фокусе) открывает попап
+ниже коробки; клик по строке попапа выбирает её и закрывает; клик вне, `Escape`
+или повторный клик по коробке — закрывает; `Up/Down` в фокусе меняют `selected`
+(в том числе в закрытом состоянии) и держат фокус. Окно попапа — `max_visible_rows`
+строк (`0` = все), `first_row` следует за выбранным (`ensure_visible`); колесо мыши
+над открытым попапом листает по одной строке. Попап рисует сам узел в своём
+z-порядке и клипует по собственному прямоугольнику; `hit_test` считает попап
+частью узла (`combo_popup_contains`). Стиль: фон `surface_alt`, рамка
+`border`/`focus_ring`, `radius_small`, padding `8×0 dp`; строки попапа — фон
+`surface`, выбранная `primary_pressed`, hover `surface_alt`, текст
+`text`/`background`/`disabled_text`.
+
+**`ProgressBar`.** Только отрисовка: дорожка `surface_alt` (`disabled_bg` при
+`Disabled`) и заливка `fill.unwrap_or(primary)` шириной `rect.w * fraction()`;
+скругление — `radius` стиля, ограниченный половиной высоты; `label` (если задан)
+рисуется по центру шрифтом `font_size_small`. Высота при авто-высоте —
+`thickness` dp. Фокуса и событий нет; значение меняет `set_progress` (клампится в
+`min..=max`, нечисловое значение игнорируется).
+
+Пример (Rust):
+
+```rust
+let edit = tree.edit_box(panel, EditBoxData::new("").placeholder("Name").max_chars(16), NodeProps::new());
+let combo = tree.combo_box(panel, ComboBoxData::new(vec!["Low".into(), "High".into()], Some(0)), NodeProps::new());
+let bar = tree.progress_bar(panel, ProgressBarData::from_percent(40.0).label("40%"), NodeProps::new().width(Dimension::dp(200.0)));
+tree.handle_event(UiEvent::Text(TextInput::Insert('A')), &layout); // только при фокусе на edit
+tree.handle_event(UiEvent::Key { key: UiKey::Enter, pressed: true }, &layout);
+for ev in tree.take_widget_events() { /* on_change / on_submit / on_select */ }
+tree.set_progress(bar, 75.0);
+```
+
+Для будущего Lua-моста: имена видов — `edit_box`, `combo_box`, `progress_bar` (как
+`WidgetKind::name` в `registry.rs`), колбэки — `on_change` (текст или индекс),
+`on_submit`, `on_cancel`, `on_select` / `on_open`.
 
 ---
 
@@ -562,6 +665,7 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 | `crates/gwe-ui/src/lib.rs` | реэкспорты ядра, шапка пайплайна |
 | `crates/gwe-ui/src/tree.rs` | `NodeId`, `NodeKind`, `NodeProps`, `FlexProps`, `Anchor*`, `When`, `ImageData`, `UiNode`, `UiTree` (построители, сеттеры, `handle_event`, `advance`, `hit_test`, фокус) |
 | `crates/gwe-ui/src/widgets.rs` | `PointerButton`, `UiKey`, `UiEvent`, `UiAction`, `ScrollData`, `VirtualListData(+Metrics)`, `SliderData`, `CheckboxData`, `TabsData`, `ModalData`, `TooltipData` |
+| `crates/gwe-ui/src/fields.rs` | `TextInput`, `UiWidgetEvent`, `EditBoxData`, `ComboBoxData`, `ProgressBarData` (форм-поля, §2.3) |
 | `crates/gwe-ui/src/style.rs` | `Color`, `EdgeInsets`, `Border`, `TextStyle`, `Style`, `StyleOverride`, `State`, `Tokens`, `Theme`, `ResolvedStyle` |
 | `crates/gwe-ui/src/units.rs` | `Dimension`, `UiScale`, `Rect` |
 | `crates/gwe-ui/src/layout.rs` | `UiLayout`, `LayoutEngine`, `when_matches`, `resolved_style` |
@@ -625,11 +729,12 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 
 ## 5. Тесты и проверка
 
-- `cargo test -p gwe-ui`: **78** тестов — 69 интеграционных
-  (`tests/console_ui.rs` 12, `gwe_ui_core.rs` 9, `gwe_ui_hud.rs` 5,
-  `gwe_ui_polish.rs` 8, `gwe_ui_widgets.rs` 9, `stats_overlay.rs` 26) и 9 внутри
-  крейта (`dialog.rs` 3, `hud.rs` 4, `units.rs` 2). Контрольный шрифт —
-  `crates/gwe-ui/tests/fixtures/DroidSans.ttf` (190 044 байта).
+- `cargo test -p gwe-ui`: **96** тестов — 79 интеграционных
+  (`tests/console_ui.rs` 12, `gwe_ui_core.rs` 9, `gwe_ui_form_fields.rs` 6,
+  `gwe_ui_hud.rs` 5, `gwe_ui_polish.rs` 8, `gwe_ui_save_menu.rs` 4,
+  `gwe_ui_widgets.rs` 9, `stats_overlay.rs` 26) и 17 внутри крейта
+  (`dialog.rs` 3, `hud.rs` 4, `registry.rs` 5, `save_menu.rs` 3, `units.rs` 2).
+  Контрольный шрифт — `crates/gwe-ui/tests/fixtures/DroidSans.ttf` (190 044 байта).
 - `cargo test -p gwe-ui-xray`: **17** — `tests/gwe_ui.rs` 15 + `encoding.rs` 2.
 - `cargo test -p gwe-lua-api`: `tests/ui_lua.rs` **14** (сборка дерева/раскладки на
   двух разрешениях, клик и колбэк, слайдер/чекбокс/табы + сеттеры, virtual_list/
@@ -689,3 +794,25 @@ flex (`row/column/gap/wrap_flex/align_items/justify_content/grow/shrink/grid`),
 - **Цвета/отступы темы зашиты в коде** (`Tokens::default`); файла темы/конфига с
   пользовательскими значениями нет — менять токены можно только из Lua
   (`gwe.ui.theme`) на живой сессии.
+- **`EditBox` — только однострочный, без выделения и буфера обмена.** Нет
+  `selection`, `Ctrl+A/C/V/X`, перетаскивания мышью и постановки каретки кликом
+  (клик фокусирует поле и ставит каретку в конец текста). Вставка — по символу
+  через `UiEvent::Text(TextInput::Insert(ch))` либо строкой через
+  `UiTree::edit_insert` (путь paste). Смещение каретки считается по ширине
+  префикса строки; двунаправленный текст/RTL не поддерживается.
+- **`ComboBox`: попап живёт в z-порядке узла и в прямоугольниках предков.**
+  Список рисует сам узел ниже коробки (`ComboBoxData::popup_rect`), это не
+  дочерний узел: клик по строке попапа ловится, только если точка внутри rect'ов
+  всех предков (`hit_rec`), и попап не переворачивается вверх у нижней границы
+  экрана. Колесо мыши двигает окно на одну строку за событие (величина
+  `delta_y` не учитывается). Одновременно открыт только один combo: открытие
+  другого, клик вне или потеря фокуса закрывают предыдущий.
+- **`ProgressBar` — только горизонтальный.** Вертикальной ориентации, градиентов
+  и сегментов нет; `label` рисуется по центру поверх полосы, форматирование
+  процентов — на стороне вызывающего (`fraction()`/`percent()`).
+- **Форм-поля (`EditBox`/`ComboBox`/`ProgressBar`) ещё не подключены к `gwe.ui`
+  (Lua) и `gwe-app`.** В `gwe-lua-api/src/ui/natives.rs` (разбор `kind`) и
+  `mod.rs` (действие → колбэк) новых видов нет; `UiWidgetEvent` требует дренажа
+  `take_widget_events()` в Lua-мосте. `UiKey`/`UiAction` намеренно не
+  расширялись (их матчат исчерпывающе `gwe-app` и `gwe-lua-api`), поэтому
+  текстовый ввод идёт через `UiEvent::Text(TextInput)`.

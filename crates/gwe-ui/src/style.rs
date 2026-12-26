@@ -500,6 +500,37 @@ impl Theme {
                     font_size = t.font_size_small;
                     text_color = t.text;
                 }
+                NodeKind::EditBox(_) => {
+                    background = Some(if disabled { t.disabled_bg } else { t.surface });
+                    border = Some(if focus_border {
+                        Border::new(t.focus_ring, 2.0)
+                    } else {
+                        Border::new(t.border, 1.0)
+                    });
+                    radius = t.radius_small;
+                    padding = EdgeInsets::xy(t.spacing_sm, t.spacing_xs);
+                    font_size = t.font_size_body;
+                    font_weight = 400;
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
+                NodeKind::ComboBox(_) => {
+                    background = Some(if disabled { t.disabled_bg } else { t.surface_alt });
+                    border = Some(if focus_border {
+                        Border::new(t.focus_ring, 2.0)
+                    } else {
+                        Border::new(t.border, 1.0)
+                    });
+                    radius = t.radius_small;
+                    padding = EdgeInsets::xy(t.spacing_sm, 0.0);
+                    font_size = t.font_size_body;
+                    font_weight = 400;
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
+                NodeKind::ProgressBar(_) => {
+                    radius = t.radius_small;
+                    font_size = t.font_size_small;
+                    text_color = if disabled { t.disabled_text } else { t.text };
+                }
                 _ => {}
             }
         }

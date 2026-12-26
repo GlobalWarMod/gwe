@@ -726,6 +726,80 @@ fn measure_leaf(
             width: 0.0,
             height: scale.dp(24.0),
         },
+        NodeKind::EditBox(d) => {
+            let extra = when_patch(node, scale.viewport);
+            let style = tree.theme().resolve_with(node, extra);
+            let px = scale.dp(style.font_size);
+            let mut w = 0.0f32;
+            let mut h = 0.0f32;
+            for text in [d.text.as_str(), d.placeholder.as_str()] {
+                if text.is_empty() {
+                    continue;
+                }
+                let id = shaper.shape(&ShapeRequest {
+                    text,
+                    family: style.family,
+                    px,
+                    weight: style.font_weight,
+                    wrap: false,
+                    max_width: None,
+                    ellipsis: false,
+                    max_lines: 0,
+                });
+                let shaped = shaper.shaped(id);
+                if shaped.width.is_finite() {
+                    w = w.max(shaped.width.max(0.0));
+                }
+                if shaped.height.is_finite() {
+                    h = h.max(shaped.height.max(0.0));
+                }
+            }
+            if h <= 0.0 {
+                h = px * 1.2;
+            }
+            TSize {
+                width: w + scale.dp(2.0),
+                height: h,
+            }
+        }
+        NodeKind::ComboBox(c) => {
+            let extra = when_patch(node, scale.viewport);
+            let style = tree.theme().resolve_with(node, extra);
+            let px = scale.dp(style.font_size);
+            let mut w = scale.dp(24.0);
+            if let Some(text) = c.selected_text() {
+                if !text.is_empty() {
+                    let id = shaper.shape(&ShapeRequest {
+                        text,
+                        family: style.family,
+                        px,
+                        weight: style.font_weight,
+                        wrap: false,
+                        max_width: None,
+                        ellipsis: false,
+                        max_lines: 0,
+                    });
+                    let tw = shaper.shaped(id).width;
+                    if tw.is_finite() {
+                        w += tw.max(0.0);
+                    }
+                }
+            }
+            TSize {
+                width: w,
+                // The box height is `row_height` including the border.
+                height: (scale.dp(c.row_height.max(1.0))
+                    - style
+                        .border
+                        .map(|b| scale.dp(b.width.max(0.0)) * 2.0)
+                        .unwrap_or(0.0))
+                    .max(0.0),
+            }
+        }
+        NodeKind::ProgressBar(p) => TSize {
+            width: 0.0,
+            height: scale.dp(p.thickness.max(1.0)),
+        },
         _ => TSize::ZERO,
     }
 }

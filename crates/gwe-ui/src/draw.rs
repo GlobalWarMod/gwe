@@ -35,6 +35,7 @@ use crate::style::{Color, ResolvedStyle, TextAlign, TextWrap};
 use crate::text::{ShapeRequest, TextRun, TextShaper};
 use crate::tree::{ImageData, NodeId, NodeKind, UiNode, UiTree};
 use crate::units::{Rect, UiScale};
+use crate::fields::{ComboBoxData, EditBoxData, ProgressBarData};
 use crate::widgets::{SliderData, VirtualListData};
 
 /// Plain textured/9-slice quad (radius may be non-zero for the SDF SDF path).
@@ -570,6 +571,20 @@ impl UiDrawList {
                 self.emit_box(tree, &style, rect, scale, clip_id);
                 self.emit_tabs(tree, layout, shaper, node, data, &style, rect, clip_id);
                 self.emit_highlight(tree, node, rect, scale.dp(style.radius.max(0.0)), clip_id);
+            }
+            NodeKind::EditBox(data) => {
+                self.emit_box(tree, &style, rect, scale, clip_id);
+                self.emit_edit_box(tree, layout, shaper, node, data, &style, rect, clip_id);
+                self.emit_highlight(tree, node, rect, scale.dp(style.radius.max(0.0)), clip_id);
+            }
+            NodeKind::ComboBox(data) => {
+                self.emit_box(tree, &style, rect, scale, clip_id);
+                self.emit_combo_box(tree, layout, shaper, node, data, &style, rect, clip_id);
+                self.emit_highlight(tree, node, rect, scale.dp(style.radius.max(0.0)), clip_id);
+            }
+            NodeKind::ProgressBar(data) => {
+                self.emit_box(tree, &style, rect, scale, clip_id);
+                self.emit_progress_bar(tree, layout, shaper, node, data, &style, rect, clip_id);
             }
             NodeKind::Modal(data) => {
                 // Backdrop (optionally faded via `anim_t`).
@@ -1503,6 +1518,329 @@ impl UiDrawList {
                     index_range: start..end,
                 });
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_edit_box(
+        &mut self,
+        tree: &UiTree,
+        layout: &UiLayout,
+        shaper: &mut TextShaper,
+        node: &UiNode,
+        data: &EditBoxData,
+        style: &ResolvedStyle<'_>,
+        rect: Rect,
+        clip: u32,
+    ) {
+        let t = &tree.theme().tokens;
+        let scale = &layout.scale;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let disabled = node.state == crate::style::State::Disabled;
+        let focused = tree.focused() == Some(node.id) && !disabled;
+        let content = content_rect(rect, style, scale);
+        if content.w <= 0.0 || content.h <= 0.0 {
+            return;
+        }
+        let px = scale.dp(style.font_size);
+        let caret_w = scale.dp(1.5);
+        let caret = data.clamped_cursor();
+        // Horizontal scroll: keep the caret inside the content box.
+        let prefix_w = if caret > 0 {
+            let id = shaper.shape(&ShapeRequest {
+                text: &data.text[..caret],
+                family: style.family,
+                px,
+                weight: style.font_weight,
+                wrap: false,
+                max_width: None,
+                ellipsis: false,
+                max_lines: 0,
+            });
+            let w = shaper.shaped(id).width;
+            if w.is_finite() {
+                w.max(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let scroll = (prefix_w + caret_w - content.w).clamp(0.0, prefix_w);
+        let eff = match self.clip_rect_of(clip) {
+            Some(outer) => outer.intersect(&content),
+            None => Some(content),
+        };
+        let Some(eff) = eff else { return };
+        let inner_clip = self.intern_clip(Some(eff));
+        // Text, or the muted placeholder while the text is empty.
+        let (text, color) = if data.text.is_empty() {
+            (
+                data.placeholder.as_str(),
+                if disabled {
+                    t.disabled_text
+                } else {
+                    t.text_muted
+                },
+            )
+        } else {
+            (data.text.as_str(), style.text_color)
+        };
+        if !text.is_empty() {
+            let spec = TextSpec {
+                text,
+                family: style.family,
+                font_size: style.font_size,
+                weight: style.font_weight,
+                color,
+                align: TextAlign::Left,
+                wrap: TextWrap::NoWrap,
+                ellipsis: false,
+                max_lines: 0,
+            };
+            let area = Rect::new(content.x - scroll, content.y, content.w + scroll, content.h);
+            self.emit_text_spec(layout, shaper, &spec, area, true, inner_clip);
+        }
+        if focused && data.cursor_visible() {
+            let slot = self.tex_slot(tree, TexKey::Solid);
+            let x_max = (content.right() - caret_w).max(content.x);
+            let x = (content.x + prefix_w - scroll).clamp(content.x, x_max);
+            let h = content.h.min(px * 1.2);
+            let y = content.y + (content.h - h) * 0.5;
+            self.push_tex_quad(
+                inner_clip,
+                slot,
+                [x, y],
+                [caret_w, h],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                style.text_color,
+                0.0,
+                MODE_SOLID,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_combo_box(
+        &mut self,
+        tree: &UiTree,
+        layout: &UiLayout,
+        shaper: &mut TextShaper,
+        node: &UiNode,
+        data: &ComboBoxData,
+        style: &ResolvedStyle<'_>,
+        rect: Rect,
+        clip: u32,
+    ) {
+        let t = &tree.theme().tokens;
+        let scale = &layout.scale;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let disabled = node.state == crate::style::State::Disabled;
+        let content = content_rect(rect, style, scale);
+        let indicator = scale.dp(9.0);
+        let gap = scale.dp(6.0);
+        // Closed box: selected label.
+        let label_rect = Rect::new(
+            content.x,
+            content.y,
+            (content.w - indicator - gap).max(0.0),
+            content.h,
+        );
+        if let Some(label) = data.selected_text() {
+            if !label.is_empty() && label_rect.w > 0.0 {
+                let spec = TextSpec {
+                    text: label,
+                    family: style.family,
+                    font_size: style.font_size,
+                    weight: style.font_weight,
+                    color: style.text_color,
+                    align: TextAlign::Left,
+                    wrap: TextWrap::NoWrap,
+                    ellipsis: true,
+                    max_lines: 1,
+                };
+                self.emit_text_spec(layout, shaper, &spec, label_rect, true, clip);
+            }
+        }
+        // Drop-down chevron: three shrinking bars at the right edge.
+        let cx = content.right() - indicator * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let bar_h = scale.dp(2.0);
+        let step = bar_h + scale.dp(1.0);
+        let ind_color = if disabled {
+            t.disabled_text
+        } else {
+            t.text_muted
+        };
+        let slot = self.tex_slot(tree, TexKey::Solid);
+        for (i, k) in [1.0f32, 0.6, 0.25].iter().enumerate() {
+            let w = indicator * *k;
+            let y = cy - step * 1.5 + i as f32 * step;
+            self.push_tex_quad(
+                clip,
+                slot,
+                [cx - w * 0.5, y],
+                [w, bar_h],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                ind_color,
+                bar_h * 0.5,
+                MODE_SOLID,
+            );
+        }
+        // Popup list below the box (not clipped to the box itself).
+        let Some(popup) = data.popup_rect(rect, scale.scale) else {
+            return;
+        };
+        let eff = match self.clip_rect_of(clip) {
+            Some(outer) => outer.intersect(&popup),
+            None => Some(popup),
+        };
+        let Some(eff) = eff else { return };
+        let popup_clip = self.intern_clip(Some(eff));
+        let row_h = data.row_height * scale.scale;
+        if row_h <= 0.0 {
+            return;
+        }
+        let slot = self.tex_slot(tree, TexKey::Solid);
+        self.push_tex_quad(
+            popup_clip,
+            slot,
+            [popup.x, popup.y],
+            [popup.w, popup.h],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            t.surface,
+            scale.dp(t.radius_small),
+            MODE_SOLID,
+        );
+        self.push_outline(tree, popup, t.border, scale.dp(1.0), popup_clip);
+        let (first, end) = data.visible_range();
+        let pad = scale.dp(8.0);
+        for index in first..end {
+            let Some(label) = data.items.get(index as usize) else {
+                continue;
+            };
+            let y = popup.y + (index - first) as f32 * row_h;
+            let row = Rect::new(popup.x, y, popup.w, row_h);
+            let is_sel = data.selected == Some(index);
+            let is_hover = data.hover == Some(index);
+            if is_sel || is_hover {
+                self.push_tex_quad(
+                    popup_clip,
+                    slot,
+                    [row.x, row.y],
+                    [row.w, row.h],
+                    [0.0, 0.0],
+                    [1.0, 1.0],
+                    if is_sel {
+                        t.primary_pressed
+                    } else {
+                        t.surface_alt
+                    },
+                    0.0,
+                    MODE_SOLID,
+                );
+            }
+            if label.is_empty() {
+                continue;
+            }
+            let spec = TextSpec {
+                text: label,
+                family: style.family,
+                font_size: data.font_size,
+                weight: 400,
+                color: if is_sel {
+                    t.background
+                } else if disabled {
+                    t.disabled_text
+                } else {
+                    t.text
+                },
+                align: TextAlign::Left,
+                wrap: TextWrap::NoWrap,
+                ellipsis: true,
+                max_lines: 1,
+            };
+            let area = Rect::new(row.x + pad, row.y, (row.w - pad * 2.0).max(0.0), row.h);
+            self.emit_text_spec(layout, shaper, &spec, area, true, popup_clip);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_progress_bar(
+        &mut self,
+        tree: &UiTree,
+        layout: &UiLayout,
+        shaper: &mut TextShaper,
+        node: &UiNode,
+        data: &ProgressBarData,
+        style: &ResolvedStyle<'_>,
+        rect: Rect,
+        clip: u32,
+    ) {
+        let t = &tree.theme().tokens;
+        let scale = &layout.scale;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let disabled = node.state == crate::style::State::Disabled;
+        let radius = scale.dp(style.radius.max(0.0)).min(rect.h * 0.5);
+        let slot = self.tex_slot(tree, TexKey::Solid);
+        let track = if disabled {
+            t.disabled_bg
+        } else {
+            t.surface_alt
+        };
+        self.push_tex_quad(
+            clip,
+            slot,
+            [rect.x, rect.y],
+            [rect.w, rect.h],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            track,
+            radius,
+            MODE_SOLID,
+        );
+        let fw = rect.w * data.fraction();
+        if fw > 0.0 {
+            let fill = data.fill.unwrap_or(if disabled {
+                t.disabled_text
+            } else {
+                t.primary
+            });
+            self.push_tex_quad(
+                clip,
+                slot,
+                [rect.x, rect.y],
+                [fw, rect.h],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                fill,
+                radius,
+                MODE_SOLID,
+            );
+        }
+        if !data.label.is_empty() {
+            let spec = TextSpec {
+                text: &data.label,
+                family: style.family,
+                font_size: style.font_size,
+                weight: style.font_weight,
+                color: style.text_color,
+                align: TextAlign::Center,
+                wrap: TextWrap::NoWrap,
+                ellipsis: true,
+                max_lines: 1,
+            };
+            let area = content_rect(rect, style, scale);
+            self.emit_text_spec(layout, shaper, &spec, area, true, clip);
         }
     }
 }

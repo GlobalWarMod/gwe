@@ -19,6 +19,7 @@
 
 pub mod dialog;
 pub mod draw;
+pub mod fields;
 pub mod hud;
 pub mod layout;
 pub mod style;
@@ -56,6 +57,9 @@ pub use tree::{
     JustifyContent, NodeId, NodeKind, NodeProps, UiNode, UiTree, When,
 };
 pub use units::{Dimension, Rect, UiScale};
+pub use fields::{
+    ComboBoxData, EditBoxData, ProgressBarData, TextInput, UiWidgetEvent, EDITBOX_BLINK_PERIOD,
+};
 pub use widgets::{
     CheckboxData, ModalData, PointerButton, ScrollData, SliderData, TabsData, TooltipData,
     UiAction, UiEvent, UiKey, VirtualListData, VirtualListMetrics,

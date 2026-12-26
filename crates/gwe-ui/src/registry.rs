@@ -5,9 +5,10 @@
 //! [`crate::draw`]) and the built-in screen builders are untouched; this
 //! module adds owner-tagged registries over the built-in tables:
 //!
-//! * [`UiRegistries::builtin`] registers the **12** widget kinds of
+//! * [`UiRegistries::builtin`] registers the **15** widget kinds of
 //!   [`NodeKind`] (`view`, `text`, `image`, `button`, `spacer`, `scroll`,
-//!   `virtual_list`, `slider`, `checkbox`, `tabs`, `modal`, `tooltip`), the
+//!   `virtual_list`, `slider`, `checkbox`, `tabs`, `modal`, `tooltip`,
+//!   `edit_box`, `combo_box`, `progress_bar`), the
 //!   **7** built-in screens (`hud`, `inventory`, `dialog`, `console`,
 //!   `log_window`, `save_menu`, `stats_overlay`), the default theme as a
 //!   [`ProviderSlot`] provider (`default`) and the **8** built-in HUD widgets
@@ -34,7 +35,7 @@ use crate::tree::NodeKind;
 /// Builtin provider id of the built-in UI tables.
 pub const BUILTIN_PROVIDER: &str = "gwe-ui";
 
-/// Kind of a UI widget (mirrors the 12 [`NodeKind`] variants).
+/// Kind of a UI widget (mirrors the 15 [`NodeKind`] variants).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WidgetKind {
     /// Plain container view.
@@ -61,6 +62,12 @@ pub enum WidgetKind {
     Modal,
     /// Tooltip overlay.
     Tooltip,
+    /// Single-line text box.
+    EditBox,
+    /// Drop-down list.
+    ComboBox,
+    /// Progress bar.
+    ProgressBar,
 }
 
 impl WidgetKind {
@@ -78,6 +85,9 @@ impl WidgetKind {
         WidgetKind::Tabs,
         WidgetKind::Modal,
         WidgetKind::Tooltip,
+        WidgetKind::EditBox,
+        WidgetKind::ComboBox,
+        WidgetKind::ProgressBar,
     ];
 
     /// Stable snake_case name (`view`, `virtual_list`, ...).
@@ -95,6 +105,9 @@ impl WidgetKind {
             WidgetKind::Tabs => "tabs",
             WidgetKind::Modal => "modal",
             WidgetKind::Tooltip => "tooltip",
+            WidgetKind::EditBox => "edit_box",
+            WidgetKind::ComboBox => "combo_box",
+            WidgetKind::ProgressBar => "progress_bar",
         }
     }
 
@@ -119,6 +132,9 @@ impl WidgetKind {
             NodeKind::Tabs(_) => WidgetKind::Tabs,
             NodeKind::Modal(_) => WidgetKind::Modal,
             NodeKind::Tooltip(_) => WidgetKind::Tooltip,
+            NodeKind::EditBox(_) => WidgetKind::EditBox,
+            NodeKind::ComboBox(_) => WidgetKind::ComboBox,
+            NodeKind::ProgressBar(_) => WidgetKind::ProgressBar,
         }
     }
 
@@ -199,6 +215,8 @@ fn is_interactive(kind: WidgetKind) -> bool {
             | WidgetKind::Slider
             | WidgetKind::Checkbox
             | WidgetKind::Tabs
+            | WidgetKind::EditBox
+            | WidgetKind::ComboBox
     )
 }
 
@@ -451,8 +469,8 @@ mod tests {
     #[test]
     fn builtins_cover_12_widget_kinds_7_screens_1_theme_and_8_hud_widgets() {
         let reg = UiRegistries::builtin();
-        assert_eq!(WidgetKind::ALL.len(), 12);
-        assert_eq!(reg.len(), 12);
+        assert_eq!(WidgetKind::ALL.len(), 15);
+        assert_eq!(reg.len(), 15);
         assert_eq!(reg.screen_count(), 7);
         assert_eq!(reg.theme_count(), 1);
         assert_eq!(reg.hud_widget_count(), 8);
@@ -667,7 +685,7 @@ mod tests {
         let hub = RegistryHub::new();
         let handle = UiRegistries::builtin().into_hub(&hub).unwrap();
         assert_eq!(handle.name(), "gwe-ui.registries");
-        assert_eq!(handle.read().len(), 12);
+        assert_eq!(handle.read().len(), 15);
         assert!(hub.contains::<UiRegistries>());
     }
 }

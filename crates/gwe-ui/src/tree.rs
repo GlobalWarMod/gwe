@@ -5,6 +5,7 @@ use crate::layout::UiLayout;
 use crate::style::{Border, Color, EdgeInsets, State, StyleOverride, TextAlign, TextWrap, Theme};
 use crate::text::TextRun;
 use crate::units::{Dimension, Rect};
+use crate::fields::*;
 use crate::widgets::*;
 
 /// Index of a node in the [`UiTree`] arena.
@@ -208,6 +209,12 @@ pub enum NodeKind {
     Modal(ModalData),
     /// Tooltip overlay (flag or hover-with-delay).
     Tooltip(TooltipData),
+    /// Single-line text box (`text`, caret, placeholder, blink).
+    EditBox(EditBoxData),
+    /// Drop-down list (options, selected index, popup).
+    ComboBox(ComboBoxData),
+    /// Progress bar (`min..=max`, `value`), draw-only.
+    ProgressBar(ProgressBarData),
 }
 
 impl NodeKind {
@@ -524,6 +531,28 @@ impl UiNode {
             _ => None,
         }
     }
+
+    /// `EditBox` data of a text-box node.
+    pub fn edit_box(&self) -> Option<&EditBoxData> {
+        match &self.kind {
+            NodeKind::EditBox(d) => Some(d),
+            _ => None,
+        }
+    }
+    /// `ComboBox` data of a drop-down node.
+    pub fn combo_box(&self) -> Option<&ComboBoxData> {
+        match &self.kind {
+            NodeKind::ComboBox(d) => Some(d),
+            _ => None,
+        }
+    }
+    /// `ProgressBar` data of a progress-bar node.
+    pub fn progress_bar(&self) -> Option<&ProgressBarData> {
+        match &self.kind {
+            NodeKind::ProgressBar(d) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// Default transient state refresh: Disabled > Pressed > Hover > Focus > Normal.
@@ -560,6 +589,8 @@ pub struct UiTree {
     dirty_list: Vec<u32>,
     /// Open `Modal` nodes in open order (last = topmost).
     modal_stack: Vec<NodeId>,
+    /// Pending widget events (text / combo payloads) queued by input handling.
+    widget_events: Vec<UiWidgetEvent>,
 }
 
 impl UiTree {
@@ -603,6 +634,7 @@ impl UiTree {
             dirty_flags: vec![true],
             dirty_list: vec![0],
             modal_stack: Vec::new(),
+            widget_events: Vec::new(),
         }
     }
 
@@ -799,6 +831,29 @@ impl UiTree {
         let mut props = props;
         props.pointer_events = false;
         self.alloc(parent, NodeKind::Tooltip(data), props)
+    }
+    /// Single-line text box (focusable; caret, text input, submit/cancel).
+    pub fn edit_box(&mut self, parent: NodeId, data: EditBoxData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::EditBox(data), props)
+    }
+
+    /// Drop-down list (focusable; the popup rows are drawn by the node).
+    pub fn combo_box(&mut self, parent: NodeId, data: ComboBoxData, props: NodeProps) -> NodeId {
+        let mut props = props;
+        props.focusable = true;
+        self.alloc(parent, NodeKind::ComboBox(data), props)
+    }
+
+    /// Progress bar (draw-only, never focusable).
+    pub fn progress_bar(
+        &mut self,
+        parent: NodeId,
+        data: ProgressBarData,
+        props: NodeProps,
+    ) -> NodeId {
+        self.alloc(parent, NodeKind::ProgressBar(data), props)
     }
 
     pub fn set_state(&mut self, id: NodeId, state: State) {
@@ -1164,6 +1219,181 @@ impl UiTree {
         self.nodes[id.index()].tooltip().map(|t| t.visible)
     }
 
+    // ---- Form fields: EditBox / ComboBox / ProgressBar ----
+
+    /// Widget events queued so far (not drained): text edits, submits,
+    /// cancels, combo selection changes and popup toggles.
+    pub fn widget_events(&self) -> &[UiWidgetEvent] {
+        &self.widget_events
+    }
+
+    /// Drain the pending [`UiWidgetEvent`]s (see [`UiTree::actions`] for the
+    /// plain [`UiAction`] queue).
+    pub fn take_widget_events(&mut self) -> Vec<UiWidgetEvent> {
+        std::mem::take(&mut self.widget_events)
+    }
+
+    /// Set the text of an `EditBox` programmatically (truncated to
+    /// `max_chars`, caret clamped into the text). No [`UiWidgetEvent`] is
+    /// emitted. Returns `true` when the text changed.
+    pub fn set_edit_text(&mut self, id: NodeId, text: &str) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::EditBox(d) => d.set_text(text),
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+        }
+        changed
+    }
+
+    /// Text of an `EditBox` node.
+    pub fn edit_text(&self, id: NodeId) -> Option<&str> {
+        self.nodes[id.index()].edit_box().map(|d| d.text.as_str())
+    }
+
+    /// Caret position (byte offset into the text) of an `EditBox` node.
+    pub fn edit_cursor(&self, id: NodeId) -> Option<usize> {
+        self.nodes[id.index()].edit_box().map(|d| d.cursor)
+    }
+
+    /// Move the caret of an `EditBox` (snapped to a char boundary and clamped
+    /// into the text). Returns `true` when the caret moved.
+    pub fn set_edit_cursor(&mut self, id: NodeId, cursor: usize) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::EditBox(d) => {
+                d.cursor = cursor;
+                let clamped = d.clamped_cursor();
+                let moved = clamped != cursor || d.cursor != clamped;
+                d.cursor = clamped;
+                moved
+            }
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+        }
+        changed
+    }
+
+    /// Insert `text` at the caret of an `EditBox` (paste path): every
+    /// character goes through the box filter and `max_chars`; emits
+    /// [`UiWidgetEvent::EditText`] when anything was inserted.
+    pub fn edit_insert(&mut self, id: NodeId, text: &str) -> bool {
+        let full = match &mut self.nodes[id.index()].kind {
+            NodeKind::EditBox(d) => {
+                if !d.insert_str(text) {
+                    return false;
+                }
+                d.blink_t = 0.0;
+                d.text.clone()
+            }
+            _ => return false,
+        };
+        self.touch(id);
+        self.widget_events.push(UiWidgetEvent::EditText {
+            node: id,
+            text: full,
+        });
+        true
+    }
+
+    /// Replace the option list of a `ComboBox` (selection dropped when out of
+    /// range, popup window clamped). No event is emitted.
+    pub fn set_combo_items(&mut self, id: NodeId, items: Vec<String>) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::ComboBox(c) => c.set_items(items),
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+        }
+        changed
+    }
+
+    /// Select an option of a `ComboBox` (out of range = no selection); the
+    /// popup window follows the selection. No event is emitted.
+    pub fn set_combo_selected(&mut self, id: NodeId, index: Option<u32>) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::ComboBox(c) => c.set_selected(index),
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+        }
+        changed
+    }
+
+    /// Selected option index of a `ComboBox` (`None` = no selection or not a
+    /// combo node).
+    pub fn combo_selected(&self, id: NodeId) -> Option<u32> {
+        self.nodes[id.index()].combo_box().and_then(|c| c.selected)
+    }
+
+    /// Label of the selected option of a `ComboBox`.
+    pub fn combo_selected_text(&self, id: NodeId) -> Option<&str> {
+        self.nodes[id.index()]
+            .combo_box()
+            .and_then(|c| c.selected_text())
+    }
+
+    /// Open or close the popup of a `ComboBox` (closing drops the hover row).
+    /// No event is emitted.
+    pub fn set_combo_open(&mut self, id: NodeId, open: bool) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::ComboBox(c) => {
+                if c.open == open {
+                    false
+                } else {
+                    c.open = open;
+                    if open {
+                        c.ensure_visible();
+                    } else {
+                        c.hover = None;
+                    }
+                    true
+                }
+            }
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+            self.bump_visual();
+        }
+        changed
+    }
+
+    /// Whether the popup of a `ComboBox` is open.
+    pub fn combo_open(&self, id: NodeId) -> Option<bool> {
+        self.nodes[id.index()].combo_box().map(|c| c.open)
+    }
+
+    /// Set the value of a `ProgressBar`, clamped into `min..=max`. Returns
+    /// `true` when the value changed.
+    pub fn set_progress(&mut self, id: NodeId, value: f32) -> bool {
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::ProgressBar(p) => {
+                let v = p.clamp(value);
+                if (v - p.value).abs() <= 1e-6 {
+                    false
+                } else {
+                    p.value = v;
+                    true
+                }
+            }
+            _ => return false,
+        };
+        if changed {
+            self.touch(id);
+        }
+        changed
+    }
+
+    /// Value of a `ProgressBar` node.
+    pub fn progress(&self, id: NodeId) -> Option<f32> {
+        self.nodes[id.index()].progress_bar().map(|p| p.value)
+    }
+
     pub fn set_clip_children(&mut self, id: NodeId, on: bool) -> bool {
         let node = &mut self.nodes[id.index()];
         if node.clip_children == on {
@@ -1199,6 +1429,9 @@ impl UiTree {
     }
 
     /// Programmatically move keyboard focus (no action emitted).
+    /// Programmatically move keyboard focus (no action emitted). Losing focus
+    /// resets the caret blink of an `EditBox` and closes the popup of a
+    /// `ComboBox`; gaining focus shows the caret immediately.
     pub fn set_focus(&mut self, id: Option<NodeId>) -> bool {
         if self.focused == id {
             return false;
@@ -1206,12 +1439,45 @@ impl UiTree {
         let old = self.focused;
         self.focused = id;
         if let Some(o) = old {
+            self.on_focus_released(o);
             self.refresh_visual(o);
         }
         if let Some(n) = id {
+            self.on_focus_gained(n);
             self.refresh_visual(n);
         }
         true
+    }
+
+    /// Focus moved away from `id`: reset the caret blink of an `EditBox` and
+    /// close the popup of a `ComboBox` (emits [`UiWidgetEvent::ComboOpen`]).
+    fn on_focus_released(&mut self, id: NodeId) {
+        let mut closed = false;
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::EditBox(d) => d.blink_t = 0.0,
+            NodeKind::ComboBox(c) => {
+                if c.open {
+                    c.open = false;
+                    c.hover = None;
+                    closed = true;
+                }
+            }
+            _ => {}
+        }
+        if closed {
+            self.touch(id);
+            self.bump_visual();
+            self.widget_events
+                .push(UiWidgetEvent::ComboOpen { node: id, open: false });
+        }
+    }
+
+    /// Focus moved to `id`: restart the caret blink of an `EditBox` so the
+    /// caret is solid right after focusing.
+    fn on_focus_gained(&mut self, id: NodeId) {
+        if let NodeKind::EditBox(d) = &mut self.nodes[id.index()].kind {
+            d.blink_t = 0.0;
+        }
     }
 
     /// Topmost open, visible modal (input/focus target while open). Follows
@@ -1297,6 +1563,17 @@ impl UiTree {
                     visual = true;
                 }
             }
+            NodeKind::ComboBox(c) => {
+                let row = if c.open {
+                    c.row_at(rect, scale, pointer[1])
+                } else {
+                    None
+                };
+                if c.hover != row {
+                    c.hover = row;
+                    visual = true;
+                }
+            }
             _ => {}
         }
         if visual {
@@ -1316,6 +1593,12 @@ impl UiTree {
             NodeKind::Tabs(t) => {
                 if t.hover.is_some() {
                     t.hover = None;
+                    visual = true;
+                }
+            }
+            NodeKind::ComboBox(c) => {
+                if c.hover.is_some() {
+                    c.hover = None;
                     visual = true;
                 }
             }
@@ -1499,7 +1782,32 @@ impl UiTree {
                     self.on_key(key, layout);
                 }
             }
+            UiEvent::Text(input) => self.on_text_input(input),
             UiEvent::FocusLost => self.on_focus_lost(),
+        }
+    }
+
+    /// Close every open `ComboBox` popup except `keep`, emitting
+    /// [`UiWidgetEvent::ComboOpen`] for each closed popup.
+    fn close_open_combos(&mut self, keep: Option<NodeId>) {
+        let open: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|n| matches!(&n.kind, NodeKind::ComboBox(c) if c.open))
+            .map(|n| n.id)
+            .collect();
+        for cid in open {
+            if Some(cid) == keep {
+                continue;
+            }
+            if let NodeKind::ComboBox(c) = &mut self.nodes[cid.index()].kind {
+                c.open = false;
+                c.hover = None;
+            }
+            self.touch(cid);
+            self.bump_visual();
+            self.widget_events
+                .push(UiWidgetEvent::ComboOpen { node: cid, open: false });
         }
     }
 
@@ -1548,6 +1856,8 @@ impl UiTree {
         let Some(id) = self.hit_test(layout, pointer) else {
             return;
         };
+        // A press anywhere but an open `ComboBox` closes its popup first.
+        self.close_open_combos(Some(id));
         if self.nodes[id.index()].state == State::Disabled {
             return;
         }
@@ -1558,6 +1868,7 @@ impl UiTree {
             self.set_focus_internal(Some(id));
         }
         self.pressed = Some(id);
+        let mut wevents: Vec<UiWidgetEvent> = Vec::new();
         let mut action = None;
         let mut dirty = false;
         let mut visual = false;
@@ -1592,6 +1903,45 @@ impl UiTree {
                     action = Some(UiAction::Dismiss(id));
                 }
             }
+            NodeKind::EditBox(d) => {
+                // A press focuses the box and puts the caret at the end.
+                let end = d.text.len();
+                if d.cursor != end {
+                    d.cursor = end;
+                    dirty = true;
+                }
+                d.blink_t = 0.0;
+            }
+            NodeKind::ComboBox(c) => {
+                if c.open {
+                    // A press on a popup row selects it; anywhere else closes
+                    // the popup (the box itself toggles it closed).
+                    if let Some(row) = c.row_at(rect, scale, pointer[1]) {
+                        let changed = c.selected != Some(row);
+                        c.selected = Some(row);
+                        c.ensure_visible();
+                        if changed {
+                            wevents.push(UiWidgetEvent::ComboChanged {
+                                node: id,
+                                index: row,
+                            });
+                        }
+                    }
+                    c.open = false;
+                    c.hover = None;
+                    visual = true;
+                    wevents.push(UiWidgetEvent::ComboOpen {
+                        node: id,
+                        open: false,
+                    });
+                } else if !c.items.is_empty() {
+                    c.open = true;
+                    c.ensure_visible();
+                    c.hover = None;
+                    visual = true;
+                    wevents.push(UiWidgetEvent::ComboOpen { node: id, open: true });
+                }
+            }
             _ => {}
         }
         if dirty {
@@ -1602,6 +1952,9 @@ impl UiTree {
         }
         if let Some(a) = action {
             self.actions.push(a);
+        }
+        for ev in wevents {
+            self.widget_events.push(ev);
         }
         self.refresh_visual(id);
     }
@@ -1716,6 +2069,17 @@ impl UiTree {
                 }
                 return;
             }
+            if matches!(kind, NodeKind::ComboBox(c) if c.open) {
+                let step = if delta_y > 0.0 { 1 } else { -1 };
+                let mut changed = false;
+                if let NodeKind::ComboBox(c) = &mut self.nodes[id.index()].kind {
+                    changed = c.scroll_rows(step);
+                }
+                if changed {
+                    self.bump_visual();
+                }
+                return;
+            }
             cur = self.nodes[id.index()].parent;
         }
     }
@@ -1730,23 +2094,93 @@ impl UiTree {
                 let prev = self.focus_next(layout, self.focused, false);
                 self.set_focus_internal(prev);
             }
-            UiKey::Enter | UiKey::Space => self.activate_focused(),
-            UiKey::Escape => {
-                if let Some(m) = self.top_modal(layout) {
-                    self.actions.push(UiAction::Dismiss(m));
-                }
-            }
+            UiKey::Enter | UiKey::Space => self.activate_focused(key),
+            UiKey::Escape => self.on_escape(layout),
             UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down => self.on_arrow(key, layout),
         }
     }
 
-    fn activate_focused(&mut self) {
+    /// Escape: close the focused `ComboBox` popup, cancel the focused
+    /// `EditBox` ([`UiWidgetEvent::EditCancel`]) or dismiss the top modal.
+    fn on_escape(&mut self, layout: &UiLayout) {
+        if let Some(id) = self.focused {
+            let (handled, dirty, wevent) = match &mut self.nodes[id.index()].kind {
+                NodeKind::ComboBox(c) if c.open => {
+                    c.open = false;
+                    c.hover = None;
+                    (
+                        true,
+                        true,
+                        Some(UiWidgetEvent::ComboOpen { node: id, open: false }),
+                    )
+                }
+                NodeKind::EditBox(_) => (true, false, Some(UiWidgetEvent::EditCancel { node: id })),
+                _ => (false, false, None),
+            };
+            if handled {
+                if dirty {
+                    self.touch(id);
+                    self.bump_visual();
+                }
+                if let Some(ev) = wevent {
+                    self.widget_events.push(ev);
+                }
+                return;
+            }
+        }
+        if let Some(m) = self.top_modal(layout) {
+            self.actions.push(UiAction::Dismiss(m));
+        }
+    }
+
+    /// Apply one [`TextInput`] command to the focused `EditBox` (ignored when
+    /// the focus is elsewhere or the box is disabled). Text-changing commands
+    /// queue [`UiWidgetEvent::EditText`].
+    fn on_text_input(&mut self, input: TextInput) {
+        let Some(id) = self.focused else { return };
+        let Some(node) = self.nodes.get(id.index()) else {
+            return;
+        };
+        if node.state == State::Disabled || !matches!(node.kind, NodeKind::EditBox(_)) {
+            return;
+        }
+        let mut full = None;
+        let changed = match &mut self.nodes[id.index()].kind {
+            NodeKind::EditBox(d) => {
+                let changed = d.apply(input);
+                if changed {
+                    d.blink_t = 0.0;
+                    if matches!(
+                        input,
+                        TextInput::Insert(_)
+                            | TextInput::Backspace
+                            | TextInput::Delete
+                            | TextInput::Clear
+                    ) {
+                        full = Some(d.text.clone());
+                    }
+                }
+                changed
+            }
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        self.touch(id);
+        if let Some(text) = full {
+            self.widget_events.push(UiWidgetEvent::EditText { node: id, text });
+        }
+    }
+
+    fn activate_focused(&mut self, key: UiKey) {
         let Some(id) = self.focused else { return };
         if self.nodes[id.index()].state == State::Disabled {
             return;
         }
         let mut action = None;
         let mut dirty = false;
+        let mut wevent = None;
         match &mut self.nodes[id.index()].kind {
             NodeKind::Button(_) => action = Some(UiAction::Click(id)),
             NodeKind::Checkbox(c) => {
@@ -1759,6 +2193,31 @@ impl UiTree {
                     action = Some(UiAction::RowClicked(id, sel));
                 }
             }
+            NodeKind::EditBox(d) => {
+                // Enter submits; Space is a character (typed through
+                // `UiEvent::Text`) and does nothing on its own.
+                if key == UiKey::Enter {
+                    wevent = Some(UiWidgetEvent::EditSubmit {
+                        node: id,
+                        text: d.text.clone(),
+                    });
+                }
+            }
+            NodeKind::ComboBox(c) => {
+                // Enter / Space toggle the popup (an empty list never opens).
+                if c.open {
+                    c.open = false;
+                    c.hover = None;
+                    dirty = true;
+                    wevent = Some(UiWidgetEvent::ComboOpen { node: id, open: false });
+                } else if !c.items.is_empty() {
+                    c.open = true;
+                    c.ensure_visible();
+                    c.hover = None;
+                    dirty = true;
+                    wevent = Some(UiWidgetEvent::ComboOpen { node: id, open: true });
+                }
+            }
             _ => {}
         }
         if dirty {
@@ -1766,6 +2225,9 @@ impl UiTree {
         }
         if let Some(a) = action {
             self.actions.push(a);
+        }
+        if let Some(ev) = wevent {
+            self.widget_events.push(ev);
         }
     }
 
@@ -1777,6 +2239,7 @@ impl UiTree {
             let mut action = None;
             let mut dirty = false;
             let mut visual = false;
+            let mut combo_change: Option<u32> = None;
             let mut handled = true;
             match &mut self.nodes[id.index()].kind {
                 NodeKind::Slider(d) => {
@@ -1839,6 +2302,39 @@ impl UiTree {
                         handled = false;
                     }
                 }
+                NodeKind::EditBox(d) => match key {
+                    UiKey::Left => {
+                        dirty = d.move_left();
+                        handled = true;
+                    }
+                    UiKey::Right => {
+                        dirty = d.move_right();
+                        handled = true;
+                    }
+                    _ => handled = false,
+                },
+                NodeKind::ComboBox(c) => match key {
+                    UiKey::Up | UiKey::Down => {
+                        let n = c.items.len() as i32;
+                        if n > 0 {
+                            let delta = if key == UiKey::Up { -1 } else { 1 };
+                            let cur = match c.selected {
+                                Some(s) => s as i32,
+                                None if delta > 0 => -1,
+                                None => 0,
+                            };
+                            let next = (cur + delta).clamp(0, n - 1) as u32;
+                            if c.selected != Some(next) {
+                                c.selected = Some(next);
+                                c.ensure_visible();
+                                combo_change = Some(next);
+                                dirty = true;
+                            }
+                        }
+                        handled = true;
+                    }
+                    _ => handled = false,
+                },
                 _ => {
                     handled = false;
                 }
@@ -1851,6 +2347,10 @@ impl UiTree {
             }
             if let Some(a) = action {
                 self.actions.push(a);
+            }
+            if let Some(index) = combo_change {
+                self.widget_events
+                    .push(UiWidgetEvent::ComboChanged { node: id, index });
             }
             if handled {
                 return;
@@ -1886,6 +2386,7 @@ impl UiTree {
             self.refresh_visual(o);
         }
         if let Some(o) = old_focus {
+            self.on_focus_released(o);
             self.refresh_visual(o);
         }
         if let Some(p) = pressed {
@@ -1904,6 +2405,7 @@ impl UiTree {
             return false;
         }
         const FADE_SECS: f32 = 0.12;
+        let focused = self.focused;
         let mut visual = false;
         let mut tooltip_changed: Vec<NodeId> = Vec::new();
         let mut tooltip_dirty: Vec<NodeId> = Vec::new();
@@ -1961,6 +2463,22 @@ impl UiTree {
                     }
                 }
             }
+            if let NodeKind::EditBox(d) = &mut node.kind {
+                if focused == Some(NodeId(i as u32)) && node.state != State::Disabled {
+                    let before = d.cursor_visible();
+                    let period = if d.blink_period > 0.0 {
+                        d.blink_period
+                    } else {
+                        EDITBOX_BLINK_PERIOD
+                    };
+                    d.blink_t = (d.blink_t + dt) % period;
+                    if d.cursor_visible() != before {
+                        visual = true;
+                    }
+                } else if d.blink_t != 0.0 {
+                    d.blink_t = 0.0;
+                }
+            }
         }
         for id in tooltip_changed.into_iter().chain(tooltip_dirty) {
             self.touch(id);
@@ -1996,12 +2514,15 @@ impl UiTree {
             return None;
         }
         let node = &self.nodes[id.index()];
-        if !layout.rect(id).contains(point) {
+        let inside = layout.rect(id).contains(point)
+            || combo_popup_contains(node, layout.rect(id), layout.scale.scale, point);
+        if !inside {
             return None;
         }
         // Later siblings are on top: iterate children in reverse. Because the
-        // point must be inside this node's rect, clipped children (Scroll /
-        // clip_children) are automatically excluded outside the viewport.
+        // point must be inside this node's rect (or the popup of an open
+        // `ComboBox`), clipped children (Scroll / clip_children) are
+        // automatically excluded outside the viewport.
         for &child in node.children.iter().rev() {
             if let Some(hit) = self.hit_rec(child, layout, point) {
                 return Some(hit);
@@ -2096,4 +2617,12 @@ pub fn rect_inside(rect: Rect, viewport: [f32; 2], eps: f32) -> bool {
         && rect.y >= -eps
         && rect.right() <= viewport[0] + eps
         && rect.bottom() <= viewport[1] + eps
+}
+
+/// Hit-test helper: an open `ComboBox` also owns the popup rect below its box.
+fn combo_popup_contains(node: &UiNode, rect: Rect, scale: f32, point: [f32; 2]) -> bool {
+    match &node.kind {
+        NodeKind::ComboBox(c) => c.popup_rect(rect, scale).is_some_and(|r| r.contains(point)),
+        _ => false,
+    }
 }

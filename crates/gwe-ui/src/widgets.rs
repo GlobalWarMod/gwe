@@ -7,6 +7,7 @@
 //!
 //! [`UiTree`]: crate::tree::UiTree
 
+use crate::fields::TextInput;
 use crate::style::Color;
 use crate::tree::NodeId;
 use crate::units::Rect;
@@ -46,6 +47,10 @@ pub enum UiEvent {
     /// Wheel delta in design units (`dp`); positive scrolls down.
     Wheel { delta_y: f32 },
     Key { key: UiKey, pressed: bool },
+    /// Text-editing input for the focused `EditBox` node: typed characters and
+    /// editing keys that have no [`UiKey`] equivalent (Backspace, Delete,
+    /// Home, End, Clear). See [`TextInput`].
+    Text(TextInput),
     /// Window/app lost focus: clears hover/pressed/focus.
     FocusLost,
 }
