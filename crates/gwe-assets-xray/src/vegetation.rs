@@ -14,11 +14,16 @@
 //! * everything else (terrain, walls, props, `materials\fake` invisible walls)
 //!   stays solid.
 //!
-//! With `gamemtl.xr` available the ids are resolved by material name. When the
-//! file is missing (a partial working root), the ids known from the game's
-//! `gamemtl.xr` ([`FALLBACK_FOLIAGE_IDS`]) are accepted only when their
-//! triangles actually look like foliage cards ([`classify_cform`]), so a mod
-//! that renumbers its materials does not lose building collision.
+//! With `gamemtl.xr` available the ids are resolved by exact material names
+//! (the last path segment of the name, see [`is_foliage_material_name`]); a
+//! parsed table is authoritative even when it names no foliage material. When
+//! the file is missing or unreadable (a partial working root), the ids known
+//! from the game's `gamemtl.xr` ([`FALLBACK_FOLIAGE_IDS`]) are accepted only
+//! when their triangles actually look like foliage cards
+//! ([`classify_cform_detailed`]), so a mod that renumbers its materials does
+//! not lose building collision. The state of the table (`Absent` / `Parsed` /
+//! `Unreadable`) and per-material counts by class and area are reported in
+//! [`CformVegetation::source`] and [`CformVegetation::stats`] (plan 55 G2).
 
 use crate::chunk::read_chunks_lenient;
 use crate::error::{XrayError, XrayResult};
@@ -33,13 +38,26 @@ pub const GAMEMTL_CHUNK_FLAGS: u32 = 0x1001;
 
 /// Material ids of foliage cards in the stock (CoP / GlobalWar) `gamemtl.xr`:
 /// `materials\bush` and `materials\bush_sux`. Used only as a fallback when no
-/// `gamemtl.xr` is present, and only after the geometric check passes.
+/// usable `gamemtl.xr` is present, and only after the geometric check passes.
 pub const FALLBACK_FOLIAGE_IDS: [u16; 2] = [37, 95];
 
-/// Substrings (lower-case) of game-material names that mark foliage / bushes
-/// whose collision must not block movement. `tree_trunk` and `grass` are not
-/// included: trunks stay solid and grass is a flat terrain surface.
-const FOLIAGE_NAME_PARTS: [&str; 6] = ["bush", "kust", "leaf", "leaves", "foliage", "listva"];
+/// Highest game-material id a `CformFace` can store (the 14-bit `material`
+/// field of `CDB::TRI`). A `gamemtl.xr` id above this range can never be
+/// referenced by a cform face and is not truncated into it (plan 55 G2).
+pub const CFORM_MATERIAL_ID_MAX: u16 = 0x3fff;
+
+/// Leaf names (last path segment of a `gamemtl.xr` material name, lower-case)
+/// that mark foliage / bush cards whose collision must not block movement.
+/// Matched exactly: `tree_trunk` and `grass` stay solid, and a compound name
+/// such as `materials\bush_concrete` is not foliage (plan 55 G2).
+const FOLIAGE_LEAF_NAMES: [&str; 9] = [
+    "bush", "bush_sux", "bush_dry", "kust", "kust_sux", "leaf", "leaves", "foliage", "listva",
+];
+
+/// Relative area threshold below which a triangle counts as degenerate
+/// (collinear or coincident vertices): `|u x w| <= REL * max(|u|^2, |w|^2)`.
+/// The same threshold is used by `gwe_physics::triangle_is_degenerate`.
+pub const DEGENERATE_TRIANGLE_REL: f32 = 1.0e-12;
 
 /// Average triangle area (m²) a fallback material must reach to be accepted
 /// as foliage cards (the real bush cards average ~14-18 m²; buildings are
@@ -134,12 +152,14 @@ impl GameMaterials {
         self.name_of(id).is_some_and(is_foliage_material_name)
     }
 
-    /// Ids of every foliage / bush material in the table.
+    /// Ids of every foliage / bush material that a cform face can reference
+    /// (`<= CFORM_MATERIAL_ID_MAX`). Ids above the 14-bit cform range are
+    /// dropped instead of being truncated into it.
     pub fn foliage_ids(&self) -> Vec<u16> {
         let mut v: Vec<u16> = self
             .materials
             .iter()
-            .filter(|m| is_foliage_material_name(&m.name))
+            .filter(|m| m.id <= CFORM_MATERIAL_ID_MAX as u32 && is_foliage_material_name(&m.name))
             .map(|m| m.id as u16)
             .collect();
         v.sort_unstable();
@@ -149,10 +169,90 @@ impl GameMaterials {
 }
 
 /// Whether a `gamemtl.xr` material name is a foliage / bush material whose
-/// collision cards must not block movement.
+/// collision cards must not block movement. The last path segment is compared
+/// exactly against [`FOLIAGE_LEAF_NAMES`]: substrings do not match, so
+/// `materials\bush_concrete` is not a bush.
 pub fn is_foliage_material_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    FOLIAGE_NAME_PARTS.iter().any(|p| lower.contains(p))
+    let leaf = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let lower = leaf.to_ascii_lowercase();
+    FOLIAGE_LEAF_NAMES.contains(&lower.as_str())
+}
+
+/// Availability of the `gamemtl.xr` material table for the classification.
+///
+/// The three states are kept apart on purpose (plan 55 G2): a parsed table is
+/// authoritative even when it names no foliage material, while the geometric
+/// fallback is a last resort for a missing or unreadable table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialTable<'a> {
+    /// No `gamemtl.xr` in the asset root.
+    Absent,
+    /// Parsed `gamemtl.xr`: foliage ids come from exact material names.
+    Parsed(&'a GameMaterials),
+    /// `gamemtl.xr` exists but could not be read or parsed.
+    Unreadable,
+}
+
+impl<'a> MaterialTable<'a> {
+    /// `Some(table)` -> [`MaterialTable::Parsed`], `None` -> [`MaterialTable::Absent`].
+    pub fn from_option(table: Option<&'a GameMaterials>) -> Self {
+        match table {
+            Some(gm) => MaterialTable::Parsed(gm),
+            None => MaterialTable::Absent,
+        }
+    }
+}
+
+/// Where the foliage ids of a [`CformVegetation`] came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClassificationSource {
+    /// Exact ids of a parsed `gamemtl.xr` table.
+    Table,
+    /// A parsed table names no foliage material: every face stays solid.
+    TableNoFoliage,
+    /// No `gamemtl.xr` at all: geometric fallback on [`FALLBACK_FOLIAGE_IDS`].
+    #[default]
+    FallbackNoTable,
+    /// `gamemtl.xr` could not be read or parsed: geometric fallback, the
+    /// caller should report the error.
+    FallbackTableError,
+}
+
+impl ClassificationSource {
+    /// `true` for the two geometric-fallback states.
+    pub fn used_fallback(self) -> bool {
+        matches!(self, Self::FallbackNoTable | Self::FallbackTableError)
+    }
+
+    /// `true` when a `gamemtl.xr` table was parsed.
+    pub fn table_present(self) -> bool {
+        matches!(self, Self::Table | Self::TableNoFoliage)
+    }
+
+    /// `true` when `gamemtl.xr` exists but could not be parsed.
+    pub fn table_error(self) -> bool {
+        matches!(self, Self::FallbackTableError)
+    }
+}
+
+/// Per-material diagnostics of one classification: face counts by class and
+/// the total triangle area (plan 55 G2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialClassStats {
+    /// Game material id (14-bit `CformFace::material`).
+    pub material: u16,
+    /// Faces of this material (all faces).
+    pub faces: usize,
+    /// Faces kept in the physics trimesh.
+    pub solid: usize,
+    /// Faces classified as foliage cards.
+    pub foliage: usize,
+    /// Total area (m^2) of the valid triangles of this material.
+    pub area: f64,
+    /// Fraction of the valid triangles that are near-vertical (`|ny| < 0.5`).
+    pub vertical_frac: f64,
+    /// Material name from `gamemtl.xr`, when the table has this id.
+    pub name: Option<String>,
 }
 
 /// Result of splitting a cform mesh into solid and foliage faces.
@@ -166,8 +266,12 @@ pub struct CformVegetation {
     /// Material ids classified as foliage.
     pub foliage_ids: Vec<u16>,
     /// `true` when `foliage_ids` came from the geometric fallback check
-    /// (no `gamemtl.xr`), not from material names.
+    /// (no usable `gamemtl.xr`), not from material names.
     pub used_fallback: bool,
+    /// Where `foliage_ids` came from (table / no foliage / fallback states).
+    pub source: ClassificationSource,
+    /// Per-material counts and area, sorted by material id.
+    pub stats: Vec<MaterialClassStats>,
 }
 
 impl CformVegetation {
@@ -175,13 +279,37 @@ impl CformVegetation {
     pub fn total_faces(&self) -> usize {
         self.solid_faces.len() + self.foliage_faces.len()
     }
+
+    /// Number of faces kept in the physics trimesh.
+    pub fn solid_count(&self) -> usize {
+        self.solid_faces.len()
+    }
+
+    /// Number of faces classified as foliage cards.
+    pub fn foliage_count(&self) -> usize {
+        self.foliage_faces.len()
+    }
 }
 
-/// Per-material triangle statistics used to validate fallback ids.
-fn material_stats(cf: &CformMesh) -> Vec<(u16, usize, f64, f64)> {
-    // (material, faces, total area, vertical faces)
-    let mut map: std::collections::BTreeMap<u16, (usize, f64, usize)> = Default::default();
+/// Per-material accumulator of [`material_stats`].
+#[derive(Default)]
+struct MatAcc {
+    /// All faces of this material.
+    total: usize,
+    /// Faces with resolvable finite vertices and non-zero area.
+    valid: usize,
+    /// Total area (m^2) of the valid faces.
+    area: f64,
+    /// Valid faces that are near-vertical (`|ny| < 0.5`).
+    vertical: usize,
+}
+
+/// Per-material triangle statistics (`material -> acc`, sorted by id).
+fn material_stats(cf: &CformMesh) -> std::collections::BTreeMap<u16, MatAcc> {
+    let mut map: std::collections::BTreeMap<u16, MatAcc> = Default::default();
     for f in &cf.faces {
+        let e = map.entry(f.material).or_default();
+        e.total += 1;
         let Some(a) = cf.vertices.get(f.v[0] as usize) else { continue };
         let Some(b) = cf.vertices.get(f.v[1] as usize) else { continue };
         let Some(c) = cf.vertices.get(f.v[2] as usize) else { continue };
@@ -196,16 +324,13 @@ fn material_stats(cf: &CformMesh) -> Vec<(u16, usize, f64, f64)> {
         if !len.is_finite() || len <= 1.0e-9 {
             continue;
         }
-        let e = map.entry(f.material).or_insert((0, 0.0, 0));
-        e.0 += 1;
-        e.1 += 0.5 * len as f64;
+        e.valid += 1;
+        e.area += 0.5 * len as f64;
         if (n[1] / len).abs() < 0.5 {
-            e.2 += 1;
+            e.vertical += 1;
         }
     }
-    map.into_iter()
-        .map(|(m, (n, area, vert))| (m, n, area / n.max(1) as f64, vert as f64 / n.max(1) as f64))
-        .collect()
+    map
 }
 
 /// Splits a cform mesh into solid faces and foliage cards.
@@ -215,76 +340,419 @@ fn material_stats(cf: &CformMesh) -> Vec<(u16, usize, f64, f64)> {
 /// [`FALLBACK_FOLIAGE_IDS`] are accepted only if that material's triangles
 /// actually look like foliage cards (enough faces, big average area, mostly
 /// vertical): a mod with a different material numbering keeps its collision.
+///
+/// Shorthand for [`classify_cform_detailed`]: `Some(table)` maps to
+/// [`MaterialTable::Parsed`], `None` to [`MaterialTable::Absent`].
 pub fn classify_cform(cf: &CformMesh, materials: Option<&GameMaterials>) -> CformVegetation {
-    let named: Vec<u16> = materials.map(|gm| gm.foliage_ids()).unwrap_or_default();
-    let (ids, fallback): (Vec<u16>, bool) = if !named.is_empty() {
-        (named, false)
-    } else {
-        let st = material_stats(cf);
-        let mut picked = Vec::new();
-        for cand in FALLBACK_FOLIAGE_IDS {
-            if let Some(&(_, n, avg_area, vert_frac)) = st.iter().find(|s| s.0 == cand) {
-                if n >= FALLBACK_MIN_FACES
-                    && avg_area >= FALLBACK_MIN_AVG_AREA
-                    && vert_frac >= FALLBACK_MIN_VERTICAL_FRAC
-                {
+    classify_cform_detailed(cf, MaterialTable::from_option(materials))
+}
+
+/// Splits a cform mesh into solid faces and foliage cards, keeping the
+/// material-table state apart (plan 55 G2):
+///
+/// * [`MaterialTable::Parsed`] - exact ids from the table; the geometric
+///   fallback never runs, even when the table names no foliage material;
+/// * [`MaterialTable::Absent`] / [`MaterialTable::Unreadable`] - the
+///   [`FALLBACK_FOLIAGE_IDS`] heuristic is applied and the state is reported
+///   in [`CformVegetation::source`];
+/// * [`CformVegetation::stats`] carries per-material face counts by class and
+///   the total area for every case.
+pub fn classify_cform_detailed(cf: &CformMesh, table: MaterialTable<'_>) -> CformVegetation {
+    let st = material_stats(cf);
+    let (ids, source): (Vec<u16>, ClassificationSource) = match table {
+        MaterialTable::Parsed(gm) => {
+            let named = gm.foliage_ids();
+            let source = if named.is_empty() {
+                ClassificationSource::TableNoFoliage
+            } else {
+                ClassificationSource::Table
+            };
+            (named, source)
+        }
+        MaterialTable::Absent | MaterialTable::Unreadable => {
+            let mut picked = Vec::new();
+            for cand in FALLBACK_FOLIAGE_IDS {
+                let Some(acc) = st.get(&cand) else { continue };
+                if acc.valid < FALLBACK_MIN_FACES {
+                    continue;
+                }
+                let avg_area = acc.area / acc.valid as f64;
+                let vert_frac = acc.vertical as f64 / acc.valid as f64;
+                if avg_area >= FALLBACK_MIN_AVG_AREA && vert_frac >= FALLBACK_MIN_VERTICAL_FRAC {
                     picked.push(cand);
                 }
             }
+            let source = match table {
+                MaterialTable::Unreadable => ClassificationSource::FallbackTableError,
+                _ => ClassificationSource::FallbackNoTable,
+            };
+            (picked, source)
         }
-        (picked, true)
     };
     let mut out = CformVegetation {
         foliage_ids: ids.clone(),
-        used_fallback: fallback,
+        used_fallback: source.used_fallback(),
+        source,
         ..Default::default()
     };
+    let table_name = |material: u16| match table {
+        MaterialTable::Parsed(gm) => gm.name_of(material as u32).map(str::to_owned),
+        _ => None,
+    };
+    let mut stats: Vec<MaterialClassStats> = st
+        .iter()
+        .map(|(&material, acc)| MaterialClassStats {
+            material,
+            faces: acc.total,
+            solid: 0,
+            foliage: 0,
+            area: acc.area,
+            vertical_frac: if acc.valid > 0 {
+                acc.vertical as f64 / acc.valid as f64
+            } else {
+                0.0
+            },
+            name: table_name(material),
+        })
+        .collect();
+    let index: std::collections::HashMap<u16, usize> = stats
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (s.material, k))
+        .collect();
     out.solid_faces.reserve(cf.faces.len());
     for (i, f) in cf.faces.iter().enumerate() {
-        if ids.contains(&f.material) {
+        let is_foliage = ids.contains(&f.material);
+        if is_foliage {
             out.foliage_faces.push(i as u32);
         } else {
             out.solid_faces.push(i as u32);
         }
+        if let Some(&k) = index.get(&f.material) {
+            if is_foliage {
+                stats[k].foliage += 1;
+            } else {
+                stats[k].solid += 1;
+            }
+        }
+    }
+    out.stats = stats;
+    out
+}
+
+/// Why one cform face was rejected while building the physics trimesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceReject {
+    /// `CformMesh::faces` index out of range.
+    BadFaceIndex,
+    /// A vertex index of the face is outside `CformMesh::vertices`.
+    BadVertexIndex,
+    /// A vertex coordinate is NaN or infinite.
+    NonFiniteVertex,
+    /// Two or three vertex indices of the triangle are equal.
+    RepeatedVertex,
+    /// Zero / near-zero area triangle ([`triangle_is_degenerate`]).
+    Degenerate,
+}
+
+impl FaceReject {
+    /// Short human-readable reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BadFaceIndex => "face index out of range",
+            Self::BadVertexIndex => "vertex index out of range",
+            Self::NonFiniteVertex => "non-finite vertex",
+            Self::RepeatedVertex => "repeated vertex index",
+            Self::Degenerate => "degenerate (zero area)",
+        }
+    }
+}
+
+/// One rejected face: the face index and the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RejectedFace {
+    pub face: u32,
+    pub reason: FaceReject,
+}
+
+/// How many rejected faces / duplicate samples are kept in the diagnostics.
+pub const REJECT_SAMPLE_LIMIT: usize = 8;
+
+/// Counters of the faces rejected by [`build_cform_trimesh`] (never silent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CformRejects {
+    pub bad_face_index: usize,
+    pub bad_vertex_index: usize,
+    pub non_finite_vertex: usize,
+    pub repeated_vertex: usize,
+    pub degenerate: usize,
+    /// First [`REJECT_SAMPLE_LIMIT`] rejected faces with their reason.
+    pub samples: Vec<RejectedFace>,
+}
+
+impl CformRejects {
+    /// Total number of rejected faces.
+    pub fn total(&self) -> usize {
+        self.bad_face_index
+            + self.bad_vertex_index
+            + self.non_finite_vertex
+            + self.repeated_vertex
+            + self.degenerate
+    }
+
+    /// `true` when every face was accepted.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    fn record(&mut self, face: u32, reason: FaceReject) {
+        match reason {
+            FaceReject::BadFaceIndex => self.bad_face_index += 1,
+            FaceReject::BadVertexIndex => self.bad_vertex_index += 1,
+            FaceReject::NonFiniteVertex => self.non_finite_vertex += 1,
+            FaceReject::RepeatedVertex => self.repeated_vertex += 1,
+            FaceReject::Degenerate => self.degenerate += 1,
+        }
+        if self.samples.len() < REJECT_SAMPLE_LIMIT {
+            self.samples.push(RejectedFace { face, reason });
+        }
+    }
+}
+
+/// True when the triangle `(a, b, c)` is degenerate: coincident points or a
+/// (near) zero area relative to the edge lengths (`|u x w| <=
+/// DEGENERATE_TRIANGLE_REL * max(|u|^2, |w|^2)`). The same rule is used by
+/// `gwe_physics::triangle_is_degenerate`; non-finite input returns `false`
+/// (it is reported as [`FaceReject::NonFiniteVertex`]).
+pub fn triangle_is_degenerate(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let u = sub3(b, a);
+    let w = sub3(c, a);
+    let n = [
+        u[1] * w[2] - u[2] * w[1],
+        u[2] * w[0] - u[0] * w[2],
+        u[0] * w[1] - u[1] * w[0],
+    ];
+    let n2 = dot3(n, n);
+    let scale = dot3(u, u).max(dot3(w, w));
+    if !(n2.is_finite() && scale.is_finite()) {
+        return false;
+    }
+    if scale <= 0.0 {
+        return true;
+    }
+    let t = DEGENERATE_TRIANGLE_REL * scale;
+    n2 <= t * t
+}
+
+/// Surface attributes of one cform face (material id + flags) kept alongside
+/// the physics trimesh triangles, so a triangle index can be mapped back to
+/// its source face, material and sector (plan 55 G2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CformSurface {
+    /// Index into `CformMesh::faces`.
+    pub face: u32,
+    /// 14-bit game material id of the face.
+    pub material: u16,
+    /// Sector of the face.
+    pub sector: u16,
+    pub suppress_shadows: bool,
+    pub suppress_wm: bool,
+}
+
+impl CformSurface {
+    /// Surface of `cf.faces[face]`, or `None` when the index is out of range.
+    pub fn of_face(cf: &CformMesh, face: u32) -> Option<Self> {
+        let f = cf.faces.get(face as usize)?;
+        Some(Self {
+            face,
+            material: f.material,
+            sector: f.sector,
+            suppress_shadows: f.suppress_shadows,
+            suppress_wm: f.suppress_wm,
+        })
+    }
+}
+
+/// Physics trimesh built from cform faces plus the mapping from every output
+/// triangle back to its source face / material / sector and the rejection
+/// counters (plan 55 G2/G3). `indices[i]` corresponds to `surfaces[i]`.
+#[derive(Debug, Clone, Default)]
+pub struct CformTrimesh {
+    /// Remapped vertices (`[x, y, z]`).
+    pub vertices: Vec<[f32; 3]>,
+    /// Triangle vertex indices, one triple per accepted face.
+    pub indices: Vec<[u32; 3]>,
+    /// Source surface of every triangle (`indices` order).
+    pub surfaces: Vec<CformSurface>,
+    /// Faces that were skipped, with counters and sample indices.
+    pub rejected: CformRejects,
+}
+
+impl CformTrimesh {
+    /// Number of triangles in the trimesh.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Source surface (face index, material, sector, flags) of triangle `tri`.
+    pub fn surface_of_triangle(&self, tri: usize) -> Option<CformSurface> {
+        self.surfaces.get(tri).copied()
+    }
+
+    /// Material id of triangle `tri`.
+    pub fn material_of_triangle(&self, tri: usize) -> Option<u16> {
+        self.surface_of_triangle(tri).map(|s| s.material)
+    }
+
+    /// World-space vertex positions of triangle `tri`.
+    pub fn triangle(&self, tri: usize) -> Option<[[f32; 3]; 3]> {
+        let t = *self.indices.get(tri)?;
+        let a = *self.vertices.get(t[0] as usize)?;
+        let b = *self.vertices.get(t[1] as usize)?;
+        let c = *self.vertices.get(t[2] as usize)?;
+        Some([a, b, c])
+    }
+
+    /// Triangle indices grouped by material id: `(material, triangle indices)`,
+    /// sorted by material id. Lets a ray consumer resolve the material of a hit
+    /// triangle without one body per triangle.
+    pub fn triangles_by_material(&self) -> Vec<(u16, Vec<u32>)> {
+        let mut map: std::collections::BTreeMap<u16, Vec<u32>> = Default::default();
+        for (i, s) in self.surfaces.iter().enumerate() {
+            map.entry(s.material).or_default().push(i as u32);
+        }
+        map.into_iter().collect()
+    }
+}
+
+/// Builds the physics trimesh from the faces in `faces` (for example
+/// [`CformVegetation::solid_faces`]), re-using the original cform vertices.
+///
+/// Every skipped face is counted in [`CformTrimesh::rejected`] with its reason
+/// and the first sample indices; degenerate (zero-area) triangles are dropped
+/// and duplicates are kept (use [`duplicate_face_stats`] to count them). Every
+/// accepted triangle keeps its source face, material and sector in
+/// [`CformTrimesh::surfaces`].
+pub fn build_cform_trimesh(cf: &CformMesh, faces: &[u32]) -> CformTrimesh {
+    let mut remap = vec![u32::MAX; cf.vertices.len()];
+    let mut out = CformTrimesh::default();
+    out.indices.reserve(faces.len());
+    out.surfaces.reserve(faces.len());
+    for &fi in faces {
+        let Some(face) = cf.faces.get(fi as usize) else {
+            out.rejected.record(fi, FaceReject::BadFaceIndex);
+            continue;
+        };
+        let mut pts = [[0f32; 3]; 3];
+        let mut reject = None;
+        for (k, &vi) in face.v.iter().enumerate() {
+            let Some(src) = cf.vertices.get(vi as usize) else {
+                reject = Some(FaceReject::BadVertexIndex);
+                break;
+            };
+            if !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite()) {
+                reject = Some(FaceReject::NonFiniteVertex);
+                break;
+            }
+            pts[k] = *src;
+        }
+        if let Some(reason) = reject {
+            out.rejected.record(fi, reason);
+            continue;
+        }
+        if face.v[0] == face.v[1] || face.v[1] == face.v[2] || face.v[0] == face.v[2] {
+            out.rejected.record(fi, FaceReject::RepeatedVertex);
+            continue;
+        }
+        if triangle_is_degenerate(pts[0], pts[1], pts[2]) {
+            out.rejected.record(fi, FaceReject::Degenerate);
+            continue;
+        }
+        let mut tri = [0u32; 3];
+        for (k, &vi) in face.v.iter().enumerate() {
+            let slot = &mut remap[vi as usize];
+            if *slot == u32::MAX {
+                *slot = out.vertices.len() as u32;
+                out.vertices.push(cf.vertices[vi as usize]);
+            }
+            tri[k] = *slot;
+        }
+        out.indices.push(tri);
+        out.surfaces.push(CformSurface {
+            face: fi,
+            material: face.material,
+            sector: face.sector,
+            suppress_shadows: face.suppress_shadows,
+            suppress_wm: face.suppress_wm,
+        });
     }
     out
 }
 
 /// Builds the solid trimesh (vertices + triangle indices) from the faces in
-/// `solid_faces` ([`CformVegetation::solid_faces`]), re-using the original
-/// cform vertices (faces whose vertices are missing or non-finite are skipped).
+/// `solid_faces` ([`CformVegetation::solid_faces`]). Thin wrapper around
+/// [`build_cform_trimesh`] kept for the existing callers; the diagnostics and
+/// the surface mapping come from the full result.
 pub fn build_solid_trimesh(
     cf: &CformMesh,
     solid_faces: &[u32],
 ) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let mut remap = vec![u32::MAX; cf.vertices.len()];
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(solid_faces.len());
-    for &fi in solid_faces {
-        let Some(face) = cf.faces.get(fi as usize) else { continue };
-        let mut tri = [0u32; 3];
-        let mut ok = true;
-        for (k, &vi) in face.v.iter().enumerate() {
-            let Some(src) = cf.vertices.get(vi as usize) else {
-                ok = false;
-                break;
-            };
-            if !(src[0].is_finite() && src[1].is_finite() && src[2].is_finite()) {
-                ok = false;
-                break;
+    let m = build_cform_trimesh(cf, solid_faces);
+    (m.vertices, m.indices)
+}
+
+/// Duplicate-face diagnostics of a cform mesh: faces that repeat an earlier
+/// face's vertex triple (same winding or reversed). Counted only, never
+/// removed: dropping a double face needs two-sided ray / contact / material
+/// checks first (plan 55 G3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DuplicateFaceStats {
+    /// Faces whose unordered vertex triple repeats an earlier face.
+    pub duplicate_unordered: usize,
+    /// Duplicates with the opposite winding (reversed copy).
+    pub reversed: usize,
+    /// Duplicates with the same winding.
+    pub same_winding: usize,
+    /// First [`REJECT_SAMPLE_LIMIT`] duplicate face indices.
+    pub samples: Vec<u32>,
+}
+
+/// Counts duplicate cform faces (same unordered vertex triple) without
+/// removing them; see [`DuplicateFaceStats`].
+pub fn duplicate_face_stats(cf: &CformMesh) -> DuplicateFaceStats {
+    let mut seen: std::collections::HashMap<[u32; 3], bool> = Default::default();
+    let mut out = DuplicateFaceStats::default();
+    for (i, f) in cf.faces.iter().enumerate() {
+        let [a, b, c] = f.v;
+        // Rotate so the smallest index comes first; the order of the two
+        // remaining indices carries the winding.
+        let (lo, x, y) = if a <= b && a <= c {
+            (a, b, c)
+        } else if b <= a && b <= c {
+            (b, c, a)
+        } else {
+            (c, a, b)
+        };
+        let key = [lo, x.min(y), x.max(y)];
+        let same_winding = x < y;
+        match seen.get(&key) {
+            None => {
+                seen.insert(key, same_winding);
             }
-            let slot = &mut remap[vi as usize];
-            if *slot == u32::MAX {
-                *slot = verts.len() as u32;
-                verts.push(*src);
+            Some(&first) => {
+                out.duplicate_unordered += 1;
+                if first == same_winding {
+                    out.same_winding += 1;
+                } else {
+                    out.reversed += 1;
+                }
+                if out.samples.len() < REJECT_SAMPLE_LIMIT {
+                    out.samples.push(i as u32);
+                }
             }
-            tri[k] = *slot;
-        }
-        if ok {
-            indices.push(tri);
         }
     }
-    (verts, indices)
+    out
 }
 
 /// World-space triangles (`[[x,y,z]; 3]`) of the foliage faces.
@@ -438,8 +906,14 @@ impl FoliageField {
             return Self::empty();
         }
         for k in 0..3 {
-            lo[k] -= margin;
-            hi[k] += margin;
+            let l = lo[k] - margin;
+            let h = hi[k] + margin;
+            if !(l.is_finite() && h.is_finite()) {
+                // Extreme finite bounds with a huge margin: no bounded grid.
+                return Self::empty();
+            }
+            lo[k] = l;
+            hi[k] = h;
         }
         let mut cell = FOLIAGE_CELL_SIZE;
         let mut dims = [0usize; 3];
@@ -447,7 +921,15 @@ impl FoliageField {
             let mut ok = true;
             let mut vol = 1usize;
             for k in 0..3 {
-                let n = ((hi[k] - lo[k]) / cell).ceil() as usize + 1;
+                // f64 span: `hi - lo` overflows f32 for extreme finite bounds,
+                // and `cells` must stay below the cap before `as usize + 1`.
+                let cells = ((hi[k] as f64 - lo[k] as f64) / cell as f64).ceil();
+                if !cells.is_finite() || cells < 0.0 || cells >= FOLIAGE_MAX_VOXELS as f64 {
+                    ok = false;
+                    dims[k] = 0;
+                    break;
+                }
+                let n = cells as usize + 1;
                 dims[k] = n;
                 match vol.checked_mul(n) {
                     Some(v) if v <= FOLIAGE_MAX_VOXELS => vol = v,
@@ -917,4 +1399,300 @@ mod tests {
         let big = FoliageField::from_triangles(&far, 0.45);
         assert!(big.bytes() <= 8 * 1024 * 1024, "bytes = {}", big.bytes());
     }
+
+    // ---- plan 55 G2: table state, exact ids, diagnostics ----
+
+    /// A parsed table with concrete-only names must never fall back to the
+    /// geometric heuristic, even though its foliage list is empty.
+    #[test]
+    fn classify_empty_foliage_table_keeps_everything_solid() {
+        let cf = test_cform();
+        let gm = GameMaterials::parse(&gamemtl(&[
+            (2, "materials\\wood", 0),
+            (37, "materials\\concrete", 0),
+            (39, "materials\\tree_trunk", 0),
+            (95, "materials\\metal", 0),
+        ]))
+        .unwrap();
+        let v = classify_cform(&cf, Some(&gm));
+        assert!(!v.used_fallback);
+        assert_eq!(v.source, ClassificationSource::TableNoFoliage);
+        assert!(v.source.table_present() && !v.source.table_error());
+        assert!(v.foliage_ids.is_empty());
+        assert!(v.foliage_faces.is_empty());
+        assert_eq!(v.solid_faces.len(), cf.faces.len());
+        // Diagnostics: the 32 big vertical id-37 quads would pass the fallback
+        // thresholds, yet they stay solid because the table says "concrete".
+        let s37 = v.stats.iter().find(|s| s.material == 37).unwrap();
+        assert_eq!((s37.faces, s37.solid, s37.foliage), (32, 32, 0));
+        assert!(s37.area > 100.0, "area {}", s37.area);
+        assert_eq!(s37.name.as_deref(), Some("materials\\concrete"));
+        assert!(v.stats.iter().all(|s| s.solid + s.foliage == s.faces));
+    }
+
+    /// Foliage at another id: only the table's exact id is foliage.
+    #[test]
+    fn classify_table_foliage_at_other_id_only() {
+        let cf = test_cform();
+        let gm = GameMaterials::parse(&gamemtl(&[
+            (2, "materials\\wood", 0),
+            (39, "materials\\tree_trunk", 0),
+            (50, "materials\\bush", 0),
+        ]))
+        .unwrap();
+        let v = classify_cform(&cf, Some(&gm));
+        assert_eq!(v.source, ClassificationSource::Table);
+        assert_eq!(v.foliage_ids, vec![50]);
+        assert!(v.foliage_faces.is_empty(), "no face uses id 50");
+        assert_eq!(v.solid_faces.len(), cf.faces.len());
+    }
+
+    /// Table ids above the 14-bit cform range are never truncated into it.
+    #[test]
+    fn classify_out_of_range_table_id_is_not_truncated() {
+        // Truncated to u16, 0x1_0025 would collide with bush id 37.
+        let gm = GameMaterials::parse(&gamemtl(&[
+            (0x1_0025, "materials\\bush", 0),
+            (0x1_0000 + 95, "materials\\bush_sux", 0),
+            (39, "materials\\tree_trunk", 0),
+        ]))
+        .unwrap();
+        assert!(gm.foliage_ids().is_empty(), "ids above 0x3fff are not cform materials");
+        assert!(gm.is_foliage(0x1_0025));
+        let cf = test_cform();
+        let v = classify_cform(&cf, Some(&gm));
+        assert!(v.foliage_faces.is_empty());
+        assert_eq!(v.solid_faces.len(), cf.faces.len());
+    }
+
+    /// A compound name containing a foliage word is not foliage.
+    #[test]
+    fn classify_substring_trap_name_is_not_foliage() {
+        assert!(!is_foliage_material_name("materials\\bush_concrete"));
+        assert!(!is_foliage_material_name("materials\\concrete_bush"));
+        assert!(!is_foliage_material_name("materials\\leaf_metal"));
+        assert!(is_foliage_material_name("materials\\bush"));
+        assert!(is_foliage_material_name("materials/bush_sux"));
+        let gm = GameMaterials::parse(&gamemtl(&[
+            (37, "materials\\bush_concrete", 0),
+            (95, "materials\\leaves_iron", 0),
+        ]))
+        .unwrap();
+        assert!(gm.foliage_ids().is_empty());
+        let cf = test_cform();
+        let v = classify_cform(&cf, Some(&gm));
+        assert_eq!(v.source, ClassificationSource::TableNoFoliage);
+        assert!(v.foliage_faces.is_empty());
+        assert_eq!(v.solid_faces.len(), cf.faces.len());
+    }
+
+    /// Material flags (damage / injure bits included) do not change the
+    /// solid/foliage decision; only the exact id + name do.
+    #[test]
+    fn classify_damage_flags_do_not_change_the_class() {
+        let gm = GameMaterials::parse(&gamemtl(&[
+            (37, "materials\\bush", 0x2000_2c82),
+            (2, "materials\\wood", 0x4000_201e),
+            (39, "materials\\tree_trunk", 0x4000_2014),
+            (95, "materials\\bush_sux", 0x2000_2c82),
+        ]))
+        .unwrap();
+        let cf = test_cform();
+        let v = classify_cform(&cf, Some(&gm));
+        assert_eq!(v.foliage_ids, vec![37, 95]);
+        assert_eq!(v.foliage_faces.len(), 40);
+        assert_eq!(v.solid_faces.len(), cf.faces.len() - 40);
+        // The trimesh surfaces keep the solid material ids.
+        let mesh = build_cform_trimesh(&cf, &v.solid_faces);
+        assert!(mesh.surfaces.iter().all(|s| s.material == 39 || s.material == 2));
+    }
+
+    /// `gamemtl.xr` present but unreadable: the fallback runs and the state is
+    /// reported so the caller can warn.
+    #[test]
+    fn classify_table_error_uses_fallback_and_reports_it() {
+        let cf = test_cform();
+        let v = classify_cform_detailed(&cf, MaterialTable::Unreadable);
+        assert!(v.used_fallback);
+        assert_eq!(v.source, ClassificationSource::FallbackTableError);
+        assert!(v.source.table_error() && !v.source.table_present());
+        assert_eq!(v.foliage_ids, vec![37, 95]);
+        assert_eq!(v.foliage_faces.len(), 40);
+        // No table at all: the same ids, a different reported state.
+        let v = classify_cform_detailed(&cf, MaterialTable::Absent);
+        assert_eq!(v.source, ClassificationSource::FallbackNoTable);
+        assert!(v.source.used_fallback() && !v.source.table_error());
+        assert_eq!(v.foliage_ids, vec![37, 95]);
+    }
+
+    /// No table + small flat concrete geometry at the bush id: the heuristic
+    /// must reject it.
+    #[test]
+    fn classify_fallback_rejects_concrete_geometry_at_bush_id() {
+        let mut cf = test_cform();
+        cf.faces.retain(|f| f.material != 37 && f.material != 95);
+        let mut verts = cf.vertices.clone();
+        for i in 0..20 {
+            let x = 600.0 + i as f32;
+            let base = verts.len() as u32;
+            verts.push([x, 0.0, 0.0]);
+            verts.push([x + 1.0, 0.0, 0.0]);
+            verts.push([x, 0.0, 1.0]);
+            cf.faces.push(face([base, base + 1, base + 2], 37));
+        }
+        cf.vertices = verts;
+        let v = classify_cform_detailed(&cf, MaterialTable::Absent);
+        assert_eq!(v.source, ClassificationSource::FallbackNoTable);
+        assert!(v.foliage_ids.is_empty(), "flat 0.5 m^2 concrete quads are not bushes");
+        assert!(v.foliage_faces.is_empty());
+        assert_eq!(v.solid_faces.len(), cf.faces.len());
+        let s = v.stats.iter().find(|s| s.material == 37).unwrap();
+        assert_eq!((s.faces, s.solid, s.foliage), (20, 20, 0));
+        assert!(s.vertical_frac < 0.1);
+    }
+
+    // ---- plan 55 G3: import diagnostics, surface mapping, duplicates ----
+
+    /// Corrupt and degenerate faces are counted with sample indices, and every
+    /// triangle keeps its source face / material / sector.
+    #[test]
+    fn trimesh_counts_rejects_and_keeps_surface_mapping() {
+        let mut cf = test_cform();
+        let n_before = cf.faces.len();
+        let base = cf.vertices.len() as u32;
+        cf.vertices.push([900.0, 0.0, 0.0]);
+        cf.vertices.push([901.0, 0.0, 0.0]);
+        cf.vertices.push([902.0, 0.0, 0.0]); // collinear
+        cf.vertices.push([f32::NAN, 0.0, 0.0]);
+        cf.faces.push(face([base, base + 1, base + 2], 2)); // collinear
+        cf.faces.push(face([base, base, base + 1], 2)); // repeated vertex
+        cf.faces.push(face([base, base + 1, base + 3], 2)); // NaN vertex
+        cf.faces.push(face([base, base + 1, 99_999], 2)); // bad vertex index
+        let all: Vec<u32> = (0..cf.faces.len() as u32).collect();
+        let mut faces = all.clone();
+        faces.push(999_999); // bad face index
+        let mesh = build_cform_trimesh(&cf, &faces);
+        assert_eq!(mesh.triangle_count(), n_before, "only the 4 corrupt faces are dropped");
+        assert_eq!(mesh.rejected.degenerate, 1);
+        assert_eq!(mesh.rejected.repeated_vertex, 1);
+        assert_eq!(mesh.rejected.non_finite_vertex, 1);
+        assert_eq!(mesh.rejected.bad_vertex_index, 1);
+        assert_eq!(mesh.rejected.bad_face_index, 1);
+        assert_eq!(mesh.rejected.total(), 5);
+        assert!(!mesh.rejected.is_empty());
+        let sample_faces: Vec<u32> = mesh.rejected.samples.iter().map(|s| s.face).collect();
+        assert_eq!(
+            sample_faces,
+            vec![
+                n_before as u32,
+                n_before as u32 + 1,
+                n_before as u32 + 2,
+                n_before as u32 + 3,
+                999_999
+            ]
+        );
+        assert_eq!(mesh.rejected.samples[0].reason, FaceReject::Degenerate);
+        assert_eq!(mesh.rejected.samples[1].reason, FaceReject::RepeatedVertex);
+        assert_eq!(mesh.rejected.samples[2].reason, FaceReject::NonFiniteVertex);
+        assert_eq!(mesh.rejected.samples[3].reason, FaceReject::BadVertexIndex);
+        assert_eq!(mesh.rejected.samples[4].reason, FaceReject::BadFaceIndex);
+        assert_eq!(FaceReject::Degenerate.as_str(), "degenerate (zero area)");
+        // The plain wrapper keeps the (vertices, indices) shape.
+        let (verts, tris) = build_solid_trimesh(&cf, &all);
+        assert_eq!(tris.len(), n_before);
+        assert_eq!(verts.len(), mesh.vertices.len());
+        // Every output triangle maps back to its source face / material.
+        assert_eq!(mesh.surfaces.len(), mesh.triangle_count());
+        for (i, s) in mesh.surfaces.iter().enumerate() {
+            let src = &cf.faces[s.face as usize];
+            assert_eq!(s.material, src.material);
+            assert_eq!(s.sector, src.sector);
+            assert_eq!(s.suppress_shadows, src.suppress_shadows);
+            assert_eq!(s.suppress_wm, src.suppress_wm);
+            assert_eq!(mesh.material_of_triangle(i), Some(src.material));
+            let tri = mesh.triangle(i).expect("triangle vertices");
+            assert!(tri.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+        assert_eq!(mesh.surface_of_triangle(mesh.triangle_count()), None);
+        let groups = mesh.triangles_by_material();
+        assert_eq!(groups.iter().map(|(_, v)| v.len()).sum::<usize>(), n_before);
+        assert!(groups.iter().any(|(m, _)| *m == 37));
+        assert_eq!(CformSurface::of_face(&cf, 0).unwrap().material, cf.faces[0].material);
+        assert!(CformSurface::of_face(&cf, 999_999).is_none());
+    }
+
+    /// Duplicate / reversed faces are counted, never deleted.
+    #[test]
+    fn duplicate_faces_are_counted_not_removed() {
+        let mut cf = test_cform();
+        let n = cf.faces.len();
+        let f0 = cf.faces[0];
+        cf.faces.push(face([f0.v[0], f0.v[1], f0.v[2]], f0.material)); // same winding
+        cf.faces.push(face([f0.v[0], f0.v[2], f0.v[1]], f0.material)); // reversed
+        cf.faces.push(face([f0.v[1], f0.v[2], f0.v[0]], f0.material)); // rotated copy
+        let stats = duplicate_face_stats(&cf);
+        assert_eq!(stats.duplicate_unordered, 3);
+        assert_eq!(stats.same_winding, 2, "same + rotated copy");
+        assert_eq!(stats.reversed, 1);
+        assert_eq!(stats.samples, vec![n as u32, n as u32 + 1, n as u32 + 2]);
+        // The mesh is untouched and every face is still built.
+        assert_eq!(cf.faces.len(), n + 3);
+        let all: Vec<u32> = (0..cf.faces.len() as u32).collect();
+        let mesh = build_cform_trimesh(&cf, &all);
+        assert_eq!(mesh.triangle_count(), cf.faces.len());
+        assert!(mesh.rejected.is_empty());
+    }
+
+    #[test]
+    fn degenerate_triangle_predicate_is_scale_aware() {
+        // Collinear points -> degenerate.
+        assert!(triangle_is_degenerate([0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]));
+        // Coincident points -> degenerate.
+        assert!(triangle_is_degenerate([1.0; 3], [1.0; 3], [2.0, 1.0, 1.0]));
+        // Valid unit triangle -> not degenerate.
+        assert!(!triangle_is_degenerate([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]));
+        // Thin but valid sliver (relative area ~1e-11, like labx8's thinnest
+        // real triangle) stays valid.
+        assert!(!triangle_is_degenerate(
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [0.0, 1.0e-9, 0.0]
+        ));
+        // Tiny valid triangle keeps the same relative rule.
+        assert!(!triangle_is_degenerate(
+            [0.0; 3],
+            [1.0e-6, 0.0, 0.0],
+            [0.0, 0.0, 1.0e-6]
+        ));
+        // Non-finite input is not reported as degenerate.
+        assert!(!triangle_is_degenerate(
+            [0.0; 3],
+            [f32::NAN, 0.0, 0.0],
+            [0.0, 0.0, 1.0]
+        ));
+    }
+
+    /// Extreme finite foliage bounds must not overflow `as usize + 1`.
+    #[test]
+    fn foliage_field_extreme_finite_bounds_stay_bounded() {
+        let huge = [[
+            [-f32::MAX, 0.0, 0.0],
+            [f32::MAX, 0.0, 0.0],
+            [0.0, f32::MAX, 0.0],
+        ]];
+        let field = FoliageField::from_triangles(&huge, FOLIAGE_MARGIN);
+        assert!(field.bytes() <= 8 * 1024 * 1024, "bytes = {}", field.bytes());
+        assert!(!field.contains([0.0, 0.0, 0.0]));
+        // Extreme finite coordinates far apart but within f32 range.
+        let far = [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [[1.0e30, 0.0, 0.0], [1.0e30, 0.0, 1.0], [1.0e30, 1.0, 0.0]],
+        ];
+        let field = FoliageField::from_triangles(&far, 0.45);
+        assert!(field.bytes() <= 8 * 1024 * 1024);
+        // A huge margin with extreme finite bounds: no grid, empty field.
+        let empty = FoliageField::from_triangles(&huge, f32::MAX);
+        assert!(empty.is_empty());
+    }
+
 }

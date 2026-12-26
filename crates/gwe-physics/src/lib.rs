@@ -243,11 +243,49 @@ impl ColliderShape {
                             return Err(PhysicsError::InvalidShape("trimesh index out of range"));
                         }
                     }
+                    if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                        return Err(PhysicsError::InvalidShape(
+                            "trimesh triangle has repeated vertices",
+                        ));
+                    }
+                    let a = vertices[tri[0] as usize];
+                    let b = vertices[tri[1] as usize];
+                    let c = vertices[tri[2] as usize];
+                    if triangle_is_degenerate(a, b, c) {
+                        return Err(PhysicsError::InvalidShape(
+                            "trimesh triangle is degenerate (zero area)",
+                        ));
+                    }
                 }
                 Ok(())
             }
         }
     }
+}
+
+/// Relative area threshold below which a triangle counts as degenerate
+/// (collinear or coincident vertices): `|u x w| <= REL * max(|u|^2, |w|^2)`.
+/// Must stay in sync with `gwe_assets_xray::DEGENERATE_TRIANGLE_REL`.
+pub const TRIMESH_DEGENERATE_REL: f32 = 1.0e-12;
+
+/// True when the triangle `(a, b, c)` is degenerate: coincident points or a
+/// (near) zero area relative to the edge lengths. Non-finite coordinates are
+/// rejected separately (the vertex finiteness loop in
+/// [`ColliderShape::validate`]) and return `false` here.
+pub fn triangle_is_degenerate(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let u = b - a;
+    let w = c - a;
+    let n = u.cross(w);
+    let n2 = n.length_squared();
+    let scale = u.length_squared().max(w.length_squared());
+    if !(n2.is_finite() && scale.is_finite()) {
+        return false;
+    }
+    if scale <= 0.0 {
+        return true;
+    }
+    let t = TRIMESH_DEGENERATE_REL * scale;
+    n2 <= t * t
 }
 
 /// Rigid body descriptor returned by the fluent builders on [`BodyDesc`].
@@ -1060,6 +1098,61 @@ mod tests {
         )
         .validate()
         .is_ok());
+        // Plan 55 G3: degenerate triangles are rejected, not only bad indices.
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0)],
+            vec![[0, 1, 2]]
+        )
+        .validate()
+        .is_err());
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![[0, 1, 1]]
+        )
+        .validate()
+        .is_err());
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            vec![[0, 1, 2]]
+        )
+        .validate()
+        .is_err());
+        // A valid triangle next to a degenerate one is still rejected.
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(2.0, 0.0, 0.0)],
+            vec![[0, 1, 2], [0, 1, 3]]
+        )
+        .validate()
+        .is_err());
+        // Thin but valid slivers stay accepted (scale-aware threshold).
+        assert!(ColliderShape::trimesh(
+            vec![Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 1.0e-9, 0.0)],
+            vec![[0, 1, 2]]
+        )
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn degenerate_triangle_predicate_is_scale_aware() {
+        assert!(triangle_is_degenerate(Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0)));
+        assert!(triangle_is_degenerate(Vec3::ZERO, Vec3::ZERO, Vec3::Y));
+        assert!(!triangle_is_degenerate(Vec3::ZERO, Vec3::X, Vec3::Y));
+        assert!(!triangle_is_degenerate(
+            Vec3::ZERO,
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0e-9, 0.0)
+        ));
+        assert!(!triangle_is_degenerate(
+            Vec3::ZERO,
+            Vec3::new(1.0e-6, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0e-6)
+        ));
+        assert!(!triangle_is_degenerate(
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::Y
+        ));
     }
 
     #[test]

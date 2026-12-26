@@ -22,12 +22,25 @@ CVar'ы и флаги консоли — [console.md](console.md), рендер 
 
 1. чтение/парсинг `levels/<level>/level.cform` → классификация листвы
    (`gwe_assets_xray::classify_cform`: материалы `materials\bush` / `materials\bush_sux`
-   из `gamemtl.xr`, при его отсутствии fallback-id 37/95 с геометрической проверкой) →
-   статический trimesh-коллайдер только из solid-граней
+   из `gamemtl.xr`) → статический trimesh-коллайдер только из solid-граней
    (`BodyDesc::static_body(ColliderShape::trimesh(..))`, `sim.rs:1144`), а карточки
-  кустов/листвы остаются в `FoliageField` (`sim.rs:836-839`, `WorldSim::foliage`) для
-  замедления игрока (см. [player.md](player.md), §6) без блокировки движения; вода
-  уровня — в `LevelAssets.water` (`WaterField`) для замедления при броде (§7);
+   кустов/листвы остаются в `FoliageField` (`sim.rs:836-839`, `WorldSim::foliage`) для
+   замедления игрока (см. [player.md](player.md), §6) без блокировки движения; вода
+   уровня — в `LevelAssets.water` (`WaterField`) для замедления при броде (§7).
+   Классификация различает источники (`MaterialTable`: `Missing` — `gamemtl.xr` нет,
+   ошибка чтения, таблица есть; `classify_cform_detailed` возвращает `ClassificationSource`
+   и `MaterialClassStats`): эвристика id 37/95 применяется только при отсутствии таблицы,
+   при наличии таблицы материал берётся по полному 14-битному id без обрезки `u32→u16`
+   и без поиска подстроки в имени; имена листвы — точный список `bush`/`bush_sux`.
+   Вырожденные/битые грани не отбрасываются молча: `CformRejects` считает отказы по
+   причинам с примерами (≤8; `DEGENERATE_TRIANGLE_REL = 1e-12` относительно масштаба);
+   `CformTrimesh`/`build_solid_trimesh` сохраняют соответствие «треугольник коллайдера →
+   исходная грань → материал → сектор» (интерфейс лучей пока не менялся),
+   `duplicate_face_stats` считает повторы без удаления граней. Загрузчик CFORM
+   (`gwe-assets-xray/src/level.rs`) отклоняет неподдерживаемую версию (поддержана v4),
+   NaN/∞ вершины, неверный порядок/диапазон AABB, индексы вне диапазона, переполнение
+   размеров и превышение лимита памяти до выделения; `WorldSim::new` отклоняет нулевую
+   частоту и переполнение числа агентов (`MAX_SIM_AGENTS = 1_000_000`).
 2. выборка проходимых точек и спавн `agents` капсул
    (`CharacterControllerDesc::human(pos)`, `max_step_height = 0.35`,
    `snap_to_ground = 0.25`, `mode = ControllerMode::Fast`, `sim.rs:1295-1298`;

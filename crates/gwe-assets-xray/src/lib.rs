@@ -54,9 +54,10 @@ pub use details::{
 };
 pub use error::{XrayError, XrayResult};
 pub use level::{
-    is_lightmap_name, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer, GeomVertexBuffer,
-    LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelPortal, LevelSector, LevelShader,
-    LevelVisual, MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
+    is_lightmap_name, validate_cform_aabb, AllSpawnHeader, CformFace, CformMesh, GeomIndexBuffer,
+    GeomVertexBuffer, LevelAiHeader, LevelFile, LevelGeom, LevelGame, LevelPortal, LevelSector,
+    LevelShader, LevelVisual, MaterialGroup, MaterialRange, SpawnSummary, VertexElement,
+    CFORM_SUPPORTED_VERSIONS, HDR_CFORM_SIZE, MAX_CFORM_MEMORY_BYTES,
 };
 pub use materials::{
     parse_lmap_name, DdsInfo, LevelTextureFile, LevelTextures, LmapKey, MaterialResolver,
@@ -71,11 +72,14 @@ pub use shader_inventory::{ShaderInventory, ShaderName};
 pub use skeleton::{MotionChannel, MotionChunk, MotionDef, MotionMark, MotionSet, SmBone, SmParams};
 pub use thm::ThmFile;
 pub use vegetation::{
-    build_solid_trimesh, classify_cform, foliage_triangles, is_foliage_material_name,
-    parse_gamemtl_lenient, point_triangle_dist2, CformVegetation, FoliageField, GameMaterial,
-    GameMaterials, FALLBACK_FOLIAGE_IDS, FALLBACK_MIN_AVG_AREA, FALLBACK_MIN_FACES,
-    FALLBACK_MIN_VERTICAL_FRAC, FOLIAGE_CELL_SIZE, FOLIAGE_MARGIN, GAMEMTL_CHUNK_FLAGS,
-    GAMEMTL_CHUNK_MAIN, GAMEMTLS_CHUNK_MTLS,
+    build_cform_trimesh, build_solid_trimesh, classify_cform, classify_cform_detailed,
+    duplicate_face_stats, foliage_triangles, is_foliage_material_name, parse_gamemtl_lenient,
+    point_triangle_dist2, triangle_is_degenerate, ClassificationSource, CformRejects,
+    CformSurface, CformTrimesh, CformVegetation, DuplicateFaceStats, FaceReject, FoliageField,
+    GameMaterial, GameMaterials, MaterialClassStats, MaterialTable, RejectedFace,
+    CFORM_MATERIAL_ID_MAX, DEGENERATE_TRIANGLE_REL, FALLBACK_FOLIAGE_IDS, FALLBACK_MIN_AVG_AREA,
+    FALLBACK_MIN_FACES, FALLBACK_MIN_VERTICAL_FRAC, FOLIAGE_CELL_SIZE, FOLIAGE_MARGIN,
+    GAMEMTL_CHUNK_FLAGS, GAMEMTL_CHUNK_MAIN, GAMEMTLS_CHUNK_MTLS, REJECT_SAMPLE_LIMIT,
 };
 
 pub use bc_mips::{decode_bc_level, encode_bc, generate_bc_mips, BcMipLevel};

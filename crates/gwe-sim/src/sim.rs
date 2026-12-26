@@ -32,8 +32,8 @@ use gwe_ai::scheme::{LogicDb, Scheme, SchemeRuntime, SelectorInput, NEVER_TICK};
 use gwe_ai::{AgentBrain, BrainSet, PlanBudget, StepOutcome, Tier};
 use gwe_assets::{AssetRoot, LtxDocument};
 use gwe_assets_xray::{
-    build_solid_trimesh, classify_cform, parse_gamemtl_lenient, CformMesh, FoliageField,
-    FOLIAGE_MARGIN,
+    build_cform_trimesh, classify_cform_detailed, CformMesh, FoliageField, GameMaterials,
+    MaterialTable, FOLIAGE_MARGIN,
 };
 use gwe_core::{EntityId, Vec3 as CVec3};
 use gwe_goap::sim::npc;
@@ -51,6 +51,9 @@ use gwe_lua_api::{AgentLogicView, GweCommand, LogicCommand, ScriptValue, Vector 
 
 /// Capsule-center height above the ground for the 1.8 m human capsule.
 const CAPSULE_CENTER: f32 = 0.90;
+/// Hard cap of agents one world simulation accepts; [`WorldSim::new`] rejects
+/// a larger count before any per-agent state is allocated (plan 55 G3).
+pub const MAX_SIM_AGENTS: usize = 1_000_000;
 /// Walking speed of a simulated NPC (m/s).
 const WALK_SPEED: f32 = 3.5;
 
@@ -1098,6 +1101,15 @@ impl WorldSim {
         if config.agents == 0 {
             return Err("--agents must be greater than zero".to_owned());
         }
+        if config.hz == 0 {
+            return Err("--hz must be greater than zero".to_owned());
+        }
+        if config.agents > MAX_SIM_AGENTS {
+            return Err(format!(
+                "--agents {} exceeds the limit of {MAX_SIM_AGENTS}",
+                config.agents
+            ));
+        }
         if config.alife && config.alife_rate == 0 {
             return Err("--alife-rate must be greater than zero".to_owned());
         }
@@ -1184,12 +1196,50 @@ impl WorldSim {
         let (verts, indices, foliage) = {
             let _z = gwe_profiler::zone!("sim/load_trimesh");
             let t = Instant::now();
-            let materials = root
-                .read("gamemtl.xr")
-                .ok()
-                .and_then(|b| parse_gamemtl_lenient(&b));
-            let veg = classify_cform(&mesh, materials.as_ref());
-            let (solid_verts, tris) = build_solid_trimesh(&mesh, &veg.solid_faces);
+            // Plan 55 G2: "no table" / "table parsed" / "table unreadable" stay
+            // apart; the geometric foliage fallback only runs without a table.
+            let read = root.read("gamemtl.xr");
+            let parsed = match &read {
+                Ok(bytes) => match GameMaterials::parse(bytes) {
+                    Ok(gm) => Some(gm),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: cannot parse 'gamemtl.xr': {e}; using the geometric foliage fallback"
+                        );
+                        None
+                    }
+                },
+                Err(_) => None,
+            };
+            let table = match (&parsed, &read) {
+                (Some(gm), _) => MaterialTable::Parsed(gm),
+                (None, Ok(_)) => MaterialTable::Unreadable,
+                (None, Err(_)) => MaterialTable::Absent,
+            };
+            let veg = classify_cform_detailed(&mesh, table);
+            if veg.used_fallback && !veg.source.table_error() {
+                eprintln!(
+                    "foliage: no gamemtl.xr; geometric fallback classified {} of {} faces as foliage (ids {:?})",
+                    veg.foliage_faces.len(),
+                    veg.total_faces(),
+                    veg.foliage_ids
+                );
+            }
+            let trimesh = build_cform_trimesh(&mesh, &veg.solid_faces);
+            if !trimesh.rejected.is_empty() {
+                eprintln!(
+                    "warning: cform trimesh skipped {} face(s): {} degenerate, {} repeated-vertex, {} non-finite, {} bad-vertex, {} bad-face (samples: {:?})",
+                    trimesh.rejected.total(),
+                    trimesh.rejected.degenerate,
+                    trimesh.rejected.repeated_vertex,
+                    trimesh.rejected.non_finite_vertex,
+                    trimesh.rejected.bad_vertex_index,
+                    trimesh.rejected.bad_face_index,
+                    trimesh.rejected.samples
+                );
+            }
+            let solid_verts = trimesh.vertices;
+            let tris = trimesh.indices;
             let verts: Vec<Vec3> = solid_verts
                 .iter()
                 .map(|v| Vec3::new(v[0], v[1], v[2]))
@@ -1222,8 +1272,14 @@ impl WorldSim {
         let raw_verts = &mesh.vertices;
         let total_verts = raw_verts.len();
         let mut rng = 0x1234_5678_9ABC_DEF1u64;
-        let want_points = (config.agents * 8).clamp(2048, 12_000);
-        let max_probes = (200_000 + config.agents * 100).min(600_000);
+        let want_points = config
+            .agents
+            .checked_mul(8)
+            .ok_or_else(|| format!("--agents {} overflows the waypoint budget", config.agents))?
+            .clamp(2048, 12_000);
+        let max_probes = 200_000usize
+            .saturating_add(config.agents.saturating_mul(100))
+            .min(600_000);
         let mut candidates: Vec<Vec3> = Vec::with_capacity(want_points);
         let mut grid = SepGrid::new(WAYPOINT_SEPARATION);
         let mut probes = 0usize;
@@ -4569,6 +4625,46 @@ mod tests {
             combat_damage: 0.0,
             heal_threshold: npc::HEAL_THRESHOLD,
         }
+    }
+
+    /// Plan 55 G3: the public constructor rejects 0 Hz and zero / overflowing
+    /// agent counts before it reads the level or allocates per-agent state.
+    #[test]
+    fn ctor_rejects_zero_hz_and_overflowing_agent_counts() {
+        let mut config = small_config(8, 4);
+        config.hz = 0;
+        let err = match WorldSim::new(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("0 Hz must be rejected"),
+        };
+        assert!(err.contains("--hz must be greater than zero"), "{err}");
+
+        let mut config = small_config(usize::MAX, 4);
+        let err = match WorldSim::new(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("overflowing agent count must be rejected"),
+        };
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        let mut config = small_config(MAX_SIM_AGENTS + 1, 4);
+        let err = match WorldSim::new(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("agent count above the cap must be rejected"),
+        };
+        assert!(err.contains("exceeds the limit"), "{err}");
+
+        // Zero agents keeps the historical message.
+        let config = small_config(0, 4);
+        let err = match WorldSim::new(&config) {
+            Err(e) => e,
+            Ok(_) => panic!("zero agents must be rejected"),
+        };
+        assert!(err.contains("--agents must be greater than zero"), "{err}");
+
+        // All of the above fail before the asset root is opened.
+        let mut config = small_config(MAX_SIM_AGENTS + 1, 4);
+        config.root = "Z:/no/such/asset/root".to_owned();
+        assert!(WorldSim::new(&config).is_err());
     }
 
     #[test]

@@ -910,7 +910,53 @@ pub struct CformMesh {
 /// Size of `hdrCFORM` as stored (no padding: 4+4+4+24 = 36).
 pub const HDR_CFORM_SIZE: usize = 36;
 
+/// `hdrCFORM.version` values this reader accepts. Every GlobalWar level in
+/// `D:\Games\GlobalWarRust\gamedata` (factory, labx8, fake_start) is v4
+/// (`CFORM_CURRENT_VERSION`); an unknown version is rejected instead of being
+/// guessed (plan 55 G3).
+pub const CFORM_SUPPORTED_VERSIONS: &[u32] = &[4];
+
+/// Hard cap of the memory one parsed cform may allocate: vertices (12 B each)
+/// plus faces (16 B each). Checked with checked arithmetic before any
+/// `Vec::with_capacity`.
+pub const MAX_CFORM_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Bytes per stored vertex (`Fvector`, 3 x f32).
+const CFORM_VERTEX_BYTES: u64 = 12;
+/// Bytes per stored face (`CDB::TRI`, 3 x u32 + flags).
+const CFORM_FACE_BYTES: u64 = 16;
+/// How many offending entries an error message names.
+const CFORM_ERROR_SAMPLES: usize = 4;
+
+/// Checks that a `hdrCFORM` AABB is finite and ordered (`min <= max` on every
+/// axis). A reversed or NaN box means the header is corrupt.
+pub fn validate_cform_aabb(aabb: &[f32; 6]) -> XrayResult<()> {
+    if aabb.iter().any(|v| !v.is_finite()) {
+        return Err(XrayError::invalid(
+            "hdrCFORM",
+            format!("non-finite aabb {aabb:?}"),
+        ));
+    }
+    for k in 0..3 {
+        if aabb[k] > aabb[k + 3] {
+            return Err(XrayError::invalid(
+                "hdrCFORM",
+                format!(
+                    "aabb min {} > max {} on axis {k}",
+                    aabb[k],
+                    aabb[k + 3]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl CformMesh {
+    /// Parses `level.cform`. Rejects with a structured error (and without
+    /// allocating): unsupported versions, non-finite or reversed AABB,
+    /// declared geometry above [`MAX_CFORM_MEMORY_BYTES`], truncated files,
+    /// non-finite vertices and face indices outside the vertex array.
     pub fn parse(data: &[u8]) -> XrayResult<Self> {
         let _z = gwe_profiler::zone!("assets/parse/cform");
         if data.len() < HDR_CFORM_SIZE {
@@ -918,44 +964,92 @@ impl CformMesh {
         }
         let mut cur = Cursor::new(data);
         let version = cur.u32()?;
+        if !CFORM_SUPPORTED_VERSIONS.contains(&version) {
+            return Err(XrayError::invalid(
+                "hdrCFORM",
+                format!(
+                    "unsupported version {version} (supported: {CFORM_SUPPORTED_VERSIONS:?})"
+                ),
+            ));
+        }
         let declared_verts = cur.u32()?;
         let declared_faces = cur.u32()?;
         let mut aabb = [0f32; 6];
         for f in &mut aabb {
             *f = cur.f32()?;
         }
-        let vbytes = declared_verts as u64 * 12;
-        let fbytes = declared_faces as u64 * 16;
-        if vbytes > usize::MAX as u64 || cur.remaining() < vbytes as usize {
-            return Err(XrayError::truncated(
-                "cform vertices",
-                vbytes as usize,
-                cur.remaining(),
+        validate_cform_aabb(&aabb)?;
+        // Declared sizes: checked arithmetic and the memory cap before any
+        // allocation, so a corrupt header cannot request a huge buffer.
+        let vbytes = u64::from(declared_verts)
+            .checked_mul(CFORM_VERTEX_BYTES)
+            .ok_or_else(|| XrayError::invalid("hdrCFORM", "vertex byte size overflow"))?;
+        let fbytes = u64::from(declared_faces)
+            .checked_mul(CFORM_FACE_BYTES)
+            .ok_or_else(|| XrayError::invalid("hdrCFORM", "face byte size overflow"))?;
+        let total = vbytes
+            .checked_add(fbytes)
+            .ok_or_else(|| XrayError::invalid("hdrCFORM", "declared size overflow"))?;
+        if total > MAX_CFORM_MEMORY_BYTES {
+            return Err(XrayError::invalid(
+                "hdrCFORM",
+                format!(
+                    "declared geometry needs {total} bytes ({declared_verts} verts, {declared_faces} faces), cap is {MAX_CFORM_MEMORY_BYTES}"
+                ),
             ));
         }
-        let vraw = cur.read_bytes(vbytes as usize)?;
+        let vbytes = usize::try_from(vbytes)
+            .map_err(|_| XrayError::invalid("hdrCFORM", "vertex byte size exceeds usize"))?;
+        let fbytes = usize::try_from(fbytes)
+            .map_err(|_| XrayError::invalid("hdrCFORM", "face byte size exceeds usize"))?;
+        if cur.remaining() < vbytes {
+            return Err(XrayError::truncated("cform vertices", vbytes, cur.remaining()));
+        }
+        let vraw = cur.read_bytes(vbytes)?;
         let mut vertices = Vec::with_capacity(declared_verts as usize);
-        for chunk in vraw.chunks_exact(12) {
-            vertices.push([
+        let mut bad_verts = 0usize;
+        let mut bad_vert_samples: Vec<u32> = Vec::new();
+        for (i, chunk) in vraw.chunks_exact(12).enumerate() {
+            let v = [
                 f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
                 f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
                 f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-            ]);
+            ];
+            if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite()) {
+                bad_verts += 1;
+                if bad_vert_samples.len() < CFORM_ERROR_SAMPLES {
+                    bad_vert_samples.push(i as u32);
+                }
+            }
+            vertices.push(v);
         }
-        if fbytes > usize::MAX as u64 || cur.remaining() < fbytes as usize {
-            return Err(XrayError::truncated(
-                "cform faces",
-                fbytes as usize,
-                cur.remaining(),
+        if bad_verts > 0 {
+            return Err(XrayError::invalid(
+                "cform vertices",
+                format!(
+                    "{bad_verts} non-finite vertex/vertices (first indices: {bad_vert_samples:?})"
+                ),
             ));
         }
-        let fraw = cur.read_bytes(fbytes as usize)?;
+        if cur.remaining() < fbytes {
+            return Err(XrayError::truncated("cform faces", fbytes, cur.remaining()));
+        }
+        let fraw = cur.read_bytes(fbytes)?;
         let mut faces = Vec::with_capacity(declared_faces as usize);
-        for chunk in fraw.chunks_exact(16) {
+        let mut bad_faces = 0usize;
+        let mut bad_face_samples: Vec<u32> = Vec::new();
+        let nverts = vertices.len();
+        for (i, chunk) in fraw.chunks_exact(16).enumerate() {
             let v0 = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let v1 = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             let v2 = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
             let dummy = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+            if v0 as usize >= nverts || v1 as usize >= nverts || v2 as usize >= nverts {
+                bad_faces += 1;
+                if bad_face_samples.len() < CFORM_ERROR_SAMPLES {
+                    bad_face_samples.push(i as u32);
+                }
+            }
             faces.push(CformFace {
                 v: [v0, v1, v2],
                 material: (dummy & 0x3fff) as u16,
@@ -963,6 +1057,14 @@ impl CformMesh {
                 suppress_wm: (dummy >> 15) & 1 != 0,
                 sector: (dummy >> 16) as u16,
             });
+        }
+        if bad_faces > 0 {
+            return Err(XrayError::invalid(
+                "cform faces",
+                format!(
+                    "{bad_faces} face(s) reference vertices outside 0..{nverts} (first face indices: {bad_face_samples:?})"
+                ),
+            ));
         }
         let trailing_bytes = cur.remaining();
         Ok(Self {
@@ -1361,6 +1463,181 @@ mod active_range_tests {
         v.ogf.swicontainer = Some(0);
         assert_eq!(v.tree_swi_window(&bad), None);
         assert_eq!(v.active_index_range_in(&bad), Some((1000, 400)));
+    }
+}
+
+/// Plan 55 G3: `level.cform` loader hardening. Synthetic corrupt headers are
+/// rejected with a structured error before any allocation.
+#[cfg(test)]
+mod cform_parse_tests {
+    use super::*;
+
+    fn build(version: u32, verts: &[[f32; 3]], faces: &[[u32; 4]], aabb: [f32; 6]) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&version.to_le_bytes());
+        d.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+        d.extend_from_slice(&(faces.len() as u32).to_le_bytes());
+        for f in aabb {
+            d.extend_from_slice(&f.to_le_bytes());
+        }
+        for v in verts {
+            for f in *v {
+                d.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for f in faces {
+            for u in *f {
+                d.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        d
+    }
+
+    fn ok_mesh() -> Vec<u8> {
+        build(
+            4,
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2, 0]],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+    }
+
+    #[test]
+    fn valid_v4_mesh_parses() {
+        let m = CformMesh::parse(&ok_mesh()).unwrap();
+        assert_eq!(m.version, 4);
+        assert_eq!(m.vertices.len(), 3);
+        assert_eq!(m.faces.len(), 1);
+        assert_eq!(m.trailing_bytes, 0);
+    }
+
+    #[test]
+    fn truncated_header_and_payload_are_rejected() {
+        let data = ok_mesh();
+        // Shorter than hdrCFORM.
+        let err = CformMesh::parse(&data[..HDR_CFORM_SIZE - 1]).unwrap_err();
+        assert!(matches!(err, XrayError::Truncated { .. }), "{err}");
+        // Header only: declared vertices are missing.
+        let err = CformMesh::parse(&data[..HDR_CFORM_SIZE]).unwrap_err();
+        assert!(
+            matches!(err, XrayError::Truncated { context: "cform vertices", .. }),
+            "{err}"
+        );
+        // Vertices without the face array.
+        let err = CformMesh::parse(&data[..HDR_CFORM_SIZE + 36]).unwrap_err();
+        assert!(
+            matches!(err, XrayError::Truncated { context: "cform faces", .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unknown_version_is_rejected() {
+        for version in [0u32, 1, 3, 5, 99] {
+            let data = build(
+                version,
+                &[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                &[[0, 1, 2, 0]],
+                [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            );
+            let err = CformMesh::parse(&data).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                matches!(err, XrayError::Invalid { context: "hdrCFORM", .. })
+                    && text.contains("unsupported version"),
+                "version {version}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_vertex_is_rejected() {
+        let data = build(
+            4,
+            &[[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 1.0]],
+            &[[0, 1, 2, 0]],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let err = CformMesh::parse(&data).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, XrayError::Invalid { context: "cform vertices", .. }),
+            "{text}"
+        );
+        assert!(text.contains("2 non-finite"), "{text}");
+        assert!(text.contains("[1, 2]"), "{text}");
+    }
+
+    #[test]
+    fn bad_aabb_is_rejected() {
+        // Reversed axis (min > max).
+        let data = build(
+            4,
+            &[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2, 0]],
+            [5.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let err = CformMesh::parse(&data).unwrap_err();
+        assert!(matches!(err, XrayError::Invalid { context: "hdrCFORM", .. }), "{err}");
+        assert!(err.to_string().contains("axis 0"), "{err}");
+        // Non-finite box.
+        let data = build(
+            4,
+            &[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2, 0]],
+            [0.0, 0.0, 0.0, f32::NAN, 1.0, 1.0],
+        );
+        let err = CformMesh::parse(&data).unwrap_err();
+        assert!(err.to_string().contains("non-finite aabb"), "{err}");
+        // A flat (zero-height) box is ordered and accepted.
+        let data = build(
+            4,
+            &[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2, 0]],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+        );
+        assert!(CformMesh::parse(&data).is_ok());
+    }
+
+    #[test]
+    fn huge_declared_sizes_are_rejected_before_allocation() {
+        // Header claims u32::MAX vertices and faces; the payload is empty.
+        let mut data = Vec::new();
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+        for f in [0.0f32; 6] {
+            data.extend_from_slice(&f.to_le_bytes());
+        }
+        let err = CformMesh::parse(&data).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, XrayError::Invalid { context: "hdrCFORM", .. }), "{text}");
+        assert!(text.contains("cap is"), "{text}");
+        // A single over-cap dimension (vertices only) is also rejected.
+        let mut data = Vec::new();
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&100_000_000u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        for f in [0.0f32; 6] {
+            data.extend_from_slice(&f.to_le_bytes());
+        }
+        let err = CformMesh::parse(&data).unwrap_err();
+        assert!(err.to_string().contains("cap is"), "{err}");
+    }
+
+    #[test]
+    fn out_of_range_face_index_is_rejected() {
+        let data = build(
+            4,
+            &[[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            &[[0, 1, 2, 0], [0, 1, 3, 0], [0, 1, 2, 0], [0, 2, 9, 0]],
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        );
+        let err = CformMesh::parse(&data).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, XrayError::Invalid { context: "cform faces", .. }), "{text}");
+        assert!(text.contains("2 face(s)"), "{text}");
+        assert!(text.contains("[1, 3]"), "{text}");
     }
 }
 

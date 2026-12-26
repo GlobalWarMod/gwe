@@ -1040,3 +1040,108 @@ fn check_tree_world_bbox(
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Plan 55 G2/G3: real CFORM levels — classification state, diagnostics and
+// the vertex/triangle counts the loaders had before the hardening.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cform_real_levels_classify_and_import_without_rejects() {
+    use gwe_assets_xray::{
+        build_cform_trimesh, classify_cform_detailed, duplicate_face_stats, ClassificationSource,
+        MaterialTable,
+    };
+    let Some(root) = root() else {
+        eprintln!("skip: {} not present", DATA_INSTALL);
+        return;
+    };
+    // (level, vertices, faces, fallback foliage faces, solid tris, used verts,
+    //  duplicate faces with reversed / same winding). factory numbers are the
+    // plan 55 baseline (G2 28 223 excluded faces, G4 1 521 653 used vertices /
+    // 2 746 316 triangles); labx8 duplicates 6 853 are also in plan 55 G3.
+    let cases: [(&str, usize, usize, usize, usize, usize, usize, usize); 3] = [
+        (
+            "factory",
+            1_542_147,
+            2_774_539,
+            28_223,
+            2_746_316,
+            1_521_653,
+            88_405,
+            75,
+        ),
+        ("labx8", 118_404, 197_331, 0, 197_331, 118_404, 6_853, 0),
+        ("fake_start", 52, 82, 0, 82, 52, 0, 0),
+    ];
+    for (level, verts, faces, fol, solid_tris, used_verts, dup_rev, dup_same) in cases {
+        let path = format!("levels/{level}/level.cform");
+        let mesh = CformMesh::parse(&root.read(&path).unwrap()).unwrap();
+        assert_eq!(mesh.version, 4, "{level} version");
+        assert_eq!(mesh.vertices.len(), verts, "{level} vertices");
+        assert_eq!(mesh.faces.len(), faces, "{level} faces");
+        assert_eq!(mesh.trailing_bytes, 0, "{level} trailing bytes");
+        assert!(mesh.aabb.iter().all(|v| v.is_finite()), "{level} aabb");
+
+        // No `gamemtl.xr` in the tested root: the fallback state is reported.
+        let veg = classify_cform_detailed(&mesh, MaterialTable::Absent);
+        assert_eq!(veg.source, ClassificationSource::FallbackNoTable);
+        assert!(veg.used_fallback);
+        assert_eq!(veg.total_faces(), faces, "{level} classified faces");
+        assert_eq!(veg.foliage_faces.len(), fol, "{level} foliage faces");
+        assert_eq!(veg.solid_faces.len(), faces - fol, "{level} solid faces");
+        assert_eq!(veg.stats.iter().map(|s| s.faces).sum::<usize>(), faces);
+        assert!(veg.stats.iter().all(|s| s.solid + s.foliage == s.faces));
+        assert!(veg.foliage_ids.contains(&37) || fol == 0, "{level} ids {:?}", veg.foliage_ids);
+
+        // Every face imports: the real levels have no corrupt or degenerate
+        // triangles, so the counts equal the pre-hardening ones.
+        let all: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+        let full = build_cform_trimesh(&mesh, &all);
+        assert!(full.rejected.is_empty(), "{level}: {:?}", full.rejected);
+        assert_eq!(full.triangle_count(), faces);
+
+        let solid = build_cform_trimesh(&mesh, &veg.solid_faces);
+        assert!(solid.rejected.is_empty(), "{level}: {:?}", solid.rejected);
+        assert_eq!(solid.triangle_count(), faces - fol, "{level} solid tris");
+        assert_eq!(solid.surfaces.len(), solid.triangle_count());
+        assert_eq!(solid.triangle_count(), solid_tris, "{level} solid tris baseline");
+        assert_eq!(solid.vertices.len(), used_verts, "{level} used verts baseline");
+        // The mapping from an output triangle back to the source face,
+        // material and sector holds for the first, middle and last triangles.
+        for i in [0usize, solid.triangle_count() / 2, solid.triangle_count() - 1] {
+            let s = solid.surface_of_triangle(i).unwrap();
+            let src = &mesh.faces[s.face as usize];
+            assert_eq!(s.material, src.material, "{level} tri {i} material");
+            assert_eq!(s.sector, src.sector, "{level} tri {i} sector");
+            assert_eq!(s.suppress_shadows, src.suppress_shadows);
+            assert_eq!(s.suppress_wm, src.suppress_wm);
+            assert_eq!(solid.material_of_triangle(i), Some(src.material));
+            assert_eq!(veg.foliage_faces.contains(&s.face), false);
+            assert!(solid.triangle(i).is_some());
+        }
+        // Every foliage face also maps to its source surface.
+        for &fi in veg.foliage_faces.iter().take(4) {
+            let s = gwe_assets_xray::CformSurface::of_face(&mesh, fi).unwrap();
+            assert_eq!(s.face, fi);
+            assert_eq!(s.material, mesh.faces[fi as usize].material);
+        }
+        // Duplicates are counted, never removed.
+        let dup = duplicate_face_stats(&mesh);
+        assert_eq!(dup.duplicate_unordered, dup.reversed + dup.same_winding);
+        assert_eq!(dup.reversed, dup_rev, "{level} reversed duplicates");
+        assert_eq!(dup.same_winding, dup_same, "{level} same-winding duplicates");
+        println!(
+            "{level}: verts={} faces={} fallback_ids={:?} foliage={} solid_tris={} used_verts={} dup={} (rev {}, same {})",
+            mesh.vertices.len(),
+            mesh.faces.len(),
+            veg.foliage_ids,
+            veg.foliage_faces.len(),
+            solid.triangle_count(),
+            solid.vertices.len(),
+            dup.duplicate_unordered,
+            dup.reversed,
+            dup.same_winding
+        );
+    }
+}
