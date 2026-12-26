@@ -31,8 +31,8 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use gwe_anim::{
-    sample_skinning_batch, stride_rate, ActorAnim, AnimationClip, AnimationStateMachine, AnimLibrary,
-    AnimSignals, AnimState, Skeleton,
+    sample_layered_skinning_batch, AnimationClip, AnimLibrary, AnimSignals, AnimState, LayerMask,
+    LayerProfile, LayeredAnimator, LayeredPoseView, Skeleton,
 };
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::{
@@ -40,6 +40,7 @@ use gwe_assets_xray::ogf::{
     OGF_VERTEXFORMAT_FVF_2L, OGF_VERTEXFORMAT_FVF_3L, OGF_VERTEXFORMAT_FVF_4L,
     OGF_VERTEXFORMAT_FVF_NL,
 };
+use gwe_assets_xray::skeleton::SmParams;
 use gwe_assets_xray::{DdsFile, OmfFile};
 use gwe_render::scene::checker_texture_rgba8;
 use gwe_render::{
@@ -434,7 +435,7 @@ struct Actor {
     /// Demo profile (`index % 7`): idle, walk, run, aim-walk, fire, hit, dead.
     profile: u8,
     /// Per-actor animation state machine (clip per state, cross-fade, events).
-    sm: AnimationStateMachine,
+    sm: LayeredAnimator,
 }
 
 impl Actor {
@@ -494,6 +495,10 @@ pub struct NpcModel {
     pub run_name: String,
     self_texture: Option<(String, WorldTexture)>,
     report: Vec<String>,
+    /// `S_SMPARAMS` of the same OMF (partitions and motion definitions):
+    /// feeds the layered upper-body mask and directional locomotion clips
+    /// (plan 57 L3/L5). `None` when the OMF carried no parameters.
+    pub sm_params: Option<SmParams>,
 }
 
 impl NpcModel {
@@ -534,13 +539,17 @@ impl NpcModel {
             None => 0,
         };
         let motion_count = omf.motions.as_ref().map(|m| m.motions.len()).unwrap_or(0);
-        let library = match AnimLibrary::from_omf(&omf, &skeleton) {
+        let mut library = match AnimLibrary::from_omf(&omf, &skeleton) {
             Ok(lib) => lib,
             Err(e) => {
                 log::warn!("npc anim library: {e}");
                 return Err(format!("npc anim library ({HERO_OMF}): {e}"));
             }
         };
+        // Directional locomotion cycles (`norm_{walk,run}_{fwd,ls,rs,back}_0`,
+        // plan 57/L5): the state machine switches to them by local velocity.
+        let directional_loaded = library.load_directions(&omf, &skeleton);
+        let sm_params = omf.smparams.clone();
         let decode_ms = t.elapsed().as_secs_f64() * 1000.0;
         let idle = library.clip(AnimState::Idle).clone();
         let run = library.clip(AnimState::Run).clone();
@@ -553,6 +562,14 @@ impl NpcModel {
             idle.duration,
             run.key_len,
             run.duration
+        ));
+        report.push(format!(
+            "npc directional clips: {directional_loaded} of 8 cycles decoded from {HERO_OMF}{}",
+            if library.has_directions() {
+                ""
+            } else {
+                " (directional gaits unavailable, forward cycles only)"
+            }
         ));
         report.push(library.summary_line());
         drop(omf);
@@ -614,6 +631,7 @@ impl NpcModel {
             run_name,
             self_texture,
             report,
+            sm_params,
         })
     }
 
@@ -706,6 +724,10 @@ pub struct NpcSystem {
     palettes: Vec<Vec<Mat4>>,
     /// Reused per-frame model matrices of the actors (no allocation once warm).
     models: Vec<Mat4>,
+    /// Reused captured layered pose views of the actors (plan 57 L3/T1).
+    views: Vec<LayeredPoseView>,
+    /// Upper-body mask of [`LayerProfile::UPPER_BODY`] over the model OMF.
+    layer_mask: LayerMask,
     elapsed: f32,
     last_sample_ms: f64,
     updates: u64,
@@ -736,7 +758,19 @@ impl NpcSystem {
     pub fn load(root_path: &str, count: usize) -> Result<Self, String> {
         let model = NpcModel::load(root_path)?;
         let bone_count = model.skeleton.bone_count();
-        let actors = build_actors(count, model.has_own_texture(), &model.library);
+        let layer_profile = LayerProfile::UPPER_BODY;
+        let layer_mask = match model.sm_params.as_ref() {
+            Some(sm) => LayerMask::from_smparams(&model.skeleton, sm, layer_profile.upper_parts),
+            None => LayerMask::empty(&model.skeleton),
+        };
+        let actors = build_actors(
+            count,
+            model.has_own_texture(),
+            &model.library,
+            &model.skeleton,
+            model.sm_params.as_ref(),
+            layer_profile,
+        );
         let palettes = vec![vec![Mat4::IDENTITY; bone_count]; actors.len()];
         Ok(Self {
             model,
@@ -755,6 +789,8 @@ impl NpcSystem {
             transitions: [0; AnimState::COUNT],
             last_tick_states: [0; AnimState::COUNT],
             models: Vec::new(),
+            views: Vec::new(),
+            layer_mask,
         })
     }
 
@@ -1032,11 +1068,16 @@ impl NpcSystem {
             let counts = &mut self.last_tick_states;
             for a in self.actors.iter_mut() {
                 let sig = a.demo_signals(time);
-                // Stride-matched clip rate: the walk/run clips follow the
-                // actor's synthetic speed, one-shot/aim/idle clips stay at
-                // real time (`stride_rate` returns 1.0 for them).
-                let rate = stride_rate(sig.target_state(), sig.speed);
-                if let Some(tr) = a.sm.update_with_rate(lib, &sig, dt, rate) {
+                // Layered playback (plan 57 L3): the demo has no world path,
+                // the synthetic speed times `dt` is the achieved path of the
+                // step; the base walk/run cycle follows it while one-shot and
+                // aim clips advance in real time.
+                let delta_path = if sig.speed.is_finite() {
+                    sig.speed.max(0.0) * dt.max(0.0)
+                } else {
+                    0.0
+                };
+                if let Some(tr) = a.sm.update_with_step(lib, &sig, dt, delta_path) {
                     transitions[tr.to.index()] += 1;
                 }
                 counts[a.sm.state().index()] += 1;
@@ -1046,31 +1087,16 @@ impl NpcSystem {
             let _zs = gwe_profiler::zone!("anim/sample_batch");
             let lib = &self.model.library;
             let skeleton = &self.model.skeleton;
+            let mask = self.layer_mask.weights();
             let actors = &self.actors;
+            let views = &mut self.views;
             let palettes = &mut self.palettes;
-            if actors.len() <= STACK_ACTORS {
-                // Fixed stack scratch: one reusable view array, no per-frame
-                // heap allocation for the typical `--npcs` count.
-                let template = ActorAnim {
-                    skeleton,
-                    clip: lib.clip(AnimState::Idle),
-                    time: 0.0,
-                    fade_clip: None,
-                    fade_time: 0.0,
-                    fade: 0.0,
-                };
-                let mut anims = [template; STACK_ACTORS];
-                for (i, a) in actors.iter().enumerate() {
-                    anims[i] = a.sm.actor_anim(lib, skeleton);
-                }
-                sample_skinning_batch(&anims[..actors.len()], palettes);
-            } else {
-                let anims: Vec<ActorAnim<'_>> = actors
-                    .iter()
-                    .map(|a| a.sm.actor_anim(lib, skeleton))
-                    .collect();
-                sample_skinning_batch(&anims, palettes);
+            views.clear();
+            views.reserve(actors.len());
+            for a in actors.iter() {
+                views.push(a.sm.capture_view(lib));
             }
+            sample_layered_skinning_batch(lib, skeleton, mask, views, palettes);
         }
         self.last_sample_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
@@ -1174,7 +1200,14 @@ impl NpcSystem {
 /// animation state machine (decorrelated clip phase) and a demo profile
 /// (`index % 7`: idle, walk, run, aim-walk, fire bursts, hit pulses, dead
 /// after 1.2 s).
-fn build_actors(count: usize, own_texture: bool, lib: &AnimLibrary) -> Vec<Actor> {
+fn build_actors(
+    count: usize,
+    own_texture: bool,
+    lib: &AnimLibrary,
+    skeleton: &Skeleton,
+    sm_params: Option<&SmParams>,
+    profile: LayerProfile,
+) -> Vec<Actor> {
     const TINTS: [[f32; 4]; 8] = [
         [1.35, 0.95, 0.75, 1.0],
         [0.70, 1.05, 1.35, 1.0],
@@ -1188,7 +1221,7 @@ fn build_actors(count: usize, own_texture: bool, lib: &AnimLibrary) -> Vec<Actor
     let mut actors = Vec::with_capacity(count);
     for i in 0..count {
         let fi = i as f32;
-        let mut sm = AnimationStateMachine::new(lib);
+        let mut sm = LayeredAnimator::new(lib, skeleton, sm_params, profile);
         sm.seek(lib, 0.37 * fi);
         actors.push(Actor {
             pos: Vec3::ZERO,
@@ -1919,14 +1952,33 @@ mod tests {
         assert!(!sys.model.idle.is_fx);
         assert!(sys.model.idle.key_len > 1);
         assert!(sys.model.run.key_len > 1);
-        // The library decodes only the state clips (not the 990 motions) and
-        // crouch falls back to the idle clip.
-        let lib = sys.library();
-        assert_eq!(lib.len(), 10, "{}", lib.summary_line());
+        // The library decodes the ten state clips plus the six extra
+        // directional locomotion cycles (`norm_{walk,run}_{ls,rs,back}_0`;
+        // `fwd` is shared with Walk/Run, plan 57 L5) out of the 990 motions,
+        // and crouch falls back to the idle clip.
+        let lib = sys.model.library.clone();
+        assert_eq!(lib.len(), 16, "{}", lib.summary_line());
         assert_eq!(lib.motions_total(), 990);
         assert!(lib.is_fallback(AnimState::Crouch));
         assert_eq!(sys.model.clip_name(AnimState::Crouch), "norm_idle_0");
-        assert!(lib.summary_line().starts_with("npc anim: 10 clips"));
+        assert!(lib.summary_line().starts_with("npc anim: 16 clips"));
+        assert!(lib.has_directions());
+        for gait in gwe_anim::LocomotionGait::ALL {
+            for dir in gwe_anim::LocomotionDirection::ALL {
+                let clip = lib
+                    .directional_clip(gait, dir)
+                    .unwrap_or_else(|| panic!("missing directional cycle {gait:?}/{dir:?}"));
+                assert!(clip.key_len > 1, "{} has {} keys", clip.name, clip.key_len);
+                assert!(
+                    clip.events
+                        .iter()
+                        .any(|e| e.name.to_ascii_lowercase().contains("foot")),
+                    "{} has no foot marks",
+                    clip.name
+                );
+            }
+        }
+        assert_eq!(sys.model.sm_params.as_ref().map(|_| ()), Some(()));
         // Weight sums are ~1 for every decoded vertex.
         for (i, v) in sys.model.mesh.vertices.iter().enumerate() {
             let sum: f32 = v.weights.iter().sum();

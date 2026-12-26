@@ -20,13 +20,17 @@
 //!   delegates to the legacy single-clip [`AnimationStateMachine`], so the
 //!   previous behaviour is preserved unless the layers are switched on.
 
+use std::cell::RefCell;
+
 use glam::{Mat4, Quat, Vec3};
+use rayon::prelude::*;
 
 use gwe_assets_xray::skeleton::SmParams;
 
-use crate::batch::PoseScratch;
+use crate::batch::{PoseScratch, PARALLEL_THRESHOLD};
+use crate::direction::{LocomotionDirection, LocomotionGait};
 use crate::pose::{
-    apply_additive_masked, blend_masked, compute_skin_matrices, sample_clip_into, LocalPose,
+    apply_additive_masked, blend, blend_masked, compute_skin_matrices, sample_clip_into, LocalPose,
     TimeWrap,
 };
 use crate::skeleton::Skeleton;
@@ -34,6 +38,7 @@ use crate::state::{
     AnimEvent, AnimLibrary, AnimSignals, AnimState, AnimTransition, AnimationStateMachine,
     DEFAULT_FADE_TIME, MAX_EVENTS,
 };
+use crate::SAMPLE_FPS;
 
 /// Largest `dt` accepted by one layered update (same as the state machine).
 const MAX_LAYER_DT: f32 = 0.25;
@@ -363,7 +368,7 @@ impl LayeredAnimator {
             }
             return tr;
         }
-        self.update_layered(lib, signals, dt)
+        self.update_layered(lib, signals, dt, None)
     }
 
     /// [`Self::update`] with an explicit locomotion rate. In layered mode the
@@ -386,7 +391,61 @@ impl LayeredAnimator {
             }
             return tr;
         }
-        self.update_layered(lib, signals, dt)
+        self.update_layered(lib, signals, dt, None)
+    }
+
+    /// [`Self::update`] driven by the achieved horizontal path of one step
+    /// (plan 57 L2/T1: `delta_path` metres travelled since the previous
+    /// call). Locomotion clip time advances by exactly `delta_path / v_ref`
+    /// on both layers, one-shot actions, idle and the cross-fades advance in
+    /// real `dt`; `dt` is never scaled. The legacy (disabled) mode delegates
+    /// to [`AnimationStateMachine::update_with_step`].
+    pub fn update_with_step(
+        &mut self,
+        lib: &AnimLibrary,
+        signals: &AnimSignals,
+        dt: f32,
+        delta_path: f32,
+    ) -> Option<AnimTransition> {
+        if !self.profile.enabled {
+            let tr = self.base.update_with_step(lib, signals, dt, delta_path);
+            self.state = self.base.state();
+            self.copy_events(true);
+            if tr.is_some() {
+                self.transitions += 1;
+            }
+            return tr;
+        }
+        self.update_layered(lib, signals, dt, Some(delta_path))
+    }
+
+    /// Teleport / respawn / load reset (plan 57 L2/T1): the base machine
+    /// restarts at `state` (clip time `0`, no fade) and the upper overlay is
+    /// dropped, so no stale phase or overlay survives the discontinuity.
+    pub fn reset(&mut self, lib: &AnimLibrary, state: AnimState) {
+        self.base.reset(lib, state);
+        self.upper = None;
+        self.upper_target = None;
+        self.upper_weight = 0.0;
+        self.state = state;
+        self.event_len = 0;
+    }
+
+    /// Places the base layer clip at `time` seconds (decorrelation of actors
+    /// on the same clip; no effect on the overlay).
+    pub fn seek(&mut self, lib: &AnimLibrary, time: f32) {
+        self.base.seek(lib, time);
+    }
+
+    /// Selects the directional locomotion cycle of the base layer (plan
+    /// 57/L5); the upper layer keeps its aim/action clips.
+    pub fn set_direction(&mut self, lib: &AnimLibrary, direction: Option<LocomotionDirection>) {
+        self.base.set_direction(lib, direction);
+    }
+
+    /// Directional locomotion cycle selected for the base layer.
+    pub fn direction(&self) -> Option<LocomotionDirection> {
+        self.base.direction()
     }
 
     fn copy_events(&mut self, base_only: bool) {
@@ -422,6 +481,7 @@ impl LayeredAnimator {
         lib: &AnimLibrary,
         signals: &AnimSignals,
         dt: f32,
+        path: Option<f32>,
     ) -> Option<AnimTransition> {
         let prev_logical = self.state;
         let dt = if dt.is_finite() {
@@ -437,7 +497,12 @@ impl LayeredAnimator {
         } else {
             1.0
         };
-        let base_tr = self.base.update_state(lib, base_target, dt, base_rate);
+        let base_tr = match path {
+            Some(p) => self
+                .base
+                .update_state_step(lib, base_target, dt, base_rate, p),
+            None => self.base.update_state(lib, base_target, dt, base_rate),
+        };
         let full_body = matches!(base_target, AnimState::Death | AnimState::Jump);
         let new_upper = if full_body {
             None
@@ -446,6 +511,14 @@ impl LayeredAnimator {
         };
         let mut upper_tr = None;
         let mut fresh_fire = false;
+        // The upper aim cycles follow the stride only while the base layer is
+        // walking or running; standing aim plays them in real time (plan 57
+        // L3: aiming must not freeze the overlay either).
+        let upper_path = if matches!(base_target, AnimState::Walk | AnimState::Run) {
+            path
+        } else {
+            None
+        };
         if full_body {
             // Full-body Death/Jump pose: drop the overlay at once.
             self.upper = None;
@@ -455,15 +528,15 @@ impl LayeredAnimator {
             match (new_upper, self.upper.as_mut()) {
                 (Some(new), Some(m)) => {
                     if m.state() != new {
-                        upper_tr = m.update_state(lib, new, dt, 1.0);
+                        upper_tr = step_machine(m, lib, new, dt, upper_path);
                     } else {
-                        m.update_state(lib, new, dt, 1.0);
+                        step_machine(m, lib, new, dt, upper_path);
                     }
                 }
                 (Some(new), None) => {
                     self.upper = Some(AnimationStateMachine::with_state(lib, new));
                     if let Some(m) = self.upper.as_mut() {
-                        m.update_state(lib, new, dt, 1.0);
+                        step_machine(m, lib, new, dt, upper_path);
                     }
                     if new == AnimState::Fire {
                         // Entering a one-shot Fire from no overlay emits Shot
@@ -475,7 +548,7 @@ impl LayeredAnimator {
                 (None, Some(m)) => {
                     // Fade the overlay out while its pose keeps running.
                     let hold = m.state();
-                    m.update_state(lib, hold, dt, 1.0);
+                    step_machine(m, lib, hold, dt, upper_path);
                 }
                 (None, None) => {}
             }
@@ -662,4 +735,605 @@ pub fn quat_angle(a: Quat, b: Quat) -> f32 {
 /// Distance between two points in model units.
 pub fn point_distance(a: Vec3, b: Vec3) -> f32 {
     (a - b).length()
+}
+
+// ---------------------------------------------------------------------------
+// Deferred layered pose views (plan 57 L3/T1)
+// ---------------------------------------------------------------------------
+
+/// Deferred-sample view of one layer: the clip playback state of the base or
+/// the upper layer at one completed simulation tick (plan 57 T1).
+///
+/// `clip` is the primary clip sampled at `time`; while a cross-fade is in
+/// progress `fade_clip` is the target clip sampled at `fade_time` and blended
+/// in by `fade` (`0` = primary only, `1` = target only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerPoseView {
+    /// Primary clip (resolved clip state, `lib.clip(clip)`; with
+    /// [`Self::direction`] the directional cycle of `Walk`/`Run`).
+    pub clip: AnimState,
+    /// Time inside `clip` (seconds).
+    pub time: f32,
+    /// `true` when `clip` holds its last key instead of wrapping.
+    pub holds: bool,
+    /// Cross-fade target clip (`None` when not fading).
+    pub fade_clip: Option<AnimState>,
+    /// Time inside `fade_clip` (seconds).
+    pub fade_time: f32,
+    /// `true` when `fade_clip` holds its last key.
+    pub fade_holds: bool,
+    /// Cross-fade weight toward `fade_clip` (`0..=1`).
+    pub fade: f32,
+    /// Directional locomotion cycle of `Walk`/`Run` (plan 57 L5): `None`
+    /// plays the state's own forward cycle.
+    pub direction: Option<LocomotionDirection>,
+}
+
+impl Default for LayerPoseView {
+    fn default() -> Self {
+        Self {
+            clip: AnimState::Idle,
+            time: 0.0,
+            holds: false,
+            fade_clip: None,
+            fade_time: 0.0,
+            fade_holds: false,
+            fade: 0.0,
+            direction: None,
+        }
+    }
+}
+
+/// Deferred-sample view of a composed layered pose (plan 57 L3/T1): the base
+/// locomotion layer plus the upper-body overlay (replacement clip over the
+/// mask and/or additive static flinch correction).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayeredPoseView {
+    /// Base locomotion layer.
+    pub base: LayerPoseView,
+    /// Replacement overlay playback blended over the mask by
+    /// [`Self::replace_weight`]; also the outgoing replacement clip while a
+    /// static additive flinch fades in.
+    pub upper: LayerPoseView,
+    /// Weight `0..=1` of the replacement overlay over the mask.
+    pub replace_weight: f32,
+    /// Weight `0..=1` of the additive correction (static `esmFX` clip
+    /// relative to the bind pose).
+    pub additive: f32,
+    /// Clip sampled for the additive correction.
+    pub additive_clip: AnimState,
+    /// Time inside `additive_clip` (seconds).
+    pub additive_time: f32,
+    /// `true` when `additive_clip` holds its last key.
+    pub additive_holds: bool,
+}
+
+impl Default for LayeredPoseView {
+    fn default() -> Self {
+        Self {
+            base: LayerPoseView::default(),
+            upper: LayerPoseView::default(),
+            replace_weight: 0.0,
+            additive: 0.0,
+            additive_clip: AnimState::Idle,
+            additive_time: 0.0,
+            additive_holds: false,
+        }
+    }
+}
+
+impl LayeredAnimator {
+    /// Teleport / respawn / load reset straight to the state `signals`
+    /// selects (plan 57 L2/T1), without a cross-fade from the dropped
+    /// history: the base layer restarts at its base target state with phase
+    /// `0`, the overlay starts at its upper target with full weight (no
+    /// fade-in) and the logical state is the one of `signals`.
+    pub fn reset_signals(&mut self, lib: &AnimLibrary, signals: &AnimSignals) {
+        let logical = signals.target_state();
+        if !self.profile.enabled {
+            self.base.reset(lib, logical);
+            self.upper = None;
+            self.upper_target = None;
+            self.upper_weight = 0.0;
+            self.state = logical;
+            self.event_len = 0;
+            return;
+        }
+        let base_target = Self::base_target(signals);
+        self.base.reset(lib, base_target);
+        let full_body = matches!(base_target, AnimState::Death | AnimState::Jump);
+        let upper_target = if full_body {
+            None
+        } else {
+            Self::upper_target_for(logical, base_target)
+        };
+        self.upper = upper_target.map(|s| AnimationStateMachine::with_state(lib, s));
+        self.upper_target = upper_target;
+        self.upper_weight = if upper_target.is_some() { 1.0 } else { 0.0 };
+        self.state = logical;
+        self.event_len = 0;
+    }
+    /// Snapshot of the current layered pose for deferred sampling
+    /// ([`sample_view_pose_into`], [`LayeredScratch::sample_view_skinning`]).
+    /// Mirrors [`Self::sample_pose_into`] state for state; allocation-free.
+    pub fn capture_view(&self, lib: &AnimLibrary) -> LayeredPoseView {
+        let mut view = LayeredPoseView {
+            base: layer_view(lib, &self.base),
+            ..LayeredPoseView::default()
+        };
+        if !self.profile.enabled || self.upper_weight <= 0.0 {
+            return view;
+        }
+        if matches!(self.base.state(), AnimState::Death | AnimState::Jump) {
+            return view;
+        }
+        let Some(upper) = self.upper.as_ref() else {
+            return view;
+        };
+        let clip = upper.current_clip(lib);
+        let additive = self.profile.additive_static_fx && clip.is_static_pose() && clip.is_fx;
+        if additive {
+            let holds = upper.state().is_oneshot() || clip.holds_last_key();
+            let dur = clip.duration.max(0.0);
+            let hold_end = (dur - 1.0 / SAMPLE_FPS).max(0.0);
+            let env = if hold_end > 0.0 {
+                (1.0 - (upper.time() / hold_end).clamp(0.0, 1.0)).max(0.0)
+            } else {
+                0.0
+            };
+            let entry = if upper.is_fading() {
+                upper.fade_weight()
+            } else {
+                1.0
+            };
+            view.additive = self.upper_weight * entry * env;
+            view.additive_clip = upper.clip_state();
+            view.additive_time = upper.time();
+            view.additive_holds = holds;
+            if upper.is_fading() {
+                view.replace_weight = self.upper_weight * (1.0 - upper.fade_weight());
+                view.upper = LayerPoseView {
+                    clip: upper.prev_clip_state(),
+                    time: upper.prev_time(),
+                    holds: upper.prev_holds_last_key(),
+                    ..LayerPoseView::default()
+                };
+            }
+        } else {
+            view.upper = layer_view(lib, upper);
+            view.replace_weight = self.upper_weight;
+        }
+        view
+    }
+}
+
+/// Clip playback state of one state machine as a [`LayerPoseView`].
+fn layer_view(lib: &AnimLibrary, m: &AnimationStateMachine) -> LayerPoseView {
+    let clip = m.current_clip(lib);
+    let holds = m.state().is_oneshot() || clip.holds_last_key();
+    let direction = m.direction();
+    if m.is_fading() && m.fade_time() > 0.0 && m.prev_clip_state() != m.clip_state() {
+        return LayerPoseView {
+            clip: m.prev_clip_state(),
+            time: m.prev_time(),
+            holds: m.prev_holds_last_key(),
+            fade_clip: Some(m.clip_state()),
+            fade_time: m.time(),
+            fade_holds: holds,
+            fade: m.fade_weight(),
+            direction,
+        };
+    }
+    LayerPoseView {
+        clip: m.clip_state(),
+        time: m.time(),
+        holds,
+        fade_clip: None,
+        fade_time: 0.0,
+        fade_holds: false,
+        fade: 0.0,
+        direction,
+    }
+}
+
+/// Clip a layer view plays: the directional locomotion cycle of `Walk`/`Run`
+/// when the view carries a direction and the library decoded that cycle, else
+/// the state's own clip.
+pub fn layer_clip<'a>(lib: &'a AnimLibrary, layer: &LayerPoseView) -> &'a crate::clip::AnimationClip {
+    clip_for(lib, layer.clip, layer.direction)
+}
+
+/// Clip of a resolved state under a directional override (plan 57 L5).
+fn clip_for<'a>(
+    lib: &'a AnimLibrary,
+    clip_state: AnimState,
+    direction: Option<LocomotionDirection>,
+) -> &'a crate::clip::AnimationClip {
+    if let (Some(dir), Some(gait)) = (direction, clip_gait(clip_state)) {
+        if let Some(clip) = lib.directional_clip(gait, dir) {
+            return clip;
+        }
+    }
+    lib.clip(clip_state)
+}
+
+/// Locomotion gait of a resolved clip state whose directional cycles exist
+/// (`Walk` / `Run` only; the aiming states keep their torso clips).
+fn clip_gait(clip_state: AnimState) -> Option<LocomotionGait> {
+    match clip_state {
+        AnimState::Walk => Some(LocomotionGait::Walk),
+        AnimState::Run => Some(LocomotionGait::Run),
+        _ => None,
+    }
+}
+
+/// One upper-layer machine step along the achieved path (or plain `dt`).
+fn step_machine(
+    m: &mut AnimationStateMachine,
+    lib: &AnimLibrary,
+    target: AnimState,
+    dt: f32,
+    path: Option<f32>,
+) -> Option<AnimTransition> {
+    match path {
+        Some(p) => m.update_state_step(lib, target, dt, 1.0, p),
+        None => m.update_state(lib, target, dt, 1.0),
+    }
+}
+
+/// Clamp-or-wrap rule of one clip playback view.
+#[inline]
+fn view_wrap(clip: &crate::clip::AnimationClip, holds: bool) -> TimeWrap {
+    if holds {
+        TimeWrap::Clamp
+    } else {
+        clip.wrap()
+    }
+}
+
+/// Samples `layer` (primary clip plus the optional cross-fade target) into
+/// `out`, reusing `scratch`.
+pub fn sample_layer_pose_into(
+    lib: &AnimLibrary,
+    skeleton: &Skeleton,
+    layer: &LayerPoseView,
+    scratch: &mut PoseScratch,
+    out: &mut LocalPose,
+) {
+    let clip = layer_clip(lib, layer);
+    sample_clip_into(skeleton, clip, layer.time, view_wrap(clip, layer.holds), out);
+    if let Some(fc) = layer.fade_clip {
+        if layer.fade > 0.0 {
+            let fclip = clip_for(lib, fc, layer.direction);
+            sample_clip_into(
+                skeleton,
+                fclip,
+                layer.fade_time,
+                view_wrap(fclip, layer.fade_holds),
+                &mut scratch.pose,
+            );
+            blend(out, &scratch.pose, layer.fade);
+        }
+    }
+}
+
+/// Samples a captured layered pose view into `out` (plan 57 L3/T1), reusing
+/// `scratch`: base layer, then the additive correction (relative to the bind
+/// pose) and the replacement overlay over the mask `mask`.
+pub fn sample_view_pose_into(
+    lib: &AnimLibrary,
+    skeleton: &Skeleton,
+    view: &LayeredPoseView,
+    mask: &[f32],
+    scratch: &mut LayeredScratch,
+    out: &mut LocalPose,
+) {
+    sample_layer_pose_into(lib, skeleton, &view.base, &mut scratch.base, out);
+    if view.additive > 0.0 {
+        scratch.reference.reset_to_bind(skeleton);
+        let clip = lib.clip(view.additive_clip);
+        sample_clip_into(
+            skeleton,
+            clip,
+            view.additive_time,
+            view_wrap(clip, view.additive_holds),
+            &mut scratch.upper_pose,
+        );
+        apply_additive_masked(
+            out,
+            &scratch.upper_pose,
+            &scratch.reference,
+            view.additive.clamp(0.0, 1.0),
+            mask,
+        );
+    }
+    if view.replace_weight > 0.0 {
+        sample_layer_pose_into(
+            lib,
+            skeleton,
+            &view.upper,
+            &mut scratch.upper,
+            &mut scratch.upper_pose,
+        );
+        blend_masked(
+            out,
+            &scratch.upper_pose,
+            view.replace_weight.clamp(0.0, 1.0),
+            mask,
+        );
+    }
+}
+
+impl LayeredScratch {
+    /// Samples `view` into the composed local pose and builds its skinning
+    /// matrices into `out` (`mask` is the upper-body weight per bone, see
+    /// [`LayerMask::weights`]); reuses `self`, no allocation once warm.
+    pub fn sample_view_skinning(
+        &mut self,
+        lib: &AnimLibrary,
+        skeleton: &Skeleton,
+        view: &LayeredPoseView,
+        mask: &[f32],
+        out: &mut Vec<Mat4>,
+    ) {
+        let mut pose = std::mem::take(&mut self.pose);
+        sample_view_pose_into(lib, skeleton, view, mask, self, &mut pose);
+        self.pose = pose;
+        if out.len() != skeleton.bone_count() {
+            out.resize(skeleton.bone_count(), Mat4::IDENTITY);
+        }
+        compute_skin_matrices(skeleton, &self.pose, out);
+    }
+}
+
+/// Interpolates one clip time between two completed ticks (plan 57 T1):
+/// looping clips advance forward across the cycle boundary, clamped one-shot
+/// clips interpolate inside `0..=duration`. `alpha = 0` returns `prev`,
+/// `alpha = 1` returns `curr` (no per-frame phase accumulation).
+pub fn lerp_clip_time(prev: f32, curr: f32, alpha: f32, duration: f32, wrap: TimeWrap) -> f32 {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let prev = if prev.is_finite() { prev } else { 0.0 };
+    let curr = if curr.is_finite() { curr } else { 0.0 };
+    if a <= 0.0 {
+        return prev;
+    }
+    if a >= 1.0 {
+        return curr;
+    }
+    if !(duration.is_finite() && duration > 0.0) {
+        return prev + (curr - prev) * a;
+    }
+    match wrap {
+        TimeWrap::Loop => {
+            let p = prev.rem_euclid(duration);
+            let c = curr.rem_euclid(duration);
+            let mut delta = c - p;
+            if delta < 0.0 {
+                delta += duration;
+            }
+            // A reset of the same clip (time jumping backwards by more than
+            // half a cycle) is not a forward phase step: snap to `curr`.
+            if delta > 0.5 * duration {
+                return c;
+            }
+            (p + delta * a).rem_euclid(duration)
+        }
+        TimeWrap::Clamp => {
+            let p = prev.clamp(0.0, duration);
+            let c = curr.clamp(0.0, duration);
+            p + (c - p) * a
+        }
+    }
+}
+
+/// Interpolates one layer view between two completed ticks (plan 57 T1):
+/// clip time across the cycle boundary, cross-fade weight/time linearly; a
+/// clip change snaps to `curr` (no cross-clip phase interpolation).
+pub fn interpolate_layer_view(
+    lib: &AnimLibrary,
+    prev: &LayerPoseView,
+    curr: &LayerPoseView,
+    alpha: f32,
+) -> LayerPoseView {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if prev.clip != curr.clip {
+        // The cross-fade finished in this tick: the previous pose still has
+        // the outgoing clip as primary with the new clip as fade target.
+        // Complete the fade toward the current pose instead of snapping one
+        // tick early.
+        if curr.fade_clip.is_none() && prev.fade_clip == Some(curr.clip) {
+            let fclip = clip_for(lib, curr.clip, curr.direction);
+            return LayerPoseView {
+                clip: prev.clip,
+                time: prev.time,
+                holds: prev.holds,
+                fade_clip: Some(curr.clip),
+                fade_time: lerp_clip_time(
+                    prev.fade_time,
+                    curr.time,
+                    a,
+                    fclip.duration,
+                    view_wrap(fclip, curr.holds),
+                ),
+                fade_holds: curr.holds,
+                fade: prev.fade + (1.0 - prev.fade) * a,
+                direction: prev.direction.or(curr.direction),
+            };
+        }
+        return *curr;
+    }
+    let clip = layer_clip(lib, curr);
+    let mut out = LayerPoseView {
+        clip: curr.clip,
+        time: lerp_clip_time(
+            prev.time,
+            curr.time,
+            a,
+            clip.duration,
+            view_wrap(clip, curr.holds),
+        ),
+        holds: curr.holds,
+        fade_clip: None,
+        fade_time: 0.0,
+        fade_holds: false,
+        fade: 0.0,
+        direction: curr.direction,
+    };
+    match (prev.fade_clip, curr.fade_clip) {
+        (Some(pf), Some(cf)) if pf == cf => {
+            let fclip = clip_for(lib, cf, curr.direction);
+            out.fade_clip = Some(cf);
+            out.fade_holds = curr.fade_holds;
+            out.fade_time = lerp_clip_time(
+                prev.fade_time,
+                curr.fade_time,
+                a,
+                fclip.duration,
+                view_wrap(fclip, curr.fade_holds),
+            );
+            out.fade = prev.fade + (curr.fade - prev.fade) * a;
+        }
+        (_, Some(cf)) => {
+            // Fade started in this tick: weight and target time ramp from 0.
+            out.fade_clip = Some(cf);
+            out.fade_holds = curr.fade_holds;
+            out.fade_time = curr.fade_time * a;
+            out.fade = curr.fade * a;
+        }
+        (Some(pf), None) => {
+            // Fade cancelled/ended on the same primary clip: fade out.
+            out.fade_clip = Some(pf);
+            out.fade_holds = prev.fade_holds;
+            out.fade_time = prev.fade_time;
+            out.fade = prev.fade * (1.0 - a);
+        }
+        (None, None) => {}
+    }
+    out
+}
+
+/// Interpolates two completed-tick layered poses at `alpha` (plan 57 T1):
+/// both layers via [`interpolate_layer_view`], the overlay weights linearly.
+pub fn interpolate_layered_view(
+    lib: &AnimLibrary,
+    prev: &LayeredPoseView,
+    curr: &LayeredPoseView,
+    alpha: f32,
+) -> LayeredPoseView {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let base = interpolate_layer_view(lib, &prev.base, &curr.base, a);
+    let replace_weight = prev.replace_weight + (curr.replace_weight - prev.replace_weight) * a;
+    let additive = prev.additive + (curr.additive - prev.additive) * a;
+    let upper = if prev.replace_weight > 0.0 && curr.replace_weight > 0.0 {
+        interpolate_layer_view(lib, &prev.upper, &curr.upper, a)
+    } else if curr.replace_weight >= prev.replace_weight {
+        curr.upper
+    } else {
+        prev.upper
+    };
+    let (additive_clip, additive_time, additive_holds) = if additive <= 0.0 {
+        (curr.additive_clip, curr.additive_time, curr.additive_holds)
+    } else if prev.additive > 0.0
+        && curr.additive > 0.0
+        && prev.additive_clip == curr.additive_clip
+    {
+        let clip = lib.clip(curr.additive_clip);
+        (
+            curr.additive_clip,
+            lerp_clip_time(
+                prev.additive_time,
+                curr.additive_time,
+                a,
+                clip.duration,
+                view_wrap(clip, curr.additive_holds),
+            ),
+            curr.additive_holds,
+        )
+    } else if curr.additive >= prev.additive {
+        (curr.additive_clip, curr.additive_time, curr.additive_holds)
+    } else {
+        (prev.additive_clip, prev.additive_time, prev.additive_holds)
+    };
+    LayeredPoseView {
+        base,
+        upper,
+        replace_weight,
+        additive,
+        additive_clip,
+        additive_time,
+        additive_holds,
+    }
+}
+
+thread_local! {
+    static TL_LAYERED_SCRATCH: RefCell<LayeredScratch> = RefCell::new(LayeredScratch::default());
+}
+
+/// Samples and skins `views` sharing one skeleton, library and mask
+/// (plan 57 L3/T1): `out[i]` receives the skinning matrices of `views[i]`.
+/// Batches larger than [`PARALLEL_THRESHOLD`] run on `rayon`; the result is
+/// identical for any thread count and allocates nothing once the per-thread
+/// scratch is warm.
+///
+/// # Panics
+/// Panics when `out.len() < views.len()`.
+pub fn sample_layered_skinning_batch(
+    lib: &AnimLibrary,
+    skeleton: &Skeleton,
+    mask: &[f32],
+    views: &[LayeredPoseView],
+    out: &mut [Vec<Mat4>],
+) {
+    sample_layered_skinning_batch_with_threshold(lib, skeleton, mask, views, out, PARALLEL_THRESHOLD);
+}
+
+/// [`sample_layered_skinning_batch`] with an explicit sequential threshold
+/// (`views.len() <= threshold` runs on the calling thread).
+pub fn sample_layered_skinning_batch_with_threshold(
+    lib: &AnimLibrary,
+    skeleton: &Skeleton,
+    mask: &[f32],
+    views: &[LayeredPoseView],
+    out: &mut [Vec<Mat4>],
+    threshold: usize,
+) {
+    assert!(
+        out.len() >= views.len(),
+        "output holds {} entries, the batch has {} actors",
+        out.len(),
+        views.len()
+    );
+    if views.is_empty() {
+        return;
+    }
+    if !crate::batch::uses_parallel_path(views.len(), threshold) {
+        TL_LAYERED_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            for (view, dest) in views.iter().zip(out.iter_mut()) {
+                scratch.sample_view_skinning(lib, skeleton, view, mask, dest);
+            }
+        });
+        return;
+    }
+    views
+        .par_iter()
+        .zip(out[..views.len()].par_iter_mut())
+        .for_each(|(view, dest)| {
+            TL_LAYERED_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.sample_view_skinning(lib, skeleton, view, mask, dest);
+            });
+        });
 }

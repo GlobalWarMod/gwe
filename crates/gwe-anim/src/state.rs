@@ -34,6 +34,7 @@ use gwe_assets_xray::skeleton::{MotionChunk, MotionSet, SmParams};
 
 use crate::batch::{sample_skinning_actor, ActorAnim, PoseScratch};
 use crate::clip::{AnimationClip, ClipEventRange};
+use crate::direction::{DirectionalClipSet, LocomotionDirection, LocomotionGait};
 use crate::error::AnimError;
 use crate::pose::{blend, sample_clip_into, LocalPose, TimeWrap};
 use crate::skeleton::Skeleton;
@@ -588,6 +589,10 @@ pub struct AnimLibrary {
     profile: LocomotionProfile,
     rejections: Vec<String>,
     diagnostics: Vec<String>,
+    /// Decoded directional locomotion cycles (`[gait][direction]` index into
+    /// `clips`, plan 57/L5): every slot is `None` until
+    /// [`Self::load_directions`] decodes the cycle.
+    directions: [[Option<usize>; 4]; 2],
 }
 
 impl AnimLibrary {
@@ -683,6 +688,7 @@ impl AnimLibrary {
             profile: set.profile(),
             rejections,
             diagnostics,
+            directions: [[None; 4]; 2],
         })
     }
 
@@ -716,7 +722,61 @@ impl AnimLibrary {
             profile: set.profile(),
             rejections: Vec::new(),
             diagnostics,
+            directions: [[None; 4]; 2],
         })
+    }
+
+    /// Decodes the eight directional locomotion cycles
+    /// ([`DirectionalClipSet::DEFAULT`]: `norm_{walk,run}_{fwd,ls,rs,back}_0`,
+    /// plan 57/L5) from `omf` and caches them in the library; returns how many
+    /// were decoded. Undecodable motions leave their slot empty (recorded in
+    /// [`Self::rejections`]) and the forward clip stays in use. Clips already
+    /// decoded for the states (for example `norm_walk_fwd_0`) are reused.
+    pub fn load_directions(&mut self, omf: &OmfFile, skeleton: &Skeleton) -> usize {
+        let Some(motions) = omf.motions.as_ref() else {
+            return 0;
+        };
+        let params = omf.smparams.as_ref();
+        let mut names: Vec<String> = self
+            .clips
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        let mut loaded = 0usize;
+        for gait in LocomotionGait::ALL {
+            for dir in LocomotionDirection::ALL {
+                let name = DirectionalClipSet::DEFAULT.candidate(gait, dir);
+                if let Some(i) = omf_lookup(
+                    motions,
+                    params,
+                    skeleton,
+                    name,
+                    &mut self.clips,
+                    &mut names,
+                    &mut self.rejections,
+                    &mut self.diagnostics,
+                ) {
+                    self.directions[gait.index()][dir.index()] = Some(i);
+                    loaded += 1;
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Directional locomotion cycle of `gait` travelling in `direction`
+    /// (`None` until [`Self::load_directions`] decoded that slot).
+    pub fn directional_clip(
+        &self,
+        gait: LocomotionGait,
+        direction: LocomotionDirection,
+    ) -> Option<&AnimationClip> {
+        self.directions[gait.index()][direction.index()].map(|i| &self.clips[i])
+    }
+
+    /// `true` when at least one directional locomotion cycle is cached.
+    pub fn has_directions(&self) -> bool {
+        self.directions.iter().flatten().any(|d| d.is_some())
     }
 
     /// Locomotion profile the clip table was resolved with.
@@ -1052,6 +1112,20 @@ pub struct AnimationStateMachine {
     end_emitted: bool,
     /// Stride playback rate of the locomotion states (see [`stride_rate`]).
     rate: f32,
+    /// Directional locomotion cycle selected for `Walk`/`Run` (plan 57/L5):
+    /// `None` (and `Some(Forward)`) play the state's own cycle, other
+    /// directions switch to [`AnimLibrary::directional_clip`] when loaded.
+    direction: Option<LocomotionDirection>,
+}
+
+/// Locomotion gait whose directional cycles `state` can switch to: only the
+/// travelling states `Walk` and `Run`; aiming states keep their torso clips.
+fn directional_gait(state: AnimState) -> Option<LocomotionGait> {
+    match state {
+        AnimState::Walk => Some(LocomotionGait::Walk),
+        AnimState::Run => Some(LocomotionGait::Run),
+        _ => None,
+    }
 }
 
 /// Frozen older component of an interrupted cross-fade: the outgoing source
@@ -1094,6 +1168,7 @@ impl AnimationStateMachine {
             event_len: 0,
             end_emitted: false,
             rate: 1.0,
+            direction: None,
         }
     }
 
@@ -1200,9 +1275,63 @@ impl AnimationStateMachine {
         &self.events[..self.event_len]
     }
 
-    /// Clip of the current resolved state.
+    /// Clip of the current resolved state (the directional locomotion cycle
+    /// when one is selected and loaded, plan 57/L5).
     pub fn clip<'a>(&self, lib: &'a AnimLibrary) -> &'a AnimationClip {
-        lib.clip(self.clip_state)
+        self.current_clip(lib)
+    }
+
+    /// Clip played for the current resolved clip state.
+    pub fn current_clip<'a>(&self, lib: &'a AnimLibrary) -> &'a AnimationClip {
+        self.clip_of(lib, self.clip_state)
+    }
+
+    /// Clip played for `clip_state` under the selected direction (directional
+    /// locomotion cycle of `Walk`/`Run`, else the state's own clip).
+    pub fn clip_of<'a>(&self, lib: &'a AnimLibrary, clip_state: AnimState) -> &'a AnimationClip {
+        if let (Some(gait), Some(dir)) = (directional_gait(clip_state), self.direction) {
+            if let Some(clip) = lib.directional_clip(gait, dir) {
+                return clip;
+            }
+        }
+        lib.clip(clip_state)
+    }
+
+    /// Directional locomotion cycle selected for `Walk`/`Run` (plan 57/L5).
+    pub fn direction(&self) -> Option<LocomotionDirection> {
+        self.direction
+    }
+
+    /// Selects the directional locomotion cycle (plan 57/L5): `None` and
+    /// `Some(Forward)` play the state's own cycle; the other directions
+    /// switch `Walk`/`Run` to [`AnimLibrary::directional_clip`] when that
+    /// family was loaded. The clip phase is kept (normalised phase when the
+    /// cycle durations differ, so the planted foot side stays on the cycle).
+    pub fn set_direction(&mut self, lib: &AnimLibrary, direction: Option<LocomotionDirection>) {
+        let direction = match direction {
+            None | Some(LocomotionDirection::Forward) => None,
+            Some(d) => Some(d),
+        };
+        if direction == self.direction {
+            return;
+        }
+        let old_clip = self.current_clip(lib);
+        let old_time = self.time;
+        self.direction = direction;
+        let new_clip = self.current_clip(lib);
+        if !std::ptr::eq(old_clip, new_clip) {
+            let odur = old_clip.duration.max(0.0);
+            let ndur = new_clip.duration.max(0.0);
+            if odur > 0.0 && ndur > 0.0 {
+                self.time = if (odur - ndur).abs() < 1e-4 {
+                    old_time.rem_euclid(ndur)
+                } else {
+                    transfer_clip_phase(old_clip, old_time, new_clip)
+                };
+            } else {
+                self.time = 0.0;
+            }
+        }
     }
 
     /// Places the current clip at `time` seconds (wrapped into the clip
@@ -1262,7 +1391,7 @@ impl AnimationStateMachine {
     ) -> Option<AnimTransition> {
         let target = signals.target_state();
         let rate = self.rate;
-        self.update_target(lib, target, dt, rate)
+        self.update_target(lib, target, dt, rate, None)
     }
 
     /// [`Self::update`] with an explicit stride `rate` for this call (e.g.
@@ -1281,7 +1410,7 @@ impl AnimationStateMachine {
         rate: f32,
     ) -> Option<AnimTransition> {
         let target = signals.target_state();
-        self.update_target(lib, target, dt, rate)
+        self.update_target(lib, target, dt, rate, None)
     }
 
     /// Advances the machine towards an explicit logical `target` state (used
@@ -1294,7 +1423,66 @@ impl AnimationStateMachine {
         dt: f32,
         rate: f32,
     ) -> Option<AnimTransition> {
-        self.update_target(lib, target, dt, rate)
+        self.update_target(lib, target, dt, rate, None)
+    }
+
+    /// [`Self::update`] driven by the achieved horizontal path of one step
+    /// (plan 57 L2/T1): `delta_path` metres were travelled since the previous
+    /// call. Locomotion clip time advances by exactly `delta_path / v_ref` of
+    /// the cycle ([`LocomotionProfile::v_ref`], capped at
+    /// [`MAX_STRIDE_RATE`]` × dt`), so there is neither a stride-clamp floor
+    /// nor any scaling of `dt`; one-shot actions, idle, the cross-fade and the
+    /// outgoing side that is not a locomotion cycle advance in real `dt`.
+    /// `rate` is stored ([`Self::rate`]) and only used for locomotion states
+    /// whose profile has no `v_ref`.
+    pub fn update_with_step(
+        &mut self,
+        lib: &AnimLibrary,
+        signals: &AnimSignals,
+        dt: f32,
+        delta_path: f32,
+    ) -> Option<AnimTransition> {
+        let target = signals.target_state();
+        let rate = self.rate;
+        self.update_target(lib, target, dt, rate, Some(delta_path))
+    }
+
+    /// [`Self::update_state`] driven by the achieved path ([`Self::update_with_step`]).
+    pub fn update_state_step(
+        &mut self,
+        lib: &AnimLibrary,
+        target: AnimState,
+        dt: f32,
+        rate: f32,
+        delta_path: f32,
+    ) -> Option<AnimTransition> {
+        self.update_target(lib, target, dt, rate, Some(delta_path))
+    }
+
+    /// Clip-time advance of a locomotion state for `dt` seconds at `rate`, or
+    /// the exact `delta_path / v_ref` when the caller tracks the path.
+    /// Non-positive `dt` advances nothing.
+    fn locomotion_step(
+        &self,
+        lib: &AnimLibrary,
+        clip_state: AnimState,
+        dt: f32,
+        rate: f32,
+        path: Option<f32>,
+    ) -> f32 {
+        if !(dt > 0.0) {
+            return 0.0;
+        }
+        match path {
+            Some(p) => {
+                let p = if p.is_finite() { p.max(0.0) } else { 0.0 };
+                match lib.locomotion_profile().v_ref(clip_state) {
+                    Some(vref) if vref > 0.0 => (p / vref).min(dt * MAX_STRIDE_RATE),
+                    _ => dt * rate,
+                }
+            }
+            None => dt * rate,
+        }
     }
 
     fn update_target(
@@ -1303,6 +1491,7 @@ impl AnimationStateMachine {
         target: AnimState,
         dt: f32,
         rate: f32,
+        path: Option<f32>,
     ) -> Option<AnimTransition> {
         let dt = if dt.is_finite() {
             dt.clamp(0.0, MAX_DT)
@@ -1332,7 +1521,7 @@ impl AnimationStateMachine {
                 self.prev_time = old_time;
                 self.prev_rate = outgoing_rate;
                 self.prev_striding = from.is_locomotion() && clip_from == from;
-                self.prev_holds = lib.clip(clip_to).holds_last_key();
+                self.prev_holds = self.clip_of(lib, clip_to).holds_last_key();
                 self.prev_aux = None;
                 self.fading = false;
                 self.fade_elapsed = 0.0;
@@ -1346,7 +1535,7 @@ impl AnimationStateMachine {
                 });
             } else {
                 let src_holds =
-                    from.is_oneshot() || lib.clip(clip_from).holds_last_key();
+                    from.is_oneshot() || self.clip_of(lib, clip_from).holds_last_key();
                 // Interrupting an active fade: freeze the mixed pose as the
                 // brief outgoing source of the new transition.
                 let was_fading = self.fading
@@ -1374,9 +1563,9 @@ impl AnimationStateMachine {
                     0.0
                 } else if from.is_locomotion() && target.is_locomotion() {
                     transfer_clip_phase(
-                        lib.clip(clip_from),
+                        self.clip_of(lib, clip_from),
                         old_time,
-                        lib.clip(clip_to),
+                        self.clip_of(lib, clip_to),
                     )
                 } else {
                     0.0
@@ -1396,7 +1585,7 @@ impl AnimationStateMachine {
                 self.push_event(AnimEvent::Shot);
             }
         }
-        self.advance(lib, dt, new_rate);
+        self.advance(lib, dt, new_rate, path);
         transition
     }
 
@@ -1411,15 +1600,20 @@ impl AnimationStateMachine {
     /// one-shot action; both sides of a cross-fade use the same time rule,
     /// each at its own captured pace and end mode. The cross-fade itself
     /// always runs in real time.
-    fn advance(&mut self, lib: &AnimLibrary, dt: f32, rate: f32) {
-        let clip = lib.clip(self.clip_state);
+    fn advance(&mut self, lib: &AnimLibrary, dt: f32, rate: f32, path: Option<f32>) {
+        let clip = self.current_clip(lib);
         let duration = clip.duration.max(0.0);
         let holds = self.state.is_oneshot() || clip.holds_last_key();
         let hold_end = (duration - 1.0 / SAMPLE_FPS).max(0.0);
         // Stride-matched time step: only a locomotion state playing its own
-        // clip follows the actor's horizontal speed.
+        // Stride-matched time step: only a locomotion state playing its own
+        // clip follows the actor's horizontal speed (or its achieved path).
         let striding = self.state.is_locomotion() && self.clip_state == self.state;
-        let clip_dt = if striding { dt * rate } else { dt };
+        let clip_dt = if striding {
+            self.locomotion_step(lib, self.clip_state, dt, rate, path)
+        } else {
+            dt
+        };
         let start = self.time;
         if duration <= 0.0 {
             self.time = 0.0;
@@ -1472,10 +1666,10 @@ impl AnimationStateMachine {
         // is a frozen interrupted source.
         if self.fading {
             if self.prev_aux.is_none() {
-                let pdur = lib.clip(self.prev_clip_state).duration.max(0.0);
+                let pdur = self.clip_of(lib, self.prev_clip_state).duration.max(0.0);
                 if pdur > 0.0 {
                     let prev_dt = if self.prev_striding {
-                        dt * self.prev_rate
+                        self.locomotion_step(lib, self.prev_clip_state, dt, self.prev_rate, path)
                     } else {
                         dt
                     };
@@ -1506,7 +1700,7 @@ impl AnimationStateMachine {
     /// Time wrap used for the current clip (its own end rule, tightened by
     /// the state being a one-shot action).
     fn current_wrap(&self, lib: &AnimLibrary) -> TimeWrap {
-        let clip = lib.clip(self.clip_state);
+        let clip = self.current_clip(lib);
         if self.state.is_oneshot() || clip.holds_last_key() {
             TimeWrap::Clamp
         } else {
@@ -1525,12 +1719,12 @@ impl AnimationStateMachine {
         lib: &'a AnimLibrary,
         skeleton: &'a Skeleton,
     ) -> ActorAnim<'a> {
-        let clip = lib.clip(self.clip_state);
+        let clip = self.current_clip(lib);
         if self.fading
             && self.fade_duration > 0.0
             && self.prev_clip_state != self.clip_state
         {
-            let prev = lib.clip(self.prev_clip_state);
+            let prev = self.clip_of(lib, self.prev_clip_state);
             return ActorAnim {
                 skeleton,
                 clip: prev,
@@ -1559,13 +1753,13 @@ impl AnimationStateMachine {
         scratch: &mut PoseScratch,
         out: &mut LocalPose,
     ) {
-        let clip = lib.clip(self.clip_state);
+        let clip = self.current_clip(lib);
         sample_clip_into(skeleton, clip, self.time, self.current_wrap(lib), out);
         if self.fading
             && self.fade_duration > 0.0
             && self.prev_clip_state != self.clip_state
         {
-            let prev = lib.clip(self.prev_clip_state);
+            let prev = self.clip_of(lib, self.prev_clip_state);
             let prev_wrap = if self.prev_holds {
                 TimeWrap::Clamp
             } else {
@@ -1579,7 +1773,7 @@ impl AnimationStateMachine {
                 &mut scratch.pose,
             );
             if let Some(aux) = self.prev_aux {
-                let aux_clip = lib.clip(aux.clip_state);
+                let aux_clip = self.clip_of(lib, aux.clip_state);
                 let aux_wrap = if aux.holds {
                     TimeWrap::Clamp
                 } else {

@@ -55,8 +55,11 @@ pub use direction::{
 pub use error::AnimError;
 pub use ik::{solve_two_bone_ik, solve_two_bone_ik_with};
 pub use layers::{
-    transform_rotation_delta, transform_translation_delta, LayerMask, LayerProfile,
-    LayeredAnimator, LayeredScratch,
+    interpolate_layered_view, interpolate_layer_view, layer_clip, lerp_clip_time,
+    sample_layer_pose_into, sample_layered_skinning_batch,
+    sample_layered_skinning_batch_with_threshold, sample_view_pose_into,
+    transform_rotation_delta, transform_translation_delta, LayerMask, LayerPoseView, LayerProfile,
+    LayeredAnimator, LayeredPoseView, LayeredScratch,
 };
 pub use pose::{
     apply_additive_masked, blend, blend_masked, blend_transform, compute_global_matrices,

@@ -25,13 +25,14 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use gwe_anim::{
-    sample_skinning_batch, ActorAnim, AnimLibrary, AnimSignals, AnimState,
-    AnimationStateMachine, MAX_STRIDE_RATE, MIN_STRIDE_RATE, TimeWrap, WALK_STRIDE_SPEED,
+    interpolate_layered_view, sample_layered_skinning_batch, AnimLibrary, AnimSignals, AnimState,
+    DirectionSelector, LayerMask, LayerProfile, LayeredAnimator, LayeredPoseView,
+    LocomotionDirection, MIN_STRIDE_RATE, WALK_STRIDE_SPEED,
 };
+use gwe_assets_xray::skeleton::SmParams;
 use gwe_headless::sim::{AgentSnapshotPair, AgentTickSnapshot, WorldSim};
 use gwe_render::{Camera, Renderer, SkinnedInstance, ViewId, WorldTexture};
 use rayon::prelude::*;
-
 use crate::npc::{state_counts_line, NpcModel};
 use crate::player::CAPSULE_CENTER;
 
@@ -275,34 +276,11 @@ impl SimNpcFrameStats {
     }
 }
 
-/// Animation pose of one actor at a completed snapshot (plan 57 T1): clips,
-/// clip times and cross-fade weight, independent from the mutable state
-/// machine so two completed ticks can be interpolated at render time.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SimPose {
-    /// Primary clip state (`lib.clip(clip)`).
-    clip: AnimState,
-    /// Primary clip time (seconds).
-    time: f32,
-    /// Cross-fade target clip state while fading.
-    fade_clip: Option<AnimState>,
-    /// Cross-fade target clip time (seconds).
-    fade_time: f32,
-    /// Cross-fade weight toward `fade_clip` (`0..=1`).
-    fade: f32,
-}
-
-impl Default for SimPose {
-    fn default() -> Self {
-        Self {
-            clip: AnimState::Idle,
-            time: 0.0,
-            fade_clip: None,
-            fade_time: 0.0,
-            fade: 0.0,
-        }
-    }
-}
+/// Animation pose of one actor at a completed snapshot (plan 57 T1): the
+/// layered pose view (base locomotion layer plus upper-body overlay, plan 57
+/// L3) captured from the actor's [`LayeredAnimator`], independent from the
+/// mutable player so two completed ticks can be interpolated at render time.
+type SimPose = LayeredPoseView;
 
 /// Rendered state of one actor at one completed simulation snapshot: feet
 /// position (model origin), facing yaw and animation pose.
@@ -317,9 +295,19 @@ struct SimActorFrame {
 #[derive(Clone, Debug)]
 struct SimActor {
     tint: [f32; 4],
-    /// Animation state machine (per-state clip from the OMF library,
-    /// cross-fade, clip events).
-    sm: AnimationStateMachine,
+    /// Layered animation player (plan 57 L3): base locomotion layer with its
+    /// own phase plus the upper-body overlay (aim/fire/reload/hit); with
+    /// [`LayerProfile::LEGACY`] it delegates to the single-clip machine.
+    sm: LayeredAnimator,
+    /// Direction selection with hysteresis over the local velocity (plan 57
+    /// L5): forward / strafe / backward locomotion cycle.
+    direction: DirectionSelector,
+    /// Body yaw (model forward `+Z`) at the last processed tick: the frame of
+    /// the local velocity fed into `direction`.
+    yaw: f32,
+    /// Capsule-centre position at the last processed tick (splits the
+    /// displacement of batched ticks evenly for the direction per tick).
+    last_position: Vec3,
     /// Remaining time of the `Fire` pulse (magazine drop), seconds.
     fire_timer: f32,
     /// Remaining time of the `Hit` pulse (hp drop), seconds.
@@ -349,7 +337,14 @@ struct SimActor {
 }
 
 impl SimActor {
-    fn new(agent: usize, own_texture: bool, lib: &AnimLibrary) -> Self {
+    fn new(
+        agent: usize,
+        own_texture: bool,
+        lib: &AnimLibrary,
+        skeleton: &gwe_anim::Skeleton,
+        sm_params: Option<&SmParams>,
+        profile: LayerProfile,
+    ) -> Self {
         let fi = agent as f32;
         let tint = if own_texture {
             const SHADES: [f32; 6] = [1.0, 0.94, 0.90, 0.97, 0.86, 0.93];
@@ -358,12 +353,15 @@ impl SimActor {
         } else {
             TINTS[agent % TINTS.len()]
         };
-        let mut sm = AnimationStateMachine::new(lib);
+        let mut sm = LayeredAnimator::new(lib, skeleton, sm_params, profile);
         // Decorrelate the actors: spread them over the idle clip.
         sm.seek(lib, 0.37 * fi);
         Self {
             tint,
             sm,
+            direction: DirectionSelector::default(),
+            yaw: 0.0,
+            last_position: Vec3::ZERO,
             fire_timer: 0.0,
             hit_timer: 0.0,
             prev_hp: 0.0,
@@ -392,7 +390,8 @@ impl SimActor {
         };
         let feet = self.prev_frame.feet.lerp(self.curr_frame.feet, a);
         let yaw = lerp_angle(self.prev_frame.yaw, self.curr_frame.yaw, a);
-        let pose = interpolate_pose(lib, &self.prev_frame.pose, &self.curr_frame.pose, a);
+        let pose =
+            interpolate_layered_view(lib, &self.prev_frame.pose, &self.curr_frame.pose, a);
         SimActorFrame { feet, yaw, pose }
     }
 }
@@ -408,167 +407,10 @@ fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
     from + delta * t.clamp(0.0, 1.0)
 }
 
-/// Interpolates one clip time between two completed ticks (plan 57 T1):
-/// looping clips advance forward across the cycle boundary, clamped one-shot
-/// clips interpolate inside `0..=duration`. `alpha = 0` returns `prev`,
-/// `alpha = 1` returns `curr` (no per-frame phase accumulation).
-fn lerp_clip_time(prev: f32, curr: f32, alpha: f32, duration: f32, wrap: TimeWrap) -> f32 {
-    let a = if alpha.is_finite() {
-        alpha.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let prev = if prev.is_finite() { prev } else { 0.0 };
-    let curr = if curr.is_finite() { curr } else { 0.0 };
-    if a <= 0.0 {
-        return prev;
-    }
-    if a >= 1.0 {
-        return curr;
-    }
-    if !(duration.is_finite() && duration > 0.0) {
-        return prev + (curr - prev) * a;
-    }
-    match wrap {
-        TimeWrap::Loop => {
-            let p = prev.rem_euclid(duration);
-            let c = curr.rem_euclid(duration);
-            let mut delta = c - p;
-            if delta < 0.0 {
-                delta += duration;
-            }
-            // A reset of the same clip (time jumping backwards by more than
-            // half a cycle) is not a forward phase step: snap to `curr`.
-            if delta > 0.5 * duration {
-                return c;
-            }
-            (p + delta * a).rem_euclid(duration)
-        }
-        TimeWrap::Clamp => {
-            let p = prev.clamp(0.0, duration);
-            let c = curr.clamp(0.0, duration);
-            p + (c - p) * a
-        }
-    }
-}
-
-/// Interpolates two completed-tick poses at `alpha` (plan 57 T1): primary
-/// clip time across the cycle boundary, cross-fade weight/time ramping
-/// linearly; a clip change snaps to the current pose (no cross-clip phase
-/// interpolation).
-fn interpolate_pose(lib: &AnimLibrary, prev: &SimPose, curr: &SimPose, alpha: f32) -> SimPose {
-    let a = if alpha.is_finite() {
-        alpha.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    if prev.clip != curr.clip {
-        // The cross-fade finished in this tick: the previous pose still has the
-        // outgoing clip as primary with the new clip as fade target. Complete
-        // the fade toward the current pose instead of snapping one tick early.
-        if curr.fade_clip.is_none() && prev.fade_clip == Some(curr.clip) {
-            let fclip = lib.clip(curr.clip);
-            return SimPose {
-                clip: prev.clip,
-                time: prev.time,
-                fade_clip: Some(curr.clip),
-                fade_time: lerp_clip_time(
-                    prev.fade_time,
-                    curr.time,
-                    a,
-                    fclip.duration,
-                    fclip.wrap(),
-                ),
-                fade: prev.fade + (1.0 - prev.fade) * a,
-            };
-        }
-        return *curr;
-    }
-    let clip = lib.clip(curr.clip);
-    let wrap = clip.wrap();
-    let mut out = SimPose {
-        clip: curr.clip,
-        time: lerp_clip_time(prev.time, curr.time, a, clip.duration, wrap),
-        fade_clip: None,
-        fade_time: 0.0,
-        fade: 0.0,
-    };
-    match (prev.fade_clip, curr.fade_clip) {
-        (Some(pf), Some(cf)) if pf == cf => {
-            let fclip = lib.clip(cf);
-            out.fade_clip = Some(cf);
-            out.fade_time =
-                lerp_clip_time(prev.fade_time, curr.fade_time, a, fclip.duration, fclip.wrap());
-            out.fade = prev.fade + (curr.fade - prev.fade) * a;
-        }
-        (_, Some(cf)) => {
-            // Fade started in this tick: weight and target time ramp from 0.
-            out.fade_clip = Some(cf);
-            out.fade_time = curr.fade_time * a;
-            out.fade = curr.fade * a;
-        }
-        (Some(pf), None) => {
-            // Fade cancelled/ended on the same primary clip: fade out.
-            out.fade_clip = Some(pf);
-            out.fade_time = prev.fade_time;
-            out.fade = prev.fade * (1.0 - a);
-        }
-        (None, None) => {}
-    }
-    out
-}
-
-/// Resolves a clip reference of `lib` back to a state whose clip it is
-/// (fallback states share the clip of their fallback and render identically).
-fn clip_state_of(lib: &AnimLibrary, clip: &gwe_anim::AnimationClip) -> AnimState {
-    for state in AnimState::ALL {
-        if std::ptr::eq(lib.clip(state), clip) {
-            return state;
-        }
-    }
-    AnimState::Idle
-}
-
-/// Captures the current animation pose descriptor of a state machine in the
-/// same shape as `actor_anim` (primary clip/time + optional cross-fade).
-fn capture_pose(
-    sm: &AnimationStateMachine,
-    lib: &AnimLibrary,
-    skeleton: &gwe_anim::Skeleton,
-) -> SimPose {
-    let anim = sm.actor_anim(lib, skeleton);
-    SimPose {
-        clip: clip_state_of(lib, anim.clip),
-        time: if anim.time.is_finite() { anim.time } else { 0.0 },
-        fade_clip: anim.fade_clip.map(|c| clip_state_of(lib, c)),
-        fade_time: if anim.fade_time.is_finite() {
-            anim.fade_time
-        } else {
-            0.0
-        },
-        fade: if anim.fade.is_finite() {
-            anim.fade.clamp(0.0, 1.0)
-        } else {
-            0.0
-        },
-    }
-}
-
-/// Builds the batch animation view of a rendered pose (same clip references
-/// the state machine would expose).
-fn anim_from_pose<'a>(
-    pose: &SimPose,
-    lib: &'a AnimLibrary,
-    skeleton: &'a gwe_anim::Skeleton,
-) -> ActorAnim<'a> {
-    ActorAnim {
-        skeleton,
-        clip: lib.clip(pose.clip),
-        time: pose.time,
-        fade_clip: pose.fade_clip.map(|s| lib.clip(s)),
-        fade_time: pose.fade_time,
-        fade: pose.fade,
-    }
+/// Captures the layered pose view of an actor's animation player (plan 57
+/// L3/T1): base locomotion layer plus the upper-body overlay weights.
+fn capture_pose(sm: &LayeredAnimator, lib: &AnimLibrary) -> SimPose {
+    sm.capture_view(lib)
 }
 
 /// Frame of one completed snapshot (capsule centre -> feet, yaw, pose).
@@ -588,43 +430,6 @@ fn frame_from_snapshot(snapshot: &AgentTickSnapshot, pose: SimPose) -> SimActorF
     }
 }
 
-/// Advances the state machine by one completed simulation tick (plan 57
-/// L2/T1): the locomotion clip time follows the achieved horizontal path
-/// (`delta_path / v_ref`), one-shots and the cross-fade advance in real tick
-/// time. Below the `MIN_STRIDE_RATE` floor the real time passed to the update
-/// is scaled so the clip advances by exactly the requested path instead of
-/// creeping at the clamp floor.
-fn advance_sm_one_tick(
-    sm: &mut AnimationStateMachine,
-    lib: &AnimLibrary,
-    sig: &AnimSignals,
-    dt: f32,
-    delta_path: f32,
-) {
-    let dt = if dt.is_finite() && dt > 0.0 {
-        dt
-    } else {
-        return;
-    };
-    let target = sig.target_state();
-    let own_locomotion = target.is_locomotion() && !lib.is_fallback(target);
-    let v_ref = lib.locomotion_profile().v_ref(target);
-    if let (true, Some(vref)) = (own_locomotion, v_ref) {
-        if vref > 0.0 {
-            let desired = (delta_path.max(0.0) / vref).clamp(0.0, MAX_STRIDE_RATE * dt);
-            let min_clip = MIN_STRIDE_RATE * dt;
-            let (dt_eff, rate) = if desired >= min_clip {
-                (dt, (desired / dt).clamp(MIN_STRIDE_RATE, MAX_STRIDE_RATE))
-            } else {
-                (desired / MIN_STRIDE_RATE, MIN_STRIDE_RATE)
-            };
-            let _ = sm.update_with_rate(lib, sig, dt_eff, rate);
-            return;
-        }
-    }
-    let _ = sm.update_with_rate(lib, sig, dt, 1.0);
-}
-
 /// Finite non-negative value (path/speed sanitation).
 fn finite_nonneg(v: f32) -> f32 {
     if v.is_finite() {
@@ -635,16 +440,74 @@ fn finite_nonneg(v: f32) -> f32 {
 }
 
 impl SimActor {
+    /// One accepted simulation tick (plan 57 L2/T1/L5): selects the local
+    /// gait direction from the achieved displacement and advances the
+    /// layered player by the achieved path (`delta_path / v_ref` of the
+    /// locomotion cycles, real `dt` for one-shots and cross-fades).
+    fn step_tick(
+        &mut self,
+        lib: &AnimLibrary,
+        sig: &AnimSignals,
+        tick_dt: f32,
+        delta_path: f32,
+        from: Vec3,
+        to: Vec3,
+    ) {
+        self.update_direction(lib, tick_dt, delta_path, from, to);
+        let _ = self
+            .sm
+            .update_with_step(lib, sig, tick_dt, delta_path.max(0.0));
+    }
+
+    /// Feeds the horizontal displacement `from -> to` of one tick and the
+    /// achieved path into the [`DirectionSelector`], in the model frame of
+    /// the current body yaw (`+Z` forward, `+X` right), and applies its
+    /// hysteretic choice to the locomotion layer.
+    fn update_direction(
+        &mut self,
+        lib: &AnimLibrary,
+        dt: f32,
+        delta_path: f32,
+        from: Vec3,
+        to: Vec3,
+    ) {
+        let d = Vec3::new(to.x - from.x, 0.0, to.z - from.z);
+        let dist = d.length();
+        let speed = if dt > 0.0 && delta_path.is_finite() {
+            delta_path.max(0.0) / dt
+        } else {
+            0.0
+        };
+        let (forward, right) = if dist > 1e-6 && speed > 0.0 {
+            let dir = d / dist;
+            let fwd = Vec3::new(self.yaw.sin(), 0.0, self.yaw.cos());
+            let rgt = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+            (dir.dot(fwd) * speed, dir.dot(rgt) * speed)
+        } else {
+            (0.0, 0.0)
+        };
+        let chosen = self.direction.update(forward, right);
+        self.sm.set_direction(lib, chosen);
+    }
+
+    /// Teleport / respawn / F9 load (plan 57 L2/T1): drops the stale gait
+    /// direction, upper overlay and clip phase, restarting at the state
+    /// `sig` selects with phase `0` and no cross-fade from the old history.
+    fn reset_history(&mut self, lib: &AnimLibrary, sig: &AnimSignals) {
+        self.direction.reset();
+        self.sm.set_direction(lib, None);
+        self.sm.reset_signals(lib, sig);
+    }
+
     /// Advances the actor's animation from the simulation's completed-tick
     /// snapshot pair (plan 57 L2/T1). Frames are shifted to the pair's
     /// `prev`/`curr` snapshots on every accepted tick, including frames that
     /// caught up several ticks; a history break (teleport, respawn, load,
-    /// long cull span) installs two identical snapshots and never replays the
-    /// skipped phase.
+    /// long cull span) installs two identical snapshots, resets the stale
+    /// phase/overlay/direction and never replays the skipped phase.
     fn advance_sim_pair(
         &mut self,
         lib: &AnimLibrary,
-        skeleton: &gwe_anim::Skeleton,
         pair: &AgentSnapshotPair,
         sig: &AnimSignals,
         tick_dt: f32,
@@ -663,10 +526,9 @@ impl SimActor {
             self.last_path = 0.0;
             self.motion_epoch = pair.epoch;
             self.primed = true;
-            let rate = lib.stride_rate(sig.target_state(), 0.0);
-            let _ = self.sm.update_with_rate(lib, sig, 0.0, rate);
+            self.reset_history(lib, sig);
             if pair.prev.tick >= pair.curr.tick {
-                let pose = capture_pose(&self.sm, lib, skeleton);
+                let pose = capture_pose(&self.sm, lib);
                 let frame = frame_from_snapshot(&pair.curr, pose);
                 self.prev_frame = frame;
                 self.curr_frame = frame;
@@ -674,6 +536,8 @@ impl SimActor {
                 self.last_path = finite_nonneg(pair.curr.path);
                 self.actual_speed = finite_nonneg(pair.actual_speed);
                 self.intent_speed = finite_nonneg(pair.intent_speed);
+                self.last_position = capsule_center(&pair.curr);
+                self.yaw = frame.yaw;
                 return;
             }
         }
@@ -688,10 +552,9 @@ impl SimActor {
             || pair.curr.tick - self.anim_tick > MAX_CATCHUP_TICKS;
         if history_break {
             // Teleport / recovery / respawn / F9 load: two identical snapshots,
-            // state selection updated without advancing the phase.
-            let rate = lib.stride_rate(sig.target_state(), 0.0);
-            let _ = self.sm.update_with_rate(lib, sig, 0.0, rate);
-            let pose = capture_pose(&self.sm, lib, skeleton);
+            // the stale phase, overlay and direction are dropped.
+            self.reset_history(lib, sig);
+            let pose = capture_pose(&self.sm, lib);
             let frame = frame_from_snapshot(&pair.curr, pose);
             self.prev_frame = frame;
             self.curr_frame = frame;
@@ -700,6 +563,8 @@ impl SimActor {
             self.motion_epoch = pair.epoch;
             self.actual_speed = finite_nonneg(pair.actual_speed);
             self.intent_speed = finite_nonneg(pair.intent_speed);
+            self.last_position = capsule_center(&pair.curr);
+            self.yaw = frame.yaw;
             return;
         }
         if pair.prev.tick >= pair.curr.tick {
@@ -709,11 +574,17 @@ impl SimActor {
             if ticks > 0 {
                 let delta = (finite_nonneg(pair.curr.path) - self.last_path).max(0.0);
                 let per_tick = delta / ticks as f32;
+                let pos = capsule_center(&pair.curr);
+                self.yaw = if pair.curr.yaw.is_finite() {
+                    pair.curr.yaw
+                } else {
+                    self.yaw
+                };
                 for _ in 0..ticks {
-                    advance_sm_one_tick(&mut self.sm, lib, sig, tick_dt, per_tick);
+                    self.step_tick(lib, sig, tick_dt, per_tick, pos, pos);
                 }
             }
-            let pose = capture_pose(&self.sm, lib, skeleton);
+            let pose = capture_pose(&self.sm, lib);
             let frame = frame_from_snapshot(&pair.curr, pose);
             self.prev_frame = frame;
             self.curr_frame = frame;
@@ -722,6 +593,8 @@ impl SimActor {
             self.motion_epoch = pair.epoch;
             self.actual_speed = finite_nonneg(pair.actual_speed);
             self.intent_speed = finite_nonneg(pair.intent_speed);
+            self.last_position = capsule_center(&pair.curr);
+            self.yaw = frame.yaw;
             return;
         }
         // Hidden ticks between the last processed tick and `pair.prev` (a
@@ -731,25 +604,61 @@ impl SimActor {
         if hidden > 0 {
             let hidden_delta = (finite_nonneg(pair.prev.path) - self.last_path).max(0.0);
             let per_tick = hidden_delta / hidden as f32;
-            for _ in 0..hidden {
-                advance_sm_one_tick(&mut self.sm, lib, sig, tick_dt, per_tick);
+            let start = self.last_position;
+            let end = capsule_center(&pair.prev);
+            let n = hidden as f32;
+            let prev_yaw = if pair.prev.yaw.is_finite() {
+                pair.prev.yaw
+            } else {
+                self.yaw
+            };
+            for k in 1..=hidden {
+                let t = k as f32 / n;
+                let from = start.lerp(end, (k - 1) as f32 / n);
+                let to = start.lerp(end, t);
+                self.yaw = prev_yaw;
+                self.step_tick(lib, sig, tick_dt, per_tick, from, to);
             }
+            self.last_position = end;
         }
-        let pose_prev = capture_pose(&self.sm, lib, skeleton);
+        let pose_prev = capture_pose(&self.sm, lib);
         self.prev_frame = frame_from_snapshot(&pair.prev, pose_prev);
         let last_delta =
             (finite_nonneg(pair.curr.path) - finite_nonneg(pair.prev.path)).max(0.0);
-        advance_sm_one_tick(&mut self.sm, lib, sig, tick_dt, last_delta);
-        let pose_curr = capture_pose(&self.sm, lib, skeleton);
+        let from = capsule_center(&pair.prev);
+        let to = capsule_center(&pair.curr);
+        self.yaw = if pair.curr.yaw.is_finite() {
+            pair.curr.yaw
+        } else {
+            self.yaw
+        };
+        self.step_tick(lib, sig, tick_dt, last_delta, from, to);
+        let pose_curr = capture_pose(&self.sm, lib);
         self.curr_frame = frame_from_snapshot(&pair.curr, pose_curr);
         self.anim_tick = pair.curr.tick;
         self.last_path = finite_nonneg(pair.curr.path);
         self.motion_epoch = pair.epoch;
         self.actual_speed = finite_nonneg(pair.actual_speed);
         self.intent_speed = finite_nonneg(pair.intent_speed);
+        self.last_position = to;
     }
 }
 
+/// Capsule-centre position of a completed snapshot as a glam vector.
+fn capsule_center(snapshot: &AgentTickSnapshot) -> Vec3 {
+    Vec3::new(snapshot.position.x, snapshot.position.y, snapshot.position.z)
+}
+
+
+/// Upper-body bone mask of `profile` over the model's OMF partitions
+/// (plan 57 L3); empty in legacy mode or when the OMF carried no
+/// `S_SMPARAMS`.
+fn layer_mask_for(model: &NpcModel, profile: LayerProfile) -> LayerMask {
+    match (profile.enabled, model.sm_params.as_ref()) {
+        (true, Some(sm)) => LayerMask::from_smparams(&model.skeleton, sm, profile.upper_parts),
+        _ => LayerMask::empty(&model.skeleton),
+    }
+}
 /// Sim-driven skinned NPC renderer (owns the loaded model + actor states).
 pub struct SimNpcView {
     model: NpcModel,
@@ -801,6 +710,12 @@ pub struct SimNpcView {
     last_sim_tick: u64,
     /// `last_sim_tick` is initialized.
     sim_tick_primed: bool,
+    /// Layer profile of the simulation actors (plan 57 L3):
+    /// [`LayerProfile::UPPER_BODY`] by default for `--sim`, switchable to
+    /// [`LayerProfile::LEGACY`] with [`Self::set_layer_profile`].
+    layer_profile: LayerProfile,
+    /// Upper-body bone mask of `layer_profile` over the model OMF partitions.
+    layer_mask: LayerMask,
 }
 
 impl SimNpcView {
@@ -814,6 +729,8 @@ impl SimNpcView {
             .v_ref(AnimState::Walk)
             .unwrap_or(WALK_STRIDE_SPEED);
         let walk_min_speed = (walk_vref * MIN_STRIDE_RATE).max(0.05);
+        let layer_profile = LayerProfile::UPPER_BODY;
+        let layer_mask = layer_mask_for(&model, layer_profile);
         Ok(Self {
             model,
             own_texture,
@@ -844,7 +761,53 @@ impl SimNpcView {
             walk_min_speed,
             last_sim_tick: 0,
             sim_tick_primed: false,
+            layer_profile,
+            layer_mask,
         })
+    }
+
+    /// Layer profile of the simulation actors (plan 57 L3).
+    pub fn layer_profile(&self) -> LayerProfile {
+        self.layer_profile
+    }
+
+    /// Switches the layer profile of every simulation actor (plan 57 L3).
+    /// [`LayerProfile::UPPER_BODY`] (the default) runs the upper-body overlay
+    /// over the base locomotion layer; [`LayerProfile::LEGACY`] reproduces the
+    /// previous single-clip playback. The actors' players are rebuilt and the
+    /// current phase is dropped (a switch is a debug/rollback action).
+    pub fn set_layer_profile(&mut self, profile: LayerProfile) {
+        if profile.enabled == self.layer_profile.enabled {
+            return;
+        }
+        self.layer_profile = profile;
+        self.layer_mask = layer_mask_for(&self.model, profile);
+        let lib = &self.model.library;
+        let skeleton = &self.model.skeleton;
+        let sm = self.model.sm_params.as_ref();
+        let own_texture = self.own_texture;
+        for (i, actor) in self.states.iter_mut().enumerate() {
+            *actor = SimActor::new(i, own_texture, lib, skeleton, sm, profile);
+        }
+    }
+
+    /// Number of bones owned by the upper-body layer (`0` in legacy mode).
+    pub fn layer_mask_bones(&self) -> usize {
+        self.layer_mask.len()
+    }
+
+    /// Number of directional locomotion cycles loaded in the library.
+    pub fn directional_gait_count(&self) -> usize {
+        let lib = &self.model.library;
+        let mut n = 0;
+        for gait in gwe_anim::LocomotionGait::ALL {
+            for dir in LocomotionDirection::ALL {
+                if lib.directional_clip(gait, dir).is_some() {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     pub fn report(&self) -> &[String] {
@@ -965,8 +928,12 @@ impl SimNpcView {
         if self.states.len() < total {
             let own_texture = self.own_texture;
             let lib = &self.model.library;
+            let skeleton = &self.model.skeleton;
+            let sm_params = self.model.sm_params.as_ref();
+            let profile = self.layer_profile;
             for i in self.states.len()..total {
-                self.states.push(SimActor::new(i, own_texture, lib));
+                self.states
+                    .push(SimActor::new(i, own_texture, lib, skeleton, sm_params, profile));
             }
         }
         self.positions.clear();
@@ -1067,7 +1034,6 @@ impl SimNpcView {
         }
         {
             let lib = &self.model.library;
-            let skeleton = &self.model.skeleton;
             let states = &mut self.states;
             let selected = &self.selected;
             let transitions = &mut self.transitions;
@@ -1091,7 +1057,10 @@ impl SimNpcView {
                     // target and no weapon: only the movement signals drive
                     // the machine).
                     let alive = if combat { sim.agent_alive(agent) } else { true };
-                    let aiming = combat && sim.agent_combat_target(agent).is_some();
+                    // The fire direction is held until the pulse ends: losing
+                    // the target mid-burst keeps the aim overlay (plan 57 L5).
+                    let aiming =
+                        combat && (sim.agent_combat_target(agent).is_some() || actor.fire_timer > 0.0);
                     let ammo = if combat { sim.agent_ammo(agent) } else { 0 };
                     let reloading =
                         combat && alive && aiming && ammo == 0 && actor.fire_timer <= 0.0;
@@ -1120,7 +1089,7 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
-                    actor.advance_sim_pair(lib, skeleton, &pair, &sig, sim.dt);
+                    actor.advance_sim_pair(lib, &pair, &sig, sim.dt);
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
@@ -1157,23 +1126,31 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
-                    let rate = lib.stride_rate(sig.target_state(), r_speed);
-                    let _ = actor.sm.update_with_rate(lib, &sig, dt, rate);
+                    // Remote player: no local path tracker, the network speed
+                    // is the achieved speed and the feet delta of this frame
+                    // gives the travel direction in the body frame (plan 57
+                    // L5: strafing / backpedalling with a steady yaw).
+                    let prev_feet = if actor.primed {
+                        actor.curr_frame.feet
+                    } else {
+                        remote.feet
+                    };
+                    let feet = if remote.feet.is_finite() {
+                        remote.feet
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let yaw = if remote.yaw.is_finite() { remote.yaw } else { 0.0 };
+                    actor.yaw = yaw;
+                    actor.update_direction(lib, dt, r_speed * dt, prev_feet, feet);
+                    let _ = actor.sm.update_with_step(lib, &sig, dt, r_speed * dt);
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
                             after_transitions - before_transitions;
                     }
-                    let pose = capture_pose(&actor.sm, lib, skeleton);
-                    let frame = SimActorFrame {
-                        feet: if remote.feet.is_finite() {
-                            remote.feet
-                        } else {
-                            Vec3::ZERO
-                        },
-                        yaw: if remote.yaw.is_finite() { remote.yaw } else { 0.0 },
-                        pose,
-                    };
+                    let pose = capture_pose(&actor.sm, lib);
+                    let frame = SimActorFrame { feet, yaw, pose };
                     if !actor.primed {
                         actor.primed = true;
                         actor.prev_frame = frame;
@@ -1252,28 +1229,13 @@ impl SimNpcView {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
             let lib = &self.model.library;
             let skeleton = &self.model.skeleton;
-            let render_poses = &self.render_poses;
-            let template = ActorAnim {
+            sample_layered_skinning_batch(
+                lib,
                 skeleton,
-                clip: lib.clip(AnimState::Idle),
-                time: 0.0,
-                fade_clip: None,
-                fade_time: 0.0,
-                fade: 0.0,
-            };
-            if count <= STACK_INSTANCES {
-                let mut anims = [template; STACK_INSTANCES];
-                for i in 0..count {
-                    anims[i] = anim_from_pose(&render_poses[i], lib, skeleton);
-                }
-                sample_skinning_batch(&anims[..count], &mut self.palettes[..count]);
-            } else {
-                let mut anims: Vec<ActorAnim<'_>> = Vec::with_capacity(count);
-                for pose in render_poses.iter() {
-                    anims.push(anim_from_pose(pose, lib, skeleton));
-                }
-                sample_skinning_batch(&anims, &mut self.palettes[..count]);
-            }
+                self.layer_mask.weights(),
+                &self.render_poses[..count],
+                &mut self.palettes[..count],
+            );
         }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
@@ -1386,7 +1348,7 @@ impl SimNpcView {
         let s = self.last_select;
         let transitions_total: u64 = self.transitions.iter().sum();
         vec![format!(
-            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | 1 skinned batch draw call per frame (storage-buffer instances+palettes) | anim: state machine (last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
+            "sim npcs: rendered {:.1} avg (last frame {} of up to {}) of {} agents | cull: {} in distance+frustum cone, {:.1} avg culled by distance (>{:.0} m), {:.1} avg outside frustum cone (radius {:.2} m) | 1 skinned batch draw call per frame (storage-buffer instances+palettes) | anim: {} (mask {} upper bones, {} directional cycles; last frame states [{}], {} transitions since attach [{}]) clips idle='{}' run='{}' | avg CPU prep {:.3} ms/frame (sample {:.3} ms, palette+batch upload {:.3} ms over {} frames)",
             self.rendered_sum as f64 / frames,
             s.visible,
             self.max_instances,
@@ -1396,6 +1358,13 @@ impl SimNpcView {
             self.last_distance,
             self.frustum_sum as f64 / frames,
             CULL_RADIUS,
+            if self.layer_profile.enabled {
+                "upper-body layers"
+            } else {
+                "legacy single clip"
+            },
+            self.layer_mask.len(),
+            self.directional_gait_count(),
             state_counts_line(&self.frame_states),
             transitions_total,
             state_counts_line(&self.transitions),
@@ -1533,7 +1502,10 @@ mod tests {
 
     // ---- plan 57 T1: snapshot-pair presentation -------------------------
 
-    use gwe_anim::{AnimClipSet, AnimationClip, BoneTrack, Skeleton, TimeWrap};
+    use gwe_anim::{
+        interpolate_layered_view, interpolate_layer_view, lerp_clip_time, AnimClipSet,
+        AnimationClip, BoneTrack, LayerPoseView, LayeredPoseView, Skeleton, TimeWrap,
+    };
 
     const T1_DT: f32 = 1.0 / 60.0;
     const T1_SPEED: f32 = 3.0;
@@ -1681,26 +1653,28 @@ mod tests {
         assert_eq!(lerp_clip_time(f32::NAN, 0.25, 0.5, 1.0, TimeWrap::Loop), 0.125);
     }
 
+    /// Legacy-profile actor on the synthetic library (mask off, single-clip
+    /// playback) for the T1 interpolation tests.
+    fn t1_actor(lib: &AnimLibrary, skeleton: &Skeleton) -> SimActor {
+        SimActor::new(0, true, lib, skeleton, None, LayerProfile::LEGACY)
+    }
+
     #[test]
     fn t1_interpolate_pose_handles_clip_boundary_and_fade() {
         let lib = t1_library();
         let run_dur = lib.clip(AnimState::Run).duration;
         assert!(run_dur > 0.0);
-        let prev = SimPose {
+        let prev = LayerPoseView {
             clip: AnimState::Run,
             time: run_dur - 0.01,
-            fade_clip: None,
-            fade_time: 0.0,
-            fade: 0.0,
+            ..LayerPoseView::default()
         };
-        let curr = SimPose {
+        let curr = LayerPoseView {
             clip: AnimState::Run,
             time: 0.01,
-            fade_clip: None,
-            fade_time: 0.0,
-            fade: 0.0,
+            ..LayerPoseView::default()
         };
-        let mid = interpolate_pose(&lib, &prev, &curr, 0.5);
+        let mid = interpolate_layer_view(&lib, &prev, &curr, 0.5);
         assert_eq!(mid.clip, AnimState::Run);
         // Forward 0.02 s: halfway is exactly one cycle boundary (0 or run_dur).
         let edge = mid.time;
@@ -1709,25 +1683,50 @@ mod tests {
             "halfway across the cycle boundary: {edge} (dur {run_dur})"
         );
         // Fade starting in the current tick ramps weight/time from zero.
-        let fade = SimPose {
+        let fade = LayerPoseView {
             clip: AnimState::Run,
             time: 0.02,
             fade_clip: Some(AnimState::Walk),
             fade_time: 0.01,
             fade: 0.5,
+            ..LayerPoseView::default()
         };
-        let started = interpolate_pose(&lib, &curr, &fade, 0.5);
+        let started = interpolate_layer_view(&lib, &curr, &fade, 0.5);
         assert_eq!(started.fade_clip, Some(AnimState::Walk));
         assert!((started.fade - 0.25).abs() < 1e-6, "fade {}", started.fade);
-        assert!((started.fade_time - 0.005).abs() < 1e-6, "fade time {}", started.fade_time);
+        assert!(
+            (started.fade_time - 0.005).abs() < 1e-6,
+            "fade time {}",
+            started.fade_time
+        );
         // A clip change snaps to the current pose (no cross-clip phase).
-        let other = SimPose {
+        let other = LayerPoseView {
             clip: AnimState::Idle,
             time: 0.7,
-            ..SimPose::default()
+            ..LayerPoseView::default()
         };
-        let changed = interpolate_pose(&lib, &prev, &other, 0.25);
+        let changed = interpolate_layer_view(&lib, &prev, &other, 0.25);
         assert_eq!(changed, other);
+        // Whole layered view (plan 57 L3/T1): the base layer interpolates
+        // independently and the overlay weights ramp linearly.
+        let prev_view = LayeredPoseView {
+            base: prev,
+            ..LayeredPoseView::default()
+        };
+        let curr_view = LayeredPoseView {
+            base: curr,
+            upper: LayerPoseView {
+                clip: AnimState::WalkAim,
+                time: 0.3,
+                ..LayerPoseView::default()
+            },
+            replace_weight: 0.5,
+            ..LayeredPoseView::default()
+        };
+        let mid_view = interpolate_layered_view(&lib, &prev_view, &curr_view, 0.5);
+        assert_eq!(mid_view.base.clip, AnimState::Run);
+        assert!((mid_view.replace_weight - 0.25).abs() < 1e-6);
+        assert_eq!(mid_view.upper.clip, AnimState::WalkAim);
     }
 
     /// Drives one synthetic 3 m/s straight route through the fixed-step clock
@@ -1738,7 +1737,7 @@ mod tests {
         skeleton: &Skeleton,
         fps: u32,
     ) -> ((f32, f32, f32, usize), u32) {
-        let mut actor = SimActor::new(0, true, lib);
+        let mut actor = t1_actor(lib, skeleton);
         let dt_frame = 1.0 / fps as f32;
         let mut remainder = 0.0f64;
         let mut sim_tick = 0u64;
@@ -1757,7 +1756,7 @@ mod tests {
                 zero_tick_frames += 1;
             } else if sim_tick != actor.anim_tick || !actor.primed {
                 let pair = t1_route_pair(sim_tick, T1_SPEED);
-                actor.advance_sim_pair(lib, skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+                actor.advance_sim_pair(lib, &pair, &t1_signals(T1_SPEED), T1_DT);
             }
             let frame = actor.rendered_frame(lib, plan.alpha);
             // Representation time of this frame in ticks: pair [sim_tick-1,
@@ -1771,22 +1770,22 @@ mod tests {
                 frame.feet.x
             );
             assert!(frame.feet.y.abs() < 1e-4, "feet y {} at {fps} fps", frame.feet.y);
-            if frame.pose.clip == AnimState::Run && frame.pose.fade_clip.is_none() {
+            if frame.pose.base.clip == AnimState::Run && frame.pose.base.fade_clip.is_none() {
                 let dur = lib.clip(AnimState::Run).duration;
                 let expected = (T1_STEP * rt / T1_SPEED).rem_euclid(dur);
-                let diff = (frame.pose.time - expected).abs();
+                let diff = (frame.pose.base.time - expected).abs();
                 assert!(
                     diff < 4e-3 || (dur - diff).abs() < 4e-3,
                     "fps {fps} tick {sim_tick} alpha {}: phase {} vs {expected} (dur {dur})",
                     plan.alpha,
-                    frame.pose.time
+                    frame.pose.base.time
                 );
             }
         }
         (
             (
                 actor.curr_frame.feet.x,
-                actor.curr_frame.pose.time,
+                actor.curr_frame.pose.base.time,
                 actor.curr_frame.yaw,
                 actor.sm.state().index(),
             ),
@@ -1835,16 +1834,19 @@ mod tests {
     fn t1_frames_without_tick_interpolate_the_pair_without_advancing() {
         let lib = t1_library();
         let skeleton = t1_skeleton();
-        let mut actor = SimActor::new(0, true, &lib);
+        let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         }
         assert_eq!(actor.anim_tick, 20);
-        assert_eq!(actor.curr_frame.pose.clip, AnimState::Run);
-        assert!(actor.curr_frame.pose.fade_clip.is_none(), "fade finished by tick 20");
-        let prev_time = actor.prev_frame.pose.time;
-        let curr_time = actor.curr_frame.pose.time;
+        assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Run);
+        assert!(
+            actor.curr_frame.pose.base.fade_clip.is_none(),
+            "fade finished by tick 20"
+        );
+        let prev_time = actor.prev_frame.pose.base.time;
+        let curr_time = actor.curr_frame.pose.base.time;
         let dur = lib.clip(AnimState::Run).duration;
         let mut forward = curr_time - prev_time;
         if forward < 0.0 {
@@ -1861,18 +1863,18 @@ mod tests {
                 frame.feet.x
             );
             let expected_time = (prev_time + a * forward).rem_euclid(dur);
-            let diff = (frame.pose.time - expected_time).abs();
+            let diff = (frame.pose.base.time - expected_time).abs();
             assert!(
                 diff < 1e-4 || (dur - diff).abs() < 1e-4,
                 "alpha {a}: phase {} vs {expected_time}",
-                frame.pose.time
+                frame.pose.base.time
             );
         }
         // Re-sending the same completed tick (no new tick) must not advance.
         let pair = t1_route_pair(20, T1_SPEED);
-        actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         assert_eq!(actor.anim_tick, 20);
-        assert_eq!(actor.curr_frame.pose.time.to_bits(), curr_time.to_bits());
+        assert_eq!(actor.curr_frame.pose.base.time.to_bits(), curr_time.to_bits());
         assert_eq!(actor.curr_frame.feet.x.to_bits(), (T1_STEP * 20.0).to_bits());
     }
 
@@ -1880,10 +1882,10 @@ mod tests {
     fn t1_long_frame_advances_only_accepted_ticks() {
         let lib = t1_library();
         let skeleton = t1_skeleton();
-        let mut actor = SimActor::new(0, true, &lib);
+        let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         }
         let before = actor.curr_frame;
         let plan = gwe_core::fixed_clock::plan_fixed_steps(0.0, 0.25, false, 60, 4);
@@ -1891,7 +1893,7 @@ mod tests {
         assert_eq!(plan.dropped_steps, 11);
         let new_tick = 20 + u64::from(plan.steps);
         let pair = t1_route_pair(new_tick, T1_SPEED);
-        actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         let after = actor.curr_frame;
         assert_eq!(actor.anim_tick, 24);
         assert!(
@@ -1899,7 +1901,7 @@ mod tests {
             "root advanced by 4 ticks, not 250 ms"
         );
         let dur = lib.clip(AnimState::Run).duration;
-        let delta = (after.pose.time - before.pose.time).rem_euclid(dur);
+        let delta = (after.pose.base.time - before.pose.base.time).rem_euclid(dur);
         let expected = 4.0 * T1_STEP / T1_SPEED;
         assert!(
             (delta - expected).abs() < 3e-3,
@@ -1915,10 +1917,10 @@ mod tests {
     fn t1_stop_and_resume_follow_actual_speed_and_path() {
         let lib = t1_library();
         let skeleton = t1_skeleton();
-        let mut actor = SimActor::new(0, true, &lib);
+        let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         }
         // The agent stops at tick 20: position and path stay, the filtered
         // actual speed of the motion tracker decays to zero.
@@ -1940,17 +1942,17 @@ mod tests {
                 epoch: 0,
                 corrections: 0,
             };
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(actual), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(actual), T1_DT);
             if tick == 21 {
                 // Run -> Walk transition keeps the transferred phase, but the
                 // zero achieved path must not advance the clip any further.
-                phase_walk_21 = Some(actor.curr_frame.pose.time);
+                phase_walk_21 = Some(actor.curr_frame.pose.base.time);
             } else if tick == 22 {
                 let p21 = phase_walk_21.unwrap_or(0.0);
                 assert!(
-                    (actor.curr_frame.pose.time - p21).abs() < 1e-5,
+                    (actor.curr_frame.pose.base.time - p21).abs() < 1e-5,
                     "blocked agent must not run in place: {} vs {p21}",
-                    actor.curr_frame.pose.time
+                    actor.curr_frame.pose.base.time
                 );
             }
         }
@@ -1980,7 +1982,7 @@ mod tests {
                 epoch: 0,
                 corrections: 0,
             };
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         }
         assert_eq!(actor.sm.state(), AnimState::Run, "resume runs again");
         let frame = actor.rendered_frame(&lib, 0.0);
@@ -1995,12 +1997,13 @@ mod tests {
     fn t1_history_break_installs_two_identical_snapshots() {
         let lib = t1_library();
         let skeleton = t1_skeleton();
-        let mut actor = SimActor::new(0, true, &lib);
+        let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=30u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         }
-        let phase_before = actor.curr_frame.pose.time;
+        let phase_before = actor.curr_frame.pose.base.time;
+        assert!(phase_before > 0.1, "stale phase before the break: {phase_before}");
         // F9 / teleport: epoch bumped, tick jumps, position restored, path
         // reset and the simulation pair is two identical snapshots.
         let restored = t1_snapshot(500, 10.0, 0.0, 0.4);
@@ -2013,7 +2016,7 @@ mod tests {
             epoch: 1,
             corrections: 1,
         };
-        actor.advance_sim_pair(&lib, &skeleton, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
         assert_eq!(actor.anim_tick, 500);
         assert_eq!(actor.motion_epoch, 1);
         let early = actor.rendered_frame(&lib, 0.0);
@@ -2023,10 +2026,421 @@ mod tests {
         assert_eq!(early.yaw, late.yaw);
         assert!((early.feet.x - 10.0).abs() < 1e-5, "restored root {}", early.feet.x);
         assert!((early.yaw - 0.4).abs() < 1e-5, "restored yaw {}", early.yaw);
+        // Plan 57 L2/T1: a history break drops the stale phase and gait
+        // direction instead of replaying or keeping them (teleport / F9).
         assert!(
-            (early.pose.time - phase_before).abs() < 1e-5,
-            "F9 must not replay skipped phase: {} vs {phase_before}",
-            early.pose.time
+            early.pose.base.time.abs() < 1e-6,
+            "stale phase must be dropped on a break: {} (was {phase_before})",
+            early.pose.base.time
         );
+        assert_eq!(early.pose.base.clip, AnimState::Run);
+        assert_eq!(early.pose.replace_weight, 0.0, "no stale overlay");
+        assert_eq!(early.pose.additive, 0.0, "no stale flinch");
+        assert_eq!(actor.direction.current(), None, "stale gait direction dropped");
+        assert_eq!(actor.sm.direction(), None);
+    }
+
+    // Plan 57 L2/T1: the clip phase follows the achieved path even when the
+    // agent travels backwards in the body frame (the gait direction switches,
+    // the forward phase keeps accumulating by `Δpath / v_ref`).
+    #[test]
+    fn t1_route_epilogue_still_accumulates_only_the_travelled_path() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        let mut actor = t1_actor(&lib, &skeleton);
+        for tick in 1..=10u64 {
+            let pair = t1_route_pair(tick, T1_SPEED);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+        }
+        let phase = actor.curr_frame.pose.base.time;
+        let mut path = T1_STEP * 10.0;
+        let mut x = path;
+        for tick in 11..=20u64 {
+            let prev = t1_snapshot(tick - 1, x, path, std::f32::consts::FRAC_PI_2);
+            x -= T1_STEP;
+            path += T1_STEP;
+            let curr = t1_snapshot(tick, x, path, std::f32::consts::FRAC_PI_2);
+            let pair = AgentSnapshotPair {
+                prev,
+                curr,
+                actual_speed: T1_SPEED,
+                intent_speed: T1_SPEED,
+                intent: true,
+                epoch: 0,
+                corrections: 0,
+            };
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+        }
+        let dur = lib.clip(AnimState::Run).duration;
+        let expected = (phase + 10.0 * T1_STEP / T1_SPEED).rem_euclid(dur);
+        let diff = (actor.curr_frame.pose.base.time - expected).abs();
+        assert!(
+            diff < 3e-3 || (dur - diff).abs() < 3e-3,
+            "phase follows the achieved path: {} vs {expected}",
+            actor.curr_frame.pose.base.time
+        );
+    }
+
+    // ---- plan 57 L3/L5: layered sim actors on the real hero assets ---------
+
+    const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
+
+    /// Hero skeleton, `S_SMPARAMS` and layered clip library from the game
+    /// install; `None` when the assets are absent (the test is skipped).
+    fn real_hero_parts() -> Option<(gwe_anim::Skeleton, SmParams, AnimLibrary)> {
+        if !std::path::Path::new(REAL_ROOT).exists() {
+            eprintln!("skip: {REAL_ROOT} is not present");
+            return None;
+        }
+        let model = NpcModel::load(REAL_ROOT).expect("load hero model");
+        let sm = model.sm_params.clone().expect("hero OMF has S_SMPARAMS");
+        Some((model.skeleton, sm, model.library))
+    }
+
+    /// Snapshot pair of one straight tick from `from` to `to` at `yaw` with
+    /// `speed` (m/s) and the cumulative path `path` before the tick.
+    fn move_pair(
+        tick: u64,
+        from: Vec3,
+        to: Vec3,
+        path: f32,
+        yaw: f32,
+        speed: f32,
+    ) -> AgentSnapshotPair {
+        let snap = |t: u64, p: Vec3, path: f32| AgentTickSnapshot {
+            tick: t,
+            position: gwe_physics::Vec3::new(p.x, p.y, p.z),
+            path,
+            yaw,
+        };
+        let dist = (to - from).length();
+        AgentSnapshotPair {
+            prev: snap(tick - 1, from, path),
+            curr: snap(tick, to, path + dist),
+            actual_speed: speed,
+            intent_speed: speed,
+            intent: true,
+            epoch: 0,
+            corrections: 0,
+        }
+    }
+
+    fn quat_delta(a: glam::Quat, b: glam::Quat) -> f32 {
+        2.0 * (a * b.conjugate()).xyz().length().min(1.0).asin()
+    }
+
+    fn bone_delta(a: &gwe_anim::LocalPose, b: &gwe_anim::LocalPose, bone: usize) -> f32 {
+        let x = a.bone(bone).unwrap();
+        let y = b.bone(bone).unwrap();
+        quat_delta(x.rotation, y.rotation).max((x.translation - y.translation).length())
+    }
+
+    #[test]
+    fn l3_layered_sim_actor_aim_fire_and_hit() {
+        let Some((skel, sm, lib)) = real_hero_parts() else {
+            return;
+        };
+        let mask = gwe_anim::LayerMask::upper_body(&skel, &sm);
+        assert_eq!(mask.len(), 34, "torso + head partitions");
+        let mut scratch = gwe_anim::LayeredScratch::new();
+        let mut pose = gwe_anim::LocalPose::bind(&skel);
+        let mut base_pose = gwe_anim::LocalPose::bind(&skel);
+        let thigh = skel.find_bone("bip01_l_thigh").expect("left thigh");
+        let spine1 = skel.find_bone("bip01_spine1").expect("spine1");
+        let spine2 = skel.find_bone("bip01_spine2").expect("spine2");
+        let r_hand = skel.find_bone("bip01_r_hand").expect("right hand");
+
+        // --- standing aim: the base layer keeps animating while the upper
+        // body is replaced by the aim clip; the legacy actor freezes.
+        let aim = AnimSignals {
+            speed: 0.0,
+            grounded: true,
+            aiming: true,
+            ..Default::default()
+        };
+        let still = |tick: u64| {
+            let s = t1_snapshot(tick, 0.0, 0.0, 0.0);
+            AgentSnapshotPair {
+                prev: s,
+                curr: s,
+                actual_speed: 0.0,
+                intent_speed: 0.0,
+                intent: false,
+                epoch: 0,
+                corrections: 0,
+            }
+        };
+        let mut layered = SimActor::new(0, true, &lib, &skel, Some(&sm), LayerProfile::UPPER_BODY);
+        let mut legacy = SimActor::new(0, true, &lib, &skel, Some(&sm), LayerProfile::LEGACY);
+        let (mut l0, mut l1) = (0.0f32, 0.0f32);
+        let (mut g0, mut g1) = (0.0f32, 0.0f32);
+        for tick in 1..=120u64 {
+            let pair = still(tick);
+            layered.advance_sim_pair(&lib, &pair, &aim, T1_DT);
+            legacy.advance_sim_pair(&lib, &pair, &aim, T1_DT);
+            if tick == 60 || tick == 68 {
+                gwe_anim::sample_view_pose_into(
+                    &lib,
+                    &skel,
+                    &layered.curr_frame.pose,
+                    mask.weights(),
+                    &mut scratch,
+                    &mut pose,
+                );
+                let rot = pose.bone(thigh).unwrap().rotation;
+                if tick == 60 {
+                    l0 = rot.x;
+                } else {
+                    l1 = rot.x;
+                }
+                gwe_anim::sample_view_pose_into(
+                    &lib,
+                    &skel,
+                    &legacy.curr_frame.pose,
+                    mask.weights(),
+                    &mut scratch,
+                    &mut pose,
+                );
+                let rot = pose.bone(thigh).unwrap().rotation;
+                if tick == 60 {
+                    g0 = rot.x;
+                } else {
+                    g1 = rot.x;
+                }
+            }
+        }
+        assert_eq!(layered.sm.state(), AnimState::WalkAim);
+        assert_eq!(layered.curr_frame.pose.base.clip, AnimState::Idle, "base stays idle");
+        assert_eq!(layered.curr_frame.pose.upper.clip, AnimState::WalkAim);
+        assert!(
+            layered.curr_frame.pose.replace_weight > 0.99,
+            "aim overlay fully faded in: {}",
+            layered.curr_frame.pose.replace_weight
+        );
+        // The layered thigh keeps the idle phase; a frozen clip cannot move it.
+        let layered_leg = (l1 - l0).abs();
+        let legacy_leg = (g1 - g0).abs();
+        assert!(
+            layered_leg > 1e-4,
+            "layered aim legs must keep moving: thigh quat x {l0} -> {l1}"
+        );
+        assert!(
+            legacy_leg < 1e-6,
+            "legacy aim clip freezes the legs: {g0} -> {g1}"
+        );
+
+        // Seam and grip of the composed pose: hierarchy finite, spine1 ->
+        // spine2 relation intact, the right hand reaches the spine at a
+        // plausible arm length; unmasked bones keep the base layer pose.
+        gwe_anim::sample_view_pose_into(
+            &lib,
+            &skel,
+            &layered.curr_frame.pose,
+            mask.weights(),
+            &mut scratch,
+            &mut pose,
+        );
+        let mut globals = vec![Mat4::IDENTITY; skel.bone_count()];
+        gwe_anim::compute_global_matrices(&skel, &pose, &mut globals);
+        assert!(globals
+            .iter()
+            .all(|m| m.to_cols_array().iter().all(|v| v.is_finite())));
+        let expected_parent = globals[spine1] * pose.bone(spine2).unwrap().to_mat4();
+        let seam = (globals[spine2] - expected_parent).to_cols_array();
+        assert!(seam.iter().all(|v| v.abs() < 1e-4), "spine seam mismatch: {seam:?}");
+        let reach = (globals[r_hand].transform_point3(Vec3::ZERO)
+            - globals[spine2].transform_point3(Vec3::ZERO))
+        .length();
+        assert!(reach > 0.05 && reach < 1.0, "hand reach {reach}");
+        gwe_anim::sample_layer_pose_into(
+            &lib,
+            &skel,
+            &layered.curr_frame.pose.base,
+            &mut scratch.base,
+            &mut base_pose,
+        );
+        for bone in 0..skel.bone_count() {
+            if mask.weight(bone) == 0.0 {
+                assert!(
+                    bone_delta(&pose, &base_pose, bone) < 1e-4,
+                    "masked-out bone {} changed by aim",
+                    skel.bone_name(bone)
+                );
+            }
+        }
+
+        // --- running fire: the base legs keep their stride phase (a shot does
+        // not reset them), the overlay is the Fire clip; Hit is additive and
+        // decays to zero.
+        let mut actor = SimActor::new(0, true, &lib, &skel, Some(&sm), LayerProfile::UPPER_BODY);
+        let run = t1_signals(T1_SPEED);
+        let mut tick = 0u64;
+        let mut pos = Vec3::new(0.0, 0.9, 0.0);
+        let mut path = 0.0f32;
+        let mut step = |sig: &AnimSignals, actor: &mut SimActor, tick: &mut u64, pos: &mut Vec3, path: &mut f32| {
+            *tick += 1;
+            let to = *pos + Vec3::new(0.0, 0.0, T1_STEP);
+            let pair = move_pair(*tick, *pos, to, *path, 0.0, T1_SPEED);
+            *path += T1_STEP;
+            *pos = to;
+            actor.advance_sim_pair(&lib, &pair, sig, T1_DT);
+        };
+        for _ in 0..30 {
+            step(&run, &mut actor, &mut tick, &mut pos, &mut path);
+        }
+        assert_eq!(actor.sm.state(), AnimState::Run);
+        assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Run);
+        assert_eq!(actor.curr_frame.pose.base.direction, None, "forward gait");
+        assert_eq!(
+            gwe_anim::layer_clip(&lib, &actor.curr_frame.pose.base).name,
+            "norm_run_fwd_0"
+        );
+        let dur = lib.clip(AnimState::Run).duration;
+        let base_before = actor.curr_frame.pose.base.time;
+        let fire = AnimSignals {
+            speed: T1_SPEED,
+            grounded: true,
+            aiming: true,
+            firing: true,
+            ..Default::default()
+        };
+        step(&fire, &mut actor, &mut tick, &mut pos, &mut path);
+        assert_eq!(actor.sm.state(), AnimState::Fire);
+        assert_eq!(actor.curr_frame.pose.upper.clip, AnimState::Fire);
+        assert!(actor.curr_frame.pose.replace_weight > 0.0, "fire overlay");
+        assert_eq!(actor.curr_frame.pose.additive, 0.0, "fire is not additive");
+        let base_after = actor.curr_frame.pose.base.time;
+        let expected = (base_before + T1_STEP / T1_SPEED).rem_euclid(dur);
+        let d = (base_after - expected).abs();
+        assert!(
+            d < 1e-4 || (dur - d).abs() < 1e-4,
+            "fire must not reset the leg phase: {base_after} vs {expected}"
+        );
+        let mut prev = base_after;
+        for _ in 0..20 {
+            step(&fire, &mut actor, &mut tick, &mut pos, &mut path);
+            let now = actor.curr_frame.pose.base.time;
+            let adv = (now - prev).rem_euclid(dur);
+            assert!(adv > 1e-4 && adv < 0.03, "leg phase advanced by {adv}");
+            prev = now;
+        }
+        let hit = AnimSignals {
+            speed: T1_SPEED,
+            grounded: true,
+            aiming: true,
+            hit_recent: true,
+            ..Default::default()
+        };
+        step(&hit, &mut actor, &mut tick, &mut pos, &mut path);
+        assert_eq!(actor.sm.state(), AnimState::Hit);
+        assert!(
+            actor.curr_frame.pose.additive > 0.0,
+            "hit is an additive flinch: {}",
+            actor.curr_frame.pose.additive
+        );
+        assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Run);
+        let base_hit = actor.curr_frame.pose.base.time;
+        for _ in 0..40 {
+            step(&hit, &mut actor, &mut tick, &mut pos, &mut path);
+        }
+        let moved = (actor.curr_frame.pose.base.time - base_hit).rem_euclid(dur);
+        assert!(moved > 0.3, "base keeps running during the hit: {moved}");
+        assert!(
+            actor.curr_frame.pose.additive < 1e-3,
+            "flinch decays to zero: {}",
+            actor.curr_frame.pose.additive
+        );
+    }
+
+    #[test]
+    fn l5_sim_actor_gait_direction_follows_local_velocity() {
+        let Some((skel, sm, lib)) = real_hero_parts() else {
+            return;
+        };
+        let mut actor = SimActor::new(0, true, &lib, &skel, Some(&sm), LayerProfile::UPPER_BODY);
+        let run = t1_signals(T1_SPEED);
+        let mut tick = 0u64;
+        let mut path = 0.0f32;
+        let mut pos = Vec3::new(0.0, 0.9, 0.0);
+        let mut advance = |sig: &AnimSignals, actor: &mut SimActor, tick: &mut u64, from: Vec3, to: Vec3, path: &mut f32, step_m: f32| {
+            *tick += 1;
+            let pair = move_pair(*tick, from, to, *path, 0.0, step_m / T1_DT);
+            *path += (to - from).length();
+            actor.advance_sim_pair(&lib, &pair, sig, T1_DT);
+        };
+        // Straight forward along +Z (body yaw 0 faces +Z): the own forward cycle.
+        for _ in 0..40 {
+            let to = pos + Vec3::new(0.0, 0.0, T1_STEP);
+            advance(&run, &mut actor, &mut tick, pos, to, &mut path, T1_STEP);
+            pos = to;
+        }
+        assert_eq!(actor.sm.state(), AnimState::Run);
+        assert_eq!(actor.sm.direction(), None);
+        assert_eq!(actor.curr_frame.pose.base.direction, None);
+        assert_eq!(
+            gwe_anim::layer_clip(&lib, &actor.curr_frame.pose.base).name,
+            "norm_run_fwd_0"
+        );
+        // 90 degrees: travels +X while the body faces +Z -> right strafe.
+        for _ in 0..40 {
+            let to = pos + Vec3::new(T1_STEP, 0.0, 0.0);
+            advance(&run, &mut actor, &mut tick, pos, to, &mut path, T1_STEP);
+            pos = to;
+        }
+        assert_eq!(actor.sm.state(), AnimState::Run);
+        assert_eq!(actor.sm.direction(), Some(LocomotionDirection::Right));
+        assert_eq!(actor.curr_frame.pose.base.direction, Some(LocomotionDirection::Right));
+        assert_eq!(
+            gwe_anim::layer_clip(&lib, &actor.curr_frame.pose.base).name,
+            "norm_run_rs_0"
+        );
+        // 180 degrees: travels -Z in the body frame -> backward cycle.
+        for _ in 0..40 {
+            let to = pos - Vec3::new(0.0, 0.0, T1_STEP);
+            advance(&run, &mut actor, &mut tick, pos, to, &mut path, T1_STEP);
+            pos = to;
+        }
+        assert_eq!(actor.sm.direction(), Some(LocomotionDirection::Backward));
+        assert_eq!(
+            gwe_anim::layer_clip(&lib, &actor.curr_frame.pose.base).name,
+            "norm_run_back_0"
+        );
+        // Left strafe at walking speed -> the walk `ls` cycle.
+        let walk = AnimSignals {
+            speed: 1.2,
+            grounded: true,
+            walk_speed: RUN_ENTER_SPEED,
+            move_speed: 0.25,
+            ..Default::default()
+        };
+        let step_w = 1.2 * T1_DT;
+        for _ in 0..40 {
+            let to = pos - Vec3::new(step_w, 0.0, 0.0);
+            advance(&walk, &mut actor, &mut tick, pos, to, &mut path, step_w);
+            pos = to;
+        }
+        assert_eq!(actor.sm.state(), AnimState::Walk);
+        assert_eq!(actor.sm.direction(), Some(LocomotionDirection::Left));
+        assert_eq!(
+            gwe_anim::layer_clip(&lib, &actor.curr_frame.pose.base).name,
+            "norm_walk_ls_0"
+        );
+    }
+
+    #[test]
+    fn l3_l5_sim_view_defaults_to_layers_and_switches_to_legacy() {
+        if !std::path::Path::new(REAL_ROOT).exists() {
+            eprintln!("skip: {REAL_ROOT} is not present");
+            return;
+        }
+        let mut view = SimNpcView::load(REAL_ROOT, 4).expect("load sim view");
+        assert_eq!(view.layer_profile(), LayerProfile::UPPER_BODY);
+        assert_eq!(view.layer_mask_bones(), 34);
+        assert_eq!(view.directional_gait_count(), 8);
+        view.set_layer_profile(LayerProfile::LEGACY);
+        assert_eq!(view.layer_profile(), LayerProfile::LEGACY);
+        assert_eq!(view.layer_mask_bones(), 0);
+        view.set_layer_profile(LayerProfile::UPPER_BODY);
+        assert_eq!(view.layer_mask_bones(), 34);
     }
 }
