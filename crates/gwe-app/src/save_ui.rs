@@ -7,7 +7,7 @@
 //! and `save_menu_app` (retained UI); this module only wires them to
 //! [`crate::WindowedState`].
 //!
-//! # Background saves (plan 53 S1)
+//! # Background saves (plan 53 S1, ordered operations plan 62 Q1)
 //!
 //! F5, the save-menu Save button and the autosave timer only capture + encode
 //! the save on the frame and hand the bytes to the background IO worker
@@ -16,8 +16,15 @@
 //! logged on a later frame when [`poll_save_events`] drains the completion
 //! mailbox of the [`SaveStore`] (`Saved slot '...' (N B)` or
 //! `Save failed: <error>`; a failed write leaves the previous slot file
-//! intact). F9 (`load_slot`) waits up to `LOAD_WAIT_PENDING_MS` for a pending
-//! write of the slot it reads and then reports a clear error.
+//! intact).
+//!
+//! F9 (`load_slot`) waits up to `LOAD_WAIT_PENDING_MS` for the save that was
+//! accepted when the key was pressed, loads exactly that revision's bytes and
+//! reports a failed write instead of silently loading the previous version; a
+//! second F9 takes the last successful version. A delete goes through the same
+//! writer queue (`SaveStore::delete_slot`), so a pending write of the slot can
+//! never resurrect the deleted file, and the slot list reads every file once
+//! (metadata and preview from the same version).
 
 use gwe_core::SharedCVars;
 use gwe_platform::Key;
@@ -223,16 +230,21 @@ pub(crate) fn apply_menu_action(
                 }
             }
         }
-        SaveMenuAction::Delete(slot) => match store.slot_manager().delete(&slot) {
-            Ok(()) => {
-                log::info!("save-menu: deleted slot '{slot}'");
-                format!("Deleted slot '{slot}'")
+        SaveMenuAction::Delete(slot) => {
+            // Plan 62 Q1: the delete goes through the writer's queue, so a
+            // write of the slot that was already accepted lands first and the
+            // confirmed delete is never undone by it.
+            match store.delete_slot(&slot) {
+                Ok(()) => {
+                    log::info!("save-menu: deleted slot '{slot}'");
+                    format!("Deleted slot '{slot}'")
+                }
+                Err(e) => {
+                    log::warn!("save-menu: delete '{slot}' failed: {e}");
+                    format!("Delete failed: {e}")
+                }
             }
-            Err(e) => {
-                log::warn!("save-menu: delete '{slot}' failed: {e}");
-                format!("Delete failed: {e}")
-            }
-        },
+        }
         SaveMenuAction::Refresh => "refreshed".to_owned(),
     };
     refresh_menu(st, store, Some(status));

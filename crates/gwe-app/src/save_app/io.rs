@@ -194,6 +194,14 @@ pub fn submit_save(
     inputs: &SaveInputs<'_>,
     kind: SaveKind,
 ) -> Result<SaveJob, SubmitSaveError> {
+    // Plan 62 Q2: an autosave never waits for queue space, so when the writer
+    // is already out of byte budget there is no point in building (and
+    // holding) a full snapshot only to reject it.
+    if matches!(kind, SaveKind::Autosave)
+        && store.slot_io_opt().is_some_and(|io| io.is_saturated())
+    {
+        return Err(SubmitSaveError::QueueFull);
+    }
     let prepared = prepare_save(store, slot, inputs).map_err(SubmitSaveError::Build)?;
     let bytes = prepared.encoded.bytes.len() as u64;
     let path = prepared.encoded.path.clone();
@@ -201,6 +209,10 @@ pub fn submit_save(
     let t_submit = Instant::now();
     let submitted = {
         let io = store.slot_io();
+        // The prepared snapshot counts in the byte budget of the writer while
+        // the job waits for queue space (its own staged bytes are not counted
+        // twice by the submit).
+        let _staged = io.stage_snapshot(bytes);
         match kind {
             SaveKind::Mandatory => io.submit_with_timeout(
                 kind,
@@ -215,6 +227,9 @@ pub fn submit_save(
         SubmitError::QueueFull => SubmitSaveError::QueueFull,
         SubmitError::Closed => SubmitSaveError::Closed,
     })?;
+    // A newer save was accepted: the "load the last successful version" offer
+    // of a previous failure no longer applies.
+    store.clear_previous_version_offer(slot);
     Ok(SaveJob {
         id,
         slot: slot.to_owned(),
@@ -253,6 +268,9 @@ pub fn save_mandatory_and_wait(
         io.submit(SaveKind::Mandatory, prepared.encoded)
             .map_err(|error| format!("write slot '{slot}': {error}"))?
     };
+    // A newer save was accepted: a pending "load the last successful version"
+    // offer no longer applies.
+    store.clear_previous_version_offer(slot);
     let job = SaveJob {
         id,
         slot: slot.to_owned(),

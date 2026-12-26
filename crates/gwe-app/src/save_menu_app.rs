@@ -267,7 +267,9 @@ impl SaveMenuApp {
             rows.push(SaveSlotRow {
                 label: slot_row_label(view),
                 detail: slot_detail_text(view),
-                valid: view.info.is_valid(),
+                // A slot with an accepted, not yet finished write cannot be
+                // loaded from the menu (its file is not the accepted version).
+                valid: view.can_load(),
                 existing: true,
                 is_quick: slot == QUICK_SLOT,
                 is_autosave: slot == AUTOSAVE_SLOT,
@@ -665,6 +667,11 @@ impl SaveMenuApp {
 }
 
 /// First free `saveN` slot name (starting at `save1`) for the new-save row.
+///
+/// Every listed slot counts as taken, including a [`SlotView::pending`] slot
+/// whose write was accepted but has not landed on disk yet (plan 62 Q1): the
+/// name is reserved until the write finishes, so two new saves cannot get the
+/// same name.
 pub fn next_slot_name(views: &[SlotView]) -> String {
     let mut n = 1usize;
     loop {

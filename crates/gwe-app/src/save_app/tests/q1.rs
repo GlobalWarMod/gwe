@@ -1,0 +1,402 @@
+//! Plan 62 Q1/Q2 tests: per-slot operation order (autosave / manual / autosave,
+//! delete vs write), version-bound load after a failed write, reserved
+//! new-save names and the single-read slot view cache.
+
+use super::super::*;
+use super::fake_level_root;
+use crate::cvars_app;
+use gwe_save::{IoHooks, SaveKind};
+use std::time::Duration;
+
+fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
+    SaveInputs {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars,
+    }
+}
+
+fn targets<'a>(cvars: &'a gwe_core::SharedCVars) -> LoadTargets<'a> {
+    LoadTargets {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars,
+    }
+}
+
+fn slow(ms: u64) -> IoHooks {
+    IoHooks {
+        write_delay: Duration::from_millis(ms),
+        fail_before_rename: false,
+    }
+}
+
+fn failing(delay_ms: u64) -> IoHooks {
+    IoHooks {
+        write_delay: Duration::from_millis(delay_ms),
+        fail_before_rename: true,
+    }
+}
+
+fn set_weather(cvars: &gwe_core::SharedCVars, name: &str, hour: &str) {
+    let mut reg = cvars_app::lock(cvars);
+    reg.set("r_weather", name).unwrap();
+    reg.set("r_weather_hour", hour).unwrap();
+}
+
+fn weather(cvars: &gwe_core::SharedCVars) -> (String, i32) {
+    let reg = cvars_app::lock(cvars);
+    (
+        reg.get("r_weather").unwrap_or_default().to_owned(),
+        reg.get_i32("r_weather_hour").unwrap_or(-1),
+    )
+}
+
+#[test]
+fn autosave_manual_autosave_of_one_slot_ends_with_the_newest_content() {
+    // Plan 62 Q1: autosave A -> manual B -> autosave C of one slot while the
+    // writer is busy with another slot. Before the fix C replaced A in place,
+    // so B was written last and the slot ended up with the older manual save.
+    let root = fake_level_root("q1-abc");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    store.slot_io().set_hooks(slow(80));
+    let busy = submit_save(&mut store, "other", &ins, SaveKind::Mandatory).expect("busy job");
+    set_weather(&cvars, "weather_a", "1");
+    let a = submit_save(&mut store, "auto", &ins, SaveKind::Autosave).expect("autosave A");
+    std::thread::sleep(Duration::from_millis(5));
+    set_weather(&cvars, "weather_b", "2");
+    let b = submit_save(&mut store, "auto", &ins, SaveKind::Mandatory).expect("manual B");
+    std::thread::sleep(Duration::from_millis(5));
+    set_weather(&cvars, "weather_c", "3");
+    let c = submit_save(&mut store, "auto", &ins, SaveKind::Autosave).expect("autosave C");
+    assert_ne!(a.id, c.id, "C must be appended after the manual barrier B");
+    assert_ne!(b.id, c.id);
+    let stats = store.save_io_stats().expect("stats");
+    assert_eq!(stats.coalesced, 0, "no autosave was replaced before B");
+    // A keeps its own result: a waiter of A gets A's save, not C's.
+    let report_a = a.wait(&store).expect("A outcome");
+    let report_b = b.wait(&store).expect("B outcome");
+    assert!(
+        report_a.metadata.saved_at_ms < report_b.metadata.saved_at_ms,
+        "A was built before B: {} vs {}",
+        report_a.metadata.saved_at_ms,
+        report_b.metadata.saved_at_ms
+    );
+    let report_c = c.wait(&store).expect("C outcome");
+    assert!(
+        report_b.metadata.saved_at_ms < report_c.metadata.saved_at_ms,
+        "B was built before C"
+    );
+    assert!(busy.wait(&store).is_ok());
+    store.flush_saves();
+    // The file on disk is C (the newest autosave), not the older manual B.
+    let loaded = store.slot_manager().load("auto").expect("auto on disk");
+    assert_eq!(
+        loaded.metadata.saved_at_ms, report_c.metadata.saved_at_ms,
+        "the newest autosave C is the final file"
+    );
+    let mut t = targets(&cvars);
+    load_slot(&mut store, "auto", &mut t).expect("load auto");
+    assert_eq!(
+        weather(&cvars),
+        ("weather_c".to_owned(), 3),
+        "the loaded world is C's state"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_failed_quick_save_is_reported_and_the_previous_version_loads_on_request() {
+    // Plan 62 Q1: F5 accepted, F9 pressed, the write fails before the rename.
+    // The load must report the failure instead of silently loading the older
+    // valid version; a second (explicit) load takes the last successful one.
+    let root = fake_level_root("q1-fail");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    set_weather(&cvars, "weather_ok", "3");
+    save_to_slot(&mut store, QUICK_SLOT, &ins).expect("good save");
+    let good_bytes = store
+        .slot_manager()
+        .load_bytes(QUICK_SLOT)
+        .expect("good bytes");
+    // F5: the write fails after the temp file is synced, before the rename.
+    store.slot_io().set_hooks(failing(80));
+    set_weather(&cvars, "weather_lost", "9");
+    let f5 = submit_save(&mut store, QUICK_SLOT, &ins, SaveKind::Mandatory).expect("submit F5");
+    // The live state changes again before F9.
+    set_weather(&cvars, "weather_live", "1");
+    let mut t = targets(&cvars);
+    let error = load_slot(&mut store, QUICK_SLOT, &mut t)
+        .expect_err("a failed newest save must not be loaded silently");
+    assert!(error.contains("failed"), "{error}");
+    assert!(error.contains("NOT loaded"), "{error}");
+    assert_eq!(
+        weather(&cvars),
+        ("weather_live".to_owned(), 1),
+        "the world was not replaced by the older version"
+    );
+    assert_eq!(
+        store.slot_manager().load_bytes(QUICK_SLOT).unwrap(),
+        good_bytes,
+        "the previous slot file stayed intact"
+    );
+    let error = f5.wait(&store).expect_err("F5 failed");
+    assert!(error.contains("write slot"), "{error}");
+    // The explicit second load takes the last successful version.
+    let summary = load_slot(&mut store, QUICK_SLOT, &mut t)
+        .expect("the last successful version loads on request");
+    assert!(summary.bytes > 0);
+    assert_eq!(
+        weather(&cvars),
+        ("weather_ok".to_owned(), 3),
+        "the last successful version was restored"
+    );
+    // After a successful save the strict behaviour is back: no stale offer.
+    store.slot_io().set_hooks(IoHooks::default());
+    set_weather(&cvars, "weather_new", "5");
+    let job = submit_save(&mut store, QUICK_SLOT, &ins, SaveKind::Mandatory).expect("submit");
+    assert!(job.wait(&store).is_ok());
+    set_weather(&cvars, "weather_live", "1");
+    load_slot(&mut store, QUICK_SLOT, &mut t).expect("load the new save");
+    assert_eq!(weather(&cvars), ("weather_new".to_owned(), 5));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_is_ordered_with_a_pending_write_of_the_same_slot() {
+    // Plan 62 Q1: a confirmed delete must not be undone by a write that was
+    // already accepted for the slot (the delete used to remove the file
+    // out-of-band and the pending rename resurrected it).
+    let root = fake_level_root("q1-delete");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    store.slot_io().set_hooks(slow(120));
+    set_weather(&cvars, "weather_a", "4");
+    let job = submit_save(&mut store, "slot1", &ins, SaveKind::Mandatory).expect("pending write");
+    assert_eq!(store.pending_saves_for("slot1"), 1);
+    store
+        .delete_slot("slot1")
+        .expect("the delete is queued behind the write");
+    assert!(
+        !store.slot_manager().exists("slot1").unwrap(),
+        "the slot stays deleted after the pending write landed"
+    );
+    assert!(
+        job.wait(&store).is_ok(),
+        "the pending write itself still succeeded"
+    );
+    store.flush_saves();
+    assert!(!store.slot_manager().exists("slot1").unwrap());
+    // The other order: a write accepted after the delete publishes the slot.
+    let job = submit_save(&mut store, "slot1", &ins, SaveKind::Mandatory).expect("new write");
+    assert!(job.wait(&store).is_ok());
+    assert!(store.slot_manager().exists("slot1").unwrap());
+    // A delete of a slot that does not exist is reported, not ignored.
+    store.delete_slot("slot1").expect("delete");
+    assert!(store.delete_slot("slot1").is_err());
+    // Without a background writer the delete is a plain file removal.
+    let mut fresh = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    assert!(fresh.delete_slot("slot1").is_err());
+    set_weather(&cvars, "weather_b", "6");
+    save_to_slot(&mut fresh, "slot2", &ins).expect("sync save");
+    fresh.delete_slot("slot2").expect("plain delete");
+    assert!(!fresh.slot_manager().exists("slot2").unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_new_save_name_is_reserved_until_the_write_finishes() {
+    // Plan 62 Q1: two saves of the "new save" row before the first write
+    // landed got the same name because the list only looked at the disk.
+    let root = fake_level_root("q1-reserve");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    store.slot_io().set_hooks(failing(120));
+    set_weather(&cvars, "weather_a", "4");
+    let job = submit_save(&mut store, "save1", &ins, SaveKind::Mandatory).expect("first save");
+    let views = list_save_views(&store).expect("views");
+    let pending: Vec<&str> = views
+        .iter()
+        .filter(|view| view.pending)
+        .map(|view| view.info.slot.as_str())
+        .collect();
+    assert_eq!(pending, vec!["save1"], "the accepted write reserves its name");
+    assert_eq!(
+        crate::save_menu_app::next_slot_name(&views),
+        "save2",
+        "the reserved name is not offered to a second save"
+    );
+    assert!(!views[0].can_load(), "a slot being written cannot be loaded");
+    assert!(views[0].info.metadata.is_none());
+    // The write fails: no file, the reservation is released.
+    assert!(job.wait(&store).is_err(), "the write fails");
+    let views = list_save_views(&store).expect("views");
+    assert!(views.is_empty(), "{views:?}");
+    assert_eq!(crate::save_menu_app::next_slot_name(&views), "save1");
+    // A successful write frees the name too and shows up with its metadata.
+    store.slot_io().set_hooks(IoHooks::default());
+    let job = submit_save(&mut store, "save1", &ins, SaveKind::Mandatory).expect("second save");
+    assert!(job.wait(&store).is_ok());
+    let views = list_save_views(&store).expect("views");
+    assert_eq!(views.len(), 1);
+    assert!(!views[0].pending);
+    assert!(views[0].can_load());
+    assert_eq!(crate::save_menu_app::next_slot_name(&views), "save2");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn slot_views_are_read_once_per_revision_and_metadata_matches_the_preview() {
+    // Plan 62 Q1: the menu used to read a slot twice per refresh (metadata via
+    // `list`, preview via a second `load`), so the two could come from
+    // different versions. Every slot is now read and parsed once and cached
+    // per revision.
+    let root = fake_level_root("q1-views");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    set_weather(&cvars, "weather_a", "3");
+    save_to_slot(&mut store, "a", &ins).expect("save a");
+    set_weather(&cvars, "weather_b", "4");
+    save_to_slot(&mut store, "b", &ins).expect("save b");
+    let views = list_save_views(&store).expect("views");
+    assert_eq!(views.len(), 2);
+    assert_eq!(
+        store.view_cache_stats(),
+        (2, 0),
+        "each slot is read and parsed exactly once"
+    );
+    assert_eq!(views[0].info.slot, "a");
+    assert_eq!(
+        views[0].preview.as_ref().expect("preview").weather,
+        "weather_a"
+    );
+    assert_eq!(views[1].info.slot, "b");
+    assert_eq!(
+        views[1].preview.as_ref().expect("preview").weather,
+        "weather_b"
+    );
+    // An unchanged refresh reuses the cached views without reading the files.
+    let again = list_save_views(&store).expect("views");
+    assert_eq!(store.view_cache_stats(), (2, 2));
+    assert_eq!(again[1].preview, views[1].preview);
+    // A new save of `a` changes its metadata and its preview together.
+    set_weather(&cvars, "weather_c", "7");
+    save_to_slot(&mut store, "a", &ins).expect("re-save a");
+    let views = list_save_views(&store).expect("views");
+    assert_eq!(
+        store.view_cache_stats(),
+        (3, 3),
+        "only the changed slot is read again (one new read, the other slot from cache)"
+    );
+    let a = &views[0];
+    assert_eq!(a.info.slot, "a");
+    let meta = a.info.metadata.as_ref().expect("metadata");
+    assert!(meta.saved_at_ms > 0);
+    assert_eq!(
+        a.preview.as_ref().expect("preview").weather,
+        "weather_c",
+        "metadata and preview come from the same (new) version"
+    );
+    // A finished background write drops the cached view of its slot.
+    store.slot_io().set_hooks(IoHooks::default());
+    set_weather(&cvars, "weather_d", "8");
+    let job = submit_save(&mut store, "b", &ins, SaveKind::Mandatory).expect("submit b");
+    assert!(job.wait(&store).is_ok());
+    let events = store.take_save_events();
+    assert_eq!(events.len(), 1);
+    let views = list_save_views(&store).expect("views");
+    assert_eq!(views[1].info.slot, "b");
+    assert_eq!(
+        views[1].preview.as_ref().expect("preview").weather,
+        "weather_d"
+    );
+    assert_eq!(store.view_cache_stats().0, 4, "b was read once more");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_slot_revision_reports_the_committed_bytes_of_its_newest_write() {
+    // The reader binds to the revision it asked for: the writer records the
+    // size and container CRC32 of the bytes it committed.
+    let root = fake_level_root("q1-revision");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    assert_eq!(store.slot_revision("quick").accepted, 0);
+    set_weather(&cvars, "weather_a", "2");
+    let job = submit_save(&mut store, "quick", &ins, SaveKind::Mandatory).expect("submit");
+    assert!(job.wait(&store).is_ok());
+    let revision = store.slot_revision("quick");
+    assert_eq!(revision.accepted, 1);
+    assert_eq!(revision.settled, 1);
+    assert_eq!(revision.committed, 1);
+    assert!(revision.newest_committed());
+    assert!(!revision.has_pending());
+    let bytes = store.slot_manager().load_bytes("quick").expect("bytes");
+    assert_eq!(revision.committed_bytes, bytes.len() as u64);
+    assert_eq!(
+        revision.committed_digest,
+        gwe_save::io::container_digest(&bytes)
+    );
+    let settled = store
+        .wait_slot_revision("quick", 1, Duration::from_secs(1))
+        .expect("settle");
+    assert_eq!(settled.kind, gwe_save::io::SlotOutcomeKind::Written);
+    let id = settled.bytes.expect("committed bytes id");
+    assert_eq!(id.bytes, bytes.len() as u64);
+    assert_eq!(id.digest, gwe_save::io::container_digest(&bytes));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn menu_refresh_reads_each_slot_once_for_1_10_and_100_slots() {
+    // Plan 62 Q1: "Измерить число чтений" — every slot file is read and
+    // parsed once per revision, a repeated refresh reads nothing.
+    let root = fake_level_root("q1-scale");
+    let cvars = cvars_app::new_registry();
+    let ins = inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let mut created = 0usize;
+    for count in [1usize, 10, 100] {
+        while created < count {
+            set_weather(&cvars, "weather_scale", "5");
+            save_to_slot(&mut store, &format!("slot{created}"), &ins).expect("save");
+            created += 1;
+        }
+        let (reads_before, hits_before) = store.view_cache_stats();
+        let started = std::time::Instant::now();
+        let views = list_save_views(&store).expect("views");
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(views.len(), count);
+        let (reads, hits) = store.view_cache_stats();
+        let new_reads = reads - reads_before;
+        let cached = hits - hits_before;
+        assert_eq!(
+            new_reads + cached,
+            count as u64,
+            "every slot is either read once or served from the cache"
+        );
+        let started = std::time::Instant::now();
+        let again = list_save_views(&store).expect("views");
+        let cached_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(again.len(), count);
+        let (reads2, hits2) = store.view_cache_stats();
+        assert_eq!(reads2, reads, "a repeated refresh reads no slot file");
+        assert_eq!(hits2 - hits, count as u64, "every slot came from the cache");
+        println!(
+            "save menu refresh: {count} slot(s) -> first {first_ms:.2} ms ({new_reads} read(s), {cached} cached), repeated {cached_ms:.2} ms ({count} cached)"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

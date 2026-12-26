@@ -3,12 +3,14 @@
 //! sections), `Weather/Time` and `LuaMeta` payload codecs and the slot
 //! listing used by the console `saves` command.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use gwe_core::SharedCVars;
 use gwe_lua_api::LuaApi;
 use gwe_net_session::net_app::{self, Fnv1a64};
+use gwe_save::io::{SlotRevision, SlotSettle};
 use gwe_save::{IoStats, Reader, Section, SlotInfo, SlotIo, SlotManager, Writer};
 
 use crate::cvars_app;
@@ -56,9 +58,38 @@ impl SaveIdentity {
     }
 }
 
+/// Identity of the file bytes a cached [`SlotView`] was parsed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewKey {
+    /// Committed revision of the slot writer (`0` when the writer never wrote
+    /// the slot).
+    rev: u64,
+    /// File size in bytes.
+    len: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    modified_ns: u128,
+}
+
+struct CachedView {
+    key: ViewKey,
+    view: SlotView,
+}
+
+/// Parsed slot views cached per revision, so a menu refresh does not re-read a
+/// slot whose file did not change, and never mixes metadata of one version
+/// with the preview of another.
+#[derive(Default)]
+struct ViewCache {
+    entries: BTreeMap<String, CachedView>,
+    /// Slot files actually read (parsed) since the store was created.
+    reads: u64,
+    /// Cached views reused without reading the file.
+    hits: u64,
+}
+
 /// Save directory + level identity + unknown sections preserved across a
-/// load/save cycle + the background write queue (plan 53 S1). One per
-/// application run.
+/// load/save cycle + the background write queue (plan 53 S1; ordered slot
+/// operations plan 62 Q1). One per application run.
 pub struct SaveStore {
     root: String,
     level: Option<String>,
@@ -70,6 +101,12 @@ pub struct SaveStore {
     /// Mailbox of finished background writes ([`SaveEvent`]) pushed by the
     /// completion sink of the IO thread and drained by the host per frame.
     events: Arc<Mutex<Vec<SaveEvent>>>,
+    /// Parsed slot views, keyed by slot revision / file identity.
+    views: Mutex<ViewCache>,
+    /// Slots whose newest accepted save failed: the next load command of that
+    /// slot explicitly takes the last successful version instead of failing
+    /// again (the world is never replaced silently).
+    previous_offer: Mutex<BTreeSet<String>>,
 }
 
 impl SaveStore {
@@ -84,6 +121,8 @@ impl SaveStore {
             io: None,
             io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
             events: Arc::new(Mutex::new(Vec::new())),
+            views: Mutex::new(ViewCache::default()),
+            previous_offer: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -184,10 +223,19 @@ impl SaveStore {
     /// (oldest first). The frame loop drains it to print the result line and
     /// to update the save-menu status.
     pub fn take_save_events(&self) -> Vec<SaveEvent> {
-        match self.events.lock() {
+        let events = match self.events.lock() {
             Ok(mut mailbox) => std::mem::take(&mut *mailbox),
             Err(poison) => std::mem::take(&mut *poison.into_inner()),
+        };
+        // A finished write changes the slot list: drop the cached view of every
+        // reported slot so the next refresh parses the new file.
+        for event in &events {
+            self.invalidate_view(&event.slot);
+            if event.is_written() {
+                self.clear_previous_version_offer(&event.slot);
+            }
         }
+        events
     }
 
     /// Removes and returns the finished-write event of job `id`; other queued
@@ -199,7 +247,10 @@ impl SaveStore {
             Err(poison) => poison.into_inner(),
         };
         let index = mailbox.iter().position(|event| event.id == id)?;
-        Some(mailbox.remove(index))
+        let event = mailbox.remove(index);
+        drop(mailbox);
+        self.invalidate_view(&event.slot);
+        Some(event)
     }
 
     /// Number of finished background writes not drained yet.
@@ -256,6 +307,117 @@ impl SaveStore {
                 .map_err(|e| format!("save slot '{slot}': {e}")),
             None => Ok(()),
         }
+    }
+
+    /// Ordered operation state of `slot` (plan 62 Q1). Without a background
+    /// writer the slot never went through one, so an "empty" revision
+    /// (`accepted = 0`) is returned.
+    pub fn slot_revision(&self, slot: &str) -> SlotRevision {
+        match &self.io {
+            Some(io) => io.slot_revision(slot),
+            None => SlotRevision {
+                slot: slot.to_owned(),
+                accepted: 0,
+                settled: 0,
+                last: gwe_save::io::SlotOutcomeKind::None,
+                last_error: None,
+                committed: 0,
+                committed_bytes: 0,
+                committed_digest: 0,
+                pending: 0,
+            },
+        }
+    }
+
+    /// Waits (bounded by `timeout`) for revision `rev` of `slot` to reach a
+    /// terminal state (written / failed / deleted / superseded).
+    pub fn wait_slot_revision(
+        &self,
+        slot: &str,
+        rev: u64,
+        timeout: Duration,
+    ) -> Result<SlotSettle, String> {
+        match &self.io {
+            Some(io) => io
+                .wait_slot_revision(slot, rev, timeout)
+                .map_err(|e| format!("save slot '{slot}': {e}")),
+            None => Ok(SlotSettle {
+                slot: slot.to_owned(),
+                rev,
+                kind: gwe_save::io::SlotOutcomeKind::None,
+                error: None,
+                bytes: None,
+            }),
+        }
+    }
+
+    /// Deletes `slot` in the writer's queue order (plan 62 Q1): a write that
+    /// was already accepted for the slot lands first, so a confirmed delete is
+    /// never undone by it. Without a background writer nothing is pending and
+    /// the file is removed directly.
+    pub fn delete_slot(&self, slot: &str) -> Result<(), String> {
+        match &self.io {
+            Some(io) => io
+                .delete_slot(
+                    slot,
+                    Duration::from_millis(super::LOAD_WAIT_PENDING_MS),
+                )
+                .map_err(|e| format!("save slot '{slot}': {e}")),
+            None => self
+                .slot_manager()
+                .delete(slot)
+                .map_err(|e| format!("save slot '{slot}': {e}")),
+        }
+    }
+
+    /// Remembers that the newest accepted save of `slot` failed: the next
+    /// explicit load of the slot takes the last successful version.
+    pub fn offer_previous_version(&self, slot: &str) {
+        let mut offers = match self.previous_offer.lock() {
+            Ok(offers) => offers,
+            Err(poison) => poison.into_inner(),
+        };
+        offers.insert(slot.to_owned());
+    }
+
+    /// Takes (and clears) the pending "load the last successful version"
+    /// offer of `slot`.
+    pub fn take_previous_version_offer(&self, slot: &str) -> bool {
+        let mut offers = match self.previous_offer.lock() {
+            Ok(offers) => offers,
+            Err(poison) => poison.into_inner(),
+        };
+        offers.remove(slot)
+    }
+
+    /// Drops a pending offer of `slot` (a newer save was accepted or the slot
+    /// was deleted).
+    pub fn clear_previous_version_offer(&self, slot: &str) {
+        let mut offers = match self.previous_offer.lock() {
+            Ok(offers) => offers,
+            Err(poison) => poison.into_inner(),
+        };
+        offers.remove(slot);
+    }
+
+    /// Drops the cached slot view of `slot`.
+    pub fn invalidate_view(&self, slot: &str) {
+        let mut cache = match self.views.lock() {
+            Ok(cache) => cache,
+            Err(poison) => poison.into_inner(),
+        };
+        cache.entries.remove(slot);
+    }
+
+    /// `(reads, hits)` of the slot view cache: how many slot files were read
+    /// and parsed, how many views came from the cache.
+    #[allow(dead_code)]
+    pub fn view_cache_stats(&self) -> (u64, u64) {
+        let cache = match self.views.lock() {
+            Ok(cache) => cache,
+            Err(poison) => poison.into_inner(),
+        };
+        (cache.reads, cache.hits)
     }
 }
 
@@ -360,6 +522,10 @@ pub(super) fn decode_lua_meta(payload: &[u8]) -> Result<Option<Vec<String>>, Str
 
 /// Lists the saves in `<root>/appdata/saves` (`SlotManager::list`), with a
 /// clear error for an unreadable directory.
+///
+/// The save menu uses [`list_save_views`] instead: it reads every slot once
+/// (metadata and preview from the same bytes) and reserves pending names.
+#[allow(dead_code)]
 pub fn list_saves(store: &SaveStore) -> Result<Vec<SlotInfo>, String> {
     store
         .slot_manager()
@@ -370,29 +536,118 @@ pub fn list_saves(store: &SaveStore) -> Result<Vec<SlotInfo>, String> {
 /// One save slot with its parsed preview metadata (44D).
 #[derive(Clone, Debug)]
 pub struct SlotView {
-    /// Slot file info from [`list_saves`] (metadata or parse error).
+    /// Slot file info (metadata or parse error). For a [`Self::pending`] slot
+    /// without a file yet it is an empty placeholder of the reserved name.
     pub info: SlotInfo,
     /// Decoded `Preview` section (`None` for pre-44D saves or bad payloads).
+    /// Parsed from the same bytes as [`Self::info`].
     pub preview: Option<SavePreview>,
+    /// A write (or delete) of this slot was accepted and has not finished yet:
+    /// the name is reserved, the file on disk is not the accepted version.
+    pub pending: bool,
 }
 
-/// Lists the save slots with their preview metadata. A corrupt slot keeps its
-/// error and has no preview; a valid 44A slot has `preview = None`.
+impl SlotView {
+    /// `true` when the slot can be loaded right now (valid file, no pending
+    /// write that would replace it).
+    pub fn can_load(&self) -> bool {
+        self.info.is_valid() && !self.pending
+    }
+}
+
+/// Lists the save slots with their preview metadata (plan 62 Q1).
+///
+/// Every slot file is read and parsed **once**: the metadata of [`SlotView`]
+/// and its `Preview` section come from the same bytes, so a refresh can never
+/// show the metadata of one version next to the preview of another. A corrupt
+/// slot keeps its error and has no preview; a valid 44A slot has
+/// `preview = None`. Views are cached per slot revision (writer revision, file
+/// size and modification time) and re-parsed when the revision changes or a
+/// background write of the slot finishes.
+///
+/// Slots with an accepted but unfinished write are listed as
+/// [`SlotView::pending`]: their names are reserved, so the menu never hands
+/// out the same "new save" name to a second save before the first one lands.
 pub fn list_save_views(store: &SaveStore) -> Result<Vec<SlotView>, String> {
     let manager = store.slot_manager();
-    let infos = list_saves(store)?;
-    let mut out = Vec::with_capacity(infos.len());
-    for info in infos {
-        let preview = if info.is_valid() {
-            manager
-                .load(&info.slot)
-                .ok()
-                .and_then(|file| preview_from_file(&file))
-        } else {
-            None
+    let revisions: BTreeMap<String, SlotRevision> = store
+        .slot_io_opt()
+        .map(|io| {
+            io.slot_revisions()
+                .into_iter()
+                .map(|rev| (rev.slot.clone(), rev))
+                .collect()
+        })
+        .unwrap_or_default();
+    let files = manager.slot_files().map_err(|e| format!("saves: {e}"))?;
+    let mut cache = match store.views.lock() {
+        Ok(cache) => cache,
+        Err(poison) => poison.into_inner(),
+    };
+    let mut out: Vec<SlotView> = Vec::with_capacity(files.len() + revisions.len());
+    let mut listed: Vec<String> = Vec::with_capacity(files.len());
+    for (slot, path) in files {
+        let meta = std::fs::metadata(&path).ok();
+        let key = ViewKey {
+            rev: revisions.get(&slot).map_or(0, |rev| rev.committed),
+            len: meta.as_ref().map_or(0, |m| m.len()),
+            modified_ns: meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
         };
-        out.push(SlotView { info, preview });
+        let cached = cache
+            .entries
+            .get(&slot)
+            .filter(|entry| entry.key == key)
+            .map(|entry| entry.view.clone());
+        if let Some(view) = cached {
+            cache.hits += 1;
+            out.push(view);
+            listed.push(slot);
+            continue;
+        }
+        // One read, one parse: metadata and preview of the same version.
+        match manager.read_slot(&slot) {
+            Ok((info, file)) => {
+                cache.reads += 1;
+                let view = SlotView {
+                    info,
+                    preview: file.as_ref().and_then(preview_from_file),
+                    pending: revisions.get(&slot).is_some_and(|rev| rev.has_pending()),
+                };
+                cache
+                    .entries
+                    .insert(slot.clone(), CachedView { key, view: view.clone() });
+                out.push(view);
+                listed.push(slot);
+            }
+            // The file vanished between the directory scan and the read.
+            Err(_) => {}
+        }
     }
+    // Accepted but not yet committed slots: reserve their names.
+    for (slot, rev) in &revisions {
+        if rev.pending == 0 || listed.iter().any(|name| name == slot) {
+            continue;
+        }
+        out.push(SlotView {
+            info: SlotInfo {
+                slot: slot.clone(),
+                path: manager.path_for(slot).unwrap_or_default(),
+                size: 0,
+                metadata: None,
+                error: None,
+            },
+            preview: None,
+            pending: true,
+        });
+        listed.push(slot.clone());
+    }
+    cache
+        .entries
+        .retain(|slot, _| listed.iter().any(|name| name == slot));
+    out.sort_by(|a, b| a.info.slot.cmp(&b.info.slot));
     Ok(out)
 }
 
@@ -422,8 +677,11 @@ pub fn format_saved_at(saved_at_ms: u64) -> String {
 
 /// One-line slot label of the save menu list / preview row (without the
 /// leading two spaces and the quick / auto / invalid markers the panel adds).
+///
+/// A slot with an accepted, not yet finished write carries a `saving...`
+/// suffix (and a reserved new name is labelled as saving instead of invalid).
 pub fn slot_row_label(view: &SlotView) -> String {
-    match &view.info.metadata {
+    let mut label = match &view.info.metadata {
         Some(meta) => format!(
             "{} | level '{}' | tick {} | {:.1} s game | {} B | {}",
             view.info.slot,
@@ -433,8 +691,13 @@ pub fn slot_row_label(view: &SlotView) -> String {
             view.info.size,
             format_saved_at(meta.saved_at_ms)
         ),
+        None if view.pending => format!("{} | saving...", view.info.slot),
         None => format!("{} | invalid save", view.info.slot),
+    };
+    if view.pending && view.info.metadata.is_some() {
+        label.push_str(" | saving...");
     }
+    label
 }
 
 /// Short preview summary appended to the console `saves` line (empty when the
@@ -492,6 +755,14 @@ pub fn preview_summary(preview: &SavePreview) -> String {
 /// Multi-line preview / metadata text of the selected save menu slot.
 pub fn slot_detail_text(view: &SlotView) -> String {
     let info = &view.info;
+    if view.pending && info.metadata.is_none() {
+        return format!(
+            "Slot '{}' — a save is being written to this slot ({}).\nFile: {}\nThe name is reserved until the write finishes; a failed write leaves the previous file (if any) intact.",
+            info.slot,
+            "saving...",
+            info.path.display()
+        );
+    }
     if !info.is_valid() {
         return format!(
             "Slot '{}' is invalid: {}\nFile: {}\n{} B — the slot cannot be loaded; Delete removes the file.",
@@ -527,6 +798,9 @@ pub fn slot_detail_text(view: &SlotView) -> String {
         }
         None => out.push_str("\npreview: not available (pre-44D save)"),
     }
+    if view.pending {
+        out.push_str("\na newer save of this slot is still being written (the file above is the previous version)");
+    }
     out
 }
 
@@ -543,8 +817,7 @@ pub fn console_saves(store: &SaveStore, args: &[String]) -> Result<String, Strin
                 return Err("usage: saves delete <slot>".to_owned());
             }
             store
-                .slot_manager()
-                .delete(slot)
+                .delete_slot(slot)
                 .map_err(|e| format!("saves delete '{slot}': {e}"))?;
             Ok(format!("saves: deleted slot '{slot}'"))
         }
@@ -584,6 +857,12 @@ pub fn format_save_list(store: &SaveStore) -> Result<String, String> {
                     out.push_str(" | preview: ");
                     out.push_str(&preview_summary(preview));
                 }
+                if view.pending {
+                    out.push_str(" | saving...");
+                }
+            }
+            None if view.pending => {
+                out.push_str(&format!("\n  {} — saving...", info.slot));
             }
             None => {
                 out.push_str(&format!(
@@ -640,6 +919,7 @@ mod tests {
         let old = SlotView {
             info: info.clone(),
             preview: None,
+            pending: false,
         };
         assert_eq!(
             slot_row_label(&old),
@@ -672,6 +952,7 @@ mod tests {
         let new = SlotView {
             info,
             preview: Some(preview.clone()),
+            pending: false,
         };
         let detail = slot_detail_text(&new);
         assert!(detail.contains("preview: HP 90/100 | AMMO 8/30 | money 500"), "{detail}");
@@ -691,6 +972,7 @@ mod tests {
                 error: Some("bad magic".to_owned()),
             },
             preview: None,
+            pending: false,
         };
         assert_eq!(slot_row_label(&broken), "broken | invalid save");
         assert!(slot_detail_text(&broken).contains("bad magic"));

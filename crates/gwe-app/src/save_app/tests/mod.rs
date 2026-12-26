@@ -8,6 +8,7 @@ mod container;
 mod gameplay;
 mod real_level;
 mod s1b;
+mod q1;
 
 const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
 

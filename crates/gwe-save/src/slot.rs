@@ -415,6 +415,78 @@ impl SlotManager {
         Ok(infos)
     }
 
+    /// Slot names and paths present in the directory, sorted by slot name,
+    /// **without reading the files** (unlike [`SlotManager::list`], which
+    /// parses every slot to report its metadata). Used by the save menu to
+    /// read every slot exactly once.
+    pub fn slot_files(&self) -> Result<Vec<(String, PathBuf)>, SlotError> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_error(&self.dir, error)),
+        };
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(&self.dir, error))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+                continue;
+            };
+            if extension != SLOT_EXTENSION {
+                continue;
+            }
+            let Some(slot) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if validate_slot_name(slot).is_err() {
+                continue;
+            }
+            out.push((slot.to_owned(), path));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Reads and parses the slot `slot` **once**: the [`SlotInfo`] (size,
+    /// metadata or parse error) and the parsed [`SaveFile`] when the file is a
+    /// valid save.
+    ///
+    /// `Err` is returned only when the file cannot be read at all
+    /// ([`SlotError::NotFound`], an i/o error or a bad slot name); a corrupt
+    /// file yields a [`SlotInfo`] with `metadata = None`, `error = Some(..)`
+    /// and `None` for the file. Metadata and the optional `Preview` section
+    /// therefore always come from the same bytes.
+    pub fn read_slot(&self, slot: &str) -> Result<(SlotInfo, Option<SaveFile>), SlotError> {
+        let path = self.path_for(slot)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SlotError::NotFound {
+                    slot: slot.to_owned(),
+                })
+            }
+            Err(error) => return Err(io_error(&path, error)),
+        };
+        let size = bytes.len() as u64;
+        let (metadata, error, file) = match SaveFile::parse(&bytes) {
+            Ok(file) => (Some(file.metadata.clone()), None, Some(file)),
+            Err(error) => (None, Some(error.to_string()), None),
+        };
+        Ok((
+            SlotInfo {
+                slot: slot.to_owned(),
+                path,
+                size,
+                metadata,
+                error,
+            },
+            file,
+        ))
+    }
+
     fn write_atomic(
         &self,
         path: &Path,

@@ -37,6 +37,22 @@ fn view(slot: &str, valid: bool) -> SlotView {
             error: (!valid).then(|| "checksum mismatch".to_owned()),
         },
         preview: None,
+        pending: false,
+    }
+}
+
+/// A slot with an accepted, not yet finished write: its name is reserved.
+fn pending_view(slot: &str) -> SlotView {
+    SlotView {
+        info: SlotInfo {
+            slot: slot.to_owned(),
+            path: std::path::PathBuf::from(format!("appdata/saves/{slot}.gwesave")),
+            size: 0,
+            metadata: None,
+            error: None,
+        },
+        preview: None,
+        pending: true,
     }
 }
 
@@ -214,4 +230,53 @@ fn pointer_click_selects_a_row_and_outside_click_closes() {
     );
     assert!(!app.is_open());
     assert_eq!(SaveMenuApp::invalid_mark(), "[invalid]");
+}
+
+#[test]
+fn a_reserved_new_slot_name_is_not_handed_out_twice(/* plan 62 Q1 */) {
+    // Two saves of the "new save" row before the first write landed used to
+    // get the same name: the list only looked at the disk. A slot with an
+    // accepted, unfinished write is listed as pending and reserves its name.
+    let mut app = app();
+    let mut shaper = test_shaper();
+    let vp = [1920.0, 1080.0];
+    app.open_with(&[view("quick", true)], "ready");
+    assert_eq!(app.model().rows[0].slot, "save1");
+    // First save accepted: `save1` is now pending (no file on disk yet).
+    app.refresh(&[pending_view("save1"), view("quick", true)]);
+    assert_eq!(
+        app.model().rows[0].slot,
+        "save2",
+        "the reserved name must not be offered again before the first write lands"
+    );
+    let pending_row = app
+        .model()
+        .rows
+        .iter()
+        .find(|row| row.slot == "save1")
+        .expect("the pending slot is listed");
+    assert!(pending_row.existing);
+    assert!(!pending_row.valid, "a slot being written cannot be loaded");
+    assert!(
+        pending_row.label.contains("saving..."),
+        "{}",
+        pending_row.label
+    );
+    // The write failed: the reservation is released and the name is free again.
+    app.refresh(&[view("quick", true)]);
+    assert_eq!(app.model().rows[0].slot, "save1");
+    // A pending slot that also has a file keeps its metadata row but cannot be
+    // loaded until the write finishes.
+    let mut pending_quick = view("quick", true);
+    pending_quick.pending = true;
+    app.refresh(&[pending_quick]);
+    let row = app
+        .model()
+        .rows
+        .iter()
+        .find(|row| row.slot == "quick")
+        .expect("quick row");
+    assert!(!row.valid);
+    assert!(row.label.contains("saving..."), "{}", row.label);
+    assert!(app.sync(vp, 1.0 / 60.0, &mut shaper));
 }

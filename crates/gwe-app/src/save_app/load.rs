@@ -1,9 +1,10 @@
 //! Save slot loading: container/metadata validation followed by applying the
 //! decoded sections to the live app state.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gwe_save::{validate_slot_name, Limits, LuaSection, Reader, Section};
+use gwe_save::io::{container_digest, SlotOutcomeKind};
+use gwe_save::{validate_slot_name, Limits, LuaSection, Reader, SaveFile, Section};
 
 use crate::cvars_app;
 
@@ -46,14 +47,111 @@ pub fn check_local_load_allowed() -> Result<(), String> {
     Ok(())
 }
 
+/// Reads the bytes of the slot version this load command targets (plan 62 Q1).
+///
+/// * Waits (bounded by [`super::LOAD_WAIT_PENDING_MS`]) for the revision that
+///   was accepted when the command arrived to reach a terminal state.
+/// * A **failed** write of that revision is an error: the previous version on
+///   disk is not loaded silently. The store remembers the failure, so the next
+///   explicit load of the slot takes the last successful version instead.
+/// * The bytes read must be exactly the bytes of that revision (size plus the
+///   container CRC32): a newer save that replaced them while loading yields an
+///   error instead of substituting another version.
+/// * A revision that was superseded before it was written (a coalesced
+///   autosave) is retried against the new accepted revision.
+fn read_slot_version(store: &mut SaveStore, slot: &str) -> Result<Vec<u8>, String> {
+    let manager = store.slot_manager();
+    let timeout = Duration::from_millis(super::LOAD_WAIT_PENDING_MS);
+    let allow_previous = store.take_previous_version_offer(slot);
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let state = store.slot_revision(slot);
+        if state.accepted == 0 {
+            // Nothing of this slot went through the writer: read the file as-is.
+            return manager
+                .load_bytes(slot)
+                .map_err(|e| format!("load slot '{slot}': {e}"));
+        }
+        let settle = store.wait_slot_revision(slot, state.accepted, timeout)?;
+        match settle.kind {
+            SlotOutcomeKind::Written => {
+                let Some(id) = settle.bytes else {
+                    return Err(format!(
+                        "load slot '{slot}': revision {} has no committed bytes",
+                        settle.rev
+                    ));
+                };
+                let bytes = manager
+                    .load_bytes(slot)
+                    .map_err(|e| format!("load slot '{slot}': {e}"))?;
+                let len = bytes.len() as u64;
+                if len == id.bytes && container_digest(&bytes) == id.digest {
+                    store.clear_previous_version_offer(slot);
+                    return Ok(bytes);
+                }
+                // The file is not the version this command asked for: a newer
+                // save replaced it while loading. Retry against the revision
+                // that is accepted now; never substitute silently.
+                if attempt < 3 {
+                    continue;
+                }
+                return Err(format!(
+                    "load slot '{slot}': the slot was replaced by a newer save while loading (revision {} is no longer on disk)",
+                    id.rev
+                ));
+            }
+            SlotOutcomeKind::Failed => {
+                let detail = settle
+                    .error
+                    .as_ref()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "unknown error".to_owned());
+                if allow_previous {
+                    // Explicitly requested (the previous load reported the
+                    // failure): take the last successful version. A failed
+                    // write never renames, so the file is still that version.
+                    let bytes = manager.load_bytes(slot).map_err(|e| {
+                        format!(
+                            "load slot '{slot}': the newest save failed ({detail}) and there is no previous version to load: {e}"
+                        )
+                    })?;
+                    store.clear_previous_version_offer(slot);
+                    return Ok(bytes);
+                }
+                store.offer_previous_version(slot);
+                return Err(format!(
+                    "load slot '{slot}': the newest save (revision {}) failed: {detail}; the previous version of the slot is still on disk and was NOT loaded — repeat the load to take the last successful version",
+                    settle.rev
+                ));
+            }
+            SlotOutcomeKind::Deleted => {
+                return Err(format!(
+                    "load slot '{slot}': the slot was deleted (revision {})",
+                    settle.rev
+                ));
+            }
+            SlotOutcomeKind::Superseded | SlotOutcomeKind::None => {
+                if attempt < 3 {
+                    continue;
+                }
+                return Err(format!(
+                    "load slot '{slot}': the accepted save was superseded before it was written"
+                ));
+            }
+        }
+    }
+}
+
 /// Loads `slot` and applies it to `targets`. Validation happens before any
 /// live state changes (see the module docs for the transaction limits).
 ///
 /// A pending background write of `slot` is waited for first (bounded by
-/// [`super::LOAD_WAIT_PENDING_MS`]): the slot file is replaced atomically, so
-/// waiting guarantees the new content is read instead of the previous one,
-/// and a write that never finishes yields a clear error instead of a stale
-/// or half-written read.
+/// [`super::LOAD_WAIT_PENDING_MS`]) **by revision** (plan 62 Q1): the load
+/// waits for the save that was accepted when the command arrived, loads
+/// exactly its bytes, and reports a failed write instead of silently loading
+/// the previous version. Repeating the load after a reported failure takes the
+/// last successful version.
 pub fn load_slot(
     store: &mut SaveStore,
     slot: &str,
@@ -62,18 +160,10 @@ pub fn load_slot(
     // Plan 53 N1: refuse before touching the world/file while a network session is active.
     check_local_load_allowed()?;
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
-    store.wait_pending_slot(slot, std::time::Duration::from_millis(super::LOAD_WAIT_PENDING_MS))?;
     let started = Instant::now();
-    let manager = store.slot_manager();
-    let file = manager
-        .load(slot)
-        .map_err(|e| format!("load slot '{slot}': {e}"))?;
-    let bytes = manager
-        .path_for(slot)
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let raw = read_slot_version(store, slot)?;
+    let file = SaveFile::parse(&raw).map_err(|e| format!("load slot '{slot}': {e}"))?;
+    let bytes = raw.len() as u64;
 
     // ---- metadata: level + fingerprint ------------------------------------
     let identity = store.identity()?;

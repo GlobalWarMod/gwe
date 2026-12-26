@@ -1,4 +1,5 @@
-//! Background slot writer (plan 53 S1): one IO thread that writes already
+//! Background slot writer (plan 53 S1; ordered per-slot operations and byte /
+//! completion contracts plan 62 Q1/Q2): one IO thread that writes already
 //! encoded containers to disk off the frame.
 //!
 //! # Model
@@ -14,33 +15,66 @@
 //!   and never interleave, so two saves of the same slot always land in
 //!   submission order (the later one wins) and a slot file is never seen half
 //!   written (the rename is atomic).
-//! * The queue is bounded by a job count ([`DEFAULT_MAX_PENDING`], 4) and by
-//!   total pending bytes ([`DEFAULT_MAX_PENDING_BYTES`], 64 MiB).
-//!   [`SaveKind::Mandatory`] jobs wait for space, [`SaveKind::Autosave`] jobs
-//!   never block the frame: they coalesce into an unstarted pending autosave
-//!   of the same slot, and are rejected with [`SubmitError::QueueFull`] when
-//!   the queue is full and cannot coalesce.
-//! * Only autosaves coalesce and only before they start; a mandatory save is
-//!   never replaced. A queued autosave is replaced in place by a newer
-//!   autosave of the same slot (the older bytes are dropped, the job keeps its
-//!   queue position and id).
+//! * **Per-slot order and revision (plan 62 Q1).** Every accepted operation of
+//!   a slot — write or [`SlotIo::delete_slot`] — gets the next revision of
+//!   that slot (`1, 2, 3, ...`) and is executed in acceptance order. A queued
+//!   autosave is replaced in place **only when it is the last operation of
+//!   that slot** (no later barrier of the slot: no queued manual save, no
+//!   delete); otherwise the newer autosave is appended, so a manual save
+//!   issued between two autosaves is never overwritten by the older autosave.
+//!   A delete is queued like a write, so a pending write of the slot always
+//!   lands *before* the delete and cannot resurrect a deleted slot.
+//! * [`SlotIo::slot_revision`] / [`SlotIo::wait_slot_revision`] report the
+//!   accepted, settled and committed revision of a slot and wait for one
+//!   specific revision to settle ([`SlotSettle`]). The per-slot history is
+//!   independent of the global [`MAX_RETAINED_OUTCOMES`] outcome ring, so a
+//!   reader never depends on other slots' traffic.
+//! * **Byte budget (plan 62 Q2).** The queue is bounded by a job count
+//!   ([`DEFAULT_MAX_PENDING`], 4), by the pending bytes
+//!   ([`DEFAULT_MAX_PENDING_BYTES`], 64 MiB) and by the number of callers
+//!   blocked in `submit` ([`DEFAULT_MAX_WAITERS`], 4). The byte check counts
+//!   `running + queued − replaced + staged + new` with saturating arithmetic:
+//!   the job being written, every queued job (including the autosave that a
+//!   the job being written, every queued job (including the autosave that a
+//!   coalescing submit replaces), the snapshots other callers staged with
+//!   [`SlotIo::stage_snapshot`] but have not submitted yet, and the new job.
+//!   An oversized single job is accepted only when there is no other work at
+//!   all (nothing running, nothing queued, nothing staged).
+//!   [`SaveKind::Mandatory`] jobs wait for space (bounded by the caller),
+//!   [`SaveKind::Autosave`] jobs never block: they coalesce into an unstarted
+//!   tail autosave of the same slot, and are rejected with
+//!   [`SubmitError::QueueFull`] when the queue is full and cannot coalesce.
+//! * **Completion contract (plan 62 Q2).** The outcome of an operation is
+//!   published (state, stats, per-slot history, [`SlotIo::wait`] visibility)
+//!   *before* the external completion sink is called, and the sink runs
+//!   outside the queue lock with the job no longer marked as running. A sink
+//!   may therefore call [`SlotIo::wait`] for its own job, but it must not
+//!   block on the queue tail: every blocking entry point
+//!   (`submit`, `wait`, `flush`, `wait_slot`, `wait_slot_revision`,
+//!   `delete_slot`) detects the IO thread and refuses to block instead of
+//!   deadlocking. A panic in the sink is caught and counted
+//!   (`IoStats::sink_panics`); a panic anywhere else in the worker fails every
+//!   pending operation with a readable error and wakes all waiters instead of
+//!   leaving them blocked forever.
 //! * [`SlotIo::flush`] waits until every queued job is written; dropping the
 //!   writer flushes and joins the thread, so pending saves finish at exit.
 //! * [`SlotIo::wait_slot`] lets a reader (slot load) wait for a pending write
 //!   of one slot with a bounded timeout instead of reading stale bytes.
 //! * [`SlotIo::stats`] exposes counters (submitted / written / failed /
-//!   coalesced / rejected / pending / max pending / bytes) and timings (queue
-//!   wait and write, total and max).
+//!   coalesced / rejected / deleted / pending / max pending / bytes / staged /
+//!   waiters / re-entrant calls / sink panics) and timings (queue wait and
+//!   write, total and max).
 //! * [`SlotIo::set_hooks`] is test instrumentation: an artificial write delay
 //!   (slow disk) and a failure injected after the temporary file is synced and
 //!   before the rename (the previous file must stay intact).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use crate::slot::{EncodedSlot, SlotError, SlotInfo, SlotManager};
+use crate::slot::{validate_slot_name, EncodedSlot, SlotError, SlotInfo, SlotManager};
 
 /// Default maximum number of pending write jobs (queued + in progress).
 pub const DEFAULT_MAX_PENDING: usize = 4;
@@ -48,6 +82,13 @@ pub const DEFAULT_MAX_PENDING: usize = 4;
 pub const DEFAULT_MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 /// Number of finished job outcomes kept for [`SlotIo::wait`].
 pub const MAX_RETAINED_OUTCOMES: usize = 64;
+/// Default maximum number of callers blocked in `submit` at the same time.
+pub const DEFAULT_MAX_WAITERS: usize = 4;
+/// Number of settled operations remembered per slot (independent of
+/// [`MAX_RETAINED_OUTCOMES`]).
+pub const MAX_SLOT_HISTORY: usize = 16;
+/// Maximum number of slots whose ordered state is remembered.
+pub const MAX_TRACKED_SLOTS: usize = 256;
 
 /// Identifier of a submitted write job (unique per [`SlotIo`]).
 pub type JobId = u64;
@@ -99,6 +140,8 @@ pub struct JobOutcome {
     pub slot: String,
     /// Priority class the job was submitted with.
     pub kind: SaveKind,
+    /// Per-slot revision of the job (see [`SlotIo::slot_revision`]).
+    pub rev: u64,
     /// Written or failed.
     pub status: JobStatus,
     /// Encoded size in bytes.
@@ -135,10 +178,11 @@ impl JobOutcome {
 /// Why a job could not be queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The queue is full (job count or byte limit) and the job cannot
-    /// coalesce; only returned by [`SlotIo::try_submit`].
+    /// The queue is full (job count, byte limit or waiter limit) and the job
+    /// cannot coalesce; only returned by [`SlotIo::try_submit`] and by the
+    /// bounded waits.
     QueueFull,
-    /// The writer is shutting down.
+    /// The writer is shutting down (or its thread is gone).
     Closed,
 }
 
@@ -153,7 +197,7 @@ impl std::fmt::Display for SubmitError {
 
 impl std::error::Error for SubmitError {}
 
-/// Why [`SlotIo::wait_slot`] gave up.
+/// Why [`SlotIo::wait_slot`] / [`SlotIo::wait_slot_revision`] gave up.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaitSlotError {
     /// A pending write of the slot did not finish within the timeout.
@@ -161,6 +205,8 @@ pub enum WaitSlotError {
         /// Milliseconds waited.
         waited_ms: f64,
     },
+    /// The caller is the IO thread itself: blocking would deadlock the writer.
+    Reentrant,
 }
 
 impl std::fmt::Display for WaitSlotError {
@@ -170,11 +216,161 @@ impl std::fmt::Display for WaitSlotError {
                 f,
                 "a pending write of this slot did not finish within {waited_ms:.0} ms"
             ),
+            WaitSlotError::Reentrant => write!(
+                f,
+                "the save IO thread cannot wait for its own queue (it would deadlock)"
+            ),
         }
     }
 }
 
 impl std::error::Error for WaitSlotError {}
+
+/// Why [`SlotIo::delete_slot`] failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeleteSlotError {
+    /// The slot file could not be removed.
+    Slot(SlotError),
+    /// The delete did not reach a terminal state within the timeout.
+    Timeout {
+        /// Milliseconds waited.
+        waited_ms: f64,
+    },
+    /// The writer is shutting down.
+    Closed,
+    /// Called from the IO thread itself (would deadlock).
+    Reentrant,
+    /// The writer lost the operation (the worker thread died).
+    Lost,
+}
+
+impl std::fmt::Display for DeleteSlotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteSlotError::Slot(error) => write!(f, "{error}"),
+            DeleteSlotError::Timeout { waited_ms } => write!(
+                f,
+                "the delete did not finish within {waited_ms:.0} ms (a pending write of the slot is still running)"
+            ),
+            DeleteSlotError::Closed => write!(f, "save writer is shut down"),
+            DeleteSlotError::Reentrant => write!(
+                f,
+                "the save IO thread cannot wait for its own queue (it would deadlock)"
+            ),
+            DeleteSlotError::Lost => write!(f, "the delete was lost (the save writer stopped)"),
+        }
+    }
+}
+
+impl std::error::Error for DeleteSlotError {}
+
+/// Terminal state of one accepted operation of a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotOutcomeKind {
+    /// No operation of the slot settled yet (or the slot is unknown).
+    None,
+    /// The slot file was written and renamed.
+    Written,
+    /// The write failed; the previous slot file is intact.
+    Failed,
+    /// The slot file was deleted.
+    Deleted,
+    /// The revision was replaced by a newer one before it was written
+    /// (coalesced autosave) or its outcome is no longer remembered.
+    Superseded,
+}
+
+/// Identity of the exact bytes committed for one revision: size plus the
+/// container CRC32 trailer (`GWESAVE` files end with it, so no extra pass over
+/// the bytes is needed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotBytesId {
+    /// Revision the bytes belong to.
+    pub rev: u64,
+    /// File size in bytes.
+    pub bytes: u64,
+    /// Container CRC32 trailer.
+    pub digest: u32,
+}
+
+/// Outcome of waiting for one revision of a slot
+/// ([`SlotIo::wait_slot_revision`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotSettle {
+    /// Slot name.
+    pub slot: String,
+    /// Revision that was waited for.
+    pub rev: u64,
+    /// Terminal state of that revision.
+    pub kind: SlotOutcomeKind,
+    /// Error of the revision when `kind == Failed`.
+    pub error: Option<SlotError>,
+    /// Exact bytes committed for that revision when `kind == Written`.
+    pub bytes: Option<SlotBytesId>,
+}
+
+impl SlotSettle {
+    fn none(slot: &str, rev: u64) -> Self {
+        Self {
+            slot: slot.to_owned(),
+            rev,
+            kind: SlotOutcomeKind::None,
+            error: None,
+            bytes: None,
+        }
+    }
+
+    fn superseded(slot: &str, rev: u64) -> Self {
+        Self {
+            slot: slot.to_owned(),
+            rev,
+            kind: SlotOutcomeKind::Superseded,
+            error: None,
+            bytes: None,
+        }
+    }
+}
+
+/// Ordered operation state of one slot ([`SlotIo::slot_revision`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotRevision {
+    /// Slot name.
+    pub slot: String,
+    /// Revision of the last accepted operation (`0` when the slot never went
+    /// through this writer).
+    pub accepted: u64,
+    /// Highest revision that reached a terminal state.
+    pub settled: u64,
+    /// Terminal state of `settled`.
+    pub last: SlotOutcomeKind,
+    /// Error of `settled` when `last == Failed`.
+    pub last_error: Option<SlotError>,
+    /// Revision of the last operation that committed bytes to disk.
+    pub committed: u64,
+    /// Size of the committed bytes (`0` when unknown or deleted).
+    pub committed_bytes: u64,
+    /// Container CRC32 trailer of the committed bytes.
+    pub committed_digest: u32,
+    /// Pending operations of this slot (queued + running).
+    pub pending: usize,
+}
+
+impl SlotRevision {
+    /// Whether an operation of the slot is still queued or running.
+    pub fn has_pending(&self) -> bool {
+        self.pending > 0
+    }
+
+    /// `true` when the newest accepted operation settled as a failed write.
+    pub fn newest_failed(&self) -> bool {
+        self.accepted > 0 && self.settled == self.accepted && self.last == SlotOutcomeKind::Failed
+    }
+
+    /// `true` when the newest accepted operation committed bytes to disk.
+    pub fn newest_committed(&self) -> bool {
+        self.accepted > 0 && self.settled == self.accepted && self.last == SlotOutcomeKind::Written
+    }
+}
 
 /// Counters and timings of a [`SlotIo`] (snapshot, cheap to read per frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -187,12 +383,29 @@ pub struct IoStats {
     pub failed: u64,
     /// Autosaves that replaced an unstarted queued autosave of the same slot.
     pub coalesced: u64,
+    /// Autosaves that were appended instead of replacing an earlier autosave
+    /// (a manual save or delete of the same slot was queued in between).
+    pub superseded: u64,
     /// Autosaves rejected because the queue was full.
     pub rejected_full: u64,
+    /// Autosaves rejected because too many callers were already waiting for
+    /// queue space.
+    pub rejected_waiters: u64,
+    /// Deletes accepted by `delete_slot`.
+    pub delete_submitted: u64,
+    /// Deletes that removed the slot file.
+    pub deleted: u64,
+    /// Deletes that failed (missing file, i/o error).
+    pub delete_failed: u64,
     /// Pending jobs right now (queued + in progress).
     pub pending: usize,
     /// Pending bytes right now (queued + in progress).
     pub pending_bytes: u64,
+    /// Bytes reserved by prepared-but-not-submitted snapshots
+    /// ([`SlotIo::stage_snapshot`]).
+    pub staged_bytes: u64,
+    /// Callers blocked in `submit` right now.
+    pub waiters: usize,
     /// Highest `pending` observed.
     pub max_pending: usize,
     /// Total bytes written.
@@ -209,10 +422,15 @@ pub struct IoStats {
     pub last_queue_wait_ms: f64,
     /// Write time of the last finished job (ms).
     pub last_write_ms: f64,
+    /// Blocking entry points called from the IO thread (refused, not blocked).
+    pub reentrant_calls: u64,
+    /// Completion sinks that panicked (caught; the writer kept running).
+    pub sink_panics: u64,
 }
 
 /// Completion sink called by the IO thread for every finished job (outside
-/// the queue lock). The application uses it to log results.
+/// the queue lock, after the outcome was published). The application uses it
+/// to log results.
 pub type CompletionSink = Arc<dyn Fn(&JobOutcome) + Send + Sync>;
 
 /// How long [`SlotIo::submit_inner`] waits for a free queue slot.
@@ -226,23 +444,161 @@ enum WaitMode {
     Until(Instant),
 }
 
+/// Kind of an operation queued for the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Write(SaveKind),
+    Delete,
+}
+
 struct PendingJob {
     id: JobId,
     kind: SaveKind,
+    rev: u64,
     encoded: EncodedSlot,
     submitted_at: Instant,
 }
 
+struct PendingDelete {
+    id: JobId,
+    rev: u64,
+    slot: String,
+    submitted_at: Instant,
+}
+
+/// One queued operation of the worker (write or delete, in acceptance order).
+enum QueuedOp {
+    Write(PendingJob),
+    Delete(PendingDelete),
+}
+
+impl QueuedOp {
+    fn id(&self) -> JobId {
+        match self {
+            QueuedOp::Write(job) => job.id,
+            QueuedOp::Delete(op) => op.id,
+        }
+    }
+
+    fn slot(&self) -> &str {
+        match self {
+            QueuedOp::Write(job) => &job.encoded.slot,
+            QueuedOp::Delete(op) => &op.slot,
+        }
+    }
+
+    fn kind(&self) -> OpKind {
+        match self {
+            QueuedOp::Write(job) => OpKind::Write(job.kind),
+            QueuedOp::Delete(_) => OpKind::Delete,
+        }
+    }
+
+    fn rev(&self) -> u64 {
+        match self {
+            QueuedOp::Write(job) => job.rev,
+            QueuedOp::Delete(op) => op.rev,
+        }
+    }
+
+    /// Encoded bytes of a write (`0` for a delete).
+    fn bytes(&self) -> u64 {
+        match self {
+            QueuedOp::Write(job) => job.encoded.bytes.len() as u64,
+            QueuedOp::Delete(_) => 0,
+        }
+    }
+
+    fn submitted_at(&self) -> Instant {
+        match self {
+            QueuedOp::Write(job) => job.submitted_at,
+            QueuedOp::Delete(op) => op.submitted_at,
+        }
+    }
+
+    fn running(&self) -> RunningOp {
+        RunningOp {
+            id: self.id(),
+            slot: self.slot().to_owned(),
+            kind: self.kind(),
+            rev: self.rev(),
+            bytes: self.bytes(),
+        }
+    }
+}
+
+/// The operation the worker is executing right now.
+#[derive(Clone, Debug)]
+struct RunningOp {
+    id: JobId,
+    slot: String,
+    kind: OpKind,
+    rev: u64,
+    bytes: u64,
+}
+
+/// Settled state of one accepted operation of a slot.
+#[derive(Clone, Debug, PartialEq)]
+struct SettledOp {
+    rev: u64,
+    kind: SlotOutcomeKind,
+    error: Option<SlotError>,
+    bytes: Option<SlotBytesId>,
+}
+
+/// Ordered operation state of one slot.
+#[derive(Clone, Debug, Default)]
+struct SlotTrack {
+    accepted: u64,
+    history: VecDeque<SettledOp>,
+    committed: u64,
+    committed_bytes: u64,
+    committed_digest: u32,
+    last_touch: u64,
+}
+
+impl SlotTrack {
+    fn settled(&self) -> u64 {
+        self.history.iter().map(|op| op.rev).max().unwrap_or(0)
+    }
+
+    fn newest_settled(&self) -> Option<&SettledOp> {
+        self.history.iter().max_by_key(|op| op.rev)
+    }
+
+    fn find(&self, rev: u64) -> Option<&SettledOp> {
+        self.history.iter().find(|op| op.rev == rev)
+    }
+
+    fn record(&mut self, settled: SettledOp) {
+        // Keep the history ordered by revision and bounded; the oldest entry
+        // is dropped, never a newer one.
+        self.history.push_back(settled);
+        while self.history.len() > MAX_SLOT_HISTORY {
+            self.history.pop_front();
+        }
+    }
+}
+
 struct State {
-    queue: VecDeque<PendingJob>,
-    running: Option<(JobId, String)>,
+    queue: VecDeque<QueuedOp>,
+    running: Option<RunningOp>,
     /// Encoded bytes of the job currently being written.
     running_bytes: u64,
     outcomes: BTreeMap<JobId, JobOutcome>,
+    delete_outcomes: BTreeMap<JobId, Result<(), SlotError>>,
+    slots: BTreeMap<String, SlotTrack>,
+    touch: u64,
     next_id: JobId,
     closing: bool,
+    /// Thread id of the IO worker (for re-entrancy checks).
+    worker: Option<ThreadId>,
     hooks: IoHooks,
     sink: Option<CompletionSink>,
+    /// Bytes of prepared-but-not-submitted snapshots, per caller thread.
+    staged: HashMap<ThreadId, u64>,
+    /// Callers blocked in `submit` right now.
+    waiters: usize,
     stats: IoStats,
 }
 
@@ -251,26 +607,144 @@ impl State {
         self.queue.len() + usize::from(self.running.is_some())
     }
 
-    fn pending_bytes(&self) -> u64 {
-        let queued: u64 = self
-            .queue
+    fn queued_writes(&self) -> usize {
+        self.queue
             .iter()
-            .map(|job| job.encoded.bytes.len() as u64)
-            .sum();
-        queued + self.running_bytes
+            .filter(|op| matches!(op, QueuedOp::Write(_)))
+            .count()
     }
 
-    fn pending_for_slot(&self, slot: &str) -> usize {
+    fn pending_bytes(&self) -> u64 {
         let queued = self
             .queue
             .iter()
-            .filter(|job| job.encoded.slot == slot)
-            .count();
+            .fold(0u64, |acc, op| acc.saturating_add(op.bytes()));
+        queued.saturating_add(self.running_bytes)
+    }
+
+    fn staged_total(&self) -> u64 {
+        self.staged
+            .values()
+            .fold(0u64, |acc, bytes| acc.saturating_add(*bytes))
+    }
+
+    fn staged_by(&self, thread: ThreadId) -> u64 {
+        self.staged.get(&thread).copied().unwrap_or(0)
+    }
+
+    fn pending_for_slot(&self, slot: &str) -> usize {
+        let queued = self.queue.iter().filter(|op| op.slot() == slot).count();
         let running = self
             .running
             .as_ref()
-            .is_some_and(|(_, running_slot)| running_slot == slot);
+            .is_some_and(|op| op.slot.as_str() == slot);
         queued + usize::from(running)
+    }
+
+    fn pending_slots(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for op in &self.queue {
+            if !names.iter().any(|name| name == op.slot()) {
+                names.push(op.slot().to_owned());
+            }
+        }
+        if let Some(running) = &self.running {
+            if !names.iter().any(|name| name == &running.slot) {
+                names.push(running.slot.clone());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// `true` when the current thread is the IO worker itself.
+    fn on_worker(&self) -> bool {
+        self.worker == Some(std::thread::current().id())
+    }
+
+    fn track(&self, slot: &str) -> Option<&SlotTrack> {
+        self.slots.get(slot)
+    }
+
+    /// Next revision of `slot` (creates the track on first use).
+    fn accept_rev(&mut self, slot: &str) -> u64 {
+        self.touch += 1;
+        let touch = self.touch;
+        if !self.slots.contains_key(slot) {
+            self.prune_slots(slot);
+            self.slots
+                .insert(slot.to_owned(), SlotTrack::default());
+        }
+        let track = self.slots.get_mut(slot).expect("track inserted above");
+        track.last_touch = touch;
+        track.accepted += 1;
+        track.accepted
+    }
+
+    /// Keeps the number of tracked slots bounded: drops the least recently
+    /// used slot that has no pending operation.
+    fn prune_slots(&mut self, keep: &str) {
+        while self.slots.len() >= MAX_TRACKED_SLOTS {
+            let busy = self.pending_slots();
+            let victim = self
+                .slots
+                .iter()
+                .filter(|(name, _)| name.as_str() != keep && !busy.iter().any(|b| b == *name))
+                .min_by_key(|(_, track)| track.last_touch)
+                .map(|(name, _)| name.clone());
+            match victim {
+                Some(name) => {
+                    self.slots.remove(&name);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn record_settled(&mut self, slot: &str, settled: SettledOp) {
+        self.touch += 1;
+        let touch = self.touch;
+        if !self.slots.contains_key(slot) {
+            self.prune_slots(slot);
+            self.slots.insert(slot.to_owned(), SlotTrack::default());
+        }
+        let track = self.slots.get_mut(slot).expect("track inserted above");
+        track.last_touch = touch;
+        if let Some(bytes) = settled.bytes {
+            track.committed = bytes.rev;
+            track.committed_bytes = bytes.bytes;
+            track.committed_digest = bytes.digest;
+        }
+        track.record(settled);
+    }
+
+    /// Forgets the committed bytes of a slot (after a delete).
+    fn clear_committed(&mut self, slot: &str) {
+        if let Some(track) = self.slots.get_mut(slot) {
+            track.committed = 0;
+            track.committed_bytes = 0;
+            track.committed_digest = 0;
+        }
+    }
+
+    fn slot_revision(&self, slot: &str) -> SlotRevision {
+        let track = self.track(slot);
+        let accepted = track.map_or(0, |t| t.accepted);
+        let (settled, last, last_error) = match track.and_then(|t| t.newest_settled()) {
+            Some(op) => (op.rev, op.kind, op.error.clone()),
+            None => (0, SlotOutcomeKind::None, None),
+        };
+        SlotRevision {
+            slot: slot.to_owned(),
+            accepted,
+            settled,
+            last,
+            last_error,
+            committed: track.map_or(0, |t| t.committed),
+            committed_bytes: track.map_or(0, |t| t.committed_bytes),
+            committed_digest: track.map_or(0, |t| t.committed_digest),
+            pending: self.pending_for_slot(slot),
+        }
     }
 
     fn store_outcome(&mut self, outcome: JobOutcome) {
@@ -282,12 +756,35 @@ impl State {
             self.outcomes.remove(&oldest);
         }
     }
+
+    fn store_delete_outcome(&mut self, id: JobId, result: Result<(), SlotError>) {
+        self.delete_outcomes.insert(id, result);
+        while self.delete_outcomes.len() > MAX_RETAINED_OUTCOMES {
+            let Some(oldest) = self.delete_outcomes.keys().next().copied() else {
+                break;
+            };
+            self.delete_outcomes.remove(&oldest);
+        }
+    }
+
+    fn refresh_pending_stats(&mut self) {
+        self.stats.pending = self.pending();
+        self.stats.pending_bytes = self.pending_bytes();
+        self.stats.staged_bytes = self.staged_total();
+        self.stats.waiters = self.waiters;
+    }
+
+    fn snapshot_stats(&mut self) -> IoStats {
+        self.refresh_pending_stats();
+        self.stats
+    }
 }
 
 struct Inner {
     manager: SlotManager,
     capacity: usize,
     max_pending_bytes: u64,
+    max_waiters: usize,
     state: Mutex<State>,
     /// Signalled when work is available or the writer closes (worker waits).
     work: Condvar,
@@ -312,33 +809,81 @@ impl std::fmt::Debug for SlotIo {
         f.debug_struct("SlotIo")
             .field("capacity", &self.inner.capacity)
             .field("max_pending_bytes", &self.inner.max_pending_bytes)
+            .field("max_waiters", &self.inner.max_waiters)
             .field("pending", &self.pending())
             .finish()
     }
 }
 
+/// Reservation of the pending byte budget for a snapshot that was prepared
+/// but is not submitted yet ([`SlotIo::stage_snapshot`]). Dropping it releases
+/// the reservation.
+pub struct StagedSnapshot {
+    inner: Arc<Inner>,
+    thread: ThreadId,
+    bytes: u64,
+}
+
+impl Drop for StagedSnapshot {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        if let Some(staged) = state.staged.get_mut(&self.thread) {
+            *staged = staged.saturating_sub(self.bytes);
+            if *staged == 0 {
+                state.staged.remove(&self.thread);
+            }
+        }
+        state.refresh_pending_stats();
+        drop(state);
+        self.inner.done.notify_all();
+    }
+}
+
 impl SlotIo {
-    /// Writer for `manager` with [`DEFAULT_MAX_PENDING`] jobs and
-    /// [`DEFAULT_MAX_PENDING_BYTES`] pending bytes.
+    /// Writer for `manager` with [`DEFAULT_MAX_PENDING`] jobs,
+    /// [`DEFAULT_MAX_PENDING_BYTES`] pending bytes and [`DEFAULT_MAX_WAITERS`]
+    /// waiting submitters.
     pub fn new(manager: SlotManager) -> Self {
         Self::with_limits(manager, DEFAULT_MAX_PENDING, DEFAULT_MAX_PENDING_BYTES)
     }
 
     /// Writer with an explicit job-count limit (at least 1) and byte limit.
     pub fn with_limits(manager: SlotManager, capacity: usize, max_pending_bytes: u64) -> Self {
+        Self::with_options(
+            manager,
+            capacity,
+            max_pending_bytes,
+            DEFAULT_MAX_WAITERS,
+        )
+    }
+
+    /// Writer with explicit job-count, byte and waiter limits.
+    pub fn with_options(
+        manager: SlotManager,
+        capacity: usize,
+        max_pending_bytes: u64,
+        max_waiters: usize,
+    ) -> Self {
         let inner = Arc::new(Inner {
             manager,
             capacity: capacity.max(1),
             max_pending_bytes: max_pending_bytes.max(1),
+            max_waiters: max_waiters.max(1),
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 running: None,
                 running_bytes: 0,
                 outcomes: BTreeMap::new(),
+                delete_outcomes: BTreeMap::new(),
+                slots: BTreeMap::new(),
+                touch: 0,
                 next_id: 1,
                 closing: false,
+                worker: None,
                 hooks: IoHooks::default(),
                 sink: None,
+                staged: HashMap::new(),
+                waiters: 0,
                 stats: IoStats::default(),
             }),
             work: Condvar::new(),
@@ -363,7 +908,7 @@ impl SlotIo {
     }
 
     /// Installs a completion sink called for every finished job (outside the
-    /// queue lock).
+    /// queue lock, after the outcome of the job was published).
     pub fn set_completion_sink(&self, sink: Option<CompletionSink>) {
         lock(&self.inner.state).sink = sink;
     }
@@ -378,12 +923,54 @@ impl SlotIo {
         lock(&self.inner.state).hooks.clone()
     }
 
+    /// `true` when the caller runs on the IO thread itself (e.g. inside a
+    /// completion sink): blocking entry points refuse to wait there.
+    pub fn on_worker_thread(&self) -> bool {
+        lock(&self.inner.state).on_worker()
+    }
+
+    /// Reserves `bytes` of the pending byte budget for a snapshot that was
+    /// prepared but is not submitted yet. The reservation counts in the byte
+    /// check of other callers and is released when the guard is dropped (a
+    /// submit of the same thread does not count its own staged bytes twice).
+    pub fn stage_snapshot(&self, bytes: u64) -> StagedSnapshot {
+        let thread = std::thread::current().id();
+        let mut state = lock(&self.inner.state);
+        let staged = state.staged.entry(thread).or_insert(0);
+        *staged = staged.saturating_add(bytes);
+        state.refresh_pending_stats();
+        drop(state);
+        StagedSnapshot {
+            inner: Arc::clone(&self.inner),
+            thread,
+            bytes,
+        }
+    }
+
+    /// Bytes reserved by staged snapshots right now.
+    pub fn staged_bytes(&self) -> u64 {
+        lock(&self.inner.state).staged_total()
+    }
+
+    /// `true` when the writer is out of byte budget for another snapshot
+    /// (pending + staged bytes reached the limit) while work is pending.
+    pub fn is_saturated(&self) -> bool {
+        let state = lock(&self.inner.state);
+        state.pending() > 0
+            && state
+                .pending_bytes()
+                .saturating_add(state.staged_total())
+                >= self.inner.max_pending_bytes
+    }
+
     /// Submits `encoded` and waits (without a deadline) for queue space when
     /// the queue is full — for mandatory saves at exit / on the CLI, where
     /// blocking is acceptable.
     ///
     /// Autosave jobs coalesce with an unstarted queued autosave of the same
-    /// slot instead of waiting; mandatory jobs never coalesce.
+    /// slot instead of waiting; mandatory jobs never coalesce. Called from the
+    /// IO thread the wait is refused ([`SubmitError::QueueFull`]) instead of
+    /// deadlocking the writer.
     pub fn submit(&self, kind: SaveKind, encoded: EncodedSlot) -> Result<JobId, SubmitError> {
         self.submit_inner(kind, encoded, WaitMode::Forever)
     }
@@ -414,64 +1001,122 @@ impl SlotIo {
         wait: WaitMode,
     ) -> Result<JobId, SubmitError> {
         let bytes = encoded.bytes.len() as u64;
+        let slot = encoded.slot.clone();
+        let thread = std::thread::current().id();
         let mut state = lock(&self.inner.state);
         loop {
             if state.closing {
                 return Err(SubmitError::Closed);
             }
             // Coalesce: a newer autosave replaces an unstarted queued autosave
-            // of the same slot (keeps its queue position and id).
+            // of the same slot **only when that autosave is the last operation
+            // of the slot** (no later manual save / delete queued for it).
+            // Otherwise the newer autosave is appended, so the order of the
+            // slot stays: autosave A, manual B, autosave C.
+            let mut coalesce_index: Option<usize> = None;
             if kind.coalesces() {
-                let existing = state
-                    .queue
-                    .iter()
-                    .position(|job| job.kind.coalesces() && job.encoded.slot == encoded.slot);
-                if let Some(index) = existing {
-                    let job = &mut state.queue[index];
+                let last_of_slot = state.queue.iter().rposition(|op| op.slot() == slot);
+                if let Some(index) = last_of_slot {
+                    if let QueuedOp::Write(job) = &state.queue[index] {
+                        if job.kind.coalesces() {
+                            coalesce_index = Some(index);
+                        }
+                    }
+                }
+            }
+            let replaced = coalesce_index.map_or(0, |index| state.queue[index].bytes());
+            let fits_count = coalesce_index.is_some() || state.queued_writes() < self.inner.capacity;
+            // Byte budget: running + queued − replaced + staged (other callers)
+            // + the new job, with saturating arithmetic.
+            let own_staged = state.staged_by(thread);
+            let other_staged = state.staged_total().saturating_sub(own_staged);
+            let others = state.pending_bytes().saturating_sub(replaced);
+            let total = others
+                .saturating_add(other_staged)
+                .saturating_add(bytes);
+            // An oversized single job is accepted only when there is no other
+            // work at all: nothing running, no other queued operation and no
+            // staged snapshot of another caller.
+            let other_work = state.running.is_some()
+                || state.queue.len() > usize::from(coalesce_index.is_some())
+                || other_staged > 0;
+            let fits_bytes = total <= self.inner.max_pending_bytes || !other_work;
+            if fits_count && fits_bytes {
+                if let Some(index) = coalesce_index {
+                    let replaced_rev = state.queue[index].rev();
+                    let rev = state.accept_rev(&slot);
+                    // The replaced revision will never be written: settle it as
+                    // superseded so a waiter of it does not hang.
+                    state.record_settled(
+                        &slot,
+                        SettledOp {
+                            rev: replaced_rev,
+                            kind: SlotOutcomeKind::Superseded,
+                            error: None,
+                            bytes: None,
+                        },
+                    );
+                    let job = match &mut state.queue[index] {
+                        QueuedOp::Write(job) => job,
+                        QueuedOp::Delete(_) => unreachable!("coalesce index is a write"),
+                    };
                     job.encoded = encoded;
                     job.submitted_at = Instant::now();
+                    job.rev = rev;
                     let id = job.id;
                     state.stats.submitted += 1;
                     state.stats.coalesced += 1;
-                    state.stats.pending = state.pending();
-                    state.stats.pending_bytes = state.pending_bytes();
+                    state.refresh_pending_stats();
                     return Ok(id);
                 }
-            }
-            let fits_count = state.queue.len() < self.inner.capacity;
-            // An oversized single job is still accepted when the queue is
-            // empty, otherwise it would never fit and a mandatory save would
-            // wait forever.
-            let fits_bytes = state.pending_bytes() + bytes <= self.inner.max_pending_bytes
-                || state.queue.is_empty();
-            if fits_count && fits_bytes {
                 let id = state.next_id;
                 state.next_id += 1;
-                state.queue.push_back(PendingJob {
+                let rev = state.accept_rev(&slot);
+                state.queue.push_back(QueuedOp::Write(PendingJob {
                     id,
                     kind,
+                    rev,
                     encoded,
                     submitted_at: Instant::now(),
-                });
+                }));
                 state.stats.submitted += 1;
-                state.stats.pending = state.pending();
-                state.stats.pending_bytes = state.pending_bytes();
+                state.refresh_pending_stats();
                 state.stats.max_pending = state.stats.max_pending.max(state.stats.pending);
                 drop(state);
                 self.inner.work.notify_one();
                 return Ok(id);
             }
+            // The job does not fit: never block the IO thread itself, and do
+            // not pile up more waiting callers than the limit.
+            let reentrant = state.on_worker();
+            if reentrant {
+                state.stats.reentrant_calls += 1;
+            }
+            let waiters_full = state.waiters >= self.inner.max_waiters;
             match wait {
+                _ if reentrant => {
+                    state.stats.rejected_full += 1;
+                    return Err(SubmitError::QueueFull);
+                }
                 WaitMode::Never => {
                     state.stats.rejected_full += 1;
                     return Err(SubmitError::QueueFull);
                 }
+                _ if waiters_full => {
+                    state.stats.rejected_waiters += 1;
+                    state.stats.rejected_full += 1;
+                    return Err(SubmitError::QueueFull);
+                }
                 WaitMode::Forever => {
+                    state.waiters += 1;
+                    state.stats.waiters = state.waiters;
                     state = self
                         .inner
                         .done
                         .wait(state)
                         .unwrap_or_else(|poison| poison.into_inner());
+                    state.waiters = state.waiters.saturating_sub(1);
+                    state.stats.waiters = state.waiters;
                 }
                 WaitMode::Until(deadline) => {
                     let now = Instant::now();
@@ -479,12 +1124,16 @@ impl SlotIo {
                         state.stats.rejected_full += 1;
                         return Err(SubmitError::QueueFull);
                     }
+                    state.waiters += 1;
+                    state.stats.waiters = state.waiters;
                     let (guard, _) = self
                         .inner
                         .done
                         .wait_timeout(state, deadline - now)
                         .unwrap_or_else(|poison| poison.into_inner());
                     state = guard;
+                    state.waiters = state.waiters.saturating_sub(1);
+                    state.stats.waiters = state.waiters;
                 }
             }
         }
@@ -492,17 +1141,23 @@ impl SlotIo {
 
     /// Waits for the outcome of job `id` (blocks until it finishes).
     ///
-    /// Returns `None` when the job is unknown or its outcome was already
-    /// pruned ([`MAX_RETAINED_OUTCOMES`]).
+    /// Returns `None` when the job is unknown, its outcome was already pruned
+    /// ([`MAX_RETAINED_OUTCOMES`]) or the call comes from the IO thread itself
+    /// (a completion sink must not block on the queue; the outcome of the job
+    /// it is notified about is already published, so the call returns it).
     pub fn wait(&self, id: JobId) -> Option<JobOutcome> {
         let mut state = lock(&self.inner.state);
         loop {
             if let Some(outcome) = state.outcomes.get(&id) {
                 return Some(outcome.clone());
             }
-            let known = state.running.as_ref().is_some_and(|(run, _)| *run == id)
-                || state.queue.iter().any(|job| job.id == id);
-            if !known {
+            let known = state.running.as_ref().is_some_and(|op| {
+                op.id == id && matches!(op.kind, OpKind::Write(_))
+            }) || state
+                .queue
+                .iter()
+                .any(|op| op.id() == id && matches!(op, QueuedOp::Write(_)));
+            if !known || state.on_worker() {
                 return None;
             }
             state = self
@@ -514,8 +1169,15 @@ impl SlotIo {
     }
 
     /// Waits until every queued job is written and returns the final stats.
+    ///
+    /// Called from the IO thread the wait is refused and the current stats are
+    /// returned (a completion sink must not wait for the queue tail).
     pub fn flush(&self) -> IoStats {
         let mut state = lock(&self.inner.state);
+        if state.on_worker() {
+            state.stats.reentrant_calls += 1;
+            return state.snapshot_stats();
+        }
         while state.pending() > 0 {
             state = self
                 .inner
@@ -523,7 +1185,7 @@ impl SlotIo {
                 .wait(state)
                 .unwrap_or_else(|poison| poison.into_inner());
         }
-        state.stats
+        state.snapshot_stats()
     }
 
     /// Waits (bounded by `timeout`) until no job of `slot` is queued or being
@@ -536,9 +1198,160 @@ impl SlotIo {
             if state.pending_for_slot(slot) == 0 {
                 return Ok(());
             }
+            if state.on_worker() {
+                state.stats.reentrant_calls += 1;
+                return Err(WaitSlotError::Reentrant);
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(WaitSlotError::Timeout {
+                    waited_ms: started.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            let (guard, _) = self
+                .inner
+                .done
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Ordered operation state of one slot.
+    pub fn slot_revision(&self, slot: &str) -> SlotRevision {
+        lock(&self.inner.state).slot_revision(slot)
+    }
+
+    /// Ordered operation state of every slot this writer has seen.
+    pub fn slot_revisions(&self) -> Vec<SlotRevision> {
+        let state = lock(&self.inner.state);
+        state
+            .slots
+            .keys()
+            .map(|slot| state.slot_revision(slot))
+            .collect()
+    }
+
+    /// Slots with a queued or running operation (their names are reserved).
+    pub fn pending_slots(&self) -> Vec<String> {
+        lock(&self.inner.state).pending_slots()
+    }
+
+    /// Exact bytes committed for revision `rev` of `slot`, when still
+    /// remembered.
+    pub fn slot_bytes_id(&self, slot: &str, rev: u64) -> Option<SlotBytesId> {
+        let state = lock(&self.inner.state);
+        state
+            .track(slot)
+            .and_then(|track| track.find(rev))
+            .and_then(|op| op.bytes)
+    }
+
+    /// Waits (bounded by `timeout`) for revision `rev` of `slot` to reach a
+    /// terminal state and returns that state.
+    ///
+    /// `rev == 0` (a slot that never went through this writer) returns
+    /// [`SlotOutcomeKind::None`] immediately. A revision that was replaced
+    /// before it was written (coalesced autosave) or whose outcome is no
+    /// longer remembered yields [`SlotOutcomeKind::Superseded`]; the per-slot
+    /// history is independent of [`MAX_RETAINED_OUTCOMES`], so other slots
+    /// cannot evict it.
+    pub fn wait_slot_revision(
+        &self,
+        slot: &str,
+        rev: u64,
+        timeout: Duration,
+    ) -> Result<SlotSettle, WaitSlotError> {
+        if rev == 0 {
+            return Ok(SlotSettle::none(slot, 0));
+        }
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut state = lock(&self.inner.state);
+        loop {
+            let (found, accepted, settled_max) = match state.track(slot) {
+                Some(track) => (
+                    track.find(rev).cloned(),
+                    track.accepted,
+                    track.settled(),
+                ),
+                None => (None, 0, 0),
+            };
+            if let Some(settled) = found {
+                return Ok(SlotSettle {
+                    slot: slot.to_owned(),
+                    rev,
+                    kind: settled.kind,
+                    error: settled.error,
+                    bytes: settled.bytes,
+                });
+            }
+            if rev > accepted || settled_max > rev {
+                // Unknown / already replaced or evicted.
+                return Ok(SlotSettle::superseded(slot, rev));
+            }
+            if state.on_worker() {
+                state.stats.reentrant_calls += 1;
+                return Err(WaitSlotError::Reentrant);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WaitSlotError::Timeout {
+                    waited_ms: started.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            let (guard, _) = self
+                .inner
+                .done
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = guard;
+        }
+    }
+
+    /// Queues a delete of `slot` behind every already accepted operation of
+    /// that slot (so a pending write of the slot lands first and cannot
+    /// resurrect the deleted file) and waits (bounded by `timeout`) for its
+    /// outcome.
+    pub fn delete_slot(&self, slot: &str, timeout: Duration) -> Result<(), DeleteSlotError> {
+        validate_slot_name(slot).map_err(|e| DeleteSlotError::Slot(e))?;
+        let started = Instant::now();
+        let mut state = lock(&self.inner.state);
+        if state.closing {
+            return Err(DeleteSlotError::Closed);
+        }
+        if state.on_worker() {
+            state.stats.reentrant_calls += 1;
+            return Err(DeleteSlotError::Reentrant);
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let rev = state.accept_rev(slot);
+        state.queue.push_back(QueuedOp::Delete(PendingDelete {
+            id,
+            rev,
+            slot: slot.to_owned(),
+            submitted_at: Instant::now(),
+        }));
+        state.stats.delete_submitted += 1;
+        state.refresh_pending_stats();
+        state.stats.max_pending = state.stats.max_pending.max(state.stats.pending);
+        drop(state);
+        self.inner.work.notify_one();
+        let deadline = started + timeout;
+        let mut state = lock(&self.inner.state);
+        loop {
+            if let Some(result) = state.delete_outcomes.remove(&id) {
+                return result.map_err(DeleteSlotError::Slot);
+            }
+            let known = state.running.as_ref().is_some_and(|op| op.id == id)
+                || state.queue.iter().any(|op| op.id() == id);
+            if !known {
+                return Err(DeleteSlotError::Lost);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DeleteSlotError::Timeout {
                     waited_ms: started.elapsed().as_secs_f64() * 1000.0,
                 });
             }
@@ -569,9 +1382,7 @@ impl SlotIo {
     /// Snapshot of the counters and timings.
     pub fn stats(&self) -> IoStats {
         let mut state = lock(&self.inner.state);
-        state.stats.pending = state.pending();
-        state.stats.pending_bytes = state.pending_bytes();
-        state.stats
+        state.snapshot_stats()
     }
 
     /// Flushes every pending job and stops the IO thread (idempotent).
@@ -600,17 +1411,50 @@ impl Drop for SlotIo {
     }
 }
 
+/// The container CRC32 trailer of `bytes` (the `GWESAVE` format ends with a
+/// little-endian CRC32, so the identity of the committed bytes costs nothing).
+pub fn container_digest(bytes: &[u8]) -> u32 {
+    if bytes.len() >= 4 {
+        let mut tail = [0u8; 4];
+        tail.copy_from_slice(&bytes[bytes.len() - 4..]);
+        u32::from_le_bytes(tail)
+    } else {
+        0
+    }
+}
+
+/// Result of executing one operation on the worker.
+enum OpResult {
+    Written { info: SlotInfo, digest: u32 },
+    Failed(SlotError),
+    Deleted,
+}
+
 fn worker_loop(inner: Arc<Inner>) {
+    let body = Arc::clone(&inner);
+    let panicked = std::panic::catch_unwind(AssertUnwindSafe(move || worker_main(&body))).is_err();
+    if panicked {
+        // The worker died outside a guarded section: fail every pending
+        // operation so no waiter blocks forever.
+        abort_pending(&inner, "the save IO worker panicked");
+    }
+}
+
+fn worker_main(inner: &Arc<Inner>) {
+    let me = std::thread::current().id();
+    {
+        let mut state = lock(&inner.state);
+        state.worker = Some(me);
+    }
     loop {
-        let job = {
+        let op = {
             let mut state = lock(&inner.state);
             loop {
-                if let Some(job) = state.queue.pop_front() {
-                    state.running = Some((job.id, job.encoded.slot.clone()));
-                    state.running_bytes = job.encoded.bytes.len() as u64;
-                    state.stats.pending = state.pending();
-                    state.stats.pending_bytes = state.pending_bytes();
-                    break Some(job);
+                if let Some(op) = state.queue.pop_front() {
+                    state.running = Some(op.running());
+                    state.running_bytes = op.bytes();
+                    state.refresh_pending_stats();
+                    break Some(op);
                 }
                 if state.closing {
                     break None;
@@ -621,82 +1465,281 @@ fn worker_loop(inner: Arc<Inner>) {
                     .unwrap_or_else(|poison| poison.into_inner());
             }
         };
-        let Some(job) = job else {
+        let Some(op) = op else {
             // Closing and the queue is drained: wake every waiter.
             {
                 let mut state = lock(&inner.state);
                 state.running = None;
                 state.running_bytes = 0;
+                state.refresh_pending_stats();
             }
             inner.done.notify_all();
             return;
         };
-        let started = Instant::now();
-        let queue_wait_ms = started
-            .saturating_duration_since(job.submitted_at)
-            .as_secs_f64()
-            * 1000.0;
-        // The injected slow-disk delay counts as write time (it simulates the
-        // disk, not queue wait).
-        let write_started = Instant::now();
-        let hooks = lock(&inner.state).hooks.clone();
-        if !hooks.write_delay.is_zero() {
-            std::thread::sleep(hooks.write_delay);
-        }
-        let result = if hooks.fail_before_rename {
-            inner.manager.write_encoded_with_hook(&job.encoded, &mut || {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "injected write failure before rename",
-                ))
-            })
-        } else {
-            inner.manager.write_encoded(&job.encoded)
-        };
-        let write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
-        let status = match result {
-            Ok(info) => JobStatus::Written(info),
-            Err(error) => JobStatus::Failed(error),
-        };
-        let outcome = JobOutcome {
-            id: job.id,
-            slot: job.encoded.slot.clone(),
-            kind: job.kind,
-            status,
-            bytes: job.encoded.bytes.len() as u64,
-            queue_wait_ms,
-            write_ms,
-        };
-        // The completion sink runs before the job is marked finished: a waiter
-        // (`wait` / `flush`) that returns has already seen the sink, so the
-        // host mailbox / log line of the job is populated by then.
-        let sink = lock(&inner.state).sink.clone();
-        if let Some(sink) = sink {
-            sink(&outcome);
-        }
-        {
-            let mut state = lock(&inner.state);
-            state.running = None;
-            state.running_bytes = 0;
-            match &outcome.status {
-                JobStatus::Written(_) => {
-                    state.stats.written += 1;
-                    state.stats.bytes_written += outcome.bytes;
-                }
-                JobStatus::Failed(_) => state.stats.failed += 1,
-            }
-            state.stats.total_queue_wait_ms += queue_wait_ms;
-            state.stats.max_queue_wait_ms = state.stats.max_queue_wait_ms.max(queue_wait_ms);
-            state.stats.last_queue_wait_ms = queue_wait_ms;
-            state.stats.total_write_ms += write_ms;
-            state.stats.max_write_ms = state.stats.max_write_ms.max(write_ms);
-            state.stats.last_write_ms = write_ms;
-            state.stats.pending = state.pending();
-            state.stats.pending_bytes = state.pending_bytes();
-            state.store_outcome(outcome.clone());
-        }
-        inner.done.notify_all();
+        process_op(inner, op);
     }
+}
+
+fn process_op(inner: &Arc<Inner>, op: QueuedOp) {
+    let meta = op.running();
+    let started = Instant::now();
+    let queue_wait_ms = started
+        .saturating_duration_since(op.submitted_at())
+        .as_secs_f64()
+        * 1000.0;
+    let hooks = lock(&inner.state).hooks.clone();
+    // The injected slow-disk delay counts as write time (it simulates the
+    // disk, not queue wait).
+    let write_started = Instant::now();
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| run_op(inner, &op, &hooks)));
+    let write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+    let result = match result {
+        Ok(result) => result,
+        Err(_) => OpResult::Failed(SlotError::Io {
+            path: slot_path(inner, &meta.slot),
+            kind: std::io::ErrorKind::Other,
+            message: "the save operation panicked".to_owned(),
+        }),
+    };
+    // 1. Publish the outcome (state, stats, per-slot history, `wait`): every
+    //    waiter and the completion sink see the finished job.
+    let outcome = {
+        let mut state = lock(&inner.state);
+        state.settle(&meta, result, queue_wait_ms, write_ms)
+    };
+    inner.done.notify_all();
+    // 2. Deliver the external completion handler outside the lock and after
+    //    the job stopped being `running`; a panicking handler is caught.
+    if let Some(outcome) = outcome {
+        deliver_sink(inner, &outcome);
+    }
+}
+
+fn slot_path(inner: &Inner, slot: &str) -> String {
+    inner
+        .manager
+        .path_for(slot)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| slot.to_owned())
+}
+
+fn run_op(inner: &Inner, op: &QueuedOp, hooks: &IoHooks) -> OpResult {
+    if !hooks.write_delay.is_zero() {
+        std::thread::sleep(hooks.write_delay);
+    }
+    match op {
+        QueuedOp::Write(job) => {
+            let result = if hooks.fail_before_rename {
+                inner.manager.write_encoded_with_hook(&job.encoded, &mut || {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "injected write failure before rename",
+                    ))
+                })
+            } else {
+                inner.manager.write_encoded(&job.encoded)
+            };
+            match result {
+                Ok(info) => OpResult::Written {
+                    info,
+                    digest: container_digest(&job.encoded.bytes),
+                },
+                Err(error) => OpResult::Failed(error),
+            }
+        }
+        QueuedOp::Delete(op) => match inner.manager.delete(&op.slot) {
+            Ok(()) => OpResult::Deleted,
+            Err(error) => OpResult::Failed(error),
+        },
+    }
+}
+
+fn deliver_sink(inner: &Arc<Inner>, outcome: &JobOutcome) {
+    let sink = lock(&inner.state).sink.clone();
+    let Some(sink) = sink else {
+        return;
+    };
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| sink(outcome)));
+    if result.is_err() {
+        let mut state = lock(&inner.state);
+        state.stats.sink_panics += 1;
+        log_sink_panic(outcome);
+    }
+}
+
+fn log_sink_panic(outcome: &JobOutcome) {
+    // gwe-save has no logging dependency: keep the notice on stderr, which the
+    // host already captures for the save pipeline.
+    eprintln!(
+        "gwe-save: the completion sink panicked for slot '{}' (job {})",
+        outcome.slot, outcome.id
+    );
+}
+
+impl State {
+    /// Publishes the result of `meta`: clears `running`, updates the counters
+    /// and the per-slot history, stores the outcome. Returns the [`JobOutcome`]
+    /// of a write (for the completion sink), `None` for a delete.
+    fn settle(
+        &mut self,
+        meta: &RunningOp,
+        result: OpResult,
+        queue_wait_ms: f64,
+        write_ms: f64,
+    ) -> Option<JobOutcome> {
+        self.running = None;
+        self.running_bytes = 0;
+        self.stats.total_queue_wait_ms += queue_wait_ms;
+        self.stats.max_queue_wait_ms = self.stats.max_queue_wait_ms.max(queue_wait_ms);
+        self.stats.last_queue_wait_ms = queue_wait_ms;
+        self.stats.total_write_ms += write_ms;
+        self.stats.max_write_ms = self.stats.max_write_ms.max(write_ms);
+        self.stats.last_write_ms = write_ms;
+        let slot = meta.slot.clone();
+        let outcome = match meta.kind {
+            OpKind::Write(save_kind) => {
+                let (status, settled) = match result {
+                    OpResult::Written { info, digest } => {
+                        let bytes = SlotBytesId {
+                            rev: meta.rev,
+                            bytes: meta.bytes,
+                            digest,
+                        };
+                        (
+                            JobStatus::Written(info),
+                            SettledOp {
+                                rev: meta.rev,
+                                kind: SlotOutcomeKind::Written,
+                                error: None,
+                                bytes: Some(bytes),
+                            },
+                        )
+                    }
+                    OpResult::Failed(error) => (
+                        JobStatus::Failed(error.clone()),
+                        SettledOp {
+                            rev: meta.rev,
+                            kind: SlotOutcomeKind::Failed,
+                            error: Some(error),
+                            bytes: None,
+                        },
+                    ),
+                    OpResult::Deleted => (
+                        JobStatus::Failed(SlotError::Io {
+                            path: slot.clone(),
+                            kind: std::io::ErrorKind::Other,
+                            message: "a write job finished as a delete".to_owned(),
+                        }),
+                        SettledOp {
+                            rev: meta.rev,
+                            kind: SlotOutcomeKind::Failed,
+                            error: None,
+                            bytes: None,
+                        },
+                    ),
+                };
+                let outcome = JobOutcome {
+                    id: meta.id,
+                    slot: slot.clone(),
+                    kind: save_kind,
+                    rev: meta.rev,
+                    status,
+                    bytes: meta.bytes,
+                    queue_wait_ms,
+                    write_ms,
+                };
+                match &outcome.status {
+                    JobStatus::Written(_) => {
+                        self.stats.written += 1;
+                        self.stats.bytes_written += outcome.bytes;
+                    }
+                    JobStatus::Failed(_) => self.stats.failed += 1,
+                }
+                self.record_settled(&slot, settled);
+                self.store_outcome(outcome.clone());
+                Some(outcome)
+            }
+            OpKind::Delete => {
+                match result {
+                    OpResult::Deleted => {
+                        self.stats.deleted += 1;
+                        self.record_settled(
+                            &slot,
+                            SettledOp {
+                                rev: meta.rev,
+                                kind: SlotOutcomeKind::Deleted,
+                                error: None,
+                                bytes: None,
+                            },
+                        );
+                        self.clear_committed(&slot);
+                        self.store_delete_outcome(meta.id, Ok(()));
+                    }
+                    OpResult::Failed(error) => {
+                        self.stats.delete_failed += 1;
+                        self.record_settled(
+                            &slot,
+                            SettledOp {
+                                rev: meta.rev,
+                                kind: SlotOutcomeKind::Failed,
+                                error: Some(error.clone()),
+                                bytes: None,
+                            },
+                        );
+                        self.store_delete_outcome(meta.id, Err(error));
+                    }
+                    OpResult::Written { .. } => {
+                        self.stats.delete_failed += 1;
+                        let error = SlotError::Io {
+                            path: slot.clone(),
+                            kind: std::io::ErrorKind::Other,
+                            message: "a delete job finished as a write".to_owned(),
+                        };
+                        self.record_settled(
+                            &slot,
+                            SettledOp {
+                                rev: meta.rev,
+                                kind: SlotOutcomeKind::Failed,
+                                error: Some(error.clone()),
+                                bytes: None,
+                            },
+                        );
+                        self.store_delete_outcome(meta.id, Err(error));
+                    }
+                }
+                None
+            }
+        };
+        self.refresh_pending_stats();
+        outcome
+    }
+}
+
+/// Fails every pending operation of a worker that died, so no waiter (or
+/// reader) blocks forever; the writer refuses new work afterwards.
+fn abort_pending(inner: &Arc<Inner>, reason: &str) {
+    let mut state = lock(&inner.state);
+    state.closing = true;
+    state.worker = None;
+    let mut ops: Vec<RunningOp> = Vec::new();
+    if let Some(running) = state.running.take() {
+        ops.push(running);
+    }
+    while let Some(op) = state.queue.pop_front() {
+        ops.push(op.running());
+    }
+    state.running_bytes = 0;
+    for op in ops {
+        let error = SlotError::Io {
+            path: slot_path(inner, &op.slot),
+            kind: std::io::ErrorKind::Other,
+            message: reason.to_owned(),
+        };
+        state.settle(&op, OpResult::Failed(error), 0.0, 0.0);
+    }
+    state.refresh_pending_stats();
+    drop(state);
+    inner.done.notify_all();
 }
 
 #[cfg(test)]
@@ -798,6 +1841,7 @@ mod tests {
         let outcome = io.wait(id).expect("outcome");
         assert!(outcome.is_written(), "{outcome:?}");
         assert_eq!(outcome.bytes, encoded_bytes);
+        assert_eq!(outcome.rev, 1);
         assert!(
             outcome.write_ms >= 150.0,
             "write waited for the injected delay: {}",
@@ -841,6 +1885,7 @@ mod tests {
         let o1 = io.wait(first).unwrap();
         let o2 = io.wait(second).unwrap();
         assert!(o1.is_written() && o2.is_written());
+        assert_eq!((o1.rev, o2.rev), (1, 2), "per-slot revisions are monotonic");
         assert_eq!(*order.lock().unwrap(), vec![first, second]);
         // The later save wins and the file is always a complete container.
         let loaded = manager.load("quick").expect("load");
@@ -866,7 +1911,7 @@ mod tests {
         let a2 = io
             .try_submit(SaveKind::Autosave, encoded(&manager, "autosave", 11, &[2u8; 32]))
             .unwrap();
-        assert_eq!(a1, a2, "a queued autosave is replaced in place");
+        assert_eq!(a1, a2, "a queued tail autosave is replaced in place");
         let stats = io.stats();
         assert_eq!(stats.coalesced, 1);
         assert_eq!(stats.submitted, 3);
@@ -896,6 +1941,95 @@ mod tests {
         assert_eq!(io2.stats().coalesced, 0);
         assert_eq!(io2.stats().written, 2);
         assert_eq!(manager2.load("quick").unwrap().metadata.tick, 2);
+    }
+
+    #[test]
+    fn autosave_after_a_manual_save_is_appended_not_coalesced(/* plan 62 Q1 */) {
+        // Autosave A -> manual B -> autosave C of one slot while the writer is
+        // busy with another slot. Before the fix C replaced A in place, so the
+        // older B was written last and the slot ended up with the stale B.
+        let temp = TempDir::new("abc");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        io.set_hooks(slow(60));
+        let busy = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "other", 1, &[0u8; 16]))
+            .unwrap();
+        let a = io
+            .try_submit(SaveKind::Autosave, encoded(&manager, "auto", 1, &[1u8; 32]))
+            .unwrap();
+        let b = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "auto", 2, &[2u8; 32]))
+            .unwrap();
+        let c = io
+            .try_submit(SaveKind::Autosave, encoded(&manager, "auto", 3, &[3u8; 32]))
+            .unwrap();
+        assert_ne!(a, c, "C must not replace A before the manual barrier B");
+        assert_ne!(b, c);
+        assert_eq!(io.stats().coalesced, 0);
+        assert_eq!(io.stats().superseded, 0);
+        // A keeps its own id and its own result: a waiter of A gets A.
+        let oa = io.wait(a).expect("A outcome");
+        assert!(oa.is_written(), "{oa:?}");
+        let info = oa.slot_info().expect("A info");
+        assert_eq!(
+            info.metadata.as_ref().unwrap().tick,
+            1,
+            "the queued A is written with its own bytes"
+        );
+        let ob = io.wait(b).expect("B outcome");
+        assert_eq!(ob.slot_info().unwrap().metadata.as_ref().unwrap().tick, 2);
+        assert!(io.wait(c).unwrap().is_written());
+        assert!(io.wait(busy).unwrap().is_written());
+        let stats = io.flush();
+        assert_eq!(stats.written, 4);
+        // After the flush the file is the newest autosave C, not the older B.
+        let loaded = manager.load("auto").expect("auto");
+        assert_eq!(loaded.metadata.tick, 3, "C (autosave) is the final file");
+        assert_eq!(loaded.section_bytes("World/Sim"), Some(&[3u8; 32][..]));
+        // The per-slot revisions are 1 (A), 2 (B), 3 (C).
+        let revision = io.slot_revision("auto");
+        assert_eq!(revision.accepted, 3);
+        assert_eq!(revision.settled, 3);
+        assert_eq!(revision.last, SlotOutcomeKind::Written);
+        assert_eq!(revision.committed, 3);
+        assert!(!revision.has_pending());
+        assert!(revision.newest_committed());
+        assert!(part_files(&manager).is_empty());
+    }
+
+    #[test]
+    fn coalesced_autosave_settles_its_replaced_revision_as_superseded() {
+        let temp = TempDir::new("superseded");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        io.set_hooks(slow(60));
+        let busy = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "other", 1, &[0u8; 16]))
+            .unwrap();
+        let _a = io
+            .try_submit(SaveKind::Autosave, encoded(&manager, "auto", 1, &[1u8; 32]))
+            .unwrap();
+        let _c = io
+            .try_submit(SaveKind::Autosave, encoded(&manager, "auto", 2, &[2u8; 32]))
+            .unwrap();
+        // Revision 1 of the slot was replaced before it was written.
+        let settled = io
+            .wait_slot_revision("auto", 1, Duration::from_secs(5))
+            .expect("settle rev 1");
+        assert_eq!(settled.kind, SlotOutcomeKind::Superseded);
+        io.wait(busy).unwrap();
+        io.flush();
+        let settled = io
+            .wait_slot_revision("auto", 2, Duration::from_secs(5))
+            .expect("settle rev 2");
+        assert_eq!(settled.kind, SlotOutcomeKind::Written);
+        let bytes = settled.bytes.expect("committed bytes");
+        assert_eq!(bytes.rev, 2);
+        let on_disk = manager.load_bytes("auto").unwrap();
+        assert_eq!(bytes.bytes, on_disk.len() as u64);
+        assert_eq!(bytes.digest, container_digest(&on_disk));
+        assert_eq!(io.stats().superseded, 0, "no appended autosave here");
     }
 
     #[test]
@@ -940,6 +2074,209 @@ mod tests {
     }
 
     #[test]
+    fn byte_budget_counts_the_running_job_and_coalesced_replacements() {
+        // Plan 62 Q2: a running 40 MiB write plus a queued 40 MiB buffer used
+        // to pass the 64 MiB check (`queue.is_empty()` ignored the running
+        // job), and a coalescing autosave skipped the check altogether.
+        let temp = TempDir::new("bytes");
+        let manager = temp.manager();
+        let limit = 64 * 1024 * 1024;
+        let io = SlotIo::with_limits(manager.clone(), 4, limit);
+        io.set_hooks(slow(500));
+        let big = vec![1u8; 40 * 1024 * 1024];
+        let big_enc = encoded(&manager, "a", 1, &big);
+        let big_bytes = big_enc.bytes.len() as u64;
+        let running = io
+            .submit(SaveKind::Mandatory, big_enc.clone())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(io.pending_bytes(), big_bytes, "the running job counts");
+        // 40 MiB running + 40 MiB queued = 80 MiB > 64 MiB: rejected.
+        assert_eq!(
+            io.try_submit(SaveKind::Mandatory, encoded(&manager, "b", 1, &big)),
+            Err(SubmitError::QueueFull)
+        );
+        // A coalescing autosave for the running slot cannot fit either (its
+        // replacement does not free anything: the running job is not queued).
+        assert_eq!(
+            io.try_submit(SaveKind::Autosave, big_enc),
+            Err(SubmitError::QueueFull)
+        );
+        // A small queued autosave fits, and replacing it with a large one is
+        // checked as `running + queued − replaced + new`.
+        let small = io
+            .try_submit(SaveKind::Autosave, encoded(&manager, "c", 1, &[0u8; 1024]))
+            .unwrap();
+        assert_eq!(
+            io.pending_for_slot("a"),
+            1,
+            "the running job must still be writing when the budget is checked"
+        );
+        assert_eq!(
+            io.try_submit(SaveKind::Autosave, encoded(&manager, "c", 2, &big)),
+            Err(SubmitError::QueueFull),
+            "40 MiB running + 40 MiB replacing the 1 KiB autosave must not fit"
+        );
+        // The small autosave is still queued and untouched.
+        assert_eq!(io.pending_for_slot("c"), 1);
+        assert!(io.wait(running).unwrap().is_written());
+        let outcome = io.wait(small).expect("small autosave");
+        assert!(outcome.is_written());
+        assert_eq!(
+            outcome.bytes,
+            encoded(&manager, "c", 1, &[0u8; 1024]).bytes.len() as u64,
+            "the queued small autosave was written with its own bytes"
+        );
+        io.flush();
+        assert_eq!(io.stats().written, 2);
+        assert_eq!(io.stats().rejected_full, 3);
+        assert!(!manager.exists("b").unwrap());
+
+        // An oversized single write is accepted only when there is no other
+        // work at all: here the worker is idle, so a 70 MiB write goes through.
+        let io2 = SlotIo::with_limits(manager.clone(), 4, limit);
+        // Two 40 MiB sections: the container is larger than the 64 MiB budget
+        // (a single section may not exceed 64 MiB, see MAX_SECTION_BYTES).
+        let huge_part = vec![2u8; 40 * 1024 * 1024];
+        let huge_enc = {
+            let mut file = SaveFile::new(metadata("huge", 1));
+            file.set_section(Section::new("World/Sim", 1, huge_part.clone()))
+                .unwrap();
+            file.set_section(Section::new("Items", 1, huge_part))
+                .unwrap();
+            manager.encode_for_slot("huge", &file).unwrap()
+        };
+        assert!(
+            huge_enc.bytes.len() as u64 > limit,
+            "the test payload must exceed the budget: {} bytes",
+            huge_enc.bytes.len()
+        );
+        let single = io2
+            .try_submit(SaveKind::Mandatory, huge_enc.clone())
+            .expect("a single oversized write with no other work is accepted");
+        assert!(io2.wait(single).unwrap().is_written());
+        io2.flush();
+        // With another job running the oversized write is rejected.
+        io2.set_hooks(slow(500));
+        let other = io2
+            .submit(SaveKind::Mandatory, encoded(&manager, "other", 1, &[0u8; 64]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(io2.pending_for_slot("other"), 1, "the other job is running");
+        assert_eq!(
+            io2.try_submit(SaveKind::Mandatory, huge_enc),
+            Err(SubmitError::QueueFull),
+            "an oversized write is not allowed next to other work"
+        );
+        io2.wait(other).unwrap();
+        io2.flush();
+    }
+
+    #[test]
+    fn staged_snapshots_count_in_the_budget_and_are_released_on_drop() {
+        let temp = TempDir::new("staged");
+        let manager = temp.manager();
+        let limit = 64 * 1024 * 1024;
+        let io = Arc::new(SlotIo::with_limits(manager.clone(), 4, limit));
+        let payload = vec![3u8; 40 * 1024 * 1024];
+        let enc = encoded(&manager, "big", 1, &payload);
+        let bytes = enc.bytes.len() as u64;
+        // Another thread stages a prepared (not yet submitted) snapshot and
+        // holds the reservation while this thread submits.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let stager = Arc::clone(&io);
+        let staging = std::thread::spawn(move || {
+            let guard = stager.stage_snapshot(bytes);
+            ready_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        ready_rx.recv().unwrap();
+        assert_eq!(io.staged_bytes(), bytes);
+        // The staged snapshot counts: 40 MiB staged + 40 MiB new > 64 MiB.
+        assert_eq!(
+            io.try_submit(SaveKind::Mandatory, enc.clone()),
+            Err(SubmitError::QueueFull)
+        );
+        release_tx.send(()).unwrap();
+        staging.join().unwrap();
+        assert_eq!(io.staged_bytes(), 0);
+        let id = io
+            .try_submit(SaveKind::Mandatory, enc)
+            .expect("after the reservation is released the write fits");
+        assert!(io.wait(id).unwrap().is_written());
+        io.flush();
+        // The same thread's own staged bytes are not counted twice.
+        let enc = encoded(&manager, "big2", 1, &payload);
+        let own = io.stage_snapshot(bytes);
+        let id = io
+            .try_submit(SaveKind::Mandatory, enc)
+            .expect("own staged bytes are the same buffer, not extra memory");
+        drop(own);
+        assert!(io.wait(id).unwrap().is_written());
+        io.flush();
+    }
+
+    #[test]
+    fn waiting_submitters_are_bounded() {
+        let temp = TempDir::new("waiters");
+        let manager = temp.manager();
+        let io = Arc::new(SlotIo::with_options(manager.clone(), 1, DEFAULT_MAX_PENDING_BYTES, 1));
+        io.set_hooks(slow(200));
+        let running = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "a", 1, &[0u8; 8]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let queued = io
+            .try_submit(SaveKind::Mandatory, encoded(&manager, "b", 1, &[0u8; 8]))
+            .unwrap();
+        // One waiter is allowed to block; a second one is rejected at once.
+        let waiter_io = Arc::clone(&io);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = waiter_io.submit_with_timeout(
+                SaveKind::Mandatory,
+                waiter_io
+                    .manager()
+                    .encode_for_slot("c", &file_for("c", 1, &[0u8; 8]))
+                    .unwrap(),
+                Duration::from_secs(5),
+            );
+            (result, started.elapsed())
+        });
+        // Wait until the first waiter is actually blocked.
+        let mut waited = 0;
+        while io.stats().waiters == 0 && waited < 1000 {
+            std::thread::sleep(Duration::from_millis(5));
+            waited += 5;
+        }
+        assert_eq!(io.stats().waiters, 1, "one submitter is blocked");
+        let started = Instant::now();
+        let rejected = io.submit_with_timeout(
+            SaveKind::Mandatory,
+            encoded(&manager, "d", 1, &[0u8; 8]),
+            Duration::from_secs(5),
+        );
+        assert_eq!(rejected, Err(SubmitError::QueueFull), "second waiter rejected");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the rejection must not wait for the disk"
+        );
+        assert_eq!(io.stats().rejected_waiters, 1);
+        let (result, elapsed) = waiter.join().unwrap();
+        assert!(result.is_ok(), "the first waiter got the freed queue slot");
+        assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
+        for id in [running, queued] {
+            assert!(io.wait(id).unwrap().is_written());
+        }
+        let late = result.unwrap();
+        assert!(io.wait(late).unwrap().is_written());
+        io.flush();
+        assert_eq!(io.stats().waiters, 0);
+    }
+
+    #[test]
     fn failed_write_keeps_the_previous_slot_and_leaves_no_temp_files() {
         let temp = TempDir::new("fail");
         let manager = temp.manager();
@@ -960,6 +2297,7 @@ mod tests {
         let outcome = io.wait(failed).unwrap();
         assert!(!outcome.is_written());
         assert!(outcome.error().is_some(), "{outcome:?}");
+        assert_eq!(outcome.rev, 2, "the failed revision is still numbered");
         assert_eq!(
             std::fs::read(&path).unwrap(),
             before,
@@ -970,6 +2308,20 @@ mod tests {
         assert_eq!(stats.written, 1);
         assert_eq!(stats.failed, 1);
         assert_eq!(manager.load("quick").unwrap().metadata.tick, 1);
+        // The revision state tells a reader that the newest write failed while
+        // the previous bytes are still the committed ones.
+        let revision = io.slot_revision("quick");
+        assert_eq!(revision.accepted, 2);
+        assert_eq!(revision.settled, 2);
+        assert_eq!(revision.last, SlotOutcomeKind::Failed);
+        assert!(revision.newest_failed());
+        assert_eq!(revision.committed, 1);
+        let settled = io
+            .wait_slot_revision("quick", 2, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(settled.kind, SlotOutcomeKind::Failed);
+        assert!(settled.error.is_some());
+        assert!(settled.bytes.is_none());
         // The writer keeps working after a failure.
         io.set_hooks(IoHooks::default());
         let repaired = io
@@ -977,6 +2329,261 @@ mod tests {
             .unwrap();
         assert!(io.wait(repaired).unwrap().is_written());
         assert_eq!(manager.load("quick").unwrap().metadata.tick, 3);
+    }
+
+    #[test]
+    fn delete_is_ordered_with_writes_of_the_same_slot() {
+        // Plan 62 Q1: a confirmed delete must not be undone by a write that
+        // was already accepted for the slot.
+        let temp = TempDir::new("delete");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        io.set_hooks(slow(80));
+        // Delete first, write second: the write lands after the delete.
+        let id = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "slot1", 1, &[1u8; 32]))
+            .unwrap();
+        let deleted = io.delete_slot("slot1", Duration::from_secs(5));
+        assert!(deleted.is_ok(), "{deleted:?}");
+        assert!(io.wait(id).unwrap().is_written(), "the pending write landed first");
+        assert!(
+            !manager.exists("slot1").unwrap(),
+            "the delete runs after the pending write of the slot"
+        );
+        let revision = io.slot_revision("slot1");
+        assert_eq!(revision.accepted, 2, "write rev 1, delete rev 2");
+        assert_eq!(revision.last, SlotOutcomeKind::Deleted);
+        assert_eq!(revision.committed, 0, "no committed bytes after a delete");
+        // Delete of a missing slot is reported, not silently ignored.
+        assert!(matches!(
+            io.delete_slot("slot1", Duration::from_secs(1)),
+            Err(DeleteSlotError::Slot(SlotError::NotFound { .. }))
+        ));
+        // A write accepted after the delete publishes the slot again.
+        let id = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "slot1", 5, &[5u8; 32]))
+            .unwrap();
+        assert!(io.wait(id).unwrap().is_written());
+        assert!(manager.exists("slot1").unwrap());
+        assert_eq!(manager.load("slot1").unwrap().metadata.tick, 5);
+        // Invalid slot names never reach the queue.
+        assert!(matches!(
+            io.delete_slot("../evil", Duration::from_secs(1)),
+            Err(DeleteSlotError::Slot(SlotError::InvalidSlotName { .. }))
+        ));
+        let stats = io.flush();
+        assert_eq!(stats.deleted, 1);
+        assert_eq!(stats.delete_failed, 1, "the delete of a missing slot failed");
+        assert_eq!(stats.delete_submitted, 2, "an invalid slot name never reaches the queue");
+        assert_eq!(stats.written, 2);
+    }
+
+    #[test]
+    fn a_sink_may_wait_for_its_own_job_and_cannot_deadlock_the_writer() {
+        // Plan 62 Q2: the outcome is published before the sink runs and the
+        // job is no longer `running`, so waiting from the sink must not block
+        // the thread that has to finish the operation.
+        let temp = TempDir::new("sink-reentrant");
+        let manager = temp.manager();
+        let io = Arc::new(SlotIo::new(manager.clone()));
+        io.set_hooks(slow(20));
+        // (job id, on the IO thread, own outcome visible, flush returned at once)
+        let seen: Arc<Mutex<Vec<(JobId, bool, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_io = Arc::clone(&io);
+        let sink_seen = Arc::clone(&seen);
+        io.set_completion_sink(Some(Arc::new(move |outcome: &JobOutcome| {
+            let on_worker = sink_io.on_worker_thread();
+            // Waiting for the job the sink was notified about returns at once.
+            let own = sink_io
+                .wait(outcome.id)
+                .is_some_and(|waited| waited.id == outcome.id);
+            // Waiting for the queue tail is refused instead of deadlocking.
+            let started = Instant::now();
+            let _ = sink_io.flush();
+            let fast = started.elapsed() < Duration::from_millis(50);
+            sink_seen
+                .lock()
+                .unwrap()
+                .push((outcome.id, on_worker, own, fast));
+        })));
+        let first = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 1, &[1u8; 32]))
+            .unwrap();
+        let second = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 2, &[2u8; 32]))
+            .unwrap();
+        let started = Instant::now();
+        assert!(io.wait(first).unwrap().is_written());
+        assert!(io.wait(second).unwrap().is_written());
+        io.flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the sink must not deadlock the writer"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (id, on_worker, own, fast) in seen {
+            assert!(on_worker, "the sink runs on the IO thread (job {id})");
+            assert!(own, "the outcome of its own job is already published");
+            assert!(fast, "flush from the IO thread must not wait");
+        }
+        assert!(
+            io.stats().reentrant_calls >= 2,
+            "flush from the IO thread is counted"
+        );
+
+        // A sink that tries to submit from the IO thread is refused instead of
+        // blocking the writer, and the writer keeps working.
+        let refused: Arc<Mutex<Vec<Option<SubmitError>>>> = Arc::new(Mutex::new(Vec::new()));
+        let attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink_io = Arc::clone(&io);
+        let sink_refused = Arc::clone(&refused);
+        let sink_attempted = Arc::clone(&attempted);
+        io.set_completion_sink(Some(Arc::new(move |_outcome: &JobOutcome| {
+            // Only attempt the nested submit while the queue is really full
+            // (the job the sink was notified about is already finished, so a
+            // full queue means `capacity` queued writes).
+            if sink_io.pending() < 4 || sink_attempted.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let enc = sink_io
+                .manager()
+                .encode_for_slot("nested", &file_for("nested", 1, &[9u8; 16]))
+                .unwrap();
+            let result = sink_io.submit(SaveKind::Mandatory, enc).err();
+            sink_refused.lock().unwrap().push(result);
+        })));
+        io.set_hooks(slow(80));
+        // Fill the queue: one running job plus four queued ones, so the nested
+        // submit of the first sink call finds the queue full.
+        let mut filler: Vec<JobId> = Vec::new();
+        for n in 0..5 {
+            filler.push(
+                io.submit(
+                    SaveKind::Mandatory,
+                    encoded(&manager, &format!("filler{n}"), 1, &[1u8; 16]),
+                )
+                .unwrap(),
+            );
+        }
+        for id in &filler {
+            assert!(io.wait(*id).expect("filler outcome").is_written());
+        }
+        let stats = io.flush();
+        let refused = refused.lock().unwrap().clone();
+        assert_eq!(
+            refused,
+            vec![Some(SubmitError::QueueFull)],
+            "a submit from the IO thread into a full queue is rejected, not blocked"
+        );
+        assert_eq!(stats.sink_panics, 0);
+        assert_eq!(stats.written, 7, "2 + 5 writes, no nested job was queued");
+        assert!(!manager.exists("nested").unwrap());
+    }
+
+    #[test]
+    fn a_panicking_sink_is_caught_and_waiters_still_finish() {
+        let temp = TempDir::new("sink-panic");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        io.set_hooks(slow(10));
+        let calls = Arc::new(Mutex::new(0usize));
+        let sink_calls = Arc::clone(&calls);
+        io.set_completion_sink(Some(Arc::new(move |_outcome: &JobOutcome| {
+            // The guard is released before panicking so the test's own mutex
+            // is not poisoned by the deliberate panic.
+            let first_call = {
+                let mut calls = sink_calls.lock().unwrap();
+                *calls += 1;
+                *calls == 1
+            };
+            if first_call {
+                panic!("completion sink panic (test)");
+            }
+        })));
+        let first = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 1, &[1u8; 32]))
+            .unwrap();
+        let second = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 2, &[2u8; 32]))
+            .unwrap();
+        assert!(io.wait(first).expect("first outcome").is_written());
+        assert!(
+            io.wait(second).expect("second outcome").is_written(),
+            "the writer survived the panicking sink"
+        );
+        let stats = io.flush();
+        assert_eq!(stats.sink_panics, 1);
+        assert_eq!(stats.written, 2);
+        assert_eq!(*calls.lock().unwrap(), 2, "the sink kept being called");
+        assert_eq!(manager.load("quick").unwrap().metadata.tick, 2);
+    }
+
+    #[test]
+    fn a_failed_slot_write_is_visible_to_a_reader_of_that_revision() {
+        // F5 (revision 2) fails before the rename; the reader of revision 2
+        // must see the failure, not the valid revision 1 on disk.
+        let temp = TempDir::new("revision-fail");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        let first = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 1, &[1u8; 32]))
+            .unwrap();
+        assert!(io.wait(first).unwrap().is_written());
+        io.set_hooks(IoHooks {
+            write_delay: Duration::from_millis(60),
+            fail_before_rename: true,
+        });
+        let second = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 2, &[2u8; 32]))
+            .unwrap();
+        // The reader asks for the accepted revision (2) and waits for it.
+        let target = io.slot_revision("quick");
+        assert_eq!(target.accepted, 2);
+        assert!(target.has_pending());
+        let settled = io
+            .wait_slot_revision("quick", target.accepted, Duration::from_secs(5))
+            .expect("settle");
+        assert_eq!(settled.kind, SlotOutcomeKind::Failed);
+        assert!(settled.error.is_some(), "{settled:?}");
+        // The previous revision's bytes are still on disk and still match the
+        // recorded identity of revision 1.
+        let bytes = manager.load_bytes("quick").unwrap();
+        let id = io.slot_bytes_id("quick", 1).expect("revision 1 bytes id");
+        assert_eq!(id.bytes, bytes.len() as u64);
+        assert_eq!(id.digest, container_digest(&bytes));
+        assert!(io.slot_bytes_id("quick", 2).is_none(), "revision 2 wrote nothing");
+        assert!(io.wait(second).unwrap().error().is_some());
+        io.flush();
+    }
+
+    #[test]
+    fn per_slot_history_survives_other_slots_traffic() {
+        // 64+ outcomes of other slots must not evict the per-slot revision a
+        // reader is waiting for.
+        let temp = TempDir::new("history");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        let id = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "quick", 1, &[1u8; 16]))
+            .unwrap();
+        assert!(io.wait(id).unwrap().is_written());
+        for n in 0..(MAX_RETAINED_OUTCOMES as u64 + 8) {
+            let other = format!("other{n}");
+            let id = io
+                .submit(SaveKind::Mandatory, encoded(&manager, &other, n, &[1u8; 16]))
+                .unwrap();
+            assert!(io.wait(id).unwrap().is_written());
+        }
+        assert!(io.wait(id).is_none(), "the global outcome ring is bounded");
+        let settled = io
+            .wait_slot_revision("quick", 1, Duration::from_secs(1))
+            .expect("per-slot history is independent of the outcome ring");
+        assert_eq!(settled.kind, SlotOutcomeKind::Written);
+        assert!(settled.bytes.is_some());
+        let revision = io.slot_revision("quick");
+        assert_eq!((revision.accepted, revision.committed), (1, 1));
+        io.flush();
     }
 
     #[test]
