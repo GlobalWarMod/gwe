@@ -23,6 +23,32 @@ pub enum AnimError {
         /// Motion name as stored in the file.
         name: String,
     },
+    /// A motion chunk was only partially decoded: truncated stream,
+    /// unsupported packing or a channel whose key count disagrees with the
+    /// motion header. Such a clip is not usable and must not take the place of
+    /// a valid candidate.
+    #[error("motion '{name}' is incomplete: {detail}")]
+    IncompleteMotion {
+        /// Motion name as stored in the file.
+        name: String,
+        /// What is missing or inconsistent.
+        detail: String,
+    },
+    /// The motion decoded but drives no bone of the skeleton (its slot map is
+    /// missing or does not match the motion set).
+    #[error("motion '{name}' drives no bone of the skeleton (slot map mismatch)")]
+    UnmappedMotion {
+        /// Motion name as stored in the file.
+        name: String,
+    },
+    /// A skeleton's parent links contain a cycle (A -> ... -> A).
+    #[error("bone hierarchy has a cycle at bone '{bone}' (parent '{parent}')")]
+    BoneCycle {
+        /// Bone whose parent link closes the cycle.
+        bone: String,
+        /// Parent that is already an ancestor of `bone`.
+        parent: String,
+    },
     /// The motion set holds no motion that could be converted to a clip.
     #[error("the motion set contains no usable motion")]
     NoClips,

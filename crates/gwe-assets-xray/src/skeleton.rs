@@ -21,6 +21,11 @@ pub const FL_TKEY_PRESENT: u8 = 1 << 0;
 pub const FL_RKEY_ABSENT: u8 = 1 << 1;
 /// `flTKey16IsBit`: translation keys are 16-bit (`CKeyQT16`).
 pub const FL_TKEY_16_IS_BIT: u8 = 1 << 2;
+/// Largest motion slot index accepted from `S_SMPARAMS` (plus one for the
+/// count). Slot maps are dense `slot_count`-entry arrays, so a corrupt slot
+/// number (`0xffff_ffff`) must be rejected before it sizes any allocation.
+/// Real rigs stay far below this; tools keep headroom without trusting files.
+pub const MAX_MOTION_SLOTS: usize = 4096;
 
 /// A bone reference inside a partition of `S_SMPARAMS`.
 #[derive(Debug, Clone, Default)]
@@ -76,6 +81,10 @@ pub struct SmParams {
 }
 
 /// Parse the `S_SMPARAMS` chunk payload.
+///
+/// Limits are checked before each allocation: slot indices must stay below
+/// [`MAX_MOTION_SLOTS`], a slot repeated with a different bone name is an
+/// error, and every counted list must fit in the remaining payload bytes.
 pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     let mut cur = Cursor::new(data);
     let version = cur.u16()?;
@@ -89,15 +98,44 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     if part_count as usize > 64 {
         return Err(XrayError::invalid("smparams", format!("part_count {part_count} is too large")));
     }
+    // Each part needs at least an empty name (NUL) and a u16 bone count.
+    let min_parts = part_count as usize * 3;
+    if cur.remaining() < min_parts {
+        return Err(XrayError::truncated("smparams parts", min_parts, cur.remaining()));
+    }
     let mut parts = Vec::with_capacity(part_count as usize);
+    let mut slot_owners: Vec<(u32, String)> = Vec::new();
     let mut max_slot: Option<u32> = None;
     for _ in 0..part_count {
         let name = cur.string_z()?.to_ascii_lowercase();
         let bone_count = cur.u16()?;
+        // Each bone entry needs at least an empty name (NUL) and a u32 slot.
+        let min_bones = bone_count as usize * 5;
+        if cur.remaining() < min_bones {
+            return Err(XrayError::truncated("smparams bones", min_bones, cur.remaining()));
+        }
         let mut bones = Vec::with_capacity(bone_count as usize);
         for _ in 0..bone_count {
             let bname = cur.string_z()?.to_ascii_lowercase();
             let slot = cur.u32()?;
+            if slot as usize >= MAX_MOTION_SLOTS {
+                return Err(XrayError::invalid(
+                    "smparams",
+                    format!(
+                        "motion slot {slot} of bone '{bname}' exceeds the limit {MAX_MOTION_SLOTS}"
+                    ),
+                ));
+            }
+            match slot_owners.iter().find(|(s, _)| *s == slot) {
+                Some((_, owner)) if *owner != bname => {
+                    return Err(XrayError::invalid(
+                        "smparams",
+                        format!("motion slot {slot} is assigned to both '{owner}' and '{bname}'"),
+                    ));
+                }
+                Some(_) => {}
+                None => slot_owners.push((slot, bname.clone())),
+            }
             max_slot = Some(max_slot.map_or(slot, |m| m.max(slot)));
             bones.push(SmBone { name: bname, slot });
         }
@@ -105,6 +143,13 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
     }
 
     let motion_count = cur.u16()?;
+    // A motion definition stores name (NUL min 1) + flags/bone/motion (8) +
+    // four floats (16), plus the u32 mark count from version 4 on.
+    let per_def = if version >= 4 { 29usize } else { 25 };
+    let min_defs = motion_count as usize * per_def;
+    if cur.remaining() < min_defs {
+        return Err(XrayError::truncated("smparams motion defs", min_defs, cur.remaining()));
+    }
     let mut motion_defs = Vec::with_capacity(motion_count as usize);
     for _ in 0..motion_count {
         let name = cur.string_z()?.to_ascii_lowercase();
@@ -128,6 +173,10 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
                 let icnt = cur.u32()?;
                 if icnt > 1_000_000 {
                     return Err(XrayError::invalid("smparams", format!("mark interval count {icnt} is too large")));
+                }
+                let need = icnt as usize * 8;
+                if cur.remaining() < need {
+                    return Err(XrayError::truncated("smparams mark intervals", need, cur.remaining()));
                 }
                 let mut intervals = Vec::with_capacity(icnt as usize);
                 for _ in 0..icnt {
@@ -155,7 +204,7 @@ pub fn parse_smparams(data: &[u8]) -> XrayResult<SmParams> {
         version,
         parts,
         motion_defs,
-        slot_count: max_slot.map(|m| m as usize + 1).unwrap_or(0),
+        slot_count: max_slot.map_or(0, |m| m as usize + 1),
     })
 }
 /// One per-bone key channel of a motion.
@@ -240,6 +289,9 @@ pub struct MotionChunk {
     pub key_len: u32,
     /// Duration in seconds (`key_len / 30.0`).
     pub duration_sec: f32,
+    /// Number of per-slot channels the motion declares (the slot count the
+    /// key walk used; `0` when the keys were not walked).
+    pub channel_slots: usize,
     /// Per-slot channels; empty when keys could not be walked (unknown bone count).
     pub channels: Vec<MotionChannel>,
     /// Error walking the key stream, if any (metadata is still valid).
@@ -271,6 +323,14 @@ impl MotionSet {
 /// the model, from `S_SMPARAMS`). When `None` only the motion names and key
 /// lengths are read and key walking is skipped.
 pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet> {
+    if let Some(slots) = slots {
+        if slots > MAX_MOTION_SLOTS {
+            return Err(XrayError::invalid(
+                "smotions",
+                format!("slot count {slots} exceeds the limit {MAX_MOTION_SLOTS}"),
+            ));
+        }
+    }
     let (chunks, _tail_err) = read_chunks_lenient(data);
     if chunks.is_empty() {
         return Err(XrayError::invalid("smotions", "no chunks in OGF_S_MOTIONS"));
@@ -318,7 +378,7 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
             Ok(len) => {
                 mc.key_len = len;
                 mc.duration_sec = len as f32 / 30.0;
-                set.total_keys += len as u64;
+                set.total_keys = set.total_keys.saturating_add(len as u64);
             }
             Err(e) => {
                 mc.walk_error = Some(format!("key length: {e}"));
@@ -327,12 +387,13 @@ pub fn parse_motions(data: &[u8], slots: Option<usize>) -> XrayResult<MotionSet>
             }
         }
         if let Some(slots) = slots {
+            mc.channel_slots = slots;
             let mut channels = Vec::with_capacity(slots);
             for slot in 0..slots {
                 match read_channel(&mut cur, slot, mc.key_len) {
                     Ok(ch) => channels.push(ch),
                     Err(e) => {
-                        mc.walk_error = Some(format!("slot {slot}: {e}"));
+                        mc.walk_error = Some(format!("slot {slot} of {slots}: {e}"));
                         break;
                     }
                 }
@@ -356,6 +417,16 @@ fn read_key_qr(b: &[u8]) -> [i16; 4] {
     ]
 }
 
+/// Checked `count * width` byte length of a key array.
+fn key_bytes(count: usize, width: usize, what: &str) -> XrayResult<usize> {
+    count.checked_mul(width).ok_or_else(|| {
+        XrayError::invalid(
+            "smotions",
+            format!("{what} length overflows: {count} keys x {width} bytes"),
+        )
+    })
+}
+
 fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<MotionChannel> {
     let flags = cur.u8()?;
     let mut ch = MotionChannel {
@@ -363,6 +434,7 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         flags,
         ..Default::default()
     };
+    let frames = key_len as usize;
     if flags & FL_RKEY_ABSENT != 0 {
         // One constant rotation key, stored without a crc.
         let b = cur.read_bytes(8)?;
@@ -373,7 +445,7 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         ch.rotation_keys = 1;
     } else {
         let _crc = cur.u32()?;
-        let n = key_len as usize * 8;
+        let n = key_bytes(frames, 8, "rotation keys")?;
         let b = cur.read_bytes(n)?;
         ch.rotation_keys = key_len;
         ch.first_rotation = (b.len() >= 8).then(|| read_key_qr(&b[..8]));
@@ -384,7 +456,8 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         let is16 = flags & FL_TKEY_16_IS_BIT != 0;
         if is16 {
             // `CKeyQT16`: 3 x s16 per key.
-            let b = cur.read_bytes(key_len as usize * 6)?;
+            let n = key_bytes(frames, 6, "translation keys (16-bit)")?;
+            let b = cur.read_bytes(n)?;
             ch.translation_raw = b
                 .chunks_exact(6)
                 .map(|c| {
@@ -397,7 +470,8 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
                 .collect();
         } else {
             // `CKeyQT8`: 3 x s8 per key, sign extended.
-            let b = cur.read_bytes(key_len as usize * 3)?;
+            let n = key_bytes(frames, 3, "translation keys (8-bit)")?;
+            let b = cur.read_bytes(n)?;
             ch.translation_raw = b
                 .chunks_exact(3)
                 .map(|c| [i16::from(c[0] as i8), i16::from(c[1] as i8), i16::from(c[2] as i8)])
@@ -411,4 +485,117 @@ fn read_channel(cur: &mut Cursor<'_>, slot: usize, key_len: u32) -> XrayResult<M
         ch.init_t = cur.vec3()?;
     }
     Ok(ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn z(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    /// `S_SMPARAMS` version 4 part with `bones`, no motion defs.
+    fn smparams_manual(bones: &[(&str, u32)]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&4u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&z("default"));
+        p.extend_from_slice(&(bones.len() as u16).to_le_bytes());
+        for (name, slot) in bones {
+            p.extend_from_slice(&z(name));
+            p.extend_from_slice(&slot.to_le_bytes());
+        }
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn huge_slot_is_rejected_before_allocation() {
+        // A single bone on an 18-byte payload: a dense `slot_count = 2^32`
+        // allocation would abort long before this error.
+        let data = smparams_manual(&[("root", u32::MAX)]);
+        assert!(data.len() < 64, "payload stays tiny: {}", data.len());
+        let err = parse_smparams(&data).expect_err("slot must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds the limit"), "{msg}");
+    }
+
+    #[test]
+    fn sparse_slots_within_limit_parse_and_size_the_map() {
+        let data = smparams_manual(&[("root", 0), ("leaf", 100)]);
+        let sp = parse_smparams(&data).expect("valid sparse smparams");
+        assert_eq!(sp.slot_count, 101);
+        assert_eq!(sp.parts[0].bones.len(), 2);
+        // Slot 4095 is the last accepted index (count 4096).
+        let edge = smparams_manual(&[("root", (MAX_MOTION_SLOTS - 1) as u32)]);
+        let sp = parse_smparams(&edge).expect("limit-1 slot");
+        assert_eq!(sp.slot_count, MAX_MOTION_SLOTS);
+    }
+
+    #[test]
+    fn duplicate_slot_with_different_names_is_rejected() {
+        let data = smparams_manual(&[("root", 1), ("other", 1)]);
+        let err = parse_smparams(&data).expect_err("duplicate slot");
+        assert!(err.to_string().contains("assigned to both"), "{err}");
+        // The same name repeated for a slot is harmless.
+        let ok = parse_smparams(&smparams_manual(&[("root", 1), ("root", 1)])).unwrap();
+        assert_eq!(ok.slot_count, 2);
+    }
+
+    #[test]
+    fn counted_lists_must_fit_the_payload() {
+        // Declares 1000 bones but carries none.
+        let mut p = Vec::new();
+        p.extend_from_slice(&4u16.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&z("default"));
+        p.extend_from_slice(&1000u16.to_le_bytes());
+        let err = parse_smparams(&p).expect_err("short bone list");
+        assert!(matches!(err, XrayError::Truncated { .. }), "{err:?}");
+
+        // Declares 500 motion defs with no payload behind them.
+        let mut p = smparams_manual(&[("root", 0)]);
+        p.truncate(p.len() - 2); // drop the u16 motion count
+        p.extend_from_slice(&500u16.to_le_bytes());
+        let err = parse_smparams(&p).expect_err("short motion def list");
+        assert!(matches!(err, XrayError::Truncated { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn parse_motions_rejects_excessive_slot_counts() {
+        let err = parse_motions(&[], Some(MAX_MOTION_SLOTS + 1)).expect_err("slot limit");
+        assert!(err.to_string().contains("exceeds the limit"), "{err}");
+    }
+
+    #[test]
+    fn truncated_motion_keeps_metadata_and_walk_error() {
+        // One motion, key_len 2, slot count 3, but only one channel stored.
+        let mut motion = Vec::new();
+        motion.extend_from_slice(&z("walk"));
+        motion.extend_from_slice(&2u32.to_le_bytes());
+        // Channel 0: constant rotation (flags 0x2 + 8-byte key) + init_t.
+        motion.push(0x2);
+        motion.extend_from_slice(&[0u8; 8]);
+        motion.extend_from_slice(&[0u8; 12]);
+        let mut stream = Vec::new();
+        // Chunk 0: id 0, size 4, payload = one motion.
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(&4u32.to_le_bytes());
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        // Chunk 1: id 1, size, payload = the truncated motion.
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        stream.extend_from_slice(&(motion.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&motion);
+        let set = parse_motions(&stream, Some(3)).expect("set parses leniently");
+        let m = &set.motions[0];
+        assert_eq!(m.name, "walk");
+        assert_eq!(m.key_len, 2);
+        assert_eq!(m.channel_slots, 3);
+        assert_eq!(m.channels.len(), 1, "partial channels stay for diagnostics");
+        let err = m.walk_error.as_ref().expect("walk error recorded");
+        assert!(err.contains("slot 1 of 3"), "{err}");
+    }
 }

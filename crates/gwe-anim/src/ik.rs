@@ -40,6 +40,15 @@ pub fn solve_two_bone_ik(
 }
 
 /// [`solve_two_bone_ik`] with a caller provided global-matrix scratch buffer.
+///
+/// Degenerate input is rejected (returns `false`, pose unchanged): non-finite
+/// target/pole/weight or pose transforms, a chain with a near-zero or
+/// non-finite segment, a target sitting on the chain origin, or intermediate
+/// math that turns non-finite. The reach clamp uses a tolerance relative to
+/// the shorter segment, so a short bone next to a long one cannot invert the
+/// clamp bounds. Both bones are written only after every check passed; a
+/// straight leg reuses the current knee offset as its bend direction before
+/// falling back to a deterministic perpendicular.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_two_bone_ik_with(
     skeleton: &Skeleton,
@@ -62,11 +71,30 @@ pub fn solve_two_bone_ik_with(
     if upper == lower || lower == end || upper == end {
         return false;
     }
+    // Inputs must be finite before any math (a NaN weight or target would
+    // otherwise leak into the pose).
+    if !weight.is_finite() || !target.is_finite() || !pole.is_finite() {
+        return false;
+    }
+    for i in [upper, lower, end] {
+        let tr = &pose.bones[i];
+        if !tr.rotation.is_finite() || !tr.translation.is_finite() {
+            return false;
+        }
+    }
+    let w = weight.clamp(0.0, 1.0);
+    // Zero weight keeps the pose untouched and skips the hierarchy walk.
+    if w == 0.0 {
+        return true;
+    }
     compute_global_matrices(skeleton, pose, globals);
     let parent_global = skeleton
         .parent(upper)
         .map_or(Mat4::IDENTITY, |p| globals[p]);
     let parent_inv = parent_global.inverse();
+    if !parent_inv.is_finite() {
+        return false;
+    }
 
     let upper_tr = pose.bones[upper];
     let lower_tr = pose.bones[lower];
@@ -75,7 +103,11 @@ pub fn solve_two_bone_ik_with(
     // Chain segment lengths and their local directions.
     let l1 = lower_tr.translation.length();
     let l2 = end_tr.translation.length();
-    if l1 < 1e-5 || l2 < 1e-5 {
+    if !l1.is_finite() || !l2.is_finite() {
+        return false;
+    }
+    let min_len = l1.min(l2);
+    if min_len < 1e-5 {
         return false;
     }
     let a_local = lower_tr.translation / l1;
@@ -86,57 +118,102 @@ pub fn solve_two_bone_ik_with(
     let origin = upper_tr.translation;
     let target_p = parent_inv.transform_point3(target);
     let pole_p = parent_inv.transform_point3(pole);
+    if !target_p.is_finite() || !pole_p.is_finite() {
+        return false;
+    }
     let to_target = target_p - origin;
     let raw_dist = to_target.length();
-    if raw_dist < 1e-5 {
+    if !raw_dist.is_finite() || raw_dist < 1e-5 {
         return false;
     }
     let dir = to_target / raw_dist;
-    // Keep the triangle solvable.
-    let dist = raw_dist.clamp((l1 - l2).abs() + 1e-4, l1 + l2 - 1e-4);
+    // Keep the triangle solvable; the tolerance follows the shorter segment so
+    // a very short bone next to a long one never inverts the clamp bounds.
+    let tol = (min_len * 1e-4).max(1e-8);
+    let lower_bound = (l1 - l2).abs() + tol;
+    let upper_bound = (l1 + l2) - tol;
+    if !lower_bound.is_finite() || !upper_bound.is_finite() || lower_bound > upper_bound {
+        return false;
+    }
+    let dist = raw_dist.clamp(lower_bound, upper_bound);
 
     // Bend plane: component of the pole direction perpendicular to `dir`.
+    // When the pole is collinear with the target, keep the current knee offset
+    // as the bend direction (the last reliable one of the pose) before using a
+    // deterministic perpendicular.
     let to_pole = pole_p - origin;
     let mut bend = to_pole - dir * to_pole.dot(dir);
+    if bend.length_squared() < 1e-8 {
+        let knee_now = parent_inv.transform_point3(globals[lower].transform_point3(Vec3::ZERO));
+        let knee_rel = knee_now - origin;
+        bend = knee_rel - dir * knee_rel.dot(dir);
+    }
     if bend.length_squared() < 1e-8 {
         bend = dir.cross(Vec3::Y);
         if bend.length_squared() < 1e-8 {
             bend = dir.cross(Vec3::X);
         }
     }
-    let bend = bend.normalize();
+    let bend_len = bend.length();
+    if !bend_len.is_finite() || bend_len < 1e-6 {
+        return false;
+    }
+    let bend = bend / bend_len;
 
     // Law of cosines: angle between `dir` and the upper segment.
     let cos_a = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
     let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
-    let knee_dir = (dir * cos_a + bend * sin_a).normalize();
+    let knee_dir_raw = dir * cos_a + bend * sin_a;
+    let knee_len = knee_dir_raw.length();
+    if !cos_a.is_finite() || !knee_len.is_finite() || knee_len < 1e-6 {
+        return false;
+    }
+    let knee_dir = knee_dir_raw / knee_len;
 
     // `upper` local rotation maps `a_local` onto `knee_dir`.
     let r_upper = Quat::from_rotation_arc(a_local, knee_dir);
     let knee = origin + knee_dir * l1;
     let end_target = origin + dir * dist;
-    let end_dir = end_target - knee;
-    let end_dir = if end_dir.length_squared() > 1e-10 {
-        end_dir.normalize()
-    } else {
-        knee_dir
+    let end_dir_raw = end_target - knee;
+    let end_dir = {
+        let len = end_dir_raw.length();
+        if !len.is_finite() {
+            return false;
+        }
+        if len > 1e-5 {
+            end_dir_raw / len
+        } else {
+            knee_dir
+        }
     };
     // `lower` local rotation maps `b_local` onto the end direction in the
     // upper's frame.
     let end_dir_upper = r_upper.inverse() * end_dir;
-    let r_lower = Quat::from_rotation_arc(b_local, end_dir_upper.normalize());
+    let end_len = end_dir_upper.length();
+    if !r_upper.is_finite() || !end_len.is_finite() || end_len < 1e-6 {
+        return false;
+    }
+    let r_lower = Quat::from_rotation_arc(b_local, end_dir_upper / end_len);
+    if !r_lower.is_finite() {
+        return false;
+    }
 
-    let w = weight.clamp(0.0, 1.0);
-    pose.bones[upper].rotation = if w >= 1.0 {
+    // Both bones are written only after every check succeeded.
+    let new_upper = if w >= 1.0 {
         r_upper
     } else {
         upper_tr.rotation.slerp(r_upper, w)
     };
-    pose.bones[lower].rotation = if w >= 1.0 {
+    let new_lower = if w >= 1.0 {
         r_lower
     } else {
         lower_tr.rotation.slerp(r_lower, w)
     };
+    if !new_upper.is_finite() || !new_lower.is_finite() {
+        return false;
+    }
+    pose.bones[upper].rotation = new_upper;
+    pose.bones[lower].rotation = new_lower;
     true
 }
 
@@ -227,5 +304,123 @@ mod tests {
             1.0
         ));
         assert_eq!(pose, before);
+    }
+
+    #[test]
+    fn degenerate_segment_lengths_do_not_panic_and_keep_pose() {
+        // l1 = 5e-5, l2 = 1: the old absolute 1e-4 clamp margin produced
+        // lower > upper and panicked inside `f32::clamp`.
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("upper", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("lower", "upper", [0.0; 3], [0.0, 5e-5, 0.0]),
+            ("end", "lower", [0.0; 3], [0.0, 1.0, 0.0]),
+        ]);
+        let skel = Skeleton::from_ogf(&ogf).expect("skeleton");
+        let mut pose = LocalPose::bind(&skel);
+        let target = Vec3::new(0.6, 0.6, 0.0);
+        let pole = Vec3::new(1.0, 1.0, 0.0);
+        let before = pose.clone();
+        // Must not panic; either solves finitely or rejects with the pose kept.
+        let ok = solve_two_bone_ik(&skel, &mut pose, 1, 2, 3, target, pole, 1.0);
+        if ok {
+            assert!(pose
+                .bones
+                .iter()
+                .all(|b| b.rotation.is_finite() && b.translation.is_finite()));
+        } else {
+            assert_eq!(pose, before);
+        }
+        // A zero-length segment is rejected with the pose unchanged.
+        let zero_ogf = crate::tests_support::ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("upper", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("lower", "upper", [0.0; 3], [0.0, 0.0, 0.0]),
+            ("end", "lower", [0.0; 3], [0.0, 1.0, 0.0]),
+        ]);
+        let zero = Skeleton::from_ogf(&zero_ogf).expect("skeleton");
+        let mut zero_pose = LocalPose::bind(&zero);
+        let zero_before = zero_pose.clone();
+        assert!(!solve_two_bone_ik(
+            &zero, &mut zero_pose, 1, 2, 3, target, pole, 1.0
+        ));
+        assert_eq!(zero_pose, zero_before);
+    }
+
+    #[test]
+    fn non_finite_inputs_are_rejected_without_changing_the_pose() {
+        let skel = chain_skeleton();
+        let mut pose = LocalPose::bind(&skel);
+        let before = pose.clone();
+        let target = Vec3::new(0.6, 0.6, 0.0);
+        let pole = Vec3::new(1.0, 1.0, 0.0);
+        let bad = f32::NAN;
+        let inf = f32::INFINITY;
+        for (t, p, w) in [
+            (Vec3::new(bad, 0.0, 0.0), pole, 1.0),
+            (Vec3::new(inf, 0.0, 0.0), pole, 1.0),
+            (target, Vec3::new(0.0, bad, 0.0), 1.0),
+            (target, pole, bad),
+            (target, pole, inf),
+        ] {
+            assert!(
+                !solve_two_bone_ik(&skel, &mut pose, 1, 2, 3, t, p, w),
+                "input ({t:?}, {p:?}, {w}) must be rejected"
+            );
+            assert_eq!(pose, before, "rejected solve must keep the pose");
+        }
+        // Non-finite pose transform is rejected before any math.
+        let mut bad_pose = LocalPose::bind(&skel);
+        bad_pose.bones[2].translation = Vec3::new(f32::NAN, 0.0, 0.0);
+        let bad_before = bad_pose.clone();
+        assert!(!solve_two_bone_ik(
+            &skel,
+            &mut bad_pose,
+            1,
+            2,
+            3,
+            target,
+            pole,
+            1.0
+        ));
+        assert_eq!(bad_pose.len(), bad_before.len());
+        for (a, b) in bad_pose.bones.iter().zip(bad_before.bones.iter()) {
+            assert_eq!(a.rotation.to_array().map(f32::to_bits), b.rotation.to_array().map(f32::to_bits));
+            assert_eq!(a.translation.to_array().map(f32::to_bits), b.translation.to_array().map(f32::to_bits));
+        }
+    }
+
+    #[test]
+    fn straight_leg_and_collinear_pole_stay_finite() {
+        let skel = chain_skeleton();
+        let mut pose = LocalPose::bind(&skel);
+        // `upper` is at (0, 1, 0), chain points +Y; straighten towards +Y with
+        // a pole on the same line (degenerate bend plane).
+        let target = Vec3::new(0.0, 5.0, 0.0);
+        let pole = Vec3::new(0.0, 2.0, 0.0);
+        let ok = solve_two_bone_ik(&skel, &mut pose, 1, 2, 3, target, pole, 1.0);
+        assert!(ok, "straight target must solve");
+        assert!(pose
+            .bones
+            .iter()
+            .all(|b| b.rotation.is_finite() && b.translation.is_finite()));
+        let mut globals = vec![Mat4::IDENTITY; skel.bone_count()];
+        compute_global_matrices(&skel, &pose, &mut globals);
+        assert!(globals.iter().all(|m| m.is_finite()));
+        // Target exactly on the chain origin is degenerate: rejected, unchanged.
+        let mut origin_pose = LocalPose::bind(&skel);
+        let before = origin_pose.clone();
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        assert!(!solve_two_bone_ik(
+            &skel,
+            &mut origin_pose,
+            1,
+            2,
+            3,
+            origin,
+            pole,
+            1.0
+        ));
+        assert_eq!(origin_pose, before);
     }
 }

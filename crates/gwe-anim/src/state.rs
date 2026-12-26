@@ -59,6 +59,126 @@ pub const RUN_STRIDE_SPEED: f32 = 3.0;
 pub const MIN_STRIDE_RATE: f32 = 0.25;
 /// Fastest stride playback rate accepted (`set_rate` / [`stride_rate`]).
 pub const MAX_STRIDE_RATE: f32 = 3.0;
+/// Calibration speed (m/s of horizontal body travel per second of clip time)
+/// of the free-walk `_1` variant `norm_walk_fwd_1`, measured on the hero
+/// assets (`stalker_hero_1.ogf` + `stalker_animation.omf`, plan 57/L1):
+/// the minimax of the two sole peaks over the stance lies at about 1.013 m/s
+/// (sole peak 1.82 cm per leg; the 1.0 trial value gives 1.47 / 2.33 cm).
+pub const WALK_ALT_STRIDE_SPEED: f32 = 1.01;
+/// Calibration speed of the free-run `_1` variant `norm_run_fwd_1`, measured
+/// on the same assets: the minimax lies at about 3.041 m/s (sole peak 1.10 cm
+/// per leg; the 3.06 trial value gives 1.32 / 0.89 cm).
+pub const RUN_ALT_STRIDE_SPEED: f32 = 3.04;
+
+/// Legacy candidate motions of [`AnimState::Walk`].
+const WALK_CANDIDATES_LEGACY: &[&str] = &["norm_walk_fwd_0", "cr_walk_fwd_0", "norm_walk_fwd_1"];
+/// Legacy candidate motions of [`AnimState::Run`].
+const RUN_CANDIDATES_LEGACY: &[&str] =
+    &["norm_run_fwd_0", "cr_run_fwd_0", "norm_run_fwd_1", "cl_run_fwd_0"];
+/// Free-movement candidate motions of [`AnimState::Walk`] (`_1` first).
+const WALK_CANDIDATES_ALT: &[&str] = &["norm_walk_fwd_1", "norm_walk_fwd_0", "cr_walk_fwd_0"];
+/// Free-movement candidate motions of [`AnimState::Run`] (`_1` first).
+const RUN_CANDIDATES_ALT: &[&str] =
+    &["norm_run_fwd_1", "norm_run_fwd_0", "cr_run_fwd_0", "cl_run_fwd_0"];
+
+/// Explicit free-locomotion profile (plan 57/L1).
+///
+/// When enabled it selects the `_1` free-movement clip variants for `Walk` and
+/// `Run` and calibrates the stride playback rate against each clip's own
+/// reference speed `v_ref`: `rate = achieved speed / v_ref`, where `v_ref` is
+/// the body travel per second of clip time. `v_ref` already accounts for the
+/// clip's authored speed (`MotionDef::speed`), so callers apply that
+/// multiplier once, never on top of this rate.
+///
+/// [`Self::LEGACY`] is the default and reproduces the historical behaviour
+/// bit-for-bit (`_0` candidates and [`WALK_STRIDE_SPEED`] /
+/// [`RUN_STRIDE_SPEED`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocomotionProfile {
+    enabled: bool,
+    walk_v_ref: f32,
+    run_v_ref: f32,
+}
+
+impl LocomotionProfile {
+    /// Default profile: `_0` variants and the legacy reference speeds.
+    pub const LEGACY: Self = Self {
+        enabled: false,
+        walk_v_ref: WALK_STRIDE_SPEED,
+        run_v_ref: RUN_STRIDE_SPEED,
+    };
+    /// Free-movement profile: `_1` variants calibrated at
+    /// [`WALK_ALT_STRIDE_SPEED`] / [`RUN_ALT_STRIDE_SPEED`].
+    pub const FREE_ALT: Self = Self {
+        enabled: true,
+        walk_v_ref: WALK_ALT_STRIDE_SPEED,
+        run_v_ref: RUN_ALT_STRIDE_SPEED,
+    };
+
+    /// Enabled profile with explicit calibration speeds (non-finite or
+    /// non-positive values fall back to the `_1` constants).
+    pub fn with_v_refs(walk_v_ref: f32, run_v_ref: f32) -> Self {
+        Self {
+            enabled: true,
+            walk_v_ref: if walk_v_ref.is_finite() && walk_v_ref > 0.0 {
+                walk_v_ref
+            } else {
+                WALK_ALT_STRIDE_SPEED
+            },
+            run_v_ref: if run_v_ref.is_finite() && run_v_ref > 0.0 {
+                run_v_ref
+            } else {
+                RUN_ALT_STRIDE_SPEED
+            },
+        }
+    }
+
+    /// Whether the profile is active ([`Self::LEGACY`] is disabled).
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Calibration speed `v_ref` of the clip played by `state`; `None` for
+    /// non-locomotion states.
+    pub fn v_ref(&self, state: AnimState) -> Option<f32> {
+        match state {
+            AnimState::Walk | AnimState::WalkAim => Some(self.walk_v_ref),
+            AnimState::Run | AnimState::RunAim => Some(self.run_v_ref),
+            _ => None,
+        }
+    }
+
+    /// Stride playback rate of `state` at horizontal `speed`: `speed / v_ref`
+    /// clamped to [`MIN_STRIDE_RATE`]`..=`[`MAX_STRIDE_RATE`]. Non-locomotion
+    /// states and non-finite speeds return `1.0`.
+    pub fn stride_rate(&self, state: AnimState, speed: f32) -> f32 {
+        match self.v_ref(state) {
+            Some(reference) if speed.is_finite() && reference > 0.0 => {
+                (speed.max(0.0) / reference).clamp(MIN_STRIDE_RATE, MAX_STRIDE_RATE)
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Candidate motion names overriding `state` under this profile; `None`
+    /// keeps the legacy candidate list of the state.
+    pub fn candidates(&self, state: AnimState) -> Option<&'static [&'static str]> {
+        if !self.enabled {
+            return None;
+        }
+        match state {
+            AnimState::Walk => Some(WALK_CANDIDATES_ALT),
+            AnimState::Run => Some(RUN_CANDIDATES_ALT),
+            _ => None,
+        }
+    }
+}
+
+impl Default for LocomotionProfile {
+    fn default() -> Self {
+        Self::LEGACY
+    }
+}
 
 /// Logical animation state of an NPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,6 +347,7 @@ pub type AnimTrigger = AnimEvent;
 pub struct AnimClipSet {
     candidates: [&'static [&'static str]; AnimState::COUNT],
     fallback: [AnimState; AnimState::COUNT],
+    profile: LocomotionProfile,
 }
 
 impl AnimClipSet {
@@ -236,14 +357,9 @@ impl AnimClipSet {
             // Idle
             &["norm_idle_0", "cr_idle_0", "cl_idle_1", "norm_idle_1"],
             // Walk
-            &["norm_walk_fwd_0", "cr_walk_fwd_0", "norm_walk_fwd_1"],
+            WALK_CANDIDATES_LEGACY,
             // Run
-            &[
-                "norm_run_fwd_0",
-                "cr_run_fwd_0",
-                "norm_run_fwd_1",
-                "cl_run_fwd_0",
-            ],
+            RUN_CANDIDATES_LEGACY,
             // WalkAim
             &["norm_torso_0_aim_0", "cr_torso_0_aim_0", "cl_torso_0_aim_0"],
             // RunAim
@@ -279,6 +395,7 @@ impl AnimClipSet {
             AnimState::Idle,
             AnimState::Idle,
         ],
+        profile: LocomotionProfile::LEGACY,
     };
 
     /// Candidate motion names of `state` in priority order.
@@ -289,6 +406,32 @@ impl AnimClipSet {
     /// State whose clip is used when no candidate of `state` is available.
     pub fn fallback(&self, state: AnimState) -> AnimState {
         self.fallback[state.index()]
+    }
+
+    /// Locomotion profile this table is configured with.
+    pub fn profile(&self) -> LocomotionProfile {
+        self.profile
+    }
+
+    /// Applies `profile`: an enabled profile puts the `_1` free-movement
+    /// variants first in the [`AnimState::Walk`] / [`AnimState::Run`]
+    /// candidate lists, a disabled one restores the legacy `_0` lists.
+    /// Candidate lists set afterwards with [`Self::set_candidates`] win.
+    pub fn set_profile(&mut self, profile: LocomotionProfile) {
+        self.profile = profile;
+        let (walk, run) = if profile.enabled {
+            (WALK_CANDIDATES_ALT, RUN_CANDIDATES_ALT)
+        } else {
+            (WALK_CANDIDATES_LEGACY, RUN_CANDIDATES_LEGACY)
+        };
+        self.candidates[AnimState::Walk.index()] = walk;
+        self.candidates[AnimState::Run.index()] = run;
+    }
+
+    /// [`Self::set_profile`] in builder form.
+    pub fn with_profile(mut self, profile: LocomotionProfile) -> Self {
+        self.set_profile(profile);
+        self
     }
 
     /// Replaces the candidate names of `state`.
@@ -442,6 +585,8 @@ pub struct AnimLibrary {
     resolved: [AnimState; AnimState::COUNT],
     fallback_states: Vec<AnimState>,
     motions_total: usize,
+    profile: LocomotionProfile,
+    rejections: Vec<String>,
 }
 
 impl AnimLibrary {
@@ -463,25 +608,61 @@ impl AnimLibrary {
         let defs = omf.smparams.as_ref().map(|s| s.motion_defs.as_slice());
         let mut clips: Vec<AnimationClip> = Vec::new();
         let mut names: Vec<String> = Vec::new();
+        let mut rejections: Vec<String> = Vec::new();
         // Idle candidates first; the generic idle fallback (any decodable
         // motion whose name mentions "idle", else the first decodable motion)
         // is only decoded when no idle candidate exists.
         let mut idle_clip: Option<usize> = None;
         for &cand in set.candidates(AnimState::Idle) {
-            if let Some(i) = omf_lookup(motions, defs, skeleton, cand, &mut clips, &mut names) {
+            if let Some(i) = omf_lookup(
+                motions,
+                defs,
+                skeleton,
+                cand,
+                &mut clips,
+                &mut names,
+                &mut rejections,
+            ) {
                 idle_clip = Some(i);
                 break;
             }
         }
         let idle_fallback = match idle_clip {
             Some(i) => i,
-            None => omf_find_containing(motions, defs, skeleton, "idle", &mut clips, &mut names)
-                .or_else(|| omf_find_first(motions, defs, skeleton, &mut clips, &mut names))
-                .ok_or(AnimError::NoClips)?,
+            None => omf_find_containing(
+                motions,
+                defs,
+                skeleton,
+                "idle",
+                &mut clips,
+                &mut names,
+                &mut rejections,
+            )
+            .or_else(|| {
+                omf_find_first(
+                    motions,
+                    defs,
+                    skeleton,
+                    &mut clips,
+                    &mut names,
+                    &mut rejections,
+                )
+            })
+            .ok_or(AnimError::NoClips)?,
         };
         let (clip_index, resolved, fallback_states) = resolve_states(
             set,
-            |name| omf_lookup(motions, defs, skeleton, name, &mut clips, &mut names),
+            |name| {
+                omf_lookup(
+                    motions,
+                    defs,
+                    skeleton,
+                    name,
+                    &mut clips,
+                    &mut names,
+                    &mut rejections,
+                )
+            },
             Some(idle_fallback),
         )?;
         Ok(Self {
@@ -490,6 +671,8 @@ impl AnimLibrary {
             resolved,
             fallback_states,
             motions_total: motions.motions.len(),
+            profile: set.profile(),
+            rejections,
         })
     }
 
@@ -516,7 +699,27 @@ impl AnimLibrary {
             resolved,
             fallback_states,
             motions_total,
+            profile: set.profile(),
+            rejections: Vec::new(),
         })
+    }
+
+    /// Locomotion profile the clip table was resolved with.
+    pub fn locomotion_profile(&self) -> LocomotionProfile {
+        self.profile
+    }
+
+    /// Stride playback rate of `state` at horizontal `speed` under the
+    /// library's [`LocomotionProfile`] (`speed / v_ref` for the free-movement
+    /// profile, [`stride_rate`] for the legacy one).
+    pub fn stride_rate(&self, state: AnimState, speed: f32) -> f32 {
+        self.profile.stride_rate(state, speed)
+    }
+
+    /// Candidate motions rejected while the library was resolved (one entry
+    /// per resource, with the decode diagnostic).
+    pub fn rejections(&self) -> &[String] {
+        &self.rejections
     }
 
     /// Clip played for `state` (the fallback clip when the state has no own
@@ -606,6 +809,10 @@ impl AnimLibrary {
 
 /// Finds a motion by name (`motion.name`, else the motion definition name) and
 /// decodes it into `clips`/`names`, returning its index in `clips`.
+///
+/// A motion that is found but fails to decode (incomplete/truncated record,
+/// slot map mismatch) is recorded once in `rejections` with the diagnostic so
+/// the next candidate can be chosen.
 fn omf_lookup(
     motions: &MotionSet,
     defs: Option<&[MotionDef]>,
@@ -613,17 +820,28 @@ fn omf_lookup(
     name: &str,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
+    rejections: &mut Vec<String>,
 ) -> Option<usize> {
     let lower = name.to_ascii_lowercase();
     if let Some(i) = names.iter().position(|n| *n == lower) {
         return Some(i);
     }
     let (motion, def) = motion_for(motions, defs, name)?;
-    let clip = AnimationClip::from_motion_chunk_with_def(motion, def, skeleton).ok()?;
-    let idx = clips.len();
-    clips.push(clip);
-    names.push(lower);
-    Some(idx)
+    match AnimationClip::from_motion_chunk_with_def(motion, def, skeleton) {
+        Ok(clip) => {
+            let idx = clips.len();
+            clips.push(clip);
+            names.push(lower);
+            Some(idx)
+        }
+        Err(e) => {
+            let prefix = format!("{lower}: ");
+            if !rejections.iter().any(|r| r.starts_with(&prefix)) {
+                rejections.push(format!("{prefix}{e}"));
+            }
+            None
+        }
+    }
 }
 
 /// Decodes the first motion whose name contains `needle`.
@@ -634,6 +852,7 @@ fn omf_find_containing(
     needle: &str,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
+    rejections: &mut Vec<String>,
 ) -> Option<usize> {
     let candidates: Vec<String> = motions
         .motions
@@ -642,7 +861,7 @@ fn omf_find_containing(
         .filter(|n| !n.is_empty() && n.contains(needle))
         .collect();
     for name in candidates {
-        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names) {
+        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names, rejections) {
             return Some(i);
         }
     }
@@ -656,6 +875,7 @@ fn omf_find_first(
     skeleton: &Skeleton,
     clips: &mut Vec<AnimationClip>,
     names: &mut Vec<String>,
+    rejections: &mut Vec<String>,
 ) -> Option<usize> {
     let candidates: Vec<String> = motions
         .motions
@@ -664,7 +884,7 @@ fn omf_find_first(
         .filter(|n| !n.is_empty())
         .collect();
     for name in candidates {
-        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names) {
+        if let Some(i) = omf_lookup(motions, defs, skeleton, &name, clips, names, rejections) {
             return Some(i);
         }
     }

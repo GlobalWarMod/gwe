@@ -15,7 +15,9 @@
 use glam::{Quat, Vec3};
 use gwe_assets_xray::ogf::OgfFile;
 use gwe_assets_xray::omf::OmfFile;
-use gwe_assets_xray::skeleton::{MotionChunk, MotionDef, MotionSet};
+use gwe_assets_xray::skeleton::{
+    MotionChunk, MotionDef, MotionSet, FL_RKEY_ABSENT, FL_TKEY_PRESENT,
+};
 
 use crate::error::AnimError;
 use crate::pose::TimeWrap;
@@ -149,6 +151,13 @@ impl AnimationClip {
     /// [`Self::from_motion_chunk`] with the motion definition of the same
     /// index (`S_SMPARAMS` motion defs), used for the flags and as a name
     /// fallback.
+    ///
+    /// A motion that was only partially read (`MotionChunk::walk_error`), a
+    /// chunk that stores fewer slot channels than its `S_SMPARAMS` slot count
+    /// or a channel whose key count disagrees with the motion header is
+    /// rejected with [`AnimError::IncompleteMotion`] instead of yielding a
+    /// usable-looking clip. A motion that drives no bone of the skeleton is
+    /// rejected with [`AnimError::UnmappedMotion`].
     pub fn from_motion_chunk_with_def(
         chunk: &MotionChunk,
         def: Option<&MotionDef>,
@@ -159,17 +168,72 @@ impl AnimationClip {
         } else {
             chunk.name.clone()
         };
+        if let Some(detail) = &chunk.walk_error {
+            return Err(AnimError::IncompleteMotion {
+                name,
+                detail: detail.clone(),
+            });
+        }
         if chunk.channels.is_empty() {
             return Err(AnimError::NoChannels {
                 name,
-                detail: chunk.walk_error.clone().unwrap_or_else(|| "no channels walked".to_owned()),
+                detail: "no channels walked".to_owned(),
             });
         }
         if chunk.key_len == 0 {
             return Err(AnimError::EmptyClip { name });
         }
+        let key_frames = chunk.key_len as usize;
+        if chunk.channel_slots > 0 && chunk.channels.len() < chunk.channel_slots {
+            return Err(AnimError::IncompleteMotion {
+                name,
+                detail: format!(
+                    "{} of {} slot channels stored",
+                    chunk.channels.len(),
+                    chunk.channel_slots
+                ),
+            });
+        }
         let mut tracks: Vec<Option<BoneTrack>> = vec![None; skeleton.bone_count()];
+        let mut driven = 0usize;
         for ch in &chunk.channels {
+            // Channel shape must match the motion header before decoding.
+            let rotation_keys = if ch.flags & FL_RKEY_ABSENT != 0 {
+                1
+            } else {
+                key_frames
+            };
+            if ch.rotation_raw.len() != rotation_keys {
+                return Err(AnimError::IncompleteMotion {
+                    name,
+                    detail: format!(
+                        "slot {}: {} rotation keys stored, header expects {rotation_keys}",
+                        ch.slot,
+                        ch.rotation_raw.len()
+                    ),
+                });
+            }
+            if ch.flags & FL_TKEY_PRESENT != 0 {
+                if ch.size_t.is_none() || ch.translation_raw.len() != key_frames {
+                    return Err(AnimError::IncompleteMotion {
+                        name,
+                        detail: format!(
+                            "slot {}: {} translation keys stored, header expects {key_frames}",
+                            ch.slot,
+                            ch.translation_raw.len()
+                        ),
+                    });
+                }
+            } else if !ch.translation_raw.is_empty() {
+                return Err(AnimError::IncompleteMotion {
+                    name,
+                    detail: format!(
+                        "slot {}: {} translation keys without the present flag",
+                        ch.slot,
+                        ch.translation_raw.len()
+                    ),
+                });
+            }
             let Some(bone) = skeleton.bone_for_slot(ch.slot) else {
                 continue;
             };
@@ -191,9 +255,6 @@ impl AnimationClip {
                     ])
                 })
                 .collect();
-            if rotations.is_empty() {
-                continue;
-            }
             // Translation: animated keys (`_sizeT * key + _initT`) or the
             // constant `_initT`.
             let translation_animated = !ch.translation_raw.is_empty() && ch.size_t.is_some();
@@ -209,6 +270,10 @@ impl AnimationClip {
                 translations,
                 translation_animated,
             });
+            driven += 1;
+        }
+        if driven == 0 {
+            return Err(AnimError::UnmappedMotion { name });
         }
         let flags = def.map(|d| d.flags).unwrap_or(0);
         Ok(AnimationClip {

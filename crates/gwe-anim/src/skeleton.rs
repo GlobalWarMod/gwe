@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 use gwe_assets_xray::ogf::{OgfBoneIk, OgfFile};
-use gwe_assets_xray::skeleton::SmParams;
+use gwe_assets_xray::skeleton::{SmParams, MAX_MOTION_SLOTS};
 
 use crate::error::AnimError;
 use crate::pose::Transform;
@@ -52,6 +52,7 @@ pub struct Skeleton {
     /// Motion slot → bone index (`S_SMPARAMS`, `rm_bones` in the engine).
     slot_to_bone: Vec<Option<usize>>,
     bind_source: BindPoseSource,
+    repaired: bool,
     warnings: Vec<String>,
 }
 
@@ -87,6 +88,42 @@ pub fn bind_local_from_ik(ik: &OgfBoneIk) -> (Mat4, Quat, Vec3) {
     (m, rot.normalize(), trans)
 }
 
+/// Finds the first parent cycle deterministically.
+///
+/// Walks the parent chain of every bone in file order; returns
+/// `Some((closing, repeated))` where `closing`'s parent is `repeated` and
+/// `repeated` is already on the same chain (so `repeated` is an ancestor of
+/// `closing`). `None` when the parent links form a forest.
+fn find_parent_cycle(parents: &[Option<usize>]) -> Option<(usize, usize)> {
+    // 0 = unvisited, 1 = on the current chain, 2 = finished (acyclic).
+    let mut state = vec![0u8; parents.len()];
+    for start in 0..parents.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        while let Some(i) = cur {
+            match state[i] {
+                0 => {
+                    state[i] = 1;
+                    chain.push(i);
+                    cur = parents[i];
+                }
+                1 => {
+                    let closing = *chain.last().expect("chain holds at least i");
+                    return Some((closing, i));
+                }
+                _ => break,
+            }
+        }
+        for i in chain {
+            state[i] = 2;
+        }
+    }
+    None
+}
+
 impl Skeleton {
     /// Build a skeleton from a parsed OGF visual.
     ///
@@ -95,7 +132,28 @@ impl Skeleton {
     /// bone, otherwise the bind pose falls back to identity transforms and a
     /// warning is recorded. When the OGF carries `S_SMPARAMS` (embedded
     /// motions) its motion slots are mapped right away.
+    ///
+    /// A parent cycle is rejected with [`AnimError::BoneCycle`]: a cyclic
+    /// hierarchy cannot be evaluated without depending on stale matrices (use
+    /// [`Self::from_ogf_repaired`] in inspection tools that must show the
+    /// model anyway). A duplicate bone name and an unknown parent name are
+    /// non-fatal warnings (the first bone of that name wins and an unknown
+    /// parent becomes a root); independent roots are valid.
     pub fn from_ogf(ogf: &OgfFile) -> Result<Self, AnimError> {
+        Self::build(ogf, false)
+    }
+
+    /// [`Self::from_ogf`] for resource inspection tools: a parent cycle is
+    /// broken deterministically instead of rejected.
+    ///
+    /// Every cycle is cut at its lowest-index bone (that bone becomes a root),
+    /// a warning records the cut and [`Self::is_repaired`] is `true`. Gameplay
+    /// models must keep using the strict [`Self::from_ogf`].
+    pub fn from_ogf_repaired(ogf: &OgfFile) -> Result<Self, AnimError> {
+        Self::build(ogf, true)
+    }
+
+    fn build(ogf: &OgfFile, repair_cycles: bool) -> Result<Self, AnimError> {
         if ogf.bones.is_empty() {
             return Err(AnimError::NoBones);
         }
@@ -105,19 +163,28 @@ impl Skeleton {
         // Bone name -> index (first occurrence wins, names are unique).
         let mut by_name: HashMap<String, usize> = HashMap::with_capacity(count);
         for (i, b) in ogf.bones.iter().enumerate() {
-            by_name.entry(b.name.to_ascii_lowercase()).or_insert(i);
+            let name = b.name.to_ascii_lowercase();
+            match by_name.get(&name) {
+                Some(&first) => warnings.push(format!(
+                    "bone '{}' (#{i}) repeats the name of bone #{first} (parent lookups use #{first})",
+                    b.name
+                )),
+                None => {
+                    by_name.insert(name, i);
+                }
+            }
         }
 
         // Parents come from the parent names of `OGF_S_BONE_NAMES`.
         let mut parents: Vec<Option<usize>> = Vec::with_capacity(count);
-        for (i, b) in ogf.bones.iter().enumerate() {
+        for b in ogf.bones.iter() {
             let parent_name = b.parent.trim().to_ascii_lowercase();
             let parent = if parent_name.is_empty() {
                 None
             } else {
                 match by_name.get(&parent_name).copied() {
-                    Some(p) if p != i => Some(p),
-                    _ => {
+                    Some(p) => Some(p),
+                    None => {
                         warnings.push(format!(
                             "bone '{}' names unknown parent '{}' (treated as a root)",
                             b.name, b.parent
@@ -127,6 +194,39 @@ impl Skeleton {
                 }
             };
             parents.push(parent);
+        }
+
+        // Cycles are rejected for gameplay models; tools may break them
+        // deterministically (the lowest-index bone of the cycle becomes a root).
+        let mut repaired = false;
+        while let Some((closing, repeated)) = find_parent_cycle(&parents) {
+            if !repair_cycles {
+                return Err(AnimError::BoneCycle {
+                    bone: ogf.bones[closing].name.to_ascii_lowercase(),
+                    parent: ogf.bones[repeated].name.to_ascii_lowercase(),
+                });
+            }
+            // Walk the chain from `repeated` to collect the cycle and cut its
+            // lowest-index bone deterministically.
+            let mut cycle = vec![repeated];
+            let mut cur = parents[repeated];
+            while let Some(i) = cur {
+                if cycle.contains(&i) {
+                    break;
+                }
+                cycle.push(i);
+                cur = parents[i];
+            }
+            // The link `closing -> repeated` is the edge that entered the
+            // cycle; cutting the lowest-index bone of the cycle always breaks it.
+            let entry = cycle.iter().copied().min().unwrap_or(repeated);
+            let parent = parents[entry].unwrap_or(entry);
+            warnings.push(format!(
+                "bone hierarchy has a cycle; parent link '{}' -> '{}' removed (bone '{}' becomes a root)",
+                ogf.bones[entry].name, ogf.bones[parent].name, ogf.bones[entry].name
+            ));
+            parents[entry] = None;
+            repaired = true;
         }
 
         // Local bind transforms from the IK data, identity when it is missing.
@@ -168,7 +268,8 @@ impl Skeleton {
             });
         }
 
-        // Parents-first traversal order of the hierarchy.
+        // Parents-first traversal order of the hierarchy (acyclic forest now,
+        // so every bone is reached from a root and parents precede children).
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut roots = Vec::new();
         for (i, p) in parents.iter().enumerate() {
@@ -191,12 +292,22 @@ impl Skeleton {
             }
         }
         if topo_order.len() < count {
-            warnings.push("bone hierarchy has a cycle; the rest of the bones are appended in file order".to_owned());
-            for i in 0..count {
-                if !seen[i] {
-                    topo_order.push(i);
-                }
+            // Defensive: `find_parent_cycle` returned `None` so this should be
+            // unreachable; report the first unvisited bone instead of silently
+            // evaluating it against stale matrices.
+            let mut i = 0;
+            while i < count && seen[i] {
+                i += 1;
             }
+            let (bone, parent) = parents
+                .get(i)
+                .copied()
+                .flatten()
+                .map_or((i, i), |p| (i, p));
+            return Err(AnimError::BoneCycle {
+                bone: ogf.bones[bone].name.to_ascii_lowercase(),
+                parent: ogf.bones[parent].name.to_ascii_lowercase(),
+            });
         }
 
         // Global bind pose and inverse bind matrices.
@@ -219,6 +330,7 @@ impl Skeleton {
             topo_order,
             slot_to_bone: Vec::new(),
             bind_source,
+            repaired,
             warnings,
         };
         if let Some(sm) = &ogf.smparams {
@@ -241,8 +353,15 @@ impl Skeleton {
 
     /// The slot → bone map `S_SMPARAMS` produces for this skeleton, without
     /// storing it.
+    ///
+    /// Sparse slot maps are allowed: a bone may use any slot index below
+    /// `min(sm.slot_count, MAX_MOTION_SLOTS)`. Higher slots are ignored (their
+    /// motion channels stay unmapped), and the dense map never grows past the
+    /// parser's [`MAX_MOTION_SLOTS`] limit even if `SmParams` was built by
+    /// hand.
     pub fn smparams_slot_map(&self, sm: &SmParams) -> Vec<Option<usize>> {
-        let mut map = vec![None; sm.slot_count];
+        let cap = sm.slot_count.min(MAX_MOTION_SLOTS);
+        let mut map = vec![None; cap];
         for part in &sm.parts {
             for b in &part.bones {
                 let slot = b.slot as usize;
@@ -349,6 +468,13 @@ impl Skeleton {
         self.bind_source
     }
 
+    /// `true` when the hierarchy was loaded with [`Self::from_ogf_repaired`]
+    /// and at least one parent cycle was broken (the model is not a faithful
+    /// rig and must not be animated in gameplay).
+    pub fn is_repaired(&self) -> bool {
+        self.repaired
+    }
+
     /// Non-fatal diagnostics collected while building the skeleton.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -384,5 +510,142 @@ mod tests {
         // Same rotation as a quaternion, negative Y rotation by 90 degrees.
         let q = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
         assert!(quat_angle(rot, q) < 1e-4, "rot = {rot:?}");
+    }
+
+    #[test]
+    fn parent_cycle_is_rejected_by_default() {
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("a", "b", [0.0; 3], [0.0; 3]),
+            ("b", "a", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("child", "root", [0.0; 3], [1.0, 0.0, 0.0]),
+        ]);
+        match Skeleton::from_ogf(&ogf) {
+            Err(AnimError::BoneCycle { bone, parent }) => {
+                assert_eq!(bone, "b");
+                assert_eq!(parent, "a");
+            }
+            other => panic!("cycle must be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repaired_cycle_breaks_deterministically_and_orders_parents_first() {
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("a", "b", [0.0; 3], [0.0; 3]),
+            ("b", "a", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("child", "root", [0.0; 3], [1.0, 0.0, 0.0]),
+        ]);
+        let skel = Skeleton::from_ogf_repaired(&ogf).expect("repaired skeleton");
+        assert!(skel.is_repaired());
+        assert!(
+            skel.warnings().iter().any(|w| w.contains("cycle")),
+            "warnings: {:?}",
+            skel.warnings()
+        );
+        // The lowest-index bone of the cycle (`a`) became a root.
+        assert_eq!(skel.parent(0), None);
+        assert_eq!(skel.parent(1), Some(0));
+        assert_eq!(skel.parent(2), None);
+        assert_eq!(skel.parent(3), Some(2));
+        // Parents always precede children in the traversal order.
+        let mut pos = vec![usize::MAX; skel.bone_count()];
+        for (p, &b) in skel.topo_order().iter().enumerate() {
+            pos[b] = p;
+        }
+        for (i, b) in skel.bones().iter().enumerate() {
+            if let Some(parent) = b.parent {
+                assert!(
+                    pos[parent] < pos[i],
+                    "parent {parent} after child {i} in {:?}",
+                    skel.topo_order()
+                );
+            }
+        }
+        // A strict load of the same OGF stays an error (no silent repair).
+        assert!(Skeleton::from_ogf(&ogf).is_err());
+    }
+
+    #[test]
+    fn duplicate_names_unknown_parent_and_roots_are_diagnosed_separately() {
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("dup", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("dup", "root", [0.0; 3], [0.0, 2.0, 0.0]),
+            ("orphan", "missing", [0.0; 3], [0.0; 3]),
+            ("other_root", "", [0.0; 3], [0.0; 3]),
+        ]);
+        let skel = Skeleton::from_ogf(&ogf).expect("warnings, not errors");
+        assert!(!skel.is_repaired());
+        let warnings = skel.warnings();
+        assert!(
+            warnings.iter().filter(|w| w.contains("repeats the name")).count() == 1,
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().filter(|w| w.contains("unknown parent")).count() == 1,
+            "{warnings:?}"
+        );
+        assert_eq!(skel.parent(3), None, "unknown parent becomes a root");
+        assert_eq!(skel.parent(4), None, "independent root stays a root");
+        // First occurrence of the duplicated name wins.
+        assert_eq!(skel.parent(2), Some(0));
+        assert_eq!(skel.bone_name(1), "dup");
+    }
+
+    #[test]
+    fn hand_built_huge_slot_count_does_not_allocate_a_huge_map() {
+        use gwe_assets_xray::skeleton::{SmBone, SmParams, SmPart};
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("mid", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+        ]);
+        let mut skel = Skeleton::from_ogf(&ogf).expect("skeleton");
+        let sm = SmParams {
+            version: 4,
+            parts: vec![SmPart {
+                name: "default".to_owned(),
+                bones: vec![
+                    SmBone {
+                        name: "root".to_owned(),
+                        slot: 0,
+                    },
+                    SmBone {
+                        name: "mid".to_owned(),
+                        slot: 1,
+                    },
+                    // Beyond the parser limit: ignored, never sizes the map.
+                    SmBone {
+                        name: "mid".to_owned(),
+                        slot: u32::MAX,
+                    },
+                ],
+            }],
+            motion_defs: Vec::new(),
+            slot_count: usize::MAX,
+        };
+        let mapped = skel.apply_smparams(&sm);
+        assert_eq!(mapped, 2);
+        assert_eq!(skel.slot_to_bone().len(), gwe_assets_xray::skeleton::MAX_MOTION_SLOTS);
+        assert_eq!(skel.bone_for_slot(0), Some(0));
+        assert_eq!(skel.bone_for_slot(1), Some(1));
+        assert_eq!(skel.bone_for_slot(gwe_assets_xray::skeleton::MAX_MOTION_SLOTS), None);
+    }
+
+    #[test]
+    fn global_matrices_do_not_depend_on_buffer_contents() {
+        let ogf = crate::tests_support::ogf_with_bones(&[
+            ("root", "", [0.0; 3], [0.0; 3]),
+            ("mid", "root", [0.0; 3], [0.0, 1.0, 0.0]),
+            ("tip", "mid", [0.0; 3], [0.0, 1.0, 0.0]),
+        ]);
+        let skel = Skeleton::from_ogf(&ogf).expect("skeleton");
+        let pose = crate::pose::LocalPose::bind(&skel);
+        let mut a = vec![Mat4::from_translation(Vec3::new(7.0, -3.0, 2.0)); skel.bone_count()];
+        let mut b = vec![Mat4::from_translation(Vec3::new(-9.0, 4.0, 0.5)); skel.bone_count()];
+        crate::pose::compute_global_matrices(&skel, &pose, &mut a);
+        crate::pose::compute_global_matrices(&skel, &pose, &mut b);
+        assert_eq!(a, b);
     }
 }
