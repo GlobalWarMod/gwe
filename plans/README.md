@@ -90,6 +90,7 @@
 | [61-portal-free-visibility-and-hiz.md](61-portal-free-visibility-and-hiz.md) | Принят полный отказ от портального отсечения в рендере (H0 → H1 → H7). Выборочный GPU Hi-Z (H2–H6) внедряется независимо. 48 запусков GWE, отдельный стенд Vulkan на геометрии `labx8`, `factory` и 64–2 000 моделях NPC. Стоимость проходов, границы окупаемости, совместимость и этапы H0–H7 для четырёх агентов |
 | [62-threading-jobs-synchronization-and-data.md](62-threading-jobs-synchronization-and-data.md) | Ревью многопоточности, Job System, синхронизации и организации данных. 54 прогона на 256 и 10 000 NPC, 6 проверок синхронизации камер, порядок тика и публикации, очереди, метрики, этапы 62A–62E и условия сравнения вариантов 53/B1 |
 | [63-memory-allocations-ram-vram-review.md](63-memory-allocations-ram-vram-review.md) | Ревью памяти GWE. 44 прогона и 71 920 кадров, RAM и VRAM, аллокации кадра и тика, загрузка, трава, NPC, UI, сохранения и сеть. 31 направление, этапы 63A–63D, воспроизводимый сценарий и CSV |
+| [64-resources-filesystem-caching-and-streaming.md](64-resources-filesystem-caching-and-streaming.md) | Ревью ресурсов и файловой системы GWE. 72 запуска на `factory` и `labx8`, цена поиска, загрузки и кэширования, целостность INI и идентичность мира, кэши GPU и стриминг текстур. 32 направления, этапы 64A–64E, сценарий повтора и CSV |
 
 ## Очередь работ (по состоянию 2026-12-25)
 
