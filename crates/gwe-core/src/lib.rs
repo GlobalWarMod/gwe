@@ -13,6 +13,7 @@ pub use cvars::{
 };
 pub use cvar_registry::{cvar_value, ChangeHook, CVarRegistry};
 pub mod id;
+pub mod fixed_clock;
 pub mod logging;
 pub mod math;
 pub mod object;
@@ -26,3 +27,4 @@ pub use object::{ObjectId, ObjectIdError};
 pub use math::{Mat4, Quat, Transform, Vec3};
 pub use profile::{Profiler, ScopeTimer, Stat};
 pub use time::{SimClock, Ticks, DEFAULT_TICK_HZ};
+pub use fixed_clock::{fixed_step, interpolation_alpha, plan_fixed_steps, sanitize_remainder, StepPlan};

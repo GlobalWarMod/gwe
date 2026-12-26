@@ -5,15 +5,27 @@
 //! * windowed mode integrates real frame time with an accumulator and runs fixed
 //!   60 Hz steps (at most [`MAX_STEPS_PER_FRAME`] per frame).
 //!
+//! The accumulator arithmetic is the shared fixed-step rule
+//! [`gwe_core::fixed_clock::plan_fixed_steps`] (plan 53 §4 T1), the same function
+//! the player clock (`gwe_net_session::player_clock::FixedClock`) calls: for the
+//! same frame sequence both drivers run the same number of steps and keep the same
+//! remainder. The fractional remainder stays below one step; whole steps skipped
+//! at the cap and frame time cut by [`gwe_core::fixed_clock::MAX_FRAME_DT`] are
+//! counted in [`SimRuntime::dropped_steps`] / [`SimRuntime::dropped_time`].
+//!
 //! Tick wall times are sampled for the avg/p95/p99/max report lines.
 
 use std::time::Instant;
 
+use gwe_core::fixed_clock::{
+    interpolation_alpha, plan_fixed_steps, sanitize_remainder, StepPlan,
+    DEFAULT_MAX_STEPS_PER_FRAME,
+};
 use gwe_headless::sim::{SimConfig, WorldSim};
 
 /// Maximum fixed steps run inside one windowed frame (spike guard against
 /// runaway catch-up after a long hitch).
-pub const MAX_STEPS_PER_FRAME: usize = 4;
+pub const MAX_STEPS_PER_FRAME: usize = DEFAULT_MAX_STEPS_PER_FRAME as usize;
 
 /// Maximum number of tick wall times kept in the ring: fixed, so the runtime
 /// memory does not grow with the number of ticks (4096 samples = 32 KiB).
@@ -92,6 +104,62 @@ impl SampleRing {
     }
 }
 
+/// Windowed fixed-step state of one runtime, advanced by the shared rule
+/// [`gwe_core::fixed_clock::plan_fixed_steps`]. Keeps the fractional remainder
+/// below one fixed step and counts the time dropped at the catch-up cap and at
+/// the frame-delta limit (plan 53 §4 T1).
+#[derive(Clone, Debug, Default)]
+struct WindowClock {
+    /// Residual time not yet simulated (`0 <= acc < 1 / hz`).
+    acc: f64,
+    /// Render interpolation factor of the residual (`0 <= alpha < 1`).
+    alpha: f32,
+    /// Cumulative whole steps skipped by the cap (diagnostic).
+    dropped_steps: u64,
+    /// Cumulative time dropped by the cap and the frame limit (diagnostic).
+    dropped_time: f64,
+}
+
+impl WindowClock {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Schedules one windowed frame at `hz` (never paused from this driver: the
+    /// window skips `SimRuntime::advance` entirely while paused).
+    fn advance(&mut self, hz: u32, frame_dt: f32, max_steps: u32) -> StepPlan {
+        let plan = plan_fixed_steps(self.acc, frame_dt, false, hz, max_steps);
+        self.acc = plan.remainder;
+        self.alpha = plan.alpha;
+        self.dropped_steps += u64::from(plan.dropped_steps);
+        self.dropped_time += plan.dropped_time();
+        plan
+    }
+
+    /// Restores the residual from a save: non-finite or negative becomes `0`,
+    /// the rest is clamped below one step; alpha follows the residual.
+    fn restore(&mut self, hz: u32, acc: f64) {
+        self.acc = sanitize_remainder(acc, hz);
+        self.alpha = interpolation_alpha(self.acc, hz);
+    }
+
+    fn accumulator(&self) -> f64 {
+        self.acc
+    }
+
+    fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    fn dropped_steps(&self) -> u64 {
+        self.dropped_steps
+    }
+
+    fn dropped_time(&self) -> f64 {
+        self.dropped_time
+    }
+}
+
 /// Simulation runtime: the world sim, its fixed step and tick-time samples.
 pub struct SimRuntime {
     pub sim: WorldSim,
@@ -103,8 +171,8 @@ pub struct SimRuntime {
     /// Tick wall times in milliseconds: bounded ring of the last
     /// [`SAMPLE_RING`] ticks with a running average.
     samples: SampleRing,
-    /// Windowed accumulator (seconds not yet simulated).
-    acc: f64,
+    /// Windowed fixed-step clock (shared rule; residual below one step).
+    clock: WindowClock,
     ticks: u64,
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms.
     last_tick_ms: f64,
@@ -147,7 +215,7 @@ impl SimRuntime {
             hz: cfg.hz,
             dt: 1.0 / cfg.hz as f32,
             samples: SampleRing::new(),
-            acc: 0.0,
+            clock: WindowClock::new(),
             ticks: 0,
             last_tick_ms: 0.0,
         })
@@ -164,31 +232,26 @@ impl SimRuntime {
         ms
     }
 
-    /// Windowed loop: adds `frame_dt` seconds to the accumulator and runs fixed
-    /// steps while it covers the step (`MAX_STEPS_PER_FRAME` cap). Returns the
-    /// number of ticks executed.
+    /// Windowed loop: feeds `frame_dt` seconds into the shared fixed-step rule
+    /// ([`gwe_core::fixed_clock::plan_fixed_steps`], at most
+    /// [`MAX_STEPS_PER_FRAME`] steps per frame, remainder kept below one step)
+    /// and runs that many fixed ticks. Returns the number of ticks executed.
+    ///
+    /// The backlog of a long hitch is dropped at the cap and counted in
+    /// [`Self::dropped_steps`] / [`Self::dropped_time`]; `frame_dt` above
+    /// [`gwe_core::fixed_clock::MAX_FRAME_DT`] is clamped the same way. A
+    /// non-finite or negative delta contributes no time and runs no step.
     pub fn advance(&mut self, frame_dt: f32) -> usize {
-        let step = 1.0 / self.hz as f64;
-        let dt = if frame_dt.is_finite() {
-            (frame_dt as f64).clamp(0.0, 0.25)
-        } else {
-            0.0
-        };
-        self.acc += dt;
-        let mut ran = 0usize;
-        while self.acc >= step && ran < MAX_STEPS_PER_FRAME {
+        let plan = self
+            .clock
+            .advance(self.hz, frame_dt, MAX_STEPS_PER_FRAME as u32);
+        let steps = plan.steps as usize;
+        for _ in 0..steps {
             self.tick_once();
-            self.acc -= step;
-            ran += 1;
         }
-        if ran == MAX_STEPS_PER_FRAME {
-            // Drop the backlog instead of spiralling after a long stall.
-            self.acc = self.acc.min(step);
-        }
-        ran
+        steps
     }
 
-    /// Average tick wall time (ms).
     /// Number of simulation ticks executed so far (fixed 60 Hz steps; not the
     /// render frame count). Drives the `sim_tick` value shown to Lua/UIs.
     pub fn ticks(&self) -> u64 {
@@ -196,16 +259,36 @@ impl SimRuntime {
     }
 
     /// Windowed fixed-step accumulator residual (seconds not yet simulated) —
-    /// plan 44A save state accessor.
+    /// plan 44A save state accessor. Always smaller than one fixed step.
     pub fn accumulator(&self) -> f64 {
-        self.acc
+        self.clock.accumulator()
+    }
+
+    /// Render interpolation factor of the windowed residual (`0 <= alpha < 1`),
+    /// from the same shared rule as the player clock.
+    pub fn alpha(&self) -> f32 {
+        self.clock.alpha()
+    }
+
+    /// Whole fixed steps skipped by the catch-up cap since this runtime was
+    /// built (cumulative diagnostic counter).
+    pub fn dropped_steps(&self) -> u64 {
+        self.clock.dropped_steps()
+    }
+
+    /// Time in seconds not simulated because a frame exceeded the frame-delta
+    /// limit or the catch-up cap (cumulative diagnostic counter).
+    pub fn dropped_time(&self) -> f64 {
+        self.clock.dropped_time()
     }
 
     /// Restores the tick counter and accumulator residual from a save
-    /// (sanitised: non-finite / negative accumulator becomes `0`).
+    /// (sanitised: non-finite / negative accumulator becomes `0`, the rest is
+    /// clamped below one fixed step; alpha follows the restored residual).
+    /// The dropped-time diagnostics are not reset by a restore.
     pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
         self.ticks = ticks;
-        self.acc = if acc.is_finite() { acc.clamp(0.0, 0.25) } else { 0.0 };
+        self.clock.restore(self.hz, acc);
     }
 
     /// Wall time of the most recent [`SimRuntime::tick_once`] in ms (`0`
@@ -406,5 +489,188 @@ mod tests {
         assert!((flat.avg() - 2.5).abs() < 1e-9);
         assert_eq!(flat.max(), 2.5);
         assert_eq!(flat.len(), SAMPLE_RING);
+    }
+
+    // ---- shared fixed-step rule (plan 53 §4 T1) ---------------------------
+
+    use gwe_net_session::player_clock::{
+        FixedClock, FIXED_HZ, MAX_STEPS_PER_FRAME as PLAYER_MAX_STEPS,
+    };
+
+    /// The windowed world clock and the player clock must run the same number
+    /// of steps and keep the same remainder / alpha for the same frames.
+    #[test]
+    fn window_clock_and_player_clock_agree_on_the_same_frame_sequence() {
+        let frames_ms = [
+            0.0f32, 8.0, 17.0, 33.0, 67.0, 100.0, 250.0, 1000.0, 5000.0, 0.0, 8.0, 17.0, 33.0,
+            33.0, 8.0, 8.0, 8.0, 100.0, 4.0, 4.0, 4.0, 250.0, 16.0, 17.0, 1.0, 67.0, 8.0,
+        ];
+        let mut window = WindowClock::new();
+        let mut player = FixedClock::new();
+        let step = gwe_core::fixed_clock::fixed_step(FIXED_HZ);
+        let mut total_steps = 0u64;
+        for ms in frames_ms {
+            let dt = ms / 1000.0;
+            let plan = window.advance(FIXED_HZ, dt, MAX_STEPS_PER_FRAME as u32);
+            let player_steps = player.advance(dt, false);
+            assert_eq!(plan.steps, player_steps, "steps for {ms} ms");
+            assert!(plan.steps <= MAX_STEPS_PER_FRAME as u32);
+            assert!(player_steps <= PLAYER_MAX_STEPS);
+            assert_eq!(
+                window.accumulator(),
+                player.accumulator(),
+                "remainder for {ms} ms"
+            );
+            assert_eq!(window.alpha(), player.alpha(), "alpha for {ms} ms");
+            assert_eq!(
+                window.dropped_steps(),
+                player.dropped_steps(),
+                "dropped steps for {ms} ms"
+            );
+            assert_eq!(
+                window.dropped_time(),
+                player.dropped_time(),
+                "dropped time for {ms} ms"
+            );
+            assert_eq!(window.alpha(), plan.alpha);
+            assert!((0.0..1.0).contains(&window.alpha()));
+            assert!(window.accumulator() >= 0.0 && window.accumulator() < step);
+            total_steps += u64::from(plan.steps);
+        }
+        assert!(total_steps > 0);
+        // The 100 ms / 250 ms / long-stop frames must have counted their loss.
+        assert!(window.dropped_steps() > 0);
+        assert!(window.dropped_time() > 4.0);
+    }
+
+    #[test]
+    fn window_clock_caps_a_long_stop_and_counts_the_loss() {
+        let mut clock = WindowClock::new();
+        let plan = clock.advance(60, 5.0, MAX_STEPS_PER_FRAME as u32);
+        assert_eq!(plan.steps, MAX_STEPS_PER_FRAME as u32);
+        assert_eq!(plan.dropped_steps, 11);
+        assert!((plan.over_limit_time - 4.75).abs() < 1.0e-12);
+        assert!((clock.dropped_time() - 4.933_333_333_333_333).abs() < 1.0e-9);
+        assert_eq!(clock.dropped_steps(), 11);
+        // The backlog is gone: the next 1/60 s frame runs exactly one step.
+        assert_eq!(clock.advance(60, 1.0 / 60.0, MAX_STEPS_PER_FRAME as u32).steps, 1);
+    }
+
+    #[test]
+    fn window_clock_restore_matches_the_save_contract() {
+        let mut clock = WindowClock::new();
+        clock.restore(60, 0.005);
+        assert!((clock.accumulator() - 0.005).abs() < 1.0e-12);
+        assert!((clock.alpha() - 0.30).abs() < 1.0e-5);
+        // A zero-length frame leaves the restored residual alone.
+        assert_eq!(clock.advance(60, 0.0, 4).steps, 0);
+        assert!((clock.accumulator() - 0.005).abs() < 1.0e-12);
+        // Non-finite / negative residuals become 0, oversized ones are clamped
+        // below one step (never replayed as a burst of ticks).
+        clock.restore(60, f64::NAN);
+        assert_eq!(clock.accumulator(), 0.0);
+        assert_eq!(clock.alpha(), 0.0);
+        clock.restore(60, -1.0);
+        assert_eq!(clock.accumulator(), 0.0);
+        clock.restore(60, 0.25);
+        assert!(clock.accumulator() < 1.0 / 60.0);
+        assert!((0.0..1.0).contains(&clock.alpha()));
+        assert_eq!(clock.advance(60, 0.0, 4).steps, 0);
+        // Diagnostics survive a restore.
+        clock.restore(60, 0.0);
+        clock.advance(60, 5.0, 4);
+        clock.restore(60, 0.0);
+        assert_eq!(clock.dropped_steps(), 11);
+        assert!(clock.dropped_time() > 4.0);
+    }
+
+    #[test]
+    fn window_clock_regular_frames_do_not_drift() {
+        let step = gwe_core::fixed_clock::fixed_step(60);
+        for fps in [60u32, 120, 240] {
+            let frames = 10_000u32;
+            let dt = 1.0f32 / fps as f32;
+            let mut clock = WindowClock::new();
+            let mut steps = 0u64;
+            for _ in 0..frames {
+                let plan = clock.advance(60, dt, MAX_STEPS_PER_FRAME as u32);
+                assert!((0.0..1.0).contains(&plan.alpha), "{fps} fps: alpha {}", plan.alpha);
+                assert_eq!(plan.dropped_steps, 0, "{fps} fps hit the cap");
+                steps += u64::from(plan.steps);
+            }
+            let total = f64::from(dt) * f64::from(frames);
+            let simulated = steps as f64 * step;
+            assert!(
+                (simulated + clock.accumulator() - total).abs() <= 1.0e-9 + total * 1.0e-12,
+                "{fps} fps: simulated {simulated} + remainder {} vs total {total}",
+                clock.accumulator()
+            );
+            assert!((0.0..1.0).contains(&clock.alpha()));
+            assert_eq!(clock.dropped_steps(), 0);
+        }
+    }
+
+    /// End-to-end check of `SimRuntime::advance` against the player clock on a
+    /// real level (skipped when the level assets are not present).
+    #[test]
+    fn sim_runtime_advance_matches_the_player_clock_on_a_real_level() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        const LEVEL: &str = "labx8";
+        let cform = std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join(LEVEL)
+            .join("level.cform");
+        if !cform.is_file() {
+            eprintln!("skip: {LEVEL} level files are not present under {ROOT}");
+            return;
+        }
+        let mut rt = SimRuntime::new(ROOT, LEVEL, 4).expect("build sim");
+        let mut player = FixedClock::new();
+        for ms in [
+            0.0f32, 8.0, 17.0, 33.0, 67.0, 100.0, 250.0, 5000.0, 8.0, 17.0, 33.0,
+        ] {
+            let dt = ms / 1000.0;
+            let before = rt.ticks();
+            let ran = rt.advance(dt);
+            assert_eq!(rt.ticks() - before, ran as u64, "ticks for {ms} ms");
+            assert_eq!(ran as u32, player.advance(dt, false), "steps for {ms} ms");
+            assert_eq!(
+                rt.accumulator(),
+                player.accumulator(),
+                "remainder for {ms} ms"
+            );
+            assert_eq!(rt.alpha(), player.alpha(), "alpha for {ms} ms");
+            assert_eq!(
+                rt.dropped_steps(),
+                player.dropped_steps(),
+                "dropped steps for {ms} ms"
+            );
+            assert_eq!(
+                rt.dropped_time(),
+                player.dropped_time(),
+                "dropped time for {ms} ms"
+            );
+            assert!((0.0..1.0).contains(&rt.alpha()));
+            assert!(rt.accumulator() < 1.0 / f64::from(FIXED_HZ));
+        }
+        // Save fields stay compatible: tick counter + residual round-trip.
+        rt.restore_clock_state(4242, 0.005);
+        assert_eq!(rt.ticks(), 4242);
+        assert!((rt.accumulator() - 0.005).abs() < 1.0e-12);
+        assert!((rt.alpha() - 0.30).abs() < 1.0e-6);
+        assert_eq!(rt.advance(0.0), 0);
+        // A corrupt residual is sanitised instead of replaying steps.
+        rt.restore_clock_state(4242, f64::NAN);
+        assert_eq!(rt.accumulator(), 0.0);
+        assert_eq!(rt.alpha(), 0.0);
+        rt.restore_clock_state(4242, 0.25);
+        assert!(rt.accumulator() < 1.0 / 60.0);
+        assert_eq!(rt.advance(0.0), 0);
+        // From a clean residual a 1/60 s frame runs exactly one tick.
+        rt.restore_clock_state(0, 0.0);
+        let before = rt.ticks();
+        assert_eq!(rt.advance(1.0 / 60.0), 1);
+        assert_eq!(rt.ticks() - before, 1);
     }
 }
