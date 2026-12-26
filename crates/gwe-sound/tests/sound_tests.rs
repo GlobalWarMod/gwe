@@ -9,7 +9,7 @@ use gwe_audio::{
     Capabilities, DecodedAudio, DeviceInfo, ListenerPose, SoundId, VoiceDesc, VoiceId,
 };
 use gwe_sound::{
-    BankConfig, DirectorConfig, PlayerState, SimSnapshot, SoundBank, SoundDirector,
+    BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank, SoundDirector,
     PRIORITY_AMBIENT, PRIORITY_SHOT, PRIORITY_STEP,
 };
 
@@ -278,7 +278,7 @@ fn director_submits_bank_and_missing_sounds_are_silent() {
 
     // Empty roles are silent and counted, never a panic.
     assert!(!director.play_footstep(3.0));
-    assert!(!director.play_shot(None, 0.3));
+    assert!(!director.play_shot([1.0, 2.0, 3.0], 0.3));
     assert!(!director.play_ambient("ambient"));
     assert!(!director.play_ui("click"));
     assert_eq!(director.stats().missing_sounds, 4);
@@ -302,7 +302,7 @@ fn footsteps_follow_player_speed_and_ground() {
     let dt = 1.0 / 60.0;
     let tick = |director: &mut SoundDirector, state: &PlayerState, frames: usize, engine: &MockEngine| {
         for _ in 0..frames {
-            director.update(dt, state.listener_pose(), Some(state), None);
+            director.update(dt, state.listener_pose(), Some(state), None, &[]);
             engine.finish_started();
         }
     };
@@ -356,42 +356,67 @@ fn ambient_is_stolen_by_higher_priority_and_shots_are_budgeted() {
     assert!(engine.voices()[0].looping);
     assert_eq!(engine.voices()[0].priority, PRIORITY_AMBIENT);
 
-    // 5 sim shots in one update: only 2 started, 3 dropped by the budget.
+    // The counter alone never plays a shot: no shooter position, no voice
+    // (plan 72 V3: the director must not put NPC fire in the listener's head).
     director.update(
         1.0 / 60.0,
         listener(),
         None,
         Some(SimSnapshot { shots: 5 }),
+        &[],
+    );
+    assert_eq!(director.stats().shots, 0);
+    assert_eq!(director.stats().shots_dropped, 0);
+    assert_eq!(engine.voices().len(), 1, "only the ambient voice");
+
+    // 5 positional shots in one update: only the 2 nearest start, 3 are
+    // dropped by the per-update budget.
+    let shots = [
+        PositionalShot { position: [30.0, 0.0, 0.0], volume: 1.0 },
+        PositionalShot { position: [10.0, 0.0, 0.0], volume: 1.0 },
+        PositionalShot { position: [400.0, 0.0, 0.0], volume: 1.0 }, // beyond max distance
+        PositionalShot { position: [12.0, 0.0, 0.0], volume: 0.5 },
+        PositionalShot { position: [20.0, 0.0, 0.0], volume: 1.0 },
+    ];
+    director.update(
+        1.0 / 60.0,
+        listener(),
+        None,
+        Some(SimSnapshot { shots: 10 }),
+        &shots,
     );
     let stats = director.stats();
     assert_eq!(stats.shots, 2, "per-update shot budget");
-    assert_eq!(stats.shots_dropped, 3);
+    assert_eq!(stats.shots_dropped, 3, "one out of range + two over budget");
     assert_eq!(stats.stolen, 1, "ambient voice stolen by the first shot");
     assert!(engine.stopped().contains(&ambient_voice), "ambient stopped");
     assert_eq!(director.active_voices(), 2, "voice budget respected");
 
-    // No new shots while the counter does not move (spam protection).
+    // No new shots while the same slice is not offered again.
     director.update(
         1.0 / 60.0,
         listener(),
         None,
-        Some(SimSnapshot { shots: 5 }),
+        Some(SimSnapshot { shots: 10 }),
+        &[],
     );
     assert_eq!(director.stats().shots, 2);
 
-    // Non-spatial NPC shots: quiet, panned, shot priority.
-    let shots: Vec<VoiceDesc> = engine
+    // Positional NPC shots: spatial at the shooter, attenuated from
+    // max_shot_distance, shot priority, volume = shot_volume * shot.volume.
+    let voices: Vec<VoiceDesc> = engine
         .voices()
         .into_iter()
         .filter(|v| v.priority == PRIORITY_SHOT)
         .collect();
-    assert_eq!(shots.len(), 2);
-    for shot in &shots {
-        assert!(!shot.spatial);
-        assert!(shot.pan.abs() <= 0.5 && shot.pan != 0.0);
-        assert_eq!(shot.volume, DirectorConfig::default().shot_volume);
-    }
-    assert_ne!(shots[0].pan, shots[1].pan, "pan alternates");
+    assert_eq!(voices.len(), 2);
+    let cfg = DirectorConfig::default();
+    assert!(voices.iter().all(|v| v.spatial));
+    assert_eq!(voices[0].position, [10.0, 0.0, 0.0], "nearest shot first");
+    assert_eq!(voices[1].position, [12.0, 0.0, 0.0], "second nearest");
+    assert!((voices[0].volume - cfg.shot_volume).abs() < 1e-6);
+    assert!((voices[1].volume - cfg.shot_volume * 0.5).abs() < 1e-6);
+    assert_eq!(voices[0].attenuation.max_distance, cfg.max_shot_distance);
 }
 
 #[test]
@@ -406,7 +431,7 @@ fn voice_budget_rejects_equal_or_higher_priority_and_events_free_slots() {
     assert!(director.play_footstep(3.0));
     assert_eq!(director.active_voices(), 1);
     // A shot (lower priority than a step) cannot steal the step.
-    assert!(!director.play_shot(None, 0.3));
+    assert!(!director.play_shot([2.0, 0.0, 0.0], 0.3));
     assert_eq!(director.stats().shots, 0);
     assert_eq!(director.stats().rejected, 1);
     assert!(engine.stopped().is_empty());
@@ -419,7 +444,7 @@ fn voice_budget_rejects_equal_or_higher_priority_and_events_free_slots() {
     assert_eq!(director.stats().finished, 1);
 
     // Spatial shot after the slot is free: attenuated from the shooter.
-    assert!(director.play_shot(Some([12.0, 3.0, -4.0]), 0.4));
+    assert!(director.play_shot([12.0, 3.0, -4.0], 0.4));
     let last = *engine.voices().last().unwrap();
     assert!(last.spatial);
     assert_eq!(last.position, [12.0, 3.0, -4.0]);
@@ -471,12 +496,12 @@ fn listener_follows_player_camera_and_master_volume_is_sent() {
     let engine = MockEngine::new();
     let bank = bank_with(&["shot"]);
     let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
-    director.update(1.0 / 60.0, pose, Some(&turned), None);
+    director.update(1.0 / 60.0, pose, Some(&turned), None, &[]);
     let sent = engine.listeners();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0], pose);
     // Unchanged pose is not re-sent.
-    director.update(1.0 / 60.0, pose, Some(&turned), None);
+    director.update(1.0 / 60.0, pose, Some(&turned), None, &[]);
     assert_eq!(engine.listeners().len(), 1);
 
     director.set_master_volume(0.5);

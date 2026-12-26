@@ -9,7 +9,10 @@
 //!   priority (oldest on ties) voice is stolen; a new voice whose priority is
 //!   not strictly higher than the victim's is rejected instead.
 //! * Anti-spam: footsteps follow a speed-dependent cooldown (standing = silent,
-//!   walk ~2/s, run ~3/s) and NPC shots are rate-limited per update.
+//!   walk ~2/s, run ~3/s) and NPC shots are rate-limited per update. Every
+//!   NPC shot is positional at the shooter and attenuated from
+//!   `max_shot_distance`; the simulation shot counter alone never plays a
+//!   voice in the listener's head.
 //! * [`SoundDirector::poll_events`] drains `VoiceFinished` / `VoiceRejected`
 //!   events from the engine and frees those voice slots.
 
@@ -73,7 +76,17 @@ impl PlayerState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SimSnapshot {
     /// Cumulative number of shots fired by the simulation (`WorldSim::counters.shots`).
+    /// Only used to detect a counter reset; it never starts a voice by itself.
     pub shots: u64,
+}
+
+/// One shot fired during the last frame, positioned at the shooter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionalShot {
+    /// Shooter position (eye/muzzle), metres.
+    pub position: [f32; 3],
+    /// Volume multiplier before distance attenuation (`1.0` = full shot).
+    pub volume: f32,
 }
 
 /// Tuning of the [`SoundDirector`].
@@ -93,7 +106,7 @@ pub struct DirectorConfig {
     pub step_volume: f32,
     /// Maximum number of NPC shots started by one [`SoundDirector::update`].
     pub max_shots_per_update: usize,
-    /// NPC shot volume multiplier (non-spatial, quiet).
+    /// NPC shot volume multiplier, applied before the distance attenuation.
     pub shot_volume: f32,
     /// Ambient loop volume multiplier.
     pub ambient_volume: f32,
@@ -175,6 +188,7 @@ pub struct SoundDirector {
     step_variant: usize,
     ambient_voice: Option<VoiceId>,
     last_shots: u64,
+    shot_order: Vec<(usize, f32)>,
     stats: SoundStats,
 }
 
@@ -194,6 +208,7 @@ impl SoundDirector {
             step_variant: 0,
             ambient_voice: None,
             last_shots: 0,
+            shot_order: Vec::new(),
             stats: SoundStats::default(),
         }
     }
@@ -230,14 +245,22 @@ impl SoundDirector {
         }
     }
 
-    /// Per-frame update: listener, footsteps from the player state, NPC shots
-    /// from the simulation shot counter, then event polling.
+    /// Per-frame update: listener, footsteps from the player state, positional
+    /// NPC shots fired since the previous frame, then event polling.
+    ///
+    /// Every entry of `shots` is played at its shooter position (attenuated
+    /// from [`DirectorConfig::max_shot_distance`]) within the per-update
+    /// budget [`DirectorConfig::max_shots_per_update`]; shots beyond the
+    /// audible distance or over the budget are counted in
+    /// [`SoundStats::shots_dropped`]. The simulation counter in `sim` only
+    /// detects a reset — it never starts a voice without a shooter position.
     pub fn update(
         &mut self,
         dt: f32,
         listener: ListenerPose,
         player: Option<&PlayerState>,
         sim: Option<SimSnapshot>,
+        shots: &[PositionalShot],
     ) {
         let dt = if dt.is_finite() {
             dt.clamp(0.0, 0.25)
@@ -255,21 +278,53 @@ impl SoundDirector {
             None => self.step_clock = self.cfg.step_walk_interval,
         }
         if let Some(snap) = sim {
-            if snap.shots > self.last_shots {
-                let delta = snap.shots - self.last_shots;
-                self.last_shots = snap.shots;
-                let budget = self.cfg.max_shots_per_update as u64;
-                let play = delta.min(budget);
-                for _ in 0..play {
-                    self.play_shot(None, self.cfg.shot_volume);
-                }
-                self.stats.shots_dropped += delta - play;
-            } else if snap.shots < self.last_shots {
-                // Counter reset (new simulation): resync without firing.
-                self.last_shots = snap.shots;
+            // The counter tracks the simulation, not playback: a higher value
+            // is fine (positions arrive separately), a lower one is a reset.
+            self.last_shots = snap.shots;
+        }
+        self.play_positional_shots(shots);
+        self.poll_events();
+    }
+
+    /// Plays the positional shots of one frame, nearest-first within the
+    /// per-update budget and only inside `max_shot_distance`.
+    fn play_positional_shots(&mut self, shots: &[PositionalShot]) {
+        if shots.is_empty() {
+            return;
+        }
+        let max_dist = self.cfg.max_shot_distance.max(0.0);
+        let max_dist_sq = max_dist * max_dist;
+        // Reuse the order buffer so a frame with shots never allocates once
+        // the capacity has grown to the largest shot burst seen so far.
+        let mut order = std::mem::take(&mut self.shot_order);
+        order.clear();
+        for (index, shot) in shots.iter().enumerate() {
+            let d = [
+                shot.position[0] - self.listener.position[0],
+                shot.position[1] - self.listener.position[1],
+                shot.position[2] - self.listener.position[2],
+            ];
+            let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+                self.stats.shots_dropped += 1;
+                continue;
+            }
+            order.push((index, dist_sq));
+        }
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let budget = self.cfg.max_shots_per_update;
+        for (rank, &(index, _)) in order.iter().enumerate() {
+            if rank >= budget {
+                self.stats.shots_dropped += 1;
+                continue;
+            }
+            let shot = shots[index];
+            let volume = self.cfg.shot_volume * shot.volume.max(0.0);
+            if !self.play_shot(shot.position, volume) {
+                self.stats.shots_dropped += 1;
             }
         }
-        self.poll_events();
+        self.shot_order = order;
     }
 
     fn update_footsteps(&mut self, dt: f32, player: &PlayerState) {
@@ -329,30 +384,25 @@ impl SoundDirector {
         }
     }
 
-    /// Starts one shot voice. A `Some(position)` shot is spatial (attenuated
-    /// from `max_shot_distance`); `None` is a quiet non-spatial shot with a
-    /// slight alternating pan (NPC fire without a known shooter position).
-    pub fn play_shot(&mut self, position: Option<[f32; 3]>, volume: f32) -> bool {
+    /// Starts one positional shot voice at the shooter `position`, attenuated
+    /// from [`DirectorConfig::max_shot_distance`]. There is no non-spatial
+    /// variant: a shot without a known shooter position is never played.
+    pub fn play_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
         let Some(sound) = self.bank.sound(&self.cfg.shot_name) else {
             self.stats.missing_sounds += 1;
             return false;
         };
-        let mut desc = VoiceDesc::new(VoiceId(0), sound)
+        let desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(volume.max(0.0))
-            .with_priority(PRIORITY_SHOT);
-        if let Some(pos) = position {
-            desc = desc.with_spatial(
-                pos,
+            .with_priority(PRIORITY_SHOT)
+            .with_spatial(
+                position,
                 Attenuation {
                     min_distance: 4.0,
                     max_distance: self.cfg.max_shot_distance,
                     rolloff: 1.5,
                 },
             );
-        } else {
-            let pan = if self.stats.shots % 2 == 0 { -0.25 } else { 0.25 };
-            desc = desc.with_pan(pan);
-        }
         if self.start_voice(desc).is_some() {
             self.stats.shots += 1;
             true

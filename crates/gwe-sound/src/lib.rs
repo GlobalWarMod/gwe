@@ -17,6 +17,7 @@
 mod bank;
 mod director;
 pub mod registry;
+pub mod synth;
 
 pub use registry::{
     bank_entry_value, MusicStateDef, SoundEntry, SoundRegistries, SoundRule,
@@ -24,6 +25,6 @@ pub use registry::{
 
 pub use bank::{BankConfig, SoundBank, SoundBankStats};
 pub use director::{
-    DirectorConfig, PlayerState, SimSnapshot, SoundDirector, SoundStats, PRIORITY_AMBIENT,
-    PRIORITY_SHOT, PRIORITY_STEP, PRIORITY_UI,
+    DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundDirector, SoundStats,
+    PRIORITY_AMBIENT, PRIORITY_SHOT, PRIORITY_STEP, PRIORITY_UI,
 };

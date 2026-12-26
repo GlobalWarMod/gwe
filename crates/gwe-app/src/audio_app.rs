@@ -7,12 +7,18 @@
 //! * listener pose from the player camera (`PlayerSystem`: feet + eye height,
 //!   look direction of `yaw`/`pitch`);
 //! * footsteps driven by the player horizontal speed and ground contact;
-//! * NPC combat shots from the `--sim --combat` shot counter;
+//! * NPC combat shots from the simulation's `ShotEvent::ShotFired` events
+//!   (`--sim --combat`), played positionally at the shooter (never as a
+//!   non-spatial voice in the listener's head);
 //! * one looping ambient sound for the level.
 //!
 //! Missing audio hardware is not an error: `CpalAudio::start` falls back to the
 //! null backend (logged) and a start failure only logs a warning — the app
 //! keeps running silently.
+//!
+//! The `shot` role only accepts real weapon samples; a voice phrase is never a
+//! fallback. When no weapon sample exists (the light test root), a synthesized
+//! gunshot placeholder is registered instead.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,8 +26,10 @@ use std::time::Instant;
 
 use gwe_audio::{AudioEngine, ListenerPose};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
+use gwe_headless::sim::{ShotEvent, WorldSim};
 use gwe_sound::{
-    BankConfig, DirectorConfig, PlayerState, SimSnapshot, SoundBank, SoundDirector,
+    synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
+    SoundDirector,
 };
 
 use crate::player::PlayerSystem;
@@ -54,10 +62,13 @@ const ROLE_CANDIDATES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // Real gunshot samples only (`sounds/weapons/...`); a voice phrase is
+        // never a shot fallback. Without a sample the synthetic placeholder is
+        // registered below.
         "shot",
         &[
             "gamedata/sounds/weapons/ak/ak_shoot1.ogg",
-            "gamedata/sounds/real/attack_3.ogg",
+            "gamedata/sounds/weapons/ak/ak_shoot.ogg",
         ],
     ),
     (
@@ -93,6 +104,10 @@ pub struct AudioApp {
     backend: String,
     sample_rate: u32,
     channels: u16,
+    /// Shots drained from the simulation for the next [`Self::frame`].
+    pending_shots: Vec<PositionalShot>,
+    /// Reusable event buffer for [`Self::collect_sim_shots`] (no per-frame alloc).
+    shot_events: Vec<ShotEvent>,
 }
 
 impl AudioApp {
@@ -137,6 +152,24 @@ impl AudioApp {
                 Some(rel) => {
                     bank.register(*role, *rel);
                     role_lines.push(format!("audio: sound '{role}' <- {rel}"));
+                }
+                None if *role == "shot" => {
+                    let sr = if device.sample_rate == 0 {
+                        synth::SYNTH_SAMPLE_RATE
+                    } else {
+                        device.sample_rate
+                    };
+                    bank.register_decoded(
+                        "shot",
+                        Arc::new(synth::gunshot(sr, 0)),
+                    );
+                    let line = format!(
+                        "audio: sound 'shot' <- synthetic gunshot placeholder ({} Hz, no weapon sample of {candidates:?} in the root)",
+                        sr
+                    );
+                    log::warn!("{line}");
+                    println!("{line}");
+                    role_lines.push(line);
                 }
                 None => {
                     let line = format!(
@@ -200,12 +233,36 @@ impl AudioApp {
             backend: format!("{:?}", device.backend),
             sample_rate: device.sample_rate,
             channels: device.channels,
+            pending_shots: Vec::new(),
+            shot_events: Vec::new(),
         })
     }
 
-    /// Per-frame update: listener from the player camera, footsteps, NPC shots
-    /// and voice event polling. `paused` silences movement; `sim_shots` is the
-    /// cumulative shot counter of `WorldSim::counters.shots`.
+    /// Drains the simulation's undrained shot events and keeps the
+    /// `ShotFired` ones (shooter position) for the next [`Self::frame`].
+    /// Must be called once per frame before `frame`; the reusable buffers
+    /// mean no allocation once the queue capacity has settled.
+    pub fn collect_sim_shots(&mut self, sim: &mut WorldSim) {
+        self.pending_shots.clear();
+        self.shot_events.clear();
+        sim.drain_shot_events_into(&mut self.shot_events);
+        for event in &self.shot_events {
+            if let ShotEvent::ShotFired { origin, .. } = event {
+                if origin.iter().all(|v| v.is_finite()) {
+                    self.pending_shots.push(PositionalShot {
+                        position: *origin,
+                        volume: 1.0,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Per-frame update: listener from the player camera, footsteps, the
+    /// positional NPC shots collected by [`Self::collect_sim_shots`] and voice
+    /// event polling. `paused` silences movement; `sim_shots` is the
+    /// cumulative shot counter of `WorldSim::counters.shots` (reset detection
+    /// only — it never starts a voice by itself).
     pub fn frame(
         &mut self,
         dt: f32,
@@ -223,14 +280,20 @@ impl AudioApp {
             self.listener = p.listener_pose();
         }
         let sim = sim_shots.map(|shots| SimSnapshot { shots });
-        self.director
-            .update(dt, self.listener, player.as_ref(), sim);
+        self.director.update(
+            dt,
+            self.listener,
+            player.as_ref(),
+            sim,
+            &self.pending_shots,
+        );
+        self.pending_shots.clear();
     }
 
-    /// Starts the existing `shot` bank voice for a local player weapon shot
-    /// (`--weapon`): spatial at the muzzle when `position` is given. Returns
-    /// `false` when the role is missing or the voice budget rejects it.
-    pub fn play_weapon_shot(&mut self, position: Option<[f32; 3]>, volume: f32) -> bool {
+    /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)
+    /// at the muzzle `position`. Returns `false` when the role is missing or
+    /// the voice budget rejects it.
+    pub fn play_weapon_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
         self.director.play_shot(position, volume)
     }
 
@@ -312,16 +375,49 @@ mod tests {
                 assert!(rel.ends_with(".ogg"), "role {role} path {rel}");
             }
         }
+        // A `shot` sample is optional: without one the synthetic gunshot
+        // placeholder is registered, so the role never falls back to a voice
+        // phrase.
+        let shot = ROLE_CANDIDATES
+            .iter()
+            .find(|(role, _)| *role == "shot")
+            .expect("shot role");
+        for rel in shot.1 {
+            assert!(rel.contains("/weapons/"), "shot sample {rel}");
+            assert!(
+                !rel.contains("real/") && !rel.contains("attack") && !rel.contains("help_"),
+                "a voice phrase must never be a shot candidate: {rel}"
+            );
+        }
         // The light test root fallback exists on the machine (read-only check).
         let root = Path::new(r"D:\Games\GlobalWarRust");
         if root.join("gamedata/sounds").is_dir() {
             for (role, candidates) in ROLE_CANDIDATES {
+                if *role == "shot" {
+                    continue;
+                }
                 assert!(
                     candidates.iter().any(|rel| root.join(rel).is_file()),
                     "role {role} has no existing candidate in the test root"
                 );
             }
         }
+    }
+
+    #[test]
+    fn synthetic_shot_placeholder_fills_the_missing_sample() {
+        let audio = synth::gunshot(44_100, 0);
+        assert_eq!(audio.channels, 1);
+        assert!(audio.peak() > 0.5);
+        let mut bank = SoundBank::new();
+        bank.register_decoded("shot", Arc::new(audio));
+        // Preloaded buffers become bank sounds during `load` (no file entries
+        // here, so nothing is read from the root).
+        let stats = bank.load(Path::new("."));
+        assert_eq!(stats.sounds, 1);
+        assert_eq!(stats.failed, 0);
+        assert!(bank.has("shot"));
+        assert!(bank.sound("shot").is_some());
     }
 
     #[test]

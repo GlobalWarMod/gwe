@@ -107,7 +107,8 @@ X-Ray) — нет.
   GlobalWar, затем лёгкий тестовый корень): `footstep_a` —
   `gamedata/sounds/material/human/step/asphalt1.ogg` (фолбэк `gamedata/sounds/help_4.ogg`),
   `footstep_b` — `…/asphalt2.ogg` (`help_6.ogg`), `shot` —
-  `gamedata/sounds/weapons/ak/ak_shoot1.ogg` (`gamedata/sounds/real/attack_3.ogg`), `ambient` —
+  `gamedata/sounds/weapons/ak/ak_shoot1.ogg` (`…/ak/ak_shoot.ogg`; файла нет — синтетическая
+  заглушка `gwe_sound::synth::gunshot`, голосовая фраза не используется), `ambient` —
   `gamedata/sounds/ambient/background/marsh_bkg_1.ogg` (`intro_music_1.ogg`). Лимиты декода:
   файл > `MAX_FILE_BYTES` (4 МиБ) пропускается, суммарный PCM — `MAX_TOTAL_PCM_BYTES`
   (64 МиБ) (`audio_app.rs:32-36`).

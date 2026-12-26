@@ -104,13 +104,17 @@ channels 2, max_voices 32, master_volume 1.0, tick_interval }`). Использ�
   `step_run_speed = 4.5` м/с и `step_run_interval = 0.32` с выше; варианты
   `footstep_a`/`footstep_b` чередуются; громкость `step_volume * (0.85 + 0.15 * faster)`
   (`step_volume = 0.6`).
-- **Выстрелы NPC**: из прироста `SimSnapshot { shots }` (счётчик
-  `WorldSim::counters.shots`), не больше `max_shots_per_update = 2` за обновление,
-  остаток считается в `shots_dropped`; уменьшение счётчика (новая симуляция) —
-  ресинхронизация без звука. `play_shot(Some(pos), vol)` делает голос
-  **пространственным** (`Attenuation { min_distance: 4.0, max_distance: 80.0,
-  rolloff: 1.5 }`), `play_shot(None, vol)` — тихий не-пространственный с попеременным
-  pan `±0.25`; громкость `shot_volume = 0.35`.
+- **Выстрелы NPC**: только позиционные — из событий симуляции `ShotEvent::ShotFired`
+  (позиция стрелка `origin`), срезом `&[PositionalShot { position, volume }]` в
+  `SoundDirector::update`. В пределах `max_shot_distance = 80.0` м играются ближайшие
+  к слушателю, не больше `max_shots_per_update = 2` за обновление; выстрелы дальше
+  дистанции, сверх бюджета и отклонённые бюджетом голосов считаются в `shots_dropped`.
+  `play_shot(position, vol)` — всегда пространственный
+  (`Attenuation { min_distance: 4.0, max_distance: 80.0, rolloff: 1.5 }`), громкость
+  `shot_volume = 0.35` × `volume`; не-пространственного варианта нет — выстрел без
+  позиции стрелка не звучит. Счётчик `SimSnapshot { shots }` (`WorldSim::counters.shots`)
+  служит только для синхронизации (сброс при новой симуляции) и сам голосов не
+  запускает.
 - **Эмбиент**: `play_ambient(name)` — один лупящийся голос (`ambient_volume = 0.25`),
   заменяющий предыдущий.
 - **UI-онишоты**: `ui_volume = 0.8`.
@@ -140,11 +144,17 @@ channels 2, max_voices 32, master_volume 1.0, tick_interval }`). Использ�
 |---|---|
 | `footstep_a` | `gamedata/sounds/material/human/step/asphalt1.ogg` → `gamedata/sounds/help_4.ogg` |
 | `footstep_b` | `gamedata/sounds/material/human/step/asphalt2.ogg` → `gamedata/sounds/help_6.ogg` |
-| `shot` | `gamedata/sounds/weapons/ak/ak_shoot1.ogg` → `gamedata/sounds/real/attack_3.ogg` |
+| `shot` | `gamedata/sounds/weapons/ak/ak_shoot1.ogg` → `gamedata/sounds/weapons/ak/ak_shoot.ogg`; файла нет — синтетическая заглушка `gwe_sound::synth::gunshot` (см. ниже), голосовая фраза никогда не используется |
 | `ambient` | `gamedata/sounds/ambient/background/marsh_bkg_1.ogg` → `gamedata/sounds/intro_music_1.ogg` |
 
   Нет ни одного кандидата — warn `audio: sound '<role>' missing (...); role stays silent`,
-  роль молчит;
+  роль молчит. Исключение — `shot`: если файла оружия нет (лёгкий тестовый корень без
+  `sounds/weapons`), один раз при старте регистрируется синтетический выстрел
+  `synth::gunshot(частота устройства, 0)` (`SoundBank::register_decoded`, 280 мс,
+  детерминированный шум + низкочастотный удар, пик 0.8) со строкой
+  `audio: sound 'shot' <- synthetic gunshot placeholder (<Hz>, no weapon sample of [...]
+  in the root)`. Это заглушка до подстановки реальных `snd_shoot` по оружию (план 72,
+  W4/V3).
 - `SoundDirector::new(engine, bank, DirectorConfig::default())`, затем
   `play_ambient("ambient")` (если не влез в бюджет голосов — warn).
 
@@ -154,13 +164,18 @@ channels 2, max_voices 32, master_volume 1.0, tick_interval }`). Использ�
 (`audio: sound 'footstep_a' <- gamedata/sounds/...`) и
 `audio: ambient looping|silent (...) | start <ms> (master volume <f>)`.
 
-**Кадр** (`AudioApp::frame(dt, paused, player, sim_shots)`, `main.rs:3742-3745`):
+**Кадр**: `AudioApp::collect_sim_shots(&mut WorldSim)` (вызывается в `main.rs` перед
+`frame` при `--sim`): дренирует события симуляции
+(`WorldSim::drain_shot_events_into`) в переиспользуемый буфер и складывает
+`ShotFired { origin }` с конечными координатами в `pending_shots` (аллокаций на кадр
+нет после прогрева буферов). Затем `AudioApp::frame(dt, paused, player, sim_shots)`:
 
 - `player_state(player)` — снимок игрока (`position` ног, `velocity`, `grounded`, `yaw`,
   `pitch`, `eye_height`); при `paused` скорость обнуляется, чтобы шаги стихли;
 - слушатель = `listener_pose()`; `sim_shots` = `WorldSim::counters.shots` (когда есть
   `--sim --combat`);
-- `director.update(dt, listener, player, sim)` — шаги, выстрелы, опрос событий.
+- `director.update(dt, listener, player, sim, &pending_shots)` — шаги, позиционные
+  выстрелы, опрос событий; `pending_shots` очищается.
 
 **Отчёт** (`AudioApp::report_lines`, печатается при завершении рядом с прочими
 сводками):
@@ -192,12 +207,11 @@ channels 2, max_voices 32, master_volume 1.0, tick_interval }`). Использ�
 
 ## 6. Ограничения
 
-- **Пространственность в приложении не используется.** Микшер и дирижёр умеют
-  пространственные голоса (`VoiceDesc::with_spatial`, дистанционное затухание +
-  pan от слушателя), но `AudioApp` вызывает `play_shot(None, ...)` — выстрелы NPC
-  звучат как не-пространственные с попеременным pan `±0.25`, без учёта позиции
-  стрелка, дистанции и окклюзии. Позиционный звук доступен только через API
-  `SoundDirector::play_shot(Some(pos), vol)`.
+- **Нет окклюзии/реверба и HRTF.** Пространственные выстрелы NPC используют
+  дистанционное затухание и pan от слушателя, но не проверяют перекрытие стенами
+  (окклюзия) и не используют реверб; фильтров/HRTF нет. Звук выстрела один на все
+  оружия (роль `shot`), реальные `snd_shoot`/`snd_reload`/`snd_empty` из LTX оружия
+  ещё не читаются (план 72, W4/V3).
 - Нет выбора материала шагов (только `asphalt1/asphalt2` или заглушки), нет звуков
   анимаций (`Footstep`/`Shot` события `gwe-anim` в звук не подключены), нет звуков
   оружия игрока, диалогов (`<snd>` в диалогах не проигрывается), UI-кликов, музыки и

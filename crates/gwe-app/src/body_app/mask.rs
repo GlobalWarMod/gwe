@@ -22,12 +22,16 @@
 //!
 //! # Presets
 //!
-//! * [`BodyMask::lower_body`] (`--body-mask lower`, the default): pelvis, the
-//!   lowest spine bone (lower abdomen), both thighs, calves, feet and toes —
-//!   the real `bip01_*` bones of the GlobalWar character skeletons
-//!   (`meshes/actors/*/*.ogf`: 42 bones, see [`LOWER_BODY_BONES`]). Head,
-//!   neck, chest/upper torso (`bip01_spine1/2`), clavicles, arms, hands and
-//!   fingers are cut away.
+//! * [`BodyMask::lower_body`] (`--body-mask lower`, the default): both thighs,
+//!   calves, feet and toes — the real `bip01_*` bones of the GlobalWar
+//!   character skeletons (`meshes/actors/*/*.ogf`: 42 bones, see
+//!   [`LOWER_BODY_BONES`]). Head, neck, chest/upper torso (`bip01_spine1/2`),
+//!   **pelvis and lowest spine (`bip01_pelvis`, `bip01_spine` — the lower
+//!   abdomen)**, clavicles, arms, hands and fingers are cut away. The pelvis
+//!   and lower abdomen are excluded on purpose: the camera sits at eye height
+//!   inside their volume, so looking down showed the interior of the torso
+//!   instead of the front of the legs (run observation 2026-12-27, `plans/48`
+//!   §7).
 //! * [`BodyMask::all`] (`--body-mask all`): no filtering — the whole model
 //!   (diagnostics / screenshots; the arms and head are then drawn too).
 //! * [`BodyMask::from_bones`]: any custom bone list (the mask is data, not a
@@ -40,10 +44,10 @@ pub const LOWER_BODY_PRESET: &str = "lower";
 
 /// Bone names of the `LowerBody` preset — real `bip01_*` bones of the GW
 /// character skeletons (`meshes/actors/stalker_hero/stalker_hero_1.ogf` and
-/// the `actor_visual` suit models).
+/// the `actor_visual` suit models). Legs only: `bip01_pelvis` and
+/// `bip01_spine` are deliberately absent so the eye-height camera never looks
+/// into the torso interior.
 pub const LOWER_BODY_BONES: &[&str] = &[
-    "bip01_pelvis",
-    "bip01_spine",
     "bip01_l_thigh",
     "bip01_r_thigh",
     "bip01_l_calf",
@@ -71,8 +75,8 @@ pub struct BodyMask {
 }
 
 impl BodyMask {
-    /// Default preset: the lower part of the body (pelvis, lower torso, legs,
-    /// feet, toes); see [`LOWER_BODY_BONES`].
+    /// Default preset: the legs (thighs, calves, feet, toes); pelvis and
+    /// lower torso are excluded; see [`LOWER_BODY_BONES`].
     pub fn lower_body() -> Self {
         Self::from_bones(LOWER_BODY_PRESET, LOWER_BODY_BONES)
     }
@@ -362,14 +366,20 @@ mod tests {
         assert_eq!(stats.kept_triangles, 2);
         assert_eq!(stats.removed_triangles, 2);
         assert_eq!(stats.source_vertices, 6);
-        assert_eq!(stats.kept_vertices, 3, "only the 3 lower vertices remain");
+        assert_eq!(stats.kept_vertices, 3, "thigh, foot and the pelvis vertex they share");
         assert_eq!(stats.removed_vertices, 3);
         assert_eq!(stats.bones, 4);
-        // The synthetic skeleton has only 3 of the 10 LowerBody bones: the
-        // mask reports the rest as missing instead of ignoring them.
-        assert_eq!(stats.missing_bones.len(), LOWER_BODY_BONES.len() - 3);
+        // The synthetic skeleton has only 2 of the 8 LowerBody bones (thigh,
+        // foot); the pelvic/head bones are not part of the preset any more and
+        // the remaining preset bones are reported as missing.
+        assert_eq!(stats.missing_bones.len(), LOWER_BODY_BONES.len() - 2);
         assert!(stats.missing_bones.iter().any(|b| b == "bip01_r_thigh"));
-        assert!(stats.visible_bones.contains(&"bip01_pelvis".to_string()));
+        assert!(
+            !LOWER_BODY_BONES.contains(&"bip01_pelvis")
+                && !LOWER_BODY_BONES.contains(&"bip01_spine"),
+            "pelvis and lower spine must stay out of the legs-only preset"
+        );
+        assert!(!stats.visible_bones.contains(&"bip01_pelvis".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_thigh".to_string()));
         assert!(stats.visible_bones.contains(&"bip01_l_foot".to_string()));
         assert!(!stats.visible_bones.contains(&"bip01_head".to_string()));

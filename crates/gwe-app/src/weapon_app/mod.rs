@@ -591,7 +591,7 @@ impl WeaponApp {
                     self.flashes_spawned += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
-                    if a.play_weapon_shot(Some(muzzle_pos), PLAYER_SHOT_VOLUME) {
+                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME) {
                         self.sounds_played += 1;
                     }
                 }

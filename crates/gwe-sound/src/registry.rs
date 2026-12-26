@@ -91,7 +91,7 @@ const BUILTIN_BANKS: &[(&str, &[&str])] = &[
         "shot",
         &[
             "gamedata/sounds/weapons/ak/ak_shoot1.ogg",
-            "gamedata/sounds/real/attack_3.ogg",
+            "gamedata/sounds/weapons/ak/ak_shoot.ogg",
         ],
     ),
     (

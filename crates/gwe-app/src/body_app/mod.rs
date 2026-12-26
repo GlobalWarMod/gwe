@@ -23,8 +23,8 @@
 //! # Mask
 //!
 //! The full character mesh is filtered **once at load** by the precomputed
-//! [`BodyMask`] (default preset [`mask::LOWER_BODY_PRESET`]: pelvis, lowest
-//! spine bone, thighs, calves, feet, toes; head/torso/arms cut away): dropped
+//! [`BodyMask`] (default preset [`mask::LOWER_BODY_PRESET`]: thighs, calves,
+//! feet, toes — legs only, head/torso/pelvis/arms cut away): dropped
 //! triangles + a compacted vertex buffer, so the GPU never skins the hidden
 //! parts and the hot path never touches the mask. The kept part still uses the
 //! full skeleton palette, so it deforms with the animated hips/knees/ankles.

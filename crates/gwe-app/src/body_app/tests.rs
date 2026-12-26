@@ -423,11 +423,14 @@ fn real_suit_body_model_uses_one_lod_window_before_the_mask() {
     };
     let stats = &lower.mask_stats;
     assert_eq!(stats.source_triangles, 5_302, "mask input is the LOD window");
+    // Legs-only preset (pelvis and lower spine excluded, run observation
+    // 2026-12-27): 1 096 of the 5 302 LOD-window triangles; the pelvis/lower
+    // abdomen accounted for the other 484 of the earlier 1 580.
     assert_eq!(
-        stats.kept_triangles, 1_580,
-        "lower-body votes on the LOD window only (10 861 with all LODs)"
+        stats.kept_triangles, 1_096,
+        "legs-only votes on the LOD window (no pelvis/lower torso)"
     );
-    assert_eq!(stats.removed_triangles, 5_302 - 1_580);
+    assert_eq!(stats.removed_triangles, 5_302 - 1_096);
     assert!(
         stats.missing_bones.is_empty(),
         "missing mask bones: {:?}",
