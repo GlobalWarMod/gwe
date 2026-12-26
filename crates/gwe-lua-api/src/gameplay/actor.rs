@@ -5,6 +5,8 @@
 //! | `gwe.actor.state()` | `{ hp, max_hp, stamina, max_stamina, ammo, max_ammo, money }` |
 //! | `gwe.actor.apply_damage(amount)` | subtracts hp, dispatches `player_damaged { damage, hp, max_hp }`, returns the same table |
 //! | `gwe.actor.heal(amount)` | adds hp (clamped to `max_hp`), returns the new hp |
+//! | `gwe.actor.change_hp(delta)` | additive hp change (positive heals, negative hurts; X-Ray `ChangeHealth` semantics), clamped to `0..=max_hp`, returns the new hp |
+//! | `gwe.actor.change_stamina(delta)` | additive stamina change (X-Ray `ChangePower` semantics), clamped to `0..=max_stamina`, returns the new stamina |
 //! | `gwe.actor.set_hp(hp)` / `set_stamina(s)` / `set_ammo(n)` | clamps + stores, returns the stored value |
 //! | `gwe.actor.reload_ammo()` | sets `ammo = max_ammo`, returns it |
 //! | `gwe.actor.set_money(n)` | sets the shared inventory wallet, dispatches `money_changed { money }` |
@@ -75,10 +77,26 @@ impl ActorState {
         self.hp
     }
 
+    /// Applies a health delta (X-Ray `ChangeHealth` semantics: positive heals,
+    /// negative hurts), clamped to `0..=max_hp`; returns the new hp.
+    pub fn change_hp(&mut self, delta: f32) -> f32 {
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        self.hp = (self.hp + delta).clamp(0.0, self.max_hp.max(1.0));
+        self.hp
+    }
+
     /// Sets stamina (clamped to `0..=max_stamina`); returns the stored value.
     pub fn set_stamina(&mut self, stamina: f32) -> f32 {
         let stamina = if stamina.is_finite() { stamina } else { 0.0 };
         self.stamina = stamina.clamp(0.0, self.max_stamina.max(1.0));
+        self.stamina
+    }
+
+    /// Applies a stamina delta (X-Ray `ChangePower` semantics), clamped to
+    /// `0..=max_stamina`; returns the new stamina.
+    pub fn change_stamina(&mut self, delta: f32) -> f32 {
+        let delta = if delta.is_finite() { delta } else { 0.0 };
+        self.stamina = (self.stamina + delta).clamp(0.0, self.max_stamina.max(1.0));
         self.stamina
     }
 
@@ -179,9 +197,19 @@ impl SharedActor {
         self.lock().set_hp(hp)
     }
 
+    /// Applies a health delta (clamped); returns the new hp.
+    pub fn change_hp(&self, delta: f32) -> f32 {
+        self.lock().change_hp(delta)
+    }
+
     /// Sets stamina (clamped); returns the stored value.
     pub fn set_stamina(&self, stamina: f32) -> f32 {
         self.lock().set_stamina(stamina)
+    }
+
+    /// Applies a stamina delta (clamped); returns the new stamina.
+    pub fn change_stamina(&self, delta: f32) -> f32 {
+        self.lock().change_stamina(delta)
     }
 
     /// Sets loaded ammo (clamped); returns the stored value.
@@ -324,11 +352,27 @@ pub(crate) fn register(
         Ok(ScriptValue::Number(f64::from(hp_actor.set_hp(hp))))
     })?;
 
+    let change_hp_actor = actor.clone();
+    wrap(host, "gwe.actor._change_hp", move |args| {
+        let delta = number_arg(args, "change_hp")?;
+        Ok(ScriptValue::Number(f64::from(
+            change_hp_actor.change_hp(delta),
+        )))
+    })?;
+
     let stamina_actor = actor.clone();
     wrap(host, "gwe.actor._set_stamina", move |args| {
         let stamina = number_arg(args, "set_stamina")?;
         Ok(ScriptValue::Number(f64::from(
             stamina_actor.set_stamina(stamina),
+        )))
+    })?;
+
+    let change_stamina_actor = actor.clone();
+    wrap(host, "gwe.actor._change_stamina", move |args| {
+        let delta = number_arg(args, "change_stamina")?;
+        Ok(ScriptValue::Number(f64::from(
+            change_stamina_actor.change_stamina(delta),
         )))
     })?;
 
@@ -373,8 +417,16 @@ function actor.set_hp(hp)
     return actor._set_hp(hp)
 end
 
+function actor.change_hp(delta)
+    return actor._change_hp(delta)
+end
+
 function actor.set_stamina(stamina)
     return actor._set_stamina(stamina)
+end
+
+function actor.change_stamina(delta)
+    return actor._change_stamina(delta)
 end
 
 function actor.set_ammo(n)

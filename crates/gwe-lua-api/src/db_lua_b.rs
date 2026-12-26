@@ -114,6 +114,15 @@ local function actor_state_snapshot()
   return nil
 end
 
+-- A new actor object starts with an empty condition mirror: the previous
+-- actor's values must not leak into the next one.
+local function set_actor_object(obj)
+  if actor_state.object ~= obj then
+    actor_state.object = obj
+    actor_fields = {}
+  end
+end
+
 local function clamp01(value)
   local number = tonumber(value) or 0
   if number < 0 then return 0 end
@@ -121,49 +130,82 @@ local function clamp01(value)
   return number
 end
 
+-- Positive host maximum of an actor vitals field (`max_hp` / `max_stamina`),
+-- with the GWE default scale (100) when the host does not report one.
+local function host_max(value)
+  if type(value) == "number" and value > 0 then return value end
+  return 100
+end
+
+-- Confirmed fraction (`current / max`, 0..1) of an actor vitals field read
+-- from the host (`gwe.actor.state()`); `nil` when the host state is missing.
+local function host_fraction(current_key, max_key)
+  local state = actor_state_snapshot()
+  if state == nil then return nil end
+  local current = state[current_key]
+  local maximum = state[max_key]
+  if type(current) ~= "number" or type(maximum) ~= "number" or maximum <= 0 then
+    return nil
+  end
+  return current / maximum
+end
+
+-- X-Ray condition properties are `Change*` DELTAS (plan 54 X4): the value
+-- assigned is a normalized 0..1 delta added to the confirmed host value
+-- (`actor.health = 0.005` heals 0.5 HP at 50/100), never an absolute set.
+-- Reads always return the confirmed fraction, not a cached mirror value.
 actor_props.health = {
   get = function()
+    local fraction = host_fraction("hp", "max_hp")
+    if fraction ~= nil then return fraction end
     local value = actor_fields.health
     if value == nil then value = field_get_n(actor_id(), "health") end
-    if value == nil then
-      local state = actor_state_snapshot()
-      if state and type(state.hp) == "number" and type(state.max_hp) == "number" and state.max_hp > 0 then
-        value = state.hp / state.max_hp
-      end
-    end
     if value == nil then return 1.0 end
     return value
   end,
   set = function(_, value)
-    local v = clamp01(value)
-    actor_field_set("health", v)
+    local delta = tonumber(value) or 0
     local state = actor_state_snapshot()
-    if state and gwe.actor and gwe.actor.set_hp then
-      gwe.actor.set_hp(v * ((state.max_hp and state.max_hp > 0) and state.max_hp or 100))
+    if state and gwe and gwe.actor and gwe.actor.change_hp then
+      local max_hp = host_max(state.max_hp)
+      local hp = gwe.actor.change_hp(delta * max_hp)
+      if type(hp) == "number" then
+        actor_field_set("health", hp / max_hp)
+      end
+      return
     end
+    -- No host actor state: additive mirror clamped to 0..1.
+    local base = actor_fields.health
+    if base == nil then base = field_get_n(actor_id(), "health") end
+    if base == nil then base = 1.0 end
+    actor_field_set("health", clamp01(base + delta))
   end,
 }
 
 actor_props.power = {
   get = function()
+    local fraction = host_fraction("stamina", "max_stamina")
+    if fraction ~= nil then return fraction end
     local value = actor_fields.power
     if value == nil then value = field_get_n(actor_id(), "power") end
-    if value == nil then
-      local state = actor_state_snapshot()
-      if state and type(state.stamina) == "number" and type(state.max_stamina) == "number" and state.max_stamina > 0 then
-        value = state.stamina / state.max_stamina
-      end
-    end
     if value == nil then return 1.0 end
     return value
   end,
   set = function(_, value)
-    local v = clamp01(value)
-    actor_field_set("power", v)
+    local delta = tonumber(value) or 0
     local state = actor_state_snapshot()
-    if state and gwe.actor and gwe.actor.set_stamina then
-      gwe.actor.set_stamina(v * ((state.max_stamina and state.max_stamina > 0) and state.max_stamina or 100))
+    if state and gwe and gwe.actor and gwe.actor.change_stamina then
+      local max_stamina = host_max(state.max_stamina)
+      local stamina = gwe.actor.change_stamina(delta * max_stamina)
+      if type(stamina) == "number" then
+        actor_field_set("power", stamina / max_stamina)
+      end
+      return
     end
+    local base = actor_fields.power
+    if base == nil then base = field_get_n(actor_id(), "power") end
+    if base == nil then base = 1.0 end
+    actor_field_set("power", clamp01(base + delta))
   end,
 }
 
@@ -230,7 +272,7 @@ local function guard_actor(db)
   end
   mt.__newindex = function(t, k, v)
     if k == "actor" then
-      actor_state.object = v
+      set_actor_object(v)
       return
     end
     if type(old_newindex) == "function" then
@@ -423,13 +465,13 @@ local function make_db_stub()
   end
   function db.add_actor(obj)
     if obj == nil then return end
-    actor_state.object = obj
+    set_actor_object(obj)
     db.add_obj(obj)
   end
   function db.del_actor()
     local obj = actor_state.object
     if obj ~= nil then db.del_obj(obj) end
-    actor_state.object = nil
+    set_actor_object(nil)
   end
   function db.add_heli(obj)
     local id = object_id(obj)

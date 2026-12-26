@@ -192,11 +192,16 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 `RegisterScriptCallback(name, fn[, throttle_ms])` →
 `axr_main.callback_set`, `UnregisterScriptCallback(name, fn)` →
 `axr_main.callback_unset`, `SendScriptCallback(name, ...)` →
-`axr_main.make_callback(name, ...)` (возвращает число доставок). Поддерживаются
-функции, таблицы/userdata с полем `Call` (обёртка `function(...) return obj:Call(...) end`);
+`axr_main.make_callback(name, ...)` (возвращает число успешных доставок). Поддерживаются
+функции, объекты с методом имени события (вызывается с `self`: `obj[name](obj, ...)`) и
+таблицы/userdata с полем `Call` (обёртка `function(...) return obj:Call(...) end`); приоритет —
+функция, затем метод события, затем `Call`. Ошибка слушателя изолирована (`pcall`) и не прерывает
+остальных, считается в `axr_main.callback_errors(name)` (без имени — сумма); лог ошибок
+троттлится (игровые события — по `gwe.tick()` раз в 60 тиков при тике > 0, UI-события
+`on_key_press/release/hold`, `opt_menu_on_accepted` — по `time_global()` раз в 1000 мс).
 `throttle_ms` — минимальный интервал между вызовами по `time_global()`.
 Снимок списка берётся до рассылки, поэтому `Register/Unregister` внутри
-обработчика безопасны.
+обработчика безопасны; слушатель, отписанный во время рассылки, пропускается.
 
 Объявленными (`axr_main.is_declared`) считаются имена движковых событий GW:
 `actor_on_first_update`, `actor_on_update`, `actor_on_update_fast`,
@@ -345,9 +350,12 @@ NUL, префиксы дисков; `AssetFs` пишет только в `appdat
 `item_in_slot`, `active_item`, `active_slot`, `activate_slot`, `iterate_inventory`,
 `transfer_item`, `give_game_news`, `clsid`, `set_actor_position`, `direction` — с делегированием
 объекту актора (если он есть) и фолбэками на `gwe.actor`/`gwe.inventory`/`gwe.dialogs`.
-Свойства-витали: `health` (чтение: зеркало → `gwe.actor.state().hp/max_hp` → 1.0; запись:
-clamp 0..1 → зеркало + `gwe.actor.set_hp`), `power` (то же для stamina), `radiation`/`bleeding`
-(0.0), `satiety`/`psy_health` (1.0) — зеркало без clamp. Динамические поля (`deimos_intensity`,
+Свойства-витали: `health` (чтение — подтверждённое `gwe.actor.state().hp/max_hp`, не кеш;
+запись `db.actor.health = v` — дельта X-Ray `ChangeHealth`: `+ v*max_hp` через
+`gwe.actor.change_hp`, clamp 0..max_hp), `power` (то же для стамины через
+`gwe.actor.change_stamina`), `radiation`/`bleeding` (0.0), `satiety`/`psy_health` (1.0) —
+пока зеркало без clamp. Смена объекта актора (`db.actor = obj`, `add_actor`, `del_actor`)
+очищает зеркало свойств. Динамические поля (`deimos_intensity`,
 `afterFirstUpdate`) — обычные поля прокси. Неизвестное поле — `nil`; вызов неизвестного метода —
 ошибка Lua `attempt to call a nil value` (как в GW), без паники VM.
 
@@ -424,6 +432,9 @@ backing для `push`; `release(id)` — снять запись и `db.storage[
   (`ltx document is read-only`, как `R_ASSERT(!eReadOnly)`). Разобранный документ общий из кэша по
   каноническому ключу (`configs/x.ltx`, `appdata/x.ltx`, `scripts/x.ltx`);
 * отсутствующий файл — не ошибка: хэндл пустой, чтения дают `false`/`nil` (как пустой `CInifile`);
+* существующий, но нечитаемый файл — ошибка Lua `cannot read '<путь>': …`: чтение, первая правка
+  (`set_readonly(false)`/`w_string`) и `save`/`save_as` возвращают ошибку, а не пустой документ;
+  `save_as` при ошибке чтения источника не трогает файл цели (прежние байты остаются);
 * `system_ini()` — синглтон `system.ltx` (один и тот же Lua-объект на VM: `rawequal(system_ini(), system_ini())`,
   поэтому `ini_cache[ini]` из `_g.script` попадает); `game_ini()` / `openxray_ini()` — такие же
   синглтоны `game.ltx` / `openxray.ltx`; `reload_system_ini()` сбрасывает кэш и перечитывает файл,
@@ -456,7 +467,10 @@ backing для `push`; `release(id)` — снять запись и `db.storage[
   `_g.script:2692`); `set_override_names` не нужен — writer всегда перезаписывает ключ;
 * после сохранения запись кэша пути заменяется, поэтому любой хэндл и `ini_file(path)`, открытый
   позже, видит новое значение сразу; `reload()`/`reload_system_ini()`/`gwe.configs.invalidate(path|nil)`
-  сбрасывают кэш (нужно после правки файлов на диске вне Lua).
+  сбрасывают кэш разбора (нужно после правки файлов на диске вне Lua); `invalidate` снимает **только
+  кэш разбора** — живые хэндлы сохраняют свои несохранённые правки (`owned`), поэтому
+  `write → invalidate → save` пишет правки, а документ `create_ini_file` не теряется; `reload()`
+  дополнительно сбрасывает правки самого хэндла;
 
 ### Куда пишется: `XrayCompat::ini_save_mode` (`LtxSaveMode`)
 
@@ -678,7 +692,7 @@ cargo test --offline -p gwe-sim
 * `crates/gwe-lua-api/tests/db_lua.rs` (6 тестов) и `crates/gwe-sim/tests/script_store.rs` (2):
   `db`-фасад, зеркало, `db.actor`, `_gw_internal.npc_storage`, снимок/восстановление хранилища — §6.1.
 
-* `crates/gwe-lua-api/tests/xray_ini_lua.rs` (10 тестов, §6.2): чтение `ini_file` (`#include`,
+* `crates/gwe-lua-api/tests/xray_ini_lua.rs` (13 тестов, §6.2): чтение `ini_file` (`#include`,
   `[section]:base`, типы, `r_line`, `section_for_each`, `_ex`-обёртки фрагментом `_g.script`,
   `ini_cache`); синглтон `system_ini()` + `reload_system_ini()` после правки файла на диске;
   запись в `gamedata/configs` (по умолчанию: комментарии/`#include`/`[section]:base` целы,

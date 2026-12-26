@@ -830,3 +830,202 @@ fn shutdown_is_idempotent_and_drop_joins_thread() {
     assert!(host.eval("return 1").is_err());
     assert!(host.drain_events(DrainBudget::UNLIMITED).is_err());
 }
+
+fn tick_batch(subjects: &[u64]) -> EventBatch {
+    let mut batch = EventBatch::with_capacity(subjects.len());
+    for &subject in subjects {
+        batch.push("tick", subject, 0, 0.0, "");
+    }
+    batch
+}
+
+fn tick_host(name: &str) -> Arc<dyn ScriptHost> {
+    let host = vm(name);
+    host.eval(
+        r#"
+        seen = {}
+        function on_tick(ev) seen[#seen + 1] = ev.subject end
+        on("tick", on_tick)
+        "#,
+    )
+    .unwrap();
+    host
+}
+
+fn seen_subjects(host: &Arc<dyn ScriptHost>) -> String {
+    host.eval("return table.concat(seen, ',')")
+        .unwrap()
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn event_drain_quota_zero_and_time_limit_deliver_nothing() {
+    let host = tick_host("drain-zero");
+
+    // An empty queue is never "exhausted", even with a zero budget.
+    let empty = host
+        .drain_events(DrainBudget::UNLIMITED.with_max_events(0))
+        .unwrap();
+    assert_eq!(empty.events, 0);
+    assert_eq!(empty.batches, 0);
+    assert!(!empty.budget_exhausted);
+    let empty_time = host
+        .drain_events(DrainBudget::UNLIMITED.with_max_time(Duration::ZERO))
+        .unwrap();
+    assert_eq!(empty_time.events, 0);
+    assert!(!empty_time.budget_exhausted);
+
+    // Empty batches are accepted as no-ops: no events, no batches counted.
+    host.emit(EventBatch::new()).unwrap();
+    let after_empty = host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!(after_empty.events, 0);
+    assert_eq!(after_empty.batches, 0);
+    assert!(!after_empty.budget_exhausted);
+
+    host.emit(tick_batch(&[1, 2, 3])).unwrap();
+
+    // Quota 0 delivers nothing and keeps every event queued.
+    let zero = host
+        .drain_events(DrainBudget::UNLIMITED.with_max_events(0))
+        .unwrap();
+    assert_eq!(zero.events, 0);
+    assert_eq!(zero.deliveries, 0);
+    assert_eq!(zero.batches, 0);
+    assert!(zero.budget_exhausted);
+    assert_eq!(host.eval("return #seen").unwrap().as_i64(), Some(0));
+
+    // An expired time budget also delivers nothing and keeps the rest.
+    let timed = host
+        .drain_events(DrainBudget::UNLIMITED.with_max_time(Duration::ZERO))
+        .unwrap();
+    assert_eq!(timed.events, 0);
+    assert!(timed.budget_exhausted);
+    assert_eq!(host.eval("return #seen").unwrap().as_i64(), Some(0));
+
+    let all = host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!(all.events, 3);
+    assert_eq!(all.batches, 1);
+    assert!(!all.budget_exhausted);
+    assert_eq!(seen_subjects(&host), "1,2,3");
+}
+
+#[test]
+fn event_drain_resumes_two_prefetched_batches_in_order() {
+    let host = tick_host("drain-prefetched");
+    host.emit(tick_batch(&[1, 2])).unwrap();
+    host.emit(tick_batch(&[3, 4])).unwrap();
+
+    let mut expected = vec![
+        (1, 0, true), // A of [A, B]
+        (0, 0, true), // B finishes the batch, [C, D] remains
+        (1, 0, true), // C of [C, D]
+        (0, 0, false), // D finishes everything
+    ];
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        let stats = host
+            .drain_events(DrainBudget::UNLIMITED.with_max_events(1))
+            .unwrap();
+        assert_eq!(stats.events, 1, "one event per call");
+        assert_eq!(stats.deliveries, 1);
+        calls.push((stats.batches, stats.failed, stats.budget_exhausted));
+    }
+    let calls_drained: Vec<_> = calls.drain(..).collect();
+    assert_eq!(calls_drained, expected.drain(..).collect::<Vec<_>>());
+
+    let done = host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!(done.events, 0);
+    assert!(!done.budget_exhausted);
+    assert_eq!(seen_subjects(&host), "1,2,3,4");
+    assert_eq!(host.eval("return #seen").unwrap().as_i64(), Some(4));
+}
+
+#[test]
+fn event_drain_quota_preserves_order_like_unlimited() {
+    for quota in [1usize, 2, 3, 5] {
+        let limited = tick_host(&format!("drain-quota-{quota}"));
+        let unlimited = tick_host(&format!("drain-unlimited-{quota}"));
+        for host in [&limited, &unlimited] {
+            host.emit(tick_batch(&[1, 2, 3])).unwrap();
+            host.emit(tick_batch(&[4, 5, 6, 7])).unwrap();
+        }
+
+        let base = unlimited.drain_events(DrainBudget::UNLIMITED).unwrap();
+        assert_eq!(base.events, 7);
+        assert!(!base.budget_exhausted);
+
+        let mut total = 0u64;
+        let mut calls = 0;
+        loop {
+            let stats = limited
+                .drain_events(DrainBudget::UNLIMITED.with_max_events(quota))
+                .unwrap();
+            calls += 1;
+            assert!(calls <= 10, "quota {quota} did not finish");
+            assert!(stats.events <= quota as u64, "quota {quota} exceeded");
+            total += stats.events;
+            if !stats.budget_exhausted {
+                break;
+            }
+            assert!(stats.events > 0, "quota {quota} made no progress");
+        }
+        assert_eq!(total, base.events);
+        assert_eq!(seen_subjects(&limited), seen_subjects(&unlimited));
+        assert_eq!(seen_subjects(&limited), "1,2,3,4,5,6,7");
+    }
+}
+
+#[test]
+fn event_drain_exact_boundary_is_not_exhausted() {
+    let host = tick_host("drain-boundary");
+    host.emit(tick_batch(&[10, 20, 30])).unwrap();
+    let stats = host
+        .drain_events(DrainBudget::UNLIMITED.with_max_events(3))
+        .unwrap();
+    assert_eq!(stats.events, 3);
+    assert_eq!(stats.deliveries, 3);
+    assert_eq!(stats.skipped, 0);
+    assert!(!stats.budget_exhausted);
+    assert_eq!(seen_subjects(&host), "10,20,30");
+}
+
+#[test]
+fn event_drain_handler_error_with_quota_continues_in_order() {
+    let host = vm("drain-handler-error");
+    host.eval(
+        r#"
+        seen = {}
+        function on_ping(ev)
+            seen[#seen + 1] = ev.int
+            if ev.int == 2 then error("handler exploded") end
+        end
+        on("ping", on_ping)
+        "#,
+    )
+    .unwrap();
+    let mut batch = EventBatch::with_capacity(4);
+    for i in 1..=4 {
+        batch.push("ping", 0, i, 0.0, "");
+    }
+    host.emit(batch).unwrap();
+
+    let mut failed = 0;
+    let mut exhausted = Vec::new();
+    for _ in 0..4 {
+        let stats = host
+            .drain_events(DrainBudget::UNLIMITED.with_max_events(1))
+            .unwrap();
+        assert_eq!(stats.events, 1);
+        failed += stats.failed;
+        exhausted.push(stats.budget_exhausted);
+    }
+    assert_eq!(exhausted, vec![true, true, true, false]);
+    assert_eq!(failed, 1);
+
+    let done = host.drain_events(DrainBudget::UNLIMITED).unwrap();
+    assert_eq!(done.events, 0);
+    assert!(!done.budget_exhausted);
+    assert_eq!(seen_subjects(&host), "1,2,3,4");
+}

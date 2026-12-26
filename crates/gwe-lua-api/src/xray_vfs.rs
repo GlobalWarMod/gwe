@@ -420,17 +420,6 @@ impl XrayVfs {
         gwe_assets::LtxDocument::parse_with_root(text, &self.inner.assets, "configs")
     }
 
-    /// Reads and parses the file at `loc` (overlay first; `#include` resolved).
-    pub fn read_document(&self, loc: &Location) -> gwe_assets::LtxDocument {
-        match self.read_loc(loc) {
-            Some(bytes) => {
-                let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
-                self.parse_document(&text, loc)
-            }
-            None => gwe_assets::LtxDocument::default(),
-        }
-    }
-
     /// Writes `bytes` to `loc` following the save mode (see the module docs).
     pub fn write_loc(&self, loc: &Location, bytes: &[u8]) -> Result<(), String> {
         match loc.root {

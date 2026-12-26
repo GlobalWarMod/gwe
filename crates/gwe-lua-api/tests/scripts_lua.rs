@@ -411,3 +411,174 @@ fn real_gw_scripts_load_in_the_headless_vm() {
     let errors = api.script_errors().expect("script errors");
     assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
 }
+
+#[test]
+fn callback_error_does_not_stop_the_next_listener() {
+    let root = temp_root("cb-errors");
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_xray_compat(XrayCompat {
+            shim: true,
+            actor_id: 7,
+            ..XrayCompat::default()
+        }),
+    )
+    .expect("open LuaApi with the shim");
+    // The first listener throws; the second one still runs, the failure is
+    // counted and only successful deliveries are reported (plan 54 X3).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local seen = 0 \
+             local function bad() error('boom') end \
+             local function good(v) seen = seen + v end \
+             axr_main.callback_set('actor_on_update', bad) \
+             axr_main.callback_set('actor_on_update', good) \
+             local delivered = axr_main.make_callback('actor_on_update', 2) \
+             local second = axr_main.make_callback('actor_on_update', 3) \
+             return tostring(seen) .. '/' .. tostring(delivered) .. '/' .. tostring(second) \
+               .. '/' .. tostring(axr_main.callback_errors('actor_on_update')) \
+               .. '/' .. tostring(axr_main.callback_count('actor_on_update'))"
+        ),
+        "5/1/1/2/2"
+    );
+    // UI callbacks are isolated the same way (monotonic-time log throttle).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local hits = 0 \
+             axr_main.callback_set('on_key_press', function() error('ui boom') end) \
+             axr_main.callback_set('on_key_press', function() hits = hits + 1 end) \
+             axr_main.make_callback('on_key_press', 1) \
+             axr_main.make_callback('on_key_press', 1) \
+             return tostring(hits) .. '/' .. tostring(axr_main.callback_errors('on_key_press'))"
+        ),
+        "2/2"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn callback_accepts_event_method_objects_and_defines_priority() {
+    let root = temp_root("cb-objects");
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_xray_compat(XrayCompat {
+            shim: true,
+            actor_id: 7,
+            ..XrayCompat::default()
+        }),
+    )
+    .expect("open LuaApi with the shim");
+    // GW contract: an object with a method named after the event, called with
+    // `self` (`dynamic_news_manager` subscribes `self`).
+    assert_eq!(
+        eval_str(
+            &api,
+            "local obj = { hits = 0 } \
+             function obj:npc_on_update(v) self.hits = self.hits + v end \
+             local ok = axr_main.callback_set('npc_on_update', obj) \
+             local delivered = axr_main.make_callback('npc_on_update', 3) \
+             return tostring(ok) .. '/' .. tostring(obj.hits) .. '/' .. tostring(delivered)"
+        ),
+        "true/3/1"
+    );
+    // Priority: function > event method > `Call` when several match.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local both = { method = 0, call = 0 } \
+             function both:actor_on_update(v) self.method = self.method + v end \
+             function both:Call(v) self.call = self.call + v end \
+             axr_main.callback_set('actor_on_update', both) \
+             axr_main.make_callback('actor_on_update', 5) \
+             local call_only = { calls = 0 } \
+             function call_only:Call(v) self.calls = self.calls + v end \
+             axr_main.callback_set('actor_on_update', call_only) \
+             local delivered = axr_main.make_callback('actor_on_update', 2) \
+             return tostring(both.method) .. '/' .. tostring(both.call) .. '/' \
+               .. tostring(call_only.calls) .. '/' .. tostring(delivered)"
+        ),
+        "7/0/2/2"
+    );
+    // Unsupported handlers are still rejected without registering anything.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local ok = axr_main.callback_set('npc_on_hit_callback', 5) \
+             return tostring(ok) .. '/' .. tostring(axr_main.callback_exists('npc_on_hit_callback'))"
+        ),
+        "false/false"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn callback_reregister_throttle_unsubscribe_and_owner_unload() {
+    let root = temp_root("cb-throttle");
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_xray_compat(XrayCompat {
+            shim: true,
+            actor_id: 7,
+            ..XrayCompat::default()
+        }),
+    )
+    .expect("open LuaApi with the shim");
+    // Re-registering the same handler updates its throttle instead of adding a
+    // duplicate; a huge throttle suppresses the next dispatch, 0 re-enables it.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local hits = 0 \
+             local function h() hits = hits + 1 end \
+             axr_main.callback_set('save_state', h, 100000) \
+             axr_main.callback_set('save_state', h, 100000) \
+             local count = axr_main.callback_count('save_state') \
+             axr_main.make_callback('save_state') \
+             axr_main.make_callback('save_state') \
+             local throttled = hits \
+             axr_main.callback_set('save_state', h, 0) \
+             local after_reregister = axr_main.callback_count('save_state') \
+             axr_main.make_callback('save_state') \
+             return tostring(count) .. '/' .. tostring(after_reregister) .. '/' \
+               .. tostring(throttled) .. '/' .. tostring(hits)"
+        ),
+        "1/1/1/2"
+    );
+    // Unsubscribing another listener during dispatch skips it; the loop stays
+    // safe and the next dispatch sees the updated list.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local calls = { a = 0, b = 0 } \
+             local a, b \
+             function a() calls.a = calls.a + 1 axr_main.callback_unset('on_game_load', b) end \
+             function b() calls.b = calls.b + 1 end \
+             axr_main.callback_set('on_game_load', a) \
+             axr_main.callback_set('on_game_load', b) \
+             local first = axr_main.make_callback('on_game_load') \
+             local second = axr_main.make_callback('on_game_load') \
+             return tostring(calls.a) .. '/' .. tostring(calls.b) .. '/' \
+               .. tostring(first) .. '/' .. tostring(second)"
+        ),
+        "2/0/1/1"
+    );
+    // Owner unload: an object unregisters itself (module destroy) and stops
+    // receiving events.
+    assert_eq!(
+        eval_str(
+            &api,
+            "local owner = { hits = 0 } \
+             function owner:actor_on_net_destroy() self.hits = self.hits + 1 end \
+             axr_main.callback_set('actor_on_net_destroy', owner) \
+             axr_main.make_callback('actor_on_net_destroy') \
+             axr_main.callback_unset('actor_on_net_destroy', owner) \
+             local delivered = axr_main.make_callback('actor_on_net_destroy') \
+             return tostring(owner.hits) .. '/' .. tostring(delivered) .. '/' \
+               .. tostring(axr_main.callback_exists('actor_on_net_destroy'))"
+        ),
+        "1/0/false"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

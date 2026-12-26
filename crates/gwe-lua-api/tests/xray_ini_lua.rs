@@ -661,3 +661,193 @@ return table.concat({
     let errors = api.script_errors().expect("script errors");
     assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
 }
+
+#[test]
+fn invalidate_keeps_uncommitted_edits_and_create_ini_file() {
+    let root = fixture_root("invalidate");
+    let api = open_shim(&root, LtxSaveMode::GamedataConfigs);
+
+    // write → invalidate(nil) → save keeps the edit
+    let out = eval_str(
+        &api,
+        r#"
+local ini = ini_file("misc\\test.ltx")
+local original = ini:r_string("main", "name")
+ini:set_readonly(false)
+ini:w_string("main", "name", "kept_after_invalidate")
+local dropped = gwe.configs.invalidate(nil)
+local ok = ini:save()
+local reread = ini_file("misc\\test.ltx"):r_string("main", "name")
+return table.concat({
+  original,
+  tostring(dropped > 0),
+  tostring(ok),
+  reread,
+  ini:fname(),
+}, "|")
+"#,
+    );
+    assert_eq!(
+        out,
+        "\"hello world\"|true|true|kept_after_invalidate|configs/misc/test.ltx",
+        "write → invalidate(nil) → save"
+    );
+    let text = read_gamedata(&root, "configs/misc/test.ltx");
+    assert!(text.contains("name = kept_after_invalidate"), "{text}");
+    assert!(text.contains("; header comment"), "comment lost: {text}");
+
+    // write → invalidate(same path) → save keeps the edit
+    let out = eval_str(
+        &api,
+        r#"
+local ini = ini_file("misc\\test.ltx")
+ini:set_readonly(false)
+ini:w_string("main", "name", "kept_after_path_invalidate")
+local dropped = gwe.configs.invalidate("misc\\test.ltx")
+local ok = ini:save()
+return table.concat({
+  tostring(dropped),
+  tostring(ok),
+  ini_file("misc\\test.ltx"):r_string("main", "name"),
+}, "|")
+"#,
+    );
+    assert_eq!(out, "1|true|kept_after_path_invalidate", "write → invalidate(path) → save");
+    assert!(
+        read_gamedata(&root, "configs/misc/test.ltx").contains("name = kept_after_path_invalidate")
+    );
+
+    // create_ini_file → invalidate → save_as keeps its only copy
+    let out = eval_str(
+        &api,
+        r#"
+local created = create_ini_file("[s]\nk = v\n")
+created:set_readonly(false)
+created:w_string("s", "k", "edited")
+gwe.configs.invalidate(nil)
+local ok = created:save_as("configs/misc/created.ltx")
+return table.concat({
+  tostring(ok),
+  tostring(created:section_exist("s")),
+  created:r_string("s", "k"),
+  ini_file("misc\\created.ltx"):r_string("s", "k"),
+}, "|")
+"#,
+    );
+    assert_eq!(out, "true|true|edited|edited", "create_ini_file → invalidate → save_as");
+    assert!(read_gamedata(&root, "configs/misc/created.ltx").contains("k = edited"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn two_handles_same_path_keep_their_own_edits_across_invalidate() {
+    let root = fixture_root("two-handles");
+    let api = open_shim(&root, LtxSaveMode::GamedataConfigs);
+    let out = eval_str(
+        &api,
+        r#"
+local a = ini_file("misc\\test.ltx")
+local b = ini_file("misc\\test.ltx")
+a:set_readonly(false)
+b:set_readonly(false)
+a:w_string("main", "name", "from_a")
+b:w_string("main", "name", "from_b")
+gwe.configs.invalidate(nil)
+local ok_a = a:save_as("configs/misc/from_a.ltx")
+local ok_b = b:save()
+return table.concat({
+  tostring(ok_a),
+  tostring(ok_b),
+  a:fname(),
+  b:fname(),
+  ini_file("misc\\from_a.ltx"):r_string("main", "name"),
+  ini_file("misc\\test.ltx"):r_string("main", "name"),
+}, "|")
+"#,
+    );
+    assert_eq!(
+        out,
+        "true|true|configs/misc/from_a.ltx|configs/misc/test.ltx|from_a|from_b"
+    );
+    assert!(read_gamedata(&root, "configs/misc/from_a.ltx").contains("name = from_a"));
+    assert!(read_gamedata(&root, "configs/misc/test.ltx").contains("name = from_b"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unreadable_source_is_an_error_and_never_overwrites_a_target() {
+    let root = fixture_root("read-error");
+    // An existing but unreadable path: a directory where the config file is
+    // expected makes the read fail while `resolve` still sees the path.
+    let broken = root
+        .join("gamedata")
+        .join("configs")
+        .join("misc")
+        .join("broken.ltx");
+    std::fs::create_dir_all(&broken).expect("broken path dir");
+    write_gamedata(&root, "configs/misc/target.ltx", "[t]\r\nkeep = yes\r\n");
+    let target = root
+        .join("gamedata")
+        .join("configs")
+        .join("misc")
+        .join("target.ltx");
+    let before = std::fs::read(&target).expect("target before");
+
+    let api = open_shim(&root, LtxSaveMode::GamedataConfigs);
+    let out = eval_str(
+        &api,
+        r#"
+broken_ini = ini_file("misc\\broken.ltx")
+local ini = broken_ini
+local read_ok, read_err = pcall(function() return ini:section_exist("t") end)
+local rw_ok, rw_err = pcall(function() ini:set_readonly(false) end)
+local write_ok, write_err = pcall(function() ini:w_string("t", "keep", "no") end)
+local save_ok, save_err = ini:save_as("configs/misc/target.ltx")
+local function has(err) return string.find(tostring(err), "cannot read", 1, true) ~= nil end
+return table.concat({
+  tostring(read_ok),
+  tostring(has(read_err)),
+  tostring(rw_ok),
+  tostring(has(rw_err)),
+  tostring(write_ok),
+  tostring(has(write_err)),
+  tostring(save_ok == nil),
+  tostring(has(save_err)),
+}, "|")
+"#,
+    );
+    assert_eq!(out, "false|true|false|true|false|true|true|true");
+    assert_eq!(
+        std::fs::read(&target).expect("target after"),
+        before,
+        "save_as must not overwrite the target after a failed read"
+    );
+
+    // Recovery: once the path is readable again the same failed handle works
+    // (the failed read was neither cached nor turned into an owned document).
+    std::fs::remove_dir(&broken).expect("remove broken dir");
+    write_gamedata(&root, "configs/misc/broken.ltx", "[t]\r\nfixed = yes\r\n");
+    let out = eval_str(
+        &api,
+        r#"
+local ini = broken_ini
+local before = ini:r_string("t", "fixed")
+ini:set_readonly(false)
+ini:w_string("t", "fixed", "recovered")
+local ok = ini:save()
+return table.concat({
+  tostring(before),
+  tostring(ok),
+  ini_file("misc\\broken.ltx"):r_string("t", "fixed"),
+}, "|")
+"#,
+    );
+    assert_eq!(out, "yes|true|recovered", "recovery after a failed read");
+    assert!(read_gamedata(&root, "configs/misc/broken.ltx").contains("fixed = recovered"));
+    assert_eq!(
+        std::fs::read(&target).expect("target still unchanged"),
+        before,
+        "recovery must not touch the other target"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

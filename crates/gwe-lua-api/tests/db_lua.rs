@@ -487,13 +487,18 @@ fn actor_proxy_methods_properties_and_dynamic_fields() {
         "150/true/true/false/nil/nil/0/false"
     );
 
-    // Vitals: defaults, write-through to gwe.actor and the mirror.
+    // Vitals: X-Ray condition properties are `Change*` DELTAS (plan 54 X4):
+    // `db.actor.health = v` adds `v * max_hp` to the confirmed host hp and
+    // reads return the confirmed fraction, not a cached mirror value.
+    api.actor().set_hp(40.0);
+    api.actor().set_stamina(20.0);
     assert_eq!(
         eval_str(
             &api,
             "local defaults = tostring(db.actor.health) .. '/' .. tostring(db.actor.power) .. '/'\n\
                .. tostring(db.actor.radiation) .. '/' .. tostring(db.actor.bleeding) .. '/'\n\
                .. tostring(db.actor.satiety) .. '/' .. tostring(db.actor.psy_health)\n\
+             local before = tostring(db.actor.health) .. '/' .. tostring(db.actor.power)\n\
              db.actor.health = 0.5\n\
              db.actor.power = 0.25\n\
              db.actor.radiation = 0.1\n\
@@ -501,16 +506,16 @@ fn actor_proxy_methods_properties_and_dynamic_fields() {
              db.actor.satiety = 0.3\n\
              db.actor.psy_health = 0.4\n\
              local state = gwe.actor.state()\n\
-             return defaults .. '|' .. tostring(db.actor.health) .. '/' .. tostring(state.hp)\n\
+             return defaults .. '|' .. before .. '|' .. tostring(db.actor.health) .. '/' .. tostring(state.hp)\n\
                .. '/' .. tostring(db.actor.power) .. '/' .. tostring(state.stamina)\n\
                .. '/' .. tostring(db.actor.radiation) .. '/' .. tostring(db.actor.bleeding)\n\
                .. '/' .. tostring(db.actor.satiety) .. '/' .. tostring(db.actor.psy_health)"
         ),
-        "1/1/0/0/1/1|0.5/50/0.25/25/0.1/0.2/0.3/0.4"
+        "0.4/0.2/0/0/1/1|0.4/0.2|0.9/90/0.45/45/0.1/0.2/0.3/0.4"
     );
-    assert_eq!(store.get(7, "health"), Some(ScriptScalar::Float(0.5)));
+    assert_eq!(store.get(7, "health"), Some(ScriptScalar::Float(0.9)));
     assert_eq!(store.get(7, "radiation"), Some(ScriptScalar::Float(0.1)));
-    assert_eq!(store.get(7, "power"), Some(ScriptScalar::Float(0.25)));
+    assert_eq!(store.get(7, "power"), Some(ScriptScalar::Float(0.45)));
 
     // Dynamic fields are plain table fields.
     assert_eq!(
@@ -657,4 +662,115 @@ fn real_gw_scripts_db_smoke() {
     assert!(!store.has(501));
     let errors = api.script_errors().expect("script errors");
     assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
+}
+
+#[test]
+fn xray_actor_health_and_power_are_deltas() {
+    let root = temp_root("actor-delta");
+    let store = Arc::new(TestStore::new());
+    let api = open_with_shim(&root, Some(store.clone()));
+
+    // Heal +0.005 (xr_effects) at 50/100 HP -> 50.5 HP (was 0.5 HP).
+    api.actor().set_hp(50.0);
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.health = 0.005 return tostring(db.actor.health) .. '/' .. tostring(gwe.actor.state().hp)"
+        ),
+        "0.505/50.5"
+    );
+    // Negative delta, then two changes in one call (one tick).
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.health = -0.2 local hit = gwe.actor.state().hp db.actor.health = 0.005 db.actor.health = 0.005 return tostring(hit) .. '/' .. tostring(gwe.actor.state().hp)"
+        ),
+        "30.5/31.5"
+    );
+    // Clamp to max_hp and to 0.
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.health = 100000 local full = tostring(db.actor.health) .. '/' .. tostring(gwe.actor.state().hp) db.actor.health = -100000 return full .. '/' .. tostring(db.actor.health) .. '/' .. tostring(gwe.actor.state().hp)"
+        ),
+        "1/100/0/0"
+    );
+    // `power` is a delta of the confirmed stamina too (X-Ray ChangePower).
+    api.actor().set_stamina(20.0);
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.power = 0.25 return tostring(db.actor.power) .. '/' .. tostring(gwe.actor.state().stamina)"
+        ),
+        "0.45/45"
+    );
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.power = -0.1 return tostring(db.actor.power) .. '/' .. tostring(gwe.actor.state().stamina)"
+        ),
+        "0.35/35"
+    );
+    // Absolute setters stay absolute; the additive natives are available.
+    assert_eq!(
+        eval_str(
+            &api,
+            "gwe.actor.set_hp(70) local abs = gwe.actor.state().hp local changed = gwe.actor.change_hp(-0.5) return tostring(abs) .. '/' .. tostring(changed) .. '/' .. tostring(gwe.actor.state().hp)"
+        ),
+        "70/69.5/69.5"
+    );
+    // A host-side change between two Lua reads is visible immediately.
+    assert_eq!(eval_str(&api, "return tostring(db.actor.health)"), "0.695");
+    api.actor().set_hp(80.0);
+    assert_eq!(eval_str(&api, "return tostring(db.actor.health)"), "0.8");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xray_actor_condition_mirror_follows_actor_switch_and_save_load() {
+    let root = temp_root("actor-switch");
+    let store = Arc::new(TestStore::new());
+    let api = open_with_shim(&root, Some(store.clone()));
+    api.actor().set_hp(80.0);
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.add_actor({ id = function() return 99 end }) db.actor.health = 0.1 return tostring(db.actor:id()) .. '/' .. tostring(db.actor.health)"
+        ),
+        "99/0.9"
+    );
+    assert_eq!(store.get(99, "health"), Some(ScriptScalar::Float(0.9)));
+    api.actor().set_hp(80.0);
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.del_actor() db.actor.health = 0.05 return tostring(db.actor:id()) .. '/' .. tostring(db.actor.health)"
+        ),
+        "7/0.85"
+    );
+    assert_eq!(store.get(7, "health"), Some(ScriptScalar::Float(0.85)));
+    assert_eq!(
+        store.get(99, "health"),
+        None,
+        "del_actor releases the previous actor record"
+    );
+    // The delta lands in the confirmed host state, which round-trips through
+    // the save payload (`encode_state` / `decode_state`).
+    api.actor().set_hp(50.0);
+    assert_eq!(
+        eval_str(
+            &api,
+            "db.actor.health = 0.005 return tostring(gwe.actor.state().hp)"
+        ),
+        "50.5"
+    );
+    let mut w = gwe_save::Writer::new();
+    api.actor().encode_state(&mut w);
+    let bytes = w.as_slice().to_vec();
+    api.actor().set_hp(10.0);
+    let mut r = gwe_save::Reader::new(&bytes);
+    api.actor().decode_state(&mut r).expect("decode actor state");
+    assert_eq!(api.actor().snapshot().hp, 50.5);
+    assert_eq!(eval_str(&api, "return tostring(db.actor.health)"), "0.505");
+    let _ = std::fs::remove_dir_all(&root);
 }

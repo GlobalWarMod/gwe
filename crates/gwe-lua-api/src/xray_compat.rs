@@ -334,11 +334,19 @@ for _, name in ipairs({
   declared[name] = true
 end
 
-local function invoker(target)
+-- Listener resolution (plan 54 X3): the GW callback contract accepts a
+-- function, an object with a method named after the event (called with
+-- `self`, e.g. `dynamic_news_manager` subscribes `self`) and an object with
+-- `Call`. Priority when several match: function > event method > `Call`.
+local function invoker(name, target)
   if type(target) == "function" then
     return target
   end
   if type(target) == "table" or type(target) == "userdata" then
+    local method = target[name]
+    if type(method) == "function" then
+      return function(...) return method(target, ...) end
+    end
     local call = target.Call
     if type(call) == "function" then
       return function(...) return call(target, ...) end
@@ -347,10 +355,52 @@ local function invoker(target)
   return nil
 end
 
+-- Listener errors: counted per event and isolated (`pcall`), so one failing
+-- subscriber never stops the others. Repeated failure logs are rate limited:
+-- gameplay events by the simulation tick (`gwe.tick()` when the host advances
+-- it), UI events by the monotonic clock (`time_global()`).
+local callback_errors = {}
+local error_logged = {}
+local UI_EVENTS = {
+  on_key_press = true,
+  on_key_release = true,
+  on_key_hold = true,
+  opt_menu_on_accepted = true,
+}
+local ERROR_LOG_MS = 1000
+local ERROR_LOG_TICKS = 60
+
+local function error_clock(name)
+  if UI_EVENTS[name] then
+    return time_global(), ERROR_LOG_MS
+  end
+  local tick = nil
+  if gwe and type(gwe.tick) == "function" then
+    local ok, value = pcall(gwe.tick)
+    if ok and type(value) == "number" then tick = value end
+  end
+  if tick ~= nil and tick > 0 then
+    return tick, ERROR_LOG_TICKS
+  end
+  return time_global(), ERROR_LOG_MS
+end
+
+local function record_callback_error(name, err)
+  local count = (callback_errors[name] or 0) + 1
+  callback_errors[name] = count
+  local clock, interval = error_clock(name)
+  local last = error_logged[name]
+  if last == nil or clock < last or (clock - last) >= interval then
+    error_logged[name] = clock
+    log_line("! Script callback [" .. tostring(name) .. "] failed: " .. tostring(err) ..
+      " (" .. count .. " errors)")
+  end
+end
+
 local axr_main = {}
 axr_main.config = nil
 function axr_main.callback_set(name, target, throttle_ms)
-  local fn = invoker(target)
+  local fn = invoker(name, target)
   if fn == nil then
     warn_once("axr_main.callback_set:" .. tostring(name),
       "RegisterScriptCallback('" .. tostring(name) .. "'): unsupported handler type " ..
@@ -363,7 +413,7 @@ function axr_main.callback_set(name, target, throttle_ms)
     callbacks[name] = list
   end
   for i = 1, #list do
-    if list[i].fn == fn or list[i].target == target then
+    if list[i].target == target or list[i].fn == fn then
       list[i].throttle = throttle_ms
       return true
     end
@@ -378,6 +428,8 @@ function axr_main.callback_unset(name, target)
   end
   for i = #list, 1, -1 do
     if list[i].target == target then
+      -- Marked so an in-flight dispatch (`make_callback` snapshot) skips it.
+      list[i].removed = true
       table.remove(list, i)
     end
   end
@@ -393,6 +445,14 @@ function axr_main.callback_count(name)
   local list = callbacks[name]
   return list and #list or 0
 end
+function axr_main.callback_errors(name)
+  if name == nil then
+    local total = 0
+    for _, count in pairs(callback_errors) do total = total + count end
+    return total
+  end
+  return callback_errors[name] or 0
+end
 function axr_main.make_callback(name, ...)
   local list = callbacks[name]
   if list == nil or #list == 0 then
@@ -406,16 +466,24 @@ function axr_main.make_callback(name, ...)
   local delivered = 0
   for i = 1, #snapshot do
     local entry = snapshot[i]
-    local run = true
-    if entry.throttle ~= nil and entry.throttle > 0 and entry.last ~= nil then
-      if (now - entry.last) < entry.throttle then
-        run = false
+    -- A listener unregistered during this dispatch is skipped; a listener
+    -- that threw does not abort the loop (plan 54 X3).
+    if not entry.removed then
+      local run = true
+      if entry.throttle ~= nil and entry.throttle > 0 and entry.last ~= nil then
+        if (now - entry.last) < entry.throttle then
+          run = false
+        end
       end
-    end
-    if run then
-      entry.last = now
-      delivered = delivered + 1
-      entry.fn(...)
+      if run then
+        entry.last = now
+        local ok, err = pcall(entry.fn, ...)
+        if ok then
+          delivered = delivered + 1
+        else
+          record_callback_error(name, err)
+        end
+      end
     end
   end
   return delivered

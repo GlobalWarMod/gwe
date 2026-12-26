@@ -214,6 +214,17 @@ impl IniState {
         })
     }
 
+    /// Reads the file of `loc`: `Ok(None)` for a missing file (a new file),
+    /// `Err` for an existing but unreadable one — a read failure must surface
+    /// instead of becoming an empty document that could overwrite a target.
+    fn read_loc_required(&self, loc: &Location) -> Result<Option<Vec<u8>>, String> {
+        match self.vfs.read_loc(loc) {
+            Some(bytes) => Ok(Some(bytes)),
+            None if self.vfs.exists_loc(loc) => Err(format!("cannot read '{}'", loc.key())),
+            None => Ok(None),
+        }
+    }
+
     /// Reads through the handle: the owned document, or the shared cache entry
     /// of its path (loaded on demand, `#include` resolved).
     fn with_document<R>(&mut self, id: u64, f: impl FnOnce(&LtxDocument) -> R) -> Result<R, String> {
@@ -229,7 +240,13 @@ impl IniState {
         }
         if !self.files.contains_key(&key) {
             let loc = loc.ok_or_else(not_open)?;
-            let doc = self.vfs.read_document(&loc);
+            let doc = match self.read_loc_required(&loc)? {
+                Some(bytes) => {
+                    let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
+                    self.vfs.parse_document(&text, &loc)
+                }
+                None => LtxDocument::default(),
+            };
             self.files.insert(key.clone(), Arc::new(doc));
         }
         let cached = self.files.get(&key).ok_or_else(not_open)?;
@@ -247,7 +264,7 @@ impl IniState {
             return Ok(());
         }
         let mut editor = match &loc {
-            Some(loc) => match self.vfs.read_loc(loc) {
+            Some(loc) => match self.read_loc_required(loc)? {
                 Some(bytes) => LtxEditor::from_bytes(&bytes),
                 None => LtxEditor::default(),
             },
@@ -294,7 +311,7 @@ impl IniState {
                 Some(owned) => owned.editor.to_bytes(),
                 None => {
                     let loc = handle.loc.as_ref().ok_or_else(not_open)?;
-                    self.vfs.read_loc(loc).unwrap_or_default()
+                    self.read_loc_required(loc)?.unwrap_or_default()
                 }
             };
             (handle.loc.clone(), bytes)
@@ -337,38 +354,35 @@ impl IniState {
             return Ok(());
         }
         self.files.remove(&key);
-        if let Some(loc) = loc {
-            let doc = self.vfs.read_document(&loc);
-            self.files.insert(key, Arc::new(doc));
-        }
+        let doc = match &loc {
+            Some(loc) => match self.read_loc_required(loc)? {
+                Some(bytes) => {
+                    let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
+                    self.vfs.parse_document(&text, loc)
+                }
+                None => LtxDocument::default(),
+            },
+            None => LtxDocument::default(),
+        };
+        self.files.insert(key, Arc::new(doc));
         if let Some(handle) = self.handles.get_mut(&id) {
             handle.owned = None;
         }
         Ok(())
     }
 
-    /// Drops the parse cache (`invalidate(nil)` = every path).
+    /// Drops the parse cache (`invalidate(nil)` = every path). Live handles
+    /// keep their own edited documents (`owned`), so uncommitted edits are not
+    /// lost: the next `save` writes the edits, not the old file.
     fn invalidate(&mut self, path: Option<&str>) -> usize {
         match path {
             None => {
                 let count = self.files.len();
                 self.files.clear();
-                for handle in self.handles.values_mut() {
-                    handle.owned = None;
-                }
                 count
             }
             Some(path) => match self.vfs.resolve(path) {
-                Ok(loc) => {
-                    let key = loc.key();
-                    let removed = usize::from(self.files.remove(&key).is_some());
-                    for handle in self.handles.values_mut() {
-                        if handle.key == key {
-                            handle.owned = None;
-                        }
-                    }
-                    removed
-                }
+                Ok(loc) => usize::from(self.files.remove(&loc.key()).is_some()),
                 Err(_) => 0,
             },
         }

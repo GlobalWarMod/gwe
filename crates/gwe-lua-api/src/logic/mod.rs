@@ -245,9 +245,12 @@ impl LogicShared {
     /// Registers (or re-registers) a Lua selector name owned by `owner` (the
     /// module that registered it; `None` = host). Returns `false` when the
     /// name is empty or the registry is full. Re-registering an existing name
-    /// keeps its first owner and version; during a reload cycle
-    /// ([`Self::begin_module_reload`]) it marks the selector as kept by the
-    /// new module version.
+    /// keeps its first owner but bumps the version counter: the Lua prelude
+    /// replaces `gwe.ai._selectors[name]` with the new predicate right after
+    /// the call, and hosts key their cached selector results by the version
+    /// (plan 54 SIM1). During a reload cycle
+    /// ([`Self::begin_module_reload`]) it also marks the selector as kept by
+    /// the new module version.
     pub fn register_selector_owned(&self, name: &str, owner: Option<&str>) -> bool {
         let name = name.trim();
         if name.is_empty() {
@@ -263,6 +266,9 @@ impl LogicShared {
                     reload.kept_selectors.push(name.to_owned());
                 }
             }
+            // The predicate under this name may have been replaced: bump the
+            // version so the host drops cached selector results.
+            inner.version = inner.version.wrapping_add(1);
             return true;
         }
         if inner.selectors.len() >= MAX_LOGIC_SELECTORS {
@@ -847,11 +853,15 @@ mod tests {
         }));
         let _ = shared.take_commands();
 
-        // Selector registry: dedup, version bumps, capacity.
+        // Selector registry: re-registration bumps the version (the predicate
+        // under the name may have been replaced), capacity is capped.
         assert!(shared.register_selector("low_health"));
         let v = shared.version();
         assert!(shared.register_selector("low_health"));
-        assert_eq!(shared.version(), v, "duplicate registration keeps the version");
+        assert!(
+            shared.version() > v,
+            "re-registration bumps the version (plan 54 SIM1)"
+        );
         assert_eq!(shared.selectors(), vec!["low_health".to_owned()]);
         assert!(!shared.register_selector("  "));
         for i in 0..(MAX_LOGIC_SELECTORS - 1) {

@@ -1110,50 +1110,72 @@ impl VmRuntime {
     fn op_drain(&mut self, budget: &DrainBudget) -> ScriptResult<DrainStats> {
         let started = Instant::now();
         let mut stats = DrainStats::default();
-        let mut front_idx = self.pending_front;
         'outer: loop {
             if self.pending.is_empty() {
                 while let Ok(batch) = self.events.try_recv() {
                     self.pending.push_back(batch);
                 }
+                // The cursor belongs to the front batch; a new batch always
+                // starts at its first event.
+                self.pending_front = 0;
                 if self.pending.is_empty() {
                     break;
                 }
-                front_idx = 0;
+            }
+            // Check the budget before taking the next event (quota 0 delivers
+            // nothing) and only report exhaustion when a batch event or a
+            // queued/channel event actually remains.
+            if drain_budget_spent(budget, &stats, started) {
+                stats.budget_exhausted = self.has_pending_events();
+                break;
             }
             let Some(batch) = self.pending.pop_front() else {
                 break;
             };
-            let start = front_idx;
-            front_idx = 0;
+            let start = self.pending_front;
+            self.pending_front = 0;
+            if start >= batch.events.len() {
+                continue;
+            }
             if start == 0 {
                 stats.batches += 1;
             }
             let mut cache: Vec<Option<mlua::LuaString>> = Vec::new();
             let mut index = start;
             while index < batch.events.len() {
+                if drain_budget_spent(budget, &stats, started) {
+                    // Partially delivered: keep the cursor with the batch.
+                    self.pending_front = index;
+                    self.pending.push_front(batch);
+                    stats.budget_exhausted = true;
+                    break 'outer;
+                }
                 let event = batch.events[index];
                 index += 1;
                 self.deliver(&batch, &event, &mut cache, &mut stats)?;
-                let out_of_events = budget
-                    .max_events
-                    .is_some_and(|limit| stats.events >= limit as u64);
-                let out_of_time = budget
-                    .max_time
-                    .is_some_and(|limit| started.elapsed() >= limit);
-                if out_of_events || out_of_time {
-                    if index < batch.events.len() {
-                        self.pending_front = index;
-                        self.pending.push_front(batch);
-                        stats.budget_exhausted = true;
-                    }
-                    break 'outer;
-                }
             }
         }
         self.collect_sub_ops();
         stats.elapsed = started.elapsed();
         Ok(stats)
+    }
+
+    /// Whether at least one undelivered event remains in the local queue or
+    /// on the channel (empty batches do not count as remaining work). Any
+    /// ready channel batch is moved into the local queue first: `std::mpsc`
+    /// has no non-destructive emptiness probe.
+    fn has_pending_events(&mut self) -> bool {
+        while let Ok(batch) = self.events.try_recv() {
+            self.pending.push_back(batch);
+        }
+        let mut batches = self.pending.iter();
+        let Some(front) = batches.next() else {
+            return false;
+        };
+        if self.pending_front < front.events.len() {
+            return true;
+        }
+        batches.any(|batch| !batch.events.is_empty())
     }
 
     fn deliver(
@@ -1198,6 +1220,17 @@ impl VmRuntime {
         }
         Ok(())
     }
+}
+
+/// Whether a drain budget stops taking further events.
+fn drain_budget_spent(budget: &DrainBudget, stats: &DrainStats, started: Instant) -> bool {
+    let out_of_events = budget
+        .max_events
+        .is_some_and(|limit| stats.events >= limit as u64);
+    let out_of_time = budget
+        .max_time
+        .is_some_and(|limit| started.elapsed() >= limit);
+    out_of_events || out_of_time
 }
 
 fn same_function(a: &Function, b: &Function) -> bool {

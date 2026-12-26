@@ -840,6 +840,33 @@ enum OrderOutcome {
     Invalid,
 }
 
+/// One cached Lua selector result (`agent * names + selector` cell, plan 54
+/// SIM1).
+///
+/// An entry is only valid for the exact section activation, agent generation
+/// and selector/rule-set version it was computed under: a section transition
+/// (the Rust `switch_to` path or a `LogicCommand`), a respawn and a
+/// re-registered selector invalidate it immediately, independently of the TTL.
+/// The explicit `valid` flag keeps a `false` computed at tick `0` distinct
+/// from "no cached value".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LuaSelectorCacheEntry {
+    /// Evaluation tick (`0` is a real tick, see `valid`).
+    tick: u64,
+    /// Section index the agent was in when the value was computed.
+    section: u32,
+    /// Activation tick of that section (`SchemeRuntime::section_tick`).
+    section_tick: u64,
+    /// Agent spawn generation (`AgentSim::generation`).
+    generation: u32,
+    /// Selector/rule-set version (`WorldSim::lua_rules_version`) of the evaluation.
+    rules_version: u64,
+    /// Cached predicate result.
+    value: bool,
+    /// Whether the cell holds a computed result.
+    valid: bool,
+}
+
 /// One simulated world: ECS agents, physics world and GOAP brains.
 pub struct WorldSim {
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
@@ -944,8 +971,15 @@ pub struct WorldSim {
     lua_selector_names: Vec<String>,
     /// Version of the Lua selector/rule set this world synced last.
     lua_rules_version: u64,
-    /// Cached Lua selector results: `(tick << 1) | value`, index `agent * names + selector`.
-    lua_selector_cache: Vec<u64>,
+    /// Cached Lua selector results, index `agent * names + selector` (plan 54
+    /// SIM1: every entry carries its section activation, agent generation and
+    /// rule-set version, so a section switch / respawn / re-registered selector
+    /// invalidates it regardless of the TTL).
+    lua_selector_cache: Vec<LuaSelectorCacheEntry>,
+    /// Ticks a cached Lua selector result stays valid
+    /// (`LUA_SELECTOR_TTL_TICKS`; `0` disables reuse — the no-cache reference
+    /// of the SIM1 tests).
+    lua_selector_ttl: u64,
     /// Reused `[selector name, input table]` arguments of the Lua selector
     /// hook (`gwe.ai._invoke_selector`), rewritten in place per evaluation.
     lua_selector_scratch: [ScriptValue; 2],
@@ -1482,6 +1516,7 @@ impl WorldSim {
             lua_selector_names: Vec::new(),
             lua_rules_version: 0,
             lua_selector_cache: Vec::new(),
+            lua_selector_ttl: LUA_SELECTOR_TTL_TICKS,
             lua_selector_scratch: [ScriptValue::Nil, ScriptValue::Nil],
             logic_published_tick: u64::MAX,
             workload: Workload::default(),
@@ -1708,6 +1743,7 @@ impl WorldSim {
         if let Some(valid) = self.pos_valid.get_mut(index) {
             *valid = 0;
         }
+        self.invalidate_agent_selector_cache(index);
         true
     }
 
@@ -1794,6 +1830,7 @@ impl WorldSim {
             self.pos_buf[index] = cv(spawn_pos);
             self.pos_valid[index] = 1;
         }
+        self.invalidate_agent_selector_cache(index);
         true
     }
 
@@ -4014,6 +4051,7 @@ impl WorldSim {
                 if let Some(scheme) = self.logic.section(next).map(|def| def.scheme) {
                     if self.scheme_rt[i].switch_to(scheme, next, tick, [pos.x, pos.y, pos.z]) {
                         counters.scheme_switches += 1;
+                        self.invalidate_agent_selector_cache(i);
                         if self.lua.is_some() && events.len() < SCHEME_EVENT_BUDGET {
                             events.push((i as u64, scheme.name(), next));
                         }
@@ -4063,9 +4101,26 @@ impl WorldSim {
         }
         let cells = self.agents.len().saturating_mul(used_names.len());
         self.lua_selector_cache.clear();
-        self.lua_selector_cache.resize(cells, 0);
+        self.lua_selector_cache
+            .resize(cells, LuaSelectorCacheEntry::default());
         self.lua_selector_names = used_names;
         self.lua_rules = resolved;
+    }
+
+    /// Drops the cached Lua selector results of `agent` (row
+    /// `agent * names .. (agent + 1) * names`). Called on every section
+    /// transition of both paths (`switch_to` in the schemes phase and
+    /// `LogicCommand`), on respawn and on removal (plan 54 SIM1).
+    fn invalidate_agent_selector_cache(&mut self, agent: usize) {
+        let names = self.lua_selector_names.len();
+        if names == 0 {
+            return;
+        }
+        let start = agent.saturating_mul(names);
+        let end = start.saturating_add(names).min(self.lua_selector_cache.len());
+        if start < end {
+            self.lua_selector_cache[start..end].fill(LuaSelectorCacheEntry::default());
+        }
     }
 
     /// Evaluates the Lua switch rules of the active section; returns the first
@@ -4083,6 +4138,10 @@ impl WorldSim {
         if names == 0 {
             return None;
         }
+        let section_tick = self.scheme_rt[agent].section_tick;
+        let generation = self.agents[agent].generation;
+        let rules_version = self.lua_rules_version;
+        let ttl = self.lua_selector_ttl;
         for rule_idx in 0..self.lua_rules.len() {
             let (from, selector_idx, to) = self.lua_rules[rule_idx];
             if from != current || selector_idx >= names {
@@ -4093,10 +4152,18 @@ impl WorldSim {
                 continue;
             }
             let cached = self.lua_selector_cache[cache_idx];
-            let have_cache = cached != 0;
-            let fresh = have_cache && tick.saturating_sub(cached >> 1) < LUA_SELECTOR_TTL_TICKS;
+            // The value belongs to one section activation of one agent
+            // generation under one selector/rule-set version: any switch,
+            // respawn or re-registered selector invalidates it regardless of
+            // the TTL (`valid` also separates `false` at tick 0 from "none").
+            let same_key = cached.valid
+                && cached.section == current
+                && cached.section_tick == section_tick
+                && cached.generation == generation
+                && cached.rules_version == rules_version;
+            let fresh = same_key && ttl > 0 && tick.saturating_sub(cached.tick) < ttl;
             let result = if fresh {
-                cached & 1 != 0
+                cached.value
             } else if *budget > 0 {
                 *budget -= 1;
                 let scheme = self
@@ -4114,10 +4181,20 @@ impl WorldSim {
                     self.lua_selector_names[selector_idx].as_str(),
                     input,
                 );
-                self.lua_selector_cache[cache_idx] = (tick << 1) | u64::from(value);
+                self.lua_selector_cache[cache_idx] = LuaSelectorCacheEntry {
+                    tick,
+                    section: current,
+                    section_tick,
+                    generation,
+                    rules_version,
+                    value,
+                    valid: true,
+                };
                 value
-            } else if have_cache {
-                cached & 1 != 0
+            } else if same_key && ttl > 0 {
+                // Out of budget inside the same section activation: reuse the
+                // last value of this activation (never one of another section).
+                cached.value
             } else {
                 false
             };
@@ -4250,6 +4327,7 @@ impl WorldSim {
             };
             if self.scheme_rt[idx].switch_to(family, section_id, tick, [pos.x, pos.y, pos.z]) {
                 self.counters.scheme_switches += 1;
+                self.invalidate_agent_selector_cache(idx);
                 self.push_scheme_event(entity, family, section_id);
             }
         }
@@ -5918,6 +5996,371 @@ return mod
         assert!(calls > 0, "Lua selector must be evaluated by the host phase: {calls}");
         let avg = sim.avg_phase_times();
         assert!(avg.schemes_ms < 2.0, "schemes + selector phase {:.3} ms/tick", avg.schemes_ms);
+    }
+
+    /// Config of the SIM1 tests: real level assets + a Lua module from `vfs`.
+    fn lua_selector_config(vfs: &TempVfs, agents: usize) -> SimConfig {
+        SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 16,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            no_nav: false,
+            lua_module: Some("test_mod".to_owned()),
+            lua_events: 64,
+            lua_tick_interval: 0,
+            lua_root: Some(vfs.root_string()),
+            nav_pick_cheap: true,
+            ..SimConfig::default()
+        }
+    }
+
+    /// `test_mod.calls` counter of the SIM1 test modules.
+    fn selector_calls(sim: &WorldSim) -> i64 {
+        sim.lua()
+            .expect("lua bridge")
+            .eval("return test_mod.calls")
+            .ok()
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0)
+    }
+
+    /// Sets the ECS health of agent `index` (host-side change).
+    fn set_agent_hp(sim: &mut WorldSim, index: usize, hp: f32) {
+        let entity = sim.agents[index].entity;
+        sim.world
+            .get_mut::<Agent>(entity)
+            .expect("agent entity")
+            .hp = hp;
+    }
+
+    /// Shared predicate of sections A (`walker@default`) and B (`camper@guard`):
+    /// true only in A, so a cached `true` of A must never allow B -> C.
+    const SIM1_SHARED_PREDICATE: &str = r#"
+local mod = { calls = 0 }
+function mod.on_load()
+    gwe.ai.register_selector("in_a", function(input)
+        mod.calls = mod.calls + 1
+        return input.scheme == "walker"
+    end)
+    gwe.ai.bind_selector("walker@default", "in_a", "camper@guard")
+    gwe.ai.bind_selector("camper@guard", "in_a", "sleeper@wounded")
+end
+return mod
+"#;
+
+    #[test]
+    fn lua_selector_cache_invalidates_on_section_switch_a_b_c() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-abc");
+        vfs.write_module("test_mod", SIM1_SHARED_PREDICATE);
+        let config = lua_selector_config(&vfs, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let camper = sim.logic.section_id("camper@guard").unwrap();
+        let sleeper = sim.logic.section_id("sleeper@wounded").unwrap();
+        // Tick 0 (agent 0 is in the staggered slice): A -> B, the predicate
+        // caches `true` for section A.
+        sim.tick();
+        assert_eq!(sim.scheme_rt[0].section, camper, "in_a must switch A -> B");
+        // Tick 8: the agent is in B; the cached `true` of A is still inside
+        // the 32-tick TTL and must NOT allow B -> C (sleeper@wounded).
+        for _ in 0..48 {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, camper,
+            "a stale `true` cached in section A must not switch B -> C"
+        );
+        assert_ne!(sim.scheme_rt[0].section, sleeper);
+        assert_eq!(
+            sim.scheme_rt[0].switches, 1,
+            "exactly one switch A -> B is expected"
+        );
+        assert!(selector_calls(&sim) > 0, "the selector must be evaluated");
+    }
+
+    #[test]
+    fn lua_selector_cache_hp_threshold_and_ttl() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-hp");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { calls = 0 }
+function mod.on_load()
+    gwe.ai.register_selector("low_hp", function(input)
+        mod.calls = mod.calls + 1
+        return input.hp_pct ~= nil and input.hp_pct < 90
+    end)
+    gwe.ai.bind_selector("walker@default", "low_hp", "camper@guard")
+    gwe.ai.bind_selector("camper@guard", "low_hp", "sleeper@wounded")
+end
+return mod
+"#,
+        );
+        let config = lua_selector_config(&vfs, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let camper = sim.logic.section_id("camper@guard").unwrap();
+        let sleeper = sim.logic.section_id("sleeper@wounded").unwrap();
+        set_agent_hp(&mut sim, 0, 80.0);
+        // Tick 0: hp 80 < 90 -> A -> B, `true` cached for section A.
+        sim.tick();
+        assert_eq!(sim.scheme_rt[0].section, camper);
+        // Heal to 100: in B the predicate must be re-evaluated (false), not
+        // served from A's cached `true`.
+        set_agent_hp(&mut sim, 0, 100.0);
+        for _ in 0..8 {
+            sim.tick(); // ticks 1..=8
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, camper,
+            "healed agent must stay in B after the A -> B switch"
+        );
+        // Drop hp to 85: the `false` cached at tick 8 stays valid for the TTL
+        // (32 ticks), so the switch happens at tick 40, not earlier.
+        set_agent_hp(&mut sim, 0, 85.0);
+        for _ in 0..31 {
+            sim.tick(); // ticks 9..=39
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, camper,
+            "the cached `false` of tick 8 is still valid at tick 39 (TTL 32)"
+        );
+        sim.tick(); // tick 40: 40 - 8 == 32, the cache entry expired
+        assert_eq!(
+            sim.scheme_rt[0].section, sleeper,
+            "after the TTL the hp threshold predicate switches B -> C"
+        );
+        assert_eq!(sim.scheme_rt[0].switches, 2);
+    }
+
+    #[test]
+    fn lua_selector_cache_invalidates_on_logic_command_switch() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-cmd");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { calls = 0 }
+function mod.on_load()
+    gwe.ai.register_selector("in_a", function(input)
+        mod.calls = mod.calls + 1
+        return input.scheme == "walker"
+    end)
+    -- A (walker@default) -> camper@rest fires in A and caches `true`.
+    gwe.ai.bind_selector("walker@default", "in_a", "camper@rest")
+    -- camper@guard -> C must never fire from A's cached `true`.
+    gwe.ai.bind_selector("camper@guard", "in_a", "sleeper@wounded")
+end
+return mod
+"#,
+        );
+        let config = lua_selector_config(&vfs, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let rest = sim.logic.section_id("camper@rest").unwrap();
+        let camper = sim.logic.section_id("camper@guard").unwrap();
+        let sleeper = sim.logic.section_id("sleeper@wounded").unwrap();
+        sim.tick(); // tick 0: A -> camper@rest, `true` cached
+        assert_eq!(sim.scheme_rt[0].section, rest);
+        // Switch to B through the Lua command queue (`LogicCommand`).
+        let pushed = sim
+            .lua()
+            .expect("lua bridge")
+            .eval("return tostring(gwe.logic.switch_section(0, 'camper@guard'))")
+            .expect("eval");
+        assert_eq!(pushed.as_str(), Some("true"));
+        for _ in 0..47 {
+            sim.tick(); // ticks 1..=47
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, camper,
+            "a LogicCommand switch must invalidate the cached `true` of the previous section"
+        );
+        assert_ne!(sim.scheme_rt[0].section, sleeper);
+        assert_eq!(sim.scheme_rt[0].switches, 2);
+    }
+
+    #[test]
+    fn lua_selector_cache_invalidates_on_selector_reregistration() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-rereg");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { calls = 0, gate = false }
+function mod.on_load()
+    gwe.ai.register_selector("gate", function(input)
+        mod.calls = mod.calls + 1
+        return mod.gate
+    end)
+    gwe.ai.bind_selector("camper@guard", "gate", "sleeper@wounded")
+end
+return mod
+"#,
+        );
+        let config = lua_selector_config(&vfs, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let camper = sim.logic.section_id("camper@guard").unwrap();
+        let sleeper = sim.logic.section_id("sleeper@wounded").unwrap();
+        // Rust-side section transition into B before the first tick.
+        assert!(sim.scheme_rt[0].switch_to(Scheme::Camper, camper, 0, [0.0; 3]));
+        sim.tick(); // tick 0: `gate` -> false, cached at tick 0
+        assert_eq!(sim.scheme_rt[0].section, camper);
+        let version = sim.lua().expect("lua bridge").api.logic().version();
+        // Replace the predicate under the same name.
+        let replaced = sim
+            .lua()
+            .expect("lua bridge")
+            .eval(
+                "test_mod.gate = true\n\
+                 gwe.ai.register_selector('gate', function(input) return test_mod.gate end)\n\
+                 return tostring(test_mod.gate)",
+            )
+            .expect("eval");
+        assert_eq!(replaced.as_str(), Some("true"));
+        assert!(
+            sim.lua().expect("lua bridge").api.logic().version() > version,
+            "re-registering a selector name must bump the logic version"
+        );
+        for _ in 0..8 {
+            sim.tick(); // ticks 1..=8
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, sleeper,
+            "the replaced predicate must be evaluated at tick 8, not after the 32-tick TTL"
+        );
+    }
+
+    #[test]
+    fn lua_selector_cache_survives_failed_and_rolled_back_registrations() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-rollback");
+        vfs.write_module("test_mod", SIM1_SHARED_PREDICATE);
+        let config = lua_selector_config(&vfs, 16);
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        let camper = sim.logic.section_id("camper@guard").unwrap();
+        sim.tick(); // tick 0: A -> B, `true` cached for A
+        assert_eq!(sim.scheme_rt[0].section, camper);
+        let logic = sim.lua().expect("lua bridge").api.logic().clone();
+        let version = logic.version();
+        // A rejected registration (non-function predicate) raises before the
+        // native call: the version stays, the cache stays valid.
+        let rejected = sim
+            .lua()
+            .expect("lua bridge")
+            .eval("local ok = pcall(gwe.ai.register_selector, 'bad', 5) return tostring(ok)")
+            .expect("eval");
+        assert_eq!(rejected.as_str(), Some("false"));
+        assert_eq!(logic.version(), version, "a rejected registration keeps the version");
+        // A rolled back module reload drops the new selector and bumps the
+        // version, so the host re-syncs and drops the cached answers.
+        logic.begin_module_reload("test_mod");
+        assert!(logic.register_selector_owned("temp_sel", Some("test_mod")));
+        let dropped = logic.finish_module_reload("test_mod", false);
+        assert_eq!(dropped, vec!["temp_sel".to_owned()]);
+        assert!(logic.version() > version);
+        assert!(!logic.selectors().iter().any(|s| s == "temp_sel"));
+        let before = selector_calls(&sim);
+        for _ in 0..48 {
+            sim.tick(); // ticks 1..=48
+        }
+        assert_eq!(
+            sim.scheme_rt[0].section, camper,
+            "a rolled back registration must not leave a stale selector answer"
+        );
+        assert!(
+            selector_calls(&sim) > before,
+            "the surviving selector keeps evaluating after the rollback"
+        );
+    }
+
+    #[test]
+    fn lua_selector_cache_restores_cleanly_from_a_snapshot_inside_the_ttl() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-snap");
+        vfs.write_module("test_mod", SIM1_SHARED_PREDICATE);
+        let config = lua_selector_config(&vfs, 16);
+        let mut original = WorldSim::new(&config).expect("world sim must build");
+        let camper = original.logic.section_id("camper@guard").unwrap();
+        for _ in 0..9 {
+            original.tick(); // ticks 0..=8: A -> B, then B re-evaluated at tick 8
+        }
+        assert_eq!(original.scheme_rt[0].section, camper);
+        let bytes = original.save_snapshot().expect("save_snapshot");
+        let mut restored = WorldSim::from_snapshot(&config, &bytes).expect("from_snapshot");
+        assert_eq!(restored.scheme_rt, original.scheme_rt);
+        // Continue both inside the TTL window of the cached answers.
+        for _ in 0..40 {
+            original.tick();
+            restored.tick();
+        }
+        assert_eq!(restored.scheme_rt, original.scheme_rt, "snapshot restore is deterministic");
+        assert_eq!(
+            restored.scheme_rt[0].section, camper,
+            "a restored world must not switch from a stale cached `true`"
+        );
+        assert_eq!(restored.counters.scheme_switches, original.counters.scheme_switches);
+    }
+
+    #[test]
+    fn lua_selector_cache_matches_the_no_cache_reference() {
+        if !level_available() {
+            return;
+        }
+        let vfs = TempVfs::new("sim1-ref");
+        vfs.write_module(
+            "test_mod",
+            r#"
+local mod = { calls = 0 }
+function mod.on_load()
+    gwe.ai.register_selector("gate", function(input)
+        mod.calls = mod.calls + 1
+        return input.scheme == "walker" and input.hp_pct ~= nil and input.hp_pct < 90
+    end)
+    gwe.ai.bind_selector("walker@default", "gate", "camper@guard")
+    gwe.ai.bind_selector("camper@guard", "gate", "sleeper@wounded")
+end
+return mod
+"#,
+        );
+        let config = lua_selector_config(&vfs, 16);
+        let mut cached = WorldSim::new(&config).expect("world sim must build");
+        let mut reference = WorldSim::new(&config).expect("world sim must build");
+        reference.lua_selector_ttl = 0; // no cache reuse: evaluate every time
+        set_agent_hp(&mut cached, 0, 80.0);
+        set_agent_hp(&mut reference, 0, 80.0);
+        for _ in 0..60 {
+            cached.tick();
+            reference.tick();
+        }
+        assert_eq!(
+            cached.scheme_rt, reference.scheme_rt,
+            "cached selector answers must match the no-cache reference on a fixed input tape"
+        );
+        assert_eq!(cached.counters.scheme_switches, reference.counters.scheme_switches);
+        let cached_calls = selector_calls(&cached);
+        let reference_calls = selector_calls(&reference);
+        assert!(cached_calls > 0, "the selector must be evaluated");
+        assert!(
+            cached_calls < reference_calls,
+            "the TTL cache must save evaluations ({cached_calls} < {reference_calls})"
+        );
     }
 
     #[test]

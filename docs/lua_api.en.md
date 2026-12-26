@@ -141,11 +141,13 @@ The engine builds definitions from configs (`configs/system.ltx`, `weapons/*.ltx
 | `gwe.actor.heal(n)` | number | new health | capped at `max_hp`, negative values are ignored |
 | `gwe.actor.set_hp(hp)` | number | stored health | clamped to `0..max_hp` |
 | `gwe.actor.set_stamina(s)` | number | stored stamina | clamped to `0..max_stamina` |
+| `gwe.actor.change_hp(delta)` | number | new health | increment (X-Ray `ChangeHealth`): positive heals, negative hurts; clamped to `0..max_hp` |
+| `gwe.actor.change_stamina(delta)` | number | new stamina | increment (X-Ray `ChangePower`); clamped to `0..max_stamina` |
 | `gwe.actor.set_ammo(n)` | integer ≥ 0 | stored ammo | clamped to `max_ammo`; a non-integer or negative value is a Lua error |
 | `gwe.actor.reload_ammo()` | — | ammo | sets `ammo = max_ammo` |
 | `gwe.actor.set_money(n)` | number | new balance or `nil, err` | writes to the shared wallet and emits `money_changed {money}` |
 
-A non-numeric argument of `apply_damage`, `heal`, `set_hp`, `set_stamina` and a non-integer/negative one of `set_ammo` are Lua errors (`gwe.actor.<function>: expected ...`).
+A non-numeric argument of `apply_damage`, `heal`, `set_hp`, `set_stamina`, `change_hp`, `change_stamina` and a non-integer/negative one of `set_ammo` are Lua errors (`gwe.actor.<function>: expected ...`).
 
 ### Equipment, upgrades and stats (`gwe.actor.*`)
 
@@ -575,7 +577,7 @@ return mod
 
 - Lua runs on the VM thread while the simulation runs on the host thread. `set_scheme` and `switch_section` only queue a command (FIFO, at most 4096); the host applies it on the next tick and skips unknown schemes/sections/ids. `get_logic`, `list` and `stats` read the last published snapshot (updated every 8 ticks), so they may lag behind the current state.
 - Selectors and rules are read by the host through a registration version counter; the limits are 64 selectors and 256 rules. `bind_selector` requires the selector to be registered already and both section names to contain `@`; it does not check whether the sections exist in the logic table — a rule for a missing section simply never fires.
-- Lua rules are checked only when the built-in section rules did not switch the agent. The predicate is called inside the budgeted selector phase: at most 64 calls per tick, and the result is cached for 32 ticks per agent/selector; with no registered selectors the phase never enters Lua.
+- Lua rules are checked only when the built-in section rules did not switch the agent. The predicate is called inside the budgeted selector phase: at most 64 calls per tick; the result is cached for 32 ticks within one section activation, agent generation and selector/rule set version (a section switch via `switch_to`/`LogicCommand`, `respawn` and re-registering a selector under the same name reset the cache immediately; `false` at tick 0 is a valid result); with no registered selectors the phase never enters Lua.
 - `scheme_switched` is emitted for every section switch (by a rule or by a Lua command), at most 16 events per tick; `entity` is the agent index, `scheme` is the scheme name, `section` is the section name as a string. Further switches of the tick beyond the event budget are not reported.
 
 ## `gwe.alife` — squads, terrains and offline jobs
@@ -907,7 +909,7 @@ A thin facade over the same store as the X-Ray `ini_file` (plan 50 §4, W1; `cra
 | `gwe.configs.sections(path)` | path | array of section names | file order |
 | `gwe.configs.write(path, section, key, value)` | path, section, key, value | `true` | writes into the per-path handle (created on the first call, `set_readonly(false)`); reaches the disk only with `gwe.configs.save(path)` |
 | `gwe.configs.save(path)` | path | `true` or `nil, message` | writes the handle to the target selected by `XrayCompat::ini_save_mode` |
-| `gwe.configs.invalidate(path\|nil)` | path or `nil` | number of dropped documents | drops the parse cache of a path (or the whole cache) — after the configs changed on disk |
+| `gwe.configs.invalidate(path\|nil)` | path or `nil` | number of dropped documents | drops the parse cache of a path (or the whole cache) — after the configs changed on disk; live handles keep their uncommitted edits (`write → invalidate → save` writes the edits, a `create_ini_file` document is not lost) |
 
 **Where writes go (`XrayCompat::ini_save_mode`, `LtxSaveMode`):** `GamedataConfigs` (default — `gamedata/configs`, as GW), `AppData` (the `appdata` overlay), `Both` (both; the path must be in the `configs/...` form). `appdata/...` paths always write the overlay. Reads always check the overlay first, then the game tree, so a write is visible immediately. The write targets are `gwe-assets` (`GamedataConfigsTarget` / `AppDataTarget` / `LtxSaveTarget`): atomic writes (temporary file + rename), an 8 MiB cap, rejection of `..`, absolute paths, drives, NUL and `$alias$`. Details and limitations — `docs/scripting.md` §6.2 (Russian).
 ## `gwe.script` — script record store (`db.storage` mirror)
@@ -933,6 +935,8 @@ Mirror white list (`MirrorField`): `db.actor` — `health`, `radiation`, `bleedi
 
 Rust: `LuaApi::script_store()` (the attached store), `LuaApi::script_store_push(id, key, value)` (write the mirror and push it into the Lua record), `LuaApi::script_store_drop(id)`, `LuaApi::script_store_sync()` (reconcile after `db.storage[id] = nil`); `gwe_sim::lua_bridge::LuaBridge::{script_field_set, script_release, script_remove_entity, sync_script_store}`; `gwe_sim::script_store::{ScriptStore, ScriptFields, MirrorField, SharedScriptStore, mirror_keys}` (snapshot — additive section 9 `Script` of the `WorldSim` snapshot).
 
+For the actor record mirror fields `health` and `power`: a write through the proxy (`db.actor.health = v`, `db.actor.power = v`) is an increment (X-Ray `ChangeHealth`/`ChangePower`) applied to the confirmed state via `gwe.actor.change_hp`/`change_stamina`, and a read returns the confirmed fraction, not the cache; `radiation`/`bleeding`/`satiety`/`psy_health` are still mirror-only.
+
 ## Script loader and X-Ray compatibility
 
 The `gwe-lua-api` Lua VM opens with a script file system (`gwe_script_lua::ScriptFs` over the `AssetRoot`, `scripts.rs`), so the `Standard` sandbox gets VFS versions of `package` / `require` / `dofile` / `loadfile` / `io`, and `_G` gets the lazy X-Ray index: the first read of a missing global `<name>` loads `gamedata/scripts/<name>.script` (or `.lua`) into a namespace table (`__index = _G`) and runs `<name>_initialize`. Layout, limits, limitations and the smoke test — `docs/scripting.md` (Russian).
@@ -943,7 +947,7 @@ The `gwe-lua-api` Lua VM opens with a script file system (`gwe_script_lua::Scrip
 | `io` | `loader_lua.rs` (`IO_PRELUDE`) | `io.open/read/write/lines/close/flush/type`, `file:read("*a"/"*l"/"*L"/"*n"/N)`, `file:write`, `file:lines`, `file:seek`, `file:close`, `io.lines`, `io.input/output`, `io.stdout/stderr/stdin`; reads come from the VFS, writes go to `appdata/...` only (`<game>/appdata`), limits are 4 MiB per file and 16 MiB per VM; `io.popen` and `io.tmpfile` are unavailable |
 | `LuaApi::load_script_namespace` / `load_global_script` / `require_script` / `script_errors` / `script_namespace_loaded` | `gwe-lua-api/src/scripts.rs` | X-Ray namespace loading, `_g.script` into the globals, `require`, lazy load errors |
 | `XrayCompat` (`LuaApiConfig::with_xray_compat`) | `gwe-lua-api/src/xray_compat.rs` | X-Ray shim: `log`/`error_log`/`command_line`/`get_console`, `time_global`/`time_global_async`, `class "name"`, `axr_main` (`RegisterScriptCallback` / `SendScriptCallback` / `UnregisterScriptCallback` registry), `db.actor` proxy, `level.name()`/`get_time_*`, `alife()` / `game.*` / `sound_object` stubs, `_g.script` auto-load |
-| `ini_file`, `system_ini()`, `game_ini()`, `openxray_ini()`, `create_ini_file`, `reload_system_ini()`, `reload_faction_editor_config()` | `gwe-lua-api/src/{xray_ini,xray_ini_lua}.rs` | real LTX reads and writes (`gwe-assets`: `LtxEditor`/`LtxDocument`, `#include`, `[section]:base`); `system_ini()` is a per-VM singleton; writes follow `XrayCompat::ini_save_mode` (`LtxSaveMode::GamedataConfigs` by default, `AppData`, `Both`); details — `docs/scripting.md` §6.2 (Russian) |
+| `ini_file`, `system_ini()`, `game_ini()`, `openxray_ini()`, `create_ini_file`, `reload_system_ini()`, `reload_faction_editor_config()` | `gwe-lua-api/src/{xray_ini,xray_ini_lua}.rs` | real LTX reads and writes (`gwe-assets`: `LtxEditor`/`LtxDocument`, `#include`, `[section]:base`); `system_ini()` is a per-VM singleton; writes follow `XrayCompat::ini_save_mode` (`LtxSaveMode::GamedataConfigs` by default, `AppData`, `Both`); a missing file is an empty document (new file creation), an existing but unreadable one is a Lua error `cannot read '<path>'` (reads, the first edit and `save_as` are not replaced with an empty document, and a read error never overwrites the target); `invalidate` drops only the parse cache; details — `docs/scripting.md` §6.2 (Russian) |
 | `getFS()`, `FS`, `lfs`, `bit_or`/`bit_and`/`bit_xor`/`bit_not` | `gwe-lua-api/src/{xray_vfs,xray_fs_lua}.rs` | VFS facade: `update_path`, `exist`, `physical_path`, `file_copy`, `file_delete`, `file_list_open(_ex)`, `rescan_path`; `lfs` (`dir`/`attributes`/`currentdir`/`mkdir`/`touch`/`remove`/`rmdir`) over the same tree (`gamedata` + the `appdata` overlay); writes only to `appdata/...` and `gamedata/configs` (per mode) |
 | `LuaEngine::spawn_vm_with_fs` / `spawn_host_with_fs`, `ScriptFs`, `MemoryFs` | `gwe-script-lua` | a VM with a script file system; `LuaHost::load_script_namespace` / `load_script_global` / `require_script` / `script_errors` |
 
