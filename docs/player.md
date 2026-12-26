@@ -930,3 +930,212 @@ laser_flags_parse_and_validate` (флаги, дефолты, все негати
 - размер/яркость — `LaserDot` (`min_px 2`, `max_px 48`, радиус 0.1 м из
   `LaserConfig`), линейное затухание `attenuation` с полом 5 %;
 - в `--headless` ввода нет — прицеливание только `--viewmodel-aim`.
+
+## 15. Вторая рука / offhand и HUD-профили рук (план 48, волна 2C-2)
+
+Левая рука / второй предмет (offhand) в `HudLayer::Offhand` и применение
+HUD-профилей из `gwe-items::hud` (`HudSlotRegistry`, `HudHandsBindingRegistry`,
+`HudRigState`, `HudMeasures` / `ancor_N` / `_16x9` / `hud_fov`) к ригам правого
+и левого слота. **По умолчанию всё выключено** — без новых флагов приложение не
+парсит HUD-конфиги, не создаёт `OffhandApp`, не вызывает HUD-API для
+`HudLayer::Offhand` (слот пуст: 0 draw call, 0 записей uniform, кадр бит-в-бит).
+
+**Файлы:** `crates/gwe-app/src/viewmodel_app/profile.rs` (разрешение профилей
+слотов: руки костюма/актёра, `hud = <section>`, `hud_item_measures` + `_16x9`,
+`hud_fov`, якоря; `rig_local_for_slot` / `rig_local_for_detector`),
+`viewmodel_app/offhand.rs` (`OffhandApp`: загрузка вторым `ViewModelModel`,
+классификация детектор/предмет, апдейт кадра в `HudLayer::Offhand`),
+`viewmodel_app/mod.rs` (`RIG_OFFSET_LEFT`, `RIG_ROTATION_HPB_DEG_LEFT`,
+`hud_rig_local_left`, `ViewModelApp::set_rig_local`), проводка — `main.rs`
+(`Config::viewmodel_left` / `hud_suit` / `hud_item` / `hud_item_left`, флаги,
+`attach_offhand`, вызовы `OffhandApp::update` в обоих циклах — окно и
+`--headless` — после правой вьюмодели/ЛЦУ и до `renderer.frame`), рендер —
+новый третий слот `HudLayer::Offhand` (`docs/render.md` §16). Парсер OGF,
+скелет и палитра — общие (`ViewModelModel`, `npc.rs`, `gwe-anim`); второго
+парсера и второй модели рендера нет.
+
+### Флаги
+
+| Флаг | Что делает |
+|---|---|
+| `--viewmodel-left <ogf>` | HUD-модель левой руки / offhand, путь относительно `gamedata/meshes` (валидация как у `--viewmodel`: относительный путь, без `..`/`.`/скрытых компонент, `.ogf`, `\`→`/`). Может задаваться **без** `--viewmodel` (тогда рисуется только левая рука). Ошибка загрузки — строка `offhand: disabled (...)` в лог/stdout и работа без offhand, без паники. |
+| `--hud-suit <section>` (алиас `--hud-profile <section>`) | секция актёра/костюма для выбора профиля рук: `HudHandsBindingRegistry` (`outfit_* -> player_hud_section` / `player_hud_section_left`) → `HudSlotRegistry` (`[actor_hud*]`), fallback `actor_hud`. Требует хотя бы одного модельного/`--hud-item*` флага. |
+| `--hud-item <section>` | секция оружия/предмета правого слота: `rig` (`hud = <section>` / `<section>_hud`, `item_visual`, `hud_item_measures` с `_16x9`, `hud_fov`/`weapon_hud`, `ancor_*`). Если `--viewmodel` не задан — модель правой руки берётся из разрешённого `visual`. С `--hud-item` допустимы `--viewmodel-aim` и `--laser` (без `--viewmodel`). |
+| `--hud-item-left <section>` | то же для левого/offhand слота: профиль мер/`hud_fov` и модель (если `--viewmodel-left` не задан). |
+
+Валидация имён секций (`validate_section_name`): непустое, ≤128 байт, только
+`[A-Za-z0-9_.-]`, без пробелов/управляющих символов, не начинается/не
+заканчивается на `.`, без `..`. `--hud-suit` без модели/`--hud-item*` —
+ошибка. `--viewmodel-aim`/`--laser` без `--viewmodel` и без `--hud-item`
+по-прежнему дают прежние сообщения (`--viewmodel-aim requires --viewmodel`,
+`--laser requires --viewmodel`).
+
+### Профили рук и слоты (`HudProfiles`)
+
+- `HudProfiles::from_configs(root, &HudProfileRequest { suit, right_item,
+  left_item })` вызывается один раз при старте, **только** если задан
+  `--hud-suit`/`--hud-item`/`--hud-item-left`. Парсинг — `HudRegistries::
+  from_configs` из `gwe-items::hud` (реальные `gamedata/configs`, `widescreen =
+  true` → `_16x9`-варианты); паника/ошибка парсера ловится
+  (`catch_unwind`) и логируется, отсутствующий корень даёт пустые реестры —
+  приложение продолжает работу на встроенных константах, без паники.
+  Диагностики `HudRegistries::validate()` (до 8 строк) идут в лог/report.
+- Разрешение слота: профиль рук костюма/актёра (`hands_for(suit, slot)` →
+  fallback `actor_hud`) + опциональная секция предмета (`rig` →
+  `rig_by_hud_section` → `resolve_item` → профиль HUD-секции). В
+  `SlotProfile` попадают: `hands_section`, `item_section`, `hud_section`,
+  `visual` (нормализованный путь; `visual` рук без `.ogf` получает расширение),
+  `measures`, `fov` (`hud_fov`/`weapon_hud`), `fov_addition`, `anchors`
+  (`ancor_0 = lead_gun`, `ancor_1 = l_hand`), `source`.
+- Два слота независимы и хранятся в `HudRigState` (`HudActiveItem` на слот,
+  `active_slots()`/`snapshot()`) — задел H2 (два предмета/оружия), без
+  перезарядки и боевой логики второй руки. Неизвестная секция предмета в
+  `HudRigState` не попадает (остаётся в логе как warning).
+
+### Что применено из `HudMeasures` / `HudRigProfile` (базовый профиль)
+
+Камера-локальный риг слота (`rig_local_for_slot(slot, profile)`):
+
+1. база: справа — прежние константы `RIG_OFFSET = (0.14, -0.14, -0.42)` /
+   `RIG_ROTATION_HPB_DEG = (180, 0, 0)`; слева — `RIG_OFFSET_LEFT =
+   (-0.22, -0.28, -0.42)` / `RIG_ROTATION_HPB_DEG_LEFT = (180, 0, 0)` (зеркало
+   в нижний левый угол 16:9, не перекрывает правую вьюмодель);
+2. `hands_attach` + `item_attach` (`hands_position`/`hands_orientation`,
+   `item_position`/`item_orientation`, вариант `_16x9` на 16:9): позиции
+   складываются и добавляются к базе с переводом осей X-Ray → наши (`+X`
+   вправо, `+Y` вверх, `+Z` вперёд → `-Z` вперёд); вращения
+   (`hands_orientation` и `item_orientation` — **градусы** в конфигах, в
+   движке `r_sign` делает `deg2rad`) добавляются к базовой HPB-ориентации.
+   Слева зеркалятся X-смещение и heading/bank;
+3. `hud_fov` (или `weapon_hud`): смещение рига делится на масштаб
+   (`clamp 0.25..=4.0`), т.е. более узкий HUD-FOV приближает риг вдоль луча
+   взгляда (у рендерера одна проекция вида на все слои — per-layer projection
+   не вводился). Пример: `wpn_ak74u_isg` (`hud_fov = 0.78`) — риг ближе в
+   1/0.78 ≈ 1.28 раза;
+4. не-конечные значения конфига игнорируются (fallback на константы), углы
+   нормализуются в `(-π, π]`.
+
+**Детектор / offhand:** `classify_offhand(path)` помечает модель как
+`OffhandKind::Detector` при `dynamics/devices/**` или `*detector*` в имени
+(иначе `Item`). HUD-модели устройств (`dev_*_hud.ogf`) авторы ориентируют
+лицом к игроку, поэтому для детектора база — `RIG_OFFSET_DETECTOR =
+(-0.16, -0.14, -0.34)`, `RIG_ROTATION_HPB_DEG_DETECTOR = (0, 0, 0)` (без
+разворота на 180°, иначе модель отсекается backface-culling). Если у профиля
+есть реальные меры — они применяются поверх. Детектор рисуется в левой руке;
+инвентарной логики/переключения за ним нет (H2 задел).
+
+### Что разрешено, но отложено (не применяется к трансформу)
+
+- `ancor_0`/`ancor_1` (`lead_gun`/`l_hand`): имена разрешены, для offhand
+  проверяется наличие кости в скелете модели (`anchor_found`, при отсутствии —
+  `fallback`, без паники; у HUD-моделей оружия кости `l_hand` нет), но
+  перепарентинг корня модели к кости-якорю (полная кинематика `player_hud`)
+  не реализован;
+- пять состояний рук (`aim`/`gl`/`correct`/`alt_correct`): парсятся и лежат в
+  `HudMeasures`, к трансформу применяется только hip (`Normal`); прицел — это
+  по-прежнему солвер `gwe-viewmodel` (`wpn_scope`/`dot`), который
+  pose-/rig-агностичен и центрирует кость при любом `item_root` (NDC ≤ 1e-4
+  сохраняется, тесты `--viewmodel`/`--laser` не изменились);
+- `lean_*`, `lowered_*`, `base_*`, `reload_hands_attach`, `fov_addition`,
+  `fire_bone`/`shell_bone`, список аддонов `HudRigState` — разрешены и
+  хранятся в профиле/состоянии, но не рисуются;
+- у offhand нет прицела, ЛЦУ и анимаций: модель следует камере на rest-позе
+  независимо от правой руки (`--laser` на правой не влияет); перезарядка
+  второй руки, смена оружия и инвентарь — вне волны 2C-2.
+
+### Нулевая цена при выключенном режиме
+
+Без `--viewmodel-left`/`--hud-item-left` `OffhandApp::from_cli` возвращает
+`Ok(None)` до открытия `AssetRoot`; без `--hud-suit`/`--hud-item*` конфиги
+HUD не читаются вовсе. В обоих циклах `if let Some(oh) = offhand` не делает ни
+одного вызова HUD-API, слот `HudLayer::Offhand` пуст, кадр бит-в-бит как без
+фичи. Без `--viewmodel` и без `--hud-item` правая вьюмодель ведёт себя как в
+§12 (константный риг).
+
+### Замеры (окно 1280×720, factory, `--play --no-vsync --no-audio --fixed-time 0`, 2400 кадров, debug-сборка `gwe.exe`)
+
+| Конфигурация | FPS (wall) | frame CPU avg | GPU Primary Scene avg | draw calls | WS avg | private avg |
+|---|---|---|---|---|---|---|
+| без флагов (прогон 1) | 502.0 | 1.032 мс | 0.2841 мс | 1812 | 718.2 МБ | 1292.2 МБ |
+| без флагов (прогон 2) | 501.6 | 1.041 мс | 0.2360 мс | 1585.9* | 724.6 МБ | 1261.2 МБ |
+| `--viewmodel wpn_ak74u_isg_aimpoint_hud.ogf` | 486.5 | 1.103 мс | 0.2935 мс | 1813 (+1) | 720.9 МБ | 1454.6 МБ |
+| `--viewmodel ... --viewmodel-left wpn_9a91.ogf` | 485.5 | 1.106 мс | 0.2988 мс | 1814 (+2) | 724.1 МБ | 1458.1 МБ |
+| `--hud-suit outfit_novice_base --hud-item wpn_ak74u_isg --hud-item-left wpn_eft_9a91` | 485.5 | 1.111 мс | 0.3003 мс | 1814 (+2) | 727.0 МБ | 1462.1 МБ |
+
+\* разброс счётчика draw call между прогонами `off` — разное число видимых
+батчей мира из-за положения игрока (физика `--play` идёт с реальным `dt`);
+разница между `right`/`both`/`profile` (1813/1814/1814) и `off1` (1812)
+показывает ровно **+1 draw call на активный HUD-слот**.
+
+- **Цена правой вьюмодели:** +1 DC в Primary, +~0.009 мс GPU Primary Scene
+  (+3 %), +~0.07 мс CPU кадра (обновление инстанса: 80 Б uniform + палитра
+  `write_buffer`), FPS 486 против 502 (−3 %, стабильно в двух прогонах);
+  private +~190 МБ (GPU-ресурсы слоя + блоки D3D12/wgpu под них, разово).
+- **Цена левой руки/offhand:** +1 DC (итого +2), +~0.005 мс GPU
+  (+1.8 % к `right`), +~0.003 мс CPU, FPS в пределах шума (486.5 → 485.5);
+  private +~3.5 МБ (второй слой делит те же аллокационные блоки; ~4 МБ
+  текстур/буферов модели). Профильный прогон (реальные меры + `hud_fov`)
+  стоит столько же: 485.5 FPS, 1814 DC.
+- **Нулевая цена без флагов:** подтверждена кодом (`from_cli` → `None` до
+  `AssetRoot`, профили не парсятся, `if let Some(oh)` — один `None`-чек) и
+  замерами: 1812 DC, CPU/GPU в пределах шума, `hud_skinned_stats(Offhand) ==
+  None`.
+- Память: WS стабильно 718–727 МБ (в пределах шума), private растёт только за
+  счёт GPU-слоёв.
+
+### Скриншоты и проверка (файлы `hands_*.png` в scratch-папке сессии)
+
+- headless (детерминированно, `--camera 0,80,0,0,-60`, labx8; diff против
+  кадра без флагов): `hands_lab_right.png` — **64186 px**, bbox
+  `(718,374)-(1166,720)` (низ-право); `hands_lab_left.png` — **51600 px**,
+  bbox `(0,378)-(515,720)` (низ-лево); `hands_lab_both.png` — **115786 px**,
+  bbox `(0,374)-(1166,720)` (оба слота, **пересечения bbox нет**);
+  `hands_lab_profile.png` (`--hud-suit/--hud-item*`) — **41502 px**, bbox
+  `(351,466)-(1157,720)`; `hands_lab_det.png` (детектор в левой руке) —
+  **15950 px**, bbox `(250,548)-(442,693)`;
+- окно `--play`: `hands_factory_right.png`, `hands_factory_both.png`,
+  `hands_factory_profile.png`, `hands_factory_detector.png`,
+  `hands_labx8_both.png`, `hands_labx8_profile.png`;
+- лог реального прогона с профилями: `hud profiles: ... 117 hands profiles,
+  296 hands bindings, 294 weapon HUD profiles, 376 rigs, 49 lasers (234
+  anchors, 294 measures, 294 with _16x9)`; `hud slots: 2 active item slot(s)`;
+  `hud slot 'right': hands [actor_hud_05], item [wpn_ak74u_isg], HUD section
+  [wpn_ak74u_isg_hud], measures applied, hud_fov 0.780`; `hud slot 'left':
+  ... item [wpn_eft_9a91], measures applied`; `offhand rig: camera-local offset
+  (-0.144, -0.178, -0.577) m, HUD profile, anchor bone 'l_hand' not in skeleton
+  (fallback)`; `viewmodel ... HUD profile on`.
+
+### Тесты
+
+`cargo test --offline -p gwe-app`: **287 passed + 16 интеграционных + 4
+contract, 0 failed, 2 ignored** (2 ignored — существующие).
+Новые: `viewmodel_app::profile::tests::*` (3: валидация секций и HUD-visual
+путей; профиль-less риг == константы; меры/`hud_fov`/зеркалирование левого
+слота/фолбэки), `viewmodel_app::tests::*` (+6: выключенный offhand ничего не
+создаёт и не трогает файлы + классификация; левая константа — низ/лево и
+внутри фрустума 16:9; реальная модель `wpn_9a91.ogf` + детектор
+`dev_diolator_detector_2_hud.ogf` — `anchor_found == false` fallback, без
+паники; две руки одновременно и независимое состояние; реальные конфиги GW —
+счётчики, `actor_hud_05`, меры/`hud_fov` 0.78, якоря, `HudRigState` 2 слота,
+offhand с профилем; фолбэки на отсутствующем корне/неизвестных секциях и
+выбор профиля рук по костюму), `main.rs::tests::
+viewmodel_left_and_hud_profile_flags_parse_and_validate` (флаги, алиас,
+дефолты, негативные пути). `cargo test --offline -p gwe-render`: **239
+passed** (+ 5/8 интеграционных), 0 failed (см. `docs/render.md` §16).
+
+### Ограничения
+
+- нет полной кинематики `player_hud`: якоря `ancor_N` не перепарентивают
+  модель, 5 состояний рук не применяются (только hip-меры + `hud_fov`);
+- нет моделей рук (`wpn_hand_*`) как отдельного слоя и нет аддонов поверх
+  вьюмодели: `--hud-item` рисует монолитный HUD-предмет (`item_visual`);
+- offhand — один слот и один инстанс, без прицела/ЛЦУ/анимаций/перезарядки и
+  без инвентарной логики (H2 задел); смена модели — перезапуск приложения;
+- детекторы (`dynamics/devices/**`) не входят в `HudRegistries` (парсер
+  `gwe-items::hud` читает только оружие/костюмы/актёра), поэтому их
+  `item_orientation` из конфигов устройств не применяется: детектор ставится
+  по собственной константной ориентации лицом к игроку;
+- `hud_fov` эмулируется смещением рига вдоль луча, а не отдельной матрицей
+  проекции (перспектива чуть отличается от X-Ray на больших углах);
+- `--hud-item`/`--hud-item-left` не читают инвентарь: это CLI-хуки для
+  проверки профилей (реального состояния экипировки в приложении нет).

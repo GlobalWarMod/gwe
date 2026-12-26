@@ -1527,21 +1527,25 @@ draw) и канонический шейдер `shaders/gwe/bullet_fx.wgsl`. П�
 * Проверка только на встроенной тест-сцене `gwe-render`; на реальном уровне/в `gwe-app`
   не запускалось (нет точек вызова).
 
-## 16. HUD-слои сканированной сетки: вьюмодель оружия и тело игрока (план 48, волна 2A)
+## 16. HUD-слои сканированной сетки: вьюмодель оружия, тело игрока и offhand (план 48, волны 2A / 2C-2)
 
-Два независимых HUD-слота в `Renderer` рисуются **существующим** skinned-пайплайном
+Три независимых HUD-слота в `Renderer` рисуются **существующим** skinned-пайплайном
 (`skin_pipeline` / `shaders/gwe/skinned.wgsl` в forward Scene-пассе,
 `skin_pipeline` / `skinned_gbuffer.wgsl` в deferred-lite G-буфере). Новых шейдеров,
 второй карты теней, второго shadow-прохода и второй модели освещения нет.
 Код — `crates/gwe-render/src/hud_skinned.rs` (≤ 800 строк), правки `renderer.rs` — только
 проводка (поле `hud_skinned`, обновление uniform'а, вызовы draw, счётчики DC/треугольников).
 
-**Слоты.** `pub enum HudLayer { Weapon, Body }` (реэкспорт из `gwe-render`):
-`Weapon` — вьюмодель оружия/рук, `Body` — тело/ноги игрока. Слоты полностью независимы:
-у каждого своя mesh-текстура (albedo), vertex/index-буферы, bind groups и **один** инстанс
-(transform + палитра костей, формат как у `SkinnedInstance`).
-`HudLayer::index()` (`0`/`1`), `HudLayer::name()` (`"weapon"`/`"body"`),
-`HudLayer::from_index(usize)`, `HudLayer::ALL`, `HUD_LAYER_COUNT = 2`.
+**Слоты.** `pub enum HudLayer { Weapon, Body, Offhand }` (реэкспорт из `gwe-render`):
+`Weapon` (слот `0`) — вьюмодель оружия/рук, `Body` (слот `1`) — тело/ноги игрока,
+`Offhand` (слот `2`, additive с волны 2C-2) — левая рука / второй предмет / детектор.
+Слоты полностью независимы: у каждого своя mesh-текстура (albedo), vertex/index-буферы,
+bind groups и **один** инстанс (transform + палитра костей, формат как у `SkinnedInstance`).
+Индексы, имена и поведение `Weapon`/`Body` не изменились; кадр, который не использует
+`Offhand`, бит-в-бит совпадает с двухслойным кадром (пустой слот = 0 draw call, 0 записей
+uniform'ов). `HudLayer::index()` (`0`/`1`/`2`), `HudLayer::name()`
+(`"weapon"`/`"body"`/`"offhand"`), `HudLayer::from_index(usize)` (`3` → `None`),
+`HudLayer::ALL`, `HUD_LAYER_COUNT = 3`.
 
 **Публичный API `Renderer` (стабильные сигнатуры):**
 
@@ -1614,7 +1618,8 @@ tint, skin })` до `frame()` → при выключении вьюмодели
 
 **Тесты (`cargo test --offline -p gwe-render`, GPU/CPU, 0 failed):**
 
-* `hud_skinned::tests` (4 CPU): слоты/имена/индексы, пустые слоты бесплатны, `HudSkinnedStats::default`,
+* `hud_skinned::tests` (4 CPU): слоты/имена/индексы (`HUD_LAYER_COUNT = 3`, `ALL = [Weapon, Body, Offhand]`,
+  `from_index(3) == None`), пустые слоты бесплатны, `HudSkinnedStats::default`,
   размеры uniform'ов совпадают со структурами `skinned.wgsl`;
 * `renderer::tests::hud_skinned_empty_slots_keep_the_frame_and_draw_calls_unchanged` — пустые слоты,
   отклонённые меши/текстуры/инстансы, меш без инстанса: кадр и счётчик draw call бит-в-бит;
@@ -1622,8 +1627,18 @@ tint, skin })` до `frame()` → при выключении вьюмодели
   (**1154 px** изменено, **+1 draw call**), в `ScopeLens`/`RearView` кадры не меняются;
   слой за центральной колонной полностью отсечён depth-тестом (кадр бит-в-бит, draw call остаётся);
   `clear_hud_skinned_instance` / `clear_hud_skinned` возвращают прежний кадр и DC;
-* `hud_skinned_layer_receives_csm_and_environment` — `Body` по умолчанию receiver-only (shadow DC не
-  растут), с `set_hud_skinned_cast_shadow(true)` — **+2 shadow draw call** (2 каскада Primary) и
+* `hud_skinned_offhand_slot_is_additive_in_the_primary_view` (волна 2C-2) — пустой `Offhand`:
+  ошибки инстанса/флага тени, кадр и DC бит-в-бит; меш без инстанса — тоже; активный слот —
+  **+1 draw call** только в Primary (в `ScopeLens`/`RearView` кадры не меняются), depth-тест
+  отсекает слой за колонной (draw call остаётся); `Weapon` + `Offhand` одновременно —
+  **+2 draw call**, независимые пиксели; очистка возвращает базовый кадр и DC;
+* `hud_skinned_offhand_layer_receives_csm_and_environment` (волна 2C-2) — `Offhand` по умолчанию
+  receiver-only, с `set_hud_skinned_cast_shadow(true)` — **+2 shadow draw call** (2 каскада
+  Primary) и **+4 треугольника**, тень видна; ground-квад `Offhand` в тени `Body`: с включёнными
+  тенями пиксели темнее (0 светлее) — CSM доходит до слоя; красный ambient меняет пиксели,
+  R−G растёт — читается общий env-uniform; очистка возвращает базовый кадр, DC и статистику теней;
+* `hud_skinned_layer_receives_csm_and_environment` — то же для `Body`/`Weapon`: `Body` по
+  умолчанию receiver-only, с `set_hud_skinned_cast_shadow(true)` — **+2 shadow draw call** и
   **+4 треугольника**, тень видна (**1267 px** затемнено, 0 светлее); ground-квад `Weapon`
   (**50 px**) в тени: с включёнными тенями **50/50 px** темнее (0 светлее) — CSM доходит до слоя;
   красный ambient меняет все **50 px**, R−G **0.00 → 184.00** — читается общий env-uniform;
@@ -1631,15 +1646,16 @@ tint, skin })` до `frame()` → при выключении вьюмодели
 * `hud_skinned_layer_draws_in_deferred_like_forward` — в deferred-lite слой рисуется
   (**1154 px**, +1 draw call), очистка возвращает кадр.
 
-Итого `gwe-render`: lib **203 passed**, `shader_cache_tests` **5 passed**, `shader_files_tests`
-**8 passed**, 0 failed.
+Итого `gwe-render`: lib **239 passed** (включая `hud_skinned` 4 + 5 GPU-тестов HUD-слоёв),
+`shader_cache_tests` **5 passed**, `shader_files_tests` **8 passed**, 0 failed.
 
 **Ограничения:** отдельного depth-диапазона/слоя для вьюмодели нет (world-space у камеры,
 обычный depth-тест — геометрия вплотную к камере может пересекать вьюмодель); один инстанс на
-слот (второй пистолет/offhand — отдельная задача волны 2C); материал слота только непрозрачный
+слот (offhand/левая рука — отдельный третий слот `HudLayer::Offhand`, по-прежнему один инстанс
+на слот, без перезарядки/инвентарной логики — задел H2); материал слота только непрозрачный
 (`Replace`, без alpha-test/блендинга; bind group под cutout-shadow пайплайны создаётся, но не
-используется); тени слота считаются только в каскадах Primary-вида; подключения в `gwe-app`
-(вьюмодель, `BodyRig`, cvar'ы, CLI) в этой волне нет — только ядро рендера и API.
+используется); тени слота считаются только в каскадах Primary-вида; у всех трёх слотов одна
+проекция вида (per-layer `hud_fov` эмулируется смещением рига в `gwe-app`, см. `docs/player.md` §15).
 
 ## 17. Свечение точки ЛЦУ (рендер-ядро, план 48 §4.1)
 

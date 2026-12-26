@@ -63,24 +63,43 @@
 //! Without `--laser` no laser state exists: no ray is cast and no
 //! `set_laser_dot` / `clear_laser_dot` call is made (zero cost).
 //!
+//! # Left hand / offhand and HUD profiles (plan 48, wave 2C-2)
+//!
+//! [`OffhandApp`] draws a second independent HUD model (left hand / second
+//! item / detector) through `HudLayer::Offhand` with the same
+//! [`ViewModelModel`] loader and the existing skinned pipeline; it has no aim
+//! solver and no laser (it follows the camera and its rest pose). The HUD
+//! profiles of `gwe-items::hud` are resolved once by [`HudProfiles`] and turn
+//! `hands_attach` / `item_attach` / `hud_fov` into the camera-local rig
+//! transform of each slot ([`profile::rig_local_for_slot`]); without profile
+//! flags the built-in [`hud_rig_local`] / [`hud_rig_local_left`] constants are
+//! used unchanged.
+//!
 //! # Limits
 //!
-//! One instance (the single `HudLayer::Weapon` slot), no hand/reload
-//! animations yet (the pose is the rest pose until [`ViewModelApp::set_pose`]
-//! is fed an animated pose), no alpha-tested skins (opaque skinned pipeline),
-//! no per-weapon HUD profile / `hud_transform` configs yet. Laser: one ray and
-//! one dot per frame, no beam ribbon, no dynamic light, monolithic HUD model
-//! (separate addon models are not merged yet).
+//! One instance per slot (`HudLayer::Weapon`, `HudLayer::Offhand`), no
+//! hand/reload animations yet (the pose is the rest pose until
+//! [`ViewModelApp::set_pose`] is fed an animated pose), no alpha-tested skins
+//! (opaque skinned pipeline), no anchor-bone kinematics and no reload / combat
+//! logic for the second hand (H2 hook only). Laser: one ray and one dot per
+//! frame, no beam ribbon, no dynamic light, monolithic HUD model (separate
+//! addon models are not merged yet).
 
 pub mod cli;
 pub mod laser;
 pub mod model;
+pub mod offhand;
+pub mod profile;
 #[cfg(test)]
 mod tests;
 
 pub use cli::validate_model_path;
 pub use laser::{parse_color_hex, parse_range, LaserWorld};
 pub use model::ViewModelModel;
+pub use offhand::OffhandApp;
+#[cfg(test)]
+pub use offhand::{classify_offhand, OffhandKind};
+pub use profile::{validate_section_name, HudProfileRequest, HudProfiles};
 #[cfg(test)]
 pub use model::SCOPE_BONE;
 
@@ -113,11 +132,32 @@ pub const RIG_ROTATION_HPB_DEG: Vec3 = Vec3::new(180.0, 0.0, 0.0);
 /// texture colours show unchanged).
 pub const VIEWMODEL_TINT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
+/// Camera-local translation of the left hand / offhand HUD rig in metres
+/// (camera frame: `+X` right, `+Y` up, `-Z` forward): the mirror of
+/// [`RIG_OFFSET`] on the left side, slightly lower and a bit closer to the
+/// eye so it sits in the lower-left corner on 16:9 and never covers the right
+/// weapon. Tuned for `wpn_9a91.ogf` / detector HUD models; a resolved left
+/// HUD profile adds its own measures on top (see [`profile`]).
+pub const RIG_OFFSET_LEFT: Vec3 = Vec3::new(-0.22, -0.28, -0.42);
+
+/// Camera-local rotation of the left hand / offhand rig in HPB degrees (see
+/// [`hpb_to_quat`]): the same half turn of heading as [`RIG_ROTATION_HPB_DEG`]
+/// so the left model points down the view with `+Y` up.
+pub const RIG_ROTATION_HPB_DEG_LEFT: Vec3 = Vec3::new(180.0, 0.0, 0.0);
+
 /// Camera-local placement of the HUD weapon rig (`item_root` relative to the
 /// camera world transform).
 pub fn hud_rig_local() -> Mat4 {
     let rot = hpb_to_quat(RIG_ROTATION_HPB_DEG.map(f32::to_radians));
     Mat4::from_rotation_translation(rot, RIG_OFFSET)
+}
+
+/// Camera-local placement of the left hand / offhand HUD rig (the
+/// profile-less fallback of `HudLayer::Offhand`).
+    #[allow(dead_code)]
+pub fn hud_rig_local_left() -> Mat4 {
+    let rot = hpb_to_quat(RIG_ROTATION_HPB_DEG_LEFT.map(f32::to_radians));
+    Mat4::from_rotation_translation(rot, RIG_OFFSET_LEFT)
 }
 
 /// World transform of a render camera (`camera-local → world`, camera-local
@@ -229,6 +269,10 @@ pub struct ViewModelApp {
     /// Applied HUD model transform (`applied` item_root) of the last
     /// [`ViewModelApp::update`] frame — the frame the laser bone is read in.
     last_applied: Option<Mat4>,
+    /// Camera-local rig transform of the weapon slot: [`hud_rig_local`] by
+    /// default, replaced by the resolved right HUD profile when `--hud-suit` /
+    /// `--hud-item` are given (plan 48, wave 2C-2).
+    rig_local: Mat4,
 }
 
 impl ViewModelApp {
@@ -316,6 +360,7 @@ impl ViewModelApp {
             upload_error_logged: false,
             laser: None,
             last_applied: None,
+            rig_local: hud_rig_local(),
         }
     }
 
@@ -508,6 +553,27 @@ impl ViewModelApp {
         }
     }
 
+    /// Replaces the camera-local rig transform of the weapon slot (a resolved
+    /// right HUD profile: `hands_attach` / `item_attach` / `hud_fov`, see
+    /// [`profile::rig_local_for_slot`]). Without it the rig uses
+    /// [`hud_rig_local`]. Non-finite input is rejected (keeps the previous
+    /// transform) and returns `false`.
+    pub fn set_rig_local(&mut self, local: Mat4) -> bool {
+        if local.to_cols_array().iter().all(|v| v.is_finite()) {
+            self.rig_local = local;
+            true
+        } else {
+            log::warn!("viewmodel: ignoring non-finite HUD rig transform");
+            false
+        }
+    }
+
+    /// Current camera-local rig transform of the weapon slot.
+    #[allow(dead_code)]
+    pub fn rig_local(&self) -> Mat4 {
+        self.rig_local
+    }
+
     /// Per-frame update: uploads the single `HudLayer::Weapon` instance
     /// (world transform + neutral tint + rest-pose bone palette) before
     /// `Renderer::frame`.
@@ -530,7 +596,7 @@ impl ViewModelApp {
         let aiming = self.forced_aim || aiming;
         let weight = self.aim_blend.update(dt, aiming);
         let cam_world = camera_world(&cam);
-        let local_root = hud_rig_local();
+        let local_root = self.rig_local;
         let model = if self.aim_blend.is_active() {
             self.aim_frames += 1;
             let aspect = width as f32 / height.max(1) as f32;

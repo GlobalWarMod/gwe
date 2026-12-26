@@ -324,6 +324,23 @@ struct Config {
     laser_color: Option<[f32; 3]>,
     /// `--laser-range <m>`: effective range override (`LaserConfig::range`).
     laser_range: Option<f32>,
+    /// `--viewmodel-left <ogf>`: left hand / offhand HUD model OGF relative to
+    /// `gamedata/meshes` (drawn through `HudLayer::Offhand`; no aim solver, no
+    /// laser). May be given without `--viewmodel`; `None` = offhand off (zero
+    /// cost).
+    viewmodel_left: Option<String>,
+    /// `--hud-suit <section>` (alias `--hud-profile <section>`): actor / outfit
+    /// config section whose `player_hud_section` / `player_hud_section_left`
+    /// hands profile is resolved from `gwe-items::hud` (plan 48, wave 2C-2).
+    /// `None` = built-in rig constants (no config parsing).
+    hud_suit: Option<String>,
+    /// `--hud-item <section>`: weapon / item config section of the right slot
+    /// (`hud = <section>` / `hud_item_measures` / `hud_fov`); also resolves the
+    /// right model when `--viewmodel` is absent. `None` = no profile.
+    hud_item: Option<String>,
+    /// `--hud-item-left <section>`: weapon / item config section of the left /
+    /// offhand slot (resolves its model when `--viewmodel-left` is absent).
+    hud_item_left: Option<String>,
     /// First-person body rig (`--body-rig`, plan 48 wave 2C): visible legs /
     /// lower body of the worn suit; `false` = disabled (zero cost, default).
     body_rig: bool,
@@ -439,6 +456,10 @@ impl Default for Config {
             laser: false,
             laser_color: None,
             laser_range: None,
+            viewmodel_left: None,
+            hud_suit: None,
+            hud_item: None,
+            hud_item_left: None,
             body_rig: false,
             body_visual: None,
             body_mask: body_app::MaskPreset::Lower,
@@ -482,6 +503,10 @@ fn print_help() {
     println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
     println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
     println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
+    println!("  --viewmodel-left <ogf>  left hand / offhand HUD model OGF relative to gamedata/meshes, drawn in HudLayer::Offhand (no aim, no laser; may be used without --viewmodel; off by default, zero cost)");
+    println!("  --hud-suit <section>    actor / outfit config section (alias --hud-profile) whose hands profile (player_hud_section / player_hud_section_left) is resolved from gwe-items::hud; needs a model or --hud-item flag");
+    println!("  --hud-item <section>    weapon / item config section of the right slot: hud = <section>, hud_item_measures (hands_attach/item_attach/_16x9), hud_fov, anchors; also resolves the right model when --viewmodel is absent");
+    println!("  --hud-item-left <section> weapon / item config section of the left / offhand slot (resolves its model when --viewmodel-left is absent)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
     println!("  --body-visual <ogf>  body model override relative to gamedata/meshes (default: [actor] visual of configs/creatures/actor.ltx); requires --body-rig");
     println!("  --body-mask lower|all  precomputed body visibility mask preset (default lower = pelvis/legs/feet only); requires --body-rig");
@@ -929,6 +954,34 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.laser_range = Some(
                     viewmodel_app::parse_range(&value)
                         .map_err(|e| format!("bad --laser-range: {e}"))?,
+                );
+            }
+            "--viewmodel-left" => {
+                let value = next("--viewmodel-left")?;
+                cfg.viewmodel_left = Some(
+                    viewmodel_app::validate_model_path(&value)
+                        .map_err(|e| format!("bad --viewmodel-left: {e}"))?,
+                );
+            }
+            "--hud-suit" | "--hud-profile" => {
+                let value = next("--hud-suit")?;
+                cfg.hud_suit = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --hud-suit: {e}"))?,
+                );
+            }
+            "--hud-item" => {
+                let value = next("--hud-item")?;
+                cfg.hud_item = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --hud-item: {e}"))?,
+                );
+            }
+            "--hud-item-left" => {
+                let value = next("--hud-item-left")?;
+                cfg.hud_item_left = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --hud-item-left: {e}"))?,
                 );
             }
             "--body-rig" => cfg.body_rig = true,
@@ -1630,10 +1683,12 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.hud_inventory && !cfg.ui_hud {
         return Err("--hud-inventory requires --ui-hud".to_string());
     }
-    if cfg.viewmodel_aim && cfg.viewmodel.is_none() {
+    // The right model may come from `--viewmodel` or from the HUD profile of
+    // `--hud-item`; the offhand model is `--viewmodel-left` / `--hud-item-left`.
+    if cfg.viewmodel_aim && cfg.viewmodel.is_none() && cfg.hud_item.is_none() {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
     }
-    if cfg.laser && cfg.viewmodel.is_none() {
+    if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() {
         return Err("--laser requires --viewmodel".to_string());
     }
     if cfg.laser_color.is_some() && !cfg.laser {
@@ -1641,6 +1696,17 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.laser_range.is_some() && !cfg.laser {
         return Err("--laser-range requires --laser".to_string());
+    }
+    if cfg.hud_suit.is_some()
+        && cfg.viewmodel.is_none()
+        && cfg.viewmodel_left.is_none()
+        && cfg.hud_item.is_none()
+        && cfg.hud_item_left.is_none()
+    {
+        return Err(
+            "--hud-suit requires --viewmodel, --viewmodel-left, --hud-item or --hud-item-left"
+                .to_string(),
+        );
     }
     if cfg.body_visual.is_some() && !cfg.body_rig {
         return Err("--body-visual requires --body-rig".to_string());
@@ -2735,6 +2801,23 @@ fn attach_viewmodel(
     }
 }
 
+/// Uploads the left hand / offhand mesh + texture into `HudLayer::Offhand`
+/// (plan 48, wave 2C-2); disables the offhand (keeping the rest intact) when
+/// the upload fails. No-op without `--viewmodel-left` / `--hud-item-left`.
+fn attach_offhand(
+    renderer: &mut Renderer,
+    offhand: &mut Option<viewmodel_app::OffhandApp>,
+) {
+    let Some(oh) = offhand.as_mut() else {
+        return;
+    };
+    if let Err(e) = oh.attach(renderer) {
+        log::warn!("offhand attach failed: {e}");
+        println!("offhand: disabled ({e})");
+        *offhand = None;
+    }
+}
+
 /// Uploads the first-person body mesh + texture into `HudLayer::Body`
 /// (plan 48, wave 2C); disables the body rig (keeping the rest intact) when
 /// the upload fails. No-op without `--body-rig`.
@@ -2777,6 +2860,7 @@ fn run_headless(
     assets: Option<Arc<level::LevelAssets>>,
     mut npcs: Option<npc::NpcSystem>,
     mut viewmodel: Option<viewmodel_app::ViewModelApp>,
+    mut offhand: Option<viewmodel_app::OffhandApp>,
     mut body: Option<body_app::BodyApp>,
     mut sim: Option<sim_app::SimRuntime>,
     mut sim_view: Option<sim_view::SimNpcView>,
@@ -2825,6 +2909,7 @@ fn run_headless(
     attach_npcs(&mut renderer, &mut npcs, focus, assets.as_deref());
     attach_sim_view(&mut renderer, &mut sim_view, assets.as_deref());
     attach_viewmodel(&mut renderer, &mut viewmodel);
+    attach_offhand(&mut renderer, &mut offhand);
     attach_body(&mut renderer, &mut body);
     if let Some(screen) = ui.as_mut() {
         if let Err(e) = screen.attach(&mut renderer) {
@@ -3104,6 +3189,12 @@ fn run_headless(
                 vm.update_laser(&mut renderer, world);
             }
         }
+        // Left hand / offhand HUD layer (plan 48, wave 2C-2): a second
+        // independent model at the camera, after the right viewmodel/laser
+        // and before `renderer.frame`; `None` (flags absent) = no HUD calls.
+        if let Some(oh) = offhand.as_mut() {
+            oh.update(&mut renderer);
+        }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
@@ -3306,6 +3397,9 @@ struct WindowedState {
     npcs: Option<npc::NpcSystem>,
     /// HUD weapon viewmodel (plan 48, wave 2B; attached in `Resumed`).
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    /// Left hand / offhand HUD layer (plan 48, wave 2C-2; attached in
+    /// `Resumed`).
+    offhand: Option<viewmodel_app::OffhandApp>,
     /// First-person body rig (plan 48, wave 2C; attached in `Resumed`).
     body: Option<body_app::BodyApp>,
     /// Timestamp of the previous redraw (real frame delta for clip clocks).
@@ -3372,6 +3466,7 @@ fn run_windowed(
     assets: Option<Arc<level::LevelAssets>>,
     npcs: Option<npc::NpcSystem>,
     viewmodel: Option<viewmodel_app::ViewModelApp>,
+    offhand: Option<viewmodel_app::OffhandApp>,
     body: Option<body_app::BodyApp>,
     sim: Option<sim_app::SimRuntime>,
     sim_view: Option<sim_view::SimNpcView>,
@@ -3409,6 +3504,9 @@ fn run_windowed(
     let viewmodel_slot: Rc<RefCell<Option<viewmodel_app::ViewModelApp>>> =
         Rc::new(RefCell::new(viewmodel));
     let viewmodel_for_handler = viewmodel_slot.clone();
+    let offhand_slot: Rc<RefCell<Option<viewmodel_app::OffhandApp>>> =
+        Rc::new(RefCell::new(offhand));
+    let offhand_for_handler = offhand_slot.clone();
     let body_slot: Rc<RefCell<Option<body_app::BodyApp>>> = Rc::new(RefCell::new(body));
     let body_for_handler = body_slot.clone();
     let sim_slot: Rc<RefCell<Option<sim_app::SimRuntime>>> = Rc::new(RefCell::new(sim));
@@ -3690,6 +3788,8 @@ fn run_windowed(
                         attach_sim_view(&mut renderer, &mut sim_view, level_assets.as_deref());
                         let mut viewmodel = viewmodel_for_handler.borrow_mut().take();
                         attach_viewmodel(&mut renderer, &mut viewmodel);
+                        let mut offhand = offhand_for_handler.borrow_mut().take();
+                        attach_offhand(&mut renderer, &mut offhand);
                         let mut body = body_for_handler.borrow_mut().take();
                         attach_body(&mut renderer, &mut body);
                         let details = attach_details(&mut renderer, &cfg, level_assets.as_deref());
@@ -3760,6 +3860,7 @@ fn run_windowed(
                             focus,
                             npcs,
                             viewmodel,
+                            offhand,
                             body,
                             last_frame: Instant::now(),
                             sim,
@@ -4838,6 +4939,13 @@ fn run_windowed(
                             vm.update_laser(&mut st.renderer, world);
                         }
                     }
+                    // Left hand / offhand HUD layer (plan 48, wave 2C-2): a
+                    // second independent model at the camera, after the right
+                    // viewmodel/laser and before `renderer.frame`. Disabled
+                    // (flags absent) = `None`, no HUD API calls at all.
+                    if let Some(oh) = st.offhand.as_mut() {
+                        oh.update(&mut st.renderer);
+                    }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
                     // are final and before `renderer.frame`. Disabled
@@ -5464,14 +5572,55 @@ fn main() {
             }
         }
     }
-    // HUD weapon viewmodel (`--viewmodel`, plan 48 wave 2B): the model is
-    // decoded once on the CPU here and uploaded to `HudLayer::Weapon` when the
-    // renderer exists (`attach_viewmodel` in both render loops). Without the
-    // flag `from_cli` returns `None` before any asset access (zero cost, no
-    // HUD API calls); a load failure is logged and keeps the app running.
-    // `--laser` (plan 48 §4.1): `LaserConfig` defaults (`gwe-items`) + the
-    // `--laser-color` / `--laser-range` overrides; the `dot` bone mesh is
-    // stripped at load and `ViewModelApp::update_laser` casts the ray.
+    // HUD profiles / hand slots (`--hud-suit` / `--hud-profile`, `--hud-item`,
+    // `--hud-item-left`, plan 48 wave 2C-2): the `gwe-items::hud` registries
+    // are parsed once from the game configs here (tolerant: a missing root or
+    // a parse panic is logged and degrades to the built-in rig constants) and
+    // turned into the right / left slot profiles (hands profile of the actor /
+    // outfit section, `hud = <section>` link, `hud_item_measures` + `_16x9`,
+    // `hud_fov`, `ancor_N`). Without these flags nothing is parsed and both
+    // rigs keep the built-in constants (zero cost).
+    let hud_profiles: Option<viewmodel_app::HudProfiles> =
+        if cfg.hud_suit.is_some() || cfg.hud_item.is_some() || cfg.hud_item_left.is_some() {
+            let request = viewmodel_app::HudProfileRequest {
+                suit: cfg.hud_suit.as_deref(),
+                right_item: cfg.hud_item.as_deref(),
+                left_item: cfg.hud_item_left.as_deref(),
+            };
+            let profiles = viewmodel_app::HudProfiles::from_configs(
+                std::path::Path::new(&cfg.root),
+                &request,
+            );
+            for line in &profiles.report {
+                println!("  {line}");
+                log::info!("{line}");
+            }
+            Some(profiles)
+        } else {
+            None
+        };
+    let right_model = cfg
+        .viewmodel
+        .clone()
+        .or_else(|| hud_profiles.as_ref().and_then(|p| p.right_visual().map(str::to_string)));
+    let left_model = cfg
+        .viewmodel_left
+        .clone()
+        .or_else(|| hud_profiles.as_ref().and_then(|p| p.left_visual().map(str::to_string)));
+    let right_rig_local = hud_profiles
+        .as_ref()
+        .map(|p| p.rig_local(gwe_items::hud::HudSlot::Right));
+    let left_profile = hud_profiles.as_ref().and_then(|p| p.left.clone());
+    drop(hud_profiles);
+    // HUD weapon viewmodel (`--viewmodel` or the `--hud-item` visual, plan 48
+    // wave 2B / 2C-2): the model is decoded once on the CPU here and uploaded
+    // to `HudLayer::Weapon` when the renderer exists (`attach_viewmodel` in
+    // both render loops). Without a model `from_cli` returns `None` before any
+    // asset access (zero cost, no HUD API calls); a load failure is logged and
+    // keeps the app running. `--laser` (plan 48 §4.1): `LaserConfig` defaults
+    // (`gwe-items`) + the `--laser-color` / `--laser-range` overrides; the
+    // `dot` bone mesh is stripped at load and `ViewModelApp::update_laser`
+    // casts the ray.
     let laser_config: Option<gwe_items::hud::LaserConfig> = if cfg.laser {
         let mut laser = gwe_items::hud::LaserConfig::dot("gwe_app_laser");
         if let Some(color) = cfg.laser_color {
@@ -5484,9 +5633,9 @@ fn main() {
     } else {
         None
     };
-    let viewmodel: Option<viewmodel_app::ViewModelApp> = match viewmodel_app::ViewModelApp::from_cli_with_laser(
+    let mut viewmodel: Option<viewmodel_app::ViewModelApp> = match viewmodel_app::ViewModelApp::from_cli_with_laser(
         &cfg.root,
-        cfg.viewmodel.as_deref(),
+        right_model.as_deref(),
         cfg.viewmodel_aim,
         laser_config,
     ) {
@@ -5497,17 +5646,55 @@ fn main() {
             None
         }
     };
+    if let (Some(vm), Some(local)) = (viewmodel.as_mut(), right_rig_local) {
+        if !vm.set_rig_local(local) {
+            log::warn!("viewmodel: non-finite right HUD rig transform ignored");
+        }
+    }
     if let Some(vm) = viewmodel.as_ref() {
         for line in vm.report_lines() {
             println!("  {line}");
             log::info!("{line}");
         }
         println!(
-            "viewmodel: '{}' configured ({} bones, forced aim {}, laser {})",
+            "viewmodel: '{}' configured ({} bones, forced aim {}, laser {}, HUD profile {})",
             vm.model_path(),
             vm.stats().bones,
             if cfg.viewmodel_aim { "on" } else { "off" },
-            if cfg.laser { "on" } else { "off" }
+            if cfg.laser { "on" } else { "off" },
+            if right_rig_local.is_some() { "on" } else { "off" }
+        );
+    }
+    // Left hand / offhand (`--viewmodel-left` or the `--hud-item-left` visual,
+    // plan 48 wave 2C-2): a second independent model in `HudLayer::Offhand`
+    // (shared `ViewModelModel` loader, no aim solver, no laser). Without a
+    // left model `from_cli` returns `None` before any asset access (zero cost).
+    let offhand: Option<viewmodel_app::OffhandApp> = match viewmodel_app::OffhandApp::from_cli(
+        &cfg.root,
+        left_model.as_deref(),
+        left_profile,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            log::warn!("offhand disabled: {e}");
+            println!("offhand: disabled ({e})");
+            None
+        }
+    };
+    if let Some(oh) = offhand.as_ref() {
+        for line in oh.report_lines() {
+            println!("  {line}");
+            log::info!("{line}");
+        }
+        let stats = oh.stats();
+        println!(
+            "offhand: '{}' configured ({} bones, {}, anchor '{}' {}, HUD profile {})",
+            oh.model_path(),
+            stats.bones,
+            stats.kind.as_str(),
+            stats.anchor_bone,
+            if stats.anchor_found { "found" } else { "fallback" },
+            if stats.profile_applied { "on" } else { "off" }
         );
     }
     // First-person body rig (`--body-rig`, plan 48 wave 2C): the model is
@@ -6077,6 +6264,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            offhand,
             body,
             sim,
             sim_view,
@@ -6094,6 +6282,7 @@ fn main() {
             assets,
             npcs,
             viewmodel,
+            offhand,
             body,
             sim,
             sim_view,
@@ -6257,6 +6446,79 @@ mod tests {
         assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "-5"]).is_err());
         assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "20001"]).is_err());
         assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "nan"]).is_err());
+    }
+
+    #[test]
+    fn viewmodel_left_and_hud_profile_flags_parse_and_validate() {
+        // Default: all off (zero cost, no config parsing, no offhand model).
+        let cfg = parse(&[]).expect("defaults");
+        assert!(cfg.viewmodel_left.is_none());
+        assert!(cfg.hud_suit.is_none());
+        assert!(cfg.hud_item.is_none());
+        assert!(cfg.hud_item_left.is_none());
+        // The offhand flag is valid on its own (no `--viewmodel` required).
+        let cfg = parse(&["--viewmodel-left", r"dynamics\weapons\wpn_9a91\wpn_9a91.ogf"])
+            .expect("viewmodel-left alone");
+        assert_eq!(
+            cfg.viewmodel_left.as_deref(),
+            Some("dynamics/weapons/wpn_9a91/wpn_9a91.ogf")
+        );
+        assert!(cfg.viewmodel.is_none());
+        // Full set: right + left models and all three HUD profile flags.
+        let cfg = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_bas/wpn_ak74u_isg/wpn_ak74u_isg_aimpoint_hud.ogf",
+            "--viewmodel-left",
+            "dynamics/weapons/wpn_9a91/wpn_9a91.ogf",
+            "--hud-suit",
+            "outfit_novice_base",
+            "--hud-item",
+            "wpn_ak74u_isg",
+            "--hud-item-left",
+            "wpn_eft_9a91",
+        ])
+        .expect("full hands flags");
+        assert_eq!(cfg.hud_suit.as_deref(), Some("outfit_novice_base"));
+        assert_eq!(cfg.hud_item.as_deref(), Some("wpn_ak74u_isg"));
+        assert_eq!(cfg.hud_item_left.as_deref(), Some("wpn_eft_9a91"));
+        assert!(cfg.viewmodel_left.is_some());
+        // `--hud-profile` is an alias of `--hud-suit`.
+        let cfg = parse(&[
+            "--viewmodel-left",
+            "a/b.ogf",
+            "--hud-profile",
+            "actor_hud_05",
+        ])
+        .expect("hud-profile alias");
+        assert_eq!(cfg.hud_suit.as_deref(), Some("actor_hud_05"));
+        // The right model may come from `--hud-item` alone: aim / laser are
+        // accepted with it instead of `--viewmodel`.
+        let cfg = parse(&["--hud-item", "wpn_groza", "--viewmodel-aim", "--laser"])
+            .expect("hud-item as right model");
+        assert!(cfg.viewmodel_aim);
+        assert!(cfg.laser);
+        // Negative paths.
+        assert!(parse(&["--viewmodel-left"]).is_err());
+        assert!(parse(&["--viewmodel-left", ""]).is_err());
+        assert!(parse(&["--viewmodel-left", "../evil.ogf"]).is_err());
+        assert!(parse(&["--viewmodel-left", r"C:\wpn.ogf"]).is_err());
+        assert!(parse(&["--viewmodel-left", "dynamics/weapons/wpn.txt"]).is_err());
+        assert!(parse(&["--hud-suit"]).is_err());
+        assert!(parse(&["--hud-suit", "a b", "--viewmodel-left", "a/b.ogf"]).is_err());
+        assert!(parse(&["--hud-suit", "a/b", "--viewmodel-left", "a/b.ogf"]).is_err());
+        assert!(parse(&["--hud-item"]).is_err());
+        assert!(parse(&["--hud-item", ""]).is_err());
+        assert!(parse(&["--hud-item", "wpn bad"]).is_err());
+        assert!(parse(&["--hud-item-left"]).is_err());
+        assert!(parse(&["--hud-item-left", "wpn\\bad"]).is_err());
+        let err = parse(&["--hud-suit", "actor_hud_05"]).unwrap_err();
+        assert!(err.contains("--hud-suit requires"), "{err}");
+        // The existing aim / laser requirements keep their message when no
+        // right model source is given at all.
+        let err = parse(&["--viewmodel-aim"]).unwrap_err();
+        assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
+        let err = parse(&["--laser"]).unwrap_err();
+        assert!(err.contains("--laser requires --viewmodel"), "{err}");
     }
 
     #[test]

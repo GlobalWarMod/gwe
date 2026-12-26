@@ -5039,16 +5039,17 @@ impl Renderer {
         })
     }
 
-    // --- HUD-skinned layers (plan 48, wave 2A; `hud_skinned.rs`) -------------
+    // --- HUD-skinned layers (plan 48, waves 2A / 2C-2; `hud_skinned.rs`) ------
     //
-    // Two independent slots ([`HudLayer::Weapon`] / [`HudLayer::Body`]) drawn
-    // through the existing skinned pipeline (`skin_pipeline` / `skinned.wgsl`),
-    // in the Primary view only (`view_index == 0`), after the regular skinned
-    // objects and before the transparent world materials. They reuse the same
-    // material bindings, CSM sample bind group (group 2) and environment /
-    // weather uniform, with the ordinary depth test and depth write, so the
-    // HUD gets the world's lighting, shadows and fog without a second shader,
-    // shadow map or shadow pass.
+    // Three independent slots ([`HudLayer::Weapon`] / [`HudLayer::Body`] /
+    // [`HudLayer::Offhand`]) drawn through the existing skinned pipeline
+    // (`skin_pipeline` / `skinned.wgsl`), in the Primary view only
+    // (`view_index == 0`), after the regular skinned objects and before the
+    // transparent world materials. They reuse the same material bindings, CSM
+    // sample bind group (group 2) and environment / weather uniform, with the
+    // ordinary depth test and depth write, so the HUD gets the world's
+    // lighting, shadows and fog without a second shader, shadow map or shadow
+    // pass. An unused slot (empty or without an instance) costs nothing.
 
     /// Uploads the skinned mesh + albedo texture of a HUD layer and resets its
     /// instance: nothing is drawn until [`Renderer::set_hud_skinned_instance`]
@@ -13748,6 +13749,281 @@ pub(crate) mod tests {
             base,
             "clearing the HUD slot must restore the deferred baseline frame"
         );
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+    }
+
+    /// The additive offhand slot (plan 48, wave 2C-2): an empty slot is free,
+    /// one active layer adds exactly one draw call in the Primary view only,
+    /// respects the scene depth buffer, stacks with the weapon slot and
+    /// clearing restores the baseline frame / draw calls.
+    #[test]
+    fn hud_skinned_offhand_slot_is_additive_in_the_primary_view() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let base_scene = render_scene_bytes(&mut r, &device, 2);
+        let base_draws = even_frame_draws(&mut r);
+        let base_scope = hud_read_view_raw(&mut r, &device, 1, 2);
+        let base_rear = hud_read_view_raw(&mut r, &device, 2, 2);
+        // Empty offhand slot: zero cost, bit-identical frame.
+        assert!(r.hud_skinned_stats(HudLayer::Offhand).is_none());
+        let unit = SkinnedInstance {
+            model: Mat4::IDENTITY,
+            tint: [1.0; 4],
+            skin: &[Mat4::IDENTITY],
+        };
+        assert!(r.set_hud_skinned_instance(HudLayer::Offhand, &unit).is_err());
+        assert!(r.set_hud_skinned_cast_shadow(HudLayer::Offhand, true).is_err());
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+
+        let mesh = hud_test_quad(0.35, 0.5);
+        let tex = WorldTexture::rgba8(2, 2, vec![230, 230, 230, 255].repeat(4));
+        let stats = r
+            .set_hud_skinned_mesh(HudLayer::Offhand, &mesh, &tex)
+            .expect("offhand mesh");
+        assert_eq!((stats.vertices, stats.triangles, stats.bones), (4, 2, 1));
+        assert_eq!(stats.instances, 0);
+        // Uploaded mesh without an instance: still nothing drawn.
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+
+        // Offhand quad on the left of the Primary camera (camera at (7, 2.2, 0)).
+        let offhand_visible = SkinnedInstance {
+            model: Mat4::from_translation(Vec3::new(5.5, 2.0, -0.6)),
+            tint: [1.0; 4],
+            skin: &[Mat4::IDENTITY],
+        };
+        r.set_hud_skinned_instance(HudLayer::Offhand, &offhand_visible)
+            .expect("offhand instance");
+        assert_eq!(
+            r.hud_skinned_stats(HudLayer::Offhand).map(|s| s.instances),
+            Some(1)
+        );
+        let offhand_on = render_scene_bytes(&mut r, &device, 2);
+        let changed = changed_pixels(&base_scene, &offhand_on);
+        eprintln!("hud offhand layer: {changed} px changed");
+        assert!(
+            changed > 100,
+            "the offhand layer must draw visible pixels ({changed})"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws + 1);
+        assert_eq!(hud_read_view_raw(&mut r, &device, 1, 2), base_scope);
+        assert_eq!(hud_read_view_raw(&mut r, &device, 2, 2), base_rear);
+
+        // Depth test: behind the central pillar the layer is occluded.
+        r.set_hud_skinned_instance(
+            HudLayer::Offhand,
+            &SkinnedInstance {
+                model: Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+                tint: [1.0; 4],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("occluded offhand");
+        assert_eq!(
+            render_scene_bytes(&mut r, &device, 2),
+            base_scene,
+            "scene geometry in front of the offhand layer must occlude it"
+        );
+        assert_eq!(even_frame_draws(&mut r), base_draws + 1);
+
+        // Weapon + offhand active together: two independent HUD layers.
+        r.set_hud_skinned_mesh(HudLayer::Weapon, &mesh, &tex)
+            .expect("weapon mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Weapon,
+            &SkinnedInstance {
+                model: Mat4::from_translation(Vec3::new(5.5, 2.0, 0.6)),
+                tint: [1.0; 4],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("weapon instance");
+        r.set_hud_skinned_instance(HudLayer::Offhand, &offhand_visible)
+            .expect("offhand again");
+        let both = render_scene_bytes(&mut r, &device, 2);
+        assert!(
+            changed_pixels(&offhand_on, &both) > 100,
+            "the weapon slot must draw its own pixels next to the offhand"
+        );
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 2,
+            "two HUD layers = two draw calls in the Primary view"
+        );
+
+        // Clearing the offhand slot leaves the weapon layer and its frame.
+        r.clear_hud_skinned_instance(HudLayer::Offhand);
+        r.clear_hud_skinned(HudLayer::Offhand);
+        assert!(r.hud_skinned_stats(HudLayer::Offhand).is_none());
+        assert_eq!(even_frame_draws(&mut r), base_draws + 1);
+        r.clear_hud_skinned(HudLayer::Weapon);
+        assert_eq!(even_frame_draws(&mut r), base_draws);
+        assert_eq!(render_scene_bytes(&mut r, &device, 2), base_scene);
+    }
+
+    /// The offhand layer is shaded by the world exactly like the other slots:
+    /// it casts through the opt-in shadow flag, receives CSM shadows and reads
+    /// the shared environment uniform.
+    #[test]
+    fn hud_skinned_offhand_layer_receives_csm_and_environment() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let shadows_on = ShadowSettings {
+            enabled: true,
+            resolution: 512,
+            cascades: 2,
+            ..ShadowSettings::default()
+        };
+        r.set_shadows(shadows_on);
+        let base_draws = even_frame_draws(&mut r);
+        let base_scene = render_scene_bytes(&mut r, &device, 4);
+        let base_stat = r.shadow_frame_stat();
+        let (mesh, tex, _instances) = skinned_test_quad();
+        let caster_model = Mat4::from_translation(Vec3::new(2.0, 3.5, 0.0));
+        r.set_hud_skinned_mesh(HudLayer::Offhand, &mesh, &tex)
+            .expect("offhand mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Offhand,
+            &SkinnedInstance {
+                model: caster_model,
+                tint: [1.0; 4],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("offhand caster instance");
+        // Receiver only by default.
+        let receiver_only = render_scene_bytes(&mut r, &device, 4);
+        assert_eq!(r.shadow_frame_stat().draw_calls, base_stat.draw_calls);
+        assert_eq!(r.shadow_frame_stat().triangles, base_stat.triangles);
+        // Opt-in caster: one shadow draw per Primary cascade.
+        r.set_hud_skinned_cast_shadow(HudLayer::Offhand, true)
+            .expect("offhand caster flag");
+        assert!(r.hud_skinned_casts_shadow(HudLayer::Offhand));
+        let offhand_casts = render_scene_bytes(&mut r, &device, 4);
+        let stat_cast = r.shadow_frame_stat();
+        assert_eq!(stat_cast.draw_calls, base_stat.draw_calls + 2);
+        assert_eq!(stat_cast.triangles, base_stat.triangles + 2 * 2);
+        let (darkened, brightened) = hud_lum_diff(&receiver_only, &offhand_casts, 4.0);
+        eprintln!(
+            "hud offhand caster: {darkened} px darkened, {brightened} px brightened"
+        );
+        assert!(
+            darkened > 30,
+            "the offhand caster must cast a visible shadow ({darkened} px)"
+        );
+
+        // Receiver: the offhand becomes a ground quad under the Body caster.
+        // The Body caster renders alone first (offhand instance cleared).
+        let ground_model = Mat4::from_translation(Vec3::new(2.0, 0.03, -1.4))
+            * Mat4::from_scale(Vec3::new(0.15, 1.0, 0.15));
+        r.set_hud_skinned_cast_shadow(HudLayer::Offhand, false)
+            .expect("offhand receiver");
+        r.clear_hud_skinned_instance(HudLayer::Offhand);
+        r.set_hud_skinned_mesh(HudLayer::Body, &mesh, &tex)
+            .expect("body mesh");
+        r.set_hud_skinned_instance(
+            HudLayer::Body,
+            &SkinnedInstance {
+                model: caster_model,
+                tint: [1.0; 4],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("body instance");
+        r.set_hud_skinned_cast_shadow(HudLayer::Body, true)
+            .expect("body caster");
+        let body_only = render_scene_bytes(&mut r, &device, 4);
+        let body_shadow_stat = r.shadow_frame_stat();
+        // Now add the offhand ground quad: it sits inside the Body shadow.
+        r.set_hud_skinned_instance(
+            HudLayer::Offhand,
+            &SkinnedInstance {
+                model: ground_model,
+                tint: [1.0; 4],
+                skin: &[Mat4::IDENTITY],
+            },
+        )
+        .expect("offhand ground instance");
+        let both = render_scene_bytes(&mut r, &device, 4);
+        let quad_px: Vec<usize> = (0..both.len() / 4)
+            .filter(|&i| both[i * 4..i * 4 + 4] != body_only[i * 4..i * 4 + 4])
+            .collect();
+        eprintln!("hud offhand ground quad: {} px", quad_px.len());
+        assert!(
+            quad_px.len() > 20,
+            "the offhand layer must draw visible pixels ({})",
+            quad_px.len()
+        );
+        assert_eq!(
+            even_frame_draws(&mut r),
+            base_draws + 2 + 2,
+            "two scene layers + one shadow caster over two cascades"
+        );
+        assert_eq!(r.shadow_frame_stat().draw_calls, body_shadow_stat.draw_calls);
+
+        // CSM receiver: with shadows disabled the same pixels are brighter.
+        r.set_shadows(ShadowSettings::default());
+        let no_shadow = render_scene_bytes(&mut r, &device, 4);
+        r.set_shadows(shadows_on);
+        let (mut darker, mut brighter) = (0usize, 0usize);
+        for &i in &quad_px {
+            let lb = hud_lum(&both[i * 4..i * 4 + 4]);
+            let ln = hud_lum(&no_shadow[i * 4..i * 4 + 4]);
+            if ln - lb > 4.0 {
+                darker += 1;
+            } else if lb - ln > 4.0 {
+                brighter += 1;
+            }
+        }
+        eprintln!(
+            "hud offhand CSM: {darker} px darker with shadows on, {brighter} px brighter"
+        );
+        assert!(
+            darker > 10,
+            "the offhand layer must receive CSM shadows ({darker} px darker)"
+        );
+        assert_eq!(brighter, 0, "shadows must only darken the offhand layer");
+
+        // Environment: a red ambient tints the offhand pixels red.
+        let env = r.environment();
+        r.set_environment(Environment {
+            ambient: [0.9, 0.1, 0.1],
+            ..env
+        });
+        let warm = render_scene_bytes(&mut r, &device, 4);
+        r.set_environment(env);
+        let mut changed_env = 0usize;
+        let (mut rg_both, mut rg_warm) = (0.0f64, 0.0f64);
+        for &i in &quad_px {
+            if both[i * 4..i * 4 + 4] != warm[i * 4..i * 4 + 4] {
+                changed_env += 1;
+            }
+            rg_both += both[i * 4] as f64 - both[i * 4 + 1] as f64;
+            rg_warm += warm[i * 4] as f64 - warm[i * 4 + 1] as f64;
+        }
+        let n = quad_px.len() as f64;
+        assert!(
+            changed_env > 0,
+            "the offhand layer must read the shared environment uniform"
+        );
+        assert!(
+            rg_warm / n > rg_both / n + 5.0,
+            "a red ambient must tint the offhand layer red"
+        );
+
+        // Clearing every layer restores the baseline.
+        r.clear_hud_skinned(HudLayer::Offhand);
+        r.clear_hud_skinned(HudLayer::Body);
+        assert!(r.hud_skinned_stats(HudLayer::Offhand).is_none());
+        assert!(r.hud_skinned_stats(HudLayer::Body).is_none());
+        assert_eq!(render_scene_bytes(&mut r, &device, 4), base_scene);
+        assert_eq!(r.shadow_frame_stat().draw_calls, base_stat.draw_calls);
+        assert_eq!(r.shadow_frame_stat().triangles, base_stat.triangles);
         assert_eq!(even_frame_draws(&mut r), base_draws);
     }
 }

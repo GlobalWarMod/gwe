@@ -707,3 +707,294 @@ fn real_laser_model_with_dot_bone_aims_and_traces() {
         "hip hit {hip_hit_ndc:?} vs bone {hip_ndc:?}"
     );
 }
+
+// --- Left hand / offhand + HUD profiles (plan 48, wave 2C-2) --------------
+
+use gwe_items::hud::HudSlot;
+
+/// Real GlobalWar root that carries the game configs (`<game>/gamedata/...`).
+fn real_config_root() -> Option<&'static str> {
+    ROOTS.iter().copied().find(|root| {
+        std::path::Path::new(root)
+            .join("gamedata/configs/creatures/actor.ltx")
+            .is_file()
+    })
+}
+
+#[test]
+fn offhand_disabled_mode_creates_nothing_and_touches_no_files() {
+    // No left model: `from_cli` returns `None` before opening the asset root —
+    // even a non-existent root path is never touched.
+    let missing_root = r"Z:\definitely\not\an\asset\root";
+    assert!(OffhandApp::from_cli(missing_root, None, None)
+        .expect("disabled mode never fails")
+        .is_none());
+    // A requested model on a missing root is a plain error message, not a
+    // panic, and no app is created.
+    let err = match OffhandApp::from_cli(missing_root, Some(HUD_MODEL), None) {
+        Ok(_) => panic!("missing root must be reported, not loaded"),
+        Err(e) => e,
+    };
+    assert!(!err.is_empty());
+    // Invalid paths are rejected before any file access too.
+    assert!(OffhandApp::from_cli(missing_root, Some("../evil.ogf"), None).is_err());
+    // Detector / item classification is a pure path heuristic.
+    assert_eq!(
+        classify_offhand("dynamics/devices/dev_detector_2/dev_diolator_detector_2_hud.ogf"),
+        OffhandKind::Detector
+    );
+    assert_eq!(
+        classify_offhand("dynamics/weapons/wpn_9a91/wpn_9a91.ogf"),
+        OffhandKind::Item
+    );
+    assert_eq!(OffhandKind::Detector.as_str(), "detector");
+}
+
+#[test]
+fn left_rig_constant_places_the_offhand_left_below_and_in_front() {
+    let local = hud_rig_local_left();
+    let p = local.transform_point3(Vec3::ZERO);
+    assert!(p.x < 0.0, "offhand is left of the eye: {p:?}");
+    assert!(p.y < 0.0, "offhand is below the eye: {p:?}");
+    assert!(p.z < -0.1, "offhand is in front of the eye: {p:?}");
+    assert!(local.is_finite());
+    // The rig sits inside the 68° / 16:9 frustum on the left / lower side.
+    let cam = test_camera();
+    let hud_cam = HudCamera::new(camera_world(&cam), cam.fov_y_deg.to_radians(), 16.0 / 9.0);
+    let ndc = hud_cam
+        .project(camera_world(&cam).transform_point3(p))
+        .expect("offhand origin is in front of the camera");
+    assert!(ndc.x.abs() < 1.0 && ndc.y.abs() < 1.0, "ndc {ndc:?}");
+    assert!(ndc.x < 0.0, "left half of the screen: {ndc:?}");
+    assert!(ndc.y < 0.0, "lower half of the screen: {ndc:?}");
+}
+
+#[test]
+fn real_offhand_model_loads_and_reports_anchor_fallback() {
+    let Some(root) = real_root() else {
+        eprintln!("skip: read-only GlobalWar meshes root not present");
+        return;
+    };
+    let rel = "dynamics/weapons/wpn_9a91/wpn_9a91.ogf";
+    let app = match OffhandApp::load(root, rel, None) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("skip {rel}: {e}");
+            return;
+        }
+    };
+    for line in app.report_lines() {
+        println!("  {line}");
+    }
+    let stats = app.stats();
+    assert!(stats.visible);
+    assert!(stats.bones > 0);
+    assert_eq!(stats.kind, OffhandKind::Item);
+    assert!(!stats.detector);
+    assert_eq!(stats.anchor_bone, "l_hand");
+    // A weapon HUD model has no `l_hand` hands bone: safe fallback (reported,
+    // never a panic) and the rig still sits on the left.
+    assert!(!stats.anchor_found, "wpn_9a91 must not have the hands anchor bone");
+    assert!(!stats.profile_applied);
+    assert!(stats.rig_offset[0] < 0.0 && stats.rig_offset[1] < 0.0 && stats.rig_offset[2] < 0.0);
+    assert_eq!(stats.frames, 0);
+    assert_eq!(app.model_path(), rel);
+    // A detector HUD model loads into the same left slot and is classified as
+    // a detector (no inventory logic behind it — H2 hook only).
+    let det = "dynamics/devices/dev_detector_2/dev_diolator_detector_2_hud.ogf";
+    match OffhandApp::load(root, det, None) {
+        Ok(app) => {
+            for line in app.report_lines() {
+                println!("  {line}");
+            }
+            let stats = app.stats();
+            assert_eq!(stats.kind, OffhandKind::Detector);
+            assert!(stats.detector);
+            assert!(stats.bones > 0);
+        }
+        Err(e) => eprintln!("skip {det}: {e}"),
+    }
+}
+
+#[test]
+fn both_hands_load_together_with_independent_state() {
+    let Some(root) = real_root() else {
+        eprintln!("skip: read-only GlobalWar meshes root not present");
+        return;
+    };
+    let Ok(right) = ViewModelApp::load(root, HUD_MODEL, true) else {
+        eprintln!("skip {HUD_MODEL}: not loadable");
+        return;
+    };
+    let left_rel = "dynamics/weapons/wpn_9a91/wpn_9a91.ogf";
+    let Ok(offhand) = OffhandApp::load(root, left_rel, None) else {
+        eprintln!("skip {left_rel}: not loadable");
+        return;
+    };
+    let rs = right.stats();
+    let ls = offhand.stats();
+    assert!(rs.visible && rs.forced_aim && rs.has_scope_bone && rs.bones > 0);
+    assert!(ls.visible && ls.bones > 0);
+    assert_ne!(right.model_path(), offhand.model_path());
+    // Right-hand aim/laser state stays untouched by the offhand: no laser
+    // without `--laser`, no frames before the first update.
+    assert!(!right.laser_enabled());
+    assert_eq!(rs.laser_rays, 0);
+    assert_eq!(ls.frames, 0);
+    let mut offhand = offhand;
+    offhand.set_visible(false);
+    assert!(!offhand.stats().visible);
+    assert!(!offhand.is_visible());
+}
+
+#[test]
+fn hud_profiles_resolve_real_configs_and_apply_measures() {
+    let Some(root) = real_config_root() else {
+        eprintln!("skip: no real configs at {}", ROOTS.join(", "));
+        return;
+    };
+    let req = HudProfileRequest {
+        suit: Some("outfit_novice_base"),
+        right_item: Some("wpn_ak74u_isg"),
+        left_item: Some("wpn_eft_9a91"),
+    };
+    let profiles = HudProfiles::from_configs(std::path::Path::new(root), &req);
+    for line in &profiles.report {
+        println!("  {line}");
+    }
+    assert!(profiles.counts.slot_profiles > 80, "{:?}", profiles.counts);
+    assert!(profiles.counts.hands_bindings > 100);
+    assert!(profiles.counts.rigs > 250);
+    assert!(profiles.counts.lasers > 20);
+    // Two independent item slots (H2 hook) resolved from the real configs.
+    assert_eq!(profiles.rig_state.active_slots(), 2);
+    assert_eq!(profiles.rig_state.right().item_section(), Some("wpn_ak74u_isg"));
+    assert_eq!(profiles.rig_state.left().item_section(), Some("wpn_eft_9a91"));
+    assert_eq!(profiles.rig_state.snapshot().active_slots(), 2);
+
+    let right = profiles.right.as_ref().expect("right profile");
+    assert_eq!(right.hands_section.as_deref(), Some("actor_hud_05"));
+    assert_eq!(right.item_section.as_deref(), Some("wpn_ak74u_isg"));
+    assert_eq!(right.hud_section.as_deref(), Some("wpn_ak74u_isg_hud"));
+    assert_eq!(
+        right.visual.as_deref(),
+        Some("dynamics/weapons/wpn_bas/wpn_ak74u_isg/wpn_ak74u_isg_hud.ogf")
+    );
+    let measures = right.measures.as_ref().expect("ak74u measures");
+    assert!(measures.widescreen, "16:9 variant selected by the parser");
+    assert!(measures.has_16x9);
+    assert!((measures.hands_attach.pos[0] - 0.0562).abs() < 1e-4, "{:?}", measures.hands_attach.pos);
+    assert!((measures.hands_attach.pos[1] + 0.04094).abs() < 1e-4);
+    assert!((measures.hands_attach.pos[2] + 0.03).abs() < 1e-4);
+    assert!((right.fov.expect("ak74u hud_fov") - 0.78).abs() < 1e-4);
+    assert_eq!(right.anchor_for_slot(HudSlot::Right), Some("lead_gun"));
+    assert_eq!(right.anchor_for_slot(HudSlot::Left), Some("l_hand"));
+    // The measures + hud_fov move the right rig from the built-in constant.
+    let base_right = hud_rig_local().transform_point3(Vec3::ZERO);
+    let prof_right = profiles.rig_local(HudSlot::Right).transform_point3(Vec3::ZERO);
+    assert!(
+        (prof_right - base_right).length() > 1e-3,
+        "{prof_right:?} vs {base_right:?}"
+    );
+    assert!(prof_right.is_finite());
+
+    let left = profiles.left.as_ref().expect("left profile");
+    assert_eq!(left.hands_section.as_deref(), Some("actor_hud_05"));
+    assert_eq!(left.item_section.as_deref(), Some("wpn_eft_9a91"));
+    assert_eq!(left.hud_section.as_deref(), Some("wpn_eft_9a91_hud"));
+    assert_eq!(
+        left.visual.as_deref(),
+        Some("dynamics/weapons/wpn_eft_9a91/wpn_eft_9a91_hud.ogf")
+    );
+    let left_measures = left.measures.as_ref().expect("9a91 measures");
+    assert!((left_measures.hands_attach.pos[2] - 0.177461).abs() < 1e-4);
+    assert!(left.fov.is_none(), "9a91 has no hud_fov key");
+    // The left slot mirrors the X delta of its own profile.
+    let base_left = hud_rig_local_left().transform_point3(Vec3::ZERO);
+    let prof_left = profiles.rig_local(HudSlot::Left).transform_point3(Vec3::ZERO);
+    assert!(
+        (prof_left - base_left).length() > 1e-3,
+        "{prof_left:?} vs {base_left:?}"
+    );
+    assert!(prof_left.is_finite());
+    // The offhand rig uses the left profile (measures + fov) and reports the
+    // anchor bone check against its own skeleton.
+    let offhand = match OffhandApp::load(root, left.visual.as_deref().unwrap(), Some(left.clone()))
+    {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("skip offhand with profile: {e}");
+            return;
+        }
+    };
+    let stats = offhand.stats();
+    assert!(stats.profile_applied);
+    assert!((stats.rig_offset[0] - prof_left.x).abs() < 1e-4, "{:?}", stats.rig_offset);
+    assert!((stats.rig_offset[1] - prof_left.y).abs() < 1e-4);
+    assert!((stats.rig_offset[2] - prof_left.z).abs() < 1e-4);
+}
+
+#[test]
+fn hud_profiles_fall_back_safely_on_missing_sections_and_roots() {
+    // Missing root: empty registries, no panic, built-in rig constants.
+    let missing = std::path::Path::new(r"Z:\definitely\not\an\asset\root");
+    let req = HudProfileRequest {
+        suit: Some("actor_hud"),
+        right_item: Some("wpn_groza"),
+        left_item: Some("wpn_9a91"),
+    };
+    let empty = HudProfiles::from_configs(missing, &req);
+    assert_eq!(empty.counts.slot_profiles, 0);
+    assert_eq!(empty.counts.rigs, 0);
+    assert_eq!(empty.rig_state.active_slots(), 0);
+    assert_eq!(
+        empty.rig_local(HudSlot::Right).to_cols_array(),
+        hud_rig_local().to_cols_array()
+    );
+    assert_eq!(
+        empty.rig_local(HudSlot::Left).to_cols_array(),
+        hud_rig_local_left().to_cols_array()
+    );
+    assert!(empty.right_visual().is_none());
+    assert!(empty.left_visual().is_none());
+
+    let Some(root) = real_config_root() else {
+        eprintln!("skip: no real configs at {}", ROOTS.join(", "));
+        return;
+    };
+    // Unknown suit + unknown item section: the profile resolves the default
+    // hands section (actor_hud) and falls back to the constants for the rig.
+    let req = HudProfileRequest {
+        suit: Some("no_such_outfit_xyz"),
+        right_item: Some("no_such_weapon_xyz"),
+        left_item: None,
+    };
+    let fallback = HudProfiles::from_configs(std::path::Path::new(root), &req);
+    assert!(fallback.counts.slot_profiles > 0);
+    assert_eq!(fallback.rig_state.active_slots(), 0, "unknown item is not in the rig state");
+    let right = fallback.right.as_ref().expect("right profile");
+    assert_eq!(right.hands_section.as_deref(), Some("actor_hud"));
+    assert!(right.visual.is_some(), "hands visual of actor_hud");
+    assert!(right.measures.is_none(), "actor_hud has no measures");
+    assert_eq!(
+        fallback.rig_local(HudSlot::Right).to_cols_array(),
+        hud_rig_local().to_cols_array(),
+        "unknown item section falls back to the built-in constants"
+    );
+    // A suit section that names another hands profile (outfit binding) is
+    // resolved through `HudHandsBindingRegistry`.
+    let req = HudProfileRequest {
+        suit: Some("outfit_novice_base"),
+        right_item: None,
+        left_item: None,
+    };
+    let suit = HudProfiles::from_configs(std::path::Path::new(root), &req);
+    let right = suit.right.as_ref().expect("right profile");
+    assert_eq!(right.hands_section.as_deref(), Some("actor_hud_05"));
+    assert_eq!(
+        right.visual.as_deref(),
+        Some("dynamics/weapons/wpn_hand/wpn_hand_no_outfit.ogf")
+    );
+    assert!(right.anchors.iter().any(|a| a.bone == "lead_gun"));
+    assert!(right.anchors.iter().any(|a| a.bone == "l_hand"));
+}

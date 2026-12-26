@@ -1,7 +1,9 @@
 //! HUD-skinned layers of the renderer: a weapon viewmodel
-//! ([`HudLayer::Weapon`]) and the player body ([`HudLayer::Body`]).
+//! ([`HudLayer::Weapon`]), the player body ([`HudLayer::Body`]) and the
+//! left / second-hand / offhand item ([`HudLayer::Offhand`], plan 48, wave
+//! 2C-2).
 //!
-//! Both layers are ordinary skinned meshes drawn through the **existing**
+//! All layers are ordinary skinned meshes drawn through the **existing**
 //! skinned pipeline (`skin_pipeline` / `skinned.wgsl` in the forward Scene
 //! pass, `skin_pipeline` / `skinned_gbuffer.wgsl` in the deferred-lite
 //! G-buffer pass): the same material texture + sampler bindings (group 0),
@@ -34,8 +36,9 @@ use crate::skinned::{
 use crate::weather_visual::ENV_UNIFORM_BYTES;
 use crate::world::WorldTexture;
 
-/// Number of HUD layers ([`HudLayer::Weapon`], [`HudLayer::Body`]).
-pub const HUD_LAYER_COUNT: usize = 2;
+/// Number of HUD layers ([`HudLayer::Weapon`], [`HudLayer::Body`],
+/// [`HudLayer::Offhand`]).
+pub const HUD_LAYER_COUNT: usize = 3;
 
 /// Size in bytes of the per-view HUD scene uniform (`view_proj: mat4x4`,
 /// `model: mat4x4`, `cam_pos: vec4`) — the `SceneUniform` of `skinned.wgsl`.
@@ -45,31 +48,42 @@ pub const HUD_SCENE_UNIFORM_BYTES: u64 = 144;
 /// `tint: vec4`) — the `InstanceUniform` of `skinned.wgsl`.
 pub const HUD_INSTANCE_UNIFORM_BYTES: u64 = 80;
 
-/// Independent HUD slots of [`crate::Renderer`] (plan 48, wave 2A).
+/// Independent HUD slots of [`crate::Renderer`] (plan 48, waves 2A / 2C-2).
 ///
-/// * [`HudLayer::Weapon`] — weapon / hands viewmodel.
-/// * [`HudLayer::Body`] — the player's body / legs of the worn suit.
+/// * [`HudLayer::Weapon`] — weapon / hands viewmodel (slot `0`).
+/// * [`HudLayer::Body`] — the player's body / legs of the worn suit (slot
+///   `1`).
+/// * [`HudLayer::Offhand`] — left / second hand item (offhand weapon, a
+///   detector, a separate left-hand model; slot `2`, additive since wave
+///   2C-2).
 ///
 /// The slots are fully independent: each one has its own mesh, albedo
 /// texture, vertex / index buffers, bind groups and single instance, so a
 /// weapon can be replaced without re-uploading the body and vice versa.
+/// Slots `0` and `1` keep their indices, names and behaviour unchanged; a
+/// frame that never uses [`HudLayer::Offhand`] stays bit-identical to a
+/// two-layer frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HudLayer {
     /// Weapon / hands viewmodel slot.
     Weapon,
     /// Player body / legs slot.
     Body,
+    /// Left hand / offhand item slot (additive, plan 48 wave 2C-2).
+    Offhand,
 }
 
 impl HudLayer {
-    /// Both layers in slot order.
-    pub const ALL: [HudLayer; HUD_LAYER_COUNT] = [HudLayer::Weapon, HudLayer::Body];
+    /// All layers in slot order.
+    pub const ALL: [HudLayer; HUD_LAYER_COUNT] =
+        [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand];
 
-    /// Slot index (`0` = Weapon, `1` = Body).
+    /// Slot index (`0` = Weapon, `1` = Body, `2` = Offhand).
     pub const fn index(self) -> usize {
         match self {
             HudLayer::Weapon => 0,
             HudLayer::Body => 1,
+            HudLayer::Offhand => 2,
         }
     }
 
@@ -78,14 +92,17 @@ impl HudLayer {
         match self {
             HudLayer::Weapon => "weapon",
             HudLayer::Body => "body",
+            HudLayer::Offhand => "offhand",
         }
     }
 
-    /// Layer of a slot index (`0` = Weapon, `1` = Body, anything else `None`).
+    /// Layer of a slot index (`0` = Weapon, `1` = Body, `2` = Offhand,
+    /// anything else `None`).
     pub const fn from_index(index: usize) -> Option<HudLayer> {
         match index {
             0 => Some(HudLayer::Weapon),
             1 => Some(HudLayer::Body),
+            2 => Some(HudLayer::Offhand),
             _ => None,
         }
     }
@@ -163,7 +180,7 @@ struct HudLayerSlot {
     cast_shadow: bool,
 }
 
-/// Both HUD layers of the renderer. Empty slots (`None`) cost nothing: no
+/// All HUD layers of the renderer. Empty slots (`None`) cost nothing: no
 /// draw call, no uniform write, frame unchanged.
 pub(crate) struct HudSkinnedGpu {
     slots: [Option<HudLayerSlot>; HUD_LAYER_COUNT],
@@ -172,7 +189,7 @@ pub(crate) struct HudSkinnedGpu {
 impl HudSkinnedGpu {
     pub(crate) fn new() -> Self {
         Self {
-            slots: [None, None],
+            slots: [None, None, None],
         }
     }
 
@@ -625,16 +642,24 @@ mod tests {
 
     #[test]
     fn layer_slots_are_stable_and_round_trip() {
-        assert_eq!(HUD_LAYER_COUNT, 2);
-        assert_eq!(HudLayer::ALL, [HudLayer::Weapon, HudLayer::Body]);
+        assert_eq!(HUD_LAYER_COUNT, 3);
+        assert_eq!(
+            HudLayer::ALL,
+            [HudLayer::Weapon, HudLayer::Body, HudLayer::Offhand]
+        );
         for layer in HudLayer::ALL {
             assert_eq!(HudLayer::from_index(layer.index()), Some(layer));
         }
         assert_eq!(HudLayer::Weapon.index(), 0);
         assert_eq!(HudLayer::Body.index(), 1);
+        assert_eq!(HudLayer::Offhand.index(), 2);
         assert_eq!(HudLayer::Weapon.name(), "weapon");
         assert_eq!(HudLayer::Body.name(), "body");
-        assert_eq!(HudLayer::from_index(2), None);
+        assert_eq!(HudLayer::Offhand.name(), "offhand");
+        // The offhand slot is additive: the two original indices are stable.
+        assert_eq!(HudLayer::from_index(0), Some(HudLayer::Weapon));
+        assert_eq!(HudLayer::from_index(1), Some(HudLayer::Body));
+        assert_eq!(HudLayer::from_index(3), None);
     }
 
     #[test]
