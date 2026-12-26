@@ -306,25 +306,50 @@ fn variants(store: &mut SaveStore, base: &str) {
         set_section_bytes(file, SECTION_WEATHER, w.into_vec());
     });
     // 9. Player state present without a player recipient.
+    // 9. Player state present without a player recipient. Plan 70 B4: the
+    // payload is a valid profile (the reader validates the whole controller
+    // profile before the recipient check), so the load reaches the
+    // "no player recipient" refusal instead of a config rejection.
     write_variant(store, base, "t1-player", |file| {
+        let cfg = crate::player::PlayerConfig::default();
         let mut w = Writer::new();
         w.bool(true);
-        for _ in 0..19 {
-            w.f32(1.0);
+        for value in [
+            cfg.walk_speed,
+            cfg.run_speed,
+            cfg.sprint_speed,
+            cfg.ground_accel,
+            cfg.ground_friction,
+            cfg.air_control,
+            cfg.gravity,
+            cfg.jump_speed,
+            cfg.eye_height,
+            cfg.capsule_half_height,
+            cfg.capsule_radius,
+            cfg.max_slope_deg,
+            cfg.max_step_height,
+            cfg.step_rise_speed,
+            cfg.snap_to_ground,
+            cfg.mouse_sensitivity,
+            cfg.max_pitch,
+            cfg.fov_y_deg,
+            cfg.start_yaw,
+        ] {
+            w.f32(value);
         }
         for _ in 0..5 {
             for _ in 0..3 {
                 w.f32(0.0);
             }
         }
-        w.f32(0.0);
-        w.f32(0.0);
-        w.bool(false);
-        w.f32(0.0);
-        w.bool(false);
-        w.f32(1.0);
-        w.f64(0.0);
-        w.f32(1.0);
+        w.f32(0.0); // yaw
+        w.f32(0.0); // pitch
+        w.bool(false); // grounded
+        w.f32(0.0); // jump buffer
+        w.bool(false); // pending jump
+        w.f32(0.5); // interpolation alpha
+        w.f64(0.0); // clock accumulator
+        w.f32(0.5); // clock alpha
         set_section_bytes(file, SECTION_PLAYER, w.into_vec());
     });
 }
@@ -339,18 +364,31 @@ fn rejected_late_sections_leave_the_world_unchanged_and_the_control_loads() {
     assert_eq!(world.sim.sim.tick, 5);
     save_to_slot(&mut store, &base, &world.inputs()).expect("base save");
     variants(&mut store, &base);
-    // A validly encoded container whose World/Sim snapshot payload is not a
-    // snapshot: the world restore is rejected after the tentative late
-    // sections were applied, so their rollback must leave no trace.
+    // Plan 70 B4: a container that passes every early check (a valid
+    // `GWESNAP` header with the same level, agents, tick rate and tick as the
+    // runtime clock) and is rejected only by the world restore: the container
+    // has no sections, so `load_snapshot` fails on the missing Sim part after
+    // the tentative late sections were applied, and their rollback must leave
+    // no trace.
     write_variant(&mut store, &base, "t1-sim-bad", |file| {
+        let payload = file
+            .section(SECTION_WORLD)
+            .expect("World/Sim section")
+            .bytes
+            .clone();
+        let data = super::super::sections::decode_world(&payload).expect("decode base World/Sim");
+        let parsed =
+            gwe_world::snapshot::parse_container(&data.snapshot).expect("parse base snapshot");
+        let snapshot = gwe_world::snapshot::encode_container(&parsed.header, &[])
+            .expect("re-encode empty snapshot");
         let mut w = Writer::new();
-        w.str(&world.sim.level);
-        w.u32(world.sim.agents as u32);
-        w.u32(world.sim.hz);
-        w.f32(world.sim.dt);
-        w.u64(world.sim.ticks());
-        w.f64(world.sim.accumulator());
-        w.bytes(b"not a snapshot");
+        w.str(&data.level);
+        w.u32(data.agents);
+        w.u32(data.hz);
+        w.f32(data.dt);
+        w.u64(data.ticks);
+        w.f64(data.accumulator);
+        w.bytes(&snapshot);
         set_section_bytes(file, SECTION_WORLD, w.into_vec());
     });
 
@@ -548,16 +586,29 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         file.section_mut(SECTION_DIALOGS).unwrap().bytes.push(0);
     });
     // 7. World/Sim snapshot rejected after the tentative equipment/items
-    //    decode: their rollback must leave the handles unchanged.
+    //    decode: their rollback must leave the handles unchanged. Plan 70 B4:
+    //    the container passes every early check (a valid `GWESNAP` header for
+    //    this world) and fails only in the world restore on the missing Sim
+    //    section.
     write_variant(&mut store, &base, "t1-ui-sim-bad", |file| {
+        let payload = file
+            .section(SECTION_WORLD)
+            .expect("World/Sim section")
+            .bytes
+            .clone();
+        let data = super::super::sections::decode_world(&payload).expect("decode base World/Sim");
+        let parsed =
+            gwe_world::snapshot::parse_container(&data.snapshot).expect("parse base snapshot");
+        let snapshot = gwe_world::snapshot::encode_container(&parsed.header, &[])
+            .expect("re-encode empty snapshot");
         let mut w = Writer::new();
-        w.str(&world.sim.level);
-        w.u32(world.sim.agents as u32);
-        w.u32(world.sim.hz);
-        w.f32(world.sim.dt);
-        w.u64(world.sim.ticks());
-        w.f64(world.sim.accumulator());
-        w.bytes(b"not a snapshot");
+        w.str(&data.level);
+        w.u32(data.agents);
+        w.u32(data.hz);
+        w.f32(data.dt);
+        w.u64(data.ticks);
+        w.f64(data.accumulator);
+        w.bytes(&snapshot);
         set_section_bytes(file, SECTION_WORLD, w.into_vec());
     });
 

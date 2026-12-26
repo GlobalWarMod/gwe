@@ -16,7 +16,39 @@ const MAX_META_STRING_BYTES: usize = 128;
 // ---------------------------------------------------------------------------------------------
 
 /// Encodes the `Meta` section payload.
-pub fn encode_meta(meta: &DedicatedMeta) -> Vec<u8> {
+///
+/// Plan 67 F1: every string field is checked against the same 128-byte UTF-8
+/// limit [`decode_meta`] applies ([`MAX_META_STRING_BYTES`]) and the floats
+/// against finiteness before anything is written, so the writer never emits
+/// a payload its reader refuses (the save slot stays intact on `Err`). Names
+/// are never truncated.
+pub fn encode_meta(meta: &DedicatedMeta) -> Result<Vec<u8>, String> {
+    let check = |what: &'static str, value: &str| -> Result<(), String> {
+        if value.len() > MAX_META_STRING_BYTES {
+            return Err(format!(
+                "meta: save {what} is {} (limit {MAX_META_STRING_BYTES})",
+                value.len()
+            ));
+        }
+        Ok(())
+    };
+    check("kind", &meta.kind)?;
+    check("level", &meta.level)?;
+    check("server name", &meta.server_name)?;
+    if let Some(module) = &meta.lua_module {
+        check("lua module", module)?;
+    }
+    check("engine version", &meta.engine_version)?;
+    for (name, value) in [
+        ("interest_radius", meta.interest_radius),
+        ("interest_hysteresis", meta.interest_hysteresis),
+        ("send_budget_kbps", meta.send_budget_kbps),
+        ("near_fraction", meta.near_fraction),
+    ] {
+        if !value.is_finite() {
+            return Err(format!("meta: {name} is not finite ({value})"));
+        }
+    }
     let mut w = Writer::new();
     w.u32(meta.meta_version);
     w.str(&meta.kind);
@@ -53,7 +85,7 @@ pub fn encode_meta(meta: &DedicatedMeta) -> Vec<u8> {
     w.bool(meta.combat);
     w.u64(meta.saved_at_ms);
     w.str(&meta.engine_version);
-    w.into_vec()
+    Ok(w.into_vec())
 }
 
 /// Decodes and validates the `Meta` section payload.

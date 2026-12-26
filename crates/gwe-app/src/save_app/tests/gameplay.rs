@@ -21,7 +21,7 @@ fn gameplay_handle_sections_roundtrip() {
     actor.set_stamina(55.0);
     actor.set_ammo(13);
     let mut w = Writer::new();
-    inv.encode_state(&mut w);
+    inv.encode_state(&mut w).expect("encode inventory");
     let inv_bytes = w.into_vec();
     let mut w = Writer::new();
     actor.encode_state(&mut w);

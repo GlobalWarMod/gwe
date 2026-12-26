@@ -385,12 +385,14 @@ pub fn build_save_file(
     }
     {
         let mut w = Writer::new();
+        // Plan 67 F1: the inventory writer applies the same 256-byte stack
+        // section limit as its reader and refuses (before `put_section` and
+        // before any slot write) instead of emitting an unreadable payload.
         match &inventory_handle {
             Some(inv) => inv.encode_state(&mut w),
-            None => {
-                gwe_lua_api::SharedInventory::empty().encode_state(&mut w);
-            }
+            None => gwe_lua_api::SharedInventory::empty().encode_state(&mut w),
         }
+        .map_err(|e| format!("Inventory: {e}"))?;
         let mut section = Section::new(SECTION_INVENTORY, VERSION_INVENTORY, w.into_vec());
         section.flags |= SECTION_FLAG_REQUIRED;
         put_section(&mut file, section)?;

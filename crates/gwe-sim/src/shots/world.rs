@@ -400,7 +400,17 @@ impl WorldSim {
     /// the queue of shot commands, the undrained events, the bullet ring and
     /// the per-shooter RNG of the receiving world. A snapshot without the
     /// section yields the fresh empty manager.
-    pub(crate) fn decode_shots_section(&self, data: Option<&[u8]>) -> Result<ShotManager, String> {
+    ///
+    /// Plan 67 T3: every ballistic, wear and timer field of the saved weapon
+    /// description is checked for finiteness and range, and cross-checked
+    /// against the saved shooter state (`recoil_deg <= recoil_max_deg`,
+    /// `hits <= shots`, pending reload timers after `tick`, unique shooter
+    /// ids). `tick` is the snapshot tick the section was taken at.
+    pub(crate) fn decode_shots_section(
+        &self,
+        data: Option<&[u8]>,
+        tick: u64,
+    ) -> Result<ShotManager, String> {
         let Some(data) = data else {
             return Ok(ShotManager::new(self.hz));
         };
@@ -553,6 +563,91 @@ impl WorldSim {
             if reloading_now {
                 reloading += 1;
             }
+            // Plan 67 T3: the saved weapon description and its state must be
+            // finite, in the ballistic range and consistent with each other.
+            if shooters.iter().any(|s: &Shooter| s.id == id) {
+                return Err(format!(
+                    "Shots section shooter {i} duplicates shooter id {id}"
+                ));
+            }
+            if magazine_cap == 0 {
+                return Err(format!(
+                    "Shots section shooter {i} has an empty magazine capacity"
+                ));
+            }
+            let check_field = |what: &str, value: f32, min: f32, max: f32| -> Result<(), String> {
+                if !value.is_finite() || value < min || value > max {
+                    return Err(format!(
+                        "Shots section shooter {i} has invalid {what} {value} (allowed {min}..={max})"
+                    ));
+                }
+                Ok(())
+            };
+            check_field("damage", damage, 0.0, 1.0e6)?;
+            if damage <= 0.0 {
+                return Err(format!(
+                    "Shots section shooter {i} has non-positive damage {damage}"
+                ));
+            }
+            check_field("range", range, 0.0, 1.0e6)?;
+            if range <= 0.0 {
+                return Err(format!(
+                    "Shots section shooter {i} has non-positive range {range}"
+                ));
+            }
+            check_field("spread", spread_deg, 0.0, 180.0)?;
+            check_field("recoil step", recoil_step_deg, 0.0, 180.0)?;
+            check_field("recoil max", recoil_max_deg, 0.0, 180.0)?;
+            check_field("recoil", recoil_deg, 0.0, recoil_max_deg)?;
+            if interval_ticks == 0 {
+                return Err(format!(
+                    "Shots section shooter {i} has a zero shot interval"
+                ));
+            }
+            if reload_ticks == 0 {
+                return Err(format!("Shots section shooter {i} has a zero reload time"));
+            }
+            check_field("condition_shot_dec", condition_shot_dec, 0.0, 1.0)?;
+            check_field("condition_queue_shot_dec", condition_queue_shot_dec, 0.0, 1.0)?;
+            check_field(
+                "fire_dispersion_condition_factor",
+                fire_dispersion_condition_factor,
+                0.0,
+                1.0e6,
+            )?;
+            check_field("damage_condition_factor", damage_condition_factor, 0.0, 1.0)?;
+            check_field("misfire_start_condition", misfire_start_condition, 0.0, 1.0)?;
+            check_field("misfire_start_prob", misfire_start_prob, 0.0, SHOT_MISFIRE_MAX_PROB)?;
+            check_field("misfire_end_condition", misfire_end_condition, 0.0, 1.0)?;
+            check_field("misfire_end_prob", misfire_end_prob, 0.0, SHOT_MISFIRE_MAX_PROB)?;
+            if misfire_end_condition > misfire_start_condition {
+                return Err(format!(
+                    "Shots section shooter {i} misfire end condition {misfire_end_condition} exceeds the start condition {misfire_start_condition}"
+                ));
+            }
+            check_field("condition_repair_cap", condition_repair_cap, 0.0, 1.0)?;
+            if tri_state_reload
+                && (reload_start_ticks == 0 || reload_mid_ticks == 0 || reload_end_ticks == 0)
+            {
+                return Err(format!(
+                    "Shots section shooter {i} has a zero tri-state reload stage ({reload_start_ticks}/{reload_mid_ticks}/{reload_end_ticks})"
+                ));
+            }
+            if hits > shots {
+                return Err(format!(
+                    "Shots section shooter {i} hits {hits} exceed shots {shots}"
+                ));
+            }
+            if last_shot_tick > tick {
+                return Err(format!(
+                    "Shots section shooter {i} last_shot_tick {last_shot_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
+            if reloading_now && reload_end_tick <= tick {
+                return Err(format!(
+                    "Shots section shooter {i} reload ends at tick {reload_end_tick}, not after the snapshot tick {tick}"
+                ));
+            }
             shooters.push(Shooter {
                 id,
                 peer,
@@ -641,6 +736,27 @@ impl WorldSim {
                 r.remaining()
             ));
         }
+        // Plan 67 T3: the shot statistics are finite and consistent.
+        if !stats.damage_total.is_finite() || stats.damage_total < 0.0 {
+            return Err(format!(
+                "cannot restore shot state: damage_total {} is invalid",
+                stats.damage_total
+            ));
+        }
+        if stats.hits > stats.shots {
+            return Err(format!(
+                "cannot restore shot state: stats hits {} exceed shots {}",
+                stats.hits, stats.shots
+            ));
+        }
+        if (stats.hits == 0 && stats.damage_total != 0.0)
+            || (stats.hits > 0 && stats.damage_total <= 0.0)
+        {
+            return Err(format!(
+                "cannot restore shot state: damage_total {} does not match {} hit(s)",
+                stats.damage_total, stats.hits
+            ));
+        }
         let mut manager = ShotManager::new(self.hz);
         manager.shooters = shooters;
         manager.reloading = reloading;
@@ -666,7 +782,7 @@ impl WorldSim {
     /// swaps the manager in the commit phase (plan 67, T2).
     #[cfg(test)]
     pub(crate) fn restore_shots_section(&mut self, data: Option<&[u8]>) -> Result<(), String> {
-        let manager = self.decode_shots_section(data)?;
+        let manager = self.decode_shots_section(data, self.tick)?;
         self.apply_shots_manager(manager);
         Ok(())
     }

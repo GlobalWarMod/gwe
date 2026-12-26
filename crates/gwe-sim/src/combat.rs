@@ -2260,11 +2260,21 @@ impl WorldSim {
             ));
         }
         let mut states = Vec::with_capacity(n);
+        let panic_ticks = self.combat.timing.panic_ticks;
+        let cover_ticks = self.combat.timing.cover_ticks;
         for i in 0..n {
             let alive = r.bool().map_err(err)?;
             let team = r.u8().map_err(err)?;
             if team > 1 {
                 return Err(format!("Combat section agent {i} has invalid team {team}"));
+            }
+            // Plan 67 T3: the synthetic team is fixed by the slot parity
+            // (`AgentCombat::new`), never reassigned in a live world.
+            if team != (i & 1) as u8 {
+                return Err(format!(
+                    "Combat section agent {i} has team {team} (slot team is {})",
+                    i & 1
+                ));
             }
             let has_target = r.bool().map_err(err)?;
             let target_raw = r.u32().map_err(err)?;
@@ -2337,6 +2347,60 @@ impl WorldSim {
                     "Combat section agent {i} contact_checked_tick {contact_checked_tick} exceeds the snapshot tick {tick}"
                 ));
             }
+            // Plan 67 T3: timers, timed action and the alive state invariants
+            // of a live world (a dead agent has no timer targets, no target,
+            // candidate or attacker, no panic/cover/timed action; a timed
+            // action is a domain action or `NO_ACTION`).
+            if last_shot_tick > tick {
+                return Err(format!(
+                    "Combat section agent {i} last_shot_tick {last_shot_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
+            if last_damaged_tick > tick {
+                return Err(format!(
+                    "Combat section agent {i} last_damaged_tick {last_damaged_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
+            if action_start_tick > tick {
+                return Err(format!(
+                    "Combat section agent {i} action_start_tick {action_start_tick} exceeds the snapshot tick {tick}"
+                ));
+            }
+            let panic_limit = tick.saturating_add(panic_ticks);
+            if panic_until_tick > panic_limit {
+                return Err(format!(
+                    "Combat section agent {i} panic_until_tick {panic_until_tick} exceeds tick {tick} + {panic_ticks}"
+                ));
+            }
+            let cover_limit = tick.saturating_add(cover_ticks);
+            if cover_until_tick > cover_limit {
+                return Err(format!(
+                    "Combat section agent {i} cover_until_tick {cover_until_tick} exceeds tick {tick} + {cover_ticks}"
+                ));
+            }
+            if timed_action != NO_ACTION
+                && (!is_timed_action(timed_action) || self.domain.action(timed_action).is_none())
+            {
+                return Err(format!(
+                    "Combat section agent {i} has invalid timed action {timed_action}"
+                ));
+            }
+            if target == Some(i as u32) || los_candidate == Some(i as u32) || last_attacker == Some(i as u32)
+            {
+                return Err(format!("Combat section agent {i} refers to itself"));
+            }
+            if !alive {
+                if target.is_some() || los_candidate.is_some() || last_attacker.is_some() {
+                    return Err(format!(
+                        "Combat section dead agent {i} keeps a target, candidate or attacker"
+                    ));
+                }
+                if retreating || panic || side != 0 || timed_action != NO_ACTION {
+                    return Err(format!(
+                        "Combat section dead agent {i} keeps a retreat/panic/cover/timed action"
+                    ));
+                }
+            }
             states.push(AgentCombat {
                 alive,
                 team,
@@ -2375,6 +2439,63 @@ impl WorldSim {
             return Err(format!(
                 "cannot restore combat state: Combat section has {} trailing bytes",
                 r.remaining()
+            ));
+        }
+        // Plan 67 T3: every cross-agent reference (target, LOS candidate,
+        // last attacker) points to an agent of the other team; the counters
+        // are finite, non-negative and consistent with the shots that fed
+        // them.
+        for (i, s) in states.iter().enumerate() {
+            for (what, r) in [
+                ("target", s.target),
+                ("LOS candidate", s.los_candidate),
+                ("attacker", s.last_attacker),
+            ] {
+                if let Some(other) = r {
+                    let other = other as usize;
+                    if other >= states.len() {
+                        return Err(format!(
+                            "Combat section agent {i} {what} {other} is out of range ({} agents)",
+                            states.len()
+                        ));
+                    }
+                    if states[other].team == s.team {
+                        return Err(format!(
+                            "Combat section agent {i} {what} {other} is on its own team {}",
+                            s.team
+                        ));
+                    }
+                }
+            }
+        }
+        if !damage_total.is_finite() || damage_total < 0.0 {
+            return Err(format!(
+                "Combat section damage_total {damage_total} is invalid"
+            ));
+        }
+        if hits > shots {
+            return Err(format!(
+                "Combat section hits {hits} exceed shots {shots}"
+            ));
+        }
+        if deaths > hits {
+            return Err(format!(
+                "Combat section deaths {deaths} exceed hits {hits}"
+            ));
+        }
+        if combat_los_blocked > combat_los {
+            return Err(format!(
+                "Combat section blocked LOS {combat_los_blocked} exceeds LOS checks {combat_los}"
+            ));
+        }
+        if measured_ticks > tick {
+            return Err(format!(
+                "Combat section measured_ticks {measured_ticks} exceeds the snapshot tick {tick}"
+            ));
+        }
+        if (hits == 0 && damage_total != 0.0) || (hits > 0 && damage_total <= 0.0) {
+            return Err(format!(
+                "Combat section damage_total {damage_total} does not match {hits} hit(s)"
             ));
         }
         let mut alive_counts = [0u32; 2];
@@ -2432,6 +2553,37 @@ impl WorldSim {
         self.counters.combat_los = snap.combat_los;
         self.counters.combat_los_blocked = snap.combat_los_blocked;
         self.counters.retreats = snap.retreats;
+    }
+
+    /// Plan 67 T3: cross-checks the decoded combat alive flags against the
+    /// restored hit points of the `Sim` section (`alive` iff `hp > 0`, the
+    /// explicit death state of a live world). Runs in the preparation phase,
+    /// before the commit; a mismatch rejects the whole snapshot.
+    pub(crate) fn validate_combat_against_hp(
+        &self,
+        snap: &CombatSnapshot,
+        hp: &[f32],
+    ) -> Result<(), String> {
+        if snap.states.len() != hp.len() {
+            return Err(format!(
+                "Combat section holds {} agents, the Sim section {}",
+                snap.states.len(),
+                hp.len()
+            ));
+        }
+        for (i, (state, &hp)) in snap.states.iter().zip(hp.iter()).enumerate() {
+            if state.alive && !(hp > 0.0) {
+                return Err(format!(
+                    "Combat section agent {i} is alive with hp {hp}"
+                ));
+            }
+            if !state.alive && hp != 0.0 {
+                return Err(format!(
+                    "Combat section agent {i} is dead with hp {hp} (expected 0)"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

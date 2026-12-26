@@ -150,15 +150,31 @@ impl SharedInventory {
 
     /// Writes the live inventory (stacks in insertion order + wallet) to a
     /// save section payload (plan 44A; `gwe_save::Writer`, little-endian).
-    pub fn encode_state(&self, w: &mut gwe_save::Writer) {
+    ///
+    /// Plan 67 F1: every stack section name is checked against the one byte
+    /// limit the reader uses ([`MAX_SECTION_BYTES`]) and the stack count
+    /// against [`MAX_SAVE_ENTRIES`] before a single byte is written, so the
+    /// writer never emits a payload its own reader refuses (the save slot is
+    /// left untouched on `Err`). Names are never truncated.
+    pub fn encode_state(&self, w: &mut gwe_save::Writer) -> Result<(), String> {
         let inv = self.lock();
         let entries = inv.entries();
-        w.u32(entries.len().min(u32::MAX as usize) as u32);
+        if entries.len() > MAX_SAVE_ENTRIES {
+            return Err(format!(
+                "inventory: {} stacks exceed the limit of {MAX_SAVE_ENTRIES}",
+                entries.len()
+            ));
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            validate_stack_section(index, &entry.section)?;
+        }
+        w.u32(entries.len() as u32);
         for entry in entries {
             w.str(&entry.section);
             w.u32(entry.count);
         }
         w.i64(inv.money());
+        Ok(())
     }
 
     /// Restores the live inventory from a save section payload written by
@@ -198,8 +214,26 @@ impl SharedInventory {
 
 /// Maximum item stacks in a save payload (bounds check before allocating).
 const MAX_SAVE_ENTRIES: usize = 65_536;
-/// Maximum byte length of an item section string in a save payload.
-const MAX_SECTION_BYTES: usize = 256;
+/// Maximum byte length (UTF-8, never split) of an item section name in the
+/// save payload, on input (`gwe.inventory.add` / `remove`) and on both the
+/// writer and the reader (plan 67 F1: one unit for every direction).
+pub const MAX_SECTION_BYTES: usize = 256;
+
+/// Shared byte-length rule of one stack section name (plan 67 F1): the name
+/// is kept as-is (never truncated) and a name over [`MAX_SECTION_BYTES`]
+/// bytes is refused with its size before any state or payload is touched.
+fn validate_stack_section(index: usize, section: &str) -> Result<(), String> {
+    if section.len() > MAX_SECTION_BYTES {
+        return Err(format!(
+            "inventory: stack {index} section name is {} bytes (limit {MAX_SECTION_BYTES})",
+            section.len()
+        ));
+    }
+    if section.is_empty() {
+        return Err(format!("inventory: stack {index} has an empty section"));
+    }
+    Ok(())
+}
 
 fn wrap<F>(host: &Arc<dyn ScriptHost>, name: &str, f: F) -> Result<(), LuaApiError>
 where
@@ -242,6 +276,20 @@ fn section_count(
             (
                 "err",
                 ScriptValue::Str(format!("gwe.inventory.{what}: section must not be empty")),
+            ),
+        ]));
+    }
+    // Plan 67 F1: the same byte limit the save writer/reader apply; the name
+    // is refused (never truncated) before the inventory is mutated.
+    if section.len() > MAX_SECTION_BYTES {
+        return Err(table(vec![
+            ("ok", ScriptValue::Bool(false)),
+            (
+                "err",
+                ScriptValue::Str(format!(
+                    "gwe.inventory.{what}: section name is {} bytes (limit {MAX_SECTION_BYTES})",
+                    section.len()
+                )),
             ),
         ]));
     }

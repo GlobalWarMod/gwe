@@ -93,9 +93,16 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     let mut cfg = PlayerConfig::default();
     let mut cfg_values = [0.0f32; 19];
     for (index, slot) in cfg_values.iter_mut().enumerate() {
-        let value = r.f32().map_err(|e| format!("Player: config[{index}]: {e}"))?;
+        // Plan 70 B3: the field name travels with every config rejection, so a
+        // non-finite value rejected here names the field like `cfg.validate`.
+        let name = gwe_net_session::player::PLAYER_CONFIG_FIELDS[index];
+        let value = r
+            .f32()
+            .map_err(|e| format!("Player: config[{index}] {name}: {e}"))?;
         if !value.is_finite() {
-            return Err(format!("Player: config[{index}] is not finite ({value})"));
+            return Err(format!(
+                "Player: config[{index}] {name} is not finite ({value})"
+            ));
         }
         *slot = value;
     }
@@ -118,12 +125,10 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     cfg.max_pitch = cfg_values[16];
     cfg.fov_y_deg = cfg_values[17];
     cfg.start_yaw = cfg_values[18];
-    if cfg.capsule_half_height <= 0.0 || cfg.capsule_radius <= 0.0 || cfg.eye_height <= 0.0 {
-        return Err(format!(
-            "Player: invalid capsule/eye config ({}, {}, {})",
-            cfg.capsule_half_height, cfg.capsule_radius, cfg.eye_height
-        ));
-    }
+    // Plan 67 T3: the whole controller profile is validated by the one
+    // shared check the live controller is defined for (a negative
+    // `max_pitch` used to pass here and invert the pitch clamp).
+    cfg.validate().map_err(|e| format!("Player: {e}"))?;
     let mut read_vec3 = |what: &str| -> Result<[f32; 3], String> {
         let x = r.f32().map_err(|e| format!("Player: {what}.x: {e}"))?;
         let y = r.f32().map_err(|e| format!("Player: {what}.y: {e}"))?;
@@ -143,6 +148,15 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     if !(yaw.is_finite() && pitch.is_finite()) {
         return Err(format!("Player: yaw/pitch not finite ({yaw}, {pitch})"));
     }
+    // Plan 67 T3: the restored look angles must already satisfy the clamp of
+    // the restored profile (a saved pitch outside `max_pitch` would be frozen
+    // outside the limit until the next mouse move).
+    if pitch.abs() > cfg.max_pitch {
+        return Err(format!(
+            "Player: pitch {pitch} is outside the restored max_pitch {}",
+            cfg.max_pitch
+        ));
+    }
     let grounded = r.bool().map_err(|e| format!("Player: grounded: {e}"))?;
     let jump_buffer = r.f32().map_err(|e| format!("Player: jump_buffer: {e}"))?;
     let pending_jump = r.bool().map_err(|e| format!("Player: pending_jump: {e}"))?;
@@ -152,6 +166,27 @@ pub(super) fn decode_player(payload: &[u8]) -> Result<Option<PlayerData>, String
     if !(jump_buffer.is_finite() && alpha.is_finite() && clock_acc.is_finite() && clock_alpha.is_finite())
     {
         return Err("Player: non-finite jump/clock state".to_owned());
+    }
+    // Plan 67 T3: the jump buffer, the interpolation alpha and the fixed
+    // clock accumulator live in bounded intervals; a value outside them is a
+    // corrupt payload, not something to clamp silently.
+    if !(0.0..=gwe_net_session::player::JUMP_BUFFER_SECS).contains(&jump_buffer) {
+        return Err(format!(
+            "Player: jump_buffer {jump_buffer} is outside 0..={}",
+            gwe_net_session::player::JUMP_BUFFER_SECS
+        ));
+    }
+    if !(0.0..=1.0).contains(&alpha) {
+        return Err(format!("Player: alpha {alpha} is outside 0..=1"));
+    }
+    let step = f64::from(gwe_net_session::player_clock::FIXED_DT);
+    if !(0.0..step).contains(&clock_acc) {
+        return Err(format!(
+            "Player: clock accumulator {clock_acc} is outside 0..{step}"
+        ));
+    }
+    if !(0.0..1.0).contains(&clock_alpha) {
+        return Err(format!("Player: clock alpha {clock_alpha} is outside 0..1"));
     }
     if !r.is_empty() {
         return Err(format!(
@@ -224,4 +259,212 @@ pub(super) fn decode_hud(payload: &[u8]) -> Result<Option<HudData>, String> {
         selected,
         scroll,
     }))
+}
+
+#[cfg(test)]
+mod t3_player_tests {
+    use super::*;
+    use gwe_net_session::player::{PlayerController, JUMP_BUFFER_SECS};
+    use gwe_net_session::player_clock::FIXED_DT;
+
+    /// Mutable copy of a `Player` payload that the tests corrupt one field at
+    /// a time (plan 67 T3: boundary, neighbour and NaN/Inf values through the
+    /// real codec, not byte fuzzing).
+    #[derive(Clone)]
+    struct Payload {
+        cfg: [f32; 19],
+        vecs: [[f32; 3]; 5],
+        yaw: f32,
+        pitch: f32,
+        grounded: bool,
+        jump_buffer: f32,
+        pending_jump: bool,
+        alpha: f32,
+        clock_acc: f64,
+        clock_alpha: f32,
+    }
+
+    impl Payload {
+        fn valid() -> Self {
+            let cfg = PlayerConfig::default();
+            Self {
+                cfg: [
+                    cfg.walk_speed,
+                    cfg.run_speed,
+                    cfg.sprint_speed,
+                    cfg.ground_accel,
+                    cfg.ground_friction,
+                    cfg.air_control,
+                    cfg.gravity,
+                    cfg.jump_speed,
+                    cfg.eye_height,
+                    cfg.capsule_half_height,
+                    cfg.capsule_radius,
+                    cfg.max_slope_deg,
+                    cfg.max_step_height,
+                    cfg.step_rise_speed,
+                    cfg.snap_to_ground,
+                    cfg.mouse_sensitivity,
+                    cfg.max_pitch,
+                    cfg.fov_y_deg,
+                    cfg.start_yaw,
+                ],
+                vecs: [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                yaw: 0.0,
+                pitch: 0.0,
+                grounded: true,
+                jump_buffer: 0.05,
+                pending_jump: false,
+                alpha: 0.5,
+                clock_acc: f64::from(FIXED_DT) * 0.5,
+                clock_alpha: 0.5,
+            }
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            let mut w = Writer::new();
+            w.bool(true);
+            for v in self.cfg {
+                w.f32(v);
+            }
+            for v in self.vecs {
+                for c in v {
+                    w.f32(c);
+                }
+            }
+            w.f32(self.yaw);
+            w.f32(self.pitch);
+            w.bool(self.grounded);
+            w.f32(self.jump_buffer);
+            w.bool(self.pending_jump);
+            w.f32(self.alpha);
+            w.f64(self.clock_acc);
+            w.f32(self.clock_alpha);
+            w.into_vec()
+        }
+
+        fn decode(&self) -> Result<Option<PlayerData>, String> {
+            decode_player(&self.encode())
+        }
+    }
+
+    #[test]
+    fn valid_player_payload_roundtrips() {
+        let p = Payload::valid();
+        let data = p.decode().expect("valid payload").expect("player present");
+        assert_eq!(data.jump_buffer.to_bits(), p.jump_buffer.to_bits());
+        assert_eq!(data.alpha.to_bits(), p.alpha.to_bits());
+        assert_eq!(data.clock_acc.to_bits(), p.clock_acc.to_bits());
+        assert_eq!(data.clock_alpha.to_bits(), p.clock_alpha.to_bits());
+        assert_eq!(data.cfg.max_pitch.to_bits(), p.cfg[16].to_bits());
+        // The next action after a load clamps to the restored positive limit.
+        let mut controller = PlayerController::new(glam::Vec3::ZERO, data.cfg);
+        controller.player.yaw = data.yaw;
+        controller.player.pitch = data.pitch;
+        controller.look(0.0, -1_000_000.0);
+        assert!(controller.player.pitch > 0.0);
+        assert!(controller.player.pitch <= data.cfg.max_pitch);
+        controller.look(0.0, 1_000_000.0);
+        assert!(controller.player.pitch < 0.0);
+        assert!(controller.player.pitch >= -data.cfg.max_pitch);
+    }
+
+    #[test]
+    fn negative_and_out_of_range_profile_is_rejected() {
+        let cases: Vec<(&str, usize, f32)> = vec![
+            ("max_pitch", 16, -1.0),
+            ("max_pitch", 16, -0.001),
+            ("max_pitch", 16, 0.0),
+            ("max_pitch", 16, f32::NAN),
+            ("max_pitch", 16, f32::INFINITY),
+            ("max_pitch", 16, 2.0),
+            ("eye_height", 8, 0.0),
+            ("eye_height", 8, -1.0),
+            ("eye_height", 8, f32::NAN),
+            ("capsule_half_height", 9, 0.0),
+            ("capsule_half_height", 9, -0.1),
+            ("capsule_half_height", 9, f32::INFINITY),
+            ("capsule_radius", 10, 0.0),
+            ("capsule_radius", 10, -0.1),
+            ("capsule_radius", 10, f32::NAN),
+            ("walk_speed", 0, -4.0),
+            ("ground_accel", 3, 0.0),
+            ("air_control", 5, 1.5),
+            ("gravity", 6, 19.62),
+            ("jump_speed", 7, 0.0),
+            ("max_slope_deg", 11, -1.0),
+            ("max_slope_deg", 11, 90.5),
+            ("max_step_height", 12, -0.01),
+            ("snap_to_ground", 14, -0.25),
+            ("fov_y_deg", 17, 180.0),
+            ("fov_y_deg", 17, f32::NAN),
+        ];
+        for (name, index, value) in cases {
+            let mut p = Payload::valid();
+            p.cfg[index] = value;
+            let err = p.decode().expect_err("corrupt profile must be rejected");
+            assert!(err.contains(name), "{name}={value}: unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn saved_state_boundaries_and_neighbours_are_enforced() {
+        // Boundaries accepted.
+        let mut ok = Payload::valid();
+        ok.cfg[16] = std::f32::consts::FRAC_PI_2;
+        ok.pitch = std::f32::consts::FRAC_PI_2;
+        ok.jump_buffer = JUMP_BUFFER_SECS;
+        ok.alpha = 1.0;
+        ok.clock_acc = 0.0;
+        ok.clock_alpha = 0.0;
+        ok.decode().expect("boundary values load");
+        let mut ok = Payload::valid();
+        ok.pitch = -ok.cfg[16];
+        ok.jump_buffer = 0.0;
+        ok.alpha = 0.0;
+        ok.clock_acc = f64::from(FIXED_DT) - 1e-9;
+        ok.clock_alpha = 0.999_999;
+        ok.decode().expect("lower boundary values load");
+
+        // Neighbours and non-finite values rejected, with their field named.
+        let mut bad = Payload::valid();
+        bad.pitch = bad.cfg[16] + 1e-3;
+        assert!(bad.decode().unwrap_err().contains("pitch"));
+        let mut bad = Payload::valid();
+        bad.pitch = -bad.cfg[16] - 1e-3;
+        assert!(bad.decode().unwrap_err().contains("pitch"));
+        let mut bad = Payload::valid();
+        bad.jump_buffer = JUMP_BUFFER_SECS + 1e-4;
+        assert!(bad.decode().unwrap_err().contains("jump_buffer"));
+        let mut bad = Payload::valid();
+        bad.jump_buffer = -0.001;
+        assert!(bad.decode().unwrap_err().contains("jump_buffer"));
+        let mut bad = Payload::valid();
+        bad.alpha = 1.000_001;
+        assert!(bad.decode().unwrap_err().contains("alpha"));
+        let mut bad = Payload::valid();
+        bad.alpha = -0.001;
+        assert!(bad.decode().unwrap_err().contains("alpha"));
+        let mut bad = Payload::valid();
+        bad.clock_acc = f64::from(FIXED_DT);
+        assert!(bad.decode().unwrap_err().contains("clock accumulator"));
+        let mut bad = Payload::valid();
+        bad.clock_acc = -1e-9;
+        assert!(bad.decode().unwrap_err().contains("clock accumulator"));
+        let mut bad = Payload::valid();
+        bad.clock_acc = f64::NAN;
+        assert!(bad.decode().unwrap_err().contains("non-finite"));
+        let mut bad = Payload::valid();
+        bad.clock_alpha = 1.0;
+        assert!(bad.decode().unwrap_err().contains("clock alpha"));
+        let mut bad = Payload::valid();
+        bad.clock_alpha = f32::NAN;
+        assert!(bad.decode().unwrap_err().contains("non-finite"));
+    }
 }

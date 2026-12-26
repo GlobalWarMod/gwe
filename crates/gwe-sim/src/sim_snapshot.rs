@@ -2730,6 +2730,27 @@ impl WorldSim {
         let sim = self
             .decode_sim_section(section(SECTION_SIM, "Sim")?)
             .map_err(snap_err)?;
+        // Plan 67 T3: the `GWESNAP` header and the `Sim` payload describe the
+        // same world at the same instant (tick, tick rate, agent count).
+        if sim.tick != header.tick {
+            return Err(format!(
+                "snapshot header tick {} does not match the Sim section tick {}",
+                header.tick, sim.tick
+            ));
+        }
+        if sim.hz != header.hz {
+            return Err(format!(
+                "snapshot header tick rate {} Hz does not match the Sim section tick rate {} Hz",
+                header.hz, sim.hz
+            ));
+        }
+        if sim.agents.len() != header.agents as usize {
+            return Err(format!(
+                "snapshot header agent count {} does not match the Sim section ({} agents)",
+                header.agents,
+                sim.agents.len()
+            ));
+        }
         let (counters, times, measured_ticks) =
             decode_counters(section(SECTION_COUNTERS, "Counters")?).map_err(snap_err)?;
         let nav = self
@@ -2939,6 +2960,8 @@ impl WorldSim {
         let graph = self.nav.as_ref();
         let max_steps = speed_steps(ORDER_MAX_SPEED, speed_step(self.dt)).saturating_add(2);
         let max_fact_bit = gwe_goap::FACT_WORDS * 64;
+        let mut seen_ids: std::collections::HashSet<u64> =
+            std::collections::HashSet::with_capacity(sim.agents.len());
         for (i, rec) in sim.agents.iter().enumerate() {
             let agent = &self.agents[i];
             let entity = agent.entity;
@@ -3026,6 +3049,40 @@ impl WorldSim {
             if let Some(pending) = rec.pending_order.as_ref() {
                 Self::validate_order_intent(pending, i, "pending order")?;
             }
+            // Plan 67 T3: logical ids, slot ownership, generations and
+            // navigation timers of one record.
+            if rec.agent_id != u64::from(agent.id) {
+                return Err(format!(
+                    "agent {i} record id {} does not belong to slot id {}",
+                    rec.agent_id, agent.id
+                ));
+            }
+            if !seen_ids.insert(rec.agent_id) {
+                return Err(format!(
+                    "duplicate agent id {} in the Sim section",
+                    rec.agent_id
+                ));
+            }
+            if rec.order.active && rec.order.generation != agent.generation {
+                return Err(format!(
+                    "agent {i} order generation {} does not match the slot generation {}",
+                    rec.order.generation, agent.generation
+                ));
+            }
+            if let Some(pending) = rec.pending_order.as_ref() {
+                if pending.generation != agent.generation {
+                    return Err(format!(
+                        "agent {i} pending order generation {} does not match the slot generation {}",
+                        pending.generation, agent.generation
+                    ));
+                }
+            }
+            if rec.nav_progress_tick > sim.tick {
+                return Err(format!(
+                    "agent {i} navigation progress tick {} exceeds the snapshot tick {}",
+                    rec.nav_progress_tick, sim.tick
+                ));
+            }
             // Plan 67 W1: the same route invariant the writer checks before
             // a snapshot is encoded (one shared function).
             let route = RouteView {
@@ -3041,6 +3098,15 @@ impl WorldSim {
                 graph,
             };
             validate_route_state(&route)?;
+            // Plan 67 T3: a valid cached navigation start belongs to the
+            // current slot generation (checked after the route invariant so
+            // a missing start node keeps its more specific error).
+            if rec.nav_start.valid && rec.nav_start.generation != agent.generation {
+                return Err(format!(
+                    "agent {i} cached navigation start generation {} does not match the slot generation {}",
+                    rec.nav_start.generation, agent.generation
+                ));
+            }
         }
         Ok(())
     }
@@ -3297,8 +3363,15 @@ impl WorldSim {
         }
         // Plan 67 T2: the optional `Shots` and `Combat` sections are decoded
         // and validated here, before the commit touches anything.
-        let shots = self.decode_shots_section(parsed.section(shots::SECTION_SHOTS))?;
+        let shots =
+            self.decode_shots_section(parsed.section(shots::SECTION_SHOTS), d.sim.tick)?;
         let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick)?;
+        // Plan 67 T3: the combat alive flags must agree with the hit points of
+        // the same snapshot (`alive` iff `hp > 0`, the explicit death state).
+        if let Some(snapshot) = combat.as_ref() {
+            let hp: Vec<f32> = d.sim.agents.iter().map(|rec| rec.hp).collect();
+            self.validate_combat_against_hp(snapshot, &hp)?;
+        }
         Ok(PreparedSnapshot {
             lua: prepared_lua,
             alife_world: prepared_world,
@@ -6021,5 +6094,340 @@ return mod
                 );
             }
         }
+    }
+
+    /// Plan 67 T3: one test over the semantic checks of the `Sim`, `Combat`
+    /// and `Shots` sections. Every fixture is a whole container with a valid
+    /// CRC whose payload was corrupted through the test codec (boundary,
+    /// neighbour and non-finite values). Every rejection leaves the live
+    /// world bit-identical (tick, digest, positions) and the valid baseline
+    /// still loads afterwards.
+    #[test]
+    fn plan67_t3_corrupt_section_values_and_links_leave_world_unchanged() {
+        if !level_available() {
+            return;
+        }
+        // ---- navigation world: Sim header/slot/id/generation/timer checks ----
+        {
+            let config = plan67_labx8_config(4);
+            let mut sim = WorldSim::new(&config).expect("nav world must build");
+            for _ in 0..6 {
+                sim.tick();
+            }
+            let p = sim.agent_position(2).expect("agent position");
+            let target = Vec3::new(p.x, p.y, p.z);
+            let _ = sim.order_agent_to(0, target, Some(4.0), false, OrderSource::Lua);
+            let valid = sim.save_snapshot().expect("valid snapshot");
+            WorldSim::from_snapshot(&config, &valid).expect("baseline loads");
+
+            // Header tick disagrees with the Sim section (re-encoded header).
+            {
+                let parsed = container::parse_container(&valid).expect("parse");
+                let header = SnapshotHeader {
+                    flags: parsed.header.flags,
+                    tick: parsed.header.tick + 1,
+                    hz: parsed.header.hz,
+                    agents: parsed.header.agents,
+                    seed: parsed.header.seed,
+                    level: parsed.header.level.clone(),
+                    root: parsed.header.root.clone(),
+                };
+                let sections: Vec<(u32, &[u8])> =
+                    parsed.sections().iter().map(|(id, d)| (*id, *d)).collect();
+                let bad = container::encode_container(&header, &sections).expect("re-encode");
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "header tick differs",
+                    "snapshot header tick",
+                );
+            }
+            // Sim tick / tick rate disagree with the header.
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                sec.tick += 1;
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "sim tick differs",
+                    "does not match the Sim section tick",
+                );
+            }
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                sec.hz = 30;
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "sim hz differs",
+                    "does not match the Sim section tick rate",
+                );
+            }
+            // Record id of another slot (ownership).
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                sec.agents[0].agent_id = 1;
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "foreign agent id",
+                    "does not belong to slot",
+                );
+            }
+            // Order / pending order / cached start generations.
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                assert!(sec.agents[0].order.active, "the active order fixture");
+                sec.agents[0].order.generation = sec.agents[0].order.generation.wrapping_add(1);
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(&mut sim, &bad, "order generation", "order generation");
+            }
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                let mut pending = sec.agents[0].order;
+                pending.active = false;
+                pending.generation = pending.generation.wrapping_add(1);
+                sec.agents[0].pending_order = Some(pending);
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "pending order generation",
+                    "pending order generation",
+                );
+            }
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                let mut start = NavStartCache::invalid();
+                start.valid = true;
+                start.node = Some(0);
+                start.generation = sim.agents[0].generation.wrapping_add(1);
+                sec.agents[0].nav_start = start;
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "cached start generation",
+                    "cached navigation start generation",
+                );
+            }
+            // Navigation progress tick beyond the snapshot tick.
+            {
+                let mut sec = sim
+                    .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                    .expect("sim section");
+                sec.agents[0].nav_progress_tick = sim.tick + 1;
+                let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+                assert_rejected_unchanged(
+                    &mut sim,
+                    &bad,
+                    "nav progress tick",
+                    "navigation progress tick",
+                );
+            }
+        }
+
+        // ---- combat + shots world -------------------------------------------
+        let config = plan67_combat_config(8, 0.0);
+        let mut sim = WorldSim::new(&config).expect("combat world must build");
+        assert_eq!(sim.add_shooter(1, 7, Some(0), 0xABCD), 0, "shooter slot");
+        assert!(sim.queue_fire(0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        for _ in 0..8 {
+            sim.tick();
+        }
+        let valid = sim.save_snapshot().expect("valid combat snapshot");
+        WorldSim::from_snapshot(&config, &valid).expect("combat baseline loads");
+
+        // Combat: restore every per-agent state/counter mutated by a fixture.
+        let combat_fixture =
+            |sim: &mut WorldSim, label: &str, expect: &str, mutate: &dyn Fn(&mut WorldSim)| {
+                let saved_states: Vec<combat::AgentCombat> =
+                    sim.agents.iter().map(|a| a.combat).collect();
+                let saved_damage = sim.counters.damage_total;
+                let saved_shots = sim.counters.shots;
+                let saved_hits = sim.counters.hits;
+                mutate(sim);
+                let bad = sim
+                    .save_snapshot()
+                    .expect("the writer encodes the fixture for the reader test");
+                for (agent, state) in sim.agents.iter_mut().zip(saved_states) {
+                    agent.combat = state;
+                }
+                sim.counters.damage_total = saved_damage;
+                sim.counters.shots = saved_shots;
+                sim.counters.hits = saved_hits;
+                assert_rejected_unchanged(sim, &bad, label, expect);
+            };
+        // Alive state against the Sim hit points (both directions).
+        {
+            let mut sec = sim
+                .decode_sim_section(section_bytes(&valid, SECTION_SIM))
+                .expect("sim section");
+            sec.agents[0].hp = 0.0;
+            let bad = rewrite_section(&valid, SECTION_SIM, &encode_sim_section_bytes(&sec));
+            assert_rejected_unchanged(&mut sim, &bad, "alive with zero hp", "is alive with hp 0");
+        }
+        combat_fixture(&mut sim, "dead with hp", "is dead with hp", &|s| {
+            s.agents[0].combat.alive = false;
+        });
+        combat_fixture(&mut sim, "team parity", "slot team is 0", &|s| {
+            s.agents[0].combat.team = 1;
+        });
+        combat_fixture(&mut sim, "damage_total nan", "damage_total", &|s| {
+            s.counters.damage_total = f64::NAN;
+        });
+        combat_fixture(&mut sim, "damage_total negative", "damage_total", &|s| {
+            s.counters.damage_total = -1.0;
+        });
+        combat_fixture(&mut sim, "hits over shots", "hits", &|s| {
+            s.counters.hits = s.counters.shots.saturating_add(1);
+        });
+        combat_fixture(&mut sim, "shot tick beyond", "last_shot_tick", &|s| {
+            s.agents[0].combat.last_shot_tick = s.tick + 1;
+        });
+        combat_fixture(&mut sim, "damaged tick beyond", "last_damaged_tick", &|s| {
+            s.agents[1].combat.last_damaged_tick = s.tick + 1;
+        });
+        combat_fixture(&mut sim, "action start beyond", "action_start_tick", &|s| {
+            s.agents[0].combat.action_start_tick = s.tick + 1;
+        });
+        combat_fixture(&mut sim, "panic timer beyond", "panic_until_tick", &|s| {
+            s.agents[0].combat.panic = true;
+            s.agents[0].combat.panic_until_tick = s.tick + 100_000;
+        });
+        combat_fixture(&mut sim, "cover timer beyond", "cover_until_tick", &|s| {
+            s.agents[0].combat.cover_side = 1;
+            s.agents[0].combat.cover_until_tick = s.tick + 100_000;
+        });
+        combat_fixture(&mut sim, "unknown timed action", "invalid timed action", &|s| {
+            s.agents[0].combat.timed_action = 999_999;
+        });
+        combat_fixture(&mut sim, "self target", "refers to itself", &|s| {
+            s.agents[0].combat.target = Some(0);
+        });
+        combat_fixture(&mut sim, "own-team target", "own team", &|s| {
+            s.agents[0].combat.target = Some(2);
+        });
+        combat_fixture(&mut sim, "own-team attacker", "own team", &|s| {
+            s.agents[0].combat.last_attacker = Some(4);
+        });
+        combat_fixture(&mut sim, "dead keeps target", "keeps a target", &|s| {
+            s.agents[0].combat.alive = false;
+            s.agents[0].combat.target = Some(1);
+        });
+        combat_fixture(&mut sim, "dead keeps panic", "keeps a retreat", &|s| {
+            s.agents[0].combat.alive = false;
+            s.agents[0].combat.panic = true;
+        });
+        combat_fixture(&mut sim, "dead keeps timed action", "keeps a retreat", &|s| {
+            s.agents[0].combat.alive = false;
+            s.agents[0].combat.timed_action = npc::ACT_FIRE;
+        });
+
+        // Shots: the saved weapon description and state.
+        let shots_fixture =
+            |sim: &mut WorldSim, label: &str, expect: &str, mutate: &dyn Fn(&mut WorldSim)| {
+                let saved: Vec<Shooter> = sim.shots.shooters.clone();
+                let saved_stats = sim.shots.stats;
+                mutate(sim);
+                let bad = sim
+                    .save_snapshot()
+                    .expect("the writer encodes the fixture for the reader test");
+                sim.shots.shooters = saved;
+                sim.shots.stats = saved_stats;
+                assert_rejected_unchanged(sim, &bad, label, expect);
+            };
+        assert!(sim.shots.shooters.len() == 1, "one shooter registered");
+        shots_fixture(&mut sim, "shots damage nan", "invalid damage", &|s| {
+            s.shots.shooters[0].config.damage = f32::NAN;
+        });
+        shots_fixture(&mut sim, "shots damage inf", "invalid damage", &|s| {
+            s.shots.shooters[0].config.damage = f32::INFINITY;
+        });
+        shots_fixture(&mut sim, "shots zero range", "non-positive range", &|s| {
+            s.shots.shooters[0].config.range = 0.0;
+        });
+        shots_fixture(&mut sim, "shots negative spread", "invalid spread", &|s| {
+            s.shots.shooters[0].config.spread_deg = -0.01;
+        });
+        shots_fixture(&mut sim, "shots nan recoil", "invalid recoil max", &|s| {
+            s.shots.shooters[0].config.recoil_max_deg = f32::NAN;
+        });
+        shots_fixture(&mut sim, "shots recoil over max", "invalid recoil", &|s| {
+            s.shots.shooters[0].recoil_deg = s.shots.shooters[0].config.recoil_max_deg + 0.1;
+        });
+        shots_fixture(&mut sim, "shots zero interval", "zero shot interval", &|s| {
+            s.shots.shooters[0].config.interval_ticks = 0;
+        });
+        shots_fixture(&mut sim, "shots wear over one", "condition_shot_dec", &|s| {
+            s.shots.shooters[0].config.condition_shot_dec = 1.5;
+        });
+        shots_fixture(&mut sim, "shots wear nan", "condition_queue_shot_dec", &|s| {
+            s.shots.shooters[0].config.condition_queue_shot_dec = f32::NAN;
+        });
+        shots_fixture(&mut sim, "shots damage factor", "damage_condition_factor", &|s| {
+            s.shots.shooters[0].config.damage_condition_factor = 2.0;
+        });
+        shots_fixture(&mut sim, "shots misfire prob", "misfire_start_prob", &|s| {
+            s.shots.shooters[0].config.misfire_start_prob = 1.0;
+        });
+        shots_fixture(&mut sim, "shots misfire order", "misfire end condition", &|s| {
+            s.shots.shooters[0].config.misfire_start_condition = 0.1;
+            s.shots.shooters[0].config.misfire_end_condition = 0.2;
+        });
+        shots_fixture(&mut sim, "shots repair cap", "condition_repair_cap", &|s| {
+            s.shots.shooters[0].config.condition_repair_cap = 1.5;
+        });
+        shots_fixture(&mut sim, "shots hits over", "hits", &|s| {
+            s.shots.shooters[0].shots = 0;
+            s.shots.shooters[0].hits = 1;
+        });
+        shots_fixture(&mut sim, "shots last tick", "last_shot_tick", &|s| {
+            s.shots.shooters[0].last_shot_tick = s.tick + 1;
+        });
+        shots_fixture(&mut sim, "shots reload due", "reload ends at tick", &|s| {
+            let tick = s.tick;
+            let shooter = &mut s.shots.shooters[0];
+            shooter.reload_end_tick = tick;
+            shooter.reload_stage = ShotReloadStage::Mid;
+            shooter.reload_stage_end_tick = tick;
+            shooter.reload_rounds_left = 0;
+        });
+        shots_fixture(&mut sim, "shots stats nan", "damage_total", &|s| {
+            s.shots.stats.damage_total = f64::NAN;
+        });
+        // Duplicate logical shooter id (the writer carries both records; the
+        // reader must refuse the duplicate).
+        {
+            let saved: Vec<Shooter> = sim.shots.shooters.clone();
+            let _dup = sim.add_shooter(1, 8, Some(1), 0x1234);
+            let bad = sim
+                .save_snapshot()
+                .expect("the writer encodes the duplicate for the reader test");
+            sim.shots.shooters = saved;
+            assert_rejected_unchanged(
+                &mut sim,
+                &bad,
+                "duplicate shooter id",
+                "duplicates shooter id",
+            );
+        }
+        // The valid baseline still loads after all rejected fixtures.
+        let _ = WorldSim::from_snapshot(&config, &valid).expect("combat baseline still loads");
     }
 }

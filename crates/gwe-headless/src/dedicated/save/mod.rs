@@ -430,10 +430,53 @@ pub fn load_save(
             server_sections.items.items.len()
         ));
     }
-    if meta.sim_tick != 0 && file.metadata.tick != meta.sim_tick {
+    // Plan 67 T3: the container clock, the `Meta` clock and the `World`
+    // snapshot clock are one simulation timeline and are compared before the
+    // world is applied — tick 0 included. `meta.server_ticks` is the server
+    // loop counter (a separate timeline) and is deliberately not compared
+    // with `sim_tick`.
+    if file.metadata.tick != meta.sim_tick {
         return Err(format!(
             "save '{slot}': container tick {} does not match meta tick {}",
             file.metadata.tick, meta.sim_tick
+        ));
+    }
+    let expected_game_time_ms = meta
+        .sim_tick
+        .saturating_mul(1000)
+        .checked_div(u64::from(meta.tick_rate.max(1)))
+        .unwrap_or(0);
+    if file.metadata.game_time_ms != expected_game_time_ms {
+        return Err(format!(
+            "save '{slot}': container game time {} ms does not match meta tick {} at {} Hz ({} ms)",
+            file.metadata.game_time_ms, meta.sim_tick, meta.tick_rate, expected_game_time_ms
+        ));
+    }
+    let world_header = gwe_world::snapshot::parse_container(world)
+        .map_err(|e| format!("save '{slot}' world section: {e}"))?
+        .header;
+    if world_header.tick != meta.sim_tick {
+        return Err(format!(
+            "save '{slot}': world snapshot tick {} does not match meta tick {}",
+            world_header.tick, meta.sim_tick
+        ));
+    }
+    if world_header.hz != meta.sim_hz {
+        return Err(format!(
+            "save '{slot}': world snapshot tick rate {} Hz does not match meta tick rate {} Hz",
+            world_header.hz, meta.sim_hz
+        ));
+    }
+    if world_header.agents != meta.agents {
+        return Err(format!(
+            "save '{slot}': world snapshot agent count {} does not match meta agent count {}",
+            world_header.agents, meta.agents
+        ));
+    }
+    if world_header.level != meta.level {
+        return Err(format!(
+            "save '{slot}': world snapshot level '{}' does not match meta level '{}'",
+            world_header.level, meta.level
         ));
     }
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1e3;
@@ -441,12 +484,9 @@ pub fn load_save(
     let apply_started = Instant::now();
     sim.load_snapshot(world)
         .map_err(|e| format!("save '{slot}' world section: {e}"))?;
-    if sim.tick != meta.sim_tick {
-        return Err(format!(
-            "save '{slot}': world snapshot tick {} does not match meta tick {}",
-            sim.tick, meta.sim_tick
-        ));
-    }
+    // The snapshot tick was validated against the header before the apply;
+    // the loader restores exactly that tick (no error path after mutation).
+    debug_assert_eq!(sim.tick, meta.sim_tick, "validated world tick changed on apply");
     let apply_world_ms = apply_started.elapsed().as_secs_f64() * 1e3;
     let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
     Ok(LoadedSave {
@@ -548,7 +588,7 @@ pub fn save_save(
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
     });
     for (name, bytes) in [
-        (SECTION_META, encode_meta(&meta)),
+        (SECTION_META, encode_meta(&meta).map_err(|e| format!("save '{slot}': {e}"))?),
         (SECTION_WORLD, world),
         (SECTION_PLAYERS, players),
         (SECTION_ITEMS, items),

@@ -98,7 +98,7 @@ fn save_slot_names_are_validated() {
 #[test]
 fn meta_payload_roundtrip_and_validation() {
     let meta = sample_meta();
-    let bytes = encode_meta(&meta);
+    let bytes = encode_meta(&meta).expect("encode meta");
     let decoded = decode_meta(&bytes).unwrap();
     assert_eq!(decoded, meta);
     // Validate against the matching expectation, then every mismatch is reported clearly.
@@ -127,20 +127,21 @@ fn meta_payload_roundtrip_and_validation() {
     // Wrong kind / version / trailing bytes / truncated.
     let mut other = sample_meta();
     other.kind = "gwe-app".to_owned();
-    assert!(decode_meta(&encode_meta(&other)).unwrap_err().contains("save kind"));
+    assert!(decode_meta(&encode_meta(&other).expect("encode meta")).unwrap_err().contains("save kind"));
     let mut other = sample_meta();
     other.meta_version = 2;
-    assert!(decode_meta(&encode_meta(&other)).unwrap_err().contains("payload version 2"));
+    assert!(decode_meta(&encode_meta(&other).expect("encode meta")).unwrap_err().contains("payload version 2"));
     let mut extra = bytes.clone();
     extra.push(0);
     assert!(decode_meta(&extra).unwrap_err().contains("trailing"));
     for cut in 0..bytes.len() {
         assert!(decode_meta(&bytes[..cut]).is_err(), "prefix {cut}");
     }
-    // NaN settings are rejected.
+    // NaN settings are rejected by the writer (plan 67 T3: the reader keeps
+    // its own finiteness check, see `meta.rs` tests).
     let mut other = sample_meta();
     other.interest_radius = f32::NAN;
-    assert!(decode_meta(&encode_meta(&other)).unwrap_err().contains("not finite"));
+    assert!(encode_meta(&other).unwrap_err().contains("not finite"));
     // Fingerprint is deterministic and derived from the level identity hashes.
     let a = net_app::LevelIdentity {
         name: "factory".to_owned(),

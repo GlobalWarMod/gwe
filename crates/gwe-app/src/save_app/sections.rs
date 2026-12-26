@@ -65,7 +65,12 @@ pub(super) fn encode_world(rt: &SimRuntime) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("World/Sim: cannot encode the simulation snapshot: {e}"))?;
     let mut w = Writer::new();
     w.str(&rt.level);
-    w.u32(rt.agents.min(u32::MAX as usize) as u32);
+    // Plan 70 B1: the section carries the actually created agent count (the
+    // same number the embedded `GWESNAP` header writes), not the requested
+    // limit. A map with less capacity than requested creates fewer agents and
+    // the reader below requires the two numbers to match.
+    let actual_agents = rt.sim.agent_count().min(u32::MAX as usize) as u32;
+    w.u32(actual_agents);
     w.u32(rt.hz);
     w.f32(rt.dt);
     w.u64(rt.ticks());
@@ -109,6 +114,50 @@ pub(super) fn decode_world(payload: &[u8]) -> Result<WorldData, String> {
     if agents == 0 || hz == 0 || !dt.is_finite() || dt <= 0.0 || !accumulator.is_finite() {
         return Err(format!(
             "World/Sim: invalid configuration agents {agents}, hz {hz}, dt {dt}, accumulator {accumulator}"
+        ));
+    }
+    // Plan 67 T3: one cross-check of the runtime clock against the embedded
+    // `GWESNAP` header, the fixed step and the accumulator interval. The
+    // runtime tick counter, hz, agent count and level name must describe the
+    // same world as the snapshot the section carries; the accumulator is a
+    // residual strictly below one fixed step.
+    let step = 1.0f32 / hz as f32;
+    if (dt - step).abs() > 1.0e-9 {
+        return Err(format!(
+            "World/Sim: step {dt} s does not match hz {hz} (expected {step} s)"
+        ));
+    }
+    if !(accumulator >= 0.0 && accumulator < f64::from(dt)) {
+        return Err(format!(
+            "World/Sim: accumulator {accumulator} is outside 0..{dt}"
+        ));
+    }
+    let parsed = gwe_world::snapshot::parse_container(&snapshot).map_err(|e| {
+        format!("World/Sim: embedded world snapshot: {e}")
+    })?;
+    let header = &parsed.header;
+    if header.level != level {
+        return Err(format!(
+            "World/Sim: level '{}' does not match the embedded snapshot level '{}'",
+            level, header.level
+        ));
+    }
+    if header.agents != agents {
+        return Err(format!(
+            "World/Sim: agent count {agents} does not match the embedded snapshot agent count {}",
+            header.agents
+        ));
+    }
+    if header.hz != hz {
+        return Err(format!(
+            "World/Sim: tick rate {hz} Hz does not match the embedded snapshot tick rate {} Hz",
+            header.hz
+        ));
+    }
+    if header.tick != ticks {
+        return Err(format!(
+            "World/Sim: runtime tick counter {ticks} does not match the embedded snapshot tick {}",
+            header.tick
         ));
     }
     Ok(WorldData {

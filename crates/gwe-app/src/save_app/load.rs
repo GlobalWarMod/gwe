@@ -321,10 +321,14 @@ pub fn load_slot(
         }
     };
     if let (Some(world), Some(rt)) = (&world_data, targets.sim.as_deref()) {
-        if rt.level != world.level || rt.agents != world.agents as usize || rt.hz != world.hz {
+        // Plan 70 B1: compare the two actually created worlds with the agent
+        // count stored in the save (also an actual count, not a requested
+        // limit); `rt.agents` is the request and may exceed map capacity.
+        let current_agents = rt.sim.agent_count();
+        if rt.level != world.level || current_agents != world.agents as usize || rt.hz != world.hz {
             return Err(format!(
                 "save '{slot}': World/Sim is for level '{}' with {} agents at {} Hz; current world is '{}' with {} agents at {} Hz",
-                world.level, world.agents, world.hz, rt.level, rt.agents, rt.hz
+                world.level, world.agents, world.hz, rt.level, current_agents, rt.hz
             ));
         }
         if (rt.dt - world.dt).abs() > 1.0e-9 {
@@ -879,7 +883,10 @@ mod tests {
         }
         // Save at tick 4200 (plan 53 N1 4200 -> 600 scenario).
         let mut saved = SimRuntime::new(REAL_ROOT, level, 1).expect("sim for save");
+        // Plan 67 T3 / 70 B4: the runtime clock counter and the sim tick are
+        // one pair; a save at tick 4201 carries 4201 in both places.
         saved.sim.tick = 4200;
+        saved.restore_clock_state(4200, 0.0);
         saved.tick_once();
         let saved_tick = saved.sim.tick;
         let mut store = SaveStore::new(REAL_ROOT, Some(level));

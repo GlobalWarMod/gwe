@@ -117,6 +117,31 @@ pub const PLAYER_CONTROLLER_OFFSET: f32 = 0.02;
 /// the blocked-move fallback handles creeping up a step from a standstill.
 pub const MIN_PRELIFT_SPEED: f32 = 0.05;
 
+/// Field names of [`PlayerConfig`] in the order the save section writes them
+/// (plan 70 B3): one list for diagnostics, so a rejected profile names the
+/// field instead of only its index.
+pub const PLAYER_CONFIG_FIELDS: [&str; 19] = [
+    "walk_speed",
+    "run_speed",
+    "sprint_speed",
+    "ground_accel",
+    "ground_friction",
+    "air_control",
+    "gravity",
+    "jump_speed",
+    "eye_height",
+    "capsule_half_height",
+    "capsule_radius",
+    "max_slope_deg",
+    "max_step_height",
+    "step_rise_speed",
+    "snap_to_ground",
+    "mouse_sensitivity",
+    "max_pitch",
+    "fov_y_deg",
+    "start_yaw",
+];
+
 /// Tuning of the player controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerConfig {
@@ -204,6 +229,82 @@ impl PlayerConfig {
     /// Capsule-center height above the feet (`half_height + radius`).
     pub fn capsule_center_offset(&self) -> f32 {
         self.capsule_half_height + self.capsule_radius
+    }
+
+    /// Validates the whole controller profile (plan 67 T3): every value must
+    /// be finite and inside the range the controller math is defined for.
+    /// A profile accepted here is safe for `apply`, `look` and the save
+    /// round-trip (one profile check for the live world and the reader). An
+    /// inverted or negative `max_pitch` would invert the pitch clamp, a
+    /// non-positive capsule/eye size or speed breaks the movement math.
+    pub fn validate(&self) -> Result<(), String> {
+        let finite = |name: &str, v: f32| -> Result<f32, String> {
+            if v.is_finite() {
+                Ok(v)
+            } else {
+                Err(format!("Player config {name} is not finite ({v})"))
+            }
+        };
+        let positive = |name: &str, v: f32| -> Result<(), String> {
+            let v = finite(name, v)?;
+            if v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("Player config {name} must be positive ({v})"))
+            }
+        };
+        let non_negative = |name: &str, v: f32| -> Result<(), String> {
+            let v = finite(name, v)?;
+            if v >= 0.0 {
+                Ok(())
+            } else {
+                Err(format!("Player config {name} must not be negative ({v})"))
+            }
+        };
+        let unit = |name: &str, v: f32| -> Result<(), String> {
+            let v = finite(name, v)?;
+            if (0.0..=1.0).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("Player config {name} is outside 0..=1 ({v})"))
+            }
+        };
+        positive("walk_speed", self.walk_speed)?;
+        positive("run_speed", self.run_speed)?;
+        positive("sprint_speed", self.sprint_speed)?;
+        positive("ground_accel", self.ground_accel)?;
+        non_negative("ground_friction", self.ground_friction)?;
+        unit("air_control", self.air_control)?;
+        let gravity = finite("gravity", self.gravity)?;
+        if gravity >= 0.0 {
+            return Err(format!(
+                "Player config gravity must be negative (downward), got {gravity}"
+            ));
+        }
+        positive("jump_speed", self.jump_speed)?;
+        positive("eye_height", self.eye_height)?;
+        positive("capsule_half_height", self.capsule_half_height)?;
+        positive("capsule_radius", self.capsule_radius)?;
+        let slope = finite("max_slope_deg", self.max_slope_deg)?;
+        if !(0.0..=90.0).contains(&slope) {
+            return Err(format!("Player config max_slope_deg is outside 0..=90 ({slope})"));
+        }
+        non_negative("max_step_height", self.max_step_height)?;
+        positive("step_rise_speed", self.step_rise_speed)?;
+        non_negative("snap_to_ground", self.snap_to_ground)?;
+        non_negative("mouse_sensitivity", self.mouse_sensitivity)?;
+        let max_pitch = finite("max_pitch", self.max_pitch)?;
+        if !(max_pitch > 0.0 && max_pitch <= std::f32::consts::FRAC_PI_2) {
+            return Err(format!(
+                "Player config max_pitch is outside (0, PI/2] ({max_pitch})"
+            ));
+        }
+        let fov = finite("fov_y_deg", self.fov_y_deg)?;
+        if !(fov > 0.0 && fov < 180.0) {
+            return Err(format!("Player config fov_y_deg is outside (0, 180) ({fov})"));
+        }
+        finite("start_yaw", self.start_yaw)?;
+        Ok(())
     }
 
     /// Builds the player tuning from a `gamedata/configs/creatures/actor.ltx`
@@ -381,9 +482,20 @@ pub fn wrap_angle(mut angle: f32) -> f32 {
     angle
 }
 
-/// Clamps `pitch` to `[-max_pitch, max_pitch]`.
+/// Clamps `pitch` to `[-max_pitch, max_pitch]`. Plan 67 T3: the limit is the
+/// absolute value of `max_pitch` (a negative or non-finite limit can never
+/// invert or empty the clamp interval and panic `f32::clamp`), a non-finite
+/// pitch collapses to level.
 pub fn clamp_pitch(pitch: f32, max_pitch: f32) -> f32 {
-    pitch.clamp(-max_pitch, max_pitch)
+    if !pitch.is_finite() {
+        return 0.0;
+    }
+    let limit = if max_pitch.is_finite() {
+        max_pitch.abs()
+    } else {
+        0.0
+    };
+    pitch.clamp(-limit, limit)
 }
 
 /// Applies a mouse delta (raw device units) to the look angles:
@@ -658,10 +770,12 @@ impl PlayerController {
     }
 
     /// Restores the jump input buffer (seconds) from a save (sanitised:
-    /// non-finite / negative values become `0`).
+    /// finite values are clamped to `0..=JUMP_BUFFER_SECS`, non-finite values
+    /// become `0`). Plan 67 T3: the writer never emits a buffer outside the
+    /// interval the reader accepts.
     pub fn set_jump_buffer(&mut self, seconds: f32) {
         self.jump_buffer = if seconds.is_finite() {
-            seconds.max(0.0)
+            seconds.clamp(0.0, JUMP_BUFFER_SECS)
         } else {
             0.0
         };
@@ -2518,6 +2632,49 @@ mod tests {
         let (yaw, _) = apply_mouse_look(3.0, 0.0, -1000.0, 0.0, cfg.mouse_sensitivity, cfg.max_pitch);
         assert!((-PI..=PI).contains(&yaw), "yaw {yaw}");
         assert!(approx(yaw, wrap_angle(3.0 + 2.0), 1e-6));
+    }
+
+    #[test]
+    fn negative_max_pitch_never_inverts_or_panics_the_clamp() {
+        // Plan 67 T3: `f32::clamp(-max_pitch, max_pitch)` with a negative
+        // limit used to panic (min > max) or invert the interval.
+        assert_eq!(clamp_pitch(10.0, -1.5), 1.5);
+        assert_eq!(clamp_pitch(-10.0, -1.5), -1.5);
+        assert_eq!(clamp_pitch(0.5, -1.5), 0.5);
+        assert_eq!(clamp_pitch(f32::NAN, 1.5), 0.0);
+        assert_eq!(clamp_pitch(1.0, f32::NAN), 0.0);
+        assert_eq!(clamp_pitch(1.0, f32::INFINITY), 0.0);
+        let (_, pitch) = apply_mouse_look(0.0, 0.0, 0.0, -100_000.0, 0.002, -1.0);
+        assert_eq!(pitch, 1.0, "negative max_pitch clamps to a positive limit");
+    }
+
+    #[test]
+    fn config_validate_rejects_damaged_profiles() {
+        let ok = PlayerConfig::default();
+        assert!(ok.validate().is_ok(), "{:?}", ok.validate());
+        let cases: Vec<(&str, Box<dyn Fn(&mut PlayerConfig)>)> = vec![
+            ("max_pitch", Box::new(|c| c.max_pitch = -1.0)),
+            ("max_pitch", Box::new(|c| c.max_pitch = 0.0)),
+            ("max_pitch", Box::new(|c| c.max_pitch = 3.0)),
+            ("eye_height", Box::new(|c| c.eye_height = 0.0)),
+            ("eye_height", Box::new(|c| c.eye_height = f32::NAN)),
+            ("capsule_half_height", Box::new(|c| c.capsule_half_height = -0.5)),
+            ("capsule_radius", Box::new(|c| c.capsule_radius = 0.0)),
+            ("gravity", Box::new(|c| c.gravity = 9.81)),
+            ("walk_speed", Box::new(|c| c.walk_speed = -1.0)),
+            ("air_control", Box::new(|c| c.air_control = 1.5)),
+            ("max_slope_deg", Box::new(|c| c.max_slope_deg = 91.0)),
+            ("max_step_height", Box::new(|c| c.max_step_height = -0.1)),
+            ("snap_to_ground", Box::new(|c| c.snap_to_ground = -1.0)),
+            ("fov_y_deg", Box::new(|c| c.fov_y_deg = 180.0)),
+            ("jump_speed", Box::new(|c| c.jump_speed = 0.0)),
+        ];
+        for (name, mutate) in cases {
+            let mut cfg = PlayerConfig::default();
+            mutate(&mut cfg);
+            let err = cfg.validate().expect_err("damaged profile must be refused");
+            assert!(err.contains(name), "{name}: unexpected error: {err}");
+        }
     }
 
     #[test]
