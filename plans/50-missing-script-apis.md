@@ -1269,3 +1269,10 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 **Статус подготовки:** LTX writer/editor (`LtxEditor`/`LtxFile`/`AppDataTarget`) сделан
 (`ddcf908`, 3030 конфигов GW byte-for-byte); для п.7 добавляется write-target для
 `gamedata/configs`; `db` гибрид C+D и 2C-2 руки/offhand — в работе (`4a8fd42d…`, `996d4363…`).
+
+**Статус 2026-12-26:** LTX writer/editor + `GamedataConfigsTarget`/`LtxSaveTarget` сделаны
+(`ddcf908`, `2dd5805`; 49 тестов, 3030 конфигов byte-for-byte); `db` гибрид C+D сделан (`e4c6ae7`;
+`ScriptStore`/`ScriptFields` + 120 mirror-ключей + секция 9 `Script` + Lua `db`-фасад,
+`gwe-sim` 76+2, реальный smoke GW); в работе 2C-2 руки/offhand (`996d4363…`). Дальше — W1 Lua
+адаптер (`ini_file`/`getFS`/`lfs`/`gwe.level`/`time_global_async`/колбэки), `story_id` в
+`gwe-alife`, `ui_*`→`gwe.ui` (`EditBox`/`ComboBox`/`ProgressBar`), интеграция API-2b и оружейного ядра.
