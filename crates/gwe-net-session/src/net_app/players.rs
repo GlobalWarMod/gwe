@@ -45,7 +45,7 @@ use gwe_physics::PhysicsWorld;
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::ViewFocus;
 
-use crate::player::{PlayerConfig, PlayerInput, PlayerSystem};
+use crate::player::{PlayerConfig, PlayerInput, PlayerSystem, SpawnReserve};
 use crate::player_clock::{FixedClock, FIXED_DT};
 use crate::water_field::WaterField;
 
@@ -225,6 +225,11 @@ pub struct ServerPlayers {
     host_state: Option<PlayerState>,
     tick: u64,
     stats: ServerPlayerStats,
+    /// Spawn slots reserved by the live peers (plan 55/C6): a capsule created
+    /// in the shared world is only visible to the physics queries after the
+    /// next world step, so the server keeps its own authoritative reservation
+    /// table to give two peers joining in the same tick different slots.
+    spawn_reserve: SpawnReserve,
 }
 
 impl ServerPlayers {
@@ -259,6 +264,7 @@ impl ServerPlayers {
             host_state: None,
             tick: 0,
             stats: ServerPlayerStats::default(),
+            spawn_reserve: SpawnReserve::new(),
         }
     }
 
@@ -296,12 +302,14 @@ impl ServerPlayers {
         if self.peers.contains_key(&peer) {
             return Ok(());
         }
-        let system = PlayerSystem::new_shared(
+        let system = PlayerSystem::new_shared_reserved(
             &mut self.world,
             self.config,
             self.focus,
             self.foliage.clone(),
             self.water.clone(),
+            &mut self.spawn_reserve,
+            u64::from(peer.raw()),
         )?;
         let state = state_from_player(peer, 0, &system, &self.world);
         self.peers.insert(
@@ -330,6 +338,9 @@ impl ServerPlayers {
         let Some(entry) = self.peers.remove(&peer) else {
             return false;
         };
+        // Release the reserved spawn slot (plan 55/C6) so a peer joining after
+        // this leave can take the freed slot again.
+        self.spawn_reserve.release(u64::from(peer.raw()));
         if let Err(error) = self.world.remove_character(entry.system.character) {
             log::debug!(
                 "net: peer {} capsule already released from the shared world: {error}",
@@ -354,6 +365,8 @@ impl ServerPlayers {
             return false;
         };
         entry.last_state.peer = new;
+        self.spawn_reserve
+            .rename(u64::from(old.raw()), u64::from(new.raw()));
         self.peers.insert(new, entry);
         true
     }
@@ -525,6 +538,11 @@ impl ServerPlayers {
     /// peer controllers are dropped (their physics characters removed), every saved peer gets
     /// a fresh controller restored to its saved authoritative state with its pending input
     /// queue and sequence watermarks, and the player tick counter is restored.
+    ///
+    /// Plan 55/C6: a saved peer is created directly at its saved capsule centre
+    /// ([`PlayerSystem::new_shared_at`]) instead of running the spawn search from the focus and
+    /// teleporting afterwards; an overlapping saved pose is reported as an error and the restored
+    /// slot is reserved in the shared spawn table.
     pub fn restore_state(
         &mut self,
         saved: &super::server_save::SavedPlayers,
@@ -534,21 +552,30 @@ impl ServerPlayers {
             let _ = self.world.remove_character(entry.system.character);
         }
         self.peers.clear();
+        self.spawn_reserve.clear();
         self.host_state = saved.host.map(|state| {
             let mut state = state.sanitized();
             state.peer = PeerId::SERVER;
             state
         });
+        let offset = self.config.capsule_center_offset();
         for saved_peer in &saved.peers {
-            let mut system = PlayerSystem::new_shared(
+            let state = saved_peer.state;
+            let feet = Vec3::new(state.position[0], state.position[1], state.position[2]);
+            // Plan 55/C6: a restored peer is placed at its saved capsule centre
+            // directly (no spawn search from the focus, so a valid saved pose is
+            // never moved); the pose is validated instead and an overlapping
+            // capsule is reported as an error.
+            let center = gwe_physics::Vec3::new(feet.x, feet.y + offset, feet.z);
+            let mut system = PlayerSystem::new_shared_at(
                 &mut self.world,
                 self.config,
-                self.focus,
+                center,
                 self.foliage.clone(),
                 self.water.clone(),
             )?;
-            let state = saved_peer.state;
-            let feet = Vec3::new(state.position[0], state.position[1], state.position[2]);
+            self.spawn_reserve
+                .reserve(u64::from(saved_peer.peer.raw()), center);
             let horizontal = Vec3::new(state.velocity[0], 0.0, state.velocity[2]);
             system.restore_state(
                 feet,
@@ -2388,5 +2415,127 @@ mod tests {
         assert!(server.remove_peer(new));
         assert!(!server.has_peer(new));
         assert_eq!(world_counts(&server), (0, 1, 1), "capsule released on leave");
+    }
+
+    // ---- C6: spawn slot reservation (same tick joins, leave, restore) ---------
+
+    fn peer_spawn_position(server: &ServerPlayers, peer: PeerId) -> [f32; 3] {
+        server.state_of(peer).expect("peer state").position
+    }
+
+    fn horizontal_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn peers_joining_in_the_same_tick_get_different_spawn_slots() {
+        let mut server = server_players();
+        let a = PeerId::new(1);
+        let b = PeerId::new(2);
+        server.add_peer(a).unwrap();
+        server.add_peer(b).unwrap();
+        let pa = peer_spawn_position(&server, a);
+        let pb = peer_spawn_position(&server, b);
+        let sep = horizontal_distance(pa, pb);
+        println!("same-tick spawn: peer a {pa:?}, peer b {pb:?} ({sep:.2} m apart)");
+        let min_sep = 2.0 * server.config().capsule_radius + 0.08 - 1.0e-3;
+        assert!(
+            sep >= min_sep,
+            "two peers spawned in the same tick overlap: {sep:.3} m apart (min {min_sep:.3})"
+        );
+        // Both capsules rest at the spawn gap above the flat floor.
+        for p in [pa, pb] {
+            assert!(
+                p[1] > 0.0 && p[1] < 0.1,
+                "peer spawn is not resting on the floor: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_frees_the_spawn_slot_for_the_next_peer() {
+        let mut server = server_players();
+        let first = PeerId::new(1);
+        let second = PeerId::new(2);
+        server.add_peer(first).unwrap();
+        let slot = peer_spawn_position(&server, first);
+        server.add_peer(second).unwrap();
+        assert_ne!(peer_spawn_position(&server, second), slot);
+        assert!(server.remove_peer(first));
+        let third = PeerId::new(3);
+        server.add_peer(third).unwrap();
+        assert_eq!(
+            peer_spawn_position(&server, third),
+            slot,
+            "a peer joining after the leave takes the freed spawn slot"
+        );
+    }
+
+    #[test]
+    fn restore_state_keeps_the_saved_pose_without_spawn_search() {
+        use crate::net_app::server_save::{SavedPeer, SavedPlayers};
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        // Far from the focus spawn (0, 0.05, 0): a restore must not run the
+        // search from the focus and move the player back.
+        let saved_feet = [12.0f32, 0.05, -7.0];
+        let saved = SavedPlayers {
+            tick: 42,
+            host: None,
+            peers: vec![SavedPeer {
+                peer,
+                state: PlayerState {
+                    peer,
+                    acked_seq: 7,
+                    position: saved_feet,
+                    velocity: [0.0, 0.0, 0.0],
+                    yaw: 0.75,
+                    pitch: -0.1,
+                    grounded: true,
+                    flags: 0,
+                },
+                last_accepted_seq: Some(7),
+                last_applied_seq: 7,
+                commands_applied: 7,
+                queue: Vec::new(),
+            }],
+        };
+        server.restore_state(&saved).expect("saved pose restores");
+        assert_eq!(
+            peer_spawn_position(&server, peer),
+            saved_feet,
+            "the restored pose must not be moved by a spawn search"
+        );
+        assert_eq!(server.tick(), 42);
+        // The restored slot is reserved: a fresh peer does not take it.
+        let other = PeerId::new(2);
+        server.add_peer(other).unwrap();
+        let other_pos = peer_spawn_position(&server, other);
+        assert!(
+            horizontal_distance(other_pos, saved_feet) >= 0.78 - 1.0e-3,
+            "fresh peer spawned on the restored slot: {other_pos:?} vs {saved_feet:?}"
+        );
+
+        // A saved pose whose capsule overlaps a solid is reported, not moved.
+        let mut world = flat_world();
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(1.0, 1.0, 1.0))
+                    .at(PVec3::new(12.0, 1.0, -7.0))
+                    .with_material(0.9, 0.0),
+            )
+            .unwrap();
+        world.step(PLAYER_DT);
+        let mut blocked = ServerPlayers::from_world(
+            world,
+            PlayerConfig::default(),
+            test_focus(),
+            FoliageField::empty(),
+            WaterField::default(),
+        );
+        let err = blocked
+            .restore_state(&saved)
+            .expect_err("an overlapping saved pose must be reported");
+        assert!(err.contains("overlaps"), "unexpected error: {err}");
     }
 }

@@ -1303,8 +1303,14 @@ pub fn load_level_physics(
     load_level_physics_with_foliage(root_path, level, cfg).map(|(world, _)| world)
 }
 
-/// Free horizontal room around a candidate capsule (like the sim's spawn
+/// Free horizontal room around a candidate capsule (the sim's spawn
 /// clearance probe): 8 directions at three heights, `radius + 0.1 m` required.
+///
+/// Cheap prefilter of the spawn search only (plan 55/C6): the probes miss a
+/// thin post between two ray directions, and a ray cast from outside the
+/// capsule stops at the first obstacle it meets, so an outer wall can hide one
+/// inside the capsule. The final pose is always validated by
+/// [`spawn_pose_valid`] / [`spawn_capsule_clear`].
 fn spawn_clearance_ok(world: &RapierPhysicsWorld, center: PVec3, cfg: &PlayerConfig) -> bool {
     let clearance = cfg.capsule_radius + 0.1;
     let probe = clearance + 0.25;
@@ -1325,67 +1331,335 @@ fn spawn_clearance_ok(world: &RapierPhysicsWorld, center: PVec3, cfg: &PlayerCon
     true
 }
 
-/// Finds a walkable spawn capsule center near the level focus.
+/// Gap kept between the capsule bottom and the floor at spawn (m).
+pub const SPAWN_GAP: f32 = 0.05;
+/// Lowest `normal.y` of a floor the spawn search accepts as walkable (~41
+/// degrees, inside the 48 degree controller slope limit).
+pub const SPAWN_WALKABLE_NORMAL_Y: f32 = 0.75;
+/// Extra horizontal separation kept between two reserved spawn slots beyond
+/// the capsule diameter (m).
+pub const SPAWN_SLOT_MARGIN: f32 = 0.08;
+/// Deterministic radius layers of the spawn search around the focus (m).
+const SPAWN_LAYERS: [f32; 8] = [0.0, 1.5, 3.0, 5.0, 8.0, 12.0, 16.0, 24.0];
+/// Ring samples per layer: coarse pass, then the refinement pass.
+const SPAWN_RING_COARSE: usize = 12;
+const SPAWN_RING_FINE: usize = 24;
+/// Heights of the downward floor probes, in focus radii.
+const SPAWN_PROBE_HEIGHTS: [f32; 5] = [0.0, 0.25, 0.5, -0.25, 1.0];
+/// Lift steps tried when the resting capsule touches the floor under it
+/// (slopes / trimesh seams); the last step stays inside the ground-snap reach.
+const SPAWN_LIFT_STEPS: usize = 4;
+/// Height of one lift step (m).
+const SPAWN_LIFT_STEP: f32 = 0.05;
+
+/// Result of a spawn search (plan 55/C6): the capsule centre and whether it
+/// came from the opt-in diagnostic forced fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnPose {
+    /// Capsule centre (metres).
+    pub center: PVec3,
+    /// `true` only when [`SpawnOptions::allow_forced`] returned a raw floor hit
+    /// without the full-volume validation.
+    pub forced: bool,
+}
+
+/// Opt-in policy of a player spawn (plan 55/C6).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpawnOptions {
+    /// Diagnostic forced spawn: when no validated slot exists, return the best
+    /// raw floor hit with `SpawnPose::forced = true` instead of failing.
+    /// Default `false`: the spawn returns an explicit error.
+    pub allow_forced: bool,
+}
+
+/// Reservation table of spawn slots shared by every player spawned into one
+/// physics world (plan 55/C6).
 ///
-/// Downward rays are cast from several heights (`0..=1 * radius` around the
-/// focus height) on a ring grid around the focus XZ position. Every walkable
-/// floor hit (`normal.y >= 0.75`) with head clearance and free horizontal room
-/// is scored by `horizontal distance + 2 * |height gap|` to the focus centre;
-/// the best one wins, so a deep pit straight below the focus loses against a
-/// real floor near it. Falls back to any downward hit when no candidate has
-/// full clearance.
+/// A character capsule created in the world only becomes visible to the
+/// physics queries after the next world step, so two players spawned in the
+/// same tick would both pass the capsule clearance check at the same spot.
+/// Every spawn records its validated centre here under its owner key and the
+/// next spawn rejects candidates closer than the capsule separation, until the
+/// owner is released (peer left / dropped) or renamed (session resume).
+#[derive(Clone, Debug, Default)]
+pub struct SpawnReserve {
+    slots: Vec<(u64, PVec3)>,
+}
+
+impl SpawnReserve {
+    /// Empty reservation table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of reserved slots.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// `true` when no slot is reserved.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Drops every reservation (full restore of a saved player set).
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    /// Reserves `center` for `owner` (replacing an earlier slot of the same owner).
+    pub fn reserve(&mut self, owner: u64, center: PVec3) {
+        self.release(owner);
+        self.slots.push((owner, center));
+    }
+
+    /// Releases the slot held by `owner`; returns whether one was held.
+    pub fn release(&mut self, owner: u64) -> bool {
+        let before = self.slots.len();
+        self.slots.retain(|(o, _)| *o != owner);
+        before != self.slots.len()
+    }
+
+    /// Moves the slot of `old` to `new` (reconnect keeps the same capsule).
+    pub fn rename(&mut self, old: u64, new: u64) -> bool {
+        if old == new {
+            return self.slots.iter().any(|(o, _)| *o == old);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|(o, _)| *o == old) else {
+            return false;
+        };
+        slot.0 = new;
+        true
+    }
+
+    /// Reserved centre of `owner`.
+    pub fn slot_of(&self, owner: u64) -> Option<PVec3> {
+        self.slots.iter().find(|(o, _)| *o == owner).map(|(_, c)| *c)
+    }
+
+    /// Whether `center` collides with a reserved slot: the vertical intervals
+    /// of the two capsules overlap (`|dy| < capsule height`) and the horizontal
+    /// centre distance is below the capsule diameter plus [`SPAWN_SLOT_MARGIN`].
+    pub fn conflicts(&self, center: PVec3, cfg: &PlayerConfig) -> bool {
+        let separation = 2.0 * cfg.capsule_radius + SPAWN_SLOT_MARGIN;
+        let height = 2.0 * cfg.capsule_center_offset();
+        self.slots.iter().any(|(_, c)| {
+            (c.y - center.y).abs() < height
+                && (c.x - center.x).powi(2) + (c.z - center.z).powi(2) < separation * separation
+        })
+    }
+}
+
+/// Full-volume capsule clearance of a pose (plan 55/C6): the upright capsule
+/// at `center` must not overlap any solid collider — world geometry, dynamic
+/// bodies and other characters' capsules, the same masks the
+/// `ControllerMode::Full` controller collides with (sensors are skipped). No
+/// character is excluded: at spawn the own capsule does not exist yet, so every
+/// character is an obstacle.
+pub fn spawn_capsule_clear(world: &RapierPhysicsWorld, center: PVec3, cfg: &PlayerConfig) -> bool {
+    world
+        .capsule_sweep(
+            center,
+            PVec3::ZERO,
+            cfg.capsule_half_height,
+            cfg.capsule_radius,
+            None,
+        )
+        .is_none()
+}
+
+/// Stable support of a pose: a walkable floor ([`SPAWN_WALKABLE_NORMAL_Y`])
+/// below the capsule within the spawn gap plus the controller ground-snap
+/// reach. Uses the world-only ray, so a neighbouring capsule never hides the
+/// floor.
+pub fn spawn_support_ok(world: &RapierPhysicsWorld, center: PVec3, cfg: &PlayerConfig) -> bool {
+    let reach = cfg.capsule_center_offset() + SPAWN_GAP + cfg.snap_to_ground;
+    let hit = world.cast_ray_world(center, PVec3::new(0.0, -1.0, 0.0), reach);
+    hit.hit && hit.normal.y >= SPAWN_WALKABLE_NORMAL_Y && hit.distance <= reach
+}
+
+/// Full validation of a spawn pose (plan 55/C6): capsule clearance plus stable
+/// support.
+pub fn spawn_pose_valid(world: &RapierPhysicsWorld, center: PVec3, cfg: &PlayerConfig) -> bool {
+    spawn_capsule_clear(world, center, cfg) && spawn_support_ok(world, center, cfg)
+}
+
+/// One pass of the spawn search over the radius layers: returns the best
+/// validated capsule centre of the pass. `best_any` collects the best raw
+/// walkable floor hit for the opt-in forced fallback; `rejected` counts the
+/// candidates the full-volume validation refused.
+fn spawn_search_pass(
+    world: &RapierPhysicsWorld,
+    focus: ViewFocus,
+    cfg: &PlayerConfig,
+    reserve: Option<&SpawnReserve>,
+    ring: usize,
+    best_any: &mut Option<(f32, PVec3)>,
+    rejected: &mut usize,
+) -> Option<(f32, PVec3)> {
+    let offset = cfg.capsule_center_offset();
+    let r = focus.radius.max(1.0);
+    let center = focus.center;
+    let max_down = r * 6.0 + 50.0;
+    let mut best: Option<(f32, PVec3)> = None;
+    for &rad in &SPAWN_LAYERS {
+        let steps = if rad == 0.0 { 1 } else { ring };
+        for s in 0..steps {
+            let ang = s as f32 * std::f32::consts::TAU / steps as f32;
+            let x = center.x + rad * ang.cos();
+            let z = center.z + rad * ang.sin();
+            for k in SPAWN_PROBE_HEIGHTS {
+                let origin = PVec3::new(x, center.y + r * k, z);
+                let hit = world.cast_ray(origin, PVec3::new(0.0, -1.0, 0.0), max_down);
+                if !hit.hit || hit.normal.y < SPAWN_WALKABLE_NORMAL_Y {
+                    continue;
+                }
+                let base = PVec3::new(hit.point.x, hit.point.y + offset + SPAWN_GAP, hit.point.z);
+                let dx = base.x - center.x;
+                let dz = base.z - center.z;
+                let dy = (hit.point.y - center.y).abs();
+                let score = (dx * dx + dz * dz).sqrt() + 2.0 * dy;
+                if best_any.map_or(true, |(b, _)| score < b) {
+                    *best_any = Some((score, base));
+                }
+                if best.is_some_and(|(b, _)| score >= b) {
+                    continue;
+                }
+                // Cheap prefilters stay: the head ray and the horizontal
+                // clearance probe reject obvious clutter before the shape query.
+                let head = world.cast_ray(
+                    PVec3::new(base.x, base.y + cfg.capsule_half_height, base.z),
+                    PVec3::new(0.0, 1.0, 0.0),
+                    cfg.capsule_radius + 0.15,
+                );
+                if head.hit || !spawn_clearance_ok(world, base, cfg) {
+                    *rejected += 1;
+                    continue;
+                }
+                // Final pose: full-volume validation. A capsule resting on a
+                // slope or a trimesh seam touches the surface under it, so a few
+                // lift steps (within the ground-snap reach) are tried first.
+                let mut placed = None;
+                for lift in 0..=SPAWN_LIFT_STEPS {
+                    let c = PVec3::new(base.x, base.y + lift as f32 * SPAWN_LIFT_STEP, base.z);
+                    if spawn_pose_valid(world, c, cfg)
+                        && reserve.map_or(true, |reserve| !reserve.conflicts(c, cfg))
+                    {
+                        placed = Some(c);
+                        break;
+                    }
+                }
+                match placed {
+                    Some(c) => best = Some((score, c)),
+                    None => *rejected += 1,
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Finds a validated spawn capsule centre near the level focus (plan 55/C6).
+///
+/// Downward floor probes on rings around the focus XZ ([`SPAWN_LAYERS`] radius
+/// layers, [`SPAWN_PROBE_HEIGHTS`] heights) pick walkable hits
+/// (`normal.y >= SPAWN_WALKABLE_NORMAL_Y`); the cheap head ray and the
+/// 8-direction clearance probe of [`spawn_clearance_ok`] prefilter them. The
+/// final pose must pass the full-volume validation [`spawn_pose_valid`]
+/// (capsule clearance against the same masks as the controller, stable
+/// support) and must not collide with a slot reserved in `reserve`. Candidates
+/// are scored by `horizontal distance + 2 * |height gap|` to the focus, so a
+/// deep pit straight below the focus loses against a real floor near it.
+///
+/// The search is deterministic and layered: a coarse pass (12 points per ring)
+/// over every radius layer, then a refinement pass (24 points per ring) when
+/// the coarse pass found nothing. When no validated slot exists in the layers
+/// the call fails with an explicit error; with [`SpawnOptions::allow_forced`]
+/// it returns the best raw floor hit marked `forced` instead (diagnostics only,
+/// never the default).
+pub fn find_spawn_pose(
+    world: &RapierPhysicsWorld,
+    focus: ViewFocus,
+    cfg: &PlayerConfig,
+    reserve: Option<&SpawnReserve>,
+    options: SpawnOptions,
+) -> Result<SpawnPose, String> {
+    let _z = gwe_profiler::zone!("player/spawn_search");
+    let mut best_any: Option<(f32, PVec3)> = None;
+    let mut rejected = 0usize;
+    let best = spawn_search_pass(
+        world,
+        focus,
+        cfg,
+        reserve,
+        SPAWN_RING_COARSE,
+        &mut best_any,
+        &mut rejected,
+    )
+    .or_else(|| {
+        spawn_search_pass(
+            world,
+            focus,
+            cfg,
+            reserve,
+            SPAWN_RING_FINE,
+            &mut best_any,
+            &mut rejected,
+        )
+    });
+    if let Some((_, center)) = best {
+        return Ok(SpawnPose {
+            center,
+            forced: false,
+        });
+    }
+    if options.allow_forced {
+        if let Some((_, center)) = best_any {
+            log::warn!(
+                "player spawn: no validated capsule near ({:.1}, {:.1}, {:.1}); forced spawn at ({:.1}, {:.1}, {:.1})",
+                focus.center.x,
+                focus.center.y,
+                focus.center.z,
+                center.x,
+                center.y,
+                center.z
+            );
+            return Ok(SpawnPose {
+                center,
+                forced: true,
+            });
+        }
+    }
+    let max_radius = SPAWN_LAYERS[SPAWN_LAYERS.len() - 1];
+    if best_any.is_none() && rejected == 0 {
+        Err(format!(
+            "no walkable floor found near ({:.1}, {:.1}, {:.1}) within {:.0} m",
+            focus.center.x, focus.center.y, focus.center.z, max_radius
+        ))
+    } else {
+        Err(format!(
+            "no free player capsule near ({:.1}, {:.1}, {:.1}): {} candidate(s) rejected by the capsule/support/reserve checks within {:.0} m ({} layers)",
+            focus.center.x,
+            focus.center.y,
+            focus.center.z,
+            rejected,
+            max_radius,
+            SPAWN_LAYERS.len()
+        ))
+    }
+}
+
+/// Finds a walkable spawn capsule centre near the level focus: the validated
+/// result of [`find_spawn_pose`] with no reservation and no forced fallback
+/// (`None` when no free capsule exists). Kept for existing callers.
 pub fn find_spawn_center(
     world: &RapierPhysicsWorld,
     focus: ViewFocus,
     cfg: &PlayerConfig,
 ) -> Option<PVec3> {
-    let offset = cfg.capsule_center_offset();
-    let r = focus.radius.max(1.0);
-    let center = focus.center;
-    let starts = [0.0f32, 0.25, 0.5, -0.25, 1.0];
-    let max_down = r * 6.0 + 50.0;
-    let radii = [0.0f32, 1.5, 3.0, 5.0, 8.0, 12.0, 16.0, 24.0];
-    let mut best_clear: Option<(f32, PVec3)> = None;
-    let mut best_any: Option<(f32, PVec3)> = None;
-    for &rad in &radii {
-        let steps = if rad == 0.0 { 1 } else { 12 };
-        for s in 0..steps {
-            let ang = s as f32 * std::f32::consts::TAU / steps as f32;
-            let x = center.x + rad * ang.cos();
-            let z = center.z + rad * ang.sin();
-            for k in starts {
-                let origin = PVec3::new(x, center.y + r * k, z);
-                let hit = world.cast_ray(origin, PVec3::new(0.0, -1.0, 0.0), max_down);
-                if !hit.hit || hit.normal.y < 0.75 {
-                    continue;
-                }
-                let c = PVec3::new(hit.point.x, hit.point.y + offset + 0.05, hit.point.z);
-                let dx = c.x - center.x;
-                let dz = c.z - center.z;
-                let dy = (hit.point.y - center.y).abs();
-                let score = (dx * dx + dz * dz).sqrt() + 2.0 * dy;
-                if best_any.map_or(true, |(b, _)| score < b) {
-                    best_any = Some((score, c));
-                }
-                // Head clearance: the capsule top plus a small margin must be free.
-                let head = world.cast_ray(
-                    PVec3::new(c.x, c.y + cfg.capsule_half_height, c.z),
-                    PVec3::new(0.0, 1.0, 0.0),
-                    cfg.capsule_radius + 0.15,
-                );
-                if head.hit {
-                    continue;
-                }
-                if !spawn_clearance_ok(world, c, cfg) {
-                    continue;
-                }
-                if best_clear.map_or(true, |(b, _)| score < b) {
-                    best_clear = Some((score, c));
-                }
-            }
-        }
-    }
-    best_clear.or(best_any).map(|(_, c)| c)
+    find_spawn_pose(world, focus, cfg, None, SpawnOptions::default())
+        .ok()
+        .map(|pose| pose.center)
 }
 
 /// Player character controller inside the physics world.
@@ -1455,6 +1729,57 @@ impl PlayerSystem {
         sys.foliage = foliage;
         sys.water = water;
         Ok(sys)
+    }
+
+    /// Like [`Self::new_shared`] but reserves the validated spawn slot in the
+    /// shared `reserve` under `owner` (plan 55/C6): two peers spawned in the
+    /// same tick get different slots, and the slot stays reserved until the
+    /// owner is released.
+    pub fn new_shared_reserved(
+        world: &mut RapierPhysicsWorld,
+        cfg: PlayerConfig,
+        focus: ViewFocus,
+        foliage: FoliageField,
+        water: WaterField,
+        reserve: &mut SpawnReserve,
+        owner: u64,
+    ) -> Result<Self, String> {
+        let (mut sys, _pose) = spawn_player_with(
+            world,
+            &cfg,
+            focus,
+            Some(reserve),
+            owner,
+            SpawnOptions::default(),
+        )?;
+        sys.foliage = foliage;
+        sys.water = water;
+        Ok(sys)
+    }
+
+    /// Creates the player at a known capsule centre (save / state restore,
+    /// plan 55/C6): the spawn search from the focus does not run, the pose is
+    /// kept exactly and only validated. `Err` reports a pose whose capsule
+    /// overlaps world geometry, a dynamic body or another character's capsule
+    /// at rest; support is not required (a restored state may be airborne).
+    pub fn new_shared_at(
+        world: &mut RapierPhysicsWorld,
+        cfg: PlayerConfig,
+        center: PVec3,
+        foliage: FoliageField,
+        water: WaterField,
+    ) -> Result<Self, String> {
+        let _z = gwe_profiler::zone!("player/spawn_at");
+        if !center.is_finite() {
+            return Err(format!("restore player: non-finite capsule centre {center:?}"));
+        }
+        if !spawn_capsule_clear(world, center, &cfg) {
+            return Err(format!(
+                "restore player: capsule at ({:.2}, {:.2}, {:.2}) overlaps world geometry or another character",
+                center.x, center.y, center.z
+            ));
+        }
+        create_player_system(world, &cfg, center, foliage, water)
     }
 
     /// Physics world the player steps against: the shared `--sim` world when
@@ -1781,14 +2106,54 @@ pub fn player_character_desc(cfg: &PlayerConfig, center: PVec3) -> CharacterCont
 /// Raycasts the floor near `focus`, creates the Rapier character controller
 /// (capsule, `ControllerMode::Full`, slope/step/snap from `cfg`) and returns
 /// the [`PlayerSystem`] bound to it.
+///
+/// Plan 55/C6: the spawn slot must pass the full-volume validation (capsule
+/// clearance and stable support, see [`find_spawn_pose`]); the legacy silent
+/// `best_any` fallback is gone, so a focus with no free capsule returns an
+/// explicit error.
 pub fn spawn_player(
     world: &mut RapierPhysicsWorld,
     cfg: &PlayerConfig,
     focus: ViewFocus,
 ) -> Result<PlayerSystem, String> {
+    spawn_player_with(world, cfg, focus, None, 0, SpawnOptions::default()).map(|(sys, _)| sys)
+}
+
+/// Like [`spawn_player`] with an optional shared slot reservation (`reserve`
+/// + `owner`) and the spawn options; returns the player and the spawn pose
+/// (`SpawnPose::forced` marks the opt-in diagnostic fallback).
+pub fn spawn_player_with(
+    world: &mut RapierPhysicsWorld,
+    cfg: &PlayerConfig,
+    focus: ViewFocus,
+    reserve: Option<&mut SpawnReserve>,
+    owner: u64,
+    options: SpawnOptions,
+) -> Result<(PlayerSystem, SpawnPose), String> {
     let _z = gwe_profiler::zone!("player/spawn");
-    let center = find_spawn_center(world, focus, cfg)
-        .ok_or_else(|| format!("no walkable floor found near ({:.1}, {:.1}, {:.1})", focus.center.x, focus.center.y, focus.center.z))?;
+    let pose = find_spawn_pose(world, focus, cfg, reserve.as_deref(), options)?;
+    let system = create_player_system(
+        world,
+        cfg,
+        pose.center,
+        FoliageField::empty(),
+        WaterField::default(),
+    )?;
+    if let Some(reserve) = reserve {
+        reserve.reserve(owner, pose.center);
+    }
+    Ok((system, pose))
+}
+
+/// Creates the Rapier character capsule and the bound [`PlayerSystem`] at a
+/// capsule centre (no spawn search, no validation).
+fn create_player_system(
+    world: &mut RapierPhysicsWorld,
+    cfg: &PlayerConfig,
+    center: PVec3,
+    foliage: FoliageField,
+    water: WaterField,
+) -> Result<PlayerSystem, String> {
     let mut desc = player_character_desc(cfg, center);
     // The player always falls with the X-Ray gravity (19.62 m/s^2): in the
     // shared `--sim` world the world gravity is 9.81 (NPC simulation), so scale
@@ -1806,8 +2171,8 @@ pub fn spawn_player(
         controller: PlayerController::new(feet, *cfg),
         character,
         own_world: None,
-        foliage: FoliageField::empty(),
-        water: WaterField::default(),
+        foliage,
+        water,
         clock: FixedClock::new(),
         alpha: 1.0,
         pending_jump: false,
@@ -4964,5 +5329,336 @@ jump_speed = 1\n";
             !late_fired,
             "a press after the post-edge grace must not fire (tick {late}, left at {left})"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan 55/C6: spawn candidate validation (full capsule, support, reserve)
+    // -----------------------------------------------------------------------
+
+    fn spawn_focus(center: Vec3, radius: f32) -> ViewFocus {
+        ViewFocus { center, radius }
+    }
+
+    /// Capsule centre resting [`SPAWN_GAP`] above a flat floor at `y`.
+    fn resting_center(cfg: &PlayerConfig, x: f32, y: f32, z: f32) -> PVec3 {
+        PVec3::new(x, y + cfg.capsule_center_offset() + SPAWN_GAP, z)
+    }
+
+    #[test]
+    fn spawn_rejects_low_overhang_the_capsule_does_not_fit_under() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Solid mass on the +X side whose underside is 1.2 m above the floor:
+        // the 1.8 m capsule placed at the focus overlaps it.
+        add_static_box(
+            &mut world,
+            Vec3::new(1.8, 25.6, 0.0),
+            Vec3::new(1.5, 24.4, 1.0),
+        );
+        let focus = spawn_focus(Vec3::new(0.0, 1.0, 0.0), 2.0);
+        let bogus = resting_center(&cfg, 0.0, 0.0, 0.0);
+        // The old cheap prefilters pass the pose: the head ray starts above the
+        // overhang and the horizontal probes only sample heights 0.4/0.95/1.5.
+        assert!(
+            spawn_clearance_ok(&world, bogus, &cfg),
+            "the 8-direction probe must still pass the low overhang"
+        );
+        assert!(!spawn_capsule_clear(&world, bogus, &cfg));
+        assert!(!spawn_pose_valid(&world, bogus, &cfg));
+
+        let pose = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect("a validated slot exists beside the overhang");
+        assert!(!pose.forced, "a validated slot exists, no forced fallback");
+        assert!(
+            spawn_pose_valid(&world, pose.center, &cfg),
+            "spawn pose fails the full validation: {:?}",
+            pose.center
+        );
+        let moved = ((pose.center.x - bogus.x).powi(2) + (pose.center.z - bogus.z).powi(2)).sqrt();
+        assert!(
+            moved > 0.5,
+            "spawn stayed at the invalid low-ceiling pose: {:?}",
+            pose.center
+        );
+        println!("low overhang: rejected {bogus:?} -> spawn {:?}", pose.center);
+    }
+
+    #[test]
+    fn spawn_rejects_thin_post_between_the_clearance_rays() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Thin post at 22.5 degrees, 0.38 m from the candidate: between the
+        // 8 probe ray directions (0, 45, ...) and inside the capsule radius.
+        let ang = 22.5f32.to_radians();
+        let (px, pz) = (0.38 * ang.cos(), 0.38 * ang.sin());
+        add_static_box(
+            &mut world,
+            Vec3::new(px, 1.0, pz),
+            Vec3::new(0.06, 1.0, 0.06),
+        );
+        let focus = spawn_focus(Vec3::new(0.0, 1.0, 0.0), 2.0);
+        let bogus = resting_center(&cfg, 0.0, 0.0, 0.0);
+        assert!(
+            spawn_clearance_ok(&world, bogus, &cfg),
+            "the 8-ray probe must miss a post between its directions"
+        );
+        assert!(!spawn_capsule_clear(&world, bogus, &cfg));
+        assert!(!spawn_pose_valid(&world, bogus, &cfg));
+
+        let pose = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect("a validated slot exists away from the post");
+        assert!(spawn_pose_valid(&world, pose.center, &cfg));
+        let d = ((pose.center.x - px).powi(2) + (pose.center.z - pz).powi(2)).sqrt();
+        assert!(
+            d > cfg.capsule_radius,
+            "spawn {d:.3} m from the post overlaps the capsule radius"
+        );
+        println!("thin post at ({px:.3}, {pz:.3}): rejected {bogus:?} -> spawn {:?}", pose.center);
+    }
+
+    #[test]
+    fn spawn_finds_the_near_wall_behind_the_outer_wall() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Two thin walls on the same +X line: the outer one (0.60 m) hides the
+        // near one (0.30 m, inside the capsule) from a clearance ray cast from
+        // outside towards the candidate centre.
+        add_static_box(
+            &mut world,
+            Vec3::new(0.30, 1.0, 0.0),
+            Vec3::new(0.02, 1.0, 3.0),
+        );
+        add_static_box(
+            &mut world,
+            Vec3::new(0.60, 1.0, 0.0),
+            Vec3::new(0.02, 1.0, 3.0),
+        );
+        let focus = spawn_focus(Vec3::new(0.0, 1.0, 0.0), 2.0);
+        let bogus = resting_center(&cfg, 0.0, 0.0, 0.0);
+        assert!(
+            spawn_clearance_ok(&world, bogus, &cfg),
+            "the outer wall must hide the near wall from the probe"
+        );
+        assert!(!spawn_capsule_clear(&world, bogus, &cfg));
+        assert!(!spawn_pose_valid(&world, bogus, &cfg));
+
+        let pose = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect("a validated slot exists on one side of the wall line");
+        assert!(spawn_pose_valid(&world, pose.center, &cfg));
+        assert!(
+            (pose.center.x - bogus.x).abs() > 0.5,
+            "spawn stayed inside the wall line: {:?}",
+            pose.center
+        );
+        println!("two walls: rejected {bogus:?} -> spawn {:?}", pose.center);
+    }
+
+    #[test]
+    fn spawn_narrow_door_is_a_valid_slot_and_the_wall_is_not() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Solid mass from 2.4 m up (blocks the wall top), dividing wall along
+        // x = 0 with a 0.9 m doorway (z in [-0.45, 0.45]).
+        add_static_box(
+            &mut world,
+            Vec3::new(0.0, 26.2, 0.0),
+            Vec3::new(4.0, 23.8, 4.0),
+        );
+        add_static_box(
+            &mut world,
+            Vec3::new(0.0, 1.2, 1.725),
+            Vec3::new(0.15, 1.2, 1.275),
+        );
+        add_static_box(
+            &mut world,
+            Vec3::new(0.0, 1.2, -1.725),
+            Vec3::new(0.15, 1.2, 1.275),
+        );
+        // Focus in the doorway: the 0.9 m opening fits the 0.7 m capsule.
+        let door = spawn_focus(Vec3::new(0.0, 1.0, 0.0), 1.0);
+        let pose = find_spawn_pose(&world, door, &cfg, None, SpawnOptions::default())
+            .expect("the doorway centre is a valid spawn slot");
+        assert!(spawn_pose_valid(&world, pose.center, &cfg));
+        assert!(
+            approx(pose.center.x, 0.0, 0.05) && approx(pose.center.z, 0.0, 0.05),
+            "spawn left the doorway: {:?}",
+            pose.center
+        );
+
+        // Focus inside the wall next to the doorway: the wall itself (and the
+        // solid above it) are not spawn slots, the search moves into a room.
+        let wall = spawn_focus(Vec3::new(0.0, 1.0, 1.2), 3.0);
+        let room = find_spawn_pose(&world, wall, &cfg, None, SpawnOptions::default())
+            .expect("a room slot exists beside the doorway");
+        assert!(spawn_pose_valid(&world, room.center, &cfg));
+        assert!(
+            room.center.x.abs() > 0.15 + cfg.capsule_radius - 0.05,
+            "spawn is inside the dividing wall: {:?}",
+            room.center
+        );
+        assert!(
+            room.center.y < 2.4,
+            "spawn is above the room ceiling: {:?}",
+            room.center
+        );
+        println!("narrow door: doorway {:?}, beside wall {:?}", pose.center, room.center);
+    }
+
+    #[test]
+    fn spawn_shortage_reports_an_explicit_failure_and_marks_a_forced_spawn() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        // Solid mass 1.2 m above the whole search area: the capsule never fits.
+        add_static_box(
+            &mut world,
+            Vec3::new(0.0, 25.6, 0.0),
+            Vec3::new(40.0, 24.4, 40.0),
+        );
+        let focus = spawn_focus(Vec3::new(0.0, 1.0, 0.0), 2.0);
+        let err = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect_err("no free capsule exists under the 1.2 m mass");
+        assert!(
+            err.contains("no free player capsule"),
+            "unexpected failure text: {err}"
+        );
+        assert!(find_spawn_center(&world, focus, &cfg).is_none());
+        assert!(spawn_player(&mut world, &cfg, focus).is_err());
+
+        // The forced fallback is opt-in only and carries the explicit marker.
+        let forced = find_spawn_pose(
+            &world,
+            focus,
+            &cfg,
+            None,
+            SpawnOptions {
+                allow_forced: true,
+            },
+        )
+        .expect("forced fallback returns the best raw floor hit");
+        assert!(forced.forced, "forced pose must be marked");
+        assert!(
+            !spawn_capsule_clear(&world, forced.center, &cfg),
+            "forced pose is expected to overlap: {:?}",
+            forced.center
+        );
+        println!("shortage: err = {err}; forced = {:?}", forced.center);
+    }
+
+    #[test]
+    fn spawn_reserve_gives_same_tick_players_different_slots_and_frees_on_leave() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        let focus = spawn_focus(Vec3::new(0.0, 0.5, 0.0), 4.0);
+        let mut reserve = SpawnReserve::new();
+        let (_a, pose_a) =
+            spawn_player_with(&mut world, &cfg, focus, Some(&mut reserve), 1, SpawnOptions::default())
+                .expect("first player spawn");
+        assert!(!pose_a.forced);
+        // The capsule of player 1 only enters the physics query index after the
+        // next world step, so without the reserve the second spawn takes the
+        // very same slot.
+        let unscoped = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect("unreserved search");
+        assert_eq!(
+            unscoped.center, pose_a.center,
+            "without a reserve two same-tick spawns overlap"
+        );
+        let (_b, pose_b) =
+            spawn_player_with(&mut world, &cfg, focus, Some(&mut reserve), 2, SpawnOptions::default())
+                .expect("second player spawn");
+        let sep = ((pose_b.center.x - pose_a.center.x).powi(2)
+            + (pose_b.center.z - pose_a.center.z).powi(2))
+        .sqrt();
+        assert!(
+            sep >= 2.0 * cfg.capsule_radius + SPAWN_SLOT_MARGIN - 1.0e-3,
+            "two same-tick players overlap: {sep:.3} m apart"
+        );
+        assert!(spawn_pose_valid(&world, pose_a.center, &cfg));
+        assert!(spawn_pose_valid(&world, pose_b.center, &cfg));
+        assert_eq!(reserve.len(), 2);
+        assert!(reserve.conflicts(pose_a.center, &cfg));
+
+        // Leave frees the slot: the next player takes player 1's exact slot.
+        assert!(reserve.release(1));
+        assert!(!reserve.conflicts(pose_a.center, &cfg));
+        let (_c, pose_c) =
+            spawn_player_with(&mut world, &cfg, focus, Some(&mut reserve), 3, SpawnOptions::default())
+                .expect("third player spawn after the leave");
+        assert_eq!(pose_c.center, pose_a.center, "freed slot is reused");
+        assert_eq!(reserve.len(), 2);
+        assert_eq!(reserve.slot_of(3), Some(pose_c.center));
+        assert!(reserve.rename(3, 7));
+        assert_eq!(reserve.slot_of(3), None);
+        assert_eq!(reserve.slot_of(7), Some(pose_c.center));
+        reserve.clear();
+        assert!(reserve.is_empty());
+        println!("reserve: a {:?}, b {:?}, reused {:?}", pose_a.center, pose_b.center, pose_c.center);
+    }
+
+    #[test]
+    fn restore_of_a_known_pose_skips_the_spawn_search_and_keeps_the_position() {
+        let cfg = PlayerConfig::default();
+        let mut world = test_world();
+        let focus = spawn_focus(Vec3::new(0.0, 0.5, 0.0), 4.0);
+        let searched = find_spawn_pose(&world, focus, &cfg, None, SpawnOptions::default())
+            .expect("focus spawn");
+        assert!(
+            approx(searched.center.x, 0.0, 1.0e-4) && approx(searched.center.z, 0.0, 1.0e-4),
+            "fresh spawn near the focus: {:?}",
+            searched.center
+        );
+
+        // A saved pose far from the focus is restored exactly: no search runs.
+        let saved_feet = Vec3::new(12.0, 0.05, -7.0);
+        let center = PVec3::new(
+            saved_feet.x,
+            saved_feet.y + cfg.capsule_center_offset(),
+            saved_feet.z,
+        );
+        let mut sys = PlayerSystem::new_shared_at(
+            &mut world,
+            cfg,
+            center,
+            FoliageField::empty(),
+            WaterField::default(),
+        )
+        .expect("a clear saved pose restores");
+        let feet = sys.controller.player.position;
+        assert!(
+            approx(feet.x, saved_feet.x, 1.0e-5)
+                && approx(feet.y, saved_feet.y, 1.0e-5)
+                && approx(feet.z, saved_feet.z, 1.0e-5),
+            "restored pose moved: {feet:?} vs {saved_feet:?}"
+        );
+        sys.restore_state(saved_feet, Vec3::ZERO, 0.0, true, 0.5, -0.1, Some(&mut world))
+            .unwrap();
+        let feet = sys.controller.player.position;
+        assert!(
+            approx(feet.x, saved_feet.x, 1.0e-5)
+                && approx(feet.y, saved_feet.y, 1.0e-5)
+                && approx(feet.z, saved_feet.z, 1.0e-5),
+            "re-restored pose moved: {feet:?} vs {saved_feet:?}"
+        );
+        assert!(approx(sys.controller.player.yaw, 0.5, 1.0e-6));
+
+        // A saved pose whose capsule overlaps a solid is reported, not moved.
+        add_static_box(
+            &mut world,
+            Vec3::new(30.0, 1.0, 30.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        let blocked = PVec3::new(30.0, 1.0, 30.0);
+        let err = match PlayerSystem::new_shared_at(
+            &mut world,
+            cfg,
+            blocked,
+            FoliageField::empty(),
+            WaterField::default(),
+        ) {
+            Ok(_) => panic!("overlapping saved pose must be reported"),
+            Err(err) => err,
+        };
+        assert!(err.contains("overlaps"), "unexpected error: {err}");
+        println!("restore: saved {saved_feet:?} kept exactly; overlapping pose -> {err}");
     }
 }
