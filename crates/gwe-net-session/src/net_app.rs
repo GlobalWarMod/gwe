@@ -1716,6 +1716,10 @@ impl NetSession {
                     }
                 }
                 // Not connected / before the first authoritative state: offline behaviour.
+                // Plan 66 I3: the display-only reconciliation offset only belongs to an
+                // active prediction; clear it on the offline / not-synced fallback so a
+                // reset predictor never leaves a stale camera offset behind.
+                player.set_view_offset(glam::Vec3::ZERO);
                 player.apply_frame(input, frame_dt, paused, shared)
             }
         }

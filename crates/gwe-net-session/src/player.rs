@@ -667,6 +667,23 @@ impl PlayerController {
         };
     }
 
+    /// Remaining post-edge jump grace / coyote time (seconds). Plan 66 I4: the
+    /// client prediction snapshots this timer into its command history so a
+    /// restore + replay reproduces a jump pressed right after leaving a support.
+    pub fn edge_grace(&self) -> f32 {
+        self.edge_grace
+    }
+
+    /// Restores the post-edge jump grace (seconds, sanitised like the jump
+    /// buffer) from a client prediction snapshot (plan 66 I4).
+    pub fn set_edge_grace(&mut self, seconds: f32) {
+        self.edge_grace = if seconds.is_finite() {
+            seconds.clamp(0.0, EDGE_GRACE_SECS)
+        } else {
+            0.0
+        };
+    }
+
     /// Advances the player by one fixed step: the stored horizontal velocity
     /// is accelerated toward the input (on the ground), kept with limited air
     /// control (in the air) or slowed by friction (no input on the ground),
@@ -1683,6 +1700,10 @@ pub struct PlayerSystem {
     /// Jump press latched across render frames that ran zero physics steps
     /// (high FPS): the edge is consumed by the first 60 Hz step that runs.
     pending_jump: bool,
+    /// Plan 66 I3: display-only reconciliation offset added to the rendered
+    /// eye position. The physical capsule always holds the reconciled pose;
+    /// the residual kept here only smooths the camera transition.
+    view_offset: Vec3,
 }
 
 impl PlayerSystem {
@@ -1987,11 +2008,89 @@ impl PlayerSystem {
         Ok(())
     }
 
+    /// Plan 66 I3: validated capsule translation for reconciliation: moves the
+    /// capsule by `delta` only when the swept capsule stays clear of world
+    /// geometry, dynamic bodies and other characters (the same clearance
+    /// query the step assist uses). Returns `Ok(false)` without moving when
+    /// the route is blocked (the caller falls back to restore + replay).
+    pub fn nudge_position_checked(
+        &mut self,
+        delta: Vec3,
+        shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<bool, String> {
+        if !delta.is_finite() {
+            return Ok(false);
+        }
+        if delta.length_squared() <= 1.0e-12 {
+            return Ok(true);
+        }
+        let offset = self.controller.cfg.capsule_center_offset();
+        let half_height = self.controller.cfg.capsule_half_height;
+        let radius = self.controller.cfg.capsule_radius;
+        let feet = self.controller.player.position + delta;
+        let center = Vec3::new(feet.x, feet.y + offset, feet.z);
+        let grounded = self.controller.player.grounded;
+        let world = match shared {
+            Some(world) => world,
+            None => self
+                .own_world
+                .as_mut()
+                .ok_or_else(|| "player has no physics world".to_string())?,
+        };
+        {
+            let from_center = self.controller.player.position
+                + Vec3::new(0.0, offset, 0.0);
+            let mut physics = RapierPlayerPhysics {
+                world: &mut *world,
+                character: self.character,
+            };
+            if !physics.capsule_clear(from_center, delta, half_height, radius) {
+                return Ok(false);
+            }
+        }
+        let vertical = world
+            .character_state(self.character)
+            .map(|state| state.vertical_velocity)
+            .unwrap_or(self.controller.player.velocity.y);
+        world
+            .set_character_state(
+                self.character,
+                &CharacterState {
+                    position: to_p(center),
+                    vertical_velocity: vertical,
+                    grounded,
+                },
+            )
+            .map_err(|e| format!("set_character_state: {e}"))?;
+        self.controller.player.position = feet;
+        self.controller.prev_position += delta;
+        Ok(true)
+    }
+
     /// Eye position of the render camera: the last two fixed physics positions
     /// interpolated with [`Self::alpha`], so the 60 Hz physics state renders
-    /// smoothly at any frame rate.
+    /// smoothly at any frame rate. Plan 66 I3: plus the display-only
+    /// reconciliation offset ([`Self::set_view_offset`]); the physics capsule
+    /// itself already holds the corrected pose.
     pub fn render_eye(&self) -> Vec3 {
-        self.controller.interpolated_eye(self.alpha())
+        self.controller.interpolated_eye(self.alpha()) + self.view_offset
+    }
+
+    /// Plan 66 I3: display-only reconciliation offset (m). The physical capsule
+    /// already holds the corrected pose; this residual only smooths the
+    /// rendered camera while it decays.
+    pub fn view_offset(&self) -> Vec3 {
+        self.view_offset
+    }
+
+    /// Sets the display-only reconciliation offset (sanitised finite; zero
+    /// when not finite). Never moves the physics capsule.
+    pub fn set_view_offset(&mut self, offset: Vec3) {
+        self.view_offset = if offset.is_finite() {
+            offset
+        } else {
+            Vec3::ZERO
+        };
     }
 
     /// One physics step of `dt` seconds (see [`PlayerController::apply`]).
@@ -2176,6 +2275,7 @@ fn create_player_system(
         clock: FixedClock::new(),
         alpha: 1.0,
         pending_jump: false,
+        view_offset: Vec3::ZERO,
     })
 }
 
@@ -4265,6 +4365,7 @@ jump_speed = 1\n";
                 clock: FixedClock::new(),
                 alpha: 1.0,
                 pending_jump: false,
+                view_offset: Vec3::ZERO,
             };
             sys.controller.player.yaw = yaw;
             for _ in 0..30 {
