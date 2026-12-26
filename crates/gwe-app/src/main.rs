@@ -3505,6 +3505,14 @@ struct PlayInput {
     captured: bool,
     /// Paused: capture released (Escape menu / focus loss) — no input or sim.
     paused: bool,
+    /// Quick save / load presses recorded since the last frame boundary, in
+    /// physical event order (plan 70 S4). Drained by [`PlayInput::quick_actions`].
+    quick_events: Vec<save_ui::QuickActionEvent>,
+    /// Next input event number of the quick press log.
+    quick_seq: u64,
+    /// World epoch of the quick actions: bumped after every successful load so
+    /// presses recorded before it are recognised as stale.
+    quick_epoch: u64,
 }
 
 impl PlayInput {
@@ -3513,12 +3521,16 @@ impl PlayInput {
             input: input_app::AppInput::from_shared(bindings),
             captured: false,
             paused: false,
+            quick_events: Vec::new(),
+            quick_seq: 0,
+            quick_epoch: 0,
         }
     }
 
     /// Drops all held actions and edge flags (focus loss / pause).
     fn clear(&mut self) {
         self.input.clear();
+        self.quick_events.clear();
     }
 
     /// Builds the frame input from the action state.
@@ -3531,14 +3543,57 @@ impl PlayInput {
         self.input.set_context(context);
     }
 
-    /// Feeds one platform input event into the action state.
+    /// Feeds one platform input event into the action state and records the
+    /// quick save / load presses in physical event order (plan 70 S4).
     fn feed(&mut self, event: &InputEvent) {
+        let save_before = self.input.held(ActionId::QuickSave);
+        let load_before = self.input.held(ActionId::QuickLoad);
         self.input.feed(event);
+        let save_after = self.input.held(ActionId::QuickSave);
+        let load_after = self.input.held(ActionId::QuickLoad);
+        // A new physical press is the `held` transition caused by this event:
+        // OS auto-repeat never re-inserts the key and a duplicate down while
+        // held changes nothing, so neither creates a quick action. Remapped
+        // keys use the same `ActionId` state.
+        if save_after && !save_before {
+            self.push_quick(save_ui::QuickAction::Save);
+        }
+        if load_after && !load_before {
+            self.push_quick(save_ui::QuickAction::Load);
+        }
     }
 
-    /// Clears the frame edge flags (`just_pressed` / `just_released`).
+    /// Records one quick press with its input event number and world epoch.
+    fn push_quick(&mut self, action: save_ui::QuickAction) {
+        if self.quick_events.len() >= save_ui::MAX_QUICK_ACTIONS_PER_FRAME {
+            // Bounded queue: drop the oldest pending press of this frame.
+            self.quick_events.remove(0);
+        }
+        let seq = self.quick_seq;
+        self.quick_seq += 1;
+        self.quick_events.push(save_ui::QuickActionEvent {
+            action,
+            seq,
+            epoch: self.quick_epoch,
+        });
+    }
+
+    /// World epoch of the quick actions (bumped after a successful load).
+    fn quick_epoch(&self) -> u64 {
+        self.quick_epoch
+    }
+
+    /// Publishes the world epoch after the frame's quick actions ran.
+    fn set_quick_epoch(&mut self, epoch: u64) {
+        self.quick_epoch = epoch;
+    }
+
+    /// Clears the frame edge flags (`just_pressed` / `just_released`); call
+    /// once per frame after the input was read. Pending quick presses that no
+    /// frame boundary consumed are dropped like the other frame edges.
     fn end_frame(&mut self) {
         self.input.end_frame();
+        self.quick_events.clear();
     }
 
     /// `true` when `action` was pressed this frame.
@@ -3562,33 +3617,31 @@ impl PlayInput {
     }
 }
 
-/// Quick save / load actions of the current frame (plan 67 Q4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Quick save / load actions of the current frame in physical event order
+/// (plans 67 Q4, 70 S4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct QuickFrameActions {
-    save: bool,
-    load: bool,
+    /// Presses recorded since the last boundary, ordered by input event
+    /// number (`seq`).
+    events: Vec<save_ui::QuickActionEvent>,
 }
 
 impl QuickFrameActions {
-    /// `true` when no quick save / load edge is pending this frame.
-    fn is_empty(self) -> bool {
-        !self.save && !self.load
+    /// `true` when no quick save / load press is pending this frame.
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 }
 
 impl PlayInput {
-    /// Quick save / load edges of this frame (plan 67 Q4): read once at the
-    /// frame boundary, before `end_frame` clears the edge flags. `ActionState`
-    /// keeps `just_pressed` set until `end_frame`, so checking it inside the
-    /// key event handler fired again for every later event of the same
-    /// physical press (F9 down + up, F9 + another key, OS auto-repeat): two
-    /// loads, the second acting as consent for the previous version. Reading
-    /// the edges once per frame means one action per press; remapped keys use
-    /// the same `ActionId` edges.
-    fn quick_actions(&self) -> QuickFrameActions {
+    /// Drains the quick save / load presses of this frame (plans 67 Q4, 70
+    /// S4). Reading at the frame boundary, before `end_frame` clears the edge
+    /// state, keeps one action per physical press (auto-repeat, key up and
+    /// unrelated keys of the same press never add one) and preserves the
+    /// physical order of F5 / F9 (F9 -> F5, F5 -> F9) instead of two flags.
+    fn quick_actions(&mut self) -> QuickFrameActions {
         QuickFrameActions {
-            save: self.just_pressed(ActionId::QuickSave),
-            load: self.just_pressed(ActionId::QuickLoad),
+            events: std::mem::take(&mut self.quick_events),
         }
     }
 }
@@ -5157,12 +5210,16 @@ fn run_windowed(
                         Context::Menu
                     };
                     st.input.set_context(action_context);
-                    // Quick save / load (44D; plan 67 Q4): read at the frame
-                    // boundary, once per frame. One physical F5 / F9 press yields
-                    // one action even when down + up, F9 + another key or an OS
-                    // auto-repeat arrive before the next frame (`just_pressed`
-                    // stays set until `end_frame` below). Remapped keys use the
-                    // same `ActionId` edges.
+                    // Quick save / load (44D; plans 67 Q4, 70 S4): read at the
+                    // frame boundary once per frame, in physical event order.
+                    // One physical F5 / F9 press yields one action (down + up,
+                    // F9 + another key and OS auto-repeat add nothing) and the
+                    // presses execute in their arrival order: F9 -> F5 first
+                    // loads and then saves, F5 -> F9 first saves and then
+                    // loads the revision that save queued. A save rejected
+                    // before the queue refuses the dependent load instead of
+                    // loading the previous slot file. Remapped keys use the
+                    // same `ActionId` state.
                     let quick = st.input.quick_actions();
                     if !quick.is_empty() {
                         let modal = st.ui_lua.as_ref().map_or(false, |ui| {
@@ -5177,15 +5234,21 @@ fn run_windowed(
                             st.console.visible(),
                             modal,
                         ) {
-                            if quick.save {
-                                let mut store = save_store_for_handler.borrow_mut();
-                                st.weather.sync_state(&cvars_for_handler);
-                                crate::save_ui::quick_save(st, &mut store, &cvars_for_handler);
+                            let mut store = save_store_for_handler.borrow_mut();
+                            let mut epoch = st.input.quick_epoch();
+                            {
+                                let mut host = crate::save_ui::WindowQuickHost {
+                                    st,
+                                    store: &mut store,
+                                    cvars: &cvars_for_handler,
+                                };
+                                let _stats = crate::save_ui::run_quick_actions(
+                                    &mut host,
+                                    &quick.events,
+                                    &mut epoch,
+                                );
                             }
-                            if quick.load {
-                                let mut store = save_store_for_handler.borrow_mut();
-                                crate::save_ui::quick_load(st, &mut store, &cvars_for_handler);
-                            }
+                            st.input.set_quick_epoch(epoch);
                         }
                     }
                     // Deliver a key captured by `gwe.input.capture_key` even if
@@ -6122,6 +6185,34 @@ fn run_windowed(
         return Err(e);
     }
     Ok(())
+}
+
+/// Exit code of the start-up `--exec` sequence when a mandatory command
+/// failed (plans 67 V4, 70 S3): the dependent exit `--save` is not performed.
+const EXEC_FAILED_EXIT_CODE: i32 = 2;
+
+/// Decision of the start-up `--exec` loop for one spec (plans 67 V4, 70 S3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExecStep {
+    /// Run the next `--exec` spec.
+    Next,
+    /// `quit` ran: stop the sequence, perform the exit `--save`, exit 0.
+    QuitSave,
+    /// A mandatory command failed: stop the sequence, skip the exit
+    /// `--save`, exit with [`EXEC_FAILED_EXIT_CODE`].
+    Failed(String),
+}
+
+/// Maps one [`console_host::run_exec`] result to the start-up sequence
+/// decision (plans 67 V4, 70 S3): an unreadable exec spec is a failed
+/// scenario too.
+fn exec_step(result: Result<console_host::ExecOutcome, String>) -> ExecStep {
+    match result {
+        Ok(console_host::ExecOutcome::Continue) => ExecStep::Next,
+        Ok(console_host::ExecOutcome::Quit) => ExecStep::QuitSave,
+        Ok(console_host::ExecOutcome::Failed(error)) => ExecStep::Failed(error),
+        Err(error) => ExecStep::Failed(error),
+    }
 }
 
 fn main() {
@@ -7128,6 +7219,7 @@ fn main() {
     // frame) and re-sync `cfg` so the effective cvar values reach the
     // renderer / game created by the run functions below.
     let mut exec_quit = false;
+    let mut exec_failure: Option<String> = None;
     if !cfg.exec.is_empty() {
         let mut camera_dummy = cfg.camera;
         for spec in &cfg.exec {
@@ -7147,19 +7239,34 @@ fn main() {
             };
             let line = format!("exec: {spec}");
             log::info!("{line}");
-            match console_host::run_exec(&mut console, &mut host, &cfg.root, spec) {
-                Ok(true) => {
+            match exec_step(console_host::run_exec(&mut console, &mut host, &cfg.root, spec)) {
+                ExecStep::Next => {}
+                ExecStep::QuitSave => {
                     exec_quit = true;
                     break;
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    println!("error: --exec: {e}");
-                    log::error!("--exec: {e}");
+                ExecStep::Failed(error) => {
+                    println!("error: --exec: {error}");
+                    log::error!("--exec: {error}");
+                    exec_failure = Some(error);
+                    break;
                 }
             }
         }
         cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
+    }
+    if let Some(failure) = exec_failure {
+        // Strict start-up scenario (plans 67 V4, 70 S3): a mandatory load
+        // failed, so the sequence stopped and the dependent exit `--save`
+        // (`save_mandatory_and_wait`) is never performed. Writes already
+        // accepted by earlier commands still finish.
+        let line = format!(
+            "--exec failed: the exit --save is not performed ({failure})"
+        );
+        println!("{line}");
+        log::error!("{line}");
+        let _ = save_store.flush_saves();
+        std::process::exit(EXEC_FAILED_EXIT_CODE);
     }
     let result = if exec_quit {
         if let Some(slot) = cfg.save.as_deref() {
@@ -9010,16 +9117,16 @@ mod tests {
         input
     }
 
-    /// One frame of the windowed loop for quick actions (plan 67 Q4): read
-    /// the edges once at the frame boundary, count the actions and clear the
-    /// edge flags like the redraw does with `end_frame`.
+    /// One frame of the windowed loop for quick actions (plans 67 Q4, 70
+    /// S4): drain the presses at the frame boundary, count them and clear
+    /// the edge state like the redraw does with `end_frame`.
     fn quick_frame(input: &mut PlayInput, saves: &mut usize, loads: &mut usize) {
         let quick = input.quick_actions();
-        if quick.save {
-            *saves += 1;
-        }
-        if quick.load {
-            *loads += 1;
+        for event in &quick.events {
+            match event.action {
+                save_ui::QuickAction::Save => *saves += 1,
+                save_ui::QuickAction::Load => *loads += 1,
+            }
         }
         input.end_frame();
     }
@@ -9125,5 +9232,293 @@ mod tests {
             !quick_actions_allowed(false, true, false, false, false),
             "a run without --play blocks quick actions"
         );
+    }
+
+    /// Fake quick-action host of the plan 70 S4 tests: `quick` slot holds the
+    /// last accepted save value, `live` is the current world value.
+    struct Plan70QuickHost {
+        live: u32,
+        slot: Option<u32>,
+        next_job: u64,
+        reject_next_save: Option<String>,
+        rejected: Vec<String>,
+        calls: Vec<String>,
+    }
+
+    impl Plan70QuickHost {
+        fn new(live: u32, slot: Option<u32>) -> Self {
+            Self {
+                live,
+                slot,
+                next_job: 0,
+                reject_next_save: None,
+                rejected: Vec::new(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl save_ui::QuickActionHost for Plan70QuickHost {
+        fn quick_save(&mut self) -> Result<u64, String> {
+            if let Some(error) = self.reject_next_save.take() {
+                self.calls.push("save:rejected".to_owned());
+                return Err(error);
+            }
+            self.slot = Some(self.live);
+            self.next_job += 1;
+            self.calls.push(format!("save:{}", self.live));
+            Ok(self.next_job)
+        }
+
+        fn quick_load(&mut self) -> Result<(), String> {
+            match self.slot {
+                Some(value) => {
+                    self.live = value;
+                    self.calls.push(format!("load:{value}"));
+                    Ok(())
+                }
+                None => {
+                    self.calls.push("load:missing".to_owned());
+                    Err("slot 'quick' does not exist".to_owned())
+                }
+            }
+        }
+
+        fn quick_load_refused(&mut self, save_error: &str) {
+            self.calls.push("load:refused".to_owned());
+            self.rejected.push(save_error.to_owned());
+        }
+    }
+
+    /// One frame boundary of the ordered quick actions (plan 70 S4): drain
+    /// the recorded presses, run them and clear the frame edges.
+    fn quick_frame_actions(
+        input: &mut PlayInput,
+        host: &mut Plan70QuickHost,
+        epoch: &mut u64,
+    ) -> save_ui::QuickActionStats {
+        let quick = input.quick_actions();
+        let stats = save_ui::run_quick_actions(host, &quick.events, epoch);
+        // The windowed frame publishes the epoch the sequence ended with.
+        input.set_quick_epoch(*epoch);
+        input.end_frame();
+        stats
+    }
+
+    #[test]
+    fn quick_load_then_save_in_one_frame_runs_load_first() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let mut host = Plan70QuickHost::new(20, Some(10));
+        let mut epoch = 0u64;
+        input.feed(&quick_key(Key::F9, true, false));
+        input.feed(&quick_key(Key::F5, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(
+            quick.events.iter().map(|e| e.action).collect::<Vec<_>>(),
+            vec![save_ui::QuickAction::Load, save_ui::QuickAction::Save],
+            "F9 -> F5 keeps the physical order"
+        );
+        let stats = save_ui::run_quick_actions(&mut host, &quick.events, &mut epoch);
+        assert_eq!(
+            host.calls,
+            vec!["load:10", "save:10"],
+            "F9 -> F5 loads first and then saves the restored world"
+        );
+        assert_eq!(stats.loads, 1);
+        assert_eq!(stats.accepted_saves, vec![1]);
+        assert_eq!(epoch, 1, "a successful load publishes a new world epoch");
+        assert_eq!(host.slot, Some(10));
+        input.end_frame();
+    }
+
+    #[test]
+    fn quick_save_then_load_in_one_frame_loads_the_new_revision() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let mut host = Plan70QuickHost::new(30, Some(10));
+        let mut epoch = 0u64;
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F9, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(
+            quick.events.iter().map(|e| e.action).collect::<Vec<_>>(),
+            vec![save_ui::QuickAction::Save, save_ui::QuickAction::Load],
+            "F5 -> F9 keeps the physical order"
+        );
+        let stats = save_ui::run_quick_actions(&mut host, &quick.events, &mut epoch);
+        assert_eq!(
+            host.calls,
+            vec!["save:30", "load:30"],
+            "F5 -> F9 saves first and then loads the revision it queued"
+        );
+        assert_eq!(host.slot, Some(30));
+        assert_eq!(host.live, 30);
+        assert_eq!(stats.accepted_saves, vec![1]);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(epoch, 1);
+        input.end_frame();
+    }
+
+    #[test]
+    fn quick_rejected_save_refuses_the_dependent_load() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let mut host = Plan70QuickHost::new(30, Some(10));
+        host.reject_next_save = Some("disk full".to_owned());
+        let mut epoch = 0u64;
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F9, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(host.calls, vec!["save:rejected", "load:refused"]);
+        assert_eq!(stats.rejected_saves, 1);
+        assert_eq!(stats.refused_loads, 1);
+        assert_eq!(stats.loads, 0);
+        assert_eq!(epoch, 0, "a refused load does not publish a new epoch");
+        assert_eq!(host.live, 30, "the old quick slot file was not loaded");
+        assert_eq!(host.slot, Some(10), "the old slot file is unchanged");
+        assert_eq!(host.rejected, vec!["disk full".to_owned()]);
+        // A repeated F9 in a later frame is a new explicit command: it loads.
+        input.feed(&quick_key(Key::F5, false, false));
+        input.feed(&quick_key(Key::F9, false, false));
+        input.end_frame();
+        input.feed(&quick_key(Key::F9, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(stats.refused_loads, 0);
+        assert_eq!(host.live, 10);
+    }
+
+    #[test]
+    fn quick_accepted_save_lifts_the_refusal_of_a_later_load_in_the_frame() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let mut host = Plan70QuickHost::new(30, Some(10));
+        host.reject_next_save = Some("disk full".to_owned());
+        let mut epoch = 0u64;
+        // F5 (rejected), release, F5 (accepted), F9: the load follows the
+        // accepted save, so it waits for that revision instead of being refused.
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F5, false, false));
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F9, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(
+            host.calls,
+            vec!["save:rejected", "save:30", "load:30"]
+        );
+        assert_eq!(stats.rejected_saves, 1);
+        assert_eq!(stats.refused_loads, 0);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(stats.accepted_saves, vec![1]);
+        assert_eq!(host.live, 30);
+        assert_eq!(epoch, 1);
+    }
+
+    #[test]
+    fn quick_autorepeat_and_duplicate_edges_add_no_action() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F5, true, true));
+        input.feed(&quick_key(Key::F5, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(
+            quick.events.len(),
+            1,
+            "one physical press, one action: {:?}",
+            quick.events
+        );
+        assert_eq!(quick.events[0].action, save_ui::QuickAction::Save);
+        let first_seq = quick.events[0].seq;
+        input.end_frame();
+        // Release, spurious auto-repeat without a held key, then a new press.
+        input.feed(&quick_key(Key::F5, false, false));
+        input.end_frame();
+        input.feed(&quick_key(Key::F5, true, true));
+        assert!(input.quick_actions().is_empty());
+        input.end_frame();
+        input.feed(&quick_key(Key::F5, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(quick.events.len(), 1);
+        assert_eq!(quick.events[0].action, save_ui::QuickAction::Save);
+        assert!(quick.events[0].seq > first_seq, "a new press gets a new event number");
+        input.end_frame();
+    }
+
+    #[test]
+    fn quick_stale_epoch_presses_are_dropped_and_new_epoch_presses_run() {
+        let mut host = Plan70QuickHost::new(7, Some(3));
+        // A press recorded in an older world epoch (before the current load).
+        let stale = [save_ui::QuickActionEvent {
+            action: save_ui::QuickAction::Save,
+            seq: 0,
+            epoch: 0,
+        }];
+        let mut epoch = 2u64;
+        let stats = save_ui::run_quick_actions(&mut host, &stale, &mut epoch);
+        assert_eq!(stats.stale, 1);
+        assert!(
+            host.calls.is_empty(),
+            "a stale press does not touch the world or the slot"
+        );
+        assert_eq!(epoch, 2);
+        // A press after the load is recorded in the new epoch and runs.
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        input.set_quick_epoch(2);
+        input.feed(&quick_key(Key::F9, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(quick.events[0].epoch, 2);
+        let stats = save_ui::run_quick_actions(&mut host, &quick.events, &mut epoch);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(host.live, 3);
+        assert_eq!(epoch, 3);
+        // The next press is stamped with the epoch the load published.
+        input.end_frame();
+        input.feed(&quick_key(Key::F9, false, false));
+        input.set_quick_epoch(epoch);
+        input.feed(&quick_key(Key::F5, true, false));
+        let quick = input.quick_actions();
+        assert_eq!(quick.events[0].epoch, 3);
+        let stats = save_ui::run_quick_actions(&mut host, &quick.events, &mut epoch);
+        assert_eq!(stats.accepted_saves, vec![1]);
+        assert_eq!(host.calls, vec!["load:3", "save:3"]);
+        assert_eq!(epoch, 3, "a save publishes no new epoch");
+    }
+
+    #[test]
+    fn quick_presses_in_later_frames_keep_their_order_with_simulation_steps() {
+        let mut input = quick_input(gwe_input::BindingMap::defaults());
+        let mut host = Plan70QuickHost::new(1, Some(0));
+        let mut epoch = 0u64;
+        // Frame 1: F5 captures the live value 1.
+        input.feed(&quick_key(Key::F5, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(stats.accepted_saves, vec![1]);
+        assert_eq!(host.calls, vec!["save:1"]);
+        // Five simulation steps (frame boundaries) pass with no new press:
+        // the release and the steps add no action.
+        input.feed(&quick_key(Key::F5, false, false));
+        for _ in 0..5 {
+            input.end_frame();
+        }
+        assert!(
+            input.quick_actions().is_empty(),
+            "no press across the simulation steps"
+        );
+        host.live = 99;
+        // The next frame: F9 loads the value saved in frame 1, not the live 99.
+        input.feed(&quick_key(Key::F9, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(host.live, 1);
+        assert_eq!(host.calls, vec!["save:1", "load:1"]);
+        // Zero simulation steps: F5 and F9 in the very next frame interval.
+        input.feed(&quick_key(Key::F9, false, false));
+        input.end_frame();
+        host.live = 42;
+        input.feed(&quick_key(Key::F5, true, false));
+        input.feed(&quick_key(Key::F9, true, false));
+        let stats = quick_frame_actions(&mut input, &mut host, &mut epoch);
+        assert_eq!(stats.accepted_saves, vec![2]);
+        assert_eq!(stats.loads, 1);
+        assert_eq!(host.live, 42);
+        assert_eq!(host.slot, Some(42));
+        assert_eq!(host.calls, vec!["save:1", "load:1", "save:42", "load:42"]);
     }
 }

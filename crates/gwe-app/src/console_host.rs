@@ -683,16 +683,114 @@ impl ConsoleHost for AppConsoleHost<'_> {
     }
 }
 
+/// Outcome of one start-up `--exec` spec under the strict rules of plans
+/// 67 V4 and 70 S3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecOutcome {
+    /// Every command succeeded and no `quit` ran: start-up continues.
+    Continue,
+    /// `quit` / `exit` ran and no mandatory command failed before it: the
+    /// process performs the optional exit `--save` and exits with code 0.
+    Quit,
+    /// A mandatory load failed: the sequence is stopped, the dependent exit
+    /// `--save` is skipped and the process exits with a non-zero code.
+    Failed(String),
+}
+
+/// Wraps the console host of the start-up `--exec` scenario (plans 67 V4, 70
+/// S3): it records the first failed mandatory `load` so the scenario stops
+/// there, and refuses a later `save <slot>` / `load <slot>` of the same line
+/// instead of acting on a world that was not restored. The interactive
+/// console never goes through this wrapper.
+struct StrictExecHost<'a, H: ConsoleHost + ?Sized> {
+    inner: &'a mut H,
+    failure: Option<String>,
+}
+
+impl<H: ConsoleHost + ?Sized> StrictExecHost<'_, H> {
+    /// Takes the recorded mandatory failure, if any.
+    fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+}
+
+/// `true` when the `load` result line reports failed Lua `on_load` hooks
+/// (`console_load` ends the line with `, N lua failure(s))`): such a load is
+/// not a usable restoration for the strict start-up scenario.
+fn load_reports_lua_failures(text: &str) -> bool {
+    text.rsplit_once(", ")
+        .and_then(|(_, tail)| tail.strip_suffix(" lua failure(s))"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_some_and(|count| count > 0)
+}
+
+impl<H: ConsoleHost + ?Sized> ConsoleHost for StrictExecHost<'_, H> {
+    fn lua(&mut self, code: &str) -> Result<String, String> {
+        self.inner.lua(code)
+    }
+
+    fn execute_external(&mut self, name: &str, args: &[String]) -> Option<Result<String, String>> {
+        if self.failure.is_some() && matches!(name, "save" | "load") {
+            return Some(Err(format!(
+                "exec stopped after a failed mandatory command: {}",
+                self.failure.as_deref().unwrap_or_default()
+            )));
+        }
+        let result = self.inner.execute_external(name, args);
+        if name == "load" {
+            match &result {
+                Some(Err(error)) => {
+                    if self.failure.is_none() {
+                        self.failure = Some(error.clone());
+                    }
+                }
+                Some(Ok(text)) if load_reports_lua_failures(text) => {
+                    if self.failure.is_none() {
+                        self.failure = Some(format!(
+                            "mandatory load reported failed Lua on_load hook(s): {text}"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn log(&mut self, line: &str, kind: ConsoleLineKind) {
+        self.inner.log(line, kind);
+    }
+
+    fn clipboard(&mut self) -> Option<String> {
+        self.inner.clipboard()
+    }
+
+    fn set_clipboard(&mut self, text: &str) {
+        self.inner.set_clipboard(text);
+    }
+}
+
 /// Runs one `--exec` value: an existing file path (`<root>/<spec>` or an
 /// absolute path) is read line by line, anything else is an inline command
-/// line (`cmd; cmd`). Returns `Err(message)` when a file cannot be read and
-/// `Ok(quit)` otherwise (`quit` = the line ran `quit` / `exit`).
+/// line (`cmd; cmd`).
+///
+/// Strict start-up rules (plans 67 V4, 70 S3): a mandatory `load <slot>` that
+/// fails (missing / rejected slot, incompatible profile, failed `on_load`
+/// hook) stops the sequence at once and returns [`ExecOutcome::Failed`] —
+/// later lines and later `save <slot>` / `load <slot>` commands of the same
+/// line never run. `ExecOutcome::Quit` is only returned when no mandatory
+/// command failed before the `quit`. `Err(message)` means the exec spec file
+/// could not be read.
 pub fn run_exec(
     console: &mut ConsoleApp,
-    host: &mut dyn ConsoleHost,
+    host: &mut (impl ConsoleHost + ?Sized),
     root: &str,
     spec: &str,
-) -> Result<bool, String> {
+) -> Result<ExecOutcome, String> {
+    let mut strict = StrictExecHost {
+        inner: host,
+        failure: None,
+    };
     let raw = std::path::Path::new(spec);
     let path = if raw.is_absolute() {
         raw.to_path_buf()
@@ -703,13 +801,25 @@ pub fn run_exec(
         let text = std::fs::read_to_string(&path)
             .map_err(|error| format!("exec {}: {error}", path.display()))?;
         for line in text.lines() {
-            if console.execute_line(line, host) {
-                return Ok(true);
+            let quit = console.execute_line(line, &mut strict);
+            if let Some(failure) = strict.take_failure() {
+                return Ok(ExecOutcome::Failed(failure));
+            }
+            if quit {
+                return Ok(ExecOutcome::Quit);
             }
         }
-        return Ok(false);
+        return Ok(ExecOutcome::Continue);
     }
-    Ok(console.execute_line(spec, host))
+    let quit = console.execute_line(spec, &mut strict);
+    if let Some(failure) = strict.take_failure() {
+        return Ok(ExecOutcome::Failed(failure));
+    }
+    Ok(if quit {
+        ExecOutcome::Quit
+    } else {
+        ExecOutcome::Continue
+    })
 }
 
 #[cfg(test)]
@@ -864,14 +974,14 @@ mod tests {
             registries: None,
         };
         // Inline: `cmd; cmd` with a quoted argument and `//` comment.
-        let quit = run_exec(
+        let outcome = run_exec(
             &mut console,
             &mut host,
             ".",
             "set r_exposure 1.5; set r_sky 0 // comment",
         )
         .expect("inline exec");
-        assert!(!quit);
+        assert_eq!(outcome, ExecOutcome::Continue);
         assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(1.5));
         assert_eq!(cvars_app::lock(&cvars).get_bool("r_sky"), Some(false));
         // File: lines executed in order until `quit`.
@@ -879,8 +989,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("cmds.cfg");
         std::fs::write(&file, "set r_exposure 2\necho hello world\nquit\nset r_sky 1\n").unwrap();
-        let quit = run_exec(&mut console, &mut host, ".", &file.to_string_lossy()).expect("file exec");
-        assert!(quit, "quit stops the file");
+        let outcome =
+            run_exec(&mut console, &mut host, ".", &file.to_string_lossy()).expect("file exec");
+        assert_eq!(outcome, ExecOutcome::Quit, "quit stops the file");
         assert_eq!(cvars_app::lock(&cvars).get_f32("r_exposure"), Some(2.0));
         assert_eq!(
             cvars_app::lock(&cvars).get_bool("r_sky"),
@@ -1175,5 +1286,298 @@ mod tests {
         let text = last(&console);
         assert!(text.contains("effective=high"), "{text}");
         assert!(!text.contains("failed") && !text.contains("preparing"), "{text}");
+    }
+
+    /// Minimal synthetic level root for the strict `--exec` tests (plan 70
+    /// S3: the level identity only hashes the four files).
+    fn plan70_level_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gwe-plan70-s3-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let level_dir = dir.join("gamedata").join("levels").join("testlevel");
+        std::fs::create_dir_all(&level_dir).unwrap();
+        let configs = dir.join("gamedata").join("configs");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::write(level_dir.join("level.geom"), b"geom-v1").unwrap();
+        std::fs::write(level_dir.join("level.cform"), b"cform-v1").unwrap();
+        std::fs::write(level_dir.join("level.ltx"), b"[level]\nname = testlevel\n").unwrap();
+        std::fs::write(configs.join("system.ltx"), b"[system]\n").unwrap();
+        dir
+    }
+
+    fn plan70_inputs(cvars: &gwe_core::SharedCVars) -> save_app::SaveInputs<'_> {
+        save_app::SaveInputs {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cvars,
+        }
+    }
+
+    fn plan70_set_weather(cvars: &gwe_core::SharedCVars, weather: &str, hour: &str) {
+        let mut reg = cvars_app::lock(cvars);
+        reg.set("r_weather", weather).unwrap();
+        reg.set("r_weather_hour", hour).unwrap();
+    }
+
+    fn plan70_weather(cvars: &gwe_core::SharedCVars) -> (String, i32) {
+        let reg = cvars_app::lock(cvars);
+        (
+            reg.get("r_weather").unwrap_or_default().to_owned(),
+            reg.get_i32("r_weather_hour").unwrap_or(-1),
+        )
+    }
+
+    /// Runs one strict `--exec` spec over the test store (no Lua VM).
+    fn plan70_exec(
+        root: &std::path::Path,
+        store: &mut save_app::SaveStore,
+        cvars: &gwe_core::SharedCVars,
+        console: &mut ConsoleApp,
+        spec: &str,
+    ) -> ExecOutcome {
+        let mut cam: Option<[f32; 5]> = None;
+        let mut host = AppConsoleHost {
+            lua: None,
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: Some(store),
+            registries: None,
+        };
+        run_exec(console, &mut host, &root.to_string_lossy(), spec).expect("exec spec")
+    }
+
+    #[test]
+    fn plan70_s3_strict_exec_success_loads_then_performs_the_exit_save() {
+        let root = plan70_level_root("success");
+        let cvars = cvars_app::new_registry();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        plan70_set_weather(&cvars, "weather_a", "3");
+        save_app::save_to_slot(&mut store, "safe", &plan70_inputs(&cvars)).expect("seed slot");
+        // The live world diverges from the saved slot.
+        plan70_set_weather(&cvars, "weather_live", "19");
+        let mut console = ConsoleApp::new(cvars.clone());
+        let outcome = plan70_exec(&root, &mut store, &cvars, &mut console, "load safe; quit");
+        assert_eq!(crate::exec_step(Ok(outcome)), crate::ExecStep::QuitSave);
+        assert_eq!(plan70_weather(&cvars), ("weather_a".to_owned(), 3));
+        // The exit `--save` of the quit path: the process exits with code 0
+        // and the slot file is complete when it returns.
+        save_app::save_mandatory_and_wait(&mut store, "after", &plan70_inputs(&cvars))
+            .expect("exit save after a successful load");
+        let after_path = store.slot_manager().path_for("after").expect("after path");
+        assert!(after_path.is_file(), "exit save wrote the slot file");
+        // The written file carries the restored world.
+        let fresh_cvars = cvars_app::new_registry();
+        plan70_set_weather(&fresh_cvars, "weather_live", "1");
+        let mut fresh_store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        let mut targets = save_app::LoadTargets {
+            sim: None,
+            player: None,
+            items: None,
+            ui_lua: None,
+            cull: None,
+            cvars: &fresh_cvars,
+        };
+        save_app::load_slot(&mut fresh_store, "after", &mut targets).expect("load after");
+        assert_eq!(plan70_weather(&fresh_cvars), ("weather_a".to_owned(), 3));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan70_s3_strict_exec_missing_load_stops_and_keeps_the_slot() {
+        let root = plan70_level_root("missing");
+        let cvars = cvars_app::new_registry();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        plan70_set_weather(&cvars, "weather_a", "6");
+        save_app::save_to_slot(&mut store, "safe", &plan70_inputs(&cvars)).expect("seed slot");
+        let before = store.slot_manager().load_bytes("safe").expect("slot bytes");
+        let mut console = ConsoleApp::new(cvars.clone());
+        // `quit` in the same line never turns the failed load into a success.
+        let outcome = plan70_exec(&root, &mut store, &cvars, &mut console, "load missing70; quit");
+        match crate::exec_step(Ok(outcome)) {
+            crate::ExecStep::Failed(error) => {
+                assert!(error.contains("does not exist"), "{error}")
+            }
+            other => panic!("expected a failed strict sequence, got {other:?}"),
+        }
+        assert_ne!(
+            crate::EXEC_FAILED_EXIT_CODE, 0,
+            "a failed mandatory load exits non-zero"
+        );
+        assert_eq!(
+            store.slot_manager().load_bytes("safe").expect("slot bytes"),
+            before,
+            "the previous slot file is unchanged (the exit save was skipped)"
+        );
+        // A dependent save in the same line is refused too.
+        let mut console = ConsoleApp::new(cvars.clone());
+        let outcome = plan70_exec(
+            &root,
+            &mut store,
+            &cvars,
+            &mut console,
+            "load missing70; save other; quit",
+        );
+        assert!(matches!(outcome, ExecOutcome::Failed(_)));
+        assert!(
+            !store.slot_manager().exists("other").unwrap(),
+            "the dependent save after a failed load must not run"
+        );
+        assert_eq!(
+            store.slot_manager().load_bytes("safe").expect("slot bytes"),
+            before
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan70_s3_strict_exec_profile_mismatch_keeps_the_slot() {
+        let root = plan70_level_root("profile");
+        let cvars = cvars_app::new_registry();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        plan70_set_weather(&cvars, "weather_a", "4");
+        save_app::save_to_slot(&mut store, "safe", &plan70_inputs(&cvars)).expect("seed slot");
+        let before = store.slot_manager().load_bytes("safe").expect("slot bytes");
+        // Change a hashed level file: the level profile fingerprint changes.
+        std::fs::write(
+            root.join("gamedata/levels/testlevel/level.geom"),
+            b"geom-v2-changed",
+        )
+        .unwrap();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        let mut console = ConsoleApp::new(cvars.clone());
+        let outcome = plan70_exec(&root, &mut store, &cvars, &mut console, "load safe; quit");
+        match crate::exec_step(Ok(outcome)) {
+            crate::ExecStep::Failed(error) => {
+                assert!(error.contains("fingerprint mismatch"), "{error}")
+            }
+            other => panic!("expected a profile mismatch failure, got {other:?}"),
+        }
+        assert_eq!(
+            store.slot_manager().load_bytes("safe").expect("slot bytes"),
+            before,
+            "the slot file of the rejected profile is unchanged"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan70_s3_strict_exec_lua_on_load_hook_failure_stops_the_sequence() {
+        let root = plan70_level_root("hook");
+        let cvars = cvars_app::new_registry();
+        let inventory = gwe_lua_api::SharedInventory::empty();
+        let actor = gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+        let mut ui = crate::ui_lua_app::LuaUiApp::load_overlay_only(
+            &root.to_string_lossy(),
+            "rus",
+            gwe_lua_api::SharedInput::default_map(),
+            gwe_lua_api::SharedItems::empty(),
+            inventory,
+            actor,
+            cvars.clone(),
+        )
+        .expect("overlay Lua pass on the synthetic root");
+        ui.eval_lua_output(
+            r#"
+gwe.save.on_save(function(w) w:u32(7) end)
+gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
+"#,
+        )
+        .expect("register save hooks");
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        save_app::save_to_slot(
+            &mut store,
+            "hookslot",
+            &save_app::SaveInputs {
+                sim: None,
+                player: None,
+                items: None,
+                ui_lua: Some(&ui),
+                cvars: &cvars,
+            },
+        )
+        .expect("seed slot with Lua hook data");
+        let before = store
+            .slot_manager()
+            .load_bytes("hookslot")
+            .expect("slot bytes");
+        let mut console = ConsoleApp::new(cvars.clone());
+        let mut cam: Option<[f32; 5]> = None;
+        let mut host = AppConsoleHost {
+            lua: Some(&mut ui),
+            camera: &mut cam,
+            cvars: cvars.clone(),
+            stats: stats_app::shared_summary(),
+            echo: false,
+            net: None,
+            sim: None,
+            player: None,
+            items: None,
+            cull: None,
+            save_store: Some(&mut store),
+            registries: None,
+        };
+        let outcome = run_exec(
+            &mut console,
+            &mut host,
+            &root.to_string_lossy(),
+            "load hookslot; quit",
+        )
+        .expect("exec spec");
+        match crate::exec_step(Ok(outcome)) {
+            crate::ExecStep::Failed(error) => {
+                assert!(error.contains("on_load"), "{error}");
+                assert!(error.contains("1 lua failure(s)"), "{error}");
+            }
+            other => panic!("expected a hook failure, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .slot_manager()
+                .load_bytes("hookslot")
+                .expect("slot bytes"),
+            before,
+            "the failed hook load wrote nothing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan70_s3_strict_exec_new_command_loads_after_a_previous_failure() {
+        let root = plan70_level_root("recover");
+        let cvars = cvars_app::new_registry();
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        plan70_set_weather(&cvars, "weather_a", "8");
+        save_app::save_to_slot(&mut store, "safe", &plan70_inputs(&cvars)).expect("seed slot");
+        // First command: the failed load stops the sequence, no exit save.
+        let mut console = ConsoleApp::new(cvars.clone());
+        let first = plan70_exec(&root, &mut store, &cvars, &mut console, "load missing70; quit");
+        assert!(matches!(first, ExecOutcome::Failed(_)));
+        assert!(!store.slot_manager().exists("after").unwrap());
+        // A new command (new console and store) loads the same slot and its
+        // exit save writes the restored world.
+        plan70_set_weather(&cvars, "weather_live", "23");
+        let mut store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        let mut console = ConsoleApp::new(cvars.clone());
+        let second = plan70_exec(&root, &mut store, &cvars, &mut console, "load safe; quit");
+        assert_eq!(crate::exec_step(Ok(second)), crate::ExecStep::QuitSave);
+        assert_eq!(plan70_weather(&cvars), ("weather_a".to_owned(), 8));
+        save_app::save_mandatory_and_wait(&mut store, "after", &plan70_inputs(&cvars))
+            .expect("exit save of the new command");
+        assert!(store.slot_manager().path_for("after").unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

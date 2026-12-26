@@ -115,8 +115,147 @@ fn set_menu_status(st: &mut WindowedState, status: String) {
     }
 }
 
+/// Maximum number of quick save / load presses kept for one frame (plan 70
+/// S4): the queue is bounded so a frame cannot grow it without limit.
+pub(crate) const MAX_QUICK_ACTIONS_PER_FRAME: usize = 8;
+
+/// One quick save (F5) / quick load (F9) press (plan 70 S4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickAction {
+    Save,
+    Load,
+}
+
+/// A quick press recorded by the input state with its input event number and
+/// world epoch (plans 67 Q4, 70 S4). The number orders the presses inside one
+/// frame; the epoch identifies presses recorded before a completed load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuickActionEvent {
+    pub(crate) action: QuickAction,
+    pub(crate) seq: u64,
+    pub(crate) epoch: u64,
+}
+
+/// Host operations of the frame-boundary quick actions (plan 70 S4):
+/// implemented by the windowed state (`WindowQuickHost`) and by test hosts.
+pub(crate) trait QuickActionHost {
+    /// F5 quick save: returns the accepted write job id (the revision queued
+    /// in the store's ordered writer) or the refusal raised BEFORE the save
+    /// entered the queue.
+    fn quick_save(&mut self) -> Result<u64, String>;
+    /// F9 quick load: `Ok(())` when the world was restored.
+    fn quick_load(&mut self) -> Result<(), String>;
+    /// A dependent load was refused because the save before it failed before
+    /// acceptance: the previous slot file is not loaded.
+    fn quick_load_refused(&mut self, save_error: &str);
+}
+
+/// Result of one frame's ordered quick actions (plan 70 S4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuickActionStats {
+    /// Accepted save job ids in execution order.
+    pub(crate) accepted_saves: Vec<u64>,
+    /// Saves rejected before the queue.
+    pub(crate) rejected_saves: usize,
+    /// Loads that restored the world.
+    pub(crate) loads: usize,
+    /// Loads refused because the save before them was rejected.
+    pub(crate) refused_loads: usize,
+    /// Presses dropped because they belonged to a previous world epoch.
+    pub(crate) stale: usize,
+}
+
+/// Executes the presses of one frame in physical event order and returns the
+/// outcome (plan 70 S4).
+///
+/// * Presses are ordered by input event number (`seq`), so F9 -> F5 first
+///   loads the slot and then saves the restored world, while F5 -> F9 first
+///   queues the save and then loads the revision it produced.
+/// * A save rejected before the queue clears nothing: the dependent load that
+///   follows it in the same frame is refused (`quick_load_refused`) instead of
+///   silently reading the previous slot file. An accepted save lifts the
+///   refusal for a later load in the same frame (the load waits for that
+///   accepted revision through the store journal).
+/// * A successful load publishes a new world epoch (`*epoch += 1`); presses
+///   recorded before the epoch of this batch are stale and dropped, while the
+///   presses that follow the load in the same ordered batch act on the
+///   restored world.
+pub(crate) fn run_quick_actions<H: QuickActionHost>(
+    host: &mut H,
+    events: &[QuickActionEvent],
+    epoch: &mut u64,
+) -> QuickActionStats {
+    let mut stats = QuickActionStats::default();
+    let mut ordered: Vec<QuickActionEvent> = events.to_vec();
+    ordered.sort_by_key(|event| event.seq);
+    let batch_epoch = *epoch;
+    let mut rejected_save: Option<String> = None;
+    for event in ordered {
+        if event.epoch < batch_epoch {
+            // Recorded in a previous world epoch: the world it was pressed
+            // in is already gone.
+            stats.stale += 1;
+            continue;
+        }
+        match event.action {
+            QuickAction::Save => match host.quick_save() {
+                Ok(job) => {
+                    stats.accepted_saves.push(job);
+                    rejected_save = None;
+                }
+                Err(error) => {
+                    stats.rejected_saves += 1;
+                    rejected_save = Some(error);
+                }
+            },
+            QuickAction::Load => {
+                if let Some(error) = rejected_save.take() {
+                    host.quick_load_refused(&error);
+                    stats.refused_loads += 1;
+                } else if host.quick_load().is_ok() {
+                    stats.loads += 1;
+                    *epoch += 1;
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Quick action host over the live windowed state (plan 70 S4).
+pub(crate) struct WindowQuickHost<'a, 'b> {
+    pub(crate) st: &'a mut WindowedState,
+    pub(crate) store: &'b mut SaveStore,
+    pub(crate) cvars: &'b SharedCVars,
+}
+
+impl QuickActionHost for WindowQuickHost<'_, '_> {
+    fn quick_save(&mut self) -> Result<u64, String> {
+        // Explicit save origin (plan 68 D1): the state of the completed tick
+        // goes into the cvars before the capture.
+        self.st.weather.sync_state(self.cvars);
+        quick_save(self.st, self.store, self.cvars)
+    }
+
+    fn quick_load(&mut self) -> Result<(), String> {
+        quick_load(self.st, self.store, self.cvars).map(|_| ())
+    }
+
+    fn quick_load_refused(&mut self, save_error: &str) {
+        let line = format!(
+            "quick load (F9): refused - the quick save (F5) before it was rejected before acceptance and the slot was not loaded: {save_error}"
+        );
+        println!("{line}");
+        log::warn!("{line}");
+        set_menu_status(
+            self.st,
+            format!("Load failed: quick save was rejected ({save_error})"),
+        );
+    }
+}
+
 /// Starts a mandatory (never coalesced) background save of `slot` and returns
-/// the status line for the save menu / console.
+/// the accepted job, or the refusal raised before the queue.
 ///
 /// The frame only captures and encodes the state; the disk write happens on
 /// the IO thread and its result is reported by [`poll_save_events`] on a later
@@ -128,7 +267,7 @@ fn submit_mandatory_save(
     cvars: &SharedCVars,
     slot: &str,
     origin: &str,
-) -> String {
+) -> Result<save_app::SaveJob, String> {
     let inputs = save_inputs(st, cvars);
     match save_app::submit_save(store, slot, &inputs, SaveKind::Mandatory) {
         Ok(job) => {
@@ -144,13 +283,13 @@ fn submit_mandatory_save(
             );
             println!("{line}");
             log::info!("{line}");
-            format!("Saving slot '{}'...", job.slot)
+            Ok(job)
         }
         Err(e) => {
             let line = format!("{origin}: slot '{slot}' failed: {e}");
             log::warn!("{line}");
             eprintln!("{line}");
-            format!("Save failed: {e}")
+            Err(e.to_string())
         }
     }
 }
@@ -194,7 +333,10 @@ pub(crate) fn apply_menu_action(
 ) {
     let status = match action {
         SaveMenuAction::Save(slot) => {
-            submit_mandatory_save(st, store, cvars, &slot, "save-menu")
+            match submit_mandatory_save(st, store, cvars, &slot, "save-menu") {
+                Ok(job) => format!("Saving slot '{}'...", job.slot),
+                Err(error) => format!("Save failed: {error}"),
+            }
         }
         SaveMenuAction::Load(slot) => {
             let result = {
@@ -300,14 +442,34 @@ pub(crate) fn handle_menu_event(
 /// write to the background IO worker (mandatory job: never coalesced, bounded
 /// queue wait). The frame does not wait for the disk; the result is printed /
 /// logged and shown in the save menu when [`poll_save_events`] drains it.
-pub(crate) fn quick_save(st: &mut WindowedState, store: &mut SaveStore, cvars: &SharedCVars) {
-    let status = submit_mandatory_save(st, store, cvars, QUICK_SLOT, "quick save (F5)");
-    if menu_is_open(st) {
-        refresh_menu(st, store, Some(status));
-    } else if !status.starts_with("Saving") {
-        // The error line was already printed by `submit_mandatory_save`; keep
-        // the console status visible even without the save menu.
-        set_menu_status(st, status);
+///
+/// Returns the accepted write job id (the revision this save queued), or the
+/// refusal raised before the save entered the queue (plan 70 S4): a dependent
+/// F9 in the same frame must not silently load the previous slot file.
+pub(crate) fn quick_save(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+) -> Result<u64, String> {
+    match submit_mandatory_save(st, store, cvars, QUICK_SLOT, "quick save (F5)") {
+        Ok(job) => {
+            let status = format!("Saving slot '{}'...", job.slot);
+            if menu_is_open(st) {
+                refresh_menu(st, store, Some(status));
+            }
+            Ok(job.id)
+        }
+        Err(error) => {
+            let status = format!("Save failed: {error}");
+            if menu_is_open(st) {
+                refresh_menu(st, store, Some(status));
+            } else {
+                // The error line was already printed by `submit_mandatory_save`;
+                // keep the console status visible even without the save menu.
+                set_menu_status(st, status);
+            }
+            Err(error)
+        }
     }
 }
 
@@ -317,7 +479,13 @@ pub(crate) fn quick_save(st: &mut WindowedState, store: &mut SaveStore, cvars: &
 /// waited for by `load_slot` (bounded by `LOAD_WAIT_PENDING_MS`, 5 s): the
 /// load reads the new file, or fails with a clear "pending write ... did not
 /// finish" error instead of reading the previous one.
-pub(crate) fn quick_load(st: &mut WindowedState, store: &mut SaveStore, cvars: &SharedCVars) {
+///
+/// Returns the completed load summary or the refusal message (plan 70 S4).
+pub(crate) fn quick_load(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+) -> Result<save_app::LoadSummary, String> {
     let result = {
         let mut targets = save_app::LoadTargets {
             sim: st.sim.as_mut(),
@@ -345,11 +513,13 @@ pub(crate) fn quick_load(st: &mut WindowedState, store: &mut SaveStore, cvars: &
             println!("{line}");
             log::info!("{line}");
             refresh_menu(st, store, Some(format!("Quick load: slot '{QUICK_SLOT}'")));
+            Ok(summary)
         }
         Err(e) => {
             log::warn!("quick load (F9): slot '{QUICK_SLOT}' failed: {e}");
             eprintln!("quick load (F9): slot '{QUICK_SLOT}' failed: {e}");
             set_menu_status(st, format!("Load failed: {e}"));
+            Err(e)
         }
     }
 }
