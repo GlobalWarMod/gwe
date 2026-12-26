@@ -428,7 +428,129 @@ impl SaveStore {
 
 // ---- Weather/Time payload -------------------------------------------------
 
-pub(super) fn encode_weather(cvars: &SharedCVars) -> Vec<u8> {
+/// Maximum UTF-8 byte length of one `Weather/Time` value string (plan 68 D2):
+/// the same limit the cvar registry enforces on
+/// `r_weather_dynamic_state` (`cvars_app::WEATHER_VALUE_MAX_BYTES`), applied
+/// identically on write and on read so a saved slot always decodes back.
+const MAX_WEATHER_VALUE_BYTES: usize = cvars_app::WEATHER_VALUE_MAX_BYTES;
+
+/// Dynamic-weather machine state cvar name (`v1;cur=...;...` format).
+const DYNAMIC_STATE_CVAR: &str = crate::weather_app::DYNAMIC_STATE_CVAR;
+
+/// Fields every `v1` dynamic weather state string must carry (the `slot`
+/// field is optional: the tolerant parser defaults it to `0`).
+const DYNAMIC_STATE_REQUIRED: [&str; 9] =
+    ["cur", "tgt", "tr", "be", "he", "t", "trs", "rng", "seed"];
+
+/// Longest accepted weather class name in a dynamic state (the shipped names
+/// are `clear`, `pasmurno`, `rain`, `groza`; custom graphs may add their own).
+const MAX_WEATHER_CLASS_BYTES: usize = 32;
+
+/// Validates one `Weather/Time` value before it is written to a slot: the
+/// byte limit is checked for every value; a non-empty
+/// `r_weather_dynamic_state` must be a well-formed `v1` machine state (the
+/// state is never truncated — an invalid value is refused before the slot is
+/// replaced). Empty values (e.g. the state before dynamic weather started)
+/// are always accepted.
+fn validate_weather_value(name: &str, value: &str) -> Result<(), String> {
+    if value.len() > MAX_WEATHER_VALUE_BYTES {
+        return Err(format!(
+            "Weather/Time '{name}': value is {} bytes (limit {MAX_WEATHER_VALUE_BYTES})",
+            value.len()
+        ));
+    }
+    if name == DYNAMIC_STATE_CVAR && !value.is_empty() {
+        validate_dynamic_state(value)
+            .map_err(|e| format!("Weather/Time '{name}': {e}"))?;
+    }
+    Ok(())
+}
+
+/// Checks the `v1;key=value;...` dynamic weather state produced by
+/// `weather_app_math::encode_dynamic_state`: `v1` version tag, known keys
+/// without duplicates, required keys present, identifier-shaped class names
+/// (`cur`/`tgt`, 1..=32 ASCII letters/digits/`_`/`-`), `tr` in `0|1`,
+/// non-negative finite timers/time, `u64` `trs`/`rng`/`seed` and `slot` in
+/// `0..=23` when present.
+fn validate_dynamic_state(text: &str) -> Result<(), String> {
+    const KEYS: [&str; 10] = [
+        "cur", "tgt", "tr", "be", "he", "t", "trs", "rng", "slot", "seed",
+    ];
+    let mut parts = text.split(';');
+    if parts.next() != Some("v1") {
+        return Err("dynamic state: expected the `v1;...` format".to_owned());
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(KEYS.len());
+    for part in parts {
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!(
+                "dynamic state: malformed field '{part}' (expected key=value)"
+            ));
+        };
+        if !KEYS.contains(&key) {
+            return Err(format!("dynamic state: unknown field '{key}'"));
+        }
+        if seen.contains(&key) {
+            return Err(format!("dynamic state: duplicate field '{key}'"));
+        }
+        seen.push(key);
+        match key {
+            "cur" | "tgt" => {
+                if value.is_empty()
+                    || value.len() > MAX_WEATHER_CLASS_BYTES
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(format!("dynamic state: invalid weather class '{value}'"));
+                }
+            }
+            "tr" => {
+                if value != "0" && value != "1" {
+                    return Err(format!("dynamic state: 'tr' must be 0 or 1, got '{value}'"));
+                }
+            }
+            "be" | "he" => {
+                let v: f32 = value
+                    .parse()
+                    .map_err(|_| format!("dynamic state: '{key}' is not a number: '{value}'"))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("dynamic state: '{key}' must be finite and >= 0, got '{value}'"));
+                }
+            }
+            "t" => {
+                let v: f64 = value
+                    .parse()
+                    .map_err(|_| format!("dynamic state: 't' is not a number: '{value}'"))?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err(format!("dynamic state: 't' must be finite and >= 0, got '{value}'"));
+                }
+            }
+            "trs" | "rng" | "seed" => {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| format!("dynamic state: '{key}' is not a u64: '{value}'"))?;
+            }
+            "slot" => {
+                let v: u8 = value
+                    .parse()
+                    .map_err(|_| format!("dynamic state: 'slot' is not 0..=23: '{value}'"))?;
+                if v > 23 {
+                    return Err(format!("dynamic state: 'slot' is out of 0..=23: '{value}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+    for required in DYNAMIC_STATE_REQUIRED {
+        if !seen.contains(&required) {
+            return Err(format!("dynamic state: missing field '{required}'"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode_weather(cvars: &SharedCVars) -> Result<Vec<u8>, String> {
     let reg = cvars_app::lock(cvars);
     let mut w = Writer::new();
     let mut count = 0u32;
@@ -437,13 +559,14 @@ pub(super) fn encode_weather(cvars: &SharedCVars) -> Vec<u8> {
         let Some(value) = reg.get(name) else {
             continue;
         };
+        validate_weather_value(name, value)?;
         w2.str(name);
         w2.str(value);
         count += 1;
     }
     w.u32(count);
     w.raw(w2.as_slice());
-    w.into_vec()
+    Ok(w.into_vec())
 }
 
 pub(super) fn decode_weather(payload: &[u8]) -> Result<Vec<(String, String)>, String> {
@@ -463,7 +586,12 @@ pub(super) fn decode_weather(payload: &[u8]) -> Result<Vec<(String, String)>, St
         if pairs.iter().any(|(existing, _)| *existing == name) {
             return Err(format!("Weather/Time: duplicate cvar '{name}'"));
         }
-        let value = read_string(&mut r, &format!("Weather/Time '{name}' value"), 512)?;
+        let value = read_string(
+            &mut r,
+            &format!("Weather/Time '{name}' value"),
+            MAX_WEATHER_VALUE_BYTES,
+        )?;
+        validate_weather_value(&name, &value)?;
         pairs.push((name, value));
     }
     if !r.is_empty() {
@@ -1067,6 +1195,271 @@ mod tests {
             .map(|view| view.info.slot)
             .collect();
         assert_eq!(names, vec!["legacy".to_owned(), "quick".to_owned()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One-entry `Weather/Time` payload (`name` → `value`).
+    fn weather_payload(name: &str, value: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(1);
+        w.str(name);
+        w.str(value);
+        w.into_vec()
+    }
+
+    /// Canonical `v1` dynamic weather state padded with leading zeros in
+    /// `rng` to exactly `len` bytes (still a valid `u64`).
+    fn dynamic_state_of_len(len: usize) -> String {
+        let head = "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=";
+        let tail = ";slot=0;seed=42";
+        let digits = len - head.len() - tail.len();
+        assert!(digits >= 1);
+        format!("{head}{}7{tail}", "0".repeat(digits - 1))
+    }
+
+    #[test]
+    fn weather_value_byte_limit_is_symmetric_ascii_and_utf8() {
+        // ASCII boundary on a plain string value: 511/512 read, 513 refused.
+        let ok511 = "a".repeat(511);
+        let ok512 = "a".repeat(512);
+        let over513 = "a".repeat(513);
+        assert_eq!(
+            decode_weather(&weather_payload("r_weather", &ok511))
+                .expect("511 bytes ASCII")
+                .len(),
+            1
+        );
+        assert_eq!(
+            decode_weather(&weather_payload("r_weather", &ok512))
+                .expect("512 bytes ASCII")
+                .len(),
+            1
+        );
+        let err = decode_weather(&weather_payload("r_weather", &over513)).unwrap_err();
+        assert!(err.contains("513") && err.contains("512"), "{err}");
+
+        // UTF-8 U+6674 is 3 bytes: 170 chars = 510 bytes; 171 chars = 513.
+        let u511 = format!("{}a", "\u{6674}".repeat(170));
+        let u512 = format!("{}ab", "\u{6674}".repeat(170));
+        let u513 = "\u{6674}".repeat(171);
+        assert_eq!(u511.len(), 511);
+        assert_eq!(u512.len(), 512);
+        assert_eq!(u513.len(), 513);
+        assert!(decode_weather(&weather_payload("r_weather", &u511)).is_ok());
+        assert!(decode_weather(&weather_payload("r_weather", &u512)).is_ok());
+        let err = decode_weather(&weather_payload("r_weather", &u513)).unwrap_err();
+        assert!(err.contains("513") && err.contains("512"), "{err}");
+
+        // A multi-byte character straddling the 512-byte boundary: the
+        // writer never splits it; 511/512 bytes end on whole characters and
+        // one more 4-byte character overflows.
+        let edge511 = format!("{}{}", "\u{6674}".repeat(169), "\u{1F600}");
+        assert_eq!(edge511.len(), 511);
+        let edge512 = format!("{edge511}x");
+        assert_eq!(edge512.len(), 512);
+        assert!(decode_weather(&weather_payload("r_weather", &edge511)).is_ok());
+        assert!(decode_weather(&weather_payload("r_weather", &edge512)).is_ok());
+        let edge515 = format!("{edge511}\u{1F600}");
+        let err = decode_weather(&weather_payload("r_weather", &edge515)).unwrap_err();
+        assert!(err.contains("515") && err.contains("512"), "{err}");
+
+        // A payload whose declared length ends inside a UTF-8 sequence is
+        // rejected as invalid UTF-8 (never truncated on a split character).
+        let mut split = Vec::new();
+        split.extend_from_slice(&1u32.to_le_bytes());
+        split.extend_from_slice(&(9u32).to_le_bytes());
+        split.extend_from_slice(b"r_weather");
+        split.extend_from_slice(&512u32.to_le_bytes());
+        split.extend_from_slice(&vec![b'a'; 510]);
+        split.extend_from_slice(&"\u{6674}".as_bytes()[..2]);
+        let err = decode_weather(&split).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        // The cvar side enforces the same 512-byte limit for
+        // `r_weather_dynamic_state` (171 × U+6674 = 513 bytes is refused on
+        // input, 512 bytes is accepted).
+        let cvars = cvars_app::new_registry();
+        {
+            let mut reg = cvars_app::lock(&cvars);
+            let err = reg.set("r_weather_dynamic_state", &u513).unwrap_err().to_string();
+            assert!(err.contains("max 512 bytes"), "{err}");
+            reg.set("r_weather_dynamic_state", &u512)
+                .expect("512-byte UTF-8 fits the cvar");
+            assert_eq!(reg.get("r_weather_dynamic_state"), Some(u512.as_str()));
+        }
+        // The cvar accepts the 512-byte string but the state codec refuses it
+        // (not a `v1` state), so no unreadable slot is written.
+        let err = encode_weather(&cvars).expect_err("junk state refused at encode");
+        assert!(err.contains("dynamic state"), "{err}");
+
+        // Valid dynamic state at 511/512/513 bytes: cvar accepts 512, refuses
+        // 513; the codec reads 512 and refuses 513.
+        let state512 = dynamic_state_of_len(512);
+        let state513 = dynamic_state_of_len(513);
+        assert_eq!(state512.len(), 512);
+        assert_eq!(state513.len(), 513);
+        assert_eq!(
+            decode_weather(&weather_payload(
+                "r_weather_dynamic_state",
+                &state512
+            ))
+            .expect("512-byte state decodes")
+            .len(),
+            1
+        );
+        let err = decode_weather(&weather_payload("r_weather_dynamic_state", &state513))
+            .unwrap_err();
+        assert!(err.contains("513") && err.contains("512"), "{err}");
+        let cvars = cvars_app::new_registry();
+        {
+            let mut reg = cvars_app::lock(&cvars);
+            reg.set("r_weather_dynamic_state", &state512)
+                .expect("512-byte state fits the cvar");
+            let err = reg.set("r_weather_dynamic_state", &state513).unwrap_err().to_string();
+            assert!(err.contains("max 512 bytes"), "{err}");
+            assert_eq!(
+                reg.get("r_weather_dynamic_state"),
+                Some(state512.as_str()),
+                "a refused set leaves the previous value"
+            );
+        }
+        let bytes = encode_weather(&cvars).expect("encode 512-byte state");
+        let pairs = decode_weather(&bytes).expect("decode 512-byte state");
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| k == "r_weather_dynamic_state")
+                .map(|(_, v)| v.as_str()),
+            Some(state512.as_str())
+        );
+    }
+
+    #[test]
+    fn weather_empty_and_valid_values_roundtrip() {
+        let cvars = cvars_app::new_registry();
+        {
+            let mut reg = cvars_app::lock(&cvars);
+            reg.set("r_weather", "weather_default_groza").unwrap();
+            reg.set("r_weather_hour", "21").unwrap();
+            reg.set("r_weather_dynamic_state", "").unwrap();
+        }
+        let bytes = encode_weather(&cvars).expect("empty state encodes");
+        let pairs = decode_weather(&bytes).expect("decode empty state");
+        let find = |name: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("r_weather"), Some("weather_default_groza"));
+        assert_eq!(find("r_weather_hour"), Some("21"));
+        assert_eq!(find("r_weather_dynamic_state"), Some(""));
+
+        let state = "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42";
+        let cvars = cvars_app::new_registry();
+        cvars_app::lock(&cvars)
+            .set("r_weather_dynamic_state", state)
+            .unwrap();
+        let bytes = encode_weather(&cvars).expect("valid state encodes");
+        let pairs = decode_weather(&bytes).expect("decode valid state");
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(k, _)| k == "r_weather_dynamic_state")
+                .map(|(_, v)| v.as_str()),
+            Some(state),
+            "decode(encode(x)) == x for a valid state"
+        );
+        // The slot field is optional (the tolerant parser defaults it to 0).
+        let no_slot = "v1;cur=groza;tgt=groza;tr=0;be=0;he=12.5;t=12.5;trs=3;rng=9;seed=7";
+        let mut w = Writer::new();
+        w.u32(2);
+        w.str("r_weather_dynamic_state");
+        w.str(no_slot);
+        w.str("r_weather");
+        w.str("weather_default_clear");
+        let pairs = decode_weather(&w.into_vec()).expect("state without slot decodes");
+        assert_eq!(pairs[0].1, no_slot);
+    }
+
+    #[test]
+    fn weather_dynamic_state_structure_is_validated() {
+        let good = "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42";
+        assert!(validate_dynamic_state(good).is_ok());
+        let bad = [
+            "garbage",
+            "v2;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;cur=rain;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42;extra=1",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42;oops",
+            "v1;cur=;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=bad class;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=2;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=-1;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=NaN;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=inf;he=0;t=61.5;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=-1;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=NaN;trs=1;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=x;rng=7;seed=42",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42;slot=24",
+            "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;seed=42;slot=x",
+        ];
+        for text in bad {
+            assert!(
+                validate_dynamic_state(text).is_err(),
+                "must reject: {text}"
+            );
+            let err = decode_weather(&weather_payload("r_weather_dynamic_state", text))
+                .expect_err("junk state in a slot is refused");
+            assert!(err.contains("r_weather_dynamic_state"), "{err}");
+        }
+        // Encode refuses the same junk before any slot is written.
+        let cvars = cvars_app::new_registry();
+        cvars_app::lock(&cvars)
+            .set("r_weather_dynamic_state", "garbage")
+            .unwrap();
+        assert!(encode_weather(&cvars).is_err());
+    }
+
+    #[test]
+    fn refused_weather_encode_keeps_the_previous_slot() {
+        let root = std::env::temp_dir().join(format!("gwe-app-d2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_text = root.to_string_lossy().to_string();
+        let store = SaveStore::new(&root_text, Some("testlevel"));
+        let cvars = cvars_app::new_registry();
+        cvars_app::lock(&cvars)
+            .set("r_weather_dynamic_state", "v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42")
+            .unwrap();
+        let good = encode_weather(&cvars).expect("valid encode");
+        let mut meta = gwe_save::SaveMetadata {
+            slot: "quick".to_owned(),
+            display_name: "quick".to_owned(),
+            level: "testlevel".to_owned(),
+            ..gwe_save::SaveMetadata::default()
+        };
+        meta.fingerprint = [3u8; 16];
+        let mut file = gwe_save::SaveFile::new(meta);
+        file.set_section(Section::new("Weather/Time", 1, good.clone()))
+            .expect("set section");
+        let saved = store.slot_manager().save("quick", &file).expect("save");
+        // A junk state is refused at encode: the slot file is untouched.
+        cvars_app::lock(&cvars)
+            .set("r_weather_dynamic_state", "garbage")
+            .unwrap();
+        let err = encode_weather(&cvars).expect_err("junk refused");
+        assert!(err.contains("dynamic state"), "{err}");
+        let bytes = std::fs::read(&saved.path).expect("slot file");
+        let reread = store.slot_manager().load_bytes("quick").expect("reload slot");
+        assert_eq!(bytes, reread);
+        let (info, loaded) = store.slot_manager().read_slot("quick").expect("read slot");
+        assert!(info.is_valid(), "{:?}", info.error);
+        let section = loaded
+            .and_then(|f| f.section("Weather/Time").cloned())
+            .expect("Weather/Time section");
+        assert_eq!(section.bytes, good, "previous slot content intact");
+        assert!(decode_weather(&section.bytes).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

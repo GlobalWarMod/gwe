@@ -321,6 +321,7 @@ mod tests {
             flares: String::new(),
             bolt_period: 4.5,
             bolt_duration: 0.35,
+            thunderbolt: String::new(),
         };
         let clear = CloudProfiles::for_weather(&w("weather_default_clear", 0.5, 0.0, [0.675; 3]));
         assert_eq!(clear.kind, CloudProfileKind::Clear);

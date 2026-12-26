@@ -84,7 +84,10 @@ pub fn value_suggestions(cvars: &CVars, name: &str, prefix: &str) -> Vec<Suggest
                 add(value, &detail);
             }
         }
-        CVarKind::Int { .. } | CVarKind::Float { .. } | CVarKind::Str { .. } => {}
+        CVarKind::Int { .. }
+        | CVarKind::Float { .. }
+        | CVarKind::Str { .. }
+        | CVarKind::StrBytes { .. } => {}
     }
     out
 }

@@ -10,6 +10,9 @@
 //! the canonical `lightning.wgsl` shader. `low` (the default) builds nothing
 //! and costs nothing; only `high` enables lightning + flares.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
 use glam::Mat4;
 
 use crate::sky::Weather;
@@ -61,8 +64,12 @@ impl WeatherFxMode {
     }
 }
 
-/// `thunderbolt.ltx` `[thunderbolt_common]` parameters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `thunderbolt.ltx` `[thunderbolt_common]` parameters and the collection
+/// sections (`[thunderbolt_collection_*]`) of the same parsed file text. One
+/// parsed `thunderbolt.ltx` is one *generation*: clones share the diagnosed
+/// unknown-collection set, a fresh [`ThunderboltSettings::parse_ltx`] starts
+/// a new generation (plan 68 L1).
+#[derive(Clone, Debug)]
 pub struct ThunderboltSettings {
     /// Bolt elevation range above the horizon in degrees (`altitude = 10,20`).
     pub altitude: [f32; 2],
@@ -81,6 +88,29 @@ pub struct ThunderboltSettings {
     pub sun_color: f32,
     /// Flash addition to the fog colour (`fog_color`).
     pub fog_color: f32,
+    /// Collection section names of this `thunderbolt.ltx` generation
+    /// (`thunderbolt_collection_default`, `thunderbolt_collection_stancia`,
+    /// ...), lowercase. A weather `thunderbolt` key may only name one of
+    /// these to enable lightning.
+    collections: Arc<[String]>,
+    /// Unknown collection IDs already diagnosed for this generation: one
+    /// warning per unknown ID, shared by clones of the settings.
+    warned_unknown: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl PartialEq for ThunderboltSettings {
+    fn eq(&self, other: &Self) -> bool {
+        // The diagnosed set is diagnostic state, not part of the settings.
+        self.altitude == other.altitude
+            && self.delta_longitude == other.delta_longitude
+            && self.min_dist_factor == other.min_dist_factor
+            && self.tilt == other.tilt
+            && self.second_probability == other.second_probability
+            && self.sky_color == other.sky_color
+            && self.sun_color == other.sun_color
+            && self.fog_color == other.fog_color
+            && *self.collections == *other.collections
+    }
 }
 
 impl Default for ThunderboltSettings {
@@ -94,18 +124,24 @@ impl Default for ThunderboltSettings {
             sky_color: 0.1,
             sun_color: 0.9,
             fog_color: 0.1,
+            collections: Arc::from(Vec::new()),
+            warned_unknown: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 }
 
 impl ThunderboltSettings {
-    /// Parses the `[thunderbolt_common]` section of `thunderbolt.ltx` text;
-    /// missing or malformed keys keep the defaults (values are clamped into a
-    /// sane range: `altitude` 0..80 deg, `tilt` 0..60 deg, `min_dist_factor`
-    /// 0.5..0.99, probabilities/multipliers 0..1).
+    /// Parses the `[thunderbolt_common]` section and the collection sections
+    /// of `thunderbolt.ltx` text; missing or malformed keys keep the defaults
+    /// (values are clamped into a sane range: `altitude` 0..80 deg, `tilt`
+    /// 0..60 deg, `min_dist_factor` 0.5..0.99, probabilities/multipliers
+    /// 0..1). A `[thunderbolt_collection_*]` section with at least one
+    /// member section line registers its name as a known collection.
     pub fn parse_ltx(text: &str) -> Self {
         let mut s = Self::default();
         let mut section = String::new();
+        let mut collections: Vec<String> = Vec::new();
+        let mut pending_collection: Option<String> = None;
         for raw in text.lines() {
             let line = raw.split(';').next().map(str::trim).unwrap_or("");
             if line.is_empty() {
@@ -114,8 +150,17 @@ impl ThunderboltSettings {
             if let Some(rest) = line.strip_prefix('[') {
                 if let Some(name) = rest.strip_suffix(']') {
                     section = name.trim().to_ascii_lowercase();
+                    pending_collection = section
+                        .starts_with("thunderbolt_collection")
+                        .then(|| section.clone());
                 }
                 continue;
+            }
+            // The first member line of a collection header registers it.
+            if let Some(collection) = pending_collection.take() {
+                if !collections.contains(&collection) {
+                    collections.push(collection);
+                }
             }
             if section != "thunderbolt_common" {
                 continue;
@@ -173,7 +218,47 @@ impl ThunderboltSettings {
                 _ => {}
             }
         }
+        s.collections = Arc::from(collections);
         s
+    }
+
+    /// Collection section names of this parsed `thunderbolt.ltx` generation
+    /// (lowercase, in file order).
+    pub fn collections(&self) -> &[String] {
+        &self.collections
+    }
+
+    /// `true` when `collection` names a collection section of this parsed
+    /// `thunderbolt.ltx` (case-insensitive; an empty name is never valid:
+    /// only an explicit, existing collection enables lightning).
+    pub fn has_collection(&self, collection: &str) -> bool {
+        let want = collection.trim();
+        !want.is_empty() && self.collections.iter().any(|c| c.eq_ignore_ascii_case(want))
+    }
+
+    /// Records an unknown collection ID of this generation; returns `true`
+    /// the first time that ID is diagnosed (so the caller logs it once per
+    /// generation and never again for the same ID).
+    fn note_unknown_collection(&self, collection: &str) -> bool {
+        let want = collection.trim();
+        if want.is_empty() || self.has_collection(want) {
+            return false;
+        }
+        let key = want.to_ascii_lowercase();
+        let mut warned = self
+            .warned_unknown
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        warned.insert(key)
+    }
+
+    /// Number of distinct unknown collection IDs diagnosed for this
+    /// generation (diagnostics / tests).
+    pub fn diagnosed_unknown_collections(&self) -> usize {
+        match self.warned_unknown.lock() {
+            Ok(warned) => warned.len(),
+            Err(poison) => poison.into_inner().len(),
+        }
     }
 }
 
@@ -320,6 +405,11 @@ pub struct WeatherFxSettings {
     pub bolt_period: f32,
     /// Weather `bolt_duration` (seconds a flash lasts).
     pub bolt_duration: f32,
+    /// Weather `thunderbolt` key: the `thunderbolt.ltx` collection section
+    /// named by the sampled hour (empty = the weather has no collection, or
+    /// only the key is missing — no lightning). Lightning is enabled only
+    /// when this names an existing collection of [`Self::thunderbolt`].
+    pub thunderbolt_collection: String,
     /// Weather / sky `far_plane` in metres (bolt and flare distance).
     pub far_plane: f32,
     /// `thunderbolt.ltx` `[thunderbolt_common]`.
@@ -336,6 +426,7 @@ impl Default for WeatherFxSettings {
             flares: true,
             bolt_period: 0.0,
             bolt_duration: 0.0,
+            thunderbolt_collection: String::new(),
             far_plane: 350.0,
             thunderbolt: ThunderboltSettings::default(),
             flare: None,
@@ -345,8 +436,9 @@ impl Default for WeatherFxSettings {
 
 /// Updates the weather-derived FX keys of `fx` from a sampled hour without
 /// touching the mode or the enable switches: `bolt_period`, `bolt_duration`,
-/// `far_plane` and — when `flares_ltx` is given and the hour names a `flares`
-/// section — the parsed flare settings. Used by the hourly weather cycle.
+/// `thunderbolt_collection`, `far_plane` and — when `flares_ltx` is given and
+/// the hour names a `flares` section — the parsed flare settings. Used by the
+/// hourly weather cycle.
 pub fn apply_weather_fx_keys(
     fx: &mut WeatherFxSettings,
     weather: &Weather,
@@ -354,6 +446,7 @@ pub fn apply_weather_fx_keys(
 ) {
     fx.bolt_period = weather.bolt_period.max(0.0);
     fx.bolt_duration = weather.bolt_duration.max(0.0);
+    adopt_thunderbolt_collection(fx, &weather.thunderbolt);
     if weather.far_plane > 0.0 {
         fx.far_plane = weather.far_plane;
     }
@@ -364,6 +457,30 @@ pub fn apply_weather_fx_keys(
     }
 }
 
+/// Adopts the sampled weather's `thunderbolt` collection: an empty value
+/// disables lightning (no bolt collection), an unknown collection ID disables
+/// it too and is diagnosed once per `thunderbolt.ltx` generation (`fx`
+/// keeps the diagnosed set shared between its clones).
+fn adopt_thunderbolt_collection(fx: &mut WeatherFxSettings, collection: &str) {
+    fx.thunderbolt_collection.clear();
+    fx.thunderbolt_collection.push_str(collection.trim());
+    if fx
+        .thunderbolt
+        .note_unknown_collection(&fx.thunderbolt_collection)
+    {
+        let known = fx.thunderbolt.collections();
+        log::warn!(
+            "weather fx: unknown thunderbolt collection '{}' — lightning disabled (collections in thunderbolt.ltx: {})",
+            fx.thunderbolt_collection,
+            if known.is_empty() {
+                "none".to_owned()
+            } else {
+                known.join(", ")
+            }
+        );
+    }
+}
+
 impl WeatherFxSettings {
     /// `true` when the `high` mode is active (cheap early-out for the frame
     /// path: `low` builds no geometry).
@@ -371,7 +488,11 @@ impl WeatherFxSettings {
         self.mode.is_high()
     }
 
-    /// `true` when this weather can produce lightning in the current mode.
+    /// `true` when this weather can produce lightning in the current mode:
+    /// High mode, the `r_lightning` switch, a positive finite bolt period and
+    /// duration, and a `thunderbolt` collection that exists in the parsed
+    /// `thunderbolt.ltx` (an empty or unknown collection never flashes, even
+    /// with positive numbers — plan 68 L1).
     pub fn lightning_enabled(&self) -> bool {
         self.mode.is_high()
             && self.lightning
@@ -379,6 +500,7 @@ impl WeatherFxSettings {
             && self.bolt_period > 0.0
             && self.bolt_duration.is_finite()
             && self.bolt_duration > 0.0
+            && self.thunderbolt.has_collection(&self.thunderbolt_collection)
     }
 
     /// `true` when the flare section draws anything in the current mode.
@@ -398,6 +520,7 @@ impl WeatherFxSettings {
         if let Some(w) = weather {
             self.bolt_period = w.bolt_period.max(0.0);
             self.bolt_duration = w.bolt_duration.max(0.0);
+            adopt_thunderbolt_collection(&mut self, &w.thunderbolt);
             if w.far_plane > 0.0 {
                 self.far_plane = w.far_plane;
             }
@@ -405,6 +528,7 @@ impl WeatherFxSettings {
                 self.flare = flares_ltx.and_then(|t| parse_flare_section(t, &w.flares));
             }
         } else {
+            self.thunderbolt_collection.clear();
             self.flare = None;
         }
         self
@@ -915,6 +1039,10 @@ sky_color = 0.1
 sun_color = 0.9
 fog_color = 0.1
 
+[thunderbolt_collection_default]
+sect_thunderbolt_00
+sect_thunderbolt_01
+
 [sect_thunderbolt_00]
 lightning_model = dm\\dm_lightning-01.dm
 ";
@@ -1096,6 +1224,7 @@ gradient_radius = 0.7
             flares: true,
             bolt_period: 4.5,
             bolt_duration: 0.35,
+            thunderbolt_collection: "thunderbolt_collection_default".to_owned(),
             far_plane: 350.0,
             thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
             flare: Some(parse_flare_section(FLARES, "flares_default").unwrap()),
@@ -1202,20 +1331,38 @@ gradient_radius = 0.7
     fn with_weather_fills_bolt_keys_and_flare_section() {
         let w = Weather::parse(
             "weather_default_groza",
-            "[default_weather_groza_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nfar_plane = 350\nbolt_period = 4.5\nbolt_duration = 0.35\nflares = flares_default\n",
+            "[default_weather_groza_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nfar_plane = 350\nthunderbolt = thunderbolt_collection_default\nbolt_period = 4.5\nbolt_duration = 0.35\nflares = flares_default\n",
         )
         .expect("weather");
         let s = WeatherFxSettings {
             mode: WeatherFxMode::High,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
             ..WeatherFxSettings::default()
         }
         .with_weather(Some(&w), Some(FLARES));
         assert_eq!(s.bolt_period, 4.5);
         assert_eq!(s.bolt_duration, 0.35);
         assert_eq!(s.far_plane, 350.0);
+        assert_eq!(s.thunderbolt_collection, "thunderbolt_collection_default");
         assert!(s.lightning_enabled());
         assert!(s.flares_enabled());
         assert_eq!(s.flare.as_ref().map(|f| f.section.as_str()), Some("flares_default"));
+        // Positive bolt numbers without a `thunderbolt` collection never
+        // enable lightning (plan 68 L1).
+        let bare = Weather::parse(
+            "weather_default_clear",
+            "[default_weather_clear_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 3.0\nbolt_duration = 0.25\n",
+        )
+        .expect("clear weather");
+        let calm = WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
+            ..WeatherFxSettings::default()
+        }
+        .with_weather(Some(&bare), Some(FLARES));
+        assert!(calm.bolt_period > 0.0 && calm.bolt_duration > 0.0);
+        assert_eq!(calm.thunderbolt_collection, "");
+        assert!(!calm.lightning_enabled(), "no collection = no lightning");
         // No weather = no flash keys, no flare.
         let empty = WeatherFxSettings {
             mode: WeatherFxMode::High,
@@ -1250,28 +1397,34 @@ gradient_radius = 0.7
         let ltx = "[flares_sun_rise]\nsource_blend = 1\ngradient = flares_gradient1\n[flares_moon_amk]\nsource_blend = 1\ngradient = flares_gradient2\n";
         let w = Weather::parse(
             "weather_h",
-            "[h_09]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 4.0\nbolt_duration = 0.25\nfar_plane = 450\nflares = flares_sun_rise\n",
+            "[h_09]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nthunderbolt = thunderbolt_collection_default\nbolt_period = 4.0\nbolt_duration = 0.25\nfar_plane = 450\nflares = flares_sun_rise\n",
         )
         .expect("weather");
         let mut fx = WeatherFxSettings {
             mode: WeatherFxMode::High,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
             ..WeatherFxSettings::default()
         };
         apply_weather_fx_keys(&mut fx, &w, Some(ltx));
-        // Day hour: lightning keys, far plane and the flare section change.
+        // Day hour: lightning keys, collection, far plane and the flare
+        // section change.
         assert_eq!(fx.bolt_period, 4.0);
         assert_eq!(fx.bolt_duration, 0.25);
+        assert_eq!(fx.thunderbolt_collection, "thunderbolt_collection_default");
+        assert!(fx.lightning_enabled());
         assert_eq!(fx.far_plane, 450.0);
         assert_eq!(fx.flare.as_ref().map(|f| f.section.as_str()), Some("flares_sun_rise"));
-        // Night hour: no bolts, zero far plane keeps the previous value.
+        // Night hour: no bolts, no collection, zero far plane keeps the
+        // previous value.
         let night = Weather::parse(
             "weather_h",
-            "[h_02]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 0\nbolt_duration = 0\nfar_plane = 0\nflares = flares_moon_amk\n",
+            "[h_02]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 3.0\nbolt_duration = 0.25\nfar_plane = 0\nflares = flares_moon_amk\n",
         )
         .expect("night");
         apply_weather_fx_keys(&mut fx, &night, Some(ltx));
-        assert_eq!(fx.bolt_period, 0.0);
-        assert!(!fx.lightning_enabled());
+        assert_eq!(fx.bolt_period, 3.0);
+        assert_eq!(fx.thunderbolt_collection, "", "missing key clears the collection");
+        assert!(!fx.lightning_enabled(), "positive numbers without a collection stay off");
         assert_eq!(fx.far_plane, 450.0, "zero far_plane keeps the previous value");
         assert_eq!(fx.flare.as_ref().map(|f| f.section.as_str()), Some("flares_moon_amk"));
         // Mode / enable switches are never touched.
@@ -1282,5 +1435,175 @@ gradient_radius = 0.7
         apply_weather_fx_keys(&mut keep, &w, None);
         assert_eq!(keep.flare.as_ref().map(|f| f.section.as_str()), Some("flares_moon_amk"));
         assert_eq!(keep.bolt_period, 4.0);
+        assert!(keep.lightning_enabled(), "collection restored with the day hour");
+    }
+
+    /// Synthetic weather section with `thunderbolt` key text (`""` = absent).
+    fn l1_weather(thunderbolt: &str) -> Weather {
+        Weather::parse(
+            "weather_synthetic",
+            &format!(
+                "[w_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nbolt_period = 3.0\nbolt_duration = 0.25\n{thunderbolt}\n"
+            ),
+        )
+        .expect("synthetic weather")
+    }
+
+    fn l1_fx(weather: &Weather) -> WeatherFxSettings {
+        WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            lightning: true,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
+            ..WeatherFxSettings::default()
+        }
+        .with_weather(Some(weather), None)
+    }
+
+    #[test]
+    fn l1_synthetic_thunderbolt_sections_gate_lightning() {
+        // 1. Explicitly empty `thunderbolt =` → no lightning despite the
+        //    positive period/duration.
+        let empty = l1_weather("thunderbolt =");
+        assert_eq!(empty.thunderbolt, "");
+        let fx = l1_fx(&empty);
+        assert!(fx.bolt_period > 0.0 && fx.bolt_duration > 0.0);
+        assert!(!fx.lightning_enabled(), "empty collection must not flash");
+
+        // 2. Absent key (old custom weather file): compatibility rule is the
+        //    X-Ray default — the same as an explicitly empty value.
+        let absent = l1_weather("");
+        assert_eq!(absent.thunderbolt, "");
+        let fx_absent = l1_fx(&absent);
+        assert!(fx_absent.bolt_period > 0.0 && fx_absent.bolt_duration > 0.0);
+        assert!(!fx_absent.lightning_enabled(), "absent key must not flash");
+
+        // 3. Unknown collection ID: no lightning, diagnosed once per
+        //    `thunderbolt.ltx` generation (clones share the diagnosed set; a
+        //    fresh parse is a new generation).
+        let unknown = l1_weather("thunderbolt = thunderbolt_collection_bogus");
+        assert_eq!(unknown.thunderbolt, "thunderbolt_collection_bogus");
+        let mut fx = WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            lightning: true,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
+            ..WeatherFxSettings::default()
+        };
+        apply_weather_fx_keys(&mut fx, &unknown, None);
+        assert_eq!(fx.thunderbolt_collection, "thunderbolt_collection_bogus");
+        assert!(!fx.lightning_enabled(), "unknown collection must not flash");
+        assert_eq!(fx.thunderbolt.diagnosed_unknown_collections(), 1);
+        let mut again = fx.clone();
+        apply_weather_fx_keys(&mut again, &unknown, None);
+        assert_eq!(
+            again.thunderbolt.diagnosed_unknown_collections(),
+            1,
+            "same generation diagnoses the ID once"
+        );
+        let mut next = WeatherFxSettings {
+            mode: WeatherFxMode::High,
+            thunderbolt: ThunderboltSettings::parse_ltx(THUNDERBOLT),
+            ..WeatherFxSettings::default()
+        };
+        apply_weather_fx_keys(&mut next, &unknown, None);
+        assert_eq!(
+            next.thunderbolt.diagnosed_unknown_collections(),
+            1,
+            "a new thunderbolt.ltx generation diagnoses the ID again"
+        );
+
+        // 4. Correct collection: lightning enabled.
+        let correct = l1_weather("thunderbolt = thunderbolt_collection_default");
+        assert_eq!(correct.thunderbolt, "thunderbolt_collection_default");
+        let fx_ok = l1_fx(&correct);
+        assert_eq!(fx_ok.thunderbolt_collection, "thunderbolt_collection_default");
+        assert!(fx_ok.lightning_enabled());
+
+        // Without a collection the flash builds no vertices even when a
+        // flash state is supplied.
+        let cam = test_cam();
+        let flash = FlashState { intensity: 0.9, seed: 5, age: 0.01 };
+        let mut out = Vec::new();
+        let calm = l1_fx(&empty);
+        let q = build_fx_vertices(&mut out, &cam, Some(&flash), normalize([0.0, 0.28, 0.96]), [1.0; 3], 1.0, &calm);
+        assert_eq!(q, 0, "no bolts and no flare section without a collection");
+        assert!(out.is_empty());
+
+        // `with_weather(None)` clears the adopted collection.
+        let cleared = l1_fx(&correct).with_weather(None, None);
+        assert_eq!(cleared.thunderbolt_collection, "");
+        assert!(!cleared.lightning_enabled());
+    }
+
+    #[test]
+    fn l1_real_weather_files_gate_bolts_by_thunderbolt_collection() {
+        let dir = [r"C:\Games\stalker\GW\GlobalWar", r"D:\Games\GlobalWarRust"]
+            .iter()
+            .map(|root| {
+                std::path::Path::new(root)
+                    .join("gamedata")
+                    .join("configs")
+                    .join("weathers")
+            })
+            .find(|dir| dir.join("weather_default_clear.ltx").is_file());
+        let Some(dir) = dir else {
+            return;
+        };
+        let thunderbolt_text =
+            std::fs::read_to_string(dir.join("thunderbolt.ltx")).expect("thunderbolt.ltx");
+        let thunderbolt = ThunderboltSettings::parse_ltx(&thunderbolt_text);
+        assert!(
+            thunderbolt.has_collection("thunderbolt_collection_default"),
+            "collections: {:?}",
+            thunderbolt.collections()
+        );
+        assert!(thunderbolt.has_collection("thunderbolt_collection_stancia"));
+        let mut checked = 0usize;
+        for (file, expect_collection) in [
+            ("weather_default_clear.ltx", None),
+            ("weather_default_rain.ltx", None),
+            ("weather_default_pasmurno.ltx", None),
+            ("weather_default_groza.ltx", Some("thunderbolt_collection_default")),
+        ] {
+            let text = std::fs::read_to_string(dir.join(file)).expect("weather file");
+            let day = crate::sky::WeatherDay::parse(file.trim_end_matches(".ltx"), &text)
+                .expect("weather day");
+            for hour in 0..24 {
+                let w = day.hours[hour].as_ref().expect("hour section");
+                checked += 1;
+                match expect_collection {
+                    None => assert!(
+                        w.thunderbolt.is_empty(),
+                        "{file} hour {hour}: unexpected thunderbolt '{}'",
+                        w.thunderbolt
+                    ),
+                    Some(id) => assert_eq!(w.thunderbolt, id, "{file} hour {hour}"),
+                }
+                let fx = WeatherFxSettings {
+                    mode: WeatherFxMode::High,
+                    lightning: true,
+                    thunderbolt: ThunderboltSettings::parse_ltx(&thunderbolt_text),
+                    ..WeatherFxSettings::default()
+                }
+                .with_weather(Some(w), None);
+                assert!(
+                    fx.bolt_period > 0.0 && fx.bolt_duration > 0.0,
+                    "{file} hour {hour}: expected positive bolt numbers"
+                );
+                if expect_collection.is_some() {
+                    assert!(
+                        fx.lightning_enabled(),
+                        "{file} hour {hour}: groza must allow lightning"
+                    );
+                } else {
+                    assert!(
+                        !fx.lightning_enabled(),
+                        "{file} hour {hour}: clear/rain/pasmurno must not flash (bolt_period {}, bolt_duration {})",
+                        fx.bolt_period,
+                        fx.bolt_duration
+                    );
+                }
+            }
+        }
+        assert_eq!(checked, 96, "4 files x 24 hourly sections");
     }
 }

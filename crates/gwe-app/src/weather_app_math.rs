@@ -45,6 +45,7 @@ pub fn empty_weather() -> Weather {
         flares: String::new(),
         bolt_period: 0.0,
         bolt_duration: 0.0,
+        thunderbolt: String::new(),
     }
 }
 
@@ -107,6 +108,7 @@ pub fn copy_weather_into(out: &mut Weather, src: &Weather) {
     assign_str(&mut out.flares, &src.flares);
     out.bolt_period = src.bolt_period;
     out.bolt_duration = src.bolt_duration;
+    assign_str(&mut out.thunderbolt, &src.thunderbolt);
 }
 
 /// Allocation-free equivalent of `Weather::lerp(a, b, blend)` (same clamp,
@@ -163,6 +165,12 @@ pub fn blend_weather_into(out: &mut Weather, a: &Weather, b: &Weather, blend: f3
     );
     out.bolt_period = mix_f32(a.bolt_period, b.bolt_period, t);
     out.bolt_duration = mix_f32(a.bolt_duration, b.bolt_duration, t);
+    // The `thunderbolt` collection name follows the nearer hour (same rule
+    // as `flares` in `Weather::lerp`).
+    assign_str(
+        &mut out.thunderbolt,
+        if from_b { &b.thunderbolt } else { &a.thunderbolt },
+    );
 }
 
 /// Allocation-free equivalent of `WeatherDay::at(hour)`: writes the

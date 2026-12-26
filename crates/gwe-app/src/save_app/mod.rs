@@ -441,7 +441,7 @@ pub fn build_save_file(
         let mut section = Section::new(
             SECTION_WEATHER,
             VERSION_WEATHER,
-            encode_weather(inputs.cvars),
+            encode_weather(inputs.cvars)?,
         );
         section.flags |= SECTION_FLAG_REQUIRED;
         put_section(&mut file, section)?;

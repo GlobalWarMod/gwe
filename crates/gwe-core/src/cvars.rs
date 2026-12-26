@@ -44,6 +44,13 @@ pub enum CVarKind {
         /// Maximum length in characters.
         max_len: usize,
     },
+    /// Free text: trimmed, at most `max_len` UTF-8 bytes (the unit the save
+    /// codec uses for length-prefixed string fields, so a value accepted
+    /// here always fits a save field of the same byte limit).
+    StrBytes {
+        /// Maximum length in UTF-8 bytes.
+        max_len: usize,
+    },
     /// One of the fixed names (case-insensitive input, canonical output).
     Enum(&'static [&'static str]),
 }
@@ -55,7 +62,7 @@ impl CVarKind {
             CVarKind::Bool => "bool",
             CVarKind::Int { .. } => "int",
             CVarKind::Float { .. } => "float",
-            CVarKind::Str { .. } => "string",
+            CVarKind::Str { .. } | CVarKind::StrBytes { .. } => "string",
             CVarKind::Enum(_) => "enum",
         }
     }
@@ -68,6 +75,7 @@ impl CVarKind {
             CVarKind::Int { min, max } => format!("int {min}..{max}"),
             CVarKind::Float { min, max } => format!("float {}..{}", fmt_f32(*min), fmt_f32(*max)),
             CVarKind::Str { max_len } => format!("string (max {max_len} chars)"),
+            CVarKind::StrBytes { max_len } => format!("string (max {max_len} bytes)"),
             CVarKind::Enum(values) => format!("enum ({})", values.join("|")),
         }
     }
@@ -96,6 +104,7 @@ impl CVarKind {
             CVarKind::Str { max_len } => {
                 (text.chars().count() <= *max_len).then(|| text.to_owned())
             }
+            CVarKind::StrBytes { max_len } => (text.len() <= *max_len).then(|| text.to_owned()),
             CVarKind::Enum(values) => {
                 let lower = text.to_ascii_lowercase();
                 values
@@ -112,7 +121,7 @@ impl CVarKind {
             CVarKind::Bool => "0".to_owned(),
             CVarKind::Int { min, .. } => (*min).to_string(),
             CVarKind::Float { min, .. } => fmt_f32(*min),
-            CVarKind::Str { .. } => String::new(),
+            CVarKind::Str { .. } | CVarKind::StrBytes { .. } => String::new(),
             CVarKind::Enum(values) => values.first().copied().unwrap_or("").to_owned(),
         }
     }
@@ -817,6 +826,44 @@ mod tests {
             c.set("unknown_thing", "1").unwrap_err().to_string(),
             "unknown cvar 'unknown_thing'"
         );
+    }
+
+    #[test]
+    fn string_limit_is_counted_in_utf8_bytes() {
+        let mut c = registry();
+        c.register(CVarDef::new(
+            "test_str_bytes",
+            "",
+            CVarKind::StrBytes { max_len: 64 },
+            "byte-limited string",
+        ));
+        c.register(CVarDef::new(
+            "test_str_chars",
+            "",
+            CVarKind::Str { max_len: 64 },
+            "char-limited string",
+        ));
+        // `Str` keeps counting characters: 64 x U+6674 = 192 bytes fit.
+        let chars = "\u{6674}".repeat(64);
+        assert_eq!(chars.len(), 192);
+        c.set("test_str_chars", &chars).unwrap();
+        // `StrBytes` allows 64 UTF-8 bytes.
+        c.set("test_str_bytes", &"x".repeat(64)).unwrap();
+        assert_eq!(c.get("test_str_bytes"), Some("x".repeat(64).as_str()));
+        assert!(c.set("test_str_bytes", &"x".repeat(65)).is_err());
+        // 3-byte U+6674: 21 chars = 63 bytes fit, 22 chars = 66 bytes do not.
+        let fit = "\u{6674}".repeat(21);
+        assert_eq!(fit.len(), 63);
+        c.set("test_str_bytes", &fit).unwrap();
+        let over = "\u{6674}".repeat(22);
+        assert_eq!(over.len(), 66);
+        let err = c.set("test_str_bytes", &over).unwrap_err().to_string();
+        assert!(err.contains("max 64 bytes"), "{err}");
+        // Exactly 64 bytes with a mix of widths is accepted.
+        let mixed = format!("{}\u{6674}x", "y".repeat(60));
+        assert_eq!(mixed.len(), 64);
+        c.set("test_str_bytes", &mixed).unwrap();
+        assert_eq!(c.get("test_str_bytes"), Some(mixed.as_str()));
     }
 
     #[test]

@@ -253,6 +253,14 @@ pub struct Weather {
     pub bolt_period: f32,
     /// `bolt_duration` in seconds (how long a lightning flash lasts).
     pub bolt_duration: f32,
+    /// `thunderbolt` key: `thunderbolt.ltx` collection section
+    /// (`thunderbolt_collection_default`, `thunderbolt_collection_stancia`,
+    /// ...). Empty when the section names no collection. Compatibility: an
+    /// absent key (old custom weather files) means the same as an explicitly
+    /// empty `thunderbolt =` (the shipped clear / rain / pasmurno sections) —
+    /// the X-Ray default, no lightning; only an existing collection named
+    /// here enables bolts.
+    pub thunderbolt: String,
 }
 /// Parses an X-Ray float (`1`, `0.5`, `5.f`) and returns `None` for junk.
 fn parse_f32(text: &str) -> Option<f32> {
@@ -440,6 +448,7 @@ impl Weather {
             flares: get("flares").map(str::trim).unwrap_or("").to_string(),
             bolt_period: clean(get("bolt_period").and_then(parse_f32)),
             bolt_duration: clean(get("bolt_duration").and_then(parse_f32)),
+            thunderbolt: get("thunderbolt").map(str::trim).unwrap_or("").to_string(),
         })
     }
 
@@ -660,6 +669,14 @@ impl Weather {
             },
             bolt_period: lerp_f32(a.bolt_period, b.bolt_period, t),
             bolt_duration: lerp_f32(a.bolt_duration, b.bolt_duration, t),
+            // Reference key: follows the nearer hour, like `flares` (a
+            // collection name cannot be blended; a switch between a storm
+            // and a calm hour changes it at the midpoint).
+            thunderbolt: if from_b {
+                b.thunderbolt.clone()
+            } else {
+                a.thunderbolt.clone()
+            },
         }
     }
 }
@@ -1008,5 +1025,63 @@ flares = flares_sun_rise
             assert!(day.at(12.5).is_some());
             assert_eq!(w.name, "weather_default_clear");
         }
+    }
+
+    #[test]
+    fn l1_thunderbolt_key_follows_the_nearer_hour() {
+        let text = "\
+[default_h_08]
+fog_color = 0.2, 0.2, 0.2
+sun_color = 0.2, 0.2, 0.2
+thunderbolt =
+bolt_period = 3.0
+bolt_duration = 0.25
+[default_h_09]
+fog_color = 0.3, 0.3, 0.3
+sun_color = 0.2, 0.2, 0.2
+thunderbolt = thunderbolt_collection_default
+bolt_period = 4.5
+bolt_duration = 0.35
+";
+        let day = WeatherDay::parse("weather_h", text).expect("day");
+        assert_eq!(day.at(8.0).expect("hour 8").thunderbolt, "", "explicitly empty key");
+        assert_eq!(
+            day.at(9.0).expect("hour 9").thunderbolt,
+            "thunderbolt_collection_default"
+        );
+        assert_eq!(
+            day.at(8.4).expect("8.4").thunderbolt,
+            "",
+            "nearer lower hour keeps its empty collection"
+        );
+        assert_eq!(
+            day.at(8.5).expect("8.5").thunderbolt,
+            "thunderbolt_collection_default",
+            "midpoint switches to the upper hour like `flares`"
+        );
+        assert_eq!(
+            day.at(8.6).expect("8.6").thunderbolt,
+            "thunderbolt_collection_default"
+        );
+        // Compatibility: an absent key in an old custom weather file is the
+        // X-Ray default — the same as an explicitly empty `thunderbolt =`.
+        let bare = Weather::parse(
+            "w",
+            "[w_12]\nfog_color = 0.1, 0.2, 0.3\nbolt_period = 3.0\nbolt_duration = 0.25\n",
+        )
+        .expect("bare");
+        assert_eq!(bare.thunderbolt, "");
+        let explicit = Weather::parse("w", "[w_12]\nfog_color = 0.1, 0.2, 0.3\nthunderbolt =\n")
+            .expect("explicit empty");
+        assert_eq!(explicit.thunderbolt, "");
+        assert_eq!(bare.thunderbolt, explicit.thunderbolt);
+        assert!(bare.bolt_period > 0.0 && bare.bolt_duration > 0.0);
+        // A real groza section names the default collection.
+        let groza = Weather::parse(
+            "weather_default_groza",
+            "[default_weather_groza_12]\nfog_color = 0.1, 0.1, 0.2\nsun_color = 0.2, 0.2, 0.2\nthunderbolt = \t thundERbolt_collection_default \n",
+        )
+        .expect("groza");
+        assert_eq!(groza.thunderbolt, "thundERbolt_collection_default");
     }
 }

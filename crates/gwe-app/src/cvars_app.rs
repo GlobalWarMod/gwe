@@ -24,6 +24,12 @@ pub const SETTINGS_FILE: &str = "appdata/gwe_settings.ltx";
 pub const HISTORY_FILE: &str = "appdata/gwe_console_history.txt";
 /// Console log ring buffer size (lines).
 pub const CONSOLE_LOG_LINES: usize = 512;
+/// Maximum UTF-8 byte length of one `Weather/Time` string value (plan 68
+/// D2): the single byte limit shared by the save codec (`save_app::meta`
+/// reads and writes at most this many bytes per value) and the
+/// `r_weather_dynamic_state` cvar (`CVarKind::StrBytes` counts UTF-8 bytes),
+/// so a cvar value always fits the slot field it is saved into.
+pub const WEATHER_VALUE_MAX_BYTES: usize = 512;
 
 /// `<root>/appdata/gwe_settings.ltx`.
 pub fn settings_path(root: &str) -> PathBuf {
@@ -164,7 +170,10 @@ pub fn register_weather_cvars(registry: &mut CVars) {
     registry.register(CVarDef::new(
         "r_weather_dynamic_state",
         "",
-        CVarKind::Str { max_len: 512 },
+        // Byte-limited like the `Weather/Time` slot field (plan 68 D2).
+        CVarKind::StrBytes {
+            max_len: WEATHER_VALUE_MAX_BYTES,
+        },
         "Dynamic weather machine state (saved in Weather/Time, not archived)",
     ));
 }

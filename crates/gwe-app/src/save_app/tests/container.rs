@@ -16,7 +16,7 @@ fn weather_roundtrip_and_unknown_cvar_rejected() {
         reg.set("r_weather_hour", "21").unwrap();
         reg.set("r_water_mode", "high").unwrap();
     }
-    let bytes = encode_weather(&cvars);
+    let bytes = encode_weather(&cvars).expect("encode weather");
     // Mutate the live cvars and restore from the payload.
     {
         let mut reg = cvars_app::lock(&cvars);
@@ -601,7 +601,7 @@ fn weather_integration_fields_roundtrip_and_old_slots_load() {
         )
         .expect("state");
     }
-    let bytes = encode_weather(&cvars);
+    let bytes = encode_weather(&cvars).expect("encode new payload");
     let decoded = decode_weather(&bytes).expect("decode new payload");
     let find = |name: &str| {
         decoded
