@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gwe_script::{NativeFn, ScriptHost, ScriptResult, ScriptValue};
 
 use crate::error::LuaApiError;
-use crate::xray_vfs::{Root, Stat, XrayVfs, FS_LIST_FILES};
+use crate::xray_vfs::{Location, ReadOutcome, Root, Stat, XrayVfs, FS_LIST_FILES};
 
 // --- overlay-only helpers (`lfs.mkdir` / `touch` / `remove` / `rmdir`) -----
 
@@ -124,7 +124,49 @@ fn stat_table(stat: &Stat) -> ScriptValue {
     ])
 }
 
+/// `(ok, err)` reply of a delete: `{removed}` or `{false, message}`.
+fn delete_reply(result: Result<bool, String>) -> ScriptValue {
+    match result {
+        Ok(removed) => array(vec![ScriptValue::Bool(removed)]),
+        Err(message) => array(vec![ScriptValue::Bool(false), ScriptValue::Str(message)]),
+    }
+}
+
+/// `lfs.attributes`-style reply of a stat over an already resolved location.
+fn stat_reply(vfs: &XrayVfs, loc: Result<Location, String>) -> ScriptValue {
+    match loc {
+        Ok(loc) => match vfs.stat_loc(&loc) {
+            Some(stat) => array(vec![stat_table(&stat)]),
+            None => array(vec![ScriptValue::Nil, text("no such file or directory")]),
+        },
+        Err(message) => array(vec![ScriptValue::Nil, ScriptValue::Str(message)]),
+    }
+}
+
+/// Reply of a read over an already resolved location (`{text}` or
+/// `{nil, reason}`); a denied read reports why instead of "no such file".
+fn read_reply(vfs: &XrayVfs, loc: Result<Location, String>) -> ScriptValue {
+    match loc {
+        Ok(loc) => match vfs.read_loc_explicit(&loc) {
+            ReadOutcome::Bytes(bytes) => array(vec![ScriptValue::Str(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )]),
+            ReadOutcome::Missing => array(vec![ScriptValue::Nil, text("no such file")]),
+            ReadOutcome::Denied(reason) => {
+                array(vec![ScriptValue::Nil, ScriptValue::Str(reason)])
+            }
+        },
+        Err(message) => array(vec![ScriptValue::Nil, ScriptValue::Str(message)]),
+    }
+}
+
 /// Registers the `__gwe_fs_*` / `__gwe_lfs_*` natives of [`FS_PRELUDE`].
+///
+/// Plan 64 F2: every operation is available in two forms — the single path
+/// (`__gwe_fs_exists(path)`) and the explicit alias pair
+/// (`__gwe_fs_exists_pair(alias, rel)`). The pair form resolves `(alias, rel)`
+/// to one typed [`Location`] and uses that single result; it never comes back
+/// through the bare-name heuristic of [`XrayVfs::resolve`].
 pub(crate) fn register_natives(
     host: &Arc<dyn ScriptHost>,
     vfs: &XrayVfs,
@@ -138,6 +180,8 @@ pub(crate) fn register_natives(
             ))
         }),
     )?;
+
+    // --- single string paths (`update_path` output or a bare path) ---------
 
     let shared = vfs.clone();
     host.register_fn(
@@ -179,21 +223,7 @@ pub(crate) fn register_natives(
                 Some(ScriptValue::Str(m)) => m.clone(),
                 _ => "*".to_owned(),
             };
-            match shared.list_ex(&path, flags, &mask) {
-                Ok(entries) => Ok(array(
-                    entries
-                        .into_iter()
-                        .map(|entry| {
-                            ScriptValue::Table(vec![
-                                (text("name"), ScriptValue::Str(entry.name)),
-                                (text("size"), ScriptValue::Int(entry.size as i64)),
-                                (text("modif"), ScriptValue::Int(entry.modif)),
-                            ])
-                        })
-                        .collect(),
-                )),
-                Err(message) => Ok(array(vec![ScriptValue::Bool(false), ScriptValue::Str(message)])),
-            }
+            Ok(entries_reply(shared.list_ex(&path, flags, &mask)))
         }),
     )?;
 
@@ -202,13 +232,7 @@ pub(crate) fn register_natives(
         "__gwe_fs_stat",
         native(move |args| {
             let path = arg_str(args, 0);
-            match shared.resolve_dir(&path) {
-                Ok(loc) => match shared.stat_loc(&loc) {
-                    Some(stat) => Ok(array(vec![stat_table(&stat)])),
-                    None => Ok(array(vec![ScriptValue::Nil, text("no such file or directory")])),
-                },
-                Err(message) => Ok(array(vec![ScriptValue::Nil, ScriptValue::Str(message)])),
-            }
+            Ok(stat_reply(&shared, shared.resolve_dir(&path)))
         }),
     )?;
 
@@ -217,15 +241,8 @@ pub(crate) fn register_natives(
         "__gwe_fs_read",
         native(move |args| {
             let path = arg_str(args, 0);
-            match shared.resolve(&path) {
-                Ok(loc) => match shared.read_loc(&loc) {
-                    Some(bytes) => Ok(array(vec![ScriptValue::Str(
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    )])),
-                    None => Ok(array(vec![ScriptValue::Nil, text("no such file")])),
-                },
-                Err(message) => Ok(array(vec![ScriptValue::Nil, ScriptValue::Str(message)])),
-            }
+            let loc = shared.resolve(&path);
+            Ok(read_reply(&shared, loc))
         }),
     )?;
 
@@ -240,12 +257,90 @@ pub(crate) fn register_natives(
         "__gwe_fs_delete",
         native(move |args| {
             let path = arg_str(args, 0);
-            match shared.resolve(&path).and_then(|loc| shared.delete_loc(&loc)) {
-                Ok(removed) => Ok(array(vec![ScriptValue::Bool(removed)])),
-                Err(message) => Ok(array(vec![ScriptValue::Bool(false), ScriptValue::Str(message)])),
-            }
+            // A bare asset-directory-prefixed string is refused with a
+            // diagnostic (`XrayVfs::delete_path`), never guessed.
+            Ok(delete_reply(shared.delete_path(&path)))
         }),
     )?;
+
+    // --- explicit `(alias, rel)` pairs (plan 64 F2) -------------------------
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_exists_pair",
+        native(move |args| {
+            let result = shared
+                .resolve_pair(&arg_str(args, 0), &arg_str(args, 1))
+                .map(|loc| shared.exists_loc(&loc))
+                .unwrap_or(false);
+            Ok(ScriptValue::Bool(result))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_isdir_pair",
+        native(move |args| {
+            let result = shared
+                .resolve_pair(&arg_str(args, 0), &arg_str(args, 1))
+                .map(|loc| shared.is_dir_loc(&loc))
+                .unwrap_or(false);
+            Ok(ScriptValue::Bool(result))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_list_pair",
+        native(move |args| {
+            let result = shared.list_pair(&arg_str(args, 0), &arg_str(args, 1));
+            Ok(names_reply(result))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_list_ex_pair",
+        native(move |args| {
+            let alias = arg_str(args, 0);
+            let rel = arg_str(args, 1);
+            let flags = args.get(2).and_then(ScriptValue::as_i64).unwrap_or(FS_LIST_FILES);
+            let mask = match args.get(3) {
+                Some(ScriptValue::Str(m)) => m.clone(),
+                _ => "*".to_owned(),
+            };
+            Ok(entries_reply(shared.list_ex_pair(&alias, &rel, flags, &mask)))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_stat_pair",
+        native(move |args| {
+            let loc = shared.resolve_pair(&arg_str(args, 0), &arg_str(args, 1));
+            Ok(stat_reply(&shared, loc))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_read_pair",
+        native(move |args| {
+            let loc = shared.resolve_pair(&arg_str(args, 0), &arg_str(args, 1));
+            Ok(read_reply(&shared, loc))
+        }),
+    )?;
+
+    let shared = vfs.clone();
+    host.register_fn(
+        "__gwe_fs_delete_pair",
+        native(move |args| {
+            let path = shared.delete_pair(&arg_str(args, 0), &arg_str(args, 1));
+            Ok(delete_reply(path))
+        }),
+    )?;
+
+    // --- `lfs` overlay helpers (single paths, overlay only) -----------------
 
     let shared = vfs.clone();
     host.register_fn(
@@ -272,6 +367,33 @@ pub(crate) fn register_natives(
     )?;
 
     Ok(())
+}
+
+/// Reply of a name listing: `{names...}` or `{false, message}`.
+fn names_reply(result: Result<Vec<String>, String>) -> ScriptValue {
+    match result {
+        Ok(names) => array(names.into_iter().map(ScriptValue::Str).collect()),
+        Err(message) => array(vec![ScriptValue::Bool(false), ScriptValue::Str(message)]),
+    }
+}
+
+/// Reply of a `list_ex` listing: `{entry tables...}` or `{false, message}`.
+fn entries_reply(result: Result<Vec<crate::xray_vfs::Entry>, String>) -> ScriptValue {
+    match result {
+        Ok(entries) => array(
+            entries
+                .into_iter()
+                .map(|entry| {
+                    ScriptValue::Table(vec![
+                        (text("name"), ScriptValue::Str(entry.name)),
+                        (text("size"), ScriptValue::Int(entry.size as i64)),
+                        (text("modif"), ScriptValue::Int(entry.modif)),
+                    ])
+                })
+                .collect(),
+        ),
+        Err(message) => array(vec![ScriptValue::Bool(false), ScriptValue::Str(message)]),
+    }
 }
 
 /// Lua surface of the X-Ray file system: `getFS()`, the `FS` enum table, the
@@ -323,18 +445,30 @@ function fs:update_path(alias, rel)
   return join_path(alias, rel)
 end
 
+-- Plan 64 F2: an `(alias, name)` pair is passed to Rust as a pair, so the
+-- alias keeps its own tree (`$game_scripts$`, `x` is `gamedata/scripts/x`,
+-- never the config `configs/scripts/x`). A single argument stays one path.
 function fs:exist(alias, name)
-  local path = name ~= nil and join_path(alias, name) or tostring(alias)
-  if __gwe_fs_exists(path) then return true end
+  if name ~= nil then
+    if __gwe_fs_exists_pair(tostring(alias), tostring(name)) then return true end
+    return nil
+  end
+  if __gwe_fs_exists(tostring(alias)) then return true end
   return nil
 end
 
 function fs:path_exist(alias)
-  return __gwe_fs_isdir(join_path(alias, "")) or __gwe_fs_isdir(tostring(alias))
+  return __gwe_fs_isdir_pair(tostring(alias), "") or __gwe_fs_isdir(tostring(alias))
 end
 
 function fs:physical_path(alias, name)
-  local path = name ~= nil and join_path(alias, name) or tostring(alias)
+  if name ~= nil then
+    if __gwe_fs_exists_pair(tostring(alias), tostring(name)) then
+      return join_path(alias, name)
+    end
+    return ""
+  end
+  local path = tostring(alias)
   if __gwe_fs_exists(path) then return path end
   return ""
 end
@@ -347,8 +481,12 @@ function fs:file_copy(src, dst)
 end
 
 function fs:file_delete(alias, name)
-  local path = name ~= nil and join_path(alias, name) or tostring(alias)
-  local r = __gwe_fs_delete(path)
+  local r
+  if name ~= nil then
+    r = __gwe_fs_delete_pair(tostring(alias), tostring(name))
+  else
+    r = __gwe_fs_delete(tostring(alias))
+  end
   if r[1] ~= nil and r[2] ~= nil and type(r[1]) == "boolean" then
     fs_log("WARNING: getFS():file_delete failed: " .. tostring(r[2]))
   end
@@ -368,18 +506,17 @@ function fs:file_list_open_ex(path, flags, mask)
 end
 
 function fs:file_list_open(alias, a, b)
-  local path, flags
+  local entries, flags
   if b ~= nil then
-    path = join_path(alias, a)
     flags = tonumber(b) or 1
+    entries = __gwe_fs_list_ex_pair(tostring(alias), tostring(a), flags, "*")
   elseif a == nil or type(a) == "number" then
-    path = join_path(alias, "")
     flags = tonumber(a) or 1
+    entries = __gwe_fs_list_ex_pair(tostring(alias), "", flags, "*")
   else
-    path = join_path(alias, a)
     flags = 1
+    entries = __gwe_fs_list_ex_pair(tostring(alias), tostring(a), flags, "*")
   end
-  local entries = __gwe_fs_list_ex(path, flags, "*")
   if entries[1] == false then
     return nil
   end
@@ -417,7 +554,7 @@ if rawget(_G, "FS") == nil then
   FS.update_path = function(alias, rel) return join_path(alias, rel) end
   FS.exist = function(alias, name)
     if name == nil then return __gwe_fs_exists(tostring(alias)) end
-    return __gwe_fs_exists(join_path(alias, name))
+    return __gwe_fs_exists_pair(tostring(alias), tostring(name))
   end
   FS.path_exist = function(alias) return fs:path_exist(alias) end
   FS.physical_path = function(alias, name) return fs:physical_path(alias, name) end

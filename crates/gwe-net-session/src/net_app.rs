@@ -356,6 +356,352 @@ pub fn level_fingerprint(root: &str, level: &str) -> Result<(String, u64), Strin
 }
 
 // ---------------------------------------------------------------------------------------------
+// World readiness / map identity gate (plan 64 W1)
+// ---------------------------------------------------------------------------------------------
+
+/// Prefix of `all.spawn` covered by the world data profile (the subgraph the
+/// 58/R3 snapshot `Profile` binding hashes).
+const WORLD_PROFILE_ALL_SPAWN_PREFIX_BYTES: u64 = 1 << 20;
+
+/// What the application's world loader produced before a network session is
+/// published (plan 64 W1).
+///
+/// A session must not open with an identity hashed from the map files on disk
+/// while the running world is something else (or nothing): the CLI level name
+/// (`--level`, the `factory` default) is only a request, not a loaded world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldMap {
+    /// A level finished loading: `level` is the level that is really in the
+    /// world (not merely the requested name).
+    Ready {
+        /// Loaded level name.
+        level: String,
+    },
+    /// `--test-scene`: the explicit diagnostic viewer, no level assets.
+    TestScene,
+    /// Nothing is loaded (or the level load failed) — no session may start.
+    NotLoaded {
+        /// Why there is no world (the load error, or `"level not loaded"`).
+        reason: String,
+    },
+}
+
+impl WorldMap {
+    /// A level that finished loading.
+    pub fn ready(level: &str) -> Self {
+        WorldMap::Ready {
+            level: level.to_owned(),
+        }
+    }
+
+    /// The diagnostic `--test-scene` viewer.
+    pub fn test_scene() -> Self {
+        WorldMap::TestScene
+    }
+
+    /// No playable world (`reason` is the load failure or `"level not loaded"`).
+    pub fn not_loaded(reason: &str) -> Self {
+        WorldMap::NotLoaded {
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// Whether a network session may be published from this state at all.
+    pub fn is_playable(&self) -> bool {
+        !matches!(self, WorldMap::NotLoaded { .. })
+    }
+}
+
+/// Data profile of the world a session is bound to (plan 64 W1): the level
+/// data that defines the playable world — `level.ai`, `level.spawn`,
+/// `level.game` and the `all.spawn` subgraph — hashed from the same snapshot
+/// read as the identity. It is the world-side counterpart of the 58/R3
+/// snapshot `Profile` binding (same file set, same FNV-1a 64 with the total
+/// size and prefix length folded in), so a session, a save and a snapshot
+/// name the same world data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldDataProfile {
+    /// Version of the binding (`LEVEL_PROFILE_VERSION`).
+    pub profile_version: u32,
+    /// `level.ai` size in bytes (`0` when absent).
+    pub ai_bytes: u64,
+    /// `level.ai` hash.
+    pub ai_hash: u64,
+    /// `level.spawn` size in bytes.
+    pub spawn_bytes: u64,
+    /// `level.spawn` hash.
+    pub spawn_hash: u64,
+    /// `level.game` size in bytes.
+    pub game_bytes: u64,
+    /// `level.game` hash.
+    pub game_hash: u64,
+    /// `all.spawn` size in bytes.
+    pub all_spawn_bytes: u64,
+    /// `all.spawn` subgraph (prefix) hash.
+    pub all_spawn_hash: u64,
+}
+
+impl WorldDataProfile {
+    /// Empty profile of the `--test-scene` viewer (no level data).
+    pub const fn empty() -> Self {
+        Self {
+            profile_version: LEVEL_PROFILE_VERSION,
+            ai_bytes: 0,
+            ai_hash: 0,
+            spawn_bytes: 0,
+            spawn_hash: 0,
+            game_bytes: 0,
+            game_hash: 0,
+            all_spawn_bytes: 0,
+            all_spawn_hash: 0,
+        }
+    }
+
+    /// Combined hash of every profile field.
+    pub fn combined_hash(&self) -> u64 {
+        let mut hasher = Fnv1a64::new();
+        hasher.update(&self.profile_version.to_le_bytes());
+        for value in [
+            self.ai_bytes,
+            self.ai_hash,
+            self.spawn_bytes,
+            self.spawn_hash,
+            self.game_bytes,
+            self.game_hash,
+            self.all_spawn_bytes,
+            self.all_spawn_hash,
+        ] {
+            hasher.update(&value.to_le_bytes());
+        }
+        hasher.finish()
+    }
+
+    /// One-line summary for logs.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "profile v{} ai {:#018x} ({} B) spawn {:#018x} ({} B) game {:#018x} ({} B) all.spawn {:#018x} ({} B)",
+            self.profile_version,
+            self.ai_hash,
+            self.ai_bytes,
+            self.spawn_hash,
+            self.spawn_bytes,
+            self.game_hash,
+            self.game_bytes,
+            self.all_spawn_hash,
+            self.all_spawn_bytes
+        )
+    }
+}
+
+/// Hashes one profile file with the 58/R3 `Profile` binding scheme: FNV-1a 64
+/// over the total size, the hashed prefix length and the first `prefix_bytes`
+/// bytes; `(0, 0)` when the file is absent or unreadable.
+fn hash_profile_file(path: &Path, prefix_bytes: u64) -> (u64, u64) {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0);
+    }
+    let total = meta.len();
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, 0);
+    };
+    let mut hasher = Fnv1a64::new();
+    hasher.update(&total.to_le_bytes());
+    hasher.update(&prefix_bytes.to_le_bytes());
+    let mut reader = std::io::BufReader::new(file).take(prefix_bytes);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(_) => return (0, 0),
+        }
+    }
+    (total, hasher.finish())
+}
+
+/// Computes the world data profile of `level` under `<root>/gamedata` (or
+/// `<root>` when it *is* a `gamedata` directory).
+pub fn world_data_profile(root: &str, level: &str) -> Result<WorldDataProfile, String> {
+    validate_level_name(level)?;
+    let root_path = Path::new(root);
+    let gamedata = {
+        let g = root_path.join("gamedata");
+        if g.is_dir() {
+            g
+        } else {
+            root_path.to_path_buf()
+        }
+    };
+    let level_dir = gamedata.join("levels").join(level);
+    let (ai_bytes, ai_hash) = hash_profile_file(&level_dir.join("level.ai"), u64::MAX);
+    let (spawn_bytes, spawn_hash) = hash_profile_file(&level_dir.join("level.spawn"), u64::MAX);
+    let (game_bytes, game_hash) = hash_profile_file(&level_dir.join("level.game"), u64::MAX);
+    let (all_spawn_bytes, all_spawn_hash) = hash_profile_file(
+        &gamedata.join("spawns").join("all.spawn"),
+        WORLD_PROFILE_ALL_SPAWN_PREFIX_BYTES,
+    );
+    Ok(WorldDataProfile {
+        profile_version: LEVEL_PROFILE_VERSION,
+        ai_bytes,
+        ai_hash,
+        spawn_bytes,
+        spawn_hash,
+        game_bytes,
+        game_hash,
+        all_spawn_bytes,
+        all_spawn_hash,
+    })
+}
+
+/// The validated map of a network session (plan 64 W1): the handshake
+/// identity and the world data profile of the same world. Only
+/// [`session_map`] / [`validate_map_identity`] build it, so a `SessionMap`
+/// passed to [`NetSession::host_map`] / [`NetSession::client_map`] is known
+/// to describe the loaded world and never an unloaded or different map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionMap {
+    identity: LevelIdentity,
+    profile: WorldDataProfile,
+    test_scene: bool,
+}
+
+impl SessionMap {
+    /// Handshake identity (level name + `level.geom` / `level.cform` /
+    /// `level.ltx` + `system.ltx` hashes; the v1 fingerprint is unchanged).
+    pub fn identity(&self) -> &LevelIdentity {
+        &self.identity
+    }
+
+    /// World data profile of the same world.
+    pub fn profile(&self) -> &WorldDataProfile {
+        &self.profile
+    }
+
+    /// `true` for the diagnostic `--test-scene` viewer.
+    pub fn test_scene(&self) -> bool {
+        self.test_scene
+    }
+
+    /// One-line summary for logs.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} | {}{}",
+            self.identity.summary_line(),
+            self.profile.summary_line(),
+            if self.test_scene { " | test-scene" } else { "" }
+        )
+    }
+}
+
+/// Error of a world that is not loaded: a network session must not publish an
+/// identity hashed from map files while no playable world is running.
+fn world_not_loaded(reason: &str) -> String {
+    format!("network session refused: the game world is not loaded ({reason})")
+}
+
+/// Resolves the map a network session is about to publish (plan 64 W1):
+///
+/// * [`WorldMap::NotLoaded`] — an error: no session without a loaded world;
+/// * [`WorldMap::TestScene`] — the constant test-scene identity and an empty
+///   profile;
+/// * [`WorldMap::Ready`] — the identity hashed from `<root>/gamedata` for the
+///   loaded level plus the world data profile of the same snapshot.
+pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
+    match world {
+        WorldMap::NotLoaded { reason } => Err(world_not_loaded(reason)),
+        WorldMap::TestScene => Ok(SessionMap {
+            identity: LevelIdentity::test_scene(),
+            profile: WorldDataProfile::empty(),
+            test_scene: true,
+        }),
+        WorldMap::Ready { level } => {
+            let identity = level_identity(root, level)?;
+            let profile = world_data_profile(root, level)?;
+            Ok(SessionMap {
+                identity,
+                profile,
+                test_scene: false,
+            })
+        }
+    }
+}
+
+/// Checks that an already hashed `identity` describes the loaded world
+/// `world` under `root` (plan 64 W1) and returns the validated [`SessionMap`]:
+///
+/// * an unloaded world is refused;
+/// * the `--test-scene` identity is valid only for the `--test-scene` viewer,
+///   and a loaded level must never publish the test-scene identity;
+/// * the identity's level name must equal the loaded level;
+/// * every hash is recomputed from `<root>/gamedata` and compared, so a map
+///   that changed between the identity hash and the session start is a
+///   reported mismatch naming the changed file.
+pub fn validate_map_identity(
+    root: &str,
+    world: &WorldMap,
+    identity: &LevelIdentity,
+) -> Result<SessionMap, String> {
+    match world {
+        WorldMap::NotLoaded { reason } => Err(world_not_loaded(reason)),
+        WorldMap::TestScene => {
+            let expected = LevelIdentity::test_scene();
+            if *identity != expected {
+                return Err(format!(
+                    "map identity mismatch: the '--test-scene' viewer can only publish the test-scene identity, got {}",
+                    identity.summary_line()
+                ));
+            }
+            Ok(SessionMap {
+                identity: expected,
+                profile: WorldDataProfile::empty(),
+                test_scene: true,
+            })
+        }
+        WorldMap::Ready { level } => {
+            if identity.name == TEST_SCENE_LEVEL {
+                return Err(format!(
+                    "map identity mismatch: the test-scene identity cannot be published for the loaded level '{level}'"
+                ));
+            }
+            if identity.name != *level {
+                return Err(format!(
+                    "map identity mismatch: the session identity is for level '{}' but the loaded world is '{level}'",
+                    identity.name
+                ));
+            }
+            let fresh = level_identity(root, level)?;
+            let mut changed: Vec<&str> = Vec::new();
+            if fresh.configs_hash != identity.configs_hash {
+                changed.push("level.ltx + configs/system.ltx");
+            }
+            if fresh.geom_hash != identity.geom_hash {
+                changed.push("level.geom");
+            }
+            if fresh.cform_hash != identity.cform_hash {
+                changed.push("level.cform");
+            }
+            if !changed.is_empty() {
+                return Err(format!(
+                    "map identity mismatch for level '{level}': {} changed since the identity was hashed (identity {}, current {})",
+                    changed.join(", "),
+                    identity.summary_line(),
+                    fresh.summary_line()
+                ));
+            }
+            let profile = world_data_profile(root, level)?;
+            Ok(SessionMap {
+                identity: identity.clone(),
+                profile,
+                test_scene: false,
+            })
+        }
+    }
+}
+// ---------------------------------------------------------------------------------------------
 // Name validation
 // ---------------------------------------------------------------------------------------------
 
@@ -575,6 +921,10 @@ pub struct NetSession {
     reconnect: reconnect::ReconnectState,
     /// Plan 53 N1: id in the active-session registry (`0` = not registered/closed).
     activity: u64,
+    /// Plan 64 W1: the validated map this session was published with (set by
+    /// [`NetSession::start_with_map`] / [`NetSession::host_map`] /
+    /// [`NetSession::client_map`]; `None` for the identity-only constructors).
+    map: Option<SessionMap>,
 }
 
 #[allow(dead_code)] // session accessors are used by the console, tests and the next network waves
@@ -655,6 +1005,7 @@ impl NetSession {
                     wave22c: Wave22c::default(),
                     reconnect: reconnect::ReconnectState::default(),
                     activity: 0,
+                    map: None,
                 };
                 let addr = session
                     .transport
@@ -722,6 +1073,7 @@ impl NetSession {
                     wave22c: Wave22c::default(),
                     reconnect: reconnect::ReconnectState::default(),
                     activity: 0,
+                    map: None,
                 };
                 session.emit_info(&format!(
                     "net: connecting to {addr} (name '{name}', {})",
@@ -849,6 +1201,77 @@ impl NetSession {
         )
     }
 
+    // ---- map-gated constructors (plan 64 W1) --------------------------------------
+
+    /// Starts a session from a [`NetConfig`] and the validated [`SessionMap`]
+    /// of the loaded world (plan 64 W1).
+    ///
+    /// A session is only published with a map that was resolved through
+    /// [`session_map`] / [`validate_map_identity`]: an unloaded world, a map
+    /// that changed since the identity hash or a mismatching identity is an
+    /// error before the socket is bound / connected. `cfg.identity` must be
+    /// the map's identity.
+    pub fn start_with_map(cfg: NetConfig, map: SessionMap) -> Result<Self, String> {
+        if cfg.identity != map.identity {
+            return Err(format!(
+                "map identity mismatch: the session configuration carries {} but the validated map is {}",
+                cfg.identity.summary_line(),
+                map.identity.summary_line()
+            ));
+        }
+        let mut session = Self::start_with_replication(cfg, replication::ReplicationConfig::default())?;
+        session.attach_map(map);
+        Ok(session)
+    }
+
+    /// Starts a host session for the validated map of the loaded world (plan
+    /// 64 W1); the session logs and exposes the map it was published with.
+    pub fn host_map(
+        port: u16,
+        max_clients: usize,
+        name: &str,
+        map: SessionMap,
+    ) -> Result<Self, String> {
+        Self::start_with_map(
+            NetConfig {
+                role: NetRole::Host,
+                connect: None,
+                port,
+                max_clients,
+                name: name.to_owned(),
+                identity: map.identity.clone(),
+            },
+            map,
+        )
+    }
+
+    /// Starts a client session for the validated map of the loaded world
+    /// (plan 64 W1).
+    pub fn client_map(addr: &str, name: &str, map: SessionMap) -> Result<Self, String> {
+        Self::start_with_map(
+            NetConfig {
+                role: NetRole::Client,
+                connect: Some(addr.to_owned()),
+                port: DEFAULT_PORT,
+                max_clients: DEFAULT_MAX_CLIENTS,
+                name: name.to_owned(),
+                identity: map.identity.clone(),
+            },
+            map,
+        )
+    }
+
+    /// Binds the validated map to the session and logs it.
+    fn attach_map(&mut self, map: SessionMap) {
+        self.emit_info(&format!("net: world map ready: {}", map.summary_line()));
+        self.map = Some(map);
+    }
+
+    /// The validated map this session was published with (plan 64 W1);
+    /// `None` for the identity-only constructors.
+    pub fn map(&self) -> Option<&SessionMap> {
+        self.map.as_ref()
+    }
     // ---- accessors ------------------------------------------------------------------
 
     /// Host or client.
@@ -3214,6 +3637,186 @@ mod tests {
         std::fs::remove_file(level_dir.join("level.cform")).unwrap();
         let err = level_fingerprint(&root_str, "testlvl").unwrap_err();
         assert!(err.contains("level.cform"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- world readiness / map identity gate (plan 64 W1) --------------------------
+
+    /// Minimal level tree for the map gate: the three identity files, the
+    /// world profile files and `map2` as a second complete level.
+    fn map_root(tag: &str) -> std::path::PathBuf {
+        let root = temp_root(tag);
+        for level in ["map1", "map2"] {
+            let level_dir = root.join("gamedata/levels").join(level);
+            std::fs::create_dir_all(&level_dir).unwrap();
+            std::fs::write(level_dir.join("level.geom"), format!("geom-{level}")).unwrap();
+            std::fs::write(level_dir.join("level.cform"), format!("cform-{level}")).unwrap();
+            std::fs::write(level_dir.join("level.ltx"), format!("[level]\nname = {level}\n"))
+                .unwrap();
+            std::fs::write(level_dir.join("level.ai"), b"ai-graph").unwrap();
+            std::fs::write(level_dir.join("level.spawn"), b"spawn-table").unwrap();
+            std::fs::write(level_dir.join("level.game"), b"game-table").unwrap();
+        }
+        std::fs::create_dir_all(root.join("gamedata/configs")).unwrap();
+        std::fs::create_dir_all(root.join("gamedata/spawns")).unwrap();
+        std::fs::write(root.join("gamedata/configs/system.ltx"), b"[system]\n").unwrap();
+        std::fs::write(root.join("gamedata/spawns/all.spawn"), b"all-spawn").unwrap();
+        root
+    }
+
+    #[test]
+    fn session_map_refuses_an_unloaded_world_and_profiles_the_loaded_one() {
+        let root = map_root("w1-unloaded");
+        let root_str = root.to_string_lossy().to_string();
+
+        // No loaded world: no map is produced, the reason is reported.
+        let err = session_map(
+            &root_str,
+            &WorldMap::not_loaded("level load failed: parse level.geom"),
+        )
+        .expect_err("an unloaded world must be refused");
+        assert!(err.contains("game world is not loaded"), "{err}");
+        assert!(err.contains("parse level.geom"), "{err}");
+        let identity = level_identity(&root_str, "map1").expect("identity");
+        assert!(!WorldMap::not_loaded("level not loaded").is_playable());
+        let err = validate_map_identity(
+            &root_str,
+            &WorldMap::not_loaded("level not loaded"),
+            &identity,
+        )
+        .expect_err("an unloaded world must be refused");
+        assert!(err.contains("game world is not loaded"), "{err}");
+
+        // A loaded level: identity + data profile of the same snapshot.
+        let map = session_map(&root_str, &WorldMap::ready("map1")).expect("map");
+        assert_eq!(map.identity(), &identity);
+        assert!(!map.test_scene());
+        let profile = *map.profile();
+        assert_eq!(profile.profile_version, LEVEL_PROFILE_VERSION);
+        assert_eq!((profile.ai_bytes, profile.spawn_bytes), (8, 11));
+        assert_eq!((profile.game_bytes, profile.all_spawn_bytes), (10, 9));
+        assert!(
+            profile.ai_hash != 0
+                && profile.spawn_hash != 0
+                && profile.game_hash != 0
+                && profile.all_spawn_hash != 0
+        );
+        assert!(map.summary_line().contains("profile v1"), "{}", map.summary_line());
+
+        // The data profile is part of the map: a changed `level.ai` changes it
+        // without touching the v1 handshake identity.
+        std::fs::write(root.join("gamedata/levels/map1/level.ai"), b"ai-graph-v2").unwrap();
+        let changed = session_map(&root_str, &WorldMap::ready("map1")).expect("map again");
+        assert_eq!(changed.identity(), map.identity());
+        assert_ne!(changed.profile(), &profile);
+        assert_ne!(changed.profile().ai_hash, profile.ai_hash);
+        assert_eq!(changed.profile().spawn_hash, profile.spawn_hash);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn map_identity_mismatch_names_the_world_or_the_changed_file() {
+        let root = map_root("w1-mismatch");
+        let root_str = root.to_string_lossy().to_string();
+        let map1 = session_map(&root_str, &WorldMap::ready("map1")).expect("map1");
+
+        // The identity is for another level than the loaded world.
+        let err = validate_map_identity(&root_str, &WorldMap::ready("map2"), map1.identity())
+            .expect_err("another level must be refused");
+        assert!(err.contains("map identity mismatch"), "{err}");
+        assert!(err.contains("'map2'"), "{err}");
+        assert!(err.contains("'map1'"), "{err}");
+
+        // A loaded level must never publish the diagnostic test-scene identity.
+        let err =
+            validate_map_identity(&root_str, &WorldMap::ready("map1"), &LevelIdentity::test_scene())
+                .expect_err("test-scene identity on a loaded level");
+        assert!(err.contains("test-scene identity"), "{err}");
+
+        // The test-scene viewer only accepts its constant identity.
+        let err = validate_map_identity(&root_str, &WorldMap::test_scene(), map1.identity())
+            .expect_err("a real identity on the test-scene viewer");
+        assert!(err.contains("test-scene"), "{err}");
+        let scene = session_map(&root_str, &WorldMap::test_scene()).expect("test scene map");
+        assert!(scene.test_scene());
+        assert_eq!(scene.identity(), &LevelIdentity::test_scene());
+        assert_eq!(scene.profile(), &WorldDataProfile::empty());
+
+        // The same identity validates against its world and carries the profile.
+        let validated =
+            validate_map_identity(&root_str, &WorldMap::ready("map1"), map1.identity())
+                .expect("validated map");
+        assert_eq!(&validated, &map1);
+
+        // A map that changed between the identity hash and the session start
+        // is a mismatch naming the file.
+        std::fs::write(root.join("gamedata/levels/map1/level.geom"), b"geom-changed").unwrap();
+        let err = validate_map_identity(&root_str, &WorldMap::ready("map1"), map1.identity())
+            .expect_err("a changed geom must be refused");
+        assert!(err.contains("map identity mismatch"), "{err}");
+        assert!(err.contains("level.geom"), "{err}");
+        std::fs::write(root.join("gamedata/levels/map1/level.cform"), b"cform-changed").unwrap();
+        std::fs::write(root.join("gamedata/configs/system.ltx"), b"[system]\nv = 2\n").unwrap();
+        let err = validate_map_identity(&root_str, &WorldMap::ready("map1"), map1.identity())
+            .expect_err("changed cform/configs must be refused");
+        assert!(err.contains("level.cform"), "{err}");
+        assert!(err.contains("system.ltx"), "{err}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn host_and_client_publish_the_validated_map() {
+        let root = map_root("w1-session");
+        let root_str = root.to_string_lossy().to_string();
+        let map = session_map(&root_str, &WorldMap::ready("map1")).expect("map");
+
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).expect("host map");
+        assert_eq!(host.map().map(SessionMap::identity), Some(map.identity()));
+        assert_eq!(host.identity(), map.identity());
+        // The v1 handshake fingerprint is the same identity as before the gate.
+        assert_eq!(
+            host.identity().fingerprint(),
+            level_identity(&root_str, "map1").unwrap().fingerprint()
+        );
+        let addr = loopback_addr(&host);
+        let mut client = NetSession::client_map(&addr, "Client", map.clone()).expect("client map");
+        assert_eq!(client.map().map(SessionMap::test_scene), Some(false));
+        let joined = pump(&mut host, &mut client, |host, client| {
+            host.joined_count() == 1 && client.is_connected()
+        });
+        assert!(joined, "the handshake with the validated map must complete");
+        assert_eq!(host.joined_names(), vec!["Client".to_owned()]);
+        host.shutdown();
+        client.shutdown();
+
+        // A configuration whose identity disagrees with the validated map is
+        // refused before any socket is bound.
+        let mut changed = map.identity().clone();
+        changed.geom_hash ^= 1;
+        let err = match NetSession::start_with_map(
+            NetConfig {
+                role: NetRole::Host,
+                connect: None,
+                port: 0,
+                max_clients: 4,
+                name: "Host".to_owned(),
+                identity: changed,
+            },
+            map.clone(),
+        ) {
+            Ok(_) => panic!("a mismatching identity must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("map identity mismatch"), "{err}");
+
+        // The diagnostic viewer publishes the constant test-scene map.
+        let scene = session_map(&root_str, &WorldMap::test_scene()).expect("test scene map");
+        let mut viewer = NetSession::host_map(0, 2, "Viewer", scene).expect("test-scene host");
+        assert_eq!(
+            viewer.map().map(SessionMap::identity),
+            Some(&LevelIdentity::test_scene())
+        );
+        viewer.shutdown();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

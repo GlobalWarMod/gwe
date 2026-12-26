@@ -43,8 +43,21 @@
 //!   `save_at_end(false)` anyway, `_g.script:2692`);
 //! * `set_override_names` is a flag only (our writer always overwrites).
 //!
-//! After a save the parse cache entry of the path is replaced, so any handle
-//! (and `ini_file(path)` called later) sees the new text immediately.
+//! # Missing sources and revisions (plan 64 F1/F3)
+//!
+//! * `save`/`save_as`/`save_as_direct` of a handle without its own edits copy
+//!   the source file, so the source must read successfully right now: a
+//!   vanished or unreadable source (or a path that never existed and was
+//!   never edited) is an error before the destination is touched and before
+//!   the handle is rebound. A successfully read empty file is not an error.
+//! * After a successful write the editor and the parsed view of the handle
+//!   share one revision bound to the new address (includes resolve against
+//!   it), every clean cached document — the `#include` parents among them —
+//!   is dropped and the shared entry is refreshed through the effective read
+//!   (overlay first). A partial `LtxSaveMode::Both` save names the copy that
+//!   landed, invalidates the destination and keeps the handle's binding; an
+//!   edited handle saving onto a key another save already rewrote reports a
+//!   conflict.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -53,7 +66,7 @@ use gwe_assets::{LtxDocument, LtxEditor};
 use gwe_script::{NativeFn, ScriptError, ScriptHost, ScriptResult, ScriptValue};
 
 use crate::error::LuaApiError;
-use crate::xray_vfs::{Location, XrayVfs};
+use crate::xray_vfs::{Location, ReadOutcome, XrayVfs};
 
 /// Maximum number of open handles; the least recently used handle without
 /// in-memory edits is dropped when the limit is reached (LuaJIT has no `__gc`
@@ -70,16 +83,21 @@ struct IniState {
     vfs: XrayVfs,
     /// Parsed documents (with `#include` resolved) by canonical key.
     files: BTreeMap<String, Arc<LtxDocument>>,
+    /// Revision of every key a save of this VM touched (plan 64 F3): a handle
+    /// with its own edits remembers the revision it was created from, so a
+    /// save onto a key another handle already rewrote is a conflict.
+    revisions: BTreeMap<String, u64>,
+    next_revision: u64,
     handles: BTreeMap<u64, Handle>,
     next_id: u64,
     clock: u64,
 }
 
 /// Owned copy of a handle: the line-preserving editor (writes) and the
-/// parsed view with `#include` resolved (reads).
+/// parsed view with `#include` resolved (reads), sharing one revision.
 struct Owned {
     editor: LtxEditor,
-    doc: LtxDocument,
+    doc: Arc<LtxDocument>,
 }
 
 struct Handle {
@@ -90,6 +108,14 @@ struct Handle {
     /// Owned document: present once the handle was edited, its read-only flag
     /// was changed or it was created from text.
     owned: Option<Owned>,
+    /// Whether the file is known to exist: `true` when the handle was opened
+    /// on an existing file or a read succeeded. `false` is a *new* document
+    /// that never existed (plan 64 F1) — a path that was known to exist and
+    /// then vanished is an error, never an empty document.
+    known_existing: bool,
+    /// Revision of the source the owned document was created from (plan 64
+    /// F3): bumped by every save, compared before an in-place save.
+    base_revision: u64,
     /// `eReadOnly` of the handle (`set_readonly`).
     readonly: bool,
     /// `save_at_end` flag (stored only, see the module docs).
@@ -188,10 +214,16 @@ impl IniState {
             return Err(format!("'{path}': a file name is required"));
         }
         let key = loc.key();
+        // Plan 64 F1: what is known about the source at open time. An existing
+        // file that later vanishes is an error; a path that never existed is a
+        // new document.
+        let known_existing = self.vfs.exists_loc(&loc);
         Ok(self.insert_handle(Handle {
             key,
             loc: Some(loc),
             owned: None,
+            known_existing,
+            base_revision: 0,
             readonly,
             save_at_end: true,
             override_names: false,
@@ -202,11 +234,13 @@ impl IniState {
     fn open_text(&mut self, text: &str) -> u64 {
         let mut editor = LtxEditor::parse(text);
         editor.set_readonly(true);
-        let doc = self.vfs.parse_config_text(text);
+        let doc = Arc::new(self.vfs.parse_config_text(text));
         self.insert_handle(Handle {
             key: String::new(),
             loc: None,
             owned: Some(Owned { editor, doc }),
+            known_existing: false,
+            base_revision: 0,
             readonly: true,
             save_at_end: true,
             override_names: false,
@@ -214,39 +248,79 @@ impl IniState {
         })
     }
 
-    /// Reads the file of `loc`: `Ok(None)` for a missing file (a new file),
-    /// `Err` for an existing but unreadable one — a read failure must surface
-    /// instead of becoming an empty document that could overwrite a target.
-    fn read_loc_required(&self, loc: &Location) -> Result<Option<Vec<u8>>, String> {
-        match self.vfs.read_loc(loc) {
-            Some(bytes) => Ok(Some(bytes)),
-            None if self.vfs.exists_loc(loc) => Err(format!("cannot read '{}'", loc.key())),
-            None => Ok(None),
+    /// Reads the source file of a handle (plan 64 F1). The explicit VFS result
+    /// separates a successfully read file — its bytes may be empty — from an
+    /// unreadable one and from a path with no file at all:
+    ///
+    /// * `Ok(Some(bytes))` — read successfully;
+    /// * `Ok(None)` — nothing there and nothing was known to be there (a new
+    ///   document, `create_ini_file`-like empty content);
+    /// * `Err(message)` — the source is a known file that no longer exists, or
+    ///   exists but cannot be read (directory, access denied, I/O error). A
+    ///   failed read never turns into an empty document that could overwrite
+    ///   a target.
+    fn read_source(&self, loc: &Location, known_existing: bool) -> Result<Option<Vec<u8>>, String> {
+        match self.vfs.read_loc_explicit(loc) {
+            ReadOutcome::Bytes(bytes) => Ok(Some(bytes)),
+            ReadOutcome::Missing if !known_existing => Ok(None),
+            ReadOutcome::Missing => Err(format!(
+                "cannot read '{}': the file no longer exists (the handle was opened on an existing file)",
+                loc.key()
+            )),
+            ReadOutcome::Denied(reason) => {
+                Err(format!("cannot read '{}': {reason}", loc.key()))
+            }
         }
+    }
+
+    /// Revision of a key (`0` = no save of this VM wrote it).
+    fn revision_of(&self, key: &str) -> u64 {
+        self.revisions.get(key).copied().unwrap_or(0)
+    }
+
+    /// Marks `key` as rewritten and returns its new revision.
+    fn bump_revision(&mut self, key: &str) -> u64 {
+        self.next_revision += 1;
+        let revision = self.next_revision;
+        self.revisions.insert(key.to_owned(), revision);
+        revision
     }
 
     /// Reads through the handle: the owned document, or the shared cache entry
     /// of its path (loaded on demand, `#include` resolved).
     fn with_document<R>(&mut self, id: u64, f: impl FnOnce(&LtxDocument) -> R) -> Result<R, String> {
         self.touch(id);
-        let (key, loc, owned) = {
+        let (key, loc, owned, known_existing) = {
             let handle = self.handles.get(&id).ok_or_else(not_open)?;
-            (handle.key.clone(), handle.loc.clone(), handle.owned.is_some())
+            (
+                handle.key.clone(),
+                handle.loc.clone(),
+                handle.owned.is_some(),
+                handle.known_existing,
+            )
         };
         if owned {
             let handle = self.handles.get(&id).ok_or_else(not_open)?;
             let owned = handle.owned.as_ref().ok_or_else(not_open)?;
             return Ok(f(&owned.doc));
         }
+        if key.is_empty() {
+            return Err(not_open());
+        }
         if !self.files.contains_key(&key) {
             let loc = loc.ok_or_else(not_open)?;
-            let doc = match self.read_loc_required(&loc)? {
+            let (doc, existing) = match self.read_source(&loc, known_existing)? {
                 Some(bytes) => {
                     let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
-                    self.vfs.parse_document(&text, &loc)
+                    (self.vfs.parse_document(&text, &loc), true)
                 }
-                None => LtxDocument::default(),
+                None => (LtxDocument::default(), false),
             };
+            if existing {
+                if let Some(handle) = self.handles.get_mut(&id) {
+                    handle.known_existing = true;
+                }
+            }
             self.files.insert(key.clone(), Arc::new(doc));
         }
         let cached = self.files.get(&key).ok_or_else(not_open)?;
@@ -256,19 +330,25 @@ impl IniState {
     /// Gives the handle its own copy (editor + parsed view) of its file.
     fn ensure_owned(&mut self, id: u64) -> Result<(), String> {
         self.touch(id);
-        let (loc, readonly, has_owned) = {
+        let (key, loc, readonly, has_owned, known_existing) = {
             let handle = self.handles.get(&id).ok_or_else(not_open)?;
-            (handle.loc.clone(), handle.readonly, handle.owned.is_some())
+            (
+                handle.key.clone(),
+                handle.loc.clone(),
+                handle.readonly,
+                handle.owned.is_some(),
+                handle.known_existing,
+            )
         };
         if has_owned {
             return Ok(());
         }
-        let mut editor = match &loc {
-            Some(loc) => match self.read_loc_required(loc)? {
-                Some(bytes) => LtxEditor::from_bytes(&bytes),
-                None => LtxEditor::default(),
+        let (mut editor, existing) = match &loc {
+            Some(loc) => match self.read_source(loc, known_existing)? {
+                Some(bytes) => (LtxEditor::from_bytes(&bytes), true),
+                None => (LtxEditor::default(), false),
             },
-            None => LtxEditor::default(),
+            None => (LtxEditor::default(), false),
         };
         editor.set_readonly(readonly);
         let text = editor.to_text();
@@ -276,8 +356,17 @@ impl IniState {
             Some(loc) => self.vfs.parse_document(&text, loc),
             None => self.vfs.parse_config_text(&text),
         };
+        // The owned edits start from the revision the file is at right now.
+        let base_revision = self.revision_of(&key);
         if let Some(handle) = self.handles.get_mut(&id) {
-            handle.owned = Some(Owned { editor, doc });
+            handle.owned = Some(Owned {
+                editor,
+                doc: Arc::new(doc),
+            });
+            if existing {
+                handle.known_existing = true;
+            }
+            handle.base_revision = base_revision;
         }
         Ok(())
     }
@@ -295,50 +384,119 @@ impl IniState {
         let owned = handle.owned.as_mut().ok_or_else(not_open)?;
         let result = f(&mut owned.editor)?;
         let text = owned.editor.to_text();
-        owned.doc = match &loc {
+        owned.doc = Arc::new(match &loc {
             Some(loc) => vfs.parse_document(&text, loc),
             None => vfs.parse_config_text(&text),
-        };
+        });
         Ok(result)
     }
 
     /// Writes the handle to `path` (or its own path) and rebinds it there.
+    ///
+    /// * Plan 64 F1 — a handle without its own edits is a copy of its source
+    ///   file: the source has to be read successfully (an empty file is a
+    ///   successful read), otherwise the save fails before the destination is
+    ///   touched and before the handle is rebound.
+    /// * Plan 64 F3 — after a successful write the editor and the parsed view
+    ///   share one revision bound to the new address, the clean cached
+    ///   documents (the `#include` parents among them) are dropped so the next
+    ///   read sees the new content, and a `Both` save that only landed in one
+    ///   copy says which one and leaves the handle where it was.
+    /// * Plan 64 F3 — an edited handle saving onto the key it was created from
+    ///   while another save already bumped that key's revision is a conflict.
     fn save(&mut self, id: u64, path: Option<&str>, direct: bool) -> Result<(), String> {
         self.touch(id);
-        let (current, bytes) = {
+        let (handle_key, handle_loc, owned, known_existing, base_revision) = {
             let handle = self.handles.get(&id).ok_or_else(not_open)?;
-            let bytes = match &handle.owned {
-                Some(owned) => owned.editor.to_bytes(),
-                None => {
-                    let loc = handle.loc.as_ref().ok_or_else(not_open)?;
-                    self.read_loc_required(loc)?.unwrap_or_default()
-                }
-            };
-            (handle.loc.clone(), bytes)
+            (
+                handle.key.clone(),
+                handle.loc.clone(),
+                handle.owned.is_some(),
+                handle.known_existing,
+                handle.base_revision,
+            )
         };
+        // 1. The bytes to write: the handle's own edits, or the source file
+        //    read right now — never an empty stand-in for a failed read.
+        let bytes = if owned {
+            let handle = self.handles.get(&id).ok_or_else(not_open)?;
+            let owned = handle.owned.as_ref().ok_or_else(not_open)?;
+            owned.editor.to_bytes()
+        } else {
+            let loc = handle_loc.clone().ok_or_else(not_open)?;
+            match self.read_source(&loc, known_existing)? {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(format!(
+                        "cannot save '{}': nothing was read (the file does not exist and the handle has no edits)",
+                        loc.key()
+                    ))
+                }
+            }
+        };
+        // 2. Resolve the destination before any write.
         let dest = match path {
             Some(path) => self.vfs.resolve(path)?,
-            None => current.clone().ok_or_else(|| {
+            None => handle_loc.clone().ok_or_else(|| {
                 "ini_file:save(): the handle has no file name (created from text)".to_owned()
             })?,
         };
-        let result = if direct {
+        let dest_key = dest.key();
+        // 3. Revision conflict: an edited handle must not silently overwrite a
+        //    newer save of the same key by another handle.
+        if owned && dest_key == handle_key {
+            let current = self.revision_of(&dest_key);
+            if current != base_revision {
+                return Err(format!(
+                    "cannot save '{}': conflict (the file was saved again by another handle: revision {current}, this handle is based on revision {base_revision})",
+                    dest_key
+                ));
+            }
+        }
+        // 4. Write.
+        let report = if direct {
             self.vfs.write_loc_direct(&dest, &bytes)
         } else {
             self.vfs.write_loc(&dest, &bytes)
         };
-        result?;
-        let new_key = dest.key();
-        let old_key = self.handles.get(&id).map(|h| h.key.clone()).unwrap_or_default();
-        if old_key != new_key && !old_key.is_empty() {
-            self.files.remove(&old_key);
+        if !report.outcome.any() {
+            return Err(report
+                .error
+                .unwrap_or_else(|| format!("cannot write '{dest_key}'")));
+        }
+        // 5. At least one copy landed: every clean cached document is stale
+        //    (include parents resolved their children through it) and the key
+        //    has a new revision.
+        self.files.clear();
+        let revision = self.bump_revision(&dest_key);
+        if let Some(error) = report.error {
+            // Partial save (`Both`): only the copy that landed changed; the
+            // handle keeps its old binding and nothing is hidden.
+            return Err(error);
         }
         let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
         let saved = Arc::new(self.vfs.parse_document(&text, &dest));
-        self.files.insert(new_key.clone(), saved);
+        // The shared entry reflects the effective read priority (overlay
+        // first) — what a fresh handle or a restarted process would see
+        // (plan 64 F3, layered boundary).
+        let effective = match self.vfs.read_loc_explicit(&dest) {
+            ReadOutcome::Bytes(fresh) if fresh != bytes => {
+                let (text, _) = gwe_assets::decode_ltx_bytes(&fresh);
+                Arc::new(self.vfs.parse_document(&text, &dest))
+            }
+            _ => saved.clone(),
+        };
+        self.files.insert(dest_key.clone(), effective);
+        // 6. Rebind the handle; its own parsed view is the saved text at the
+        //    new address (one revision shared by editor and document).
         if let Some(handle) = self.handles.get_mut(&id) {
-            handle.key = new_key;
+            handle.key = dest_key;
             handle.loc = Some(dest);
+            handle.known_existing = true;
+            handle.base_revision = revision;
+            if let Some(owned) = handle.owned.as_mut() {
+                owned.doc = saved;
+            }
         }
         Ok(())
     }
@@ -346,27 +504,35 @@ impl IniState {
     /// Drops the cached document of the handle's path and re-reads it.
     fn reload(&mut self, id: u64) -> Result<(), String> {
         self.touch(id);
-        let (key, loc) = {
+        let (key, loc, known_existing) = {
             let handle = self.handles.get(&id).ok_or_else(not_open)?;
-            (handle.key.clone(), handle.loc.clone())
+            (
+                handle.key.clone(),
+                handle.loc.clone(),
+                handle.known_existing,
+            )
         };
         if key.is_empty() {
             return Ok(());
         }
-        self.files.remove(&key);
-        let doc = match &loc {
-            Some(loc) => match self.read_loc_required(loc)? {
+        // Read before dropping the cache entry: a failed read (a vanished
+        // source) leaves the previous document in place.
+        let (doc, existing) = match &loc {
+            Some(loc) => match self.read_source(loc, known_existing)? {
                 Some(bytes) => {
                     let (text, _) = gwe_assets::decode_ltx_bytes(&bytes);
-                    self.vfs.parse_document(&text, loc)
+                    (self.vfs.parse_document(&text, loc), true)
                 }
-                None => LtxDocument::default(),
+                None => (LtxDocument::default(), false),
             },
-            None => LtxDocument::default(),
+            None => (LtxDocument::default(), false),
         };
         self.files.insert(key, Arc::new(doc));
         if let Some(handle) = self.handles.get_mut(&id) {
             handle.owned = None;
+            if existing {
+                handle.known_existing = true;
+            }
         }
         Ok(())
     }
@@ -625,6 +791,8 @@ pub(crate) fn register_natives(
         inner: Arc::new(Mutex::new(IniState {
             vfs: vfs.clone(),
             files: BTreeMap::new(),
+            revisions: BTreeMap::new(),
+            next_revision: 0,
             handles: BTreeMap::new(),
             next_id: 0,
             clock: 0,

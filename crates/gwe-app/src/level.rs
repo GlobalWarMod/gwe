@@ -1397,6 +1397,34 @@ impl Default for LoadOptions {
         }
     }
 }
+/// Additive phase timers and copy inventory of the materials load (plan 64
+/// M1): the breakdown of the "materials" phase into THM/dependency lookups,
+/// material tables, grouping, batches, draw map and DDS load, plus the bytes
+/// of the index buckets copied along the way.
+///
+/// Values are accumulated in plain `f64`/`u64` fields during the load and
+/// formatted once into a report line — nothing is formatted inside the
+/// per-material loop, and nothing outside a level load pays for it.
+#[derive(Default)]
+struct MaterialPhases {
+    /// Time spent in [`MaterialResolver::resolve`] for the per-key
+    /// dependencies (THM detail, bump, lightmap, hemi and the terrain detail
+    /// fallback).
+    deps_ms: f64,
+    /// Whole per-key loop (dependency resolve + identity/material table).
+    table_ms: f64,
+    /// Index grouping per material identity and the identity sort.
+    group_ms: f64,
+    /// Batch construction (merged index buffer + [`MaterialBatch`] records +
+    /// shared stub textures).
+    batch_ms: f64,
+    /// Visual draw map ([`build_visual_draws`]).
+    draws_ms: f64,
+    /// Index bytes copied from the per-key buckets into the identity groups.
+    key_group_copy_bytes: u64,
+    /// Index bytes copied from the identity groups into the merged buffer.
+    batch_copy_bytes: u64,
+}
 
 /// Loads a whole level (geometry, material textures + batches, camera focus)
 /// from an asset root.
@@ -1525,6 +1553,8 @@ pub fn load_with_options(
     // (lightmap / hemi / blend / water) on the shared stub texture
     // (`<base>|stub|...`); entries without any shader use the plain `""`
     // stub batch.
+    // Plan 64 M1: additive phase timers / copy inventory of this phase.
+    let mut phases = MaterialPhases::default();
     let t5 = Instant::now();
     let mut indices: Vec<u32> = Vec::new();
     let mut textures: Vec<WorldTexture> = Vec::new();
@@ -1629,6 +1659,9 @@ pub fn load_with_options(
             }
             lower
         };
+        // Plan 64 M1: the per-key dependency/table phase is timed as a whole;
+        // the resolver lookups inside it are accumulated separately.
+        let t_table = Instant::now();
         for (ki, key) in keys.iter().enumerate() {
             let spec = material_specs.get(key.as_str()).cloned().unwrap_or_default();
             let mut identity = String::new();
@@ -1651,7 +1684,9 @@ pub fn load_with_options(
                                 let dn = thm.detail_name.as_deref().map(str::trim).unwrap_or("");
                                 let ds = thm.detail_scale.unwrap_or(1.0);
                                 if !dn.is_empty() && ds.is_finite() && ds > 0.0 {
+                                    let t_dep = Instant::now();
                                     let dr = resolver.resolve(dn, &level_name);
+                                    phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                                     if dr.exists {
                                         if let Some(dp) = &dr.texture_path {
                                             detail = register_path(dp);
@@ -1669,8 +1704,10 @@ pub fn load_with_options(
                             // detail_scale`, `base * 2 * detail` fading out
                             // with distance in the world shader).
                             if detail.is_empty() && spec.lightmap_base_uv {
-                                if let Some(dp) = terrain_detail_fallback(&resolver, &level_name)
-                                {
+                                let t_dep = Instant::now();
+                                let terrain_detail = terrain_detail_fallback(&resolver, &level_name);
+                                phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
+                                if let Some(dp) = terrain_detail {
                                     detail = register_path(&dp);
                                     detail_scale = TERRAIN_DETAIL_SCALE;
                                 }
@@ -1711,7 +1748,9 @@ pub fn load_with_options(
                                         .map(str::trim)
                                         .filter(|s| !s.is_empty());
                                     if let Some(name) = primary.or(fallback) {
+                                        let t_dep = Instant::now();
                                         let br = resolver.resolve(name, &level_name);
+                                        phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                                         if br.exists {
                                             if let Some(bp) = &br.texture_path {
                                                 let enc = match br
@@ -1745,7 +1784,9 @@ pub fn load_with_options(
                             let mut lightmap = String::new();
                             let mut hemi = String::new();
                             if !spec.lightmap.is_empty() {
+                                let t_dep = Instant::now();
                                 let lr = resolver.resolve(&spec.lightmap, &level_name);
+                                phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                                 if lr.exists {
                                     if let Some(lp) = &lr.texture_path {
                                         lightmap = register_path(lp);
@@ -1753,7 +1794,9 @@ pub fn load_with_options(
                                 }
                             }
                             if !spec.hemi.is_empty() && !lightmap.is_empty() {
+                                let t_dep = Instant::now();
                                 let hr = resolver.resolve(&spec.hemi, &level_name);
+                                phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                                 if hr.exists {
                                     if let Some(hp) = &hr.texture_path {
                                         hemi = register_path(hp);
@@ -1820,7 +1863,9 @@ pub fn load_with_options(
                 let mut lightmap = String::new();
                 let mut hemi = String::new();
                 if !spec.lightmap.is_empty() {
+                    let t_dep = Instant::now();
                     let lr = resolver.resolve(&spec.lightmap, &level_name);
+                    phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                     if lr.exists {
                         if let Some(lp) = &lr.texture_path {
                             lightmap = register_path(lp);
@@ -1828,7 +1873,9 @@ pub fn load_with_options(
                     }
                 }
                 if !spec.hemi.is_empty() && !lightmap.is_empty() {
+                    let t_dep = Instant::now();
                     let hr = resolver.resolve(&spec.hemi, &level_name);
+                    phases.deps_ms += t_dep.elapsed().as_secs_f64() * 1000.0;
                     if hr.exists {
                         if let Some(hp) = &hr.texture_path {
                             hemi = register_path(hp);
@@ -1863,6 +1910,7 @@ pub fn load_with_options(
             }
             key_identity.push(identity);
         }
+        phases.table_ms = t_table.elapsed().as_secs_f64() * 1000.0;
         // Missing base textures: a bounded list of the missing base names
         // (the full counters follow below).
         if missing > 0 {
@@ -1936,13 +1984,17 @@ pub fn load_with_options(
                 }
             }
         }
+        // Plan 64 M1: grouping of the index buckets per material identity.
+        let t_group = Instant::now();
         // Offset of each key's indices inside its material identity group.
         let mut key_offsets: Vec<u32> = Vec::with_capacity(keys.len());
         for (ki, key) in keys.iter().enumerate() {
             let identity = key_identity[ki].clone();
             let group = identity_indices.entry(identity).or_default();
             key_offsets.push(group.len() as u32);
-            group.extend_from_slice(&material_indices[key.as_str()]);
+            let bucket = &material_indices[key.as_str()];
+            phases.key_group_copy_bytes += (bucket.len() * std::mem::size_of::<u32>()) as u64;
+            group.extend_from_slice(bucket);
         }
         // Resolve a DDS path key to its uploaded texture index (shared stub
         // when the path is empty or failed to decode).
@@ -1962,6 +2014,9 @@ pub fn load_with_options(
             .map(|(id, v)| (id.clone(), v.len() as u32))
             .collect();
         identities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        phases.group_ms = t_group.elapsed().as_secs_f64() * 1000.0;
+        // Plan 64 M1: batch construction phase.
+        let t_batch = Instant::now();
         // Material identity -> (batch index, base of its indices in `indices`).
         let mut identity_final: HashMap<String, (u16, u32)> = HashMap::new();
         let mut bump_batches = 0u32;
@@ -2062,6 +2117,8 @@ pub fn load_with_options(
                 )
             };
             let batch_index = batches.len() as u16;
+            phases.batch_copy_bytes +=
+                (*count as usize * std::mem::size_of::<u32>()) as u64;
             indices.extend_from_slice(&identity_indices[identity]);
             batches.push(MaterialBatch {
                 index_start: start,
@@ -2120,6 +2177,9 @@ pub fn load_with_options(
             .map(|m| m.detail.as_str())
             .collect::<HashSet<_>>()
             .len() as u32;
+        phases.batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        // Plan 64 M1: visual draw map phase.
+        let t_draws = Instant::now();
         visual_draws = build_visual_draws(
             &visual_spans,
             &keys,
@@ -2127,6 +2187,7 @@ pub fn load_with_options(
             &key_identity,
             &identity_final,
         );
+        phases.draws_ms = t_draws.elapsed().as_secs_f64() * 1000.0;
         let textures_ms = t5.elapsed().as_secs_f64() * 1000.0;
         // The batching must not lose any triangle of the single-material path.
         if visual_emitted > 0 && indices.len() as u64 != visual_emitted {
@@ -2224,6 +2285,28 @@ pub fn load_with_options(
             bc_gen_bytes as f64 / (1024.0 * 1024.0),
             bc_gen_ms
         ));
+        // Plan 64 M1: the additive breakdown of the phase — THM/dependency
+        // lookups, material tables, grouping, batches, draw map and the DDS
+        // load — so the "materials minus resolve minus load" remainder is
+        // visible per sub-phase. One formatted line per load.
+        let accounted_ms = resolve_ms
+            + phases.table_ms
+            + parallel_ms
+            + phases.group_ms
+            + phases.batch_ms
+            + phases.draws_ms;
+        report.push(format!(
+            "material phases: base resolve {resolve_ms:.1} ms (incl. THM), dependencies {:.1} ms (THM detail/bump/lmap/hemi), tables {:.1} ms, grouping {:.1} ms, batches {:.1} ms, draw map {:.1} ms, DDS load {parallel_ms:.1} ms (BC mips {bc_gen_ms:.1} ms), other {:.1} ms of {textures_ms:.1} ms | index copies {:.2} MB (key->group {:.2}, group->mesh {:.2})",
+            phases.deps_ms,
+            (phases.table_ms - phases.deps_ms).max(0.0),
+            phases.group_ms,
+            phases.batch_ms,
+            phases.draws_ms,
+            (textures_ms - accounted_ms).max(0.0),
+            (phases.key_group_copy_bytes + phases.batch_copy_bytes) as f64 / (1024.0 * 1024.0),
+            phases.key_group_copy_bytes as f64 / (1024.0 * 1024.0),
+            phases.batch_copy_bytes as f64 / (1024.0 * 1024.0),
+        ));
         log::info!(
             "level '{level_name}': {} shader entries, {} material keys -> {} batches, {} indices, {} textures uploaded ({} DDS, {:.1} MB, {} compressed, {} mips), {:.1} ms (resolve {:.1}, load {:.1})",
             shader_entries,
@@ -2265,6 +2348,21 @@ pub fn load_with_options(
         }
     }
     let texture = textures.get(primary).cloned().unwrap_or_else(stub_texture);
+    // Plan 64 M1: inventory of the copies this loader keeps, one line per
+    // load: the cloned primary texture, the index buckets copied into the
+    // identity groups and into the merged buffer, and the mesh payload the
+    // renderer uploads afterwards.
+    let primary_clone_bytes = textures.get(primary).map(|t| t.data.len() as u64).unwrap_or(0);
+    let textures_payload_bytes: u64 = textures.iter().map(|t| t.data.len() as u64).sum();
+    report.push(format!(
+        "material copies: primary texture clone {:.2} MB, texture payload {:.2} MB, key->group index copies {:.2} MB, group->mesh index copies {:.2} MB, mesh vertices {:.2} MB, mesh indices {:.2} MB",
+        primary_clone_bytes as f64 / (1024.0 * 1024.0),
+        textures_payload_bytes as f64 / (1024.0 * 1024.0),
+        phases.key_group_copy_bytes as f64 / (1024.0 * 1024.0),
+        phases.batch_copy_bytes as f64 / (1024.0 * 1024.0),
+        (vertices.len() * std::mem::size_of::<f32>()) as f64 / (1024.0 * 1024.0),
+        (indices.len() * std::mem::size_of::<u32>()) as f64 / (1024.0 * 1024.0),
+    ));
 
     let mut mesh = WorldMesh { vertices, indices };
     if mesh.is_empty() {
@@ -3271,6 +3369,92 @@ mod tests {
     fn real_level_materials_use_lightmap_detail_and_blends() {
         check_real_level_materials("factory");
         check_real_level_materials("labx8");
+    }
+
+    /// Plan 64 M1: the load report carries the additive material phase
+    /// breakdown (THM/dependencies, tables, grouping, batches, draw map, DDS
+    /// load) and the copy inventory, while the existing report lines the log
+    /// parsers read are unchanged.
+    #[test]
+    fn real_level_report_has_material_phase_breakdown() {
+        const ROOT: &str = r"D:\Games\GlobalWarRust";
+        if !std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level")
+            .exists()
+        {
+            eprintln!("skip: level 'factory' is not present");
+            return;
+        }
+        let a = load(ROOT, Some("factory")).expect("load factory");
+        let phases = a
+            .report
+            .iter()
+            .find(|l| l.starts_with("material phases:"))
+            .unwrap_or_else(|| panic!("no material phases line in {:?}", a.report));
+        for needle in [
+            "base resolve",
+            "dependencies",
+            "tables",
+            "grouping",
+            "batches",
+            "draw map",
+            "DDS load",
+            "other",
+            "index copies",
+        ] {
+            assert!(
+                phases.contains(needle),
+                "material phases line lacks '{needle}': {phases}"
+            );
+        }
+        let copies = a
+            .report
+            .iter()
+            .find(|l| l.starts_with("material copies:"))
+            .unwrap_or_else(|| panic!("no material copies line in {:?}", a.report));
+        assert!(copies.contains("primary texture clone"), "{copies}");
+        assert!(copies.contains("key->group index copies"), "{copies}");
+        eprintln!("{phases}");
+        eprintln!("{copies}");
+        for prefix in [
+            "textures: ",
+            "bc mips: ",
+            "material features: ",
+            "world mesh: ",
+            "level load done: ",
+        ] {
+            assert!(
+                a.report.iter().any(|l| l.starts_with(prefix)),
+                "existing report line '{prefix}' is missing"
+            );
+        }
+        // The sub-phases add up inside the measured materials phase.
+        let value_after = |line: &str, tag: &str| -> f64 {
+            let rest = line.split(tag).nth(1).unwrap_or("");
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            digits.parse::<f64>().unwrap_or(-1.0)
+        };
+        let total = value_after(phases, "of ");
+        let other = value_after(phases, "other ");
+        assert!(total > 0.0, "{phases}");
+        assert!(other >= 0.0 && other <= total, "{phases}");
+        let mesh_line = a
+            .report
+            .iter()
+            .find(|l| l.starts_with("world mesh:"))
+            .expect("world mesh line");
+        let materials_total = value_after(mesh_line, "materials ");
+        assert!(
+            materials_total + 0.05 >= total,
+            "{mesh_line} vs {phases}"
+        );
     }
 
     /// Wave 20B: the real levels flag exactly their `effects\water` material
