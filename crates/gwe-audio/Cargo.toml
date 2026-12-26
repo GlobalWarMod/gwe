@@ -6,5 +6,6 @@ license.workspace = true
 description = "GWE audio contract: commands, events, pure-logic mixer, device-less fallback engine"
 
 [dependencies]
+gwe-registry = { path = "../gwe-registry" }
 log = "0.4"
 thiserror = "2"

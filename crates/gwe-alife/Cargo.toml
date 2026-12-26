@@ -10,6 +10,7 @@ name = "alife_bench"
 path = "src/bin/alife_bench.rs"
 
 [dependencies]
+gwe-registry = { path = "../gwe-registry" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-profiler = { path = "../gwe-profiler" }

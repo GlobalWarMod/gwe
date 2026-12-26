@@ -6,3 +6,4 @@ license.workspace = true
 
 # Intentionally dependency-free: the network contract crate only uses `std`.
 [dependencies]
+gwe-registry = { path = "../gwe-registry" }

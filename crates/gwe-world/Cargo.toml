@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gwe-registry = { path = "../gwe-registry" }
 gwe-core = { path = "../gwe-core" }
 gwe-profiler = { path = "../gwe-profiler" }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std", "multi_threaded"] }

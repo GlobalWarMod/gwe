@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gwe-registry = { path = "../gwe-registry" }
 gwe-rhi = { path = "../gwe-rhi" }
 gwe-profiler = { path = "../gwe-profiler" }
 gwe-assets = { path = "../gwe-assets" }

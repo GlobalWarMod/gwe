@@ -1297,6 +1297,7 @@ dependencies = [
  "gwe-configs",
  "gwe-goap",
  "gwe-profiler",
+ "gwe-registry",
 ]
 
 [[package]]
@@ -1306,6 +1307,7 @@ dependencies = [
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-profiler",
+ "gwe-registry",
  "thiserror 2.0.23",
 ]
 
@@ -1381,6 +1383,7 @@ dependencies = [
 name = "gwe-audio"
 version = "0.1.0"
 dependencies = [
+ "gwe-registry",
  "log",
  "thiserror 2.0.23",
 ]
@@ -1441,6 +1444,7 @@ name = "gwe-goap"
 version = "0.1.0"
 dependencies = [
  "gwe-profiler",
+ "gwe-registry",
  "rayon",
 ]
 
@@ -1529,6 +1533,7 @@ dependencies = [
 name = "gwe-nav"
 version = "0.1.0"
 dependencies = [
+ "gwe-registry",
  "rayon",
  "thiserror 2.0.23",
 ]
@@ -1536,6 +1541,9 @@ dependencies = [
 [[package]]
 name = "gwe-net"
 version = "0.1.0"
+dependencies = [
+ "gwe-registry",
+]
 
 [[package]]
 name = "gwe-net-session"
@@ -1570,6 +1578,9 @@ dependencies = [
 [[package]]
 name = "gwe-physics"
 version = "0.1.0"
+dependencies = [
+ "gwe-registry",
+]
 
 [[package]]
 name = "gwe-physics-jolt"
@@ -1632,6 +1643,7 @@ dependencies = [
  "glam 0.34.4",
  "gwe-assets",
  "gwe-profiler",
+ "gwe-registry",
  "gwe-rhi",
  "gwe-rhi-wgpu",
  "log",
@@ -1664,6 +1676,9 @@ dependencies = [
 [[package]]
 name = "gwe-save"
 version = "0.1.0"
+dependencies = [
+ "gwe-registry",
+]
 
 [[package]]
 name = "gwe-script"
@@ -1757,6 +1772,7 @@ dependencies = [
  "bevy_tasks",
  "gwe-core",
  "gwe-profiler",
+ "gwe-registry",
 ]
 
 [[package]]
