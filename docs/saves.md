@@ -173,6 +173,17 @@ actual }`, любое усечение → `Truncated { what, needed, available 
   слот всё равно попадает в список с `metadata = None`, `error = Some(текст)`
   (`SlotInfo::is_valid() == false`) и не ломает листинг. `delete`, `exists`,
   `ensure_dir`, `path_for`, `dir`.
+- **Проверка существующего файла (план 70 S1/S2, 70A/A1, `cce64e9`):** перед заменой/удалением
+  kind-scoped менеджер (`for_appdata_kind`) классифицирует существующий файл через
+  `probe_file`: `Absent` (только `ErrorKind::NotFound`), `Kind` (совпал либо
+  `ForeignKind`) или `Uncertain(FileUncertainty::{Busy{kind,message}, Corrupt{message},
+  AmbiguousFormat, NotAFile})` → отказ `SlotError::UnknownKind` («busy or unreadable»,
+  «corrupt», «ambiguous format», «not a regular file»). Проверка идёт до создания `.part`
+  и повторно (`verify_target`) после хука перед `rename`. `delete` удаляет только файл
+  своего каталога; унаследованный legacy-файл неявно не удаляется → `LegacyOnly`,
+  явный выбор источника — `delete_source(slot, SlotSource::{Own,Legacy})`. `exists`
+  считает неопознанный существующий файл занятым именем; `list`/`slot_files` скрывают
+  чужой/непроверяемый legacy как раньше.
 - Временные файлы — `*.part`, они не считаются слотами.
 
 Замер (2026-12-25, тест `slot::tests::synthetic_two_megabyte_payload_encode_decode_budget`,
@@ -708,13 +719,15 @@ fingerprint v1"`. Файлы хешируются тем же `net_app::level_id
   режим подтверждения (`Confirm` / `Cancel`, статус «Confirm delete of slot
   '…'», в превью — предупреждение); повторное подтверждение (кнопка/`Enter`)
   возвращает действие `Delete(slot)` и удаляет файл слота; `Escape`/`Cancel`
-  отменяют. Битый слот удалить можно, загрузить — нет.
+  отменяют. Битый слот загрузить нельзя, а kind-scoped `delete` его не удаляет
+  (`UnknownKind` с причиной — план 70 S1; для удаления битого/неопознанного файла нужен
+  отдельный recovery-API).
 - **Интеграция**: `gwe-app/src/save_menu_app.rs` (`SaveMenuApp` — модель,
   retained-дерево, ревизия для кэша кадров, счётчики) встроен в UI-пас
   `ui_lua_app` (поле `save_menu`, ревизия в `FrameKey`, draw-лист
   добавляется после HUD/диалога и до панели консоли/оверлея статистики).
   Хост `gwe-app/src/save_ui.rs` выполняет действия через `save_app`
-  (`save_to_slot`/`load_slot`/`SlotManager::delete`) и обновляет список.
+  (`save_to_slot`/`load_slot`/`SlotManager::delete`/`delete_source`) и обновляет список.
   Панель модальная: пока открыта, она забирает все клавиши/указатель,
   отпускает захват курсора и ставит игру на паузу; при закрытии захват
   восстанавливается (`should_restore_capture`).
