@@ -9,13 +9,13 @@ use gwe_net::{
     Tick, MAX_DESPOWNS, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
 };
 
-use super::config::ReplicatedObject;
+use super::config::{MAX_HOST_RETRY_WINDOW_SNAPSHOTS, MAX_SEND_ATTEMPTS, ReplicatedObject};
 use super::policy::{
     delta_fingerprint, delta_fixed_overhead, distance_sq, is_moving, is_player_kind,
     is_position_only, spawn_record_cost_with, varint_len_u32, Outgoing, PendingKind,
     PendingRecord, SendCounts, SendPriority,
 };
-use super::state::{record_send, HostReplication, SnapshotSend};
+use super::state::{emit_active_round, record_send, ActiveFullBuild, HostReplication, SnapshotSend};
 
 // ---------------------------------------------------------------------------------------------
 // Split full snapshot (plan 53 N2)
@@ -316,9 +316,17 @@ impl HostReplication {
         let stats = &mut self.stats;
         let last_change = &self.last_change;
         let snapshot_build_seq = &mut self.snapshot_build_seq;
+        let max_active_bytes = config.max_active_build_bytes;
+        let mut active_bytes_total: usize = clients
+            .values()
+            .filter_map(|client| client.active_full.as_ref().map(|active| active.bytes))
+            .sum();
         let mut scratch = DeltaWriter::new();
         let mut outgoing: Vec<Outgoing> = Vec::new();
         for (&peer, client) in clients.iter_mut() {
+            if client.closed {
+                continue;
+            }
             client
                 .interest
                 .update(client.viewer, &interest_objects, client.visible_sectors.as_deref());
@@ -331,7 +339,52 @@ impl HostReplication {
                 && snapshots
                     .iter()
                     .any(|(snapshot_tick, _)| *snapshot_tick == client.acked_tick);
+            // Plan 69 R1: a full build with unaccepted parts is held (one active build per
+            // client) and only its refused/missing parts are re-emitted on the bounded timer;
+            // accepted parts are never queued again and later parts wait for the refused one.
+            // Deltas against a confirmed baseline keep flowing while such a build is pending.
+            if let Some(active) = client.active_full.as_ref() {
+                let superseded = active.tick <= client.acked_tick && client.has_full;
+                let uncommitted = !active.reported;
+                if baseline_available && (superseded || uncommitted) {
+                    // Confirmed base at/after this build (or a build never reported by the
+                    // transport): cancel the held build, deltas carry the world from now on.
+                    if let Some(old) = client.active_full.take() {
+                        active_bytes_total = active_bytes_total.saturating_sub(old.bytes);
+                    }
+                } else if baseline_available && active.blocked {
+                    // A permanently oversized full build is cancelled once a confirmed base
+                    // exists; deltas from that base carry the world from now on.
+                    if let Some(old) = client.active_full.take() {
+                        active_bytes_total = active_bytes_total.saturating_sub(old.bytes);
+                    }
+                } else if active.reported && !active.all_accepted() && !active.blocked {
+                    // Incomplete build: hold it and retry the refused part(s) on the timer.
+                    let delay = active.retry_delay(resend_window);
+                    if seq >= active.last_emit_seq.saturating_add(delay) {
+                        emit_active_round(&mut outgoing, stats, client, peer, seq);
+                    } else {
+                        stats.coalesced += 1;
+                        client.traffic.coalesced += 1;
+                    }
+                    if !baseline_available {
+                        continue;
+                    }
+                    // A confirmed older baseline exists: deltas from it continue below.
+                }
+            }
             if !baseline_available {
+                // Without transport feedback yet the build is not committed: legacy behaviour
+                // (callers that never report `note_send_result`) may supersede it.
+                if client
+                    .active_full
+                    .as_ref()
+                    .is_some_and(|active| !active.reported)
+                {
+                    if let Some(old) = client.active_full.take() {
+                        active_bytes_total = active_bytes_total.saturating_sub(old.bytes);
+                    }
+                }
                 // Full snapshot: every visible object with full state; client replaces its
                 // replica. Split into parts when the encoded envelope exceeds the transport
                 // payload limit (plan 53 N2). Full snapshots bypass the byte budget.
@@ -375,6 +428,37 @@ impl HostReplication {
                     }
                 }
                 let fingerprint = delta_fingerprint(&delta);
+                // Plan 69 R1: a fully accepted build awaiting its ACK is repeated only as the
+                // same immutable set on the bounded timer while the world is unchanged; a
+                // changed world supersedes it with a new build. A permanently blocked build
+                // suppresses identical content until the world changes.
+                if let Some(active) = client.active_full.as_ref() {
+                    if active.reported {
+                        if active.blocked {
+                            if fingerprint != 0 && active.fingerprint == fingerprint {
+                                stats.sends_suppressed += 1;
+                                client.traffic.sends_suppressed += 1;
+                                continue;
+                            }
+                        } else if active.all_accepted() && active.fingerprint == fingerprint {
+                            if active.rounds >= MAX_SEND_ATTEMPTS || active.repeats_exhausted {
+                                if let Some(active) = client.active_full.as_mut() {
+                                    active.repeats_exhausted = true;
+                                }
+                                stats.sends_suppressed += 1;
+                                client.traffic.sends_suppressed += 1;
+                                continue;
+                            }
+                            if seq < active.last_emit_seq.saturating_add(resend_window) {
+                                stats.coalesced += 1;
+                                client.traffic.coalesced += 1;
+                                continue;
+                            }
+                            emit_active_round(&mut outgoing, stats, client, peer, seq);
+                            continue;
+                        }
+                    }
+                }
                 if !client.sent.is_empty()
                     && client.last_delta_fingerprint == fingerprint
                     && seq.saturating_sub(client.last_delta_seq) < resend_window
@@ -391,8 +475,8 @@ impl HostReplication {
                 let spawned: Vec<u32> = delta.spawns.iter().map(|spawn| spawn.object_id).collect();
                 let full_message = NetMessage::Delta(delta);
                 let full_size = full_message.encode_envelope().len();
-                let (messages, estimated_bytes) = if full_size <= max_payload {
-                    (vec![full_message], full_size)
+                let (messages, estimated_bytes, part_sizes) = if full_size <= max_payload {
+                    (vec![full_message], full_size, vec![full_size])
                 } else {
                     let spawns = match &full_message {
                         NetMessage::Delta(delta) => delta.spawns.clone(),
@@ -402,10 +486,13 @@ impl HostReplication {
                     match split_full_snapshot(build_id, tick, &spawns, max_payload) {
                         Ok(parts) => {
                             *snapshot_build_seq = build_id;
-                            let bytes: usize = parts.iter().map(|(_, size)| *size).sum();
+                            let sizes: Vec<usize> =
+                                parts.iter().map(|(_, size)| *size).collect();
+                            let bytes: usize = sizes.iter().sum();
                             (
                                 parts.into_iter().map(|(message, _)| message).collect(),
                                 bytes,
+                                sizes,
                             )
                         }
                         Err(error) => {
@@ -414,10 +501,34 @@ impl HostReplication {
                                 tick.raw(),
                                 spawns.len()
                             );
-                            (vec![full_message], full_size)
+                            (vec![full_message], full_size, vec![full_size])
                         }
                     }
                 };
+                // Plan 69 R1: bounded memory for active builds summed over all clients; the
+                // check happens before a new build is recorded/emitted.
+                let replacing_bytes = client
+                    .active_full
+                    .as_ref()
+                    .filter(|active| active.reported)
+                    .map_or(0, |active| active.bytes);
+                if max_active_bytes > 0
+                    && active_bytes_total
+                        .saturating_sub(replacing_bytes)
+                        .saturating_add(estimated_bytes)
+                        > max_active_bytes
+                {
+                    stats.active_build_deferred += 1;
+                    continue;
+                }
+                if replacing_bytes > 0 {
+                    client.active_full = None;
+                }
+                active_bytes_total = active_bytes_total
+                    .saturating_sub(replacing_bytes)
+                    .saturating_add(estimated_bytes);
+                let active_parts = messages.clone();
+                let active_part_count = active_parts.len();
                 let mut undo = Vec::with_capacity(spawned.len());
                 for &id in &spawned {
                     undo.push((id, client.last_sent.insert(id, seq)));
@@ -454,6 +565,25 @@ impl HostReplication {
                     counts,
                     seq,
                 );
+                client.active_full = Some(ActiveFullBuild {
+                    tick,
+                    fingerprint,
+                    parts: active_parts,
+                    part_bytes: part_sizes,
+                    bytes: estimated_bytes,
+                    accepted: vec![false; active_part_count],
+                    accepted_count: 0,
+                    pending: None,
+                    reported: false,
+                    rounds: 1,
+                    failures: 0,
+                    permanent_failures: 0,
+                    transient_failures: 0,
+                    round_refused: false,
+                    blocked: false,
+                    repeats_exhausted: false,
+                    last_emit_seq: seq,
+                });
                 continue;
             };
 
@@ -672,9 +802,14 @@ impl HostReplication {
             }
             let bytes = fixed + used;
             let fingerprint = delta_fingerprint(&delta);
+            // Plan 69 R3: retries of an identical unacknowledged delta use a bounded backoff
+            // timer (doubled per refusal streak, capped) instead of a per-publish retry.
+            let delta_delay = resend_window
+                .saturating_mul(1u64 << client.consecutive_failures.min(4))
+                .min(MAX_HOST_RETRY_WINDOW_SNAPSHOTS.max(resend_window));
             if !client.sent.is_empty()
                 && client.last_delta_fingerprint == fingerprint
-                && seq.saturating_sub(client.last_delta_seq) < resend_window
+                && seq.saturating_sub(client.last_delta_seq) < delta_delay
             {
                 stats.coalesced += 1;
                 client.traffic.coalesced += 1;

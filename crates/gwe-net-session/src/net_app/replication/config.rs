@@ -32,6 +32,24 @@ pub const MAX_SEND_ATTEMPTS: u32 = 8;
 /// Client-side lifetime of an incomplete split full-snapshot assembly, in milliseconds
 /// (plan 53 N2): expired assemblies are discarded and a fresh full snapshot is requested.
 pub const ASSEMBLY_TIMEOUT_MS: u64 = 5_000;
+/// Default cap of the immutable full-snapshot parts kept in active builds across all
+/// clients (plan 69 R1: bounded memory for in-progress full publications).
+pub const DEFAULT_MAX_ACTIVE_BUILD_BYTES: usize = 8 * 1024 * 1024;
+/// Base delay before a client retries a refused/unanswered `SnapshotRequest`, in
+/// milliseconds (plan 69 R3: deferred retry with a bounded backoff timer).
+pub const SNAPSHOT_REQUEST_RETRY_MS: u64 = 100;
+/// Upper bound of the `SnapshotRequest` retry backoff, in milliseconds.
+pub const MAX_SNAPSHOT_REQUEST_RETRY_MS: u64 = 1_600;
+/// How long the client waits for the transport result of an emitted `SnapshotRequest`
+/// before treating the attempt as failed (fallback for callers that do not report back).
+pub const SNAPSHOT_REQUEST_RESULT_TIMEOUT_MS: u64 = 1_000;
+/// How long an accepted `SnapshotRequest` may wait for the full snapshot before the
+/// deferred retry timer schedules another attempt.
+pub const SNAPSHOT_REQUEST_REPLY_TIMEOUT_MS: u64 = 2_000;
+/// Upper bound of `SnapshotRequest` attempts per resync episode (plan 69 R3).
+pub const MAX_SNAPSHOT_REQUESTS: u32 = 8;
+/// Upper bound of the host retry backoff window, in publish steps (plan 69 R3).
+pub const MAX_HOST_RETRY_WINDOW_SNAPSHOTS: u64 = 64;
 
 /// Entity kind of a simulation NPC ([`objects_from_sim`]).
 pub const KIND_NPC: u16 = 1;
@@ -83,6 +101,9 @@ pub struct ReplicationConfig {
     /// envelope exceeds it are split into [`SnapshotPart`](gwe_net::SnapshotPart) messages
     /// (plan 53 N2).
     pub max_payload_bytes: usize,
+    /// Cap of immutable full-snapshot parts held in active per-client builds summed over
+    /// all clients (`0` = unlimited, default 8 MiB; plan 69 R1).
+    pub max_active_build_bytes: usize,
 }
 
 impl Default for ReplicationConfig {
@@ -99,6 +120,7 @@ impl Default for ReplicationConfig {
             far_position_epsilon_m: DEFAULT_FAR_EPSILON_M,
             coalesce_resend_snapshots: DEFAULT_COALESCE_RESEND,
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+            max_active_build_bytes: DEFAULT_MAX_ACTIVE_BUILD_BYTES,
         }
     }
 }
@@ -172,6 +194,13 @@ impl ReplicationConfig {
     /// Sets the transport payload limit in bytes used to split full snapshots (`>= 1`).
     pub fn with_max_payload_bytes(mut self, bytes: usize) -> Self {
         self.max_payload_bytes = bytes.max(1);
+        self
+    }
+
+    /// Sets the cap of active full-snapshot build bytes summed over all clients (`0` =
+    /// unlimited).
+    pub fn with_max_active_build_bytes(mut self, bytes: usize) -> Self {
+        self.max_active_build_bytes = bytes;
         self
     }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+﻿use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use gwe_net::{
@@ -6,7 +6,12 @@ use gwe_net::{
     SnapshotPart, SpawnRecord, Tick, MAX_SNAPSHOT_PARTS, MAX_SNAPSHOT_TOTAL_BYTES, MAX_SPAWNS,
 };
 
-use super::config::ASSEMBLY_TIMEOUT_MS;
+use super::config::{
+    ASSEMBLY_TIMEOUT_MS, MAX_SNAPSHOT_REQUEST_RETRY_MS, MAX_SNAPSHOT_REQUESTS,
+    SNAPSHOT_REQUEST_REPLY_TIMEOUT_MS, SNAPSHOT_REQUEST_RESULT_TIMEOUT_MS,
+    SNAPSHOT_REQUEST_RETRY_MS,
+};
+use super::policy::{RefusalKind, RequestFeedback, SendOutcome};
 
 // ---------------------------------------------------------------------------------------------
 // Client replica
@@ -23,8 +28,22 @@ pub struct ClientReplicationStats {
     pub stale_ignored: u64,
     /// Deltas whose `base_tick` did not match the replica tick.
     pub missing_base: u64,
-    /// `SnapshotRequest`s queued.
+    /// `SnapshotRequest`s queued (first emissions and deferred retries).
     pub snapshot_requests: u64,
+    /// `SnapshotRequest` emissions that were accepted by the transport (plan 69 R3: a request
+    /// only counts as sent after transport acceptance).
+    pub snapshot_requests_accepted: u64,
+    /// `SnapshotRequest` deferred retries emitted (attempts after the first one).
+    pub snapshot_request_retries: u64,
+    /// `SnapshotRequest` attempts that failed or timed out (transport never accepted them or
+    /// the host did not answer within the reply timeout).
+    pub snapshot_request_failures: u64,
+    /// Refusal reasons of `SnapshotRequest` attempts (plan 69 R3).
+    pub snapshot_request_no_space: u64,
+    pub snapshot_request_oversized: u64,
+    pub snapshot_request_closed: u64,
+    /// Further `SnapshotRequest` retries suppressed at the bounded attempt limit.
+    pub snapshot_requests_suppressed: u64,
     /// Spawn records applied.
     pub spawns_applied: u64,
     /// Despawn records applied.
@@ -227,13 +246,42 @@ fn fnv_u64(seed: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Terminal (non-retryable) reason of a `SnapshotRequest` (plan 69 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestTerminal {
+    /// The transport reported the message above its payload limit.
+    Oversized,
+    /// The transport reported the session/peer closed.
+    Closed,
+}
+
+/// Lifecycle of the client `SnapshotRequest` (plan 69 R3): a request is emitted, counted as
+/// sent only once the transport accepted it, and retried on a bounded backoff timer while
+/// the attempt budget ([`MAX_SNAPSHOT_REQUESTS`]) is not exhausted.
+#[derive(Clone, Debug, Default)]
+struct RequestState {
+    /// Emissions of the request for the current resync episode.
+    attempts: u32,
+    /// `true` once the transport accepted the latest emission.
+    accepted: bool,
+    /// When the latest emission happened (result or reply deadline anchor).
+    sent_at: Option<Instant>,
+    /// When the deferred retry timer allows the next emission.
+    retry_at: Option<Instant>,
+    /// Non-retryable refusal (payload too large / session closed).
+    terminal: Option<RequestTerminal>,
+    /// Bounded attempt limit reached: no further automatic attempts until a full snapshot
+    /// resets the request state.
+    exhausted: bool,
+}
+
 /// Client-side replicated world view: [`DeltaReplica`] + object kinds + ack/resync bookkeeping.
 #[derive(Clone, Debug, Default)]
 pub struct ClientReplication {
     replica: DeltaReplica,
     kinds: BTreeMap<u32, u16>,
     stats: ClientReplicationStats,
-    requested: bool,
+    request: RequestState,
     assembly: Option<SnapshotAssembly>,
     /// Plan 66 G1: identity ledger of applied gameplay events (effects once).
     applied_events: VecDeque<AppliedEventKey>,
@@ -403,9 +451,18 @@ impl ClientReplication {
 
     /// Drops the in-progress assembly after the timeout and requests a resync (plan 53 N2).
     /// Called from the session poll loop; also checked on every applied message.
+    ///
+    /// Plan 69 R3: also drives the deferred `SnapshotRequest` retry timer, so a refused or
+    /// unanswered request is retried with a bounded backoff instead of being lost.
     pub fn expire_assembly(&mut self) -> ClientApplyOutcome {
+        self.poll_at(Instant::now())
+    }
+
+    /// [`ClientReplication::expire_assembly`] with an explicit clock (deterministic tests).
+    pub fn poll_at(&mut self, now: Instant) -> ClientApplyOutcome {
         let mut outcome = ClientApplyOutcome::default();
-        self.expire_assembly_at(Instant::now(), &mut outcome);
+        self.expire_assembly_at(now, &mut outcome);
+        self.drive_request(now, &mut outcome);
         outcome
     }
 
@@ -416,8 +473,166 @@ impl ClientReplication {
         if expired {
             self.assembly = None;
             self.stats.assembly_timeouts += 1;
-            self.request_resync(outcome);
+            self.request_resync(outcome, now);
         }
+    }
+
+    /// Reports the transport outcome of the latest emitted `SnapshotRequest` (plan 69 R3).
+    ///
+    /// A request counts as sent only after the transport accepted it
+    /// ([`RequestFeedback::Accepted`]); a temporary refusal (no queue room) schedules a
+    /// deferred retry with the bounded backoff timer, an oversized payload or a closed
+    /// session is terminal (no retry) and the attempt upper bound ends automatic retries
+    /// until a full snapshot resets the request state.
+    pub fn note_request_result(&mut self, outcome: SendOutcome) -> RequestFeedback {
+        self.note_request_result_at(outcome, Instant::now())
+    }
+
+    /// [`ClientReplication::note_request_result`] with an explicit clock.
+    pub fn note_request_result_at(
+        &mut self,
+        outcome: SendOutcome,
+        now: Instant,
+    ) -> RequestFeedback {
+        if self.request.terminal.is_some() || self.request.exhausted {
+            return match self.request.terminal {
+                Some(RequestTerminal::Closed) => RequestFeedback::Closed,
+                Some(RequestTerminal::Oversized) => RequestFeedback::Failed,
+                None => RequestFeedback::Exhausted,
+            };
+        }
+        if self.request.attempts == 0 {
+            // No request is outstanding: only counters are meaningful.
+            if outcome.is_delivered() {
+                return RequestFeedback::Accepted;
+            }
+            return match outcome.refusal_kind() {
+                Some(RefusalKind::Closed) => RequestFeedback::Closed,
+                Some(RefusalKind::Oversized) => RequestFeedback::Failed,
+                _ => RequestFeedback::Deferred,
+            };
+        }
+        match outcome.refusal_kind() {
+            None => {
+                self.request.accepted = true;
+                self.request.sent_at = Some(now);
+                self.request.retry_at = None;
+                self.stats.snapshot_requests_accepted += 1;
+                RequestFeedback::Accepted
+            }
+            Some(RefusalKind::NoSpace) => {
+                self.stats.snapshot_request_failures += 1;
+                self.stats.snapshot_request_no_space += 1;
+                self.request.accepted = false;
+                self.request.sent_at = None;
+                self.schedule_request_retry(now)
+            }
+            Some(RefusalKind::Oversized) => {
+                self.stats.snapshot_request_failures += 1;
+                self.stats.snapshot_request_oversized += 1;
+                self.request.terminal = Some(RequestTerminal::Oversized);
+                self.request.accepted = false;
+                self.request.retry_at = None;
+                log::warn!(
+                    "net: snapshot request rejected: message is above the transport payload limit ({} bytes); not retrying",
+                    outcome.envelope_bytes()
+                );
+                RequestFeedback::Failed
+            }
+            Some(RefusalKind::Closed) => {
+                self.stats.snapshot_request_failures += 1;
+                self.stats.snapshot_request_closed += 1;
+                self.request.terminal = Some(RequestTerminal::Closed);
+                self.request.accepted = false;
+                self.request.retry_at = None;
+                log::debug!("net: snapshot request rejected: session closed; not retrying");
+                RequestFeedback::Closed
+            }
+        }
+    }
+
+    /// Backoff of the next deferred `SnapshotRequest` retry in milliseconds: base doubled per
+    /// attempt, capped at [`MAX_SNAPSHOT_REQUEST_RETRY_MS`] (bounded timer).
+    fn request_backoff_ms(&self) -> u64 {
+        let exponent = self.request.attempts.saturating_sub(1).min(4);
+        SNAPSHOT_REQUEST_RETRY_MS
+            .saturating_mul(1u64 << exponent)
+            .min(MAX_SNAPSHOT_REQUEST_RETRY_MS)
+    }
+
+    /// Schedules the next deferred retry or marks the bounded attempt budget exhausted.
+    fn schedule_request_retry(&mut self, now: Instant) -> RequestFeedback {
+        if self.request.attempts >= MAX_SNAPSHOT_REQUESTS {
+            self.request.exhausted = true;
+            self.request.retry_at = None;
+            self.stats.snapshot_requests_suppressed += 1;
+            log::warn!(
+                "net: snapshot request retries suspended after {} attempts; waiting for a full snapshot",
+                self.request.attempts
+            );
+            return RequestFeedback::Exhausted;
+        }
+        let delay = Duration::from_millis(self.request_backoff_ms());
+        self.request.retry_at = Some(now + delay);
+        RequestFeedback::Deferred
+    }
+
+    /// Emits the next `SnapshotRequest` attempt (counted as queued, not yet sent).
+    fn emit_request(&mut self, outcome: &mut ClientApplyOutcome, now: Instant) {
+        self.request.attempts = self.request.attempts.saturating_add(1);
+        self.request.accepted = false;
+        self.request.sent_at = Some(now);
+        self.request.retry_at = None;
+        self.stats.snapshot_requests += 1;
+        if self.request.attempts > 1 {
+            self.stats.snapshot_request_retries += 1;
+        }
+        outcome.request_snapshot = true;
+    }
+
+    /// Drives the deferred request timer from the session poll loop: retries a failed
+    /// request when its bounded timer elapsed and treats an unreported transport result or
+    /// missing host reply after the timeouts as a failed attempt (plan 69 R3).
+    fn drive_request(&mut self, now: Instant, outcome: &mut ClientApplyOutcome) {
+        if self.request.terminal.is_some() || self.request.exhausted {
+            return;
+        }
+        if self.request.attempts == 0 {
+            return;
+        }
+        if let Some(due) = self.request.retry_at {
+            if now >= due {
+                if self.request.attempts >= MAX_SNAPSHOT_REQUESTS {
+                    self.request.exhausted = true;
+                    self.request.retry_at = None;
+                    self.stats.snapshot_requests_suppressed += 1;
+                    log::warn!(
+                        "net: snapshot request retries suspended after {} attempts; waiting for a full snapshot",
+                        self.request.attempts
+                    );
+                } else {
+                    self.emit_request(outcome, now);
+                }
+            }
+            return;
+        }
+        let Some(sent_at) = self.request.sent_at else {
+            return;
+        };
+        let timeout_ms = if self.request.accepted {
+            SNAPSHOT_REQUEST_REPLY_TIMEOUT_MS
+        } else {
+            SNAPSHOT_REQUEST_RESULT_TIMEOUT_MS
+        };
+        if now.duration_since(sent_at) < Duration::from_millis(timeout_ms) {
+            return;
+        }
+        // No transport result or no host reply in time: count the attempt as failed and
+        // schedule the deferred retry with the bounded backoff.
+        self.request.accepted = false;
+        self.request.sent_at = None;
+        self.stats.snapshot_request_failures += 1;
+        self.schedule_request_retry(now);
     }
 
     /// Applies one `NetMessage::SnapshotPart` (split full snapshot part, plan 53 N2).
@@ -443,7 +658,7 @@ impl ClientReplication {
         self.expire_assembly_at(now, &mut outcome);
         if part.tick == Tick::ZERO || part.part_count == 0 || part.part_index >= part.part_count {
             self.stats.assembly_invalid += 1;
-            self.request_resync(&mut outcome);
+            self.request_resync(&mut outcome, now);
             return outcome;
         }
         if self.replica.tick() != Tick::ZERO && part.tick <= self.replica.tick() {
@@ -483,7 +698,7 @@ impl ClientReplication {
             Existing::Corrupt => {
                 self.assembly = None;
                 self.stats.assembly_invalid += 1;
-                self.request_resync(&mut outcome);
+                self.request_resync(&mut outcome, now);
                 return outcome;
             }
             Existing::Replace => {
@@ -500,7 +715,7 @@ impl ClientReplication {
                 || envelope_bytes > MAX_SNAPSHOT_TOTAL_BYTES
             {
                 self.stats.assembly_invalid += 1;
-                self.request_resync(&mut outcome);
+                self.request_resync(&mut outcome, now);
                 return outcome;
             }
             self.assembly = Some(SnapshotAssembly::new(part, now));
@@ -561,7 +776,7 @@ impl ClientReplication {
         if invalid {
             self.assembly = None;
             self.stats.assembly_invalid += 1;
-            self.request_resync(&mut outcome);
+            self.request_resync(&mut outcome, now);
             return outcome;
         }
         self.stats.assembly_bytes_peak = self.stats.assembly_bytes_peak.max(peak_bytes);
@@ -590,7 +805,7 @@ impl ClientReplication {
             && spawns.windows(2).all(|pair| pair[0].object_id < pair[1].object_id);
         if !valid {
             self.stats.assembly_invalid += 1;
-            self.request_resync(&mut outcome);
+            self.request_resync(&mut outcome, now);
             return outcome;
         }
         let delta = SnapshotDelta {
@@ -601,29 +816,42 @@ impl ClientReplication {
             despawns: Vec::new(),
         };
         self.stats.assemblies_completed += 1;
-        let mut applied = self.apply(&delta);
+        let mut applied = self.apply_at(&delta, now);
         applied.request_snapshot |= outcome.request_snapshot;
         applied
     }
 
     /// Applies one `NetMessage::Delta` payload (full snapshot or delta) to the replica.
     ///
-    /// While a split full snapshot assembly is in progress incremental deltas are ignored
-    /// (counted in `deltas_during_assembly`): the pending full snapshot supersedes them and
-    /// must replace the replica atomically; a complete full delta supersedes the assembly.
+    /// Plan 69 R1: an incomplete split full-snapshot assembly never stops deltas of the world
+    /// already loaded — deltas valid against the current replica are applied while the
+    /// assembly is pending, and a later complete snapshot is applied only when it is newer
+    /// than the replica (otherwise it is discarded as stale and the current tick is
+    /// acknowledged, so a late build cannot roll the state back).
     pub fn apply(&mut self, delta: &SnapshotDelta) -> ClientApplyOutcome {
+        self.apply_at(delta, Instant::now())
+    }
+
+    /// [`ClientReplication::apply`] with an explicit clock (deterministic retry tests).
+    pub fn apply_at(&mut self, delta: &SnapshotDelta, now: Instant) -> ClientApplyOutcome {
         let mut outcome = ClientApplyOutcome::default();
-        self.expire_assembly_at(Instant::now(), &mut outcome);
-        if self.assembly.is_some() && !delta.header.is_full() {
-            self.stats.deltas_during_assembly += 1;
-            return outcome;
-        }
+        self.expire_assembly_at(now, &mut outcome);
         if delta.header.is_full() {
-            if self.assembly.take().is_some() {
-                self.stats.assemblies_abandoned += 1;
+            if let Some(assembly) = self.assembly.as_ref() {
+                if delta.tick >= assembly.tick {
+                    if self.assembly.take().is_some() {
+                        self.stats.assemblies_abandoned += 1;
+                    }
+                } else {
+                    // Older full snapshot while a newer build is assembling: ignore it and
+                    // keep the assembly; repeat the current ack when there is a base.
+                    self.stats.stale_ignored += 1;
+                    if self.replica.tick() != Tick::ZERO {
+                        outcome.ack = Some(self.replica.tick());
+                    }
+                    return outcome;
+                }
             }
-        }
-        if delta.header.is_full() {
             if self.replica.tick() != Tick::ZERO && delta.tick <= self.replica.tick() {
                 self.stats.stale_ignored += 1;
                 outcome.ack = Some(self.replica.tick());
@@ -639,7 +867,8 @@ impl ClientReplication {
                     self.stats.spawns_applied += delta.spawns.len() as u64;
                     self.stats.despawns_applied += delta.despawns.len() as u64;
                     self.stats.objects_applied += delta.objects.len() as u64;
-                    self.requested = false;
+                    // A full snapshot satisfies the pending resync request.
+                    self.request = RequestState::default();
                     outcome.applied = true;
                     outcome.full = true;
                     outcome.ack = Some(applied.tick);
@@ -649,14 +878,19 @@ impl ClientReplication {
                 }
                 Err(error) => {
                     log::debug!("net: invalid full snapshot: {error}");
-                    self.request_resync(&mut outcome);
+                    self.request_resync(&mut outcome, now);
                 }
             }
             return outcome;
         }
+        if self.assembly.is_some() {
+            // Counted for diagnostics only: the delta still applies below when it is valid
+            // against the loaded replica (plan 69 R1).
+            self.stats.deltas_during_assembly += 1;
+        }
         if self.replica.tick() == Tick::ZERO {
             self.stats.missing_base += 1;
-            self.request_resync(&mut outcome);
+            self.request_resync(&mut outcome, now);
             return outcome;
         }
         if delta.header.base_tick == self.replica.tick() {
@@ -682,10 +916,21 @@ impl ClientReplication {
                     outcome.updated_objects = applied.applied;
                     outcome.spawns = delta.spawns.len();
                     outcome.despawns = delta.despawns.len();
+                    // Plan 69 R1: a delta that moved the replica at/after the pending build
+                    // tick makes the incomplete assembly stale — drop it instead of buffering
+                    // parts that can never be applied or rolling the state back.
+                    if self
+                        .assembly
+                        .as_ref()
+                        .is_some_and(|assembly| assembly.tick <= applied.tick)
+                    {
+                        self.assembly = None;
+                        self.stats.assemblies_abandoned += 1;
+                    }
                 }
                 Err(error) => {
                     log::debug!("net: snapshot delta rejected: {error}");
-                    self.request_resync(&mut outcome);
+                    self.request_resync(&mut outcome, now);
                 }
             }
             return outcome;
@@ -696,16 +941,28 @@ impl ClientReplication {
         self.stats.missing_base += 1;
         outcome.ack = Some(self.replica.tick());
         if delta.header.base_tick > self.replica.tick() {
-            self.request_resync(&mut outcome);
+            self.request_resync(&mut outcome, now);
         }
         outcome
     }
 
-    fn request_resync(&mut self, outcome: &mut ClientApplyOutcome) {
-        if !self.requested {
-            self.requested = true;
-            self.stats.snapshot_requests += 1;
-            outcome.request_snapshot = true;
+    /// Marks that the replica needs a full snapshot (plan 69 R3): the first emission is
+    /// immediate, later emissions are driven by the deferred bounded retry timer.
+    fn request_resync(&mut self, outcome: &mut ClientApplyOutcome, now: Instant) {
+        if self.request.terminal.is_some() || self.request.exhausted {
+            return;
+        }
+        if self.request.attempts == 0 {
+            self.emit_request(outcome, now);
+            return;
+        }
+        // A request is already in flight, accepted or waiting for its deferred retry slot:
+        // the timer in `poll_at`/`drive_request` resumes it, never this event.
+        if self.request.retry_at.is_none()
+            && !self.request.accepted
+            && self.request.sent_at.is_none()
+        {
+            self.emit_request(outcome, now);
         }
     }
 }

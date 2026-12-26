@@ -23,8 +23,20 @@ pub struct Outgoing {
     pub part_count: u32,
 }
 
+/// Why the transport refused one snapshot message (plan 69 R3): a temporary lack of queue
+/// room, a payload above the transport message limit, or a closed/disconnected session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// No room in the transport queue right now (temporary: retry later).
+    NoSpace,
+    /// The message is larger than the transport payload limit (never fits as is).
+    Oversized,
+    /// The peer or session is closed; retrying to it is pointless.
+    Closed,
+}
+
 /// Transport outcome of one emitted snapshot message, reported back to
-/// [`super::HostReplication::note_send_result`] (plan 53 N1).
+/// [`super::HostReplication::note_send_result`] (plan 53 N1, plan 69 R1/R3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendOutcome {
     /// The transport accepted the exact encoded envelope bytes.
@@ -33,6 +45,10 @@ pub enum SendOutcome {
         envelope_bytes: usize,
     },
     /// The transport refused the message (oversized, closed, queue full, disconnected...).
+    ///
+    /// `oversized: false` is the legacy mapping of any non-size refusal and is classified
+    /// as a temporary lack of space ([`RefusalKind::NoSpace`]); callers that can tell a
+    /// closed session apart report [`SendOutcome::Closed`] instead.
     Refused {
         /// Size of the encoded envelope in bytes.
         envelope_bytes: usize,
@@ -41,6 +57,18 @@ pub enum SendOutcome {
         /// `true` when the refusal was an oversized payload (`envelope_bytes > limit` or
         /// `TransportError::PayloadTooLarge`).
         oversized: bool,
+    },
+    /// The transport had no room for the message right now (temporary; plan 69 R3).
+    NoSpace {
+        /// Size of the encoded envelope in bytes.
+        envelope_bytes: usize,
+        /// Transport payload limit in bytes at the send point.
+        limit: usize,
+    },
+    /// The peer/session is closed (terminal for this replication stream; plan 69 R3).
+    Closed {
+        /// Size of the encoded envelope in bytes.
+        envelope_bytes: usize,
     },
 }
 
@@ -56,7 +84,34 @@ impl SendOutcome {
             SendOutcome::Delivered { envelope_bytes }
             | SendOutcome::Refused {
                 envelope_bytes, ..
-            } => envelope_bytes,
+            }
+            | SendOutcome::NoSpace {
+                envelope_bytes, ..
+            }
+            | SendOutcome::Closed { envelope_bytes } => envelope_bytes,
+        }
+    }
+
+    /// Transport payload limit reported with a refusal (`0` for delivered messages).
+    pub fn limit(self) -> usize {
+        match self {
+            SendOutcome::Refused { limit, .. } | SendOutcome::NoSpace { limit, .. } => limit,
+            SendOutcome::Delivered { .. } | SendOutcome::Closed { .. } => 0,
+        }
+    }
+
+    /// Refusal reason, or `None` when the transport accepted the message.
+    pub fn refusal_kind(self) -> Option<RefusalKind> {
+        match self {
+            SendOutcome::Delivered { .. } => None,
+            SendOutcome::Refused {
+                oversized: true, ..
+            } => Some(RefusalKind::Oversized),
+            SendOutcome::Refused {
+                oversized: false, ..
+            }
+            | SendOutcome::NoSpace { .. } => Some(RefusalKind::NoSpace),
+            SendOutcome::Closed { .. } => Some(RefusalKind::Closed),
         }
     }
 }
@@ -69,9 +124,29 @@ pub enum SendFeedback {
     /// Transport refused a message; the snapshot entry is marked rejected and can never
     /// advance the acknowledged base.
     Rejected,
+    /// Temporary refusal (no queue room): the part stays pending and is retried later with
+    /// a bounded timer; it is not counted towards the permanent retry guard.
+    Deferred,
     /// The failure threshold for this unconfirmed content was reached: further retries of
     /// identical content are suspended until the content changes or a resync resets it.
     Blocked,
+}
+
+/// Outcome of [`super::ClientReplication::note_request_result`] for one emitted
+/// `SnapshotRequest` (plan 69 R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestFeedback {
+    /// Transport accepted the request; the client waits for the full snapshot.
+    Accepted,
+    /// Temporary refusal (no space): a deferred retry is scheduled with a bounded timer.
+    Deferred,
+    /// Permanent refusal (payload above the transport limit): no retry.
+    Failed,
+    /// Session closed: no retry.
+    Closed,
+    /// The upper bound of request attempts was reached: no further retry until a full
+    /// snapshot resets the request state.
+    Exhausted,
 }
 /// Priority class of one entity record for the per-client snapshot budget (wave 23B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,6 +213,9 @@ pub struct ClientTrafficStats {
     /// Transport refusals (all / oversized payload) and retry emissions while unacknowledged.
     pub send_failures: u64,
     pub oversized_failures: u64,
+    /// Temporary refusal reasons separated by kind (plan 69 R3): no queue room / closed peer.
+    pub no_space_failures: u64,
+    pub closed_failures: u64,
     pub retries: u64,
     /// Emissions suppressed because the same content failed too many times (retry guard).
     pub sends_suppressed: u64,

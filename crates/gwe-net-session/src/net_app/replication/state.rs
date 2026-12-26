@@ -6,8 +6,13 @@ use gwe_core::EntityId;
 use gwe_net::{Channel, InterestSet, NetMessage, ObjectState, PeerId, Tick};
 use gwe_world::ReplicationRegistry;
 
-use super::config::{sanitize_coord, ReplicationConfig, MAX_SEND_ATTEMPTS, SENT_HISTORY};
-use super::policy::{ClientTrafficStats, Outgoing, SendCounts, SendFeedback, SendOutcome};
+use super::config::{
+    sanitize_coord, ReplicationConfig, MAX_HOST_RETRY_WINDOW_SNAPSHOTS, MAX_SEND_ATTEMPTS,
+    SENT_HISTORY,
+};
+use super::policy::{
+    ClientTrafficStats, Outgoing, RefusalKind, SendCounts, SendFeedback, SendOutcome,
+};
 
 /// One sent snapshot remembered per client until acknowledged (bounded by [`SENT_HISTORY`]).
 ///
@@ -17,26 +22,107 @@ use super::policy::{ClientTrafficStats, Outgoing, SendCounts, SendFeedback, Send
 ///
 /// Plan 53 N1/N2: a snapshot is first **formatted** here, then each emitted message (a delta,
 /// a single-message full snapshot or one part of a split full snapshot) is reported back with
-/// [`HostReplication::note_send_result`]. A refused message marks the entry `rejected`: it can
-/// never advance the acknowledged base, its `last_sent` bookkeeping is rolled back and
-/// identical content is only retried after the coalesce window (suspended after
-/// [`MAX_SEND_ATTEMPTS`] consecutive refusals).
+/// [`HostReplication::note_send_result`]. Plan 69 R1: a refused message of a temporary kind
+/// (no queue room) keeps the snapshot pending for a bounded resend and does not advance the
+/// acknowledged base; only a permanently unsendable payload (above the transport limit) marks
+/// the entry `rejected`, and identical content is suspended after [`MAX_SEND_ATTEMPTS`]
+/// permanent refusals.
 pub(super) struct SentSnapshot {
     tick: Tick,
     full: bool,
     spawned: Vec<u32>,
     updated: Vec<u32>,
     despawned: Vec<u32>,
-    /// `true` once a transport send of this snapshot was refused (oversized or other).
+    /// `true` when the snapshot can never advance the acknowledged base (a part was refused
+    /// permanently as oversized).
     rejected: bool,
-    /// Number of messages (parts) of this logical snapshot and how many were accepted.
+    /// Number of messages (parts) of this logical snapshot and how many distinct parts were
+    /// accepted by the transport.
     parts_total: u32,
     parts_accepted: u32,
+    /// Per-part acceptance of this snapshot by the transport (plan 69 R1).
+    parts_ok: Vec<bool>,
     /// Previous `last_sent` values of the object ids touched by this snapshot; restored when
-    /// the send is refused so deferred scheduling is not skewed by an undelivered snapshot.
+    /// the send is permanently refused so deferred scheduling is not skewed.
     last_sent_undo: Vec<(u32, Option<u64>)>,
     /// Content fingerprint of this snapshot (for the retry guard).
     fingerprint: u64,
+}
+
+/// Active full snapshot publication of one client (plan 69 R1): immutable encoded parts,
+/// per-part acceptance cursor and bounded retry bookkeeping.
+///
+/// Only one full publication is active per client at a time: while any part is not accepted
+/// yet, later parts are not emitted until the refused part is accepted and the build is never
+/// rebuilt from scratch. World changes during the transfer are collapsed into the next delta
+/// against the held acknowledged baseline.
+pub(super) struct ActiveFullBuild {
+    pub(super) tick: Tick,
+    pub(super) fingerprint: u64,
+    pub(super) parts: Vec<NetMessage>,
+    pub(super) part_bytes: Vec<usize>,
+    pub(super) bytes: usize,
+    /// Transport acceptance per immutable part.
+    pub(super) accepted: Vec<bool>,
+    pub(super) accepted_count: u32,
+    /// Earliest part refused for lack of room and not accepted yet (`None` when clear).
+    pub(super) pending: Option<u32>,
+    /// `true` once any transport outcome was reported for this build.
+    pub(super) reported: bool,
+    /// Emission rounds started for this build (1 = initial build emission).
+    pub(super) rounds: u32,
+    /// Failed rounds (temporary or permanent).
+    pub(super) failures: u32,
+    /// Rounds with a permanent refusal (payload above the transport limit).
+    pub(super) permanent_failures: u32,
+    /// Failed rounds with a temporary refusal (no queue room).
+    pub(super) transient_failures: u32,
+    /// A refusal was already counted in the current emission round.
+    pub(super) round_refused: bool,
+    /// Permanently blocked: the same payload exceeded the transport limit
+    /// [`MAX_SEND_ATTEMPTS`] times.
+    pub(super) blocked: bool,
+    /// Bounded repeats of a fully accepted set (lost ACK recovery) were exhausted.
+    pub(super) repeats_exhausted: bool,
+    /// Publish sequence of the last emission round.
+    pub(super) last_emit_seq: u64,
+}
+
+impl ActiveFullBuild {
+    /// `true` when every part was accepted by the transport.
+    pub(super) fn all_accepted(&self) -> bool {
+        self.accepted_count as usize == self.parts.len()
+    }
+
+    /// Indices of the parts the next emission round has to send: the refused part awaiting
+    /// resend alone while it is unaccepted, otherwise every part not accepted yet, or all
+    /// parts for a bounded repeat of a fully accepted set.
+    pub(super) fn parts_to_emit(&self) -> Vec<u32> {
+        if let Some(pending) = self.pending {
+            if !self.accepted.get(pending as usize).copied().unwrap_or(true) {
+                return vec![pending];
+            }
+        }
+        if self.all_accepted() {
+            (0..self.parts.len() as u32).collect()
+        } else {
+            (0..self.parts.len() as u32)
+                .filter(|&index| !self.accepted[index as usize])
+                .collect()
+        }
+    }
+
+    /// Retry delay in publish steps: the coalesce window, doubled per temporary refusal and
+    /// capped at [`MAX_HOST_RETRY_WINDOW_SNAPSHOTS`] (bounded timer, plan 69 R3).
+    pub(super) fn retry_delay(&self, base_window: u64) -> u64 {
+        let base = base_window.max(1);
+        if self.transient_failures == 0 {
+            return base;
+        }
+        let factor = 1u64 << self.transient_failures.min(4);
+        base.saturating_mul(factor)
+            .min(MAX_HOST_RETRY_WINDOW_SNAPSHOTS.max(base))
+    }
 }
 
 /// One logical snapshot prepared by the producer for sending.
@@ -92,6 +178,7 @@ pub(super) fn record_send(
         rejected: false,
         parts_total,
         parts_accepted: 0,
+        parts_ok: vec![false; parts_total as usize],
         last_sent_undo: send.last_sent_undo,
         fingerprint: send.fingerprint,
     });
@@ -197,6 +284,12 @@ pub struct HostReplicationStats {
     /// Transport refusals caused by the payload limit (message longer than the transport
     /// accepts, e.g. above `32 * 1170 = 37 440` bytes).
     pub oversized_failures: u64,
+    /// Temporary refusals because the transport queue had no room (retry later; plan 69 R3).
+    pub no_space_failures: u64,
+    /// Refusals because the peer/session is closed (no retry; plan 69 R3).
+    pub closed_failures: u64,
+    /// New full builds deferred because the total active-build byte cap was reached.
+    pub active_build_deferred: u64,
     /// Snapshot emissions repeating content that was still unacknowledged.
     pub retries: u64,
     /// Emissions suppressed because the same content failed [`MAX_SEND_ATTEMPTS`] times.
@@ -239,6 +332,12 @@ pub(super) struct HostClient {
     pub(super) failed_fingerprint: u64,
     pub(super) consecutive_failures: u32,
     pub(super) blocked_fingerprint: u64,
+    /// Plan 69 R1: the single active full snapshot publication of this client (immutable
+    /// parts + acceptance cursor). `None` when no full build is held.
+    pub(super) active_full: Option<ActiveFullBuild>,
+    /// Plan 69 R3: the transport reported the session/peer closed; emissions stop until the
+    /// client rejoins or resyncs.
+    pub(super) closed: bool,
 }
 
 impl HostClient {
@@ -260,6 +359,8 @@ impl HostClient {
             failed_fingerprint: 0,
             consecutive_failures: 0,
             blocked_fingerprint: 0,
+            active_full: None,
+            closed: false,
         }
     }
 }
@@ -446,15 +547,21 @@ impl HostReplication {
         }
     }
 
-    /// Reports the transport outcome of one emitted snapshot message (plan 53 N1).
+    /// Reports the transport outcome of one emitted snapshot message (plan 53 N1, plan 69
+    /// R1/R3).
     ///
-    /// * delivered — counts the message and its real envelope bytes; the logical snapshot is
-    ///   accepted once every part was accepted;
-    /// * refused — marks the snapshot entry `rejected` (an acknowledgement of that tick can
-    ///   never advance the base), restores the `last_sent` bookkeeping captured when the
-    ///   snapshot was formatted, and counts a failure; identical content then retries only
-    ///   after the coalesce window and is suspended after [`MAX_SEND_ATTEMPTS`] refusals
-    ///   ([`SendFeedback::Blocked`]) until the content changes or a resync resets it.
+    /// * delivered — counts the message and its envelope bytes; the logical snapshot is
+    ///   accepted once every distinct part was accepted (parts already accepted are never
+    ///   counted twice and are never re-emitted);
+    /// * temporary refusal (no queue room) — the refused part stays pending for a bounded
+    ///   resend ([`SendFeedback::Deferred`]); accepted parts of the same build are kept and
+    ///   the snapshot never advances the base until every part is accepted;
+    /// * payload above the transport limit — the build is permanently unusable: its entry is
+    ///   marked `rejected`, the `last_sent` bookkeeping captured at format time is restored
+    ///   and identical content is suspended after [`MAX_SEND_ATTEMPTS`] refusals
+    ///   ([`SendFeedback::Blocked`]);
+    /// * closed session — emissions to the peer stop until rejoin/resync
+    ///   ([`SendFeedback::Rejected`]).
     pub fn note_send_result(
         &mut self,
         peer: PeerId,
@@ -465,14 +572,10 @@ impl HostReplication {
         let HostReplication {
             stats, clients, ..
         } = self;
-        let (bytes, delivered, oversized, limit) = match outcome {
-            SendOutcome::Delivered { envelope_bytes } => (envelope_bytes, true, false, 0usize),
-            SendOutcome::Refused {
-                envelope_bytes,
-                limit,
-                oversized,
-            } => (envelope_bytes, false, oversized, limit),
-        };
+        let bytes = outcome.envelope_bytes();
+        let delivered = outcome.is_delivered();
+        let kind = outcome.refusal_kind();
+        let limit = outcome.limit();
         let Some(client) = clients.get_mut(&peer) else {
             // Peer left between formatting and sending: global counters only.
             if delivered {
@@ -481,8 +584,10 @@ impl HostReplication {
                 return SendFeedback::Accepted;
             }
             stats.send_failures += 1;
-            if oversized {
-                stats.oversized_failures += 1;
+            match kind {
+                Some(RefusalKind::Oversized) => stats.oversized_failures += 1,
+                Some(RefusalKind::Closed) => stats.closed_failures += 1,
+                _ => stats.no_space_failures += 1,
             }
             return SendFeedback::Rejected;
         };
@@ -491,18 +596,51 @@ impl HostReplication {
             stats.envelope_bytes_accepted += bytes as u64;
             client.traffic.accepted_messages += 1;
             client.traffic.accepted_bytes += bytes as u64;
+            if let Some(active) = client.active_full.as_mut() {
+                if active.tick == tick && (part_index as usize) < active.accepted.len() {
+                    active.reported = true;
+                    if !active.accepted[part_index as usize] {
+                        active.accepted[part_index as usize] = true;
+                        active.accepted_count = active.accepted_count.saturating_add(1);
+                    }
+                    if active.pending == Some(part_index)
+                        && active.accepted[part_index as usize]
+                    {
+                        active.pending = None;
+                    }
+                }
+            }
             if let Some(index) = client.sent.iter().rposition(|entry| entry.tick == tick) {
                 if !client.sent[index].rejected {
                     let total = client.sent[index].parts_total;
-                    let accepted = &mut client.sent[index].parts_accepted;
-                    if *accepted < total {
-                        *accepted += 1;
-                        if *accepted == total {
-                            stats.snapshots_accepted += 1;
-                            client.traffic.accepted_snapshots += 1;
-                            client.failed_fingerprint = 0;
-                            client.consecutive_failures = 0;
-                            client.blocked_fingerprint = 0;
+                    let slot = &mut client.sent[index];
+                    let mut newly_accepted = false;
+                    match slot.parts_ok.get_mut(part_index as usize) {
+                        Some(flag) => {
+                            if !*flag {
+                                *flag = true;
+                                slot.parts_accepted = slot.parts_accepted.saturating_add(1);
+                                newly_accepted = true;
+                            }
+                        }
+                        None => {
+                            if slot.parts_accepted < total {
+                                slot.parts_accepted = slot.parts_accepted.saturating_add(1);
+                                newly_accepted = true;
+                            }
+                        }
+                    }
+                    if newly_accepted && slot.parts_accepted >= total {
+                        stats.snapshots_accepted += 1;
+                        client.traffic.accepted_snapshots += 1;
+                        client.failed_fingerprint = 0;
+                        client.consecutive_failures = 0;
+                        client.blocked_fingerprint = 0;
+                        if let Some(active) = client.active_full.as_mut() {
+                            if active.tick == tick {
+                                active.failures = 0;
+                                active.transient_failures = 0;
+                            }
                         }
                     }
                 }
@@ -511,70 +649,155 @@ impl HostReplication {
         }
         stats.send_failures += 1;
         client.traffic.send_failures += 1;
-        if oversized {
-            stats.oversized_failures += 1;
-            client.traffic.oversized_failures += 1;
+        match kind {
+            Some(RefusalKind::Oversized) => {
+                stats.oversized_failures += 1;
+                client.traffic.oversized_failures += 1;
+            }
+            Some(RefusalKind::Closed) => {
+                stats.closed_failures += 1;
+                client.traffic.closed_failures += 1;
+            }
+            _ => {
+                stats.no_space_failures += 1;
+                client.traffic.no_space_failures += 1;
+            }
         }
-        let mut feedback = SendFeedback::Rejected;
+        if kind == Some(RefusalKind::Closed) {
+            log::debug!(
+                "net: snapshot send to peer {} refused: session closed (tick {}, part {}, {} bytes)",
+                peer.raw(),
+                tick.raw(),
+                part_index,
+                bytes
+            );
+            client.closed = true;
+            if let Some(index) = client.sent.iter().rposition(|entry| entry.tick == tick) {
+                client.sent[index].rejected = true;
+            }
+            client.active_full = None;
+            return SendFeedback::Rejected;
+        }
+        let active_matches = client
+            .active_full
+            .as_ref()
+            .is_some_and(|active| active.tick == tick && (part_index as usize) < active.parts.len());
         let Some(index) = client.sent.iter().rposition(|entry| entry.tick == tick) else {
-            return feedback;
+            return SendFeedback::Rejected;
         };
-        if client.sent[index].rejected {
-            // Another part of the same already-refused build: count the refusal, do not
-            // restart the undo or attempt accounting.
+        let fingerprint = client.sent[index].fingerprint;
+        let parts_total = client.sent[index].parts_total;
+        if kind == Some(RefusalKind::Oversized) {
+            // The payload can never be delivered as is: the whole build is unusable.
+            if !client.sent[index].rejected {
+                let undo = std::mem::take(&mut client.sent[index].last_sent_undo);
+                for (id, previous) in undo {
+                    match previous {
+                        Some(seq) => {
+                            client.last_sent.insert(id, seq);
+                        }
+                        None => {
+                            client.last_sent.remove(&id);
+                        }
+                    }
+                }
+                client.sent[index].rejected = true;
+            }
+            if let Some(active) = client.active_full.as_mut() {
+                if active.tick == tick {
+                    active.reported = true;
+                    if !active.round_refused {
+                        active.round_refused = true;
+                        active.failures = active.failures.saturating_add(1);
+                        active.permanent_failures =
+                            active.permanent_failures.saturating_add(1);
+                    }
+                }
+            }
+            if fingerprint != 0 && client.failed_fingerprint == fingerprint {
+                client.consecutive_failures = client.consecutive_failures.saturating_add(1);
+            } else {
+                client.failed_fingerprint = fingerprint;
+                client.consecutive_failures = 1;
+            }
+            if client.consecutive_failures == 1 {
+                log::warn!(
+                    "net: snapshot send to peer {} refused (tick {}, part {}/{}, {} bytes, limit {}, oversized true); retrying after the coalesce window",
+                    peer.raw(),
+                    tick.raw(),
+                    part_index,
+                    parts_total,
+                    bytes,
+                    limit
+                );
+            }
+            let mut feedback = SendFeedback::Rejected;
+            if client.consecutive_failures >= MAX_SEND_ATTEMPTS {
+                if client.blocked_fingerprint != fingerprint {
+                    log::error!(
+                        "net: suspending retries to peer {} after {} oversized snapshot sends (tick {}, part {}/{}, {} bytes, limit {}); waiting for new content or resync",
+                        peer.raw(),
+                        client.consecutive_failures,
+                        tick.raw(),
+                        part_index,
+                        parts_total,
+                        bytes,
+                        limit
+                    );
+                }
+                client.blocked_fingerprint = fingerprint;
+                if let Some(active) = client.active_full.as_mut() {
+                    if active.tick == tick {
+                        active.blocked = true;
+                    }
+                }
+                feedback = SendFeedback::Blocked;
+            }
             return feedback;
         }
-        let undo = std::mem::take(&mut client.sent[index].last_sent_undo);
-        for (id, previous) in undo {
-            match previous {
-                Some(seq) => {
-                    client.last_sent.insert(id, seq);
+        // Temporary lack of queue room: keep the refused part pending, keep the accepted
+        // parts, do not roll back `last_sent` and never count towards the permanent suspension.
+        if let Some(active) = client.active_full.as_mut() {
+            if active.tick == tick {
+                active.reported = true;
+                if !active
+                    .accepted
+                    .get(part_index as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    active.pending =
+                        Some(active.pending.map_or(part_index, |p| p.min(part_index)));
                 }
-                None => {
-                    client.last_sent.remove(&id);
+                if !active.round_refused {
+                    active.round_refused = true;
+                    active.failures = active.failures.saturating_add(1);
+                    active.transient_failures = active.transient_failures.saturating_add(1);
                 }
             }
         }
-        client.sent[index].rejected = true;
-        client.sent[index].parts_accepted = 0;
-        let fingerprint = client.sent[index].fingerprint;
-        let parts_total = client.sent[index].parts_total;
         if fingerprint != 0 && client.failed_fingerprint == fingerprint {
-            client.consecutive_failures = client.consecutive_failures.saturating_add(1);
+            // Diagnostic streak only, capped: temporary refusals never suspend retries.
+            client.consecutive_failures = client
+                .consecutive_failures
+                .saturating_add(1)
+                .min(MAX_SEND_ATTEMPTS);
         } else {
             client.failed_fingerprint = fingerprint;
             client.consecutive_failures = 1;
         }
-        if client.consecutive_failures == 1 {
-            log::warn!(
-                "net: snapshot send to peer {} refused (tick {}, part {}/{}, {} bytes, limit {}, oversized {}); retrying after the coalesce window",
+        if active_matches && client.consecutive_failures == 1 {
+            log::debug!(
+                "net: snapshot send to peer {} deferred (no room; tick {}, part {}/{}, {} bytes, limit {}); retrying with the bounded timer",
                 peer.raw(),
                 tick.raw(),
                 part_index,
                 parts_total,
                 bytes,
-                limit,
-                oversized
+                limit
             );
         }
-        if client.consecutive_failures >= MAX_SEND_ATTEMPTS {
-            if client.blocked_fingerprint != fingerprint {
-                log::error!(
-                    "net: suspending retries to peer {} after {} refused sends of the same snapshot content (tick {}, part {}/{}, {} bytes, limit {}, oversized {}); waiting for new content or resync",
-                    peer.raw(),
-                    client.consecutive_failures,
-                    tick.raw(),
-                    part_index,
-                    parts_total,
-                    bytes,
-                    limit,
-                    oversized
-                );
-            }
-            client.blocked_fingerprint = fingerprint;
-            feedback = SendFeedback::Blocked;
-        }
-        feedback
+        SendFeedback::Deferred
     }
 
     /// Processes a `SnapshotAck` from `peer`: updates the client's known object states with the
@@ -593,6 +816,7 @@ impl HostReplication {
                     client.acked_tick = Tick::ZERO;
                     client.states.clear();
                     client.sent.clear();
+                    client.active_full = None;
                     client.without_base_since.get_or_insert_with(Instant::now);
                 }
                 return false;
@@ -614,6 +838,15 @@ impl HostReplication {
             // Never advance the base from a snapshot the transport refused. Keep the entry
             // so the coalesce window still throttles retries of the same content; the next
             // emission supersedes it.
+            return false;
+        }
+        // A full build whose parts are still being accepted by the transport cannot have
+        // been assembled by the client yet: its acknowledgement never advances the base.
+        if client
+            .active_full
+            .as_ref()
+            .is_some_and(|active| active.tick == tick && active.reported && !active.all_accepted())
+        {
             return false;
         }
         let Some(entry) = client.sent.remove(index) else {
@@ -647,6 +880,15 @@ impl HostReplication {
         client.failed_fingerprint = 0;
         client.consecutive_failures = 0;
         client.blocked_fingerprint = 0;
+        // A confirmed base supersedes any held full build at or before it; a newer held build
+        // stays active (the baseline below it is held until the build is confirmed or cancelled).
+        if client
+            .active_full
+            .as_ref()
+            .is_some_and(|active| active.tick <= tick)
+        {
+            client.active_full = None;
+        }
         stats.snapshots_confirmed += 1;
         client.traffic.confirmed_snapshots += 1;
         if let Some(started) = client.without_base_since.take() {
@@ -670,6 +912,8 @@ impl HostReplication {
                 client.acked_tick = Tick::ZERO;
                 client.states.clear();
                 client.sent.clear();
+                client.active_full = None;
+                client.closed = false;
                 client.failed_fingerprint = 0;
                 client.consecutive_failures = 0;
                 client.blocked_fingerprint = 0;
@@ -686,6 +930,65 @@ impl HostReplication {
             Some(last) => now.duration_since(last) >= self.config.snapshot_interval(),
         }
     }
+}
+
+/// Emits one retry/repeat round of the client's active full build (plan 69 R1): the parts
+/// selected by [`ActiveFullBuild::parts_to_emit`] are cloned into [`Outgoing`], the build's
+/// round bookkeeping is advanced and the formatted/retry counters are updated. Parts already
+/// accepted by the transport are never selected again. Returns the number of emitted parts.
+pub(super) fn emit_active_round(
+    outgoing: &mut Vec<Outgoing>,
+    stats: &mut HostReplicationStats,
+    client: &mut HostClient,
+    peer: PeerId,
+    seq: u64,
+) -> usize {
+    let HostClient {
+        active_full, traffic, ..
+    } = client;
+    let Some(active) = active_full.as_mut() else {
+        return 0;
+    };
+    let indices = active.parts_to_emit();
+    if indices.is_empty() {
+        return 0;
+    }
+    let tick = active.tick;
+    let parts_total = active.parts.len() as u32;
+    let retried = active.rounds > 0;
+    let mut bytes = 0usize;
+    for &part_index in &indices {
+        let index = part_index as usize;
+        if index >= active.parts.len() {
+            continue;
+        }
+        bytes = bytes.saturating_add(active.part_bytes[index]);
+        outgoing.push(Outgoing {
+            peer,
+            channel: Channel::ReliableUnordered,
+            message: active.parts[index].clone(),
+            tick,
+            part_index,
+            part_count: parts_total,
+        });
+    }
+    active.rounds = active.rounds.saturating_add(1);
+    active.round_refused = false;
+    active.last_emit_seq = seq;
+    let emitted = indices.len() as u64;
+    stats.snapshots_sent += 1;
+    stats.formatted_snapshots += 1;
+    stats.formatted_parts += emitted;
+    stats.bytes_sent += bytes as u64;
+    traffic.snapshots_sent += 1;
+    traffic.formatted_snapshots += 1;
+    traffic.formatted_parts += emitted;
+    traffic.bytes_sent += bytes as u64;
+    if retried {
+        stats.retries += 1;
+        traffic.retries += 1;
+    }
+    indices.len()
 }
 
 fn client_without_base_ms(client: &HostClient, now: Instant) -> u64 {
