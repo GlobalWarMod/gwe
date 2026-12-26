@@ -14,6 +14,7 @@
 //! | [`container`] | the `GWESAVE\0` v1 file: [`SaveMetadata`], [`Section`], [`SaveFile`] |
 //! | [`lua`] | the `Lua` section payload: named byte blocks written by hooks / `gwe.save.write` |
 //! | [`slot`] | slot files on disk: [`SlotManager`], atomic write, [`SlotInfo`] listing |
+//! | [`io`] | [`SlotIo`]: bounded background write queue + IO thread for encoded slots |
 //! | [`crc32`] | CRC32 (IEEE 802.3) trailer of the container |
 //!
 //! | [`registry`] | [`SaveRegistries`]: owner-tagged save section and hook registries (plan 45 API-2b) |
@@ -61,6 +62,7 @@ pub mod codec;
 pub mod container;
 pub mod crc32;
 pub mod error;
+pub mod io;
 pub mod lua;
 pub mod slot;
 pub mod registry;
@@ -73,15 +75,20 @@ pub use registry::{
     SectionDef, SectionMigration, BUILTIN_PROVIDER, ORDER_ADDON, ORDER_ENGINE, ORDER_LUA,
 };
 pub use container::{
-    SaveFile, SaveMetadata, Section, FORMAT_VERSION, KNOWN_FLAGS, KNOWN_SECTION_FLAGS, MAGIC,
-    MAX_FILE_BYTES, MAX_META_STRING_BYTES, MAX_SECTION_BYTES, MAX_SECTIONS, MAX_SECTION_NAME_BYTES,
+    encode_calls, encode_calls_total, reset_encode_calls, SaveFile, SaveMetadata, Section,
+    FORMAT_VERSION, KNOWN_FLAGS, KNOWN_SECTION_FLAGS, MAGIC, MAX_FILE_BYTES,
+    MAX_META_STRING_BYTES, MAX_SECTION_BYTES, MAX_SECTIONS, MAX_SECTION_NAME_BYTES,
     SECTION_FLAG_REQUIRED,
 };
 pub use crc32::crc32;
 pub use error::SaveError;
+pub use io::{
+    IoHooks, IoStats, JobId, JobOutcome, JobStatus, SaveKind, SlotIo, SubmitError, WaitSlotError,
+    CompletionSink, DEFAULT_MAX_PENDING, DEFAULT_MAX_PENDING_BYTES, MAX_RETAINED_OUTCOMES,
+};
 pub use lua::{LuaBlock, LuaSection, BLOCK_FORMAT_VERSION, LUA_SECTION_NAME, LUA_SECTION_VERSION};
 pub use slot::{
-    validate_slot_name, SlotError, SlotInfo, SlotManager, MAX_SLOT_NAME_BYTES, SAVES_DIR_NAME,
-    SLOT_EXTENSION,
+    validate_slot_name, EncodedSlot, SlotError, SlotInfo, SlotManager, MAX_SLOT_NAME_BYTES,
+    SAVES_DIR_NAME, SLOT_EXTENSION,
 };
 pub use value::{Key, NumKey, Table, TableGraph, Value};

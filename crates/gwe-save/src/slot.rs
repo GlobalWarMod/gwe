@@ -180,6 +180,38 @@ impl SlotInfo {
     }
 }
 
+/// A container encoded for one slot: the immutable bytes plus everything a
+/// write needs ([`SlotManager::encode_for_slot`]).
+///
+/// Encoding happens once; the bytes are then written as-is (synchronously by
+/// [`SlotManager::write_encoded`] or asynchronously by
+/// [`crate::io::SlotIo`]). The size / metadata of the resulting [`SlotInfo`]
+/// come from these bytes, never from a second encode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodedSlot {
+    /// Slot name the bytes are destined for.
+    pub slot: String,
+    /// Target file path (`<dir>/<slot>.gwesave`).
+    pub path: PathBuf,
+    /// Metadata actually encoded in [`Self::bytes`] (an empty `slot` was
+    /// filled with [`Self::slot`]).
+    pub metadata: SaveMetadata,
+    /// The complete `GWESAVE\0` container bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl EncodedSlot {
+    /// Encoded size in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// `true` when the container is empty (never true for a valid encode).
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
 /// Slot files in one directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotManager {
@@ -222,29 +254,73 @@ impl SlotManager {
         Ok(self.path_for(slot)?.is_file())
     }
 
+    /// Encodes `save` for `slot` without touching the disk: fills an empty
+    /// `metadata.slot` with `slot` and encodes the container exactly once.
+    ///
+    /// The returned [`EncodedSlot`] carries the bytes, the size and the
+    /// metadata that were actually encoded, so callers never need a second
+    /// encode for statistics or [`SlotInfo`].
+    pub fn encode_for_slot(&self, slot: &str, save: &SaveFile) -> Result<EncodedSlot, SlotError> {
+        validate_slot_name(slot)?;
+        let path = self.path_for(slot)?;
+        let bytes = save.encode_with_slot(slot)?;
+        let mut metadata = save.metadata.clone();
+        if metadata.slot.is_empty() {
+            metadata.slot = slot.to_owned();
+        }
+        Ok(EncodedSlot {
+            slot: slot.to_owned(),
+            path,
+            metadata,
+            bytes,
+        })
+    }
+
+    /// Writes already encoded `encoded` bytes to the slot file atomically
+    /// (temporary `.part` file in the slot directory, `fsync`, rename).
+    ///
+    /// No encoding happens here. A previous file with the same name is only
+    /// replaced by the final rename; an error at any step removes the
+    /// temporary file and leaves the previous slot intact.
+    pub fn write_encoded(&self, encoded: &EncodedSlot) -> Result<SlotInfo, SlotError> {
+        self.write_encoded_with_hook(encoded, &mut || Ok(()))
+    }
+
+    /// [`SlotManager::write_encoded`] with a `before_rename` seam: the hook
+    /// runs after the temporary file has been written and `fsync`ed and
+    /// before the atomic rename; returning an error aborts the write (the
+    /// temporary file is removed and the previous slot stays intact).
+    ///
+    /// Production code passes a no-op hook; tests and the IO worker use it to
+    /// simulate a failing disk without touching the format.
+    pub fn write_encoded_with_hook(
+        &self,
+        encoded: &EncodedSlot,
+        before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
+    ) -> Result<SlotInfo, SlotError> {
+        validate_slot_name(&encoded.slot)?;
+        let path = self.path_for(&encoded.slot)?;
+        self.ensure_dir()?;
+        self.write_atomic(&path, &encoded.bytes, before_rename)?;
+        Ok(SlotInfo {
+            slot: encoded.slot.clone(),
+            path,
+            size: encoded.bytes.len() as u64,
+            metadata: Some(encoded.metadata.clone()),
+            error: None,
+        })
+    }
+
     /// Encodes `save`, fills an empty `metadata.slot` with `slot`, and
     /// atomically writes `<slot>.gwesave`.
     ///
     /// Returns the written slot's [`SlotInfo`]. A previous file with the same
     /// name is only replaced by the final rename; an error at any step leaves
-    /// it untouched.
+    /// it untouched. Equivalent to [`SlotManager::encode_for_slot`] followed
+    /// by [`SlotManager::write_encoded`] (one encode).
     pub fn save(&self, slot: &str, save: &SaveFile) -> Result<SlotInfo, SlotError> {
-        validate_slot_name(slot)?;
-        let path = self.path_for(slot)?;
-        let mut encoded = save.clone();
-        if encoded.metadata.slot.is_empty() {
-            encoded.metadata.slot = slot.to_owned();
-        }
-        let bytes = encoded.encode()?;
-        self.ensure_dir()?;
-        self.write_atomic(&path, &bytes)?;
-        Ok(SlotInfo {
-            slot: slot.to_owned(),
-            path,
-            size: bytes.len() as u64,
-            metadata: Some(encoded.metadata),
-            error: None,
-        })
+        let encoded = self.encode_for_slot(slot, save)?;
+        self.write_encoded(&encoded)
     }
 
     /// Reads and parses the slot `slot`.
@@ -339,7 +415,12 @@ impl SlotManager {
         Ok(infos)
     }
 
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), SlotError> {
+    fn write_atomic(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        before_rename: &mut dyn FnMut() -> Result<(), std::io::Error>,
+    ) -> Result<(), SlotError> {
         let temp = self.temp_path(path);
         let write_result = (|| -> std::io::Result<()> {
             let mut file = fs::OpenOptions::new()
@@ -349,6 +430,7 @@ impl SlotManager {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
+            before_rename()?;
             fs::rename(&temp, path)?;
             Ok(())
         })();
@@ -653,5 +735,85 @@ mod tests {
             "gwe-save bench: slot save {:?} (encode+write+fsync), load {:?} (read+parse)",
             save, load
         );
+    }
+
+    #[test]
+    fn encode_for_slot_encodes_once_and_write_encoded_reuses_the_bytes() {
+        let temp = TempDir::new("single-encode");
+        let slots = temp.saves();
+        crate::container::reset_encode_calls();
+        let enc = slots
+            .encode_for_slot("quick", &file_for("", 5, &[1, 2, 3]))
+            .unwrap();
+        assert_eq!(crate::container::encode_calls(), 1, "encode_for_slot: one encode");
+        assert_eq!(enc.metadata.slot, "quick", "empty slot name was filled");
+        assert_eq!(enc.path, slots.path_for("quick").unwrap());
+        let info = slots.write_encoded(&enc).unwrap();
+        assert_eq!(
+            crate::container::encode_calls(),
+            1,
+            "write_encoded must not encode again"
+        );
+        assert_eq!(info.size, enc.bytes.len() as u64);
+        assert_eq!(info.metadata.as_ref().unwrap().slot, "quick");
+        // save() is the same single-encode path.
+        crate::container::reset_encode_calls();
+        let info = slots.save("quick", &file_for("", 6, &[4])).unwrap();
+        assert_eq!(crate::container::encode_calls(), 1, "save: one encode");
+        assert_eq!(info.size, slots.load_bytes("quick").unwrap().len() as u64);
+        assert_eq!(slots.load("quick").unwrap().metadata.tick, 6);
+        // encode_with_slot and encode produce the same bytes for a filled slot.
+        let filled = file_for("quick", 7, &[9]);
+        assert_eq!(filled.encode().unwrap(), filled.encode_with_slot("other").unwrap());
+        // An empty metadata.slot is filled with the slot name, everything else
+        // stays as encoded.
+        let empty_slot = file_for("", 7, &[9]);
+        let mut filled_in = empty_slot.clone();
+        filled_in.metadata.slot = "quick".to_owned();
+        assert_eq!(
+            empty_slot.encode_with_slot("quick").unwrap(),
+            filled_in.encode().unwrap()
+        );
+    }
+
+    #[test]
+    fn write_encoded_with_hook_keeps_the_previous_file_on_failure() {
+        let temp = TempDir::new("hook-fail");
+        let slots = temp.saves();
+        let good = slots.save("quick", &file_for("quick", 1, &[1, 2, 3])).unwrap();
+        let path = good.path.clone();
+        let before = fs::read(&path).unwrap();
+        let enc = slots.encode_for_slot("quick", &file_for("", 2, &[4])).unwrap();
+        let mut calls = 0;
+        let error = slots
+            .write_encoded_with_hook(&enc, &mut || {
+                calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated rename failure",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1, "the hook runs after the temp write, before the rename");
+        assert!(matches!(error, SlotError::Io { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), before, "previous slot intact");
+        assert_eq!(slots.load("quick").unwrap().metadata.tick, 1);
+        let leftovers: Vec<_> = fs::read_dir(slots.dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("part"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+        // A successful hook write replaces the slot.
+        let mut ok_calls = 0;
+        let info = slots
+            .write_encoded_with_hook(&enc, &mut || {
+                ok_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ok_calls, 1);
+        assert_eq!(info.size, enc.bytes.len() as u64);
+        assert_eq!(slots.load("quick").unwrap().metadata.tick, 2);
     }
 }

@@ -438,7 +438,7 @@ fn preview_section_is_optional_and_44a_saves_still_load() {
 }
 
 #[test]
-fn autosave_timer_writes_the_autosave_slot_and_skips_busy_or_level_less() {
+fn autosave_timer_queues_the_autosave_slot_and_skips_busy_or_level_less() {
     let root = fake_level_root("autosave");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
@@ -450,28 +450,40 @@ fn autosave_timer_writes_the_autosave_slot_and_skips_busy_or_level_less() {
     };
     let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
     let mut timer = AutosaveTimer::new();
+    timer.set_now_ms(Some(1_000));
     // Off: no slot, no timer state.
     assert!(matches!(
         autosave_if_due(&mut store, &mut timer, 0.0, 10, false, &inputs),
         AutosaveOutcome::Idle
     ));
     assert!(!store.slot_manager().dir().exists(), "off writes nothing");
-    // 1 s = 60 ticks: the first poll arms, the 60-tick-later poll fires.
+    // Without a simulation the timer follows the monotonic clock (1 s
+    // interval = 1000 ms): the frame counter `tick` is ignored, the first poll
+    // arms the countdown and the poll 1 s later queues the write.
     assert!(matches!(
         autosave_if_due(&mut store, &mut timer, 1.0, 100, false, &inputs),
         AutosaveOutcome::Idle
     ));
+    assert_eq!(timer.clock(), Some(AutosaveClock::Monotonic));
+    timer.set_now_ms(Some(1_999));
     assert!(matches!(
-        autosave_if_due(&mut store, &mut timer, 1.0, 159, false, &inputs),
+        autosave_if_due(&mut store, &mut timer, 1.0, 4_000, false, &inputs),
         AutosaveOutcome::Idle
     ));
-    match autosave_if_due(&mut store, &mut timer, 1.0, 160, false, &inputs) {
-        AutosaveOutcome::Saved(Ok(report)) => {
-            assert_eq!(report.slot, AUTOSAVE_SLOT);
-            assert_eq!(report.slot, "autosave");
-        }
-        other => panic!("expected Saved(Ok), got {other:?}"),
-    }
+    timer.set_now_ms(Some(2_000));
+    let job = match autosave_if_due(&mut store, &mut timer, 1.0, 9_000, false, &inputs) {
+        AutosaveOutcome::Queued(job) => job,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    assert_eq!(job.slot, AUTOSAVE_SLOT);
+    assert_eq!(job.slot, "autosave");
+    assert_eq!(job.kind, gwe_save::SaveKind::Autosave);
+    assert_eq!(timer.saves(), 1);
+    // The frame-side call only queued the write: `wait` reports success after
+    // the rename.
+    let report = job.wait(&store).expect("autosave written");
+    assert_eq!(report.slot, AUTOSAVE_SLOT);
+    assert_eq!(report.bytes, job.bytes);
     assert!(store.slot_manager().exists(AUTOSAVE_SLOT).unwrap());
     let views = list_save_views(&store).expect("views");
     let auto = views
@@ -480,26 +492,32 @@ fn autosave_timer_writes_the_autosave_slot_and_skips_busy_or_level_less() {
         .expect("autosave slot listed");
     assert!(auto.info.is_valid(), "autosave slot parses");
     assert!(auto.preview.is_some(), "autosave slot has preview metadata");
-    assert_eq!(timer.saves(), 1);
-    // Busy host (save menu / console): the due tick is skipped, no write.
+    // Busy host (save menu / console): the due moment is skipped, no write.
+    timer.set_now_ms(Some(3_000));
     assert!(matches!(
-        autosave_if_due(&mut store, &mut timer, 1.0, 220, true, &inputs),
+        autosave_if_due(&mut store, &mut timer, 1.0, 10_000, true, &inputs),
         AutosaveOutcome::Skipped("busy")
     ));
     assert_eq!(timer.saves(), 1);
     assert_eq!(timer.skips(), 1);
     // A store without a loaded level skips as well.
     let mut no_level = SaveStore::new(&root.to_string_lossy(), None);
+    timer.set_now_ms(Some(4_000));
     assert!(matches!(
-        autosave_if_due(&mut no_level, &mut timer, 1.0, 280, false, &inputs),
+        autosave_if_due(&mut no_level, &mut timer, 1.0, 10_000, false, &inputs),
         AutosaveOutcome::Skipped("no loaded level")
     ));
-    // The next free tick with a valid level writes again.
-    assert!(matches!(
-        autosave_if_due(&mut store, &mut timer, 1.0, 340, false, &inputs),
-        AutosaveOutcome::Saved(Ok(_))
-    ));
+    // The next due moment with a valid level queues again.
+    timer.set_now_ms(Some(5_000));
+    match autosave_if_due(&mut store, &mut timer, 1.0, 10_000, false, &inputs) {
+        AutosaveOutcome::Queued(job) => {
+            job.wait(&store).expect("second autosave written");
+        }
+        other => panic!("expected Queued, got {other:?}"),
+    }
     assert_eq!(timer.saves(), 2);
+    store.flush_saves();
+    assert_eq!(store.pending_saves(), 0);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -623,4 +641,351 @@ fn weather_integration_fields_roundtrip_and_old_slots_load() {
         reg.get("r_weather_dynamic_state"),
         Some("v1;cur=clear;tgt=rain;tr=1;be=0.5;he=0;t=61.5;trs=1;rng=7;slot=0;seed=42")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plan 53 S1: one encode per save, background write, clocks
+// ---------------------------------------------------------------------------
+
+fn simple_inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
+    SaveInputs {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars,
+    }
+}
+
+#[test]
+fn every_save_encodes_the_container_exactly_once() {
+    let root = fake_level_root("single-encode");
+    let cvars = cvars_app::new_registry();
+    let inputs = simple_inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+
+    // Synchronous save: build + one encode + atomic write of those bytes.
+    gwe_save::reset_encode_calls();
+    let report = save_to_slot(&mut store, "slot1", &inputs).expect("save");
+    assert_eq!(
+        gwe_save::encode_calls(),
+        1,
+        "save_to_slot must encode the container once"
+    );
+    assert_eq!(report.queue_wait_ms, 0.0);
+    let on_disk = store.slot_manager().load_bytes("slot1").unwrap();
+    assert_eq!(report.bytes, on_disk.len() as u64, "size comes from the bytes");
+    println!(
+        "single encode (sync): {} bytes, build {:.3} ms, encode {:.3} ms, write {:.3} ms",
+        report.bytes, report.build_ms, report.encode_ms, report.save_ms
+    );
+
+    // Background save: one encode on the calling thread, none in the worker.
+    gwe_save::reset_encode_calls();
+    let job = submit_save(&mut store, "slot2", &inputs, gwe_save::SaveKind::Autosave)
+        .expect("submit");
+    assert_eq!(gwe_save::encode_calls(), 1, "submit_save encodes once");
+    let report = job.wait(&store).expect("written");
+    assert_eq!(
+        gwe_save::encode_calls(),
+        1,
+        "the background write must not encode again"
+    );
+    assert_eq!(report.bytes, job.bytes);
+    assert_eq!(
+        report.bytes,
+        store.slot_manager().load_bytes("slot2").unwrap().len() as u64
+    );
+    assert!(report.save_ms >= 0.0);
+    println!(
+        "single encode (async): {} bytes, build {:.3} ms, encode {:.3} ms, submit {:.3} ms, queue {:.3} ms, write {:.3} ms",
+        report.bytes, report.build_ms, report.encode_ms, job.submit_ms, report.queue_wait_ms, report.save_ms
+    );
+
+    // Autosave goes through the same single-encode path.
+    let mut timer = AutosaveTimer::new();
+    timer.set_now_ms(Some(0));
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    timer.set_now_ms(Some(1_000));
+    gwe_save::reset_encode_calls();
+    match autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs) {
+        AutosaveOutcome::Queued(job) => {
+            assert_eq!(gwe_save::encode_calls(), 1, "autosave encodes once");
+            job.wait(&store).expect("autosave written");
+        }
+        other => panic!("expected Queued, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn background_save_returns_before_the_disk_and_flushes_on_drop() {
+    let root = fake_level_root("bg-save");
+    let cvars = cvars_app::new_registry();
+    let inputs = simple_inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    // Slow disk (150 ms per write) through the IO test hook.
+    store.slot_io().set_hooks(gwe_save::IoHooks {
+        write_delay: std::time::Duration::from_millis(150),
+        fail_before_rename: false,
+    });
+    let started = Instant::now();
+    let job = submit_save(&mut store, "slot1", &inputs, gwe_save::SaveKind::Autosave)
+        .expect("submit");
+    let frame_side_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        frame_side_ms < 100.0,
+        "the frame-side save call must not wait for the 150 ms disk write (took {frame_side_ms:.2} ms)"
+    );
+    assert_eq!(store.pending_saves(), 1, "one pending job in the queue");
+    let report = job.wait(&store).expect("written");
+    assert!(
+        report.save_ms >= 150.0,
+        "the write itself includes the injected disk delay: {} ms",
+        report.save_ms
+    );
+    assert!(report.queue_wait_ms < 100.0, "queue wait {}", report.queue_wait_ms);
+    let stats = store.save_io_stats().expect("stats");
+    assert_eq!(stats.written, 1);
+    assert_eq!(stats.pending, 0);
+    assert_eq!(stats.max_pending, 1);
+    assert!(stats.max_write_ms >= 150.0);
+    println!(
+        "background save: frame side {:.3} ms (build {:.3}, encode {:.3}, submit {:.3}), queue wait {:.3} ms, write {:.3} ms (injected 150 ms)",
+        frame_side_ms, job.build_ms, job.encode_ms, job.submit_ms, report.queue_wait_ms, report.save_ms
+    );
+
+    // Exit with a queued save: dropping the store flushes and joins the
+    // writer, so the pending file is complete on disk afterwards.
+    let manager = store.slot_manager();
+    let job = submit_save(&mut store, "slot2", &inputs, gwe_save::SaveKind::Autosave)
+        .expect("submit");
+    assert_eq!(store.pending_saves(), 1);
+    drop(store);
+    assert!(manager.exists("slot2").expect("exists"), "flush on drop");
+    assert!(manager.load("slot2").expect("loads").metadata.slot == "slot2");
+    let _ = job; // the job handle is only a token; the drop flush wrote it
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn background_saves_keep_order_coalesce_autosaves_and_report_failures() {
+    let root = fake_level_root("bg-order");
+    let cvars = cvars_app::new_registry();
+    let inputs = simple_inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    store.slot_io().set_hooks(gwe_save::IoHooks {
+        write_delay: std::time::Duration::from_millis(40),
+        fail_before_rename: false,
+    });
+    // Two mandatory saves into one slot: strict order, the later one wins.
+    cvars_app::lock(&cvars).set("r_weather_hour", "3").unwrap();
+    let first = submit_save(&mut store, "quick", &inputs, gwe_save::SaveKind::Mandatory)
+        .expect("first");
+    cvars_app::lock(&cvars).set("r_weather_hour", "9").unwrap();
+    let second = submit_save(&mut store, "quick", &inputs, gwe_save::SaveKind::Mandatory)
+        .expect("second");
+    assert_ne!(first.id, second.id, "mandatory saves are never coalesced");
+    assert!(first.wait(&store).is_ok());
+    assert!(second.wait(&store).is_ok());
+    let mut targets = LoadTargets {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    cvars_app::lock(&cvars).set("r_weather_hour", "1").unwrap();
+    load_slot(&mut store, "quick", &mut targets).expect("load quick");
+    assert_eq!(
+        cvars_app::lock(&cvars).get_i32("r_weather_hour"),
+        Some(9),
+        "the later save of the slot wins"
+    );
+
+    // Two autosaves of the same slot while the worker is busy: the queued
+    // (not started) autosave is coalesced into one write.
+    store.slot_io().set_hooks(gwe_save::IoHooks {
+        write_delay: std::time::Duration::from_millis(200),
+        fail_before_rename: false,
+    });
+    let busy = submit_save(&mut store, "other", &inputs, gwe_save::SaveKind::Mandatory)
+        .expect("busy");
+    let mut timer = AutosaveTimer::new();
+    timer.set_now_ms(Some(0));
+    assert!(matches!(
+        autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs),
+        AutosaveOutcome::Idle
+    ));
+    cvars_app::lock(&cvars).set("r_weather_hour", "11").unwrap();
+    timer.set_now_ms(Some(1_000));
+    let job_a = match autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs) {
+        AutosaveOutcome::Queued(job) => job,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    cvars_app::lock(&cvars).set("r_weather_hour", "17").unwrap();
+    timer.set_now_ms(Some(2_000));
+    let job_b = match autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs) {
+        AutosaveOutcome::Queued(job) => job,
+        other => panic!("expected Queued, got {other:?}"),
+    };
+    assert_eq!(job_a.id, job_b.id, "the queued autosave was coalesced");
+    let stats = store.save_io_stats().expect("stats");
+    assert_eq!(stats.coalesced, 1);
+    assert!(busy.wait(&store).is_ok());
+    store.flush_saves();
+    assert_eq!(
+        store.save_io_stats().expect("stats").written,
+        4,
+        "quick x2 (mandatory, never coalesced) + busy 'other' + one coalesced autosave"
+    );
+    cvars_app::lock(&cvars).set("r_weather_hour", "1").unwrap();
+    load_slot(&mut store, AUTOSAVE_SLOT, &mut targets).expect("load autosave");
+    assert_eq!(
+        cvars_app::lock(&cvars).get_i32("r_weather_hour"),
+        Some(17),
+        "the coalesced autosave carries the newer state"
+    );
+
+    // A failing disk: the error is reported and the previous slot stays.
+    let before = store.slot_manager().load_bytes("quick").expect("quick bytes");
+    store.slot_io().set_hooks(gwe_save::IoHooks {
+        write_delay: std::time::Duration::ZERO,
+        fail_before_rename: true,
+    });
+    cvars_app::lock(&cvars).set("r_weather_hour", "23").unwrap();
+    let failed = submit_save(&mut store, "quick", &inputs, gwe_save::SaveKind::Mandatory)
+        .expect("submit failing save");
+    let error = failed.wait(&store).expect_err("the write must fail");
+    assert!(error.contains("write slot 'quick'"), "{error}");
+    assert_eq!(
+        store.slot_manager().load_bytes("quick").expect("quick bytes"),
+        before,
+        "previous slot file intact after a failed write"
+    );
+    assert_eq!(store.save_io_stats().expect("stats").failed, 1);
+    store.slot_io().set_hooks(gwe_save::IoHooks::default());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_waits_for_a_pending_background_write_of_the_same_slot() {
+    let root = fake_level_root("load-wait");
+    let cvars = cvars_app::new_registry();
+    let inputs = simple_inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    cvars_app::lock(&cvars).set("r_weather_hour", "22").unwrap();
+    save_to_slot(&mut store, "slot1", &inputs).expect("sync save");
+    store.slot_io().set_hooks(gwe_save::IoHooks {
+        write_delay: std::time::Duration::from_millis(150),
+        fail_before_rename: false,
+    });
+    cvars_app::lock(&cvars).set("r_weather_hour", "5").unwrap();
+    let job = submit_save(&mut store, "slot1", &inputs, gwe_save::SaveKind::Mandatory)
+        .expect("submit");
+    // The live cvars change again while the write is in flight.
+    cvars_app::lock(&cvars).set("r_weather_hour", "8").unwrap();
+    let mut targets = LoadTargets {
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let started = Instant::now();
+    let summary = load_slot(&mut store, "slot1", &mut targets).expect("load");
+    let waited_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        waited_ms >= 50.0,
+        "load must wait for the pending write (waited {waited_ms:.2} ms)"
+    );
+    assert!(summary.bytes > 0);
+    assert_eq!(
+        cvars_app::lock(&cvars).get_i32("r_weather_hour"),
+        Some(5),
+        "the load read the new content, not the previous slot file"
+    );
+    assert!(job.wait(&store).is_ok());
+    println!("load during pending write: waited {waited_ms:.2} ms for the write");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn autosave_period_does_not_depend_on_frame_rate() {
+    // No simulation: the timer follows the monotonic clock, so 60/120/240 FPS
+    // over the same wall time fire the same number of autosaves at the same
+    // moment (the old `frames * 60` rule fired 4x earlier at 240 FPS).
+    for fps in [60u32, 120, 240] {
+        let root = fake_level_root(&format!("fps-{fps}"));
+        let cvars = cvars_app::new_registry();
+        let inputs = simple_inputs(&cvars);
+        let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+        let mut timer = AutosaveTimer::new();
+        let frame_ms = 1000.0 / f64::from(fps);
+        let frames = 61 * u64::from(fps);
+        let mut fires = Vec::new();
+        for frame in 0..frames {
+            let now_ms = (frame as f64 * frame_ms).round() as u64;
+            timer.set_now_ms(Some(now_ms));
+            // The host passes the frame counter as `tick` without `--sim`.
+            match autosave_if_due(&mut store, &mut timer, 60.0, frame + 1, false, &inputs) {
+                AutosaveOutcome::Queued(job) => fires.push((now_ms, job)),
+                AutosaveOutcome::Idle => {}
+                other => panic!("{fps} FPS: unexpected {other:?}"),
+            }
+        }
+        assert_eq!(fires.len(), 1, "{fps} FPS fired {fires:?}");
+        let (at_ms, job) = &fires[0];
+        assert!(
+            (59_900..=60_100).contains(at_ms),
+            "{fps} FPS fired at {at_ms} ms"
+        );
+        job.wait(&store).expect("autosave written");
+        store.flush_saves();
+        println!("autosave clock: {fps} FPS fired once at {at_ms} ms (60 s interval)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn level_identity_cache_is_invalidated_on_level_change() {
+    let root = fake_level_root("identity");
+    // Second level in the same root with different files.
+    let other = root.join("gamedata").join("levels").join("otherlevel");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("level.geom"), b"geom-v2").unwrap();
+    std::fs::write(other.join("level.cform"), b"cform-v2").unwrap();
+    std::fs::write(other.join("level.ltx"), b"[level]\nname = otherlevel\n").unwrap();
+    let cvars = cvars_app::new_registry();
+    let inputs = simple_inputs(&cvars);
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let first = save_to_slot(&mut store, "slot1", &inputs).expect("save");
+    assert_eq!(first.metadata.level, "testlevel");
+    // Same level name: the cached identity is reused (no file re-read).
+    let cached = store.identity().expect("cached identity");
+    assert_eq!(cached.fingerprint, first.metadata.fingerprint);
+    store.set_level(Some("testlevel"));
+    assert_eq!(store.identity().expect("still cached").fingerprint, cached.fingerprint);
+    // A level change drops the cache: the next save fingerprints the new level.
+    store.set_level(Some("otherlevel"));
+    let second = save_to_slot(&mut store, "slot2", &inputs).expect("save other level");
+    assert_eq!(second.metadata.level, "otherlevel");
+    assert_ne!(
+        second.metadata.fingerprint, first.metadata.fingerprint,
+        "level change invalidated the cached identity"
+    );
+    // Explicit invalidation (level files changed under the same name).
+    std::fs::write(other.join("level.cform"), b"cform-v3").unwrap();
+    store.invalidate_identity();
+    let third = save_to_slot(&mut store, "slot3", &inputs).expect("save changed level");
+    assert_ne!(
+        third.metadata.fingerprint, second.metadata.fingerprint,
+        "invalidate_identity re-reads the level files"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

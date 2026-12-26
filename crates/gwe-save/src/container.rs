@@ -15,9 +15,43 @@
 //! sections; every truncation, bad magic, bad version, bad flag, checksum
 //! mismatch, oversized or out-of-bounds section is a typed [`SaveError`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::codec::{Reader, Writer};
 use crate::crc32::crc32;
 use crate::error::SaveError;
+
+/// Total number of container encode calls in this process (`SaveFile::encode`
+/// and `SaveFile::encode_with_slot`).
+static ENCODE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Per-thread encode counter (a save encodes on the thread that starts
+    /// it, so a test can prove "one encode per save" without racing other
+    /// tests running in parallel).
+    static ENCODE_CALLS_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Container encodes performed on the current thread (diagnostics for the
+/// "one encode per save" rule of plan 53 S1: a save bumps this exactly once).
+pub fn encode_calls() -> u64 {
+    ENCODE_CALLS_TLS.with(|calls| calls.get())
+}
+
+/// Container encodes performed on all threads since process start.
+pub fn encode_calls_total() -> u64 {
+    ENCODE_CALLS.load(Ordering::Relaxed)
+}
+
+/// Resets the current thread's [`encode_calls`] counter to zero.
+pub fn reset_encode_calls() {
+    ENCODE_CALLS_TLS.with(|calls| calls.set(0));
+}
+
+fn count_encode() {
+    ENCODE_CALLS.fetch_add(1, Ordering::Relaxed);
+    ENCODE_CALLS_TLS.with(|calls| calls.set(calls.get() + 1));
+}
 
 /// Container magic (`GWESAVE\0`, the successor of `GWESNAP\0`).
 pub const MAGIC: [u8; 8] = *b"GWESAVE\0";
@@ -209,10 +243,31 @@ impl SaveFile {
 
     /// Encodes the container (canonical, deterministic bytes).
     pub fn encode(&self) -> Result<Vec<u8>, SaveError> {
+        self.encode_impl(None)
+    }
+
+    /// Like [`SaveFile::encode`], but an empty `metadata.slot` is written as
+    /// `slot` instead of an empty string (used by slot writes without cloning
+    /// and re-encoding the container).
+    pub fn encode_with_slot(&self, slot: &str) -> Result<Vec<u8>, SaveError> {
+        self.encode_impl(Some(slot))
+    }
+
+    fn encode_impl(&self, slot_override: Option<&str>) -> Result<Vec<u8>, SaveError> {
+        count_encode();
+        // Metadata is tiny (strings only): filling an empty slot name on a
+        // local copy avoids cloning the sections and encoding twice.
+        let mut metadata = self.metadata.clone();
+        if metadata.slot.is_empty() {
+            if let Some(slot) = slot_override {
+                metadata.slot = slot.to_owned();
+            }
+        }
+        let metadata = &metadata;
         if self.sections.len() > MAX_SECTIONS {
             return Err(SaveError::TooManySections(self.sections.len()));
         }
-        validate_metadata(&self.metadata)?;
+        validate_metadata(metadata)?;
         let mut sorted: Vec<&Section> = self.sections.iter().collect();
         sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         let mut payload_len = 0usize;
@@ -245,7 +300,7 @@ impl SaveFile {
             });
         }
         let mut w = Writer::with_capacity(
-            (header_fixed_bytes(&self.metadata) + table_bytes + payload_len).min(16 * 1024 * 1024),
+            (header_fixed_bytes(metadata) + table_bytes + payload_len).min(16 * 1024 * 1024),
         );
         w.u8(MAGIC[0]);
         w.u8(MAGIC[1]);
@@ -257,7 +312,7 @@ impl SaveFile {
         w.u8(MAGIC[7]);
         w.u32(FORMAT_VERSION);
         w.u32(0); // container flags: no bits defined by v1
-        write_metadata(&mut w, &self.metadata);
+        write_metadata(&mut w, metadata);
         w.u32(sorted.len() as u32);
         let mut offset = 0u64;
         for section in &sorted {

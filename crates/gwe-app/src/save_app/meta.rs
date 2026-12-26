@@ -3,10 +3,12 @@
 //! sections), `Weather/Time` and `LuaMeta` payload codecs and the slot
 //! listing used by the console `saves` command.
 
+use std::time::Duration;
+
 use gwe_core::SharedCVars;
 use gwe_lua_api::LuaApi;
 use gwe_net_session::net_app::{self, Fnv1a64};
-use gwe_save::{Reader, Section, SlotInfo, SlotManager, Writer};
+use gwe_save::{IoStats, Reader, Section, SlotInfo, SlotIo, SlotManager, Writer};
 
 use crate::cvars_app;
 
@@ -14,7 +16,6 @@ use super::preview::{preview_from_file, SavePreview};
 
 use super::sections::{read_string, MAX_STRING_BYTES};
 use super::WEATHER_CVARS;
-
 /// Maximum Lua module names in `LuaMeta`.
 const MAX_LUA_MODULES: usize = 4_096;
 /// Maximum weather cvar entries.
@@ -53,12 +54,16 @@ impl SaveIdentity {
 }
 
 /// Save directory + level identity + unknown sections preserved across a
-/// load/save cycle. One per application run.
+/// load/save cycle + the background write queue (plan 53 S1). One per
+/// application run.
 pub struct SaveStore {
     root: String,
     level: Option<String>,
     identity: Option<SaveIdentity>,
     unknown: Vec<Section>,
+    /// Background IO writer, created lazily on the first background save.
+    io: Option<SlotIo>,
+    io_capacity: usize,
 }
 
 impl SaveStore {
@@ -70,6 +75,8 @@ impl SaveStore {
             level: level.map(str::to_owned),
             identity: None,
             unknown: Vec::new(),
+            io: None,
+            io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
         }
     }
 
@@ -115,6 +122,102 @@ impl SaveStore {
     /// Replaces the preserved unknown sections (after a load).
     pub fn set_unknown_sections(&mut self, sections: Vec<Section>) {
         self.unknown = sections;
+    }
+
+    /// Changes the loaded level; a different level name drops the cached
+    /// level identity so the next save / load re-reads the level files.
+    ///
+    /// Call [`SaveStore::invalidate_identity`] as well when the level files
+    /// themselves changed under the same name.
+#[allow(dead_code)]
+    pub fn set_level(&mut self, level: Option<&str>) {
+        let level = level.map(str::to_owned);
+        if self.level != level {
+            self.level = level;
+            self.identity = None;
+        }
+    }
+
+    /// Drops the cached level identity (`level.geom` / `level.cform` /
+    /// `level.ltx` / `system.ltx` changed): the next save or load recomputes
+    /// the fingerprint from the files.
+#[allow(dead_code)]
+    pub fn invalidate_identity(&mut self) {
+        self.identity = None;
+    }
+
+    /// Sets the background queue capacity (jobs); only takes effect before
+    /// the writer is created. Returns `false` when the writer already exists.
+#[allow(dead_code)]
+    pub fn set_io_capacity(&mut self, capacity: usize) -> bool {
+        if self.io.is_some() {
+            return false;
+        }
+        self.io_capacity = capacity.max(1);
+        true
+    }
+
+    /// Background slot writer, created on first use (bounded queue of
+    /// [`super::io::DEFAULT_MAX_PENDING_SAVES`] jobs by default). Dropping the
+    /// store flushes and joins it.
+    pub fn slot_io(&mut self) -> &SlotIo {
+        if self.io.is_none() {
+            let io = SlotIo::with_limits(
+                self.slot_manager(),
+                self.io_capacity,
+                gwe_save::DEFAULT_MAX_PENDING_BYTES,
+            );
+            io.set_completion_sink(Some(super::io::completion_log_sink()));
+            self.io = Some(io);
+        }
+        self.io.as_ref().expect("writer created above")
+    }
+
+    /// The background writer, when one was created (`&self` accessor).
+#[allow(dead_code)]
+    pub fn slot_io_opt(&self) -> Option<&SlotIo> {
+        self.io.as_ref()
+    }
+
+    /// Number of pending background saves (queued + in progress).
+#[allow(dead_code)]
+    pub fn pending_saves(&self) -> usize {
+        self.io.as_ref().map_or(0, |io| io.pending())
+    }
+
+    /// Pending background saves for `slot`.
+#[allow(dead_code)]
+    pub fn pending_saves_for(&self, slot: &str) -> usize {
+        self.io.as_ref().map_or(0, |io| io.pending_for_slot(slot))
+    }
+
+    /// Counters and timings of the background writer (`None` before the first
+    /// background save).
+#[allow(dead_code)]
+    pub fn save_io_stats(&self) -> Option<IoStats> {
+        self.io.as_ref().map(|io| io.stats())
+    }
+
+    /// Waits until every pending background save is written (exit / flush).
+    /// Returns the final counters (default when no writer exists).
+#[allow(dead_code)]
+    pub fn flush_saves(&mut self) -> IoStats {
+        match &self.io {
+            Some(io) => io.flush(),
+            None => IoStats::default(),
+        }
+    }
+
+    /// Waits (bounded by `timeout`) until no background write of `slot` is
+    /// pending, so a reader never sees a stale slot file. A timeout is a
+    /// readable error (`save slot '<slot>': ...`).
+    pub fn wait_pending_slot(&self, slot: &str, timeout: Duration) -> Result<(), String> {
+        match &self.io {
+            Some(io) => io
+                .wait_slot(slot, timeout)
+                .map_err(|e| format!("save slot '{slot}': {e}")),
+            None => Ok(()),
+        }
     }
 }
 

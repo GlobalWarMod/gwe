@@ -29,12 +29,19 @@ fn hex16(bytes: &[u8; 16]) -> String {
 
 /// Loads `slot` and applies it to `targets`. Validation happens before any
 /// live state changes (see the module docs for the transaction limits).
+///
+/// A pending background write of `slot` is waited for first (bounded by
+/// [`super::LOAD_WAIT_PENDING_MS`]): the slot file is replaced atomically, so
+/// waiting guarantees the new content is read instead of the previous one,
+/// and a write that never finishes yields a clear error instead of a stale
+/// or half-written read.
 pub fn load_slot(
     store: &mut SaveStore,
     slot: &str,
     targets: &mut LoadTargets<'_>,
 ) -> Result<LoadSummary, String> {
     validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
+    store.wait_pending_slot(slot, std::time::Duration::from_millis(super::LOAD_WAIT_PENDING_MS))?;
     let started = Instant::now();
     let manager = store.slot_manager();
     let file = manager

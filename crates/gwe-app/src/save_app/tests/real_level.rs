@@ -147,18 +147,22 @@ fn real_level_autosave_is_a_pure_side_effect() {
     };
     let mut store = SaveStore::new(REAL_ROOT, Some(LEVEL));
     let mut timer = AutosaveTimer::new();
-    // Arm at tick 0 of the timer, then fire at tick 60 (1 s interval).
+    // Arm at tick 0 of the timer, then fire at tick 60 (1 s interval). With a
+    // simulation the timer follows the simulation tick clock; the write goes
+    // to the background IO worker (one encode, no disk wait on the frame).
     assert!(matches!(
         autosave_if_due(&mut store, &mut timer, 1.0, 0, false, &inputs),
         AutosaveOutcome::Idle
     ));
-    match autosave_if_due(&mut store, &mut timer, 1.0, 60, false, &inputs) {
-        AutosaveOutcome::Saved(Ok(report)) => {
-            assert_eq!(report.slot, AUTOSAVE_SLOT);
-            assert_eq!(report.metadata.tick, rt.sim.tick);
-        }
-        other => panic!("expected autosave, got {other:?}"),
-    }
+    let job = match autosave_if_due(&mut store, &mut timer, 1.0, 60, false, &inputs) {
+        AutosaveOutcome::Queued(job) => job,
+        other => panic!("expected a queued autosave, got {other:?}"),
+    };
+    assert_eq!(job.slot, AUTOSAVE_SLOT);
+    assert_eq!(job.metadata.tick, rt.sim.tick);
+    let report = job.wait(&store).expect("autosave written");
+    assert_eq!(report.slot, AUTOSAVE_SLOT);
+    assert_eq!(report.metadata.tick, rt.sim.tick);
     let after = rt.sim.save_snapshot().expect("snapshot after autosave");
     assert_eq!(
         before, after,

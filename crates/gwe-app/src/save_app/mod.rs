@@ -37,6 +37,20 @@
 //! rollback); the reader rejects corrupt files at the container layer, so this
 //! only applies to hand-crafted payloads with a valid CRC.
 //!
+//! # Background writes (plan 53 S1)
+//!
+//! Every save encodes the container exactly once (`SlotManager::encode_for_slot`);
+//! size, metadata and section list come from those bytes. [`submit_save`]
+//! hands the immutable bytes to the background IO worker of the [`SaveStore`]
+//! (`gwe_save::SlotIo`, bounded queue, one thread, `.part` + fsync + rename)
+//! and returns without waiting for the disk; [`SaveJob::wait`] reports the
+//! result. [`save_to_slot`] stays synchronous (manual / quick / exit saves)
+//! and uses the same single encode; [`load_slot`] waits (bounded) for a
+//! pending write of the slot it reads. Dropping the store flushes pending
+//! writes ([`SaveStore::flush_saves`] does it explicitly). Timings of every
+//! phase (capture / encode / queue wait / write) and the queue counters are
+//! exposed through [`SaveReport`], [`SaveJob`] and [`SaveStore::save_io_stats`].
+//!
 //! # Module layout
 //!
 //! - `sections`: `World/Sim` payload codec and the known/required section
@@ -44,6 +58,9 @@
 //! - `gameplay`: `Player` and `HUD` payload codecs;
 //! - `meta`: [`SaveStore`], level identity/fingerprint, `Weather/Time`,
 //!   `LuaMeta` and the slot listing;
+//! - `io`: [`submit_save`] / [`SaveJob`], the frame-side capture + encode;
+//! - `autosave`: [`AutosaveTimer`] (simulation ticks with a world, monotonic
+//!   time without) and [`autosave_if_due`];
 //! - `load`: [`load_slot`];
 //! - `tests`: unit/integration and real-level tests.
 
@@ -64,6 +81,7 @@ use crate::ui_lua_app::LuaUiApp;
 
 mod autosave;
 mod gameplay;
+mod io;
 mod load;
 mod meta;
 mod preview;
@@ -78,9 +96,15 @@ use sections::encode_world;
 
 /// Save container section holding the world simulation (`SimRuntime` +
 /// deterministic `WorldSim` snapshot).
+#[allow(unused_imports)]
 pub use autosave::{
-    autosave_if_due, autosave_interval_secs, AutosaveOutcome, AutosaveTimer, AUTOSAVE_SLOT,
-    MAX_AUTOSAVE_SECS,
+    autosave_if_due, autosave_interval_secs, interval_ms, interval_ticks, AutosaveClock,
+    AutosaveOutcome, AutosaveTimer, AUTOSAVE_SLOT, MAX_AUTOSAVE_SECS,
+};
+#[allow(unused_imports)]
+pub use io::{
+    save_io_stats, submit_save, SaveJob, SubmitSaveError, DEFAULT_MAX_PENDING_SAVES,
+    DEFAULT_MAX_PENDING_SAVE_BYTES, LOAD_WAIT_PENDING_MS,
 };
 pub use load::load_slot;
 #[allow(unused_imports)]
@@ -231,9 +255,15 @@ pub struct SaveReport {
     pub path: PathBuf,
     /// File size in bytes.
     pub bytes: u64,
-    /// Container encode time (ms).
+    /// Capture time (`build_save_file`: sections + Lua `on_save` hooks, ms).
+    pub build_ms: f64,
+    /// Container encode time (one encode per save, ms).
     pub encode_ms: f64,
-    /// Total `SlotManager::save` time (ms: encode + temp file + fsync + rename).
+    /// Time the job waited in the background write queue (ms; `0` for the
+    /// synchronous `save_to_slot` path).
+    #[allow(dead_code)]
+    pub queue_wait_ms: f64,
+    /// Disk write time (ms: temporary file + fsync + rename).
     pub save_ms: f64,
     /// Slot metadata written.
     pub metadata: SaveMetadata,
@@ -495,34 +525,40 @@ fn put_section(file: &mut SaveFile, section: Section) -> Result<(), String> {
         .map_err(|e| format!("save section '{name}': {e}"))
 }
 
-/// Saves the current live state into `slot` (`<root>/appdata/saves/<slot>.gwesave`).
+/// Saves the current live state into `slot` (`<root>/appdata/saves/<slot>.gwesave`)
+/// synchronously (manual / quick / exit saves).
+///
+/// The container is encoded exactly once (`encode_for_slot`); the size,
+/// metadata and sections come from those bytes and are written as-is with the
+/// atomic `.part` + fsync + rename path. A pending background write of the
+/// same slot is waited for first (bounded by [`LOAD_WAIT_PENDING_MS`]) so the
+/// two writes cannot interleave. For a non-blocking save use [`submit_save`].
 pub fn save_to_slot(
     store: &mut SaveStore,
     slot: &str,
     inputs: &SaveInputs<'_>,
 ) -> Result<SaveReport, String> {
-    let (file, lua_failures) = build_save_file(store, slot, inputs)?;
-    let sections: Vec<String> = file.sections().iter().map(|s| s.name.clone()).collect();
-    let metadata = file.metadata.clone();
-    let t_enc = Instant::now();
-    let encoded = file.encode().map_err(|e| format!("encode save: {e}"))?;
-    let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    validate_slot_name(slot).map_err(|e| format!("bad slot name '{slot}': {e}"))?;
+    store.wait_pending_slot(slot, std::time::Duration::from_millis(LOAD_WAIT_PENDING_MS))?;
+    let prepared = io::prepare_save(store, slot, inputs)?;
+    let metadata = prepared.encoded.metadata.clone();
     let t_save = Instant::now();
     let info = store
         .slot_manager()
-        .save(slot, &file)
+        .write_encoded(&prepared.encoded)
         .map_err(|e| format!("write slot '{slot}': {e}"))?;
     let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
-    let bytes = info.size.max(encoded.len() as u64);
+    let bytes = info.size;
     let line = format!(
-        "save: slot '{slot}' -> {} ({} bytes, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s))",
+        "save: slot '{slot}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s))",
         info.path.display(),
         bytes,
-        encode_ms,
+        prepared.build_ms,
+        prepared.encode_ms,
         save_ms,
         metadata.tick,
         metadata.level,
-        sections.len()
+        prepared.sections.len()
     );
     println!("{line}");
     log::info!(target: "gwe_save", "{line}");
@@ -530,11 +566,13 @@ pub fn save_to_slot(
         slot: slot.to_owned(),
         path: info.path,
         bytes,
-        encode_ms,
+        build_ms: prepared.build_ms,
+        encode_ms: prepared.encode_ms,
+        queue_wait_ms: 0.0,
         save_ms,
         metadata,
-        sections,
-        lua_failures,
+        sections: prepared.sections,
+        lua_failures: prepared.lua_failures,
     })
 }
 
@@ -563,10 +601,11 @@ pub fn console_save(
     };
     let report = save_to_slot(store, slot, &inputs)?;
     Ok(format!(
-        "save: slot '{}' -> {} ({} bytes, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s), {} lua failure(s))",
+        "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms write, tick {}, level '{}', {} section(s), {} lua failure(s))",
         report.slot,
         report.path.display(),
         report.bytes,
+        report.build_ms,
         report.encode_ms,
         report.save_ms,
         report.metadata.tick,
