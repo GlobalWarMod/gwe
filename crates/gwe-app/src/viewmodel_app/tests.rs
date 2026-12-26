@@ -383,3 +383,327 @@ fn aim_offset_is_solved_from_the_current_pose() {
         );
     }
 }
+
+// --- Laser sight (ЛЦУ, plan 48 §4.1) --------------------------------------
+
+use gwe_items::hud::LaserConfig;
+use gwe_physics::{BodyDesc, CharacterControllerDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};
+use gwe_physics_rapier::RapierPhysicsWorld;
+use gwe_render::LaserDot;
+
+use super::laser::{
+    cast_laser_ray, laser_dot_from_hit, laser_ray, solve_laser, LaserHit, LaserSolve, LaserWorld,
+    HIT_BIAS_M,
+};
+
+/// Static wall at `z = z_wall` (facing the camera at the origin looking -Z),
+/// 40 x 40 m, 1 m thick.
+fn wall_world(z_wall: f32) -> RapierPhysicsWorld {
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(500.0, 500.0, 0.5))
+                .at(PVec3::new(0.0, 0.0, z_wall - 0.5)),
+        )
+        .expect("wall body");
+    world.step(1.0 / 60.0);
+    world
+}
+
+#[test]
+fn laser_disabled_mode_creates_nothing() {
+    // `from_cli_with_laser(.., None)` never touches the asset root (even a
+    // non-existent one) and creates no app / laser state.
+    let missing_root = r"Z:\definitely\not\an\asset\root";
+    assert!(ViewModelApp::from_cli_with_laser(missing_root, None, false, None)
+        .expect("disabled mode never fails")
+        .is_none());
+    assert!(ViewModelApp::from_cli_with_laser(missing_root, None, true, None)
+        .expect("disabled mode never fails")
+        .is_none());
+    // A model loaded without `--laser` has no laser state, no dot-mesh filter
+    // and reports the disabled status (zero rays, zero renderer calls).
+    let Some(root) = real_root() else {
+        eprintln!("skip: read-only GlobalWar meshes root not present");
+        return;
+    };
+    let Ok(app) = ViewModelApp::load(root, HUD_MODEL, false) else {
+        eprintln!("skip {HUD_MODEL}: not loadable");
+        return;
+    };
+    assert!(!app.laser_enabled(), "laser is off without --laser");
+    assert!(app.model.dot_mesh.is_none(), "mesh is not filtered without --laser");
+    let stats = app.stats();
+    assert!(!stats.laser);
+    assert_eq!(stats.laser_status, super::laser::LaserStatus::Disabled);
+    assert_eq!(stats.laser_rays, 0);
+    assert_eq!(stats.laser_hits, 0);
+    assert_eq!(app.laser_stats(), super::laser::LaserStats::default());
+    // `bone_world` needs a frame (`update`); before it there is no transform.
+    assert!(app.bone_world("dot").is_none());
+}
+
+#[test]
+fn laser_ray_hits_the_wall_and_projects_onto_the_dot_bone() {
+    let cfg = LaserConfig::dot("test");
+    let world = wall_world(-10.0);
+    let lw = LaserWorld { world: &world, exclude_character: None };
+    let cam = Vec3::new(0.0, 1.7, 0.0);
+    let view = Camera {
+        position: cam,
+        target: cam + Vec3::new(0.0, 0.0, -10.0),
+        up: Vec3::Y,
+        fov_y_deg: 68.0,
+        near: 0.05,
+        far: 700.0,
+    };
+    let aspect = 16.0 / 9.0;
+    let vp = view.view_proj(aspect);
+    let ndc_of = |p: Vec3| -> glam::Vec2 {
+        let c = vp * p.extend(1.0);
+        glam::Vec2::new(c.x / c.w, c.y / c.w)
+    };
+
+    // The dot bone sits off-centre in front of the camera (hip pose).
+    let dot = cam + Vec3::new(0.9, -0.5, -0.6);
+    let solve = solve_laser(cam, dot, &cfg, &lw);
+    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+        panic!("expected a hit on the wall, got {solve:?}");
+    };
+    // The wall is at z = -10 (front face): distance along the ray to z = -10.
+    let expected_t = 10.0 / (dot - cam).normalize().z.abs();
+    assert!((distance - expected_t).abs() < 1e-2, "distance {distance} vs {expected_t}");
+    assert!((point.z + 10.0).abs() < 1e-2, "hit point {point:?} is not on the wall");
+    // The biased dot position: 6 mm toward the camera from the hit.
+    let biased = Vec3::from_array(glow.position);
+    let to_cam = (cam - point).normalize();
+    assert!((biased - (point + to_cam * HIT_BIAS_M)).length() < 1e-4, "{biased:?} vs {point:?}");
+    assert!(((biased - point).length() - HIT_BIAS_M).abs() < 1e-4);
+    // Colour / size / intensity come from the LaserConfig record.
+    assert_eq!(glow.color, cfg.color);
+    assert_eq!(glow.radius_m, cfg.glow_radius);
+    assert_eq!(glow.min_px, cfg.min_pixels);
+    assert_eq!(glow.max_px, cfg.max_pixels);
+    assert!(glow.intensity > 0.0 && glow.intensity <= 6.0);
+    assert!(glow.sanitized().is_some());
+    // The screen projection of the hit and of the dot glow coincide with the
+    // projection of the `dot` bone (same ray from the camera, NDC <= 1e-3).
+    let ndc_dot = ndc_of(dot);
+    let ndc_hit = ndc_of(point);
+    let ndc_glow = ndc_of(biased);
+    assert!((ndc_hit - ndc_dot).length() <= 1e-3, "hit {ndc_hit:?} vs bone {ndc_dot:?}");
+    assert!((ndc_glow - ndc_dot).length() <= 1e-3, "glow {ndc_glow:?} vs bone {ndc_dot:?}");
+    assert!(ndc_dot.x > 0.0 && ndc_dot.y < 0.0, "off-centre hip dot: {ndc_dot:?}");
+
+    // A wall beyond the laser range is a miss (the glow is cleared).
+    let far_world = wall_world(-30.0);
+    let far = LaserWorld { world: &far_world, exclude_character: None };
+    let short = cfg.clone().with_range(10.0);
+    assert_eq!(solve_laser(cam, dot, &short, &far), LaserSolve::Miss);
+    // And a different range hits the same wall.
+    let hit = solve_laser(cam, dot, &cfg.clone().with_range(100.0), &far);
+    assert!(matches!(hit, LaserSolve::Hit { .. }), "{hit:?}");
+
+    // Moving the camera or the dot bone moves the hit.
+    let cam2 = cam + Vec3::new(0.0, 0.0, -2.0);
+    let solve2 = solve_laser(cam2, cam2 + Vec3::new(0.9, -0.5, -0.6), &cfg, &lw);
+    let LaserSolve::Hit { point: point2, distance: dist2, .. } = solve2 else {
+        panic!("expected a hit after moving the camera");
+    };
+    // Same direction, the camera moved 2 m closer along -Z: 8 m of wall
+    // distance left along the ray direction (z component of the unit ray).
+    let dir_z = (dot - cam).normalize().z.abs();
+    assert!((dist2 - 8.0 / dir_z).abs() < 1e-2, "distance after moving {dist2}");
+    assert!((point2 - point).length() > 0.1, "hit must follow the camera");
+    let dot3 = cam + Vec3::new(-0.4, 0.6, -0.6);
+    let LaserSolve::Hit { point: point3, .. } = solve_laser(cam, dot3, &cfg, &lw) else {
+        panic!("expected a hit after moving the dot");
+    };
+    assert!((point3 - point).length() > 0.1, "hit must follow the dot bone");
+    assert!((ndc_of(point3) - ndc_of(dot3)).length() <= 1e-3);
+
+    // A dot bone at the camera is a degenerate ray (never NaN).
+    assert_eq!(solve_laser(cam, cam, &cfg, &lw), LaserSolve::Degenerate);
+    // Non-finite input never panics.
+    assert!(laser_ray(Vec3::new(f32::NAN, 0.0, 0.0), dot, 100.0).is_none());
+    assert_eq!(
+        laser_dot_from_hit(cam, &LaserHit { point: Vec3::ZERO, distance: 1.0 }, &cfg),
+        laser_dot_from_hit(cam, &LaserHit { point: Vec3::ZERO, distance: 1.0 }, &cfg)
+    );
+}
+
+#[test]
+fn laser_ray_excludes_the_players_own_capsule() {
+    let cfg = LaserConfig::dot("test");
+    let mut world = RapierPhysicsWorld::new();
+    world
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(500.0, 500.0, 0.5))
+                .at(PVec3::new(0.0, 0.0, -10.5)),
+        )
+        .expect("wall");
+    // A capsule between the camera and the wall (like the player's own body).
+    let character = world
+        .create_character(&CharacterControllerDesc::human(PVec3::new(0.0, 1.7, -3.0)))
+        .expect("character capsule");
+    world.step(1.0 / 60.0);
+    let cam = Vec3::new(0.0, 1.7, 0.0);
+    let dot = cam + Vec3::new(0.0, 0.0, -1.0);
+    // Excluding the character: the ray goes through and hits the wall.
+    let own = LaserWorld { world: &world, exclude_character: Some(character) };
+    let LaserSolve::Hit { point, distance, .. } = solve_laser(cam, dot, &cfg, &own) else {
+        panic!("expected the wall behind the capsule");
+    };
+    assert!((point.z + 10.0).abs() < 1e-2, "hit {point:?}");
+    assert!((distance - 10.0).abs() < 1e-2, "distance {distance}");
+    // Without the exclusion the capsule itself stops the ray.
+    let blocked = LaserWorld { world: &world, exclude_character: None };
+    let LaserSolve::Hit { distance: d2, .. } = solve_laser(cam, dot, &cfg, &blocked) else {
+        panic!("the capsule must block the ray");
+    };
+    assert!(d2 < 3.0, "capsule hit expected before the wall, got {d2}");
+    // Sanity: the raw cast helper rejects invalid rays.
+    let ray = laser_ray(cam, dot, 100.0).unwrap();
+    assert!(cast_laser_ray(&own, &ray).is_some());
+}
+
+#[test]
+fn real_laser_model_with_dot_bone_aims_and_traces() {
+    let Some(root) = real_root() else {
+        eprintln!("skip: read-only GlobalWar meshes root not present");
+        return;
+    };
+    // HUD models with a `dot` bone (checked in order; skipped when not installed).
+    let candidates = [
+        HUD_MODEL,
+        "dynamics/weapons/wpn_bas/wpn_ak74u_isg/wpn_ak74u_isg_hud.ogf",
+        "dynamics/weapons/wpn_9a91/wpn_9a91.ogf",
+        "dynamics/weapons/wpn_addon_world_models/wpn_scope_bossxe_world.ogf",
+    ];
+    let mut found: Option<(ViewModelApp, &'static str)> = None;
+    for rel in candidates {
+        let Ok(app) = ViewModelApp::load_with_laser(root, rel, true, Some(LaserConfig::dot("test")))
+        else {
+            continue;
+        };
+        if app.model.bones.get("dot").is_some() {
+            found = Some((app, rel));
+            break;
+        }
+    }
+    let Some((mut app, rel)) = found else {
+        eprintln!("skip: no installed HUD model with a `dot` bone");
+        return;
+    };
+    for line in app.report_lines() {
+        println!("  {line}");
+    }
+    assert!(app.laser_enabled());
+    assert!(app.stats().laser);
+    assert_eq!(app.stats().laser_status, super::laser::LaserStatus::Disabled, "no laser frame yet");
+    // Dot mesh filter: the bone is there; a model with geometry on `dot` has
+    // it stripped (compacted), a model without keeps its mesh whole.
+    let dot_stats = app.model.dot_mesh.clone().expect("laser load records dot mesh stats");
+    assert!(dot_stats.bone_found, "{rel}: dot bone missing in the filter stats");
+    assert_eq!(dot_stats.bone, "dot");
+    if dot_stats.applied {
+        assert!(dot_stats.removed_triangles > 0);
+        assert_eq!(
+            dot_stats.kept_triangles + dot_stats.removed_triangles,
+            dot_stats.source_triangles
+        );
+        assert_eq!(
+            dot_stats.kept_vertices + dot_stats.removed_vertices,
+            dot_stats.source_vertices
+        );
+        assert_eq!(app.model.mesh.indices.len() / 3, dot_stats.kept_triangles);
+        assert_eq!(app.model.mesh.vertices.len(), dot_stats.kept_vertices);
+        assert!(app.model.mesh.validate().is_ok());
+    } else {
+        assert_eq!(dot_stats.removed_triangles, 0);
+        assert_eq!(app.model.mesh.indices.len() / 3, dot_stats.source_triangles);
+    }
+    // Aim centres the `dot` bone (AimSlot::Laser), not `wpn_scope`.
+    let cam = test_camera();
+    let aspect = 16.0 / 9.0;
+    let cam_world = camera_world(&cam);
+    let hud_cam = HudCamera::new(cam_world, cam.fov_y_deg.to_radians(), aspect);
+    let item_root = cam_world * hud_rig_local();
+    let (aim, applied) = app.solve_aim(&hud_cam, item_root, 1.0);
+    assert_eq!(aim.status, AimStatus::Solved, "aim status {:?}", aim.status);
+    assert!(aim.applied_ndc.length() <= NDC_EPS, "applied ndc {:?}", aim.applied_ndc);
+    let dot_bone = app.model.bones.get("dot").expect("dot bone");
+    let dot_world = applied.transform_point3(dot_bone.transform_point3(Vec3::ZERO));
+    let ndc = hud_cam.project(dot_world).expect("dot in front of camera");
+    assert!(ndc.length() <= NDC_EPS, "applied * dot projection {ndc:?}");
+    // `bone_world` exposes the same world matrix of the current pose.
+    app.set_applied_for_test(applied);
+    let bw = app.bone_world("dot").expect("bone_world(dot)");
+    assert!((bw.transform_point3(Vec3::ZERO) - dot_world).length() < 1e-4);
+    // `aim.scope_world` is the bone *before* the offset; the applied matrix
+    // moves it to the screen centre (offset is non-trivial for the hip rig).
+    assert!(aim.offset.length() > 1e-3, "expected a non-trivial offset, got {:?}", aim.offset);
+
+    // The laser ray from the camera through the centred dot hits a wall in
+    // front and stays in the screen centre (NDC of the hit == NDC of the bone).
+    let world = wall_world(-20.0);
+    let lw = LaserWorld { world: &world, exclude_character: None };
+    let cfg = LaserConfig::dot("test");
+    let solve = solve_laser(cam.position, dot_world, &cfg, &lw);
+    let LaserSolve::Hit { dot: glow, point, distance } = solve else {
+        panic!("expected a wall hit, got {solve:?}");
+    };
+    assert!((point.z + 20.0).abs() < 1e-2, "hit {point:?}");
+    assert!(distance > 1.0 && distance < 25.0, "distance {distance}");
+    let hit_ndc = hud_cam.project(point).expect("hit in front of camera");
+    assert!(hit_ndc.length() <= 1e-3, "hit NDC {hit_ndc:?}");
+    let glow_pos = Vec3::from_array(glow.position);
+    assert!((glow_pos - (point + (cam.position - point).normalize() * HIT_BIAS_M)).length() < 1e-4);
+    assert!(glow.sanitized().is_some());
+    let _ = LaserDot::new(glow.position);
+
+    // A pose change moves the dot bone (and the laser point with it): the
+    // solver re-centres the new pose (cache invalidated by the pose revision).
+    let mut pose = app.bind_pose();
+    let dot_id = app.skeleton().find_bone("dot").expect("dot bone index");
+    pose.bones[dot_id].translation += Vec3::new(0.05, 0.04, -0.03);
+    let rev_before = app.stats().pose_rev;
+    app.set_pose(&pose).expect("pose update");
+    assert_eq!(app.stats().pose_rev, rev_before + 1);
+    let (aim2, applied2) = app.solve_aim(&hud_cam, item_root, 1.0);
+    assert_eq!(aim2.status, AimStatus::Solved);
+    assert!(aim2.applied_ndc.length() <= NDC_EPS, "posed ndc {:?}", aim2.applied_ndc);
+    let dot_bone2 = app.model.bones.get("dot").expect("posed dot bone");
+    let dot_world2 = applied2.transform_point3(dot_bone2.transform_point3(Vec3::ZERO));
+    let ndc2 = hud_cam.project(dot_world2).expect("posed dot in front");
+    assert!(ndc2.length() <= NDC_EPS, "posed projection {ndc2:?}");
+    app.set_applied_for_test(applied2);
+    let bw2 = app.bone_world("dot").expect("posed bone_world(dot)");
+    assert!((bw2.transform_point3(Vec3::ZERO) - dot_world2).length() < 1e-4);
+    let LaserSolve::Hit { point: point2, .. } = solve_laser(cam.position, dot_world2, &cfg, &lw)
+    else {
+        panic!("posed ray must hit the wall");
+    };
+    let hit_ndc2 = hud_cam.project(point2).expect("posed hit in front");
+    assert!(hit_ndc2.length() <= 1e-3, "posed hit NDC {hit_ndc2:?}");
+    // Without aim (hip) the dot bone is off-centre and the hit follows it.
+    app.reset_pose();
+    let hip_dot = item_root.transform_point3(
+        app.model
+            .bones
+            .get("dot")
+            .expect("rest dot")
+            .transform_point3(Vec3::ZERO),
+    );
+    let hip_ndc = hud_cam.project(hip_dot).expect("hip dot in front");
+    assert!(hip_ndc.length() > 0.05, "hip dot must be off-centre: {hip_ndc:?}");
+    let LaserSolve::Hit { point: hip_hit, .. } = solve_laser(cam.position, hip_dot, &cfg, &lw)
+    else {
+        panic!("hip ray must hit the wall");
+    };
+    let hip_hit_ndc = hud_cam.project(hip_hit).expect("hip hit in front");
+    assert!(
+        (hip_hit_ndc - hip_ndc).length() <= 1e-3,
+        "hip hit {hip_hit_ndc:?} vs bone {hip_ndc:?}"
+    );
+}

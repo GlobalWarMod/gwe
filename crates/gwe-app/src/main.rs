@@ -315,6 +315,15 @@ struct Config {
     /// Force aim mode of the viewmodel (`--viewmodel-aim`, deterministic
     /// screenshots; otherwise the `Aim` action / RMB drives it).
     viewmodel_aim: bool,
+    /// `--laser`: laser sight (ЛЦУ) on the HUD viewmodel — one physics ray from
+    /// the camera through the `dot` bone of the current pose + the additive
+    /// dot glow at the hit (`Renderer::set_laser_dot`). Requires `--viewmodel`;
+    /// `false` = disabled (zero cost, default).
+    laser: bool,
+    /// `--laser-color rrggbb`: dot tint override (`LaserConfig::color`).
+    laser_color: Option<[f32; 3]>,
+    /// `--laser-range <m>`: effective range override (`LaserConfig::range`).
+    laser_range: Option<f32>,
     /// First-person body rig (`--body-rig`, plan 48 wave 2C): visible legs /
     /// lower body of the worn suit; `false` = disabled (zero cost, default).
     body_rig: bool,
@@ -427,6 +436,9 @@ impl Default for Config {
             save_menu: false,
             viewmodel: None,
             viewmodel_aim: false,
+            laser: false,
+            laser_color: None,
+            laser_range: None,
             body_rig: false,
             body_visual: None,
             body_mask: body_app::MaskPreset::Lower,
@@ -467,6 +479,9 @@ fn print_help() {
     println!("  --play               first-person player on level.cform (WASD/mouse/Shift/Space, Escape releases capture)");
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
+    println!("  --laser              laser sight (ЛЦУ) on the HUD viewmodel: ray from the camera through the `dot` bone, additive dot glow at the physics hit; requires --viewmodel (off by default, zero cost)");
+    println!("  --laser-color rrggbb dot tint in hex, e.g. ff2010 (default from LaserConfig: ff0000)");
+    println!("  --laser-range M      effective laser range in metres, 0.1..=20000 (default 20000 from LaserConfig)");
     println!("  --body-rig           first-person body rig: visible legs / lower body of the worn suit in the Primary view (off by default, zero cost)");
     println!("  --body-visual <ogf>  body model override relative to gamedata/meshes (default: [actor] visual of configs/creatures/actor.ltx); requires --body-rig");
     println!("  --body-mask lower|all  precomputed body visibility mask preset (default lower = pelvis/legs/feet only); requires --body-rig");
@@ -901,6 +916,21 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 );
             }
             "--viewmodel-aim" => cfg.viewmodel_aim = true,
+            "--laser" => cfg.laser = true,
+            "--laser-color" => {
+                let value = next("--laser-color")?;
+                cfg.laser_color = Some(
+                    viewmodel_app::parse_color_hex(&value)
+                        .map_err(|e| format!("bad --laser-color: {e}"))?,
+                );
+            }
+            "--laser-range" => {
+                let value = next("--laser-range")?;
+                cfg.laser_range = Some(
+                    viewmodel_app::parse_range(&value)
+                        .map_err(|e| format!("bad --laser-range: {e}"))?,
+                );
+            }
             "--body-rig" => cfg.body_rig = true,
             "--body-visual" => {
                 let value = next("--body-visual")?;
@@ -1602,6 +1632,15 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.viewmodel_aim && cfg.viewmodel.is_none() {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
+    }
+    if cfg.laser && cfg.viewmodel.is_none() {
+        return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.laser_color.is_some() && !cfg.laser {
+        return Err("--laser-color requires --laser".to_string());
+    }
+    if cfg.laser_range.is_some() && !cfg.laser {
+        return Err("--laser-range requires --laser".to_string());
     }
     if cfg.body_visual.is_some() && !cfg.body_rig {
         return Err("--body-visual requires --body-rig".to_string());
@@ -2659,6 +2698,29 @@ fn attach_sim_view(
 /// Uploads the HUD weapon viewmodel mesh + texture into `HudLayer::Weapon`
 /// (plan 48, wave 2B); disables the viewmodel (keeping the rest intact) when
 /// the upload fails. No-op without `--viewmodel`.
+/// Physics world for the laser sight ray (`--laser`, plan 48 §4.1): the shared
+/// `--sim` world when present, else the player's own level world; the local
+/// player's capsule is excluded so the ray never hits the shooter. `None`
+/// without a physics world (the laser then clears its dot, status `NoWorld`).
+fn laser_world<'a>(
+    sim: Option<&'a sim_app::SimRuntime>,
+    player: Option<&'a player::PlayerSystem>,
+) -> Option<viewmodel_app::LaserWorld<'a>> {
+    match (sim, player) {
+        (Some(rt), pl) => Some(viewmodel_app::LaserWorld {
+            world: &rt.sim.physics,
+            exclude_character: pl.map(|p| p.character),
+        }),
+        (None, Some(pl)) => pl
+            .physics_world(None)
+            .map(|w| viewmodel_app::LaserWorld {
+                world: w,
+                exclude_character: Some(pl.character),
+            }),
+        _ => None,
+    }
+}
+
 fn attach_viewmodel(
     renderer: &mut Renderer,
     viewmodel: &mut Option<viewmodel_app::ViewModelApp>,
@@ -3032,8 +3094,15 @@ fn run_headless(
         }
         // HUD weapon viewmodel (plan 48, wave 2B): after the camera views are
         // final, before `renderer.frame`; `None` (flag absent) = no calls.
+        // Laser sight (plan 48 §4.1, `--laser`): right after the HUD transform
+        // of this frame is fixed, still before `renderer.frame`; without the
+        // flag `laser_enabled()` is false — no ray, no `set_laser_dot`.
         if let Some(vm) = viewmodel.as_mut() {
             vm.update(&mut renderer, false, fixed_dt);
+            if vm.laser_enabled() {
+                let world = laser_world(sim.as_ref(), player.as_ref());
+                vm.update_laser(&mut renderer, world);
+            }
         }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
@@ -4758,9 +4827,16 @@ fn run_windowed(
                     // HUD weapon viewmodel (plan 48, wave 2B): after the camera
                     // views are final and before `renderer.frame`. Disabled
                     // (`--viewmodel` absent) = `None`, no HUD API calls at all.
+                    // Laser sight (plan 48 §4.1, `--laser`): one ray from the
+                    // camera through the `dot` bone + additive glow at the hit;
+                    // without the flag `laser_enabled()` is false (zero work).
                     if let Some(vm) = st.viewmodel.as_mut() {
                         let aiming = !paused && st.input.held(ActionId::Aim);
                         vm.update(&mut st.renderer, aiming, dt);
+                        if vm.laser_enabled() {
+                            let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                            vm.update_laser(&mut st.renderer, world);
+                        }
                     }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
@@ -5393,25 +5469,45 @@ fn main() {
     // renderer exists (`attach_viewmodel` in both render loops). Without the
     // flag `from_cli` returns `None` before any asset access (zero cost, no
     // HUD API calls); a load failure is logged and keeps the app running.
-    let viewmodel: Option<viewmodel_app::ViewModelApp> =
-        match viewmodel_app::ViewModelApp::from_cli(&cfg.root, cfg.viewmodel.as_deref(), cfg.viewmodel_aim) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("viewmodel disabled: {e}");
-                println!("viewmodel: disabled ({e})");
-                None
-            }
-        };
+    // `--laser` (plan 48 §4.1): `LaserConfig` defaults (`gwe-items`) + the
+    // `--laser-color` / `--laser-range` overrides; the `dot` bone mesh is
+    // stripped at load and `ViewModelApp::update_laser` casts the ray.
+    let laser_config: Option<gwe_items::hud::LaserConfig> = if cfg.laser {
+        let mut laser = gwe_items::hud::LaserConfig::dot("gwe_app_laser");
+        if let Some(color) = cfg.laser_color {
+            laser.color = color;
+        }
+        if let Some(range) = cfg.laser_range {
+            laser.range = range;
+        }
+        Some(laser)
+    } else {
+        None
+    };
+    let viewmodel: Option<viewmodel_app::ViewModelApp> = match viewmodel_app::ViewModelApp::from_cli_with_laser(
+        &cfg.root,
+        cfg.viewmodel.as_deref(),
+        cfg.viewmodel_aim,
+        laser_config,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("viewmodel disabled: {e}");
+            println!("viewmodel: disabled ({e})");
+            None
+        }
+    };
     if let Some(vm) = viewmodel.as_ref() {
         for line in vm.report_lines() {
             println!("  {line}");
             log::info!("{line}");
         }
         println!(
-            "viewmodel: '{}' configured ({} bones, forced aim {})",
+            "viewmodel: '{}' configured ({} bones, forced aim {}, laser {})",
             vm.model_path(),
             vm.stats().bones,
-            if cfg.viewmodel_aim { "on" } else { "off" }
+            if cfg.viewmodel_aim { "on" } else { "off" },
+            if cfg.laser { "on" } else { "off" }
         );
     }
     // First-person body rig (`--body-rig`, plan 48 wave 2C): the model is
@@ -6087,6 +6183,80 @@ mod tests {
         assert!(parse(&["--viewmodel-aim"]).is_err());
         let err = parse(&["--viewmodel-aim"]).unwrap_err();
         assert!(err.contains("--viewmodel-aim requires --viewmodel"), "{err}");
+    }
+
+    #[test]
+    fn laser_flags_parse_and_validate() {
+        // Default: off, zero cost (no colour / range overrides).
+        let cfg = parse(&[]).expect("defaults");
+        assert!(!cfg.laser, "laser is off by default");
+        assert!(cfg.laser_color.is_none());
+        assert!(cfg.laser_range.is_none());
+        // Full laser flag set.
+        let cfg = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_bas/wpn_ak74u_isg/wpn_ak74u_isg_aimpoint_hud.ogf",
+            "--laser",
+            "--laser-color",
+            "#ff2010",
+            "--laser-range",
+            "75",
+        ])
+        .expect("laser flags");
+        assert!(cfg.laser);
+        assert_eq!(
+            cfg.laser_color.unwrap(),
+            [1.0, 32.0 / 255.0, 16.0 / 255.0]
+        );
+        assert_eq!(cfg.laser_range, Some(75.0));
+        // Bare `--laser` with a model uses the LaserConfig defaults.
+        let cfg = parse(&["--viewmodel", "dynamics/weapons/wpn_9a91/wpn_9a91.ogf", "--laser"])
+            .expect("bare --laser");
+        assert!(cfg.laser);
+        assert!(cfg.laser_color.is_none());
+        assert!(cfg.laser_range.is_none());
+        // Negative paths: `--laser` requires `--viewmodel`; overrides require
+        // `--laser`; missing values and invalid colour / range are rejected.
+        let err = parse(&["--laser"]).unwrap_err();
+        assert!(err.contains("--laser requires --viewmodel"), "{err}");
+        let err = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_9a91/wpn_9a91.ogf",
+            "--laser-color",
+            "ff0000",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--laser-color requires --laser"), "{err}");
+        let err = parse(&[
+            "--viewmodel",
+            "dynamics/weapons/wpn_9a91/wpn_9a91.ogf",
+            "--laser-range",
+            "10",
+        ])
+        .unwrap_err();
+        assert!(err.contains("--laser-range requires --laser"), "{err}");
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-color"]).is_err());
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range"]).is_err());
+        assert!(parse(&[
+            "--viewmodel",
+            "a/b.ogf",
+            "--laser",
+            "--laser-color",
+            "nope"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--viewmodel",
+            "a/b.ogf",
+            "--laser",
+            "--laser-color",
+            "ff00"
+        ])
+        .is_err());
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "0"]).is_err());
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "-5"]).is_err());
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "20001"]).is_err());
+        assert!(parse(&["--viewmodel", "a/b.ogf", "--laser", "--laser-range", "nan"]).is_err());
     }
 
     #[test]

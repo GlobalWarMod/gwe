@@ -46,31 +46,54 @@
 //! frame is bit-identical to a build without the feature (0 draw calls, no
 //! uniform writes — see `hud_skinned.rs`).
 //!
+//! # Laser sight (ЛЦУ, `--laser`)
+//!
+//! [`ViewModelApp::update_laser`] implements the app side of
+//! `docs/viewmodel.md` §9.1 (plan 48 §4.1): the ray goes from the camera
+//! through the world position of the `dot` bone of the **current pose**
+//! ([`ViewModelApp::bone_world`]), the physics query excludes the player's own
+//! capsule, and the hit (biased [`laser::HIT_BIAS_M`] toward the camera) is
+//! passed to [`gwe_render::Renderer::set_laser_dot`] — an additive emissive
+//! billboard in the Primary view, not a dynamic light. In aim the solver uses
+//! [`gwe_viewmodel::AimSlot::Laser`] (the `dot` bone is centred, no hidden
+//! `model_3` duplicate); in hip the bone simply follows the pose. The mesh of
+//! the dot itself (geometry skinned to the `dot` bone) is stripped from the
+//! uploaded mesh once at load ([`laser::strip_bone_triangles`]).
+//!
+//! Without `--laser` no laser state exists: no ray is cast and no
+//! `set_laser_dot` / `clear_laser_dot` call is made (zero cost).
+//!
 //! # Limits
 //!
 //! One instance (the single `HudLayer::Weapon` slot), no hand/reload
 //! animations yet (the pose is the rest pose until [`ViewModelApp::set_pose`]
 //! is fed an animated pose), no alpha-tested skins (opaque skinned pipeline),
-//! no per-weapon HUD profile / `hud_transform` configs yet.
+//! no per-weapon HUD profile / `hud_transform` configs yet. Laser: one ray and
+//! one dot per frame, no beam ribbon, no dynamic light, monolithic HUD model
+//! (separate addon models are not merged yet).
 
 pub mod cli;
+pub mod laser;
 pub mod model;
 #[cfg(test)]
 mod tests;
 
 pub use cli::validate_model_path;
+pub use laser::{parse_color_hex, parse_range, LaserWorld};
 pub use model::ViewModelModel;
 #[cfg(test)]
 pub use model::SCOPE_BONE;
 
 use glam::{Mat4, Vec2, Vec3};
 use gwe_anim::LocalPose;
+use gwe_items::hud::LaserConfig;
+use laser::{LaserSolve, LaserState, LaserStats, LaserStatus};
 use gwe_render::{
     Camera, HudLayer, Renderer, RenderView, SkinnedInstance, ViewId,
 };
 use gwe_viewmodel::{
     aim_offset_to_center, applied_item_root, hpb_to_quat, AimBlend, AimCache, AimKey, AimOffset,
-    AimParams, AimStatus, EmptyBones, HudCamera, ScopeMount, ViewModelRig,
+    AimParams, AimSlot, AimStatus, EmptyBones, HudCamera, ScopeMount, ViewModelRig,
 };
 
 /// Camera-local translation of the HUD weapon rig in metres (camera frame:
@@ -170,6 +193,14 @@ pub struct ViewModelStats {
     pub frames: u64,
     /// Frames that ran the aim solve / blend.
     pub aim_frames: u64,
+    /// `--laser`: the laser sight is enabled.
+    pub laser: bool,
+    /// Laser status of the last frame (`Disabled` without `--laser`).
+    pub laser_status: LaserStatus,
+    /// Laser physics rays cast.
+    pub laser_rays: u64,
+    /// Laser rays that hit an obstacle within range.
+    pub laser_hits: u64,
 }
 
 /// The HUD weapon viewmodel: loaded model, rig, aim solver cache and the
@@ -192,29 +223,68 @@ pub struct ViewModelApp {
     frames: u64,
     aim_frames: u64,
     upload_error_logged: bool,
+    /// Laser sight state (`--laser`); `None` = disabled (zero cost: no ray,
+    /// no `set_laser_dot` / `clear_laser_dot` call).
+    laser: Option<LaserState>,
+    /// Applied HUD model transform (`applied` item_root) of the last
+    /// [`ViewModelApp::update`] frame — the frame the laser bone is read in.
+    last_applied: Option<Mat4>,
 }
 
 impl ViewModelApp {
     /// `--viewmodel` / `--viewmodel-aim` entry point: `None` (zero work, no
     /// asset access) when the flag is absent, otherwise the loaded viewmodel.
     /// A load failure is a plain `Err` message (the caller logs it and keeps
-    /// running without the viewmodel — never a panic).
+    /// running without the viewmodel — never a panic). No laser.
+    #[allow(dead_code)]
     pub fn from_cli(
         root_path: &str,
         model: Option<&str>,
         forced_aim: bool,
     ) -> Result<Option<Self>, String> {
+        Self::from_cli_with_laser(root_path, model, forced_aim, None)
+    }
+
+    /// `--viewmodel` / `--viewmodel-aim` / `--laser` entry point: `laser`
+    /// enables the laser sight (its `dot_bone` mesh is stripped at load, the
+    /// per-frame ray + glow runs in [`ViewModelApp::update_laser`]); `None` =
+    /// laser off (the model loads unchanged, zero cost).
+    pub fn from_cli_with_laser(
+        root_path: &str,
+        model: Option<&str>,
+        forced_aim: bool,
+        laser: Option<LaserConfig>,
+    ) -> Result<Option<Self>, String> {
         let Some(rel) = model else {
             return Ok(None);
         };
-        Self::load(root_path, rel, forced_aim).map(Some)
+        Self::load_with_laser(root_path, rel, forced_aim, laser).map(Some)
     }
 
     /// Loads the HUD model from `root_path` (`rel_path` is validated, relative
-    /// to `gamedata/meshes`) and builds the rig + aim mount.
+    /// to `gamedata/meshes`) and builds the rig + aim mount (no laser).
+    #[allow(dead_code)]
     pub fn load(root_path: &str, rel_path: &str, forced_aim: bool) -> Result<Self, String> {
-        let model = ViewModelModel::load(root_path, rel_path)?;
-        Ok(Self::from_model(model, forced_aim))
+        Self::load_with_laser(root_path, rel_path, forced_aim, None)
+    }
+
+    /// Loads the HUD model and optionally enables the laser sight (`--laser`):
+    /// the triangles skinned to `laser.dot_bone` are removed from the uploaded
+    /// mesh once here, the per-frame ray/glow is [`ViewModelApp::update_laser`].
+    pub fn load_with_laser(
+        root_path: &str,
+        rel_path: &str,
+        forced_aim: bool,
+        laser: Option<LaserConfig>,
+    ) -> Result<Self, String> {
+        let model = ViewModelModel::load_with_laser_bone(
+            root_path,
+            rel_path,
+            laser.as_ref().map(|l| l.dot_bone.as_str()),
+        )?;
+        let mut app = Self::from_model(model, forced_aim);
+        app.laser = laser.map(LaserState::new);
+        Ok(app)
     }
 
     /// Builds the app around an already loaded model (no GPU needed; the mesh
@@ -244,6 +314,8 @@ impl ViewModelApp {
             frames: 0,
             aim_frames: 0,
             upload_error_logged: false,
+            laser: None,
+            last_applied: None,
         }
     }
 
@@ -309,6 +381,7 @@ impl ViewModelApp {
     /// State snapshot (tests, logs, statistics).
     pub fn stats(&self) -> ViewModelStats {
         let cache = self.aim_cache.stats();
+        let laser = self.laser.as_ref().map(|l| l.stats);
         ViewModelStats {
             visible: self.visible,
             forced_aim: self.forced_aim,
@@ -323,6 +396,10 @@ impl ViewModelApp {
             last_offset: self.last_aim.offset,
             frames: self.frames,
             aim_frames: self.aim_frames,
+            laser: laser.map_or(false, |l| l.enabled),
+            laser_status: laser.map_or(LaserStatus::Disabled, |l| l.status),
+            laser_rays: laser.map_or(0, |l| l.rays),
+            laser_hits: laser.map_or(0, |l| l.hits),
         }
     }
 
@@ -367,11 +444,21 @@ impl ViewModelApp {
     /// Uses the [`AimCache`]: a hit skips the solver completely. On an unsolved
     /// status (missing bone / behind camera / invalid camera) the model keeps
     /// the un-offset `item_root`.
+    ///
+    /// With `--laser` and a `dot` bone in the skeleton the solver centres the
+    /// **`dot` bone** ([`AimSlot::Laser`]) — the laser dot sits in the screen
+    /// centre in aim and still follows the live pose (no `model_3` duplicate).
+    /// Without the laser (or without the bone) the primary `wpn_scope` slot is
+    /// used unchanged.
     fn solve_aim(&mut self, cam: &HudCamera, item_root: Mat4, blend: f32) -> (AimOffset, Mat4) {
         self.rig.item_root = item_root;
+        let slot = match self.laser.as_ref() {
+            Some(laser) if self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
+            _ => AimSlot::Primary,
+        };
         let params = AimParams {
             blend,
-            ..AimParams::for_mount(&self.mount)
+            ..AimParams::for_mount(&self.mount).with_slot(slot)
         };
         let key = AimKey::new(self.pose_rev, self.mount_rev, 0, cam, &params);
         let Self {
@@ -456,6 +543,7 @@ impl ViewModelApp {
             // one matrix multiply (the weapon simply follows the camera).
             cam_world * local_root
         };
+        self.last_applied = Some(model);
         self.frames += 1;
         let instance = SkinnedInstance {
             model,
@@ -466,6 +554,108 @@ impl ViewModelApp {
             if !self.upload_error_logged {
                 self.upload_error_logged = true;
                 log::warn!("viewmodel: set_hud_skinned_instance failed: {e}");
+            }
+        }
+    }
+
+    /// World-space matrix of bone `name` in the **current pose** under the
+    /// applied HUD model transform of the last [`ViewModelApp::update`] frame
+    /// (`applied item_root * model-space bone matrix`). `None` before the
+    /// first update or when the skeleton has no such bone (case-insensitive).
+    #[allow(dead_code)]
+    pub fn bone_world(&self, name: &str) -> Option<Mat4> {
+        let applied = self.last_applied?;
+        let bone = self.model.bones.get(name)?;
+        Some(applied * bone)
+    }
+
+    /// Test hook: fixes the applied HUD transform the frame `update` would
+    /// store (no GPU renderer needed to exercise `bone_world`/`update_laser`).
+    #[cfg(test)]
+    pub(crate) fn set_applied_for_test(&mut self, applied: Mat4) {
+        self.last_applied = Some(applied);
+    }
+
+    /// `true` when the laser sight is enabled (`--laser`). Without it no ray
+    /// is cast and no `set_laser_dot` / `clear_laser_dot` call is made.
+    pub fn laser_enabled(&self) -> bool {
+        self.laser.is_some()
+    }
+
+    /// Snapshot of the laser state (`Disabled` without `--laser`).
+    #[allow(dead_code)]
+    pub fn laser_stats(&self) -> LaserStats {
+        self.laser
+            .as_ref()
+            .map(|l| l.stats)
+            .unwrap_or_default()
+    }
+
+    /// Per-frame laser sight update (plan 48 §4.1, `docs/viewmodel.md` §9.1):
+    /// casts one physics ray from the camera through the world position of
+    /// the `dot` bone of the current pose ([`ViewModelApp::bone_world`]) and
+    /// sets the additive glow at the hit (`Renderer::set_laser_dot`), biased
+    /// [`laser::HIT_BIAS_M`] toward the camera; clears the glow on a miss /
+    /// missing bone / hidden viewmodel / no world (`Renderer::clear_laser_dot`).
+    ///
+    /// Call strictly **after** [`ViewModelApp::update`] (which fixes the
+    /// applied HUD transform of this frame) and before `Renderer::frame`.
+    /// Without `--laser` this is a single `None` check: no ray, no renderer
+    /// call (zero cost). One ray per frame while enabled; never panics.
+    pub fn update_laser(&mut self, renderer: &mut Renderer, world: Option<LaserWorld<'_>>) {
+        let Some(laser) = self.laser.as_mut() else {
+            return;
+        };
+        let _z = gwe_profiler::zone!("viewmodel/laser");
+        if !self.visible {
+            laser.set_status(LaserStatus::Hidden);
+            renderer.clear_laser_dot();
+            return;
+        }
+        let Some(cam) = primary_camera(renderer.views()) else {
+            laser.set_status(LaserStatus::NoCamera);
+            renderer.clear_laser_dot();
+            return;
+        };
+        let Some(applied) = self.last_applied else {
+            laser.set_status(LaserStatus::NoCamera);
+            renderer.clear_laser_dot();
+            return;
+        };
+        let Some(bone) = self.model.bones.get(&laser.config.dot_bone) else {
+            laser.set_status(LaserStatus::MissingBone);
+            renderer.clear_laser_dot();
+            return;
+        };
+        let dot_world = applied.transform_point3(bone.transform_point3(Vec3::ZERO));
+        laser.stats.dot_world = dot_world.to_array();
+        let Some(world) = world else {
+            laser.set_status(LaserStatus::NoWorld);
+            renderer.clear_laser_dot();
+            return;
+        };
+        laser.stats.rays += 1;
+        match laser::solve_laser(cam.position, dot_world, &laser.config, &world) {
+            LaserSolve::Hit {
+                dot,
+                point,
+                distance,
+            } => {
+                laser.stats.hits += 1;
+                laser.stats.hit_point = point.to_array();
+                laser.stats.hit_distance = distance;
+                renderer.set_laser_dot(Some(dot));
+                laser.set_status(LaserStatus::Hit);
+            }
+            LaserSolve::Miss => {
+                laser.stats.hit_distance = 0.0;
+                laser.set_status(LaserStatus::Miss);
+                renderer.clear_laser_dot();
+            }
+            LaserSolve::Degenerate => {
+                laser.stats.hit_distance = 0.0;
+                laser.set_status(LaserStatus::Degenerate);
+                renderer.clear_laser_dot();
             }
         }
     }

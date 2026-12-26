@@ -26,6 +26,7 @@ use gwe_render::{SkinnedMesh, WorldTexture};
 use gwe_viewmodel::BoneTable;
 
 use super::cli::{model_virtual_path, validate_model_path};
+use super::laser::{strip_bone_triangles, DotMeshStats, DEFAULT_DOT_MIN_VOTES};
 use crate::npc;
 
 /// Primary aim bone of a HUD weapon / scope model (`wpn_scope` in X-Ray).
@@ -58,18 +59,36 @@ pub struct ViewModelModel {
     pub texture_note: String,
     /// `true` when the model has the [`SCOPE_BONE`] bone.
     pub has_scope_bone: bool,
+    /// Laser dot mesh filter result (`--laser`): `None` when the laser is off
+    /// (the mesh is uploaded unchanged).
+    #[allow(dead_code)]
+    pub dot_mesh: Option<DotMeshStats>,
     /// Load report lines (printed once by the app at start-up).
     pub report: Vec<String>,
 }
 
 impl ViewModelModel {
     /// Loads `rel_path` (validated, relative to `gamedata/meshes`) from the
-    /// asset root at `root_path`.
+    /// asset root at `root_path`; the mesh is kept whole.
     ///
     /// Errors are plain messages (missing root, missing file, parse / skeleton
     /// failure, empty geometry) — the caller logs them and disables the
     /// viewmodel; nothing panics.
+    #[allow(dead_code)]
     pub fn load(root_path: &str, rel_path: &str) -> Result<Self, String> {
+        Self::load_with_laser_bone(root_path, rel_path, None)
+    }
+
+    /// Loads `rel_path` and, when `hide_bone` is given (`--laser`: the
+    /// `LaserConfig::dot_bone`, default `dot`), removes the triangles skinned
+    /// to that bone from the uploaded mesh (the mesh of the laser dot itself —
+    /// the dot is drawn as a world-space glow at the physics hit instead). A
+    /// model without that bone or without geometry on it loads unchanged.
+    pub fn load_with_laser_bone(
+        root_path: &str,
+        rel_path: &str,
+        hide_bone: Option<&str>,
+    ) -> Result<Self, String> {
         let rel = validate_model_path(rel_path)?;
         let vpath = model_virtual_path(&rel);
         let root = AssetRoot::open(root_path).map_err(|e| format!("asset root '{root_path}': {e}"))?;
@@ -144,6 +163,36 @@ impl ViewModelModel {
                 aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5]
             ));
         }
+        // --- laser dot mesh (plan 48 §4.1): hide the geometry skinned to the
+        // `dot` bone once at load; the dot itself is the world-space glow.
+        let (mesh, dot_mesh) = match hide_bone {
+            Some(bone) => {
+                let bone_names: Vec<&str> =
+                    skeleton.bones().iter().map(|b| b.name.as_str()).collect();
+                let (filtered, stats) =
+                    strip_bone_triangles(mesh, &bone_names, bone, DEFAULT_DOT_MIN_VOTES);
+                report.push(format!("  {}", stats.line()));
+                if stats.applied {
+                    filtered
+                        .validate()
+                        .map_err(|e| format!("{vpath}: laser dot mesh: {e}"))?;
+                }
+                match skeleton.find_bone(bone) {
+                    Some(i) => {
+                        let p = skeleton.bind_global(i).transform_point3(glam::Vec3::ZERO);
+                        report.push(format!(
+                            "  laser bone '{bone}': bind_global ({:.4}, {:.4}, {:.4})",
+                            p.x, p.y, p.z
+                        ));
+                    }
+                    None => report.push(format!(
+                        "  no '{bone}' bone: laser dot stays off (fallback)"
+                    )),
+                }
+                (filtered, Some(stats))
+            }
+            None => (mesh, None),
+        };
         let has_scope_bone = skeleton.find_bone(SCOPE_BONE).is_some();
         if has_scope_bone {
             let scope = skeleton
@@ -194,6 +243,7 @@ impl ViewModelModel {
             texture,
             texture_note,
             has_scope_bone,
+            dot_mesh,
             report,
         })
     }
