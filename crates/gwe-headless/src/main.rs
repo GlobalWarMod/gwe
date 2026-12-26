@@ -224,7 +224,7 @@ fn usage() -> String {
          \x20 --agents <N>        Number of simulated agents (default {DEFAULT_AGENTS})\n\
          \x20 --ticks <M>         Number of measured ticks (default {DEFAULT_TICKS})\n\
          \x20 --hz <H>            Simulation tick rate in Hz (default {DEFAULT_HZ})\n\
-         \x20 --threads <T>       ECS worker threads, 0 = logical cores (default 0)\n\
+         \x20 --threads <T>       Worker threads per pool (ECS + rayon), 0 = logical cores (default 0)\n\
          \x20 --warmup <W>        Unmeasured warm-up ticks (default {DEFAULT_WARMUP})\n\
          \x20 --profile <mode>    Profiling mode: off|metrics|tracy|all (default off)\n\
          \x20 --metrics-out <path> Write CPU zone metrics as JSON at the end\n\
@@ -617,7 +617,24 @@ struct TickStats {
     avg: f64,
     p50: f64,
     p95: f64,
+    p99: f64,
     max: f64,
+}
+
+/// Nearest-rank percentile of an **ascending-sorted** sample slice:
+/// `index = ceil(n * p) - 1`, clamped to `[0, n - 1]` (`p` in `0.0..=1.0`).
+///
+/// The same estimator `gwe-profiler` uses for the zone p50/p95, so the tick
+/// percentiles are directly comparable with the zone table. Edge cases: an
+/// empty slice yields `NaN` (callers go through [`TickStats::from_samples`],
+/// which returns `None` for no samples), one sample is returned for every `p`,
+/// and `p = 0.0` clamps to the smallest sample.
+fn nearest_rank(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 impl TickStats {
@@ -627,19 +644,60 @@ impl TickStats {
         }
         let mut sorted = samples.to_vec();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let percentile = |p: f64| -> f64 {
-            let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
-            sorted[idx.min(sorted.len() - 1)]
-        };
         let sum: f64 = sorted.iter().sum();
         Some(Self {
             min: sorted[0],
             avg: sum / sorted.len() as f64,
-            p50: percentile(0.50),
-            p95: percentile(0.95),
+            p50: nearest_rank(&sorted, 0.50),
+            p95: nearest_rank(&sorted, 0.95),
+            p99: nearest_rank(&sorted, 0.99),
             max: sorted[sorted.len() - 1],
         })
     }
+}
+
+/// Splits the `--threads T` worker budget between the two pools the bench
+/// drives (plan 51, rec 1). Returns `(ecs_threads, rayon_threads)`, where
+/// `ecs_threads == 0` keeps Bevy's default (all logical cores).
+///
+/// The single place that decides how many workers each pool gets:
+///
+/// * the Bevy `ComputeTaskPool` (`init_task_pool`, drives the `par_iter`
+///   systems of `gwe-world`) gets `T` workers — this is the "ECS worker
+///   threads" number the run header prints and the scaling bench keys on;
+/// * rayon's global pool (the `sensors` / movement-request / `move_batch`
+///   chunks of `gwe-sim`, GOAP `plan_batch`, nav path batches, the physics
+///   parallel tail) gets `T` as well;
+/// * `T = 0` means "all logical cores" for both pools, but rayon is pinned
+///   explicitly instead of falling back to its own default, and `T = 1` gives
+///   each pool exactly one thread — rayon never silently runs with the core
+///   count when one worker was asked for (`RAYON_NUM_THREADS=0` would).
+///
+/// Measured alternative (plan 51 rec 1, 24 logical cores, 10000 agents,
+/// factory/labx8, 300 ticks, paired repeats): giving rayon `max(1, T - 1)`
+/// instead of `T` — the "two pools on one budget" idea — does **not** lift the
+/// 16-24 thread plateau and costs `move_batch` (47 % of the tick, rayon-bound):
+/// tick avg +1-2 % at T = 12-24 and +4-6 % at T = 8 (`move_batch` +4 % at
+/// T = 16-24, +10-14 % at T = 8); the per-thread zone numbers are identical.
+/// The reason: the two pools alternate (the ECS pool is idle during the world
+/// sim tick, which only uses rayon), so the "2 * T threads on T cores" is not
+/// what limits the scaling — the serial `world_step` + `commit` + planning
+/// tail is. Flip the last line to `total.saturating_sub(1).max(1)` to get that
+/// variant back.
+fn thread_budget(requested: usize, logical_cores: usize) -> (usize, usize) {
+    let total = if requested > 0 {
+        requested
+    } else {
+        logical_cores.max(1)
+    };
+    (requested, total)
+}
+
+/// Logical core count of the machine (the `--threads 0` budget).
+fn logical_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 fn run(config: &Config) -> ExitCode {
@@ -647,6 +705,14 @@ fn run(config: &Config) -> ExitCode {
         mode: config.profile,
         ..gwe_profiler::ProfileConfig::default()
     });
+    // ---- Worker-thread budget (plan 51, rec 1) ----------------------------------------
+    // One place decides the size of both pools; see `thread_budget`. It runs
+    // before anything can create rayon's global pool (the registry hub,
+    // `--exec` and the physics/GOAP/nav batches all run below this point).
+    let (ecs_threads, rayon_threads) = thread_budget(config.threads, logical_cores());
+    // Read once, when rayon's global pool is lazily built.
+    std::env::set_var("RAYON_NUM_THREADS", rayon_threads.to_string());
+    let pool_threads = init_task_pool(ecs_threads);
     // ---- CVars (plan 40 §1): `--cvar name=value` + `--exec` -------------
     // Same registry as the app (`gwe_core::CVars`, built-in engine cvars);
     // the headless bench has no archive file, `--cvar` values are applied
@@ -693,11 +759,6 @@ fn run(config: &Config) -> ExitCode {
         }
     }
     log_cvars_line(&registry);
-    // Must happen before rayon's global pool is created (GOAP `plan_batch`).
-    if config.threads > 0 {
-        std::env::set_var("RAYON_NUM_THREADS", config.threads.to_string());
-    }
-    let pool_threads = init_task_pool(config.threads);
     if config.lan_discover {
         return run_lan_discover(config);
     }
@@ -984,8 +1045,8 @@ fn run_demo_bench(config: &Config, pool_threads: usize) -> ExitCode {
         0.0
     };
     println!(
-        "tick time (ms): avg {:.3} | p50 {:.3} | p95 {:.3} | max {:.3} | min {:.3}",
-        stats.avg, stats.p50, stats.p95, stats.max, stats.min
+        "tick time (ms): avg {:.3} | p50 {:.3} | p95 {:.3} | p99 {:.3} | max {:.3} | min {:.3}",
+        stats.avg, stats.p50, stats.p95, stats.p99, stats.max, stats.min
     );
     println!(
         "total: {:.2} ms for {} ticks ({:.3} ms/tick overall, {:.2} s simulated, {:.0} ticks/s)",
@@ -1261,8 +1322,8 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     };
     let budget_ms = 1000.0 / config.hz as f64;
     println!(
-        "tick time (ms): avg {:.3} | p50 {:.3} | p95 {:.3} | max {:.3} | min {:.3}",
-        stats.avg, stats.p50, stats.p95, stats.max, stats.min
+        "tick time (ms): avg {:.3} | p50 {:.3} | p95 {:.3} | p99 {:.3} | max {:.3} | min {:.3}",
+        stats.avg, stats.p50, stats.p95, stats.p99, stats.max, stats.min
     );
     println!(
         "total: {:.2} ms for {} ticks ({:.3} ms/tick overall, {:.2} s simulated, {:.0} ticks/s)",
@@ -2006,7 +2067,58 @@ mod tests {
         assert!((stats.avg - 50.5).abs() < 1e-9);
         assert_eq!(stats.p50, 50.0);
         assert_eq!(stats.p95, 95.0);
+        assert_eq!(stats.p99, 99.0);
         assert!(TickStats::from_samples(&[]).is_none());
+    }
+
+    #[test]
+    fn nearest_rank_percentile_edges() {
+        // 0 samples: NaN, never a panic (from_samples() filters the empty case).
+        assert!(nearest_rank(&[], 0.99).is_nan());
+        // 1 sample: every percentile is that sample.
+        for p in [0.0, 0.5, 0.95, 0.99, 1.0] {
+            assert_eq!(nearest_rank(&[7.5], p), 7.5, "p = {p}");
+        }
+        // 2 samples: ceil(2p) - 1 -> p <= 0.5 gives the first, above gives the second.
+        assert_eq!(nearest_rank(&[1.0, 2.0], 0.0), 1.0);
+        assert_eq!(nearest_rank(&[1.0, 2.0], 0.50), 1.0);
+        assert_eq!(nearest_rank(&[1.0, 2.0], 0.51), 2.0);
+        assert_eq!(nearest_rank(&[1.0, 2.0], 0.95), 2.0);
+        assert_eq!(nearest_rank(&[1.0, 2.0], 0.99), 2.0);
+        assert_eq!(nearest_rank(&[1.0, 2.0], 1.0), 2.0);
+        // 100 samples 1..=100: p99 is the 99th sample, p100 the last one.
+        let hundred: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        assert_eq!(nearest_rank(&hundred, 0.0), 1.0);
+        assert_eq!(nearest_rank(&hundred, 0.01), 1.0);
+        assert_eq!(nearest_rank(&hundred, 0.50), 50.0);
+        assert_eq!(nearest_rank(&hundred, 0.95), 95.0);
+        assert_eq!(nearest_rank(&hundred, 0.99), 99.0);
+        assert_eq!(nearest_rank(&hundred, 1.0), 100.0);
+        // p99 sits between p95 and max on a right-skewed tail.
+        let tail: Vec<f64> = (1..=99).map(|i| i as f64).chain([500.0]).collect();
+        let mut tail_sorted = tail.clone();
+        tail_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(nearest_rank(&tail_sorted, 0.95), 95.0);
+        assert_eq!(nearest_rank(&tail_sorted, 0.99), 99.0);
+        assert_eq!(nearest_rank(&tail_sorted, 1.0), 500.0);
+    }
+
+    #[test]
+    fn thread_budget_pins_both_pools_to_the_requested_count() {
+        // Explicit budget: both pools get T (the measured-best split, see
+        // `thread_budget`); the ECS pool keeps the "ECS worker threads" number.
+        assert_eq!(thread_budget(24, 24), (24, 24));
+        assert_eq!(thread_budget(8, 24), (8, 8));
+        assert_eq!(thread_budget(2, 24), (2, 2));
+        // T = 1: each pool gets exactly one thread — rayon must never fall back
+        // to the logical core count (`RAYON_NUM_THREADS=0` would).
+        assert_eq!(thread_budget(1, 24), (1, 1));
+        // T = 0 ("all logical cores"): the ECS pool keeps Bevy's default (0) and
+        // rayon is pinned to the same core count explicitly.
+        assert_eq!(thread_budget(0, 24), (0, 24));
+        assert_eq!(thread_budget(0, 2), (0, 2));
+        assert_eq!(thread_budget(0, 1), (0, 1));
+        assert_eq!(thread_budget(0, 0), (0, 1));
     }
 
     #[test]

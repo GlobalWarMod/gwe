@@ -3,7 +3,7 @@
 
 Runs a matrix of `gwe-headless` configurations (ECS demo bench without
 `--level`, and/or the world sim on a real level), parses the numbers the
-binary prints (`tick time (ms): avg | p50 | p95 | max | min`, `total: ...`,
+binary prints (`tick time (ms): avg | p50 | p95 | p99 | max | min`, `total: ...`,
 `budget: ...`, `phases (avg ms/tick): ...`, `load: ...`, `counters : ...`)
 plus the optional `--profile metrics --metrics-out <json>` zone dump, and
 aggregates them per (mode, level, agents, threads):
@@ -21,9 +21,9 @@ aggregates them per (mode, level, agents, threads):
     plus a constrained 1-parameter least-squares fit of
     `1/speedup = s + (1-s)/T` (s, R^2) over the median-based speedups.
 
-`gwe-headless` does NOT print a p99 tick time (`TickStats` in
-`crates/gwe-headless/src/main.rs:615-643` has min/avg/p50/p95/max only), so
-`p99_ms` is always `null` here; nothing is invented.
+`gwe-headless` prints the p99 tick time since plan 51 rec 6 (`TickStats` in
+`crates/gwe-headless/src/main.rs`, nearest-rank percentile of the tick
+samples); `p99_ms` is `null` only for a binary that predates that field.
 
 Outputs (written to `--outdir`, never into the repository unless you ask for
 it): `perf_results.json`, `perf_results.csv` (one row per group),
@@ -67,7 +67,7 @@ DEFAULT_ROOT = "D:/Games/GlobalWarRust"
 # 1223-1276 world) — keep in sync with the `println!` lines there.
 RE_TICK = re.compile(
     r"tick time \(ms\):\s*avg\s+([0-9.]+)\s*\|\s*p50\s+([0-9.]+)\s*\|\s*p95\s+([0-9.]+)\s*\|"
-    r"\s*max\s+([0-9.]+)\s*\|\s*min\s+([0-9.]+)"
+    r"(?:\s*p99\s+([0-9.]+)\s*\|)?\s*max\s+([0-9.]+)\s*\|\s*min\s+([0-9.]+)"
 )
 RE_TOTAL = re.compile(
     r"total:\s*([0-9.]+)\s*ms for\s+(\d+)\s*ticks\s*\(\s*([0-9.]+)\s*ms/tick overall,\s*"
@@ -267,9 +267,10 @@ def parse_stdout(text):
                     "avg_ms": float(m.group(1)),
                     "p50_ms": float(m.group(2)),
                     "p95_ms": float(m.group(3)),
-                    "p99_ms": None,  # not emitted by gwe-headless
-                    "max_ms": float(m.group(4)),
-                    "min_ms": float(m.group(5)),
+                    # optional: older binaries print no p99
+                    "p99_ms": float(m.group(4)) if m.group(4) else None,
+                    "max_ms": float(m.group(5)),
+                    "min_ms": float(m.group(6)),
                 }
                 continue
         if not info["total"]:
@@ -868,6 +869,7 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures):
             cell(tick, "avg_ms", 3),
             cell(tick, "p50_ms", 3),
             cell(tick, "p95_ms", 3),
+            cell(tick, "p99_ms", 3),
             cell(tick, "max_ms", 3),
             cell(tick, "min_ms", 3),
             cell(total, "total_ms", 1),
@@ -878,13 +880,14 @@ def build_markdown(meta, groups, scaling_rows, amdahl, failures):
             cell(budget, "max_pct", 1),
         ])
     lines.append(md_table(
-        ["mode", "level", "agents", "threads", "ok/rep", "tick avg ms", "p50 ms", "p95 ms", "max ms", "min ms",
+        ["mode", "level", "agents", "threads", "ok/rep", "tick avg ms", "p50 ms", "p95 ms", "p99 ms", "max ms", "min ms",
          "total ms", "ticks/s", "agents/s", "budget avg %", "headroom x", "budget max %"],
         rows))
     lines.append("")
-    lines.append("`tick avg/p50/p95/max/min` are the numbers printed by `gwe-headless` (`tick time (ms): ...`); "
+    lines.append("`tick avg/p50/p95/p99/max/min` are the numbers printed by `gwe-headless` (`tick time (ms): ...`); "
                  "`agents/s` = agents x ticks/s; `budget %` is the share of the 16.667 ms 60 Hz tick. "
-                 "**p99 is not printed by `gwe-headless`** (see the plan) and is therefore not reported.")
+                 "`p99` is the nearest-rank 99th percentile of the tick samples (plan 51 rec 6); "
+                 "a binary that predates the field shows `—`.")
     lines.append("")
 
     lines.append("## 2. Scaling vs `--threads 1`")
@@ -1058,7 +1061,7 @@ def write_csv(path, groups, scaling_rows):
                 m(tick, "avg_ms"), tick.get("avg_ms", {}).get("min", "") if tick.get("avg_ms") else "",
                 tick.get("avg_ms", {}).get("max", "") if tick.get("avg_ms") else "",
                 tick.get("avg_ms", {}).get("median", "") if tick.get("avg_ms") else "",
-                m(tick, "p50_ms"), m(tick, "p95_ms"), "", m(tick, "max_ms"), m(tick, "min_ms"),
+                m(tick, "p50_ms"), m(tick, "p95_ms"), m(tick, "p99_ms"), m(tick, "max_ms"), m(tick, "min_ms"),
                 m(total, "total_ms"), m(total, "ticks_per_s"),
                 g["throughput"].get("ticks_per_s_from_avg", ""), g["throughput"].get("agents_per_s", ""),
                 g["throughput"].get("us_per_agent_tick", ""),
@@ -1074,7 +1077,7 @@ def write_csv(path, groups, scaling_rows):
 
 RUN_CSV_COLUMNS = [
     "mode", "level", "agents", "threads", "threads_label", "repeat", "ok", "returncode", "error", "wall_s",
-    "pool_threads", "tick_avg_ms", "tick_p50_ms", "tick_p95_ms", "tick_max_ms", "tick_min_ms",
+    "pool_threads", "tick_avg_ms", "tick_p50_ms", "tick_p95_ms", "tick_p99_ms", "tick_max_ms", "tick_min_ms",
     "total_ms", "ticks_per_s", "budget_avg_pct", "headroom_x", "load_total_ms", "stdout", "stderr", "metrics",
 ]
 
@@ -1090,7 +1093,7 @@ def write_runs_csv(path, runs):
                 "1" if r["ok"] else "0", r["returncode"] if r["returncode"] is not None else "",
                 r.get("error") or "", rnd(r.get("wall_s"), 3), r.get("pool_threads") or "",
                 tick.get("avg_ms", ""), tick.get("p50_ms", ""), tick.get("p95_ms", ""),
-                tick.get("max_ms", ""), tick.get("min_ms", ""),
+                tick.get("p99_ms", ""), tick.get("max_ms", ""), tick.get("min_ms", ""),
                 total.get("total_ms", ""), total.get("ticks_per_s", ""),
                 budget.get("avg_pct", ""), budget.get("headroom_x", ""),
                 r.get("load", {}).get("total_ms", ""),
