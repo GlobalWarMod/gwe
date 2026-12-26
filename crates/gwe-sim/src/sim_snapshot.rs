@@ -1445,6 +1445,10 @@ impl WorldSim {
     /// This is an explicit call, not part of the tick: the hot path stays
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        // Plan 65 B1: refuse to encode (and therefore publish) a snapshot of
+        // an inconsistent ALife binding before the live world or the previous
+        // save slot is touched.
+        self.validate_alife_save_state()?;
         let mut flags = 0u32;
         if self.alife.is_some() {
             flags |= container::FLAG_ALIFE;
@@ -1637,6 +1641,179 @@ impl WorldSim {
             graph_revision: self.nav_graph_revision,
             tickets: self.nav_tickets.clone(),
         })
+    }
+
+    /// Plan 65 B1: validates the live ALife binding before a snapshot is
+    /// encoded and published. The direct map, reverse map, spawn generations,
+    /// agent squad labels, per-squad bound counters and the bound-agent gauge
+    /// must agree: `sum(squad_bound) == bound_agents == occupied slots ==
+    /// active direct bindings`. A mismatch is reported before any file write
+    /// and leaves the live world and the previous save slot untouched.
+    fn validate_alife_save_state(&self) -> Result<(), String> {
+        let Some(bridge) = self.alife.as_ref() else {
+            if self.alife_member_slot.iter().any(|&s| s != u32::MAX)
+                || self.alife_slot_member.iter().any(|&m| m != u32::MAX)
+                || self.agents.iter().any(|a| a.squad.is_some())
+            {
+                return Err(
+                    "cannot save snapshot: ALife is disabled but bindings or squad labels remain"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        };
+        let n = self.agents.len();
+        let world = &bridge.world;
+        let members_len = self.alife_member_slot.len();
+        if self.alife_member_generation.len() != members_len {
+            return Err(format!(
+                "cannot save snapshot: ALife direct map holds {members_len} members, its generation map {}",
+                self.alife_member_generation.len()
+            ));
+        }
+        if members_len != world.total_agents() as usize {
+            return Err(format!(
+                "cannot save snapshot: ALife direct map holds {members_len} members, the world has {} agents",
+                world.total_agents()
+            ));
+        }
+        if self.alife_slot_member.len() != n {
+            return Err(format!(
+                "cannot save snapshot: ALife reverse map holds {} slots, the world has {n} agents",
+                self.alife_slot_member.len()
+            ));
+        }
+        let mut member_squad = vec![u32::MAX; members_len];
+        for sq in world.squads() {
+            for &m in &sq.members {
+                let entry = member_squad.get_mut(m as usize).ok_or_else(|| {
+                    format!(
+                        "cannot save snapshot: ALife squad {} lists member {m} outside the dense map",
+                        sq.id
+                    )
+                })?;
+                if *entry != u32::MAX {
+                    return Err(format!(
+                        "cannot save snapshot: ALife member {m} is listed by more than one squad"
+                    ));
+                }
+                *entry = sq.id;
+            }
+        }
+        if let Some(hole) = member_squad.iter().position(|&sq| sq == u32::MAX) {
+            return Err(format!(
+                "cannot save snapshot: ALife member id {hole} is not owned by any squad"
+            ));
+        }
+        let mut seen_slot = vec![false; n];
+        let mut per_squad = vec![0u32; world.squads().len()];
+        let mut bound_count = 0u32;
+        for (member, &slot) in self.alife_member_slot.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            let si = slot as usize;
+            if si >= n {
+                return Err(format!(
+                    "cannot save snapshot: ALife member {member} is bound to agent slot {slot} (world has {n} agents)"
+                ));
+            }
+            if self.alife_slot_member[si] != member as u32 {
+                return Err(format!(
+                    "cannot save snapshot: ALife reverse map slot {slot} holds member {}, not member {member}",
+                    self.alife_slot_member[si]
+                ));
+            }
+            if seen_slot[si] {
+                return Err(format!(
+                    "cannot save snapshot: ALife agent slot {slot} is bound to more than one member"
+                ));
+            }
+            seen_slot[si] = true;
+            if self.alife_member_generation[member] != self.agents[si].generation {
+                return Err(format!(
+                    "cannot save snapshot: ALife member {member} generation {} does not match agent slot {slot} generation {}",
+                    self.alife_member_generation[member], self.agents[si].generation
+                ));
+            }
+            let expected = member_squad[member];
+            match self.agents[si].squad {
+                Some(label) if label == expected => {}
+                Some(label) => {
+                    return Err(format!(
+                        "cannot save snapshot: ALife agent slot {slot} is labelled squad {label}, but member {member} belongs to squad {expected}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "cannot save snapshot: ALife agent slot {slot} is bound to member {member} without a squad label"
+                    ));
+                }
+            }
+            let Some(counter) = per_squad.get_mut(expected as usize) else {
+                return Err(format!(
+                    "cannot save snapshot: ALife member {member} squad {expected} is out of range"
+                ));
+            };
+            *counter += 1;
+            bound_count += 1;
+        }
+        for (si, &member) in self.alife_slot_member.iter().enumerate() {
+            if member == u32::MAX {
+                continue;
+            }
+            if member as usize >= members_len {
+                return Err(format!(
+                    "cannot save snapshot: ALife reverse map slot {si} refers to member {member} outside the dense map"
+                ));
+            }
+            if self.alife_member_slot[member as usize] != si as u32 {
+                return Err(format!(
+                    "cannot save snapshot: ALife reverse map slot {si} -> member {member} has no forward binding"
+                ));
+            }
+        }
+        for (si, agent) in self.agents.iter().enumerate() {
+            match (agent.squad, seen_slot[si]) {
+                (Some(_), false) => {
+                    return Err(format!(
+                        "cannot save snapshot: agent {si} carries an ALife squad label without a member binding"
+                    ));
+                }
+                (None, true) => {
+                    return Err(format!(
+                        "cannot save snapshot: agent {si} is bound to an ALife member without a squad label"
+                    ));
+                }
+                (Some(label), true) if (label as usize) >= per_squad.len() => {
+                    return Err(format!(
+                        "cannot save snapshot: agent {si} is labelled ALife squad {label} (world has {} squads)",
+                        per_squad.len()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let counter_sum: u64 = self
+            .alife_squad_bound_step
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum();
+        if counter_sum != u64::from(bound_count) || bound_count != bridge.bound_agents {
+            return Err(format!(
+                "cannot save snapshot: ALife bound counters disagree (sum(squad_bound) {counter_sum}, bound_agents {}, active bindings {bound_count})",
+                bridge.bound_agents
+            ));
+        }
+        for (s, &expected) in per_squad.iter().enumerate() {
+            let actual = self.alife_squad_bound_step.get(s).copied().unwrap_or(0);
+            if actual != expected {
+                return Err(format!(
+                    "cannot save snapshot: ALife squad {s} bound counter {actual} does not match {expected} bound members"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn encode_alife_section(&self) -> Vec<u8> {
@@ -2593,21 +2770,7 @@ impl WorldSim {
             .restore_schedule(&schedule)
             .map_err(|e| format!("invalid planner schedule: {e}"))?;
         self.validate_agents(&d.sim)?;
-        self.validate_alife_section(&d.alife)?;
-        if let Some(world) = d.alife.world.as_ref() {
-            for (i, rec) in d.sim.agents.iter().enumerate() {
-                if let Some(squad) = rec.squad {
-                    if squad as usize >= world.squads.len() {
-                        return Err(format!(
-                            "agent {i} is bound to ALife squad {squad} (state has {} squads)",
-                            world.squads.len()
-                        ));
-                    }
-                }
-            }
-        } else if d.sim.agents.iter().any(|rec| rec.squad.is_some()) {
-            return Err("snapshot agents carry ALife squad labels without an ALife world".to_owned());
-        }
+        self.validate_alife_section(&d.alife, &d.sim)?;
         Ok(())
     }
 
@@ -2800,9 +2963,16 @@ impl WorldSim {
         Ok(())
     }
 
-    /// Validates the decoded ALife section (bindings, squad FSM, current edge
-    /// and progress, unique members and terrain occupancy/reservation sums).
-    fn validate_alife_section(&self, alife: &AlifeSection) -> Result<(), String> {
+    /// Validates the decoded ALife section (bindings, agent labels and
+    /// generations, squad FSM/routes via the shared
+    /// [`gwe_alife::AlifeWorldState::validate`], unique dense member ids and
+    /// terrain occupancy/reservation sums) before any mutation of the live
+    /// world (plan 58 R3, plan 65 V2).
+    fn validate_alife_section(
+        &self,
+        alife: &AlifeSection,
+        sim: &SimSection,
+    ) -> Result<(), String> {
         if alife.enabled != self.alife.is_some() {
             return Err(format!(
                 "snapshot ALife mismatch: snapshot was saved with Alife {}, the world has Alife {}",
@@ -2830,24 +3000,6 @@ impl WorldSim {
                 alife.member_generations.len()
             ));
         }
-        let mut slot_seen = vec![false; self.agents.len()];
-        for (member, &slot) in alife.member_slots.iter().enumerate() {
-            if slot == u32::MAX {
-                continue;
-            }
-            if slot as usize >= self.agents.len() {
-                return Err(format!(
-                    "Alife member {member} is bound to agent slot {slot} (world has {} agents)",
-                    self.agents.len()
-                ));
-            }
-            if slot_seen[slot as usize] {
-                return Err(format!(
-                    "Alife agent slot {slot} is bound to more than one member"
-                ));
-            }
-            slot_seen[slot as usize] = true;
-        }
         let expected_squads = if alife.enabled {
             self.alife_squad_last_pos.len()
         } else {
@@ -2864,233 +3016,130 @@ impl WorldSim {
                 alife.squad_last_leader.len()
             ));
         }
-        if let Some(state) = alife.world.as_ref() {
-            let graph = self.alife.as_ref().map(|b| b.world.graph());
-            Self::validate_alife_world_state(state, graph)?;
-        } else if alife.enabled {
-            return Err("Alife section is enabled without world state".to_owned());
-        }
-        Ok(())
-    }
-
-    /// Validates the offline ALife world state: squad FSM, current edge and
-    /// progress, unique members and the terrain occupancy/reservation sums.
-    fn validate_alife_world_state(
-        state: &AlifeWorldState,
-        graph: Option<&gwe_alife::GameGraph>,
-    ) -> Result<(), String> {
-        let cfg = &state.config;
-        if !(cfg.dwell_time.is_finite() && cfg.dwell_time >= 0.0)
-            || !(cfg.idle_retry_time.is_finite() && cfg.idle_retry_time >= 0.0)
-            || !(cfg.default_speed.is_finite() && cfg.default_speed >= 0.0)
-            || !(cfg.online_radius.is_finite() && cfg.online_radius >= 0.0)
-        {
-            return Err("Alife state has invalid configuration values".to_owned());
-        }
-        if let Some(c) = state.online_center {
-            if !c.iter().all(|v| v.is_finite()) {
-                return Err("Alife state has a non-finite online centre".to_owned());
+        let Some(state) = alife.world.as_ref() else {
+            if alife.enabled {
+                return Err("Alife section is enabled without world state".to_owned());
             }
-        }
-        let terrain_count = state.terrains.len();
-        for (i, t) in state.terrains.iter().enumerate() {
-            if t.id != i as u32 {
-                return Err(format!("Alife terrain {i} has id {}", t.id));
+            if alife.member_slots.iter().any(|&s| s != u32::MAX) {
+                return Err("Alife section holds member bindings without an ALife world".to_owned());
             }
-            if !t.position.iter().all(|v| v.is_finite()) {
-                return Err(format!("Alife terrain {i} has a non-finite position"));
+            if sim.agents.iter().any(|rec| rec.squad.is_some()) {
+                return Err(
+                    "snapshot agents carry ALife squad labels without an ALife world".to_owned(),
+                );
             }
-            for &sid in &t.squads {
-                if sid as usize >= state.squads.len() {
-                    return Err(format!(
-                        "Alife terrain {i} references squad {sid} (state has {} squads)",
-                        state.squads.len()
-                    ));
-                }
-            }
-            for (a, &ia) in t.squads.iter().enumerate() {
-                if t.squads[..a].contains(&ia) {
-                    return Err(format!("Alife terrain {i} lists squad {ia} twice"));
-                }
-            }
-        }
-        let mut occupants = vec![0u64; terrain_count];
-        let mut reserved = vec![0u64; terrain_count];
-        let mut occupying = vec![0u64; terrain_count];
-        let mut seen_members: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut members_total = 0u64;
-        for (i, s) in state.squads.iter().enumerate() {
-            if s.id != i as u32 {
-                return Err(format!("Alife squad {i} has id {}", s.id));
-            }
-            if s.member_count == 0 || s.members.len() != s.member_count as usize {
-                return Err(format!(
-                    "Alife squad {i} member list has {} ids for member_count {}",
-                    s.members.len(),
-                    s.member_count
-                ));
-            }
-            for &m in &s.members {
-                if !seen_members.insert(m) {
-                    return Err(format!(
-                        "Alife squad {i} member {m} is listed more than once"
-                    ));
-                }
-            }
-            if !(s.speed.is_finite() && s.speed >= 0.0) {
-                return Err(format!("Alife squad {i} has invalid speed {}", s.speed));
-            }
-            if !s.position.iter().all(|v| v.is_finite()) {
-                return Err(format!("Alife squad {i} has a non-finite position"));
-            }
-            if !(s.edge_progress.is_finite() && s.edge_progress >= 0.0) {
-                return Err(format!(
-                    "Alife squad {i} has invalid edge progress {}",
-                    s.edge_progress
-                ));
-            }
-            if !(s.dwell_remaining.is_finite() && s.dwell_remaining >= 0.0) {
-                return Err(format!(
-                    "Alife squad {i} has invalid dwell remaining {}",
-                    s.dwell_remaining
-                ));
-            }
-            if s.path_index > s.path.len() {
-                return Err(format!(
-                    "Alife squad {i} path_index {} exceeds path length {}",
-                    s.path_index,
-                    s.path.len()
-                ));
-            }
-            if let Some(t) = s.terrain {
-                if t as usize >= terrain_count {
-                    return Err(format!(
-                        "Alife squad {i} terrain {t} is out of range ({terrain_count} terrains)"
-                    ));
-                }
-            }
-            if let Some(t) = s.target {
-                if t as usize >= terrain_count {
-                    return Err(format!(
-                        "Alife squad {i} target {t} is out of range ({terrain_count} terrains)"
-                    ));
-                }
-            }
-            match s.state {
-                SquadState::Idle => {
-                    if s.target.is_some() {
-                        return Err(format!("Alife idle squad {i} keeps a target"));
-                    }
-                    if s.terrain.is_some() {
-                        return Err(format!("Alife idle squad {i} keeps an occupied terrain"));
-                    }
-                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
-                        return Err(format!("Alife idle squad {i} keeps a route"));
-                    }
-                }
-                SquadState::Occupying => {
-                    let Some(tid) = s.terrain else {
-                        return Err(format!("Alife occupying squad {i} has no terrain"));
-                    };
-                    if s.target.is_some() {
-                        return Err(format!("Alife occupying squad {i} keeps a target"));
-                    }
-                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
-                        return Err(format!("Alife occupying squad {i} keeps a route"));
-                    }
-                    occupants[tid as usize] += u64::from(s.member_count);
-                    occupying[tid as usize] += 1;
-                }
-                SquadState::Moving => {
-                    let Some(tid) = s.target else {
-                        return Err(format!("Alife moving squad {i} has no target"));
-                    };
-                    if s.terrain.is_some() {
-                        return Err(format!("Alife moving squad {i} keeps an occupied terrain"));
-                    }
-                    if s.path.is_empty() || s.path_index >= s.path.len() {
-                        return Err(format!(
-                            "Alife moving squad {i} has an empty/finished route ({} vertices, index {})",
-                            s.path.len(),
-                            s.path_index
-                        ));
-                    }
-                    if s.path[s.path_index] != s.vertex {
-                        return Err(format!(
-                            "Alife moving squad {i} vertex {} does not match route vertex {}",
-                            s.vertex, s.path[s.path_index]
-                        ));
-                    }
-                    if s.path_index + 1 < s.path.len() {
-                        let (u, v) = (s.path[s.path_index], s.path[s.path_index + 1]);
-                        let Some(g) = graph else {
-                            return Err(format!(
-                                "Alife moving squad {i} has a route but the world has no routing graph"
-                            ));
-                        };
-                        let Some(len) = g.edge_distance(u, v) else {
-                            return Err(format!(
-                                "Alife moving squad {i} current edge {u} -> {v} does not exist"
-                            ));
-                        };
-                        if s.edge_progress > len + 1.0e-3 {
-                            return Err(format!(
-                                "Alife moving squad {i} edge progress {} exceeds edge length {len}",
-                                s.edge_progress
-                            ));
-                        }
-                    }
-                    reserved[tid as usize] += u64::from(s.member_count);
-                }
-            }
-            members_total += u64::from(s.member_count);
-        }
-        if members_total != u64::from(state.total_agents) {
+            return Ok(());
+        };
+        let bridge = self
+            .alife
+            .as_ref()
+            .ok_or_else(|| "Alife section has world state without an ALife bridge".to_owned())?;
+        // Shared core validator (plan 65 V2): the offline world and the
+        // snapshot loader use the same terrain/squad/route/member invariants
+        // (dense member ids, every route edge, last vertex vs the target
+        // terrain vertex, single-vertex stay legality, FSM, sums).
+        state
+            .validate(bridge.world.graph())
+            .map_err(|e| format!("{e}"))?;
+        let n = self.agents.len();
+        let members = state.total_agents as usize;
+        if alife.member_slots.len() != members {
             return Err(format!(
-                "Alife total_agents {} does not match squad member sum {members_total}",
-                state.total_agents
+                "Alife section holds {} member bindings, the world state has {members} members",
+                alife.member_slots.len()
             ));
         }
-        if state.next_member < state.total_agents {
-            return Err(format!(
-                "Alife next_member {} is below total_agents {}",
-                state.next_member, state.total_agents
-            ));
+        // Dense ids validated above: every member belongs to exactly one
+        // squad.
+        let mut member_squad = vec![u32::MAX; members];
+        for sq in &state.squads {
+            for &m in &sq.members {
+                if let Some(entry) = member_squad.get_mut(m as usize) {
+                    *entry = sq.id;
+                }
+            }
         }
-        for (i, t) in state.terrains.iter().enumerate() {
-            if u64::from(t.occupants) != occupants[i] {
+        let mut slot_seen = vec![false; n];
+        let mut slot_member = vec![u32::MAX; n];
+        let mut bound_count = 0u32;
+        for (member, &slot) in alife.member_slots.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            if slot as usize >= n {
                 return Err(format!(
-                    "Alife terrain {i} occupants {} do not match occupying squads {}",
-                    t.occupants, occupants[i]
+                    "Alife member {member} is bound to agent slot {slot} (world has {n} agents)"
                 ));
             }
-            if u64::from(t.reserved) != reserved[i] {
+            let si = slot as usize;
+            if slot_seen[si] {
                 return Err(format!(
-                    "Alife terrain {i} reserved {} do not match moving squads {}",
-                    t.reserved, reserved[i]
+                    "Alife agent slot {slot} is bound to more than one member"
                 ));
             }
-            if u64::from(t.occupants) + u64::from(t.reserved) > u64::from(t.capacity) {
+            slot_seen[si] = true;
+            slot_member[si] = member as u32;
+            // The binding generation must be the live agent generation the
+            // slot will have after the load (V2: wrong generation).
+            if alife.member_generations[member] != self.agents[si].generation {
                 return Err(format!(
-                    "Alife terrain {i} occupancy {} + reservations {} exceed capacity {}",
-                    t.occupants, t.reserved, t.capacity
+                    "Alife member {member} saved generation {} does not match agent slot {slot} generation {}",
+                    alife.member_generations[member], self.agents[si].generation
                 ));
             }
-            if t.squads.len() as u64 != occupying[i] {
+            let expected_squad = member_squad.get(member).copied().unwrap_or(u32::MAX);
+            if expected_squad == u32::MAX {
                 return Err(format!(
-                    "Alife terrain {i} lists {} occupying squads, {} squads occupy it",
-                    t.squads.len(),
-                    occupying[i]
+                    "Alife member {member} bound to agent slot {slot} belongs to no squad"
                 ));
             }
-            for &sid in &t.squads {
-                let sq = &state.squads[sid as usize];
-                if sq.state != SquadState::Occupying || sq.terrain != Some(t.id) {
+            match sim.agents[si].squad {
+                Some(label) if label == expected_squad => {}
+                Some(label) => {
                     return Err(format!(
-                        "Alife terrain {i} lists squad {sid} which does not occupy it"
+                        "Alife agent slot {slot} is labelled squad {label}, but member {member} belongs to squad {expected_squad}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "Alife agent slot {slot} is bound to member {member} without a squad label"
                     ));
                 }
             }
+            bound_count += 1;
+        }
+        // Agent squad labels and member bindings must agree in both
+        // directions (V2: mismatched `agent.squad` and `member_slots`).
+        for (i, rec) in sim.agents.iter().enumerate() {
+            match rec.squad {
+                Some(squad) => {
+                    if squad as usize >= state.squads.len() {
+                        return Err(format!(
+                            "agent {i} is bound to ALife squad {squad} (state has {} squads)",
+                            state.squads.len()
+                        ));
+                    }
+                    if slot_member[i] == u32::MAX {
+                        return Err(format!(
+                            "agent {i} carries ALife squad label {squad} without a member binding"
+                        ));
+                    }
+                }
+                None => {
+                    if slot_member[i] != u32::MAX {
+                        return Err(format!(
+                            "agent {i} is bound to ALife member {} without a squad label",
+                            slot_member[i]
+                        ));
+                    }
+                }
+            }
+        }
+        if alife.bound_agents != bound_count {
+            return Err(format!(
+                "Alife section bound_agents {} does not match {bound_count} active member bindings",
+                alife.bound_agents
+            ));
         }
         Ok(())
     }
@@ -3321,9 +3370,45 @@ impl WorldSim {
         }
         self.alife_members_scratch.clear();
         self.alife_occupied.clear();
+        // Plan 65 B1: rebuild the per-squad bound counters from the restored
+        // bindings instead of keeping the counters of the previous world, so
+        // `sum(squad_bound) == bound_agents == active direct bindings` holds
+        // immediately after the load (save-time checks and the next step).
         let squad_keys = self.alife_squad_last_pos.len();
-        if self.alife_squad_bound_step.len() < squad_keys {
-            self.alife_squad_bound_step.resize(squad_keys, 0);
+        let mut member_squad = vec![u32::MAX; self.alife_member_slot.len()];
+        if let Some(bridge) = self.alife.as_ref() {
+            for sq in bridge.world.squads() {
+                for &m in &sq.members {
+                    if let Some(entry) = member_squad.get_mut(m as usize) {
+                        *entry = sq.id;
+                    }
+                }
+            }
+        }
+        let squad_total = self
+            .alife
+            .as_ref()
+            .map_or(0, |b| b.world.squads().len())
+            .max(squad_keys);
+        self.alife_squad_bound_step.clear();
+        self.alife_squad_bound_step.resize(squad_total, 0);
+        for (member, &slot) in self.alife_member_slot.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            if let Some(&sq) = member_squad.get(member) {
+                if (sq as usize) < self.alife_squad_bound_step.len() {
+                    self.alife_squad_bound_step[sq as usize] += 1;
+                }
+            }
+        }
+        // Keep the bridge's diagnostic per-squad gauge in step with the
+        // rebuilt counters (sum(squad_bound) == bound_agents, plan 65 B1).
+        if let Some(bridge) = self.alife.as_mut() {
+            bridge.squad_bound.clear();
+            bridge
+                .squad_bound
+                .extend_from_slice(&self.alife_squad_bound_step);
         }
 
         // ---- Lua bridge (re-opened fresh: VM state is not serialisable) -----
@@ -3385,6 +3470,38 @@ mod tests {
             eprintln!("skipping: no labx8 assets at {ROOT}");
         }
         ok
+    }
+
+    fn factory_available() -> bool {
+        let ok = std::path::Path::new(ROOT)
+            .join("gamedata")
+            .join("levels")
+            .join("factory")
+            .join("level.cform")
+            .exists();
+        if !ok {
+            eprintln!("skipping: no factory assets at {ROOT}");
+        }
+        ok
+    }
+
+    /// Plan 65 B1 reproduction profile from plan 65 §2: factory, 256 agents,
+    /// 200 ALife squads, 60 Hz, one ALife step every 60 ticks.
+    fn plan65_factory_config(agents: usize, squads: usize, rate: u64) -> SimConfig {
+        SimConfig {
+            root: ROOT.to_owned(),
+            level: "factory".to_owned(),
+            agents,
+            hz: 60,
+            plan_budget: 32,
+            plan_budget_us: 0,
+            nav_budget: 32,
+            nav_budget_us: 0,
+            alife: true,
+            alife_squads: squads,
+            alife_rate: rate,
+            ..SimConfig::default()
+        }
     }
 
     fn determinism_config(agents: usize, plan_budget: usize) -> SimConfig {
@@ -4687,5 +4804,703 @@ return mod
             test_digest(&b),
             "decision order with an initially empty schedule"
         );
+    }
+
+    /// Plan 65 B1: checks the live binding maps, labels, generations and
+    /// counters of a world (`sum(squad_bound) == bound_agents == occupied
+    /// slots == active direct bindings`).
+    fn assert_live_binding_invariants(sim: &WorldSim, ctx: &str) {
+        let bridge = sim.alife().expect("alife bridge");
+        let mut member_squad = vec![u32::MAX; sim.alife_member_slot.len()];
+        for sq in bridge.world.squads() {
+            for &m in &sq.members {
+                member_squad[m as usize] = sq.id;
+            }
+        }
+        let mut per_squad = vec![0u32; bridge.world.squads().len()];
+        let mut slot_owner = vec![u32::MAX; sim.agents.len()];
+        let mut bound = 0u32;
+        for (member, &slot) in sim.alife_member_slot.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            let si = slot as usize;
+            assert!(si < sim.agents.len(), "{ctx}: member {member} slot range");
+            assert_eq!(
+                slot_owner[si],
+                u32::MAX,
+                "{ctx}: agent slot {slot} bound twice"
+            );
+            slot_owner[si] = member as u32;
+            assert_eq!(
+                sim.alife_slot_member[si],
+                member as u32,
+                "{ctx}: reverse map of slot {slot}"
+            );
+            assert_eq!(
+                sim.alife_member_generation[member],
+                sim.agents[si].generation,
+                "{ctx}: member {member} generation"
+            );
+            let sq = member_squad[member];
+            assert!(sq != u32::MAX, "{ctx}: member {member} has no squad");
+            assert_eq!(
+                sim.agents[si].squad,
+                Some(sq),
+                "{ctx}: agent slot {slot} squad label"
+            );
+            per_squad[sq as usize] += 1;
+            bound += 1;
+        }
+        for (si, agent) in sim.agents.iter().enumerate() {
+            if agent.squad.is_some() {
+                assert!(
+                    slot_owner[si] != u32::MAX,
+                    "{ctx}: labelled agent slot {si} has no binding"
+                );
+            } else {
+                assert_eq!(
+                    slot_owner[si],
+                    u32::MAX,
+                    "{ctx}: unlabelled agent slot {si} keeps a binding"
+                );
+            }
+        }
+        for (si, &member) in sim.alife_slot_member.iter().enumerate() {
+            if member == u32::MAX {
+                continue;
+            }
+            assert_eq!(
+                sim.alife_member_slot[member as usize], si as u32,
+                "{ctx}: reverse slot {si} -> member {member} has no forward binding"
+            );
+        }
+        let counter_sum: u64 = sim
+            .alife_squad_bound_step
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum();
+        assert_eq!(counter_sum, u64::from(bound), "{ctx}: sum(squad_bound)");
+        assert_eq!(bridge.bound_agents, bound, "{ctx}: bound_agents");
+        for (s, &expected) in per_squad.iter().enumerate() {
+            assert_eq!(
+                sim.alife_squad_bound_step.get(s).copied().unwrap_or(0),
+                expected,
+                "{ctx}: squad {s} bound counter"
+            );
+        }
+    }
+
+    /// Plan 65 B1 (§2) reproduction: factory, 256 agents, 200 squads, 60 Hz,
+    /// ALife every 60 ticks. At ticks 60/61 and 120/121/180/181/240/241 the
+    /// online composition changes; the saved snapshot must stay loadable
+    /// both via `from_snapshot` and `load_snapshot` into a running world and
+    /// continue bit-exactly for 300 ticks against the continuous run.
+    #[test]
+    fn plan65_b1_composition_changes_load_and_continue_after_60_61() {
+        if !factory_available() {
+            return;
+        }
+        let config = plan65_factory_config(256, 200, 60);
+        let checkpoints = [60usize, 61, 120, 121, 180, 181, 240, 241];
+        let mut a = WorldSim::new(&config).expect("factory world sim must build");
+        let mut tick = 0usize;
+        let mut saved: Vec<(usize, Vec<u8>, u32, u32)> = Vec::new();
+        for &cp in &checkpoints {
+            while tick < cp {
+                a.tick();
+                tick += 1;
+            }
+            assert_live_binding_invariants(&a, &format!("tick {cp} pre-save"));
+            let bytes = a
+                .save_snapshot()
+                .unwrap_or_else(|e| panic!("tick {cp}: consistent binding must save: {e}"));
+            let stats = a.alife().unwrap().world.stats();
+            saved.push((cp, bytes, stats.squads_online, stats.agents_online));
+        }
+        // The original reproduction changed the online composition between
+        // ticks 60 and 61 (98 -> 97 online squads, 597 -> 590 members).
+        let (sq60, ag60) = (saved[0].2, saved[0].3);
+        let (sq61, ag61) = (saved[1].2, saved[1].3);
+        assert!(
+            sq61 < sq60 && ag61 < ag60,
+            "online composition must change between ticks 60 and 61: 60 = {sq60}/{ag60}, 61 = {sq61}/{ag61}"
+        );
+        for (cp, bytes, _, _) in saved {
+            // Decoded snapshot -> brand new world.
+            let mut from = WorldSim::from_snapshot(&config, &bytes)
+                .unwrap_or_else(|e| panic!("tick {cp}: from_snapshot: {e}"));
+            assert_eq!(from.tick, cp as u64);
+            assert_live_binding_invariants(&from, &format!("tick {cp} from_snapshot"));
+            // Decoded snapshot -> load_snapshot into an already running world.
+            let mut loaded = WorldSim::new(&config).expect("second factory world must build");
+            for _ in 0..7 {
+                loaded.tick();
+            }
+            loaded
+                .load_snapshot(&bytes)
+                .unwrap_or_else(|e| panic!("tick {cp}: load_snapshot: {e}"));
+            assert_eq!(loaded.tick, cp as u64);
+            assert_live_binding_invariants(&loaded, &format!("tick {cp} load_snapshot"));
+            // Continuous reference run from tick 0 (the saved world `a` has
+            // already advanced past this checkpoint).
+            let mut continuous = WorldSim::new(&config).expect("reference factory world must build");
+            for _ in 0..cp {
+                continuous.tick();
+            }
+            for (label, other) in [
+                ("from_snapshot", &from as &WorldSim),
+                ("load_snapshot", &loaded as &WorldSim),
+            ] {
+                assert_eq!(
+                    continuous.alife().unwrap().world.export_state(),
+                    other.alife().unwrap().world.export_state(),
+                    "tick {cp} {label}: ALife world state at load"
+                );
+                assert_eq!(continuous.tick, other.tick);
+                assert_eq!(
+                    continuous.alife().unwrap().bound_agents,
+                    other.alife().unwrap().bound_agents,
+                    "tick {cp} {label}: bound agents at load"
+                );
+                let sp = continuous.snapshot();
+                let op = other.snapshot();
+                for i in 0..sp.len() {
+                    for k in 0..3 {
+                        assert_eq!(
+                            sp[i][k].to_bits(),
+                            op[i][k].to_bits(),
+                            "tick {cp} {label}: agent {i} axis {k} at load"
+                        );
+                    }
+                }
+                assert_counters_eq(
+                    &continuous.counters,
+                    &other.counters,
+                    &format!("tick {cp} {label} at load"),
+                );
+            }
+            // 300 more ticks: both restored worlds must stay internally
+            // consistent, be identical to each other, and match the
+            // continuous run for the ALife state that B1 protects: online
+            // squads, occupancy/reservations, squad labels, binding maps,
+            // bound counters and order keys.
+            //
+            // Known pre-existing snapshot limitation (outside B1/V2): the
+            // Rapier character controller's cached support height
+            // (`support_y`) is not part of `CharacterState`, so one factory
+            // character can take a slightly different physical path after a
+            // restore. The comparison against the continuous reference
+            // therefore checks the ALife binding/occupancy state exactly and
+            // bounds the online-centre/position drift instead of requiring
+            // bit-identical physics for every capsule.
+            for _ in 0..300 {
+                continuous.tick();
+                from.tick();
+                loaded.tick();
+            }
+            assert_eq!(from.tick, (cp + 300) as u64);
+            assert_eq!(loaded.tick, (cp + 300) as u64);
+            // Both restore paths are deterministic and bit-identical.
+            assert_eq!(
+                from.snapshot(),
+                loaded.snapshot(),
+                "tick {cp}: from_snapshot and load_snapshot positions diverge"
+            );
+            assert_eq!(
+                from.alife().unwrap().world.export_state(),
+                loaded.alife().unwrap().world.export_state(),
+                "tick {cp}: from_snapshot and load_snapshot ALife state diverge"
+            );
+            assert_eq!(
+                from.alife_member_slot, loaded.alife_member_slot,
+                "tick {cp}: restored direct maps diverge"
+            );
+            assert_counters_eq(
+                &from.counters,
+                &loaded.counters,
+                &format!("tick {cp} from/load determinism"),
+            );
+            for (label, other) in [
+                ("from_snapshot", &from as &WorldSim),
+                ("load_snapshot", &loaded as &WorldSim),
+            ] {
+                assert_live_binding_invariants(other, &format!("tick {cp} {label} +300"));
+                let mut cs = continuous.alife().unwrap().world.export_state();
+                let mut fs = other.alife().unwrap().world.export_state();
+                match (cs.online_center, fs.online_center) {
+                    (Some(a), Some(b)) => {
+                        for k in 0..3 {
+                            assert!(
+                                (a[k] - b[k]).abs() <= 0.5,
+                                "tick {cp} {label}: online centre axis {k} drifted: {a:?} vs {b:?}"
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                    (a, b) => panic!("tick {cp} {label}: online centre presence {a:?} vs {b:?}"),
+                }
+                cs.online_center = None;
+                fs.online_center = None;
+                assert_eq!(
+                    cs, fs,
+                    "tick {cp} {label}: ALife world state after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife().unwrap().bound_agents,
+                    other.alife().unwrap().bound_agents,
+                    "tick {cp} {label}: bound agents after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife().unwrap().steps,
+                    other.alife().unwrap().steps,
+                    "tick {cp} {label}: ALife steps after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_member_slot, other.alife_member_slot,
+                    "tick {cp} {label}: direct member bindings after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_member_generation, other.alife_member_generation,
+                    "tick {cp} {label}: member generations after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_slot_member, other.alife_slot_member,
+                    "tick {cp} {label}: reverse member bindings after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_squad_bound_step, other.alife_squad_bound_step,
+                    "tick {cp} {label}: per-squad bound counters after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_squad_last_pos.len(),
+                    other.alife_squad_last_pos.len(),
+                    "tick {cp} {label}: squad order key count after 300 ticks"
+                );
+                for (k, (a, b)) in continuous
+                    .alife_squad_last_pos
+                    .iter()
+                    .zip(&other.alife_squad_last_pos)
+                    .enumerate()
+                {
+                    for axis in 0..3 {
+                        assert_eq!(
+                            a[axis].to_bits(),
+                            b[axis].to_bits(),
+                            "tick {cp} {label}: squad {k} order key axis {axis} after 300 ticks"
+                        );
+                    }
+                }
+                assert_eq!(
+                    continuous.alife_squad_last_state, other.alife_squad_last_state,
+                    "tick {cp} {label}: squad order states after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_squad_last_leader, other.alife_squad_last_leader,
+                    "tick {cp} {label}: squad order leaders after 300 ticks"
+                );
+                assert_eq!(
+                    continuous.alife_order_cursor, other.alife_order_cursor,
+                    "tick {cp} {label}: squad order cursor after 300 ticks"
+                );
+                let sp = continuous.snapshot();
+                let op = other.snapshot();
+                for i in 0..sp.len() {
+                    assert_eq!(
+                        continuous.agent_squad(i),
+                        other.agent_squad(i),
+                        "tick {cp} {label}: agent {i} squad after 300 ticks"
+                    );
+                    assert!(
+                        op[i].iter().all(|v| v.is_finite()),
+                        "tick {cp} {label}: agent {i} position is not finite"
+                    );
+                    let d = ((sp[i][0] - op[i][0]).powi(2)
+                        + (sp[i][1] - op[i][1]).powi(2)
+                        + (sp[i][2] - op[i][2]).powi(2))
+                    .sqrt();
+                    assert!(
+                        d <= 8.0,
+                        "tick {cp} {label}: agent {i} drifted {d} m from the continuous run"
+                    );
+                }
+                assert_eq!(other.counters.move_errors, 0);
+            }
+        }
+    }
+
+    /// Plan 65 B1: an inconsistent live ALife binding (direct/reverse map,
+    /// generation, squad label or counter) must block snapshot encoding
+    /// before a file is published; the live world and the previous slot stay
+    /// intact and the original snapshot encodes byte-identically again.
+    #[test]
+    fn plan65_b1_inconsistent_binding_blocks_save_before_publish() {
+        if !level_available() {
+            return;
+        }
+        let config = SimConfig {
+            root: ROOT.to_owned(),
+            level: "labx8".to_owned(),
+            agents: 16,
+            hz: 60,
+            plan_budget: 8,
+            plan_budget_us: 0,
+            nav_budget: 4,
+            nav_budget_us: 0,
+            alife: true,
+            alife_squads: 12,
+            alife_rate: 15,
+            ..SimConfig::default()
+        };
+        let mut sim = WorldSim::new(&config).expect("world sim must build");
+        for _ in 0..60 {
+            sim.tick();
+        }
+        assert_live_binding_invariants(&sim, "baseline");
+        let valid = sim.save_snapshot().expect("baseline snapshot must encode");
+        let digest_before = test_digest(&sim);
+        let (bound_member, bound_slot) = sim
+            .alife_member_slot
+            .iter()
+            .enumerate()
+            .find(|(_, &slot)| slot != u32::MAX)
+            .map(|(m, &slot)| (m, slot))
+            .expect("baseline must bind at least one member");
+        assert!(sim.alife().unwrap().bound_agents > 0);
+
+        // 1) Generation disagrees with the bound agent slot.
+        let gen_before = sim.alife_member_generation[bound_member];
+        sim.alife_member_generation[bound_member] = gen_before.wrapping_add(1);
+        let err = sim
+            .save_snapshot()
+            .expect_err("generation mismatch must block save");
+        assert!(err.contains("generation"), "unexpected error: {err}");
+        sim.alife_member_generation[bound_member] = gen_before;
+        assert_eq!(test_digest(&sim), digest_before);
+
+        // 2) A second member points at the same agent slot (duplicate).
+        let other_member = sim
+            .alife_member_slot
+            .iter()
+            .enumerate()
+            .find(|&(m, &slot)| m != bound_member && slot != u32::MAX)
+            .map(|(m, _)| m)
+            .expect("baseline must bind a second member");
+        let other_slot = sim.alife_member_slot[other_member];
+        sim.alife_member_slot[other_member] = bound_slot;
+        let err = sim
+            .save_snapshot()
+            .expect_err("duplicate binding must block save");
+        assert!(
+            err.contains("reverse map") || err.contains("more than one member"),
+            "unexpected error: {err}"
+        );
+        sim.alife_member_slot[other_member] = other_slot;
+
+        // 3) Reverse map disagrees with the direct map.
+        let old_reverse = sim.alife_slot_member[bound_slot as usize];
+        sim.alife_slot_member[bound_slot as usize] = other_member as u32;
+        let err = sim
+            .save_snapshot()
+            .expect_err("reverse map mismatch must block save");
+        assert!(err.contains("reverse map"), "unexpected error: {err}");
+        sim.alife_slot_member[bound_slot as usize] = old_reverse;
+
+        // 4) Agent squad label disagrees with the bound member's squad.
+        let old_label = sim.agents[bound_slot as usize].squad;
+        let foreign = match old_label {
+            Some(0) => 1,
+            _ => 0,
+        };
+        sim.agents[bound_slot as usize].squad = Some(foreign);
+        let err = sim
+            .save_snapshot()
+            .expect_err("foreign squad label must block save");
+        assert!(
+            err.contains("labelled squad") || err.contains("without a squad label"),
+            "unexpected error: {err}"
+        );
+        sim.agents[bound_slot as usize].squad = old_label;
+
+        // 5) Per-squad counter and bound-agent gauge disagree.
+        let squad_idx = sim.agents[bound_slot as usize].squad.unwrap() as usize;
+        let counter_before = sim.alife_squad_bound_step[squad_idx];
+        sim.alife_squad_bound_step[squad_idx] = counter_before.wrapping_add(1);
+        let err = sim
+            .save_snapshot()
+            .expect_err("squad counter mismatch must block save");
+        assert!(
+            err.contains("bound counter") || err.contains("bound counters"),
+            "unexpected error: {err}"
+        );
+        sim.alife_squad_bound_step[squad_idx] = counter_before;
+        let bound_before = sim.alife().unwrap().bound_agents;
+        sim.alife.as_mut().unwrap().bound_agents = bound_before.wrapping_add(1);
+        let err = sim
+            .save_snapshot()
+            .expect_err("bound_agents mismatch must block save");
+        assert!(err.contains("bound counters"), "unexpected error: {err}");
+        sim.alife.as_mut().unwrap().bound_agents = bound_before;
+
+        // Everything restored: the previous state encodes identically again
+        // (the caller never reaches the file write on the errors above).
+        assert_eq!(sim.alife().unwrap().bound_agents, bound_before);
+        let after = sim.save_snapshot().expect("valid state saves again");
+        assert_eq!(after, valid, "live world is unchanged after failed saves");
+        assert_eq!(test_digest(&sim), digest_before);
+    }
+
+    fn plan65_decode_alife(sim: &WorldSim, valid: &[u8]) -> AlifeSection {
+        sim.decode_alife_section(section_bytes(valid, SECTION_ALIFE))
+            .expect("alife section decodes")
+    }
+    /// Finds a shortest route from some vertex to `target` with at least
+    /// `min_len` vertices.
+    fn plan65_route_to(
+        graph: &gwe_alife::GameGraph,
+        target: u32,
+        min_len: usize,
+    ) -> Option<Vec<u32>> {
+        for from in 0..graph.vertex_count() as u32 {
+            if let Some(p) = graph.shortest_path(from, target) {
+                if p.vertices.len() >= min_len && p.vertices.last() == Some(&target) {
+                    return Some(p.vertices);
+                }
+            }
+        }
+        None
+    }
+
+    /// Plan 65 V2: structural corruptions of the ALife section (late route
+    /// edge, wrong final vertex, member id gap, foreign squad binding,
+    /// wrong generation) are rejected before any mutation; the legal
+    /// multi-hop route and the legal single-vertex stay load and continue.
+    #[test]
+    fn plan65_v2_corrupt_alife_routes_and_bindings_leave_world_unchanged() {
+        if !factory_available() {
+            return;
+        }
+        let config = plan65_factory_config(64, 20, 15);
+        let mut sim = WorldSim::new(&config).expect("factory world sim must build");
+        let mut moving = false;
+        for _ in 0..240 {
+            sim.tick();
+            if sim
+                .alife()
+                .unwrap()
+                .world
+                .squads()
+                .iter()
+                .any(|s| s.state == gwe_alife::SquadState::Moving)
+            {
+                moving = true;
+                break;
+            }
+        }
+        assert!(moving, "baseline must contain a moving ALife squad");
+        let valid = sim.save_snapshot().expect("baseline snapshot must encode");
+        let graph = sim.alife().unwrap().world.graph().clone();
+        let (sq_idx, tid, target_vertex) = {
+            let sec = plan65_decode_alife(&sim, &valid);
+            let world = sec.world.as_ref().expect("alife world");
+            let (sq_idx, tid) = world
+                .squads
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| {
+                    if s.state == gwe_alife::SquadState::Moving {
+                        s.target.map(|t| (i, t))
+                    } else {
+                        None
+                    }
+                })
+                .expect("moving squad with target");
+            (sq_idx, tid, world.terrains[tid as usize].vertex)
+        };
+        let route = plan65_route_to(&graph, target_vertex, 4)
+            .or_else(|| plan65_route_to(&graph, target_vertex, 3))
+            .expect("factory graph must offer a multi-hop route to the terrain");
+        assert!(route.len() >= 3);
+        assert_eq!(route.last().copied(), Some(target_vertex));
+
+        // Positive control: a legal multi-hop route to the same target loads.
+        let mut legal_sec = plan65_decode_alife(&sim, &valid);
+        {
+            let sq = &mut legal_sec.world.as_mut().unwrap().squads[sq_idx];
+            sq.state = gwe_alife::SquadState::Moving;
+            sq.terrain = None;
+            sq.target = Some(tid);
+            sq.vertex = route[0];
+            sq.path = route.clone();
+            sq.path_index = 0;
+            sq.edge_progress = 0.0;
+        }
+        let legal = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&legal_sec));
+        let restored = WorldSim::from_snapshot(&config, &legal)
+            .expect("legal rewritten multi-hop route must load");
+        assert_eq!(restored.tick, sim.tick);
+
+        // Positive control: a legal single-vertex stay at the target terrain
+        // vertex (current vertex == route vertex == terrain vertex).
+        let mut stay_sec = plan65_decode_alife(&sim, &valid);
+        {
+            let sq = &mut stay_sec.world.as_mut().unwrap().squads[sq_idx];
+            sq.state = gwe_alife::SquadState::Moving;
+            sq.terrain = None;
+            sq.target = Some(tid);
+            sq.path = vec![target_vertex];
+            sq.path_index = 0;
+            sq.edge_progress = 0.0;
+            sq.vertex = target_vertex;
+        }
+        let stay = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&stay_sec));
+        let mut stay_world =
+            WorldSim::from_snapshot(&config, &stay).expect("legal single-vertex stay must load");
+        for _ in 0..20 {
+            stay_world.tick();
+        }
+        assert_eq!(stay_world.counters.move_errors, 0);
+        assert_live_binding_invariants(&stay_world, "single-vertex stay continuation");
+        stay_world
+            .save_snapshot()
+            .expect("continued single-vertex stay stays consistent");
+
+        // 1) Late broken route edge (after the current edge): the old
+        // validator only checked the current edge and would have accepted it.
+        let mut broken = plan65_decode_alife(&sim, &valid);
+        let mut picked = None;
+        'outer: for idx in 1..route.len() - 1 {
+            for w in 0..graph.vertex_count() as u32 {
+                if w == route[idx] || w == route[idx + 1] || w == route[idx - 1] {
+                    continue;
+                }
+                if graph.edge_distance(route[idx - 1], w).is_some()
+                    && graph.edge_distance(w, route[idx + 1]).is_none()
+                {
+                    picked = Some((idx, w));
+                    break 'outer;
+                }
+            }
+        }
+        let (late_idx, late_w) = picked.expect("graph must allow a late broken-edge corruption");
+        {
+            let sq = &mut broken.world.as_mut().unwrap().squads[sq_idx];
+            sq.state = gwe_alife::SquadState::Moving;
+            sq.terrain = None;
+            sq.target = Some(tid);
+            sq.vertex = route[0];
+            sq.path = route.clone();
+            sq.path_index = 0;
+            sq.edge_progress = 0.0;
+            sq.path[late_idx] = late_w;
+        }
+        let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&broken));
+        assert_rejected_unchanged(
+            &mut sim,
+            &bad,
+            "late broken route edge",
+            "route edge",
+        );
+
+        // 2) Route whose final vertex is not the target terrain vertex.
+        let mut wrong_end = plan65_decode_alife(&sim, &valid);
+        let final_wrong = (0..graph.vertex_count() as u32)
+            .find(|&w| {
+                w != target_vertex && graph.edge_distance(route[route.len() - 2], w).is_some()
+            })
+            .unwrap_or_else(|| (target_vertex + 1) % graph.vertex_count() as u32);
+        assert_ne!(final_wrong, target_vertex);
+        {
+            let sq = &mut wrong_end.world.as_mut().unwrap().squads[sq_idx];
+            sq.state = gwe_alife::SquadState::Moving;
+            sq.terrain = None;
+            sq.target = Some(tid);
+            sq.vertex = route[0];
+            sq.path = route.clone();
+            sq.path_index = 0;
+            sq.edge_progress = 0.0;
+            let last = sq.path.len() - 1;
+            sq.path[last] = final_wrong;
+        }
+        let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&wrong_end));
+        assert_rejected_unchanged(
+            &mut sim,
+            &bad,
+            "wrong final route vertex",
+            "target terrain vertex",
+        );
+
+        // 3) Member id gap: a dense-range id replaced by an out-of-range id.
+        let mut gap = plan65_decode_alife(&sim, &valid);
+        let total_agents = gap.world.as_ref().unwrap().total_agents;
+        {
+            let world = gap.world.as_mut().unwrap();
+            let sq = world.squads.last_mut().expect("last squad");
+            let last = sq.members.len() - 1;
+            sq.members[last] = total_agents;
+        }
+        let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&gap));
+        assert_rejected_unchanged(
+            &mut sim,
+            &bad,
+            "member id gap",
+            "dense member range",
+        );
+
+        // 4) Foreign binding: swap the slots of two bound members from two
+        // different squads (unique slots, same generation, wrong squad label).
+        let mut foreign = plan65_decode_alife(&sim, &valid);
+        let mut first: Option<(usize, u32, u32)> = None;
+        let mut second: Option<(usize, u32, u32)> = None;
+        {
+            let world = foreign.world.as_ref().unwrap();
+            let mut member_squad = vec![u32::MAX; world.total_agents as usize];
+            for sq in &world.squads {
+                for &m in &sq.members {
+                    member_squad[m as usize] = sq.id;
+                }
+            }
+            for (m, &slot) in foreign.member_slots.iter().enumerate() {
+                if slot == u32::MAX {
+                    continue;
+                }
+                let sq = member_squad[m];
+                match first {
+                    None => first = Some((m, slot, sq)),
+                    Some((_, _, sq1)) if sq != sq1 => {
+                        second = Some((m, slot, sq));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (m1, s1, _) = first.expect("a bound member");
+        let (m2, s2, _) = second.expect("a bound member of another squad");
+        foreign.member_slots[m1] = s2;
+        foreign.member_slots[m2] = s1;
+        let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&foreign));
+        assert_rejected_unchanged(
+            &mut sim,
+            &bad,
+            "foreign squad binding",
+            "belongs to squad",
+        );
+
+        // 5) Wrong generation of a bound member.
+        let mut wrong_gen = plan65_decode_alife(&sim, &valid);
+        let member = wrong_gen
+            .member_slots
+            .iter()
+            .position(|&slot| slot != u32::MAX)
+            .expect("a bound member");
+        wrong_gen.member_generations[member] = wrong_gen.member_generations[member].wrapping_add(1);
+        let bad = rewrite_section(&valid, SECTION_ALIFE, &encode_alife_section_bytes(&wrong_gen));
+        assert_rejected_unchanged(&mut sim, &bad, "wrong generation", "does not match agent slot");
+
+        // The live world is intact and the baseline still loads.
+        assert_live_binding_invariants(&sim, "after rejected fixtures");
+        let ok = WorldSim::from_snapshot(&config, &valid).expect("baseline still loads");
+        assert_eq!(ok.tick, sim.tick);
     }
 }

@@ -263,6 +263,353 @@ pub struct AlifeWorldState {
     pub stats: AlifeStats,
 }
 
+impl AlifeWorldState {
+    /// Validates every structural invariant and cross-reference of this state
+    /// against `graph` (the routing graph the state was exported from) before
+    /// it is imported or restored. Shared by [`AlifeWorld::import_state`] and
+    /// the snapshot loader of the unified `WorldSim`, so both entry points
+    /// accept exactly the same terrain/squad/route states (plan 65, V2).
+    ///
+    /// Rejects states that cannot be represented by the offline world:
+    /// out-of-range terrain/squad/vertex references, duplicate or missing
+    /// dense member ids, inconsistent occupancy/reservation sums, a squad FSM
+    /// that disagrees with its route, an invalid route edge (all pairs are
+    /// checked, not only the current edge), a route whose last vertex is not
+    /// the target terrain vertex, and a single-vertex route that is not both
+    /// the current vertex and the target terrain vertex. Nothing is mutated.
+    pub fn validate(&self, graph: &GameGraph) -> AlifeResult<()> {
+        let n = graph.vertex_count();
+        let bad = |reason: String| AlifeError::invalid("alife world state", reason);
+        let cfg = &self.config;
+        if !cfg.dwell_time.is_finite() || cfg.dwell_time < 0.0 {
+            return Err(bad(format!("invalid dwell_time {}", cfg.dwell_time)));
+        }
+        if !cfg.idle_retry_time.is_finite() || cfg.idle_retry_time < 0.0 {
+            return Err(bad(format!(
+                "invalid idle_retry_time {}",
+                cfg.idle_retry_time
+            )));
+        }
+        if !cfg.default_speed.is_finite() || cfg.default_speed < 0.0 {
+            return Err(bad(format!("invalid default_speed {}", cfg.default_speed)));
+        }
+        if !cfg.online_radius.is_finite() || cfg.online_radius < 0.0 {
+            return Err(bad(format!(
+                "invalid online_radius {}",
+                cfg.online_radius
+            )));
+        }
+        // Plan 63/W4: a restored configuration must not request a per-squad
+        // route reservation beyond the graph (a shortest path never has more
+        // vertices than the graph).
+        if cfg.path_capacity > n {
+            return Err(bad(format!(
+                "path_capacity {} exceeds the routing graph vertex count {n}",
+                cfg.path_capacity
+            )));
+        }
+        if self.terrains.len() > MAX_ALIFE_TERRAINS {
+            return Err(bad(format!(
+                "terrain count {} exceeds the limit of {MAX_ALIFE_TERRAINS}",
+                self.terrains.len()
+            )));
+        }
+        if self.squads.len() > MAX_ALIFE_SQUADS {
+            return Err(bad(format!(
+                "squad count {} exceeds the limit of {MAX_ALIFE_SQUADS}",
+                self.squads.len()
+            )));
+        }
+        if self.total_agents > MAX_ALIFE_AGENTS {
+            return Err(bad(format!(
+                "total_agents {} exceeds the limit of {MAX_ALIFE_AGENTS}",
+                self.total_agents
+            )));
+        }
+        if let Some(c) = self.online_center {
+            if !c.iter().all(|v| v.is_finite()) {
+                return Err(bad("non-finite online centre".to_owned()));
+            }
+        }
+        let terrain_count = self.terrains.len() as u32;
+        let squad_count = self.squads.len() as u32;
+        for (i, t) in self.terrains.iter().enumerate() {
+            if t.id != i as u32 {
+                return Err(bad(format!("terrain {i} has id {}", t.id)));
+            }
+            if !t.position.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!("terrain {i} has a non-finite position")));
+            }
+            if t.vertex as usize >= n {
+                return Err(bad(format!(
+                    "Alife terrain {i} vertex {} is out of range ({n} vertices)",
+                    t.vertex
+                )));
+            }
+            // Occupancy sums are checked in u64 so a huge logical capacity
+            // cannot be exceeded by wrapped u32 counters (plan 63/W4).
+            if u64::from(t.occupants) + u64::from(t.reserved) > u64::from(t.capacity) {
+                return Err(bad(format!(
+                    "terrain {i} occupancy {} + reservations {} exceed capacity {}",
+                    t.occupants, t.reserved, t.capacity
+                )));
+            }
+            for &sid in &t.squads {
+                if sid >= squad_count {
+                    return Err(bad(format!(
+                        "terrain {i} references squad {sid} (state has {squad_count} squads)"
+                    )));
+                }
+            }
+            for (a, &ia) in t.squads.iter().enumerate() {
+                if t.squads[..a].contains(&ia) {
+                    return Err(bad(format!("terrain {i} lists squad {ia} twice")));
+                }
+            }
+        }
+        let mut members_total = 0u64;
+        // Dense member ids (V2): the bridge indexes its member tables by the
+        // member id, so ids must be exactly 0..total_agents with no gaps and
+        // no duplicates.
+        let mut seen_members = vec![false; self.total_agents as usize];
+        for (i, s) in self.squads.iter().enumerate() {
+            if s.id != i as u32 {
+                return Err(bad(format!("squad {i} has id {}", s.id)));
+            }
+            if s.member_count == 0 || s.members.len() != s.member_count as usize {
+                return Err(bad(format!(
+                    "squad {i} member list has {} ids for member_count {}",
+                    s.members.len(),
+                    s.member_count
+                )));
+            }
+            if s.member_count > MAX_ALIFE_AGENTS {
+                return Err(bad(format!(
+                    "squad {i} member_count {} exceeds the agent limit of {MAX_ALIFE_AGENTS}",
+                    s.member_count
+                )));
+            }
+            for &m in &s.members {
+                if m >= self.total_agents {
+                    return Err(bad(format!(
+                        "squad {i} member {m} is outside the dense member range 0..{}",
+                        self.total_agents
+                    )));
+                }
+                if seen_members[m as usize] {
+                    return Err(bad(format!(
+                        "Alife squad {i} member {m} is listed more than once"
+                    )));
+                }
+                seen_members[m as usize] = true;
+            }
+            if !s.speed.is_finite() || s.speed < 0.0 {
+                return Err(bad(format!("squad {i} has invalid speed {}", s.speed)));
+            }
+            if s.vertex as usize >= n {
+                return Err(bad(format!(
+                    "squad {i} vertex {} is out of range ({n} vertices)",
+                    s.vertex
+                )));
+            }
+            for &v in &s.path {
+                if v as usize >= n {
+                    return Err(bad(format!(
+                        "squad {i} path vertex {v} is out of range ({n} vertices)"
+                    )));
+                }
+            }
+            if s.path_index > s.path.len() {
+                return Err(bad(format!(
+                    "squad {i} path_index {} exceeds path length {}",
+                    s.path_index,
+                    s.path.len()
+                )));
+            }
+            if let Some(t) = s.terrain {
+                if t >= terrain_count {
+                    return Err(bad(format!(
+                        "squad {i} terrain {t} is out of range ({terrain_count} terrains)"
+                    )));
+                }
+            }
+            if let Some(t) = s.target {
+                if t >= terrain_count {
+                    return Err(bad(format!(
+                        "squad {i} target {t} is out of range ({terrain_count} terrains)"
+                    )));
+                }
+            }
+            if !s.edge_progress.is_finite() || s.edge_progress < 0.0 {
+                return Err(bad(format!(
+                    "squad {i} has invalid edge_progress {}",
+                    s.edge_progress
+                )));
+            }
+            if !s.dwell_remaining.is_finite() || s.dwell_remaining < 0.0 {
+                return Err(bad(format!(
+                    "squad {i} has invalid dwell_remaining {}",
+                    s.dwell_remaining
+                )));
+            }
+            if !s.position.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!("squad {i} has a non-finite position")));
+            }
+            members_total = members_total
+                .checked_add(u64::from(s.member_count))
+                .ok_or_else(|| bad(format!("squad {i} member sum overflows u64")))?;
+        }
+        // Every dense member id must be covered exactly once: unique ids in
+        // 0..total_agents with the sum of member counts equal to total_agents.
+        if members_total != u64::from(self.total_agents) {
+            return Err(bad(format!(
+                "total_agents {} does not match squad member sum {members_total}",
+                self.total_agents
+            )));
+        }
+        if seen_members.iter().any(|&seen| !seen) {
+            return Err(bad(format!(
+                "squad member ids do not cover the dense range 0..{}",
+                self.total_agents
+            )));
+        }
+        if self.next_member < self.total_agents {
+            return Err(bad(format!(
+                "next_member {} is below total_agents {}",
+                self.next_member, self.total_agents
+            )));
+        }
+
+        let mut occupants = vec![0u64; self.terrains.len()];
+        let mut reserved = vec![0u64; self.terrains.len()];
+        let mut occupying = vec![0u64; self.terrains.len()];
+        for (i, s) in self.squads.iter().enumerate() {
+            match s.state {
+                SquadState::Idle => {
+                    if s.target.is_some() {
+                        return Err(bad(format!("Alife idle squad {i} keeps a target")));
+                    }
+                    if s.terrain.is_some() {
+                        return Err(bad(format!(
+                            "Alife idle squad {i} keeps an occupied terrain"
+                        )));
+                    }
+                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
+                        return Err(bad(format!("Alife idle squad {i} keeps a route")));
+                    }
+                }
+                SquadState::Occupying => {
+                    let Some(tid) = s.terrain else {
+                        return Err(bad(format!("Alife occupying squad {i} has no terrain")));
+                    };
+                    if s.target.is_some() {
+                        return Err(bad(format!(
+                            "Alife occupying squad {i} keeps a target"
+                        )));
+                    }
+                    if !s.path.is_empty() || s.path_index != 0 || s.edge_progress != 0.0 {
+                        return Err(bad(format!("Alife occupying squad {i} keeps a route")));
+                    }
+                    occupants[tid as usize] += u64::from(s.member_count);
+                    occupying[tid as usize] += 1;
+                }
+                SquadState::Moving => {
+                    let Some(tid) = s.target else {
+                        return Err(bad(format!("Alife moving squad {i} has no target")));
+                    };
+                    if s.terrain.is_some() {
+                        return Err(bad(format!(
+                            "Alife moving squad {i} keeps an occupied terrain"
+                        )));
+                    }
+                    if s.path.is_empty() || s.path_index >= s.path.len() {
+                        return Err(bad(format!(
+                            "Alife moving squad {i} has an empty/finished route ({} vertices, index {})",
+                            s.path.len(),
+                            s.path_index
+                        )));
+                    }
+                    if s.path[s.path_index] != s.vertex {
+                        return Err(bad(format!(
+                            "Alife moving squad {i} vertex {} does not match route vertex {}",
+                            s.vertex, s.path[s.path_index]
+                        )));
+                    }
+                    let target_vertex = self.terrains[tid as usize].vertex;
+                    if s.path.len() == 1 {
+                        // A single-vertex route is legal only as a stay at the
+                        // target terrain vertex the squad already stands on.
+                        if s.path[0] != target_vertex || s.vertex != s.path[0] {
+                            return Err(bad(format!(
+                                "Alife moving squad {i} single-vertex route [{}] must be the target terrain vertex {target_vertex} and the current vertex",
+                                s.path[0]
+                            )));
+                        }
+                    } else {
+                        let Some(last) = s.path.last().copied() else {
+                            return Err(bad(format!("Alife moving squad {i} has an empty route")));
+                        };
+                        if last != target_vertex {
+                            return Err(bad(format!(
+                                "Alife moving squad {i} route ends at vertex {last}, not at the target terrain vertex {target_vertex}"
+                            )));
+                        }
+                        for pair in s.path.windows(2) {
+                            let (u, v) = (pair[0], pair[1]);
+                            if graph.edge_distance(u, v).is_none() {
+                                return Err(bad(format!(
+                                    "Alife moving squad {i} route edge {u} -> {v} does not exist"
+                                )));
+                            }
+                        }
+                        if s.path_index + 1 < s.path.len() {
+                            let (u, v) = (s.path[s.path_index], s.path[s.path_index + 1]);
+                            let len = graph.edge_distance(u, v).unwrap_or(0.0);
+                            if s.edge_progress > len + 1.0e-3 {
+                                return Err(bad(format!(
+                                    "Alife moving squad {i} edge progress {} exceeds edge length {len}",
+                                    s.edge_progress
+                                )));
+                            }
+                        }
+                    }
+                    reserved[tid as usize] += u64::from(s.member_count);
+                }
+            }
+        }
+        for (i, t) in self.terrains.iter().enumerate() {
+            if u64::from(t.occupants) != occupants[i] {
+                return Err(bad(format!(
+                    "Alife terrain {i} occupants {} do not match occupying squads {}",
+                    t.occupants, occupants[i]
+                )));
+            }
+            if u64::from(t.reserved) != reserved[i] {
+                return Err(bad(format!(
+                    "Alife terrain {i} reserved {} do not match moving squads {}",
+                    t.reserved, reserved[i]
+                )));
+            }
+            if t.squads.len() as u64 != occupying[i] {
+                return Err(bad(format!(
+                    "Alife terrain {i} lists {} occupying squads, {} squads occupy it",
+                    t.squads.len(),
+                    occupying[i]
+                )));
+            }
+            for &sid in &t.squads {
+                let sq = &self.squads[sid as usize];
+                if sq.state != SquadState::Occupying || sq.terrain != Some(t.id) {
+                    return Err(bad(format!(
+                        "Alife terrain {i} lists squad {sid} which does not occupy it"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The offline ALife world: game graph + smart terrains + squads.
 #[derive(Debug)]
 pub struct AlifeWorld {
@@ -502,181 +849,7 @@ impl AlifeWorld {
     /// [`AlifeWorld::set_terrain_purpose`] are reset to the name-derived
     /// purpose, and `jobs_enabled` keeps its current value.
     pub fn import_state(&mut self, state: &AlifeWorldState) -> AlifeResult<()> {
-        let n = self.graph.vertex_count() as u32;
-        let bad = |reason: String| AlifeError::invalid("alife world state", reason);
-        let cfg = &state.config;
-        if !cfg.dwell_time.is_finite() || cfg.dwell_time < 0.0 {
-            return Err(bad(format!("invalid dwell_time {}", cfg.dwell_time)));
-        }
-        if !cfg.idle_retry_time.is_finite() || cfg.idle_retry_time < 0.0 {
-            return Err(bad(format!(
-                "invalid idle_retry_time {}",
-                cfg.idle_retry_time
-            )));
-        }
-        if !cfg.default_speed.is_finite() || cfg.default_speed < 0.0 {
-            return Err(bad(format!("invalid default_speed {}", cfg.default_speed)));
-        }
-        if !cfg.online_radius.is_finite() || cfg.online_radius < 0.0 {
-            return Err(bad(format!("invalid online_radius {}", cfg.online_radius)));
-        }
-        // Plan 63/W4: a restored configuration must not request a per-squad
-        // route reservation beyond the graph (a shortest path never has more
-        // vertices than the graph).
-        if cfg.path_capacity > n as usize {
-            return Err(bad(format!(
-                "path_capacity {} exceeds the routing graph vertex count {n}",
-                cfg.path_capacity
-            )));
-        }
-        if state.terrains.len() > MAX_ALIFE_TERRAINS {
-            return Err(bad(format!(
-                "terrain count {} exceeds the limit of {MAX_ALIFE_TERRAINS}",
-                state.terrains.len()
-            )));
-        }
-        if state.squads.len() > MAX_ALIFE_SQUADS {
-            return Err(bad(format!(
-                "squad count {} exceeds the limit of {MAX_ALIFE_SQUADS}",
-                state.squads.len()
-            )));
-        }
-        if state.total_agents > MAX_ALIFE_AGENTS {
-            return Err(bad(format!(
-                "total_agents {} exceeds the limit of {MAX_ALIFE_AGENTS}",
-                state.total_agents
-            )));
-        }
-        if let Some(c) = state.online_center {
-            if !c.iter().all(|v| v.is_finite()) {
-                return Err(bad("non-finite online centre".to_owned()));
-            }
-        }
-        let terrain_count = state.terrains.len() as u32;
-        for (i, t) in state.terrains.iter().enumerate() {
-            if t.id != i as u32 {
-                return Err(bad(format!("terrain {i} has id {}", t.id)));
-            }
-            if !t.position.iter().all(|v| v.is_finite()) {
-                return Err(bad(format!("terrain {i} has a non-finite position")));
-            }
-            if t.vertex >= n {
-                return Err(bad(format!(
-                    "terrain {i} vertex {} is out of range ({n} vertices)",
-                    t.vertex
-                )));
-            }
-            // Occupancy sums are checked in u64 so a huge logical capacity
-            // cannot be exceeded by wrapped u32 counters (plan 63/W4).
-            if u64::from(t.occupants) + u64::from(t.reserved) > u64::from(t.capacity) {
-                return Err(bad(format!(
-                    "terrain {i} occupancy {} + reservations {} exceed capacity {}",
-                    t.occupants, t.reserved, t.capacity
-                )));
-            }
-            for &sid in &t.squads {
-                if sid >= state.squads.len() as u32 {
-                    return Err(bad(format!(
-                        "terrain {i} references squad {sid} (state has {} squads)",
-                        state.squads.len()
-                    )));
-                }
-            }
-        }
-        let mut members_total = 0u64;
-        for (i, s) in state.squads.iter().enumerate() {
-            if s.id != i as u32 {
-                return Err(bad(format!("squad {i} has id {}", s.id)));
-            }
-            if s.member_count == 0 || s.members.len() != s.member_count as usize {
-                return Err(bad(format!(
-                    "squad {i} member list has {} ids for member_count {}",
-                    s.members.len(),
-                    s.member_count
-                )));
-            }
-            for &m in &s.members {
-                if m >= state.next_member {
-                    return Err(bad(format!(
-                        "squad {i} member {m} is not below next_member {}",
-                        state.next_member
-                    )));
-                }
-            }
-            if !s.speed.is_finite() || s.speed < 0.0 {
-                return Err(bad(format!("squad {i} has invalid speed {}", s.speed)));
-            }
-            if s.vertex >= n {
-                return Err(bad(format!(
-                    "squad {i} vertex {} is out of range ({n} vertices)",
-                    s.vertex
-                )));
-            }
-            for &v in &s.path {
-                if v >= n {
-                    return Err(bad(format!(
-                        "squad {i} path vertex {v} is out of range ({n} vertices)"
-                    )));
-                }
-            }
-            if s.path_index > s.path.len() {
-                return Err(bad(format!(
-                    "squad {i} path_index {} exceeds path length {}",
-                    s.path_index,
-                    s.path.len()
-                )));
-            }
-            if let Some(t) = s.terrain {
-                if t >= terrain_count {
-                    return Err(bad(format!(
-                        "squad {i} terrain {t} is out of range ({terrain_count} terrains)"
-                    )));
-                }
-            }
-            if let Some(t) = s.target {
-                if t >= terrain_count {
-                    return Err(bad(format!(
-                        "squad {i} target {t} is out of range ({terrain_count} terrains)"
-                    )));
-                }
-            }
-            if !s.edge_progress.is_finite() || s.edge_progress < 0.0 {
-                return Err(bad(format!(
-                    "squad {i} has invalid edge_progress {}",
-                    s.edge_progress
-                )));
-            }
-            if !s.dwell_remaining.is_finite() {
-                return Err(bad(format!(
-                    "squad {i} has non-finite dwell_remaining {}",
-                    s.dwell_remaining
-                )));
-            }
-            if !s.position.iter().all(|v| v.is_finite()) {
-                return Err(bad(format!("squad {i} has a non-finite position")));
-            }
-            if s.member_count > MAX_ALIFE_AGENTS {
-                return Err(bad(format!(
-                    "squad {i} member_count {} exceeds the agent limit of {MAX_ALIFE_AGENTS}",
-                    s.member_count
-                )));
-            }
-            members_total = members_total
-                .checked_add(s.member_count as u64)
-                .ok_or_else(|| bad(format!("squad {i} member sum overflows u64")))?;
-        }
-        if members_total != state.total_agents as u64 {
-            return Err(bad(format!(
-                "total_agents {} does not match squad member sum {members_total}",
-                state.total_agents
-            )));
-        }
-        if state.next_member < state.total_agents {
-            return Err(bad(format!(
-                "next_member {} is below total_agents {}",
-                state.next_member, state.total_agents
-            )));
-        }
+        state.validate(&self.graph)?;
 
         self.config = state.config.clone();
         self.terrains = state.terrains.clone();

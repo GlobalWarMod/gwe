@@ -159,12 +159,15 @@ pub struct AlifeBridge {
     /// Orders issued to online agents by the last/accumulated steps.
     pub orders_issued: u64,
     /// Agents tagged with a squad id (last step; unique live agents, plan 58 A1).
+    /// Plan 65 B1 invariant: equals the number of active direct member
+    /// bindings and `sum(squad_bound)` after every binding step and restore.
     pub bound_agents: u32,
     /// Online squad members that could not be bound to a live agent last step (A1).
     pub member_deficit: u32,
     /// Accumulated member deficits over the run (A1).
     pub member_deficit_total: u64,
-    /// Bound live members per squad at the last step (index = squad id, A1).
+    /// Bound live members per squad at the last step/restore (index = squad
+    /// id, A1; plan 65 B1: its sum equals [`Self::bound_agents`]).
     pub squad_bound: Vec<u32>,
     /// Order attempts per squad over the run (index = squad id, A2).
     pub squad_attempts: Vec<u64>,

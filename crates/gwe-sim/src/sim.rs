@@ -1559,6 +1559,11 @@ pub struct WorldSim {
     alife_occupied: BitSet,
     /// A1: bound live members per ALife squad this step (reused buffer).
     alife_squad_bound_step: Vec<u32>,
+    /// Plan 65 B1: online-bubble membership marks of the current binding step
+    /// (index = member id / squad id, `1` = in an online squad). Departed
+    /// members and squads lose their bindings, counters and order keys.
+    alife_member_online_step: Vec<u8>,
+    alife_squad_online_step: Vec<u8>,
     /// A2: round-robin cursor of the ALife squad order attempts.
     alife_order_cursor: usize,
     /// A2: last source order key per squad (position, state tag, leader) used
@@ -2217,6 +2222,8 @@ impl WorldSim {
             alife_slot_member: vec![u32::MAX; spawns.len()],
             alife_occupied: BitSet::new(spawns.len()),
             alife_squad_bound_step: vec![0u32; alife_squads],
+            alife_member_online_step: vec![0u8; alife_members],
+            alife_squad_online_step: vec![0u8; alife_squads],
             alife_order_cursor: 0,
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
@@ -4823,118 +4830,224 @@ impl WorldSim {
         self.bind_and_order_alife_online();
     }
 
-    /// A1/A2: binds the online ALife squad members to live agents (stable
-    /// member id -> one live `(id, generation)`, occupancy bitmask, live leader
-    /// substitute) and issues the per-step order attempts with separate
-    /// quotas and a round-robin cursor.
+    /// A1: whether `slot` is a live agent for the ALife binding (not removed,
+    /// positive health and, in combat mode, still alive). An out-of-range slot
+    /// is not live.
+    fn alife_slot_live(&self, slot: usize) -> bool {
+        let Some(agent) = self.agents.get(slot) else {
+            return false;
+        };
+        if agent.removed || (self.combat.enabled && !agent.combat.alive) {
+            return false;
+        }
+        self.world
+            .get::<Agent>(agent.entity)
+            .map_or(false, |a| a.hp > 0.0)
+    }
+
+    /// A1/A2 + plan 65 B1/B3: binds the online ALife squad members to live
+    /// agents (stable member id -> one live `(id, generation)`, occupancy
+    /// bitmask, live leader substitute) and issues the per-step order
+    /// attempts with separate quotas and a round-robin cursor.
+    ///
+    /// The binding is rebuilt in two phases so a composition change keeps
+    /// every still-valid pair: first the members and squads that left the
+    /// online bubble are stripped of their bindings, counters and repeat keys
+    /// and all surviving valid pairs are kept; then the unbound online
+    /// members get free live slots. The direct map, reverse map, occupancy
+    /// mask, agent labels and per-squad counters are published together,
+    /// maintaining `sum(squad_bound) == bound_agents == occupied slots ==
+    /// active direct bindings`.
     fn bind_and_order_alife_online(&mut self) {
         let n = self.agents.len();
-        if n == 0 {
+        if n == 0 || self.alife.is_none() {
             return;
         }
+        let online = self.alife_online.len();
+        // Labels are rebuilt from the new binding below.
         for agent in &mut self.agents {
             agent.squad = None;
         }
+        let members_len = self.alife_member_slot.len();
+        // 1) Online membership marks of this step (B1): members and squads
+        // that left the online bubble must not keep stale direct bindings,
+        // per-squad counters or order repeat keys.
+        self.alife_member_online_step.clear();
+        self.alife_member_online_step.resize(members_len, 0);
+        let squad_total = self
+            .alife_squad_bound_step
+            .len()
+            .max(self.alife.as_ref().map_or(0, |b| b.world.squads().len()));
+        self.alife_squad_online_step.clear();
+        self.alife_squad_online_step.resize(squad_total, 0);
+        {
+            let bridge = self.alife.as_ref().expect("alife bridge checked above");
+            for k in 0..online {
+                let squad = self.alife_online[k];
+                let sid = squad.id as usize;
+                if sid < squad_total {
+                    self.alife_squad_online_step[sid] = 1;
+                }
+                if let Some(def) = bridge.world.squad(squad.id) {
+                    for &mid in &def.members {
+                        let m = mid as usize;
+                        if m < members_len {
+                            self.alife_member_online_step[m] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        for m in 0..members_len {
+            if self.alife_member_online_step[m] == 0 && self.alife_member_slot[m] != u32::MAX {
+                self.alife_member_slot[m] = u32::MAX;
+                self.alife_member_generation[m] = 0;
+            }
+        }
+        if self.alife_squad_bound_step.len() < squad_total {
+            self.alife_squad_bound_step.resize(squad_total, 0);
+        }
+        for s in 0..squad_total {
+            self.alife_squad_bound_step[s] = 0;
+            if self.alife_squad_online_step[s] == 0 {
+                if let Some(p) = self.alife_squad_last_pos.get_mut(s) {
+                    *p = [f32::NAN; 3];
+                }
+                if let Some(st) = self.alife_squad_last_state.get_mut(s) {
+                    *st = 0xFF;
+                }
+                if let Some(l) = self.alife_squad_last_leader.get_mut(s) {
+                    *l = (u32::MAX, u32::MAX);
+                }
+            }
+        }
+        // Both maps and the occupancy mask are published together for the
+        // new step.
         self.alife_slot_member.clear();
         self.alife_slot_member.resize(n, u32::MAX);
         self.alife_occupied.clear();
-        let online = self.alife_online.len();
         let mut bound_total = 0u32;
         let mut deficit = 0u32;
         let mut lost = 0u64;
+
+        // 2) Phase one: keep every valid surviving pair (same member -> same
+        // live slot with the same generation, slot not claimed twice). Old
+        // bindings that are no longer valid are released now, before any new
+        // slot is assigned, so a lost member can neither steal a slot another
+        // surviving member still holds nor shift the rest of the squad (B3).
         for k in 0..online {
             let squad = self.alife_online[k];
             self.alife_members_scratch.clear();
             {
-                let Some(bridge) = self.alife.as_ref() else {
-                    return;
-                };
+                let bridge = self.alife.as_ref().expect("alife bridge checked above");
                 if let Some(def) = bridge.world.squad(squad.id) {
                     self.alife_members_scratch.extend_from_slice(&def.members);
                 }
             }
-            let members_len = self.alife_members_scratch.len();
-            let squad_idx = squad.id as usize;
-            if self.alife_squad_bound_step.len() > squad_idx {
-                self.alife_squad_bound_step[squad_idx] = 0;
-            }
-            let mut bound_here = 0u32;
-            for mi in 0..members_len {
+            let squad_members = self.alife_members_scratch.len();
+            let sid = squad.id as usize;
+            for mi in 0..squad_members {
                 let member_id = self.alife_members_scratch[mi];
                 let m = member_id as usize;
-                if m >= self.alife_member_slot.len() {
+                if m >= members_len {
+                    continue; // counted as a deficit in phase two
+                }
+                let old_slot = self.alife_member_slot[m];
+                if old_slot == u32::MAX {
+                    continue;
+                }
+                let si = old_slot as usize;
+                let keep = si < n
+                    && !self.alife_occupied.get(si)
+                    && self.alife_member_generation[m] == self.agents[si].generation
+                    && self.alife_slot_live(si);
+                if keep {
+                    self.agents[si].squad = Some(squad.id);
+                    self.alife_slot_member[si] = member_id;
+                    self.alife_occupied.set(si);
+                    if sid < self.alife_squad_bound_step.len() {
+                        self.alife_squad_bound_step[sid] += 1;
+                    }
+                    bound_total += 1;
+                } else {
+                    lost += 1;
+                    self.alife_member_slot[m] = u32::MAX;
+                    self.alife_member_generation[m] = 0;
+                }
+            }
+        }
+
+        // 3) Phase two: give every still-unbound online member a free live
+        // slot from the deterministic neighbourhood start.
+        for k in 0..online {
+            let squad = self.alife_online[k];
+            self.alife_members_scratch.clear();
+            {
+                let bridge = self.alife.as_ref().expect("alife bridge checked above");
+                if let Some(def) = bridge.world.squad(squad.id) {
+                    self.alife_members_scratch.extend_from_slice(&def.members);
+                }
+            }
+            let squad_members = self.alife_members_scratch.len();
+            let sid = squad.id as usize;
+            for mi in 0..squad_members {
+                let member_id = self.alife_members_scratch[mi];
+                let m = member_id as usize;
+                if m >= members_len {
                     deficit += 1;
                     continue;
                 }
-                // Keep an existing binding only while the slot is live, not
-                // taken by another squad this step and still the same generation.
-                let mut chosen: Option<usize> = None;
-                let old_slot = self.alife_member_slot[m];
-                if old_slot != u32::MAX {
-                    let si = old_slot as usize;
-                    if si < n && !self.alife_occupied.get(si) {
-                        let agent = &self.agents[si];
-                        let hp = self.world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
-                        let live = !agent.removed
-                            && hp > 0.0
-                            && !(self.combat.enabled && !agent.combat.alive);
-                        if live && self.alife_member_generation[m] == agent.generation {
-                            chosen = Some(si);
-                        }
-                    }
-                    if chosen.is_none() {
-                        lost += 1;
-                        self.alife_member_slot[m] = u32::MAX;
-                    }
+                if self.alife_member_slot[m] != u32::MAX {
+                    continue; // valid pair kept in phase one
                 }
-                let slot = match chosen {
-                    Some(si) => si,
-                    None => {
-                        // Deterministic scan for the first live unoccupied agent
-                        // from the squad's neighbourhood start.
-                        let start = ((squad.id as usize) * 7 + mi) % n;
-                        let mut found = None;
-                        for off in 0..n {
-                            let cand = (start + off) % n;
-                            if self.alife_occupied.get(cand) {
-                                continue;
-                            }
-                            let agent = &self.agents[cand];
-                            if agent.removed {
-                                continue;
-                            }
-                            if self.combat.enabled && !agent.combat.alive {
-                                continue;
-                            }
-                            let hp = self.world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
-                            if !(hp > 0.0) {
-                                continue;
-                            }
-                            found = Some(cand);
-                            break;
-                        }
-                        match found {
-                            Some(si) => si,
-                            None => {
-                                deficit += 1;
-                                continue;
-                            }
-                        }
+                let start = ((squad.id as usize) * 7 + mi) % n;
+                let mut found: Option<usize> = None;
+                for off in 0..n {
+                    let cand = (start + off) % n;
+                    if self.alife_occupied.get(cand) || !self.alife_slot_live(cand) {
+                        continue;
                     }
+                    found = Some(cand);
+                    break;
+                }
+                let Some(slot) = found else {
+                    deficit += 1;
+                    continue;
                 };
                 self.alife_member_slot[m] = slot as u32;
                 self.alife_member_generation[m] = self.agents[slot].generation;
                 self.agents[slot].squad = Some(squad.id);
                 self.alife_slot_member[slot] = member_id;
                 self.alife_occupied.set(slot);
-                bound_here += 1;
+                if sid < self.alife_squad_bound_step.len() {
+                    self.alife_squad_bound_step[sid] += 1;
+                }
                 bound_total += 1;
             }
-            if self.alife_squad_bound_step.len() <= squad_idx {
-                self.alife_squad_bound_step.resize(squad_idx + 1, 0);
-            }
-            self.alife_squad_bound_step[squad_idx] = bound_here;
         }
+        // Invariant of the published binding (plan 65 B1): the per-squad
+        // counters, the bound agent gauge, the occupancy mask and the active
+        // direct bindings all agree.
+        debug_assert_eq!(
+            bound_total,
+            self.alife_slot_member
+                .iter()
+                .filter(|&&m| m != u32::MAX)
+                .count() as u32
+        );
+        debug_assert_eq!(
+            bound_total,
+            (0..n)
+                .filter(|&i| self.alife_occupied.get(i))
+                .count() as u32
+        );
+        debug_assert_eq!(
+            self.alife_squad_bound_step
+                .iter()
+                .map(|&v| u64::from(v))
+                .sum::<u64>(),
+            u64::from(bound_total)
+        );
 
         // A2: order attempts with separate attempt/projection/application
         // quotas, repeat suppression before the snap and a round-robin cursor.
@@ -10869,8 +10982,13 @@ return mod
         assert_eq!(sim.agents[leader_slot].order.source, OrderSource::Alife);
         assert_eq!(bridge.squad_orders[0], 1, "leader receives the order");
 
-        // Leader death: remove the alive leader slot; the next bound member
-        // becomes the live substitute and receives the transferred order.
+        // Leader death: remove the alive leader slot. Plan 65 B3: the other
+        // three valid pairs are preserved, the lost leader member is assigned
+        // a separate free slot (its substitute body), and that bound leader
+        // member receives the transferred order.
+        let surviving_pairs: Vec<(usize, u32)> = (1..4usize)
+            .map(|m| (m, sim.alife_member_slot[m]))
+            .collect();
         assert!(sim.remove_agent(leader_slot));
         let subs_before = sim.alife().unwrap().leader_substitutes;
         let orders_before = sim.alife().unwrap().squad_orders[0];
@@ -10881,9 +10999,21 @@ return mod
             assert!(bridge.leader_substitutes > subs_before, "leader substitute counted");
             assert!(bridge.bindings_lost >= 1, "lost leader binding reported");
         }
-        let new_leader = (0..sim.agents.len())
-            .find(|&i| sim.agents[i].squad == Some(0) && !sim.agents[i].removed)
-            .expect("substitute leader bound");
+        for (m, slot) in surviving_pairs {
+            assert_eq!(
+                sim.alife_member_slot[m], slot,
+                "member {m} keeps its surviving slot {slot}"
+            );
+            assert_eq!(
+                sim.agents[slot as usize].squad,
+                Some(0),
+                "slot {slot} keeps its squad label"
+            );
+        }
+        let new_leader = sim.alife_member_slot[0] as usize;
+        assert_ne!(new_leader, leader_slot, "the lost leader gets a new slot");
+        assert!(!sim.agents[new_leader].removed);
+        assert_eq!(sim.agents[new_leader].squad, Some(0));
         assert!(
             sim.agents[new_leader].order.source == OrderSource::Alife
                 && sim.agents[new_leader].order.failure.is_none(),
@@ -11058,5 +11188,246 @@ return mod
             bridge.leader_substitutes > subs_before,
             "the substitute leader receives the order"
         );
+    }
+
+    /// Plan 65 B1/B3: direct/reverse ALife bindings, spawn generations, agent
+    /// squad labels and the per-squad bound counters of a live world agree.
+    fn assert_alife_binding_invariants(sim: &WorldSim, ctx: &str) {
+        let bridge = sim.alife().expect("alife bridge");
+        let mut by_slot = std::collections::HashMap::new();
+        let mut bound = 0u32;
+        for (member, &slot) in sim.alife_member_slot.iter().enumerate() {
+            if slot == u32::MAX {
+                continue;
+            }
+            bound += 1;
+            let si = slot as usize;
+            assert!(si < sim.agents.len(), "{ctx}: member {member} slot range");
+            assert_eq!(
+                sim.agents[si].squad,
+                Some(
+                    bridge
+                        .world
+                        .squads()
+                        .iter()
+                        .find(|s| s.members.contains(&(member as u32)))
+                        .expect("member squad")
+                        .id
+                ),
+                "{ctx}: agent slot {slot} squad label"
+            );
+            assert_eq!(
+                sim.alife_member_generation[member],
+                sim.agents[si].generation,
+                "{ctx}: member {member} generation"
+            );
+            assert_eq!(
+                sim.alife_slot_member[si],
+                member as u32,
+                "{ctx}: reverse map of slot {slot}"
+            );
+            assert!(by_slot.insert(slot, member).is_none(), "{ctx}: duplicate slot {slot}");
+        }
+        for (si, &member) in sim.alife_slot_member.iter().enumerate() {
+            if member == u32::MAX {
+                assert!(
+                    sim.agents[si].squad.is_none(),
+                    "{ctx}: unbound slot {si} keeps a squad label"
+                );
+            } else {
+                assert_eq!(
+                    sim.alife_member_slot[member as usize], si as u32,
+                    "{ctx}: reverse member {member} has no forward binding"
+                );
+            }
+        }
+        for (si, agent) in sim.agents.iter().enumerate() {
+            if agent.squad.is_some() {
+                assert!(
+                    sim.alife_slot_member[si] != u32::MAX,
+                    "{ctx}: labelled slot {si} has no member binding"
+                );
+            }
+        }
+        let squad_sum: u64 = sim
+            .alife_squad_bound_step
+            .iter()
+            .map(|&v| u64::from(v))
+            .sum();
+        assert_eq!(bound, bridge.bound_agents, "{ctx}: bound_agents");
+        assert_eq!(squad_sum, u64::from(bound), "{ctx}: sum(squad_bound)");
+        if !bridge.squad_bound.is_empty() {
+            let copied: u64 = bridge.squad_bound.iter().map(|&v| u64::from(v)).sum();
+            assert_eq!(copied, u64::from(bound), "{ctx}: bridge squad_bound");
+        }
+    }
+
+    /// Plan 65 B3: one departed member does not shift the surviving pairs;
+    /// the lost member is assigned a separate free slot and the squad
+    /// headcount, counters and ALife world state stay consistent.
+    #[test]
+    fn plan65_b3_lost_member_preserves_surviving_pairs_and_counters() {
+        if !level_available() {
+            return;
+        }
+        let mut config = unified_config(8, None);
+        config.alife_squads = 4;
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+        let base = sim.agent_position(0).expect("agent 0 position");
+        let base_pos = [base.x, base.y, base.z];
+        force_online_squads(&mut sim, &[base_pos]);
+        sim.alife_online.truncate(1);
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "initial bind");
+        assert_eq!(sim.alife_member_slot[..4], [0, 1, 2, 3]);
+        let alife_state_before = sim.alife().unwrap().world.export_state();
+
+        // Lose member 1's physical agent (a non-leader).
+        let lost_slot = sim.alife_member_slot[1] as usize;
+        assert!(sim.remove_agent(lost_slot));
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "after one loss");
+        let bridge = sim.alife().unwrap();
+        assert_eq!(bridge.bound_agents, 4, "the lost member is rebound");
+        assert_eq!(bridge.member_deficit, 0);
+        assert_eq!(bridge.squad_bound[0], 4);
+        assert!(bridge.bindings_lost >= 1);
+        // The three surviving pairs keep their exact slots (no cascade shift).
+        for (member, expected) in [(0usize, 0u32), (2, 2), (3, 3)] {
+            assert_eq!(
+                sim.alife_member_slot[member], expected,
+                "surviving member {member} keeps slot {expected}"
+            );
+            assert_eq!(sim.agents[expected as usize].squad, Some(0));
+        }
+        let rebound = sim.alife_member_slot[1];
+        assert_ne!(rebound, u32::MAX, "the lost member is bound to a free slot");
+        assert!(!sim.agents[rebound as usize].removed);
+        assert_ne!(rebound as usize, lost_slot);
+        // Binding does not alter the offline squad size, reservations or
+        // occupancy.
+        assert_eq!(
+            sim.alife().unwrap().world.export_state(),
+            alife_state_before,
+            "ALife squad size and terrain reserves stay consistent"
+        );
+    }
+
+    /// Plan 65 B3: removing the leader keeps the three surviving pairs,
+    /// reports the leadership loss and transfers the order to the next bound
+    /// member; losing the last fighters clears every binding and reports the
+    /// full deficit; a respawn of a new generation re-enters the binding and
+    /// its substitute leader gets the order.
+    #[test]
+    fn plan65_b3_leader_and_last_fighter_loss_behavior() {
+        if !level_available() {
+            return;
+        }
+        let mut config = unified_config(4, None);
+        config.alife_squads = 4;
+        config.allow_overlap_spawn = true;
+        let mut sim = WorldSim::new(&config).expect("alife world sim must build");
+        let base = sim.agent_position(0).expect("agent 0 position");
+        let base_pos = [base.x, base.y, base.z];
+        force_online_squads(&mut sim, &[base_pos]);
+        sim.alife_online.truncate(1);
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "initial bind");
+        assert_eq!(sim.alife_member_slot[..4], [0, 1, 2, 3]);
+        assert_eq!(sim.agents[0].order.source, OrderSource::Alife);
+        let alife_state_before = sim.alife().unwrap().world.export_state();
+
+        // Lose the leader (member 0): the three surviving pairs keep their
+        // slots, the lost member cannot be bound (no spare slot) and reports
+        // a deficit, and the next bound member (member 1) takes command as
+        // the substitute leader of the changed source order.
+        assert!(sim.remove_agent(0));
+        let subs_before = sim.alife().unwrap().leader_substitutes;
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "leader lost");
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.bound_agents, 3, "surviving members stay bound");
+            assert_eq!(bridge.member_deficit, 1, "unbound leader reported");
+            assert_eq!(bridge.squad_bound[0], 3);
+            assert!(
+                bridge.leader_substitutes > subs_before,
+                "leader substitute counted"
+            );
+            assert_eq!(bridge.step_attempts, 1, "substitute receives the order");
+            assert!(bridge.squad_orders[0] >= 2);
+        }
+        assert_eq!(sim.alife_member_slot[0], u32::MAX);
+        for (member, slot) in [(1usize, 1u32), (2, 2), (3, 3)] {
+            assert_eq!(
+                sim.alife_member_slot[member], slot,
+                "member {member} keeps its surviving slot {slot}"
+            );
+            assert_eq!(sim.agents[slot as usize].squad, Some(0));
+        }
+        assert_eq!(
+            sim.agents[1].order.source,
+            OrderSource::Alife,
+            "the next bound member takes the leader order"
+        );
+        assert!(sim.agents[1].order.failure.is_none());
+
+        // Lose the last fighters: every binding is cleared, the full member
+        // count is reported as deficit and no order is attempted; the
+        // offline squad headcount and reserves are untouched.
+        for slot in [1usize, 2, 3] {
+            assert!(sim.remove_agent(slot));
+        }
+        let attempts_before = sim
+            .alife()
+            .unwrap()
+            .squad_attempts
+            .get(0)
+            .copied()
+            .unwrap_or(0);
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "last fighters lost");
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.bound_agents, 0);
+            assert_eq!(bridge.member_deficit, 4);
+            assert_eq!(bridge.squad_bound.get(0).copied().unwrap_or(0), 0);
+            assert_eq!(bridge.step_attempts, 0, "no leader, no order attempt");
+            assert_eq!(
+                bridge.squad_attempts.get(0).copied().unwrap_or(0),
+                attempts_before
+            );
+        }
+        for member in 0..4 {
+            assert_eq!(sim.alife_member_slot[member], u32::MAX);
+            assert_eq!(sim.alife_member_generation[member], 0);
+        }
+        assert!(sim.agents.iter().all(|a| a.squad.is_none()));
+        assert_eq!(
+            sim.alife().unwrap().world.export_state(),
+            alife_state_before,
+            "the offline squad keeps its size and reserves while unbound"
+        );
+
+        // Respawn a fresh generation in slot 2: the binding re-enters, the
+        // new generation is recorded and the substitute leader gets the order.
+        let spawn_pos = Vec3::new(base.x, base.y, base.z);
+        assert!(sim.respawn_agent(2, Some(spawn_pos)));
+        assert_eq!(sim.agents[2].generation, 2);
+        sim.bind_and_order_alife_online();
+        assert_alife_binding_invariants(&sim, "respawned fighter");
+        {
+            let bridge = sim.alife().unwrap();
+            assert_eq!(bridge.bound_agents, 1);
+            assert_eq!(bridge.member_deficit, 3);
+            assert_eq!(bridge.squad_bound.get(0).copied().unwrap_or(0), 1);
+            assert!(bridge.step_attempts >= 1, "substitute leader receives the order");
+        }
+        assert_eq!(sim.alife_member_slot[0], 2);
+        assert_eq!(sim.alife_member_generation[0], 2);
+        assert_eq!(sim.agents[2].squad, Some(0));
+        assert_eq!(sim.agents[2].order.source, OrderSource::Alife);
+        assert!(sim.agents[2].order.failure.is_none());
     }
 }
