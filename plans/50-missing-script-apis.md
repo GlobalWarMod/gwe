@@ -1270,9 +1270,20 @@ r_float/r_bool/r_s32/r_u32/r_line/line_count`), `getFS():update_path`, `utils`/`
 (`ddcf908`, 3030 конфигов GW byte-for-byte); для п.7 добавляется write-target для
 `gamedata/configs`; `db` гибрид C+D и 2C-2 руки/offhand — в работе (`4a8fd42d…`, `996d4363…`).
 
+**Подтверждение владельца (повторно, 2026-12-26):** «по записи — нужна возможность писать и в
+`gamedata/configs` как GW»: запись через Lua (`ini_file`/`getFS`) обязана уметь целить
+`gamedata/configs` наравне с `appdata`, а не только appdata-оверлей; чтение должно сразу видеть
+записанное (как в GW). Остальные пункты §10 — по рекомендациям реализации.
+
 **Статус 2026-12-26:** LTX writer/editor + `GamedataConfigsTarget`/`LtxSaveTarget` сделаны
 (`ddcf908`, `2dd5805`; 49 тестов, 3030 конфигов byte-for-byte); `db` гибрид C+D сделан (`e4c6ae7`;
 `ScriptStore`/`ScriptFields` + 120 mirror-ключей + секция 9 `Script` + Lua `db`-фасад,
 `gwe-sim` 76+2, реальный smoke GW); в работе 2C-2 руки/offhand (`996d4363…`). Дальше — W1 Lua
 адаптер (`ini_file`/`getFS`/`lfs`/`gwe.level`/`time_global_async`/колбэки), `story_id` в
 `gwe-alife`, `ui_*`→`gwe.ui` (`EditBox`/`ComboBox`/`ProgressBar`), интеграция API-2b и оружейного ядра.
+
+**Активные потоки (2026-12-26):** W1 Lua API (`ini_file`/`system_ini`/`getFS`/`lfs`/`time_global_async`,
+запись в `appdata` и `gamedata/configs`), `story_id` в `gwe-alife`, интеграция API-2b в
+`gwe-app`/`gwe-headless`, узлы `EditBox`/`ComboBox`/`ProgressBar` в `gwe-ui`. После их приёмки —
+остальные W1/W2 (`gwe.level.*`, колбэки, `alife`/`gwe.audio`/`get_hud`→`gwe.ui`), затем `ui_*`-порт
+в порядке §10.4 и интеграция оружейного ядра в `gwe-app`.
