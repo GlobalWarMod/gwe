@@ -30,6 +30,16 @@ pub mod weather_fx;
 pub mod weather_dynamic;
 pub mod world;
 pub mod weather_visual;
+// Domain registries (plan 45 section 4.8, stage API-2b): additive, data only.
+pub mod cloud_registry;
+pub mod fx_registry;
+pub mod material_registry;
+pub mod pass_registry;
+pub mod render_registry;
+pub mod shader_registry;
+pub mod view_registry;
+pub mod water_registry;
+pub mod weather_registry;
 
 pub use bullet_fx::{
     build_bullet_fx_vertices, flash_alpha, impact_alpha, tracer_alpha, tracer_end, tracer_head,
@@ -140,4 +150,17 @@ pub use details_render::{
 pub use skinned::{
     SkinnedInstance, SkinnedMaterial, SkinnedMesh, SkinnedStats, SkinnedVertex, SKIN_MAX_BONES,
     SKIN_VERTEX_STRIDE,
+};
+pub use cloud_registry::{cloud_layer_value, CloudLayerDef, CloudLayerRegistry};
+pub use fx_registry::{fx_value, FxDef, FxRegistry};
+pub use material_registry::{material_value, MaterialDef, MaterialRegistry};
+pub use pass_registry::{
+    post_fx_value, render_pass_value, PostFxDef, PostFxRegistry, RenderPassDef, RenderPassRegistry,
+};
+pub use render_registry::{RenderRegistries, RenderRegistryCounts, RenderRegistryRemoved};
+pub use shader_registry::{shader_source_value, ShaderSourceDef, ShaderSourceRegistry};
+pub use view_registry::{view_value, RenderViewRegistry, ViewDef};
+pub use water_registry::{water_preset_value, WaterPresetDef, WaterPresetRegistry};
+pub use weather_registry::{
+    weather_class_cloud_kind, weather_profile_value, WeatherProfileDef, WeatherProfileRegistry,
 };
