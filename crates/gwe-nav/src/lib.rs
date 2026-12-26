@@ -87,6 +87,7 @@ mod components;
 mod error;
 mod filter;
 mod graph;
+pub mod registry;
 mod search;
 
 pub use error::NavError;
@@ -98,4 +99,9 @@ pub use graph::{
 pub use search::{
     Path, PathLimits, PathOptions, PathResult, SearchContext, DEFAULT_MAX_EXPANSIONS,
     DEFAULT_SNAP_DISTANCE,
+};
+
+pub use registry::{
+    AreaCostDef, NavFilterDef, NavLinkDef, NavLinkKind, NavRegistries, NavRegistryCounts,
+    NavRegistryIssue,
 };

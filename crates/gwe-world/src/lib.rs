@@ -11,6 +11,7 @@
 pub mod components;
 pub mod demo;
 pub mod object_table;
+pub mod registry;
 pub mod replication;
 pub mod snapshot;
 pub mod systems;
@@ -28,6 +29,11 @@ pub use systems::{ai_step, integrate_movement, regenerate_health};
 pub use object_table::{LegacyAssignment, ObjectTable, ObjectTableError};
 pub use replication::{
     LifecycleBatch, RegistryEntry, ReplicationError, ReplicationRegistry,
+};
+
+pub use registry::{
+    ComponentDef, ComponentKind, SimPhaseDef, SystemDef, WorldRegistries, WorldRegistryCounts,
+    WorldRegistryIssue,
 };
 
 /// Schedule label used internally by [`GameWorld`].

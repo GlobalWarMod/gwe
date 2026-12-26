@@ -17,7 +17,10 @@
 //!        BrainSet::tick_batch --plan_batch--> plans applied to brains
 //! ```
 
+pub mod registry;
 pub mod scheme;
+
+pub use registry::{AiRegistries, AiRegistryCounts, AiRegistryIssue};
 
 use std::time::Instant;
 

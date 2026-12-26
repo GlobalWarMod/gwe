@@ -434,6 +434,37 @@ impl Condition {
     pub fn is_empty(&self) -> bool {
         self.num_len == 0 && self.req.iter().all(|&w| w == 0) && self.forbid.iter().all(|&w| w == 0)
     }
+
+    /// Facts that must be set for the condition to hold (ascending index
+    /// order). Used by registry validation and diagnostics.
+    pub fn required_facts(&self) -> Vec<Fact> {
+        collect_facts(&self.req)
+    }
+
+    /// Facts that must be cleared for the condition to hold (ascending index
+    /// order).
+    pub fn forbidden_facts(&self) -> Vec<Fact> {
+        collect_facts(&self.forbid)
+    }
+
+    /// Numeric comparisons of the condition in insertion order.
+    pub fn num_conditions(&self) -> &[NumCond] {
+        &self.num[..self.num_len as usize]
+    }
+}
+
+/// Collects the set bits of a fact mask as ascending [`Fact`] indices.
+fn collect_facts(words: &[u64; FACT_WORDS]) -> Vec<Fact> {
+    let mut out = Vec::new();
+    for (word_index, word) in words.iter().enumerate() {
+        let mut bits = *word;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            out.push((word_index * 64 + bit) as Fact);
+            bits &= bits - 1;
+        }
+    }
+    out
 }
 
 /// Numeric modification applied by an [`Effect`].
@@ -579,6 +610,21 @@ impl Effect {
     /// Returns whether the effect changes nothing.
     pub fn is_empty(&self) -> bool {
         self.num_len == 0 && self.set.iter().all(|&w| w == 0) && self.clear.iter().all(|&w| w == 0)
+    }
+
+    /// Facts the effect sets (ascending index order).
+    pub fn set_facts(&self) -> Vec<Fact> {
+        collect_facts(&self.set)
+    }
+
+    /// Facts the effect clears (ascending index order).
+    pub fn cleared_facts(&self) -> Vec<Fact> {
+        collect_facts(&self.clear)
+    }
+
+    /// Numeric modifications of the effect in insertion order.
+    pub fn num_effects(&self) -> &[NumEffect] {
+        &self.num[..self.num_len as usize]
     }
 }
 

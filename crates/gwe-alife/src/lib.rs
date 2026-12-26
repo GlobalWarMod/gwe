@@ -70,6 +70,7 @@ pub mod board;
 pub mod error;
 pub mod game_graph;
 pub mod loader;
+pub mod registry;
 pub mod sim;
 pub mod smart;
 pub mod spawn;
@@ -96,4 +97,8 @@ pub use spawn::{
 pub use squad::{load_squad_defs, SquadDef, SquadDefs, SQUAD_DESCR_PATH};
 pub use board::{
     job_for_terrain, SimBoard, SimBoardEntry, SimBoardStats, SquadJob, TerrainPurpose,
+};
+pub use registry::{
+    AlifeRegistries, AlifeRegistryCounts, AlifeRegistryIssue, JobProviderDef, JobTypeDef,
+    SpawnSectionDef, SpawnSectionKind, StoryObjectDef, StoryObjectKind, TerrainPurposeDef,
 };

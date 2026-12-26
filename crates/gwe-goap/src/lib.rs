@@ -52,6 +52,7 @@ pub mod demo;
 pub mod domain;
 pub mod exec;
 pub mod planner;
+pub mod registry;
 pub mod sim;
 pub mod state;
 
