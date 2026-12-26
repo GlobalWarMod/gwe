@@ -7,6 +7,7 @@ use super::now_ms;
 mod container;
 mod gameplay;
 mod real_level;
+mod s1b;
 
 const REAL_ROOT: &str = r"D:\Games\GlobalWarRust";
 

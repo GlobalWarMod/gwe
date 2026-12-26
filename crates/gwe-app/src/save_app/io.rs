@@ -7,26 +7,28 @@
 //! worker of the [`SaveStore`], which writes the temporary `.part` file,
 //! `fsync`s it and renames it over the slot outside the frame.
 //!
-//! * [`submit_save`] returns a [`SaveJob`] immediately (no disk wait) for
-//!   autosaves; mandatory saves (`SaveKind::Mandatory`) wait for queue space
-//!   when the bounded queue is full.
+//! * [`submit_save`] returns a [`SaveJob`] immediately (no disk wait):
+//!   `SaveKind::Autosave` never blocks (a queued unstarted autosave of the
+//!   same slot is replaced in place, a full queue returns
+//!   [`SubmitSaveError::QueueFull`]); `SaveKind::Mandatory` (F5 / save menu)
+//!   waits at most [`MANDATORY_QUEUE_WAIT_MS`] for queue space and then fails
+//!   with [`SubmitSaveError::QueueFull`] instead of stalling the frame.
 //! * [`SaveJob::wait`] blocks until the worker finished and turns the outcome
 //!   into a [`SaveReport`] (or a readable error; the previous slot file stays
-//!   intact on a failed write).
-//! * [`super::save_to_slot`] keeps the synchronous path for manual / quick /
-//!   exit saves: it uses the same single encode and atomic write, and waits
-//!   for a pending background write of the same slot first.
+//!   intact on a failed write). Used at exit / on the CLI
+//!   ([`save_mandatory_and_wait`]).
+//! * Every finished background write is logged and pushed into the store's
+//!   event mailbox ([`SaveEvent`], drained with `SaveStore::take_save_events`)
+//!   so the UI can show "saving..." → "saved" / error without blocking.
+//! * [`super::save_to_slot`] keeps the synchronous path (console `save`,
+//!   tests): same single encode and atomic write, waits for a pending
+//!   background write of the same slot first.
 //! * [`super::load_slot`] waits for a pending write of the slot it reads
 //!   (bounded by [`LOAD_WAIT_PENDING_MS`]) so it never reads a stale file.
 
-// The host wiring of the background save path (F5 / exit / frame loop in
-// main.rs and save_ui.rs) is the next integration step of plan 53 S1; until
-// then some of the additive API below is only exercised by tests.
-#![allow(dead_code)]
-
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gwe_save::{
     EncodedSlot, IoStats, JobId, JobOutcome, JobStatus, SaveKind, SaveMetadata, SubmitError,
@@ -37,10 +39,20 @@ use super::{build_save_file, SaveInputs, SaveReport, SaveStore};
 /// Default maximum number of pending background saves (bounded queue).
 pub const DEFAULT_MAX_PENDING_SAVES: usize = gwe_save::DEFAULT_MAX_PENDING;
 /// Default maximum pending bytes of the background save queue.
+#[allow(dead_code)]
 pub const DEFAULT_MAX_PENDING_SAVE_BYTES: u64 = gwe_save::DEFAULT_MAX_PENDING_BYTES;
 /// How long a slot load / synchronous save waits for a pending background
 /// write of the same slot before reporting an error (ms).
 pub const LOAD_WAIT_PENDING_MS: u64 = 5_000;
+/// Bounded wait of a frame-side mandatory save (F5 / save menu) for a free
+/// queue slot (ms). The queue is practically never full (autosaves coalesce
+/// into one queued job), so the normal wait is zero; the bound keeps a stuck
+/// disk from freezing the frame forever — after it the save fails with a
+/// clear "save write queue is full" error and the user can retry.
+pub const MANDATORY_QUEUE_WAIT_MS: u64 = 250;
+/// Maximum number of unread [`SaveEvent`]s kept in the store mailbox (the
+/// oldest are dropped when a host never drains them).
+pub const MAX_SAVE_EVENTS: usize = 64;
 
 /// Capture + encode result of one save (everything the disk write needs).
 pub(super) struct PreparedSave {
@@ -81,7 +93,8 @@ pub(super) fn prepare_save(
 pub enum SubmitSaveError {
     /// Capture or encode failed before the queue (see the message).
     Build(String),
-    /// The bounded write queue was full (only autosaves; mandatory saves wait).
+    /// The bounded write queue stayed full (autosaves: immediately; mandatory
+    /// saves: after [`MANDATORY_QUEUE_WAIT_MS`]).
     QueueFull,
     /// The background writer is shut down.
     Closed,
@@ -109,10 +122,12 @@ pub struct SaveJob {
     /// Slot name.
     pub slot: String,
     /// Target slot file path.
+    #[allow(dead_code)]
     pub path: PathBuf,
     /// Encoded size in bytes.
     pub bytes: u64,
     /// Priority class the job was submitted with.
+    #[allow(dead_code)]
     pub kind: SaveKind,
     /// Capture time (`build_save_file`: sections + Lua `on_save` hooks, ms).
     pub build_ms: f64,
@@ -171,8 +186,8 @@ fn report_from_outcome(job: &SaveJob, outcome: &JobOutcome) -> Result<SaveReport
 ///
 /// `SaveKind::Autosave` never blocks: a queued unstarted autosave of the same
 /// slot is replaced in place and a full queue returns
-/// [`SubmitSaveError::QueueFull`]. `SaveKind::Mandatory` waits for queue space
-/// and is never coalesced.
+/// [`SubmitSaveError::QueueFull`]. `SaveKind::Mandatory` is never coalesced
+/// and waits at most [`MANDATORY_QUEUE_WAIT_MS`] for queue space.
 pub fn submit_save(
     store: &mut SaveStore,
     slot: &str,
@@ -187,7 +202,11 @@ pub fn submit_save(
     let submitted = {
         let io = store.slot_io();
         match kind {
-            SaveKind::Mandatory => io.submit(kind, prepared.encoded),
+            SaveKind::Mandatory => io.submit_with_timeout(
+                kind,
+                prepared.encoded,
+                Duration::from_millis(MANDATORY_QUEUE_WAIT_MS),
+            ),
             SaveKind::Autosave => io.try_submit(kind, prepared.encoded),
         }
     };
@@ -211,28 +230,164 @@ pub fn submit_save(
     })
 }
 
-/// Completion sink of the IO thread: logs every finished background write.
-pub(super) fn completion_log_sink() -> gwe_save::CompletionSink {
-    Arc::new(|outcome: &JobOutcome| match &outcome.status {
-        JobStatus::Written(info) => log::info!(
-            target: "gwe_save",
-            "save: slot '{}' written in background ({} bytes, {:.2} ms write, {:.2} ms queue wait) -> {}",
-            outcome.slot,
-            outcome.bytes,
-            outcome.write_ms,
-            outcome.queue_wait_ms,
-            info.path.display()
-        ),
-        JobStatus::Failed(error) => log::warn!(
-            target: "gwe_save",
-            "save: slot '{}' background write failed: {error}",
-            outcome.slot
-        ),
+/// Submits a mandatory save, waits for its write to finish and then flushes
+/// every other pending background write.
+///
+/// This is the exit / CLI path (`--save <slot>`, `--exec ... quit`): when it
+/// returns `Ok`, the slot file is complete on disk (renamed) and no queued
+/// background write is left; `Err` carries the readable write error and the
+/// previous slot file is intact. Blocking here is intended — the process is
+/// about to exit.
+pub fn save_mandatory_and_wait(
+    store: &mut SaveStore,
+    slot: &str,
+    inputs: &SaveInputs<'_>,
+) -> Result<SaveReport, String> {
+    let prepared = prepare_save(store, slot, inputs)?;
+    let bytes = prepared.encoded.bytes.len() as u64;
+    let path = prepared.encoded.path.clone();
+    let metadata = prepared.encoded.metadata.clone();
+    let id = {
+        let io = store.slot_io();
+        // Unbounded wait for queue space: an exiting process can afford it.
+        io.submit(SaveKind::Mandatory, prepared.encoded)
+            .map_err(|error| format!("write slot '{slot}': {error}"))?
+    };
+    let job = SaveJob {
+        id,
+        slot: slot.to_owned(),
+        path,
+        bytes,
+        kind: SaveKind::Mandatory,
+        build_ms: prepared.build_ms,
+        encode_ms: prepared.encode_ms,
+        submit_ms: 0.0,
+        metadata,
+        sections: prepared.sections,
+        lua_failures: prepared.lua_failures,
+    };
+    let report = job.wait(store)?;
+    // The report carries this job's result; drop its mailbox event so the
+    // host does not print it twice (other events stay queued for the host).
+    let _ = store.take_save_event(job.id);
+    // Finish anything else that was queued (e.g. a pending autosave) so the
+    // process never exits with an unwritten background job.
+    store.flush_saves();
+    Ok(report)
+}
+
+/// Outcome of one finished background write, reported back to the host.
+///
+/// The IO thread logs every outcome and pushes it into the mailbox of the
+/// [`SaveStore`]; the frame loop drains it (`SaveStore::take_save_events`) to
+/// print the line and to update the save-menu status ("Saving..." → "Saved" /
+/// "Save failed: ...").
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveEvent {
+    /// Job identifier (matches [`SaveJob::id`]).
+    pub id: JobId,
+    /// Slot name.
+    pub slot: String,
+    /// Priority class of the job.
+    pub kind: SaveKind,
+    /// Encoded size in bytes.
+    pub bytes: u64,
+    /// Time spent waiting in the queue (ms).
+    pub queue_wait_ms: f64,
+    /// Disk write time (ms: temp file + fsync + rename).
+    pub write_ms: f64,
+    /// Slot file path (present on success).
+    pub path: Option<PathBuf>,
+    /// Write error (present on failure; the previous slot file is intact).
+    pub error: Option<String>,
+}
+
+impl SaveEvent {
+    /// Builds the event of a finished job.
+    pub fn from_outcome(outcome: &JobOutcome) -> Self {
+        match &outcome.status {
+            JobStatus::Written(info) => Self {
+                id: outcome.id,
+                slot: outcome.slot.clone(),
+                kind: outcome.kind,
+                bytes: outcome.bytes,
+                queue_wait_ms: outcome.queue_wait_ms,
+                write_ms: outcome.write_ms,
+                path: Some(info.path.clone()),
+                error: None,
+            },
+            JobStatus::Failed(error) => Self {
+                id: outcome.id,
+                slot: outcome.slot.clone(),
+                kind: outcome.kind,
+                bytes: outcome.bytes,
+                queue_wait_ms: outcome.queue_wait_ms,
+                write_ms: outcome.write_ms,
+                path: None,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    /// `true` when the slot file was written.
+    pub fn is_written(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// One-line host message: `save: slot 'quick' written in background (...)`
+    /// or `save: slot 'quick' failed: <error>`.
+    pub fn line(&self) -> String {
+        match &self.error {
+            None => format!(
+                "save: slot '{}' written in background ({} bytes, {:.2} ms write, {:.2} ms queue wait) -> {}",
+                self.slot,
+                self.bytes,
+                self.write_ms,
+                self.queue_wait_ms,
+                self.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ),
+            Some(error) => format!(
+                "save: slot '{}' failed: {error} (the previous slot file is unchanged)",
+                self.slot
+            ),
+        }
+    }
+
+    /// Short save-menu status line (`Saved slot 'quick' (1234 B)` /
+    /// `Save failed: <error>`).
+    pub fn menu_status(&self) -> String {
+        match &self.error {
+            None => format!("Saved slot '{}' ({} B)", self.slot, self.bytes),
+            Some(error) => format!("Save failed: {error}"),
+        }
+    }
+}
+
+/// Completion sink of the IO thread: logs every finished background write and
+/// pushes a [`SaveEvent`] into `events` (the mailbox of the [`SaveStore`]).
+pub(super) fn completion_sink(events: Arc<Mutex<Vec<SaveEvent>>>) -> gwe_save::CompletionSink {
+    Arc::new(move |outcome: &JobOutcome| {
+        let event = SaveEvent::from_outcome(outcome);
+        if event.is_written() {
+            log::info!(target: "gwe_save", "{}", event.line());
+        } else {
+            log::warn!(target: "gwe_save", "{}", event.line());
+        }
+        if let Ok(mut mailbox) = events.lock() {
+            while mailbox.len() >= MAX_SAVE_EVENTS {
+                mailbox.remove(0);
+            }
+            mailbox.push(event);
+        }
     })
 }
 
 /// Snapshot of the background writer counters (`None` before the first
 /// background save).
+#[allow(dead_code)]
 pub fn save_io_stats(store: &SaveStore) -> Option<IoStats> {
     store.slot_io_opt().map(|io| io.stats())
 }

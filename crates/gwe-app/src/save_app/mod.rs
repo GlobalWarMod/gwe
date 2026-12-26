@@ -103,8 +103,9 @@ pub use autosave::{
 };
 #[allow(unused_imports)]
 pub use io::{
-    save_io_stats, submit_save, SaveJob, SubmitSaveError, DEFAULT_MAX_PENDING_SAVES,
-    DEFAULT_MAX_PENDING_SAVE_BYTES, LOAD_WAIT_PENDING_MS,
+    save_io_stats, save_mandatory_and_wait, submit_save, SaveEvent, SaveJob, SubmitSaveError,
+    DEFAULT_MAX_PENDING_SAVES, DEFAULT_MAX_PENDING_SAVE_BYTES, LOAD_WAIT_PENDING_MS,
+    MANDATORY_QUEUE_WAIT_MS, MAX_SAVE_EVENTS,
 };
 pub use load::load_slot;
 #[allow(unused_imports)]

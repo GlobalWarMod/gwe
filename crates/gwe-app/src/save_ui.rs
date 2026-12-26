@@ -6,9 +6,22 @@
 //! All heavy lifting stays in `save_app` (save / load / preview / autosave)
 //! and `save_menu_app` (retained UI); this module only wires them to
 //! [`crate::WindowedState`].
+//!
+//! # Background saves (plan 53 S1)
+//!
+//! F5, the save-menu Save button and the autosave timer only capture + encode
+//! the save on the frame and hand the bytes to the background IO worker
+//! (`save_app::submit_save`); the frame does not wait for the disk. The status
+//! line shows `Saving slot '...'...` immediately; the result is printed and
+//! logged on a later frame when [`poll_save_events`] drains the completion
+//! mailbox of the [`SaveStore`] (`Saved slot '...' (N B)` or
+//! `Save failed: <error>`; a failed write leaves the previous slot file
+//! intact). F9 (`load_slot`) waits up to `LOAD_WAIT_PENDING_MS` for a pending
+//! write of the slot it reads and then reports a clear error.
 
 use gwe_core::SharedCVars;
 use gwe_platform::Key;
+use gwe_save::SaveKind;
 use gwe_ui::{UiEvent, UiKey};
 
 use crate::save_app::{
@@ -88,6 +101,82 @@ fn refresh_menu(st: &mut WindowedState, store: &SaveStore, status: Option<String
     }
 }
 
+/// Sets the status line of the open save menu, when there is one.
+fn set_menu_status(st: &mut WindowedState, status: String) {
+    if let Some(menu) = st.ui_lua.as_mut().and_then(|ui| ui.save_menu_mut()) {
+        menu.set_status(status);
+    }
+}
+
+/// Starts a mandatory (never coalesced) background save of `slot` and returns
+/// the status line for the save menu / console.
+///
+/// The frame only captures and encodes the state; the disk write happens on
+/// the IO thread and its result is reported by [`poll_save_events`] on a later
+/// frame. A full write queue waits at most `MANDATORY_QUEUE_WAIT_MS` (250 ms)
+/// and then fails with a readable error instead of stalling the frame.
+fn submit_mandatory_save(
+    st: &mut WindowedState,
+    store: &mut SaveStore,
+    cvars: &SharedCVars,
+    slot: &str,
+    origin: &str,
+) -> String {
+    let inputs = save_inputs(st, cvars);
+    match save_app::submit_save(store, slot, &inputs, SaveKind::Mandatory) {
+        Ok(job) => {
+            let line = format!(
+                "{origin}: slot '{}' queued ({} B, {:.2} ms build, {:.2} ms encode, {:.2} ms submit, tick {}, level '{}') — writing in background",
+                job.slot,
+                job.bytes,
+                job.build_ms,
+                job.encode_ms,
+                job.submit_ms,
+                job.metadata.tick,
+                job.metadata.level
+            );
+            println!("{line}");
+            log::info!("{line}");
+            format!("Saving slot '{}'...", job.slot)
+        }
+        Err(e) => {
+            let line = format!("{origin}: slot '{slot}' failed: {e}");
+            log::warn!("{line}");
+            eprintln!("{line}");
+            format!("Save failed: {e}")
+        }
+    }
+}
+
+/// Drains the finished background writes of `store`: prints each result line
+/// and updates the save-menu status / slot list when the panel is open.
+///
+/// The IO thread already logged every outcome (target `gwe_save`); this only
+/// prints the same line to the console and moves the menu from
+/// `Saving slot '...'...` to `Saved slot '...' (N B)` or
+/// `Save failed: <error>`. Called every frame from [`poll_autosave`].
+pub(crate) fn poll_save_events(st: &mut WindowedState, store: &SaveStore) {
+    let events = store.take_save_events();
+    if events.is_empty() {
+        return;
+    }
+    let menu_open = menu_is_open(st);
+    let mut last_status: Option<String> = None;
+    for event in &events {
+        let line = event.line();
+        if event.is_written() {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+        last_status = Some(event.menu_status());
+    }
+    if menu_open {
+        // A finished write changes the slot list (new slot / new metadata).
+        refresh_menu(st, store, last_status);
+    }
+}
+
 /// Executes a save menu action against the live windowed state and refreshes
 /// the menu slot list (the status line reports the outcome).
 pub(crate) fn apply_menu_action(
@@ -98,21 +187,7 @@ pub(crate) fn apply_menu_action(
 ) {
     let status = match action {
         SaveMenuAction::Save(slot) => {
-            let inputs = save_inputs(st, cvars);
-            match save_app::save_to_slot(store, &slot, &inputs) {
-                Ok(report) => {
-                    let line = format!(
-                        "save-menu: saved '{}' ({} B, {:.2} ms, tick {}, level '{}')",
-                        report.slot, report.bytes, report.save_ms, report.metadata.tick, report.metadata.level
-                    );
-                    log::info!("{line}");
-                    format!("Saved slot '{}' ({} B)", report.slot, report.bytes)
-                }
-                Err(e) => {
-                    log::warn!("save-menu: save '{slot}' failed: {e}");
-                    format!("Save failed: {e}")
-                }
-            }
+            submit_mandatory_save(st, store, cvars, &slot, "save-menu")
         }
         SaveMenuAction::Load(slot) => {
             let result = {
@@ -209,30 +284,27 @@ pub(crate) fn handle_menu_event(
     true
 }
 
-/// F5 quick save: writes the live state to the `quick` slot.
+/// F5 quick save: captures the live state into the `quick` slot and hands the
+/// write to the background IO worker (mandatory job: never coalesced, bounded
+/// queue wait). The frame does not wait for the disk; the result is printed /
+/// logged and shown in the save menu when [`poll_save_events`] drains it.
 pub(crate) fn quick_save(st: &mut WindowedState, store: &mut SaveStore, cvars: &SharedCVars) {
-    let inputs = save_inputs(st, cvars);
-    match save_app::save_to_slot(store, QUICK_SLOT, &inputs) {
-        Ok(report) => {
-            let line = format!(
-                "quick save (F5): slot '{}' -> {} ({} B, {:.2} ms, tick {})",
-                report.slot,
-                report.path.display(),
-                report.bytes,
-                report.save_ms,
-                report.metadata.tick
-            );
-            println!("{line}");
-            log::info!("{line}");
-            refresh_menu(st, store, Some(format!("Quick save: slot '{QUICK_SLOT}'")));
-        }
-        Err(e) => {
-            log::warn!("quick save (F5): slot '{QUICK_SLOT}' failed: {e}");
-        }
+    let status = submit_mandatory_save(st, store, cvars, QUICK_SLOT, "quick save (F5)");
+    if menu_is_open(st) {
+        refresh_menu(st, store, Some(status));
+    } else if !status.starts_with("Saving") {
+        // The error line was already printed by `submit_mandatory_save`; keep
+        // the console status visible even without the save menu.
+        set_menu_status(st, status);
     }
 }
 
 /// F9 quick load: restores the `quick` slot into the live state.
+///
+/// A pending background write of `quick` (e.g. an F5 issued a moment ago) is
+/// waited for by `load_slot` (bounded by `LOAD_WAIT_PENDING_MS`, 5 s): the
+/// load reads the new file, or fails with a clear "pending write ... did not
+/// finish" error instead of reading the previous one.
 pub(crate) fn quick_load(st: &mut WindowedState, store: &mut SaveStore, cvars: &SharedCVars) {
     let result = {
         let mut targets = save_app::LoadTargets {
@@ -264,13 +336,15 @@ pub(crate) fn quick_load(st: &mut WindowedState, store: &mut SaveStore, cvars: &
         }
         Err(e) => {
             log::warn!("quick load (F9): slot '{QUICK_SLOT}' failed: {e}");
+            eprintln!("quick load (F9): slot '{QUICK_SLOT}' failed: {e}");
+            set_menu_status(st, format!("Load failed: {e}"));
         }
     }
 }
 
-/// Polls the autosave timer for one windowed frame. `tick` is the simulation
-/// tick counter (or the frame counter without `--sim`). Zero work when
-/// `save_autosave` is `0`.
+/// Polls the autosave timer for one windowed frame and drains the finished
+/// background writes. `tick` is the simulation tick counter (or the frame
+/// counter without `--sim`). Zero save work when `save_autosave` is `0`.
 pub(crate) fn poll_autosave(
     st: &mut WindowedState,
     store: &mut SaveStore,
@@ -279,6 +353,9 @@ pub(crate) fn poll_autosave(
     secs: f32,
     tick: u64,
 ) {
+    // Finished background writes (autosave, F5, menu save) are reported every
+    // frame, also while the autosave timer is off.
+    poll_save_events(st, store);
     if secs <= 0.0 {
         // Keep the timer disabled: one branch per frame, no save work.
         timer.set_interval(0.0);
@@ -296,6 +373,8 @@ mod tests {
     fn platform_keys_map_to_ui_keys() {
         assert_eq!(ui_key_for_platform(Key::ArrowUp), Some(UiKey::Up));
         assert_eq!(ui_key_for_platform(Key::ArrowDown), Some(UiKey::Down));
+        assert_eq!(ui_key_for_platform(Key::ArrowLeft), Some(UiKey::Left));
+        assert_eq!(ui_key_for_platform(Key::ArrowRight), Some(UiKey::Right));
         assert_eq!(ui_key_for_platform(Key::Enter), Some(UiKey::Enter));
         assert_eq!(ui_key_for_platform(Key::NumpadEnter), Some(UiKey::Enter));
         assert_eq!(ui_key_for_platform(Key::Space), Some(UiKey::Space));
@@ -307,5 +386,41 @@ mod tests {
         assert_eq!(ui_key_for_event(Key::Tab, true), Some(UiKey::BackTab));
         assert_eq!(ui_key_for_event(Key::Tab, false), Some(UiKey::Tab));
         assert_eq!(ui_key_for_event(Key::Escape, true), Some(UiKey::Escape));
+    }
+
+    #[test]
+    fn save_status_lines_distinguish_saving_saved_and_failed() {
+        // The status strings the host shows are plain text (no UI state
+        // needed): "Saving slot '...'..." while the write is queued and
+        // "Saved slot '...' (N B)" / "Save failed: ..." after completion.
+        let queued = format!("Saving slot '{}'...", QUICK_SLOT);
+        assert_eq!(queued, "Saving slot 'quick'...");
+        assert!(queued.starts_with("Saving"));
+        let event = crate::save_app::SaveEvent {
+            id: 1,
+            slot: QUICK_SLOT.to_owned(),
+            kind: SaveKind::Mandatory,
+            bytes: 4096,
+            queue_wait_ms: 0.5,
+            write_ms: 2.5,
+            path: Some(std::path::PathBuf::from("appdata/saves/quick.gwesave")),
+            error: None,
+        };
+        assert_eq!(event.menu_status(), "Saved slot 'quick' (4096 B)");
+        assert!(event.line().contains("written in background"));
+        assert!(event.line().contains("quick.gwesave"));
+        let failed = crate::save_app::SaveEvent {
+            error: Some("i/o error at appdata/saves/quick.gwesave: disk full".to_owned()),
+            path: None,
+            ..event.clone()
+        };
+        assert_eq!(
+            failed.menu_status(),
+            "Save failed: i/o error at appdata/saves/quick.gwesave: disk full"
+        );
+        assert!(failed.line().contains("failed"));
+        assert!(failed.line().contains("previous slot file is unchanged"));
+        assert!(!failed.is_written());
+        assert!(event.is_written());
     }
 }

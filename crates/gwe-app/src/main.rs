@@ -3018,7 +3018,10 @@ fn run_headless(
                 cvars: &cvars,
             };
             let busy = ui_lua.as_ref().map_or(false, |ui| ui.save_menu_open());
-            if let save_app::AutosaveOutcome::Saved(Ok(report)) = save_app::autosave_if_due(
+            // Background write (plan 53 S1): the frame only captures + encodes;
+            // the result is printed when the completion mailbox is drained
+            // below (the IO thread also logs it).
+            match save_app::autosave_if_due(
                 save_store,
                 &mut autosave_timer,
                 autosave_secs,
@@ -3026,12 +3029,35 @@ fn run_headless(
                 busy,
                 &inputs,
             ) {
-                let line = format!(
-                    "autosave: slot '{}' written ({} B, tick {})",
-                    report.slot, report.bytes, report.metadata.tick
-                );
-                println!("{line}");
-                log::info!("{line}");
+                save_app::AutosaveOutcome::Queued(job) => {
+                    let line = format!(
+                        "autosave: slot '{}' queued ({} B, tick {}, {:.2} ms build + {:.2} ms encode + {:.2} ms submit)",
+                        job.slot, job.bytes, job.metadata.tick, job.build_ms, job.encode_ms, job.submit_ms
+                    );
+                    println!("{line}");
+                    log::info!("{line}");
+                }
+                save_app::AutosaveOutcome::Saved(Ok(report)) => {
+                    let line = format!(
+                        "autosave: slot '{}' written ({} B, tick {})",
+                        report.slot, report.bytes, report.metadata.tick
+                    );
+                    println!("{line}");
+                    log::info!("{line}");
+                }
+                save_app::AutosaveOutcome::SubmitFailed(error) => {
+                    let line = format!("autosave: slot '{}' failed: {error}", save_app::AUTOSAVE_SLOT);
+                    eprintln!("{line}");
+                    log::warn!("{line}");
+                }
+                _ => {}
+            }
+            for event in save_store.take_save_events() {
+                if event.is_written() {
+                    println!("{}", event.line());
+                } else {
+                    eprintln!("{}", event.line());
+                }
             }
         }
         // 3) camera views.
@@ -3304,8 +3330,36 @@ fn run_headless(
             ui_lua: ui_lua.as_ref(),
             cvars: &cvars,
         };
-        save_app::save_to_slot(save_store, slot, &inputs)
+        // `--save` at exit: the write goes through the background IO worker
+        // like every other save, but the process waits for it and flushes
+        // anything else still queued — the slot file must be complete when
+        // the command returns.
+        let report = save_app::save_mandatory_and_wait(save_store, slot, &inputs)
             .map_err(|e| format!("--save {slot}: {e}"))?;
+        let line = format!(
+            "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms queue wait, {:.2} ms write, tick {}, level '{}', {} section(s))",
+            report.slot,
+            report.path.display(),
+            report.bytes,
+            report.build_ms,
+            report.encode_ms,
+            report.queue_wait_ms,
+            report.save_ms,
+            report.metadata.tick,
+            report.metadata.level,
+            report.sections.len()
+        );
+        println!("{line}");
+        log::info!("{line}");
+        // Any other background write finished by the flush above (e.g. a
+        // pending autosave) is reported here as well.
+        for event in save_store.take_save_events() {
+            if event.is_written() {
+                println!("{}", event.line());
+            } else {
+                eprintln!("{}", event.line());
+            }
+        }
     }
     Ok(())
 }
@@ -3564,23 +3618,74 @@ fn run_windowed(
                 if let Some(st) = state.as_mut() {
                     st.weather.sync_state(&cvars_for_handler);
                 }
-                if let Some(st) = state.as_ref() {
-                    // `--save <slot>`: write the world save before the window /
-                    // GPU resources are dropped (clean exit).
-                    if let Some(slot) = cfg.save.as_deref() {
-                        let inputs = save_app::SaveInputs {
-                            sim: st.sim.as_ref(),
-                            player: st.player.as_ref(),
-                            items: st.items.as_ref(),
-                            ui_lua: st.ui_lua.as_ref(),
-                            cvars: &cvars_for_handler,
-                        };
-                        let mut store = save_store_for_handler.borrow_mut();
-                        if let Err(e) = save_app::save_to_slot(&mut store, slot, &inputs) {
-                            log::error!("--save {slot}: {e}");
-                            eprintln!("error: --save {slot}: {e}");
+                // Exit saves (plan 53 S1): every save goes through the
+                // background IO worker; here the optional `--save <slot>` write
+                // is waited for and whatever else is still queued (autosaves,
+                // F5, save-menu saves) is flushed and reported, so the process
+                // never exits with an unwritten slot.
+                {
+                    let mut store = save_store_for_handler.borrow_mut();
+                    if let Some(st) = state.as_ref() {
+                        // `--save <slot>`: write the world save before the
+                        // window / GPU resources are dropped (clean exit).
+                        if let Some(slot) = cfg.save.as_deref() {
+                            let inputs = save_app::SaveInputs {
+                                sim: st.sim.as_ref(),
+                                player: st.player.as_ref(),
+                                items: st.items.as_ref(),
+                                ui_lua: st.ui_lua.as_ref(),
+                                cvars: &cvars_for_handler,
+                            };
+                            match save_app::save_mandatory_and_wait(&mut store, slot, &inputs) {
+                                Ok(report) => {
+                                    let line = format!(
+                                        "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms queue wait, {:.2} ms write, tick {}, level '{}', {} section(s))",
+                                        report.slot,
+                                        report.path.display(),
+                                        report.bytes,
+                                        report.build_ms,
+                                        report.encode_ms,
+                                        report.queue_wait_ms,
+                                        report.save_ms,
+                                        report.metadata.tick,
+                                        report.metadata.level,
+                                        report.sections.len()
+                                    );
+                                    println!("{line}");
+                                    log::info!("{line}");
+                                }
+                                Err(e) => {
+                                    log::error!("--save {slot}: {e}");
+                                    eprintln!("error: --save {slot}: {e}");
+                                    *error.borrow_mut() = Some(format!("--save {slot}: {e}"));
+                                }
+                            }
                         }
                     }
+                    // Wait for every pending background write of this run.
+                    let stats = store.flush_saves();
+                    if stats.failed > 0 {
+                        let line = format!(
+                            "save: {} background write(s) failed before exit",
+                            stats.failed
+                        );
+                        log::error!("{line}");
+                        eprintln!("error: {line}");
+                        if error.borrow().is_none() {
+                            *error.borrow_mut() = Some(line);
+                        }
+                    }
+                    // The IO thread already logged each outcome; print the
+                    // lines that the frame loop did not drain yet.
+                    for event in store.take_save_events() {
+                        if event.is_written() {
+                            println!("{}", event.line());
+                        } else {
+                            eprintln!("{}", event.line());
+                        }
+                    }
+                }
+                if let Some(st) = state.as_ref() {
                     st.device.poll(true);
                     if let Err(e) = capture_screenshot(&cfg, &*st.device, &st.renderer) {
                         log::error!("screenshot failed: {e}");
@@ -6284,8 +6389,28 @@ fn main() {
                 ui_lua: ui_lua.as_ref(),
                 cvars: &cvars,
             };
-            match save_app::save_to_slot(&mut save_store, slot, &inputs) {
-                Ok(_) => Ok(()),
+            // Exit save: the write is queued like every other save, then waited
+            // for (`--exec "... quit"` must leave a complete slot file) and
+            // every other pending background write is flushed.
+            match save_app::save_mandatory_and_wait(&mut save_store, slot, &inputs) {
+                Ok(report) => {
+                    let line = format!(
+                        "save: slot '{}' -> {} ({} bytes, {:.2} ms build, {:.2} ms encode, {:.2} ms queue wait, {:.2} ms write, tick {}, level '{}', {} section(s))",
+                        report.slot,
+                        report.path.display(),
+                        report.bytes,
+                        report.build_ms,
+                        report.encode_ms,
+                        report.queue_wait_ms,
+                        report.save_ms,
+                        report.metadata.tick,
+                        report.metadata.level,
+                        report.sections.len()
+                    );
+                    println!("{line}");
+                    log::info!("{line}");
+                    Ok(())
+                }
                 Err(e) => Err(format!("--save {slot}: {e}")),
             }
         } else {

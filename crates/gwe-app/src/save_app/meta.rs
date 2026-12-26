@@ -3,6 +3,7 @@
 //! sections), `Weather/Time` and `LuaMeta` payload codecs and the slot
 //! listing used by the console `saves` command.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gwe_core::SharedCVars;
@@ -12,10 +13,12 @@ use gwe_save::{IoStats, Reader, Section, SlotInfo, SlotIo, SlotManager, Writer};
 
 use crate::cvars_app;
 
+use super::io::SaveEvent;
 use super::preview::{preview_from_file, SavePreview};
 
 use super::sections::{read_string, MAX_STRING_BYTES};
 use super::WEATHER_CVARS;
+
 /// Maximum Lua module names in `LuaMeta`.
 const MAX_LUA_MODULES: usize = 4_096;
 /// Maximum weather cvar entries.
@@ -64,6 +67,9 @@ pub struct SaveStore {
     /// Background IO writer, created lazily on the first background save.
     io: Option<SlotIo>,
     io_capacity: usize,
+    /// Mailbox of finished background writes ([`SaveEvent`]) pushed by the
+    /// completion sink of the IO thread and drained by the host per frame.
+    events: Arc<Mutex<Vec<SaveEvent>>>,
 }
 
 impl SaveStore {
@@ -77,6 +83,7 @@ impl SaveStore {
             unknown: Vec::new(),
             io: None,
             io_capacity: super::io::DEFAULT_MAX_PENDING_SAVES,
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -167,10 +174,41 @@ impl SaveStore {
                 self.io_capacity,
                 gwe_save::DEFAULT_MAX_PENDING_BYTES,
             );
-            io.set_completion_sink(Some(super::io::completion_log_sink()));
+            io.set_completion_sink(Some(super::io::completion_sink(Arc::clone(&self.events))));
             self.io = Some(io);
         }
         self.io.as_ref().expect("writer created above")
+    }
+
+    /// Takes every finished background write reported since the last call
+    /// (oldest first). The frame loop drains it to print the result line and
+    /// to update the save-menu status.
+    pub fn take_save_events(&self) -> Vec<SaveEvent> {
+        match self.events.lock() {
+            Ok(mut mailbox) => std::mem::take(&mut *mailbox),
+            Err(poison) => std::mem::take(&mut *poison.into_inner()),
+        }
+    }
+
+    /// Removes and returns the finished-write event of job `id`; other queued
+    /// events stay in the mailbox. Used by [`super::io::save_mandatory_and_wait`]
+    /// so the host does not print the same save twice.
+    pub fn take_save_event(&self, id: gwe_save::JobId) -> Option<SaveEvent> {
+        let mut mailbox = match self.events.lock() {
+            Ok(mailbox) => mailbox,
+            Err(poison) => poison.into_inner(),
+        };
+        let index = mailbox.iter().position(|event| event.id == id)?;
+        Some(mailbox.remove(index))
+    }
+
+    /// Number of finished background writes not drained yet.
+    #[allow(dead_code)]
+    pub fn pending_save_events(&self) -> usize {
+        match self.events.lock() {
+            Ok(mailbox) => mailbox.len(),
+            Err(poison) => poison.into_inner().len(),
+        }
     }
 
     /// The background writer, when one was created (`&self` accessor).

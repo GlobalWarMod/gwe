@@ -215,6 +215,17 @@ pub struct IoStats {
 /// the queue lock). The application uses it to log results.
 pub type CompletionSink = Arc<dyn Fn(&JobOutcome) + Send + Sync>;
 
+/// How long [`SlotIo::submit_inner`] waits for a free queue slot.
+#[derive(Clone, Copy, Debug)]
+enum WaitMode {
+    /// Never wait: a full queue rejects the job immediately.
+    Never,
+    /// Wait until a queue slot frees up (mandatory saves at exit / on the CLI).
+    Forever,
+    /// Wait until `deadline`, then reject (bounded frame-side wait).
+    Until(Instant),
+}
+
 struct PendingJob {
     id: JobId,
     kind: SaveKind,
@@ -367,25 +378,40 @@ impl SlotIo {
         lock(&self.inner.state).hooks.clone()
     }
 
-    /// Submits `encoded` and waits for queue space when the queue is full.
+    /// Submits `encoded` and waits (without a deadline) for queue space when
+    /// the queue is full — for mandatory saves at exit / on the CLI, where
+    /// blocking is acceptable.
     ///
     /// Autosave jobs coalesce with an unstarted queued autosave of the same
     /// slot instead of waiting; mandatory jobs never coalesce.
     pub fn submit(&self, kind: SaveKind, encoded: EncodedSlot) -> Result<JobId, SubmitError> {
-        self.submit_inner(kind, encoded, true)
+        self.submit_inner(kind, encoded, WaitMode::Forever)
     }
 
     /// Non-blocking [`SlotIo::submit`]: returns [`SubmitError::QueueFull`]
     /// when the queue is full (after trying to coalesce an autosave).
     pub fn try_submit(&self, kind: SaveKind, encoded: EncodedSlot) -> Result<JobId, SubmitError> {
-        self.submit_inner(kind, encoded, false)
+        self.submit_inner(kind, encoded, WaitMode::Never)
+    }
+
+    /// [`SlotIo::submit`] with a bounded wait for queue space: waits at most
+    /// `timeout` for a free queue slot and then returns
+    /// [`SubmitError::QueueFull`] (a frame-side mandatory save must not stall
+    /// the frame for an unbounded time on a stuck disk).
+    pub fn submit_with_timeout(
+        &self,
+        kind: SaveKind,
+        encoded: EncodedSlot,
+        timeout: Duration,
+    ) -> Result<JobId, SubmitError> {
+        self.submit_inner(kind, encoded, WaitMode::Until(Instant::now() + timeout))
     }
 
     fn submit_inner(
         &self,
         kind: SaveKind,
         encoded: EncodedSlot,
-        wait_for_space: bool,
+        wait: WaitMode,
     ) -> Result<JobId, SubmitError> {
         let bytes = encoded.bytes.len() as u64;
         let mut state = lock(&self.inner.state);
@@ -435,15 +461,32 @@ impl SlotIo {
                 self.inner.work.notify_one();
                 return Ok(id);
             }
-            if !wait_for_space {
-                state.stats.rejected_full += 1;
-                return Err(SubmitError::QueueFull);
+            match wait {
+                WaitMode::Never => {
+                    state.stats.rejected_full += 1;
+                    return Err(SubmitError::QueueFull);
+                }
+                WaitMode::Forever => {
+                    state = self
+                        .inner
+                        .done
+                        .wait(state)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                }
+                WaitMode::Until(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        state.stats.rejected_full += 1;
+                        return Err(SubmitError::QueueFull);
+                    }
+                    let (guard, _) = self
+                        .inner
+                        .done
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    state = guard;
+                }
             }
-            state = self
-                .inner
-                .done
-                .wait(state)
-                .unwrap_or_else(|poison| poison.into_inner());
         }
     }
 
@@ -624,7 +667,14 @@ fn worker_loop(inner: Arc<Inner>) {
             queue_wait_ms,
             write_ms,
         };
-        let sink = {
+        // The completion sink runs before the job is marked finished: a waiter
+        // (`wait` / `flush`) that returns has already seen the sink, so the
+        // host mailbox / log line of the job is populated by then.
+        let sink = lock(&inner.state).sink.clone();
+        if let Some(sink) = sink {
+            sink(&outcome);
+        }
+        {
             let mut state = lock(&inner.state);
             state.running = None;
             state.running_bytes = 0;
@@ -644,12 +694,8 @@ fn worker_loop(inner: Arc<Inner>) {
             state.stats.pending = state.pending();
             state.stats.pending_bytes = state.pending_bytes();
             state.store_outcome(outcome.clone());
-            state.sink.clone()
-        };
-        inner.done.notify_all();
-        if let Some(sink) = sink {
-            sink(&outcome);
         }
+        inner.done.notify_all();
     }
 }
 
@@ -977,5 +1023,48 @@ mod tests {
         }
         io.flush();
         assert_eq!(manager.load("quick").unwrap().metadata.tick, 6);
+    }
+
+    #[test]
+    fn submit_with_timeout_bounds_the_wait_for_queue_space() {
+        let temp = TempDir::new("bounded-wait");
+        let manager = temp.manager();
+        let io = SlotIo::with_limits(manager.clone(), 1, DEFAULT_MAX_PENDING_BYTES);
+        io.set_hooks(slow(120));
+        let running = io
+            .submit(SaveKind::Mandatory, encoded(&manager, "a", 1, &[0u8; 8]))
+            .unwrap();
+        // Let the worker pick the first job up so the single queue slot is free.
+        std::thread::sleep(Duration::from_millis(30));
+        let queued = io
+            .try_submit(SaveKind::Mandatory, encoded(&manager, "b", 1, &[0u8; 8]))
+            .unwrap();
+        // Queue full: the bounded submit gives up after the timeout.
+        let started = Instant::now();
+        let rejected = io.submit_with_timeout(
+            SaveKind::Mandatory,
+            encoded(&manager, "c", 1, &[0u8; 8]),
+            Duration::from_millis(40),
+        );
+        let waited = started.elapsed();
+        assert_eq!(rejected, Err(SubmitError::QueueFull));
+        assert!(waited >= Duration::from_millis(35), "waited {waited:?}");
+        assert!(waited < Duration::from_millis(120), "waited {waited:?}");
+        // A timeout long enough for the running write to finish succeeds.
+        let started = Instant::now();
+        let late = io
+            .submit_with_timeout(
+                SaveKind::Mandatory,
+                encoded(&manager, "d", 1, &[0u8; 8]),
+                Duration::from_secs(5),
+            )
+            .expect("queue space freed in time");
+        assert!(started.elapsed() >= Duration::from_millis(40), "did not wait");
+        for id in [running, queued, late] {
+            assert!(io.wait(id).unwrap().is_written());
+        }
+        io.flush();
+        assert_eq!(io.stats().written, 3);
+        assert_eq!(io.stats().rejected_full, 1);
     }
 }
